@@ -53,6 +53,8 @@ pub struct MatchContext<'t> {
     pub mode: MatchMode,
     /// The packrat cache, if enabled.
     packrat: Option<HashMap<(u32, usize), PackratEntry>>,
+    /// The token types the identifiers matched assign (`SetPreviousTokenType`), if collected.
+    pub token_types: Option<Vec<crate::peg::tokenizer::TokenType>>,
 }
 
 impl<'t> MatchContext<'t> {
@@ -64,6 +66,7 @@ impl<'t> MatchContext<'t> {
             case_mode,
             mode,
             packrat: packrat.then(HashMap::new),
+            token_types: None,
         }
     }
 
@@ -324,6 +327,7 @@ fn execute_atomic(
         max_token_index: &mut ctx.max_token_index,
         build_parse_result: build,
         case_mode: ctx.case_mode,
+        token_types: ctx.token_types.as_deref_mut(),
     };
     let result = match_atomic(matcher, &mut input)?;
     let end = if result.is_success() { input.position } else { position };

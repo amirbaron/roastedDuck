@@ -461,6 +461,25 @@ pub struct AtomicInput<'t> {
     pub max_token_index: &'t mut usize,
     pub build_parse_result: bool,
     pub case_mode: IdentifierCaseMode,
+    /// The token types the match assigns (`TokenIterator::SetPreviousTokenType`), when
+    /// they are being collected (`sql_tokenize`).
+    pub token_types: Option<&'t mut [TokenType]>,
+}
+
+/// `IdentifierMatcher::GetTokenType`: what an identifier matched in a position is.
+const fn identifier_token_type(suggestion_type: SuggestionState) -> TokenType {
+    match suggestion_type {
+        SuggestionState::CatalogName => TokenType::CatalogName,
+        SuggestionState::SchemaName => TokenType::SchemaName,
+        SuggestionState::TableName => TokenType::TableName,
+        SuggestionState::TypeName => TokenType::TypeName,
+        SuggestionState::ColumnName => TokenType::ColumnName,
+        SuggestionState::ScalarFunctionName => TokenType::ScalarFunction,
+        SuggestionState::TableFunctionName => TokenType::TableFunction,
+        SuggestionState::PragmaName => TokenType::PragmaFunction,
+        SuggestionState::SettingName => TokenType::SettingName,
+        _ => TokenType::Identifier,
+    }
 }
 
 impl AtomicInput<'_> {
@@ -528,6 +547,12 @@ pub fn match_atomic(matcher: &Matcher, input: &mut AtomicInput<'_>) -> Result<Ma
                 return Ok(MatcherResult::Failure);
             }
             input.advance();
+            let previous = input.position - 1;
+            if let Some(types) = input.token_types.as_deref_mut()
+                && let Some(ty) = types.get_mut(previous)
+            {
+                *ty = identifier_token_type(*suggestion_type);
+            }
             if !input.build_parse_result {
                 return Ok(MatcherResult::Success(None));
             }

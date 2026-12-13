@@ -146,8 +146,11 @@ pub const SYNTAX_ERROR: &str = "SYNTAX_ERROR";
 /// Options of the parser (DuckDB's `ParserOptions`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParserOptions {
-    /// Keep the case of unquoted identifiers (`preserve_identifier_case`, default on).
+    /// Keep the case of unquoted identifiers (`preserve_identifier_case = 'preserve_case'`,
+    /// the default); off is `lowercase`.
     pub preserve_identifier_case: bool,
+    /// Uppercase unquoted identifiers (`preserve_identifier_case = 'uppercase'`).
+    pub uppercase_identifiers: bool,
     /// Parse `/` as integer division (`integer_division`, default off).
     pub integer_division: bool,
     /// The nesting depth at which parsing fails (`max_expression_depth`, default 1000).
@@ -160,7 +163,9 @@ pub struct ParserOptions {
 impl ParserOptions {
     /// `identifier_case_mode`: how unquoted identifiers are folded.
     pub const fn identifier_case_mode(&self) -> peg::matcher::IdentifierCaseMode {
-        if self.preserve_identifier_case {
+        if self.uppercase_identifiers {
+            peg::matcher::IdentifierCaseMode::Uppercase
+        } else if self.preserve_identifier_case {
             peg::matcher::IdentifierCaseMode::PreserveCase
         } else {
             peg::matcher::IdentifierCaseMode::Lowercase
@@ -172,6 +177,7 @@ impl Default for ParserOptions {
     fn default() -> Self {
         Self {
             preserve_identifier_case: true,
+            uppercase_identifiers: false,
             integer_division: false,
             max_expression_depth: 1000,
             regex_full_match: false,

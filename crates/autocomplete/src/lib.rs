@@ -156,6 +156,57 @@ fn sql_auto_complete_scan(
     Ok(end < data.suggestions.len())
 }
 
+/// The tokens of a `sql_tokenize` call, computed at bind time (DuckDB's
+/// `SQLTokenizeFunctionData`): offset, token type and text.
+#[derive(Debug)]
+struct SqlTokenizeFunctionData {
+    tokens: Vec<(usize, &'static str, String)>,
+}
+
+impl FunctionData for SqlTokenizeFunctionData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// `SQLTokenizeBind` (`GenerateTokens`): the tokens of the text, typed by the grammar.
+fn sql_tokenize_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOutput> {
+    let sql = sql_argument(input)?;
+    let tokens = roastedduck_parser::peg::sql_tokenize(&sql, &roastedduck_parser::ParserOptions::default())?;
+    Ok(TableFunctionBindOutput {
+        return_types: vec![LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR],
+        names: ["start", "token_type", "word"].map(Into::into).to_vec(),
+        bind_data: Some(Arc::new(SqlTokenizeFunctionData { tokens })),
+    })
+}
+
+/// `SQLTokenizeFunction`: returns the tokens, a vector at a time.
+fn sql_tokenize_scan(bind_data: Option<&dyn FunctionData>, position: &mut u64, chunk: &mut DataChunk) -> Result<bool> {
+    let data = bind_data
+        .and_then(|data| data.as_any().downcast_ref::<SqlTokenizeFunctionData>())
+        .ok_or_else(|| Error::internal("sql_tokenize without bind data"))?;
+    let start = usize::try_from(*position).unwrap_or(usize::MAX).min(data.tokens.len());
+    let end = (start + STANDARD_VECTOR_SIZE).min(data.tokens.len());
+    let types = [LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR];
+    let mut columns: Vec<Vector> = types
+        .into_iter()
+        .map(|ty| Vector::flat(ty, (end - start).max(1)))
+        .collect();
+    for (row, (offset, token_type, word)) in data.tokens[start..end].iter().enumerate() {
+        let values = [
+            Value::integer(i32::try_from(*offset).unwrap_or(i32::MAX)),
+            Value::varchar(*token_type),
+            Value::varchar(word.clone()),
+        ];
+        for (column, value) in columns.iter_mut().zip(&values) {
+            column.set_value(row, value)?;
+        }
+    }
+    *chunk = DataChunk::new(columns, end - start);
+    *position = end as u64;
+    Ok(end < data.tokens.len())
+}
+
 /// `CheckPEGParserBind`: an error unless the 2.0 grammar matches every token of the text
 /// (the matcher of the parser's PEG port, `roastedduck_parser::peg`).
 fn check_peg_parser_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOutput> {
@@ -168,8 +219,8 @@ fn check_peg_parser_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunc
     })
 }
 
-/// The table functions of the extension (`LoadInternal`): `sql_auto_complete` and
-/// `check_peg_parser` (DuckDB 2.0 dropped `enable_peg_parser` / `disable_peg_parser`: the
+/// The table functions of the extension (`LoadInternal`): `sql_auto_complete`,
+/// `check_peg_parser` and `sql_tokenize` (DuckDB 2.0 dropped `enable_peg_parser` / `disable_peg_parser`: the
 /// PEG parser is the parser).
 pub fn autocomplete_table_functions(pragma_names: PragmaNames) -> Vec<TableFunctionSet> {
     let mut auto_complete = TableFunction::new("sql_auto_complete", vec![LogicalType::VARCHAR])
@@ -190,7 +241,10 @@ pub fn autocomplete_table_functions(pragma_names: PragmaNames) -> Vec<TableFunct
             chunk.set_len(0);
             Ok(false)
         });
-    [auto_complete, check_peg_parser]
+    let sql_tokenize = TableFunction::new("sql_tokenize", vec![LogicalType::VARCHAR])
+        .with_bind(sql_tokenize_bind)
+        .with_scan(|bind_data, _, state, chunk| sql_tokenize_scan(bind_data, &mut state.position, chunk));
+    [auto_complete, check_peg_parser, sql_tokenize]
     .into_iter()
     .map(|function| {
         let mut set = TableFunctionSet::new(Arc::clone(&function.name));

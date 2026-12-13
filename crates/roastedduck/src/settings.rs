@@ -529,6 +529,32 @@ fn list_entries(value: &Value) -> Result<Vec<String>> {
 
 /// The checks of the options' `OnSet` / `SetGlobal` / `SetLocal` callbacks on the
 /// value (DuckDB's `custom_settings.cpp`).
+/// `PreserveIdentifierCaseSetting::OnSet`: `preserve_case`, `lowercase` or `uppercase`; a
+/// value that casts to BOOLEAN (the 1.x setting) is `preserve_case` (true) or `lowercase`.
+fn identifier_case_value(value: &Value) -> Result<Value> {
+    if value.is_null() {
+        return Err(Error::invalid_input("preserve_identifier_case setting cannot be NULL"));
+    }
+    if let Some(flag) = value
+        .default_cast_as(&LogicalType::BOOLEAN)
+        .ok()
+        .and_then(|value| value.as_bool())
+    {
+        return Ok(Value::varchar(if flag { "preserve_case" } else { "lowercase" }));
+    }
+    let parameter = value.to_varchar()?;
+    if ["preserve_case", "lowercase", "uppercase"]
+        .iter()
+        .any(|mode| mode.eq_ignore_ascii_case(&parameter))
+    {
+        return Ok(Value::varchar(parameter));
+    }
+    Err(Error::invalid_input(format!(
+        "Unrecognized parameter for option preserve_identifier_case \"{parameter}\", expected one of: \
+         preserve_case, lowercase, uppercase"
+    )))
+}
+
 pub(crate) fn check_value(option: &str, value: &Value) -> Result<()> {
     if let Some((_, enum_name, values)) = ENUM_SETTINGS.iter().find(|(name, _, _)| *name == option) {
         if value.is_null() {
@@ -882,6 +908,12 @@ impl Settings {
 
     /// The options of the parser (DuckDB's `ClientContext::GetParserOptions`).
     pub(crate) fn parser_options(&self) -> roastedduck_parser::ParserOptions {
+        let identifier_case = self
+            .assigned
+            .iter()
+            .find(|(name, _)| *name == "preserve_identifier_case")
+            .and_then(|(_, value)| value.to_varchar().ok())
+            .unwrap_or_else(|| "preserve_case".to_owned());
         let flag = |option: &str, default: bool| {
             self.assigned
                 .iter()
@@ -895,7 +927,8 @@ impl Settings {
                 })
         };
         roastedduck_parser::ParserOptions {
-            preserve_identifier_case: flag("preserve_identifier_case", true),
+            preserve_identifier_case: !identifier_case.eq_ignore_ascii_case("lowercase"),
+            uppercase_identifiers: identifier_case.eq_ignore_ascii_case("uppercase"),
             integer_division: flag("integer_division", false),
             max_expression_depth: self.planner.max_expression_depth,
             ..roastedduck_parser::ParserOptions::default()
@@ -986,6 +1019,13 @@ impl Settings {
         let name = name.as_ref();
         let option = canonical_name(name).ok_or_else(|| unrecognized(name, |option| self.enabled(option)))?;
         check_user_adjustable(option)?;
+        let normalized;
+        let value = if option == "preserve_identifier_case" {
+            normalized = identifier_case_value(value)?;
+            &normalized
+        } else {
+            value
+        };
         self.apply(option, value)?;
         match self.assigned.iter_mut().find(|(name, _)| *name == option) {
             Some((_, assigned)) => *assigned = value.clone(),

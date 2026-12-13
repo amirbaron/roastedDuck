@@ -112,6 +112,34 @@ pub fn autocomplete_matches(sql: &str) -> Result<AutoCompleteMatch> {
     })
 }
 
+/// `GenerateTokens` (the autocomplete extension's `sql_tokenize`): the tokens of `sql` as
+/// the highlight tokenizer splits them, with the types the grammar gives identifiers
+/// (column, table, function, ... names): `(offset, type name, text)`.
+pub fn sql_tokenize(sql: &str, options: &ParserOptions) -> Result<Vec<(usize, &'static str, String)>> {
+    let grammar = CompiledGrammar::default_grammar()?;
+    let mut behavior = TokenizerBehavior::new(sql, BehaviorKind::Highlight);
+    tokenize_input(&grammar.keyword_helper, &mut behavior)?;
+    let tokens = TokenIterator::new(std::mem::take(&mut behavior.tokens), &grammar.keyword_helper);
+    let mut ctx = MatchContext::new(
+        &tokens.tokens,
+        MatchMode::RecognizeOnly,
+        options.identifier_case_mode(),
+        false,
+    );
+    ctx.token_types = Some(tokens.tokens.iter().map(|token| token.ty).collect());
+    // the match only annotates the tokens; a query that does not parse keeps the types of the
+    // tokenizer from where the match failed
+    let _ = matcher_stack::execute(grammar, grammar.program_matcher(), &mut ctx, 0);
+    let types = ctx.token_types.take().unwrap_or_default();
+    Ok(tokens
+        .tokens
+        .iter()
+        .zip(types)
+        .filter(|(_, ty)| !matches!(ty, TokenType::EndOfInput | TokenType::EndOfInputAutocomplete))
+        .map(|(token, ty)| (token.offset, ty.name(), token.text.clone()))
+        .collect())
+}
+
 /// `CheckPEGParserBind` (the autocomplete extension's `check_peg_parser`): an error unless
 /// the grammar's `Program` matches every token of `sql`.
 pub fn check_peg_parser(sql: &str, options: &ParserOptions) -> Result<()> {

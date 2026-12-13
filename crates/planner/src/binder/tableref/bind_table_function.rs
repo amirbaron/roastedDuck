@@ -829,8 +829,13 @@ fn client_parser_options(context: &crate::context::ClientContext) -> roastedduck
     };
     if let Some(settings) = context.function_client.settings() {
         let flag = |name: &str| settings.current_setting(name).ok().and_then(|value| value.as_bool());
-        if let Some(preserve) = flag("preserve_identifier_case") {
-            options.preserve_identifier_case = preserve;
+        if let Some(mode) = settings
+            .current_setting("preserve_identifier_case")
+            .ok()
+            .and_then(|value| value.to_varchar().ok())
+        {
+            options.preserve_identifier_case = !mode.eq_ignore_ascii_case("lowercase");
+            options.uppercase_identifiers = mode.eq_ignore_ascii_case("uppercase");
         }
         if let Some(integer_division) = flag("integer_division") {
             options.integer_division = integer_division;
