@@ -4,10 +4,17 @@
 #
 # Usage: scripts/conformance.sh [--update] [test paths...]   (default: the whole corpus)
 #   --update   add newly passing files to conformance/passing.txt
-# Env: REF (DuckDB 1.5.6 source root), JOBS (parallel workers, default 1).
+# Env: REF (DuckDB 2.0.1 source root with its release build; default: the workspace's
+#      .context/artifacts/duckdb-src/duckdb-2.0.1, else the shared montreal checkout),
+#      JOBS (parallel workers, default 1).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-REF="${REF:-$ROOT/.context/duckdb-download/duckdb-1.5.6}"
+if [[ -z "${REF:-}" ]]; then
+  REF="$ROOT/.context/artifacts/duckdb-src/duckdb-2.0.1"
+  if [[ ! -d "$REF" ]]; then
+    REF="/Users/amirbaron/conductor/workspaces/duckdb-rust/montreal/.context/artifacts/duckdb-src/duckdb-2.0.1"
+  fi
+fi
 JOBS="${JOBS:-1}"
 UPDATE=0
 if [[ "${1:-}" == "--update" ]]; then UPDATE=1; shift; fi
