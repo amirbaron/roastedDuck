@@ -534,7 +534,7 @@ impl PegTransformer {
     pub(super) fn transform_rename_column(&mut self, parse_result: &ParseResult) -> Result<AlterInfo> {
         let list = parse_result.list()?;
         let nested_column: ColumnRefExpression = self.transform_child(list, 2)?;
-        let new_column_name = list.identifier(4)?.to_owned();
+        let new_column_name: String = self.transform_child(list, 4)?;
         if let [old_name] = nested_column.column_names.as_slice() {
             return Ok(alter_table_info(AlterTableInfo::RenameColumn(RenameColumnInfo {
                 old_name: old_name.clone(),
@@ -549,7 +549,7 @@ impl PegTransformer {
 
     /// `TransformRenameAlter`: `RENAME TO name`.
     pub(super) fn transform_rename_alter(&mut self, parse_result: &ParseResult) -> Result<AlterInfo> {
-        let new_table_name = parse_result.list()?.identifier(2)?.to_owned();
+        let new_table_name: String = self.transform_child(parse_result.list()?, 2)?;
         Ok(alter_table_info(AlterTableInfo::RenameTable(RenameTableInfo {
             new_table_name: new_table_name.into(),
         })))

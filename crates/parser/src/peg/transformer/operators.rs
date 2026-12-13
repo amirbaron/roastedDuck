@@ -1261,6 +1261,9 @@ fn numeric_literal_text(parse_result: &ParseResult) -> Option<String> {
             }
             Some(text)
         }
+        name if super::passthrough::is_passthrough_rule(name) => {
+            numeric_literal_text(super::passthrough_child(parse_result).ok()?)
+        }
         _ => None,
     }
 }

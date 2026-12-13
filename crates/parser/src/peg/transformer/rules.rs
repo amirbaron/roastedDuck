@@ -421,6 +421,7 @@ transform_rules! {
     LogicalType [] {
         "Type" => transform_type,
         "EnumStringLiteralList" => transform_enum_string_literal_list,
+        "NestedType" => transform_type,
     }
     i64 [] {
         "ArrayBounds" => transform_array_bounds,

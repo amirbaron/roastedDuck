@@ -1182,11 +1182,12 @@ impl PegTransformer {
         let columns = parse_result.list()?.child(1)?.parens_content()?.list_elements()?;
         let mut result = JoinQualifier::default();
         for column in columns {
-            let column = column.identifier()?;
+            // UsingColumnName <- ColumnName / StringLiteralIdentifier
+            let column = super::names::name_text(column)?;
             if column.is_empty() {
                 return Err(Error::parser("Column identifier cannot be empty"));
             }
-            result.using_columns.push(column.to_owned().into());
+            result.using_columns.push(column.into());
         }
         Ok(result)
     }
@@ -1666,14 +1667,14 @@ impl PegTransformer {
         let name = group_by_expr.name;
         if name.eq_ignore_ascii_case("EmptyGroupingItem") {
             result_sets.push(GroupingSet::new());
-        } else if name.eq_ignore_ascii_case("Expression") {
+        } else if name.eq_ignore_ascii_case("GroupByBaseExpression") {
             let mut indexes = Vec::new();
-            let expression: ParsedExpression = self.transform(group_by_expr)?;
+            let expression: ParsedExpression = self.transform_child(group_by_expr.list()?, 0)?;
             add_group_by_expression(expression, map, result, &mut indexes);
             result_sets.push(indexes.into_iter().collect());
         } else if name.eq_ignore_ascii_case("GroupingSetsClause") {
-            let inner = group_by_expr.list()?.child(2)?.parens_content()?.list()?;
-            for child in inner.child(0)?.list_elements()? {
+            let inner = group_by_expr.list()?.child(2)?.parens_content()?;
+            for child in inner.list_elements()? {
                 let child_expr = child.list()?.choice(0)?;
                 result_sets.extend(self.group_by_expression_unfolding(child_expr, map, result)?);
             }

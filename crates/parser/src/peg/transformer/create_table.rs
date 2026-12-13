@@ -380,9 +380,16 @@ impl PegTransformer {
         let mut default_value: Option<ParsedExpression> = None;
         let mut constraint_types: Vec<(bool, ConstraintType)> = Vec::new();
         let mut constraints: Vec<Constraint> = Vec::new();
-        if let Some(constraints_repeat) = list.optional(4)? {
+        if let Some(constraints_repeat) = list.optional(3)? {
             for constraint_entry in constraints_repeat.repeat()? {
-                let constraint = constraint_entry.list()?.choice(0)?;
+                // ColumnConstraint <- NameableColumnConstraint / ColumnCollation; the
+                // name of a constraint (CONSTRAINT name ...) is not kept
+                let alternative = constraint_entry.list()?.choice(0)?;
+                let constraint = if alternative.name == "NameableColumnConstraint" {
+                    alternative.list()?.child(1)?.list()?.choice(0)?
+                } else {
+                    alternative
+                };
                 match constraint.name {
                     "DefaultValue" => {
                         if default_value.is_some() {
@@ -719,7 +726,8 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<(bool, ConstraintType)> {
-        if parse_result.list()?.has(0)? {
+        // NotNullConstraint <- NullConstraint / NotNullColumnConstraint
+        if super::names::choice_name(parse_result)? == "NotNullColumnConstraint" {
             return Ok((false, ConstraintType::NotNull));
         }
         Ok((false, ConstraintType::Invalid))

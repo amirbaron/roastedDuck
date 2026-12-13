@@ -17,14 +17,14 @@ impl PegTransformer {
         } else {
             IndexConstraintType::None
         };
-        let if_not_exists = list.has(2)?;
-        let Some(index_name) = list.optional(3)? else {
+        let if_not_exists = list.has(3)?;
+        let Some(index_name) = list.optional(4)? else {
             return Err(Error::not_implemented(
                 "Please provide an index name, e.g., CREATE INDEX my_name ...",
             ));
         };
         let index_name = index_name.identifier()?.to_owned();
-        let table = base_table_ref(self.transform_child(list, 5)?)?;
+        let table = base_table_ref(self.transform_child(list, 6)?)?;
         let mut index_info = CreateIndexInfo {
             name: index_name.into(),
             table: table.table_name.clone(),
@@ -36,28 +36,25 @@ impl PegTransformer {
             options: CaseInsensitiveMap::default(),
             index_type_name: "ART".to_owned().into(),
         };
-        if let Some(column_list) = list.optional(6)? {
-            let column_list: Vec<String> = self.transform(column_list)?;
-            for column in column_list {
-                index_info
-                    .parsed_expressions
-                    .push(ParsedExpression::column_ref(vec![
-                        table.table_name.clone(),
-                        column.into(),
-                    ]));
+        let index_type: Option<String> = self.transform_optional(list, 7)?;
+        for index_element in list.child(8)?.parens_content()?.list_elements()? {
+            let mut expr: ParsedExpression = self.transform(index_element)?;
+            // without USING, an unqualified column is qualified with the table
+            if index_type.is_none()
+                && let ParsedExpressionKind::ColumnRef(column_ref) = &expr.kind
+                && column_ref.column_names.len() == 1
+            {
+                let location = expr.query_location;
+                expr = ParsedExpression::column_ref(vec![table.table_name.clone(), column_ref.column_names[0].clone()]);
+                expr.query_location = location;
             }
-        }
-        if let Some(index_type) = self.transform_optional(list, 7)? {
-            index_info.index_type_name = index_type;
-        }
-        if let Some(index_elements) = list.optional(8)? {
-            for index_element in index_elements.parens_content()?.list_elements()? {
-                let expr: ParsedExpression = self.transform(index_element)?;
-                if expr.expression_type == ExpressionType::Collate {
-                    return Err(Error::not_implemented("Index with collation not supported yet!"));
-                }
-                index_info.parsed_expressions.push(expr);
+            if expr.expression_type == ExpressionType::Collate {
+                return Err(Error::not_implemented("Index with collation not supported yet!"));
             }
+            index_info.parsed_expressions.push(expr);
+        }
+        if let Some(index_type) = index_type {
+            index_info.index_type_name = index_type.into();
         }
         if let Some(with_list) = list.optional(9)? {
             let options_expr: CaseInsensitiveMap<ParsedExpression, ByteString> = self.transform(with_list)?;

@@ -10,7 +10,7 @@ impl PegTransformer {
     /// arguments are named `1`, `2`, ... unless they are named parameters.
     pub(super) fn transform_execute_statement(&mut self, parse_result: &ParseResult) -> Result<SqlStatement> {
         let list = parse_result.list()?;
-        let name = list.identifier(1)?.to_owned();
+        let name: String = self.transform_child(list, 1)?;
         let mut named_values: CiHashMap<ParsedExpression, ByteString> = CiHashMap::default();
         if let Some(table_function) = list.optional(2)? {
             let mut param_idx = 0;

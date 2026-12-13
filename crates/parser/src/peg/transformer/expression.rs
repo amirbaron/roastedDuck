@@ -480,8 +480,10 @@ impl PegTransformer {
 
     /// `TransformFilterClause`: `FILTER (WHERE expr)`.
     pub(super) fn transform_filter_clause(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
-        let inner = parse_result.list()?.child(1)?.parens_content()?.list()?;
-        self.transform_child(inner, 1)
+        // FilterClause <- 'FILTER' FilterClauseExpression; FilterClauseExpression <-
+        // Parens(FilterClauseContents); FilterClauseContents <- 'WHERE'? Expression
+        let contents = parse_result.list()?.list(1)?.child(0)?.parens_content()?.list()?;
+        self.transform_child(contents, 1)
     }
 
     /// `TransformParenthesisExpression`: `(expr)` is the expression, `(a, b, ...)` a row.
@@ -1910,8 +1912,7 @@ impl PegTransformer {
     pub(super) fn transform_preceding_or_following(&mut self, parse_result: &ParseResult) -> Result<bool> {
         Ok(parse_result
             .list()?
-            .choice(0)?
-            .keyword()?
+            .choice(0)?.keyword_text()?
             .eq_ignore_ascii_case("preceding"))
     }
 
