@@ -257,13 +257,20 @@ impl WalBatch {
         name: impl AsRef<[u8]>,
         usage_count: u64,
         counter: i64,
+        last_value: Option<i64>,
     ) -> Result<()> {
         self.entry(WalType::SequenceValue, |s| {
             if s.should_serialize(StorageVersion::V2_0_0) {
-                // `WALSequenceValue` of v2.0.0: counts with their defaults, then the name.
-                // TODO(M3): the `last_value` (105) of the 2.0 sequence semantics.
+                // `WALSequenceValue` of v2.0.0: counts with their defaults, the value
+                // `currval` returns, then the name.
                 s.write_property_with_default(103, "usage_count", &usage_count)?;
                 s.write_property_with_default(104, "counter", &counter)?;
+                s.write_optional_with(105, "last_value", last_value.is_none(), |s| {
+                    s.on_nullable_begin(true);
+                    s.write_i64(last_value.unwrap_or_default());
+                    s.on_nullable_end();
+                    Ok(())
+                })?;
                 return write_wal_qualified_name(s, 106, &[schema.as_ref(), name.as_ref()]);
             }
             s.on_property_begin(101, "schema");

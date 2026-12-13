@@ -692,6 +692,7 @@ enum WalEntry {
         name: String,
         usage_count: u64,
         counter: i64,
+        last_value: Option<i64>,
     },
     UseTable {
         schema: String,
@@ -798,14 +799,15 @@ fn parse_entry(
             let name: String = d.read_property_with_default(102, "name")?;
             let usage_count = d.read_property_with_default(103, "usage_count")?;
             let counter = d.read_property_with_default(104, "counter")?;
-            // TODO(M3): the sequence's `last_value` (v2.0.0), for `currval`.
-            let _last_value = read_optional_i64(d, 105, "last_value")?;
+            // The value `currval` returns (v2.0.0).
+            let last_value = read_optional_i64(d, 105, "last_value")?;
             let (schema, name) = qualified_or(read_wal_qualified_name(d, 106)?, schema, name);
             WalEntry::SequenceValue {
                 schema,
                 name,
                 usage_count,
                 counter,
+                last_value,
             }
         }
         WalType::UseTable => {
@@ -941,6 +943,7 @@ impl Replayer {
                 name,
                 usage_count,
                 counter,
+                last_value,
             } => {
                 let entry = self
                     .catalog
@@ -953,7 +956,7 @@ impl Replayer {
                 let EntryKind::Sequence(sequence) = &entry.kind else {
                     return Err(Error::internal("expected a sequence"));
                 };
-                sequence.replay_value(usage_count, counter);
+                sequence.replay_value(usage_count, counter, last_value);
             }
             WalEntry::UseTable { schema, name } => {
                 let entry = self

@@ -353,11 +353,15 @@ impl SequenceEntry {
 
     /// Restores the state logged in the WAL, unless the sequence is further along
     /// already (`SequenceCatalogEntry::ReplayValue`).
-    pub fn replay_value(&self, usage_count: u64, counter: i64) {
+    /// `last_value` is the value `currval` returns, logged since storage version v2.0.0.
+    pub fn replay_value(&self, usage_count: u64, counter: i64, last_value: Option<i64>) {
         let mut data = self.lock();
         if usage_count > data.usage_count {
             data.usage_count = usage_count;
             data.counter = counter;
+            if let Some(last_value) = last_value {
+                data.last_value = last_value;
+            }
         }
     }
 

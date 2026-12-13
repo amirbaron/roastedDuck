@@ -70,6 +70,33 @@ pub fn serialize_vector(serializer: &mut dyn Serializer, vector: &Vector, count:
         });
     }
     match ty.physical_type() {
+        // From v2.0.0 strings (not geometries) are two blobs: every length (0 for NULL),
+        // then the bytes of the non-NULL strings.
+        PhysicalType::Varchar
+            if !is_geometry && serializer.should_serialize(roastedduck_serde::StorageVersion::V2_0_0) =>
+        {
+            let mut lengths = Vec::with_capacity(4 * count);
+            let mut bytes = Vec::new();
+            for row in 0..count {
+                if flat.is_null(row) {
+                    lengths.extend_from_slice(&0u32.to_le_bytes());
+                } else {
+                    let string = flat.string_bytes(row);
+                    let length = u32::try_from(string.len())
+                        .map_err(|_| Error::internal("string exceeds the range of a uint32"))?;
+                    lengths.extend_from_slice(&length.to_le_bytes());
+                    bytes.extend_from_slice(string);
+                }
+            }
+            serializer.write_property(107, "byte_data_length", &(bytes.len() as u64))?;
+            serializer.on_property_begin(108, "length_data");
+            serializer.write_data(&lengths);
+            serializer.on_property_end();
+            serializer.on_property_begin(109, "byte_data");
+            serializer.write_data(&bytes);
+            serializer.on_property_end();
+            Ok(())
+        }
         PhysicalType::Varchar => serializer.write_list_property(102, "data", count, |s, row| {
             if flat.is_null(row) {
                 s.write_string_bytes(NULL_STRING);
@@ -194,10 +221,42 @@ pub fn deserialize_vector(
         match ty.physical_type() {
             PhysicalType::Varchar => {
                 let mut strings = Vec::with_capacity(count);
-                deserializer.read_list_property(102, "data", |d, _| {
-                    strings.push(d.read_string_bytes()?);
-                    Ok(())
-                })?;
+                // `byte_data_length` (v2.0.0, `optional_idx`): the strings as a blob of
+                // lengths and a blob of bytes, else a list.
+                let byte_data_length: Option<u64> = deserializer
+                    .read_optional::<u64>(107, "byte_data_length")?
+                    .filter(|&length| length != u64::MAX);
+                if let Some(byte_data_length) = byte_data_length {
+                    let byte_data_length = usize::try_from(byte_data_length)
+                        .map_err(|_| Error::serialization("string data too large"))?;
+                    deserializer.on_property_begin(108, "length_data")?;
+                    let lengths = deserializer.read_data(4 * count)?;
+                    deserializer.on_property_end()?;
+                    deserializer.on_property_begin(109, "byte_data")?;
+                    let bytes = deserializer.read_data(byte_data_length)?;
+                    deserializer.on_property_end()?;
+                    // The lengths of NULL rows are not used.
+                    let mut offset = 0usize;
+                    for (row, length) in lengths.as_chunks::<4>().0.iter().enumerate() {
+                        if validity.as_ref().is_some_and(|mask| !mask.is_valid(row)) {
+                            strings.push(Vec::new());
+                            continue;
+                        }
+                        let length = u32::from_le_bytes(*length) as usize;
+                        let string = bytes.get(offset..offset + length).ok_or_else(|| {
+                            Error::serialization(
+                                "Failed to deserialize vector: string lengths exceed the serialized string data",
+                            )
+                        })?;
+                        strings.push(string.to_vec());
+                        offset += length;
+                    }
+                } else {
+                    deserializer.read_list_property(102, "data", |d, _| {
+                        strings.push(d.read_string_bytes()?);
+                        Ok(())
+                    })?;
+                }
                 let legacy = match geometry_format {
                     None | Some(GeometryStorageType::Wkb) => false,
                     Some(GeometryStorageType::Spatial) => true,
