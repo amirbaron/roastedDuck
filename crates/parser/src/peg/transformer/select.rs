@@ -467,17 +467,18 @@ impl PegTransformer {
     /// rest is transformed.
     pub(super) fn transform_simple_select(&mut self, parse_result: &ParseResult) -> Result<SelectStatement> {
         let list = parse_result.list()?;
+        // the window definitions (registered as they are transformed) are known while the
+        // rest of this SELECT is transformed
+        self.window_clauses.push(CaseInsensitiveMap::default());
+        let result = self.transform_simple_select_with_windows(list);
+        self.window_clauses.pop();
+        result
+    }
+
+    /// `FinalizeSimpleSelectTrampoline`, within the SELECT's window scope.
+    fn transform_simple_select_with_windows(&mut self, list: List<'_>) -> Result<SelectStatement> {
         if let Some(window_clause) = list.optional(4)? {
-            let windows: Vec<ParsedExpression> = self.transform(window_clause)?;
-            for mut window in windows {
-                let window_name = std::mem::take(&mut window.alias);
-                if self.window_clauses.contains_key(&window_name) {
-                    return Err(Error::parser(byte_format!(
-                        "window \"{window_name}\" is already defined"
-                    )));
-                }
-                self.window_clauses.insert(&window_name, WindowExpr(window));
-            }
+            let _: Vec<ParsedExpression> = self.transform(window_clause)?;
         }
         let mut node: QueryNode = self.transform_child(list, 0)?;
         let where_clause: Option<ParsedExpression> = self.transform_optional(list, 1)?;
@@ -508,7 +509,6 @@ impl PegTransformer {
         if let Some(sample) = sample {
             select_node.sample = Some(Box::new(sample));
         }
-        self.window_clauses = CaseInsensitiveMap::default();
         Ok(build::select_statement(node))
     }
 
@@ -1889,9 +1889,19 @@ impl PegTransformer {
     ) -> Result<ParsedExpression> {
         let list = parse_result.list()?;
         self.in_window_definition = true;
-        let WindowExpr(window) = self.transform_child(list, 2)?;
+        let window = self.transform_child(list, 2);
         self.in_window_definition = false;
-        Ok(window.with_alias(list.identifier(0)?))
+        let WindowExpr(window) = window?;
+        // `RegisterWindowClause`: the copy is registered before the result gets its location
+        let window_name = list.identifier(0)?;
+        let Some(windows) = self.window_clauses.last_mut() else {
+            return Err(Error::internal("WINDOW clause registered outside of a SELECT"));
+        };
+        if windows.contains_key(window_name) {
+            return Err(Error::parser(byte_format!("window \"{window_name}\" is already defined")));
+        }
+        windows.insert(window_name, WindowExpr(window.clone()));
+        Ok(window.with_alias(window_name))
     }
 
     /// `TransformSampleClause`: `USING SAMPLE ...`.

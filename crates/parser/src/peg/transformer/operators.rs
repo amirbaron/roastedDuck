@@ -1138,10 +1138,10 @@ impl PegTransformer {
             if prefix == "-"
                 && let Some(text) = &literal
             {
+                // a new constant: it gets the location of the prefix expression
                 let negated = negate_number_text(text);
-                let location = expr.query_location;
                 expr = super::common::number_literal_expression(&negated)?;
-                expr.query_location = location;
+                expr.query_location = None;
                 literal = Some(negated);
                 continue;
             }

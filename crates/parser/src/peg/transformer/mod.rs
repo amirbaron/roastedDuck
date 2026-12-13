@@ -98,8 +98,9 @@ pub(crate) struct PegTransformer {
     /// The highest parameter index used so far (`prepared_statement_parameter_index`).
     pub prepared_statement_parameter_index: u64,
     pub last_param_type: PreparedParamType,
-    /// `WINDOW name AS (...)` definitions (`window_clauses`).
-    pub window_clauses: CaseInsensitiveMap<WindowExpr, roastedduck_common::ByteString>,
+    /// `WINDOW name AS (...)` definitions (`window_clauses`): one scope per SELECT being
+    /// transformed, the innermost last.
+    pub window_clauses: Vec<CaseInsensitiveMap<WindowExpr, roastedduck_common::ByteString>>,
     /// The enum types `PIVOT`s without `IN` lists need (`pivot_entries`).
     pub pivot_entries: Vec<CreatePivotEntry>,
     /// The CTEs of the enclosing `WITH` clauses, outermost first (`stored_cte_map`).
@@ -222,7 +223,7 @@ impl PegTransformer {
             named_parameter_map: crate::hash_order::CiHashMap::new(),
             prepared_statement_parameter_index: 0,
             last_param_type: PreparedParamType::Invalid,
-            window_clauses: CaseInsensitiveMap::default(),
+            window_clauses: Vec::new(),
             pivot_entries: Vec::new(),
             stored_cte_map: Vec::new(),
             in_window_definition: false,
@@ -393,7 +394,8 @@ impl PegTransformer {
     /// `PEGTransformer::GetWindowClause`: a copy of the named window `name`.
     pub fn get_window_clause(&self, name: &str) -> Result<WindowExpr> {
         self.window_clauses
-            .get(name)
+            .last()
+            .and_then(|windows| windows.get(name))
             .cloned()
             .ok_or_else(|| Error::parser(format!("window \"{name}\" does not exist")))
     }
