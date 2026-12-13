@@ -957,6 +957,12 @@ impl Replayer {
                     return Err(Error::internal("expected a sequence"));
                 };
                 sequence.replay_value(usage_count, counter, last_value);
+                // `ReplaySequenceValue`: logs before v2.0.0 do not record the value
+                // `currval` returns.
+                if self.storage.block_manager().storage_version() < roastedduck_serde::StorageVersion::V2_0_0
+                {
+                    sequence.derive_last_value();
+                }
             }
             WalEntry::UseTable { schema, name } => {
                 let entry = self

@@ -993,10 +993,13 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                 let CreateInfoKind::Sequence(sequence) = &info.kind else {
                     return Err(Error::internal("expected a sequence"));
                 };
-                let mut entry = catalog.new_entry(
-                    sequence.name.clone(),
-                    EntryKind::Sequence(SequenceEntry::new(sequence)),
-                );
+                let sequence_entry = SequenceEntry::new(sequence);
+                // `CheckpointReader::ReadSequence`: storage versions before v2.0.0 do not
+                // store the value `currval` returns.
+                if storage.block_manager().storage_version() < roastedduck_serde::StorageVersion::V2_0_0 {
+                    sequence_entry.derive_last_value();
+                }
+                let mut entry = catalog.new_entry(sequence.name.clone(), EntryKind::Sequence(sequence_entry));
                 entry.temporary = info.temporary;
                 entry.comment.clone_from(&info.comment);
                 catalog.create_entry_committed(&info.schema, entry)?;
