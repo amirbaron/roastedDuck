@@ -7,7 +7,9 @@ same script into a fresh database file and checkpoint it. The files are compared
 for byte (the random database identifier and the main header checksum that covers it
 are masked), and each engine reads both files back through the same queries; the
 answers must agree. A WAL case writes with checkpoints disabled and lets each engine
-replay the other's log. Results go to OUT/report.json; OUT must not exist.
+replay the other's log. The plain cases repeat both checks at v1.5.0 and v2.0.0 for a
+schema without stored expressions, with DML, catalog changes and ALTERs in the WAL.
+Results go to OUT/report.json; OUT must not exist.
 """
 import argparse
 import json
@@ -63,6 +65,64 @@ QUERIES = [
 
 VERSIONS = [None, 'v1.0.0', 'v1.5.0', 'v2.0.0']
 
+# A schema without stored expressions (no defaults, checks, generated columns, views or
+# macros), which roastedDuck reads in every format while the 2.0 parse tree is pending.
+PLAIN_SCHEMA = """
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE SEQUENCE seq START 10 INCREMENT 5;
+CREATE SCHEMA s;
+CREATE TABLE t (i INTEGER PRIMARY KEY, n INTEGER NOT NULL, m mood, l INTEGER[], iv INTERVAL, v VARCHAR UNIQUE);
+CREATE INDEX t_n ON t(n);
+CREATE TABLE a (i INTEGER, d INTEGER, n INTEGER NOT NULL, iv INTERVAL);
+CREATE TABLE s.b (x INTEGER);
+INSERT INTO t SELECT r, r % 5, (['sad', 'ok', 'happy'])[r % 3 + 1], [r, r + 1], to_days(r), 'v' || r
+    FROM range(1, 2001) r(r);
+INSERT INTO a VALUES (1, 2, 3, INTERVAL 1 DAY), (4, 5, 6, NULL);
+SELECT nextval('seq');
+"""
+
+# Changes left in the WAL on top of a checkpointed PLAIN_SCHEMA: DML, catalog entries
+# created and dropped, and every expression-free ALTER.
+PLAIN_WAL_CHANGES = """
+UPDATE t SET n = -n WHERE i % 7 = 0;
+DELETE FROM t WHERE i % 11 = 0;
+INSERT INTO t VALUES (5000, 1, 'ok', [], INTERVAL 1 HOUR, 'x');
+SELECT nextval('seq');
+CREATE INDEX t_m ON t(m);
+ALTER TABLE a ADD COLUMN j INTEGER;
+ALTER TABLE a RENAME COLUMN d TO k;
+ALTER TABLE a DROP COLUMN iv;
+ALTER TABLE a ALTER COLUMN k SET NOT NULL;
+ALTER TABLE a ALTER COLUMN n DROP NOT NULL;
+ALTER TABLE a RENAME TO a2;
+ALTER TABLE s.b RENAME TO b2;
+COMMENT ON TABLE a2 IS 'table comment';
+COMMENT ON COLUMN a2.k IS 'column comment';
+CREATE SCHEMA s2;
+CREATE TABLE s2.c (y VARCHAR);
+DROP SCHEMA s2 CASCADE;
+CREATE TYPE color AS ENUM ('red');
+DROP TYPE color;
+"""
+
+PLAIN_QUERIES = [
+    "SELECT count(*), sum(i), sum(n), count(DISTINCT m), sum(len(l)), max(iv), count(DISTINCT v) FROM t",
+    "SELECT i, n, m FROM t WHERE i IN (7, 11, 14, 5000) ORDER BY i",
+    "SELECT * FROM a2 ORDER BY ALL",
+    "SELECT schema_name, table_name, comment FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL",
+    "SELECT table_name, column_name, column_index, data_type, is_nullable, comment FROM duckdb_columns() "
+    "WHERE database_name = 'db' ORDER BY ALL",
+    "SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 'db' ORDER BY ALL",
+    "SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'db' ORDER BY ALL",
+    "SELECT enum_range(NULL::mood) AS moods",
+    "SELECT nextval('seq')",
+]
+
+# Before the WAL changes the renamed tables do not exist yet.
+PLAIN_CHECKPOINT_QUERIES = [q.replace('a2', 'a') for q in PLAIN_QUERIES]
+
+PLAIN_VERSIONS = ['v1.5.0', 'v2.0.0']
+
 
 def run(cli, sql, cwd, env):
     result = subprocess.run([str(cli), '-csv', '-c', sql], cwd=cwd, env=env, capture_output=True,
@@ -88,6 +148,63 @@ def first_difference(a, b):
         if x != y:
             return index
     return None if len(a) == len(b) else min(len(a), len(b))
+
+
+def copy_database(path, copy):
+    for suffix in ('', '.wal'):
+        source, target = Path(f'{path}{suffix}'), Path(f'{copy}{suffix}')
+        if target.exists():
+            target.unlink()
+        if source.exists():
+            target.write_bytes(source.read_bytes())
+
+
+def plain_cases(engines, out, env):
+    """PLAIN_SCHEMA per version: the checkpointed files byte for byte and read by both
+    engines, then PLAIN_WAL_CHANGES left in the WAL and replayed by both engines."""
+    cases = []
+    for version in PLAIN_VERSIONS:
+        case = {'version': f'plain-{version}', 'write': {}, 'read': {}}
+        files = {}
+        for writer, cli in engines.items():
+            path = out / f'plain-{version}-{writer}.db'
+            checkpointed = out / f'plain-{version}-{writer}-checkpointed.db'
+            code, _, stderr = run(cli, attach(checkpointed, version) + PLAIN_SCHEMA + 'CHECKPOINT;', out, env)
+            case['write'][f'{writer}-checkpoint'] = {'exit': code, 'stderr': stderr.strip()[:500]}
+            copy_database(checkpointed, path)
+            script = ("PRAGMA disable_checkpoint_on_shutdown; SET checkpoint_threshold = '1TB';"
+                      + attach(path, None) + PLAIN_WAL_CHANGES)
+            code, _, stderr = run(cli, script, out, env)
+            case['write'][f'{writer}-wal'] = {
+                'exit': code, 'stderr': stderr.strip()[:500], 'wal': Path(f'{path}.wal').exists()}
+            files[writer] = (checkpointed, path)
+        rust_bytes, cpp_bytes = (masked(files[w][0].read_bytes()) for w in engines)
+        diff = first_difference(rust_bytes, cpp_bytes)
+        case['bytes'] = {
+            'sizes': [len(rust_bytes), len(cpp_bytes)],
+            'identical': diff is None,
+            'first_difference': diff,
+            'headers_identical': rust_bytes[:3 * BLOCK] == cpp_bytes[:3 * BLOCK],
+        }
+        for stage, queries, index in (('checkpoint', PLAIN_CHECKPOINT_QUERIES, 0), ('wal', PLAIN_QUERIES, 1)):
+            for writer in engines:
+                answers = {}
+                for reader, cli in engines.items():
+                    copy = out / f'plain-{version}-{stage}-{writer}-for-{reader}.db'
+                    copy_database(files[writer][index], copy)
+                    sql = f"ATTACH '{copy}' AS db; USE db;" + ';'.join(queries) + ';'
+                    code, stdout, stderr = run(cli, sql, out, env)
+                    answers[reader] = (code, stdout)
+                    case['read'][f'{stage}:{reader}<-{writer}'] = {'exit': code, 'stderr': stderr.strip()[:500]}
+                agree = answers['rust'] == answers['cpp']
+                case['read'][f'{stage}:agree<-{writer}'] = agree
+                if not agree:
+                    for reader, (_, stdout) in answers.items():
+                        (out / f'plain-{version}-{stage}-{writer}-{reader}.out').write_text(stdout)
+                else:
+                    (out / f'plain-{version}-{stage}-{writer}.out').write_text(answers['cpp'][1])
+        cases.append(case)
+    return cases
 
 
 def main():
@@ -152,6 +269,7 @@ def main():
         a, b = (wal_case['read'][f'{r}<-{writer}'] for r in engines)
         wal_case['read'][f'agree<-{writer}'] = (a['exit'], a['out']) == (b['exit'], b['out'])
     report['cases'].append(wal_case)
+    report['cases'].extend(plain_cases(engines, out, env))
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     for case in report['cases']:
         print(case['version'], json.dumps({k: v for k, v in case.items() if k not in ('version',)})[:2000])
