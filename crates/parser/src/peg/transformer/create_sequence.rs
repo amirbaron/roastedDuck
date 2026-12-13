@@ -235,8 +235,7 @@ impl PegTransformer {
         self.transform(parse_result.list()?.choice(0)?)
     }
 
-    /// `TransformSeqSetCycle`: `[NO] CYCLE`. DuckDB stores the flag as the INTEGER
-    /// `Value(true)` / `Value(false)` (there is no `Value(bool)` constructor).
+    /// `TransformSeqCycle` / `TransformSeqNoCycle`: `CYCLE` / `NO CYCLE`, a BOOLEAN flag.
     pub(super) fn transform_seq_set_cycle(
         &mut self,
         parse_result: &ParseResult,
@@ -244,7 +243,7 @@ impl PegTransformer {
         let cycle = parse_result.name == "SeqCycle";
         Ok((
             "cycle".to_owned(),
-            SequenceOption::Value(SequenceInfo::Cycle, Value::integer(i32::from(cycle))),
+            SequenceOption::Value(SequenceInfo::Cycle, Value::boolean(cycle)),
         ))
     }
 

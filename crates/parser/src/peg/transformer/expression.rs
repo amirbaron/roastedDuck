@@ -1392,21 +1392,14 @@ impl PegTransformer {
         self.transform(parse_result.list()?.child(0)?.parens_content()?)
     }
 
-    /// `TransformConstantLiteral`: NULL, or `'t'::BOOLEAN` / `'f'::BOOLEAN`.
+    /// `TransformConstantLiteral`: `NULL`, `TRUE` or `FALSE` as a constant
+    /// (`ConstantExpression::FromValue`).
     pub(super) fn transform_constant_literal(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<ParsedExpression> {
         let value: Value = Self::transform_enum(parse_result.list()?.choice(0)?)?;
-        if value.is_null() {
-            return Ok(ParsedExpression::constant(value));
-        }
-        let text: String = value.to_varchar()?.chars().take(1).collect();
-        Ok(build::cast(
-            LogicalType::BOOLEAN,
-            build::varchar_constant(&text),
-            false,
-        ))
+        Ok(ParsedExpression::constant(value))
     }
 
     /// `TransformSingleExpression`.
