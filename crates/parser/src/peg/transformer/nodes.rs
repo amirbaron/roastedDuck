@@ -22,6 +22,16 @@ pub(crate) struct QualifiedName {
 }
 
 impl QualifiedName {
+    /// `QualifiedName(qualification, name)` / `QualifiedName::FromPath`: the last part is the
+    /// name, the one before it the schema, a third the catalog. Deeper paths name nested
+    /// schemas, which roastedDuck's catalog does not have yet.
+    pub fn from_path(path: Vec<String>) -> Result<Self> {
+        if path.len() > 3 {
+            return Err(nested_schema_error(&path));
+        }
+        Self::from_parts(path)
+    }
+
     /// `StringToQualifiedName`: `[name]`, `[schema, name]` or `[catalog, schema, name]`.
     pub fn from_parts(mut parts: Vec<String>) -> Result<Self> {
         let name = parts
@@ -46,6 +56,15 @@ impl QualifiedName {
         }
         Ok(result)
     }
+}
+
+/// The error for a name qualified deeper than `catalog.schema.name`: DuckDB 2.0 resolves
+/// such names in nested schemas, which roastedDuck's catalog does not support yet.
+pub(crate) fn nested_schema_error(path: &[String]) -> Error {
+    Error::not_implemented(format!(
+        "Nested schemas are not supported yet: \"{}\"",
+        path.join(".")
+    ))
 }
 
 /// An option of `COPY`, `ATTACH`, `EXPORT`, ... (DuckDB's `GenericCopyOption`): a name

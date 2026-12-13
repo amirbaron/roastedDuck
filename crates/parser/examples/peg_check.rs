@@ -40,12 +40,21 @@ fn peg_parse(sql: &str) -> std::result::Result<Result<Vec<SqlStatement>>, String
 /// A short, stable category for an error message.
 fn error_category(message: &str) -> String {
     let first_line = message.lines().next().unwrap_or_default();
-    let trimmed: String = first_line
+    // internal errors carry the rules they happened in (ROASTEDDUCK_PEG_TRACE)
+    let (text, rules) = match first_line.find(" <") {
+        Some(position) => (&first_line[..position], &first_line[position + 1..]),
+        None => (first_line, ""),
+    };
+    let rules: Vec<&str> = rules.split(' ').take(2).collect();
+    let trimmed: String = text
         .chars()
         .map(|c| if c.is_ascii_digit() { '#' } else { c })
         .take(90)
         .collect();
-    trimmed
+    if rules.iter().all(|rule| rule.is_empty()) {
+        return trimmed;
+    }
+    format!("{} {trimmed}", rules.join(" "))
 }
 
 /// The innermost struct and field around the first difference of two renderings.

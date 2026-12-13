@@ -898,6 +898,7 @@ impl Settings {
             preserve_identifier_case: flag("preserve_identifier_case", true),
             integer_division: flag("integer_division", false),
             max_expression_depth: self.planner.max_expression_depth,
+            ..roastedduck_parser::ParserOptions::default()
         }
     }
 

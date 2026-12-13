@@ -75,55 +75,6 @@ fn window_mut(window: &mut WindowExpr) -> Result<&mut WindowExpression> {
 }
 
 impl PegTransformer {
-    /// `TransformBaseExpression`: `SingleExpression Indirection*`; casts, subscripts,
-    /// method calls and field accesses apply to the expression in turn.
-    pub(super) fn transform_base_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let mut expr: ParsedExpression = self.transform_child(list, 0)?;
-        let Some(indirections) = list.optional(1)? else {
-            return Ok(expr);
-        };
-        let mut prev_indirection_was_cast = false;
-        for child in indirections.repeat()? {
-            let mut indirection: ParsedExpression = self.transform(child)?;
-            match &mut indirection.kind {
-                ParsedExpressionKind::Cast(cast) => {
-                    *cast.child = expr;
-                    prev_indirection_was_cast = true;
-                }
-                ParsedExpressionKind::Operator(operator) => {
-                    if prev_indirection_was_cast {
-                        return Err(Error::parser(
-                            "Subscript/slice cannot be applied directly after a cast operator (e.g. x::TYPE[1:3] \
-                             is not allowed). Wrap the cast in parentheses: (x::TYPE)[1:3]",
-                        ));
-                    }
-                    operator.children.insert(0, expr);
-                    prev_indirection_was_cast = false;
-                }
-                ParsedExpressionKind::Function(function) => {
-                    function.children.insert(0, expr);
-                    prev_indirection_was_cast = false;
-                }
-                ParsedExpressionKind::Constant(_) => {
-                    indirection =
-                        ParsedExpression::operator(ExpressionType::StructExtract, vec![expr, indirection]);
-                    prev_indirection_was_cast = false;
-                }
-                _ => {
-                    return Err(Error::not_implemented(
-                        "Unhandled case for Base Expression with indirection",
-                    ));
-                }
-            }
-            expr = indirection;
-        }
-        Ok(expr)
-    }
-
     /// `TransformNestedColumnName`: `(Identifier '.')* Identifier`.
     pub(super) fn transform_nested_column_name(
         &mut self,
@@ -189,147 +140,24 @@ impl PegTransformer {
         Ok(parse_result.list()?.identifier(0)?.to_owned())
     }
 
-    /// `TransformFunctionExpression`: a function call, with its `DISTINCT`, `ORDER BY`,
-    /// `FILTER`, `WITHIN GROUP`, `IGNORE NULLS`, `EXPORT_STATE` and `OVER` clauses, and
-    /// DuckDB's rewrites of special functions.
-    #[allow(clippy::too_many_lines, reason = "one function, like DuckDB's")]
+    /// `TransformFunctionExpression`: `name(arguments) [WITHIN GROUP (...)] [FILTER (...)]
+    /// [EXPORT_STATE] [OVER ...]`.
     pub(super) fn transform_function_expression(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<ParsedExpression> {
         let list = parse_result.list()?;
         let function: QualifiedName = self.transform_child(list, 0)?;
-        let arguments = list.child(1)?.parens_content()?.list()?;
-        let mut distinct: bool = self.transform_optional(arguments, 0)?.unwrap_or(false);
-        let mut children: Vec<ParsedExpression> = Vec::new();
-        if let Some(argument_list) = arguments.optional(1)? {
-            for argument in argument_list.list_elements()? {
-                children.push(self.transform(argument)?);
-            }
-        }
+        let arguments = self.transform_function_arguments(list.child(1)?)?;
+        let distinct = arguments.distinct;
+        let mut children = arguments.arguments;
         let mut order_modifier = OrderModifier {
-            orders: self.transform_optional(arguments, 2)?.unwrap_or_default(),
+            orders: arguments.order_bys,
         };
-        let mut filter_expr: Option<ParsedExpression> = self.transform_optional(list, 3)?;
-        let has_ignore_nulls_result = arguments.has(3)?;
-        let ignore_nulls: bool = self.transform_optional(arguments, 3)?.unwrap_or(false);
+        let within_group: Option<Vec<OrderByNode>> = self.transform_optional(list, 2)?;
+        let filter_expr: Option<ParsedExpression> = self.transform_optional(list, 3)?;
         let export_state = list.has(4)?;
-        if children.len() == 1
-            && expression_is_empty_star(&children[0])
-            && !distinct
-            && order_modifier.orders.is_empty()
-        {
-            // COUNT(*) becomes COUNT().
-            children.clear();
-        }
-        let mut lowercase_name = function.name.to_ascii_lowercase();
-        if let Some(over) = list.optional(5)? {
-            return self.transform_window_function(
-                over,
-                &function,
-                lowercase_name,
-                children,
-                WindowArguments {
-                    distinct,
-                    ignore_nulls,
-                    has_ignore_nulls_result,
-                    filter_expr,
-                    orders: order_modifier.orders,
-                    export_state,
-                },
-            );
-        }
-        if lowercase_name == "count" && children.is_empty() {
-            lowercase_name = "count_star".into();
-        }
-        match lowercase_name.as_bytes() {
-            b"if" => {
-                let [when, then, otherwise]: [ParsedExpression; 3] = children
-                    .try_into()
-                    .map_err(|_| Error::parser("Wrong number of arguments to IF."))?;
-                let check = CaseCheck {
-                    when_expr: Box::new(when),
-                    then_expr: Box::new(then),
-                };
-                return Ok(build::case_expression(vec![check], otherwise));
-            }
-            b"unpack" => {
-                if children.len() != 1 {
-                    return Err(Error::parser("Wrong number of arguments to the UNPACK operator"));
-                }
-                return Ok(ParsedExpression::operator(
-                    ExpressionType::OperatorUnpack,
-                    children,
-                ));
-            }
-            b"try" => {
-                if children.len() != 1 {
-                    return Err(Error::parser(
-                        "Wrong number of arguments provided to TRY expression",
-                    ));
-                }
-                return Ok(ParsedExpression::operator(ExpressionType::OperatorTry, children));
-            }
-            b"construct_array" => {
-                return Ok(ParsedExpression::operator(
-                    ExpressionType::ArrayConstructor,
-                    children,
-                ));
-            }
-            b"position" => {
-                if children.len() != 2 {
-                    return Err(Error::parser(
-                        "Wrong number of arguments to __internal_position_operator.",
-                    ));
-                }
-                // POSITION(x IN y) takes its arguments the other way round.
-                children.swap(0, 1);
-            }
-            b"ifnull" => {
-                if children.len() != 2 {
-                    return Err(Error::parser("Wrong number of arguments to IFNULL."));
-                }
-                // A two-argument COALESCE.
-                return Ok(ParsedExpression::operator(
-                    ExpressionType::OperatorCoalesce,
-                    children,
-                ));
-            }
-            b"date" => {
-                let [child]: [ParsedExpression; 1] = children
-                    .try_into()
-                    .map_err(|_| Error::parser("Wrong number of arguments provided to DATE function"))?;
-                return Ok(build::cast(LogicalType::DATE, child, false));
-            }
-            b"list" if order_modifier.orders.len() == 1 => {
-                // list(expr ORDER BY expr <sense> <nulls>) is list_sort(list(expr), <sense>, <nulls>).
-                if children.len() != 1 {
-                    return Err(Error::parser("Wrong number of arguments to LIST."));
-                }
-                let order_by = &order_modifier.orders[0];
-                if crate::equality::expressions_equal(&children[0], &order_by.expression) {
-                    let sense = build::varchar_constant(order_by.order_type.name());
-                    let nulls = build::varchar_constant(order_by.null_order.name());
-                    let unordered = build::function_full(
-                        function.catalog.clone(),
-                        function.schema.clone(),
-                        &lowercase_name,
-                        std::mem::take(&mut children),
-                        filter_expr.take().map(Box::new),
-                        std::mem::replace(&mut order_modifier, OrderModifier { orders: Vec::new() }),
-                        distinct,
-                        false,
-                        export_state,
-                    );
-                    lowercase_name = "list_sort".into();
-                    distinct = false;
-                    children = vec![unordered, sense, nulls];
-                }
-            }
-            _ => {}
-        }
-        if let Some(within_group) = list.optional(2)? {
-            let order_by_clause: Vec<OrderByNode> = self.transform(within_group)?;
+        if let Some(within_group) = &within_group {
             if distinct {
                 return Err(Error::parser(
                     "DISTINCT is not allowed in combination with WITHIN GROUP",
@@ -340,12 +168,55 @@ impl PegTransformer {
                     "Cannot use multiple ORDER BY statements with WITHIN GROUP",
                 ));
             }
-            order_modifier.orders = order_by_clause;
+            order_modifier.orders.clone_from(within_group);
             if order_modifier.orders.len() != 1 {
                 return Err(Error::parser(
                     "Cannot use multiple ORDER BY clauses with WITHIN GROUP",
                 ));
             }
+        }
+        if children.len() == 1
+            && expression_is_unqualified_star(&children[0])
+            && !distinct
+            && order_modifier.orders.is_empty()
+        {
+            // COUNT(*) becomes COUNT().
+            children.clear();
+        }
+        let mut lowercase_name = function.name.to_ascii_lowercase();
+        if let Some(over) = list.optional(5)? {
+            //	first/last OVER () are first_value/last_value
+            if lowercase_name.as_bytes() == b"first" || lowercase_name.as_bytes() == b"last" {
+                lowercase_name.push_bytes(b"_value");
+            }
+            return self.transform_window_function(
+                over,
+                &function,
+                lowercase_name,
+                children,
+                WindowArguments {
+                    distinct,
+                    ignore_nulls: arguments.ignore_nulls,
+                    has_ignore_nulls_result: arguments.has_ignore_nulls,
+                    filter_expr,
+                    orders: order_modifier.orders,
+                    export_state,
+                },
+            );
+        }
+        if lowercase_name.as_bytes() == b"count" && children.is_empty() {
+            lowercase_name = "count_star".into();
+        }
+        let name = String::from_utf8_lossy(lowercase_name.as_bytes()).into_owned();
+        if let Some(rewritten) = parser_function_rewrite(&name, &mut children, false)? {
+            return Ok(rewritten);
+        }
+        if arguments.has_ignore_nulls {
+            return Err(Error::parser(
+                "RESPECT/IGNORE NULLS is not supported for non-window functions",
+            ));
+        }
+        if within_group.is_some() {
             match lowercase_name.as_bytes() {
                 b"percentile_cont" => {
                     if children.len() != 1 {
@@ -366,16 +237,11 @@ impl PegTransformer {
                 }
                 _ => {
                     return Err(Error::parser(byte_format!(
-                        "Unknown ordered aggregate \"{}\".",
+                        "Unknown ordered aggregate {}.",
                         function.name
                     )));
                 }
             }
-        }
-        if has_ignore_nulls_result {
-            return Err(Error::parser(
-                "RESPECT/IGNORE NULLS is not supported for non-window functions",
-            ));
         }
         Ok(build::function_full(
             function.catalog,
@@ -388,6 +254,43 @@ impl PegTransformer {
             false,
             export_state,
         ))
+    }
+
+    /// `FunctionExpressionArguments <- Parens(FunctionExpressionArgumentList)` and
+    /// `MethodExpressionArguments <- Parens(MethodExpressionArgumentList)`
+    /// (`TransformFunctionExpressionArgumentList`): `[DISTINCT|ALL] arguments [ORDER BY ...]
+    /// [IGNORE|RESPECT NULLS]`.
+    pub(super) fn transform_function_arguments(&mut self, parse_result: &ParseResult) -> Result<MethodArguments> {
+        let arguments = parse_result.list()?.child(0)?.parens_content()?.list()?;
+        let distinct_or_all: Option<bool> = match arguments.optional(0)? {
+            Some(choice) => Some(choice.list()?.choice(0)?.name == "DistinctKeyword"),
+            None => None,
+        };
+        let mut result = MethodArguments::default();
+        let argument_list = arguments.optional(1)?;
+        if let Some(distinct_or_all) = distinct_or_all {
+            if argument_list.is_none() {
+                return Err(Error::parser(format!(
+                    "{} requires at least one argument",
+                    if distinct_or_all { "DISTINCT" } else { "ALL" }
+                )));
+            }
+            result.distinct = distinct_or_all;
+        }
+        if let Some(argument_list) = argument_list {
+            // FunctionArgumentList <- List(FunctionArgument)
+            for argument in argument_list.list()?.child(0)?.list_elements()? {
+                result.arguments.push(self.transform(argument)?);
+            }
+        }
+        if let Some(order_by) = arguments.optional(2)? {
+            result.order_bys = self.transform(order_by)?;
+        }
+        if let Some(nulls) = arguments.optional(3)? {
+            result.has_ignore_nulls = true;
+            result.ignore_nulls = nulls.list()?.choice(0)?.name == "IgnoreNulls";
+        }
+        Ok(result)
     }
 
     /// The `OVER` branch of `TransformFunctionExpression`: a window function.
@@ -497,19 +400,33 @@ impl PegTransformer {
         self.transform(parse_result.list()?.child(2)?.parens_content()?)
     }
 
-    /// `TransformFunctionIdentifier`: a (qualified) function name.
-    pub(super) fn transform_function_identifier(
+    /// `TransformFunctionNameAsQualifiedName`: an unqualified function name.
+    pub(super) fn transform_function_name_as_qualified_name(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<QualifiedName> {
-        let name = parse_result.list()?.choice(0)?;
-        if name.result_type() == ParseResultType::Identifier {
-            return Ok(QualifiedName {
-                name: name.identifier()?.to_owned().into(),
-                ..QualifiedName::default()
-            });
-        }
-        self.transform(name)
+        Ok(QualifiedName {
+            name: parse_result.list()?.identifier(0)?.to_owned().into(),
+            ..QualifiedName::default()
+        })
+    }
+
+    /// The qualifications of a `Qualification+` / `Qualification*` child.
+    pub(super) fn transform_qualifications(&mut self, parse_result: &ParseResult) -> Result<Vec<String>> {
+        let repeat = match &parse_result.kind {
+            ParseResultKind::Optional(None) => return Ok(Vec::new()),
+            ParseResultKind::Optional(Some(repeat)) => repeat.repeat()?,
+            _ => parse_result.repeat()?,
+        };
+        repeat.iter().map(|qualification| self.transform(qualification)).collect()
+    }
+
+    /// `catalog.` `schema.`* `name`: the path of a catalog-qualified name.
+    pub(super) fn transform_catalog_qualified_path(&mut self, list: List<'_>) -> Result<Vec<String>> {
+        let mut path: Vec<String> = vec![self.transform_child(list, 0)?];
+        path.extend(self.transform_qualifications(list.child(1)?)?);
+        path.push(list.identifier(2)?.to_owned());
+        Ok(path)
     }
 
     /// `TransformSchemaReservedFunctionName`: `schema.function`.
@@ -531,16 +448,8 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<QualifiedName> {
-        let list = parse_result.list()?;
-        let mut result = QualifiedName::default();
-        if let Some(schema) = list.optional(1)? {
-            result.catalog = self.transform_child(list, 0)?;
-            result.schema = self.transform(schema)?;
-        } else {
-            result.schema = self.transform_child(list, 0)?;
-        }
-        result.name = list.identifier(2)?.into();
-        Ok(result)
+        let path = self.transform_catalog_qualified_path(parse_result.list()?)?;
+        QualifiedName::from_path(path)
     }
 
     /// `TransformListExpression`.
@@ -758,22 +667,6 @@ impl PegTransformer {
         Ok(expr)
     }
 
-    /// `TransformLogicalOrExpression`: `a OR b OR ...`.
-    pub(super) fn transform_logical_or_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        self.transform_conjunction(parse_result, ExpressionType::ConjunctionOr)
-    }
-
-    /// `TransformLogicalAndExpression`: `a AND b AND ...`.
-    pub(super) fn transform_logical_and_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        self.transform_conjunction(parse_result, ExpressionType::ConjunctionAnd)
-    }
-
     /// The conjunction of `operand (keyword operand)*`.
     fn transform_conjunction(
         &mut self,
@@ -789,6 +682,99 @@ impl PegTransformer {
             }
         }
         Ok(expr)
+    }
+}
+
+/// The arguments of a function or method call (DuckDB's `MethodArguments`).
+#[derive(Debug, Default)]
+pub(super) struct MethodArguments {
+    pub distinct: bool,
+    pub arguments: Vec<ParsedExpression>,
+    pub order_bys: Vec<OrderByNode>,
+    pub has_ignore_nulls: bool,
+    pub ignore_nulls: bool,
+}
+
+/// `ExpressionIsUnqualifiedStar`: only `*` itself counts the rows (`COUNT(*)`); a qualified
+/// `t.*` names the columns of that relation.
+pub(super) fn expression_is_unqualified_star(expression: &ParsedExpression) -> bool {
+    expression_is_empty_star(expression)
+        && matches!(&expression.kind, ParsedExpressionKind::Star(star) if star.relation_name.is_empty())
+}
+
+/// `TransformParserFunctionRewrite`: the names the parser turns into a syntax node instead
+/// of a catalog function call, for plain calls and method chains (`x.f()`).
+pub(super) fn parser_function_rewrite(
+    lowercase_name: &str,
+    children: &mut Vec<ParsedExpression>,
+    method_chain: bool,
+) -> Result<Option<ParsedExpression>> {
+    let reject_named_arguments = |children: &[ParsedExpression], context: &str| -> Result<()> {
+        if children.iter().any(|child| !child.alias.is_empty()) {
+            return Err(Error::parser(format!("Named arguments are not supported in {context}")));
+        }
+        Ok(())
+    };
+    match lowercase_name {
+        "unpack" => {
+            if children.len() != 1 {
+                return Err(Error::parser("Wrong number of arguments to the UNPACK operator"));
+            }
+            reject_named_arguments(children, "UNPACK operator")?;
+            Ok(Some(ParsedExpression::operator(
+                ExpressionType::OperatorUnpack,
+                std::mem::take(children),
+            )))
+        }
+        "try" => {
+            if children.len() != 1 {
+                return Err(Error::parser(
+                    "Wrong number of arguments provided to TRY expression",
+                ));
+            }
+            reject_named_arguments(children, "TRY expression")?;
+            Ok(Some(ParsedExpression::operator(
+                ExpressionType::OperatorTry,
+                std::mem::take(children),
+            )))
+        }
+        "construct_array" => {
+            reject_named_arguments(children, "array constructors")?;
+            Ok(Some(ParsedExpression::operator(
+                ExpressionType::ArrayConstructor,
+                std::mem::take(children),
+            )))
+        }
+        "ifnull" => {
+            if children.len() != 2 {
+                return Err(Error::parser("Wrong number of arguments to IFNULL."));
+            }
+            reject_named_arguments(children, "IFNULL expressions")?;
+            // a two-argument COALESCE
+            Ok(Some(ParsedExpression::operator(
+                ExpressionType::OperatorCoalesce,
+                std::mem::take(children),
+            )))
+        }
+        // the plain spelling of COALESCE has a grammar rule of its own; a function call of
+        // that name is quoted or qualified and resolves in the catalog
+        "coalesce" if method_chain => {
+            reject_named_arguments(children, "COALESCE expressions")?;
+            Ok(Some(ParsedExpression::operator(
+                ExpressionType::OperatorCoalesce,
+                std::mem::take(children),
+            )))
+        }
+        "date" => {
+            if children.len() != 1 {
+                return Err(Error::parser(
+                    "Wrong number of arguments provided to DATE function",
+                ));
+            }
+            let child = children.remove(0);
+            Ok(Some(build::cast(LogicalType::DATE, child, false)))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -824,7 +810,7 @@ fn operator_function(name: &str, children: Vec<ParsedExpression>) -> ParsedExpre
 }
 
 /// `SubqueryExpression` of `subquery`.
-fn subquery_expression(
+pub(super) fn subquery_expression(
     subquery_type: SubqueryType,
     subquery: SelectStatement,
     child: Option<ParsedExpression>,
@@ -1031,133 +1017,9 @@ fn qualified_column_equal(a: &QualifiedColumnName, b: &QualifiedColumnName) -> b
 }
 
 impl PegTransformer {
-    /// `TransformLogicalNotExpression`: `NOT* expr`.
-    pub(super) fn transform_logical_not_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let mut expr: ParsedExpression = self.transform_child(list, 1)?;
-        if let Some(nots) = list.optional(0)? {
-            for _ in nots.repeat()? {
-                expr = unary_operator(ExpressionType::OperatorNot, expr);
-            }
-        }
-        Ok(expr)
-    }
-
-    /// `TransformIsExpression`: `expr IsTest*`; each test takes the expression as its
-    /// operand.
-    pub(super) fn transform_is_expression(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let mut expr: ParsedExpression = self.transform_child(list, 0)?;
-        let Some(tests) = list.optional(1)? else {
-            return Ok(expr);
-        };
-        for test in tests.repeat()? {
-            let mut is_expr: ParsedExpression = self.transform(test)?;
-            match &mut is_expr.kind {
-                ParsedExpressionKind::Comparison(comparison) => {
-                    *comparison.left = build::cast(LogicalType::BOOLEAN, expr, false);
-                }
-                ParsedExpressionKind::Operator(operator) => operator.children.insert(0, expr),
-                _ => {
-                    return Err(Error::internal(format!(
-                        "Unexpected expression encountered in IsExpression: {}",
-                        is_expr.expression_class().name()
-                    )));
-                }
-            }
-            expr = is_expr;
-        }
-        Ok(expr)
-    }
-
     /// `TransformIsTest`.
     pub(super) fn transform_is_test(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
         self.transform(parse_result.list()?.choice(0)?)
-    }
-
-    /// `TransformIsLiteral`: `IS [NOT] NULL/TRUE/FALSE/UNKNOWN`, without its operand.
-    pub(super) fn transform_is_literal(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let is_not = list.has(1)?;
-        let literal: Value = Self::transform_enum(list.list(2)?.choice(0)?)?;
-        if literal.is_null() {
-            let expression_type = if is_not {
-                ExpressionType::OperatorIsNotNull
-            } else {
-                ExpressionType::OperatorIsNull
-            };
-            return Ok(ParsedExpression::operator(expression_type, Vec::new()));
-        }
-        let expression_type = if is_not {
-            ExpressionType::CompareDistinctFrom
-        } else {
-            ExpressionType::CompareNotDistinctFrom
-        };
-        Ok(ParsedExpression::comparison(
-            expression_type,
-            operand_placeholder(),
-            ParsedExpression::constant(literal),
-        ))
-    }
-
-    /// `TransformNotNull`: `NOTNULL`, without its operand.
-    pub(super) fn transform_not_null(&mut self, _parse_result: &ParseResult) -> Result<ParsedExpression> {
-        Ok(ParsedExpression::operator(
-            ExpressionType::OperatorIsNotNull,
-            Vec::new(),
-        ))
-    }
-
-    /// `TransformIsNull`: `ISNULL`, without its operand.
-    pub(super) fn transform_is_null(&mut self, _parse_result: &ParseResult) -> Result<ParsedExpression> {
-        Ok(ParsedExpression::operator(
-            ExpressionType::OperatorIsNull,
-            Vec::new(),
-        ))
-    }
-
-    /// `TransformIsDistinctFromExpression`: `a IS [NOT] DISTINCT FROM b ...`.
-    pub(super) fn transform_is_distinct_from_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let mut expr: ParsedExpression = self.transform_child(list, 0)?;
-        if let Some(comparisons) = list.optional(1)? {
-            for comparison in comparisons.repeat()? {
-                let comparison = comparison.list()?;
-                let distinct_type: ExpressionType = self.transform_child(comparison, 0)?;
-                let right: ParsedExpression = self.transform_child(comparison, 1)?;
-                expr = ParsedExpression::comparison(distinct_type, expr, right);
-            }
-        }
-        Ok(expr)
-    }
-
-    /// `TransformComparisonExpression`: `a op [NOT]* b ...`.
-    pub(super) fn transform_comparison_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let mut expr: ParsedExpression = self.transform_child(list, 0)?;
-        if let Some(comparisons) = list.optional(1)? {
-            for comparison in comparisons.repeat()? {
-                let comparison = comparison.list()?;
-                let comparison_type: ExpressionType = self.transform_child(comparison, 0)?;
-                let mut right: ParsedExpression = self.transform_child(comparison, 2)?;
-                if let Some(nots) = comparison.optional(1)? {
-                    for _ in nots.repeat()? {
-                        right = unary_operator(ExpressionType::OperatorNot, right);
-                    }
-                }
-                expr = ParsedExpression::comparison(comparison_type, expr, right);
-            }
-        }
-        Ok(expr)
     }
 
     /// `TransformComparisonOperator`.
@@ -1168,70 +1030,12 @@ impl PegTransformer {
         Self::transform_enum(parse_result.list()?.choice(0)?)
     }
 
-    /// `TransformBetweenInLikeExpression`: `expr [NOT] BETWEEN/IN/LIKE ...`; the
-    /// operator takes the expression as its operand.
-    pub(super) fn transform_between_in_like_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let expr: ParsedExpression = self.transform_child(list, 0)?;
-        let Some(operation) = list.optional(1)? else {
-            return Ok(expr);
-        };
-        let mut result: ParsedExpression = self.transform(operation)?;
-        let has_not = operation.list()?.has(0)?;
-        // Whether the operation is negated with a NOT around it.
-        let wrap_in_not = match &mut result.kind {
-            ParsedExpressionKind::Between(between) => {
-                *between.input = expr;
-                has_not
-            }
-            ParsedExpressionKind::Function(function) => {
-                if function.function_name == "contains" {
-                    function.children.push(expr);
-                } else {
-                    function.children.insert(0, expr);
-                }
-                if has_not {
-                    // A special LIKE function is negated by name, others by NOT.
-                    !try_negate_like_function(&mut function.function_name)
-                } else if function.function_name == "!~" {
-                    function.function_name = "regexp_full_match".into();
-                    function.is_operator = false;
-                    true
-                } else {
-                    false
-                }
-            }
-            ParsedExpressionKind::Operator(operator) => {
-                operator.children.insert(0, expr);
-                has_not
-            }
-            ParsedExpressionKind::Subquery(subquery) => {
-                subquery.child = Some(Box::new(expr));
-                has_not
-            }
-            _ => return Ok(expr),
-        };
-        Ok(if wrap_in_not {
-            unary_operator(ExpressionType::OperatorNot, result)
-        } else {
-            result
-        })
-    }
-
     /// `TransformBetweenInLikeOp`: the operation, without its operand.
     pub(super) fn transform_between_in_like_op(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<ParsedExpression> {
         self.transform(parse_result.list()?.list(1)?.choice(0)?)
-    }
-
-    /// `TransformInClause`: `IN ...`.
-    pub(super) fn transform_in_clause(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
-        self.transform_child(parse_result.list()?, 1)
     }
 
     /// `TransformInExpression`: a list or subquery, or `contains(expr)` for a list value.
@@ -1282,45 +1086,6 @@ impl PegTransformer {
             None,
             ExpressionType::CompareEqual,
         ))
-    }
-
-    /// `TransformBetweenClause`: `BETWEEN lower AND upper`, without its operand.
-    pub(super) fn transform_between_clause(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let lower: ParsedExpression = self.transform_child(list, 1)?;
-        let upper: ParsedExpression = self.transform_child(list, 3)?;
-        Ok(ParsedExpression::new(
-            ExpressionType::CompareBetween,
-            ParsedExpressionKind::Between(BetweenExpression {
-                input: Box::new(operand_placeholder()),
-                lower: Box::new(lower),
-                upper: Box::new(upper),
-            }),
-        ))
-    }
-
-    /// `TransformLikeClause`: `LIKE/ILIKE/GLOB/SIMILAR TO pattern [ESCAPE escape]`,
-    /// without its operand.
-    pub(super) fn transform_like_clause(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let mut like_variation: String = self.transform_child(list, 0)?;
-        let mut children: Vec<ParsedExpression> = vec![self.transform_child(list, 1)?];
-        if let Some(escape) = list.optional(2)? {
-            match like_variation.as_str() {
-                "~~" => "like_escape".clone_into(&mut like_variation),
-                "~~*" => "ilike_escape".clone_into(&mut like_variation),
-                _ => {}
-            }
-            children.push(self.transform(escape)?);
-        }
-        if like_variation == "regexp_full_match" {
-            Ok(build::function(&like_variation, children))
-        } else {
-            Ok(operator_function(&like_variation, children))
-        }
     }
 
     /// `TransformEscapeClause`: `ESCAPE expr`.
@@ -1411,11 +1176,6 @@ impl PegTransformer {
         self.transform(child)
     }
 
-    /// `TransformQualifiedOperator`: `OPERATOR(op)`.
-    pub(super) fn transform_qualified_operator(&mut self, parse_result: &ParseResult) -> Result<String> {
-        self.transform(parse_result.list()?.child(1)?.parens_content()?)
-    }
-
     /// `TransformAnyOp`.
     pub(super) fn transform_any_op(&mut self, parse_result: &ParseResult) -> Result<String> {
         Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
@@ -1482,26 +1242,9 @@ impl PegTransformer {
         Ok(expr)
     }
 
-    /// `TransformBitwiseExpression`: `a & b`, `a | b`, `a << b`, ...
-    pub(super) fn transform_bitwise_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        self.transform_binary_operators(parse_result, |_, op| op, false)
-    }
-
     /// `TransformBitOperator`.
     pub(super) fn transform_bit_operator(&mut self, parse_result: &ParseResult) -> Result<String> {
         Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
-    }
-
-    /// `TransformAdditiveExpression`: `a + b`, `a - b`, ...; each operation is located
-    /// at its operator.
-    pub(super) fn transform_additive_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        self.transform_binary_operators(parse_result, |_, op| op, true)
     }
 
     /// `TransformTerm`.
@@ -1509,127 +1252,14 @@ impl PegTransformer {
         Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
     }
 
-    /// `TransformMultiplicativeExpression`: `a * b`, `a / b` (`//` with
-    /// `integer_division`), `a % b`, ...
-    pub(super) fn transform_multiplicative_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        self.transform_binary_operators(
-            parse_result,
-            |transformer, op| {
-                if op == "/" && transformer.options.integer_division {
-                    "//".to_owned()
-                } else {
-                    op
-                }
-            },
-            false,
-        )
-    }
-
     /// `TransformFactor`.
     pub(super) fn transform_factor(&mut self, parse_result: &ParseResult) -> Result<String> {
         Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
     }
 
-    /// `TransformExponentiationExpression`: `a ^ b`, `a ** b`.
-    pub(super) fn transform_exponentiation_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        self.transform_binary_operators(parse_result, |_, op| op, false)
-    }
-
     /// `TransformExponentOperator`.
     pub(super) fn transform_exponent_operator(&mut self, parse_result: &ParseResult) -> Result<String> {
         Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
-    }
-
-    /// `TransformCollateExpression`: `expr COLLATE collation ...`.
-    pub(super) fn transform_collate_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let mut expr: ParsedExpression = self.transform_child(list, 0)?;
-        if let Some(collations) = list.optional(1)? {
-            for collation in collations.repeat()? {
-                let collation: ParsedExpression = self.transform_child(collation.list()?, 1)?;
-                let collation = match &collation.kind {
-                    ParsedExpressionKind::Constant(constant) => constant.value.to_varchar_bytes()?,
-                    ParsedExpressionKind::ColumnRef(column_ref) => {
-                        ByteString::join(&column_ref.column_names, b".")
-                    }
-                    _ => {
-                        return Err(Error::not_implemented(byte_format!(
-                            "Unexpected expression encountered for collate, {}",
-                            collation.expression_class().name()
-                        )));
-                    }
-                };
-                expr = ParsedExpression::new(
-                    ExpressionType::Collate,
-                    ParsedExpressionKind::Collate(CollateExpression {
-                        child: Box::new(expr),
-                        collation,
-                    }),
-                );
-            }
-        }
-        Ok(expr)
-    }
-
-    /// `TransformAtTimeZoneExpression`: `expr AT TIME ZONE zone` is `timezone(zone, expr)`.
-    pub(super) fn transform_at_time_zone_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let mut expr: ParsedExpression = self.transform_child(list, 0)?;
-        if let Some(zones) = list.optional(1)? {
-            for zone in zones.repeat()? {
-                let zone: ParsedExpression = self.transform_child(zone.list()?, 1)?;
-                expr = qualified_function("", "main", "timezone", vec![zone, expr]);
-            }
-        }
-        Ok(expr)
-    }
-
-    /// `TransformPrefixExpression`: `-x`, `+x`, `~x`, ...; `-<number>` is one constant,
-    /// and `-` folds into constants it can negate.
-    pub(super) fn transform_prefix_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let base = list.child(1)?;
-        let Some(prefixes) = list.optional(0)? else {
-            return self.transform(base);
-        };
-        let prefixes = prefixes.repeat()?;
-        // `-<number>` as one literal, so that the minimum values do not overflow.
-        if let [prefix] = prefixes {
-            let prefix: String = self.transform(prefix)?;
-            if prefix == "-" && is_number_literal(base)? {
-                return convert_number_to_value(&format!("-{}", raw_number_text(base)?));
-            }
-        }
-        let mut expr: ParsedExpression = self.transform(base)?;
-        // The rightmost prefix applies first.
-        for prefix in prefixes.iter().rev() {
-            let prefix: String = self.transform(prefix)?;
-            if prefix == "-"
-                && expr.expression_type == ExpressionType::ValueConstant
-                && let ParsedExpressionKind::Constant(constant) = &mut expr.kind
-                && let Some(negated) = try_negate_value(&constant.value)
-            {
-                constant.value = negated;
-                continue;
-            }
-            expr = operator_function(&prefix, vec![expr]);
-        }
-        Ok(expr)
     }
 
     /// `TransformPrefixOperator`.
@@ -1825,11 +1455,6 @@ impl PegTransformer {
         })
     }
 
-    /// `TransformIndirection`: a cast, subscript, slice, field access or method call.
-    pub(super) fn transform_indirection(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
-        self.transform(parse_result.list()?.choice(0)?)
-    }
-
     /// `TransformPostfixOperator`: `x!` is `factorial(x)` (the operand is added later).
     pub(super) fn transform_postfix_operator(
         &mut self,
@@ -1842,122 +1467,6 @@ impl PegTransformer {
     pub(super) fn transform_cast_operator(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
         let ty: LogicalType = self.transform_child(parse_result.list()?, 1)?;
         Ok(build::cast(ty, operand_placeholder(), false))
-    }
-
-    /// `TransformDotOperator`: `.field` (a constant for `struct_extract`) or `.method(...)`.
-    pub(super) fn transform_dot_operator(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
-        let choice = parse_result.list()?.list(1)?.child(0)?;
-        match choice.name {
-            "ColLabel" => {
-                let field: String = self.transform(choice.choice()?)?;
-                Ok(build::varchar_constant(&field))
-            }
-            "MethodExpression" => self.transform(choice.choice()?),
-            _ => Err(Error::internal("Unexpected rule encountered in 'DotOperator'")),
-        }
-    }
-
-    /// `TransformMethodExpression`: `.method(args)`, a function whose first argument is
-    /// added later.
-    pub(super) fn transform_method_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let method: String = self.transform_child(list, 0)?;
-        let arguments = list.child(1)?.parens_content()?.list()?;
-        let distinct: bool = self.transform_optional(arguments, 0)?.unwrap_or(false);
-        let mut children: Vec<ParsedExpression> = Vec::new();
-        if let Some(argument_list) = arguments.optional(1)? {
-            for argument in argument_list.list_elements()? {
-                children.push(self.transform(argument)?);
-            }
-        }
-        if children.len() == 1 && expression_is_empty_star(&children[0]) {
-            // COUNT(*) becomes COUNT().
-            children.clear();
-        }
-        let orders: Vec<OrderByNode> = self.transform_optional(arguments, 2)?.unwrap_or_default();
-        let _: Option<bool> = self.transform_optional(arguments, 3)?;
-        let mut result = qualified_function("", "main", &method, children);
-        if let ParsedExpressionKind::Function(function) = &mut result.kind {
-            function.distinct = distinct;
-            if !orders.is_empty() {
-                function.order_bys = OrderModifier { orders };
-            }
-        }
-        Ok(result)
-    }
-
-    /// `TransformSliceExpression`: `[i]` (an `ARRAY_EXTRACT`) or `[a:b:c]` (an
-    /// `ARRAY_SLICE`), without the sliced expression.
-    pub(super) fn transform_slice_expression(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        let bounds: Vec<ParsedExpression> = self.transform_child(parse_result.list()?, 1)?;
-        match bounds.len() {
-            0 => Err(Error::parser("Empty subscript '[]' is not allowed")),
-            1 => Ok(ParsedExpression::operator(ExpressionType::ArrayExtract, bounds)),
-            _ => Ok(ParsedExpression::operator(ExpressionType::ArraySlice, bounds)),
-        }
-    }
-
-    /// `TransformSliceBound`: the start, end and step of a slice; missing bounds are
-    /// empty lists, which the execution handles.
-    pub(super) fn transform_slice_bound(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<Vec<ParsedExpression>> {
-        let list = parse_result.list()?;
-        let start = list.optional(0)?;
-        let end = list.optional(1)?;
-        let step = list.optional(2)?;
-        let mut bounds = Vec::new();
-        if end.is_none() && step.is_none() {
-            if let Some(start) = start {
-                bounds.push(self.transform(start)?);
-            }
-            return Ok(bounds);
-        }
-        for bound in [start, end] {
-            bounds.push(match bound {
-                Some(bound) => self.transform(bound)?,
-                None => empty_integer_list(),
-            });
-        }
-        if let Some(step) = step {
-            bounds.push(self.transform(step)?);
-        }
-        Ok(bounds)
-    }
-
-    /// `TransformEndSliceBound`: `:end`, `:-` or `:` (an empty list).
-    pub(super) fn transform_end_slice_bound(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        let Some(bound) = parse_result.list()?.optional(1)? else {
-            return Ok(empty_integer_list());
-        };
-        let choice = bound.list()?.choice(0)?;
-        match choice.result_type() {
-            // The '-'.
-            ParseResultType::Keyword => Ok(empty_integer_list()),
-            ParseResultType::List => self.transform(choice),
-            _ => Err(Error::internal("Unexpected parse result type encountered")),
-        }
-    }
-
-    /// `TransformStepSliceBound`: `:step`.
-    pub(super) fn transform_step_slice_bound(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        match parse_result.list()?.optional(1)? {
-            Some(expression) => self.transform(expression),
-            None => Ok(empty_integer_list()),
-        }
     }
 
     /// `TransformTableReservedColumnName`: `table.column`.

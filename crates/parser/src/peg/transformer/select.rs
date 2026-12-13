@@ -725,22 +725,6 @@ impl PegTransformer {
             .collect()
     }
 
-    /// `TransformFunctionArgument`: an expression, or `name := value` as an aliased one.
-    pub(super) fn transform_function_argument(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        let choice = parse_result.list()?.choice(0)?;
-        if choice.name == "NamedParameter" {
-            let parameter: MacroParameter = self.transform(choice)?;
-            let expression = parameter
-                .expression
-                .ok_or_else(|| Error::internal("A named parameter without a value"))?;
-            return Ok(expression.with_alias(parameter.name));
-        }
-        self.transform(choice)
-    }
-
     /// `TransformNamedParameter`: `name [type] := value`.
     pub(super) fn transform_named_parameter(&mut self, parse_result: &ParseResult) -> Result<MacroParameter> {
         let list = parse_result.list()?;
@@ -769,13 +753,12 @@ impl PegTransformer {
         }
     }
 
-    /// `TransformBaseTableName`: a (qualified) table name.
-    pub(super) fn transform_base_table_name(&mut self, parse_result: &ParseResult) -> Result<BaseTable> {
-        let choice = parse_result.list()?.choice(0)?;
-        if choice.result_type() == ParseResultType::Identifier {
-            return Ok(base_table("", "", choice.identifier()?));
-        }
-        self.transform(choice)
+    /// `TransformUnqualifiedBaseTableName`: an unqualified table name.
+    pub(super) fn transform_unqualified_base_table_name(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<BaseTable> {
+        Ok(base_table("", "", parse_result.list()?.identifier(0)?))
     }
 
     /// `TransformSchemaReservedTable`: `schema.table`.
@@ -793,10 +776,13 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<BaseTable> {
-        let list = parse_result.list()?;
-        let catalog: String = self.transform_child(list, 0)?;
-        let schema: String = self.transform_child(list, 1)?;
-        Ok(base_table(&catalog, &schema, list.identifier(2)?))
+        let path = self.transform_catalog_qualified_path(parse_result.list()?)?;
+        let name = QualifiedName::from_path(path)?;
+        Ok(base_table(
+            &String::from_utf8_lossy(name.catalog.as_bytes()),
+            &String::from_utf8_lossy(name.schema.as_bytes()),
+            &String::from_utf8_lossy(name.name.as_bytes()),
+        ))
     }
 
     /// `TransformSchemaQualification`: the schema of `schema.name`.

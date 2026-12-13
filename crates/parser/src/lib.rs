@@ -98,6 +98,9 @@ pub struct ParserOptions {
     pub integer_division: bool,
     /// The nesting depth at which parsing fails (`max_expression_depth`, default 1000).
     pub max_expression_depth: u64,
+    /// `~` and `!~` match the whole string (`regex_match_operator_semantics = 'full'`);
+    /// by default they match a part of it.
+    pub regex_full_match: bool,
 }
 
 impl ParserOptions {
@@ -117,6 +120,7 @@ impl Default for ParserOptions {
             preserve_identifier_case: true,
             integer_division: false,
             max_expression_depth: 1000,
+            regex_full_match: false,
         }
     }
 }

@@ -47,10 +47,13 @@ mod explain;
 mod export;
 mod expression;
 mod import;
+mod indirection;
 mod insert;
 mod literal;
 mod load;
 mod merge_into;
+mod operators;
+mod passthrough;
 mod pivot;
 mod pragma;
 mod prepare;
@@ -62,12 +65,12 @@ mod use_statement;
 mod vacuum;
 
 use roastedduck_ast::{CommonTableExpressionMap, ParsedExpression, SqlStatement, SqlStatementKind, TableRef};
-use roastedduck_common::{CaseInsensitiveMap, Error, Result};
+use roastedduck_common::{CaseInsensitiveMap, Error, ErrorKind, Result};
 use crate::{ParserOptions, SYNTAX_ERROR};
 
 
 use self::nodes::{CreatePivotEntry, WindowExpr};
-use super::parse_result::{List, ParseResult};
+use super::parse_result::{List, ParseResult, ParseResultKind};
 
 /// How a prepared-statement parameter was written (DuckDB's `PreparedParamType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +103,9 @@ pub(crate) struct PegTransformer {
     pub stored_cte_map: Vec<CommonTableExpressionMap>,
     /// Whether a window definition is being transformed (`in_window_definition`).
     pub in_window_definition: bool,
+    /// An upper bound of the depth of the expression trees being transformed
+    /// (`expression_depth`): nested expressions and operator-chain links count.
+    pub expression_depth: u64,
 }
 
 /// A value transform rules produce (the `T` of DuckDB's `PEGTransformer::Transform<T>`).
@@ -142,6 +148,70 @@ fn set_table_ref_location(table_ref: &mut TableRef, offset: Option<usize>) {
     }
 }
 
+/// The child a pass-through rule returns: the alternative a choice matched, or the one
+/// child of a sequence that has a rule.
+fn passthrough_child(parse_result: &ParseResult) -> Result<&ParseResult> {
+    let list = parse_result.list()?;
+    let first = list.child(0)?;
+    if let ParseResultKind::Choice { result, .. } = &first.kind {
+        return Ok(result);
+    }
+    let mut ruled = list.children.iter().filter(|child| child.rule.is_some());
+    match (ruled.next(), ruled.next()) {
+        (Some(child), None) => Ok(child),
+        _ => Err(Error::internal(format!(
+            "Pass-through rule '{}' does not have a single child",
+            parse_result.name
+        ))),
+    }
+}
+
+/// `CountChainLinks`: the repeated elements directly in a rule's match.
+fn count_chain_links(parse_result: &ParseResult) -> u64 {
+    match &parse_result.kind {
+        ParseResultKind::Repeat(children) => children.len() as u64,
+        ParseResultKind::Optional(Some(child)) => count_chain_links(child),
+        ParseResultKind::List(children) => children
+            .iter()
+            .filter(|child| matches!(child.kind, ParseResultKind::Repeat(_) | ParseResultKind::Optional(_)))
+            .map(|child| count_chain_links(child))
+            .sum(),
+        _ => 0,
+    }
+}
+
+impl PegTransformer {
+    /// `ExpressionDepthWeight`: the depth a rule adds while it is transformed.
+    fn expression_depth_weight(&self, parse_result: &ParseResult) -> u64 {
+        let Some(rule) = parse_result.rule else {
+            return 0;
+        };
+        let Ok(grammar) = crate::peg::compiled_grammar::CompiledGrammar::default_grammar() else {
+            return 0;
+        };
+        match grammar.rule(rule).expression_depth {
+            crate::peg::parsed_grammar::ExpressionDepthKind::Nesting => 1,
+            crate::peg::parsed_grammar::ExpressionDepthKind::Chain => count_chain_links(parse_result),
+            crate::peg::parsed_grammar::ExpressionDepthKind::None => 0,
+        }
+    }
+
+    /// `EnterExpression`: binding recurses over the expressions, so deep ones are rejected
+    /// here already.
+    fn enter_expression(&mut self, weight: u64) -> Result<()> {
+        self.expression_depth += weight;
+        if self.expression_depth > self.options.max_expression_depth {
+            self.expression_depth -= weight;
+            return Err(Error::parser(format!(
+                "Max expression depth limit of {} exceeded. Use \"SET max_expression_depth TO x\" to increase the \
+                 maximum expression depth.",
+                self.options.max_expression_depth
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl PegTransformer {
     pub fn new(options: ParserOptions) -> Self {
         Self {
@@ -153,15 +223,49 @@ impl PegTransformer {
             pivot_entries: Vec::new(),
             stored_cte_map: Vec::new(),
             in_window_definition: false,
+            expression_depth: 0,
         }
     }
 
     /// `PEGTransformer::Transform<T>`: runs the transform function of the rule
     /// `parse_result` was matched by.
     pub fn transform<T: TransformResult>(&mut self, parse_result: &ParseResult) -> Result<T> {
+        if parse_result.rule.is_none() {
+            return Err(Error::internal(format!(
+                "No registered data exists for rule '{}'",
+                parse_result.name
+            )));
+        }
+        let weight = self.expression_depth_weight(parse_result);
+        if weight > 0 {
+            self.enter_expression(weight)?;
+        }
+        let result = self.transform_rule(parse_result);
+        if weight > 0 {
+            self.expression_depth -= weight;
+        }
+        // internal errors name the rules they happened in, innermost first
+        result.map_err(|error| {
+            if error.kind() == ErrorKind::Internal && std::env::var_os("ROASTEDDUCK_PEG_TRACE").is_some() {
+                error.with_message_suffix(&format!(" <{}>", parse_result.name))
+            } else {
+                error
+            }
+        })
+    }
+
+    /// The transform of the rule `parse_result` was matched by, with the result located at
+    /// the parse result (`SetResultLocation`).
+    fn transform_rule<T: TransformResult>(&mut self, parse_result: &ParseResult) -> Result<T> {
         match T::transform_function(parse_result.name) {
             Some(function) => {
                 let mut result = function(self, parse_result)?;
+                result.set_location(parse_result.offset);
+                Ok(result)
+            }
+            None if passthrough::is_passthrough_rule(parse_result.name) => {
+                let child = passthrough_child(parse_result)?;
+                let mut result: T = self.transform(child)?;
                 result.set_location(parse_result.offset);
                 Ok(result)
             }

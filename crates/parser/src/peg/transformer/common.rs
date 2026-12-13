@@ -160,10 +160,11 @@ pub(super) fn try_negate_value(value: &Value) -> Option<Value> {
     }
 }
 
-/// `ConvertNumberToValue`: the constant of a numeric literal: the smallest integer type
-/// that holds it, a DECIMAL if it has a decimal point and at most 38 digits, else a
-/// DOUBLE.
-pub(super) fn convert_number_to_value(text: &str) -> Result<ParsedExpression> {
+/// `NumberToValue` (`Literal::ToValue` of a number, `src/parser/literal.cpp`): the
+/// constant of a numeric literal: the smallest integer type that holds it
+/// (`-2147483648` is a BIGINT), a BIGNUM beyond UHUGEINT, a DECIMAL if it has a decimal
+/// point and at most 38 digits, else a DOUBLE.
+pub(super) fn number_literal_expression(text: &str) -> Result<ParsedExpression> {
     let bytes = text.as_bytes();
     let mut try_cast_as_integer = true;
     let mut try_cast_as_decimal = true;
@@ -173,12 +174,10 @@ pub(super) fn convert_number_to_value(text: &str) -> Result<ParsedExpression> {
     for (i, &byte) in bytes.iter().enumerate() {
         match byte {
             b'.' => {
-                // A decimal point: a decimal or a double.
                 try_cast_as_integer = false;
                 decimal_position = Some(i);
             }
             b'e' | b'E' => {
-                // An exponent: a double.
                 try_cast_as_integer = false;
                 try_cast_as_decimal = false;
             }
@@ -193,11 +192,17 @@ pub(super) fn convert_number_to_value(text: &str) -> Result<ParsedExpression> {
     }
     let varchar = Value::varchar(text);
     if try_cast_as_integer {
+        if let Ok(value) = varchar.try_cast(&LogicalType::INTEGER)
+            && value.as_i128() != Some(i128::from(i32::MIN))
+        {
+            // the magnitude of INT32_MIN does not fit an INTEGER, so it is typed BIGINT
+            return Ok(ParsedExpression::constant(value));
+        }
         for ty in [
-            LogicalType::INTEGER,
             LogicalType::BIGINT,
             LogicalType::HUGEINT,
             LogicalType::UHUGEINT,
+            LogicalType::BIGNUM,
         ] {
             if let Ok(value) = varchar.try_cast(&ty) {
                 return Ok(ParsedExpression::constant(value));
@@ -210,8 +215,12 @@ pub(super) fn convert_number_to_value(text: &str) -> Result<ParsedExpression> {
         && let Some(position) = decimal_position
         && bytes.len() - num_underscores < MAX_WIDTH_DECIMAL + decimal_offset
     {
-        // The width and scale follow from the position of the decimal point.
         let mut width = bytes.len() - 1 - num_underscores;
+        if position > width + num_integer_underscores {
+            return Err(Error::parser(format!(
+                "Could not convert string \"{text}\" to a decimal value"
+            )));
+        }
         let scale = width + num_integer_underscores - position;
         if negative {
             width -= 1;
@@ -221,11 +230,16 @@ pub(super) fn convert_number_to_value(text: &str) -> Result<ParsedExpression> {
             return Ok(ParsedExpression::constant(value));
         }
     }
-    // A decimal point with too many digits, or an integer too big for any integer type.
+    // an exponent, or too wide for a DECIMAL
     let value = varchar
         .try_cast(&LogicalType::DOUBLE)
         .map_err(|_| Error::conversion(format!("Could not convert string \"{text}\" to DOUBLE")))?;
     Ok(ParsedExpression::constant(value))
+}
+
+/// The constant of a numeric literal (see [`number_literal_expression`]).
+pub(super) fn convert_number_to_value(text: &str) -> Result<ParsedExpression> {
+    number_literal_expression(text)
 }
 
 impl PegTransformer {
