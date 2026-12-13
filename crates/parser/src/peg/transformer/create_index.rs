@@ -118,6 +118,9 @@ impl PegTransformer {
         let mut result: CiHashMap<ParsedExpression> = CiHashMap::new();
         for rel_option in rel_option_list {
             let (name, value): (String, ParsedExpression) = self.transform(rel_option)?;
+            if result.contains_key(&name) {
+                return Err(Error::parser(format!("Duplicate option \"{name}\" in WITH clause")));
+            }
             result.insert(name, value);
         }
         Ok(result.into_ordered().into_iter().collect())
@@ -128,7 +131,7 @@ impl PegTransformer {
         &mut self,
         _parse_result: &ParseResult,
     ) -> Result<CaseInsensitiveMap<ParsedExpression, ByteString>> {
-        Err(Error::not_implemented("Oids for index are not yet implemented."))
+        Err(Error::not_implemented("OIDS for index are not yet implemented."))
     }
 
     /// `TransformRelOptionName`: a dotted name or a string.

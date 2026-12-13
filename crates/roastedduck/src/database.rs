@@ -289,6 +289,9 @@ enum StaticExtension {
     Tpcds,
     Autocomplete,
     Icu,
+    /// The `legacy_parser` extension: the 1.5 Postgres grammar and transformer as a parser
+    /// override (`enable_legacy_parser`).
+    LegacyParser,
 }
 
 impl StaticExtension {
@@ -319,6 +322,7 @@ impl StaticExtension {
             roastedduck_tpcds::EXTENSION_NAME => Some(Self::Tpcds),
             roastedduck_autocomplete::EXTENSION_NAME => Some(Self::Autocomplete),
             roastedduck_icu::EXTENSION_NAME => Some(Self::Icu),
+            LEGACY_PARSER_EXTENSION => Some(Self::LegacyParser),
             _ => None,
         }
     }
@@ -346,6 +350,7 @@ impl StaticExtension {
             | Self::Httpfs
             | Self::Autocomplete
             | Self::Icu
+            | Self::LegacyParser
             | Self::Excel => {
                 return Vec::new();
             }
@@ -370,7 +375,8 @@ impl StaticExtension {
             | Self::Parquet
             | Self::Json
             | Self::Autocomplete
-            | Self::Icu => false,
+            | Self::Icu
+            | Self::LegacyParser => false,
         }
     }
 
@@ -391,7 +397,8 @@ impl StaticExtension {
             | Self::Parquet
             | Self::Json
             | Self::Autocomplete
-            | Self::Icu => Err(Error::internal(roastedduck_common::byte_format!(
+            | Self::Icu
+            | Self::LegacyParser => Err(Error::internal(roastedduck_common::byte_format!(
                 "no pragma {name}"
             ))),
         }
@@ -467,6 +474,8 @@ impl StaticExtension {
                     system.register_table_functions(set)?;
                 }
             }
+            // The parser override and its option are registered by the database.
+            Self::LegacyParser => {}
             Self::Icu => {
                 use roastedduck_icu::IcuExtension;
                 for set in IcuExtension::scalar_functions() {
@@ -491,6 +500,26 @@ impl StaticExtension {
             }
         }
         Ok(())
+    }
+}
+
+/// The name of the `legacy_parser` extension.
+const LEGACY_PARSER_EXTENSION: &str = "legacy_parser";
+
+/// The option of the `legacy_parser` extension that makes the 1.5 grammar the parser.
+const LEGACY_PARSER_OPTION: &str = "enable_legacy_parser";
+
+/// The `enable_legacy_parser` option (`config.AddExtensionOption` in the extension's
+/// `LoadInternal`): a global boolean, off by default.
+fn legacy_parser_option() -> roastedduck_function::ExtensionOption {
+    roastedduck_function::ExtensionOption {
+        name: LEGACY_PARSER_OPTION.to_owned(),
+        description: "Makes the 1.5 grammar the parser; when unset every query goes to the built-in parser"
+            .to_owned(),
+        input_type: LogicalType::BOOLEAN,
+        default_value: Value::boolean(false),
+        set_function: None,
+        global_by_default: true,
     }
 }
 
@@ -858,6 +887,9 @@ impl DatabaseInstance {
             if extension == StaticExtension::Icu {
                 self.load_icu_config();
             }
+            if extension == StaticExtension::LegacyParser {
+                self.add_extension_option(legacy_parser_option());
+            }
             if extension == StaticExtension::Parquet {
                 self.load_parquet_config()?;
                 // `ParquetExtension::Load` registers the ZSTD file system.
@@ -1115,12 +1147,12 @@ impl DatabaseInstance {
     }
 
     /// Whether a loaded extension registers a parser override (DuckDB's
-    /// `ParserExtension::Register`; the autocomplete extension's PEG parser).
+    /// `ParserExtension::Register`; the `legacy_parser` extension's 1.5 parser).
     fn has_parser_extension(&self) -> bool {
         self.loaded_extensions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(&StaticExtension::Autocomplete)
+            .contains(&StaticExtension::LegacyParser)
     }
 
     /// The extension providing pragma `name`, if one is loaded.
@@ -3088,8 +3120,9 @@ impl Connection {
     }
 
     /// Parses `sql` into its statements (DuckDB's `ClientContext::ExtractStatements` and
-    /// `Parser::ParseQuery`): with `allow_parser_override_extension` set and the
-    /// autocomplete extension loaded, its PEG parser goes first.
+    /// `Parser::ParseQuery`): the built-in PEG parser, unless `allow_parser_override_extension`
+    /// is set and the `legacy_parser` extension (enabled with `enable_legacy_parser`)
+    /// parses the query with the 1.5 grammar first.
     ///
     /// A failure is processed (`ProcessError`: JSON under `errors_as_json`, else the
     /// location in the query) and thrown again, as `ClientContext::ParseStatementsInternal`
@@ -3100,77 +3133,45 @@ impl Connection {
     }
 
     fn extract_statements_internal(&self, sql: &str) -> Result<Vec<SqlStatement>> {
+        self.extract_statements_internal_bytes(sql.as_bytes())
+    }
+
+    /// `Parser::ParseQuery` with the connection's parser options and extensions.
+    fn extract_statements_internal_bytes(&self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
         use crate::settings::ParserOverride;
         let options = self.settings.parser_options();
         let mode = self.settings.parser_override();
-        if mode != ParserOverride::Default && self.database.instance().has_parser_extension() {
-            let stripped = roastedduck_parser::strip_unicode_spaces(sql);
-            let query = stripped.as_deref().unwrap_or(sql);
-            match roastedduck_parser::parse_peg_bytes_with_options(query.as_bytes(), &options) {
+        if mode != ParserOverride::Default
+            && self.database.instance().has_parser_extension()
+            && self.legacy_parser_enabled()
+        {
+            // `LegacyParse`: the 1.5 grammar; its grammar errors are final in STRICT mode
+            // and hand the query to the built-in parser in FALLBACK mode.
+            let query = roastedduck_parser::normalize_sql_string(sql)?;
+            match roastedduck_parser::legacy::parse_bytes_with_options(query.as_bytes(), &options) {
                 Ok(statements) => return Ok(statements),
-                Err(error) if mode == ParserOverride::Strict => return Err(error),
-                // `FALLBACK`: the Postgres parser takes over.
-                Err(_) => {}
+                Err(error)
+                    if error.subtype() == Some(roastedduck_parser::SYNTAX_ERROR)
+                        && mode == ParserOverride::Fallback => {}
+                Err(error) => return Err(error),
             }
         }
-        let error = match roastedduck_parser::parse_with_options(sql, &options) {
-            Err(error)
-                if error.subtype() == Some(roastedduck_parser::SYNTAX_ERROR)
-                    && self.database.instance().has_parser_extension() =>
-            {
-                error
-            }
-            parsed => return parsed,
-        };
-        // With a parser extension loaded, a query that does not parse is parsed again a
-        // statement at a time, for the extension to parse the one the grammar cannot. None
-        // does here, so that statement fails with the error of the whole query; but a
-        // statement before it is transformed, and fails with its own error if it cannot be.
-        for statement in roastedduck_parser::split_queries(sql) {
-            match roastedduck_parser::parse_bytes_with_options(&statement, &options) {
-                Ok(_) => {}
-                Err(failure) if failure.subtype() == Some(roastedduck_parser::SYNTAX_ERROR) => break,
-                Err(failure) => return Err(failure),
-            }
-        }
-        Err(error)
+        roastedduck_parser::parse_bytes_with_options(sql, &options)
+    }
+
+    /// `LegacyParserEnabled`: the `enable_legacy_parser` option of the `legacy_parser`
+    /// extension.
+    fn legacy_parser_enabled(&self) -> bool {
+        self.current_setting(LEGACY_PARSER_OPTION)
+            .ok()
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
     }
 
     /// Native SQL ingress through the standard parser, with processed native errors.
     pub fn extract_statements_bytes(&self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
-        // The PEG override currently has a text ingress; preserve its behavior for
-        // representable input and fail explicitly in strict mode until its byte port.
-        if self.settings.parser_override() != crate::settings::ParserOverride::Default
-            && self.database.instance().has_parser_extension()
-        {
-            if let Ok(text) = std::str::from_utf8(sql) {
-                return self.extract_statements(text);
-            }
-            if self.settings.parser_override() == crate::settings::ParserOverride::Strict {
-                return Err(Error::not_implemented(
-                    "Native-byte PEG parser ingress is not implemented",
-                ));
-            }
-        }
-        let options = self.settings.parser_options();
-        let parsed = roastedduck_parser::parse_bytes_with_options(sql, &options);
-        let parsed = match parsed {
-            Err(error)
-                if error.subtype() == Some(roastedduck_parser::SYNTAX_ERROR)
-                    && self.database.instance().has_parser_extension() =>
-            {
-                for statement in roastedduck_parser::split_queries_bytes(sql) {
-                    match roastedduck_parser::parse_bytes_with_options(&statement, &options) {
-                        Ok(_) => {}
-                        Err(failure) if failure.subtype() == Some(roastedduck_parser::SYNTAX_ERROR) => break,
-                        Err(failure) => return Err(self.process_error(failure, sql).rethrown()),
-                    }
-                }
-                Err(error)
-            }
-            outcome => outcome,
-        };
-        parsed.map_err(|error| self.process_error(error, sql).rethrown())
+        self.extract_statements_internal_bytes(sql)
+            .map_err(|error| self.process_error(error, sql).rethrown())
     }
 
     /// Native equivalent of `ParseStatements`, preserving query bytes through pragmas.
@@ -3648,6 +3649,7 @@ impl Connection {
         if let Some(set_function) = &option.set_function {
             set_function(&mut target_value)?;
         }
+        self.apply_enable_legacy_parser(name, &target_value)?;
         crate::postgres::pool::validate_setting(&self.function_client, name, &target_value, scope)?;
         self.apply_postgres_pool_limit(name, &target_value);
         self.apply_postgres_cache_setting(name);
@@ -3656,6 +3658,24 @@ impl Connection {
         } else {
             self.extension_session.insert(&option.name, target_value);
         }
+        Ok(())
+    }
+
+    /// `SetEnableLegacyParser`: enabling the legacy parser moves
+    /// `allow_parser_override_extension` off its default (where no parser override is
+    /// consulted) to `strict`, so the 1.5 grammar is the parser; a mode chosen explicitly is
+    /// kept.
+    fn apply_enable_legacy_parser(&mut self, name: &[u8], value: &Value) -> Result<()> {
+        if !name.eq_ignore_ascii_case(LEGACY_PARSER_OPTION.as_bytes())
+            || value.is_null()
+            || value.as_bool() != Some(true)
+            || self.settings.parser_override() != crate::settings::ParserOverride::Default
+        {
+            return Ok(());
+        }
+        let strict = Value::varchar("strict");
+        self.settings.set("allow_parser_override_extension", &strict)?;
+        self.record_setting("allow_parser_override_extension", Some(&strict), SetScope::Global);
         Ok(())
     }
 

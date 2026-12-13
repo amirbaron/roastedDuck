@@ -161,118 +161,21 @@ fn sql_auto_complete_scan(
     Ok(end < data.suggestions.len())
 }
 
-/// The tokenizer of `check_peg_parser` (DuckDB's `ParserTokenizer`): keeps the tokens
-/// of every statement, including the trailing word.
-#[derive(Debug, Default)]
-struct ParserTokenizer {
-    statements: Vec<Vec<MatcherToken>>,
-}
-
-impl TokenizerCallbacks for ParserTokenizer {
-    fn on_statement_end(&mut self, tokens: &mut Vec<MatcherToken>, _pos: usize) {
-        self.statements.push(std::mem::take(tokens));
-    }
-
-    fn on_last_token(
-        &mut self,
-        tokens: &mut Vec<MatcherToken>,
-        _: TokenizeState,
-        last_word: String,
-        last_pos: usize,
-    ) {
-        if !last_word.is_empty() {
-            tokens.push(MatcherToken::new(last_word, last_pos));
-        }
-    }
-}
-
-/// `CheckPEGParserBind`: an error unless every statement of the text matches the
-/// grammar completely.
+/// `CheckPEGParserBind`: an error unless the 2.0 grammar matches every token of the text
+/// (the matcher of the parser's PEG port, `roastedduck_parser::peg`).
 fn check_peg_parser_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOutput> {
-    let output = TableFunctionBindOutput {
+    let sql = sql_argument(input)?;
+    roastedduck_parser::peg::check_peg_parser(&sql, &roastedduck_parser::ParserOptions::default())?;
+    Ok(TableFunctionBindOutput {
         return_types: vec![LogicalType::BOOLEAN],
         names: vec!["success".to_owned().into()],
         bind_data: None,
-    };
-    let sql = sql_argument(input)?;
-    let stripped = roastedduck_pg_parser::strip_unicode_spaces(&sql);
-    let clean_sql = stripped.as_deref().unwrap_or(&sql);
-    let mut root_tokens = Vec::new();
-    let mut tokenizer = ParserTokenizer::default();
-    if !tokenize_input(clean_sql, &mut root_tokens, &mut tokenizer) {
-        return Ok(output);
-    }
-    tokenizer.statements.push(root_tokens);
-    let grammar = Grammar::get()?;
-    for tokens in tokenizer.statements.iter().filter(|tokens| !tokens.is_empty()) {
-        let mut ctx = MatchContext::new(tokens);
-        let mut state = MatchState::default();
-        let matched = grammar.match_root(&mut ctx, &mut state)?;
-        if !matched || state.token_index < tokens.len() {
-            let token_list: Vec<String> = tokens
-                .iter()
-                .enumerate()
-                .map(|(i, token)| {
-                    let pad = if i < 10 { " " } else { "" };
-                    format!("{pad}{i}:{}", token.text)
-                })
-                .collect();
-            let failed_at = tokens
-                .get(state.token_index)
-                .map_or("", |token| token.text.as_str());
-            return Err(Error::binder(format!(
-                "Failed to parse query \"{sql}\" - did not consume all tokens (got to token {} - {failed_at})\nTokens:\n{}",
-                state.token_index,
-                token_list.join("\n")
-            )));
-        }
-    }
-    Ok(output)
+    })
 }
 
-/// The bind data of `enable_peg_parser()` / `disable_peg_parser()`: the connection whose
-/// configuration the call changes.
-#[derive(Debug)]
-struct PegParserSwitchData {
-    client: Arc<roastedduck_function::FunctionClient>,
-}
-
-impl FunctionData for PegParserSwitchData {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// `enable_peg_parser()` (`allow_parser_override_extension = 'strict'`) or
-/// `disable_peg_parser()` (`'default'`): `EnablePEGParserBind` with
-/// `EnablePEGParserFunction` / `DisablePEGParserFunction`.
-fn peg_parser_switch(name: &'static str, setting: &'static str) -> TableFunction {
-    TableFunction::new(name, Vec::new())
-        .with_bind(|input| {
-            Ok(TableFunctionBindOutput {
-                return_types: vec![LogicalType::BOOLEAN],
-                names: vec!["success".to_owned().into()],
-                bind_data: Some(Arc::new(PegParserSwitchData {
-                    client: Arc::clone(&client_context(input)?.function_client),
-                })),
-            })
-        })
-        .with_scan(move |bind_data, _, _, chunk| {
-            let data = bind_data
-                .and_then(|data| data.as_any().downcast_ref::<PegParserSwitchData>())
-                .ok_or_else(|| Error::internal("peg parser switch without bind data"))?;
-            data.client
-                .push_client_request(roastedduck_function::ClientRequest::SetGlobalOption {
-                    name: "allow_parser_override_extension".to_owned(),
-                    value: Value::varchar(setting),
-                });
-            chunk.set_len(0);
-            Ok(false)
-        })
-}
-
-/// The table functions of the extension (`LoadInternal`): `sql_auto_complete`,
-/// `check_peg_parser`, `enable_peg_parser` and `disable_peg_parser`.
+/// The table functions of the extension (`LoadInternal`): `sql_auto_complete` and
+/// `check_peg_parser` (DuckDB 2.0 dropped `enable_peg_parser` / `disable_peg_parser`: the
+/// PEG parser is the parser).
 pub fn autocomplete_table_functions(pragma_names: PragmaNames) -> Vec<TableFunctionSet> {
     let mut auto_complete = TableFunction::new("sql_auto_complete", vec![LogicalType::VARCHAR])
         .with_bind(move |input| sql_auto_complete_bind(input, &pragma_names))
@@ -292,12 +195,7 @@ pub fn autocomplete_table_functions(pragma_names: PragmaNames) -> Vec<TableFunct
             chunk.set_len(0);
             Ok(false)
         });
-    [
-        auto_complete,
-        check_peg_parser,
-        peg_parser_switch("enable_peg_parser", "strict"),
-        peg_parser_switch("disable_peg_parser", "default"),
-    ]
+    [auto_complete, check_peg_parser]
     .into_iter()
     .map(|function| {
         let mut set = TableFunctionSet::new(Arc::clone(&function.name));

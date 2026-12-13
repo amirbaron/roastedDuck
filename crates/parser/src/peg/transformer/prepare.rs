@@ -13,6 +13,21 @@ impl PegTransformer {
             ));
         }
         let statement: SqlStatement = self.transform_child(list, 4)?;
+        // `IsPrepareableStatement`
+        let statement_type = statement.kind.statement_type();
+        if !matches!(
+            statement_type,
+            StatementType::SelectStatement
+                | StatementType::InsertStatement
+                | StatementType::UpdateStatement
+                | StatementType::CopyStatement
+                | StatementType::DeleteStatement
+        ) {
+            return Err(Error::parser(format!(
+                "{} is not a preparable statement",
+                statement_type.name()
+            )));
+        }
         self.clear_parameters();
         Ok(SqlStatement::new(SqlStatementKind::Prepare(PrepareStatement {
             name: name.into(),

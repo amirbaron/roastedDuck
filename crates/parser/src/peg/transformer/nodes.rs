@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use roastedduck_ast::{
-    ColumnDefinition, ColumnList, Constraint, ConstraintType, JoinRefType, JoinType, ParsedExpression,
+    ColumnDefinition, ColumnList, CompressionType, Constraint, ConstraintType, JoinRefType, JoinType, ParsedExpression,
     PivotColumn, QueryNode, SelectStatement, SetScope, TableRef, WindowBoundary, WindowExcludeMode,
 };
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
@@ -200,6 +200,7 @@ pub(crate) struct AddColumnEntry {
     pub ty: LogicalType,
     pub column_path: Vec<ByteString>,
     pub default_value: Option<ParsedExpression>,
+    pub compression_type: CompressionType,
 }
 
 /// The table and columns of `ANALYZE` / `VACUUM` (DuckDB's `AnalyzeTarget`).

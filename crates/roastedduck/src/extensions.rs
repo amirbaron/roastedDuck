@@ -9,7 +9,7 @@ use roastedduck_common::string_util::{candidates_message_bytes, top_n_jaro_winkl
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format};
 
 /// The extensions DuckDB knows, with their descriptions (`internal_extensions`).
-const DEFAULT_EXTENSIONS: [(&str, &str); 30] = [
+const DEFAULT_EXTENSIONS: [(&str, &str); 31] = [
     ("core_functions", "Core function library"),
     (
         "icu",
@@ -67,10 +67,11 @@ const DEFAULT_EXTENSIONS: [(&str, &str); 30] = [
     ("lance", "Adds support for querying Lance datasets"),
     ("avro", "Adds support for reading Avro files"),
     ("unity_catalog", "Adds support for connecting to Unity Catalog"),
+    ("legacy_parser", "Adds the SQL parser DuckDB used up to 1.5"),
 ];
 
 /// The extensions the reference build links (loading them is a no-op).
-const LINKED_EXTENSIONS: [&str; 15] = [
+const LINKED_EXTENSIONS: [&str; 16] = [
     "core_functions",
     "avro",
     "postgres_scanner",
@@ -86,6 +87,7 @@ const LINKED_EXTENSIONS: [&str; 15] = [
     "tpcds",
     "json",
     "autocomplete",
+    "legacy_parser",
 ];
 
 /// `internal_aliases`.

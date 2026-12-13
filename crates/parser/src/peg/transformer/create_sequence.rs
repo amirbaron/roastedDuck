@@ -46,6 +46,26 @@ fn bool_value(value: &Value) -> Result<bool> {
         .ok_or_else(|| Error::internal("BOOLEAN value without payload"))
 }
 
+/// `CheckIntegerSequenceOption`: sequence options take integer constants (or NULL).
+fn check_integer_sequence_option(option: &str, value: &Value) -> Result<()> {
+    if !value.is_null() && !value.logical_type().is_integral() {
+        return Err(Error::parser(format!(
+            "Expected an integer argument for {option}, got {}",
+            value.to_varchar()?
+        )));
+    }
+    Ok(())
+}
+
+/// The value of a sequence option that must not be NULL.
+fn non_null_option<'a>(option: &'a SequenceOption, null_error: &str) -> Result<&'a Value> {
+    let value = option_value(option)?;
+    if value.is_null() {
+        return Err(Error::parser(null_error.to_owned()));
+    }
+    Ok(value)
+}
+
 /// The value of an option that has one (`unique_ptr_cast` to `ValueSequenceOption`).
 fn option_value(option: &SequenceOption) -> Result<&Value> {
     match option {
@@ -146,7 +166,7 @@ impl PegTransformer {
         for (name, option) in sequence_options.iter() {
             match name {
                 "increment" => {
-                    info.increment = bigint_value(option_value(option)?)?;
+                    info.increment = bigint_value(non_null_option(option, "INCREMENT must not be NULL")?)?;
                     match info.increment.cmp(&0) {
                         Ordering::Equal => return Err(Error::parser("Increment must not be zero")),
                         Ordering::Less => {
@@ -171,21 +191,23 @@ impl PegTransformer {
                     if no_min {
                         continue;
                     }
-                    info.min_value = bigint_value(option_value(option)?)?;
+                    info.min_value = bigint_value(non_null_option(option, "MINVALUE must not be NULL")?)?;
                     min_value_set = true;
                 }
                 "maxvalue" => {
                     if no_max {
                         continue;
                     }
-                    info.max_value = bigint_value(option_value(option)?)?;
+                    info.max_value = bigint_value(non_null_option(option, "MAXVALUE must not be NULL")?)?;
                     max_value_set = true;
                 }
                 "start" => {
-                    info.start_value = bigint_value(option_value(option)?)?;
+                    info.start_value = bigint_value(non_null_option(option, "START value must not be NULL")?)?;
                     has_start_value = true;
                 }
                 "cycle" => info.cycle = bool_value(option_value(option)?)?,
+                // erased from the options before they are applied
+                "nominvalue" | "nomaxvalue" => {}
                 _ => {
                     return Err(Error::parser(byte_format!(
                         "Unrecognized option \"{name}\" for CREATE SEQUENCE"
@@ -254,6 +276,7 @@ impl PegTransformer {
     ) -> Result<(String, SequenceOption)> {
         let expr: ParsedExpression = self.transform_child(parse_result.list()?, 2)?;
         let value = constant_option_value(fold_negated_constant(expr)?)?;
+        check_integer_sequence_option("INCREMENT", &value)?;
         Ok((
             "increment".to_owned(),
             SequenceOption::Value(SequenceInfo::Increment, value),
@@ -269,6 +292,7 @@ impl PegTransformer {
         let expr: ParsedExpression = self.transform_child(list, 1)?;
         let rule_name: String = self.transform_child(list, 0)?;
         let value = constant_option_value(fold_negated_constant(expr)?)?;
+        check_integer_sequence_option(if rule_name == "minvalue" { "MINVALUE" } else { "MAXVALUE" }, &value)?;
         let seq_info = if rule_name == "minvalue" {
             SequenceInfo::Min
         } else {
@@ -293,10 +317,9 @@ impl PegTransformer {
         } else {
             SequenceInfo::Max
         };
-        // `Value(true)` is the INTEGER 1 in DuckDB.
         Ok((
             format!("no{rule_name}"),
-            SequenceOption::Value(seq_info, Value::integer(1)),
+            SequenceOption::Value(seq_info, Value::boolean(true)),
         ))
     }
 
@@ -307,6 +330,7 @@ impl PegTransformer {
     ) -> Result<(String, SequenceOption)> {
         let expr: ParsedExpression = self.transform_child(parse_result.list()?, 2)?;
         let value = constant_option_value(expr)?;
+        check_integer_sequence_option("START", &value)?;
         Ok((
             "start".to_owned(),
             SequenceOption::Value(SequenceInfo::Start, value),

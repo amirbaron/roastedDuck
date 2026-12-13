@@ -117,10 +117,19 @@ impl PegTransformer {
         let persistent_type = self
             .transform_optional(list, 2)?
             .unwrap_or(SecretPersistType::Default);
+        let is_secret = matches!(info.kind, CreateInfoKind::Secret(_));
+        if persistent_type == SecretPersistType::Persistent && !is_secret {
+            return Err(Error::parser("PERSISTENT is only supported for CREATE SECRET"));
+        }
         if let CreateInfoKind::Secret(secret_info) = &mut info.kind {
             secret_info.persist_type = persistent_type;
         }
         info.temporary = persistent_type == SecretPersistType::Temporary;
+        // The grammar allows TEMPORARY in front of every create variation; an index derives
+        // it from its table.
+        if info.temporary && matches!(info.kind, CreateInfoKind::Index(_)) {
+            return Err(Error::parser("Temporary indexes are not supported"));
+        }
         Ok(SqlStatement::new(SqlStatementKind::Create(Box::new(info))))
     }
 
@@ -380,6 +389,7 @@ impl PegTransformer {
         let mut default_value: Option<ParsedExpression> = None;
         let mut constraint_types: Vec<(bool, ConstraintType)> = Vec::new();
         let mut constraints: Vec<Constraint> = Vec::new();
+        let mut has_collation = false;
         if let Some(constraints_repeat) = list.optional(3)? {
             for constraint_entry in constraints_repeat.repeat()? {
                 // ColumnConstraint <- NameableColumnConstraint / ColumnCollation; the
@@ -415,6 +425,13 @@ impl PegTransformer {
                         constraints.push(Constraint::ForeignKey(Box::new(fk_constraint)));
                     }
                     "ColumnCollation" => {
+                        if has_collation {
+                            return Err(Error::parser("multiple COLLATE clauses not allowed"));
+                        }
+                        has_collation = true;
+                        if generated_opt.is_some() {
+                            return Err(Error::parser("Collations are not supported on generated columns"));
+                        }
                         if ty.id() == LogicalTypeId::Any {
                             return Err(Error::parser(byte_format!(
                                 "Specify the VARCHAR type for column \"{}\" with collation.",
@@ -493,6 +510,14 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<GeneratedColumnDefinition> {
         let list = parse_result.list()?;
+        // Generated <- GeneratedAlways / GeneratedByDefault
+        if let Some(generated) = list.optional(0)?
+            && super::names::choice_name(generated)? == "GeneratedByDefault"
+        {
+            return Err(Error::parser(
+                "for a generated column, GENERATED ALWAYS must be specified",
+            ));
+        }
         let expr: ParsedExpression = self.transform(list.child(2)?.parens_content()?)?;
         verify_column_refs(&expr)?;
         if let Some(generated_column_type) = list.optional(3)? {

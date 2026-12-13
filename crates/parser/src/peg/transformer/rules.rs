@@ -121,6 +121,10 @@ transform_rules! {
         "ExplainSelectStatement" => transform_explain_select_statement,
         "CopyFromDatabaseWithFlag" => transform_copy_from_database,
         "CopyFromDatabaseWithoutFlag" => transform_copy_from_database,
+        "ExternalResourceStatement" => transform_external_resource_statement,
+        "ExtensionRepositoryStatement" => transform_extension_repository_statement,
+        "ConnectStatement" => transform_connect_statement,
+        "DisconnectStatement" => transform_disconnect_statement,
     }
     AlterInfo [] {
         "AlterOptions" => transform_alter_options,
@@ -150,6 +154,7 @@ transform_rules! {
         "ResetSortedBy" => transform_reset_sorted_by,
         "SetOptions" => transform_set_options,
         "ResetOptions" => transform_reset_options,
+        "DropConstraint" => transform_drop_constraint,
     }
     AddColumnEntry [] {
         "AddColumnEntry" => transform_add_column_entry,
@@ -298,6 +303,7 @@ transform_rules! {
         "DefArgKeyword" => transform_def_arg_keyword,
         "DefArgStringLiteral" => transform_def_arg_string_literal,
         "DatabasePath" => transform_database_path,
+        "TupleType" => transform_tuple_type,
     }
     String [] {
         "DropOrSet" => transform_drop_or_set,
@@ -366,6 +372,9 @@ transform_rules! {
         "StringLiteralIdentifier" => transform_single_name,
         "DottedColLabel" => transform_dotted_col_label,
         "TargetAlias" => transform_target_alias,
+        "UseTargetCatalogSchema" => transform_use_target_catalog_schema,
+        "SchemaNameAsUseTarget" => transform_name_as_use_target,
+        "CatalogNameAsUseTarget" => transform_name_as_use_target,
     }
     QualifiedName [] {
         "QualifiedSequenceName" => transform_qualified_sequence_name,
@@ -379,14 +388,11 @@ transform_rules! {
         "CatalogReservedSchemaIdentifier" => transform_catalog_reserved_schema_identifier,
         "SchemaReservedIdentifierOrStringLiteral" => transform_schema_reserved_identifier_or_string_literal,
         "TableNameIdentifierOrStringLiteral" => transform_table_name_identifier_or_string_literal,
-        "UseTargetCatalogSchema" => transform_use_target_catalog_schema,
         "TypeNameAsQualifiedName" => transform_type_name_as_qualified_name,
         "SchemaReservedTypeName" => transform_schema_reserved_name,
         "CatalogReservedSchemaTypeName" => transform_catalog_reserved_schema_name,
         "CatalogReservedSchemaTableFunctionName" => transform_catalog_reserved_schema_name,
         "TableFunctionNameAsQualifiedName" => transform_type_name_as_qualified_name,
-        "SchemaNameAsUseTarget" => transform_name_as_use_target,
-        "CatalogNameAsUseTarget" => transform_name_as_use_target,
         "CatalogReservedSchemaIndex" => transform_catalog_reserved_schema_name,
         "SchemaReservedIndex" => transform_schema_reserved_name,
         "QualifiedIndexNameString" => transform_type_name_as_qualified_name,
@@ -509,6 +515,7 @@ transform_rules! {
         "CreateTableStmt" => transform_create_table_stmt,
         "CreateTypeStmt" => transform_create_type_stmt,
         "CreateViewStmt" => transform_create_view_stmt,
+        "CreateTriggerStmt" => transform_create_trigger_stmt,
     }
     CaseInsensitiveMap<ParsedExpression, roastedduck_common::ByteString> [] {
         "WithList" => transform_with_list,
@@ -655,6 +662,8 @@ transform_rules! {
         "ShowDeprecatedSelect" => transform_show_deprecated_select,
         "ShowByName" => transform_show_by_name,
         "DescribeByName" => transform_describe_by_name,
+        "ShowExternalResources" => transform_show_external_resources,
+        "ShowExternalResourceTypes" => transform_show_external_resource_types,
     }
     ShowType [] {
         "ShowOrDescribe" => transform_show_or_describe,
@@ -678,6 +687,7 @@ transform_rules! {
         "DropCollation" => transform_drop_collation,
         "DropType" => transform_drop_type,
         "DropSecret" => transform_drop_secret,
+        "DropTrigger" => transform_drop_trigger,
     }
     ExpressionType [] {
         "IsDistinctFromOp" => transform_is_distinct_from_op,
@@ -796,6 +806,9 @@ transform_rules! {
         "CTESelectBody" => transform_cte_select_body,
         "CTEDMLBody" => transform_cte_dml_body,
         "JoinedTableRefChain" => transform_table_ref,
+        "JoinByClause" => transform_join_by_clause,
+        "NearestJoinAliased" => transform_nearest_join,
+        "NearestJoinBare" => transform_nearest_join,
     }
     (MergeActionCondition, MergeIntoAction) [] {
         "MergeMatch" => transform_merge_match,

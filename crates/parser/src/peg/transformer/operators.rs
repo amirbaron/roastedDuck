@@ -223,7 +223,7 @@ fn make_list_has_null(list: ParsedExpression) -> ParsedExpression {
     let lambda = lambda_expression(
         build::column_ref(vec!["__regex_match"]),
         is_null,
-        LambdaSyntaxType::SingleArrow,
+        LambdaSyntaxType::LambdaKeyword,
     );
     let null_matches = build::function("list_filter", vec![list, lambda]);
     let null_count = build::function("len", vec![null_matches]);
@@ -254,7 +254,7 @@ fn transform_regex_any_all_list(
     let lambda = lambda_expression(
         build::column_ref(vec!["__regex_pattern"]),
         regex_match,
-        LambdaSyntaxType::SingleArrow,
+        LambdaSyntaxType::LambdaKeyword,
     );
     let match_list = build::function("list_transform", vec![right, lambda]);
     let checks = vec![

@@ -69,6 +69,48 @@ pub fn tokenize_for_highlight(query: &str) -> Result<Vec<MatcherToken>> {
         .collect())
 }
 
+/// `CheckPEGParserBind` (the autocomplete extension's `check_peg_parser`): an error unless
+/// the grammar's `Program` matches every token of `sql`.
+pub fn check_peg_parser(sql: &str, options: &ParserOptions) -> Result<()> {
+    let clean_sql = roastedduck_pg_parser::replace_unicode_spaces_keep_offsets(sql);
+    let clean_sql = clean_sql.as_deref().unwrap_or(sql);
+    let tokens = tokenize_for_parser(clean_sql)?;
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    let grammar = CompiledGrammar::default_grammar()?;
+    let mut ctx = MatchContext::new(
+        &tokens.tokens,
+        MatchMode::RecognizeOnly,
+        options.identifier_case_mode(),
+        true,
+    );
+    let (result, position) = matcher_stack::execute(grammar, grammar.program_matcher(), &mut ctx, 0)?;
+    // `+ 1` accounts for the end-of-input sentinel, which the match may not consume.
+    if matches!(result, MatcherResult::Success(_)) && position + 1 >= tokens.len() {
+        return Ok(());
+    }
+    let error_token = tokens
+        .tokens
+        .get(position)
+        .filter(|token| !matches!(token.ty, TokenType::EndOfInput | TokenType::EndOfInputAutocomplete))
+        .map_or("<eof>", |token| token.text.as_str());
+    let token_list: Vec<String> = tokens
+        .tokens
+        .iter()
+        .enumerate()
+        .map(|(i, token)| {
+            let pad = if i < 10 { " " } else { "" };
+            format!("{pad}{i}:{}", token.text)
+        })
+        .collect();
+    Err(Error::binder(format!(
+        "Failed to parse query \"{sql}\" - did not consume all tokens (got to token {position} - \
+         {error_token})\nTokens:\n{}",
+        token_list.join("\n")
+    )))
+}
+
 /// `PEGTransformerFactory::TransformTopLevelStatement`: matches one
 /// `TopLevelStatement <- Statement? (';'+ / EndOfInput)` at the iterator's position and
 /// transforms its statement; `None` for a separator-only match.

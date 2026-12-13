@@ -58,6 +58,7 @@ impl PegTransformer {
             ExplainType::ExplainStandard
         };
         let mut format_is_set = false;
+        let mut sql_is_set = false;
         let mut explain_format = ExplainFormat::Default;
         if let Some(explain_options) = list.optional(2)? {
             let options: Vec<GenericCopyOption> = self.transform(explain_options)?;
@@ -67,12 +68,45 @@ impl PegTransformer {
                     if format_is_set {
                         return Err(Error::invalid_input("FORMAT can not be provided more than once"));
                     }
-                    explain_format = parse_explain_format(vector_element(&option.children, 0)?)?;
+                    if option.children.is_empty() {
+                        // No constant argument: FORMAT alone, or an expression; a bare DEFAULT
+                        // is the default format.
+                        let is_default = option
+                            .expression
+                            .as_ref()
+                            .is_some_and(|expr| expr.expression_type == ExpressionType::ValueDefault);
+                        if !is_default {
+                            return Err(Error::invalid_input(
+                                "FORMAT requires a single format name, e.g. FORMAT json",
+                            ));
+                        }
+                        explain_format = ExplainFormat::Default;
+                    } else {
+                        explain_format = parse_explain_format(vector_element(&option.children, 0)?)?;
+                    }
                     format_is_set = true;
+                } else if option_name == "sql" {
+                    if sql_is_set || !option.children.is_empty() || option.expression.is_some() {
+                        return Err(Error::invalid_input("SQL must be provided once without arguments"));
+                    }
+                    sql_is_set = true;
                 } else if option_name == "analyze" {
                     explain_type = ExplainType::ExplainAnalyze;
+                } else {
+                    return Err(Error::not_implemented(format!(
+                        "Unimplemented explain type: {option_name}"
+                    )));
                 }
             }
+        }
+        if sql_is_set {
+            if format_is_set || explain_type == ExplainType::ExplainAnalyze {
+                return Err(Error::invalid_input(
+                    "EXPLAIN (SQL) cannot be combined with ANALYZE or FORMAT",
+                ));
+            }
+            // `ExplainType::EXPLAIN_SQL` (EXPLAIN output as SQL text: milestone M6).
+            return Err(Error::not_implemented("EXPLAIN (SQL) is not supported yet"));
         }
         let statement: SqlStatement = self.transform_child(list, 3)?;
         Ok(SqlStatement::new(SqlStatementKind::Explain(ExplainStatement {

@@ -1,20 +1,21 @@
 //! DuckDB's SQL parser: SQL text in, parse trees ([`roastedduck_ast::SqlStatement`]) out.
 //!
-//! Parsing happens in two steps, exactly as in DuckDB:
+//! [`parse`] is DuckDB 2.0.1's `Parser::ParseQuery`: the PEG parser of [`peg`]
+//! (`src/parser/peg/`) tokenizes the query, matches one `TopLevelStatement` at a time with
+//! the compiled grammar and transforms each match into DuckDB's parse tree — statements,
+//! query nodes, table refs and parsed expressions. [`json::serialize_sql`] reproduces
+//! `json_serialize_sql` on top of it.
 //!
-//! 1. [`roastedduck_pg_parser`] runs the Postgres-derived grammar and produces a
-//!    `libpg_query`-style node tree;
-//! 2. the transformer turns that tree into DuckDB's parse tree — statements, query
-//!    nodes, table refs and parsed expressions — applying the same rewrites and raising
-//!    the same errors as `src/parser/transform/**` in DuckDB.
-//!
-//! [`parse`] is DuckDB's `Parser::ParseQuery`: it replaces Unicode spaces, wraps
-//! grammar errors as syntax errors, and splits the query text among the statements.
-//! [`json::serialize_sql`] reproduces `json_serialize_sql` on top of it.
+//! [`legacy`] is the 1.5 parser that DuckDB 2.0 ships as the `legacy_parser` extension
+//! (`SET enable_legacy_parser = true`): [`roastedduck_pg_parser`] runs the
+//! Postgres-derived grammar and the transformer of `transformer/` turns its node tree
+//! into the parse tree, as `src/parser/transform/**` of DuckDB 1.5 does.
 //!
 //! # Layout
 //!
-//! `transformer/` has one module per area of DuckDB's `transform/` directory:
+//! `peg/` ports `src/parser/peg/` (tokenizer, grammar, matcher, transformer).
+//! `transformer/` (the legacy transformer) has one module per area of DuckDB's
+//! `transform/` directory:
 //! `expression` (the dispatch and small expressions), `constant`, `star` (column refs
 //! and `*`), `operator`, `function` (calls and windows), `subquery`, `typename`,
 //! `select` (SELECT / set operations / VALUES / SHOW), `tableref`, `cte`, `pivot`,
@@ -81,10 +82,63 @@ pub use lists::{
     parse_column_list_bytes, parse_expression_list, parse_group_by_list, parse_order_list, parse_update_list,
     parse_values_list,
 };
-pub use roastedduck_pg_parser::keywords::{Keyword, KeywordCategory, keyword_list};
-pub use roastedduck_pg_parser::{
-    SimplifiedToken, SimplifiedTokenType, keyword_category, strip_unicode_spaces, tokenize, tokenize_bytes,
-};
+pub use peg::keyword_helper::KeywordCategory;
+pub use roastedduck_pg_parser::{SimplifiedToken, SimplifiedTokenType, strip_unicode_spaces};
+
+/// `Parser::IsKeyword` (`DuckDBKeywordHelper::GetKeywordCategory`): the first category of
+/// `text` as a keyword, if it is one.
+pub fn keyword_category(text: &str) -> Option<KeywordCategory> {
+    let grammar = peg::compiled_grammar::CompiledGrammar::default_grammar().ok()?;
+    match grammar.keyword_helper.keyword_category(text) {
+        KeywordCategory::None => None,
+        category => Some(category),
+    }
+}
+
+/// `Parser::KeywordList` (`DefaultKeywordMaps::ToList`): the reserved, unreserved,
+/// type-function and column-name keywords with their category names, as
+/// `duckdb_keywords()` lists them (a keyword of several categories is listed once per
+/// category).
+pub fn keyword_list() -> Vec<(String, &'static str)> {
+    peg::compiled_grammar::CompiledGrammar::default_grammar()
+        .map(|grammar| grammar.keyword_helper.keyword_list())
+        .unwrap_or_default()
+}
+
+/// `Parser::Tokenize`: the tokens of `query` as the PEG tokenizer's highlight mode
+/// (`HighlightTokenizerBehavior`) splits them, classified for highlighting; identifiers
+/// that are words of the grammar count as keywords.
+pub fn tokenize(query: &str) -> Vec<SimplifiedToken> {
+    use peg::tokenizer::TokenType;
+    let Ok(grammar) = peg::compiled_grammar::CompiledGrammar::default_grammar() else {
+        return Vec::new();
+    };
+    let Ok(tokens) = peg::tokenize_for_highlight(query) else {
+        return Vec::new();
+    };
+    tokens
+        .into_iter()
+        .map(|token| SimplifiedToken {
+            start: token.offset,
+            kind: match token.ty {
+                TokenType::Keyword => SimplifiedTokenType::Keyword,
+                TokenType::Identifier if grammar.keyword_helper.is_grammar_word(&token.text) => {
+                    SimplifiedTokenType::Keyword
+                }
+                TokenType::StringLiteral => SimplifiedTokenType::StringConstant,
+                TokenType::NumberLiteral => SimplifiedTokenType::NumericConstant,
+                TokenType::Operator | TokenType::Terminator => SimplifiedTokenType::Operator,
+                TokenType::Comment => SimplifiedTokenType::Comment,
+                _ => SimplifiedTokenType::Identifier,
+            },
+        })
+        .collect()
+}
+
+/// [`tokenize`] of query bytes; invalid UTF-8 is replaced before tokenizing.
+pub fn tokenize_bytes(query: &[u8]) -> Vec<SimplifiedToken> {
+    tokenize(&String::from_utf8_lossy(query))
+}
 
 /// The `error_subtype` DuckDB attaches to errors of the grammar (`ParserException::SyntaxError`).
 pub const SYNTAX_ERROR: &str = "SYNTAX_ERROR";
@@ -137,7 +191,7 @@ pub fn parse(query: &str) -> Result<Vec<SqlStatement>> {
 /// parser errors tagged with [`SYNTAX_ERROR`] and positioned in the query; errors of the
 /// transformer are whatever DuckDB raises there (parser, binder, not-implemented, ...).
 pub fn parse_with_options(query: &str, options: &ParserOptions) -> Result<Vec<SqlStatement>> {
-    legacy::parse_with_options(query, options)
+    parse_peg_bytes_with_options(query.as_bytes(), options)
 }
 
 /// Parses DuckDB SQL bytes, preserving native names and statement source bytes.
@@ -147,24 +201,26 @@ pub fn parse_bytes(query: &[u8]) -> Result<Vec<SqlStatement>> {
 
 /// Native SQL ingress with the same syntax and transformer options as the text API.
 pub fn parse_bytes_with_options(query: &[u8], options: &ParserOptions) -> Result<Vec<SqlStatement>> {
-    legacy::parse_bytes_with_options(query, options)
+    parse_peg_bytes_with_options(query, options)
 }
 
 /// `Parser::NormalizeSQLString`: rejects invalid UTF-8 (`Invalid UTF-8 in query (...)`)
 /// and replaces Unicode spaces outside quotes and comments with spaces of the same width.
 pub fn normalize_sql_string(query: &[u8]) -> Result<std::borrow::Cow<'_, str>> {
     let text = std::str::from_utf8(query).map_err(|error| {
-        let reason = if error.error_len().is_none() {
-            "byte sequence mismatch"
-        } else {
-            "invalid unicode"
+        // `Utf8Proc::Analyze`'s reason
+        let reason = match roastedduck_common::utf8::analyze(query) {
+            roastedduck_common::utf8::UnicodeType::Invalid(
+                roastedduck_common::utf8::UnicodeInvalidReason::InvalidUnicode,
+            ) => "invalid unicode",
+            _ => "byte sequence mismatch",
         };
         peg::syntax_error(format!("Invalid UTF-8 in query ({reason})"), error.valid_up_to(), None)
     })?;
     if text.is_ascii() {
         return Ok(std::borrow::Cow::Borrowed(text));
     }
-    Ok(match roastedduck_pg_parser::strip_unicode_spaces(text) {
+    Ok(match roastedduck_pg_parser::replace_unicode_spaces_keep_offsets(text) {
         Some(stripped) => std::borrow::Cow::Owned(stripped),
         None => std::borrow::Cow::Borrowed(text),
     })
@@ -201,7 +257,9 @@ pub mod legacy {
         parse_bytes_with_options(query, &ParserOptions::default())
     }
 
-    /// Native SQL ingress with the same syntax and transformer options as the text API.
+    /// Native SQL ingress with the same syntax and transformer options as the text API
+    /// (the extension's `LegacyParse`: a statement's text runs from its start to the start
+    /// of the next statement, the last one to the end of the query).
     pub fn parse_bytes_with_options(query: &[u8], options: &ParserOptions) -> Result<Vec<SqlStatement>> {
         if let Some(stripped) = roastedduck_pg_parser::strip_unicode_spaces_bytes(query) {
             return parse_bytes_with_options(&stripped, options);
@@ -215,6 +273,11 @@ pub mod legacy {
             return Ok(Vec::new());
         }
         let mut statements = transformer::Transformer::new(*options, query).transform_parse_tree(&raw)?;
+        for index in 1..statements.len() {
+            let next_start = statements[index].location;
+            let statement = &mut statements[index - 1];
+            statement.length = next_start.saturating_sub(statement.location);
+        }
         if let Some(last) = statements.last_mut() {
             last.length = (query.len() as u64).saturating_sub(last.location);
         }

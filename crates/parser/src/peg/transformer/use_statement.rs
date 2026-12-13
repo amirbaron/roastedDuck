@@ -1,57 +1,52 @@
 //! The transform functions of DuckDB's `transform_use.cpp`.
+//!
+//! The use targets are DuckDB's `QualifiedName`s, kept here as their rendering
+//! (`QualifiedName::ToString`: every part quoted as needed, joined by dots), which is all
+//! `USE` needs; a nested schema path (`USE db.schema.child`) renders whole and the binder
+//! reports it as an unknown schema.
 
-use roastedduck_ast::keyword::write_optionally_quoted_bytes;
+use roastedduck_ast::keyword::write_optionally_quoted;
 
 use super::prelude::*;
 
+/// `QualifiedName::ToString` of a path.
+fn path_to_string(path: &[String]) -> String {
+    path.iter()
+        .map(|part| write_optionally_quoted(part))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 impl PegTransformer {
-    /// `TransformUseStatement`: `USE UseTarget` is `SET schema = 'db[.schema]'`.
+    /// `TransformUseStatement`: `USE UseTarget` is `SET schema = 'target'`.
     pub(super) fn transform_use_statement(&mut self, parse_result: &ParseResult) -> Result<SqlStatement> {
-        let qn: QualifiedName = self.transform_child(parse_result.list()?, 1)?;
-        let value_str = if qn.schema.is_empty() {
-            write_optionally_quoted_bytes(&qn.name)
-        } else {
-            byte_format!(
-                "{}.{}",
-                write_optionally_quoted_bytes(&qn.schema),
-                write_optionally_quoted_bytes(&qn.name)
-            )
-        };
+        let target: String = self.transform_child(parse_result.list()?, 1)?;
         Ok(SqlStatement::new(SqlStatementKind::Set(SetStatement {
             name: "schema".to_owned().into(),
             scope: SetScope::Automatic,
-            value: Some(Box::new(ParsedExpression::constant(Value::try_varchar(
-                &value_str,
-            )?))),
+            value: Some(Box::new(ParsedExpression::constant(Value::try_varchar(target.as_bytes())?))),
         })))
     }
 
     /// `TransformSchemaNameAsUseTarget` / `TransformCatalogNameAsUseTarget`: `USE name`.
-    pub(super) fn transform_name_as_use_target(&mut self, parse_result: &ParseResult) -> Result<QualifiedName> {
-        Ok(QualifiedName {
-            name: super::names::name_text(parse_result.list()?.choice(0)?)?.into(),
-            ..QualifiedName::default()
-        })
+    pub(super) fn transform_name_as_use_target(&mut self, parse_result: &ParseResult) -> Result<String> {
+        let name = super::names::name_text(parse_result.list()?.choice(0)?)?;
+        Ok(path_to_string(&[name]))
     }
 
     /// `TransformUseTargetCatalogSchema`: `CatalogName '.' ReservedSchemaName ('.'
-    /// Identifier)*`; the database and schema are the schema and name.
+    /// Identifier)*`, the path `catalog.schema[.child...]`.
     pub(super) fn transform_use_target_catalog_schema(
         &mut self,
         parse_result: &ParseResult,
-    ) -> Result<QualifiedName> {
+    ) -> Result<String> {
         let list = parse_result.list()?;
-        let catalog = list.identifier(0)?.to_owned();
-        let schema = list.identifier(2)?.to_owned();
-        if list.has(3)? {
-            return Err(Error::parser(
-                "Expected \"USE database\" or \"USE database.schema\"",
-            ));
+        let mut path = vec![list.identifier(0)?.to_owned(), list.identifier(2)?.to_owned()];
+        if let Some(dot_identifiers) = list.optional(3)? {
+            for dot_identifier in dot_identifiers.repeat()? {
+                path.push(dot_identifier.list()?.identifier(1)?.to_owned());
+            }
         }
-        Ok(QualifiedName {
-            catalog: String::new().into(),
-            schema: catalog.into(),
-            name: schema.into(),
-        })
+        Ok(path_to_string(&path))
     }
 }

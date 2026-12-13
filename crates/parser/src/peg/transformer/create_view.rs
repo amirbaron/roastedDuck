@@ -35,6 +35,17 @@ pub(super) fn to_recursive_cte(
     let QueryNodeKind::SetOperation(mut owned_set_node) = kind else {
         return Err(Error::internal("Expected a set operation node"));
     };
+    for modifier in &modifiers {
+        match modifier {
+            ResultModifier::Limit(_) | ResultModifier::LimitPercent(_) => {
+                return Err(Error::parser("LIMIT or OFFSET in a recursive query is not allowed"));
+            }
+            ResultModifier::Order(_) => {
+                return Err(Error::parser("ORDER BY in a recursive query is not allowed"));
+            }
+            ResultModifier::Distinct(_) => {}
+        }
+    }
     let union_all = owned_set_node.setop_all;
     let (left, right) = if owned_set_node.children.len() == 2 {
         let right = owned_set_node.children.pop();

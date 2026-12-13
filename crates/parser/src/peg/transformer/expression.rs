@@ -1782,6 +1782,20 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let framing: String = self.transform_child(list, 0)?;
         let mut extent: Vec<WindowBoundaryExpression> = self.transform_child(list, 1)?;
+        let boundary = |index: usize| extent.get(index).map(|frame| frame.boundary);
+        if boundary(0) == Some(WindowBoundary::CurrentRowRange)
+            && boundary(1) == Some(WindowBoundary::ExprPrecedingRange)
+        {
+            return Err(Error::parser("Frame starting from current row cannot have preceding rows"));
+        }
+        if boundary(0) == Some(WindowBoundary::ExprFollowingRange)
+            && matches!(
+                boundary(1),
+                Some(WindowBoundary::CurrentRowRange | WindowBoundary::ExprPrecedingRange)
+            )
+        {
+            return Err(Error::parser("Frame starting from following row cannot have preceding rows"));
+        }
         for frame in &mut extent {
             use WindowBoundary as B;
             frame.boundary = if framing.eq_ignore_ascii_case("rows") {
@@ -1862,6 +1876,9 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<Vec<WindowBoundaryExpression>> {
         let start: WindowBoundaryExpression = self.transform_child(parse_result.list()?, 0)?;
+        if start.boundary == WindowBoundary::ExprFollowingRange {
+            return Err(Error::parser("Frame starting from following row cannot end with current row"));
+        }
         let end_current_row = WindowBoundaryExpression {
             boundary: WindowBoundary::Invalid,
             expr: None,
@@ -2252,8 +2269,9 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<ParsedExpression> {
         let values = parse_result.list()?.child(1)?.parens_content()?.list()?;
-        let string: ParsedExpression = self.transform_child(values, 2)?;
+        // Transformed in order, so `?` parameters are numbered left to right.
         let search: ParsedExpression = self.transform_child(values, 0)?;
+        let string: ParsedExpression = self.transform_child(values, 2)?;
         Ok(build::function("position", vec![string, search]))
     }
 

@@ -150,7 +150,8 @@ fn try_bind_lambda_or_json<B: ExpressionBinder + ?Sized>(
             .unwrap_or_default(),
         _ => String::new(),
     };
-    let invalid_syntax = setting == "DISABLE_SINGLE_ARROW" && syntax == Some(LambdaSyntaxType::SingleArrow);
+    // DuckDB 2.0 rejects the single arrow unless `lambda_syntax = 'ENABLE_SINGLE_ARROW'`.
+    let invalid_syntax = setting != "ENABLE_SINGLE_ARROW" && syntax == Some(LambdaSyntaxType::SingleArrow);
     let warn_deprecated_syntax = setting == "DEFAULT" && syntax == Some(LambdaSyntaxType::SingleArrow);
     // `DUCKDB_LOG_WARNING(context, msg)`.
     let warn_deprecated = || -> Result<()> {
@@ -180,20 +181,12 @@ fn try_bind_lambda_or_json<B: ExpressionBinder + ?Sized>(
     };
     let BindResult::Unbound(lambda_error) = result else {
         if invalid_syntax {
-            return Ok(BindResult::error(DEPRECATED_LAMBDA_ARROW));
+            return Err(Error::binder(DEPRECATED_LAMBDA_ARROW));
         }
         warn_deprecated()?;
         return Ok(result);
     };
     if keyword_syntax {
-        return Ok(BindResult::Unbound(lambda_error));
-    }
-    if lambda_error
-        .error
-        .raw_message()
-        .contains("Deprecated lambda arrow (->) detected.")
-    {
-        warn_deprecated()?;
         return Ok(BindResult::Unbound(lambda_error));
     }
     // Not a lambda: the arrow is the JSON operator, bound as an argument of the function.
@@ -209,11 +202,11 @@ fn try_bind_lambda_or_json<B: ExpressionBinder + ?Sized>(
     })
 }
 
-/// The error for the single arrow under `lambda_syntax = 'DISABLE_SINGLE_ARROW'`.
+/// The error for the single arrow unless `lambda_syntax = 'ENABLE_SINGLE_ARROW'`.
 const DEPRECATED_LAMBDA_ARROW: &str = "Deprecated lambda arrow (->) detected. Please transition to the new lambda \
      syntax, i.e.., lambda x, i: x + i, before DuckDB's next release.\nUse SET \
      lambda_syntax='ENABLE_SINGLE_ARROW' to revert to the deprecated behavior.\nFor more information, see \
-     https://duckdb.org/docs/stable/sql/functions/lambda.html.";
+     https://duckdb.org/docs/current/sql/functions/lambda.html.";
 
 /// DuckDB's `LambdaExpression::InvalidParametersErrorMessage`.
 const INVALID_LAMBDA_PARAMETERS: &str =

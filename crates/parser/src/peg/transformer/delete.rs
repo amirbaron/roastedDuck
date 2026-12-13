@@ -61,7 +61,24 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<SqlStatement> {
-        let BaseTable(table) = self.transform_child(parse_result.list()?, 2)?;
+        let list = parse_result.list()?;
+        let BaseTable(table) = self.transform_child(list, 2)?;
+        // TruncateOptions <- TruncateDropBehavior / TruncateAliasOptions (TargetAlias
+        // TruncateDropBehavior?)
+        if let Some(options) = list.optional(3)? {
+            let choice = options.list()?.choice(0)?;
+            let drop_behavior = if choice.name == "TruncateDropBehavior" {
+                Some(choice)
+            } else {
+                choice.list()?.optional(1)?
+            };
+            if let Some(drop_behavior) = drop_behavior {
+                let cascade: bool = self.transform_child(drop_behavior.list()?, 0)?;
+                if cascade {
+                    return Err(Error::not_implemented("TRUNCATE ... CASCADE is not implemented"));
+                }
+            }
+        }
         Ok(SqlStatement::new(SqlStatementKind::Delete(Box::new(
             DeleteStatement {
                 table: Box::new(table),

@@ -73,11 +73,9 @@ impl PegTransformer {
         }
         info.options = options.into_ordered().into_iter().collect();
         if info.name.is_empty() {
-            // DuckDB dereferences the type expression here, even when there is none.
-            let secret_type = info
-                .secret_type
-                .as_deref()
-                .ok_or_else(|| Error::internal("CREATE SECRET without a name or a TYPE"))?;
+            let secret_type = info.secret_type.as_deref().ok_or_else(|| {
+                Error::parser("Failed to create secret - secret must have a type defined")
+            })?;
             let value = constant_expression_value(secret_type)?;
             if value.is_null() {
                 return Err(Error::invalid_input(

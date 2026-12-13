@@ -1825,18 +1825,9 @@ const KEYWORD_COLUMNS: Columns = &[("keyword_name", varchar), ("keyword_category
 
 /// `duckdb_keywords()` (`DuckDBKeywordsFunction`): the grammar's keywords.
 fn keyword_rows(_: &ClientContext) -> Result<Vec<Vec<Value>>> {
-    use roastedduck_parser::KeywordCategory;
     roastedduck_parser::keyword_list()
         .iter()
-        .map(|keyword| {
-            let category = match keyword.category {
-                KeywordCategory::Reserved => "reserved",
-                KeywordCategory::Unreserved => "unreserved",
-                KeywordCategory::TypeFunc => "type_function",
-                KeywordCategory::ColName => "column_name",
-            };
-            Ok(vec![text(keyword.name)?, text(category)?])
-        })
+        .map(|(name, category)| Ok(vec![text(name.as_str())?, text(*category)?]))
         .collect::<Result<_>>()
 }
 

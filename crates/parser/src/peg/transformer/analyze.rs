@@ -26,6 +26,9 @@ impl PegTransformer {
             vacuum: false,
             analyze: true,
         };
+        if list.has(1)? {
+            return Err(Error::not_implemented("ANALYZE VERBOSE is not implemented yet"));
+        }
         let target = self.transform_optional(list, 2)?;
         Ok(vacuum_statement(vacuum_options, target))
     }

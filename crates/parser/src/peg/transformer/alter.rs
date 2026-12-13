@@ -7,7 +7,32 @@
 
 use crate::hash_order::CiHashMap;
 
+use super::common::{simple_type_expression, type_expression_of, unbound_type};
 use super::create_table::{base_table_ref, column_definition, on_entry_not_found};
+
+/// `PEGTransformerFactory::ApplyColumnCollation`: a `VARCHAR` type with the collation as
+/// its parameter.
+fn apply_column_collation(ty: Option<&LogicalType>, collation: ParsedExpression) -> Result<LogicalType> {
+    let Some(ty) = ty else {
+        return Err(Error::parser("Specify the VARCHAR type to set a collation"));
+    };
+    if ty.id() != LogicalTypeId::Unbound {
+        return Err(Error::internal("Expected only unbound types here"));
+    }
+    let expr = type_expression_of(ty)?;
+    let ParsedExpressionKind::Type(type_expr) = &expr.kind else {
+        return Err(Error::internal("Expected a type expression"));
+    };
+    let type_name = type_expr.type_name.to_ascii_lowercase();
+    let is_varchar = matches!(
+        type_name.as_ref(),
+        b"varchar" | b"string" | b"text" | b"char" | b"bpchar" | b"nvarchar"
+    );
+    if !is_varchar {
+        return Err(Error::parser("Only VARCHAR columns can have collations!"));
+    }
+    unbound_type(simple_type_expression("VARCHAR", vec![collation]))
+}
 use super::prelude::*;
 
 /// `DEFAULT_SCHEMA`.
@@ -344,6 +369,10 @@ impl PegTransformer {
         if let Some(default_value) = new_column.default_value {
             column.expression = Some(Box::new(default_value));
         }
+        column.compression_type = new_column.compression_type;
+        if !parent_path.is_empty() && new_column.compression_type != CompressionType::CompressionAuto {
+            return Err(Error::not_implemented("Adding compression to nested fields is not supported"));
+        }
         if parent_path.is_empty() {
             return Ok(alter_table_info(AlterTableInfo::AddColumn(Box::new(
                 AddColumnInfo {
@@ -361,8 +390,10 @@ impl PegTransformer {
         ))))
     }
 
-    /// `TransformAddColumnEntry`: `name [type] [DEFAULT expr]`; generated columns and
-    /// other constraints are not supported.
+    /// `TransformAddColumnEntry`: `name [type] [constraints]`. A default value, compression
+    /// and collation are kept; `NOT NULL` / `UNIQUE` on the new column (2.0 adds them with
+    /// the column) are not supported by roastedDuck's `AddColumnInfo` yet; the other
+    /// constraints are rejected as in DuckDB.
     pub(super) fn transform_add_column_entry(
         &mut self,
         parse_result: &ParseResult,
@@ -372,27 +403,76 @@ impl PegTransformer {
             ty: LogicalType::INVALID,
             column_path: self.transform_child(list, 0)?,
             default_value: None,
+            compression_type: CompressionType::CompressionAuto,
         };
-        if let Some(ty) = self.transform_optional(list, 1)? {
-            new_column.ty = ty;
+        let ty: Option<LogicalType> = self.transform_optional(list, 1)?;
+        let has_generated = list.has(2)?;
+        if ty.is_none() && !has_generated {
+            return Err(Error::parser("Column definition requires a type or generated expression"));
         }
-        if list.has(2)? {
+        if has_generated {
             return Err(Error::parser(
                 "Adding generated columns after table creation is not supported yet",
             ));
+        }
+        if let Some(ty) = &ty {
+            new_column.ty = ty.clone();
         }
         let Some(constraints_repeat) = list.optional(3)? else {
             return Ok(new_column);
         };
         for constraint_entry in constraints_repeat.repeat()? {
-            let constraint = constraint_entry.list()?.choice(0)?;
-            if constraint.name == "DefaultValue" {
-                if new_column.default_value.is_some() {
-                    return Err(Error::parser("Cannot define a default value twice"));
-                }
-                new_column.default_value = Some(self.transform(constraint)?);
+            // ColumnConstraint <- NameableColumnConstraint / ColumnCollation
+            let alternative = constraint_entry.list()?.choice(0)?;
+            let constraint = if alternative.name == "NameableColumnConstraint" {
+                alternative.list()?.child(1)?.list()?.choice(0)?
             } else {
-                return Err(Error::parser("Adding columns with constraints not yet supported"));
+                alternative
+            };
+            match constraint.name {
+                "DefaultValue" => {
+                    if new_column.default_value.is_some() {
+                        return Err(Error::parser("Cannot define a default value twice"));
+                    }
+                    new_column.default_value = Some(self.transform(constraint)?);
+                }
+                "NotNullConstraint" => {
+                    let (_, constraint_type): (bool, ConstraintType) = self.transform(constraint)?;
+                    if constraint_type == ConstraintType::NotNull {
+                        return Err(Error::not_implemented(
+                            "Adding columns with NOT NULL constraints is not supported yet",
+                        ));
+                    }
+                }
+                "UniqueConstraint" => {
+                    return Err(Error::not_implemented(
+                        "Adding columns with UNIQUE constraints is not supported yet",
+                    ));
+                }
+                "PrimaryKeyConstraint" => {
+                    return Err(Error::parser(
+                        "Adding columns with PRIMARY KEY constraints is not supported yet",
+                    ));
+                }
+                "CheckConstraint" => {
+                    return Err(Error::parser("Adding columns with CHECK constraints is not supported yet"));
+                }
+                "ForeignKeyConstraint" => {
+                    return Err(Error::parser(
+                        "Adding columns with FOREIGN KEY constraints is not supported yet",
+                    ));
+                }
+                "ColumnCompression" => {
+                    new_column.compression_type = self.transform(constraint)?;
+                    if new_column.compression_type == CompressionType::CompressionAuto {
+                        return Err(Error::parser("Unrecognized option for column compression"));
+                    }
+                }
+                "ColumnCollation" => {
+                    let collation: ParsedExpression = self.transform(constraint)?;
+                    new_column.ty = apply_column_collation(ty.as_ref(), collation)?;
+                }
+                _ => {}
             }
         }
         Ok(new_column)

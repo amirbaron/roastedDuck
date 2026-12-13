@@ -104,10 +104,12 @@ fn escape_string_expression(text: &str) -> Result<ParsedExpression> {
     match std::str::from_utf8(&escaped) {
         Ok(text) => Ok(ParsedExpression::constant(Value::varchar(text))),
         Err(error) => {
-            let reason = if error.error_len().is_none() {
-                "byte mismatch"
-            } else {
-                "invalid unicode codepoint"
+            // `Utf8Proc::Analyze`'s reason
+            let reason = match roastedduck_common::utf8::analyze(&escaped) {
+                roastedduck_common::utf8::UnicodeType::Invalid(
+                    roastedduck_common::utf8::UnicodeInvalidReason::InvalidUnicode,
+                ) => "invalid unicode codepoint",
+                _ => "byte mismatch",
             };
             Err(Error::parser(format!(
                 "Invalid UTF-8 in escape string literal at byte offset {}: {reason}",

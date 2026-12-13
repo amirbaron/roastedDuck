@@ -64,12 +64,23 @@ impl PegTransformer {
         let mut info = pragma_info(list.identifier(0)?.to_owned());
         if let Some(parameters) = list.optional(1)? {
             let parameters: Vec<ParsedExpression> = self.transform(parameters)?;
-            info.parameters.extend(
-                parameters
-                    .into_iter()
-                    .map(pragma_parameter)
-                    .collect::<Result<Vec<_>>>()?,
-            );
+            let mut named_parameters: crate::hash_order::CiHashMap<ParsedExpression, ByteString> =
+                crate::hash_order::CiHashMap::new_with_keys();
+            for parameter in parameters {
+                // `name = value` is a named parameter
+                if parameter.expression_type == ExpressionType::CompareEqual
+                    && let ParsedExpressionKind::Comparison(comparison) = parameter.kind
+                {
+                    let ParsedExpressionKind::ColumnRef(column_ref) = &comparison.left.kind else {
+                        return Err(Error::parser("Named parameter requires a column reference on the LHS"));
+                    };
+                    let name = column_ref.column_names.last().cloned().unwrap_or_default();
+                    named_parameters.insert(name, *comparison.right);
+                    continue;
+                }
+                info.parameters.push(pragma_parameter(parameter)?);
+            }
+            info.named_parameters = named_parameters.into_ordered().into_iter().collect();
         }
         Ok(SqlStatement::new(SqlStatementKind::Pragma(Box::new(info))))
     }

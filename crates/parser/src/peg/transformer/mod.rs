@@ -62,6 +62,7 @@ mod prepare;
 mod select;
 mod set;
 mod transaction;
+mod unsupported;
 mod update;
 mod use_statement;
 mod vacuum;

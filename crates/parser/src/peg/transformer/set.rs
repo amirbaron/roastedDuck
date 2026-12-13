@@ -128,6 +128,12 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let index = if parse_result.name == "ZoneIntervalWithPrecision" { 2 } else { 1 };
         let string_literal: String = self.transform_child(list, index)?;
+        if parse_result.name == "ZoneIntervalWithInterval"
+            && let Some(interval) = list.optional(2)?
+        {
+            // the unit is checked (e.g. `HOUR TO MINUTE` is not supported), then ignored
+            let _: DatePartSpecifier = self.transform(interval)?;
+        }
         Ok(build::cast(
             LogicalType::INTERVAL,
             build::varchar_constant(&string_literal),

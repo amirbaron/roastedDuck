@@ -250,6 +250,9 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<SelectStatement> {
         let list = parse_result.list()?;
+        if !list.has(2)? && !list.has(3)? && !list.has(4)? {
+            return Err(Error::parser("PIVOT requires an ON, USING or GROUP BY clause"));
+        }
 
         let current_param_count = self.param_count();
         let source: TableRef = self.transform_child(list, 1)?;
@@ -359,7 +362,7 @@ impl PegTransformer {
             let unpivot_list_size = name_and_values.column.unpivot_names.len();
             if unpivot_list_size != 1 {
                 return Err(Error::not_implemented(format!(
-                    "Only expectd a single value after NAME, got {unpivot_list_size} instead."
+                    "Only expected a single value after NAME, got {unpivot_list_size} instead."
                 )));
             }
             let mut col = name_and_values.column;

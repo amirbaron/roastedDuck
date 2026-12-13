@@ -68,6 +68,8 @@ impl PegTransformer {
             }
             if option_name.eq_ignore_ascii_case("analyze") {
                 options.analyze = true;
+            } else {
+                return Err(Error::parser(format!("unrecognized VACUUM option \"{option_name}\"")));
             }
         }
         Ok(options)

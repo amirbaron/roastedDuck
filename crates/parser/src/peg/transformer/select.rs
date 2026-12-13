@@ -1452,9 +1452,7 @@ impl PegTransformer {
         let mut subquery = build::subquery_ref(values);
         if let Some(alias) = alias_colon {
             if list.has(2)? {
-                return Err(Error::parser(byte_format!(
-                    "Table reference {subquery} cannot have two aliases"
-                )));
+                return Err(Error::parser("Table reference cannot have two aliases"));
             }
             subquery.alias = alias.into();
         }
@@ -1472,10 +1470,21 @@ impl PegTransformer {
             .into_iter()
             .map(|row| self.transform(row))
             .collect::<Result<Vec<Vec<ParsedExpression>>>>()?;
-        if let Some(first) = values.first()
-            && values.iter().any(|row| row.len() != first.len())
-        {
-            return Err(Error::parser("VALUES lists must all be the same length"));
+        if let Some(first) = values.first() {
+            let expected_size = first.len();
+            let entries = |count: usize| if count == 1 { "entry" } else { "entries" };
+            for row in values.iter().skip(1) {
+                if row.len() != expected_size {
+                    return Err(Error::parser(format!(
+                        "VALUES lists must all be the same length, expected {expected_size} {} but found a list \
+                         with {} {}",
+                        entries(expected_size),
+                        row.len(),
+                        entries(row.len())
+                    ))
+                    .with_position(row.first().and_then(|expr| expr.query_location)));
+                }
+            }
         }
         let mut values_ref = build::table_ref(TableRefKind::ExpressionList(Box::new(ExpressionListRef {
             expected_names: Vec::new(),
@@ -1896,19 +1905,6 @@ impl PegTransformer {
         for entry in list.child(2)?.list_elements()? {
             let (name, mut info): (ByteString, CommonTableExpressionInfo) = self.transform(entry)?;
             if is_recursive {
-                for modifier in &info.query.node.modifiers {
-                    match modifier {
-                        ResultModifier::Limit(_) | ResultModifier::LimitPercent(_) => {
-                            return Err(Error::parser(
-                                "LIMIT or OFFSET in a recursive query is not allowed",
-                            ));
-                        }
-                        ResultModifier::Order(_) => {
-                            return Err(Error::parser("ORDER BY in a recursive query is not allowed"));
-                        }
-                        ResultModifier::Distinct(_) => {}
-                    }
-                }
                 let node = std::mem::replace(&mut info.query.node, Box::new(new_select_node()));
                 info.query.node = Box::new(to_recursive_cte(*node, &name, &info.aliases, &info.key_targets)?);
             }
@@ -2166,6 +2162,15 @@ impl PegTransformer {
             return Err(Error::internal("Expected a constant sample seed"));
         };
         let seed = constant.value.default_cast_as(&LogicalType::UBIGINT)?;
+        if let Some(seed) = seed.as_u64()
+            && seed > i64::MAX as u64
+        {
+            // larger seeds are seen as "no seed" and give a different sample every time
+            return Err(Error::parser(format!(
+                "REPEATABLE seed {seed} is out of range, the maximum is {}",
+                i64::MAX
+            )));
+        }
         Ok(seed.as_u64())
     }
 }

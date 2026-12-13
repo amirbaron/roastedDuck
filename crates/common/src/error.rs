@@ -445,8 +445,21 @@ impl Error {
         if !query.is_empty()
             && let Some(position) = self.position()
         {
+            // The `location` (`[start,length]`) carries the length the carets underline.
+            let length = self
+                .extra_info
+                .get("location")
+                .and_then(|location| {
+                    let location = std::str::from_utf8(location).ok()?;
+                    let (_, length) = location.split_once(',')?;
+                    length.trim_end_matches(']').parse::<usize>().ok()
+                })
+                .unwrap_or(0);
+            if self.extra_info.get("location").is_some() {
+                self.extra_info.set("location", None);
+            }
             let mut message = self.message.to_vec();
-            message.extend_from_slice(crate::query_context::format_bytes(query, b"", position).as_bytes());
+            message.extend_from_slice(crate::query_context::format_bytes(query, b"", position, length).as_bytes());
             self.message = message.into();
             self.extra_info.set("position", None);
         }

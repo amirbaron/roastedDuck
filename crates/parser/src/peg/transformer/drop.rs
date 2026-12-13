@@ -36,6 +36,9 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let mut drop_entry: DropInfo = self.transform_child(list, 1)?;
         if let Some(cascade) = self.transform_optional(list, 2)? {
+            if drop_entry.catalog_type == CatalogType::SecretEntry {
+                return Err(Error::parser("CASCADE and RESTRICT are not supported for DROP SECRET"));
+            }
             drop_entry.cascade = cascade;
         }
         Ok(SqlStatement::new(SqlStatementKind::Drop(Box::new(drop_entry))))
@@ -61,9 +64,14 @@ impl PegTransformer {
         Ok(info)
     }
 
-    /// `TransformTableOrView`.
+    /// `TransformTableOrView`; `MATERIALIZED VIEW` (`TransformMaterializedViewEntry`) is not
+    /// supported.
     pub(super) fn transform_table_or_view(&mut self, parse_result: &ParseResult) -> Result<CatalogType> {
-        Self::transform_enum(parse_result.list()?.choice(0)?)
+        let choice = parse_result.list()?.choice(0)?;
+        if choice.name == "MaterializedViewEntry" {
+            return Err(Error::not_implemented("Cannot drop MATERIALIZED VIEW yet"));
+        }
+        Self::transform_enum(choice)
     }
 
     /// `TransformDropTableFunction`: `MACRO TABLE [IF EXISTS] name`.
@@ -175,16 +183,9 @@ impl PegTransformer {
         Ok(info)
     }
 
-    /// `TransformDropCollation`: `COLLATION [IF EXISTS] name`. DuckDB drops it as a
-    /// sequence entry.
-    pub(super) fn transform_drop_collation(&mut self, parse_result: &ParseResult) -> Result<DropInfo> {
-        let list = parse_result.list()?;
-        let if_exists = list.has(1)?;
-        let collation = single_entry(list.child(2)?)?.identifier()?;
-        let mut info = drop_info(CatalogType::SequenceEntry);
-        info.name = collation.into();
-        info.if_not_found = on_entry_not_found(if_exists);
-        Ok(info)
+    /// `TransformDropCollation`: `COLLATION [IF EXISTS] name` is not supported.
+    pub(super) fn transform_drop_collation(&mut self, _parse_result: &ParseResult) -> Result<DropInfo> {
+        Err(Error::not_implemented("Cannot drop collation yet"))
     }
 
     /// `TransformDropType`: `TYPE [IF EXISTS] name`.
@@ -226,6 +227,11 @@ impl PegTransformer {
         info.if_not_found = on_entry_not_found(if_exists);
         info.name = self.transform_child(list, 3)?;
         if let Some(secret_storage) = self.transform_optional(list, 4)? {
+            if extra_drop_info.persist_mode == SecretPersistType::Temporary {
+                return Err(Error::parser(
+                    "Can not combine TEMPORARY with specifying a storage for drop secret",
+                ));
+            }
             extra_drop_info.secret_storage = secret_storage;
         }
         info.extra_drop_info = Some(Box::new(ExtraDropInfo::Secret(extra_drop_info)));

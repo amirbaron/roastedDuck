@@ -357,6 +357,9 @@ impl PegTransformer {
                         LogicalType::TIMESTAMP
                     });
                 };
+                if with_timezone {
+                    return Err(Error::parser("TIMESTAMP WITH TIME ZONE does not take a precision"));
+                }
                 if modifiers.len() > 1 {
                     return Err(Error::parser("TIMESTAMP only supports a single modifier"));
                 }
@@ -364,6 +367,12 @@ impl PegTransformer {
                     precision,
                     "Expected a constant expression for timestamp precision",
                 )?;
+                if precision.is_null() {
+                    return Err(Error::parser("TIMESTAMP precision cannot be NULL"));
+                }
+                if !precision.logical_type().is_integral() {
+                    return Err(Error::parser("TIMESTAMP precision must be an integral type"));
+                }
                 let precision = bigint_value(&precision)?;
                 if precision > 10 {
                     return Err(Error::parser(
@@ -469,6 +478,16 @@ impl PegTransformer {
             }
         }
         Ok(simple_type_expression("MAP", children))
+    }
+
+    /// `TransformTupleType`: `TUPLE(type, ...)`.
+    pub(super) fn transform_tuple_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        let mut children = Vec::new();
+        for nested in parse_result.list()?.child(1)?.parens_content()?.list_elements()? {
+            let ty: LogicalType = self.transform(nested)?;
+            children.push(type_expression_of(&ty)?);
+        }
+        Ok(simple_type_expression("TUPLE", children))
     }
 
     /// `TransformRowType`: `STRUCT(name type, ...)` / `ROW(...)`.

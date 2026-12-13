@@ -37,15 +37,29 @@ impl PegTransformer {
         if let Some(parens) = list.optional(4)? {
             let option_list: Vec<GenericCopyOption> = self.transform(parens)?;
             let mut option_result = CiHashMap::new();
+            let mut parsed_options = CiHashMap::new();
             for option in option_list {
                 if option.name == "format" {
+                    if option.expression.is_some() {
+                        return Err(Error::parser(
+                            "Unsupported parameter type for FORMAT: expected e.g. FORMAT 'csv', 'parquet'",
+                        ));
+                    }
+                    if option.children.is_empty() {
+                        return Err(Error::parser(
+                            "FORMAT requires a parameter, e.g. FORMAT 'csv' or FORMAT 'parquet'",
+                        ));
+                    }
                     info.format = vector_element(&option.children, 0)?.to_varchar_bytes()?;
                     info.is_format_auto_detected = false;
+                } else if let Some(expression) = option.expression {
+                    parsed_options.set(option.name, Some(expression));
                 } else {
-                    option_result.set(option.name.to_ascii_uppercase(), option.children);
+                    option_result.set(option.name, option.children);
                 }
             }
             info.options = option_result.into_ordered().into_iter().collect();
+            info.parsed_options = parsed_options.into_ordered().into_iter().collect();
         }
 
         let mut database = String::new();
