@@ -210,6 +210,9 @@ impl DataTable {
             io.buffer_manager().clone(),
             io.block_manager().block_size(),
         )?;
+        // New nodes use the layout of the database's storage version; an ART read from
+        // the file keeps the layout of its buffers (`GetNode256LeafSegmentSize`).
+        art.use_layout_of(io.storage_version())?;
         // A new ART has the storage version of its database, one read from the file the
         // version it was stored with (`ART::ART`).
         art.set_storage_version(

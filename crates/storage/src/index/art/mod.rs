@@ -88,6 +88,12 @@ pub(crate) enum ConflictType {
 /// The storage version from which GEOMETRY keys use their new representation.
 const GEOMETRY_KEY_STORAGE_VERSION: u64 = roastedduck_serde::StorageVersion::V1_5_0.raw();
 
+/// `sizeof(Node256Leaf)`: the count and a mask of 256 bits (storage version v2.0.0).
+pub(crate) const NODE256_LEAF_COMPACT_SIZE: usize = 40;
+/// The persisted layout of older versions, with a mask of 2048 bits
+/// (`LegacyNode256Leaf`).
+pub(crate) const NODE256_LEAF_LEGACY_SIZE: usize = 264;
+
 /// An adaptive radix tree index.
 #[derive(Debug)]
 pub struct Art {
@@ -106,6 +112,9 @@ pub struct Art {
     /// Unloaded buffers already use the deprecated layout; only resident nodes
     /// can require conversion before writing that same layout again.
     persisted_deprecated_layout: bool,
+    /// The segment size of `Node256Leaf` nodes (`GetNode256LeafSegmentSize`): the compact
+    /// layout of storage version v2.0.0, or the legacy one with its oversized mask.
+    node256_leaf_size: usize,
 }
 
 impl Art {
@@ -141,9 +150,40 @@ impl Art {
             block_size,
             buffer_loader: None,
             persisted_deprecated_layout: false,
+            node256_leaf_size: NODE256_LEAF_LEGACY_SIZE,
         };
         art.init_allocators()?;
         Ok(art)
+    }
+
+    /// Chooses the `Node256Leaf` layout of a new index of a database with storage version
+    /// `storage_version` (`GetNode256LeafSegmentSize` without persisted allocators): the
+    /// compact one from v2.0.0 on, which older readers do not know.
+    pub fn use_layout_of(&mut self, storage_version: roastedduck_serde::StorageVersion) -> Result<()> {
+        let size = if storage_version >= roastedduck_serde::StorageVersion::V2_0_0 {
+            NODE256_LEAF_COMPACT_SIZE
+        } else {
+            NODE256_LEAF_LEGACY_SIZE
+        };
+        if size != self.node256_leaf_size {
+            if self.tree.has_metadata() {
+                return Err(Error::internal("changing the node layout of a non-empty index"));
+            }
+            self.node256_leaf_size = size;
+            self.init_allocators()?;
+        }
+        Ok(())
+    }
+
+    /// The `Node256Leaf` segment size of persisted allocators (`GetNode256LeafSegmentSize`).
+    pub(crate) fn persisted_node256_leaf_size(segment_size: u64) -> Result<usize> {
+        match usize::try_from(segment_size) {
+            Ok(size @ (NODE256_LEAF_COMPACT_SIZE | NODE256_LEAF_LEGACY_SIZE)) => Ok(size),
+            _ => Err(Error::serialization(format!(
+                "Invalid Node256Leaf segment size {segment_size} (expected {NODE256_LEAF_COMPACT_SIZE} or \
+                 {NODE256_LEAF_LEGACY_SIZE})"
+            ))),
+        }
     }
 
     /// An empty index with this one's definition, layout included (a copy after
@@ -163,6 +203,7 @@ impl Art {
             block_size: self.block_size,
             buffer_loader: self.buffer_loader.clone(),
             persisted_deprecated_layout: false,
+            node256_leaf_size: self.node256_leaf_size,
         };
         art.init_allocators()?;
         Ok(art)
@@ -193,7 +234,7 @@ impl Art {
             NType::Node256.segment_size(),
             NType::Node7Leaf.segment_size(),
             NType::Node15Leaf.segment_size(),
-            NType::Node256Leaf.segment_size(),
+            self.node256_leaf_size,
         ];
         for size in sizes {
             let mut allocator = FixedSizeAllocator::new(size, self.block_size, self.buffer_manager.clone())?;
@@ -223,6 +264,8 @@ impl Art {
             self.block_size,
         )?;
         art.storage_version = self.storage_version;
+        art.node256_leaf_size = self.node256_leaf_size;
+        art.init_allocators()?;
         if let Some(loader) = &self.buffer_loader {
             art.set_buffer_loader(Arc::clone(loader));
         }

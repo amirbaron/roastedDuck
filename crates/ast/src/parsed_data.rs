@@ -290,6 +290,12 @@ impl DeserializeObject for CreateViewInfo {
         let list: Vec<Value> = deserializer.read_property_with_default(205, "column_comments")?;
         let mut column_comments: OrderedMap<roastedduck_common::ByteString, Value> =
             deserializer.read_property_with_default(206, "column_comments_map")?;
+        // `security_type` (v2.0.0; `ViewSecurityType::REGULAR_VIEW` unless written).
+        // TODO(M3): secure views (`CREATE SECURE VIEW`); a regular view reads as 0.
+        let security_type: u8 = deserializer.read_property_with_default(207, "security_type")?;
+        if security_type != 0 {
+            return Err(Error::not_implemented("reading a secure view"));
+        }
         if !list.is_empty() {
             if !column_comments.is_empty() {
                 return Err(Error::serialization(

@@ -85,6 +85,8 @@ impl NType {
             Self::Node256 => 2056,
             Self::Node7Leaf => 8,
             Self::Node15Leaf => 16,
+            // The legacy layout; new indexes of v2.0.0 databases use 40 bytes
+            // (`Art::use_layout_of`).
             Self::Node256Leaf => 264,
             Self::Prefix | Self::LeafInlined => 0,
         }
