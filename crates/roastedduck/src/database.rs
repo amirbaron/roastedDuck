@@ -2636,30 +2636,17 @@ impl Database {
 
     /// The version of the library (`DuckDB::LibraryVersion`).
     pub fn library_version() -> &'static str {
-        roastedduck_storage::storage_info::LIBRARY_VERSION
+        roastedduck_common::LIBRARY_VERSION
     }
 
     /// The commit the library was built from (`DuckDB::SourceID`).
     pub fn source_id() -> &'static str {
-        roastedduck_storage::storage_info::SOURCE_ID
+        roastedduck_common::SOURCE_ID
     }
 
     /// The codename of the library's release (`DuckDB::ReleaseCodename`).
     pub fn release_codename() -> &'static str {
-        let version = Self::library_version();
-        if version.contains("-dev") {
-            "Development Version"
-        } else if version.starts_with("v1.2.") {
-            "Histrionicus"
-        } else if version.starts_with("v1.3.") {
-            "Ossivalis"
-        } else if version.starts_with("v1.4.") {
-            "Andium"
-        } else if version.starts_with("v1.5.") {
-            "Variegata"
-        } else {
-            "Unknown Version"
-        }
+        roastedduck_common::release_codename()
     }
 
     /// Records an extension the client linked and loaded itself, such as the shell's

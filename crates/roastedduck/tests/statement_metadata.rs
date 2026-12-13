@@ -63,7 +63,7 @@ fn owned_pragma_statement_uses_native_preprocessor() -> Result<()> {
     assert_eq!(processed.len(), 1);
     assert_eq!(processed[0].statement_type(), StatementType::SelectStatement);
     let result = connection.execute_statements(processed)?;
-    assert_eq!(result.value(0, 0).as_str(), Some("v1.5.6"));
+    assert_eq!(result.value(0, 0).as_str(), Some("v2.0.1"));
     Ok(())
 }
 #[test]

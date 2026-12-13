@@ -48,8 +48,7 @@ pub const ENCRYPTED_DATABASE_FLAG: u64 = 1;
 pub const CANARY: &[u8; CANARY_BYTE_SIZE] = b"DUCKKEY\0";
 
 /// The library version and source id written into new files.
-pub const LIBRARY_VERSION: &str = "v1.5.6";
-pub const SOURCE_ID: &str = "982c372";
+pub use roastedduck_common::{LIBRARY_VERSION, SOURCE_ID};
 
 /// The serialization version new files use (`SerializationCompatibility::Default`).
 pub const DEFAULT_SERIALIZATION_VERSION: u64 = 1;

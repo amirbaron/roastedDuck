@@ -136,7 +136,7 @@ pub fn version_functions() -> ScalarFunctionSet {
             "version",
             Vec::new(),
             LogicalType::VARCHAR,
-            |_, _, result| constant(result, &Value::varchar("v1.5.6")),
+            |_, _, result| constant(result, &Value::varchar(roastedduck_common::LIBRARY_VERSION)),
         )],
     )
 }

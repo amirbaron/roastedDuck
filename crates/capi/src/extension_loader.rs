@@ -53,8 +53,31 @@ fn semver(version: &[u8]) -> Option<(u64, u64, u64)> {
         parts[2].parse().ok()?,
     ))
 }
+/// The C API v1 version extensions may be built against at most
+/// (`DUCKDB_EXTENSION_API_VERSION_MAJOR/MINOR/PATCH`; 2.0 keeps v1 at `v1.5.6`).
+const CAPI_V1_VERSION: (u64, u64, u64) = (1, 5, 6);
+/// `DUCKDB_EXTENSION_API_V2_VERSION_MAJOR/MINOR/PATCH`.
+const CAPI_V2_VERSION: (u64, u64, u64) = (2, 0, 0);
+/// The version CPP and `C_STRUCT_UNSTABLE` extensions must be built for exactly
+/// (`ExtensionHelper::GetVersionDirectoryName`).
+const ENGINE_VERSION: &str = roastedduck_common::LIBRARY_VERSION;
+
+/// `VersioningUtils::IsSupportedCAPIVersion`.
+fn supported_capi_version(major: u64, minor: u64, patch: u64) -> bool {
+    let (max_minor, max_patch) = if major == CAPI_V1_VERSION.0 {
+        (CAPI_V1_VERSION.1, CAPI_V1_VERSION.2)
+    } else if major == CAPI_V2_VERSION.0 {
+        (CAPI_V2_VERSION.1, CAPI_V2_VERSION.2)
+    } else {
+        return false;
+    };
+    (minor, patch) <= (max_minor, max_patch)
+}
+/// The check of `get_api` for C API v1 extensions: the major version must be 1.
 fn supported(version: &[u8]) -> bool {
-    semver(version).is_some_and(|(major, minor, patch)| major == 1 && (minor, patch) <= (5, 6))
+    semver(version).is_some_and(|(major, minor, patch)| {
+        major == CAPI_V1_VERSION.0 && supported_capi_version(major, minor, patch)
+    })
 }
 fn pretty(bytes: &[u8]) -> String {
     let mut result = String::new();
@@ -105,24 +128,35 @@ fn mismatch(meta: &Metadata) -> Result<ByteString> {
                     meta.api_version
                 );
             }
-            Some((major, _, _)) if major != 1 => {
+            Some((major, _, _)) if major != CAPI_V1_VERSION.0 && major != CAPI_V2_VERSION.0 => {
+                // Special case where the extension is built for a completely unsupported API
                 result = byte_format!(
-                    "The file was built for DuckDB C API version '{}', but we can only load extensions built for DuckDB C API 'v1.x.y'.",
+                    "The file was built for DuckDB C API version '{}', but we can only load extensions built for DuckDB C API 'v{}.x.y' or 'v{}.x.y'.",
+                    meta.api_version,
+                    CAPI_V1_VERSION.0,
+                    CAPI_V2_VERSION.0
+                );
+            }
+            Some((major, _, _)) if major == CAPI_V2_VERSION.0 => {
+                // no V2 function is stable yet, so a V2 extension loads only when pinned to this DuckDB version
+                result = byte_format!(
+                    "The file was built for DuckDB C API version '{}', but the V2 C API has no stable surface yet: only V2 extensions built specifically for this version of DuckDB can be loaded.",
                     meta.api_version
                 );
             }
-            Some(_) if !supported(&meta.api_version) => {
+            Some((major, minor, patch)) if !supported_capi_version(major, minor, patch) => {
+                let (_, max_minor, max_patch) = CAPI_V1_VERSION;
                 result = byte_format!(
-                    "The file was built for DuckDB C API version '{}', but we can only load extensions built for DuckDB C API 'v1.5.6' and lower.",
+                    "The file was built for DuckDB C API version '{}', but we can only load extensions built for DuckDB C API 'v{major}.{max_minor}.{max_patch}' and lower.",
                     meta.api_version
                 );
             }
             _ => {}
         },
         b"C_STRUCT_UNSTABLE" | b"CPP" | b"" => {
-            if meta.api_version != b"v1.5.6" {
+            if meta.api_version != ENGINE_VERSION.as_bytes() {
                 result = byte_format!(
-                    "The file was built specifically for DuckDB version '{}' and can only be loaded with that version of DuckDB. (this version of DuckDB is 'v1.5.6')",
+                    "The file was built specifically for DuckDB version '{}' and can only be loaded with that version of DuckDB. (this version of DuckDB is '{ENGINE_VERSION}')",
                     pretty(&meta.api_version)
                 );
             }
@@ -310,7 +344,7 @@ pub(crate) fn load(database: &Database, filename: &[u8], requested: &[u8], direc
         && meta.magic == b"4"
         && meta.abi == b"CPP"
         && meta.version == "4bc690d"
-        && meta.api_version == b"v1.5.6"
+        && meta.api_version == ENGINE_VERSION.as_bytes()
         && meta.platform == roastedduck::external_extensions::platform().as_bytes();
     // Loading C++ engine-internal binaries is a separate unsupported ABI.
     if !ported_httpfs && meta.magic == b"4" && matches!(meta.abi.as_slice(), b"CPP" | b"") {
@@ -448,6 +482,9 @@ mod tests {
         for version in [b"v1.0.0".as_slice(), b"v1.2.0", b"v1.4.999", b"v1.5.6"] {
             assert!(supported(version));
         }
+        assert!(supported_capi_version(2, 0, 0));
+        assert!(!supported_capi_version(2, 0, 1));
+        assert!(!supported_capi_version(3, 0, 0));
         for version in [
             b"v0.9.0".as_slice(),
             b"v2.0.0",

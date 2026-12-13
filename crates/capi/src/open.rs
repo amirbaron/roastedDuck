@@ -490,5 +490,5 @@ pub unsafe extern "C" fn duckdb_get_table_names(
 /// `const char *duckdb_library_version()` (capi/duckdb-c.cpp)
 #[unsafe(no_mangle)]
 pub extern "C" fn duckdb_library_version() -> *const c_char {
-    c"v1.5.6".as_ptr()
+    roastedduck_common::LIBRARY_VERSION_C.as_ptr()
 }

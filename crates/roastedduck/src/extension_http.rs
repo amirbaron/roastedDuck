@@ -239,7 +239,8 @@ pub(crate) fn get(
         url_text.to_owned()
     });
     let mut request = byte_format!(
-        "GET {request_path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: duckdb/v1.5.6({})\r\nConnection: close\r\n",
+        "GET {request_path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: duckdb/{}({})\r\nConnection: close\r\n",
+        roastedduck_common::LIBRARY_VERSION,
         crate::external_extensions::platform()
     );
     let username = setting(db, "http_proxy_username");
