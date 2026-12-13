@@ -20,6 +20,7 @@ mod names;
 mod spec;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -82,10 +83,11 @@ fn version_map_source(model: &Model) -> String {
         .collect();
     let mut constants = String::new();
     for (name, version) in &releases {
-        constants.push_str(&format!(
+        let _ = write!(
+            constants,
             "    /// `StorageVersion::{0}`.\n    pub const {0}: Self = Self::from_raw({version});\n",
             to_enum_name(name)
-        ));
+        );
     }
     let last_release = releases.last().map_or("v0.0.0", |(name, _)| name.as_str());
     let latest = releases.last().map_or(0, |(_, version)| *version);

@@ -138,7 +138,10 @@ mod packed_field {
 /// min 0x00.. and max 0xFF...
 /// TODO(M5): the exact bounds (up to 12 bytes), the minimum and total string lengths.
 fn read_packed_string_stats(deserializer: &mut dyn Deserializer, string: &mut StringStats) -> Result<()> {
-    use packed_field::*;
+    use packed_field::{
+        LENGTH_MASK, MAX_EXACT_OR_EMPTY_FLAG, MAX_LENGTH_POSITION, MIN_EXACT_OR_EMPTY_FLAG, MIN_LENGTH_POSITION,
+        MINMAX_SIZE, NO_UNICODE_FLAG,
+    };
     let max_string_length: u32 =
         deserializer.read_property_with_explicit_default(204, "max_string_length", u32::MAX)?;
     string.has_max_string_length = max_string_length != u32::MAX;

@@ -170,12 +170,11 @@ fn read_wal_qualified_name(d: &mut dyn Deserializer, field_id: u16) -> Result<Ve
 /// The schema and name of an entry: those of its `qualified_name` (schema path and name,
 /// from v2.0.0), else the legacy properties. A nested schema path keeps its innermost
 /// schema (nested schemas are M3's).
-fn qualified_or(path: Vec<String>, schema: String, name: String) -> (String, String) {
-    match path.as_slice() {
-        [] => (schema, name),
-        [name] => (String::new(), name.clone()),
-        [.., schema, name] => (schema.clone(), name.clone()),
-    }
+fn qualified_or(mut path: Vec<String>, schema: String, name: String) -> (String, String) {
+    let Some(entry) = path.pop() else {
+        return (schema, name);
+    };
+    (path.pop().unwrap_or_default(), entry)
 }
 
 /// The legacy `schema` (101) and `name_tag` (102) properties of a WAL entry, or its
