@@ -446,9 +446,15 @@ impl Engine for RustEngine {
     /// the timeout passed. A query clears the interrupt flag when it starts, so a late interrupt
     /// cannot leak into the next statement.
     fn query_with_timeout(&self, connection: &mut Connection, sql: &str, timeout_seconds: f64) -> (RustResult, bool) {
-        // Like DuckDB's runner (`Command::ExecuteQuery`): materialized, buffer-managed.
+        // Like DuckDB's runner (`Command::ExecuteQuery`): materialized, buffer-managed. SQL with
+        // invalid UTF-8 from the test file goes in as its raw bytes (`Connection::query`, the
+        // only byte entry point, keeps the result in memory).
+        let run = |connection: &mut Connection| match crate::text::encode_lossless(sql) {
+            std::borrow::Cow::Owned(bytes) => connection.query(bytes),
+            std::borrow::Cow::Borrowed(_) => connection.query_with(sql, QueryResultMemoryType::BufferManaged),
+        };
         if timeout_seconds.is_nan() || timeout_seconds <= 0.0 {
-            let outcome = connection.query_with(sql, QueryResultMemoryType::BufferManaged);
+            let outcome = run(connection);
             return (
                 RustResult {
                     outcome: outcome.map_err(|error| error.to_string()),
@@ -470,7 +476,7 @@ impl Engine for RustEngine {
                     }
                 }
             });
-            let outcome = connection.query_with(sql, QueryResultMemoryType::BufferManaged);
+            let outcome = run(connection);
             state.finish();
             (outcome, watchdog.join().unwrap_or(false))
         });

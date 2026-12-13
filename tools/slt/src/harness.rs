@@ -305,12 +305,24 @@ fn parse_unittest_output(file: &str, status: ExitStatus, output: &str) -> FileRe
     if status.code() != Some(0) {
         return result(Status::Fail, None, Some(unittest_failure(file, output)));
     }
-    let skip_reason = output
+    // DuckDB 2.0 also lists the reasons of `mode skip <reason>` blocks, which skip records but
+    // not the test: only "All tests were skipped" is a skipped file, and its reason is the first
+    // listed reason that is not a `mode skip` one.
+    let reasons: Vec<String> = output
         .lines()
         .skip_while(|line| !line.contains("Skipped tests for the following reasons:"))
-        .nth(1)
-        .and_then(|line| line.rsplit_once(": "))
-        .map(|(reason, _count)| strip_ansi(reason));
+        .skip(1)
+        .filter_map(|line| line.rsplit_once(": "))
+        .map(|(reason, _count)| strip_ansi(reason))
+        .collect();
+    let skip_reason = output.contains("All tests were skipped").then(|| {
+        reasons
+            .iter()
+            .find(|reason| !reason.starts_with("mode skip"))
+            .or_else(|| reasons.first())
+            .cloned()
+            .unwrap_or_default()
+    });
     match skip_reason {
         Some(reason) => result(Status::Skip, Some(reason), None),
         None => result(Status::Pass, None, None),
@@ -396,6 +408,22 @@ mod tests {
             "===\nAll tests passed (6 assertions in 1 test case)\n",
         );
         assert_eq!(pass.status, Status::Pass);
+        // a `mode skip <reason>` block is listed but does not skip the file
+        let partial = parse_unittest_output(
+            "t.test",
+            exit(0),
+            "All tests passed (5 assertions in 1 test case)\n\n\nSkipped tests for the following reasons:\nmode skip flaky: 1\n",
+        );
+        assert_eq!(partial.status, Status::Pass);
+        let skipped = parse_unittest_output(
+            "t.test",
+            exit(0),
+            "All tests were skipped (total skipped 1)\n\nSkipped tests for the following reasons:\nmode skip x: 1\nrequire httpfs: 1\n",
+        );
+        assert_eq!(
+            (skipped.status, skipped.reason.as_deref()),
+            (Status::Skip, Some("require httpfs"))
+        );
         let skip = parse_unittest_output(
             "t.test",
             exit(0),

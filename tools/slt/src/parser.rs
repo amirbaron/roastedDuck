@@ -162,10 +162,11 @@ pub struct Parser {
 }
 
 impl Parser {
-    /// Reads `path` (`OpenFile`); `\r` characters are removed from every line.
+    /// Reads `path` (`OpenFile`); `\r` characters are removed from every line and invalid UTF-8
+    /// survives as escapes (`text::decode_lossless`).
     pub fn open(path: &Path, file_name: &str) -> std::io::Result<Self> {
         let content = std::fs::read(path)?;
-        Ok(Self::from_text(&String::from_utf8_lossy(&content), file_name))
+        Ok(Self::from_text(&text::decode_lossless(&content), file_name))
     }
 
     /// A parser over in-memory text, split like `std::getline`.

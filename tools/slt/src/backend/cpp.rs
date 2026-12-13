@@ -130,7 +130,7 @@ unsafe fn borrowed_str(text: *const c_char) -> String {
         return String::new();
     }
     // SAFETY: guaranteed by the caller.
-    unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()
+    crate::text::decode_lossless(unsafe { CStr::from_ptr(text) }.to_bytes())
 }
 
 macro_rules! handle {
@@ -270,7 +270,7 @@ impl CppResult {
                 let data = unsafe { (self.api.result_value)(self.raw.as_ptr(), index, &raw mut len) };
                 // SAFETY: as above.
                 let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
-                String::from_utf8_lossy(bytes).into_owned()
+                crate::text::decode_lossless(bytes)
             })
             .collect()
     }
@@ -523,6 +523,8 @@ impl Engine for CppEngine {
         timeout_seconds: f64,
     ) -> (CppResult, bool) {
         let mut timed_out = false;
+        // The raw bytes of the test file, invalid UTF-8 included.
+        let sql = crate::text::encode_lossless(sql);
         // SAFETY: exclusive access to a live connection; the SQL is only read during the call. The
         // shim's watchdog thread interrupts the connection only while the call runs.
         let raw = unsafe {
