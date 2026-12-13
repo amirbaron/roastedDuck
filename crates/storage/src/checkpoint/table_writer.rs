@@ -962,9 +962,12 @@ impl Default for TableWriteSettings {
 }
 
 impl TableWriteSettings {
-    /// `RowGroupCollection::SupportsPerColumnWrites`.
+    /// `RowGroupCollection::SupportsPerColumnWrites`: always from storage version v2.0.0,
+    /// from v1.4.0 with `force_column_metadata_reuse`.
     pub fn supports_per_column_writes(&self) -> bool {
-        self.storage_version >= roastedduck_serde::StorageVersion::V1_4_0 && self.force_column_metadata_reuse
+        self.storage_version >= roastedduck_serde::StorageVersion::V2_0_0
+            || (self.storage_version >= roastedduck_serde::StorageVersion::V1_4_0
+                && self.force_column_metadata_reuse)
     }
 
     /// `TableDataWriter::RequireLegacyStartRow`: storage versions before v1.4.4 store
