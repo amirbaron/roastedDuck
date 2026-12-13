@@ -510,7 +510,7 @@ impl<'a, E: Engine> Runner<'a, E> {
                 "Invalid Input Error: Variable with name \"{}\" is NULL - cannot iterate over this",
                 reference.name
             ))),
-            defined => Ok(defined),
+            defined @ UserVariable::Values(_) => Ok(defined),
         }
     }
 
@@ -985,7 +985,7 @@ impl<'a, E: Engine> Runner<'a, E> {
             return Ok(Flow::Stop);
         };
         if params.len() > 1 {
-            let matches = params[1..].iter().any(|value| *value == actual);
+            let matches = params[1..].contains(&actual);
             if matches == exclude_values {
                 self.skip_test(skip_reason);
                 return Ok(Flow::Stop);
@@ -1300,7 +1300,8 @@ mod tests {
 
     #[test]
     fn runner_defaults_follow_duckdb_2_0() {
-        assert!(DEFAULT_IGNORE_ERROR_MESSAGES.is_empty());
+        let none: [&str; 0] = [];
+        assert_eq!(DEFAULT_IGNORE_ERROR_MESSAGES, none);
         assert_eq!(DEFAULT_ALWAYS_FAIL_ERROR_MESSAGES, ["INTERNAL"]);
     }
 }
