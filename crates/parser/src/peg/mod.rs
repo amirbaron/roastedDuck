@@ -1,0 +1,170 @@
+//! DuckDB 2.0's PEG parser (`src/parser/peg/`), the default parser.
+//!
+//! - [`tokenizer`]: the PEG tokenizer (`tokenizer/base_tokenizer.cpp` and the parser and
+//!   highlight behaviors); [`token_iterator`]: the cursor over its tokens.
+//! - [`peg_parser`] reads the grammar text ([`parsed_grammar`], the built-in
+//!   `grammar/inlined_grammar.gram`); [`keyword_helper`] and [`literal_table`] derive the
+//!   keyword categories and literal ids from it.
+//! - [`matcher`] holds the matchers and their factory, [`matcher_stack`] runs them on an
+//!   explicit stack with the packrat cache, and [`compiled_grammar`] compiles the built-in
+//!   grammar once.
+//! - [`parse_result`] is the tree the matchers build and [`transformer`] turns it into
+//!   roastedDuck's parse tree (`transformer/transform_*.cpp`).
+//!
+//! [`parse_query`] is the PEG part of DuckDB's `Parser::ParseQuery`: tokenize the whole
+//! query, then match and transform one `TopLevelStatement` at a time.
+
+pub mod compiled_grammar;
+pub mod keyword_helper;
+pub mod literal_table;
+pub mod matcher;
+pub mod matcher_stack;
+pub mod parse_result;
+pub mod parsed_grammar;
+pub mod peg_parser;
+pub mod token_iterator;
+pub mod tokenizer;
+pub mod transformer;
+
+use roastedduck_ast::{SqlStatement, SqlStatementKind};
+use roastedduck_common::{Error, Result};
+
+use crate::{ParserOptions, SYNTAX_ERROR};
+
+use self::compiled_grammar::CompiledGrammar;
+use self::matcher::MatcherResult;
+use self::matcher_stack::{MatchContext, MatchMode};
+use self::parse_result::ParseResultKind;
+use self::token_iterator::TokenIterator;
+use self::tokenizer::{BehaviorKind, MatcherToken, TokenType, TokenizerBehavior, tokenize_input};
+
+/// `ParserException::SyntaxError(query, message, location)`: a parser error tagged
+/// `SYNTAX_ERROR`, with the offset (`position`) and the offset and length (`location`) of
+/// what it refers to.
+pub fn syntax_error(message: String, offset: usize, length: Option<usize>) -> Error {
+    Error::parser(message)
+        .with_subtype(SYNTAX_ERROR)
+        .with_position(Some(offset as u64))
+        .with_extra_info("location", format!("[{offset},{}]", length.unwrap_or(0)))
+}
+
+/// Tokenizes `query` for the parser (`ParserTokenizerBehavior`).
+pub fn tokenize_for_parser(query: &str) -> Result<TokenIterator> {
+    let grammar = CompiledGrammar::default_grammar()?;
+    let mut behavior = TokenizerBehavior::new(query, BehaviorKind::Parser);
+    tokenize_input(&grammar.keyword_helper, &mut behavior)?;
+    Ok(TokenIterator::new(behavior.tokens, &grammar.keyword_helper))
+}
+
+/// The tokens `Parser::Tokenize` classifies (`HighlightTokenizerBehavior`), without the
+/// end-of-input sentinel.
+pub fn tokenize_for_highlight(query: &str) -> Result<Vec<MatcherToken>> {
+    let grammar = CompiledGrammar::default_grammar()?;
+    let mut behavior = TokenizerBehavior::new(query, BehaviorKind::Highlight);
+    tokenize_input(&grammar.keyword_helper, &mut behavior)?;
+    Ok(behavior
+        .tokens
+        .into_iter()
+        .filter(|token| !matches!(token.ty, TokenType::EndOfInput | TokenType::EndOfInputAutocomplete))
+        .collect())
+}
+
+/// `PEGTransformerFactory::TransformTopLevelStatement`: matches one
+/// `TopLevelStatement <- Statement? (';'+ / EndOfInput)` at the iterator's position and
+/// transforms its statement; `None` for a separator-only match.
+fn transform_top_level_statement(
+    tokens: &mut TokenIterator,
+    options: &ParserOptions,
+    grammar: &'static CompiledGrammar,
+) -> Result<Option<SqlStatement>> {
+    if tokens.current().is_none() {
+        return Ok(None);
+    }
+    let start = tokens.position();
+    let mut ctx = MatchContext::new(
+        &tokens.tokens,
+        MatchMode::BuildParseResult,
+        options.identifier_case_mode(),
+        true,
+    );
+    ctx.max_token_index = start;
+    let (result, end) = matcher_stack::execute(grammar, grammar.top_level_statement_matcher(), &mut ctx, start)?;
+    let MatcherResult::Success(Some(parse_result)) = result else {
+        // a syntax error names the furthest token reached, not the end-of-input sentinel
+        let mut error_index = ctx.max_token_index.min(tokens.len().saturating_sub(1));
+        if error_index > 0
+            && matches!(
+                tokens.token(error_index)?.ty,
+                TokenType::EndOfInput | TokenType::EndOfInputAutocomplete
+            )
+        {
+            error_index -= 1;
+        }
+        let token = tokens.token(error_index)?;
+        return Err(syntax_error(
+            format!("syntax error at or near \"{}\"", token.text),
+            token.offset,
+            Some(token.length),
+        ));
+    };
+    tokens.set_position(end)?;
+    // child 0: Optional<Statement>; child 1: the bracket list around (';'+ / EndOfInput)
+    let list = parse_result.list()?;
+    let Some(statement) = list.optional(0)? else {
+        return Ok(None);
+    };
+    let terminator = list.list(1)?.choice(0)?;
+    let terminator_offset = match &terminator.kind {
+        ParseResultKind::Repeat(children) => children.first().and_then(|child| child.offset),
+        _ => None,
+    };
+    let mut transformer = transformer::PegTransformer::new(*options);
+    let mut statement = transformer.transform_top_level(statement)?;
+    if let Some(start) = parse_result.offset.or(statement_offset(&list)) {
+        let end = terminator_offset.unwrap_or_else(|| tokens.end_offset());
+        statement.location = start as u64;
+        statement.length = end.saturating_sub(start) as u64;
+    }
+    Ok(Some(statement))
+}
+
+fn statement_offset(list: &parse_result::List<'_>) -> Option<usize> {
+    list.optional(0).ok().flatten().and_then(|statement| statement.offset)
+}
+
+/// The PEG part of `Parser::ParseQuery`: the statements of `query` (already validated and
+/// with Unicode spaces replaced), each with its own text.
+pub fn parse_query(query: &str, options: &ParserOptions) -> Result<Vec<SqlStatement>> {
+    let grammar = CompiledGrammar::default_grammar()?;
+    let mut tokens = tokenize_for_parser(query)?;
+    let mut statements: Vec<SqlStatement> = Vec::new();
+    // a statement's text starts where the previous one ended, so the comments and
+    // whitespace before its first token belong to it
+    let mut statement_start = 0usize;
+    while tokens.current().is_some() {
+        let statement = transform_top_level_statement(&mut tokens, options, grammar)?;
+        let statement_end = tokens.consumed_end_offset();
+        if let Some(mut statement) = statement {
+            statement.location = statement_start as u64;
+            statement.length = statement_end.saturating_sub(statement_start) as u64;
+            statements.push(statement);
+        }
+        statement_start = statement_end;
+    }
+    if let Some(last) = statements.last_mut() {
+        last.length = (query.len() as u64).saturating_sub(last.location);
+    }
+    for statement in &mut statements {
+        let start = usize::try_from(statement.location).unwrap_or(usize::MAX).min(query.len());
+        let end = start
+            .saturating_add(usize::try_from(statement.length).unwrap_or(usize::MAX))
+            .min(query.len());
+        statement.query = query.as_bytes()[start..end].into();
+        statement.location = 0;
+        statement.length = statement.query.len() as u64;
+        if let SqlStatementKind::Create(info) = &mut statement.kind {
+            statement.query.clone_into(&mut info.sql);
+        }
+    }
+    Ok(statements)
+}

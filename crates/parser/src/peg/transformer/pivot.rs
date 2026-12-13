@@ -2,7 +2,7 @@
 //! statements), and the `CREATE TYPE ... AS ENUM` statements a `PIVOT` without `IN`
 //! lists expands into (`PEGTransformer::CreatePivotStatement`).
 
-use roastedduck_parser::{build, has_subquery, is_scalar};
+use crate::{build, has_subquery, is_scalar};
 
 use super::prelude::*;
 

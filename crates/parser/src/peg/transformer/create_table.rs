@@ -92,7 +92,7 @@ fn verify_column_refs(expr: &ParsedExpression) -> Result<()> {
         ));
     }
     let mut result = Ok(());
-    roastedduck_parser::expression_children(expr, &mut |child| {
+    crate::expression_children(expr, &mut |child| {
         if result.is_ok() {
             result = verify_column_refs(child);
         }
@@ -439,7 +439,7 @@ impl PegTransformer {
             let mut expr = generated
                 .expr
                 .ok_or_else(|| Error::internal("Generated column without an expression"))?;
-            if roastedduck_parser::has_subquery(&expr) {
+            if crate::has_subquery(&expr) {
                 return Err(Error::parser(byte_format!(
                     "Expression of generated column \"{}\" contains a subquery, which isn't allowed",
                     qualified_name.name
@@ -448,7 +448,7 @@ impl PegTransformer {
             if ty != LogicalType::ANY {
                 expr = ParsedExpression::cast(expr, ty.clone());
             }
-            if roastedduck_parser::has_subquery(&expr) {
+            if crate::has_subquery(&expr) {
                 return Err(Error::parser(byte_format!(
                     "Expression of generated column \"{}\" contains a subquery, which isn't allowed",
                     qualified_name.name
@@ -550,7 +550,7 @@ impl PegTransformer {
     pub(super) fn transform_check_constraint(&mut self, parse_result: &ParseResult) -> Result<Constraint> {
         let check_expr: ParsedExpression =
             self.transform(parse_result.list()?.child(1)?.parens_content()?)?;
-        if roastedduck_parser::has_subquery(&check_expr) {
+        if crate::has_subquery(&check_expr) {
             return Err(Error::parser("subqueries prohibited in CHECK constraints"));
         }
         Ok(Constraint::Check(CheckConstraint {

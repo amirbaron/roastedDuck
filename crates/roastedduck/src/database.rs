@@ -3106,7 +3106,7 @@ impl Connection {
         if mode != ParserOverride::Default && self.database.instance().has_parser_extension() {
             let stripped = roastedduck_parser::strip_unicode_spaces(sql);
             let query = stripped.as_deref().unwrap_or(sql);
-            match roastedduck_autocomplete::parse_query(query, options) {
+            match roastedduck_parser::parse_peg_bytes_with_options(query.as_bytes(), &options) {
                 Ok(statements) => return Ok(statements),
                 Err(error) if mode == ParserOverride::Strict => return Err(error),
                 // `FALLBACK`: the Postgres parser takes over.

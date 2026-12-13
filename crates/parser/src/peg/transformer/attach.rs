@@ -2,7 +2,7 @@
 //! `(name value, ...)` option lists `ATTACH`, `EXPLAIN`, `EXPORT`, ... share.
 
 use roastedduck_ast::expression_type_to_string;
-use roastedduck_parser::hash_order::CiHashMap;
+use crate::hash_order::CiHashMap;
 
 use super::prelude::*;
 

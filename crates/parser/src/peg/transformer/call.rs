@@ -1,6 +1,6 @@
 //! The transform functions of DuckDB's `transform_call.cpp`.
 
-use roastedduck_parser::build;
+use crate::build;
 
 use super::prelude::*;
 

@@ -1,12 +1,14 @@
-//! Compares the PEG parser (`roastedduck_autocomplete::parse_query`, DuckDB's parser
-//! override) with the Postgres parser (`roastedduck_parser`) on the statement corpus of
-//! `tools/corpus` (`statements.jsonl`). DuckDB runs its whole test suite with the PEG
-//! parser in strict mode, so the two should agree on nearly every statement.
+//! Compares the PEG parser (`roastedduck_parser::parse_peg_bytes_with_options`, DuckDB
+//! 2.0's parser) with the legacy parser (`roastedduck_parser::legacy`, DuckDB 1.5's) on the
+//! statement corpus of `tools/corpus` (`statements.jsonl`). Outside the syntax and parse
+//! trees 2.0 changed, the two should agree on nearly every statement.
 //!
 //! ```text
-//! cargo run --release -p roastedduck-autocomplete --example peg_check -- \
+//! cargo run -p roastedduck-parser --example peg_check -- \
 //!     target/corpus/statements.jsonl [report-file]
 //! ```
+//!
+//! `PEG_CHECK_FILTER=<text>` checks only the statements containing the text.
 //!
 //! Prints the number of statements per outcome and writes a sample of each outcome to
 //! the report file (default `target/peg-check/report.txt`).
@@ -23,10 +25,8 @@ use roastedduck_serde::json::{JsonValue, parse_json};
 
 /// The PEG parse as `Parser::ParseQuery` runs it: after replacing Unicode spaces.
 fn peg_parse(sql: &str) -> std::result::Result<Result<Vec<SqlStatement>>, String> {
-    let stripped = roastedduck_parser::strip_unicode_spaces(sql);
-    let query = stripped.as_deref().unwrap_or(sql).to_owned();
     catch_unwind(AssertUnwindSafe(|| {
-        roastedduck_autocomplete::parse_query(&query, ParserOptions::default())
+        roastedduck_parser::parse_peg_bytes_with_options(sql.as_bytes(), &ParserOptions::default())
     }))
     .map_err(|panic| {
         panic
@@ -146,6 +146,7 @@ fn main() -> std::io::Result<()> {
 
 fn run() -> std::io::Result<()> {
     let trace = std::env::var_os("PEG_CHECK_TRACE").is_some();
+    let filter = std::env::var("PEG_CHECK_FILTER").ok();
     // With PEG_CHECK_LOCATIONS, parses differing in locations only count as different.
     let locations = std::env::var_os("PEG_CHECK_LOCATIONS").is_some();
     let mut args = std::env::args().skip(1);
@@ -167,11 +168,16 @@ fn run() -> std::io::Result<()> {
         let Some(JsonValue::Str(sql)) = row.get("sql") else {
             continue;
         };
+        if let Some(filter) = &filter
+            && !sql.contains(filter.as_str())
+        {
+            continue;
+        }
         total += 1;
         if trace {
             eprintln!("{total}: {sql}");
         }
-        let pg = roastedduck_parser::parse(sql);
+        let pg = roastedduck_parser::legacy::parse(sql);
         let peg = peg_parse(sql);
         let (category, detail) = match (pg, peg) {
             (_, Err(panic)) => (format!("PANIC {}", error_category(&panic)), String::new()),

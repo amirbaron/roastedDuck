@@ -58,6 +58,7 @@ pub mod hash_order;
 pub mod highlight;
 pub mod json;
 mod lists;
+pub mod peg;
 mod transformer;
 
 pub use transformer::build;
@@ -99,6 +100,17 @@ pub struct ParserOptions {
     pub max_expression_depth: u64,
 }
 
+impl ParserOptions {
+    /// `identifier_case_mode`: how unquoted identifiers are folded.
+    pub const fn identifier_case_mode(&self) -> peg::matcher::IdentifierCaseMode {
+        if self.preserve_identifier_case {
+            peg::matcher::IdentifierCaseMode::PreserveCase
+        } else {
+            peg::matcher::IdentifierCaseMode::Lowercase
+        }
+    }
+}
+
 impl Default for ParserOptions {
     fn default() -> Self {
         Self {
@@ -121,7 +133,7 @@ pub fn parse(query: &str) -> Result<Vec<SqlStatement>> {
 /// parser errors tagged with [`SYNTAX_ERROR`] and positioned in the query; errors of the
 /// transformer are whatever DuckDB raises there (parser, binder, not-implemented, ...).
 pub fn parse_with_options(query: &str, options: &ParserOptions) -> Result<Vec<SqlStatement>> {
-    parse_bytes_with_options(query.as_bytes(), options)
+    legacy::parse_with_options(query, options)
 }
 
 /// Parses DuckDB SQL bytes, preserving native names and statement source bytes.
@@ -131,36 +143,93 @@ pub fn parse_bytes(query: &[u8]) -> Result<Vec<SqlStatement>> {
 
 /// Native SQL ingress with the same syntax and transformer options as the text API.
 pub fn parse_bytes_with_options(query: &[u8], options: &ParserOptions) -> Result<Vec<SqlStatement>> {
-    if let Some(stripped) = roastedduck_pg_parser::strip_unicode_spaces_bytes(query) {
-        return parse_bytes_with_options(&stripped, options);
+    legacy::parse_bytes_with_options(query, options)
+}
+
+/// `Parser::NormalizeSQLString`: rejects invalid UTF-8 (`Invalid UTF-8 in query (...)`)
+/// and replaces Unicode spaces outside quotes and comments with spaces of the same width.
+pub fn normalize_sql_string(query: &[u8]) -> Result<std::borrow::Cow<'_, str>> {
+    let text = std::str::from_utf8(query).map_err(|error| {
+        let reason = if error.error_len().is_none() {
+            "byte sequence mismatch"
+        } else {
+            "invalid unicode"
+        };
+        peg::syntax_error(format!("Invalid UTF-8 in query ({reason})"), error.valid_up_to(), None)
+    })?;
+    if text.is_ascii() {
+        return Ok(std::borrow::Cow::Borrowed(text));
     }
-    let pg_options = roastedduck_pg_parser::ParserOptions {
-        preserve_identifier_case: options.preserve_identifier_case,
-    };
-    let raw = roastedduck_pg_parser::parse_bytes_with_options(query, &pg_options)
-        .map_err(|error| syntax_error(&error))?;
-    if raw.is_empty() {
-        return Ok(Vec::new());
+    Ok(match roastedduck_pg_parser::strip_unicode_spaces(text) {
+        Some(stripped) => std::borrow::Cow::Owned(stripped),
+        None => std::borrow::Cow::Borrowed(text),
+    })
+}
+
+/// `Parser::ParseQuery` with the built-in PEG parser.
+pub fn parse_peg_bytes_with_options(query: &[u8], options: &ParserOptions) -> Result<Vec<SqlStatement>> {
+    let query = normalize_sql_string(query)?;
+    peg::parse_query(&query, options)
+}
+
+/// The 1.5.6 parser (DuckDB's `legacy_parser` extension): the Postgres grammar of
+/// `roastedduck_pg_parser` and the transformer of `transformer/`.
+pub mod legacy {
+    use super::{ParserOptions, Result, SqlStatement, SqlStatementKind, syntax_error, transformer};
+
+    /// Parses `query` into statements with DuckDB's default options.
+    pub fn parse(query: &str) -> Result<Vec<SqlStatement>> {
+        parse_with_options(query, &ParserOptions::default())
     }
-    let mut statements = transformer::Transformer::new(*options, query).transform_parse_tree(&raw)?;
-    if let Some(last) = statements.last_mut() {
-        last.length = (query.len() as u64).saturating_sub(last.location);
+
+    /// Parses `query` into statements (DuckDB's `Parser::ParseQuery`).
+    ///
+    /// Each statement carries its own text (`query`), with `location` 0 and `length` the
+    /// text's length, like DuckDB's statements after parsing. Errors of the grammar are
+    /// parser errors tagged with [`SYNTAX_ERROR`] and positioned in the query; errors of the
+    /// transformer are whatever DuckDB raises there (parser, binder, not-implemented, ...).
+    pub fn parse_with_options(query: &str, options: &ParserOptions) -> Result<Vec<SqlStatement>> {
+        parse_bytes_with_options(query.as_bytes(), options)
     }
-    for statement in &mut statements {
-        let start = usize::try_from(statement.location)
-            .unwrap_or(usize::MAX)
-            .min(query.len());
-        let end = start
-            .saturating_add(usize::try_from(statement.length).unwrap_or(usize::MAX))
-            .min(query.len());
-        statement.query = query[start..end].into();
-        statement.location = 0;
-        statement.length = statement.query.len() as u64;
-        if let SqlStatementKind::Create(info) = &mut statement.kind {
-            set_create_sql(info, &statement.query);
+
+    /// Parses DuckDB SQL bytes, preserving native names and statement source bytes.
+    pub fn parse_bytes(query: &[u8]) -> Result<Vec<SqlStatement>> {
+        parse_bytes_with_options(query, &ParserOptions::default())
+    }
+
+    /// Native SQL ingress with the same syntax and transformer options as the text API.
+    pub fn parse_bytes_with_options(query: &[u8], options: &ParserOptions) -> Result<Vec<SqlStatement>> {
+        if let Some(stripped) = roastedduck_pg_parser::strip_unicode_spaces_bytes(query) {
+            return parse_bytes_with_options(&stripped, options);
         }
+        let pg_options = roastedduck_pg_parser::ParserOptions {
+            preserve_identifier_case: options.preserve_identifier_case,
+        };
+        let raw = roastedduck_pg_parser::parse_bytes_with_options(query, &pg_options)
+            .map_err(|error| syntax_error(&error))?;
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut statements = transformer::Transformer::new(*options, query).transform_parse_tree(&raw)?;
+        if let Some(last) = statements.last_mut() {
+            last.length = (query.len() as u64).saturating_sub(last.location);
+        }
+        for statement in &mut statements {
+            let start = usize::try_from(statement.location)
+                .unwrap_or(usize::MAX)
+                .min(query.len());
+            let end = start
+                .saturating_add(usize::try_from(statement.length).unwrap_or(usize::MAX))
+                .min(query.len());
+            statement.query = query[start..end].into();
+            statement.location = 0;
+            statement.length = statement.query.len() as u64;
+            if let SqlStatementKind::Create(info) = &mut statement.kind {
+                super::set_create_sql(info, &statement.query);
+            }
+        }
+        Ok(statements)
     }
-    Ok(statements)
 }
 
 /// `SplitQueries`: the statements of `query` at its `;` tokens, trimmed and each ending in

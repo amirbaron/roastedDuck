@@ -5,7 +5,7 @@
 //! options build them with an empty `AlterEntryData` that `TransformAlterTableStmt`
 //! fills in.
 
-use roastedduck_parser::hash_order::CiHashMap;
+use crate::hash_order::CiHashMap;
 
 use super::create_table::{base_table_ref, column_definition, on_entry_not_found};
 use super::prelude::*;
@@ -82,7 +82,7 @@ fn add_update_to_multi_statement(
     table_data: &AlterEntryData,
     original_expression: &ParsedExpression,
 ) {
-    let table_ref = roastedduck_parser::build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef {
+    let table_ref = crate::build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef {
         schema_name: table_data.schema.clone(),
         table_name: table_data.name.clone(),
         column_name_alias: Vec::new(),

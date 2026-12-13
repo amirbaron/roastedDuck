@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 
 use roastedduck_function::cast::ValueCast;
-use roastedduck_parser::hash_order::CiHashMap;
+use crate::hash_order::CiHashMap;
 
 use super::create_table::{create_info, on_create_conflict};
 use super::prelude::*;

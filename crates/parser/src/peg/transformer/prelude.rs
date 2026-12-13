@@ -17,5 +17,5 @@ pub(crate) use super::nodes::{
     SequenceOption, SettingInfo, TableAlias, UnpivotNameValues, WindowBoundaryExpression, WindowExpr,
     WindowFrame,
 };
-pub(crate) use super::parse_result::{List, ParseResult, ParseResultKind, ParseResultType};
+pub(crate) use crate::peg::parse_result::{List, ParseResult, ParseResultKind, ParseResultType};
 pub(crate) use super::{PegTransformer, PreparedParamType};

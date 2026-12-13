@@ -1,7 +1,7 @@
 //! The transform functions of DuckDB's `transform_select.cpp`.
 
 use roastedduck_function::cast::ValueCast;
-use roastedduck_parser::build;
+use crate::build;
 
 use super::create_view::to_recursive_cte;
 use super::expression::expression_is_empty_star;
@@ -334,9 +334,9 @@ struct GroupingExpressionMap {
 impl GroupingExpressionMap {
     /// The index of an expression equal to `expression`.
     fn find(&self, expression: &ParsedExpression) -> Option<usize> {
-        let hash = roastedduck_parser::equality::expression_hash(expression);
+        let hash = crate::equality::expression_hash(expression);
         self.expressions.iter().position(|(other_hash, other)| {
-            *other_hash == hash && roastedduck_parser::equality::expressions_equal(other, expression)
+            *other_hash == hash && crate::equality::expressions_equal(other, expression)
         })
     }
 }
@@ -366,7 +366,7 @@ fn add_group_by_expression(
     } else {
         let index = result.group_expressions.len();
         map.expressions.push((
-            roastedduck_parser::equality::expression_hash(&expression),
+            crate::equality::expression_hash(&expression),
             expression.clone(),
         ));
         result.group_expressions.push(expression);
@@ -2001,7 +2001,7 @@ impl PegTransformer {
             repeatable: false,
         };
         if is_percentage {
-            let percentage = roastedduck_parser::get_value_f64(value)?;
+            let percentage = crate::get_value_f64(value)?;
             if !(0.0..=100.0).contains(&percentage) {
                 return Err(Error::parser(format!(
                     "Sample sample_size {percentage:.6} out of range, must be between 0 and 100"
@@ -2010,7 +2010,7 @@ impl PegTransformer {
             result.sample_size = Value::double(percentage);
             result.method = SampleMethod::SystemSample;
         } else {
-            let rows = roastedduck_parser::get_value_i64(value)?;
+            let rows = crate::get_value_i64(value)?;
             if rows < 0 || rows.unsigned_abs() > MAX_SAMPLE_ROWS {
                 return Err(Error::parser(byte_format!(
                     "Sample rows {rows} out of range, must be between 0 and {MAX_SAMPLE_ROWS}"

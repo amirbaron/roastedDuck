@@ -18,7 +18,6 @@
 )]
 
 mod nodes;
-pub(crate) mod parse_result;
 mod prelude;
 mod rules;
 
@@ -49,6 +48,7 @@ mod export;
 mod expression;
 mod import;
 mod insert;
+mod literal;
 mod load;
 mod merge_into;
 mod pivot;
@@ -63,13 +63,11 @@ mod vacuum;
 
 use roastedduck_ast::{CommonTableExpressionMap, ParsedExpression, SqlStatement, SqlStatementKind, TableRef};
 use roastedduck_common::{CaseInsensitiveMap, Error, Result};
-use roastedduck_parser::{ParserOptions, SYNTAX_ERROR};
+use crate::{ParserOptions, SYNTAX_ERROR};
 
-use crate::matcher::{Grammar, MatchContext, MatchState};
-use crate::tokenizer::{MatcherToken, TokenizeState, TokenizerCallbacks, tokenize_input};
 
 use self::nodes::{CreatePivotEntry, WindowExpr};
-use self::parse_result::{List, ParseResult};
+use super::parse_result::{List, ParseResult};
 
 /// How a prepared-statement parameter was written (DuckDB's `PreparedParamType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +88,7 @@ pub(crate) struct PegTransformer {
     pub options: ParserOptions,
     /// Parameter names (and numbers) seen so far, with their indexes, in DuckDB's
     /// iteration order (`named_parameter_map`).
-    pub named_parameter_map: roastedduck_parser::hash_order::CiHashMap<u64>,
+    pub named_parameter_map: crate::hash_order::CiHashMap<u64>,
     /// The highest parameter index used so far (`prepared_statement_parameter_index`).
     pub prepared_statement_parameter_index: u64,
     pub last_param_type: PreparedParamType,
@@ -148,7 +146,7 @@ impl PegTransformer {
     pub fn new(options: ParserOptions) -> Self {
         Self {
             options,
-            named_parameter_map: roastedduck_parser::hash_order::CiHashMap::new(),
+            named_parameter_map: crate::hash_order::CiHashMap::new(),
             prepared_statement_parameter_index: 0,
             last_param_type: PreparedParamType::Invalid,
             window_clauses: CaseInsensitiveMap::default(),
@@ -308,94 +306,28 @@ impl PegTransformer {
     }
 }
 
-/// `PEGTransformerFactory::Transform`: the statement of `tokens`, or DuckDB's syntax
-/// error at the furthest token the grammar reached.
-fn transform_tokens(tokens: &[MatcherToken], options: ParserOptions) -> Result<SqlStatement> {
-    let grammar = Grammar::get()?;
-    let mut ctx = MatchContext::new(tokens);
-    ctx.preserve_identifier_case = options.preserve_identifier_case;
-    let mut state = MatchState::default();
-    let parse_result = grammar.match_root_parse_result(&mut ctx, &mut state)?;
-    let Some(mut parse_result) = parse_result.filter(|_| state.token_index >= tokens.len()) else {
-        let error_index = ctx.max_token_index.min(tokens.len().saturating_sub(1));
-        let error_token = tokens
-            .get(error_index)
-            .ok_or_else(|| Error::internal("syntax error without tokens"))?;
-        return Err(
-            Error::parser(format!("syntax error at or near \"{}\"", error_token.text))
-                .with_subtype(SYNTAX_ERROR)
-                .with_position(Some(error_token.offset as u64)),
-        );
-    };
-    parse_result.name = "Statement";
-    let mut transformer = PegTransformer::new(options);
-    let mut statement = transformer.transform_statement(&parse_result)?;
-    if !transformer.pivot_entries.is_empty() {
-        statement = transformer.create_pivot_statement(statement)?;
-    }
-    transformer.clear();
-    Ok(statement)
-}
-
-/// The tokenizer of the parser override (DuckDB's `ParserTokenizer`): the tokens of
-/// every statement.
-#[derive(Debug, Default)]
-struct StatementTokenizer {
-    statements: Vec<Vec<MatcherToken>>,
-}
-
-impl TokenizerCallbacks for StatementTokenizer {
-    fn on_statement_end(&mut self, tokens: &mut Vec<MatcherToken>, _pos: usize) {
-        self.statements.push(std::mem::take(tokens));
-    }
-
-    fn on_last_token(
-        &mut self,
-        tokens: &mut Vec<MatcherToken>,
-        _: TokenizeState,
-        last_word: String,
-        last_pos: usize,
-    ) {
-        if !last_word.is_empty() {
-            tokens.push(MatcherToken::new(last_word, last_pos));
+impl PegTransformer {
+    /// `ExtractAndTransformStatement`: the statement of a `TopLevelStatement`, with the
+    /// prepared-statement parameters and the `PIVOT` enums it needs.
+    pub fn transform_top_level(&mut self, parse_result: &ParseResult) -> Result<SqlStatement> {
+        let mut statement: SqlStatement = self.transform(parse_result)?;
+        if !self.named_parameter_map.is_empty() {
+            let map: CaseInsensitiveMap<u64, roastedduck_common::ByteString> = self
+                .named_parameter_map
+                .iter()
+                .map(|(name, index)| (roastedduck_common::ByteString::from(name.as_bytes()), *index))
+                .collect();
+            if let SqlStatementKind::Select(select) = &mut statement.kind {
+                select.named_param_map = map.clone();
+            }
+            statement.named_param_map = map;
         }
-    }
-}
-
-/// Parses `query` with the PEG grammar (DuckDB's `PEGParserExtension::PEGParser`): the
-/// statements with their text, like `Parser::ParseQuery`.
-pub fn parse_query(query: &str, options: ParserOptions) -> Result<Vec<SqlStatement>> {
-    let mut root_tokens = Vec::new();
-    let mut tokenizer = StatementTokenizer::default();
-    tokenize_input(query, &mut root_tokens, &mut tokenizer);
-    tokenizer.statements.push(root_tokens);
-    let mut statements = Vec::new();
-    for tokens in tokenizer.statements.iter().filter(|tokens| !tokens.is_empty()) {
-        let mut statement = transform_tokens(tokens, options)?;
-        let first = tokens[0].offset;
-        let last = &tokens[tokens.len() - 1];
-        statement.location = first as u64;
-        statement.length = (last.offset + last.text.len()).saturating_sub(first) as u64;
-        statements.push(statement);
-    }
-    if let Some(last) = statements.last_mut() {
-        last.length = (query.len() as u64).saturating_sub(last.location);
-    }
-    for statement in &mut statements {
-        let start = usize::try_from(statement.location)
-            .unwrap_or(usize::MAX)
-            .min(query.len());
-        let end = start
-            .saturating_add(usize::try_from(statement.length).unwrap_or(usize::MAX))
-            .min(query.len());
-        statement.query = query.as_bytes()[start..end].into();
-        statement.location = 0;
-        statement.length = statement.query.len() as u64;
-        if let SqlStatementKind::Create(info) = &mut statement.kind {
-            statement.query.clone_into(&mut info.sql);
+        if !self.pivot_entries.is_empty() {
+            statement = self.create_pivot_statement(statement)?;
         }
+        self.clear();
+        Ok(statement)
     }
-    Ok(statements)
 }
 
 // PEG token strings are Unicode text today. Encode them when a rule feeds a native

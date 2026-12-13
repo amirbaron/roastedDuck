@@ -1,15 +1,54 @@
 //! The parse tree the matcher builds for the transformer (DuckDB's `ParseResult`
-//! hierarchy, `transformer/parse_result.hpp`).
+//! hierarchy, `src/include/duckdb/parser/peg/transformer/parse_result.hpp`).
+//!
+//! Results are reference counted: the packrat cache hands the same result to every
+//! matcher that asks for a memoized rule at the same position, as DuckDB's arena does.
 
-use roastedduck_ast::ParsedExpression;
+use std::cell::Cell;
+use std::rc::Rc;
+
 use roastedduck_common::{Error, Result};
-use roastedduck_types::{LogicalType, Value};
 
-use crate::matcher::SpecialStringCharacter;
+use super::compiled_grammar::RuleId;
+
+/// A shared parse result.
+pub type ParseResultRef = Rc<ParseResult>;
+
+/// The prefix kind of a string literal (DuckDB's `SpecialStringCharacter`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecialStringCharacter {
+    Standard,
+    NationalString,
+    HexadecimalString,
+    EscapeString,
+    BitString,
+}
+
+/// `GetSpecialStringInfo`: the prefix kind of a string literal token and the length of
+/// its prefix including the opening quote.
+pub fn special_string_info(text: &str) -> (SpecialStringCharacter, usize) {
+    let bytes = text.as_bytes();
+    let Some(first) = bytes.first() else {
+        return (SpecialStringCharacter::Standard, 0);
+    };
+    if *first == b'\'' {
+        return (SpecialStringCharacter::Standard, 1);
+    }
+    if bytes.len() > 1 && bytes[1] == b'\'' {
+        return match first {
+            b'N' | b'n' => (SpecialStringCharacter::NationalString, 2),
+            b'X' | b'x' => (SpecialStringCharacter::HexadecimalString, 2),
+            b'B' | b'b' => (SpecialStringCharacter::BitString, 2),
+            b'E' | b'e' => (SpecialStringCharacter::EscapeString, 2),
+            _ => (SpecialStringCharacter::Standard, 1),
+        };
+    }
+    (SpecialStringCharacter::Standard, 1)
+}
 
 /// The kind of a parse result (DuckDB's `ParseResultType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ParseResultType {
+pub enum ParseResultType {
     List,
     Optional,
     Repeat,
@@ -19,6 +58,7 @@ pub(crate) enum ParseResultType {
     Operator,
     Number,
     String,
+    EndOfInput,
 }
 
 impl ParseResultType {
@@ -34,25 +74,23 @@ impl ParseResultType {
             Self::Operator => "OPERATOR",
             Self::Number => "NUMBER",
             Self::String => "STRING",
+            Self::EndOfInput => "END_OF_INPUT",
         }
     }
 }
 
 /// The contents of a parse result (the `ParseResult` subclasses).
-#[derive(Clone, Debug)]
-pub(crate) enum ParseResultKind {
+#[derive(Debug)]
+pub enum ParseResultKind {
     /// `ListParseResult`: the results of a sequence.
-    List(Vec<ParseResult>),
+    List(Vec<ParseResultRef>),
     /// `OptionalParseResult`: the result of an optional element, if it matched.
-    Optional(Option<Box<ParseResult>>),
+    Optional(Option<ParseResultRef>),
     /// `RepeatParseResult`: every repetition.
-    Repeat(Vec<ParseResult>),
+    Repeat(Vec<ParseResultRef>),
     /// `ChoiceParseResult`: the alternative that matched and its position.
-    Choice {
-        result: Box<ParseResult>,
-        selected: usize,
-    },
-    /// `IdentifierParseResult`: the identifier, unquoted.
+    Choice { result: ParseResultRef, selected: usize },
+    /// `IdentifierParseResult`: the identifier, unquoted and folded.
     Identifier(String),
     /// `KeywordParseResult`: the keyword as written.
     Keyword(String),
@@ -65,20 +103,61 @@ pub(crate) enum ParseResultKind {
         text: String,
         string_type: SpecialStringCharacter,
     },
+    /// `EndOfInputParseResult`.
+    EndOfInput,
 }
 
-/// One node of the parse tree (DuckDB's `ParseResult`): the rule it matched (empty for
-/// anonymous sub-rules), where it starts in the query and what it holds.
-#[derive(Clone, Debug)]
-pub(crate) struct ParseResult {
+/// One node of the parse tree (DuckDB's `ParseResult`).
+#[derive(Debug)]
+pub struct ParseResult {
+    /// The rule that produced the result; the transformer runs that rule's transform.
+    pub rule: Option<RuleId>,
+    /// The name of the rule or matcher that produced the result (empty if none).
     pub name: &'static str,
+    /// Where the result starts in the query.
     pub offset: Option<usize>,
+    /// The extent of the result: a token's length, or the enclosing extent of children.
+    pub length: Option<usize>,
+    /// Set when a collapsible rule handed this result out in place of its own.
+    pub collapsed: Cell<bool>,
     pub kind: ParseResultKind,
 }
 
 impl ParseResult {
-    pub const fn new(name: &'static str, offset: Option<usize>, kind: ParseResultKind) -> Self {
-        Self { name, offset, kind }
+    pub fn new(kind: ParseResultKind, offset: Option<usize>, length: Option<usize>) -> Self {
+        Self {
+            rule: None,
+            name: "",
+            offset,
+            length,
+            collapsed: Cell::new(false),
+            kind,
+        }
+    }
+
+    /// A composite result whose extent encloses its children's (`EncloseChild`).
+    pub fn composite(kind: ParseResultKind, offset: Option<usize>) -> Self {
+        let mut result = Self::new(kind, offset, None);
+        if let Some(start) = offset {
+            let mut end: Option<usize> = None;
+            let mut enclose = |child: &Self| {
+                if let Some(child_offset) = child.offset {
+                    let child_end = child_offset + child.length.unwrap_or(0);
+                    end = Some(end.map_or(child_end, |end| end.max(child_end)).max(start));
+                }
+            };
+            match &result.kind {
+                ParseResultKind::List(children) | ParseResultKind::Repeat(children) => {
+                    children.iter().for_each(|child| enclose(child));
+                }
+                ParseResultKind::Optional(Some(child)) | ParseResultKind::Choice { result: child, .. } => {
+                    enclose(child);
+                }
+                _ => {}
+            }
+            result.length = end.map(|end| end - start);
+        }
+        result
     }
 
     pub const fn result_type(&self) -> ParseResultType {
@@ -92,6 +171,7 @@ impl ParseResult {
             ParseResultKind::Operator(_) => ParseResultType::Operator,
             ParseResultKind::Number(_) => ParseResultType::Number,
             ParseResultKind::String { .. } => ParseResultType::String,
+            ParseResultKind::EndOfInput => ParseResultType::EndOfInput,
         }
     }
 
@@ -122,7 +202,7 @@ impl ParseResult {
     }
 
     /// `Cast<RepeatParseResult>().children`.
-    pub fn repeat(&self) -> Result<&[Self]> {
+    pub fn repeat(&self) -> Result<&[ParseResultRef]> {
         match &self.kind {
             ParseResultKind::Repeat(children) => Ok(children),
             _ => Err(self.cast_error(ParseResultType::Repeat)),
@@ -198,12 +278,17 @@ impl ParseResult {
         }
         Ok(result)
     }
+
+    /// `GetLocation`: the offset and the length (0 when unknown).
+    pub fn location(&self) -> Option<(usize, usize)> {
+        self.offset.map(|offset| (offset, self.length.unwrap_or(0)))
+    }
 }
 
 /// A list parse result (DuckDB's `ListParseResult`), with accessors for its children.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct List<'a> {
-    pub children: &'a [ParseResult],
+pub struct List<'a> {
+    pub children: &'a [ParseResultRef],
 }
 
 impl<'a> List<'a> {
@@ -211,7 +296,16 @@ impl<'a> List<'a> {
     pub fn child(&self, index: usize) -> Result<&'a ParseResult> {
         self.children
             .get(index)
+            .map(AsRef::as_ref)
             .ok_or_else(|| Error::internal("Child index out of bounds"))
+    }
+
+    pub const fn len(&self) -> usize {
+        self.children.len()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.children.is_empty()
     }
 
     /// `Child<ListParseResult>`.
@@ -230,7 +324,7 @@ impl<'a> List<'a> {
     }
 
     /// `Child<RepeatParseResult>(index).children`.
-    pub fn repeat(&self, index: usize) -> Result<&'a [ParseResult]> {
+    pub fn repeat(&self, index: usize) -> Result<&'a [ParseResultRef]> {
         self.child(index)?.repeat()
     }
 
@@ -247,39 +341,5 @@ impl<'a> List<'a> {
     /// Whether the optional child `index` matched (`HasResult`).
     pub fn has(&self, index: usize) -> Result<bool> {
         Ok(self.optional(index)?.is_some())
-    }
-}
-
-/// `StringLiteralParseResult::ToExpression`: the constant a string literal stands for.
-pub(crate) fn string_literal_expression(text: &str, string_type: SpecialStringCharacter) -> ParsedExpression {
-    match string_type {
-        SpecialStringCharacter::Standard => ParsedExpression::constant(Value::varchar(text)),
-        SpecialStringCharacter::NationalString => ParsedExpression::cast(
-            ParsedExpression::constant(Value::varchar(text)),
-            LogicalType::VARCHAR,
-        ),
-        SpecialStringCharacter::HexadecimalString => {
-            ParsedExpression::constant(Value::varchar(format!("x{text}")))
-        }
-        SpecialStringCharacter::BitString => ParsedExpression::constant(Value::varchar(format!("b{text}"))),
-        SpecialStringCharacter::EscapeString => {
-            let mut escaped = String::with_capacity(text.len());
-            let mut chars = text.chars();
-            while let Some(c) = chars.next() {
-                if c == '\\'
-                    && let Some(next) = chars.next()
-                {
-                    escaped.push(match next {
-                        'n' => '\n',
-                        't' => '\t',
-                        'r' => '\r',
-                        other => other,
-                    });
-                } else {
-                    escaped.push(c);
-                }
-            }
-            ParsedExpression::constant(Value::varchar(escaped))
-        }
     }
 }
