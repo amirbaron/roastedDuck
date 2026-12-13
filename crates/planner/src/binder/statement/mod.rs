@@ -321,6 +321,19 @@ fn bind_attach(scope: &mut BindScope<'_>, info: &mut roastedduck_ast::AttachInfo
         properties.requires_valid_transaction = false;
     });
     let mut bound_info = info.clone();
+    // Resolve the path expression, if the parser set one.
+    if let Some(mut parsed_path) = bound_info.parsed_path.take() {
+        let bound = {
+            let (inner, outer) = scope.split();
+            let mut binder = ConstantBinder::new(inner, outer, "Attach path");
+            binder.bind(&mut parsed_path, true)?
+        };
+        let path = scope.context.evaluator.evaluate_scalar(&bound)?;
+        if path.is_null() {
+            return Err(Error::binder("ATTACH path expression must not evaluate to NULL"));
+        }
+        bound_info.path = path.to_varchar_bytes()?;
+    }
     let parsed = std::mem::take(&mut bound_info.parsed_options);
     for (name, expression) in parsed.iter() {
         let value = if let roastedduck_ast::ParsedExpressionKind::ColumnRef(column) = &expression.kind {

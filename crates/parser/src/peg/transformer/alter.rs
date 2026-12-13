@@ -271,16 +271,21 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<QualifiedName> {
+        // The grammar fills the catalog qualifier first, so "a.b" arrives as catalog "a":
+        // the qualifiers are a schema path (the binder promotes a lone qualifier naming an
+        // attached database to the catalog).
         let list = parse_result.list()?;
-        let mut result = QualifiedName::default();
-        if let Some(catalog) = self.transform_optional(list, 0)? {
-            result.catalog = catalog;
+        let mut path: Vec<String> = Vec::new();
+        if let Some(catalog) = list.optional(0)? {
+            path.push(self.transform(catalog)?);
         }
-        if let Some(schema) = self.transform_optional(list, 1)? {
-            result.schema = schema;
+        if let Some(schemas) = list.optional(1)? {
+            for schema in schemas.repeat()? {
+                path.push(self.transform(schema)?);
+            }
         }
-        result.name = list.identifier(2)?.into();
-        Ok(result)
+        path.push(list.identifier(2)?.to_owned());
+        QualifiedName::from_path(path)
     }
 
     /// `TransformAlterSequenceOptions`: `RENAME TO name` (an `AlterTableInfo` in DuckDB)

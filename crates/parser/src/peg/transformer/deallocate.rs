@@ -9,7 +9,7 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<SqlStatement> {
-        let name = parse_result.list()?.identifier(2)?.to_owned();
+        let name: String = self.transform_child(parse_result.list()?, 2)?;
         Ok(SqlStatement::new(SqlStatementKind::Drop(Box::new(DropInfo {
             catalog_type: CatalogType::PreparedStatement,
             catalog: String::new().into(),

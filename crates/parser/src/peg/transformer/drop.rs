@@ -72,9 +72,11 @@ impl PegTransformer {
         list.list(0)?;
         let catalog_type: CatalogType = Self::transform_enum(list.child(0)?)?;
         let if_exists = list.has(1)?;
-        let table_function = single_entry(list.child(2)?)?;
+        let table_function: QualifiedName = self.transform(single_entry(list.child(2)?)?)?;
         let mut info = drop_info(catalog_type);
-        info.name = table_function.identifier()?.into();
+        info.catalog = table_function.catalog;
+        info.schema = table_function.schema;
+        info.name = table_function.name;
         info.if_not_found = on_entry_not_found(if_exists);
         Ok(info)
     }
@@ -96,10 +98,18 @@ impl PegTransformer {
     pub(super) fn transform_drop_schema(&mut self, parse_result: &ParseResult) -> Result<DropInfo> {
         let list = parse_result.list()?;
         let if_exists = list.has(1)?;
+        // The path is `schema` or `catalog.schema`; a longer path names a nested schema.
         let schema: QualifiedName = self.transform(single_entry(list.child(2)?)?)?;
+        if !schema.catalog.is_empty() {
+            return Err(super::nodes::nested_schema_error(&[
+                String::from_utf8_lossy(&schema.catalog).into_owned(),
+                String::from_utf8_lossy(&schema.schema).into_owned(),
+                String::from_utf8_lossy(&schema.name).into_owned(),
+            ]));
+        }
         let mut info = drop_info(CatalogType::SchemaEntry);
-        info.catalog = schema.catalog;
-        info.name = schema.schema;
+        info.catalog = schema.schema;
+        info.name = schema.name;
         info.if_not_found = on_entry_not_found(if_exists);
         Ok(info)
     }

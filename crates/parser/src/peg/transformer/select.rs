@@ -233,9 +233,11 @@ pub(super) fn construct_constant_from_expression(expression: &ParsedExpression) 
     }
 }
 
-/// `TransformPivotInList`: the values a PIVOT IN entry stands for, if they are
-/// constants (or unqualified names).
+/// `TransformPivotInList`: the values a PIVOT IN entry stands for, if they are unqualified
+/// names (or rows of them); constants and other expressions are kept as they are and
+/// folded by the binder.
 fn transform_pivot_in_list(expression: &ParsedExpression, entry: &mut PivotColumnEntry) -> Result<bool> {
+    let initial_size = entry.values.len();
     match &expression.kind {
         ParsedExpressionKind::ColumnRef(column_ref)
             if expression.expression_type == ExpressionType::ColumnRef =>
@@ -257,24 +259,31 @@ fn transform_pivot_in_list(expression: &ParsedExpression, entry: &mut PivotColum
         ParsedExpressionKind::Function(function)
             if expression.expression_type == ExpressionType::Function =>
         {
-            if function.function_name != "row" {
+            if function.function_name != "row" || function.children.is_empty() {
                 return Ok(false);
             }
             for child in &function.children {
                 if !transform_pivot_in_list(child, entry)? {
+                    entry.values.truncate(initial_size);
                     return Ok(false);
                 }
             }
             Ok(true)
         }
-        _ => match construct_constant_from_expression(expression)? {
-            Some(value) => {
-                entry.values.push(value);
-                Ok(true)
-            }
-            None => Ok(false),
-        },
+        _ => Ok(false),
     }
+}
+
+/// `PivotEntryIsTuple`: whether a PIVOT IN entry stands for several values (or is a
+/// `row()`).
+fn pivot_entry_is_tuple(entry: &PivotColumnEntry) -> bool {
+    if entry.values.len() > 1 {
+        return true;
+    }
+    matches!(
+        entry.star_expr.as_deref().map(|expr| &expr.kind),
+        Some(ParsedExpressionKind::Function(function)) if function.function_name == "row"
+    )
 }
 
 /// `VerifyLimitOffset`: the LIMIT / OFFSET modifier, if any.
@@ -1073,9 +1082,26 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<Vec<String>> {
+        self.transform_child(parse_result.list()?, 2)
+    }
+
+    /// `TransformParenthesizedNameList`: `(name, ...)`.
+    pub(super) fn transform_parenthesized_name_list(&mut self, parse_result: &ParseResult) -> Result<Vec<String>> {
         parse_result
             .list()?
-            .child(2)?
+            .child(0)?
+            .parens_content()?
+            .list_elements()?
+            .into_iter()
+            .map(|name| self.transform(name))
+            .collect()
+    }
+
+    /// `TransformBareNameList`: `name, ...`.
+    pub(super) fn transform_bare_name_list(&mut self, parse_result: &ParseResult) -> Result<Vec<String>> {
+        parse_result
+            .list()?
+            .child(0)?
             .list_elements()?
             .into_iter()
             .map(|name| self.transform(name))
@@ -1086,23 +1112,36 @@ impl PegTransformer {
     /// constructor pivots on several expressions.
     pub(super) fn transform_pivot_value_list(&mut self, parse_result: &ParseResult) -> Result<PivotColumn> {
         let list = parse_result.list()?;
-        let mut result = new_pivot_column();
         let pivot_expression: ParsedExpression = self.transform_child(list, 0)?;
-        let target_list_or_enum = list.list(2)?.choice(0)?;
-        if target_list_or_enum.result_type() == ParseResultType::Identifier {
-            result.pivot_enum = target_list_or_enum.identifier()?.into();
-        } else {
-            result.entries = self.transform(target_list_or_enum)?;
-        }
+        let mut result: PivotColumn = self.transform_child(list, 2)?;
+        // Unpack row() only when the IN list entries are tuples: a scalar entry keeps
+        // row() as one compound expression, so the expressions match the entry's values.
+        let has_tuple_entries = result.entries.iter().any(pivot_entry_is_tuple);
         match pivot_expression.kind {
-            ParsedExpressionKind::Function(function) if function.function_name == "row" => {
-                result.pivot_expressions = function.children;
+            ParsedExpressionKind::Function(function)
+                if function.function_name == "row" && has_tuple_entries =>
+            {
+                result.pivot_expressions.extend(function.children);
             }
             kind => result.pivot_expressions.push(ParsedExpression {
                 kind,
                 ..pivot_expression
             }),
         }
+        Ok(result)
+    }
+
+    /// `TransformPivotEnumTarget`: `IN enum_name`.
+    pub(super) fn transform_pivot_enum_target(&mut self, parse_result: &ParseResult) -> Result<PivotColumn> {
+        let mut result = new_pivot_column();
+        result.pivot_enum = parse_result.list()?.identifier(0)?.into();
+        Ok(result)
+    }
+
+    /// `TransformPivotListTarget`: `IN (values)`.
+    pub(super) fn transform_pivot_list_target(&mut self, parse_result: &ParseResult) -> Result<PivotColumn> {
+        let mut result = new_pivot_column();
+        result.entries = self.transform_child(parse_result.list()?, 0)?;
         Ok(result)
     }
 
@@ -1126,8 +1165,7 @@ impl PegTransformer {
                 alias: target.alias.clone(),
                 star_expr: None,
             };
-            if !transform_pivot_in_list(&target, &mut entry)? {
-                // PIVOT rejects these later.
+            if !transform_pivot_in_list(&target, &mut entry)? || entry.values.is_empty() {
                 entry.star_expr = Some(Box::new(target));
             }
             result.push(entry);
@@ -1585,6 +1623,64 @@ impl PegTransformer {
         verify_limit_offset(limit, offset)
     }
 
+    /// `TransformOffsetFetchClause`: `OFFSET ... FETCH ...`.
+    pub(super) fn transform_offset_fetch_clause(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<Option<ResultModifier>> {
+        let list = parse_result.list()?;
+        let offset: LimitPercentResult = self.transform_child(list, 0)?;
+        let fetch: LimitPercentResult = self.transform_child(list, 1)?;
+        verify_limit_offset(fetch, offset)
+    }
+
+    /// `TransformFetchOffsetClause`: `FETCH ... OFFSET ...`.
+    pub(super) fn transform_fetch_offset_clause(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<Option<ResultModifier>> {
+        let list = parse_result.list()?;
+        let fetch: LimitPercentResult = self.transform_child(list, 0)?;
+        let offset: LimitPercentResult = self.transform_child(list, 1)?;
+        verify_limit_offset(fetch, offset)
+    }
+
+    /// `TransformFetchOnlyClause`: `FETCH ...` without an offset.
+    pub(super) fn transform_fetch_only_clause(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<Option<ResultModifier>> {
+        let fetch: LimitPercentResult = self.transform_child(parse_result.list()?, 0)?;
+        verify_limit_offset(fetch, LimitPercentResult::default())
+    }
+
+    /// `TransformFetchClauseWithoutValue`: `FETCH FIRST ROW ONLY` is a limit of 1.
+    pub(super) fn transform_fetch_clause_without_value(
+        &mut self,
+        _parse_result: &ParseResult,
+    ) -> Result<LimitPercentResult> {
+        Ok(LimitPercentResult {
+            is_percent: false,
+            expression: Some(ParsedExpression::constant(Value::integer(1))),
+        })
+    }
+
+    /// `FetchClauseWithValue`: `FETCH FIRST FetchValue ROWS ONLY`.
+    pub(super) fn transform_fetch_clause_with_value(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<LimitPercentResult> {
+        self.transform_child(parse_result.list()?, 2)
+    }
+
+    /// `TransformFetchValue`: the row count.
+    pub(super) fn transform_fetch_value(&mut self, parse_result: &ParseResult) -> Result<LimitPercentResult> {
+        Ok(LimitPercentResult {
+            is_percent: false,
+            expression: Some(self.transform_child(parse_result.list()?, 0)?),
+        })
+    }
+
     /// `TransformLimitOffsetClause`: `LIMIT ... [OFFSET ...]`.
     pub(super) fn transform_limit_offset_clause(
         &mut self,
@@ -1893,11 +1989,7 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<Vec<ParsedExpression>> {
-        let columns: Vec<String> = self.transform_child(parse_result.list()?, 2)?;
-        Ok(columns
-            .into_iter()
-            .map(|column| build::column_ref(vec![column]))
-            .collect())
+        self.transform(parse_result.list()?.child(2)?.parens_content()?)
     }
 
     /// `TransformHavingClause`: `HAVING expr`.
@@ -1982,6 +2074,9 @@ impl PegTransformer {
             let (method, seed): (SampleMethod, Option<u64>) = self.transform(properties.parens_content()?)?;
             result.method = method;
             result.seed = seed;
+            if seed.is_some() {
+                result.repeatable = true;
+            }
         }
         Ok(result)
     }

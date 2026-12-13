@@ -54,15 +54,15 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<ExtensionRepositoryInfo> {
-        let string_or_identifier = parse_result.list()?.list(1)?.choice(0)?;
-        if string_or_identifier.result_type() == ParseResultType::String {
+        let name_result = parse_result.list()?.child(1)?;
+        if parse_result.name == "FromSourceString" {
             return Ok(ExtensionRepositoryInfo {
-                name: self.transform(string_or_identifier)?,
+                name: self.transform(name_result)?,
                 repository_is_alias: false,
             });
         }
         Ok(ExtensionRepositoryInfo {
-            name: string_or_identifier.identifier()?.to_owned(),
+            name: super::names::name_text(name_result)?,
             repository_is_alias: true,
         })
     }

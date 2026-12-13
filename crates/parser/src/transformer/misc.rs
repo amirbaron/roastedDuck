@@ -466,6 +466,7 @@ impl<'a> Transformer<'a> {
             options: OrderedMap::default(),
             on_conflict: transform_on_conflict(stmt.onconflict),
             parsed_options: parsed_options.into_ordered().into_iter().collect(),
+            parsed_path: None,
         })))
     }
 

@@ -215,9 +215,6 @@ impl PegTransformer {
 
     /// `TransformPivotColumnEntry`: `PivotColumnSubquery / PivotValueList /
     /// PivotColumnEntryInternal`.
-    pub(super) fn transform_pivot_column_entry(&mut self, parse_result: &ParseResult) -> Result<PivotColumn> {
-        self.transform(parse_result.list()?.choice(0)?)
-    }
 
     /// `TransformPivotColumnSubquery`: `BaseExpression IN Parens(SelectStatementInternal)`.
     pub(super) fn transform_pivot_column_subquery(
@@ -233,8 +230,8 @@ impl PegTransformer {
         Ok(result)
     }
 
-    /// `TransformPivotColumnEntryInternal`: an expression.
-    pub(super) fn transform_pivot_column_entry_internal(
+    /// `TransformPivotColumnExpression`: an expression.
+    pub(super) fn transform_pivot_column_expression(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<PivotColumn> {
@@ -400,9 +397,8 @@ impl PegTransformer {
             unpivot_names: Vec::new(),
             column,
         };
-        for identifier in list.child(4)?.list_elements()? {
-            result.unpivot_names.push(identifier.identifier()?.into());
-        }
+        let names: Vec<String> = self.transform_child(list, 4)?;
+        result.unpivot_names = names.into_iter().map(Into::into).collect();
         Ok(result)
     }
 

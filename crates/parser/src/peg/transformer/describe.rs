@@ -40,12 +40,113 @@ fn select_star_from_show(showref: ShowRef) -> QueryNode {
     select_star_from(build::table_ref(TableRefKind::Show(Box::new(showref))))
 }
 
-/// The base table ref of a `BaseTableRef` result.
-fn base_table(table: &TableRef) -> Result<&BaseTableRef> {
-    match &table.kind {
-        TableRefKind::BaseTable(base_table) => Ok(base_table),
-        _ => Err(Error::internal("Expected a base table reference")),
+/// What follows `SHOW` / `DESCRIBE` / `SUMMARIZE` (DuckDB's `DescribeTarget`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DescribeTarget {
+    pub is_table_name: bool,
+    pub table_name: String,
+    pub table_ref: Option<TableRef>,
+}
+
+/// `HasNoTarget`: nothing follows the keyword.
+const fn has_no_target(target: &DescribeTarget) -> bool {
+    !target.is_table_name && target.table_ref.is_none()
+}
+
+/// `SetShowAllTables`: the "list all tables" form (bare `SHOW`/`DESCRIBE` and `SHOW ALL
+/// TABLES`), recognized by the binder by name.
+fn set_show_all_tables(showref: &mut ShowRef) {
+    showref.table_name = "__show_tables_expanded".into();
+    showref.show_type = ShowType::ShowUnqualified;
+}
+
+/// `BuildDescribeSelect`: describe the columns of a query (`DESCRIBE (query)`,
+/// `SUMMARIZE (query)` and the deprecated `SHOW (query)`).
+fn build_describe_select(show_type: ShowType, select_statement: SelectStatement) -> QueryNode {
+    let mut showref = show_ref();
+    showref.show_type = show_type;
+    showref.query = Some(select_statement.node);
+    select_star_from_show(showref)
+}
+
+/// `TrySetSpecialShowForm`: the MySQL forms `[SHOW|DESCRIBE] DATABASES|SCHEMAS|TABLES|
+/// VARIABLES`, which the binder dispatches to a pragma.
+fn try_set_special_show_form(showref: &mut ShowRef, relation: &TableRef) -> bool {
+    let TableRefKind::BaseTable(base_table) = &relation.kind else {
+        return false;
+    };
+    if !base_table.schema_name.is_empty() {
+        // A qualified name is never a special form.
+        return false;
     }
+    let name = base_table.table_name.to_ascii_lowercase();
+    if !matches!(name.as_bytes(), b"databases" | b"tables" | b"schemas" | b"variables") {
+        return false;
+    }
+    showref.table_name = byte_format!("\"{name}\"");
+    showref.show_type = ShowType::ShowUnqualified;
+    true
+}
+
+/// `SetDescribeQuery`: describe the columns of a relation by binding `SELECT * FROM
+/// relation`.
+fn set_describe_query(showref: &mut ShowRef, relation: TableRef) {
+    showref.query = Some(Box::new(select_star_from(relation)));
+}
+
+/// `BuildShowByName`: the show ref of `SHOW target`.
+///
+/// DuckDB 2.0.1 parses a bare `SHOW name` as `ShowType::SHOW` (a setting first, then a
+/// table); roastedDuck's parse tree has no such show type yet, so a bare name describes the
+/// table as in 1.5.6.
+fn build_show_by_name(show_type: ShowType, show_target: Option<DescribeTarget>) -> ShowRef {
+    let mut showref = show_ref();
+    showref.show_type = show_type;
+    let Some(target) = show_target.filter(|target| !has_no_target(target)) else {
+        // A bare "SHOW" lists all tables.
+        set_show_all_tables(&mut showref);
+        return showref;
+    };
+    if target.is_table_name {
+        // "SHOW 'literal'": the string names the table directly.
+        showref.table_name = target.table_name.into();
+        return showref;
+    }
+    let Some(table_ref) = target.table_ref else {
+        return showref;
+    };
+    if try_set_special_show_form(&mut showref, &table_ref) {
+        return showref;
+    }
+    set_describe_query(&mut showref, table_ref);
+    showref
+}
+
+/// `BuildDescribeByName`: the show ref of `DESCRIBE target` / `SUMMARIZE target`.
+fn build_describe_by_name(show_type: ShowType, describe_target: Option<DescribeTarget>) -> Result<ShowRef> {
+    let mut showref = show_ref();
+    showref.show_type = show_type;
+    let Some(target) = describe_target.filter(|target| !has_no_target(target)) else {
+        // A bare "DESCRIBE" lists all tables; "SUMMARIZE" requires a target.
+        if show_type == ShowType::Summary {
+            return Err(Error::parser("Expected table name with SUMMARIZE"));
+        }
+        set_show_all_tables(&mut showref);
+        return Ok(showref);
+    };
+    if target.is_table_name {
+        // "DESCRIBE 'literal'": the string names the table directly.
+        showref.table_name = target.table_name.into();
+        return Ok(showref);
+    }
+    let Some(table_ref) = target.table_ref else {
+        return Ok(showref);
+    };
+    if try_set_special_show_form(&mut showref, &table_ref) {
+        return Ok(showref);
+    }
+    set_describe_query(&mut showref, table_ref);
+    Ok(showref)
 }
 
 impl PegTransformer {
@@ -59,14 +160,17 @@ impl PegTransformer {
         Ok(build::select_statement(node))
     }
 
-    /// `TransformShowSelect`: `ShowOrDescribeOrSummarize SelectStatementInternal`.
-    pub(super) fn transform_show_select(&mut self, parse_result: &ParseResult) -> Result<QueryNode> {
+    /// `TransformDescribeSelect`: `DescribeOrSummarize SelectStatementInternal`.
+    pub(super) fn transform_describe_select(&mut self, parse_result: &ParseResult) -> Result<QueryNode> {
         let list = parse_result.list()?;
-        let mut result = show_ref();
-        result.show_type = self.transform_child(list, 0)?;
+        let show_type: ShowType = self.transform_enum_value(list.child(0)?)?;
         let select_statement: SelectStatement = self.transform_child(list, 1)?;
-        result.query = Some(select_statement.node);
-        Ok(select_star_from_show(result))
+        Ok(build_describe_select(show_type, select_statement))
+    }
+
+    /// `TransformShowDeprecatedSelect`: `ShowRule SelectStatementInternal`.
+    pub(super) fn transform_show_deprecated_select(&mut self, parse_result: &ParseResult) -> Result<QueryNode> {
+        self.transform_describe_select(parse_result)
     }
 
     /// `TransformShowTables`: `ShowOrDescribe TABLES FROM QualifiedName`.
@@ -99,71 +203,69 @@ impl PegTransformer {
         Ok(select_star_from_show(result))
     }
 
-    /// `TransformShowQualifiedName`: `ShowOrDescribeOrSummarize (BaseTableName /
-    /// StringLiteral)?`.
-    pub(super) fn transform_show_qualified_name(&mut self, parse_result: &ParseResult) -> Result<QueryNode> {
+    /// `TransformShowByName`: `ShowRule ShowTarget?`.
+    pub(super) fn transform_show_by_name(&mut self, parse_result: &ParseResult) -> Result<QueryNode> {
         let list = parse_result.list()?;
-        let mut showref = show_ref();
-        showref.show_type = self.transform_child(list, 0)?;
-
-        if let Some(table_name_parens) = list.optional(1)? {
-            let choice = table_name_parens.list()?.choice(0)?;
-            let is_string = choice.result_type() == ParseResultType::String;
-            if is_string {
-                // Case: SHOW 'something' or DESCRIBE 'something'.
-                showref.table_name = choice.string_literal()?.0.into();
-            } else {
-                // Case: a relation / table reference.
-                let BaseTable(table) = self.transform(choice)?;
-                let base_table = base_table(&table)?;
-                if showref.show_type == ShowType::ShowFrom {
-                    // SHOW TABLES FROM [database].[schema].
-                    if base_table.schema_name.is_empty() {
-                        showref.schema_name.clone_from(&base_table.table_name);
-                    } else {
-                        showref.catalog_name.clone_from(&base_table.schema_name);
-                        showref.schema_name.clone_from(&base_table.table_name);
-                    }
-                } else if base_table.schema_name.is_empty() {
-                    // Unqualified relations: databases, tables, schemas, variables.
-                    let table_name = base_table.table_name.to_ascii_lowercase();
-                    if matches!(
-                        table_name.as_bytes(),
-                        b"databases" | b"tables" | b"schemas" | b"variables"
-                    ) {
-                        showref.table_name = byte_format!("\"{table_name}\"");
-                        showref.show_type = ShowType::ShowUnqualified;
-                    }
-                }
-            }
-            if showref.table_name.is_empty() && showref.show_type != ShowType::ShowFrom {
-                let from_table = if is_string {
-                    // Case: SHOW 'something' or DESCRIBE 'something'.
-                    base_table_ref(choice.string_literal()?.0.to_owned())
-                } else {
-                    // Case: a relation / table reference, transformed again.
-                    let BaseTable(table) = self.transform(choice)?;
-                    table
-                };
-                showref.query = Some(Box::new(select_star_from(from_table)));
-            }
-        } else {
-            // Case: no relation specified (e.g. just "SHOW TABLES").
-            if showref.show_type == ShowType::Summary {
-                return Err(Error::parser("Expected table name with SUMMARIZE"));
-            }
-            showref.table_name = "__show_tables_expanded".into();
-            showref.show_type = ShowType::ShowUnqualified;
-        }
-        Ok(select_star_from_show(showref))
+        let show_type: ShowType = self.transform_enum_value(list.child(0)?)?;
+        let target = list.optional(1)?.map(|target| self.transform(target)).transpose()?;
+        Ok(select_star_from_show(build_show_by_name(show_type, target)))
     }
 
-    /// `TransformShowOrDescribeOrSummarize`: `ShowOrDescribe / Summarize`.
-    pub(super) fn transform_show_or_describe_or_summarize(
+    /// `TransformDescribeByName`: `DescribeOrSummarize DescribeTarget?`.
+    pub(super) fn transform_describe_by_name(&mut self, parse_result: &ParseResult) -> Result<QueryNode> {
+        let list = parse_result.list()?;
+        let show_type: ShowType = self.transform_enum_value(list.child(0)?)?;
+        let target = list.optional(1)?.map(|target| self.transform(target)).transpose()?;
+        Ok(select_star_from_show(build_describe_by_name(show_type, target)?))
+    }
+
+    /// `FinalizeShowTargetTrampoline`: `ShowDeprecatedQualifiedTableName / ShowSettingName /
+    /// DescribeStringLiteral / ShowSpecialForm`; the special forms (keywords) carry no
+    /// target.
+    pub(super) fn transform_show_target(&mut self, parse_result: &ParseResult) -> Result<DescribeTarget> {
+        let choice = parse_result.list()?.choice(0)?;
+        if choice.name == "ShowSpecialForm" {
+            return Ok(DescribeTarget::default());
+        }
+        self.transform(choice)
+    }
+
+    /// `TransformShowSettingName`: a bare `SHOW name`, an unqualified relation or setting.
+    pub(super) fn transform_show_setting_name(&mut self, parse_result: &ParseResult) -> Result<DescribeTarget> {
+        let setting_name: String = self.transform(parse_result.list()?.child(0)?)?;
+        Ok(DescribeTarget {
+            table_ref: Some(base_table_ref(setting_name)),
+            ..DescribeTarget::default()
+        })
+    }
+
+    /// `TransformShowDeprecatedQualifiedTableName` and `TransformDescribeBaseTableName`: a
+    /// (qualified) table name always describes a table.
+    pub(super) fn transform_describe_base_table_name(
         &mut self,
         parse_result: &ParseResult,
-    ) -> Result<ShowType> {
-        self.transform(parse_result.list()?.choice(0)?)
+    ) -> Result<DescribeTarget> {
+        let BaseTable(table) = self.transform(parse_result.list()?.child(0)?)?;
+        Ok(DescribeTarget {
+            table_ref: Some(table),
+            ..DescribeTarget::default()
+        })
+    }
+
+    /// `TransformDescribeStringLiteral`: `StringLiteral`, the name of the table.
+    pub(super) fn transform_describe_string_literal(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<DescribeTarget> {
+        let string_literal: String = self.transform(parse_result.list()?.child(0)?)?;
+        if string_literal.is_empty() {
+            return Err(Error::parser("Expected a table name, but got an empty string"));
+        }
+        Ok(DescribeTarget {
+            is_table_name: true,
+            table_name: string_literal,
+            table_ref: None,
+        })
     }
 
     /// `TransformShowOrDescribe`: `ShowRule / DescribeRule`.

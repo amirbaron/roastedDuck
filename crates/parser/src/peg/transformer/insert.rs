@@ -220,7 +220,8 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<InsertColumnOrder> {
-        Self::transform_enum(parse_result.list()?.choice(1)?)
+        // ByNameOrPosition <- InsertByNameOrder / InsertByPositionOrder ('BY' NAME/POSITION)
+        Self::transform_enum(parse_result.list()?.choice(0)?.list()?.child(1)?)
     }
 
     /// `TransformInsertColumnList`: `Parens(ColumnList)`.

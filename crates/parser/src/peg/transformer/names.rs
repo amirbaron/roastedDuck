@@ -108,11 +108,6 @@ impl PegTransformer {
         self.transform_child(parse_result.list()?, 0)
     }
 
-    /// `TransformResetVariableOrSetting`: what `RESET` resets.
-    pub(super) fn transform_reset_variable_or_setting(&mut self, parse_result: &ParseResult) -> Result<SettingInfo> {
-        self.transform_child(parse_result.list()?, 0)
-    }
-
     /// `TransformIdentifierWindowFrame`: `OVER name`, a copy of the named window.
     pub(super) fn transform_identifier_window_frame(&mut self, parse_result: &ParseResult) -> Result<WindowExpr> {
         self.get_window_clause(parse_result.list()?.identifier(0)?)

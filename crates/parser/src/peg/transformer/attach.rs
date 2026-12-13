@@ -1,7 +1,6 @@
 //! The transform functions of DuckDB's `transform_attach.cpp`: `ATTACH` and the generic
 //! `(name value, ...)` option lists `ATTACH`, `EXPLAIN`, `EXPORT`, ... share.
 
-use roastedduck_ast::expression_type_to_string;
 use crate::hash_order::CiHashMap;
 
 use super::prelude::*;
@@ -37,11 +36,26 @@ impl PegTransformer {
         };
         let mut info = AttachInfo {
             name: String::new().into(),
-            path: self.transform_child(list, 4)?,
+            path: ByteString::new(),
             options: OrderedMap::default(),
             on_conflict,
             parsed_options: CaseInsensitiveMap::default(),
+            parsed_path: None,
         };
+        // The binder evaluates the path expression (`parsed_path`); a string constant or a
+        // bare name is the path itself.
+        let database_path: ParsedExpression = self.transform_child(list, 4)?;
+        match &database_path.kind {
+            ParsedExpressionKind::Constant(constant)
+                if constant.value.logical_type().id() == LogicalTypeId::Varchar =>
+            {
+                info.path = constant.value.to_varchar_bytes()?;
+            }
+            ParsedExpressionKind::ColumnRef(column_ref) if column_ref.column_names.len() == 1 => {
+                info.path.clone_from(&column_ref.column_names[0]);
+            }
+            _ => info.parsed_path = Some(Box::new(database_path)),
+        }
         if let Some(name) = self.transform_optional(list, 5)? {
             info.name = name;
         }
@@ -93,8 +107,8 @@ impl PegTransformer {
         self.transform_child(parse_result.list()?, 0)
     }
 
-    /// `TransformDatabasePath`: the path string.
-    pub(super) fn transform_database_path(&mut self, parse_result: &ParseResult) -> Result<String> {
+    /// `TransformDatabasePath`: the path expression.
+    pub(super) fn transform_database_path(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
         self.transform_child(parse_result.list()?, 0)
     }
 }

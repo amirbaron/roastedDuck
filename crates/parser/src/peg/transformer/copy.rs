@@ -230,32 +230,52 @@ impl PegTransformer {
         Ok(keyword.eq_ignore_ascii_case("from"))
     }
 
-    /// `TransformCopyFileName`: a parameter or parenthesized expression, or a name as a
-    /// string constant.
-    pub(super) fn transform_copy_file_name(
+    /// `TransformCopyFileNameStringLiteral`: the file name as a string constant.
+    pub(super) fn transform_copy_file_name_string_literal(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<ParsedExpression> {
-        let choice = parse_result.list()?.choice(0)?;
-        if choice.name == "ParensExpression" || choice.name == "Parameter" {
-            return self.transform(choice);
-        }
-        let file_name: String = if choice.result_type() == ParseResultType::Identifier {
-            choice.identifier()?.to_owned()
-        } else {
-            self.transform(choice)?
-        };
+        let file_name: String = self.transform_child(parse_result.list()?, 0)?;
         Ok(ParsedExpression::constant(Value::varchar(file_name)))
     }
 
-    /// `TransformIdentifierColId`: `identifier.colid`. DuckDB writes the rule name of
-    /// the identifier (not its text) before the dot.
+    /// `TransformCopyFileNameIdentifierColId`: `name.suffix...` as a string constant.
+    pub(super) fn transform_copy_file_name_identifier_col_id(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<ParsedExpression> {
+        let file_name: String = self.transform_child(parse_result.list()?, 0)?;
+        Ok(ParsedExpression::constant(Value::varchar(file_name)))
+    }
+
+    /// `TransformCopyFileNameIdentifier`: a bare name as a string constant; `stdin` and
+    /// `stdout` are the standard streams.
+    pub(super) fn transform_copy_file_name_identifier(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<ParsedExpression> {
+        let identifier = parse_result.list()?.identifier(0)?;
+        let file_name = if identifier.eq_ignore_ascii_case("stdin") {
+            "/dev/stdin"
+        } else if identifier.eq_ignore_ascii_case("stdout") {
+            "/dev/stdout"
+        } else {
+            identifier
+        };
+        Ok(ParsedExpression::constant(Value::varchar(file_name.to_owned())))
+    }
+
+    /// `TransformIdentifierColId`: `Identifier CopyFileNameSuffix+`, the parts joined by
+    /// dots.
     pub(super) fn transform_identifier_col_id(&mut self, parse_result: &ParseResult) -> Result<String> {
         let list = parse_result.list()?;
-        let identifier = list.child(0)?;
-        identifier.identifier()?;
-        let col_id: String = self.transform_child(list, 2)?;
-        Ok(format!("{}.{col_id}", identifier.name))
+        let mut result = list.identifier(0)?.to_owned();
+        for suffix in list.repeat(1)? {
+            let col_id: String = self.transform_child(suffix.list()?, 1)?;
+            result.push('.');
+            result.push_str(&col_id);
+        }
+        Ok(result)
     }
 
     /// `TransformCopyOptions`: `[WITH] (option, ...)` or the specialized options.
@@ -263,7 +283,7 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<Vec<GenericCopyOption>> {
-        self.transform(parse_result.list()?.choice(1)?)
+        self.transform_child(parse_result.list()?, 1)
     }
 
     /// `TransformSpecializedOptionList`: `CSV HEADER DELIMITER ',' ...`.
@@ -271,14 +291,15 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<Vec<GenericCopyOption>> {
-        let Some(options) = parse_result.list()?.optional(0)? else {
-            return Ok(Vec::new());
-        };
-        options
-            .repeat()?
-            .iter()
-            .map(|option| self.transform(option))
-            .collect()
+        let list = parse_result.list()?;
+        let mut result: Vec<GenericCopyOption> = vec![self.transform_child(list, 0)?];
+        if let Some(tails) = list.optional(1)? {
+            for tail in tails.repeat()? {
+                // SpecializedOptionTail <- ','? SpecializedOption
+                result.push(self.transform_child(tail.list()?, 1)?);
+            }
+        }
+        Ok(result)
     }
 
     /// `TransformSpecializedOption`.

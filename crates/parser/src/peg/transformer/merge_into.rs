@@ -133,20 +133,27 @@ impl PegTransformer {
         Ok(result)
     }
 
-    /// `TransformUpdateMatchInfo`: `UpdateMatchSetClause / ByNameOrPosition`.
-    pub(super) fn transform_update_match_info(
+    /// `TransformUpdateMatchSetAction`: `UpdateMatchSetClause`.
+    pub(super) fn transform_update_match_set_action(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<MergeIntoAction> {
-        let mut result = merge_into_action();
-        let choice = parse_result.list()?.choice(0)?;
-        if choice.name == "ByNameOrPosition" {
-            result.column_order = self.transform(choice)?;
-        } else {
-            let update_info: Option<UpdateSetInfo> = self.transform(choice)?;
-            result.update_info = update_info.map(Box::new);
-        }
-        Ok(result)
+        let update_info: Option<UpdateSetInfo> = self.transform_child(parse_result.list()?, 0)?;
+        Ok(MergeIntoAction {
+            update_info: update_info.map(Box::new),
+            ..merge_into_action()
+        })
+    }
+
+    /// `TransformUpdateByNameOrPosition`: `ByNameOrPosition`.
+    pub(super) fn transform_update_by_name_or_position(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<MergeIntoAction> {
+        Ok(MergeIntoAction {
+            column_order: self.transform_child(parse_result.list()?, 0)?,
+            ..merge_into_action()
+        })
     }
 
     /// `TransformUpdateMatchSetClause`: `SET (UpdateSetClause / '*')`; `SET *` has no
@@ -156,8 +163,8 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<Option<UpdateSetInfo>> {
         let choice = parse_result.list()?.list(1)?.choice(0)?;
-        if choice.result_type() == ParseResultType::Keyword {
-            // We found the '*'.
+        if choice.name == "StarSymbol" {
+            // SET *
             return Ok(None);
         }
         self.transform(choice).map(Some)

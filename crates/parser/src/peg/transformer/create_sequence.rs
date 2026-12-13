@@ -241,7 +241,7 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<(String, SequenceOption)> {
-        let cycle = !parse_result.list()?.has(0)?;
+        let cycle = parse_result.name == "SeqCycle";
         Ok((
             "cycle".to_owned(),
             SequenceOption::Value(SequenceInfo::Cycle, Value::integer(i32::from(cycle))),

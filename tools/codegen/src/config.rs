@@ -1205,12 +1205,20 @@ pub const CLASSES: &[ClassConfig] = &[
                 "roastedduck_common::OrderedMap<roastedduck_common::ByteString, Value>",
             ),
         ],
-        extra_fields: &[ExtraField {
-            name: "parsed_options",
-            ty: "roastedduck_common::CaseInsensitiveMap<crate::ParsedExpression, roastedduck_common::ByteString>",
-            doc: "`parsed_options`: the options as written, before the binder evaluates them.",
-            default: "roastedduck_common::CaseInsensitiveMap::default()",
-        }],
+        extra_fields: &[
+            ExtraField {
+                name: "parsed_options",
+                ty: "roastedduck_common::CaseInsensitiveMap<crate::ParsedExpression, roastedduck_common::ByteString>",
+                doc: "`parsed_options`: the options as written, before the binder evaluates them.",
+                default: "roastedduck_common::CaseInsensitiveMap::default()",
+            },
+            ExtraField {
+                name: "parsed_path",
+                ty: "Option<Box<crate::ParsedExpression>>",
+                doc: "`parsed_path`: the path expression as written, before the binder evaluates it.",
+                default: "None",
+            },
+        ],
         ..ClassConfig::DEFAULT
     },
     ClassConfig {

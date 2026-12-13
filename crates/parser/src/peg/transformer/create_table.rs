@@ -652,13 +652,30 @@ impl PegTransformer {
     pub(super) fn transform_key_actions(&mut self, parse_result: &ParseResult) -> Result<KeyActions> {
         let list = parse_result.list()?;
         let mut results = KeyActions::default();
-        if let Some(update_action) = self.transform_optional(list, 0)? {
-            results.update_action = update_action;
-        }
-        if let Some(delete_action) = self.transform_optional(list, 1)? {
-            results.delete_action = delete_action;
+        let first: String = self.transform_child(list, 0)?;
+        let second: Option<String> = self.transform_optional(list, 1)?;
+        if parse_result.name == "UpdateFirstKeyActions" {
+            results.update_action = first;
+            if let Some(delete_action) = second {
+                results.delete_action = delete_action;
+            }
+        } else {
+            results.delete_action = first;
+            if let Some(update_action) = second {
+                results.update_action = update_action;
+            }
         }
         Ok(results)
+    }
+
+    /// `TransformTargetAlias`: `[AS] name`.
+    pub(super) fn transform_target_alias(&mut self, parse_result: &ParseResult) -> Result<String> {
+        self.transform_child(parse_result.list()?, 1)
+    }
+
+    /// `TransformArrayKeywordWithBounds`: `ARRAY[n]`.
+    pub(super) fn transform_array_keyword_with_bounds(&mut self, parse_result: &ParseResult) -> Result<i64> {
+        self.transform_child(parse_result.list()?, 1)
     }
 
     /// `TransformUpdateAction`: `ON UPDATE action`.
@@ -747,7 +764,7 @@ impl PegTransformer {
 
     /// `TransformWithData`: `WITH [NO] DATA`; true for `WITH NO DATA`.
     pub(super) fn transform_with_data(&mut self, parse_result: &ParseResult) -> Result<bool> {
-        parse_result.list()?.has(1)
+        Ok(parse_result.name == "WithNoData")
     }
 
     /// `TransformCommitAction`: `ON COMMIT PRESERVE ROWS`.

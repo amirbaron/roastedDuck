@@ -68,7 +68,7 @@ mod vacuum;
 
 use roastedduck_ast::{CommonTableExpressionMap, ParsedExpression, SqlStatement, SqlStatementKind, TableRef};
 use roastedduck_common::{CaseInsensitiveMap, Error, ErrorKind, Result};
-use crate::{ParserOptions, SYNTAX_ERROR};
+use crate::ParserOptions;
 
 
 use self::nodes::{CreatePivotEntry, WindowExpr};
@@ -316,6 +316,24 @@ impl PegTransformer {
             "Enum transform failed: could not find mapping for '{}'",
             parse_result.name
         )))
+    }
+
+    /// `Transform<T>` of a rule that may be an enum rule: DuckDB 2.0.1 registers the enum
+    /// rules (`ShowRule <- 'SHOW'`) as transform functions, so a pass-through rule can lead
+    /// to one.
+    pub fn transform_enum_value<T: TransformResult + TransformEnum>(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<T> {
+        if let Some(value) = T::from_rule(parse_result.name) {
+            return Ok(value);
+        }
+        if T::transform_function(parse_result.name).is_none()
+            && passthrough::is_passthrough_rule(parse_result.name)
+        {
+            return self.transform_enum_value(passthrough_child(parse_result)?);
+        }
+        self.transform(parse_result)
     }
 
     /// `PEGTransformer::Clear`.

@@ -133,12 +133,19 @@ impl PegTransformer {
 
     /// `TransformRelOptionName`: a dotted name or a string.
     pub(super) fn transform_rel_option_name(&mut self, parse_result: &ParseResult) -> Result<String> {
-        let choice = parse_result.list()?.choice(0)?;
-        if choice.name.eq_ignore_ascii_case("DottedIdentifier") {
-            let dotted_identifier: Vec<String> = self.transform(choice)?;
-            return Ok(dotted_identifier.join("."));
+        self.transform(parse_result.list()?.choice(0)?)
+    }
+
+    /// `TransformDottedColLabel`: `ColLabel (. ColLabel)*`, joined by dots.
+    pub(super) fn transform_dotted_col_label(&mut self, parse_result: &ParseResult) -> Result<String> {
+        let list = parse_result.list()?;
+        let mut parts: Vec<String> = vec![self.transform_child(list, 0)?];
+        if let Some(labels) = list.optional(1)? {
+            for label in labels.repeat()? {
+                parts.push(self.transform_child(label.list()?, 1)?);
+            }
         }
-        Ok(choice.string_literal()?.0.to_owned())
+        Ok(parts.join("."))
     }
 
     /// `TransformRelOptionArgumentOpt`: `= value`; keywords and strings are string
@@ -147,22 +154,27 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<ParsedExpression> {
-        let def_arg_choice = parse_result.list()?.list(1)?.choice(0)?;
-        match def_arg_choice.name {
-            "ReservedKeyword" => {
-                let keyword = def_arg_choice.list()?.choice(0)?.keyword_text()?;
-                Ok(ParsedExpression::constant(Value::varchar(keyword)))
-            }
-            "StringLiteral" => {
-                let text: String = self.transform(def_arg_choice)?;
-                Ok(ParsedExpression::constant(Value::varchar(text)))
-            }
-            "NoneLiteral" | "NullLiteral" => Ok(ParsedExpression::constant(Value::default())),
-            "NumberLiteral" | "Expression" => self.transform(def_arg_choice),
-            other => Err(Error::parser(format!(
-                "Unexpected rule encountered in TransformRelOptionArgumentOpt: {other}"
-            ))),
-        }
+        self.transform_child(parse_result.list()?, 1)
+    }
+
+    /// `TransformDefArgNull` and `TransformNoneLiteral`: a NULL constant.
+    pub(super) fn transform_def_arg_null(&mut self, _parse_result: &ParseResult) -> Result<ParsedExpression> {
+        Ok(ParsedExpression::constant(Value::default()))
+    }
+
+    /// `TransformDefArgKeyword`: a reserved keyword as a string constant.
+    pub(super) fn transform_def_arg_keyword(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        let keyword = super::names::name_text(parse_result.list()?.child(0)?)?;
+        Ok(ParsedExpression::constant(Value::varchar(keyword)))
+    }
+
+    /// `TransformDefArgStringLiteral`: a string constant.
+    pub(super) fn transform_def_arg_string_literal(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<ParsedExpression> {
+        let text: String = self.transform_child(parse_result.list()?, 0)?;
+        Ok(ParsedExpression::constant(Value::varchar(text)))
     }
 
     /// `TransformRelOption`: `name [= value]`; without a value, NULL.

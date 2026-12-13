@@ -6,7 +6,6 @@ use crate::build;
 use crate::QualifiedColumnMap;
 use crate::hash_order::CiHashMap;
 
-use super::common::{convert_number_to_value, simple_type_expression, try_negate_value, unbound_type};
 
 use super::prelude::*;
 
@@ -115,6 +114,25 @@ impl PegTransformer {
             self.transform_child(list, 2)?,
             list.identifier(3)?.into(),
         ];
+        Ok(ColumnRefExpression { column_names })
+    }
+
+    /// `TransformNestedSchemaTableColumnName`: `catalog.schema.schema...table.column`, a
+    /// column of a table in a nested schema (which the binder does not support yet).
+    pub(super) fn transform_nested_schema_table_column_name(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<ColumnRefExpression> {
+        let list = parse_result.list()?;
+        let mut column_names = vec![
+            self.transform_child(list, 0)?,
+            self.transform_child(list, 1)?,
+            self.transform_child(list, 2)?,
+        ];
+        for qualification in list.repeat(3)? {
+            column_names.push(self.transform(qualification)?);
+        }
+        column_names.push(list.identifier(4)?.into());
         Ok(ColumnRefExpression { column_names })
     }
 
@@ -975,11 +993,14 @@ fn parse_components(input: &str) -> Result<Vec<String>> {
     Ok(result)
 }
 
-/// `QualifiedColumnName::Parse`.
-fn parse_qualified_column_name(input: &str) -> Result<QualifiedColumnName> {
-    let components = parse_components(input)?;
-    let count = components.len();
-    let mut components = components.into_iter();
+/// `PEGTransformerFactory::StringToQualifiedColumnName`: `[[[catalog.]schema.]table.]column`.
+fn string_to_qualified_column_name(input: Vec<String>) -> Result<QualifiedColumnName> {
+    if input.is_empty() {
+        return Err(Error::internal("QualifiedColumnName cannot be made with an empty input."));
+    }
+    let joined = input.join(".");
+    let count = input.len();
+    let mut components = input.into_iter();
     let mut next = || components.next().unwrap_or_default();
     Ok(match count {
         1 => QualifiedColumnName::column(next()),
@@ -1003,7 +1024,7 @@ fn parse_qualified_column_name(input: &str) -> Result<QualifiedColumnName> {
         count => {
             return Err(Error::parser(byte_format!(
                 "Expected at most 4 entries (catalog.schema.table.column), but found {count} entries (input: \
-                 {input})"
+                 {joined})"
             )));
         }
     })
@@ -1600,21 +1621,22 @@ impl PegTransformer {
         Ok(vec![self.transform_child(parse_result.list()?, 0)?])
     }
 
-    /// `TransformExcludeName`: a (qualified) column name.
-    pub(super) fn transform_exclude_name(
+    /// `TransformExcludeDottedName`: a (qualified) column name.
+    pub(super) fn transform_exclude_dotted_name(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<QualifiedColumnName> {
-        let choice = parse_result.list()?.choice(0)?;
-        if choice.name.eq_ignore_ascii_case("dottedidentifier") {
-            let parts: Vec<String> = self.transform(choice)?;
-            parse_qualified_column_name(&parts.join("."))
-        } else if choice.name.eq_ignore_ascii_case("colidorstring") {
-            let column: String = self.transform(choice)?;
-            Ok(QualifiedColumnName::column(column))
-        } else {
-            Err(Error::internal("Unexpected option encountered for ExcludeName"))
-        }
+        let parts: Vec<String> = self.transform_child(parse_result.list()?, 0)?;
+        string_to_qualified_column_name(parts)
+    }
+
+    /// `TransformExcludeColumnName`: `ColIdOrString`.
+    pub(super) fn transform_exclude_column_name(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<QualifiedColumnName> {
+        let column: String = self.transform_child(parse_result.list()?, 0)?;
+        Ok(QualifiedColumnName::column(column))
     }
 
     /// `TransformOverClause`: `OVER window`.
@@ -2106,15 +2128,67 @@ impl PegTransformer {
     ) -> Result<ParsedExpression> {
         let arguments: Vec<ParsedExpression> =
             self.transform(parse_result.list()?.child(1)?.parens_content()?)?;
-        Ok(qualified_function("", "main", "substring", arguments))
+        Ok(build::function("substring", arguments))
     }
 
-    /// `TransformSubstringArguments`.
-    pub(super) fn transform_substring_arguments(
+    /// `TransformOverlayExpression`: `OVERLAY(...)`.
+    pub(super) fn transform_overlay_expression(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<ParsedExpression> {
+        let arguments: Vec<ParsedExpression> =
+            self.transform(parse_result.list()?.child(1)?.parens_content()?)?;
+        Ok(build::function("overlay", arguments))
+    }
+
+    /// `TransformOverlayParameters`: `OVERLAY(a PLACING b FROM c [FOR d])`.
+    pub(super) fn transform_overlay_parameters(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<Vec<ParsedExpression>> {
-        self.transform(parse_result.list()?.choice(0)?)
+        let list = parse_result.list()?;
+        let mut results = vec![
+            self.transform(list.child(0)?)?,
+            self.transform(list.child(2)?)?,
+            self.transform(list.child(3)?)?,
+        ];
+        if let Some(for_expression) = self.transform_optional(list, 4)? {
+            results.push(for_expression);
+        }
+        Ok(results)
+    }
+
+    /// `TransformFromExpression` and `TransformForExpression`: the expression after the
+    /// keyword.
+    pub(super) fn transform_keyword_expression(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<ParsedExpression> {
+        self.transform_child(parse_result.list()?, 1)
+    }
+
+    /// `TransformSubstringFromOptionalFor`: `FROM b [FOR c]`.
+    pub(super) fn transform_substring_from_optional_for(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<Vec<ParsedExpression>> {
+        let list = parse_result.list()?;
+        let mut results = vec![self.transform(list.child(0)?)?];
+        if let Some(for_expression) = self.transform_optional(list, 1)? {
+            results.push(for_expression);
+        }
+        Ok(results)
+    }
+
+    /// `TransformSubstringFor`: `FOR c` starts at 1.
+    pub(super) fn transform_substring_for(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<Vec<ParsedExpression>> {
+        Ok(vec![
+            ParsedExpression::constant(Value::integer(1)),
+            self.transform(parse_result.list()?.child(0)?)?,
+        ])
     }
 
     /// `TransformSubstringExpressionList`: `SUBSTRING(a, b, c)`.
@@ -2131,11 +2205,10 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<Vec<ParsedExpression>> {
         let list = parse_result.list()?;
-        Ok(vec![
-            self.transform(list.child(0)?)?,
-            self.transform(list.child(2)?)?,
-            self.transform(list.child(4)?)?,
-        ])
+        let mut results = vec![self.transform(list.child(0)?)?];
+        let from_for: Vec<ParsedExpression> = self.transform(list.child(1)?)?;
+        results.extend(from_for);
+        Ok(results)
     }
 
     /// `TransformTrimExpression`: `TRIM([BOTH | LEADING | TRAILING] [chars] FROM expr)`.
