@@ -26,16 +26,12 @@ impl PegTransformer {
         })))
     }
 
-    /// `TransformUseTarget`: `UseTargetCatalogSchema / SchemaName / CatalogName`.
-    pub(super) fn transform_use_target(&mut self, parse_result: &ParseResult) -> Result<QualifiedName> {
-        let choice = parse_result.list()?.choice(0)?;
-        if choice.result_type() == ParseResultType::Identifier {
-            return Ok(QualifiedName {
-                name: choice.identifier()?.to_owned().into(),
-                ..QualifiedName::default()
-            });
-        }
-        self.transform(choice)
+    /// `TransformSchemaNameAsUseTarget` / `TransformCatalogNameAsUseTarget`: `USE name`.
+    pub(super) fn transform_name_as_use_target(&mut self, parse_result: &ParseResult) -> Result<QualifiedName> {
+        Ok(QualifiedName {
+            name: super::names::name_text(parse_result.list()?.choice(0)?)?.into(),
+            ..QualifiedName::default()
+        })
     }
 
     /// `TransformUseTargetCatalogSchema`: `CatalogName '.' ReservedSchemaName ('.'

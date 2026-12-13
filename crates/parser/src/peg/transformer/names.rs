@@ -98,6 +98,40 @@ impl PegTransformer {
         Ok(SqlStatement::new(SqlStatementKind::Select(select)))
     }
 
+    /// `TransformCreateTypeFromType`: `CREATE TYPE t AS type`.
+    pub(super) fn transform_create_type_from_type(&mut self, parse_result: &ParseResult) -> Result<LogicalType> {
+        self.transform_child(parse_result.list()?, 0)
+    }
+
+    /// `TransformTopCheckConstraint`: a table-level `CHECK (...)`.
+    pub(super) fn transform_top_check_constraint(&mut self, parse_result: &ParseResult) -> Result<Constraint> {
+        self.transform_child(parse_result.list()?, 0)
+    }
+
+    /// `TransformResetVariableOrSetting`: what `RESET` resets.
+    pub(super) fn transform_reset_variable_or_setting(&mut self, parse_result: &ParseResult) -> Result<SettingInfo> {
+        self.transform_child(parse_result.list()?, 0)
+    }
+
+    /// `TransformIdentifierWindowFrame`: `OVER name`, a copy of the named window.
+    pub(super) fn transform_identifier_window_frame(&mut self, parse_result: &ParseResult) -> Result<WindowExpr> {
+        self.get_window_clause(parse_result.list()?.identifier(0)?)
+    }
+
+    /// `TransformExtractDatePartArgument`, `TransformExtractIdentifierArgument` and
+    /// `TransformExtractStringArgument`: the date part of `EXTRACT`, as a string constant.
+    pub(super) fn transform_extract_argument_rule(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        let child = parse_result.list()?.child(0)?;
+        let text = match parse_result.name {
+            "ExtractDatePartArgument" => {
+                let date_part: DatePartSpecifier = Self::transform_enum(child.list()?.choice(0)?)?;
+                date_part.enum_name().to_owned()
+            }
+            _ => name_text(child)?,
+        };
+        Ok(crate::build::varchar_constant(&text))
+    }
+
     /// `TransformDistinctOrAll`: whether `DISTINCT`.
     pub(super) fn transform_distinct_or_all(&mut self, parse_result: &ParseResult) -> Result<bool> {
         Ok(choice_name(parse_result)? == "DistinctKeyword")

@@ -634,7 +634,9 @@ impl PegTransformer {
         if let Some(col_list) = list.optional(2)? {
             pk_list = self.transform(col_list.parens_content()?)?;
         }
-        let _key_actions: KeyActions = self.transform_child(list, 3)?;
+        if let Some(key_actions) = list.optional(3)? {
+            let _key_actions: KeyActions = self.transform(key_actions)?;
+        }
         Ok(ForeignKeyConstraint {
             pk_columns: pk_list,
             fk_columns: Vec::new(),

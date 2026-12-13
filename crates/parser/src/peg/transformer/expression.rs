@@ -1566,7 +1566,8 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<Vec<QualifiedColumnName>> {
-        self.transform(parse_result.list()?.choice(1)?)
+        // ExcludeList <- ExcludeOrExcept ExcludeNames
+        self.transform(parse_result.list()?.child(1)?)
     }
 
     /// `TransformExcludeNameList`: `(name, ...)`, without duplicates.
@@ -2040,7 +2041,7 @@ impl PegTransformer {
         let arguments = parse_result.list()?.child(1)?.parens_content()?.list()?;
         let part: ParsedExpression = self.transform_child(arguments, 0)?;
         let expr: ParsedExpression = self.transform_child(arguments, 2)?;
-        Ok(qualified_function("", "main", "date_part", vec![part, expr]))
+        Ok(build::function("date_part", vec![part, expr]))
     }
 
     /// `TransformExtractArgument`: the date part, as a string constant.
@@ -2520,7 +2521,11 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<ParsedExpression> {
-        let children = self.transform_expression_list(parse_result.list()?.child(1)?.parens_content()?)?;
+        // GroupingExpression <- GroupingOrGroupingId Parens(List(Expression)?)
+        let children = match parse_result.list()?.child(1)?.parens_content()?.optional()? {
+            Some(expressions) => self.transform_expression_list(expressions)?,
+            None => Vec::new(),
+        };
         Ok(ParsedExpression::operator(
             ExpressionType::GroupingFunction,
             children,

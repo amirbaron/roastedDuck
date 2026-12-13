@@ -82,6 +82,22 @@ fn apply_table_alias(table_ref: &mut TableRef, alias: TableAlias) {
 }
 
 /// `IsConditionlessJoin`: a CROSS, POSITIONAL or NATURAL join without ON / USING.
+/// `ApplyJoinOrPivot`: the join or pivot with `source` as its left side.
+fn apply_join_or_pivot(source: TableRef, mut join_or_pivot: TableRef) -> Result<TableRef> {
+    match &mut join_or_pivot.kind {
+        TableRefKind::Join(join) => *join.left = source,
+        TableRefKind::Pivot(pivot) => *pivot.source = source,
+        _ => {
+            return Err(Error::not_implemented(byte_format!(
+                "Unsupported TableRef type encountered: {}",
+                join_or_pivot.table_reference_type().name()
+            )));
+        }
+    }
+    Ok(join_or_pivot)
+}
+
+#[allow(dead_code, reason = "DuckDB 2.0 nests joins in the grammar instead")]
 fn is_conditionless_join(join: &JoinRef) -> bool {
     join.condition.is_none()
         && join.using_columns.is_empty()
@@ -804,7 +820,12 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<QualifiedName> {
-        self.transform_three_part_name(parse_result)
+        // CatalogQualification ReservedSchemaQualification+ ReservedIdentifierOrStringLiteral
+        let list = parse_result.list()?;
+        let mut path: Vec<String> = vec![self.transform_child(list, 0)?];
+        path.extend(self.transform_qualifications(list.child(1)?)?);
+        path.push(self.transform_child(list, 2)?);
+        QualifiedName::from_path(path)
     }
 
     /// `catalog.schema.name` of three rules.
@@ -950,34 +971,17 @@ impl PegTransformer {
 
     /// `TransformTableRef`: a table ref with its joins and pivots.
     pub(super) fn transform_table_ref(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
+        // TableRef <- InnerTableRef JoinOrPivot*; JoinedTableRefChain <- InnerTableRef JoinOrPivot+
         let list = parse_result.list()?;
         let mut inner: TableRef = self.transform_child(list, 0)?;
-        let Some(joins_or_pivots) = list.optional(1)? else {
-            return Ok(inner);
+        let joins_or_pivots = match &list.child(1)?.kind {
+            ParseResultKind::Optional(None) => return Ok(inner),
+            ParseResultKind::Optional(Some(repeat)) => repeat.repeat()?,
+            _ => list.repeat(1)?,
         };
-        for join_or_pivot in joins_or_pivots.repeat()? {
-            let mut transformed: TableRef = self.transform(join_or_pivot)?;
-            match &mut transformed.kind {
-                TableRefKind::Join(join) => {
-                    *join.left = inner;
-                    inner = if is_conditionless_join(join) && rhs_table_ref_has_join_or_pivot(join_or_pivot)?
-                    {
-                        reassociate_joins(transformed)
-                    } else {
-                        transformed
-                    };
-                }
-                TableRefKind::Pivot(pivot) => {
-                    *pivot.source = inner;
-                    inner = transformed;
-                }
-                _ => {
-                    return Err(Error::not_implemented(byte_format!(
-                        "Unsupported TableRef type encountered: {}",
-                        transformed.table_reference_type().name()
-                    )));
-                }
-            }
+        for join_or_pivot in joins_or_pivots {
+            let transformed: TableRef = self.transform(join_or_pivot)?;
+            inner = apply_join_or_pivot(inner, transformed)?;
         }
         Ok(inner)
     }
@@ -1403,12 +1407,23 @@ impl PegTransformer {
 
     /// `TransformValuesRef`: `VALUES ... [alias]` as a table.
     pub(super) fn transform_values_ref(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
+        // ValuesRef <- TableAliasColon? ValuesClause TableAlias? SampleClause?
         let list = parse_result.list()?;
-        let values: SelectStatement = self.transform_child(list, 0)?;
+        let alias_colon: Option<String> = self.transform_optional(list, 0)?;
+        let values: SelectStatement = self.transform_child(list, 1)?;
         let mut subquery = build::subquery_ref(values);
-        if let Some(alias) = self.transform_optional(list, 1)? {
+        if let Some(alias) = alias_colon {
+            if list.has(2)? {
+                return Err(Error::parser(byte_format!(
+                    "Table reference {subquery} cannot have two aliases"
+                )));
+            }
+            subquery.alias = alias.into();
+        }
+        if let Some(alias) = self.transform_optional(list, 2)? {
             apply_table_alias(&mut subquery, alias);
         }
+        subquery.sample = self.transform_optional(list, 3)?.map(Box::new);
         Ok(subquery)
     }
 

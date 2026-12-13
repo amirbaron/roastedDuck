@@ -125,12 +125,34 @@ impl PegTransformer {
     /// `TransformCreateViewStmt`: `[RECURSIVE] VIEW [IF NOT EXISTS] name [(columns)] AS
     /// query`.
     pub(super) fn transform_create_view_stmt(&mut self, parse_result: &ParseResult) -> Result<CreateInfo> {
+        // CreateViewStmt <- CreateSecure? CreateRecursive? 'VIEW' IfNotExists? QualifiedName
+        //                   InsertColumnList? WithList? 'AS' SelectStatementInternal
         let list = parse_result.list()?;
-        let if_not_exists = list.has(2)?;
-        let qualified_name: QualifiedName = self.transform_child(list, 3)?;
-        let column_list: Vec<ByteString> = self.transform_optional(list, 4)?.unwrap_or_default();
-        let select_statement: SelectStatement = self.transform_child(list, 6)?;
-        let query = if list.has(0)? {
+        let recursive = list.has(1)?;
+        let if_not_exists = list.has(3)?;
+        let qualified_name: QualifiedName = self.transform_child(list, 4)?;
+        if recursive && !list.has(5)? {
+            return Err(Error::parser("CREATE RECURSIVE VIEW requires a column list"));
+        }
+        let column_list: Vec<ByteString> = self.transform_optional(list, 5)?.unwrap_or_default();
+        if let Some(with_list) = list.optional(6)? {
+            let options: CaseInsensitiveMap<ParsedExpression, ByteString> = self.transform(with_list)?;
+            for (name, _) in options.iter() {
+                if !name.eq_ignore_ascii_case("defer_binding") {
+                    return Err(Error::parser(
+                        "Only DEFER_BINDING is currently supported as option for CREATE VIEW",
+                    ));
+                }
+            }
+            return Err(Error::not_implemented(
+                "CREATE VIEW ... WITH (DEFER_BINDING) is not supported yet",
+            ));
+        }
+        if list.has(0)? {
+            return Err(Error::not_implemented("CREATE SECURE VIEW is not supported yet"));
+        }
+        let select_statement: SelectStatement = self.transform_child(list, 8)?;
+        let query = if recursive {
             convert_to_recursive_view(
                 &qualified_name.catalog,
                 &qualified_name.schema,

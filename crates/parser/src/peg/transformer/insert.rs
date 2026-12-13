@@ -90,15 +90,13 @@ impl PegTransformer {
 
     /// `TransformOrAction`: `OR (REPLACE / IGNORE)`.
     pub(super) fn transform_or_action(&mut self, parse_result: &ParseResult) -> Result<OnConflictAction> {
-        let replace_or_ignore_keyword = parse_result.list()?.choice(1)?.keyword_text()?;
-        if replace_or_ignore_keyword.eq_ignore_ascii_case("replace") {
-            Ok(OnConflictAction::Replace)
-        } else if replace_or_ignore_keyword.eq_ignore_ascii_case("ignore") {
-            Ok(OnConflictAction::Nothing)
-        } else {
-            Err(Error::internal(format!(
-                "Unexpected keyword {replace_or_ignore_keyword} encountered for OrAction"
-            )))
+        // OrAction <- InsertOrReplace / InsertOrIgnore
+        match super::names::choice_name(parse_result)? {
+            "InsertOrReplace" => Ok(OnConflictAction::Replace),
+            "InsertOrIgnore" => Ok(OnConflictAction::Nothing),
+            other => Err(Error::internal(format!(
+                "Unexpected rule {other} encountered for OrAction"
+            ))),
         }
     }
 

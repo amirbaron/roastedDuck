@@ -89,7 +89,6 @@ transform_rules! {
         "CommentStatement" => transform_comment_statement,
         "CopyStatement" => transform_copy_statement,
         "CopySelect" => transform_copy_select,
-        "CopyFromDatabase" => transform_copy_from_database,
         "CopyTable" => transform_copy_table,
         "CreateStatement" => transform_create_statement,
         "DeallocateStatement" => transform_deallocate_statement,
@@ -119,6 +118,8 @@ transform_rules! {
         "UpdateStatement" => transform_update_statement,
         "VacuumStatement" => transform_vacuum_statement,
         "ExplainSelectStatement" => transform_explain_select_statement,
+        "CopyFromDatabaseWithFlag" => transform_copy_from_database,
+        "CopyFromDatabaseWithoutFlag" => transform_copy_from_database,
     }
     AlterInfo [] {
         "AlterOptions" => transform_alter_options,
@@ -277,6 +278,9 @@ transform_rules! {
         "CharacterSimpleType" => transform_character_simple_type,
         "QualifiedSimpleType" => transform_qualified_simple_type,
         "IntervalStringParameter" => transform_interval_string_parameter,
+        "ExtractDatePartArgument" => transform_extract_argument_rule,
+        "ExtractIdentifierArgument" => transform_extract_argument_rule,
+        "ExtractStringArgument" => transform_extract_argument_rule,
     }
     String [] {
         "DropOrSet" => transform_drop_or_set,
@@ -349,7 +353,6 @@ transform_rules! {
         "QualifiedSequenceName" => transform_qualified_sequence_name,
         "IdentifierOrStringLiteral" => transform_identifier_or_string_literal,
         "QualifiedSchemaName" => transform_qualified_schema_name,
-        "QualifiedIndexName" => transform_qualified_index_name,
         "FunctionNameAsQualifiedName" => transform_function_name_as_qualified_name,
         "SchemaReservedFunctionName" => transform_schema_reserved_function_name,
         "CatalogReservedSchemaFunctionName" => transform_catalog_reserved_schema_function_name,
@@ -358,19 +361,25 @@ transform_rules! {
         "CatalogReservedSchemaIdentifier" => transform_catalog_reserved_schema_identifier,
         "SchemaReservedIdentifierOrStringLiteral" => transform_schema_reserved_identifier_or_string_literal,
         "TableNameIdentifierOrStringLiteral" => transform_table_name_identifier_or_string_literal,
-        "UseTarget" => transform_use_target,
         "UseTargetCatalogSchema" => transform_use_target_catalog_schema,
         "TypeNameAsQualifiedName" => transform_type_name_as_qualified_name,
         "SchemaReservedTypeName" => transform_schema_reserved_name,
         "CatalogReservedSchemaTypeName" => transform_catalog_reserved_schema_name,
         "CatalogReservedSchemaTableFunctionName" => transform_catalog_reserved_schema_name,
         "TableFunctionNameAsQualifiedName" => transform_type_name_as_qualified_name,
+        "SchemaNameAsUseTarget" => transform_name_as_use_target,
+        "CatalogNameAsUseTarget" => transform_name_as_use_target,
+        "CatalogReservedSchemaIndex" => transform_catalog_reserved_schema_name,
+        "SchemaReservedIndex" => transform_schema_reserved_name,
+        "QualifiedIndexNameString" => transform_type_name_as_qualified_name,
     }
     Vec<GenericCopyOption> [] {
         "AttachOptions" => transform_attach_options,
         "GenericCopyOptionList" => transform_generic_copy_option_list,
         "CopyOptions" => transform_copy_options,
         "SpecializedOptionList" => transform_specialized_option_list,
+        "CopyGenericOptionList" => transform_generic_copy_option_list,
+        "ExplainOptionList" => transform_explain_option_list,
     }
     GenericCopyOption [] {
         "GenericCopyOption" => transform_generic_copy_option,
@@ -384,6 +393,9 @@ transform_rules! {
         "NullAsOption" => transform_null_as_option,
         "DelimiterAsOption" => transform_delimiter_as_option,
         "EscapeAsOption" => transform_escape_as_option,
+        "OrderByCopyOption" => transform_order_by_copy_option,
+        "PartitionedByCopyOption" => transform_partitioned_by_copy_option,
+        "ExplainOption" => transform_explain_option,
     }
     AnalyzeTarget [] {
         "AnalyzeTarget" => transform_analyze_target,
@@ -422,6 +434,7 @@ transform_rules! {
         "Type" => transform_type,
         "EnumStringLiteralList" => transform_enum_string_literal_list,
         "NestedType" => transform_type,
+        "CreateTypeFromType" => transform_create_type_from_type,
     }
     i64 [] {
         "ArrayBounds" => transform_array_bounds,
@@ -553,6 +566,7 @@ transform_rules! {
         "TopUniqueConstraint" => transform_top_unique_constraint,
         "CheckConstraint" => transform_check_constraint,
         "TopForeignKeyConstraint" => transform_top_foreign_key_constraint,
+        "TopCheckConstraint" => transform_top_check_constraint,
     }
     ForeignKeyConstraint [] {
         "ForeignKeyConstraint" => transform_foreign_key_constraint,
@@ -665,6 +679,7 @@ transform_rules! {
         "WindowFrameContentsParens" => transform_window_frame_contents_parens,
         "WindowFrameNameContentsParens" => transform_window_frame_name_contents_parens,
         "WindowFrameContents" => transform_window_frame_contents,
+        "IdentifierWindowFrame" => transform_identifier_window_frame,
     }
     Vec<WindowBoundaryExpression> [] {
         "FrameExtent" => transform_frame_extent,
@@ -742,6 +757,7 @@ transform_rules! {
         "BaseTableAliasSet" => transform_base_table_alias_set,
         "CTESelectBody" => transform_cte_select_body,
         "CTEDMLBody" => transform_cte_dml_body,
+        "JoinedTableRefChain" => transform_table_ref,
     }
     (MergeActionCondition, MergeIntoAction) [] {
         "MergeMatch" => transform_merge_match,
@@ -865,6 +881,7 @@ transform_rules! {
         "SampleEntryFunction" => transform_sample_entry_function,
         "SampleEntryCount" => transform_sample_entry_count,
         "SampleCount" => transform_sample_count,
+        "SelectSampleClause" => transform_sample_clause,
     }
     (SampleMethod, Option<u64>) [] {
         "SampleProperties" => transform_sample_properties,
@@ -879,6 +896,7 @@ transform_rules! {
     SettingInfo [] {
         "SetSetting" => transform_set_setting,
         "SetVariable" => transform_set_variable,
+        "ResetVariableOrSetting" => transform_reset_variable_or_setting,
     }
     SetStatement [] {
         "SetTimeZone" => transform_set_time_zone,

@@ -25,7 +25,11 @@ impl PegTransformer {
         } else {
             LoadType::Install
         };
-        let extension_name: QualifiedName = self.transform_child(list, 2)?;
+        // 'FORCE'? 'INSTALL' InstallAndLoad? IdentifierOrStringLiteral FromSource? VersionNumber?
+        if list.has(2)? {
+            return Err(Error::not_implemented("INSTALL AND LOAD is not supported yet"));
+        }
+        let extension_name: QualifiedName = self.transform_child(list, 3)?;
         let mut info = LoadInfo {
             filename: extension_name.name,
             load_type,
@@ -33,12 +37,12 @@ impl PegTransformer {
             version: ByteString::new(),
             repo_is_alias: false,
         };
-        if let Some(from_source) = list.optional(3)? {
+        if let Some(from_source) = list.optional(4)? {
             let repository_info: ExtensionRepositoryInfo = self.transform(from_source)?;
             info.repository = repository_info.name.into();
             info.repo_is_alias = repository_info.repository_is_alias;
         }
-        if let Some(version) = self.transform_optional(list, 4)? {
+        if let Some(version) = self.transform_optional(list, 5)? {
             info.version = version;
         }
         Ok(SqlStatement::new(SqlStatementKind::Load(info)))

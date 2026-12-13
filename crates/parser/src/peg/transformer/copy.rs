@@ -158,10 +158,12 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<SqlStatement> {
+        // CopyFromDatabaseWithFlag <- 'FROM' 'DATABASE' ColId 'TO' ColId CopyDatabaseFlag;
+        // CopyFromDatabaseWithoutFlag <- 'FROM' 'DATABASE' ColId 'TO' ColId
         let list = parse_result.list()?;
         let from_database: String = self.transform_child(list, 2)?;
         let to_database: String = self.transform_child(list, 4)?;
-        if let Some(copy_database_flag) = list.optional(5)? {
+        if let Some(copy_database_flag) = (list.len() > 5).then(|| list.child(5)).transpose()? {
             let copy_type: CopyDatabaseType = self.transform(copy_database_flag)?;
             return Ok(SqlStatement::new(SqlStatementKind::CopyDatabase(
                 CopyDatabaseStatement {
