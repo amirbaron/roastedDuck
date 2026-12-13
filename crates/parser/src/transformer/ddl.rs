@@ -676,6 +676,7 @@ impl<'a> Transformer<'a> {
             max_value: i64::MAX,
             start_value: 1,
             cycle: false,
+            last_value: None,
         };
         if !stmt.options.is_empty() {
             let mut default_start_value = sequence.start_value;

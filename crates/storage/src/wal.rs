@@ -22,7 +22,7 @@ use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_crypto::{CipherType, EncryptionNonce, EncryptionState, EncryptionTag, EncryptionVersion};
 use roastedduck_function::registered_files::OpenFlags;
 use roastedduck_serde::binary::BinarySerializer;
-use roastedduck_serde::{Deserializer, SerializationOptions, Serializer};
+use roastedduck_serde::{Deserializer, SerializationOptions, Serializer, StorageVersion};
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 use crate::checkpoint::pointers::{PersistentCollectionData, serialize_meta_block_pointer};
@@ -201,6 +201,9 @@ impl WalBatch {
         let schema = table.schema_name();
         let name = table.table_name();
         self.entry(WalType::UseTable, |s| {
+            if s.should_serialize(StorageVersion::V2_0_0) {
+                return write_wal_qualified_name(s, 103, &[schema.as_bytes(), name.as_bytes()]);
+            }
             s.write_property(101, "schema", &schema)?;
             s.write_property(102, "table", &name)
         })?;
@@ -256,6 +259,13 @@ impl WalBatch {
         counter: i64,
     ) -> Result<()> {
         self.entry(WalType::SequenceValue, |s| {
+            if s.should_serialize(StorageVersion::V2_0_0) {
+                // `WALSequenceValue` of v2.0.0: counts with their defaults, then the name.
+                // TODO(M3): the `last_value` (105) of the 2.0 sequence semantics.
+                s.write_property_with_default(103, "usage_count", &usage_count)?;
+                s.write_property_with_default(104, "counter", &counter)?;
+                return write_wal_qualified_name(s, 106, &[schema.as_ref(), name.as_ref()]);
+            }
             s.on_property_begin(101, "schema");
             s.write_string_bytes(schema.as_ref());
             s.on_property_end();
@@ -266,6 +276,17 @@ impl WalBatch {
             s.write_property(104, "counter", &counter)
         })
     }
+}
+
+/// A `QualifiedName` property of a WAL entry (`WritePropertyWithDefault<QualifiedName>`;
+/// a name is never empty): the schema path and the name.
+pub fn write_wal_qualified_name(s: &mut dyn Serializer, field_id: u16, path: &[&[u8]]) -> Result<()> {
+    s.write_object_property(field_id, "qualified_name", |s| {
+        s.write_list_property(100, "path", path.len(), |s, index| {
+            s.write_string_bytes(path[index]);
+            Ok(())
+        })
+    })
 }
 
 /// Row groups of one table an optimistic write stored and a commit moved into the table
@@ -479,7 +500,7 @@ impl WriteAheadLog {
                 WAL_VERSION_NUMBER
             };
             s.write_property(101, "version", &version)?;
-            if self.block_manager.version_number() > 66 {
+            if self.block_manager.storage_version_number() >= StorageVersion::V1_3_0 {
                 let identifier = self.block_manager.db_identifier();
                 s.write_list_property(102, "db_identifier", DB_IDENTIFIER_LEN, |s, index| {
                     s.write_u8(identifier[index]);

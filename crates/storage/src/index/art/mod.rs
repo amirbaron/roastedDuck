@@ -86,7 +86,7 @@ pub(crate) enum ConflictType {
 }
 
 /// The storage version from which GEOMETRY keys use their new representation.
-const GEOMETRY_KEY_STORAGE_VERSION: u64 = 7;
+const GEOMETRY_KEY_STORAGE_VERSION: u64 = roastedduck_serde::StorageVersion::V1_5_0.raw();
 
 /// An adaptive radix tree index.
 #[derive(Debug)]

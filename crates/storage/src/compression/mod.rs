@@ -32,6 +32,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
+use roastedduck_serde::StorageVersion;
 use roastedduck_types::{LogicalType, PhysicalType, Vector};
 
 use crate::checkpoint::column_checkpointer::SegmentSink;
@@ -553,8 +554,8 @@ pub(crate) struct CompressionInfo {
     pub block_size: usize,
     /// The block header in front of it (`GetBlockHeaderSize`): larger in encrypted files.
     pub block_header_size: usize,
-    /// The serialization version written (`StorageManager::GetStorageVersion`).
-    pub storage_version: u64,
+    /// The storage version written (`StorageManager::GetStorageVersion`).
+    pub storage_version: roastedduck_serde::StorageVersion,
     pub config: CompressionConfig,
 }
 
@@ -645,14 +646,20 @@ pub enum CompressionAvailability {
 /// `storage_version` (`None`: unknown, so available unless always deprecated).
 pub fn compression_type_is_available(
     compression: CompressionType,
-    storage_version: Option<u64>,
+    storage_version: Option<StorageVersion>,
 ) -> CompressionAvailability {
     use CompressionType as C;
-    // (type, minimum storage version, maximum storage version); no minimum: deprecated.
-    let (minimum, maximum): (Option<u64>, Option<u64>) = match compression {
-        C::Patas | C::Chimp => (None, Some(0)),
-        C::Dictionary | C::Fsst => (Some(0), Some(4)),
-        C::DictFsst => (Some(5), None),
+    // (minimum, maximum) storage version; no minimum: deprecated (phased out).
+    let (minimum, maximum): (Option<StorageVersion>, Option<StorageVersion>) = match compression {
+        C::Patas | C::Chimp => (None, Some(StorageVersion::V0_10_2)),
+        C::Dictionary | C::Fsst => (Some(StorageVersion::V0_10_2), Some(StorageVersion::V1_2_0)),
+        C::Roaring | C::Zstd => (Some(StorageVersion::V1_2_0), Some(StorageVersion::LATEST)),
+        C::DictFsst => (Some(StorageVersion::V1_3_0), Some(StorageVersion::LATEST)),
+        // Not implemented yet.
+        C::PforDelta => (
+            Some(StorageVersion::from_raw(StorageVersion::LATEST.raw() + 1)),
+            None,
+        ),
         _ => return CompressionAvailability::Available,
     };
     let Some(minimum) = minimum else {

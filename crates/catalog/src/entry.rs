@@ -289,7 +289,10 @@ impl SequenceEntry {
             data: Arc::new(std::sync::Mutex::new(SequenceData {
                 usage_count: info.usage_count,
                 counter: info.start_value,
-                last_value: info.start_value,
+                // The stored `last_value` (v2.0.0).
+                // TODO(M3): the 2.0 sequence semantics: an unset `last_value` (`currval`
+                // before `nextval`) and `DeriveLastValue` for older files.
+                last_value: info.last_value.unwrap_or(info.start_value),
                 increment: info.increment,
                 start_value: info.start_value,
                 min_value: info.min_value,

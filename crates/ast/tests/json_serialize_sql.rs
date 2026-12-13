@@ -9,7 +9,7 @@ use roastedduck_ast::SelectStatement;
 use roastedduck_ast::json::{JsonSerializeOptions, deserialize_statements, serialize_statements};
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
 use roastedduck_serde::json::{JsonOptions, JsonValue, parse_json};
-use roastedduck_serde::{SerializationCompatibility, SerializationOptions};
+use roastedduck_serde::{SerializationOptions, StorageCompatibility};
 
 struct Fixture {
     sql: String,
@@ -42,7 +42,7 @@ fn fixtures() -> Vec<Fixture> {
 
 fn binary_round_trip(
     statements: &[SelectStatement],
-    compatibility: SerializationCompatibility,
+    compatibility: StorageCompatibility,
 ) -> Vec<SelectStatement> {
     let options = SerializationOptions {
         compatibility,
@@ -84,8 +84,8 @@ fn reproduces_duckdb_json_exactly() {
             assert_eq!(&formatted, expected, "{}", fixture.sql);
         }
         for compatibility in [
-            SerializationCompatibility::default(),
-            SerializationCompatibility::latest(),
+            StorageCompatibility::from_version_name("v0.10.2").unwrap(),
+            StorageCompatibility::latest(),
         ] {
             let read = binary_round_trip(&statements, compatibility);
             let again = serialize_statements(&read, &JsonSerializeOptions::default()).expect("serializes");

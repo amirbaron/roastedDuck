@@ -1142,11 +1142,11 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
     },
     SettingDefinition {
         name: "storage_compatibility_version",
-        description: "Serialize on checkpoint with compatibility for a given duckdb version",
+        description: "Sets the DuckDB version for which data is serialized to the DuckDB file during checkpointing. Can differ from the version of the DuckDB instance.",
         input_type: "VARCHAR",
         global: true,
         aliases: &[],
-        default_value: Some("v0.10.2"),
+        default_value: Some("latest"),
     },
     SettingDefinition {
         name: "streaming_buffer_size",

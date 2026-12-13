@@ -8,7 +8,7 @@ use roastedduck_ast::SelectStatement;
 use roastedduck_ast::json::{JsonSerializeOptions, deserialize_statements, serialize_statements};
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
 use roastedduck_serde::json::JsonOptions;
-use roastedduck_serde::{SerializationCompatibility, SerializationOptions};
+use roastedduck_serde::{SerializationOptions, StorageCompatibility};
 use serde_json::Value as Json;
 
 use corpus::oracle::SerializedSql;
@@ -211,7 +211,7 @@ fn check_one(row: &SerializedSql) -> Option<(String, String, String)> {
     // writing it for the default version must give what DuckDB wrote for that version
     // (binding builtin types, folding set operations into binary trees, ...).
     let latest = JsonSerializeOptions {
-        compatibility: SerializationCompatibility::latest(),
+        compatibility: StorageCompatibility::latest(),
         ..JsonSerializeOptions::default()
     };
     let parsed = match deserialize_statements(&row.json_latest) {
@@ -235,8 +235,11 @@ fn check_one(row: &SerializedSql) -> Option<(String, String, String)> {
         }
     }
     for (name, compatibility) in [
-        ("binary", SerializationCompatibility::default()),
-        ("binary latest", SerializationCompatibility::latest()),
+        (
+            "binary",
+            StorageCompatibility::from_version_name("v0.10.2").expect("a known version"),
+        ),
+        ("binary latest", StorageCompatibility::latest()),
     ] {
         let options = SerializationOptions {
             compatibility,

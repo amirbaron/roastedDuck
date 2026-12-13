@@ -9,6 +9,7 @@
 //! data, and the metadata (2-bit container types, 7-bit run counts, 8-bit array sizes).
 
 use roastedduck_common::{Error, Result};
+use roastedduck_serde::StorageVersion;
 use roastedduck_types::{LogicalType, PhysicalType, Vector};
 
 use super::bitpacking_primitives::{pack_buffer_u64, required_size, round_up_to_group, unpack_buffer_u64};
@@ -961,7 +962,9 @@ pub(crate) fn init_analyze(
         PhysicalType::Bool => true,
         _ => return None,
     };
-    if info.storage_version < 4 || (is_bool && info.storage_version < 7) {
+    if info.storage_version < StorageVersion::V1_2_0
+        || (is_bool && info.storage_version < StorageVersion::V1_5_0)
+    {
         return None;
     }
     Some(Box::new(RoaringAnalyzer {

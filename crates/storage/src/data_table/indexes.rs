@@ -212,7 +212,10 @@ impl DataTable {
         )?;
         // A new ART has the storage version of its database, one read from the file the
         // version it was stored with (`ART::ART`).
-        art.set_storage_version(self.info().index_storage_version(name, io.storage_version()));
+        art.set_storage_version(
+            self.info()
+                .index_storage_version(name, io.storage_version().raw()),
+        );
         if io.file_block_manager().is_some() {
             art.set_buffer_loader(self.index_buffer_loader());
         }

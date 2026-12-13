@@ -462,7 +462,10 @@ pub fn bind_create_table_info(
 
 /// `VerifyCompressionType`: every `USING COMPRESSION` must name a codec that can be
 /// written with the database's storage version and that supports the column's type.
-fn verify_compression_types(storage_version: Option<u64>, columns: &[ColumnDefinition]) -> Result<()> {
+fn verify_compression_types(
+    storage_version: Option<roastedduck_serde::StorageVersion>,
+    columns: &[ColumnDefinition],
+) -> Result<()> {
     use roastedduck_storage::compression::{
         CompressionAvailability, CompressionType as Storage, compression_type_is_available,
         has_compression_function,

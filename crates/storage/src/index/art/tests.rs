@@ -343,7 +343,7 @@ fn stored_art_round_trip(deprecated: bool) {
 
     let store = std::sync::Arc::new(CheckpointBuffers::default());
     let mut source = art(IndexConstraintType::None, LogicalType::BIGINT);
-    source.set_storage_version(Some(7));
+    source.set_storage_version(Some(68));
     let mut model = Model::new();
     let mut row = 0;
     for key in (0..500).map(row_id_key).map(|key| key.to_vec()).chain(
@@ -377,7 +377,7 @@ fn stored_art_round_trip(deprecated: bool) {
         .unwrap();
     let mut restored = art(IndexConstraintType::None, LogicalType::BIGINT);
     restored.load_from_storage(&info, store.clone()).unwrap();
-    assert_eq!(restored.storage_version(), Some(7));
+    assert_eq!(restored.storage_version(), Some(68));
     assert_eq!(
         restored.prefix_count(),
         if deprecated { DEPRECATED_PREFIX_COUNT } else { 7 }

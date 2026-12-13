@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use roastedduck_ast::json::JsonSerializeOptions;
 use roastedduck_parser::json::serialize_sql;
-use roastedduck_serde::SerializationCompatibility;
+use roastedduck_serde::StorageCompatibility;
 use roastedduck_serde::json::{JsonOptions, JsonValue, parse_json};
 
 fn field(row: &JsonValue, key: &str) -> Option<String> {
@@ -66,7 +66,7 @@ fn variants() -> Vec<(&'static str, JsonSerializeOptions)> {
         (
             "json_latest",
             JsonSerializeOptions {
-                compatibility: SerializationCompatibility::latest(),
+                compatibility: StorageCompatibility::latest(),
                 ..JsonSerializeOptions::default()
             },
         ),

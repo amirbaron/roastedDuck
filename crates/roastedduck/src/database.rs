@@ -2256,8 +2256,8 @@ impl Database {
             && path != b":memory:"
             && !roastedduck_storage::file_system::DatabaseFileSystem::for_path(path).exists(path)?
         {
-            if options.storage_version.is_none() {
-                options.storage_version = self.global_setting("storage_compatibility_version");
+            if options.default_storage_version.is_none() {
+                options.default_storage_version = self.global_setting("storage_compatibility_version");
             }
             if options.block_size.is_none() {
                 options.block_size = self.global_setting("default_block_size");

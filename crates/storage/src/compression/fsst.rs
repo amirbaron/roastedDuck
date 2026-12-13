@@ -6,6 +6,7 @@
 //! the serialized symbol table, and the compressed strings growing backwards from
 //! `dict_end`. Row `i`'s string ends `sum(lengths[0..=i])` bytes before `dict_end`.
 
+use roastedduck_serde::StorageVersion;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
@@ -543,7 +544,7 @@ impl Compressor for FsstCompressor {
 
 /// `FSSTFun::GetFunction(type).init_analyze`: only before `DICT_FSST` (storage version 5).
 pub(crate) fn init_analyze(ty: &LogicalType, info: &CompressionInfo) -> Option<Box<dyn Analyzer>> {
-    if info.storage_version >= 5 {
+    if info.storage_version >= StorageVersion::V1_3_0 {
         return None;
     }
     Some(Box::new(FsstAnalyzer {

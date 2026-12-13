@@ -154,6 +154,57 @@ fn check_header(
     Ok(header.version)
 }
 
+/// A `QualifiedName` property of a WAL entry, written with its default (the empty path,
+/// as entries before v2.0.0 have none).
+fn read_wal_qualified_name(d: &mut dyn Deserializer, field_id: u16) -> Result<Vec<String>> {
+    if !d.on_optional_property_begin(field_id, "qualified_name")? {
+        return Ok(Vec::new());
+    }
+    d.on_object_begin()?;
+    let path: Vec<String> = d.read_property_with_default(100, "path")?;
+    d.on_object_end()?;
+    d.on_optional_property_end(true)?;
+    Ok(path)
+}
+
+/// The schema and name of an entry: those of its `qualified_name` (schema path and name,
+/// from v2.0.0), else the legacy properties. A nested schema path keeps its innermost
+/// schema (nested schemas are M3's).
+fn qualified_or(path: Vec<String>, schema: String, name: String) -> (String, String) {
+    match path.as_slice() {
+        [] => (schema, name),
+        [name] => (String::new(), name.clone()),
+        [.., schema, name] => (schema.clone(), name.clone()),
+    }
+}
+
+/// The legacy `schema` (101) and `name_tag` (102) properties of a WAL entry, or its
+/// `qualified_name` (`field_id`) from v2.0.0 on (`WALDropTable::Deserialize`, ...).
+fn read_wal_entry_name(
+    d: &mut dyn Deserializer,
+    name_tag: &'static str,
+    field_id: u16,
+) -> Result<(String, String)> {
+    let schema: String = d.read_property_with_default(101, "schema")?;
+    let name: String = d.read_property_with_default(102, name_tag)?;
+    Ok(qualified_or(read_wal_qualified_name(d, field_id)?, schema, name))
+}
+
+/// An `optional<int64_t>` property written with its default (absent when empty).
+fn read_optional_i64(d: &mut dyn Deserializer, field_id: u16, tag: &'static str) -> Result<Option<i64>> {
+    if !d.on_optional_property_begin(field_id, tag)? {
+        return Ok(None);
+    }
+    let value = if d.on_nullable_begin()? {
+        Some(d.read_i64()?)
+    } else {
+        None
+    };
+    d.on_nullable_end()?;
+    d.on_optional_property_end(true)?;
+    Ok(value)
+}
+
 /// Opens an entry and reads its type.
 fn entry_type(d: &mut dyn Deserializer) -> Result<WalType> {
     d.on_object_begin()?;
@@ -676,7 +727,12 @@ fn parse_entry(
         WalType::CreateSequence => {
             WalEntry::CreateSequence(create_info(d, AstCatalogType::SequenceEntry, "sequence")?)
         }
-        WalType::CreateSchema => WalEntry::CreateSchema(d.read_property(101, "schema")?),
+        // `WALCreateSchema`: from v2.0.0 the schema is named by a `qualified_name`.
+        WalType::CreateSchema => {
+            let schema: String = d.read_property_with_default(101, "schema")?;
+            let path = read_wal_qualified_name(d, 102)?;
+            WalEntry::CreateSchema(path.last().cloned().unwrap_or(schema))
+        }
         WalType::CreateIndex => {
             let info = create_info(d, AstCatalogType::IndexEntry, "index_catalog_entry")?;
             WalEntry::CreateIndex(info, UnboundIndexStorage::Disk(read_index_storage(d, storage)?))
@@ -694,8 +750,7 @@ fn parse_entry(
         | WalType::DropMacro
         | WalType::DropTableMacro
         | WalType::DropType => {
-            let schema: String = d.read_property(101, "schema")?;
-            let name: String = d.read_property(102, "name")?;
+            let (schema, name) = read_wal_entry_name(d, "name", 103)?;
             let catalog_type = match wal_type {
                 WalType::DropTable => AstCatalogType::TableEntry,
                 WalType::DropView => AstCatalogType::ViewEntry,
@@ -711,11 +766,15 @@ fn parse_entry(
                 name,
             }
         }
-        WalType::DropSchema => WalEntry::Drop {
-            catalog_type: AstCatalogType::SchemaEntry,
-            schema: String::new(),
-            name: d.read_property(101, "schema")?,
-        },
+        WalType::DropSchema => {
+            let schema: String = d.read_property_with_default(101, "schema")?;
+            let path = read_wal_qualified_name(d, 102)?;
+            WalEntry::Drop {
+                catalog_type: AstCatalogType::SchemaEntry,
+                schema: String::new(),
+                name: path.last().cloned().unwrap_or(schema),
+            }
+        }
         WalType::AlterInfo => {
             d.on_property_begin(101, "info")?;
             if !d.on_nullable_begin()? {
@@ -734,16 +793,25 @@ fn parse_entry(
             };
             WalEntry::Alter(alter, index)
         }
-        WalType::SequenceValue => WalEntry::SequenceValue {
-            schema: d.read_property(101, "schema")?,
-            name: d.read_property(102, "name")?,
-            usage_count: d.read_property(103, "usage_count")?,
-            counter: d.read_property(104, "counter")?,
-        },
-        WalType::UseTable => WalEntry::UseTable {
-            schema: d.read_property(101, "schema")?,
-            name: d.read_property(102, "table")?,
-        },
+        WalType::SequenceValue => {
+            let schema: String = d.read_property_with_default(101, "schema")?;
+            let name: String = d.read_property_with_default(102, "name")?;
+            let usage_count = d.read_property_with_default(103, "usage_count")?;
+            let counter = d.read_property_with_default(104, "counter")?;
+            // TODO(M3): the sequence's `last_value` (v2.0.0), for `currval`.
+            let _last_value = read_optional_i64(d, 105, "last_value")?;
+            let (schema, name) = qualified_or(read_wal_qualified_name(d, 106)?, schema, name);
+            WalEntry::SequenceValue {
+                schema,
+                name,
+                usage_count,
+                counter,
+            }
+        }
+        WalType::UseTable => {
+            let (schema, name) = read_wal_entry_name(d, "table", 103)?;
+            WalEntry::UseTable { schema, name }
+        }
         WalType::InsertTuple => WalEntry::Insert(d.read_object_property(101, "chunk", deserialize_chunk)?),
         WalType::DeleteTuple => WalEntry::Delete(d.read_object_property(101, "chunk", deserialize_chunk)?),
         WalType::UpdateTuple => WalEntry::Update {

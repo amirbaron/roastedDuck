@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use corpus::slt::{RecordKind, Statement, has_unsubstituted_variable};
 use corpus::wal;
-use roastedduck_serde::SerializationCompatibility;
+use roastedduck_serde::StorageCompatibility;
 
 /// Statements that would detach the log under test, checkpoint it away, or touch files.
 const SKIPPED_PREFIXES: &[&str] = &[
@@ -32,8 +32,10 @@ const SKIPPED_PREFIXES: &[&str] = &[
     "CALL",
 ];
 
-/// Storage versions to replay with: the default (serialization version 1) and the latest.
-pub const STORAGE_VERSIONS: &[(&str, &str)] = &[("v0.10.2", "v0.10.2"), ("v1.5.0", "latest")];
+/// Storage versions to replay with, and the version the entries are written back for: the
+/// oldest, the last 1.x format and the default (v2.0.0).
+pub const STORAGE_VERSIONS: &[(&str, &str)] =
+    &[("v0.10.2", "v0.10.2"), ("v1.5.0", "v1.5.0"), ("v2.0.0", "v2.0.0")];
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -155,7 +157,7 @@ impl WalReport {
 }
 
 /// Checks the catalog entries of one log; adds to `report`, logs mismatches to `log`.
-fn check_log(data: &[u8], compatibility: &SerializationCompatibility, file: &str, report: &mut WalReport) {
+fn check_log(data: &[u8], compatibility: &StorageCompatibility, file: &str, report: &mut WalReport) {
     let Some(entries) = wal::entries(data) else {
         report
             .mismatches
@@ -225,8 +227,7 @@ pub fn check_wal(
                     let Some((script, storage, serialization)) = tasks.get(index) else {
                         return;
                     };
-                    let Ok(compatibility) = SerializationCompatibility::from_version_name(serialization)
-                    else {
+                    let Ok(compatibility) = StorageCompatibility::from_version_name(serialization) else {
                         return;
                     };
                     let Some(data) = replay(duckdb, cwd, &db, storage, &script.statements) else {

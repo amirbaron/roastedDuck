@@ -2,7 +2,7 @@
 use roastedduck_ast::{ShowRef, ShowType, TableRef, TableRefKind, logical_type_to_string};
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_serde::binary::BinarySerializer;
-use roastedduck_serde::{SerializationCompatibility, SerializationOptions, Serialize, Serializer};
+use roastedduck_serde::{SerializationOptions, Serialize, Serializer, StorageCompatibility};
 use roastedduck_types::{
     LogicalType, LogicalTypeId, TypeInfo, TypeParameter, TypeParameterValue, UnboundTypeInfo, Value,
 };
@@ -25,7 +25,7 @@ fn decode(hex: &str) -> Result<Vec<u8>> {
 fn wire<T: Serialize>(value: &T, latest: bool) -> Result<Vec<u8>> {
     let options = if latest {
         SerializationOptions {
-            compatibility: SerializationCompatibility::latest(),
+            compatibility: StorageCompatibility::latest(),
             ..SerializationOptions::default()
         }
     } else {

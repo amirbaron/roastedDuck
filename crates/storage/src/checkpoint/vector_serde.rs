@@ -9,7 +9,7 @@ use roastedduck_types::{
 };
 
 /// The serialization version that added GEOMETRY to the core (`Geometry::VERSION_ADDED`).
-const GEOMETRY_VERSION_ADDED: u64 = 7;
+const GEOMETRY_VERSION_ADDED: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_5_0;
 
 /// The string DuckDB writes for a NULL string (`NullValue<string_t>`, `str_nil`).
 const NULL_STRING: &[u8] = b"\x80";

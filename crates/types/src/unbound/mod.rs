@@ -60,9 +60,10 @@ pub mod expression_ids {
     pub const TYPE_TYPE: (&str, u8) = ("TYPE", 207);
 }
 
-/// The serialization version that writes unbound types as parsed expressions instead of
+/// The storage version that writes unbound types as parsed expressions instead of
 /// legacy `USER` types.
-pub(crate) const UNBOUND_EXPRESSION_VERSION: u64 = 7;
+pub(crate) const UNBOUND_EXPRESSION_VERSION: roastedduck_serde::StorageVersion =
+    roastedduck_serde::StorageVersion::V1_5_0;
 
 fn write_id(serializer: &mut dyn Serializer, field_id: u16, tag: &'static str, id: (&str, u8)) {
     serializer.on_property_begin(field_id, tag);
@@ -391,7 +392,7 @@ mod tests {
         );
         assert_eq!(round_trip(&unbound, SerializationOptions::default()), unbound);
         let latest = SerializationOptions {
-            compatibility: roastedduck_serde::SerializationCompatibility::latest(),
+            compatibility: roastedduck_serde::StorageCompatibility::latest(),
             ..SerializationOptions::default()
         };
         assert_eq!(round_trip(&unbound, latest), unbound);

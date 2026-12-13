@@ -56,7 +56,7 @@ roastedduck_serde::impl_pointee_serde!(SampleOptions);
 
 /// The serialization version that keeps parameters with defaults in the positional
 /// parameter list and stores parameter types.
-const MACRO_PARAMETER_VERSION: u64 = 6;
+const MACRO_PARAMETER_VERSION: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_4_0;
 
 /// A macro definition (DuckDB's `MacroFunction`).
 #[derive(Clone, Debug, PartialEq)]
@@ -219,7 +219,7 @@ impl DeserializeObject for CreateMacroInfo {
 }
 
 /// The serialization version that stores view column comments by name.
-const COMMENT_MAP_VERSION: u64 = 7;
+const COMMENT_MAP_VERSION: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_5_0;
 
 /// `CREATE VIEW` (DuckDB's `CreateViewInfo`).
 #[derive(Clone, Debug, PartialEq)]

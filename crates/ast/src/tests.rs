@@ -3,9 +3,7 @@
 
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
 use roastedduck_serde::json::{JsonDeserializer, JsonOptions, JsonSerializer, write_json};
-use roastedduck_serde::{
-    DeserializeObject, SerializationCompatibility, SerializationOptions, SerializeObject,
-};
+use roastedduck_serde::{DeserializeObject, SerializationOptions, SerializeObject, StorageCompatibility};
 use roastedduck_types::{Value, expression_ids};
 
 use crate::{
@@ -14,14 +12,14 @@ use crate::{
     SelectNode, SetOperationNode, SetOperationType, TableRef, TableRefKind,
 };
 
-fn options(compatibility: SerializationCompatibility) -> SerializationOptions {
+fn options(compatibility: StorageCompatibility) -> SerializationOptions {
     SerializationOptions {
         compatibility,
         ..SerializationOptions::default()
     }
 }
 
-fn json<T: SerializeObject>(value: &T, compatibility: SerializationCompatibility) -> String {
+fn json<T: SerializeObject>(value: &T, compatibility: StorageCompatibility) -> String {
     let tree = JsonSerializer::serialize(value, JsonOptions::default(), options(compatibility)).unwrap();
     write_json(&tree, false)
 }
@@ -74,11 +72,11 @@ fn external_scan_ownership_survives_copies_without_changing_serialization() {
         external_dependency: crate::ExternalDependency::default(),
         kind: TableRefKind::Empty,
     };
-    let plain_json = json(&table, SerializationCompatibility::latest());
+    let plain_json = json(&table, StorageCompatibility::latest());
     table.external_dependency = crate::ExternalDependency::new(owner);
     let copied = table.clone();
     assert!(!copied.external_dependency.is_empty());
-    assert_eq!(json(&copied, SerializationCompatibility::latest()), plain_json);
+    assert_eq!(json(&copied, StorageCompatibility::latest()), plain_json);
     let decoded: TableRef = from_json(&plain_json);
     assert!(decoded.external_dependency.is_empty());
     assert_eq!(decoded, copied);
@@ -172,10 +170,13 @@ fn set_operations_nest_for_old_versions_and_list_children_for_new_ones() {
             children: vec![select_constant(1), select_constant(2), select_constant(3)],
         }),
     };
-    let old = json(&union, SerializationCompatibility::default());
+    let old = json(
+        &union,
+        StorageCompatibility::from_version_name("v0.10.2").unwrap(),
+    );
     assert!(old.contains(r#""right":{"type":"SET_OPERATION_NODE""#), "{old}");
     assert!(!old.contains(r#""children""#), "{old}");
-    let new = json(&union, SerializationCompatibility::latest());
+    let new = json(&union, StorageCompatibility::latest());
     assert!(new.contains(r#""left":null,"right":null"#), "{new}");
     assert!(new.contains(r#""children":[{"type":"SELECT_NODE""#), "{new}");
 
@@ -186,9 +187,15 @@ fn set_operations_nest_for_old_versions_and_list_children_for_new_ones() {
         panic!("not a set operation")
     };
     assert_eq!(outer.children.len(), 2);
-    assert_eq!(json(&nested, SerializationCompatibility::default()), old);
+    assert_eq!(
+        json(
+            &nested,
+            StorageCompatibility::from_version_name("v0.10.2").unwrap()
+        ),
+        old
+    );
 
-    let bytes = BinarySerializer::serialize(&union, options(SerializationCompatibility::latest())).unwrap();
+    let bytes = BinarySerializer::serialize(&union, options(StorageCompatibility::latest())).unwrap();
     assert_eq!(
         BinaryDeserializer::deserialize::<QueryNode>(&bytes).unwrap(),
         union
@@ -220,10 +227,13 @@ fn macros_from_old_versions_list_default_parameters() {
         MacroFunctionKind::Scalar(ScalarMacroFunction { .. })
     ));
 
-    let old = json(&function, SerializationCompatibility::default());
+    let old = json(
+        &function,
+        StorageCompatibility::from_version_name("v0.10.2").unwrap(),
+    );
     assert!(old.contains(r#""parameters":[{"class":"COLUMN_REF","type":"COLUMN_REF","alias":"","query_location":18446744073709551615,"column_names":["a"]}]"#), "{old}");
     assert!(!old.contains(r#""types""#), "{old}");
-    let new = json(&function, SerializationCompatibility::latest());
+    let new = json(&function, StorageCompatibility::latest());
     assert!(new.contains(r#""column_names":["b"]"#), "{new}");
     assert!(
         new.contains(r#""types":[{"id":"UNKNOWN","type_info":null},{"id":"UNKNOWN","type_info":null}]"#),

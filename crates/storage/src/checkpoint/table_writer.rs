@@ -933,8 +933,8 @@ pub struct TableWriteSettings {
     /// `force_column_metadata_reuse`: with storage version v1.4.0 or later, unchanged
     /// columns of changed row groups keep their metadata.
     pub force_column_metadata_reuse: bool,
-    /// The serialization version written.
-    pub storage_version: u64,
+    /// The storage version written.
+    pub storage_version: roastedduck_serde::StorageVersion,
     /// Whether the checkpoint is a full one (`CheckpointType::FULL_CHECKPOINT`): no
     /// transaction needs older data, so deletes can be vacuumed and row ids change.
     pub full_checkpoint: bool,
@@ -952,7 +952,7 @@ impl Default for TableWriteSettings {
         Self {
             metadata_reuse: true,
             force_column_metadata_reuse: false,
-            storage_version: crate::storage_info::DEFAULT_SERIALIZATION_VERSION,
+            storage_version: roastedduck_serde::StorageVersion::DEFAULT,
             full_checkpoint: false,
             max_vacuum_tasks: 100,
             lowest_active_start: crate::transaction::TRANSACTION_ID_START,
@@ -964,13 +964,13 @@ impl Default for TableWriteSettings {
 impl TableWriteSettings {
     /// `RowGroupCollection::SupportsPerColumnWrites`.
     pub fn supports_per_column_writes(&self) -> bool {
-        self.storage_version >= 6 && self.force_column_metadata_reuse
+        self.storage_version >= roastedduck_serde::StorageVersion::V1_4_0 && self.force_column_metadata_reuse
     }
 
     /// `TableDataWriter::RequireLegacyStartRow`: storage versions before v1.4.4 store
     /// the start row of every segment.
     pub fn require_legacy_start_row(&self) -> bool {
-        self.storage_version < 6
+        self.storage_version < roastedduck_serde::StorageVersion::V1_4_4
     }
 }
 

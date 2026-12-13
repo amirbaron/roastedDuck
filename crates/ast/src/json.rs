@@ -4,7 +4,7 @@ use roastedduck_common::{Error, Result};
 use roastedduck_serde::json::{
     JsonDeserializer, JsonOptions, JsonSerializer, JsonValue, parse_json, write_json,
 };
-use roastedduck_serde::{SerializationCompatibility, SerializationOptions};
+use roastedduck_serde::{SerializationOptions, StorageCompatibility};
 
 use crate::SelectStatement;
 
@@ -16,7 +16,7 @@ pub struct JsonSerializeOptions {
     /// Pretty-print (`format := true`).
     pub format: bool,
     /// The serialization version to target (the database's `serialization_compatibility`).
-    pub compatibility: SerializationCompatibility,
+    pub compatibility: StorageCompatibility,
 }
 
 /// `{"error":false,"statements":[...]}`: the output of `json_serialize_sql` for

@@ -199,6 +199,9 @@ pub fn sequence_create_info(
             max_value: data.max_value,
             start_value: data.counter,
             cycle: data.cycle,
+            // `SequenceCatalogEntry::GetInfo`: the value `currval` returns once one was
+            // taken.
+            last_value: (data.usage_count > 0).then_some(data.last_value),
         })),
     )
 }
@@ -697,7 +700,8 @@ pub fn write_checkpoint(
                     serializer.write_object_property(101, "table_pointer", |s| {
                         serialize_meta_block_pointer(s, data.table_pointer)
                     })?;
-                    serializer.write_property(102, "total_rows", &data.total_rows)?;
+                    let total_rows = data.total_rows;
+                    serializer.write_property(102, "total_rows", &total_rows)?;
                     let index_infos = serialize_indexes(
                         storage_table,
                         data.rebuilt_indexes.as_deref_mut(),
@@ -726,6 +730,11 @@ pub fn write_checkpoint(
                             Ok(())
                         },
                     )?;
+                    // From v2.0.0 on the row id the next append gets is stored: row ids
+                    // can have gaps. Here they never do.
+                    if options.should_serialize(roastedduck_serde::StorageVersion::V2_0_0) {
+                        serializer.write_property(105, "next_row_id", &total_rows)?;
+                    }
                 }
                 EntryKind::View(view) => {
                     serializer.write_property(99, "catalog_type", &AstCatalogType::ViewEntry)?;
@@ -770,7 +779,7 @@ pub fn write_checkpoint(
         block_count: 0,
         block_alloc_size: roastedduck_buffer::BlockManager::block_alloc_size(block_manager.as_ref()) as u64,
         vector_size: STANDARD_VECTOR_SIZE,
-        serialization_compatibility: block_manager.storage_version(),
+        storage_compatibility: block_manager.storage_version(),
     };
     block_manager.write_header(metadata, header, &blocks.used_blocks, abort)?;
     abort.check(CheckpointAbort::BeforeTruncate)?;
@@ -829,7 +838,7 @@ fn serialize_indexes(
     blocks: &mut BlockWriter,
 ) -> Result<Vec<roastedduck_storage::index::art::ArtStorageInfo>> {
     let mut index_options = CaseInsensitiveMap::default();
-    if options.compatibility.serialization_version >= 3 {
+    if options.compatibility.storage_version >= roastedduck_serde::StorageVersion::V1_2_0 {
         index_options.insert("v1_0_0_storage", Value::boolean(false));
     }
     let mut infos = Vec::new();
@@ -1028,6 +1037,12 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                     d.on_list_end()?;
                     d.on_optional_property_end(true)?;
                 }
+                // `next_row_id` (v2.0.0): row ids are dense here, appends continue at the
+                // row count.
+                // TODO(M5): keep the row id gap of a table whose `next_row_id` exceeds
+                // its rows (`RowGroupCollection` row-id gaps).
+                let _next_row_id: u64 =
+                    d.read_property_with_explicit_default(105, "next_row_id", total_rows)?;
                 let CreateInfoKind::Table(create) = &info.kind else {
                     return Err(Error::internal("expected a table"));
                 };

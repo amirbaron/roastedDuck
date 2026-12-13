@@ -127,12 +127,14 @@ pub struct DataPointer {
     /// The overflow string blocks of an uncompressed string segment (DuckDB's
     /// `SerializedStringSegmentState`).
     pub overflow_blocks: Vec<BlockId>,
+    /// The size of the segment's data in its block (`byte_size`, written since v2.0.0).
+    pub byte_size: Option<u32>,
 }
 
 impl DataPointer {
     /// `DataPointer::Serialize`.
     pub fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
-        if !serializer.should_serialize(7) {
+        if !serializer.should_serialize(roastedduck_serde::StorageVersion::V1_5_0) {
             serializer.write_optional(100, "row_start", self.row_start == 0, &self.row_start)?;
         }
         serializer.write_optional(101, "tuple_count", self.tuple_count == 0, &self.tuple_count)?;
@@ -156,7 +158,17 @@ impl DataPointer {
             s.on_object_end();
             s.on_nullable_end();
             Ok(())
-        })
+        })?;
+        if serializer.should_serialize(roastedduck_serde::StorageVersion::V2_0_0) {
+            // An `optional<uint32_t>` written with its default (absent).
+            serializer.write_optional_with(106, "byte_size", self.byte_size.is_none(), |s| {
+                s.on_nullable_begin(true);
+                s.write_u32(self.byte_size.unwrap_or_default());
+                s.on_nullable_end();
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// `DataPointer::Deserialize` for a segment of type `ty`.
@@ -194,6 +206,14 @@ impl DataPointer {
             deserializer.on_nullable_end()?;
             deserializer.on_optional_property_end(true)?;
         }
+        let mut byte_size = None;
+        if deserializer.on_optional_property_begin(106, "byte_size")? {
+            if deserializer.on_nullable_begin()? {
+                byte_size = Some(deserializer.read_u32()?);
+            }
+            deserializer.on_nullable_end()?;
+            deserializer.on_optional_property_end(true)?;
+        }
         Ok(Self {
             row_start: row_start.unwrap_or(0),
             tuple_count,
@@ -201,6 +221,7 @@ impl DataPointer {
             compression,
             statistics,
             overflow_blocks,
+            byte_size,
         })
     }
 }
@@ -648,7 +669,9 @@ impl RowGroupPointer {
         serializer.write_property(101, "tuple_count", &self.tuple_count)?;
         write_meta_pointer_list(serializer, 102, "data_pointers", &self.data_pointers)?;
         write_meta_pointer_list(serializer, 103, "delete_pointers", &self.deletes_pointers)?;
-        if serializer.should_serialize(6) && !supports_per_column_writes {
+        if serializer.should_serialize(roastedduck_serde::StorageVersion::V1_4_0)
+            && !supports_per_column_writes
+        {
             serializer.write_property(104, "has_metadata_blocks", &self.has_metadata_blocks)?;
             write_u64_list(
                 serializer,

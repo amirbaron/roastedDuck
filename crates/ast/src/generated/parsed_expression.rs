@@ -5,7 +5,8 @@ use crate::{
     ResultModifierType, SelectStatement, StarExpression, SubqueryType, WindowBoundary, WindowExcludeMode,
 };
 use roastedduck_serde::{
-    DeserializeObject, Deserializer, Error, OptionalIdx, Result, SerializeObject, Serializer, required,
+    DeserializeObject, Deserializer, Error, OptionalIdx, Result, SerializeObject, Serializer, StorageVersion,
+    required,
 };
 use roastedduck_types::{LogicalType, Value};
 
@@ -610,7 +611,7 @@ impl SerializeObject for LambdaExpression {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_optional(200, "lhs", false, &self.lhs)?;
         serializer.write_optional(201, "expr", false, &self.expr)?;
-        if serializer.should_serialize(5) {
+        if serializer.should_serialize(StorageVersion::V1_3_0) {
             serializer.write_property_with_explicit_default(
                 202,
                 "syntax_type",
