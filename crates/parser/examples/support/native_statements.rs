@@ -22,8 +22,17 @@ fn unhex(text: &str) -> Result<Vec<u8>> {
         })
         .collect()
 }
+/// The frozen C++ records are DuckDB 1.5.6's default: storage version v0.10.2.
+fn fixture_options() -> SerializationOptions {
+    SerializationOptions {
+        compatibility: roastedduck_serde::StorageCompatibility::from_index(
+            roastedduck_serde::StorageVersion::V0_10_2,
+        ),
+        ..SerializationOptions::default()
+    }
+}
 fn wire<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let mut writer = BinarySerializer::new(SerializationOptions::default());
+    let mut writer = BinarySerializer::new(fixture_options());
     writer.begin();
     (&mut writer as &mut dyn Serializer).write_property(100, "payload", value)?;
     writer.end();
@@ -46,7 +55,7 @@ fn copy_round_trip(bytes: &[u8]) -> Result<()> {
     let value: ParseInfo = deserializer.read_property(100, "payload")?;
     let names: Vec<roastedduck_common::ByteString> = deserializer.read_property(101, "parsed_names")?;
     reader.end()?;
-    let mut writer = BinarySerializer::new(SerializationOptions::default());
+    let mut writer = BinarySerializer::new(fixture_options());
     writer.begin();
     let serializer = &mut writer as &mut dyn Serializer;
     serializer.write_property(100, "payload", &value)?;
@@ -58,7 +67,7 @@ fn copy_round_trip(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 fn copy_wire(value: &CopyInfo) -> Result<Vec<u8>> {
-    let mut writer = BinarySerializer::new(SerializationOptions::default());
+    let mut writer = BinarySerializer::new(fixture_options());
     writer.begin();
     let serializer = &mut writer as &mut dyn Serializer;
     serializer.write_property(100, "payload", &ParseInfo::Copy(Box::new(value.clone())))?;

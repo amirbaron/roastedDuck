@@ -40,6 +40,16 @@ fn fixtures() -> Vec<Fixture> {
         .collect()
 }
 
+/// The options the frozen output was produced with: DuckDB 1.5.6's default storage
+/// version, v0.10.2.
+fn fixture_options() -> JsonSerializeOptions {
+    JsonSerializeOptions {
+        compatibility: StorageCompatibility::from_version_name("v0.10.2")
+            .expect("v0.10.2 is a known version"),
+        ..JsonSerializeOptions::default()
+    }
+}
+
 fn binary_round_trip(
     statements: &[SelectStatement],
     compatibility: StorageCompatibility,
@@ -65,17 +75,16 @@ fn reproduces_duckdb_json_exactly() {
             skip_empty: true,
             skip_default: true,
         },
-        ..JsonSerializeOptions::default()
+        ..fixture_options()
     };
     let pretty = JsonSerializeOptions {
         format: true,
-        ..JsonSerializeOptions::default()
+        ..fixture_options()
     };
     for fixture in fixtures() {
         let statements =
             deserialize_statements(&fixture.json).unwrap_or_else(|e| panic!("{}: {e}", fixture.sql));
-        let default =
-            serialize_statements(&statements, &JsonSerializeOptions::default()).expect("serializes");
+        let default = serialize_statements(&statements, &fixture_options()).expect("serializes");
         assert_eq!(default, fixture.json, "{}", fixture.sql);
         let reduced = serialize_statements(&statements, &skip).expect("serializes");
         assert_eq!(reduced, fixture.json_skip, "{}", fixture.sql);
@@ -88,7 +97,7 @@ fn reproduces_duckdb_json_exactly() {
             StorageCompatibility::latest(),
         ] {
             let read = binary_round_trip(&statements, compatibility);
-            let again = serialize_statements(&read, &JsonSerializeOptions::default()).expect("serializes");
+            let again = serialize_statements(&read, &fixture_options()).expect("serializes");
             assert_eq!(again, fixture.json, "binary round trip of {}", fixture.sql);
         }
     }

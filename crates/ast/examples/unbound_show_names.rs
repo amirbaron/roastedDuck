@@ -23,13 +23,16 @@ fn decode(hex: &str) -> Result<Vec<u8>> {
         .collect()
 }
 fn wire<T: Serialize>(value: &T, latest: bool) -> Result<Vec<u8>> {
-    let options = if latest {
-        SerializationOptions {
-            compatibility: StorageCompatibility::latest(),
-            ..SerializationOptions::default()
-        }
+    // The frozen C++ records are DuckDB 1.5.6's: its default (storage version v0.10.2) and
+    // its latest (v1.5.0).
+    let compatibility = StorageCompatibility::from_index(if latest {
+        roastedduck_serde::StorageVersion::V1_5_0
     } else {
-        SerializationOptions::default()
+        roastedduck_serde::StorageVersion::V0_10_2
+    });
+    let options = SerializationOptions {
+        compatibility,
+        ..SerializationOptions::default()
     };
     let mut writer = BinarySerializer::new(options);
     writer.begin();

@@ -30,7 +30,13 @@ fn parsed_name_wires_and_sql_match_cpp() -> Result<(), Box<dyn std::error::Error
         let SqlStatementKind::Select(select) = &statement.kind else {
             return Err("expected SELECT".into());
         };
-        let mut writer = BinarySerializer::new(SerializationOptions::default());
+        let mut writer = BinarySerializer::new(SerializationOptions {
+            // The frozen C++ records are DuckDB 1.5.6's default: storage version v0.10.2.
+            compatibility: roastedduck_serde::StorageCompatibility::from_index(
+                roastedduck_serde::StorageVersion::V0_10_2,
+            ),
+            ..SerializationOptions::default()
+        });
         writer.begin();
         (&mut writer as &mut dyn Serializer).write_property(100, "payload", select)?;
         writer.end();
