@@ -22,6 +22,7 @@ pub mod matcher_stack;
 pub mod parse_result;
 pub mod parsed_grammar;
 pub mod peg_parser;
+pub mod sql_formatter;
 pub mod token_iterator;
 pub mod tokenizer;
 pub mod transformer;

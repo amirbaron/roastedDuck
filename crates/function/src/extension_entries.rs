@@ -204,6 +204,7 @@ pub const EXTENSION_FUNCTIONS: &[(&str, &str, ExtensionFunctionType)] = &[
     ("disable_peg_parser", "autocomplete", ExtensionFunctionType::Table),
     ("drop_fts_index", "fts", ExtensionFunctionType::Pragma),
     ("dsdgen", "tpcds", ExtensionFunctionType::Table),
+    ("duckdb_format_sql", "autocomplete", ExtensionFunctionType::Scalar),
     (
         "duckdb_proj_compiled_version",
         "spatial",
@@ -899,6 +900,7 @@ pub const EXTENSION_FUNCTIONS: &[(&str, &str, ExtensionFunctionType)] = &[
     ("skewness", "core_functions", ExtensionFunctionType::Aggregate),
     ("sleep_ms", "core_functions", ExtensionFunctionType::Scalar),
     ("sql_auto_complete", "autocomplete", ExtensionFunctionType::Table),
+    ("sql_tokenize", "autocomplete", ExtensionFunctionType::Table),
     ("sqlite_attach", "sqlite_scanner", ExtensionFunctionType::Table),
     ("sqlite_query", "sqlite_scanner", ExtensionFunctionType::Table),
     ("sqlite_scan", "sqlite_scanner", ExtensionFunctionType::Table),

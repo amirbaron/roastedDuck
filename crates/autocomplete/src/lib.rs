@@ -5,7 +5,8 @@
 //! As in DuckDB 2.0, the grammar, tokenizer and matcher are the parser's
 //! (`roastedduck_parser::peg`, `src/parser/peg/autocomplete_core.cpp`); this crate turns
 //! the grammar's suggestions into candidates from the live catalog and ranks them
-//! ([`autocomplete`]), so suggestions, scores and positions are DuckDB's.
+//! ([`autocomplete`]), so suggestions, scores and positions are DuckDB's. `sql_tokenize`
+//! and the `duckdb_format_sql` pretty-printer run on the parser's tokenizer too.
 
 mod autocomplete;
 mod candidates;
@@ -15,8 +16,11 @@ use std::sync::Arc;
 
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::{
-    FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
+    BindInput, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet, TableFunction,
+    TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
 };
+use roastedduck_functions::scalar::executor::{Str, StrOut, unary};
+use roastedduck_parser::peg::sql_formatter::{FormatterConfig, KeywordCase, format_sql};
 use roastedduck_planner::ClientContext;
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
@@ -252,4 +256,127 @@ pub fn autocomplete_table_functions(pragma_names: PragmaNames) -> Vec<TableFunct
         set
     })
     .collect()
+}
+
+/// The bind data of `duckdb_format_sql` (`FormatSQLBindData`).
+#[derive(Debug)]
+struct FormatSqlBindData {
+    config: FormatterConfig,
+}
+
+impl FunctionData for FormatSqlBindData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn equals(&self, other: &dyn FunctionData) -> bool {
+        other
+            .as_any()
+            .downcast_ref::<Self>()
+            .is_some_and(|other| other.config == self.config)
+    }
+}
+
+/// `std::stoull` of a config value: leading whitespace, an optional sign and digits;
+/// text without digits is an error, as the C++ exception is.
+fn parse_config_size(text: &str) -> Result<usize> {
+    let trimmed = text.trim_start();
+    let (negative, unsigned) = match trimmed.as_bytes().first() {
+        Some(b'-') => (true, &trimmed[1..]),
+        Some(b'+') => (false, &trimmed[1..]),
+        _ => (false, trimmed),
+    };
+    let digits = unsigned.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return Err(Error::invalid_input("stoull"));
+    }
+    let value: u64 = unsigned[..digits]
+        .parse()
+        .map_err(|_| Error::out_of_range("stoull"))?;
+    let value = if negative { value.wrapping_neg() } else { value };
+    Ok(usize::try_from(value).unwrap_or(usize::MAX))
+}
+
+/// `ParseFormatterConfig`: the `MAP(VARCHAR, VARCHAR)` config argument; the keys are
+/// `indent_size`, `inline_threshold` and `keyword_case`.
+fn parse_formatter_config(map: &Value) -> Result<FormatterConfig> {
+    let mut config = FormatterConfig::default();
+    if map.is_null() {
+        return Ok(config);
+    }
+    for pair in map.children().unwrap_or_default() {
+        let entry = pair.children().unwrap_or_default();
+        let (Some(key), Some(value)) = (entry.first(), entry.get(1)) else {
+            continue;
+        };
+        let key = key.to_varchar()?.to_ascii_lowercase();
+        let value = value.to_varchar()?;
+        match key.as_str() {
+            "indent_size" => config.indent_size = parse_config_size(&value)?,
+            "inline_threshold" => config.inline_threshold = parse_config_size(&value)?,
+            "keyword_case" => {
+                config.keyword_case = match value.to_ascii_lowercase().as_str() {
+                    "upper" => KeywordCase::Upper,
+                    "lower" => KeywordCase::Lower,
+                    "preserve" => KeywordCase::Preserve,
+                    _ => {
+                        return Err(Error::invalid_input(format!(
+                            "duckdb_format_sql: keyword_case must be 'upper', 'lower', or 'preserve'; got '{value}'"
+                        )));
+                    }
+                };
+            }
+            _ => {
+                return Err(Error::invalid_input(format!(
+                    "duckdb_format_sql: unknown config key '{key}'"
+                )));
+            }
+        }
+    }
+    Ok(config)
+}
+
+/// `FormatSQLBind`: the config argument must be a constant (`GetConstant(1)`).
+fn format_sql_bind(input: &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> {
+    let mut config = FormatterConfig::default();
+    if input.argument_types.len() >= 2 {
+        let Some(Some(map)) = input.constants.get(1) else {
+            return Err(Error::binder(
+                "The config argument in function duckdb_format_sql must be a constant expression",
+            ));
+        };
+        config = parse_formatter_config(map)?;
+    }
+    Ok(Some(Arc::new(FormatSqlBindData { config })))
+}
+
+/// `FormatSQLExecute`.
+fn format_sql_execute(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
+    let config = state
+        .bind_data
+        .as_deref()
+        .and_then(|data| data.as_any().downcast_ref::<FormatSqlBindData>())
+        .map_or_else(FormatterConfig::default, |data| data.config);
+    unary::<Str, StrOut>(args, result, |sql, out| {
+        out.extend_from_slice(format_sql(&String::from_utf8_lossy(sql), &config).as_bytes());
+        Ok(true)
+    })
+}
+
+/// The scalar functions of the extension (`LoadInternal`): `duckdb_format_sql(sql)` and
+/// `duckdb_format_sql(sql, config)`.
+pub fn autocomplete_scalar_functions() -> Vec<ScalarFunctionSet> {
+    let mut set = ScalarFunctionSet::new("duckdb_format_sql");
+    let config_type = LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR);
+    for arguments in [vec![LogicalType::VARCHAR], vec![LogicalType::VARCHAR, config_type]] {
+        let mut function = ScalarFunction::new(
+            "duckdb_format_sql",
+            arguments,
+            LogicalType::VARCHAR,
+            format_sql_execute,
+        );
+        function.bind = Some(Arc::new(|_, input| format_sql_bind(input)));
+        set.functions.push(function);
+    }
+    vec![set]
 }

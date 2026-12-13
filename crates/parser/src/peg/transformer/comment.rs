@@ -76,12 +76,17 @@ impl PegTransformer {
         Self::transform_enum(parse_result.list()?.choice(0)?)
     }
 
-    /// `TransformCommentValue`: `NULL` or a string.
+    /// `CommentValue <- NullLiteral / StringLiteralValue`: `NULL`, or a string
+    /// (`TransformStringLiteralValue`).
     pub(super) fn transform_comment_value(&mut self, parse_result: &ParseResult) -> Result<Value> {
         let choice = parse_result.list()?.choice(0)?;
-        if choice.result_type() == ParseResultType::String {
-            return Ok(Value::varchar(choice.string_literal()?.0));
+        match choice.result_type() {
+            ParseResultType::String => Ok(Value::varchar(choice.string_literal()?.0)),
+            _ if choice.name == "StringLiteralValue" => {
+                let text: String = self.transform_child(choice.list()?, 0)?;
+                Ok(Value::varchar(text))
+            }
+            _ => Ok(Value::default()),
         }
-        Ok(Value::default())
     }
 }

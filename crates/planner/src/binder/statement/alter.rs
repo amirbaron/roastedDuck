@@ -295,6 +295,7 @@ fn bind_alter_table(
                 table_schema.0,
                 table_schema.1,
             )?;
+            column_index(table, table_name, &add.column_path[0])?;
             let change = super::alter_struct::add_field(table, &add)?;
             field_change(scope, table_schema, table, table_name, change)
         }

@@ -248,7 +248,10 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let mut ty: ParsedExpression = self.transform(list.list(0)?.choice(0)?)?;
         if let Some(array_bounds) = list.optional(1)? {
-            for array_bound in array_bounds.repeat()? {
+            let array_bounds = array_bounds.repeat()?;
+            // `TransformNestedType`'s `StackCheck(array_bounds->size())`
+            self.stack_check(array_bounds.len())?;
+            for array_bound in array_bounds {
                 let array_size: i64 = self.transform(array_bound)?;
                 ty = if array_size < 0 {
                     simple_type_expression("list", vec![ty])

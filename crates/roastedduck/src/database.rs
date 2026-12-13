@@ -473,6 +473,9 @@ impl StaticExtension {
                 for set in roastedduck_autocomplete::autocomplete_table_functions(pragma_names) {
                     system.register_table_functions(set)?;
                 }
+                for set in roastedduck_autocomplete::autocomplete_scalar_functions() {
+                    system.register_scalar_functions(set)?;
+                }
             }
             // The parser override and its option are registered by the database.
             Self::LegacyParser => {}

@@ -310,7 +310,7 @@ fn apply_between_in_like_operator(
 
 impl PegTransformer {
     /// `StackCheck(extra)`: chains as long as `max_expression_depth` are rejected.
-    fn stack_check(&self, extra: usize) -> Result<()> {
+    pub(super) fn stack_check(&self, extra: usize) -> Result<()> {
         if extra as u64 >= self.options.max_expression_depth {
             return Err(Error::parser(format!(
                 "Max expression depth limit of {} exceeded. Use \"SET max_expression_depth TO x\" to increase the \

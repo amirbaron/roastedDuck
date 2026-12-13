@@ -580,6 +580,11 @@ fn replace_unpacked_star_expression(
             }
             let mut new_children = Vec::with_capacity(operator.children.len());
             for child in std::mem::take(&mut operator.children) {
+                if star_list.is_empty() && child.expression_type == ExpressionType::OperatorUnpack {
+                    return Err(Error::binder(
+                        "*COLUMNS() expanded to zero columns, which is not supported in this place",
+                    ));
+                }
                 add_unpacked_child(child, &mut new_children, star_list, star, regex)?;
             }
             operator.children = new_children;

@@ -261,11 +261,9 @@ fn with_extra_char(mut candidate: AutoCompleteCandidate, extra_char: char) -> Au
     candidate
 }
 
-/// `SuggestCatalogName`: every attached database (`DatabaseManager::GetDatabases`).
+/// `SuggestCatalogName`: every attached database but the hidden ones (`GetAllCatalogs`).
 fn suggest_catalog_name(context: &ClientContext) -> Vec<AutoCompleteCandidate> {
-    context
-        .catalogs
-        .iter()
+    visible_catalogs(context)
         .map(|catalog| {
             with_extra_char(
                 AutoCompleteCandidate::identifier(&*catalog.name(), SuggestionState::CatalogName, 0),

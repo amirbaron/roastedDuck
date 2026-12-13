@@ -2339,6 +2339,7 @@ dependencies = [
  "roastedduck-catalog",
  "roastedduck-common",
  "roastedduck-function",
+ "roastedduck-functions",
  "roastedduck-parser",
  "roastedduck-planner",
  "roastedduck-serde",
