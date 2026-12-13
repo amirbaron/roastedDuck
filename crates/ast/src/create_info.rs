@@ -67,15 +67,38 @@ impl CreateInfo {
         if matches!(self.kind, CreateInfoKind::Schema) {
             return vec![self.schema.clone(), ByteString::new()];
         }
-        let name = ByteString::from(self.entry_name());
-        if !self.catalog.is_empty() {
-            vec![self.catalog.clone(), self.schema.clone(), name]
-        } else if !self.schema.is_empty() {
-            vec![self.schema.clone(), name]
-        } else {
-            vec![name]
-        }
+        qualified_path(&self.catalog, &self.schema, self.entry_name())
     }
+}
+
+/// The path of the C++ `QualifiedName(catalog, schema, name)`: the non-empty prefix of
+/// `catalog.schema` followed by the name.
+pub(crate) fn qualified_path(catalog: &ByteString, schema: &ByteString, name: &[u8]) -> Vec<ByteString> {
+    let name = ByteString::from(name);
+    if !catalog.is_empty() {
+        vec![catalog.clone(), schema.clone(), name]
+    } else if !schema.is_empty() {
+        vec![schema.clone(), name]
+    } else {
+        vec![name]
+    }
+}
+
+/// `QualifiedName::Catalog()`, `Schema()` and `Name()` of a non-empty path; a nested
+/// schema path keeps its innermost schema (nested schemas are M3's).
+pub(crate) fn split_qualified_path(path: &[ByteString]) -> (ByteString, ByteString, ByteString) {
+    let len = path.len();
+    let catalog = if len >= 3 {
+        path[0].clone()
+    } else {
+        ByteString::new()
+    };
+    let schema = if len >= 2 {
+        path[len - 2].clone()
+    } else {
+        ByteString::new()
+    };
+    (catalog, schema, path.last().cloned().unwrap_or_default())
 }
 
 /// The subclasses of [`CreateInfo`], selected by its `CatalogType`.
@@ -221,19 +244,8 @@ impl DeserializeObject for CreateInfo {
         let _extension_name: ByteString = deserializer.read_property_with_default(110, "extension_name")?;
         let qualified_name = read_qualified_name(deserializer, 111, "qualified_name")?;
         if !qualified_name.is_empty() {
-            // `QualifiedName::Catalog()` and `Schema()`; a nested schema path keeps
-            // its innermost schema (nested schemas are M3's).
-            let len = qualified_name.len();
-            catalog = if len >= 3 {
-                qualified_name[0].clone()
-            } else {
-                ByteString::new()
-            };
-            schema = if len >= 2 {
-                qualified_name[len - 2].clone()
-            } else {
-                ByteString::new()
-            };
+            // The name is the subclass's own property.
+            (catalog, schema, _) = split_qualified_path(&qualified_name);
         }
         let kind = match catalog_type {
             CatalogType::IndexEntry => {

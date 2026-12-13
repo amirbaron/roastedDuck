@@ -1222,6 +1222,9 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "AlterInfo",
+        // Hand-written (`crates/ast/src/alter_info.rs`): its v2.0.0 form adds the entry's
+        // `qualified_name`, which the 1.5.6 specs do not describe.
+        custom: true,
         fields: &[byte_string("catalog"), byte_string("schema"), byte_string("name")],
         ..ClassConfig::DEFAULT
     },

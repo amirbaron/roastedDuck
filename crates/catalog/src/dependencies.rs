@@ -126,6 +126,7 @@ pub fn altered_table_dependencies(
                     name: sequence,
                 },
                 catalog: ByteString::new(),
+                flags: LogicalDependency::BLOCKING,
             });
         }
     }

@@ -351,6 +351,7 @@ pub(crate) fn add_recorded_dependencies(
                 name: lookup.entry.name().to_owned(),
             },
             catalog: lookup.catalog,
+            flags: LogicalDependency::BLOCKING,
         };
         if !dependencies.set.contains(&dependency) {
             dependencies.set.push(dependency);

@@ -19,6 +19,7 @@
 //! does not serialize statements other than `SELECT`, so neither does this crate), and
 //! [`visit`] walks a tree mutably.
 
+mod alter_info;
 mod create_info;
 mod create_sql;
 mod dependency;
@@ -33,6 +34,7 @@ mod sql_statement;
 mod tableref;
 pub mod visit;
 
+pub use alter_info::{AlterInfo, AlterInfoKind};
 pub use create_info::{CreateInfo, CreateInfoKind, CreateSequenceInfo};
 pub use dependency::{CatalogEntryInfo, LogicalDependency};
 pub use create_sql::{columns_to_sql, index_expressions_to_sql, qualifier_to_string, sequence_to_sql};

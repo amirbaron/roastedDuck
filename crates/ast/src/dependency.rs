@@ -76,14 +76,28 @@ pub struct LogicalDependency {
     pub entry: CatalogEntryInfo,
     /// `catalog` (property 101).
     pub catalog: ByteString,
+    /// `flags` (property 102, from v2.0.0): the raw `DependencyDependentFlags`.
+    pub flags: u8,
+}
+
+impl LogicalDependency {
+    /// `DependencyDependentFlags().SetBlocking()`, the default `flags`: the dependent
+    /// blocks dropping the entry it depends on. DuckDB 2.0.1 records an index's
+    /// dependency on its table with no flags (`DuckSchemaEntry::CreateIndex`).
+    pub const BLOCKING: u8 = 1;
 }
 
 impl SerializeObject for LogicalDependency {
-    /// `LogicalDependency::Serialize` of DuckDB 2.0.1: every dependency roastedduck
-    /// records is blocking, the default `flags` (property 102), which is not written.
+    /// `LogicalDependency::Serialize` of DuckDB 2.0.1.
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_property(100, "entry", &self.entry)?;
         serializer.write_property_with_default(101, "catalog", &self.catalog)?;
+        if serializer.should_serialize(StorageVersion::V2_0_0) {
+            // `DependencyDependentFlags::Serialize`.
+            serializer.write_optional_with(102, "flags", self.flags == Self::BLOCKING, |s| {
+                s.write_object_with(|s| s.write_property_with_default(100, "value", &self.flags))
+            })?;
+        }
         Ok(())
     }
 }
@@ -93,15 +107,21 @@ impl DeserializeObject for LogicalDependency {
     fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
         let entry: CatalogEntryInfo = deserializer.read_property(100, "entry")?;
         let catalog: ByteString = deserializer.read_property_with_default(101, "catalog")?;
+        let mut flags = Self::BLOCKING;
         if deserializer.on_optional_property_begin(102, "flags")? {
             // `DependencyDependentFlags::Deserialize`.
-            // TODO(M3): keep non-blocking dependencies (trigger and table-level flags).
+            // TODO(M3): act on the flags (non-blocking, owned-by and alter-blocking
+            // dependencies): roastedduck's dependency checks treat every one alike.
             deserializer.on_object_begin()?;
-            let _flags: u8 = deserializer.read_property_with_default(100, "value")?;
+            flags = deserializer.read_property_with_default(100, "value")?;
             deserializer.on_object_end()?;
             deserializer.on_optional_property_end(true)?;
         }
-        Ok(Self { entry, catalog })
+        Ok(Self {
+            entry,
+            catalog,
+            flags,
+        })
     }
 }
 
