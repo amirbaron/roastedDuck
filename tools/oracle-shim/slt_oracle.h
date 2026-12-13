@@ -1,4 +1,4 @@
-// C ABI between the Rust sqllogictest runner (tools/slt) and the C++ DuckDB 1.5.6 oracle.
+// C ABI between the Rust sqllogictest runner (tools/slt) and the C++ DuckDB 2.0.1 oracle.
 //
 // The surface is tailored to the runner: every function corresponds to one step of DuckDB's own
 // `test/sqlite` runner (SQLLogicTestRunner / TestResultHelper) that needs engine internals.
@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define SLT_ORACLE_ABI_VERSION 1
+#define SLT_ORACLE_ABI_VERSION 2
 
 typedef struct slt_config slt_config;   // duckdb::DBConfig
 typedef struct slt_db slt_db;           // duckdb::DuckDB
@@ -46,6 +46,12 @@ typedef struct slt_session slt_session; // client state carried across `restart`
 #define SLT_SETTING_ALLOW_UNSIGNED_EXTENSIONS 2
 #define SLT_SETTING_VACUUM_REBUILD_INDEXES 3
 
+// Outcome of `slt_conn_get_variable`.
+#define SLT_VARIABLE_UNDEFINED 0
+#define SLT_VARIABLE_DEFINED 1
+#define SLT_VARIABLE_NULL 2
+#define SLT_VARIABLE_ERROR -1
+
 int32_t slt_abi_version(void);
 // DUCKDB_BUILD_DIRECTORY of the DuckDB build the shim was compiled against.
 const char *slt_build_directory(void);
@@ -62,14 +68,28 @@ bool slt_config_set_storage_version(slt_config *config, const char *version, siz
 void slt_config_inherit_storage_version(slt_config *config, const slt_db *db);
 uint64_t slt_config_setting(const slt_config *config, int32_t setting);
 
-slt_db *slt_db_open(const char *path, size_t path_len, const slt_config *config, char **error);
+// The database part of SQLLogicTestRunner::CreateDatabase: opens the database (a prefixed path
+// such as `ducklake:` resolves its extension from the local build repository) and installs the
+// static test extensions (debug_fs), like the unittest driver.
+slt_db *slt_db_open(const char *path, size_t path_len, slt_config *config, char **error);
 void slt_db_free(slt_db *db);
+// SQLLogicTestRunner::ConfigureDefaultInMemoryTemporaryDirectory with the directory the runner
+// computed (`<test dir>/sqllogic_temp_<test name>`).
+bool slt_db_configure_default_temp_directory(slt_db *db, const char *path, size_t path_len, const char *temp_dir,
+                                             size_t temp_dir_len, char **error);
+// SQLLogicTestRunner::LoadExtension in the NONE autoloading mode.
 int32_t slt_db_load_extension(slt_db *db, const char *name, size_t name_len, char **error);
 
 slt_conn *slt_conn_new(slt_db *db, char **error);
 void slt_conn_free(slt_conn *conn);
-// enable_progress_bar = true, print_progress_bar = false (SQLLogicTestRunner::Reconnect).
+// enable_progress_bar = true, print_progress_bar = false (SQLLogicTestRunner::ConnectToDatabase).
 void slt_conn_set_test_client_options(slt_conn *conn);
+// ExtensionLoader::RefreshSearchPath after a `require` loaded an extension.
+void slt_conn_refresh_search_path(slt_conn *conn);
+// ClientConfig::GetUserVariable. As a scalar the value is `Value::ToString()`; as a list it is cast
+// to VARCHAR[] and every child is returned. The values are read with `slt_result_value`.
+int32_t slt_conn_get_variable(slt_conn *conn, const char *name, size_t name_len, bool as_list, slt_result **values,
+                              char **error);
 
 // RestartCommand: copies the running database's options and user settings into `config` and
 // captures the main connection's client config, search path and query log path.
@@ -77,8 +97,10 @@ slt_session *slt_session_save(slt_conn *main_conn, slt_config *config);
 bool slt_session_restore(slt_conn *main_conn, const slt_session *session, char **error);
 void slt_session_free(slt_session *session);
 
-// Runs `sql` force-materialized; never returns NULL.
-slt_result *slt_query(slt_conn *conn, const char *sql, size_t sql_len);
+// Command::ExecuteQuery: runs `sql` buffer-managed; never returns NULL. A positive
+// `timeout_seconds` arms the runner's QueryWatchdog; `timed_out` reports whether it fired and the
+// query ended in an INTERRUPT error.
+slt_result *slt_query(slt_conn *conn, const char *sql, size_t sql_len, double timeout_seconds, bool *timed_out);
 void slt_result_free(slt_result *result);
 // The error message (ErrorData::Message), or NULL on success.
 const char *slt_result_error(const slt_result *result);
