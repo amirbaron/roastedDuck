@@ -10,7 +10,7 @@ use crate::sys;
 const STANDARD_VECTOR_SIZE: u64 = 2048;
 
 /// Extensions DuckDB can autoload (`AUTOLOADABLE_EXTENSIONS` in `extension_entries.hpp`).
-const AUTOLOADABLE_EXTENSIONS: [&str; 26] = [
+const AUTOLOADABLE_EXTENSIONS: [&str; 29] = [
     "autocomplete",
     "avro",
     "aws",
@@ -21,13 +21,16 @@ const AUTOLOADABLE_EXTENSIONS: [&str; 26] = [
     "encodings",
     "excel",
     "fts",
+    "glue",
     "httpfs",
     "iceberg",
     "icu",
     "inet",
     "json",
+    "legacy_parser",
     "motherduck",
     "mysql_scanner",
+    "odbc_scanner",
     "parquet",
     "postgres_scanner",
     "quack",
@@ -61,6 +64,7 @@ fn platform_requirement(param: &str) -> Option<bool> {
         "mingw" => mingw,
         "notwindows" => !cfg!(windows),
         "windows" => cfg!(windows),
+        "linux" => cfg!(target_os = "linux"),
         // `LDBL_MANT_DIG >= 54`: x86 extended precision or 128-bit long double (non-Apple ARM).
         "longdouble" => {
             !cfg!(windows)
@@ -213,6 +217,14 @@ impl<E: Engine> Runner<'_, E> {
         match self.load_extension(name) {
             Ok(ExtensionLoad::Loaded) => {
                 self.extensions.insert(name.to_owned());
+                // Loading the extension did not put its schema (if any) on the search path yet.
+                let engine = self.engine;
+                if let Some(connection) = self.con.as_mut() {
+                    engine.refresh_search_path(connection);
+                }
+                for named in self.named_connections.values_mut() {
+                    engine.refresh_search_path(&mut named.connection);
+                }
                 Ok(RequireResult::Present)
             }
             Ok(ExtensionLoad::Unknown) => Err(parser.fail(&format!("unknown extension type: {original}"))),
@@ -251,7 +263,17 @@ mod tests {
             Some(cfg!(target_pointer_width = "64"))
         );
         assert_eq!(platform_requirement("notwindows"), Some(!cfg!(windows)));
+        assert_eq!(platform_requirement("linux"), Some(cfg!(target_os = "linux")));
         assert_eq!(platform_requirement("parquet"), None);
+    }
+
+    #[test]
+    fn autoloadable_extensions_match_duckdb_2_0_1() {
+        assert_eq!(AUTOLOADABLE_EXTENSIONS.len(), 29);
+        for name in ["glue", "legacy_parser", "odbc_scanner", "quack"] {
+            assert!(AUTOLOADABLE_EXTENSIONS.contains(&name), "{name}");
+        }
+        assert!(AUTOLOADABLE_EXTENSIONS.is_sorted());
     }
 
     #[test]

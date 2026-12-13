@@ -19,17 +19,21 @@ pub struct Command {
     pub sql: String,
     /// Loop-variable conditions from `skipif`/`onlyif`.
     pub conditions: Vec<Condition>,
+    /// `set query_timeout` in effect at the command's position in the file (seconds, 0 = none),
+    /// captured when the command is parsed, like `Command::query_timeout`.
+    pub query_timeout: f64,
     pub kind: CommandKind,
 }
 
 impl Command {
-    /// A command without SQL, line, connection or conditions.
+    /// A command without SQL, line, connection, conditions or timeout.
     pub fn bare(kind: CommandKind) -> Self {
         Self {
             line: None,
             connection: None,
             sql: String::new(),
             conditions: Vec::new(),
+            query_timeout: 0.0,
             kind,
         }
     }

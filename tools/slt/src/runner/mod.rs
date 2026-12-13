@@ -1,4 +1,5 @@
-//! The sqllogictest runner (port of `SQLLogicTestRunner` in `test/sqlite/sqllogic_test_runner.cpp`).
+//! The sqllogictest runner (port of `SQLLogicTestRunner` in DuckDB 2.0.1's
+//! `test/sqlite/sqllogic_test_runner.cpp`).
 //!
 //! [`run_file`] runs one test file to completion and returns its verdict. The runner walks the
 //! file record by record ([`Runner::execute_file`]), turning records into [`Command`]s that run
@@ -15,22 +16,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::backend::{Engine, ExtensionLoad, RequireSetting};
+use crate::backend::{Engine, ExtensionLoad, RequireSetting, UserVariable};
 use crate::commands::{
     Command, CommandKind, ExecuteContext, LoadCommand, LoopCommand, LoopDefinition, QueryCommand,
     StatementCommand,
 };
 use crate::config::TestEnvironment;
 use crate::outcome::{Failure, FileResult, TestResult};
-use crate::parser::{self, ExpectedResult, Parser, SortStyle, Token, TokenKind};
+use crate::parser::{self, ExpectedResult, Parser, SortStyle, Token, TokenKind, VariableReference};
 use crate::text;
 
-/// Error messages that end a test early but still count it as skipped (network access).
-const DEFAULT_IGNORE_ERROR_MESSAGES: [&str; 2] = ["HTTP", "Unable to connect"];
+/// Error messages that end a test early but still count it as skipped (none by default in 2.0).
+const DEFAULT_IGNORE_ERROR_MESSAGES: [&str; 0] = [];
 /// Error messages that fail a test even when an error is expected.
-const DEFAULT_ALWAYS_FAIL_ERROR_MESSAGES: [&str; 2] = ["differs from original result!", "INTERNAL"];
+const DEFAULT_ALWAYS_FAIL_ERROR_MESSAGES: [&str; 1] = ["INTERNAL"];
 /// Extensions every database loads on start (`TestConfiguration::ExtensionToBeLoadedOnLoad`).
 const EXTENSIONS_LOADED_ON_START: [&str; 1] = ["core_functions"];
+/// The largest `set query_timeout` (seconds).
+const MAXIMUM_QUERY_TIMEOUT: f64 = 3600.0;
 
 /// Runs the test file `file` (a path relative to the working directory, as DuckDB's `unittest`
 /// names tests) on `engine` and returns its verdict.
@@ -67,7 +70,7 @@ enum Flow {
     Next,
     /// `halt`: stop reading the file.
     Halt,
-    /// The test was skipped (`SKIP_TEST` + return).
+    /// The test was skipped (`SkipTest` + return).
     Stop,
 }
 
@@ -81,6 +84,13 @@ struct OutputModes {
     debug: bool,
 }
 
+/// A named connection (`statement ok con1`, or `db1:con1` on a named in-memory database).
+struct NamedConnection<C> {
+    /// The named database it belongs to; `None` is the runner's main database.
+    database: Option<String>,
+    connection: C,
+}
+
 /// State of one test file run (`SQLLogicTestRunner`).
 pub struct Runner<'a, E: Engine> {
     engine: &'a E,
@@ -91,11 +101,14 @@ pub struct Runner<'a, E: Engine> {
     config: E::Config,
     db: Option<E::Database>,
     con: Option<E::Connection>,
-    named_connections: HashMap<String, E::Connection>,
+    named_dbs: HashMap<String, E::Database>,
+    named_connections: HashMap<String, NamedConnection<E::Connection>>,
     extensions: BTreeSet<String>,
     modes: OutputModes,
     finished_processing_file: AtomicBool,
     hash_threshold: i64,
+    /// `set query_timeout` (seconds, 0 = none) at the current position of the file.
+    query_timeout: f64,
     /// Loops whose bodies are being collected, innermost last.
     loop_stack: Vec<LoopCommand>,
     original_sqlite_test: bool,
@@ -147,6 +160,8 @@ impl<'a, E: Engine> Runner<'a, E> {
         for (name, value) in [
             ("allow_unredacted_secrets", "true"),
             ("allow_unsigned_extensions", "true"),
+            // custom trusted extension repositories can only be enabled at startup
+            ("allow_extension_repositories", "allowed"),
             (
                 "autoinstall_known_extensions",
                 if autoload { "true" } else { "false" },
@@ -156,6 +171,12 @@ impl<'a, E: Engine> Runner<'a, E> {
                 if autoload { "true" } else { "false" },
             ),
         ] {
+            if !engine.knows_option(name) {
+                // An option the engine does not have yet would make every database fail to open
+                // and hide every other difference; the gap is the setting itself.
+                eprintln!("note: the {} engine has no option {name}; the runner does not set it", engine.name());
+                continue;
+            }
             engine
                 .set_option(&mut config, name, value)
                 .map_err(Failure::new)?;
@@ -169,11 +190,13 @@ impl<'a, E: Engine> Runner<'a, E> {
             config,
             db: None,
             con: None,
+            named_dbs: HashMap::new(),
             named_connections: HashMap::new(),
             extensions: BTreeSet::new(),
             modes: OutputModes::default(),
             finished_processing_file: AtomicBool::new(false),
             hash_threshold: 0,
+            query_timeout: 0.0,
             loop_stack: Vec::new(),
             original_sqlite_test: false,
             skip_reload: false,
@@ -187,20 +210,12 @@ impl<'a, E: Engine> Runner<'a, E> {
         })
     }
 
-    /// The test variables `unittest` defines for every file (`testRunner`).
+    /// The variables `RunSQLLogicTest` defines for the test.
     fn set_test_variables(&mut self, file: &str) {
-        self.environment_variables = self.environment.test_variables();
-        self.environment_variables.insert(
-            "WORKING_DIR".to_owned(),
-            self.environment.working_directory().to_owned(),
-        );
-        self.environment_variables
-            .insert("TEST_NAME".to_owned(), file.to_owned());
-        self.environment_variables
-            .insert("TEST_NAME__NO_SLASH".to_owned(), file.replace('/', "_"));
+        self.environment_variables = self.environment.runner_variables(file);
     }
 
-    /// The `SKIP_TEST` reason, if the test was skipped.
+    /// The `SkipTest` reason, if the test was skipped.
     pub fn skip_reason(&self) -> Option<String> {
         self.skip_reason
             .lock()
@@ -220,10 +235,11 @@ impl<'a, E: Engine> Runner<'a, E> {
         self.finished_processing_file.store(true, Ordering::SeqCst);
     }
 
-    /// The runner destructor: closes the database and deletes database files it created.
+    /// The runner destructor: closes the databases and deletes database files it created.
     pub fn close(mut self) {
         self.con = None;
         self.named_connections.clear();
+        self.named_dbs.clear();
         self.db = None;
         let test_directory = self.environment.test_directory().to_owned();
         for path in &self.loaded_databases {
@@ -259,10 +275,29 @@ impl<'a, E: Engine> Runner<'a, E> {
         self.db = None;
         self.con = None;
         self.named_connections.clear();
-        let database = self
-            .engine
-            .open(dbpath, &self.config)
-            .map_err(|error| Failure::new(format!("Failed to load database {dbpath}: {error}")))?;
+        let (database, connection) = self.create_database(dbpath, load_extensions)?;
+        self.db = Some(database);
+        self.con = Some(connection);
+        Ok(())
+    }
+
+    /// `SQLLogicTestRunner::CreateDatabase`: opens `dbpath`, configures it like the runner and
+    /// returns it with a connection made by [`Self::connect_to_database`].
+    fn create_database(
+        &mut self,
+        dbpath: &str,
+        load_extensions: bool,
+    ) -> TestResult<(E::Database, E::Connection)> {
+        let load_failure = |error: String| Failure::new(format!("Failed to load database {dbpath}: {error}"));
+        let database = self.engine.open(dbpath, &mut self.config).map_err(load_failure)?;
+        // Upstream isolates the default in-memory database (path ""). A `:memory:` database gets
+        // the same treatment here: unlike unittest, the harness runs several files at once
+        // from one working directory, which would share `.tmp`.
+        let temp_directory = self.environment.default_in_memory_temp_directory(&self.file_name);
+        let isolated_path = if dbpath == ":memory:" { "" } else { dbpath };
+        self.engine
+            .configure_default_temp_directory(&database, &self.config, isolated_path, &temp_directory)
+            .map_err(load_failure)?;
         // `SLT_STATIC_EXTENSIONS` (comma-separated) stands in for a test configuration's
         // `statically_loaded_extensions` in validation runs.
         let configured = std::env::var("SLT_STATIC_EXTENSIONS").unwrap_or_default();
@@ -273,39 +308,33 @@ impl<'a, E: Engine> Runner<'a, E> {
         for extension in EXTENSIONS_LOADED_ON_START.into_iter().chain(configured) {
             self.engine
                 .load_extension(&database, extension)
-                .map_err(|error| Failure::new(format!("Failed to load database {dbpath}: {error}")))?;
+                .map_err(load_failure)?;
         }
-        self.db = Some(database);
-        self.reconnect()?;
-        if dbpath.is_empty() || dbpath == ":memory:" {
-            // An in-memory database spills to `.tmp` in the working directory, which the
-            // files running next to this one share (DuckDB's runner runs one file at a
-            // time); give it one of its own.
-            let temp_directory = self.environment.test_path(".tmp");
-            let connection = self
-                .con
-                .as_mut()
-                .ok_or_else(|| Failure::new("no open connection"))?;
-            let sql = format!("SET temp_directory='{temp_directory}'");
-            let result = self.engine.query(connection, &sql);
-            if let Some(error) = crate::backend::QueryResult::error(&result) {
-                return Err(Failure::new(format!("Failed to load database {dbpath}: {error}")));
-            }
-        }
+        // Load any previously loaded extensions again, before a connection snapshots the search
+        // path.
+        let mut reloaded = Vec::new();
         if load_extensions {
-            // Reopened databases need the same explicit external dependencies
-            // as the first require, including their main-connection state.
-            let extensions: Vec<_> = self.extensions.iter().cloned().collect();
-            for extension in extensions {
-                self.load_extension(&extension).map_err(Failure::new)?;
+            for extension in &self.extensions {
+                let loaded = self
+                    .engine
+                    .load_extension(&database, extension)
+                    .map_err(Failure::new)?;
+                reloaded.push((extension.clone(), loaded));
             }
         }
-        Ok(())
+        let mut connection = self.connect_to_database(&database)?;
+        // Extensions the harness loads through a connection (`SLT_REQUIRE_EXTENSION_PATHS`) and
+        // fixture settings need the new main connection.
+        for (extension, loaded) in reloaded {
+            self.connection_extension_setup(&mut connection, &extension, loaded)
+                .map_err(Failure::new)?;
+        }
+        Ok((database, connection))
     }
 
-    /// `SQLLogicTestRunner::Reconnect`: a fresh main connection with the runner's session setup.
-    fn reconnect(&mut self) -> TestResult {
-        let mut connection = self.engine.connect(self.database()?).map_err(Failure::new)?;
+    /// `SQLLogicTestRunner::ConnectToDatabase`: a connection with the runner's session setup.
+    fn connect_to_database(&self, database: &E::Database) -> TestResult<E::Connection> {
+        let mut connection = self.engine.connect(database).map_err(Failure::new)?;
         if self.original_sqlite_test {
             self.engine.query(&mut connection, "SET integer_division=true");
         }
@@ -334,25 +363,89 @@ impl<'a, E: Engine> Runner<'a, E> {
                 .process_path(&format!("{on_init};"), &self.file_name),
         );
         let result = self.engine.query(&mut connection, &init);
-        self.con = Some(connection);
         if let Some(error) = crate::backend::QueryResult::error(&result) {
             return Err(Failure::new(format!(
                 "Startup queries provided via on_init failed: {error}"
             )));
         }
+        Ok(connection)
+    }
+
+    /// `SQLLogicTestRunner::Reconnect`: a fresh main connection with the runner's session setup.
+    fn reconnect(&mut self) -> TestResult {
+        let connection = self.connect_to_database(self.database()?)?;
+        self.con = Some(connection);
         Ok(())
     }
 
-    /// `SQLLogicTestRunner::ReplaceKeywords`: test variables, paths and `__BUILD_DIRECTORY__`.
+    /// `GetConnection`: the named connection `name` (`con` or `database:con`), created on first
+    /// use. A `database:con` name puts the connection on a separate in-memory database.
+    fn named_connection(&mut self, name: &str) -> TestResult<&mut E::Connection> {
+        let (database, connection_name) = if name.contains(':') {
+            let splits = text::split(name, ":");
+            let [database, connection] = splits.as_slice() else {
+                return Err(Failure::new("Expected either connection name or database:connection"));
+            };
+            if !self.named_dbs.contains_key(database) {
+                if self.named_connections.contains_key(connection) {
+                    return Err(Failure::new(
+                        "Database did not exist, but named connection already existed",
+                    ));
+                }
+                let (db, con) = self.create_database(":memory:", true)?;
+                self.named_dbs.insert(database.clone(), db);
+                self.named_connections.insert(
+                    connection.clone(),
+                    NamedConnection {
+                        database: Some(database.clone()),
+                        connection: con,
+                    },
+                );
+            }
+            (Some(database.clone()), connection.clone())
+        } else {
+            (None, name.to_owned())
+        };
+        match self.named_connections.get(&connection_name) {
+            Some(existing) if existing.database != database => {
+                return Err(Failure::new(
+                    "Named connection has been started with different target databases",
+                ));
+            }
+            Some(_) => {}
+            None => {
+                let target = match &database {
+                    Some(database) => self
+                        .named_dbs
+                        .get(database)
+                        .ok_or_else(|| Failure::new("named database disappeared"))?,
+                    None => self.database()?,
+                };
+                let connection = self.engine.connect(target).map_err(Failure::new)?;
+                self.named_connections.insert(
+                    connection_name.clone(),
+                    NamedConnection { database, connection },
+                );
+            }
+        }
+        self.named_connections
+            .get_mut(&connection_name)
+            .map(|named| &mut named.connection)
+            .ok_or_else(|| Failure::new("named connection disappeared"))
+    }
+
+    /// `SQLLogicTestRunner::ReplaceKeywords`: test variables, paths and `{BUILD_DIRECTORY}`.
     fn replace_keywords(&self, input: &str) -> String {
         let mut text = input.to_owned();
         for (name, value) in &self.environment_variables {
             text = text.replace(&format!("${{{name}}}"), value);
             text = text.replace(&format!("{{{name}}}"), value);
         }
+        let build_directory = self.engine.build_directory();
         self.environment
             .process_path(&text, &self.file_name)
-            .replace("__BUILD_DIRECTORY__", self.engine.build_directory())
+            .replace("{BUILD_DIRECTORY}", build_directory)
+            .replace("__BUILD_DIRECTORY__", build_directory)
     }
 
     /// `SQLLogicTestRunner::LoopReplacement`: substitutes `{name}`/`${name}` for every running
@@ -387,6 +480,40 @@ impl<'a, E: Engine> Runner<'a, E> {
         Ok(text)
     }
 
+    /// `SQLLogicTestRunner::GetVariableReplacement`: reads the user variable a `<variable:...>`
+    /// token names, as a scalar (`Value::ToString`) or as the strings of a list.
+    fn variable_replacement(&mut self, token: &str, as_list: bool) -> TestResult<UserVariable> {
+        let reference = VariableReference::parse(token).map_err(Failure::new)?;
+        let engine = self.engine;
+        let (connection_name, connection) = match &reference.connection {
+            None => ("main connection".to_owned(), self.main_connection_mut()?),
+            Some(name) => {
+                let Some(named) = self.named_connections.get_mut(name) else {
+                    return Err(Failure::new(format!(
+                        "Invalid Input Error: Attempting to find variable {} in connection {name} - but could not \
+                         find this connection",
+                        reference.name
+                    )));
+                };
+                (name.clone(), &mut named.connection)
+            }
+        };
+        match engine
+            .user_variable(connection, &reference.name, as_list)
+            .map_err(Failure::new)?
+        {
+            UserVariable::Undefined => Err(Failure::new(format!(
+                "Invalid Input Error: Variable with name \"{}\" was not defined in connection {connection_name}",
+                reference.name
+            ))),
+            UserVariable::Null => Err(Failure::new(format!(
+                "Invalid Input Error: Variable with name \"{}\" is NULL - cannot iterate over this",
+                reference.name
+            ))),
+            defined => Ok(defined),
+        }
+    }
+
     /// Runs a command now, or adds it to the loop being collected (`ExecuteCommand`).
     fn execute_command(&mut self, command: Command) -> TestResult {
         if let Some(current) = self.loop_stack.last_mut() {
@@ -419,18 +546,18 @@ impl<'a, E: Engine> Runner<'a, E> {
         }
     }
 
-    /// `SQLLogicTestRunner::ExecuteFile`.
+    /// `SQLLogicTestRunner::ExecuteFile` + `ExecuteInternal` + `ExecuteScript`.
     pub fn execute_file(&mut self, script: &str) -> TestResult {
-        script.clone_into(&mut self.file_name);
-        if script.contains("test/sqlite/select") || script.contains("third_party/sqllogictest") {
-            self.original_sqlite_test = true;
-        }
-        self.load_database(&self.dbpath.clone(), true)?;
         let mut parser = Parser::open(Path::new(script), script).map_err(|_| {
             Failure::new(format!(
                 "Could not find test script '{script}'. Perhaps run `make sqlite`. "
             ))
         })?;
+        script.clone_into(&mut self.file_name);
+        if script.contains("test/sqlite/select") || script.contains("third_party/sqllogictest") {
+            self.original_sqlite_test = true;
+        }
+        self.load_database(&self.dbpath.clone(), true)?;
         let mut state = FileState::default();
         match Path::new(script)
             .extension()
@@ -522,10 +649,11 @@ impl<'a, E: Engine> Runner<'a, E> {
             }
             TokenKind::Halt => return Ok(Flow::Halt),
             TokenKind::Mode => {
-                if params.len() != 1 {
-                    return Err(parser.fail("mode requires one parameter"));
-                }
-                match params[0].as_str() {
+                // `mode skip <reason...>` records a reason; other modes ignore extra parameters.
+                let Some(mode) = params.first() else {
+                    return Err(parser.fail("mode requires at least one parameter"));
+                };
+                match mode.as_str() {
                     "skip" => state.skip_level = state.skip_level.wrapping_add(1),
                     "unskip" => state.skip_level = state.skip_level.wrapping_sub(1),
                     other => self.execute_command(Command::bare(CommandKind::Mode(other.to_owned())))?,
@@ -571,12 +699,8 @@ impl<'a, E: Engine> Runner<'a, E> {
                          float)",
                     ));
                 }
-                let mut tokens = Vec::new();
-                for parameter in &params[1..] {
-                    if !parser::expand_foreach_token(parameter, &mut tokens) {
-                        tokens.push(parameter.clone());
-                    }
-                }
+                // The tokens are expanded when the loop runs (`LoopCommand::ExecuteInternal`).
+                let tokens = params[1..].to_vec();
                 self.start_loop(LoopDefinition {
                     iterator_name: params[0].clone(),
                     index: 0,
@@ -590,7 +714,8 @@ impl<'a, E: Engine> Runner<'a, E> {
             TokenKind::EndLoop => self.end_loop()?,
             TokenKind::Require => return self.handle_require(parser, params),
             TokenKind::TestEnv => self.handle_test_env(parser, state, params)?,
-            TokenKind::RequireEnv => return self.handle_require_env(parser, state, params),
+            TokenKind::RequireEnv => return self.handle_require_env(parser, state, params, false),
+            TokenKind::RequireEnvNot => return self.handle_require_env(parser, state, params, true),
             TokenKind::Load => self.handle_load(parser, params)?,
             TokenKind::Restart => {
                 let load_extensions = !(params.len() == 1 && params[0] == "no_extension_load");
@@ -625,6 +750,12 @@ impl<'a, E: Engine> Runner<'a, E> {
                 let mut command = Command::bare(CommandKind::Continue);
                 command.conditions = conditions;
                 self.execute_command(command)?;
+            }
+            TokenKind::Include => {
+                let [path] = params.as_slice() else {
+                    return Err(parser.fail("Expected include <path>"));
+                };
+                parser.include_file(path)?;
             }
             TokenKind::Invalid | TokenKind::SkipIf | TokenKind::OnlyIf => {}
         }
@@ -669,6 +800,7 @@ impl<'a, E: Engine> Runner<'a, E> {
             connection: params.get(1).cloned(),
             sql: self.replace_keywords(&statement_text),
             conditions,
+            query_timeout: self.query_timeout,
             kind: CommandKind::Statement(StatementCommand {
                 expected,
                 expected_error,
@@ -710,6 +842,7 @@ impl<'a, E: Engine> Runner<'a, E> {
             connection,
             sql,
             conditions,
+            query_timeout: self.query_timeout,
             kind: CommandKind::Query(QueryCommand {
                 expected_column_count: column_text.len(),
                 sort_style,
@@ -735,10 +868,8 @@ impl<'a, E: Engine> Runner<'a, E> {
                 if params.len() != 2 {
                     return Err(parser.fail("set seed requires a single seed value"));
                 }
-                let seed: f64 = params[1]
-                    .trim_matches(|c: char| c.is_ascii() && text::is_space(c as u8))
-                    .parse()
-                    .map_err(|_| parser.fail("set seed requires a floating point parameter"))?;
+                let seed = parse_double(&params[1])
+                    .ok_or_else(|| parser.fail("set seed requires a floating point parameter"))?;
                 let seed = roastedduck::Value::double(seed)
                     .to_varchar()
                     .map_err(|error| Failure::new(error.to_string()))?;
@@ -748,6 +879,31 @@ impl<'a, E: Engine> Runner<'a, E> {
                     return Err(parser.fail(&format!("Failed to set seed: {error}")));
                 }
                 self.skip_reload = true;
+            }
+            "variable" => {
+                if params.len() != 3 {
+                    return Err(parser.fail("set variable requires two parameters (name value)"));
+                }
+                let mut value = params[2].clone();
+                if parser::is_variable_replacement(&value) {
+                    value = match self.variable_replacement(&value, false)? {
+                        UserVariable::Values(mut values) if values.len() == 1 => values.remove(0),
+                        _ => return Err(Failure::new("set variable: unexpected variable value")),
+                    };
+                }
+                self.environment_variables.insert(params[1].clone(), value);
+            }
+            "query_timeout" => {
+                if params.len() != 2 {
+                    return Err(parser.fail("set query_timeout requires a single value (seconds, 0 disables)"));
+                }
+                // The range check also rejects NaN and infinity.
+                let timeout = parse_double(&params[1])
+                    .filter(|timeout| *timeout >= 0.0 && *timeout <= MAXIMUM_QUERY_TIMEOUT)
+                    .ok_or_else(|| {
+                        parser.fail("set query_timeout requires a number of seconds between 0 and 3600 (0 disables)")
+                    })?;
+                self.query_timeout = timeout;
             }
             other => return Err(parser.fail(&format!("unrecognized set parameter: {other}"))),
         }
@@ -784,21 +940,28 @@ impl<'a, E: Engine> Runner<'a, E> {
         Ok(())
     }
 
+    /// `require-env <name> [value...]` and `require-env-not <name> [value...]`.
     fn handle_require_env(
         &mut self,
         parser: &Parser,
         state: &mut FileState,
         params: &[String],
+        exclude_values: bool,
     ) -> TestResult<Flow> {
+        let directive = if exclude_values { "require-env-not" } else { "require-env" };
         if self.in_loop() {
-            return Err(parser.fail("require-env cannot be called in a loop"));
+            return Err(parser.fail(&format!("{directive} cannot be called in a loop")));
         }
-        if params.len() != 1 && params.len() != 2 {
-            return Err(
-                parser.fail("require-env requires 1 argument: <env name> [optional: <expected env val>]")
-            );
-        }
-        let name = &params[0];
+        let Some(name) = params.first() else {
+            return Err(parser.fail(if exclude_values {
+                "require-env-not requires <env name> [excluded value ...]"
+            } else {
+                "require-env requires <env name> [expected value ...]"
+            }));
+        };
+        let skip_reason = format!("{directive} {}", params.join(" "));
+        // No test configuration defines `test_env` and nothing is passed through, so the value
+        // comes from the process environment.
         let mut actual = std::env::var(name).ok();
         if actual.is_none()
             && name == "LOCAL_EXTENSION_REPO"
@@ -809,22 +972,31 @@ impl<'a, E: Engine> Runner<'a, E> {
         {
             actual = Some(format!("{}/repository", self.engine.build_directory()));
         }
-        let Some(actual) = actual else {
-            self.skip_test(format!("require-env {name}"));
-            return Ok(Flow::Stop);
-        };
-        if let Some(expected) = params.get(1) {
-            if &actual != expected {
-                self.skip_test(format!("require-env {name} {expected}"));
+        if exclude_values && params.len() == 1 {
+            if actual.is_some() {
+                self.skip_test(skip_reason);
                 return Ok(Flow::Stop);
             }
-            state.tags.push(format!("env[{name}]={expected}"));
+            // An absent variable has no value to register for substitution or tagging.
+            return Ok(Flow::Next);
+        }
+        let Some(actual) = actual else {
+            self.skip_test(skip_reason);
+            return Ok(Flow::Stop);
+        };
+        if params.len() > 1 {
+            let matches = params[1..].iter().any(|value| *value == actual);
+            if matches == exclude_values {
+                self.skip_test(skip_reason);
+                return Ok(Flow::Stop);
+            }
+            state.tags.push(format!("env[{name}]={actual}"));
         }
         if self.environment_variables.contains_key(name) {
             return Err(parser.fail(&format!("Environment variable '{name}' has already been defined")));
         }
-        self.environment_variables.insert(name.clone(), actual);
-        add_env_tags(&mut state.tags, name, params.get(1).map(String::as_str));
+        self.environment_variables.insert(name.clone(), actual.clone());
+        add_env_tags(&mut state.tags, name, (params.len() > 1).then_some(actual.as_str()));
         Ok(Flow::Next)
     }
 
@@ -855,7 +1027,7 @@ impl<'a, E: Engine> Runner<'a, E> {
         if params.len() != 1 && params.len() != 2 {
             return Err(parser.fail(
                 "unzip requires 1 argument: <path/to/file.db.gz> [optional: <path/to/unzipped_file.db>, default: \
-                 __TEST_DIR__/<file.db>]",
+                 {TEST_DIR}/<file.db>]",
             ));
         }
         let input = self.replace_keywords(&params[0]);
@@ -866,7 +1038,7 @@ impl<'a, E: Engine> Runner<'a, E> {
         }
         let file_start = input.rfind('/').map_or(0, |slash| slash + 1);
         let file_name = input.get(file_start..input.len() - 3).unwrap_or_default();
-        let default_output = self.replace_keywords(&format!("__TEST_DIR__/{file_name}"));
+        let default_output = self.replace_keywords(&format!("{{TEST_DIR}}/{file_name}"));
         let output = match params.get(1).map(|path| self.replace_keywords(path)) {
             Some(path) if path != "NULL" => path,
             _ => default_output,
@@ -874,66 +1046,73 @@ impl<'a, E: Engine> Runner<'a, E> {
         self.execute_command(Command::bare(CommandKind::Unzip { input, output }))
     }
 
-    /// `SQLLogicTestRunner::LoadExtension` in the default (non-autoloading) test mode.
+    /// `SQLLogicTestRunner::LoadExtension` in the default (non-autoloading) test mode, plus the
+    /// harness's connection-level extension setup.
     fn load_extension(&mut self, name: &str) -> Result<ExtensionLoad, String> {
-        let loaded = self.load_extension_inner(name)?;
-        if loaded == ExtensionLoad::Loaded
-            && name == "azure"
-            && let Ok(transport) = std::env::var("SLT_AZURE_TRANSPORT")
-        {
+        let database = self.db.as_ref().ok_or("no open database")?;
+        let loaded = self.engine.load_extension(database, name)?;
+        let mut connection = self.con.take().ok_or("no open connection")?;
+        let result = self.connection_extension_setup(&mut connection, name, loaded);
+        self.con = Some(connection);
+        result
+    }
+
+    /// The harness's connection-level part of loading `name` after the engine reported
+    /// `loaded`: an extension that is already loaded or that `SLT_REQUIRE_EXTENSION_PATHS`
+    /// supplies, and the fixture settings of loaded extensions. Without the `SLT_*` variables of
+    /// fixture runs this only re-checks `duckdb_extensions()`.
+    fn connection_extension_setup(
+        &self,
+        connection: &mut E::Connection,
+        name: &str,
+        loaded: ExtensionLoad,
+    ) -> Result<ExtensionLoad, String> {
+        let loaded = if loaded == ExtensionLoad::NotLoaded {
+            self.load_extension_on_connection(connection, name)?
+        } else {
+            loaded
+        };
+        if loaded != ExtensionLoad::Loaded {
+            return Ok(loaded);
+        }
+        let fixture_setting = |variable: &str, extension: &str| {
+            (name == extension)
+                .then(|| std::env::var(variable).ok())
+                .flatten()
+        };
+        let mut settings = Vec::new();
+        if let Some(transport) = fixture_setting("SLT_AZURE_TRANSPORT", "azure") {
             if !matches!(transport.as_str(), "default" | "curl") {
                 return Err("Invalid SLT_AZURE_TRANSPORT".into());
             }
-            let connection = self.con.as_mut().ok_or("no open connection")?;
-            let result = self.engine.query(connection,
-                &format!("SET GLOBAL azure_transport_option_type='{transport}'; SET SESSION azure_transport_option_type='{transport}'"));
-            if let Some(error) = crate::backend::QueryResult::error(&result) {
-                return Err(error.to_owned());
-            }
+            settings.push(format!(
+                "SET GLOBAL azure_transport_option_type='{transport}'; SET SESSION azure_transport_option_type='{transport}'"
+            ));
         }
-        if loaded == ExtensionLoad::Loaded
-            && name == "httpfs"
-            && let Ok(client) = std::env::var("SLT_HTTPFS_CLIENT_IMPLEMENTATION")
-        {
+        if let Some(client) = fixture_setting("SLT_HTTPFS_CLIENT_IMPLEMENTATION", "httpfs") {
             if !matches!(client.as_str(), "default" | "curl" | "httplib") {
                 return Err("Invalid SLT_HTTPFS_CLIENT_IMPLEMENTATION".to_owned());
             }
             // Fixture configuration, applied equally to both engines. The
             // original SQL remains unchanged and may override it afterward.
-            let connection = self.con.as_mut().ok_or("no open connection")?;
-            let result = self.engine.query(
-                connection,
-                &format!("SET GLOBAL httpfs_client_implementation='{client}'; SET SESSION httpfs_client_implementation='{client}'"),
-            );
-            if let Some(error) = crate::backend::QueryResult::error(&result) {
-                return Err(error.to_owned());
-            }
+            settings.push(format!(
+                "SET GLOBAL httpfs_client_implementation='{client}'; SET SESSION httpfs_client_implementation='{client}'"
+            ));
         }
-        if loaded == ExtensionLoad::Loaded
-            && name == "httpfs"
-            && let Ok(style) = std::env::var("SLT_S3_URL_STYLE")
-        {
+        if let Some(style) = fixture_setting("SLT_S3_URL_STYLE", "httpfs") {
             if !matches!(style.as_str(), "path" | "vhost") {
                 return Err("Invalid SLT_S3_URL_STYLE".to_owned());
             }
-            let connection = self.con.as_mut().ok_or("no open connection")?;
-            let result = self.engine.query(
-                connection,
-                &format!("SET GLOBAL s3_url_style='{style}'; SET SESSION s3_url_style='{style}'"),
-            );
-            if let Some(error) = crate::backend::QueryResult::error(&result) {
-                return Err(error.to_owned());
-            }
+            settings.push(format!(
+                "SET GLOBAL s3_url_style='{style}'; SET SESSION s3_url_style='{style}'"
+            ));
         }
-        if loaded == ExtensionLoad::Loaded
-            && name == "httpfs"
-            && let Ok(proxy) = std::env::var("SLT_HTTP_PROXY")
-        {
+        if let Some(proxy) = fixture_setting("SLT_HTTP_PROXY", "httpfs") {
             let proxy = proxy.replace('\'', "''");
-            let connection = self.con.as_mut().ok_or("no open connection")?;
-            let result = self
-                .engine
-                .query(connection, &format!("SET GLOBAL http_proxy='{proxy}'"));
+            settings.push(format!("SET GLOBAL http_proxy='{proxy}'"));
+        }
+        for sql in settings {
+            let result = self.engine.query(connection, &sql);
             if let Some(error) = crate::backend::QueryResult::error(&result) {
                 return Err(error.to_owned());
             }
@@ -941,19 +1120,17 @@ impl<'a, E: Engine> Runner<'a, E> {
         Ok(loaded)
     }
 
-    fn load_extension_inner(&mut self, name: &str) -> Result<ExtensionLoad, String> {
-        let database = self.db.as_ref().ok_or("no open database")?;
-        let loaded = self.engine.load_extension(database, name)?;
-        if loaded != ExtensionLoad::NotLoaded {
-            return Ok(loaded);
-        }
+    fn load_extension_on_connection(
+        &self,
+        connection: &mut E::Connection,
+        name: &str,
+    ) -> Result<ExtensionLoad, String> {
         // The linked helper excludes externally supplied modules. Recognize an
         // actual preload, or load an explicitly configured trusted test module
         // at this require directive, preserving initially unloaded test states.
         // LOAD may initialize connection-local crypto state. Use the test's
         // main connection, as an explicit LOAD statement in the file would.
         let engine = self.engine;
-        let connection = self.con.as_mut().ok_or("no open connection")?;
         let quoted_name = name.replace('\'', "''");
         let query =
             format!("SELECT 1 FROM duckdb_extensions() WHERE extension_name='{quoted_name}' AND loaded");
@@ -1011,6 +1188,13 @@ fn add_env_tags(tags: &mut Vec<String>, name: &str, value: Option<&str>) {
     if let Some(value) = value {
         tags.push(format!("env[{name}]={value}"));
     }
+}
+
+/// `Value(text).DefaultTryCastAs(DOUBLE)` for runner parameters.
+fn parse_double(text: &str) -> Option<f64> {
+    text.trim_matches(|c: char| c.is_ascii() && text::is_space(c as u8))
+        .parse()
+        .ok()
 }
 
 /// `set ignore_error_messages ...`: a comma-separated list whose items may contain spaces.
@@ -1105,5 +1289,18 @@ mod tests {
         assert_eq!(parse_sleep("5", "milli"), Ok(Duration::from_millis(5)));
         assert!(parse_sleep("1", "fortnight").is_err());
         assert!(parse_sleep("x", "sec").is_err());
+    }
+
+    #[test]
+    fn doubles() {
+        assert_eq!(parse_double(" 2.5 "), Some(2.5));
+        assert_eq!(parse_double("x"), None);
+        assert!(parse_double("nan").is_some_and(f64::is_nan));
+    }
+
+    #[test]
+    fn runner_defaults_follow_duckdb_2_0() {
+        assert!(DEFAULT_IGNORE_ERROR_MESSAGES.is_empty());
+        assert_eq!(DEFAULT_ALWAYS_FAIL_ERROR_MESSAGES, ["INTERNAL"]);
     }
 }

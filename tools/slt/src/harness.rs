@@ -14,7 +14,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::TESTING_DIRECTORY_NAME;
+use crate::config::{run_home, run_root};
 use crate::outcome::{Failure, FileResult, Status};
 
 /// Prefix of the line on which `slt exec` reports its verdict.
@@ -45,7 +45,8 @@ pub struct RunOptions {
 }
 
 /// Expands files and directories into test names relative to `root` (`test/...`), sorted.
-/// Directories contribute their `.test` and `.test_slow` files recursively.
+/// Directories contribute their `.test`, `.test_slow` and `.test_coverage` files recursively
+/// (`IsSQLLogicTestFile`).
 pub fn collect_test_files(root: &Path, inputs: &[PathBuf]) -> io::Result<Vec<String>> {
     let root = root.canonicalize()?;
     let mut files = Vec::new();
@@ -83,10 +84,9 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
         let path = entry?.path();
         if path.is_dir() {
             walk(&path, files)?;
-        } else if path
-            .extension()
-            .is_some_and(|extension| extension == "test" || extension == "test_slow")
-        {
+        } else if path.extension().is_some_and(|extension| {
+            extension == "test" || extension == "test_slow" || extension == "test_coverage"
+        }) {
             files.push(path);
         }
     }
@@ -168,6 +168,9 @@ fn spawn_and_wait(options: &RunOptions, file: &str, log_path: &Path) -> io::Resu
         fs::create_dir_all(parent)?;
     }
     let log = File::create(log_path)?;
+    // Each worker is one unittest invocation with its own RUN_ID, so the parent knows (and
+    // removes) its temporary directories even if it crashes.
+    let run_id = uuid::Uuid::new_v4().to_string();
     let mut command = match &options.worker {
         Worker::Slt { executable, args } => {
             let mut command = Command::new(executable);
@@ -176,6 +179,8 @@ fn spawn_and_wait(options: &RunOptions, file: &str, log_path: &Path) -> io::Resu
                 .args(args)
                 .arg("--root")
                 .arg(&options.root)
+                .arg("--run-id")
+                .arg(&run_id)
                 .arg(file);
             command
         }
@@ -193,10 +198,10 @@ fn spawn_and_wait(options: &RunOptions, file: &str, log_path: &Path) -> io::Resu
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
-    let pid = child.id();
     let status = wait_with_timeout(child, options.timeout);
-    // A worker that crashed or was killed cannot clean up its temporary directory.
-    let _ = fs::remove_dir_all(options.root.join(TESTING_DIRECTORY_NAME).join(pid.to_string()));
+    // A worker that crashed or was killed cannot clean up its temporary directories.
+    let _ = fs::remove_dir_all(options.root.join(run_root(&run_id)));
+    let _ = fs::remove_dir_all(options.root.join(run_home(&run_id)));
     status
 }
 

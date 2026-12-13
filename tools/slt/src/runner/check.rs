@@ -40,6 +40,36 @@ impl<E: Engine> Runner<'_, E> {
         !reported.insert(file.to_owned())
     }
 
+    /// `TestResultHelper::ErrorMatchesExpected`: substring match (with and without keyword
+    /// replacement), else a `<REGEX>:`/`<!REGEX>:` match against the error plus a newline (the
+    /// way `QueryResult::ToString` prints an error).
+    fn error_matches_expected(&self, expected: &str, actual: &str) -> bool {
+        if actual.contains(expected) || actual.contains(&self.replace_keywords(expected)) {
+            return true;
+        }
+        compare::is_regex(expected) && compare::matches_regex(&format!("{actual}\n"), expected)
+    }
+
+    /// `TestResultHelper::EvaluateStatementResult`: the unexpected outcome of a statement, if
+    /// any. `Some("")` means an expected error did not happen.
+    fn evaluate_statement_result(&self, statement: &StatementCommand, error: Option<&str>) -> Option<String> {
+        match statement.expected {
+            ExpectedResult::Success => error.map(str::to_owned),
+            ExpectedResult::Unknown | ExpectedResult::Error => match error {
+                None if statement.expected == ExpectedResult::Unknown => None,
+                None => Some(String::new()),
+                Some(actual)
+                    if statement.expected_error.is_empty()
+                        || self.error_matches_expected(&statement.expected_error, actual) =>
+                {
+                    None
+                }
+                Some(actual) => Some(actual.to_owned()),
+            },
+            ExpectedResult::DontCare => None,
+        }
+    }
+
     /// `TestResultHelper::CheckStatementResult`.
     pub(super) fn check_statement_result(
         &self,
@@ -47,63 +77,48 @@ impl<E: Engine> Runner<'_, E> {
         ctx: &ExecuteContext,
         result: &E::Result,
     ) -> Result<(), String> {
-        let error = result.error();
         if self.modes.result || self.modes.debug {
             print_result(result);
         }
-        let mut failed = error.is_some();
-        if statement.expected != ExpectedResult::Success {
-            if let Some(error) = error
-                && self
-                    .always_fail_error_messages
-                    .iter()
-                    .any(|message| error.contains(message.as_str()))
-            {
-                return Err(format!(
-                    "{}\nQuery failed with an internal error:\n{error}",
-                    ctx.sql
-                ));
-            }
-            failed = match statement.expected {
-                ExpectedResult::Unknown | ExpectedResult::DontCare => false,
-                _ => !failed,
-            };
-            if let Some(error) = error
-                && !statement.expected_error.is_empty()
-                && !error.contains(&statement.expected_error)
-                && !error.contains(&self.replace_keywords(&statement.expected_error))
-            {
-                let matched = compare::is_regex(&statement.expected_error)
-                    && compare::matches_regex(&format!("{error}\n"), &statement.expected_error);
-                if !matched
-                    && !self.skip_error_message(error)
-                    && !self.failure_already_reported(&self.file_name)
-                {
-                    return Err(format!(
-                        "{}\nQuery failed, but error message did not match expected error message: {}\nActual \
-                         error: {error}",
-                        ctx.sql, statement.expected_error
-                    ));
-                }
+        let error = result.error();
+        // An internal error is unexpected whatever the statement expects.
+        if let Some(error) = error
+            && self
+                .always_fail_error_messages
+                .iter()
+                .any(|message| error.contains(message.as_str()))
+        {
+            return Err(format!(
+                "{}\nQuery failed with an internal error:\n{error}",
+                ctx.sql
+            ));
+        }
+        let Some(unexpected) = self.evaluate_statement_result(statement, error) else {
+            return Ok(());
+        };
+        if statement.expected == ExpectedResult::Success {
+            if self.skip_error_message(&unexpected) {
+                self.finish_processing_file();
                 return Ok(());
             }
+            self.failure_already_reported(&self.file_name);
+            return Err(format!("{}\nQuery unexpectedly failed:\n{unexpected}", ctx.sql));
         }
-        if !failed {
-            return Ok(());
-        }
-        if statement.expected == ExpectedResult::Success
-            && let Some(error) = error
-            && self.skip_error_message(error)
-        {
+        // statement error|maybe: either no error happened or it did not match.
+        let no_error = unexpected.is_empty();
+        if !no_error && self.skip_error_message(&unexpected) {
             self.finish_processing_file();
             return Ok(());
         }
         self.failure_already_reported(&self.file_name);
-        Err(match error {
-            Some(error) if statement.expected == ExpectedResult::Success => {
-                format!("{}\nQuery unexpectedly failed:\n{error}", ctx.sql)
-            }
-            _ => format!("{}\nQuery unexpectedly succeeded!", ctx.sql),
+        Err(if no_error {
+            format!("{}\nQuery unexpectedly succeeded!", ctx.sql)
+        } else {
+            format!(
+                "{}\nQuery failed, but error message did not match expected error message: {}\nActual error: \
+                 {unexpected}",
+                ctx.sql, statement.expected_error
+            )
         })
     }
 
