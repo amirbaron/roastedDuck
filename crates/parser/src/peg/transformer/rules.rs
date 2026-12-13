@@ -588,6 +588,7 @@ transform_rules! {
         "NameList" => transform_name_list,
         "ParenthesizedNameList" => transform_parenthesized_name_list,
         "BareNameList" => transform_bare_name_list,
+        "CommentStringLiteralIdentifier" => transform_comment_string_literal_identifier,
     }
     ConstraintColumnDefinition [] {
         "ColumnDefinition" => transform_column_definition,

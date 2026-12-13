@@ -126,40 +126,6 @@ fn bigint_value(value: &Value) -> Result<i64> {
         .ok_or_else(|| Error::internal("BIGINT value without payload"))
 }
 
-/// `TryNegateValue`: `-value` for an integral or double constant, widening a 32-bit
-/// or 64-bit minimum; `None` if it cannot be negated.
-pub(super) fn try_negate_value(value: &Value) -> Option<Value> {
-    match value.logical_type().id() {
-        LogicalTypeId::Integer => {
-            let raw = value.as_i32()?;
-            Some(
-                raw.checked_neg()
-                    .map_or_else(|| Value::bigint(-i64::from(raw)), Value::integer),
-            )
-        }
-        LogicalTypeId::BigInt => {
-            let raw = value.as_i64()?;
-            Some(
-                raw.checked_neg()
-                    .map_or_else(|| Value::hugeint(-i128::from(raw)), Value::bigint),
-            )
-        }
-        LogicalTypeId::HugeInt => value.as_i128()?.checked_neg().map(Value::hugeint),
-        LogicalTypeId::UHugeInt => {
-            let raw = value.as_u128()?;
-            // |i128::MIN| is the largest UHUGEINT a HUGEINT can hold negated.
-            let abs_min_hugeint = i128::MAX.unsigned_abs() + 1;
-            match raw.cmp(&abs_min_hugeint) {
-                std::cmp::Ordering::Equal => Some(Value::hugeint(i128::MIN)),
-                std::cmp::Ordering::Less => Some(Value::hugeint(-(raw as i128))),
-                std::cmp::Ordering::Greater => None,
-            }
-        }
-        LogicalTypeId::Double => Some(Value::double(-value.as_f64()?)),
-        _ => None,
-    }
-}
-
 /// `NumberToValue` (`Literal::ToValue` of a number, `src/parser/literal.cpp`): the
 /// constant of a numeric literal: the smallest integer type that holds it
 /// (`-2147483648` is a BIGINT), a BIGNUM beyond UHUGEINT, a DECIMAL if it has a decimal

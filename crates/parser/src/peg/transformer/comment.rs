@@ -3,6 +3,14 @@
 use super::prelude::*;
 
 impl PegTransformer {
+    /// `TransformCommentStringLiteralIdentifier`: a quoted name as a one-part path.
+    pub(super) fn transform_comment_string_literal_identifier(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<Vec<String>> {
+        Ok(vec![self.transform_child(parse_result.list()?, 0)?])
+    }
+
     /// `TransformCommentStatement`: `COMMENT ON type name IS value`; on a column the last
     /// part of the name is the column.
     pub(super) fn transform_comment_statement(&mut self, parse_result: &ParseResult) -> Result<SqlStatement> {

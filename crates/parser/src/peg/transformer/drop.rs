@@ -149,23 +149,6 @@ impl PegTransformer {
         Ok(info)
     }
 
-    /// `TransformQualifiedIndexName`: `[catalog.][schema.]name`.
-    pub(super) fn transform_qualified_index_name(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<QualifiedName> {
-        let list = parse_result.list()?;
-        let mut result = QualifiedName::default();
-        if let Some(catalog) = self.transform_optional(list, 0)? {
-            result.catalog = catalog;
-        }
-        if let Some(schema) = self.transform_optional(list, 1)? {
-            result.schema = schema;
-        }
-        result.name = list.identifier(2)?.into();
-        Ok(result)
-    }
-
     /// `TransformDropSequence`: `SEQUENCE [IF EXISTS] name`.
     pub(super) fn transform_drop_sequence(&mut self, parse_result: &ParseResult) -> Result<DropInfo> {
         let list = parse_result.list()?;

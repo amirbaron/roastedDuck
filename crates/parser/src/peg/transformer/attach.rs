@@ -5,16 +5,6 @@ use crate::hash_order::CiHashMap;
 
 use super::prelude::*;
 
-/// The constant a `GenericCopyOption` value written as a column is (`GetColumnName`).
-fn column_name_value(column_ref: &ColumnRefExpression) -> Result<Value> {
-    Value::try_varchar(
-        column_ref
-            .column_names
-            .last()
-            .map_or(b"".as_slice(), ByteString::as_bytes),
-    )
-}
-
 impl PegTransformer {
     /// `TransformAttachStatement`: `ATTACH OrReplace? IfNotExists? DATABASE? DatabasePath
     /// AttachAlias? AttachOptions?`.

@@ -107,132 +107,6 @@ fn is_conditionless_join(join: &JoinRef) -> bool {
         )
 }
 
-/// `ReassociateJoins`: turns the right-associative join trees of the grammar into
-/// left-associative ones, rotating left while the root is a conditionless join whose
-/// right side is a join.
-fn reassociate_joins(mut root: TableRef) -> TableRef {
-    loop {
-        let TableRefKind::Join(current) = &mut root.kind else {
-            return root;
-        };
-        if !is_conditionless_join(current) || !matches!(current.right.kind, TableRefKind::Join(_)) {
-            return root;
-        }
-        // current(left=A, right=inner(left=B, right=C)) => inner(left=current(left=A, right=B), right=C)
-        let mut inner = std::mem::replace(&mut current.right, Box::new(build::empty_table_ref()));
-        let TableRefKind::Join(inner_join) = &mut inner.kind else {
-            return root;
-        };
-        current.right = std::mem::replace(&mut inner_join.left, Box::new(build::empty_table_ref()));
-        *inner_join.left = root;
-        root = *inner;
-    }
-}
-
-/// `RHSTableRefHasJoinOrPivot`: whether the right side of a `JoinOrPivot` has join or
-/// pivot entries of its own (PEG right recursion rather than a parenthesized join).
-fn rhs_table_ref_has_join_or_pivot(join_or_pivot: &ParseResult) -> Result<bool> {
-    let join_clause = join_or_pivot.list()?.choice(0)?.list()?;
-    let join = join_clause.choice(0)?.list()?;
-    // The table ref of a JoinWithoutOnClause is its third child.
-    join.list(2)?.has(1)
-}
-
-/// `ConstructConstantFromExpression`: the value of a constant expression, including
-/// `struct_pack`, `list_value` and `map` calls of constants and casts of constants;
-/// `None` for anything else.
-pub(super) fn construct_constant_from_expression(expression: &ParsedExpression) -> Result<Option<Value>> {
-    match &expression.kind {
-        ParsedExpressionKind::Function(function)
-            if expression.expression_type == ExpressionType::Function =>
-        {
-            match function.function_name.as_bytes() {
-                b"struct_pack" => {
-                    let mut names: Vec<&ByteString> = Vec::with_capacity(function.children.len());
-                    let mut values = Vec::with_capacity(function.children.len());
-                    for child in &function.children {
-                        if names.iter().any(|name| **name == child.alias) {
-                            return Err(Error::binder(byte_format!(
-                                "Duplicate struct entry name \"{}\"",
-                                child.alias
-                            )));
-                        }
-                        names.push(&child.alias);
-                        let Some(value) = construct_constant_from_expression(child)? else {
-                            return Ok(None);
-                        };
-                        values.push((child.alias.clone(), value));
-                    }
-                    Ok(Some(Value::struct_value(values)))
-                }
-                b"list_value" => {
-                    let mut values = Vec::with_capacity(function.children.len());
-                    for child in &function.children {
-                        let Some(value) = construct_constant_from_expression(child)? else {
-                            return Ok(None);
-                        };
-                        values.push(value);
-                    }
-                    let mut child_type = LogicalType::SQLNULL;
-                    for value in &values {
-                        child_type = LogicalType::force_max_logical_type(&child_type, value.logical_type());
-                    }
-                    Ok(Some(Value::list(child_type, values)))
-                }
-                b"map" => {
-                    let (Some(keys), Some(values)) = (function.children.first(), function.children.get(1))
-                    else {
-                        return Ok(None);
-                    };
-                    let Some(keys) = construct_constant_from_expression(keys)? else {
-                        return Ok(None);
-                    };
-                    let Some(values) = construct_constant_from_expression(values)? else {
-                        return Ok(None);
-                    };
-                    let key_type = keys
-                        .logical_type()
-                        .child_type()
-                        .cloned()
-                        .unwrap_or(LogicalType::SQLNULL);
-                    let value_type = values
-                        .logical_type()
-                        .child_type()
-                        .cloned()
-                        .unwrap_or(LogicalType::SQLNULL);
-                    let entries = keys
-                        .children()
-                        .unwrap_or_default()
-                        .iter()
-                        .cloned()
-                        .zip(values.children().unwrap_or_default().iter().cloned())
-                        .collect();
-                    Ok(Some(Value::map(key_type, value_type, entries)))
-                }
-                _ => Ok(None),
-            }
-        }
-        ParsedExpressionKind::Constant(constant)
-            if expression.expression_type == ExpressionType::ValueConstant =>
-        {
-            Ok(Some(constant.value.clone()))
-        }
-        ParsedExpressionKind::Cast(cast) if expression.expression_type == ExpressionType::OperatorCast => {
-            let Some(value) = construct_constant_from_expression(&cast.child)? else {
-                return Ok(None);
-            };
-            value.try_cast(&cast.cast_type).map(Some).map_err(|_| {
-                Error::conversion(format!(
-                    "Unable to cast {} to {}",
-                    value.to_varchar().unwrap_or_default(),
-                    cast.cast_type.id().name()
-                ))
-            })
-        }
-        _ => Ok(None),
-    }
-}
-
 /// `TransformPivotInList`: the values a PIVOT IN entry stands for, if they are unqualified
 /// names (or rows of them); constants and other expressions are kept as they are and
 /// folded by the binder.
@@ -939,11 +813,6 @@ impl PegTransformer {
         Ok(expression)
     }
 
-    /// `TransformTableAlias`.
-    pub(super) fn transform_table_alias(&mut self, parse_result: &ParseResult) -> Result<TableAlias> {
-        self.transform(parse_result.list()?.choice(0)?)
-    }
-
     /// `TransformTableAliasAs`: `AS name [(columns)]`.
     pub(super) fn transform_table_alias_as(&mut self, parse_result: &ParseResult) -> Result<TableAlias> {
         let list = parse_result.list()?;
@@ -1613,14 +1482,6 @@ impl PegTransformer {
         Ok(result)
     }
 
-    /// `TransformLimitOffset`.
-    pub(super) fn transform_limit_offset(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<Option<ResultModifier>> {
-        self.transform(parse_result.list()?.choice(0)?)
-    }
-
     /// `TransformOffsetLimitClause`: `OFFSET ... [LIMIT ...]`.
     pub(super) fn transform_offset_limit_clause(
         &mut self,
@@ -1716,9 +1577,10 @@ impl PegTransformer {
 
     /// `TransformLimitAll`: `LIMIT ALL` (a `*` limit).
     pub(super) fn transform_limit_all(&mut self, _parse_result: &ParseResult) -> Result<LimitPercentResult> {
+        // `LIMIT ALL` is a NULL limit
         Ok(LimitPercentResult {
             is_percent: false,
-            expression: Some(build::star()),
+            expression: Some(ParsedExpression::constant(Value::default())),
         })
     }
 

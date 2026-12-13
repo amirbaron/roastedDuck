@@ -2,16 +2,13 @@
 //! suggests how to continue a SQL text from the PEG grammar of DuckDB's SQL dialect and
 //! the live catalog, and `check_peg_parser` checks that a text matches that grammar.
 //!
-//! The grammar ([`matcher`]) is DuckDB's inlined grammar, read by a port of its PEG
-//! reader ([`peg_parser`]) and compiled into the same matchers; the tokenizer
-//! ([`tokenizer`]) and the ranking of suggestions ([`autocomplete`]) are ports as well,
-//! so suggestions, scores and positions are DuckDB's.
+//! As in DuckDB 2.0, the grammar, tokenizer and matcher are the parser's
+//! (`roastedduck_parser::peg`, `src/parser/peg/autocomplete_core.cpp`); this crate turns
+//! the grammar's suggestions into candidates from the live catalog and ranks them
+//! ([`autocomplete`]), so suggestions, scores and positions are DuckDB's.
 
 mod autocomplete;
-mod keyword_helper;
-mod matcher;
-mod peg_parser;
-mod tokenizer;
+mod candidates;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -24,8 +21,6 @@ use roastedduck_planner::ClientContext;
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
 use crate::autocomplete::{AutoCompleteParameters, AutoCompleteSuggestion, CompletionSources};
-use crate::matcher::{Grammar, MatchContext, MatchState};
-use crate::tokenizer::{MatcherToken, TokenizeState, TokenizerCallbacks, tokenize_input};
 
 /// The extension's name (`AutocompleteExtension::Name`).
 pub const EXTENSION_NAME: &str = "autocomplete";

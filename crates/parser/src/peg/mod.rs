@@ -69,6 +69,49 @@ pub fn tokenize_for_highlight(query: &str) -> Result<Vec<MatcherToken>> {
         .collect())
 }
 
+/// What `GenerateAutoCompleteSuggestions` (`autocomplete_core.cpp`) finds before asking the
+/// catalog: the suggestions of the grammar (or of the tokenizer, inside a string) at the
+/// end of the text, the word being completed and where it starts.
+#[derive(Debug, Default)]
+pub struct AutoCompleteMatch {
+    pub suggestions: Vec<matcher::MatcherSuggestion>,
+    pub last_word: String,
+    pub last_pos: usize,
+}
+
+/// The grammar part of `GenerateAutoCompleteSuggestions`: tokenizes `sql` with the
+/// autocomplete behavior and, unless the tokenizer already suggests file names, matches the
+/// `Program` rule to collect what may follow.
+pub fn autocomplete_matches(sql: &str) -> Result<AutoCompleteMatch> {
+    let clean_sql = roastedduck_pg_parser::replace_unicode_spaces_keep_offsets(sql);
+    let clean_sql = clean_sql.as_deref().unwrap_or(sql);
+    let grammar = CompiledGrammar::default_grammar()?;
+    let mut behavior = TokenizerBehavior::new(clean_sql, BehaviorKind::Autocomplete);
+    if !tokenize_input(&grammar.keyword_helper, &mut behavior)? {
+        return Ok(AutoCompleteMatch::default());
+    }
+    let mut suggestions = Vec::new();
+    if behavior.suggest_file_name {
+        suggestions.push(matcher::MatcherSuggestion::entries(matcher::SuggestionState::FileName));
+    }
+    if suggestions.is_empty() {
+        let tokens = TokenIterator::new(std::mem::take(&mut behavior.tokens), &grammar.keyword_helper);
+        let mut ctx = MatchContext::new(
+            &tokens.tokens,
+            MatchMode::RecognizeOnly,
+            matcher::IdentifierCaseMode::PreserveCase,
+            true,
+        );
+        matcher_stack::execute(grammar, grammar.program_matcher(), &mut ctx, 0)?;
+        suggestions = std::mem::take(&mut ctx.suggestions);
+    }
+    Ok(AutoCompleteMatch {
+        suggestions,
+        last_word: behavior.last_word,
+        last_pos: behavior.last_pos,
+    })
+}
+
 /// `CheckPEGParserBind` (the autocomplete extension's `check_peg_parser`): an error unless
 /// the grammar's `Program` matches every token of `sql`.
 pub fn check_peg_parser(sql: &str, options: &ParserOptions) -> Result<()> {
@@ -177,8 +220,56 @@ fn statement_offset(list: &parse_result::List<'_>) -> Option<usize> {
 /// The PEG part of `Parser::ParseQuery`: the statements of `query` (already validated and
 /// with Unicode spaces replaced), each with its own text.
 pub fn parse_query(query: &str, options: &ParserOptions) -> Result<Vec<SqlStatement>> {
+    let tokens = tokenize_for_parser(query)?;
+    // The matcher runs on an explicit stack, but the transformer (and dropping the parse
+    // result) recurse once per nesting level; DuckDB's trampoline transformer does not. A
+    // deeply nested query is parsed on a thread with a stack that fits its depth.
+    let depth = nesting_depth(&tokens.tokens);
+    if depth <= DEEP_NESTING {
+        return parse_tokens(query, tokens, options);
+    }
+    let stack_size = (depth.saturating_mul(STACK_PER_LEVEL)).clamp(MIN_DEEP_STACK, MAX_DEEP_STACK);
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("roastedduck-parse".to_owned())
+            .stack_size(stack_size)
+            .spawn_scoped(scope, || parse_tokens(query, tokens, options))
+            .map_err(|error| Error::internal(format!("Failed to start the parser thread: {error}")))?
+            .join()
+            .unwrap_or_else(|_| Err(Error::internal("The parser thread panicked")))
+    })
+}
+
+/// Nesting levels up to which the transformer runs on the caller's stack.
+const DEEP_NESTING: usize = 200;
+/// The stack a deeply nested query gets per level of nesting, and its bounds.
+const STACK_PER_LEVEL: usize = 32 * 1024;
+const MIN_DEEP_STACK: usize = 64 * 1024 * 1024;
+const MAX_DEEP_STACK: usize = 1024 * 1024 * 1024;
+
+/// The deepest nesting of brackets among `tokens`.
+fn nesting_depth(tokens: &[MatcherToken]) -> usize {
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    for token in tokens {
+        if token.ty != TokenType::Operator {
+            continue;
+        }
+        match token.text.as_str() {
+            "(" | "[" | "{" => {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+            }
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max_depth
+}
+
+/// [`parse_query`] after tokenizing.
+fn parse_tokens(query: &str, mut tokens: TokenIterator, options: &ParserOptions) -> Result<Vec<SqlStatement>> {
     let grammar = CompiledGrammar::default_grammar()?;
-    let mut tokens = tokenize_for_parser(query)?;
     let mut statements: Vec<SqlStatement> = Vec::new();
     // a statement's text starts where the previous one ended, so the comments and
     // whitespace before its first token belong to it

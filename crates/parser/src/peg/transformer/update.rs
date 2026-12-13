@@ -68,14 +68,6 @@ impl PegTransformer {
         self.transform_child(parse_result.list()?, 1)
     }
 
-    /// `TransformUpdateSetClause`: `UpdateSetElementList / UpdateSetTuple`.
-    pub(super) fn transform_update_set_clause(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<UpdateSetInfo> {
-        self.transform(parse_result.list()?.choice(0)?)
-    }
-
     /// `TransformUpdateSetTuple`: `(a, b) = expr`; a `ROW(...)` assigns its elements,
     /// any other expression is assigned to every column.
     pub(super) fn transform_update_set_tuple(&mut self, parse_result: &ParseResult) -> Result<UpdateSetInfo> {

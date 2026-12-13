@@ -178,6 +178,11 @@ pub struct TokenizerBehavior<'s> {
     pub sql: &'s str,
     pub tokens: Vec<MatcherToken>,
     pub kind: BehaviorKind,
+    /// `AutoCompleteTokenizerBehavior`: the word being completed (not a token) and where it
+    /// starts, and whether it is inside a string (which suggests file names).
+    pub last_word: String,
+    pub last_pos: usize,
+    pub suggest_file_name: bool,
     has_block_comment: bool,
     last_block_comment_position: usize,
 }
@@ -188,6 +193,9 @@ impl<'s> TokenizerBehavior<'s> {
             sql,
             tokens: Vec::new(),
             kind,
+            last_word: String::new(),
+            last_pos: 0,
+            suggest_file_name: false,
             has_block_comment: false,
             last_block_comment_position: 0,
         }
@@ -270,7 +278,9 @@ impl<'s> TokenizerBehavior<'s> {
                 // statement boundaries are found by the grammar (TopLevelStatement), not here
                 self.tokens.push(MatcherToken::new(";", pos, TokenType::Terminator));
             }
-            BehaviorKind::Base | BehaviorKind::Autocomplete => {}
+            // `AutoCompleteTokenizerBehavior`: only the statement being completed counts
+            BehaviorKind::Autocomplete => self.tokens.clear(),
+            BehaviorKind::Base => {}
         }
     }
 
@@ -282,6 +292,20 @@ impl<'s> TokenizerBehavior<'s> {
         last_word: String,
         last_pos: usize,
     ) -> Result<()> {
+        if self.kind == BehaviorKind::Autocomplete {
+            // `AutoCompleteTokenizerBehavior::OnLastToken`: the trailing word is what is being
+            // completed; inside a string it is a file name
+            if tokenize_state_to_type(state) == TokenType::StringLiteral {
+                self.suggest_file_name = true;
+            }
+            let (word, pos) = match last_word.strip_prefix('\'') {
+                Some(rest) => (rest.to_owned(), last_pos + 1),
+                None => (last_word, last_pos),
+            };
+            self.last_word = word;
+            self.last_pos = pos;
+            return Ok(());
+        }
         if self.kind == BehaviorKind::Parser {
             match state {
                 TokenizeState::StringLiteral => {
