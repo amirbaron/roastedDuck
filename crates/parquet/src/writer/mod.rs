@@ -202,8 +202,9 @@ fn io_reason(error: &std::io::Error) -> String {
 /// The `created_by` of written files.
 pub fn created_by() -> String {
     format!(
-        "DuckDB version v1.5.6 (build {})",
-        roastedduck_storage::storage_info::SOURCE_ID
+        "DuckDB version {} (build {})",
+        roastedduck_common::LIBRARY_VERSION,
+        roastedduck_common::SOURCE_ID
     )
 }
 

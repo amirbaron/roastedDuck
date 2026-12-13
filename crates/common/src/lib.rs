@@ -38,6 +38,34 @@ pub const INVALID_INDEX: Idx = Idx::MAX;
 /// Number of rows processed per vector, identical to DuckDB's `STANDARD_VECTOR_SIZE`.
 pub const STANDARD_VECTOR_SIZE: usize = 2048;
 
+/// The DuckDB release this library reproduces (`DUCKDB_VERSION`, `DuckDB::LibraryVersion`).
+pub const LIBRARY_VERSION: &str = "v2.0.1";
+/// The commit of that release as DuckDB prints it (`DUCKDB_SOURCE_ID`, `DuckDB::SourceID`).
+pub const SOURCE_ID: &str = "8d78114e90";
+/// `LIBRARY_VERSION` as a C string, for the C API.
+pub const LIBRARY_VERSION_C: &std::ffi::CStr = c"v2.0.1";
+
+/// The codename of the release (`DuckDB::ReleaseCodename`).
+pub fn release_codename() -> &'static str {
+    let version = LIBRARY_VERSION;
+    // `VersioningUtils::IsReleaseVersion`: dev releases have no name
+    if version.contains("-dev") {
+        "Development Version"
+    } else if version.starts_with("v1.2.") {
+        "Histrionicus"
+    } else if version.starts_with("v1.3.") {
+        "Ossivalis"
+    } else if version.starts_with("v1.4.") {
+        "Andium"
+    } else if version.starts_with("v1.5.") {
+        "Variegata"
+    } else if version.starts_with("v2.0.") {
+        "Cyanoptera"
+    } else {
+        "Unknown Version"
+    }
+}
+
 /// Local file path at the native OS boundary. POSIX APIs receive `path.c_str()`.
 pub fn native_file_path(bytes: &[u8]) -> Result<std::path::PathBuf> {
     let bytes = bytes.split(|byte| *byte == 0).next().unwrap_or_default();

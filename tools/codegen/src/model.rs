@@ -38,6 +38,9 @@ pub struct Member {
     pub status: MemberStatus,
     /// Serialization version the member was introduced in (1: always written).
     pub version: u64,
+    /// The `StorageVersion` constant of the release the member was introduced in, as
+    /// DuckDB's generator names it in `ShouldSerialize` (`V1_5_0`).
+    pub version_constant: String,
 }
 
 impl Member {
@@ -387,6 +390,8 @@ fn resolve_class(spec: SpecClass, home: Home, versions: &VersionMap) -> Result<C
             ty: CppType::parse(&member.cpp_type)?,
             status: member.status()?,
             version: versions.lookup(member.version.as_deref().unwrap_or("v0.10.2")),
+            version_constant: versions
+                .storage_version_constant(member.version.as_deref().unwrap_or("v0.10.2")),
             spec: member.clone(),
             config: field_config,
             rust_name,

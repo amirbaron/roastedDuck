@@ -28,7 +28,7 @@ impl SerializeObject for CommonTableExpressionInfo {
         serializer.write_property(
             102,
             "materialized",
-            &(if serializer.should_serialize(7) {
+            &(if serializer.should_serialize(roastedduck_serde::StorageVersion::V1_5_0) {
                 self.materialized
             } else {
                 crate::CteMaterialize::CteMaterializeDefault

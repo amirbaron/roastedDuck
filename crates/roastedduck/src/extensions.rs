@@ -151,9 +151,9 @@ pub(crate) fn platform() -> &'static str {
     }
 }
 
-/// The version directory of extension paths and URLs (`GetVersionDirectoryName`; the
-/// release is `v1.5.6`).
-const VERSION_DIRECTORY: &str = "v1.5.6";
+/// The version directory of extension paths and URLs (`GetVersionDirectoryName`: the
+/// library version of a release).
+const VERSION_DIRECTORY: &str = roastedduck_common::LIBRARY_VERSION;
 
 /// The extension repositories known by name (`ExtensionRepository::TryGetRepositoryUrl`).
 const REPOSITORIES: [(&str, &str); 5] = [

@@ -10,7 +10,7 @@ use roastedduck_function::{
     BindInput, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet, TableFunction,
     TableFunctionBindInput, TableFunctionReplacement, TableFunctionSet,
 };
-use roastedduck_serde::SerializationCompatibility;
+use roastedduck_serde::StorageCompatibility;
 use roastedduck_serde::json::JsonOptions;
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Vector};
 
@@ -32,13 +32,13 @@ impl FunctionData for SerializeBindData {
 }
 
 /// The database's `storage_compatibility_version` (`serialization_compatibility`).
-fn compatibility(input: &BindInput<'_>) -> SerializationCompatibility {
+fn compatibility(input: &BindInput<'_>) -> StorageCompatibility {
     input
         .client
         .settings()
         .and_then(|settings| settings.current_setting("storage_compatibility_version").ok())
         .and_then(|value| value.to_varchar().ok())
-        .and_then(|name| SerializationCompatibility::from_version_name(&name).ok())
+        .and_then(|name| StorageCompatibility::from_version_name(&name).ok())
         .unwrap_or_default()
 }
 

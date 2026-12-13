@@ -52,13 +52,18 @@ impl Emitter<'_> {
             let _ = write!(fields, "{}", Self::field_doc(member));
             let _ = writeln!(fields, "    pub {}: {ty},", member.rust_name);
             let stmt = self.write_property_member(member, pass)?;
+            if (member.status, member.version) == (MemberStatus::Existing, 1) {
+                let _ = writeln!(body, "        {stmt}");
+                continue;
+            }
+            let version = format!("{}::{}", self.serde("StorageVersion"), member.version_constant);
             let _ = match (member.status, member.version) {
                 (MemberStatus::Existing, 1) => writeln!(body, "        {stmt}"),
-                (MemberStatus::Existing, version) => writeln!(
+                (MemberStatus::Existing, _) => writeln!(
                     body,
                     "        if serializer.should_serialize({version}) {{\n            {stmt}\n        }}"
                 ),
-                (_, version) => writeln!(
+                (_, _) => writeln!(
                     body,
                     "        if !serializer.should_serialize({version}) {{\n            {stmt}\n        }}"
                 ),

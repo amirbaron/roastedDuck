@@ -7,7 +7,7 @@ use roastedduck_catalog::checkpoint::{checkpoint_in_memory, load_checkpoint, wri
 use roastedduck_catalog::{Catalog, Transaction};
 use roastedduck_common::profiling::MetricType;
 use roastedduck_common::{Error, ErrorKind, Result};
-use roastedduck_serde::SerializationCompatibility;
+use roastedduck_serde::{StorageCompatibility, StorageVersion};
 use roastedduck_storage::storage_manager::{InMemoryStorageManager, StorageManager, StorageOptions};
 use roastedduck_types::Value;
 
@@ -48,7 +48,8 @@ pub(crate) fn startup_options(config: &Config) -> AttachOptions {
     AttachOptions {
         access: config.access_mode,
         hidden: false,
-        storage_version: option(config, "storage_compatibility_version").cloned(),
+        storage_version: None,
+        default_storage_version: option(config, "storage_compatibility_version").cloned(),
         block_size: option(config, "default_block_size").cloned(),
         row_group_size: None,
         kept: Vec::new(),
@@ -101,8 +102,11 @@ fn storage_options(attach: &AttachOptions) -> Result<StorageOptions> {
     };
     if let Some(version) = &attach.storage_version {
         let name = version.to_varchar()?;
-        options.storage_version =
-            Some(SerializationCompatibility::from_version_name(&name)?.serialization_version);
+        options.storage_version = Some(StorageCompatibility::from_version_name(&name)?.storage_version);
+    }
+    if let Some(version) = &attach.default_storage_version {
+        let name = version.to_varchar()?;
+        options.default_storage_version = StorageCompatibility::from_version_name(&name)?.storage_version;
     }
     if let Some(size) = &attach.block_size {
         let size = unsigned(size, "block_size")?;
@@ -162,7 +166,7 @@ pub(crate) fn open_storage(
         )));
     }
     let row_group_size = storage.io().row_group_size();
-    if row_group_size > 122_880 && storage.block_manager().storage_version() < 4 {
+    if row_group_size > 122_880 && storage.block_manager().storage_version() < StorageVersion::V1_2_0 {
         return Err(Error::invalid_input(format!(
             "Unsupported row group size {row_group_size} - row group sizes >= 122_880 are only supported with \
              STORAGE_VERSION '1.2.0' or above.\nExplicitly specify a newer storage version when creating the \

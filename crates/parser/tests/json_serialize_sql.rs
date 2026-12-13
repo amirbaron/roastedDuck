@@ -16,6 +16,16 @@ fn string_field(row: &JsonValue, key: &str) -> String {
     }
 }
 
+/// The options the frozen output was produced with: DuckDB 1.5.6's default storage
+/// version, v0.10.2.
+fn fixture_options() -> JsonSerializeOptions {
+    JsonSerializeOptions {
+        compatibility: roastedduck_serde::StorageCompatibility::from_version_name("v0.10.2")
+            .expect("v0.10.2 is a known version"),
+        ..JsonSerializeOptions::default()
+    }
+}
+
 #[test]
 fn reproduces_duckdb_json_serialize_sql() {
     let fixture = include_str!("fixtures/json_serialize_sql.jsonl");
@@ -24,11 +34,7 @@ fn reproduces_duckdb_json_serialize_sql() {
         let row = parse_json(line).expect("fixture line is JSON");
         let sql = string_field(&row, "sql");
         let expected = string_field(&row, "json");
-        assert_eq!(
-            serialize_sql(&sql, &JsonSerializeOptions::default()),
-            expected,
-            "{sql}"
-        );
+        assert_eq!(serialize_sql(&sql, &fixture_options()), expected, "{sql}");
         checked += 1;
     }
     assert!(checked > 300);

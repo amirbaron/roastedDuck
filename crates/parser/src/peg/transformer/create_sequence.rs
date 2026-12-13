@@ -141,6 +141,7 @@ impl PegTransformer {
             max_value: i64::MAX,
             start_value: 1,
             cycle: false,
+            last_value: None,
         };
         let mut sequence_options: CiHashMap<SequenceOption> = CiHashMap::new();
         if let Some(repeat_seq_options) = list.optional(3)? {

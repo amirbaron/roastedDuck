@@ -9,6 +9,7 @@
 //! row `i` is entry `i + 1`. The codec covers the column's validity
 //! (`NO_VALIDITY_REQUIRED`).
 
+use roastedduck_serde::StorageVersion;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -845,7 +846,7 @@ impl Compressor for DictFsstCompressor {
 
 /// `DictFSSTCompressionFun::GetFunction(type).init_analyze`: from storage version 5.
 pub(crate) fn init_analyze(ty: &LogicalType, info: &CompressionInfo) -> Option<Box<dyn Analyzer>> {
-    if info.storage_version < 5 {
+    if info.storage_version < StorageVersion::V1_3_0 {
         return None;
     }
     Some(Box::new(DictFsstAnalyzer {

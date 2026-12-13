@@ -1801,7 +1801,7 @@ fn serialize_parquet_scan(
             &data.file_options,
         )
     })?;
-    if serializer.should_serialize(3) {
+    if serializer.should_serialize(roastedduck_serde::StorageVersion::V1_1_0) {
         serializer.write_property(104, "table_columns", &data.table_columns)?;
     }
     Ok(())

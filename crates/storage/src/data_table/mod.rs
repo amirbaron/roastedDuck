@@ -36,9 +36,9 @@ pub struct TableIoManager {
     buffer_manager: BufferManager,
     block_manager: Arc<dyn BlockManager>,
     row_group_size: u64,
-    /// The serialization version of the database (`StorageManager::GetStorageVersion`);
+    /// The storage version of the database (`StorageManager::GetStorageVersion`);
     /// in-memory databases use the latest.
-    storage_version: u64,
+    storage_version: roastedduck_serde::StorageVersion,
     /// The block manager of the database file; `None` for in-memory databases and
     /// temporary tables (`StorageManager::InMemory`, `DataTable::IsTemporary`).
     file: Option<Arc<SingleFileBlockManager>>,
@@ -72,7 +72,7 @@ impl TableIoManager {
             buffer_manager,
             block_manager,
             row_group_size,
-            storage_version: roastedduck_serde::SerializationCompatibility::latest().serialization_version,
+            storage_version: roastedduck_serde::StorageVersion::LATEST,
             file: None,
             optimistic_write: Mutex::default(),
             variant_shredding: Mutex::default(),
@@ -117,8 +117,8 @@ impl TableIoManager {
         result
     }
 
-    /// The serialization version of the database (`StorageManager::GetStorageVersion`).
-    pub fn storage_version(&self) -> u64 {
+    /// The storage version of the database (`StorageManager::GetStorageVersion`).
+    pub fn storage_version(&self) -> roastedduck_serde::StorageVersion {
         self.storage_version
     }
 

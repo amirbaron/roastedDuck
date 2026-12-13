@@ -550,7 +550,7 @@ impl Value {
                 let bytes = roastedduck_serde::binary::BinarySerializer::serialize(
                     ty,
                     roastedduck_serde::SerializationOptions {
-                        compatibility: roastedduck_serde::SerializationCompatibility::latest(),
+                        compatibility: roastedduck_serde::StorageCompatibility::latest(),
                         ..roastedduck_serde::SerializationOptions::default()
                     },
                 )

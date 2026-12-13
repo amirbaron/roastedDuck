@@ -7,6 +7,7 @@
 //! [`UNCOMPRESSED_MODE_SENTINEL`]). Segment layout: a `u32` offset of the end of the
 //! metadata, the vectors, and one `u32` vector offset per vector growing downwards.
 
+use roastedduck_serde::StorageVersion;
 use std::marker::PhantomData;
 
 use std::collections::HashMap;
@@ -823,7 +824,8 @@ impl<T: AlpFloat> Analyzer for AlpAnalyzer<T> {
             self.data.compress(vector, &[], false);
             let uncompressed_size = 1 + T::SIZE * vector.len();
             let compressed_size = self.data.required_space();
-            let should_compress = compressed_size < uncompressed_size || self.info.storage_version < 7;
+            let should_compress =
+                compressed_size < uncompressed_size || self.info.storage_version < StorageVersion::V1_5_0;
             let vector_size = if should_compress {
                 compressed_size
             } else {
@@ -913,7 +915,8 @@ impl<T: AlpFloat> AlpCompressor<T> {
             .compress(&input, &self.null_positions[..self.nulls], true);
         let uncompressed_size = 1 + T::SIZE * n;
         let compressed_size = self.data.required_space();
-        let should_compress = compressed_size < uncompressed_size || self.info.storage_version < 7;
+        let should_compress =
+            compressed_size < uncompressed_size || self.info.storage_version < StorageVersion::V1_5_0;
         let vector_size = if should_compress {
             compressed_size
         } else {
@@ -1044,7 +1047,7 @@ fn analyzer<T: AlpFloat>(ty: &LogicalType, info: &CompressionInfo) -> Box<dyn An
 /// 7 (v1.5) they cannot fall back to uncompressed vectors.
 pub(crate) fn supports_block_size(info: &CompressionInfo) -> bool {
     info.block_size + info.block_header_size >= crate::storage_info::DEFAULT_BLOCK_ALLOC_SIZE
-        || info.storage_version >= 7
+        || info.storage_version >= StorageVersion::V1_5_0
 }
 
 /// `AlpCompressionFun::GetFunction(type).init_analyze`.

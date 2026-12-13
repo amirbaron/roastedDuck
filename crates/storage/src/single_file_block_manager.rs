@@ -28,7 +28,7 @@ use crate::metadata::{MetaBlockPointer, MetadataManager, MetadataReader, Metadat
 use crate::storage_info::{
     BLOCK_START, DB_IDENTIFIER_LEN, DEFAULT_BLOCK_HEADER_SIZE, DEPRECATED_VERSION_NUMBER, DatabaseHeader,
     FILE_HEADER_SIZE, INVALID_BLOCK_INDEX, MAGIC_BYTE_OFFSET, MAGIC_BYTES, MainHeader, STANDARD_VECTOR_SIZE,
-    VERSION_NUMBER, checksum, unsupported_version_error,
+    StorageVersion, VERSION_NUMBER, checksum,
 };
 
 fn io_error(message: impl Into<roastedduck_common::ByteString>) -> Error {
@@ -299,13 +299,24 @@ enum FreeBlockType {
     CheckpointedBlock,
 }
 
+/// The main header version of a new file written for `storage_version`
+/// (`SingleFileBlockManager::GetVersionNumber`): 64 before v1.2.0, otherwise the storage
+/// version of the release that introduced it (written as 999 from v2.0.0 on).
+fn main_header_version(storage_version: StorageVersion) -> StorageVersion {
+    if storage_version < StorageVersion::V1_2_0 {
+        return StorageVersion::V0_10_2;
+    }
+    StorageVersion::from_name(storage_version.name(false)).unwrap_or(StorageVersion::INVALID)
+}
+
 /// Options of a database file (DuckDB's `StorageManagerOptions`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockManagerOptions {
     pub read_only: bool,
     pub block_alloc_size: usize,
-    /// The serialization version (`storage_version`); `None` keeps the file's.
-    pub storage_version: Option<u64>,
+    /// The storage version to write (`storage_version`); `None` keeps the file's (and
+    /// gives a new file the latest).
+    pub storage_version: Option<StorageVersion>,
 }
 
 /// The block manager of a database file.
@@ -314,9 +325,10 @@ pub struct SingleFileBlockManager {
     handle: FileHandle,
     block_alloc_size: usize,
     read_only: bool,
-    /// `MainHeader::version_number`; a checkpoint upgrading the file from 64 raises it.
+    /// `MainHeader::version_number` (999 from v2.0.0 on); a checkpoint upgrading the
+    /// file from 64 raises it.
     version_number: AtomicU64,
-    storage_version: u64,
+    storage_version: StorageVersion,
     /// The random identity of the file, matched by its WAL (`MainHeader::db_identifier`);
     /// the salt of the key of an encrypted file.
     db_identifier: [u8; DB_IDENTIFIER_LEN],
@@ -430,21 +442,11 @@ impl SingleFileBlockManager {
                     roastedduck_common::os_error_text(&error)
                 ))
             })?;
-        let storage_version = options
-            .storage_version
-            .unwrap_or(crate::storage_info::DEFAULT_SERIALIZATION_VERSION);
-        let version_number = if storage_version < 4 {
-            VERSION_NUMBER
-        } else {
-            crate::storage_info::storage_version(&crate::storage_info::storage_version_name(
-                storage_version,
-                false,
-            ))
-            .unwrap_or(VERSION_NUMBER)
-        };
+        let storage_version = options.storage_version.unwrap_or(StorageVersion::LATEST);
+        let version_number = main_header_version(storage_version).raw();
         let mut main_header = MainHeader::new(version_number);
         // The identifier is the salt of an encrypted file's key.
-        if encryption.is_some() || version_number >= 67 {
+        if encryption.is_some() || StorageVersion::from_raw(version_number) >= StorageVersion::V1_4_0 {
             main_header.db_identifier = random_identifier()?;
         }
         let mut file_encryption = None;
@@ -502,10 +504,7 @@ impl SingleFileBlockManager {
         let mut content = Vec::with_capacity(FILE_HEADER_SIZE);
         main_header.write(&mut content);
         manager.write_main_header_block(&content)?;
-        // The database headers are serialized over the main header's buffer, as DuckDB
-        // does, so the files are identical; writing the main header behind the larger
-        // block header of an encrypted file moved it to the front of that buffer.
-        let mut content = content.split_off(manager.delta());
+        // Each database header is serialized into a cleared buffer.
         let header = DatabaseHeader {
             iteration: 0,
             meta_block: INVALID_BLOCK_INDEX,
@@ -513,13 +512,12 @@ impl SingleFileBlockManager {
             block_count: 0,
             block_alloc_size: options.block_alloc_size as u64,
             vector_size: STANDARD_VECTOR_SIZE,
-            serialization_compatibility: storage_version,
+            storage_compatibility: storage_version,
         };
         let mut header_bytes = Vec::new();
         header.write(&mut header_bytes);
-        content[..header_bytes.len()].copy_from_slice(&header_bytes);
-        manager.write_header_block(&content, FILE_HEADER_SIZE as u64)?;
-        manager.write_header_block(&content, 2 * FILE_HEADER_SIZE as u64)?;
+        manager.write_header_block(&header_bytes, FILE_HEADER_SIZE as u64)?;
+        manager.write_header_block(&header_bytes, 2 * FILE_HEADER_SIZE as u64)?;
         manager.handle.sync()?;
         Ok(manager)
     }
@@ -586,7 +584,7 @@ impl SingleFileBlockManager {
             block_alloc_size: options.block_alloc_size,
             read_only: options.read_only,
             version_number: AtomicU64::new(VERSION_NUMBER),
-            storage_version: 1,
+            storage_version: StorageVersion::V0_10_2,
             db_identifier: [0; DB_IDENTIFIER_LEN],
             // A key implies the block header of an encrypted file.
             block_header_size: if encryption.is_some() {
@@ -621,10 +619,6 @@ impl SingleFileBlockManager {
             &main_header,
             &manager.read_header_block(2 * FILE_HEADER_SIZE as u64)?,
         )?;
-        if main_header.version_number == DEPRECATED_VERSION_NUMBER {
-            let active = if h1.iteration > h2.iteration { h1 } else { h2 };
-            return Err(unsupported_version_error(active.serialization_compatibility));
-        }
         let (active_header, header) = if h1.iteration > h2.iteration {
             (0, h1)
         } else {
@@ -639,19 +633,19 @@ impl SingleFileBlockManager {
     fn initialize(&mut self, header: &DatabaseHeader, options: BlockManagerOptions) -> Result<()> {
         let path = &self.handle.path;
         if let Some(requested) = options.storage_version {
-            if requested < header.serialization_compatibility {
+            if requested < header.storage_compatibility {
                 return Err(Error::invalid_input(roastedduck_common::byte_format!(
                     "Error opening \"{path}\": cannot initialize database with storage version {requested} - which \
                      is lower than what the database itself uses ({}). The storage version of an existing database \
                      cannot be lowered.",
-                    header.serialization_compatibility
+                    header.storage_compatibility
                 )));
             }
             self.storage_version = requested;
         } else {
-            self.storage_version = header.serialization_compatibility;
+            self.storage_version = header.storage_compatibility;
         }
-        if header.serialization_compatibility > crate::storage_info::LATEST_SERIALIZATION_VERSION {
+        if header.storage_compatibility > StorageVersion::LATEST {
             return Err(Error::invalid_input(roastedduck_common::byte_format!(
                 "Error opening \"{path}\": file was written with a storage version greater than the latest version \
                  supported by this DuckDB instance. Try opening the file with a newer version of DuckDB."
@@ -680,13 +674,30 @@ impl SingleFileBlockManager {
         &self.handle.file_system
     }
 
+    /// Writes a new main header of `version_number` (`RewriteMainHeader`): like
+    /// DuckDB's, it keeps neither the identifier nor the encryption metadata.
+    fn rewrite_main_header(&self, version_number: StorageVersion) -> Result<()> {
+        self.version_number.store(version_number.raw(), Ordering::Relaxed);
+        let mut main_header = Vec::with_capacity(FILE_HEADER_SIZE);
+        MainHeader::new(version_number.raw()).write(&mut main_header);
+        self.write_main_header_block(&main_header)?;
+        // avoid having the sync at the end write two blocks
+        self.handle.sync()
+    }
+
+    /// The version number of the storage version reads and writes follow
+    /// (`SingleFileBlockManager::GetVersionNumber`; unlike the main header's, never 999).
+    pub fn storage_version_number(&self) -> StorageVersion {
+        main_header_version(self.storage_version)
+    }
+
     /// The file's version number (`MainHeader::version_number`).
     pub fn version_number(&self) -> u64 {
         self.version_number.load(Ordering::Relaxed)
     }
 
-    /// The serialization version (`StorageManager::GetStorageVersion`).
-    pub fn storage_version(&self) -> u64 {
+    /// The storage version reads and writes follow (`StorageManager::GetStorageVersion`).
+    pub fn storage_version(&self) -> StorageVersion {
         self.storage_version
     }
 
@@ -964,16 +975,21 @@ impl SingleFileBlockManager {
         }
         metadata.flush()?;
         header.block_count = self.total_blocks();
-        header.serialization_compatibility = self.storage_version;
+        header.storage_compatibility = self.storage_version;
         abort.check(crate::storage_manager::CheckpointAbort::AfterFreeListWrite)?;
         self.handle.sync()?;
         // A file of version 64 upgraded to a storage version that stores its
         // compatibility in the database header gets a version 65 main header.
-        if self.version_number() == 64 && self.storage_version >= 4 {
-            self.version_number.store(65, Ordering::Relaxed);
-            let mut main_header = Vec::with_capacity(FILE_HEADER_SIZE);
-            MainHeader::new(65).write(&mut main_header);
-            self.write_main_header_block(&main_header)?;
+        if self.version_number() == StorageVersion::V0_10_2.raw()
+            && self.storage_version >= StorageVersion::V1_2_0
+        {
+            self.rewrite_main_header(StorageVersion::V1_2_0)?;
+        }
+        // A file of v2.0.0 or later written for an earlier version gets that version's
+        // main header again.
+        if self.version_number() == DEPRECATED_VERSION_NUMBER && self.storage_version < StorageVersion::V2_0_0
+        {
+            self.rewrite_main_header(self.storage_version)?;
         }
         let mut content = Vec::with_capacity(FILE_HEADER_SIZE);
         header.write(&mut content);

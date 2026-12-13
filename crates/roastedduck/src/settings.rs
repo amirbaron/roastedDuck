@@ -568,6 +568,10 @@ pub(crate) fn check_value(option: &str, value: &Value) -> Result<()> {
             // invoking ExternalThreadsSetting::OnSet or storing the value.
             value.default_cast_as(&LogicalType::UBIGINT)?;
         }
+        // `StorageCompatibilityVersionSetting::SetGlobal` (`StorageCompatibility::FromString`).
+        "storage_compatibility_version" => {
+            roastedduck_serde::StorageCompatibility::from_version_name(value.to_varchar()?)?;
+        }
         "threads" => {
             let threads = value.default_cast_as(&LogicalType::BIGINT)?;
             if threads.as_i128().is_some_and(|threads| threads < 1) {

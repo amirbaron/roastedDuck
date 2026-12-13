@@ -92,7 +92,7 @@ pub trait SerializeObject {
 
 impl dyn Serializer + '_ {
     /// Whether a property introduced in `version` may be written.
-    pub fn should_serialize(&self, version: u64) -> bool {
+    pub fn should_serialize(&self, version: crate::StorageVersion) -> bool {
         self.options().should_serialize(version)
     }
 

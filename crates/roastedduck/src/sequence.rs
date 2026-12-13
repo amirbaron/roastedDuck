@@ -188,6 +188,7 @@ fn sequence_kernel(
             &data.name,
             state.usage_count,
             state.counter,
+            Some(state.last_value),
         );
     }
     *result = values;

@@ -275,7 +275,7 @@ def run_pty(binary, work, case):
 
 def normalize(result, case):
     # The reference CLI is built from a source tarball, without the release's version.
-    rules = [(re.compile(rb"v0\.0\.1 \(Unknown Version\)|v1\.5\.6 \(Variegata\)"), b"VERSION")]
+    rules = [(re.compile(rb"v0\.0\.1 \(Unknown Version\)|v1\.5\.6 \(Variegata\)|v2\.0\.1 \(Cyanoptera\)"), b"VERSION")]
     rules += [(re.compile(p.encode()), r.encode()) for p, r in case.get("normalize", [])]
     out = dict(result)
     for key in ("stdout", "stderr"):
