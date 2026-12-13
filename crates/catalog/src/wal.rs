@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use roastedduck_ast::{AlterInfo, AlterInfoKind, AlterTableInfo, Constraint, CreateInfoKind, ParseInfo};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
-use roastedduck_serde::Serializer;
+use roastedduck_serde::{Serializer, StorageVersion};
 use roastedduck_storage::checkpoint::pointers::serialize_index_storage_info;
 use roastedduck_storage::index::art::ArtStorageInfo;
-use roastedduck_storage::wal::{WalBatch, WalType};
+use roastedduck_storage::wal::{WalBatch, WalType, write_wal_qualified_name};
 use roastedduck_types::Value;
 
 use crate::checkpoint::{
@@ -32,11 +32,11 @@ pub enum WalRecord {
     None,
 }
 
-/// The options of index storage in the WAL (`SerializeIndex`): files of storage version
-/// 3 and up mark their indexes as not using the v1.0.0 layout.
+/// The options of index storage in the WAL (`GetIndexSerializationOptions`): files of
+/// storage version v1.2.0 and up mark their indexes as not using the v1.0.0 layout.
 fn index_options(batch: &WalBatch) -> CaseInsensitiveMap<Value> {
     let mut options = CaseInsensitiveMap::default();
-    if batch.options().compatibility.serialization_version >= 3 {
+    if batch.options().compatibility.storage_version >= roastedduck_serde::StorageVersion::V1_2_0 {
         options.insert("v1_0_0_storage".to_owned(), Value::boolean(false));
     }
     options
@@ -97,7 +97,11 @@ pub(crate) fn write_create(
         return Ok(());
     }
     match &entry.kind {
+        // `WALCreateSchema`: from v2.0.0 the schema's `qualified_name` (its path).
         EntryKind::Schema(_) => batch.entry(WalType::CreateSchema, |s| {
+            if s.should_serialize(StorageVersion::V2_0_0) {
+                return write_wal_qualified_name(s, 102, &[entry.name().as_bytes()]);
+            }
             s.write_property(101, "schema", entry.name())
         }),
         EntryKind::Table(table) => {
@@ -156,6 +160,9 @@ pub(crate) fn write_drop(batch: &mut WalBatch, schema: impl AsRef<[u8]>, entry: 
     let wal_type = match &entry.kind {
         EntryKind::Schema(_) => {
             return batch.entry(WalType::DropSchema, |s| {
+                if s.should_serialize(StorageVersion::V2_0_0) {
+                    return write_wal_qualified_name(s, 102, &[entry.name().as_bytes()]);
+                }
                 s.write_property(101, "schema", entry.name())
             });
         }
@@ -169,6 +176,10 @@ pub(crate) fn write_drop(batch: &mut WalBatch, schema: impl AsRef<[u8]>, entry: 
         _ => return Ok(()),
     };
     batch.entry(wal_type, |s| {
+        // `WALDropTable` and the like: from v2.0.0 the entry's `qualified_name`.
+        if s.should_serialize(StorageVersion::V2_0_0) {
+            return write_wal_qualified_name(s, 103, &[schema, entry.name().as_bytes()]);
+        }
         s.write_property(101, "schema", schema)?;
         s.write_property(102, "name", entry.name())
     })

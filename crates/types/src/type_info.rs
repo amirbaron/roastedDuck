@@ -82,7 +82,7 @@ roastedduck_serde::impl_object_serde!(CoordinateReferenceSystem);
 
 /// The version from which GEOMETRY is written as itself rather than as the spatial
 /// extension's `BLOB` alias.
-const GEOMETRY_VERSION: u64 = 7;
+const GEOMETRY_VERSION: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_5_0;
 
 /// The spatial extension's legacy geometry type (`Geometry::GetSpatialGeometryType`).
 fn legacy_geometry_type() -> LogicalType {

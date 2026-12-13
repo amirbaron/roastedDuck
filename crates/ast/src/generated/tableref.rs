@@ -5,7 +5,8 @@ use crate::{
     SelectStatement, ShowType, TableReferenceType,
 };
 use roastedduck_serde::{
-    DeserializeObject, Deserializer, Error, OptionalIdx, Result, SerializeObject, Serializer, required,
+    DeserializeObject, Deserializer, Error, OptionalIdx, Result, SerializeObject, Serializer, StorageVersion,
+    required,
 };
 use roastedduck_types::{ColumnDataCollection, LogicalType};
 
@@ -239,7 +240,7 @@ impl SerializeObject for JoinRef {
             "duplicate_eliminated_columns",
             &self.duplicate_eliminated_columns,
         )?;
-        if serializer.should_serialize(6) {
+        if serializer.should_serialize(StorageVersion::V1_4_0) {
             serializer.write_property_with_explicit_default(208, "is_implicit", &self.is_implicit, &true)?;
         }
         Ok(())

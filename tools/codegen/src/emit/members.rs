@@ -108,15 +108,17 @@ impl<'m> Emitter<'m> {
                 None => format!("serializer.write_property({id}, {tag:?}, &{value})?;"),
             }
         };
+        if member.status == MemberStatus::Existing && !conditional {
+            return Ok(format!("        {stmt}\n"));
+        }
+        let version = format!("{}::{}", self.serde("StorageVersion"), member.version_constant);
         Ok(match (member.status, conditional) {
             (MemberStatus::Existing, false) => format!("        {stmt}\n"),
             (MemberStatus::Existing, true) => format!(
-                "        if serializer.should_serialize({}) {{\n            {stmt}\n        }}\n",
-                member.version
+                "        if serializer.should_serialize({version}) {{\n            {stmt}\n        }}\n"
             ),
             _ => format!(
-                "        if !serializer.should_serialize({}) {{\n            {stmt}\n        }}\n",
-                member.version
+                "        if !serializer.should_serialize({version}) {{\n            {stmt}\n        }}\n"
             ),
         })
     }

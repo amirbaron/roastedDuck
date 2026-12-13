@@ -179,7 +179,7 @@ fn set_newline_separator(shell: &mut Shell, args: &[ByteString]) -> MetadataResu
     MetadataResult::Success
 }
 
-/// `-storage-version VER` (`SerializationCompatibility::FromString`).
+/// `-storage-version VER` (`StorageCompatibility::FromString`).
 fn set_storage_version(shell: &mut Shell, args: &[ByteString]) -> MetadataResult {
     let storage_version = &args[1];
     let parsed = if storage_version.is_empty() {
@@ -187,7 +187,7 @@ fn set_storage_version(shell: &mut Shell, args: &[ByteString]) -> MetadataResult
             "Version string can not be empty",
         ))
     } else {
-        roastedduck_serde::SerializationCompatibility::from_version_name(storage_version).map(|_| ())
+        roastedduck_serde::StorageCompatibility::from_version_name(storage_version).map(|_| ())
     };
     let set = parsed.and_then(|()| {
         shell.state.config.set_option_by_name(

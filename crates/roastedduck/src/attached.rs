@@ -346,7 +346,11 @@ pub(crate) struct AttachOptions {
     pub access: AccessMode,
     /// `HIDDEN`: left out of catalog listings.
     pub hidden: bool,
+    /// `STORAGE_VERSION`: the storage version to write.
     pub storage_version: Option<Value>,
+    /// The storage version of a new file without `STORAGE_VERSION`: the
+    /// `storage_compatibility_version` setting (`config.options.storage_compatibility`).
+    pub default_storage_version: Option<Value>,
     pub block_size: Option<Value>,
     pub row_group_size: Option<Value>,
     /// The options `AttachOptions` does not consume itself, in order
@@ -1036,10 +1040,7 @@ impl DatabaseManager {
                 // `SingleFileBlockManager::AddStorageVersionTag`.
                 vec![(
                     "storage_version".to_owned(),
-                    roastedduck_storage::storage_info::storage_version_name(
-                        storage.block_manager().storage_version(),
-                        true,
-                    ),
+                    storage.block_manager().storage_version().name(true),
                 )]
             })
             .unwrap_or_default();

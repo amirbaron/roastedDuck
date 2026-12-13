@@ -138,6 +138,11 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
             let mut logged = info.clone();
             logged.catalog.clone_from(&found.catalog);
             logged.schema.clone_from(&found.schema);
+            if let AlterInfoKind::SetColumnComment(comment) = &mut logged.kind {
+                // `SetColumnCommentInfo::TryResolveCatalogEntry`: the logged entry type is
+                // the table or view found; DuckDB cannot replay an unresolved one.
+                comment.catalog_entry_type = found.entry.dependency_type();
+            }
             LogicalAlter {
                 catalog: found.catalog,
                 schema: found.schema,

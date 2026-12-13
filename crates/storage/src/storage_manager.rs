@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use roastedduck_buffer::{BlockManager, BufferManager, InMemoryBlockManager};
 use roastedduck_common::Result;
 use roastedduck_crypto::EncryptionVersion;
-use roastedduck_serde::{SerializationCompatibility, SerializationOptions};
+use roastedduck_serde::{SerializationOptions, StorageCompatibility, StorageVersion};
 
 use crate::compression::CompressionConfig;
 use crate::data_table::TableIoManager;
@@ -23,8 +23,12 @@ use crate::wal::{WriteAheadLog, checkpoint_wal_path, recovery_wal_path, wal_path
 pub struct StorageOptions {
     pub read_only: bool,
     pub block_alloc_size: usize,
-    /// The serialization version to write; `None` keeps the file's (or the default).
-    pub storage_version: Option<u64>,
+    /// The `STORAGE_VERSION` to write; `None` keeps the file's (and gives a new file
+    /// [`StorageOptions::default_storage_version`]).
+    pub storage_version: Option<StorageVersion>,
+    /// The storage version of a new file without `STORAGE_VERSION`: that of the
+    /// `storage_compatibility_version` setting (`config.options.storage_compatibility`).
+    pub default_storage_version: StorageVersion,
     pub row_group_size: u64,
     /// The key and cipher of an encrypted file (`ENCRYPTION_KEY`).
     pub encryption: Option<EncryptionOptions>,
@@ -36,6 +40,7 @@ impl Default for StorageOptions {
             read_only: false,
             block_alloc_size: DEFAULT_BLOCK_ALLOC_SIZE,
             storage_version: None,
+            default_storage_version: StorageVersion::DEFAULT,
             row_group_size: crate::DEFAULT_ROW_GROUP_SIZE,
             encryption: None,
         }
@@ -43,15 +48,15 @@ impl Default for StorageOptions {
 }
 
 impl StorageOptions {
-    /// Resolves the storage and encryption versions of an encrypted file
+    /// Resolves the encryption version of an encrypted file
     /// (`StorageOptions::SetEncryptionVersion`): encryption needs storage v1.4.0 or
-    /// later; without a `STORAGE_VERSION` an encrypted file is written with v1.5.0, and
-    /// encryption version 1 needs v1.5.0. `storage_version_given` is the
-    /// `STORAGE_VERSION` option.
+    /// later, and encryption version 1 needs v1.5.0; without a `STORAGE_VERSION` a new
+    /// file gets the default storage version (at least v1.5.0) and an existing one keeps
+    /// its own. `storage_version_given` is the `STORAGE_VERSION` option.
     pub fn set_encryption_version(&mut self, storage_version_given: Option<&str>) -> Result<()> {
-        let v1_4_0 = SerializationCompatibility::from_version_name("v1.4.0")?.serialization_version;
-        let v1_5_0 = SerializationCompatibility::from_version_name("v1.5.0")?.serialization_version;
-        if self.storage_version.is_none_or(|version| version < v1_4_0)
+        if self
+            .storage_version
+            .is_none_or(|version| version < StorageVersion::V1_4_0)
             && let Some(given) = storage_version_given
         {
             return Err(roastedduck_common::Error::invalid_input(
@@ -70,9 +75,11 @@ impl StorageOptions {
         } else {
             requested
         };
-        match (self.storage_version, storage_version_given) {
-            (None, None) => self.storage_version = Some(v1_5_0),
-            (Some(version), given) if target == EncryptionVersion::V0_1 && version < v1_5_0 => match given {
+        if target == EncryptionVersion::V0_1
+            && let Some(version) = self.storage_version
+            && version < StorageVersion::V1_5_0
+        {
+            match storage_version_given {
                 Some(given) if requested == target => {
                     return Err(roastedduck_common::Error::invalid_input(
                         roastedduck_common::byte_format!(
@@ -82,12 +89,25 @@ impl StorageOptions {
                     ));
                 }
                 Some(_) => {}
+                // encryption version needs to be lowered, because storage version < v1.5.0
                 None => target = EncryptionVersion::V0_0,
-            },
-            _ => {}
+            }
         }
         encryption.version = target;
         Ok(())
+    }
+
+    /// The storage version of a new file (`SingleFileStorageManager::LoadDatabase`): the
+    /// `STORAGE_VERSION`, else the default, which the default encryption format raises to
+    /// v1.5.0.
+    pub fn new_file_storage_version(&self) -> StorageVersion {
+        if let Some(version) = self.storage_version {
+            return version;
+        }
+        if self.encryption.is_some() && self.default_storage_version < StorageVersion::V1_5_0 {
+            return StorageVersion::V1_5_0;
+        }
+        self.default_storage_version
     }
 }
 
@@ -230,14 +250,19 @@ impl StorageManager {
         options: StorageOptions,
     ) -> Result<Self> {
         let path = path.as_ref();
-        let block_options = BlockManagerOptions {
-            read_only: options.read_only,
-            block_alloc_size: options.block_alloc_size,
-            storage_version: options.storage_version,
-        };
         let file_system = crate::file_system::DatabaseFileSystem::for_path(path);
         let exists = file_system.exists(path)?;
         let created = !exists && !options.read_only;
+        let block_options = BlockManagerOptions {
+            read_only: options.read_only,
+            block_alloc_size: options.block_alloc_size,
+            // When creating a new database we default to the configured storage version.
+            storage_version: if created {
+                Some(options.new_file_storage_version())
+            } else {
+                options.storage_version
+            },
+        };
         if created {
             // A WAL without its database file belongs to nothing.
             file_system.remove_if_exists(&wal_path(path))?;
@@ -397,7 +422,7 @@ impl StorageManager {
         SerializationOptions {
             serialize_enum_as_string: false,
             serialize_default_values: false,
-            compatibility: SerializationCompatibility::from_index(self.block_manager.storage_version()),
+            compatibility: StorageCompatibility::from_index(self.block_manager.storage_version()),
         }
     }
 }
@@ -515,7 +540,7 @@ mod tests {
     use super::*;
     use roastedduck_crypto::{CipherType, UserKey};
 
-    fn encrypted(storage_version: Option<u64>, version: EncryptionVersion) -> StorageOptions {
+    fn encrypted(storage_version: Option<StorageVersion>, version: EncryptionVersion) -> StorageOptions {
         StorageOptions {
             storage_version,
             encryption: Some(EncryptionOptions {
@@ -527,7 +552,7 @@ mod tests {
         }
     }
 
-    fn resolved(options: &StorageOptions) -> (Option<u64>, EncryptionVersion) {
+    fn resolved(options: &StorageOptions) -> (Option<StorageVersion>, EncryptionVersion) {
         (
             options.storage_version,
             options
@@ -541,17 +566,25 @@ mod tests {
     /// and `attach_encryption_block_header` expect it.
     #[test]
     fn encryption_versions_follow_the_storage_version() {
+        // Without a STORAGE_VERSION the file keeps its version (a new one gets the default).
         let mut options = encrypted(None, EncryptionVersion::None);
         options.set_encryption_version(None).unwrap();
-        assert_eq!(resolved(&options), (Some(7), EncryptionVersion::V0_1));
+        assert_eq!(resolved(&options), (None, EncryptionVersion::V0_1));
+        assert_eq!(options.new_file_storage_version(), StorageVersion::V2_0_0);
         let mut options = encrypted(None, EncryptionVersion::V0_0);
         options.set_encryption_version(None).unwrap();
-        assert_eq!(resolved(&options), (Some(7), EncryptionVersion::V0_0));
+        assert_eq!(resolved(&options), (None, EncryptionVersion::V0_0));
+        // The default encryption format needs at least v1.5.0.
+        options.default_storage_version = StorageVersion::V1_0_0;
+        assert_eq!(options.new_file_storage_version(), StorageVersion::V1_5_0);
         // v1.4.0 keeps encryption version 1 unless it is asked for explicitly.
-        let mut options = encrypted(Some(6), EncryptionVersion::None);
+        let mut options = encrypted(Some(StorageVersion::V1_4_0), EncryptionVersion::None);
         options.set_encryption_version(Some("v1.4.0")).unwrap();
-        assert_eq!(resolved(&options), (Some(6), EncryptionVersion::V0_1));
-        let mut options = encrypted(Some(6), EncryptionVersion::V0_1);
+        assert_eq!(
+            resolved(&options),
+            (Some(StorageVersion::V1_4_0), EncryptionVersion::V0_1)
+        );
+        let mut options = encrypted(Some(StorageVersion::V1_4_0), EncryptionVersion::V0_1);
         assert_eq!(
             options
                 .set_encryption_version(Some("v1.4.0"))
@@ -560,7 +593,7 @@ mod tests {
             "Invalid Input Error: Explicit provided STORAGE_VERSION (\"v1.4.0\") is not compatible with \
              'debug_encryption_version = v1' (storage >= v1.5.0)"
         );
-        let mut options = encrypted(Some(4), EncryptionVersion::None);
+        let mut options = encrypted(Some(StorageVersion::V1_2_0), EncryptionVersion::None);
         assert_eq!(
             options
                 .set_encryption_version(Some("v1.2.0"))

@@ -7,7 +7,7 @@
 use roastedduck_ast::{AlterInfoKind, CreateInfo, ParseInfo};
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
 use roastedduck_serde::{
-    DeserializePointee, Deserializer, Pointee, SerializationCompatibility, SerializationOptions,
+    DeserializePointee, Deserializer, Pointee, SerializationOptions, StorageCompatibility,
     deserialize_present, serialize_present,
 };
 
@@ -76,7 +76,7 @@ pub struct Mismatch {
 /// how it differs.
 pub fn check_entry(
     entry: &Entry<'_>,
-    compatibility: &SerializationCompatibility,
+    compatibility: &StorageCompatibility,
 ) -> Option<Result<String, Mismatch>> {
     if CREATE_ENTRY_TYPES.iter().any(|(t, _)| *t == entry.wal_type) {
         Some(round_trip::<CreateInfo>(
@@ -98,7 +98,7 @@ pub fn check_entry(
 /// Reads property 101 of a WAL entry as `T`, writes it back, and compares the bytes.
 fn round_trip<T: Pointee + DeserializePointee>(
     payload: &[u8],
-    compatibility: &SerializationCompatibility,
+    compatibility: &StorageCompatibility,
     describe: impl Fn(&T) -> String,
 ) -> Result<String, Mismatch> {
     let read_error = |e: roastedduck_common::Error| Mismatch {

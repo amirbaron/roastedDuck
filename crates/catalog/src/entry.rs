@@ -289,7 +289,10 @@ impl SequenceEntry {
             data: Arc::new(std::sync::Mutex::new(SequenceData {
                 usage_count: info.usage_count,
                 counter: info.start_value,
-                last_value: info.start_value,
+                // The stored `last_value` (v2.0.0).
+                // TODO(M3): the 2.0 sequence semantics: an unset `last_value` (`currval`
+                // before `nextval`) and `DeriveLastValue` for older files.
+                last_value: info.last_value.unwrap_or(info.start_value),
                 increment: info.increment,
                 start_value: info.start_value,
                 min_value: info.min_value,
@@ -350,11 +353,30 @@ impl SequenceEntry {
 
     /// Restores the state logged in the WAL, unless the sequence is further along
     /// already (`SequenceCatalogEntry::ReplayValue`).
-    pub fn replay_value(&self, usage_count: u64, counter: i64) {
+    /// The value `currval` returns after loading a sequence used before but stored before
+    /// v2.0.0, which did not store it (`SequenceCatalogEntry::DeriveLastValue`): the one
+    /// before the counter, unless that lies outside the range (a cycle wrapped).
+    pub fn derive_last_value(&self) {
+        let mut data = self.lock();
+        if data.usage_count == 0 {
+            return;
+        }
+        if let Some(last_value) = data.counter.checked_sub(data.increment)
+            && (data.min_value..=data.max_value).contains(&last_value)
+        {
+            data.last_value = last_value;
+        }
+    }
+
+    /// `last_value` is the value `currval` returns, logged since storage version v2.0.0.
+    pub fn replay_value(&self, usage_count: u64, counter: i64, last_value: Option<i64>) {
         let mut data = self.lock();
         if usage_count > data.usage_count {
             data.usage_count = usage_count;
             data.counter = counter;
+            if let Some(last_value) = last_value {
+                data.last_value = last_value;
+            }
         }
     }
 

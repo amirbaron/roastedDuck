@@ -111,7 +111,7 @@ pub struct BoundPivotSpec {
 }
 
 /// From this version on, PIVOT entries may hold arbitrary expressions.
-const PIVOT_EXPRESSION_VERSION: u64 = 7;
+const PIVOT_EXPRESSION_VERSION: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_5_0;
 
 /// The entries of a pivot column as written for the target version
 /// (DuckDB's `PivotColumn::GetEntriesForSerialization`): older versions only know constant

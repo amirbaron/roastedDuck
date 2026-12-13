@@ -19,8 +19,8 @@ use crate::expression_binder::{
     qualify_column_names,
 };
 
-/// The first serialization version that stores macro parameter types (v1.4.0).
-const TYPED_MACRO_VERSION: u64 = 6;
+/// The first storage version that stores macro parameter types.
+const TYPED_MACRO_VERSION: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_4_0;
 
 /// Whether any expression of a query node has a prepared-statement parameter.
 #[derive(Default)]
@@ -64,7 +64,7 @@ fn can_store_types(scope: &BindScope<'_>, info: &CreateInfo) -> bool {
         .context
         .catalog(catalog)
         .and_then(|catalog| catalog.wal())
-        .is_none_or(|wal| wal.batch().options().compatibility.serialization_version >= TYPED_MACRO_VERSION)
+        .is_none_or(|wal| wal.batch().options().compatibility.storage_version >= TYPED_MACRO_VERSION)
 }
 
 /// DuckDB's `Binder::BindCreateFunctionInfo`.

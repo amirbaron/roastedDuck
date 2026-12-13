@@ -118,7 +118,8 @@ fn install_matrix(fixtures: &str, output: &str) -> Result<()> {
             let mut con = db.connect()?;
             con.query(format!("INSTALL '{}'", quote(&a)))?;
             let target = directory.join(format!(
-                "v1.5.6/{}/c_only_probe.duckdb_extension",
+                "{}/{}/c_only_probe.duckdb_extension",
+                roastedduck::Database::library_version(),
                 roastedduck::external_extensions::platform()
             ));
             let info = std::path::PathBuf::from(format!("{}.info", target.display()));

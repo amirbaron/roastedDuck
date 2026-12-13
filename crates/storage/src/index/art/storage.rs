@@ -139,6 +139,13 @@ impl Art {
         self.tree = Node::default();
         self.persisted_deprecated_layout = false;
         self.buffer_loader = Some(loader);
+        // Existing buffers keep the `Node256Leaf` layout they were written with.
+        if let Some(stored) = NType::Node256Leaf
+            .allocator_index()
+            .and_then(|index| info.allocator_infos.get(index))
+        {
+            self.node256_leaf_size = Self::persisted_node256_leaf_size(stored.segment_size)?;
+        }
         self.init_allocators()?;
         for (allocator, stored) in self.allocators.iter_mut().zip(&info.allocator_infos) {
             if stored.segment_size != allocator.segment_size() as u64 {

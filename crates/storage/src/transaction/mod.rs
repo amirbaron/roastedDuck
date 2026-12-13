@@ -337,6 +337,7 @@ impl Transaction {
         name: impl AsRef<[u8]>,
         usage_count: u64,
         counter: i64,
+        last_value: Option<i64>,
     ) {
         let name = name.as_ref();
         self.undo().push_sequence_value(
@@ -346,6 +347,7 @@ impl Transaction {
                 name: name.into(),
                 usage_count,
                 counter,
+                last_value,
             },
         );
     }

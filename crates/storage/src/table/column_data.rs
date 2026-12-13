@@ -996,6 +996,7 @@ impl ColumnData {
                 compression: segment.compression(),
                 statistics: segment.statistics().clone(),
                 overflow_blocks: segment.overflow_blocks().to_vec(),
+                byte_size: segment.byte_size(),
             });
             current_row += segment.count();
         }
@@ -2229,7 +2230,8 @@ impl ColumnData {
                                 pointer.compression,
                                 pointer.statistics.clone(),
                                 pointer.overflow_blocks.clone(),
-                            )?;
+                            )?
+                            .with_byte_size(pointer.byte_size);
                             pending = Some((handle.block_id(), offset));
                             segment
                         }
@@ -2243,7 +2245,8 @@ impl ColumnData {
                             pointer.compression,
                             pointer.statistics.clone(),
                             pointer.overflow_blocks.clone(),
-                        )?,
+                        )?
+                        .with_byte_size(pointer.byte_size),
                     }
                 }
                 _ => ColumnSegment::create_persistent(
@@ -2256,7 +2259,8 @@ impl ColumnData {
                     pointer.compression,
                     pointer.statistics.clone(),
                     pointer.overflow_blocks.clone(),
-                )?,
+                )?
+                .with_byte_size(pointer.byte_size),
             };
             if self.ty.id() == LogicalTypeId::Validity {
                 stats.merge_validity(&pointer.statistics);

@@ -354,9 +354,9 @@ impl Catalog {
         let _ = self.storage.set(Arc::downgrade(storage));
     }
 
-    /// The serialization version the database file is written with; `None` in memory
+    /// The storage version the database file is written with; `None` in memory
     /// (`StorageManager::GetStorageVersion`).
-    pub fn storage_version(&self) -> Option<u64> {
+    pub fn storage_version(&self) -> Option<roastedduck_serde::StorageVersion> {
         self.storage
             .get()
             .and_then(std::sync::Weak::upgrade)

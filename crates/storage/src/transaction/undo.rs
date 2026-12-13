@@ -63,6 +63,8 @@ pub(crate) struct SequenceValue {
     pub name: roastedduck_common::ByteString,
     pub usage_count: u64,
     pub counter: i64,
+    /// The value `currval` returns (`has_last_value`, `last_value`).
+    pub last_value: Option<i64>,
 }
 
 /// One entry of the undo log (DuckDB's `UndoFlags` + payload).
@@ -189,7 +191,13 @@ impl UndoBuffer {
                     batch.update(&path, &chunk)?;
                 }
                 UndoEntry::Sequence(value) => {
-                    batch.sequence_value(&value.schema, &value.name, value.usage_count, value.counter)?;
+                    batch.sequence_value(
+                        &value.schema,
+                        &value.name,
+                        value.usage_count,
+                        value.counter,
+                        value.last_value,
+                    )?;
                 }
             }
         }

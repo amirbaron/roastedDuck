@@ -23,13 +23,14 @@ pub const STANDARD_VECTOR_SIZE: u64 = roastedduck_common::STANDARD_VECTOR_SIZE a
 /// "No block" in headers and pointers (`INVALID_BLOCK` as an `idx_t`).
 pub const INVALID_BLOCK_INDEX: u64 = u64::MAX;
 
-/// The version number new files are written with (`VERSION_NUMBER`).
-pub const VERSION_NUMBER: u64 = 64;
+/// The version number of the newest format (`VERSION_NUMBER`: `StorageVersion::V2_0_0`).
+pub const VERSION_NUMBER: u64 = 69;
 /// The range of version numbers that can be read.
 pub const VERSION_NUMBER_LOWER: u64 = 64;
-pub const VERSION_NUMBER_UPPER: u64 = 68;
-/// `MainHeader::DEPRECATED_VERSION_NUMBER`.
-pub const DEPRECATED_VERSION_NUMBER: u64 = 999;
+pub const VERSION_NUMBER_UPPER: u64 = 69;
+/// `MainHeader::DEPRECATED_VERSION_NUMBER`: files of storage version v2.0.0 and later
+/// write it as their main header version and keep their version in the database header.
+pub const DEPRECATED_VERSION_NUMBER: u64 = StorageVersion::DEPRECATED.raw();
 
 /// The magic bytes at offset 8 (`MainHeader::MAGIC_BYTES`).
 pub const MAGIC_BYTES: &[u8; 4] = b"DUCK";
@@ -48,175 +49,12 @@ pub const ENCRYPTED_DATABASE_FLAG: u64 = 1;
 pub const CANARY: &[u8; CANARY_BYTE_SIZE] = b"DUCKKEY\0";
 
 /// The library version and source id written into new files.
-pub const LIBRARY_VERSION: &str = "v1.5.6";
-pub const SOURCE_ID: &str = "982c372";
+pub use roastedduck_common::{LIBRARY_VERSION, SOURCE_ID};
+pub use roastedduck_serde::{StorageVersion, duckdb_versions};
 
-/// The serialization version new files use (`SerializationCompatibility::Default`).
-pub const DEFAULT_SERIALIZATION_VERSION: u64 = 1;
-/// The newest serialization version this build reads and writes.
-pub const LATEST_SERIALIZATION_VERSION: u64 = 7;
-
-/// DuckDB releases and the storage version numbers they write (generated in DuckDB by
-/// `scripts/generate_storage_info.py`).
-const STORAGE_VERSION_INFO: &[(&str, u64)] = &[
-    ("v0.0.4", 1),
-    ("v0.1.0", 1),
-    ("v0.1.1", 1),
-    ("v0.1.2", 1),
-    ("v0.1.3", 1),
-    ("v0.1.4", 1),
-    ("v0.1.5", 1),
-    ("v0.1.6", 1),
-    ("v0.1.7", 1),
-    ("v0.1.8", 1),
-    ("v0.1.9", 1),
-    ("v0.2.0", 1),
-    ("v0.2.1", 1),
-    ("v0.2.2", 4),
-    ("v0.2.3", 6),
-    ("v0.2.4", 11),
-    ("v0.2.5", 13),
-    ("v0.2.6", 15),
-    ("v0.2.7", 17),
-    ("v0.2.8", 18),
-    ("v0.2.9", 21),
-    ("v0.3.0", 25),
-    ("v0.3.1", 27),
-    ("v0.3.2", 31),
-    ("v0.3.3", 33),
-    ("v0.3.4", 33),
-    ("v0.3.5", 33),
-    ("v0.4.0", 33),
-    ("v0.5.0", 38),
-    ("v0.5.1", 38),
-    ("v0.6.0", 39),
-    ("v0.6.1", 39),
-    ("v0.7.0", 43),
-    ("v0.7.1", 43),
-    ("v0.8.0", 51),
-    ("v0.8.1", 51),
-    ("v0.9.0", 64),
-    ("v0.9.1", 64),
-    ("v0.9.2", 64),
-    ("v0.10.0", 64),
-    ("v0.10.1", 64),
-    ("v0.10.2", 64),
-    ("v0.10.3", 64),
-    ("v1.0.0", 64),
-    ("v1.1.0", 64),
-    ("v1.1.1", 64),
-    ("v1.1.2", 64),
-    ("v1.1.3", 64),
-    ("v1.2.0", 65),
-    ("v1.2.1", 65),
-    ("v1.2.2", 65),
-    ("v1.3.0", 66),
-    ("v1.3.1", 66),
-    ("v1.3.2", 66),
-    ("v1.4.0", 67),
-    ("v1.4.1", 67),
-    ("v1.4.2", 67),
-    ("v1.4.3", 67),
-    ("v1.4.4", 67),
-    ("v1.4.5", 67),
-    ("v1.5.0", 68),
-    ("v1.5.1", 68),
-    ("v1.5.2", 68),
-    ("v1.5.3", 68),
-    ("v1.5.4", 68),
-    ("v1.5.5", 68),
-    ("v1.5.6", 68),
-];
-
-/// DuckDB releases and their serialization versions.
-const SERIALIZATION_VERSION_INFO: &[(&str, u64)] = &[
-    ("v0.10.0", 1),
-    ("v0.10.1", 1),
-    ("v0.10.2", 1),
-    ("v0.10.3", 2),
-    ("v1.0.0", 2),
-    ("v1.1.0", 3),
-    ("v1.1.1", 3),
-    ("v1.1.2", 3),
-    ("v1.1.3", 3),
-    ("v1.2.0", 4),
-    ("v1.2.1", 4),
-    ("v1.2.2", 4),
-    ("v1.3.0", 5),
-    ("v1.3.1", 5),
-    ("v1.3.2", 5),
-    ("v1.4.0", 6),
-    ("v1.4.1", 6),
-    ("v1.4.2", 6),
-    ("v1.4.3", 6),
-    ("v1.4.4", 6),
-    ("v1.4.5", 6),
-    ("v1.5.0", 7),
-    ("v1.5.1", 7),
-    ("v1.5.2", 7),
-    ("v1.5.3", 7),
-    ("v1.5.4", 7),
-    ("v1.5.5", 7),
-    ("v1.5.6", 7),
-    ("latest", 7),
-];
-
-/// The releases that wrote storage version `version_number`, as "a, b or c"
-/// (`GetDuckDBVersions`).
-pub fn duckdb_versions(version_number: u64) -> String {
-    let versions: Vec<&str> = STORAGE_VERSION_INFO
-        .iter()
-        .filter(|(_, version)| *version == version_number)
-        .map(|(name, _)| *name)
-        .collect();
-    let mut result = String::new();
-    for (i, version) in versions.iter().enumerate() {
-        if i > 0 {
-            result.push_str(if i + 1 == versions.len() { " or " } else { ", " });
-        }
-        result.push_str(version);
-    }
-    result
-}
-
-/// The storage version number of a release name (`GetStorageVersion`).
-pub fn storage_version(version_name: &str) -> Option<u64> {
-    STORAGE_VERSION_INFO
-        .iter()
-        .find(|(name, _)| *name == version_name)
-        .map(|&(_, version)| version)
-}
-
-/// The serialization version of a release name (`GetSerializationVersion`).
-pub fn serialization_version(version_name: &str) -> Option<u64> {
-    SERIALIZATION_VERSION_INFO
-        .iter()
-        .find(|(name, _)| *name == version_name)
-        .map(|&(_, version)| version)
-}
-
-/// The oldest release using `serialization_version`, with a `+` suffix if asked
-/// (`GetStorageVersionName`).
-pub fn storage_version_name(serialization_version: u64, add_suffix: bool) -> String {
-    if serialization_version < 4 {
-        return "v1.0.0+".to_owned();
-    }
-    let Some((name, _)) = SERIALIZATION_VERSION_INFO
-        .iter()
-        .find(|(name, version)| *name != "latest" && *version == serialization_version)
-    else {
-        return "--UNKNOWN--".to_owned();
-    };
-    if add_suffix {
-        format!("{name}+")
-    } else {
-        (*name).to_owned()
-    }
-}
-
-/// The error for a file whose version cannot be read (`ShowUnsupportedStorageVersionError`).
+/// The error for a file whose storage version cannot be read (`ShowUnsupportedStorageVersionError`).
 pub fn unsupported_version_error(version_number: u64) -> Error {
-    let versions = duckdb_versions(version_number);
+    let versions = duckdb_versions(StorageVersion::from_raw(version_number));
     let version_text = if !versions.is_empty() {
         format!("DuckDB version {versions}")
     } else if version_number > VERSION_NUMBER_UPPER {
@@ -227,11 +65,11 @@ pub fn unsupported_version_error(version_number: u64) -> Error {
     Error::new(
         ErrorKind::Io,
         format!(
-            "Trying to read a database file with version number {version_number}, but we can only read versions \
-             between {VERSION_NUMBER_LOWER} and {VERSION_NUMBER_UPPER}.\nThe database file was created with \
-             {version_text}.\n\nNewer DuckDB version might introduce backward incompatible changes (possibly guarded \
-             by compatibility settings).\nSee the storage page for migration strategy and more information: \
-             https://duckdb.org/internals/storage"
+            "Trying to read a database file with storage version number {version_number}, but we can only read \
+             storage versions between {VERSION_NUMBER_LOWER} and {VERSION_NUMBER_UPPER}.\nThe database file was \
+             created with {version_text}.\n\nNewer DuckDB version might introduce backward incompatible changes \
+             (possibly guarded by compatibility settings).\nSee the storage page for migration strategy and more \
+             information: https://duckdb.org/internals/storage"
         ),
     )
 }
@@ -322,10 +160,16 @@ impl MainHeader {
         self.encryption_metadata[3]
     }
 
-    /// `MainHeader::Write`: the bytes after the block header.
+    /// `MainHeader::Write`: the bytes after the block header. From v2.0.0 on the version
+    /// number is deprecated and written as 999.
     pub fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(MAGIC_BYTES);
-        out.extend_from_slice(&self.version_number.to_le_bytes());
+        let version_number = if StorageVersion::from_raw(self.version_number) >= StorageVersion::V2_0_0 {
+            DEPRECATED_VERSION_NUMBER
+        } else {
+            self.version_number
+        };
+        out.extend_from_slice(&version_number.to_le_bytes());
         for flag in self.flags {
             out.extend_from_slice(&flag.to_le_bytes());
         }
@@ -348,6 +192,7 @@ impl MainHeader {
             ));
         }
         let version_number = reader.read_u64()?;
+        // A deprecated version number: the database header holds the version.
         if version_number != DEPRECATED_VERSION_NUMBER
             && !(VERSION_NUMBER_LOWER..=VERSION_NUMBER_UPPER).contains(&version_number)
         {
@@ -384,12 +229,23 @@ pub struct DatabaseHeader {
     pub block_count: u64,
     pub block_alloc_size: u64,
     pub vector_size: u64,
-    pub serialization_compatibility: u64,
+    /// The storage version the file is written for (`storage_compatibility`).
+    pub storage_compatibility: StorageVersion,
 }
 
 impl DatabaseHeader {
-    /// `DatabaseHeader::Write`.
+    /// `DatabaseHeader::Write`: before v2.0.0 the version is recorded as its
+    /// serialization version, from v2.0.0 on as the storage version itself.
     pub fn write(&self, out: &mut Vec<u8>) {
+        let version = if self.storage_compatibility < StorageVersion::V2_0_0 {
+            self.storage_compatibility
+                .version_string()
+                .map_or(roastedduck_serde::SERIALIZATION_VERSION_INVALID, |name| {
+                    roastedduck_serde::serialization_version_deprecated(name)
+                })
+        } else {
+            self.storage_compatibility.raw()
+        };
         for value in [
             self.iteration,
             self.meta_block,
@@ -397,7 +253,7 @@ impl DatabaseHeader {
             self.block_count,
             self.block_alloc_size,
             self.vector_size,
-            self.serialization_compatibility,
+            version,
         ] {
             out.extend_from_slice(&value.to_le_bytes());
         }
@@ -427,11 +283,9 @@ impl DatabaseHeader {
                 ),
             ));
         }
-        let serialization_compatibility = if main_header.version_number == 64 {
-            1
-        } else {
-            reader.read_u64()?
-        };
+        let read_version = reader.read_u64()?;
+        let storage_compatibility =
+            storage_version_in_database_header(main_header.version_number, read_version)?;
         Ok(Self {
             iteration,
             meta_block,
@@ -439,9 +293,39 @@ impl DatabaseHeader {
             block_count,
             block_alloc_size,
             vector_size,
-            serialization_compatibility,
+            storage_compatibility,
         })
     }
+}
+
+/// The storage version a database header records (`SetStorageVersionInDatabaseHeader`):
+/// from v2.0.0 on the storage version itself; before, the serialization version, or 0
+/// (or, by mistake in some old releases, 64) in files of version 64.
+fn storage_version_in_database_header(main_version: u64, read_version: u64) -> Result<StorageVersion> {
+    if main_version == DEPRECATED_VERSION_NUMBER || read_version >= StorageVersion::V2_0_0.raw() {
+        if read_version == StorageVersion::V2_0_0.raw() {
+            return Ok(StorageVersion::V2_0_0);
+        }
+        if read_version > VERSION_NUMBER_UPPER {
+            return Err(unsupported_version_error(read_version));
+        }
+        return Err(Error::invalid_input(format!(
+            "Unsupported Storage Version '{read_version}' in the database header!"
+        )));
+    }
+    // The `SerializationVersionDeprecated` numbers of the releases that changed the format.
+    Ok(match read_version {
+        0 | 1 | 2 | 3 | 64 => StorageVersion::V0_10_2,
+        4 => StorageVersion::V1_2_0,
+        5 => StorageVersion::V1_3_0,
+        6 => StorageVersion::V1_4_0,
+        7 => StorageVersion::V1_5_0,
+        _ => {
+            return Err(Error::invalid_input(format!(
+                "Deprecated Serialization Version '{read_version}' is not found!"
+            )));
+        }
+    })
 }
 
 /// DuckDB's block checksum (`Checksum(uint8_t *, size_t)`): 64-bit words are mixed with a
@@ -496,19 +380,34 @@ mod tests {
 
     #[test]
     fn version_error_names_the_releases() {
-        assert_eq!(duckdb_versions(27), "v0.3.1");
-        assert_eq!(duckdb_versions(33), "v0.3.3, v0.3.4, v0.3.5 or v0.4.0");
+        assert_eq!(duckdb_versions(StorageVersion::from_raw(27)), "v0.3.1");
+        assert_eq!(
+            duckdb_versions(StorageVersion::from_raw(33)),
+            "v0.3.3, v0.3.4, v0.3.5 or v0.4.0"
+        );
         let message = unsupported_version_error(27).to_string();
         assert!(message.starts_with(
-            "IO Error: Trying to read a database file with version number 27, but we can only read versions between 64 and 68.\nThe database file was created with DuckDB version v0.3.1."
+            "IO Error: Trying to read a database file with storage version number 27, but we can only read storage versions between 64 and 69.\nThe database file was created with DuckDB version v0.3.1."
         ));
-        assert_eq!(storage_version_name(7, true), "v1.5.0+");
-        assert_eq!(storage_version_name(2, false), "v1.0.0+");
+        assert!(
+            unsupported_version_error(70)
+                .to_string()
+                .contains("created with a newer version of DuckDB.")
+        );
     }
 
-    /// The checksums of the headers of an empty database written by DuckDB 1.5.6.
+    /// The checksums of the headers of an empty database: the main header as DuckDB 1.5.6
+    /// wrote it with version 64, the database header as DuckDB 2.0.1 writes it (into a
+    /// cleared buffer, with storage version 69).
     #[test]
     fn checksums_match_duckdb() {
+        let mut main = MainHeader::new(64);
+        main.library_git_desc = version_bytes("v0.0.1");
+        main.library_git_hash = version_bytes("982c372");
+        let mut main_bytes = Vec::new();
+        main.write(&mut main_bytes);
+        main_bytes.resize(FILE_HEADER_SIZE - DEFAULT_BLOCK_HEADER_SIZE, 0);
+        assert_eq!(checksum(&main_bytes), 0x9254_a4fa_3371_55c4);
         let header = DatabaseHeader {
             iteration: 0,
             meta_block: INVALID_BLOCK_INDEX,
@@ -516,40 +415,90 @@ mod tests {
             block_count: 0,
             block_alloc_size: DEFAULT_BLOCK_ALLOC_SIZE as u64,
             vector_size: STANDARD_VECTOR_SIZE,
-            serialization_compatibility: 1,
+            storage_compatibility: StorageVersion::V2_0_0,
         };
-        let mut main = MainHeader::new(64);
-        main.library_git_desc = version_bytes("v0.0.1");
-        let mut main_bytes = Vec::new();
-        main.write(&mut main_bytes);
-        main_bytes.resize(FILE_HEADER_SIZE - DEFAULT_BLOCK_HEADER_SIZE, 0);
-        assert_eq!(checksum(&main_bytes), 0x9254_a4fa_3371_55c4);
-        // A new file's database headers are written over the main header's buffer.
         let mut header_bytes = Vec::new();
         header.write(&mut header_bytes);
-        let mut bytes = main_bytes.clone();
-        bytes[..header_bytes.len()].copy_from_slice(&header_bytes);
-        assert_eq!(checksum(&bytes), 0x83b0_928e_603b_ba67);
+        header_bytes.resize(FILE_HEADER_SIZE - DEFAULT_BLOCK_HEADER_SIZE, 0);
+        assert_eq!(checksum(&header_bytes), 0x4d44_5b1c_7878_37d8);
         assert_eq!(checksum_remainder(&[1, 2, 3]), checksum(&[1, 2, 3]) ^ 0x1505);
     }
 
     #[test]
     fn database_headers_round_trip() {
+        // From v2.0.0 on the main header version is deprecated.
         let main = MainHeader::new(VERSION_NUMBER);
         let mut bytes = Vec::new();
         main.write(&mut bytes);
-        assert_eq!(MainHeader::read(&bytes).unwrap(), main);
-        let header = DatabaseHeader {
-            iteration: 3,
-            meta_block: 7,
-            free_list: INVALID_BLOCK_INDEX,
-            block_count: 9,
-            block_alloc_size: DEFAULT_BLOCK_ALLOC_SIZE as u64,
-            vector_size: STANDARD_VECTOR_SIZE,
-            serialization_compatibility: 1,
-        };
-        let mut bytes = Vec::new();
-        header.write(&mut bytes);
-        assert_eq!(DatabaseHeader::read(&main, &bytes).unwrap(), header);
+        let read = MainHeader::read(&bytes).unwrap();
+        assert_eq!(read.version_number, DEPRECATED_VERSION_NUMBER);
+        for (version, written) in [
+            (StorageVersion::V2_0_0, 69),
+            (StorageVersion::V1_5_0, 7),
+            (StorageVersion::V1_4_0, 6),
+            (StorageVersion::V1_2_0, 4),
+            (StorageVersion::V0_10_2, 1),
+        ] {
+            let header = DatabaseHeader {
+                iteration: 3,
+                meta_block: 7,
+                free_list: INVALID_BLOCK_INDEX,
+                block_count: 9,
+                block_alloc_size: DEFAULT_BLOCK_ALLOC_SIZE as u64,
+                vector_size: STANDARD_VECTOR_SIZE,
+                storage_compatibility: version,
+            };
+            let mut bytes = Vec::new();
+            header.write(&mut bytes);
+            assert_eq!(bytes[48..56], u64::to_le_bytes(written));
+            let main = if version >= StorageVersion::V2_0_0 {
+                &read
+            } else {
+                &main
+            };
+            assert_eq!(DatabaseHeader::read(main, &bytes).unwrap(), header);
+        }
+    }
+
+    #[test]
+    fn database_header_versions_follow_storage_info() {
+        assert_eq!(
+            storage_version_in_database_header(64, 0).unwrap(),
+            StorageVersion::V0_10_2
+        );
+        assert_eq!(
+            storage_version_in_database_header(65, 64).unwrap(),
+            StorageVersion::V0_10_2
+        );
+        assert_eq!(
+            storage_version_in_database_header(65, 3).unwrap(),
+            StorageVersion::V0_10_2
+        );
+        assert_eq!(
+            storage_version_in_database_header(68, 7).unwrap(),
+            StorageVersion::V1_5_0
+        );
+        assert_eq!(
+            storage_version_in_database_header(999, 69).unwrap(),
+            StorageVersion::V2_0_0
+        );
+        assert_eq!(
+            storage_version_in_database_header(68, 8)
+                .unwrap_err()
+                .raw_message(),
+            "Deprecated Serialization Version '8' is not found!"
+        );
+        assert_eq!(
+            storage_version_in_database_header(999, 7)
+                .unwrap_err()
+                .raw_message(),
+            "Unsupported Storage Version '7' in the database header!"
+        );
+        assert!(
+            storage_version_in_database_header(999, 70)
+                .unwrap_err()
+                .raw_message()
+                .starts_with("Trying to read a database file with storage version number 70")
+        );
     }
 }

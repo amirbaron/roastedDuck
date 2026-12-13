@@ -7,11 +7,12 @@ use super::{Payload, Value};
 use crate::{GeometryStorageType, Interval, LogicalType, LogicalTypeId, PhysicalType};
 
 /// From this version on, children of nested values omit their (implied) types.
-const IMPLIED_CHILD_TYPES_VERSION: u64 = 4;
+const IMPLIED_CHILD_TYPES_VERSION: roastedduck_serde::StorageVersion =
+    roastedduck_serde::StorageVersion::V1_2_0;
 
 /// From this version on, GEOMETRY values are stored as WKB instead of the spatial
 /// extension's format.
-const WKB_GEOMETRY_VERSION: u64 = 7;
+const WKB_GEOMETRY_VERSION: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_5_0;
 
 /// The type the `index`-th child of a nested value must have.
 fn child_type(parent: &LogicalType, index: usize) -> Result<&LogicalType> {
@@ -251,7 +252,7 @@ mod tests {
         assert_eq!(read, value);
 
         let latest = SerializationOptions {
-            compatibility: roastedduck_serde::SerializationCompatibility::latest(),
+            compatibility: roastedduck_serde::StorageCompatibility::latest(),
             ..options
         };
         let bytes = BinarySerializer::serialize(&value, latest).unwrap();

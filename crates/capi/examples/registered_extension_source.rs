@@ -138,7 +138,7 @@ fn main() -> Result<()> {
             result?;
             let platform = roastedduck::external_extensions::platform();
             let installed = directory
-                .join("v1.5.6")
+                .join(roastedduck::Database::library_version())
                 .join(platform)
                 .join("c_only_probe.duckdb_extension");
             assert_eq!(read(installed)?, source.raw.as_ref());

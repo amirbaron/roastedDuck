@@ -6,6 +6,7 @@
 //! (row -> dictionary index, index 0 = NULL), the index buffer (`u32` cumulative dictionary
 //! sizes per index) and the dictionary, whose strings grow backwards from `dict_end`.
 
+use roastedduck_serde::StorageVersion;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -644,7 +645,7 @@ impl Compressor for DictionaryCompressor {
 /// `DictionaryCompressionFun::GetFunction(type).init_analyze`: only before `DICT_FSST`
 /// (storage version 5).
 pub(crate) fn init_analyze(ty: &LogicalType, info: &CompressionInfo) -> Option<Box<dyn Analyzer>> {
-    if info.storage_version >= 5 {
+    if info.storage_version >= StorageVersion::V1_3_0 {
         return None;
     }
     Some(Box::new(DictionaryAnalyzer {

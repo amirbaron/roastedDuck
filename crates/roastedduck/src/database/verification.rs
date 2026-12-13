@@ -9,7 +9,7 @@ use roastedduck_ast::{
 use roastedduck_common::{ByteString, byte_format, byte_write};
 use roastedduck_function::cast::values_are_equal;
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
-use roastedduck_serde::{SerializationCompatibility, SerializationOptions};
+use roastedduck_serde::{SerializationOptions, StorageCompatibility};
 use roastedduck_types::Vector;
 
 use super::{CastFunctionSet, Connection, Error, ErrorKind, MaterializedResult, Result, SqlStatement, Value};
@@ -34,7 +34,7 @@ impl Connection {
         let serialized = BinarySerializer::serialize(
             select,
             SerializationOptions {
-                compatibility: SerializationCompatibility::latest(),
+                compatibility: StorageCompatibility::latest(),
                 ..SerializationOptions::default()
             },
         )?;

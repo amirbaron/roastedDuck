@@ -8,6 +8,7 @@
 //! size and dictionary, the vectors, and one `u32` vector offset per vector growing
 //! downwards.
 
+use roastedduck_serde::StorageVersion;
 use std::marker::PhantomData;
 
 use std::collections::HashMap;
@@ -525,7 +526,8 @@ impl<T: RdFloat> AlpRdCompressor<T> {
         let right_size = required_size(n, dictionary.right_bit_width);
         let compressed_size = left_size + right_size + exceptions.len() * 4 + 2;
         let uncompressed_size = 2 + (T::BITS as usize / 8) * n;
-        let should_compress = compressed_size < uncompressed_size || self.info.storage_version < 7;
+        let should_compress =
+            compressed_size < uncompressed_size || self.info.storage_version < StorageVersion::V1_5_0;
         let vector_size = if should_compress {
             compressed_size
         } else {

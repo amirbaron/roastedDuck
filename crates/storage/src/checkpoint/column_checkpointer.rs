@@ -67,6 +67,8 @@ impl SegmentSink<'_> {
         if segment.count == 0 {
             return Ok(());
         }
+        let byte_size = u32::try_from(segment.data.len())
+            .map_err(|_| Error::internal("segment size exceeds the range of a uint32"))?;
         let (block_pointer, compression) = if segment.stats.is_constant() {
             (BlockPointer::invalid(), CompressionType::Constant)
         } else if segment.data.is_empty() {
@@ -81,6 +83,7 @@ impl SegmentSink<'_> {
             compression,
             statistics: segment.stats,
             overflow_blocks: segment.overflow_blocks,
+            byte_size: Some(byte_size),
         });
         *self.next_row += segment.count;
         Ok(())
@@ -99,7 +102,7 @@ pub(crate) struct CheckpointContext<'a> {
     /// `schema.table` of the column, for the log.
     pub table_name: &'a [u8],
     /// The storage version written: GEOMETRY uses the legacy format before v1.5.0.
-    pub storage_version: u64,
+    pub storage_version: roastedduck_serde::StorageVersion,
     /// `geometry_minimum_shredding_size`.
     pub geometry_minimum_shredding_size: i64,
 }
@@ -275,7 +278,7 @@ fn checkpoint_variant(
 }
 
 /// The storage version that added GEOMETRY to the core (`Geometry::VERSION_ADDED`).
-const GEOMETRY_VERSION_ADDED: u64 = 7;
+const GEOMETRY_VERSION_ADDED: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_5_0;
 
 /// The geometry statistics of a WKB GEOMETRY column: its segments' (the `old_stats`
 /// `GeoColumnData::Checkpoint` decides the shredding by).

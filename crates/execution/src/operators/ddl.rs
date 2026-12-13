@@ -19,7 +19,7 @@ use roastedduck_planner::{ClientContext, Expression, ExpressionKind};
 use roastedduck_storage::TableFilter;
 use roastedduck_storage::index::IndexConstraintType;
 use roastedduck_storage::index::art::{Art, IndexKeyExecutor, IndexKeyExpressions, IndexScanPredicate};
-use roastedduck_storage::storage_info::storage_version_name;
+use roastedduck_storage::storage_info::StorageVersion;
 use roastedduck_storage::{ColumnDefinition, DataTable, TableIoManager, Transaction};
 use roastedduck_types::compare::CompareOp;
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId};
@@ -246,12 +246,21 @@ fn visit_types(ty: &LogicalType, visit: &mut dyn FnMut(&LogicalType) -> Result<(
 }
 
 /// The storage version that added VARIANT to the core (`Variant::VERSION_ADDED`).
-const VARIANT_VERSION_ADDED: u64 = 7;
+const VARIANT_VERSION_ADDED: StorageVersion = StorageVersion::V1_5_0;
 
-/// `CheckTypeIsSupported` (`DuckTableEntry`): a table cannot hold TYPE values, nor
-/// VARIANT values in a database file written with a storage version before v1.5.0
-/// (in-memory databases use the latest version).
+/// `CheckTypeIsSupported` (`DuckTableEntry`): a table cannot hold TYPE values, nor, in a
+/// database file written with a storage version before v1.5.0, VARIANT values or, before
+/// v2.0.0, empty STRUCTs (in-memory databases use the latest version).
 pub(crate) fn check_type_is_supported(ty: &LogicalType, catalog: &Catalog) -> Result<()> {
+    let unsupported = |what: &str, required: StorageVersion, current: StorageVersion| {
+        Error::invalid_input(roastedduck_common::byte_format!(
+            "{what} columns are not supported in storage versions prior to {} (database \"{}\" is using storage \
+             version {})",
+            required.name(false),
+            catalog.name(),
+            current.name(false)
+        ))
+    };
     visit_types(ty, &mut |ty| {
         match ty.id() {
             LogicalTypeId::Type => {
@@ -259,17 +268,19 @@ pub(crate) fn check_type_is_supported(ty: &LogicalType, catalog: &Catalog) -> Re
                     "A table cannot be created with a 'TYPE' column",
                 ));
             }
+            LogicalTypeId::Struct => {
+                if let Some(version) = catalog.storage_version()
+                    && version < StorageVersion::V2_0_0
+                    && ty.struct_children().is_some_and(<[_]>::is_empty)
+                {
+                    return Err(unsupported("Empty STRUCT", StorageVersion::V2_0_0, version));
+                }
+            }
             LogicalTypeId::Variant => {
                 if let Some(version) = catalog.storage_version()
                     && version < VARIANT_VERSION_ADDED
                 {
-                    return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                        "VARIANT columns are not supported in storage versions prior to {} (database \"{}\" \
-                         is using storage version {})",
-                        storage_version_name(VARIANT_VERSION_ADDED, false),
-                        catalog.name(),
-                        storage_version_name(version, false)
-                    )));
+                    return Err(unsupported("VARIANT", VARIANT_VERSION_ADDED, version));
                 }
             }
             _ => {}

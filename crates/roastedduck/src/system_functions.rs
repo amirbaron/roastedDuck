@@ -596,6 +596,7 @@ fn sequence_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 max_value: data.max_value,
                 start_value: data.counter,
                 cycle: data.cycle,
+                last_value: None,
             });
             rows.push(vec![
                 text(&*catalog.name())?,

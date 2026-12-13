@@ -7,6 +7,7 @@
 //! is continued ends with the id of the next page. The extra pages are the segment state
 //! (`overflow_blocks`).
 
+use roastedduck_serde::StorageVersion;
 use std::sync::Arc;
 
 use roastedduck_buffer::{BlockId, INVALID_BLOCK};
@@ -609,7 +610,7 @@ impl Compressor for ZstdCompressor {
 
 /// `ZSTDFun::GetFunction(type).init_analyze`: from storage version 4.
 pub(crate) fn init_analyze(ty: &LogicalType, info: &CompressionInfo) -> Option<Box<dyn Analyzer>> {
-    if info.storage_version < 4 {
+    if info.storage_version < StorageVersion::V1_2_0 {
         return None;
     }
     Some(Box::new(ZstdAnalyzer {

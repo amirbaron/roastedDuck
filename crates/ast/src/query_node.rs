@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// The serialization version that writes all children of a set operation in one list.
-const CHILD_LIST_VERSION: u64 = 7;
+const CHILD_LIST_VERSION: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_5_0;
 
 /// `UNION`, `EXCEPT`, `INTERSECT` (and `UNION BY NAME`) over two or more queries
 /// (DuckDB's `SetOperationNode`).

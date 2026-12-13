@@ -906,7 +906,7 @@ pub const CLASSES: &[ClassConfig] = &[
             FieldConfig {
                 member: "materialized",
                 serialize_with: Some(
-                    "if serializer.should_serialize(7) { self.materialized } \
+                    "if serializer.should_serialize(roastedduck_serde::StorageVersion::V1_5_0) { self.materialized } \
                      else { crate::CteMaterialize::CteMaterializeDefault }",
                 ),
                 ..FieldConfig::DEFAULT
@@ -1017,6 +1017,9 @@ pub const CLASSES: &[ClassConfig] = &[
     // create_info.json
     ClassConfig {
         class: "CreateInfo",
+        // Hand-written (`crates/ast/src/create_info.rs`): its v2.0.0 form names the entry
+        // with a `qualified_name`, which the 1.5.6 specs do not describe.
+        custom: true,
         fields: &[byte_string("catalog"), byte_string("schema"), byte_string("sql")],
         strip_suffix: Some("_ENTRY"),
         extra_variants: &[ExtraVariant {
@@ -1069,18 +1072,22 @@ pub const CLASSES: &[ClassConfig] = &[
             byte_string("index_type_name"),
             typed_field(
                 "options",
-                "roastedduck_common::CaseInsensitiveMap<Value,roastedduck_common::ByteString>",
+                "roastedduck_common::CaseInsensitiveMap<roastedduck_types::Value,roastedduck_common::ByteString>",
             ),
         ],
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
         class: "CreateSequenceInfo",
+        // Hand-written (`crates/ast/src/create_info.rs`): the v2.0.0 `last_value`.
+        custom: true,
         fields: &[byte_string("name")],
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
         class: "LogicalDependency",
+        // Hand-written (`crates/ast/src/dependency.rs`): the v2.0.0 `flags`.
+        custom: true,
         fields: &[byte_string("catalog")],
         ..ClassConfig::DEFAULT
     },
@@ -1215,6 +1222,9 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "AlterInfo",
+        // Hand-written (`crates/ast/src/alter_info.rs`): its v2.0.0 form adds the entry's
+        // `qualified_name`, which the 1.5.6 specs do not describe.
+        custom: true,
         fields: &[byte_string("catalog"), byte_string("schema"), byte_string("name")],
         ..ClassConfig::DEFAULT
     },
@@ -1324,6 +1334,8 @@ pub const CLASSES: &[ClassConfig] = &[
     // dependency.json
     ClassConfig {
         class: "CatalogEntryInfo",
+        // Hand-written (`crates/ast/src/dependency.rs`): the v2.0.0 `schema_path`.
+        custom: true,
         fields: &[
             rename("type", "catalog_type"),
             byte_string("schema"),

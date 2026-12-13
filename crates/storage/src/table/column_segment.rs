@@ -221,6 +221,9 @@ pub struct ColumnSegment {
     /// (`UncompressedStringSegmentState::on_disk_blocks`): on disk, or the in-memory
     /// blocks of the segment of an in-memory database.
     overflow_blocks: Vec<BlockId>,
+    /// The size of the segment's data as last written (`data_size_in_bytes`, stored as the
+    /// `byte_size` of its `DataPointer` since v2.0.0).
+    byte_size: Option<u32>,
 }
 
 /// The block of a segment, its id (`INVALID_BLOCK` for transient segments), and the
@@ -295,6 +298,7 @@ impl ColumnSegment {
                     buffer_manager: buffer_manager.clone(),
                     block_manager: Some(Arc::clone(block_manager)),
                     overflow_blocks,
+                    byte_size: None,
                 })
             }
         }
@@ -336,6 +340,7 @@ impl ColumnSegment {
             buffer_manager: buffer_manager.clone(),
             block_manager: Some(Arc::clone(block_manager)),
             overflow_blocks,
+            byte_size: None,
         })
     }
 
@@ -382,6 +387,7 @@ impl ColumnSegment {
             buffer_manager: buffer_manager.clone(),
             block_manager: None,
             overflow_blocks,
+            byte_size: None,
         })
     }
 
@@ -393,6 +399,19 @@ impl ColumnSegment {
     /// The overflow string blocks of a persistent string segment.
     pub fn overflow_blocks(&self) -> &[BlockId] {
         &self.overflow_blocks
+    }
+
+    /// The size of the segment's data as last written (`GetByteSize`), if known.
+    pub fn byte_size(&self) -> Option<u32> {
+        self.byte_size
+    }
+
+    /// Records the size of the segment's data (the `byte_size` of the `DataPointer` it is
+    /// read from; `CreatePersistentSegment`).
+    #[must_use]
+    pub fn with_byte_size(mut self, byte_size: Option<u32>) -> Self {
+        self.byte_size = byte_size;
+        self
     }
     /// An empty uncompressed segment of `segment_size` bytes in fresh memory
     /// (`ColumnSegment::CreateTransientSegment`).
@@ -423,6 +442,7 @@ impl ColumnSegment {
             buffer_manager: buffer_manager.clone(),
             block_manager: None,
             overflow_blocks: Vec::new(),
+            byte_size: None,
         };
         uncompressed::init_segment(&segment)?;
         Ok(segment)
@@ -455,6 +475,7 @@ impl ColumnSegment {
             buffer_manager: buffer_manager.clone(),
             block_manager: None,
             overflow_blocks: Vec::new(),
+            byte_size: None,
         }
     }
 
