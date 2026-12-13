@@ -238,6 +238,21 @@ impl ParseResult {
         }
     }
 
+    /// The keyword of a keyword result, or of a rule that matched a keyword (2.0 grammars
+    /// spell many keyword alternatives as rules of their own, `RowsFraming <- 'ROWS'`):
+    /// the first keyword the result holds.
+    pub fn keyword_text(&self) -> Result<&str> {
+        match &self.kind {
+            ParseResultKind::Keyword(keyword) => Ok(keyword),
+            ParseResultKind::Choice { result, .. } => result.keyword_text(),
+            ParseResultKind::List(children) => children
+                .iter()
+                .find_map(|child| child.keyword_text().ok())
+                .ok_or_else(|| self.cast_error(ParseResultType::Keyword)),
+            _ => Err(self.cast_error(ParseResultType::Keyword)),
+        }
+    }
+
     /// `Cast<OperatorParseResult>().operator_token`.
     pub fn operator(&self) -> Result<&str> {
         match &self.kind {

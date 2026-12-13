@@ -257,7 +257,9 @@ impl PegTransformer {
         let column_elements = parse_result.list()?.child(0)?.list_elements()?;
         let mut result = ColumnElements::default();
         for (col_idx, column_element) in column_elements.into_iter().enumerate() {
-            let column_element_child = column_element.list()?.choice(0)?;
+            // CreateTableColumnElement <- CreateTableColumnDefinition / CreateTableConstraint
+            let alternative = column_element.list()?.choice(0)?;
+            let column_element_child = alternative.list()?.child(0)?;
             match column_element_child.name {
                 "ColumnDefinition" => {
                     let column_result: ConstraintColumnDefinition = self.transform(column_element_child)?;
@@ -357,8 +359,7 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<ConstraintColumnDefinition> {
         let list = parse_result.list()?;
-        let dotted_identifier: Vec<String> = self.transform_child(list, 0)?;
-        let qualified_name = QualifiedName::from_parts(dotted_identifier)?;
+        let qualified_name = QualifiedName::from_parts(vec![list.identifier(0)?.to_owned()])?;
         let type_opt = list.optional(1)?;
         let generated_opt = list.optional(2)?;
         let mut ty = LogicalType::ANY;
@@ -746,7 +747,7 @@ impl PegTransformer {
 
     /// `TransformPreserveOrDelete`: only `PRESERVE` is supported.
     pub(super) fn transform_preserve_or_delete(&mut self, parse_result: &ParseResult) -> Result<bool> {
-        let preserve_or_delete = parse_result.list()?.choice(0)?.keyword()?;
+        let preserve_or_delete = parse_result.list()?.choice(0)?.keyword_text()?;
         if preserve_or_delete.eq_ignore_ascii_case("delete") {
             return Err(Error::not_implemented(
                 "Only ON COMMIT PRESERVE ROWS is supported",
@@ -757,7 +758,7 @@ impl PegTransformer {
 
     /// `TransformGeneratedColumnType`: only `VIRTUAL` is supported.
     pub(super) fn transform_generated_column_type(&mut self, parse_result: &ParseResult) -> Result<bool> {
-        let keyword = parse_result.list()?.choice(0)?.keyword()?;
+        let keyword = parse_result.list()?.choice(0)?.keyword_text()?;
         if keyword.eq_ignore_ascii_case("stored") {
             return Err(Error::invalid_input("Can not create a STORED generated column!"));
         }

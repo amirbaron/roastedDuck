@@ -49,6 +49,7 @@ mod expression;
 mod import;
 mod indirection;
 mod insert;
+mod names;
 mod literal;
 mod load;
 mod merge_into;

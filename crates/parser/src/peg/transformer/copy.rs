@@ -224,7 +224,7 @@ impl PegTransformer {
 
     /// `TransformFromOrTo`: true for `FROM`.
     pub(super) fn transform_from_or_to(&mut self, parse_result: &ParseResult) -> Result<bool> {
-        let keyword = parse_result.list()?.choice(0)?.keyword()?;
+        let keyword = parse_result.list()?.choice(0)?.keyword_text()?;
         Ok(keyword.eq_ignore_ascii_case("from"))
     }
 

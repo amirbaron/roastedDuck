@@ -118,6 +118,7 @@ transform_rules! {
         "TransactionStatement" => transform_transaction_statement,
         "UpdateStatement" => transform_update_statement,
         "VacuumStatement" => transform_vacuum_statement,
+        "ExplainSelectStatement" => transform_explain_select_statement,
     }
     AlterInfo [] {
         "AlterOptions" => transform_alter_options,
@@ -160,8 +161,6 @@ transform_rules! {
         "DecimalNumericType" => transform_decimal_numeric_type,
         "FloatType" => transform_float_type,
         "DecimalType" => transform_decimal_type,
-        "SimpleType" => transform_simple_type,
-        "CharacterType" => transform_character_type,
         "MapType" => transform_map_type,
         "RowType" => transform_row_type,
         "GeometryType" => transform_geometry_type,
@@ -275,6 +274,9 @@ transform_rules! {
         "PositionalFunctionArgument" => transform_positional_function_argument,
         "DotMethodOperator" => transform_dot_method_operator,
         "DotColumnOperator" => transform_dot_column_operator,
+        "CharacterSimpleType" => transform_character_simple_type,
+        "QualifiedSimpleType" => transform_qualified_simple_type,
+        "IntervalStringParameter" => transform_interval_string_parameter,
     }
     String [] {
         "DropOrSet" => transform_drop_or_set,
@@ -340,10 +342,11 @@ transform_rules! {
         "TypeNameKeyword" => transform_identifier_or_keyword,
         "SettingName" => transform_identifier_or_keyword,
         "ReservedSchemaQualification" => transform_schema_qualification,
+        "ColLabelIdentifier" => transform_single_name,
+        "StringLiteralIdentifier" => transform_single_name,
     }
     QualifiedName [] {
         "QualifiedSequenceName" => transform_qualified_sequence_name,
-        "QualifiedTypeName" => transform_qualified_type_name,
         "IdentifierOrStringLiteral" => transform_identifier_or_string_literal,
         "QualifiedSchemaName" => transform_qualified_schema_name,
         "QualifiedIndexName" => transform_qualified_index_name,
@@ -355,9 +358,13 @@ transform_rules! {
         "CatalogReservedSchemaIdentifier" => transform_catalog_reserved_schema_identifier,
         "SchemaReservedIdentifierOrStringLiteral" => transform_schema_reserved_identifier_or_string_literal,
         "TableNameIdentifierOrStringLiteral" => transform_table_name_identifier_or_string_literal,
-        "QualifiedTableFunction" => transform_qualified_table_function,
         "UseTarget" => transform_use_target,
         "UseTargetCatalogSchema" => transform_use_target_catalog_schema,
+        "TypeNameAsQualifiedName" => transform_type_name_as_qualified_name,
+        "SchemaReservedTypeName" => transform_schema_reserved_name,
+        "CatalogReservedSchemaTypeName" => transform_catalog_reserved_schema_name,
+        "CatalogReservedSchemaTableFunctionName" => transform_catalog_reserved_schema_name,
+        "TableFunctionNameAsQualifiedName" => transform_type_name_as_qualified_name,
     }
     Vec<GenericCopyOption> [] {
         "AttachOptions" => transform_attach_options,
@@ -479,7 +486,6 @@ transform_rules! {
     (String, ParsedExpression) [] {
         "RelOption" => transform_rel_option,
 
-        "UpdateSetElement" => transform_update_set_element,
     }
     (roastedduck_common::ByteString, ParsedExpression) [] {
         "ReplaceEntry" => transform_replace_entry,
@@ -730,10 +736,11 @@ transform_rules! {
         "BaseTableRef" => transform_base_table_ref,
         "ValuesRef" => transform_values_ref,
         "ParensTableRef" => transform_parens_table_ref,
-        "CTEBody" => transform_cte_body,
         "UpdateTarget" => transform_update_target,
         "BaseTableSet" => transform_base_table_set,
         "BaseTableAliasSet" => transform_base_table_alias_set,
+        "CTESelectBody" => transform_cte_select_body,
+        "CTEDMLBody" => transform_cte_dml_body,
     }
     (MergeActionCondition, MergeIntoAction) [] {
         "MergeMatch" => transform_merge_match,
@@ -757,9 +764,9 @@ transform_rules! {
         "UpdateMatchSetClause" => transform_update_match_set_clause,
     }
     UpdateSetInfo [] {
-        "UpdateSetClause" => transform_update_set_clause,
         "UpdateSetTuple" => transform_update_set_tuple,
-        "UpdateSetElementList" => transform_update_set_element_list,
+        "UpdateSetElement" => transform_update_set_element,
+        "UpdateSetClauseList" => transform_update_set_element_list,
     }
     MergeActionCondition [] {
         "BySourceOrTarget" => transform_by_source_or_target,

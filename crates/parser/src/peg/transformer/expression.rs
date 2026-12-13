@@ -489,17 +489,15 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<ParsedExpression> {
-        let elements = parse_result.list()?.child(0)?.parens_content()?.list_elements()?;
-        let mut children = elements
-            .into_iter()
-            .map(|element| self.transform(element))
-            .collect::<Result<Vec<ParsedExpression>>>()?;
-        if children.len() == 1
-            && let Some(child) = children.pop()
-        {
-            return Ok(child);
+        // Python-style tuples: (), (x,) and (a, b, ...) build an unnamed row; a single (x)
+        // without a trailing comma is a ParensExpression
+        let mut children = Vec::new();
+        if let Some(elements) = parse_result.list()?.child(0)?.parens_content()?.optional()? {
+            for element in elements.list_elements()? {
+                children.push(self.transform(element)?);
+            }
         }
-        Ok(qualified_function("", "main", "row", children))
+        Ok(build::function("row", children))
     }
 
     /// `TransformArrayParensSelect`: `ARRAY(subquery)` is
@@ -613,12 +611,14 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<ParsedExpression> {
-        let fields = parse_result.list()?.child(1)?.list_elements()?;
-        let children = fields
-            .into_iter()
-            .map(|field| self.transform(field))
-            .collect::<Result<Vec<ParsedExpression>>>()?;
-        Ok(qualified_function("", "main", "struct_pack", children))
+        // {} is an empty STRUCT, {'a': 1, ...} a named one, both through struct_pack
+        let mut children = Vec::new();
+        if let Some(fields) = parse_result.list()?.optional(1)? {
+            for field in fields.list_elements()? {
+                children.push(self.transform(field)?);
+            }
+        }
+        Ok(build::function("struct_pack", children))
     }
 
     /// `TransformStructField`: `name: value`, the value aliased by the name.
@@ -1178,12 +1178,12 @@ impl PegTransformer {
 
     /// `TransformAnyOp`.
     pub(super) fn transform_any_op(&mut self, parse_result: &ParseResult) -> Result<String> {
-        Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
+        Ok(parse_result.list()?.choice(0)?.keyword_text()?.to_owned())
     }
 
     /// `TransformStringOperator`.
     pub(super) fn transform_string_operator(&mut self, parse_result: &ParseResult) -> Result<String> {
-        Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
+        Ok(parse_result.list()?.choice(0)?.keyword_text()?.to_owned())
     }
 
     /// `TransformJsonOperator`.
@@ -1193,12 +1193,12 @@ impl PegTransformer {
 
     /// `TransformInetOperator`.
     pub(super) fn transform_inet_operator(&mut self, parse_result: &ParseResult) -> Result<String> {
-        Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
+        Ok(parse_result.list()?.choice(0)?.keyword_text()?.to_owned())
     }
 
     /// `TransformListOperator`.
     pub(super) fn transform_list_operator(&mut self, parse_result: &ParseResult) -> Result<String> {
-        Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
+        Ok(parse_result.list()?.choice(0)?.keyword_text()?.to_owned())
     }
 
     /// `TransformAnyAllOperator`: the comparison and whether it is `ANY` (or `ALL`).
@@ -1244,22 +1244,22 @@ impl PegTransformer {
 
     /// `TransformBitOperator`.
     pub(super) fn transform_bit_operator(&mut self, parse_result: &ParseResult) -> Result<String> {
-        Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
+        Ok(parse_result.list()?.choice(0)?.keyword_text()?.to_owned())
     }
 
     /// `TransformTerm`.
     pub(super) fn transform_term(&mut self, parse_result: &ParseResult) -> Result<String> {
-        Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
+        Ok(parse_result.list()?.choice(0)?.keyword_text()?.to_owned())
     }
 
     /// `TransformFactor`.
     pub(super) fn transform_factor(&mut self, parse_result: &ParseResult) -> Result<String> {
-        Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
+        Ok(parse_result.list()?.choice(0)?.keyword_text()?.to_owned())
     }
 
     /// `TransformExponentOperator`.
     pub(super) fn transform_exponent_operator(&mut self, parse_result: &ParseResult) -> Result<String> {
-        Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
+        Ok(parse_result.list()?.choice(0)?.keyword_text()?.to_owned())
     }
 
     /// `TransformPrefixOperator`.
@@ -1495,7 +1495,8 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let mut result = build::star_expression(String::new());
         if let Some(qualifiers) = list.optional(0)? {
-            let qualifiers = qualifiers.repeat()?;
+            // StarQualifierList <- ColIdDot+
+            let qualifiers = qualifiers.list()?.repeat(0)?;
             if qualifiers.len() > 1 {
                 return Err(Error::parser(
                     "Did not expect more than one column in front of a star expression",
@@ -1924,7 +1925,7 @@ impl PegTransformer {
 
     /// `TransformFraming`: `ROWS`, `RANGE` or `GROUPS`.
     pub(super) fn transform_framing(&mut self, parse_result: &ParseResult) -> Result<String> {
-        Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
+        Ok(parse_result.list()?.choice(0)?.keyword_text()?.to_owned())
     }
 
     /// `TransformWindowExcludeElement`.
@@ -2201,15 +2202,6 @@ impl PegTransformer {
         Ok(build::cast(ty, expr, try_cast))
     }
 
-    /// `TransformCastOrTryCast`: whether `TRY_CAST`.
-    pub(super) fn transform_cast_or_try_cast(&mut self, parse_result: &ParseResult) -> Result<bool> {
-        Ok(parse_result
-            .list()?
-            .choice(0)?
-            .keyword()?
-            .eq_ignore_ascii_case("try_cast"))
-    }
-
     /// `TransformCaseExpression`: `CASE [expr] WHEN ... THEN ... [ELSE ...] END`.
     pub(super) fn transform_case_expression(
         &mut self,
@@ -2255,12 +2247,7 @@ impl PegTransformer {
     /// `TransformTypeLiteral`: `type 'string'` is `CAST('string' AS type)`.
     pub(super) fn transform_type_literal(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
         let list = parse_result.list()?;
-        let name: String = self.transform_child(list, 0)?;
-        let ty = match roastedduck_types::builtin_type_id(&name) {
-            Some(id) => LogicalType::simple(id),
-            // A user type, which the binder resolves.
-            None => unbound_type(simple_type_expression(&name, Vec::new()))?,
-        };
+        let ty: LogicalType = self.transform_child(list, 0)?;
         let text = list.child(1)?.string_literal()?.0;
         Ok(build::cast(ty, build::varchar_constant(text), false))
     }

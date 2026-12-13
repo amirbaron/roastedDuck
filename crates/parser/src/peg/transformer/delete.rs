@@ -35,7 +35,7 @@ impl PegTransformer {
     pub(super) fn transform_target_opt_alias(&mut self, parse_result: &ParseResult) -> Result<BaseTable> {
         let list = parse_result.list()?;
         let mut table_ref: BaseTable = self.transform_child(list, 0)?;
-        if let Some(alias) = self.transform_optional(list, 2)? {
+        if let Some(alias) = self.transform_optional(list, 1)? {
             table_ref.0.alias = alias;
         }
         Ok(table_ref)

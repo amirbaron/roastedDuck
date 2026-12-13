@@ -153,7 +153,7 @@ impl PegTransformer {
         let def_arg_choice = parse_result.list()?.list(1)?.choice(0)?;
         match def_arg_choice.name {
             "ReservedKeyword" => {
-                let keyword = def_arg_choice.list()?.choice(0)?.keyword()?;
+                let keyword = def_arg_choice.list()?.choice(0)?.keyword_text()?;
                 Ok(ParsedExpression::constant(Value::varchar(keyword)))
             }
             "StringLiteral" => {

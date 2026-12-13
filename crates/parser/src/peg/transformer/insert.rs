@@ -47,10 +47,16 @@ impl PegTransformer {
         if let Some(columns) = self.transform_optional(list, 6)? {
             result.columns = columns;
         }
-        let insert_values: InsertValues = self.transform_child(list, 7)?;
+        let has_overriding_clause = list.has(7)?;
+        let insert_values: InsertValues = self.transform_child(list, 8)?;
         if !result.columns.is_empty() && insert_values.default_values {
             return Err(Error::parser(
                 "You can not provide both a column list and DEFAULT VALUES, please remove one of the two",
+            ));
+        }
+        if has_overriding_clause && insert_values.default_values {
+            return Err(Error::parser(
+                "OVERRIDING SYSTEM|USER VALUE can not be combined with DEFAULT VALUES, please remove one of the two",
             ));
         }
         if insert_values.default_values {
@@ -59,12 +65,12 @@ impl PegTransformer {
         if let Some(select_statement) = insert_values.select_statement {
             result.select_statement = Some(Box::new(select_statement));
         }
-        if let Some(on_conflict_clause) = list.optional(8)? {
+        if let Some(on_conflict_clause) = list.optional(9)? {
             if or_action.is_some() {
                 // OR REPLACE | OR IGNORE are shorthands for the ON CONFLICT clause.
                 return Err(Error::parser(
                     "You can not provide both OR REPLACE|IGNORE and an ON CONFLICT clause, please remove the first \
-                     if you want to have more granual control",
+                     if you want to have more granular control",
                 ));
             }
             let on_conflict_info: OnConflictInfo = self.transform(on_conflict_clause)?;
@@ -76,7 +82,7 @@ impl PegTransformer {
             result.on_conflict_info = Some(Box::new(on_conflict_info));
             result.table_ref = Some(Box::new(insert_target));
         }
-        if let Some(returning_list) = self.transform_optional(list, 9)? {
+        if let Some(returning_list) = self.transform_optional(list, 10)? {
             result.returning_list = returning_list;
         }
         Ok(SqlStatement::new(SqlStatementKind::Insert(Box::new(result))))
@@ -84,7 +90,7 @@ impl PegTransformer {
 
     /// `TransformOrAction`: `OR (REPLACE / IGNORE)`.
     pub(super) fn transform_or_action(&mut self, parse_result: &ParseResult) -> Result<OnConflictAction> {
-        let replace_or_ignore_keyword = parse_result.list()?.choice(1)?.keyword()?;
+        let replace_or_ignore_keyword = parse_result.list()?.choice(1)?.keyword_text()?;
         if replace_or_ignore_keyword.eq_ignore_ascii_case("replace") {
             Ok(OnConflictAction::Replace)
         } else if replace_or_ignore_keyword.eq_ignore_ascii_case("ignore") {
@@ -203,9 +209,9 @@ impl PegTransformer {
                 default_values: true,
                 select_statement: None,
             }),
-            "SelectStatementInternal" => Ok(InsertValues {
+            "SelectInsertValues" => Ok(InsertValues {
                 default_values: false,
-                select_statement: Some(self.transform(choice)?),
+                select_statement: Some(self.transform_child(choice.list()?, 0)?),
             }),
             _ => Err(Error::internal("Unexpected choice in InsertValues statement.")),
         }

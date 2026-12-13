@@ -111,11 +111,12 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<UpdateSetInfo> {
+        // UpdateSetClauseList <- List(UpdateSetClause), each an UpdateSetInfo
         let mut result = update_set_info();
-        for update_element in parse_result.list()?.child(0)?.list_elements()? {
-            let (column, expression): (String, ParsedExpression) = self.transform(update_element)?;
-            result.columns.push(column.into());
-            result.expressions.push(expression);
+        for clause in parse_result.list()?.child(0)?.list_elements()? {
+            let info: UpdateSetInfo = self.transform(clause)?;
+            result.columns.extend(info.columns);
+            result.expressions.extend(info.expressions);
         }
         Ok(result)
     }
@@ -124,11 +125,14 @@ impl PegTransformer {
     pub(super) fn transform_update_set_element(
         &mut self,
         parse_result: &ParseResult,
-    ) -> Result<(String, ParsedExpression)> {
+    ) -> Result<UpdateSetInfo> {
         let list = parse_result.list()?;
         let column_name: String = self.transform_child(list, 0)?;
         let expr: ParsedExpression = self.transform_child(list, 2)?;
-        Ok((column_name, expr))
+        let mut result = update_set_info();
+        result.columns.push(column_name.into());
+        result.expressions.push(expr);
+        Ok(result)
     }
 
     /// `TransformUpdateSetColumnTarget`: `ColumnName ('.' Identifier)*`; qualified

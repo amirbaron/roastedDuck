@@ -512,7 +512,7 @@ impl PegTransformer {
 
     /// `TransformDropOrSet`: the keyword.
     pub(super) fn transform_drop_or_set(&mut self, parse_result: &ParseResult) -> Result<String> {
-        Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
+        Ok(parse_result.list()?.choice(0)?.keyword_text()?.to_owned())
     }
 
     /// `TransformAddOrDropDefault`.

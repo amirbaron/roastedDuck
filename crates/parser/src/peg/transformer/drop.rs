@@ -196,7 +196,7 @@ impl PegTransformer {
 
     /// `TransformDropBehavior`: true for `CASCADE`.
     pub(super) fn transform_drop_behavior(&mut self, parse_result: &ParseResult) -> Result<bool> {
-        let keyword = parse_result.list()?.choice(0)?.keyword()?;
+        let keyword = parse_result.list()?.choice(0)?.keyword_text()?;
         Ok(keyword.eq_ignore_ascii_case("cascade"))
     }
 

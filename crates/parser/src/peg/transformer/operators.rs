@@ -64,7 +64,7 @@ fn tails(list: List<'_>, index: usize) -> Result<Vec<&ParseResult>> {
 
 /// The keyword of a choice of keywords (`Choice<Keyword>`).
 fn choice_keyword(parse_result: &ParseResult) -> Result<String> {
-    Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
+    Ok(parse_result.list()?.choice(0)?.keyword_text()?.to_owned())
 }
 
 /// How a `BETWEEN`/`IN`/`LIKE` predicate applies to its operand (DuckDB's
@@ -941,7 +941,7 @@ impl PegTransformer {
                 // AnyAllOperator <- AnyOperatorLiteral AnyOrAll
                 let any_all = list.list(0)?;
                 let name = any_all.child(0)?.identifier().or_else(|_| any_all.child(0)?.operator())?;
-                let is_any = any_all.choice(1)?.name == "SubqueryAny";
+                let is_any = any_all.list(1)?.choice(0)?.name == "SubqueryAny";
                 Ok(ParsedOperator {
                     name: name.to_owned(),
                     is_any_all: true,

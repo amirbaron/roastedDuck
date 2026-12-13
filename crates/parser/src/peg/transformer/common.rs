@@ -458,75 +458,26 @@ impl PegTransformer {
         Ok(result)
     }
 
-    /// `TransformSimpleType`: a (qualified) type name or a character type, with its
-    /// modifiers.
-    pub(super) fn transform_simple_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
-        let list = parse_result.list()?;
-        let children: Vec<ParsedExpression> = self.transform_optional(list, 1)?.unwrap_or_default();
-        let type_or_character = list.list(0)?.choice(0)?;
-        match type_or_character.name {
-            "QualifiedTypeName" => {
-                let mut name: QualifiedName = self.transform(type_or_character)?;
-                if name.schema.is_empty() {
-                    name.schema = std::mem::take(&mut name.catalog);
-                }
-                Ok(type_expression(&name.catalog, &name.schema, &name.name, children))
-            }
-            "CharacterType" => self.transform(type_or_character),
-            other => Err(Error::internal(format!(
-                "Unexpected rule {other} encountered in SimpleType"
-            ))),
-        }
-    }
-
-    /// `TransformQualifiedTypeName`: `[catalog.][schema.]name`.
-    pub(super) fn transform_qualified_type_name(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<QualifiedName> {
-        let list = parse_result.list()?;
-        let mut parts = Vec::new();
-        if let Some(qualifiers) = list.optional(0)? {
-            for qualifier in qualifiers.repeat()? {
-                parts.push(qualifier.list()?.identifier(0)?.to_owned());
-            }
-        }
-        if list.child(1)?.result_type() == ParseResultType::Identifier {
-            parts.push(list.identifier(1)?.to_owned());
-        } else {
-            // DuckDB reads the third child here.
-            parts.push(self.transform_child(list, 2)?);
-        }
-        QualifiedName::from_parts(parts)
-    }
-
-    /// `TransformCharacterType`: every character type is a VARCHAR.
-    pub(super) fn transform_character_type(
-        &mut self,
-        _parse_result: &ParseResult,
-    ) -> Result<ParsedExpression> {
-        Ok(simple_type_expression("VARCHAR", Vec::new()))
-    }
-
     /// `TransformMapType`: `MAP(key, value)`.
     pub(super) fn transform_map_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
-        let types = parse_result.list()?.child(1)?.parens_content()?.list_elements()?;
-        let [key, value] = types.as_slice() else {
-            return Err(Error::parser(
-                "Map type needs exactly two entries, key and value type.",
-            ));
-        };
-        let key_type: LogicalType = self.transform(key)?;
-        let value_type: LogicalType = self.transform(value)?;
-        Ok(simple_type_expression(
-            "MAP",
-            vec![type_expression_of(&key_type)?, type_expression_of(&value_type)?],
-        ))
+        // the binder checks the number of type parameters
+        let mut children = Vec::new();
+        if let Some(parens) = parse_result.list()?.optional(1)? {
+            for nested in parens.parens_content()?.list_elements()? {
+                let ty: LogicalType = self.transform(nested)?;
+                children.push(type_expression_of(&ty)?);
+            }
+        }
+        Ok(simple_type_expression("MAP", children))
     }
 
     /// `TransformRowType`: `STRUCT(name type, ...)` / `ROW(...)`.
     pub(super) fn transform_row_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
-        let fields: Vec<(String, LogicalType)> = self.transform_child(parse_result.list()?, 1)?;
+        // RowType <- RowOrStruct ColIdTypeList?
+        let fields: Vec<(String, LogicalType)> = match parse_result.list()?.optional(1)? {
+            Some(fields) => self.transform_col_id_type_list(fields)?,
+            None => Vec::new(),
+        };
         Ok(simple_type_expression("STRUCT", named_type_expressions(fields)?))
     }
 

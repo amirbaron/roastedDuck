@@ -529,15 +529,6 @@ impl PegTransformer {
         ))
     }
 
-    /// `TransformDistinctOrAll`: whether `DISTINCT`.
-    pub(super) fn transform_distinct_or_all(&mut self, parse_result: &ParseResult) -> Result<bool> {
-        Ok(parse_result
-            .list()?
-            .choice(0)?
-            .keyword()?
-            .eq_ignore_ascii_case("distinct"))
-    }
-
     /// `TransformSetopType`.
     pub(super) fn transform_setop_type(&mut self, parse_result: &ParseResult) -> Result<SetOperationType> {
         Self::transform_enum(parse_result.list()?.choice(0)?)
@@ -1266,12 +1257,20 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<TableRef> {
         let list = parse_result.list()?;
+        let lateral = list.has(0)?;
         let function: QualifiedName = self.transform_child(list, 1)?;
         let arguments: Vec<ParsedExpression> = self.transform_child(list, 2)?;
+        let sample: Option<SampleOptions> = self.transform_optional(list, 5)?;
+        if lateral && sample.is_some() {
+            return Err(Error::parser(
+                "TABLESAMPLE cannot be applied to a LATERAL table function",
+            ));
+        }
         let mut table_ref = table_function_ref(&function, arguments, list.has(3)?);
         if let Some(alias) = self.transform_optional(list, 4)? {
             apply_table_alias(&mut table_ref, alias);
         }
+        table_ref.sample = sample.map(Box::new);
         Ok(table_ref)
     }
 
@@ -1295,31 +1294,28 @@ impl PegTransformer {
         self.transform_child(parse_result.list()?, 0)
     }
 
-    /// `TransformQualifiedTableFunction`: `[catalog.][schema.]function`; a single
-    /// qualifier is the schema.
-    pub(super) fn transform_qualified_table_function(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<QualifiedName> {
-        let list = parse_result.list()?;
-        let mut result = QualifiedName {
-            catalog: self.transform_optional(list, 0)?.unwrap_or_default(),
-            schema: self.transform_optional(list, 1)?.unwrap_or_default(),
-            name: list.identifier(2)?.to_owned().into(),
-        };
-        if !result.catalog.is_empty() && result.schema.is_empty() {
-            result.schema = std::mem::take(&mut result.catalog);
-        }
-        Ok(result)
-    }
-
     /// `TransformTableSubquery`: `[LATERAL] (subquery) [alias]`.
     pub(super) fn transform_table_subquery(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
         let list = parse_result.list()?;
-        let mut subquery: TableRef = self.transform_child(list, 1)?;
-        if let Some(alias) = self.transform_optional(list, 2)? {
+        let alias_colon: Option<String> = self.transform_optional(list, 0)?;
+        let lateral = list.has(1)?;
+        let mut subquery: TableRef = self.transform_child(list, 2)?;
+        if alias_colon.is_some() && list.has(3)? {
+            return Err(Error::parser(byte_format!(
+                "Table reference {subquery} cannot have two aliases"
+            )));
+        }
+        let sample: Option<SampleOptions> = self.transform_optional(list, 4)?;
+        if lateral && sample.is_some() {
+            return Err(Error::parser("TABLESAMPLE cannot be applied to a LATERAL subquery"));
+        }
+        if let Some(alias) = alias_colon {
+            subquery.alias = alias.into();
+        }
+        if let Some(alias) = self.transform_optional(list, 3)? {
             apply_table_alias(&mut subquery, alias);
         }
+        subquery.sample = sample.map(Box::new);
         Ok(subquery)
     }
 
@@ -1401,7 +1397,7 @@ impl PegTransformer {
 
     /// `TransformAtUnit`: `TIMESTAMP` / `VERSION`.
     pub(super) fn transform_at_unit(&mut self, parse_result: &ParseResult) -> Result<String> {
-        Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
+        Ok(parse_result.list()?.choice(0)?.keyword_text()?.to_owned())
     }
 
     /// `TransformValuesRef`: `VALUES ... [alias]` as a table.
@@ -1711,7 +1707,7 @@ impl PegTransformer {
 
     /// `TransformCubeOrRollup`: `CUBE` / `ROLLUP`.
     pub(super) fn transform_cube_or_rollup(&mut self, parse_result: &ParseResult) -> Result<String> {
-        Ok(parse_result.list()?.choice(0)?.keyword()?.to_owned())
+        Ok(parse_result.list()?.choice(0)?.keyword_text()?.to_owned())
     }
 
     /// `TransformGroupByList`: the GROUP BY items; their grouping sets multiply.
@@ -1843,18 +1839,32 @@ impl PegTransformer {
     }
 
     /// `TransformCTEBody`: `(SELECT ...)`; other statements are not allowed.
-    pub(super) fn transform_cte_body(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
-        let body = parse_result
-            .list()?
-            .child(0)?
-            .parens_content()?
-            .list()?
-            .choice(0)?;
-        if body.name != "SelectStatementInternal" {
-            return Err(Error::parser("A CTE needs a SELECT"));
-        }
-        let select: SelectStatement = self.transform(body)?;
+    pub(super) fn transform_cte_select_body(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
+        let select: SelectStatement = self.transform(parse_result.list()?.child(0)?.parens_content()?)?;
         Ok(build::subquery_ref(select))
+    }
+
+    /// `TransformCTEDMLBody`: a data-modifying statement as a CTE. DuckDB 2.0 turns the
+    /// statement into a DML query node, which roastedDuck's parse tree and binder do not
+    /// have yet.
+    pub(super) fn transform_cte_dml_body(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
+        let statement: SqlStatement = self.transform(parse_result.list()?.child(0)?.parens_content()?)?;
+        match &statement.kind {
+            SqlStatementKind::Insert(_) | SqlStatementKind::Update(_) | SqlStatementKind::Delete(_) => {}
+            SqlStatementKind::Copy(copy) => {
+                if copy.is_from {
+                    return Err(Error::parser("COPY FROM cannot be used as a CTE body"));
+                }
+            }
+            _ => {
+                return Err(Error::parser(
+                    "A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement",
+                ));
+            }
+        }
+        Err(Error::not_implemented(
+            "Data-modifying statements (INSERT, UPDATE, DELETE, COPY) in a WITH clause are not supported yet",
+        ))
     }
 
     /// `TransformMaterialized`: whether `NOT MATERIALIZED`.
