@@ -107,6 +107,9 @@ pub struct ClassConfig {
     /// Property structs: the hand-written type holding the class's data (a path from its
     /// crate's root), as members of other classes refer to it.
     pub data_type: Option<&'static str>,
+    /// The class's `Clone` is hand-written instead of derived: the roots of the parse tree
+    /// copy a level on a stack that holds it (`crate::deep_clone`).
+    pub hand_written_clone: bool,
 }
 
 impl ClassConfig {
@@ -132,6 +135,7 @@ impl ClassConfig {
         extra_fields: &[],
         repr_c: false,
         data_type: None,
+        hand_written_clone: false,
     };
 }
 
@@ -816,6 +820,7 @@ pub const CLASSES: &[ClassConfig] = &[
     // parsed_expression.json
     ClassConfig {
         class: "ParsedExpression",
+        hand_written_clone: true,
         fields: &[rename("type", "expression_type")],
         finalize_ported_in: Some(
             "not ported: `VerifyDeserialized` only re-checks invariants the parser keeps",
@@ -916,6 +921,7 @@ pub const CLASSES: &[ClassConfig] = &[
     // query_node.json
     ClassConfig {
         class: "QueryNode",
+        hand_written_clone: true,
         strip_suffix: Some("_NODE"),
         finalize_ported_in: Some(
             "the CTE_NODE arm (`read_legacy_cte_node`); `VerifyDeserialized` is not ported",
@@ -1014,6 +1020,7 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "TableRef",
+        hand_written_clone: true,
         finalize_ported_in: Some(
             "not ported: `VerifyDeserialized` only re-checks invariants the parser keeps",
         ),

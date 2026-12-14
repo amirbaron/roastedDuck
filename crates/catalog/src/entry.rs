@@ -589,6 +589,9 @@ pub struct CatalogEntry {
     pub owned_by: Option<roastedduck_ast::CatalogEntryInfo>,
     /// `COMMENT ON` (NULL without one).
     pub comment: roastedduck_types::Value,
+    /// How deeply the trees the entry stores nest ([`CatalogEntry::measure_trees`]):
+    /// copying, serializing, rendering and dropping them recurse that deep.
+    pub tree_depth: roastedduck_ast::StatementDepth,
 }
 
 impl CatalogEntry {
@@ -608,7 +611,55 @@ impl CatalogEntry {
             logical_dependencies: Vec::new(),
             owned_by: None,
             comment: roastedduck_types::Value::default(),
+            tree_depth: roastedduck_ast::StatementDepth::default(),
         }
+    }
+
+    /// The stack copying, serializing (WAL, checkpoint), rendering (`duckdb_views()`,
+    /// `EXPORT DATABASE`) and dropping the entry's stored trees takes: the work that handles
+    /// one entry runs on that much ([`roastedduck_common::stack::grow_to`]), whatever the
+    /// statement or thread that does it.
+    pub fn stack_size(&self) -> usize {
+        self.tree_depth.stack_size()
+    }
+
+    /// Measures the trees the entry stores (`tree_depth`): a view's query, macro bodies, a
+    /// table's defaults, generated columns, CHECKs and column types, an index's expressions,
+    /// a type. A catalog set measures every entry it is given; the walk grows the stack
+    /// itself.
+    pub fn measure_trees(&mut self) {
+        use roastedduck_ast::visit::{query_depth, trees_depth};
+        self.tree_depth = match &mut self.kind {
+            EntryKind::View(view) => {
+                view.depth = query_depth(&mut view.query.node);
+                view.depth.max(trees_depth([], view.types.iter()))
+            }
+            EntryKind::Macro(function) | EntryKind::TableMacro(function) => function.depth,
+            EntryKind::Table(table) => {
+                let types: Vec<LogicalType> = table
+                    .columns
+                    .iter()
+                    .map(|column| column.logical_type.clone())
+                    .collect();
+                let mut expressions: Vec<&mut ParsedExpression> = Vec::new();
+                for column in &mut table.columns {
+                    expressions.extend(column.default_value.as_mut());
+                    expressions.extend(column.generated.as_mut());
+                }
+                for constraint in &mut table.constraints {
+                    if let roastedduck_ast::Constraint::Check(check) = constraint {
+                        expressions.push(&mut *check.expression);
+                    }
+                }
+                trees_depth(expressions, types.iter())
+            }
+            EntryKind::Index(index) => {
+                let types = index.info.scan_types.clone();
+                trees_depth(index.info.parsed_expressions.iter_mut(), types.iter())
+            }
+            EntryKind::Type(ty) => trees_depth([], [&ty.user_type]),
+            _ => roastedduck_ast::StatementDepth::default(),
+        };
     }
 
     /// A copy of this entry under the same name (`CatalogEntry::Copy`), for alters that
@@ -618,6 +669,11 @@ impl CatalogEntry {
     }
 
     pub fn try_copy_with_oid(&self, oid: u64) -> Option<Self> {
+        // The copy recurses along the stored trees.
+        roastedduck_common::stack::grow_to(self.stack_size(), || self.copy_here(oid))
+    }
+
+    fn copy_here(&self, oid: u64) -> Option<Self> {
         let kind = match &self.kind {
             EntryKind::Table(table) => EntryKind::Table(table.clone()),
             EntryKind::View(view) => EntryKind::View(view.clone()),
@@ -631,6 +687,7 @@ impl CatalogEntry {
         let mut copy = Self::with_oid(self.name.clone(), kind, oid);
         copy.inherit_links(self);
         copy.internal = self.internal;
+        copy.tree_depth = self.tree_depth;
         Some(copy)
     }
 

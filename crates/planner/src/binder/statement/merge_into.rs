@@ -417,8 +417,15 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
     let mut root = bound_join.plan;
 
     // The table's defaults and constraints, which the actions may need.
-    let bound_defaults = bind_default_values(scope, table)?;
-    let bound_constraints = bind_constraints(scope, &table_name, table)?;
+    // Binding the table's defaults, CHECKs and generated columns copies, walks and drops
+    // the trees it stores: on the stack they take.
+    let (bound_defaults, bound_constraints) =
+        roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<_> {
+            Ok((
+                bind_default_values(scope, table)?,
+                bind_constraints(scope, &table_name, table)?,
+            ))
+        })?;
 
     // WHEN MATCHED sees both sides.
     if let Some(condition_actions) = stmt.actions.get_mut(&MergeActionCondition::WhenMatched) {

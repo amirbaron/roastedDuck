@@ -153,11 +153,18 @@ impl dyn Deserializer + '_ {
     }
 
     /// Reads a class wrapped in an object (`Read<T>` for types with `Deserialize`).
+    ///
+    /// Objects nest as deep as the trees they hold (stored views, macros, CHECKs, defaults,
+    /// index expressions, nested types), which only shows while they are read: each object
+    /// grows the stack where it runs low ([`roastedduck_common::stack::grow`]), so opening a
+    /// database, replaying its WAL or reading a plan never runs off a small stack.
     pub fn read_object<T: DeserializeObject>(&mut self) -> Result<T> {
-        self.on_object_begin()?;
-        let value = T::deserialize_fields(self)?;
-        self.on_object_end()?;
-        Ok(value)
+        roastedduck_common::stack::grow(|| {
+            self.on_object_begin()?;
+            let value = T::deserialize_fields(self)?;
+            self.on_object_end()?;
+            Ok(value)
+        })
     }
 
     /// `ReadObject`: a property holding an object read by `read`.
@@ -167,12 +174,14 @@ impl dyn Deserializer + '_ {
         tag: &'static str,
         read: impl FnOnce(&mut dyn Deserializer) -> Result<T>,
     ) -> Result<T> {
-        self.on_property_begin(field_id, tag)?;
-        self.on_object_begin()?;
-        let value = read(self)?;
-        self.on_object_end()?;
-        self.on_property_end()?;
-        Ok(value)
+        roastedduck_common::stack::grow(|| {
+            self.on_property_begin(field_id, tag)?;
+            self.on_object_begin()?;
+            let value = read(self)?;
+            self.on_object_end()?;
+            self.on_property_end()?;
+            Ok(value)
+        })
     }
 
     /// `ReadList`: a property holding a list whose elements are read by `read_element`.

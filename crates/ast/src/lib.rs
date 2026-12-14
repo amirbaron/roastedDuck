@@ -22,6 +22,7 @@
 mod alter_info;
 mod create_info;
 mod create_sql;
+mod deep_clone;
 mod dependency;
 mod display;
 mod expression;

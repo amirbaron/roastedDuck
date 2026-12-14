@@ -867,10 +867,21 @@ struct PendingIndex {
 }
 
 impl Replayer {
-    /// Applies one entry; returns whether it was a `WAL_FLUSH` (`ReplayEntry`).
+    /// Reads and applies one entry; returns whether it was a `WAL_FLUSH` (`ReplayEntry`).
+    /// Reading grows the stack where it runs low; creating the entry copies the trees it
+    /// stores and dropping it recurses along them, on the stack they take
+    /// ([`roastedduck_ast::visit::create_info_depth`]).
     fn replay_entry(&mut self, connection: &mut Connection, d: &mut dyn Deserializer) -> Result<bool> {
-        let entry = parse_entry(d, &self.catalog.name(), Some(&self.storage))?;
-        self.apply(connection, entry)
+        let mut entry = parse_entry(d, &self.catalog.name(), Some(&self.storage))?;
+        let stack = match &mut entry {
+            WalEntry::CreateTable(info)
+            | WalEntry::CreateView(info)
+            | WalEntry::CreateSequence(info)
+            | WalEntry::CreateIndex(info, _)
+            | WalEntry::CreateEntry(info) => roastedduck_ast::visit::create_info_depth(info).stack_size(),
+            _ => 0,
+        };
+        roastedduck_common::stack::grow_to(stack, move || self.apply(connection, entry))
     }
 
     /// Applies a parsed entry; returns whether it was a `WAL_FLUSH`.

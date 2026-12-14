@@ -506,3 +506,92 @@ fn deep_lambdas_in_macros() {
         }
     });
 }
+
+/// Deep stored objects (a view of 400 nested subqueries, a 400-deep CASE in a view and in a
+/// macro, a 400-deep STRUCT column, CHECK, DEFAULT, generated column and index key) are
+/// opened (WAL replay, then a
+/// checkpoint's load), committed, checkpointed, listed by `duckdb_views()`/`duckdb_tables()`
+/// and exported on a 512 KiB thread, as C++ 2.0.1 does (re-review 2, R3): reading and
+/// writing them grows the stack at every object, and copying, rendering and dropping an
+/// entry's trees runs on the stack they take.
+#[test]
+fn deep_stored_objects_on_small_stacks() {
+    let dir = std::env::temp_dir().join(format!("roastedduck-deep-stored-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("deep.db").to_string_lossy().into_owned();
+    let n = 400;
+    let subqueries = format!(
+        "SELECT * FROM {}(SELECT 1 a){}",
+        "(SELECT * FROM ".repeat(n),
+        ") s".repeat(n)
+    );
+    let case = format!("{}1{}", "CASE WHEN true THEN ".repeat(n), " END".repeat(n));
+    let case_x = format!("{}a{}", "CASE WHEN true THEN ".repeat(n), " END".repeat(n));
+    let nested_sum = format!("a{}{}", " + (a".repeat(n), ")".repeat(n));
+    let struct_type = format!("{}INT{}", "STRUCT(a ".repeat(n), ")".repeat(n));
+    let creates = [
+        format!("CREATE VIEW v_subq AS {subqueries}"),
+        format!("CREATE VIEW v_case AS SELECT {case} AS c"),
+        format!("CREATE MACRO m_case(a) AS {case_x}"),
+        format!("CREATE TABLE t_struct(x {struct_type})"),
+        format!("CREATE TABLE t_check(a INT CHECK ({nested_sum} > 0))"),
+        format!(
+            "CREATE TABLE t_default(a INT DEFAULT ({}), b INT)",
+            nested_sum.replace('a', "1")
+        ),
+        format!("CREATE TABLE t_generated(a INT, b AS ({nested_sum}))"),
+        format!("CREATE TABLE t_index(a INT); CREATE INDEX t_index_key ON t_index(({nested_sum}))"),
+    ];
+    // Created on a large stack, left in the WAL.
+    let (open_path, statements) = (path.clone(), creates.clone());
+    on_stack(64 * 1024 * 1024, move |_| {
+        let database = Database::open(&open_path, &roastedduck::Config::default()).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection.query("PRAGMA disable_checkpoint_on_shutdown").unwrap();
+        for statement in statements {
+            connection.query(statement).unwrap();
+        }
+    });
+    let check = |connection: &mut Connection| {
+        assert_eq!(value(connection, "SELECT count(*) FROM v_subq"), "1");
+        assert_eq!(value(connection, "SELECT * FROM v_case"), "1");
+        assert_eq!(value(connection, "SELECT m_case(1)"), "1");
+        connection.query("INSERT INTO t_check VALUES (1)").unwrap();
+        connection.query("INSERT INTO t_default (b) VALUES (1)").unwrap();
+        assert_eq!(value(connection, "SELECT max(a) FROM t_default"), "401");
+        connection.query("INSERT INTO t_generated (a) VALUES (1)").unwrap();
+        assert_eq!(value(connection, "SELECT max(b) FROM t_generated"), "401");
+        connection.query("INSERT INTO t_index VALUES (1)").unwrap();
+        assert!(
+            value(
+                connection,
+                "SELECT sum(length(sql)) FROM (SELECT sql FROM duckdb_views() WHERE NOT internal \
+                 UNION ALL SELECT sql FROM duckdb_tables())"
+            )
+            .parse::<u64>()
+            .unwrap()
+                > 10_000
+        );
+    };
+    let (open_path, export) = (path.clone(), dir.join("export").to_string_lossy().into_owned());
+    let deep_view = format!("CREATE VIEW v_subq2 AS {subqueries}");
+    on_stack(SMALL_STACK, move |_| {
+        // Replays the WAL.
+        let database = Database::open(&open_path, &roastedduck::Config::default()).unwrap();
+        let mut connection = database.connect().unwrap();
+        check(&mut connection);
+        connection.query(format!("EXPORT DATABASE '{export}'")).unwrap();
+        // Logged by the commit, then written by the checkpoint.
+        connection.query(&deep_view).unwrap();
+        connection.query("CHECKPOINT").unwrap();
+        drop(connection);
+        drop(database);
+        // Loads the checkpoint.
+        let database = Database::open(&open_path, &roastedduck::Config::default()).unwrap();
+        let mut connection = database.connect().unwrap();
+        check(&mut connection);
+        connection.query("DROP VIEW v_subq").unwrap();
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

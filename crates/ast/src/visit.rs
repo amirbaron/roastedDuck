@@ -327,3 +327,101 @@ pub fn expression_depth(expression: &mut ParsedExpression) -> crate::StatementDe
         ..crate::StatementDepth::default()
     }
 }
+
+/// The levels of `ty` (a LIST of INTEGER has two), walked without recursion: dropping the
+/// last reference to a type recurses along it.
+pub fn type_depth(ty: &roastedduck_types::LogicalType) -> u64 {
+    if ty.child_type().is_none() && ty.struct_children().is_none() {
+        return 1;
+    }
+    let mut deepest = 0;
+    let mut pending = vec![(ty, 1)];
+    while let Some((ty, level)) = pending.pop() {
+        deepest = deepest.max(level);
+        if let Some(child) = ty.child_type() {
+            pending.push((child, level + 1));
+        }
+        if let Some(children) = ty.struct_children() {
+            pending.extend(children.iter().map(|(_, child)| (child, level + 1)));
+        }
+    }
+    deepest
+}
+
+/// The depth of the bodies of macro overloads, as for [`query_depth`].
+pub fn macro_depth(macros: &mut [crate::MacroFunction]) -> crate::StatementDepth {
+    macros
+        .iter_mut()
+        .map(|function| match &mut function.kind {
+            crate::MacroFunctionKind::Scalar(scalar) => expression_depth(&mut scalar.expression),
+            crate::MacroFunctionKind::Table(table) => query_depth(&mut table.query_node),
+        })
+        .fold(crate::StatementDepth::default(), crate::StatementDepth::max)
+}
+
+/// The deepest of `expressions` and `types`, as an expression depth.
+pub fn trees_depth<'a>(
+    expressions: impl IntoIterator<Item = &'a mut ParsedExpression>,
+    types: impl IntoIterator<Item = &'a roastedduck_types::LogicalType>,
+) -> crate::StatementDepth {
+    let deepest = expressions
+        .into_iter()
+        .map(|expression| expression_depth(expression).expressions)
+        .chain(types.into_iter().map(type_depth))
+        .max()
+        .unwrap_or(0);
+    crate::StatementDepth {
+        expressions: deepest,
+        ..crate::StatementDepth::default()
+    }
+}
+
+/// The depth of what a `CREATE` stores (a view's query, macro bodies, a table's defaults,
+/// generated columns, CHECKs and column types, an index's expressions, a type), as for
+/// [`query_depth`]: copying, serializing, rendering and dropping it recurse as deep as it
+/// nests. Opening a database, replaying its WAL, committing, checkpointing and exporting
+/// size the stack of each entry they handle with it.
+pub fn create_info_depth(info: &mut crate::CreateInfo) -> crate::StatementDepth {
+    use crate::{Constraint, CreateInfoKind};
+    match &mut info.kind {
+        CreateInfoKind::View(view) => {
+            query_depth(&mut view.query.node).max(trees_depth([], view.types.iter()))
+        }
+        CreateInfoKind::Macro(info) | CreateInfoKind::TableMacro(info) => macro_depth(&mut info.macros),
+        CreateInfoKind::Table(table) => {
+            let types: Vec<roastedduck_types::LogicalType> = table
+                .columns
+                .columns
+                .iter()
+                .map(|column| column.logical_type.clone())
+                .collect();
+            let mut expressions: Vec<&mut ParsedExpression> = Vec::new();
+            for column in &mut table.columns.columns {
+                expressions.extend(column.expression.as_deref_mut());
+            }
+            for constraint in &mut table.constraints {
+                if let Constraint::Check(check) = constraint {
+                    expressions.push(&mut *check.expression);
+                }
+            }
+            expressions.extend(table.partition_keys.iter_mut());
+            expressions.extend(table.sort_keys.iter_mut());
+            let query = table
+                .query
+                .as_deref_mut()
+                .map_or_else(crate::StatementDepth::default, |query| {
+                    query_depth(&mut query.node)
+                });
+            trees_depth(expressions, types.iter()).max(query)
+        }
+        CreateInfoKind::Index(index) => {
+            let types = index.scan_types.clone();
+            trees_depth(index.parsed_expressions.iter_mut(), types.iter())
+        }
+        CreateInfoKind::Type(ty) => trees_depth([], [&ty.logical_type]),
+        CreateInfoKind::Schema(_)
+        | CreateInfoKind::Sequence(_)
+        | CreateInfoKind::Trigger(_)
+        | CreateInfoKind::Secret(_) => crate::StatementDepth::default(),
+    }
+}

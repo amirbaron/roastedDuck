@@ -11,7 +11,7 @@ use roastedduck_serde::{
 };
 
 /// DuckDB's `ParsedExpression`: the members shared by all subclasses, with the subclass in `kind`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct ParsedExpression {
     /// `type` (property 101).
     pub expression_type: ExpressionType,

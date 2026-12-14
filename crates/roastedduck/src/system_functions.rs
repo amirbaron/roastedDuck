@@ -389,25 +389,30 @@ fn table_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 .iter()
                 .filter(|constraint| matches!(constraint, roastedduck_ast::Constraint::Check(_)))
                 .count();
-            let info = table_create_info("", schema.name(), &entry, table);
-            rows.push(vec![
-                text(&*catalog.name())?,
-                oid(catalog.oid()),
-                text(schema.name())?,
-                oid(schema.oid),
-                text(entry.name())?,
-                oid(entry.oid),
-                comment_text(&entry.comment)?,
-                empty_map(),
-                Value::boolean(entry.internal),
-                Value::boolean(entry.temporary),
-                Value::boolean(has_primary_key),
-                Value::bigint(i64::try_from(estimated_size).unwrap_or(i64::MAX)),
-                count(table.columns.len()),
-                count(index_count),
-                count(checks),
-                info.to_sql().map_or_else(|| Ok(null_text()), text)?,
-            ]);
+            // The entry's `CreateInfo` copies its trees, which are rendered and dropped: on
+            // the stack that takes.
+            let row = roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<Vec<Value>> {
+                let info = table_create_info("", schema.name(), &entry, table);
+                Ok(vec![
+                    text(&*catalog.name())?,
+                    oid(catalog.oid()),
+                    text(schema.name())?,
+                    oid(schema.oid),
+                    text(entry.name())?,
+                    oid(entry.oid),
+                    comment_text(&entry.comment)?,
+                    empty_map(),
+                    Value::boolean(entry.internal),
+                    Value::boolean(entry.temporary),
+                    Value::boolean(has_primary_key),
+                    Value::bigint(i64::try_from(estimated_size).unwrap_or(i64::MAX)),
+                    count(table.columns.len()),
+                    count(index_count),
+                    count(checks),
+                    info.to_sql().map_or_else(|| Ok(null_text()), text)?,
+                ])
+            })?;
+            rows.push(row);
         }
     }
     Ok(rows)
@@ -442,40 +447,45 @@ fn view_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             let EntryKind::View(view) = &entry.kind else {
                 continue;
             };
-            let info = base_info(
-                "",
-                schema.name(),
-                entry.temporary,
-                CreateInfoKind::View(Box::new(CreateViewInfo {
-                    view_name: entry.name().to_owned(),
-                    aliases: view.aliases.clone(),
-                    types: view.types.clone(),
-                    query: Box::new(view.query.clone()),
-                    names: view.names.clone(),
-                    column_comments: view.column_comments.clone(),
-                    security_type: roastedduck_ast::ViewSecurityType::RegularView,
-                })),
-            );
-            rows.push(vec![
-                text(&*catalog.name())?,
-                oid(catalog.oid()),
-                text(schema.name())?,
-                oid(schema.oid),
-                text(entry.name())?,
-                oid(entry.oid),
-                comment_text(&entry.comment)?,
-                empty_map(),
-                Value::boolean(entry.internal),
-                Value::boolean(entry.temporary),
-                count(view.types.len()),
-                // `ViewCatalogEntry::ToSQL`: empty for a view stored without its statement
-                if view.sql.is_empty() {
-                    text("")?
-                } else {
-                    info.to_sql().map_or_else(|| Ok(null_text()), text)?
-                },
-                Value::boolean(true),
-            ]);
+            // The entry's `CreateInfo` copies its trees, which are rendered and dropped: on
+            // the stack that takes.
+            let row = roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<Vec<Value>> {
+                let info = base_info(
+                    "",
+                    schema.name(),
+                    entry.temporary,
+                    CreateInfoKind::View(Box::new(CreateViewInfo {
+                        view_name: entry.name().to_owned(),
+                        aliases: view.aliases.clone(),
+                        types: view.types.clone(),
+                        query: Box::new(view.query.clone()),
+                        names: view.names.clone(),
+                        column_comments: view.column_comments.clone(),
+                        security_type: roastedduck_ast::ViewSecurityType::RegularView,
+                    })),
+                );
+                Ok(vec![
+                    text(&*catalog.name())?,
+                    oid(catalog.oid()),
+                    text(schema.name())?,
+                    oid(schema.oid),
+                    text(entry.name())?,
+                    oid(entry.oid),
+                    comment_text(&entry.comment)?,
+                    empty_map(),
+                    Value::boolean(entry.internal),
+                    Value::boolean(entry.temporary),
+                    count(view.types.len()),
+                    // `ViewCatalogEntry::ToSQL`: empty for a view stored without its statement
+                    if view.sql.is_empty() {
+                        text("")?
+                    } else {
+                        info.to_sql().map_or_else(|| Ok(null_text()), text)?
+                    },
+                    Value::boolean(true),
+                ])
+            })?;
+            rows.push(row);
         }
     }
     Ok(rows)
@@ -522,42 +532,47 @@ fn index_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 .map_or_else(|| Value::null(LogicalType::BIGINT), |table| oid(table.oid));
             let constraint = index.info.constraint_type;
             let expressions = roastedduck_ast::index_expressions_to_sql(&index.info);
-            let info = base_info(
-                "",
-                &index.schema,
-                entry.temporary,
-                CreateInfoKind::Index(Box::new(index.info.clone())),
-            );
-            rows.push(vec![
-                text(&*catalog.name())?,
-                oid(catalog.oid()),
-                text(schema.name())?,
-                oid(schema.oid),
-                text(entry.name())?,
-                oid(entry.oid),
-                text(index.info.table.clone())?,
-                table_oid,
-                comment_text(&entry.comment)?,
-                empty_map(),
-                Value::boolean(matches!(
-                    constraint,
-                    roastedduck_ast::IndexConstraintType::Unique
-                        | roastedduck_ast::IndexConstraintType::Primary
-                )),
-                Value::boolean(constraint == roastedduck_ast::IndexConstraintType::Primary),
-                // `GetIndexExpressions(index).ToString()`: the VARCHAR list's text.
-                text(
-                    Value::list(
-                        LogicalType::VARCHAR,
-                        expressions
-                            .iter()
-                            .map(|expression| Value::try_varchar(expression))
-                            .collect::<Result<_>>()?,
-                    )
-                    .to_varchar()?,
-                )?,
-                info.to_sql().map_or_else(|| Ok(null_text()), text)?,
-            ]);
+            // The entry's `CreateInfo` copies its trees, which are rendered and dropped: on
+            // the stack that takes.
+            let row = roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<Vec<Value>> {
+                let info = base_info(
+                    "",
+                    &index.schema,
+                    entry.temporary,
+                    CreateInfoKind::Index(Box::new(index.info.clone())),
+                );
+                Ok(vec![
+                    text(&*catalog.name())?,
+                    oid(catalog.oid()),
+                    text(schema.name())?,
+                    oid(schema.oid),
+                    text(entry.name())?,
+                    oid(entry.oid),
+                    text(index.info.table.clone())?,
+                    table_oid,
+                    comment_text(&entry.comment)?,
+                    empty_map(),
+                    Value::boolean(matches!(
+                        constraint,
+                        roastedduck_ast::IndexConstraintType::Unique
+                            | roastedduck_ast::IndexConstraintType::Primary
+                    )),
+                    Value::boolean(constraint == roastedduck_ast::IndexConstraintType::Primary),
+                    // `GetIndexExpressions(index).ToString()`: the VARCHAR list's text.
+                    text(
+                        Value::list(
+                            LogicalType::VARCHAR,
+                            expressions
+                                .iter()
+                                .map(|expression| Value::try_varchar(expression))
+                                .collect::<Result<_>>()?,
+                        )
+                        .to_varchar()?,
+                    )?,
+                    info.to_sql().map_or_else(|| Ok(null_text()), text)?,
+                ])
+            })?;
+            rows.push(row);
         }
     }
     Ok(rows)

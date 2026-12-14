@@ -449,7 +449,10 @@ pub fn export_create_infos(
             }
             match &entry.kind {
                 EntryKind::Table(_) => tables.push((schema_name.clone(), entry)),
-                EntryKind::View(view) => views.push(view_create_info("", &schema_name, &entry, view)),
+                EntryKind::View(view) => views
+                    .push(roastedduck_common::stack::grow_to(entry.stack_size(), || {
+                        view_create_info("", &schema_name, &entry, view)
+                    })),
                 _ => {}
             }
         }
@@ -465,13 +468,15 @@ pub fn export_create_infos(
         }
         for entry in catalog.scan_entries(client, transaction, crate::CatalogType::Index, &schema_name)? {
             if let (false, EntryKind::Index(index)) = (entry.internal, &entry.kind) {
-                indexes.push(entry_info(
-                    "",
-                    &schema_name,
-                    &entry,
-                    entry.temporary,
-                    CreateInfoKind::Index(Box::new(index.info.clone())),
-                ));
+                indexes.push(roastedduck_common::stack::grow_to(entry.stack_size(), || {
+                    entry_info(
+                        "",
+                        &schema_name,
+                        &entry,
+                        entry.temporary,
+                        CreateInfoKind::Index(Box::new(index.info.clone())),
+                    )
+                }));
             }
         }
         for entry in catalog
@@ -487,13 +492,15 @@ pub fn export_create_infos(
     let mut ordered_tables = Vec::new();
     for (schema, entry) in reorder_table_entries(tables) {
         if let EntryKind::Table(table) = &entry.kind {
-            ordered_tables.push(table_create_info("", &schema, &entry, table));
+            ordered_tables.push(roastedduck_common::stack::grow_to(entry.stack_size(), || {
+                table_create_info("", &schema, &entry, table)
+            }));
         }
     }
     macros.sort_by_key(|(oid, _, _)| *oid);
-    let macros = macros
-        .iter()
-        .filter_map(|(_, schema, entry)| macro_create_info("", schema, entry));
+    let macros = macros.iter().filter_map(|(_, schema, entry)| {
+        roastedduck_common::stack::grow_to(entry.stack_size(), || macro_create_info("", schema, entry))
+    });
     let mut result = schemas;
     result.extend(sequences);
     result.extend(types);
@@ -813,136 +820,141 @@ fn write_checkpoint_data(
         serializer.on_property_begin(100, "catalog_entries");
         serializer.on_list_begin(entries.len());
         for (schema, entry) in &entries {
-            serializer.on_object_begin();
-            match &entry.kind {
-                EntryKind::Schema(_) => {
-                    serializer.write_property(99, "catalog_type", &AstCatalogType::SchemaEntry)?;
-                    // `SchemaCatalogEntry::GetInfo`: the schema name and comment, no catalog.
-                    let mut info = base_info(
-                        "",
-                        entry.name(),
-                        false,
-                        CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()),
-                    );
-                    info.comment.clone_from(&entry.comment);
-                    write_create_info(serializer, 100, "schema", &info)?;
-                }
-                EntryKind::Type(ty) => {
-                    serializer.write_property(99, "catalog_type", &AstCatalogType::TypeEntry)?;
-                    write_create_info(
-                        serializer,
-                        100,
-                        "type",
-                        &type_create_info(&catalog_name, schema, entry, ty),
-                    )?;
-                }
-                EntryKind::Macro(_) | EntryKind::TableMacro(_) => {
-                    let info = macro_create_info(&catalog_name, schema, entry)
-                        .ok_or_else(|| Error::internal("expected a macro"))?;
-                    let (ty, tag) = if matches!(entry.kind, EntryKind::Macro(_)) {
-                        (AstCatalogType::MacroEntry, "macro")
-                    } else {
-                        (AstCatalogType::TableMacroEntry, "table_macro")
-                    };
-                    serializer.write_property(99, "catalog_type", &ty)?;
-                    write_create_info(serializer, 100, tag, &info)?;
-                }
-                EntryKind::Sequence(sequence) => {
-                    serializer.write_property(99, "catalog_type", &AstCatalogType::SequenceEntry)?;
-                    write_create_info(
-                        serializer,
-                        100,
-                        "sequence",
-                        &sequence_create_info(&catalog_name, schema, entry, sequence),
-                    )?;
-                }
-                EntryKind::Table(table) => {
-                    serializer.write_property(99, "catalog_type", &AstCatalogType::TableEntry)?;
-                    write_create_info(
-                        serializer,
-                        100,
-                        "table",
-                        &table_create_info(&catalog_name, schema, entry, table),
-                    )?;
-                    let storage_table = table
-                        .storage
-                        .as_ref()
-                        .ok_or_else(|| Error::internal("checkpoint of a table without storage"))?;
-                    // Commits appending to the table wait while it is written
-                    // (`DataTable::GetCheckpointLock`).
-                    let table_lock = match indexed_tables
-                        .iter()
-                        .position(|indexed| Arc::ptr_eq(indexed, storage_table))
-                    {
-                        Some(position) => table_locks.get_mut(position).and_then(Option::take),
-                        None => Some(storage_table.info().checkpoint_lock().exclusive()),
-                    };
-                    let mut data = write_table_data(
-                        storage_table,
-                        metadata,
-                        &mut table_writer,
-                        &mut blocks,
-                        &options,
-                        checkpoint_id,
-                        table_settings,
-                    )?;
-                    serializer.write_object_property(101, "table_pointer", |s| {
-                        serialize_meta_block_pointer(s, data.table_pointer)
-                    })?;
-                    let total_rows = data.total_rows;
-                    let next_row_id = data.next_row_id;
-                    serializer.write_property(102, "total_rows", &total_rows)?;
-                    let index_infos = serialize_indexes(
-                        storage_table,
-                        data.rebuilt_indexes.as_deref_mut(),
-                        storage,
-                        &options,
-                        &mut blocks,
-                    )?;
-                    persisted.push((Arc::clone(storage_table), data));
-                    drop(table_lock);
-                    // Empty block pointers for forwards compatibility.
-                    serializer.on_property_begin(103, "index_pointers");
-                    serializer.on_list_begin(0);
-                    serializer.on_list_end();
-                    serializer.on_property_end();
-                    serializer.write_list_property(
-                        104,
-                        "index_storage_infos",
-                        index_infos.len(),
-                        |s, index| {
-                            s.on_object_begin();
-                            roastedduck_storage::checkpoint::pointers::serialize_index_storage_info(
-                                s,
-                                &index_infos[index],
-                            )?;
-                            s.on_object_end();
-                            Ok(())
-                        },
-                    )?;
-                    // From v2.0.0 on the row id the next append gets is stored: row ids
-                    // can have gaps. Older versions are written without gaps.
-                    if options.should_serialize(roastedduck_serde::StorageVersion::V2_0_0) {
-                        serializer.write_property(105, "next_row_id", &next_row_id)?;
+            // Each entry's `CreateInfo` copies its trees, which are serialized and dropped:
+            // on the stack that takes.
+            roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<()> {
+                serializer.on_object_begin();
+                match &entry.kind {
+                    EntryKind::Schema(_) => {
+                        serializer.write_property(99, "catalog_type", &AstCatalogType::SchemaEntry)?;
+                        // `SchemaCatalogEntry::GetInfo`: the schema name and comment, no catalog.
+                        let mut info = base_info(
+                            "",
+                            entry.name(),
+                            false,
+                            CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()),
+                        );
+                        info.comment.clone_from(&entry.comment);
+                        write_create_info(serializer, 100, "schema", &info)?;
                     }
+                    EntryKind::Type(ty) => {
+                        serializer.write_property(99, "catalog_type", &AstCatalogType::TypeEntry)?;
+                        write_create_info(
+                            serializer,
+                            100,
+                            "type",
+                            &type_create_info(&catalog_name, schema, entry, ty),
+                        )?;
+                    }
+                    EntryKind::Macro(_) | EntryKind::TableMacro(_) => {
+                        let info = macro_create_info(&catalog_name, schema, entry)
+                            .ok_or_else(|| Error::internal("expected a macro"))?;
+                        let (ty, tag) = if matches!(entry.kind, EntryKind::Macro(_)) {
+                            (AstCatalogType::MacroEntry, "macro")
+                        } else {
+                            (AstCatalogType::TableMacroEntry, "table_macro")
+                        };
+                        serializer.write_property(99, "catalog_type", &ty)?;
+                        write_create_info(serializer, 100, tag, &info)?;
+                    }
+                    EntryKind::Sequence(sequence) => {
+                        serializer.write_property(99, "catalog_type", &AstCatalogType::SequenceEntry)?;
+                        write_create_info(
+                            serializer,
+                            100,
+                            "sequence",
+                            &sequence_create_info(&catalog_name, schema, entry, sequence),
+                        )?;
+                    }
+                    EntryKind::Table(table) => {
+                        serializer.write_property(99, "catalog_type", &AstCatalogType::TableEntry)?;
+                        write_create_info(
+                            serializer,
+                            100,
+                            "table",
+                            &table_create_info(&catalog_name, schema, entry, table),
+                        )?;
+                        let storage_table = table
+                            .storage
+                            .as_ref()
+                            .ok_or_else(|| Error::internal("checkpoint of a table without storage"))?;
+                        // Commits appending to the table wait while it is written
+                        // (`DataTable::GetCheckpointLock`).
+                        let table_lock = match indexed_tables
+                            .iter()
+                            .position(|indexed| Arc::ptr_eq(indexed, storage_table))
+                        {
+                            Some(position) => table_locks.get_mut(position).and_then(Option::take),
+                            None => Some(storage_table.info().checkpoint_lock().exclusive()),
+                        };
+                        let mut data = write_table_data(
+                            storage_table,
+                            metadata,
+                            &mut table_writer,
+                            &mut blocks,
+                            &options,
+                            checkpoint_id,
+                            table_settings,
+                        )?;
+                        serializer.write_object_property(101, "table_pointer", |s| {
+                            serialize_meta_block_pointer(s, data.table_pointer)
+                        })?;
+                        let total_rows = data.total_rows;
+                        let next_row_id = data.next_row_id;
+                        serializer.write_property(102, "total_rows", &total_rows)?;
+                        let index_infos = serialize_indexes(
+                            storage_table,
+                            data.rebuilt_indexes.as_deref_mut(),
+                            storage,
+                            &options,
+                            &mut blocks,
+                        )?;
+                        persisted.push((Arc::clone(storage_table), data));
+                        drop(table_lock);
+                        // Empty block pointers for forwards compatibility.
+                        serializer.on_property_begin(103, "index_pointers");
+                        serializer.on_list_begin(0);
+                        serializer.on_list_end();
+                        serializer.on_property_end();
+                        serializer.write_list_property(
+                            104,
+                            "index_storage_infos",
+                            index_infos.len(),
+                            |s, index| {
+                                s.on_object_begin();
+                                roastedduck_storage::checkpoint::pointers::serialize_index_storage_info(
+                                    s,
+                                    &index_infos[index],
+                                )?;
+                                s.on_object_end();
+                                Ok(())
+                            },
+                        )?;
+                        // From v2.0.0 on the row id the next append gets is stored: row ids
+                        // can have gaps. Older versions are written without gaps.
+                        if options.should_serialize(roastedduck_serde::StorageVersion::V2_0_0) {
+                            serializer.write_property(105, "next_row_id", &next_row_id)?;
+                        }
+                    }
+                    EntryKind::View(view) => {
+                        serializer.write_property(99, "catalog_type", &AstCatalogType::ViewEntry)?;
+                        write_create_info(
+                            serializer,
+                            100,
+                            "view",
+                            &view_create_info(&catalog_name, schema, entry, view),
+                        )?;
+                    }
+                    EntryKind::Index(index) => {
+                        serializer.write_property(99, "catalog_type", &AstCatalogType::IndexEntry)?;
+                        let info = index_create_info(&catalog_name, entry, index);
+                        write_create_info(serializer, 100, "index", &info)?;
+                    }
+                    _ => {}
                 }
-                EntryKind::View(view) => {
-                    serializer.write_property(99, "catalog_type", &AstCatalogType::ViewEntry)?;
-                    write_create_info(
-                        serializer,
-                        100,
-                        "view",
-                        &view_create_info(&catalog_name, schema, entry, view),
-                    )?;
-                }
-                EntryKind::Index(index) => {
-                    serializer.write_property(99, "catalog_type", &AstCatalogType::IndexEntry)?;
-                    let info = index_create_info(&catalog_name, entry, index);
-                    write_create_info(serializer, 100, "index", &info)?;
-                }
-                _ => {}
-            }
-            serializer.on_object_end();
+                serializer.on_object_end();
+                Ok(())
+            })?;
         }
         serializer.on_list_end();
         serializer.on_property_end();
@@ -1146,6 +1158,18 @@ pub fn read_create_info_property(
 
 /// Loads the catalog of the last checkpoint (`SingleFileCheckpointReader::LoadFromStorage`).
 /// Entries are created as committed system entries.
+/// Runs `work` with a `CreateInfo` just read, on the stack its trees take, and drops the
+/// info there: creating the entry copies the trees, and dropping the info recurses along
+/// them (reading it grew the stack where it ran low).
+fn with_stored_info<T>(mut info: CreateInfo, work: impl FnOnce(&CreateInfo) -> Result<T>) -> Result<T> {
+    let stack = roastedduck_ast::visit::create_info_depth(&mut info).stack_size();
+    roastedduck_common::stack::grow_to(stack, move || {
+        let result = work(&info);
+        drop(info);
+        result
+    })
+}
+
 pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()> {
     let meta_block = storage.meta_block();
     if !meta_block.is_valid() {
@@ -1182,7 +1206,9 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                     _ => "table_macro",
                 };
                 let info = read_loaded_info(d, ty, tag, catalog)?;
-                catalog.create_entry_committed(&info.schema, entry_from_create_info(catalog, &info)?)?;
+                with_stored_info(info, |info| {
+                    catalog.create_entry_committed(&info.schema, entry_from_create_info(catalog, info)?)
+                })?;
             }
             AstCatalogType::SequenceEntry => {
                 let info = read_loaded_info(d, ty, "sequence", catalog)?;
@@ -1202,195 +1228,208 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
             }
             AstCatalogType::TableEntry => {
                 let info = read_loaded_info(d, ty, "table", catalog)?;
-                let table_pointer: MetaBlockPointer =
-                    d.read_object_property(101, "table_pointer", deserialize_meta_block_pointer)?;
-                let total_rows: u64 = d.read_property(102, "total_rows")?;
-                // Files of DuckDB versions before v0.10 point to each index's root
-                // (`index_pointers`, with deprecated storage). Decode their allocator
-                // metadata so the buffers can still be loaded lazily.
-                let legacy_pointers = read_block_pointer_list(d, 103, "index_pointers")?.unwrap_or_default();
-                let mut index_versions = std::collections::HashMap::new();
-                let mut stored_indexes = legacy_pointers
-                    .into_iter()
-                    .filter(roastedduck_storage::checkpoint::pointers::BlockPointer::is_valid)
-                    .map(|pointer| {
-                        roastedduck_storage::index::art::read_legacy_index_storage(metadata, pointer)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                if d.on_optional_property_begin(104, "index_storage_infos")? {
-                    // Modern checkpoints embed the allocator metadata directly.
-                    let stored = d.on_list_begin()?;
-                    for _ in 0..stored {
-                        d.on_object_begin()?;
-                        let info = deserialize_index_storage_info(d)?;
-                        d.on_object_end()?;
-                        // The storage version the index was created with, recorded
-                        // since v1.5.0.
-                        let version = info
-                            .options
-                            .get("storage_version")
-                            .and_then(roastedduck_types::Value::as_u64);
-                        index_versions.insert(info.name.clone(), version);
-                        stored_indexes.push(info);
+                with_stored_info(info, |info| -> Result<()> {
+                    let table_pointer: MetaBlockPointer =
+                        d.read_object_property(101, "table_pointer", deserialize_meta_block_pointer)?;
+                    let total_rows: u64 = d.read_property(102, "total_rows")?;
+                    // Files of DuckDB versions before v0.10 point to each index's root
+                    // (`index_pointers`, with deprecated storage). Decode their allocator
+                    // metadata so the buffers can still be loaded lazily.
+                    let legacy_pointers =
+                        read_block_pointer_list(d, 103, "index_pointers")?.unwrap_or_default();
+                    let mut index_versions = std::collections::HashMap::new();
+                    let mut stored_indexes = legacy_pointers
+                        .into_iter()
+                        .filter(roastedduck_storage::checkpoint::pointers::BlockPointer::is_valid)
+                        .map(|pointer| {
+                            roastedduck_storage::index::art::read_legacy_index_storage(metadata, pointer)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    if d.on_optional_property_begin(104, "index_storage_infos")? {
+                        // Modern checkpoints embed the allocator metadata directly.
+                        let stored = d.on_list_begin()?;
+                        for _ in 0..stored {
+                            d.on_object_begin()?;
+                            let info = deserialize_index_storage_info(d)?;
+                            d.on_object_end()?;
+                            // The storage version the index was created with, recorded
+                            // since v1.5.0.
+                            let version = info
+                                .options
+                                .get("storage_version")
+                                .and_then(roastedduck_types::Value::as_u64);
+                            index_versions.insert(info.name.clone(), version);
+                            stored_indexes.push(info);
+                        }
+                        d.on_list_end()?;
+                        d.on_optional_property_end(true)?;
                     }
-                    d.on_list_end()?;
-                    d.on_optional_property_end(true)?;
-                }
-                // `next_row_id` (v2.0.0): the row id the next append gets. Older storage
-                // versions have no row-id gaps, so it is the row count there.
-                let next_row_id: u64 =
-                    d.read_property_with_explicit_default(105, "next_row_id", total_rows)?;
-                if next_row_id < total_rows {
-                    return Err(Error::new(
-                        roastedduck_common::ErrorKind::DataCorruption,
-                        format!(
-                            "corrupt database file - next row id {next_row_id} is lower than the total row count \
+                    // `next_row_id` (v2.0.0): the row id the next append gets. Older storage
+                    // versions have no row-id gaps, so it is the row count there.
+                    let next_row_id: u64 =
+                        d.read_property_with_explicit_default(105, "next_row_id", total_rows)?;
+                    if next_row_id < total_rows {
+                        return Err(Error::new(
+                            roastedduck_common::ErrorKind::DataCorruption,
+                            format!(
+                                "corrupt database file - next row id {next_row_id} is lower than the total row count \
                              {total_rows}"
-                        ),
-                    ));
-                }
-                let CreateInfoKind::Table(create) = &info.kind else {
-                    return Err(Error::internal("expected a table"));
-                };
-                let mut entry = TableEntry::from_create_info(create);
-                let columns: Vec<StorageColumn> = entry
-                    .physical_columns()
-                    .map(|(_, _, column)| {
-                        StorageColumn::new(column.name.clone(), column.logical_type.clone())
-                            .with_compression(column.storage_compression())
-                    })
-                    .collect();
-                let types: Vec<LogicalType> = columns.iter().map(|c| c.ty.clone()).collect();
-                let data = read_table_data(metadata, table_pointer, &types, total_rows, next_row_id)?;
-                let collection = load_row_groups(storage.io(), metadata, &types, data)?;
-                let table = DataTable::from_collection(
-                    Arc::clone(storage.io()),
-                    info.schema.clone(),
-                    create.table.clone(),
-                    columns,
-                    collection,
-                );
-                table.info().set_stored_index_versions(index_versions);
-                for (index, constraint) in entry.constraints.iter().enumerate() {
-                    match constraint {
-                        Constraint::Unique(unique) => {
-                            let kind = if unique.is_primary_key {
-                                IndexConstraintType::Primary
-                            } else {
-                                IndexConstraintType::Unique
-                            };
-                            restore_constraint_index(
-                                &table,
-                                kind,
-                                &unique_keys(&entry, unique)?,
-                                index,
-                                &mut stored_indexes,
-                            )?;
-                        }
-                        Constraint::ForeignKey(fk)
-                            if matches!(
-                                fk.fk_type,
-                                ForeignKeyType::FkTypeForeignKeyTable
-                                    | ForeignKeyType::FkTypeSelfReferenceTable
-                            ) =>
-                        {
-                            let keys: Vec<usize> = fk.fk_keys.iter().map(|k| k.0 as usize).collect();
-                            restore_constraint_index(
-                                &table,
-                                IndexConstraintType::Foreign,
-                                &keys,
-                                index,
-                                &mut stored_indexes,
-                            )?;
-                        }
-                        _ => {}
+                            ),
+                        ));
                     }
-                }
-                entry.storage = Some(table);
-                if !stored_indexes.is_empty() {
-                    index_storage.push((info.schema.clone(), create.table.clone(), stored_indexes));
-                }
-                let mut catalog_entry = catalog.new_entry(create.table.clone(), EntryKind::Table(entry));
-                catalog_entry.temporary = info.temporary;
-                catalog_entry.comment.clone_from(&info.comment);
-                // `DuckSchemaEntry::CreateTable`, as for a new table: the referenced tables of
-                // the foreign keys are dependencies and get the reference again.
-                let alters = crate::dependencies::foreign_key_alters(
-                    catalog.name(),
-                    &info.schema,
-                    &create.table,
-                    &create.constraints,
-                    roastedduck_ast::AlterForeignKeyType::AftAdd,
-                );
-                let referenced: Vec<LogicalDependency> = alters
-                    .iter()
-                    .filter_map(|alter| {
-                        let parent =
-                            catalog.get_entry(&transaction, CatalogType::Table, &info.schema, &alter.name)?;
-                        Some(LogicalDependency::on_entry(
-                            &*catalog.name(),
-                            AstCatalogType::TableEntry,
-                            info.schema.clone(),
-                            parent.name().clone(),
-                        ))
-                    })
-                    .collect();
-                let (stored, manager) =
-                    crate::dependencies::created_table_dependencies(&info.dependencies.set, referenced);
-                catalog_entry.logical_dependencies = stored;
-                catalog_entry.dependencies = manager;
-                catalog.create_entry_committed(&info.schema, catalog_entry)?;
-                for alter in &alters {
-                    catalog.alter_foreign_key(None, alter, None)?;
-                }
+                    let CreateInfoKind::Table(create) = &info.kind else {
+                        return Err(Error::internal("expected a table"));
+                    };
+                    let mut entry = TableEntry::from_create_info(create);
+                    let columns: Vec<StorageColumn> = entry
+                        .physical_columns()
+                        .map(|(_, _, column)| {
+                            StorageColumn::new(column.name.clone(), column.logical_type.clone())
+                                .with_compression(column.storage_compression())
+                        })
+                        .collect();
+                    let types: Vec<LogicalType> = columns.iter().map(|c| c.ty.clone()).collect();
+                    let data = read_table_data(metadata, table_pointer, &types, total_rows, next_row_id)?;
+                    let collection = load_row_groups(storage.io(), metadata, &types, data)?;
+                    let table = DataTable::from_collection(
+                        Arc::clone(storage.io()),
+                        info.schema.clone(),
+                        create.table.clone(),
+                        columns,
+                        collection,
+                    );
+                    table.info().set_stored_index_versions(index_versions);
+                    for (index, constraint) in entry.constraints.iter().enumerate() {
+                        match constraint {
+                            Constraint::Unique(unique) => {
+                                let kind = if unique.is_primary_key {
+                                    IndexConstraintType::Primary
+                                } else {
+                                    IndexConstraintType::Unique
+                                };
+                                restore_constraint_index(
+                                    &table,
+                                    kind,
+                                    &unique_keys(&entry, unique)?,
+                                    index,
+                                    &mut stored_indexes,
+                                )?;
+                            }
+                            Constraint::ForeignKey(fk)
+                                if matches!(
+                                    fk.fk_type,
+                                    ForeignKeyType::FkTypeForeignKeyTable
+                                        | ForeignKeyType::FkTypeSelfReferenceTable
+                                ) =>
+                            {
+                                let keys: Vec<usize> = fk.fk_keys.iter().map(|k| k.0 as usize).collect();
+                                restore_constraint_index(
+                                    &table,
+                                    IndexConstraintType::Foreign,
+                                    &keys,
+                                    index,
+                                    &mut stored_indexes,
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    entry.storage = Some(table);
+                    if !stored_indexes.is_empty() {
+                        index_storage.push((info.schema.clone(), create.table.clone(), stored_indexes));
+                    }
+                    let mut catalog_entry = catalog.new_entry(create.table.clone(), EntryKind::Table(entry));
+                    catalog_entry.temporary = info.temporary;
+                    catalog_entry.comment.clone_from(&info.comment);
+                    // `DuckSchemaEntry::CreateTable`, as for a new table: the referenced tables of
+                    // the foreign keys are dependencies and get the reference again.
+                    let alters = crate::dependencies::foreign_key_alters(
+                        catalog.name(),
+                        &info.schema,
+                        &create.table,
+                        &create.constraints,
+                        roastedduck_ast::AlterForeignKeyType::AftAdd,
+                    );
+                    let referenced: Vec<LogicalDependency> = alters
+                        .iter()
+                        .filter_map(|alter| {
+                            let parent = catalog.get_entry(
+                                &transaction,
+                                CatalogType::Table,
+                                &info.schema,
+                                &alter.name,
+                            )?;
+                            Some(LogicalDependency::on_entry(
+                                &*catalog.name(),
+                                AstCatalogType::TableEntry,
+                                info.schema.clone(),
+                                parent.name().clone(),
+                            ))
+                        })
+                        .collect();
+                    let (stored, manager) =
+                        crate::dependencies::created_table_dependencies(&info.dependencies.set, referenced);
+                    catalog_entry.logical_dependencies = stored;
+                    catalog_entry.dependencies = manager;
+                    catalog.create_entry_committed(&info.schema, catalog_entry)?;
+                    for alter in &alters {
+                        catalog.alter_foreign_key(None, alter, None)?;
+                    }
+                    Ok(())
+                })?;
             }
             AstCatalogType::ViewEntry => {
                 let info = read_loaded_info(d, ty, "view", catalog)?;
-                let CreateInfoKind::View(view) = &info.kind else {
-                    return Err(Error::internal("expected a view"));
-                };
-                let mut entry = catalog.new_entry(
-                    view.view_name.clone(),
-                    EntryKind::View(
-                        ViewEntry {
-                            query: (*view.query).clone(),
-                            aliases: view.aliases.clone(),
-                            types: view.types.clone(),
-                            names: view.names.clone(),
-                            column_comments: view.column_comments.clone(),
-                            sql: info.sql.clone(),
-                            depth: roastedduck_ast::StatementDepth::default(),
-                        }
-                        .measured(),
-                    ),
-                );
-                entry.temporary = info.temporary;
-                entry.logical_dependencies.clone_from(&info.dependencies.set);
-                entry.dependencies = crate::dependencies::manager_dependencies(ty, &info.dependencies.set);
-                entry.comment.clone_from(&info.comment);
-                catalog.create_entry_committed(&info.schema, entry)?;
+                with_stored_info(info, |info| -> Result<()> {
+                    let CreateInfoKind::View(view) = &info.kind else {
+                        return Err(Error::internal("expected a view"));
+                    };
+                    let mut entry = catalog.new_entry(
+                        view.view_name.clone(),
+                        EntryKind::View(
+                            ViewEntry {
+                                query: (*view.query).clone(),
+                                aliases: view.aliases.clone(),
+                                types: view.types.clone(),
+                                names: view.names.clone(),
+                                column_comments: view.column_comments.clone(),
+                                sql: info.sql.clone(),
+                                depth: roastedduck_ast::StatementDepth::default(),
+                            }
+                            .measured(),
+                        ),
+                    );
+                    entry.temporary = info.temporary;
+                    entry.logical_dependencies.clone_from(&info.dependencies.set);
+                    entry.dependencies =
+                        crate::dependencies::manager_dependencies(ty, &info.dependencies.set);
+                    entry.comment.clone_from(&info.comment);
+                    catalog.create_entry_committed(&info.schema, entry)
+                })?;
             }
             AstCatalogType::IndexEntry => {
                 let info = read_loaded_info(d, ty, "index", catalog)?;
-                // Files of DuckDB versions before v0.10 store the index behind a root
-                // block pointer (`ReadIndex`).
-                let root = if d.on_optional_property_begin(101, "root_block_pointer")? {
-                    d.on_object_begin()?;
-                    let pointer =
-                        roastedduck_storage::checkpoint::pointers::BlockPointer::deserialize_fields(d)?;
-                    d.on_object_end()?;
-                    d.on_optional_property_end(true)?;
-                    pointer.is_valid().then_some(pointer)
-                } else {
-                    None
-                };
-                let stored = match root {
-                    Some(pointer) => UnboundIndexStorage::Disk(
-                        roastedduck_storage::index::art::read_legacy_index_storage(metadata, pointer)?,
-                    ),
-                    None => UnboundIndexStorage::Disk(extract_index_storage(&mut index_storage, &info)),
-                };
-                load_index(catalog, &transaction, &info, stored)?;
+                with_stored_info(info, |info| -> Result<()> {
+                    // Files of DuckDB versions before v0.10 store the index behind a root
+                    // block pointer (`ReadIndex`).
+                    let root = if d.on_optional_property_begin(101, "root_block_pointer")? {
+                        d.on_object_begin()?;
+                        let pointer =
+                            roastedduck_storage::checkpoint::pointers::BlockPointer::deserialize_fields(d)?;
+                        d.on_object_end()?;
+                        d.on_optional_property_end(true)?;
+                        pointer.is_valid().then_some(pointer)
+                    } else {
+                        None
+                    };
+                    let stored = match root {
+                        Some(pointer) => UnboundIndexStorage::Disk(
+                            roastedduck_storage::index::art::read_legacy_index_storage(metadata, pointer)?,
+                        ),
+                        None => UnboundIndexStorage::Disk(extract_index_storage(&mut index_storage, info)),
+                    };
+                    load_index(catalog, &transaction, info, stored)
+                })?;
             }
             other => {
                 let _ = other;

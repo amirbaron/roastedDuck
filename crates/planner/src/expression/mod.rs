@@ -26,7 +26,7 @@ use crate::binder::{Binder, BoundStatement};
 pub use display::expression_list_to_string;
 
 /// A bound, typed expression (DuckDB's `Expression`).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Expression {
     pub expression_type: ExpressionType,
     /// The name given with `AS`, or the name the binder derived.
@@ -36,6 +36,22 @@ pub struct Expression {
     /// The type the expression evaluates to.
     pub return_type: LogicalType,
     pub kind: ExpressionKind,
+}
+
+/// A bound expression nests as deep as the defaults, CHECKs, generated columns and index
+/// keys a table stores, which the binder copies wherever a statement or a checkpoint uses
+/// them, before any plan is measured: each level is copied where the stack holds it
+/// ([`roastedduck_common::stack::grow`]), as the parse tree's are.
+impl Clone for Expression {
+    fn clone(&self) -> Self {
+        roastedduck_common::stack::grow(|| Self {
+            expression_type: self.expression_type,
+            alias: self.alias.clone(),
+            query_location: self.query_location,
+            return_type: self.return_type.clone(),
+            kind: self.kind.clone(),
+        })
+    }
 }
 
 /// The class-specific part of an [`Expression`].

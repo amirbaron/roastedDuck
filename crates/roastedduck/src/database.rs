@@ -4037,8 +4037,14 @@ impl Connection {
                         statements.push(SqlStatement::new(roastedduck_ast::SqlStatementKind::Create(
                             Box::new(info),
                         )));
-                    } else if let Some(sql) = info.to_sql() {
-                        queries.push((statements.len(), sql));
+                    } else {
+                        // Rendering grows the stack itself; dropping the copied trees
+                        // recurses along them.
+                        let stack = roastedduck_ast::visit::create_info_depth(&mut info).stack_size();
+                        let sql = roastedduck_common::stack::grow_to(stack, move || info.to_sql());
+                        if let Some(sql) = sql {
+                            queries.push((statements.len(), sql));
+                        }
                     }
                 }
             } else {

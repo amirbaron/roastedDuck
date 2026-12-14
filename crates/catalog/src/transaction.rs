@@ -113,7 +113,19 @@ impl CatalogUndo for CatalogChange {
         }
     }
 
+    /// Builds the entry's `CreateInfo` (a copy of its trees), serializes it and drops it, on
+    /// the stack that takes ([`crate::CatalogEntry::stack_size`]).
     fn write_to_wal(&self, batch: &mut WalBatch) -> Result<()> {
+        let stack = match &self.wal {
+            WalRecord::Drop(entry) => entry.stack_size(),
+            _ => self.version.entry().map_or(0, |entry| entry.stack_size()),
+        };
+        roastedduck_common::stack::grow_to(stack, || self.write_here(batch))
+    }
+}
+
+impl CatalogChange {
+    fn write_here(&self, batch: &mut WalBatch) -> Result<()> {
         let catalog = self.set.catalog_name();
         let schema = self.set.schema_name();
         match &self.wal {

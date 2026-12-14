@@ -158,8 +158,15 @@ pub fn bind_insert(scope: &mut BindScope<'_>, stmt: &mut InsertStatement) -> Res
         expected_types,
         column_index_map,
     } = bind_insert_column_list(table, &table_name, &stmt.columns, stmt.default_values)?;
-    let bound_defaults = bind_default_values(scope, table)?;
-    let bound_constraints = bind_constraints(scope, &table_name, table)?;
+    // Binding the table's defaults, CHECKs and generated columns copies, walks and drops
+    // the trees it stores: on the stack they take.
+    let (bound_defaults, bound_constraints) =
+        roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<_> {
+            Ok((
+                bind_default_values(scope, table)?,
+                bind_constraints(scope, &table_name, table)?,
+            ))
+        })?;
     let expected_columns = if stmt.columns.is_empty() {
         table.physical_columns().count()
     } else {
@@ -384,7 +391,11 @@ pub fn bind_delete(scope: &mut BindScope<'_>, stmt: &mut DeleteStatement) -> Res
         root = LogicalOperator::filter(bound, root);
     }
     let mut table_index = scope.generate_table_index();
-    let bound_constraints = bind_constraints(scope, &table_name, table)?;
+    // Binding the table's CHECKs copies, walks and drops the trees it stores: on the stack
+    // they take.
+    let bound_constraints = roastedduck_common::stack::grow_to(entry.stack_size(), || {
+        bind_constraints(scope, &table_name, table)
+    })?;
     let row_id = {
         let get = base_get(&mut root).ok_or_else(|| Error::binder("Can only delete from base table"))?;
         bind_row_id_column(get)?
@@ -461,8 +472,15 @@ pub fn bind_update(scope: &mut BindScope<'_>, stmt: &mut UpdateStatement) -> Res
             .add_context(std::mem::take(&mut from_binder.bind_context));
     }
     let return_chunk = !stmt.returning_list.is_empty();
-    let bound_defaults = bind_default_values(scope, table)?;
-    let bound_constraints = bind_constraints(scope, &table_name, table)?;
+    // Binding the table's defaults, CHECKs and generated columns copies, walks and drops
+    // the trees it stores: on the stack they take.
+    let (bound_defaults, bound_constraints) =
+        roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<_> {
+            Ok((
+                bind_default_values(scope, table)?,
+                bind_constraints(scope, &table_name, table)?,
+            ))
+        })?;
     if let Some(condition) = &mut stmt.set_info.condition {
         let mut bound = {
             let (inner, outer) = scope.split();

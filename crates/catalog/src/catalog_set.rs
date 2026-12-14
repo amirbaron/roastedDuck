@@ -22,6 +22,17 @@ pub(crate) struct Version {
     _internal_oid: Option<u64>,
 }
 
+impl Drop for Version {
+    /// The last version holding an entry drops its stored trees, recursively: on the stack
+    /// they take ([`CatalogEntry::stack_size`]), on whichever thread cleans up, rolls back
+    /// or closes the catalog.
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            roastedduck_common::stack::grow_to(entry.stack_size(), move || drop(entry));
+        }
+    }
+}
+
 impl Version {
     fn new(timestamp: u64, entry: Option<Arc<CatalogEntry>>) -> Arc<Self> {
         Arc::new(Self {
@@ -87,7 +98,8 @@ struct EntryChain {
 }
 
 impl EntryChain {
-    fn committed(entry: CatalogEntry) -> Self {
+    fn committed(mut entry: CatalogEntry) -> Self {
+        entry.measure_trees();
         Self {
             name: entry.name().to_owned(),
             versions: vec![Version::new(0, Some(Arc::new(entry)))],
@@ -399,7 +411,8 @@ impl CatalogSet {
 
     /// Bootstrap's ordinary `CreateEntry` has an INVALID chain root too; generated
     /// defaults and loaded committed entries use `create_committed` directly.
-    pub fn create_committed_chain(&self, entry: CatalogEntry) -> Result<()> {
+    pub fn create_committed_chain(&self, mut entry: CatalogEntry) -> Result<()> {
+        entry.measure_trees();
         self.create_default(entry.name());
         let mut chains = self.lock();
         let name = key(entry.name());
@@ -424,7 +437,8 @@ impl CatalogSet {
     /// Replaces the built-in entry of that name by `entry`, or adds it, visible to every
     /// transaction (an extension altering a built-in, DuckDB's `ALTER_ON_CONFLICT` on the
     /// system catalog). Transactions holding the old entry keep it.
-    pub fn replace_committed(&self, entry: CatalogEntry) {
+    pub fn replace_committed(&self, mut entry: CatalogEntry) {
+        entry.measure_trees();
         let mut chains = self.lock();
         let name = key(entry.name());
         if let Some(chain) = chains.get_mut(&name) {
@@ -468,9 +482,10 @@ impl CatalogSet {
     fn create_logged(
         self: &Arc<Self>,
         transaction: &Transaction,
-        entry: CatalogEntry,
+        mut entry: CatalogEntry,
         wal: WalRecord,
     ) -> Result<bool> {
+        entry.measure_trees();
         let name = key(entry.name());
         let original_name = entry.name().to_owned();
         // StartChain checks generated defaults before constructing a new root.
@@ -557,6 +572,7 @@ impl CatalogSet {
         if old == new_name {
             return self.alter_with_hook(transaction, name, entry, hook, info);
         }
+        entry.measure_trees();
         self.create_default(entry.name());
         let renamed_old;
         let tombstone;
@@ -679,6 +695,7 @@ impl CatalogSet {
 
         let name = key(name);
         let mut entry = entry;
+        entry.measure_trees();
         let version;
         let mut links = None;
         {

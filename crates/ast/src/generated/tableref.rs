@@ -11,7 +11,7 @@ use roastedduck_serde::{
 use roastedduck_types::{ColumnDataCollection, LogicalType};
 
 /// DuckDB's `TableRef`: the members shared by all subclasses, with the subclass in `kind`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct TableRef {
     /// `alias` (property 101).
     pub alias: roastedduck_common::ByteString,
