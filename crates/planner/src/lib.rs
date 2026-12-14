@@ -65,6 +65,6 @@ pub use generated::enums::{
     LogicalOperatorType, PreserveOrderType, TupleDataValidityType,
 };
 pub use operator::{BoundLimitNode, LogicalKind, LogicalOperator, render_plan};
-pub use planner::{PlannedStatement, Planner};
+pub use planner::{PlanDepth, PlannedStatement, Planner};
 pub use prepared::{PreparedStatementData, StatementProperties, StatementReturnType};
 pub use roastedduck_ast::{ExpressionClass, ExpressionType, JoinType, SubqueryType};

@@ -403,8 +403,18 @@ fn plan_correlated_subquery(
     }
 }
 
-/// Plans one subquery below `root` (DuckDB's `Binder::PlanSubquery`).
+/// Plans one subquery below `root` (DuckDB's `Binder::PlanSubquery`). Flattening a
+/// correlated subquery recurses along its plan, whose depth binding decided: the stack grows
+/// here when it runs low ([`roastedduck_common::stack::grow`]).
 fn plan_subquery(
+    scope: &mut BindScope<'_>,
+    expression: Expression,
+    root: &mut LogicalOperator,
+) -> Result<Expression> {
+    roastedduck_common::stack::grow(|| plan_subquery_here(scope, expression, root))
+}
+
+fn plan_subquery_here(
     scope: &mut BindScope<'_>,
     expression: Expression,
     root: &mut LogicalOperator,

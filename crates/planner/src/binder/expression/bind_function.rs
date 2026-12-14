@@ -58,8 +58,12 @@ pub fn bind_function_expression<B: ExpressionBinder + ?Sized>(
             binder.bind_aggregate(expr, &functions, depth)
         }
         EntryKind::Macro(macro_entry) => {
-            let macros = macro_entry.macros.clone();
-            super::bind_macro::bind_macro(binder, expr, entry.name(), &macros, depth)
+            // Expanding the macro copies, walks, binds and drops its body, as deep as the
+            // body nests: on a stack that fits it.
+            roastedduck_common::stack::grow_to(macro_entry.depth.stack_size(), || {
+                let macros = macro_entry.macros.clone();
+                super::bind_macro::bind_macro(binder, expr, entry.name(), &macros, depth)
+            })
         }
         _ => Err(Error::not_implemented(format!(
             "binding calls to {}",

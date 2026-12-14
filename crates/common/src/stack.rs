@@ -2,12 +2,24 @@
 //!
 //! roastedDuck, like DuckDB, transforms, binds, plans, optimizes, executes, serializes and
 //! drops a statement by recursing along its tree, so the stack a statement needs grows with
-//! its nesting (`max_expression_depth` bounds it at 1,000 expression levels; a UNION chain is
-//! not bounded at all). The thread a client calls in may have a small stack: Rust's default
-//! of 2 MiB for spawned threads, tokio's, 512 KiB. Work whose depth is known up front (the
-//! parser measures every statement's tree) declares the stack it needs; [`with_stack`] runs
-//! it on the caller's thread when that much stack is left there, and otherwise on a thread
-//! of its own with a stack of that size.
+//! its nesting (`max_expression_depth` bounds it at 1,000 expression and binder levels; a
+//! UNION chain is not bounded at all). The thread a client calls in may have a small stack:
+//! Rust's default of 2 MiB for spawned threads, tokio's, 512 KiB. Two mechanisms keep deep
+//! work off the end of the stack:
+//!
+//! - Work whose depth is known up front declares the stack it needs. The parser measures
+//!   every statement's tree, and a bound plan is measured before it is optimized and run.
+//!   [`with_stack`] runs such work on the caller's thread when that much stack is left
+//!   there, and otherwise on a thread of its own with a stack of that size; [`grow_to`]
+//!   continues it on a new segment of the caller's stack instead.
+//! - Work whose depth only shows while it runs grows the stack at its recursion points:
+//!   binding expands views, table macros, CTEs, joins and set operations that the parser
+//!   cannot see. [`grow`] continues the work on a new stack segment when the one in use runs
+//!   low, as `stacker::maybe_grow` does for rustc.
+//!
+//! Stack segments and thread stacks are reserved, not committed, so a generous size costs
+//! address space only. The stack left is read through `stacker`, which knows the segment in
+//! use.
 
 use crate::{Error, Result};
 
@@ -15,65 +27,35 @@ use crate::{Error, Result};
 const RED_ZONE: usize = 64 * 1024;
 /// The stack trusted to be left where the platform does not tell how much is.
 const UNKNOWN_STACK: usize = 256 * 1024;
-/// The smallest and largest stacks of a thread for deep work. Thread stacks are reserved,
-/// not committed, so a generous size costs address space only.
+/// The smallest and largest stacks of a thread or segment for deep work.
 const MIN_THREAD_STACK: usize = 64 * 1024 * 1024;
 const MAX_THREAD_STACK: usize = 1024 * 1024 * 1024;
-
-/// The lowest address of the current thread's stack, if the platform tells.
-#[cfg(target_os = "macos")]
-fn stack_limit() -> Option<usize> {
-    // SAFETY: both functions only read the calling thread's attributes.
-    let (top, size) = unsafe {
-        let thread = libc::pthread_self();
-        (
-            libc::pthread_get_stackaddr_np(thread) as usize,
-            libc::pthread_get_stacksize_np(thread),
-        )
-    };
-    top.checked_sub(size)
-}
-
-/// The lowest address of the current thread's stack, if the platform tells.
-#[cfg(target_os = "linux")]
-fn stack_limit() -> Option<usize> {
-    // SAFETY: `attributes` is initialized by `pthread_getattr_np` before it is read and
-    // destroyed once.
-    unsafe {
-        let mut attributes = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
-        if libc::pthread_getattr_np(libc::pthread_self(), attributes.as_mut_ptr()) != 0 {
-            return None;
-        }
-        let mut address = std::ptr::null_mut();
-        let mut size = 0;
-        let result = libc::pthread_attr_getstack(attributes.as_ptr(), &mut address, &mut size);
-        libc::pthread_attr_destroy(attributes.as_mut_ptr());
-        (result == 0).then_some(address as usize)
-    }
-}
-
-/// The lowest address of the current thread's stack, if the platform tells.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn stack_limit() -> Option<usize> {
-    None
-}
-
-thread_local! {
-    /// [`stack_limit`] of this thread, looked up once.
-    static STACK_LIMIT: Option<usize> = stack_limit();
-}
+/// The stack a recursion point of [`grow`] keeps: below it, the work continues on a new
+/// segment. It covers the work between two recursion points, which is one level of
+/// binding: a query node, a table reference or an expression, and what binding one of
+/// them does without recursing (a table function's bind, a function's overload
+/// resolution). It is the budget a statement's measure gives work that does not nest
+/// (`StatementDepth`'s base), with the red zone.
+const GROW_RED_ZONE: usize = 256 * 1024 + RED_ZONE;
+/// The size of a segment [`grow`] adds.
+const GROW_SEGMENT: usize = MIN_THREAD_STACK;
 
 /// The bytes of stack left below the caller's frame, if the platform tells.
-#[inline(never)]
+#[inline]
 pub fn remaining() -> Option<usize> {
-    let marker = 0u8;
-    let here = std::ptr::addr_of!(marker) as usize;
-    STACK_LIMIT.with(|limit| limit.map(|limit| here.saturating_sub(limit)))
+    stacker::remaining_stack()
 }
 
 /// Whether work that needs at most `needed` bytes of stack fits on the current thread.
 pub fn fits(needed: usize) -> bool {
     needed.saturating_add(RED_ZONE) <= remaining().unwrap_or(UNKNOWN_STACK)
+}
+
+/// The stack of a thread or segment for work that needs `needed` bytes.
+fn stack_for(needed: usize) -> usize {
+    needed
+        .saturating_add(RED_ZONE)
+        .clamp(MIN_THREAD_STACK, MAX_THREAD_STACK)
 }
 
 /// Runs `work`, which needs at most `needed` bytes of stack, on the current thread when that
@@ -83,18 +65,35 @@ pub fn with_stack<T: Send>(needed: usize, name: &str, work: impl FnOnce() -> Res
     if fits(needed) {
         return work();
     }
-    let size = needed
-        .saturating_add(RED_ZONE)
-        .clamp(MIN_THREAD_STACK, MAX_THREAD_STACK);
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name(name.to_owned())
-            .stack_size(size)
+            .stack_size(stack_for(needed))
             .spawn_scoped(scope, work)
             .map_err(|error| Error::internal(format!("Failed to start the {name} thread: {error}")))?
             .join()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     })
+}
+
+/// Runs `work`, which needs at most `needed` bytes of stack, where the current stack
+/// continues when that much is left there ([`fits`]), and otherwise on a new segment of the
+/// current thread's stack that fits it. Unlike [`with_stack`], the work stays on the
+/// caller's thread, with its thread-local state.
+pub fn grow_to<R>(needed: usize, work: impl FnOnce() -> R) -> R {
+    if fits(needed) {
+        return work();
+    }
+    stacker::grow(stack_for(needed), work)
+}
+
+/// Runs `work`, one level of a recursion whose depth only shows while it runs, on the
+/// current stack while it has enough left for the level, and otherwise on a new segment of
+/// the current thread's stack. A recursion that calls this at every level never runs off
+/// the stack, however deep it goes; while the stack lasts, the check costs a comparison.
+#[inline]
+pub fn grow<R>(work: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(GROW_RED_ZONE, GROW_SEGMENT, work)
 }
 
 #[cfg(test)]
@@ -154,5 +153,71 @@ mod tests {
         let _ = with_stack(usize::MAX / 2, "panicking-work", || -> Result<()> {
             panic!("deep panic")
         });
+    }
+
+    /// 20,000 levels of 4 KiB (80 MiB) on a 256 KiB thread: each level grows the stack when
+    /// it runs low, on the same thread.
+    #[test]
+    fn a_recursion_that_grows_at_every_level_never_runs_off_the_stack() {
+        #[inline(never)]
+        fn recurse(levels: usize, thread: std::thread::ThreadId) -> usize {
+            grow(|| {
+                let padding = [1u8; 4096];
+                std::hint::black_box(&padding);
+                assert_eq!(std::thread::current().id(), thread);
+                if levels == 0 {
+                    0
+                } else {
+                    1 + recurse(levels - 1, thread)
+                }
+            })
+        }
+        let depth = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| recurse(20_000, std::thread::current().id()))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(depth, 20_000);
+    }
+
+    /// Work of a known size that does not fit continues on a segment of the same thread,
+    /// where the stack left is that of the segment; work that fits stays where it is.
+    #[test]
+    fn work_of_a_known_size_gets_a_segment_that_fits_it() {
+        let (inline, segment) = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let here = remaining();
+                let inline = grow_to(16 * 1024, remaining);
+                let segment = grow_to(8 * 1024 * 1024, || {
+                    #[inline(never)]
+                    fn recurse(levels: usize) -> usize {
+                        let padding = [1u8; 1024];
+                        std::hint::black_box(&padding);
+                        if levels == 0 { 0 } else { 1 + recurse(levels - 1) }
+                    }
+                    (recurse(4000), remaining())
+                });
+                (here.zip(inline), segment)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        if let Some((here, inline)) = inline {
+            assert!(inline <= here && here - inline < 16 * 1024, "{here} {inline}");
+        }
+        assert_eq!(segment.0, 4000);
+        assert!(
+            segment.1.is_some_and(|left| left > 8 * 1024 * 1024),
+            "{:?}",
+            segment.1
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "deep panic on a segment")]
+    fn a_panic_on_a_segment_reaches_the_caller() {
+        grow_to(usize::MAX / 2, || panic!("deep panic on a segment"));
     }
 }

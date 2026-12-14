@@ -273,3 +273,57 @@ pub fn walk_table_ref<V: VisitorMut + ?Sized>(visitor: &mut V, table_ref: &mut T
         TableRefKind::Empty | TableRefKind::ColumnData(_) => {}
     }
 }
+
+/// Measures how deeply a parse tree nests: one level per expression, query node and table
+/// ref on the longest path. The walk recurses, growing the stack where it runs low
+/// ([`roastedduck_common::stack::grow`]), so trees of any depth can be measured.
+#[derive(Debug, Default)]
+struct DepthMeasure {
+    current: u64,
+    deepest: u64,
+}
+
+impl DepthMeasure {
+    fn level(&mut self, walk: impl FnOnce(&mut Self)) {
+        self.current += 1;
+        self.deepest = self.deepest.max(self.current);
+        roastedduck_common::stack::grow(|| walk(self));
+        self.current -= 1;
+    }
+}
+
+impl VisitorMut for DepthMeasure {
+    fn visit_expression(&mut self, expression: &mut ParsedExpression) {
+        self.level(|measure| walk_expression(measure, expression));
+    }
+
+    fn visit_query_node(&mut self, node: &mut QueryNode) {
+        self.level(|measure| walk_query_node(measure, node));
+    }
+
+    fn visit_table_ref(&mut self, table_ref: &mut TableRef) {
+        self.level(|measure| walk_table_ref(measure, table_ref));
+    }
+}
+
+/// The depth of a stored query (a view's), as a [`StatementDepth`](crate::StatementDepth):
+/// expanding it while a statement is bound copies, walks, binds and drops it, which
+/// recurses as deep as it nests, every level counted as an expression level.
+pub fn query_depth(node: &mut QueryNode) -> crate::StatementDepth {
+    let mut measure = DepthMeasure::default();
+    measure.visit_query_node(node);
+    crate::StatementDepth {
+        expressions: measure.deepest,
+        ..crate::StatementDepth::default()
+    }
+}
+
+/// The depth of a stored expression (a macro's body), as for [`query_depth`].
+pub fn expression_depth(expression: &mut ParsedExpression) -> crate::StatementDepth {
+    let mut measure = DepthMeasure::default();
+    measure.visit_expression(expression);
+    crate::StatementDepth {
+        expressions: measure.deepest,
+        ..crate::StatementDepth::default()
+    }
+}

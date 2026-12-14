@@ -264,6 +264,9 @@ pub struct Binder {
     /// The views being bound by this binder and its parents (DuckDB's `bound_views` up
     /// the parent chain), to detect a view that references itself.
     pub(crate) bound_views: Vec<Arc<roastedduck_catalog::CatalogEntry>>,
+    /// The table macros being expanded by this binder and its parents (DuckDB's
+    /// `bound_table_macros` up the parent chain), to detect a macro that expands itself.
+    pub(crate) bound_table_macros: Vec<Arc<roastedduck_catalog::CatalogEntry>>,
 }
 
 impl Binder {
@@ -312,6 +315,7 @@ impl Binder {
             unnamed_subquery_index: 1,
             depth: 1,
             bound_views: Vec::new(),
+            bound_table_macros: Vec::new(),
         };
         binder.increase_depth()?;
         Ok(binder)
@@ -338,6 +342,7 @@ impl Binder {
             unnamed_subquery_index: 1,
             depth: self.depth,
             bound_views: self.bound_views.clone(),
+            bound_table_macros: self.bound_table_macros.clone(),
         };
         binder.increase_depth()?;
         Ok(binder)
@@ -353,6 +358,26 @@ impl Binder {
             )));
         }
         self.bound_views.push(Arc::clone(view));
+        Ok(())
+    }
+
+    /// Records that this binder expands `table_macro`; fails if a parent binder is already
+    /// expanding it (`Binder::AddBoundTableMacro`).
+    pub(crate) fn add_bound_table_macro(
+        &mut self,
+        table_macro: &Arc<roastedduck_catalog::CatalogEntry>,
+    ) -> Result<()> {
+        if self
+            .bound_table_macros
+            .iter()
+            .any(|bound| Arc::ptr_eq(bound, table_macro))
+        {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "infinite recursion detected: attempting to recursively expand table macro \"{}\"",
+                table_macro.name()
+            )));
+        }
+        self.bound_table_macros.push(Arc::clone(table_macro));
         Ok(())
     }
 

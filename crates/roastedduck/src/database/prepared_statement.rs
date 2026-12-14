@@ -324,12 +324,16 @@ impl Connection {
         if !prepared.properties.bound_all_parameters {
             return Ok(());
         }
-        let transaction = self.transactions.current();
-        let client = self.client_context(transaction);
-        let mut optimizer = roastedduck_optimizer::Optimizer::new(client, self.settings.optimizer_config());
-        let mut plan = optimizer.optimize(plan)?;
-        nested(self, &mut plan)?;
-        roastedduck_execution::verify_aggregate_state_layouts(&mut plan)
+        // Optimizing recurses along the plan (`Connection::on_plan_stack`).
+        self.on_plan_stack(plan, RunMode::MATERIALIZE, |connection, plan, _| {
+            let transaction = connection.transactions.current();
+            let client = connection.client_context(transaction);
+            let mut optimizer =
+                roastedduck_optimizer::Optimizer::new(client, connection.settings.optimizer_config());
+            let mut plan = optimizer.optimize(plan)?;
+            nested(connection, &mut plan)?;
+            roastedduck_execution::verify_aggregate_state_layouts(&mut plan)
+        })
     }
 
     /// Starts the prepared statement with `values` for its parameters, by identifier,
@@ -415,14 +419,16 @@ impl Connection {
         if self.transactions.is_invalidated() && rebound.properties.requires_valid_transaction {
             return Err(TransactionContext::aborted_error());
         }
-        self.start_bound_plan(
-            plan,
-            rebound.names,
-            rebound.types,
-            &rebound.properties,
-            rebound.statement_type,
-            mode,
-        )
+        self.on_plan_stack(plan, mode, |connection, plan, mode| {
+            connection.start_bound_plan(
+                plan,
+                rebound.names,
+                rebound.types,
+                &rebound.properties,
+                rebound.statement_type,
+                mode,
+            )
+        })
     }
 }
 

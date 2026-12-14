@@ -492,9 +492,13 @@ pub fn bind_table_function(
         .map_err(|error| crate::context::position_missing_entry(error, location))?
         .ok_or_else(|| Error::internal("table function lookup returned nothing"))?;
     if let EntryKind::TableMacro(macro_entry) = &entry.entry.kind {
-        let macros = macro_entry.macros.clone();
-        let location = function_ref.function.query_location;
-        return bind_table_macro_ref(scope, function_ref, entry.entry.name(), &macros, alias, location);
+        // Expanding the macro copies, walks, binds and drops its query, as deep as the
+        // query nests: on a stack that fits it.
+        return roastedduck_common::stack::grow_to(macro_entry.depth.stack_size(), || {
+            let macros = macro_entry.macros.clone();
+            let location = function_ref.function.query_location;
+            bind_table_macro_ref(scope, function_ref, &entry.entry, &macros, alias, location)
+        });
     }
     let EntryKind::TableFunction(functions) = &entry.entry.kind else {
         return Err(Error::not_implemented(roastedduck_common::byte_format!(
@@ -785,11 +789,12 @@ fn bind_table_macro(
 }
 
 /// `FROM m(args)` of a table macro (the `TABLE_MACRO_ENTRY` case of DuckDB's
-/// `Binder::Bind(TableFunctionRef &)`): the macro's query is bound like a subquery.
+/// `Binder::Bind(TableFunctionRef &)`): the macro's query is bound like a subquery, by a
+/// binder that refuses to expand the same macro again.
 fn bind_table_macro_ref(
     scope: &mut BindScope<'_>,
     function_ref: &mut TableFunctionRef,
-    name: &[u8],
+    entry: &std::sync::Arc<roastedduck_catalog::CatalogEntry>,
     macros: &[MacroFunction],
     alias: &[u8],
     location: Option<u64>,
@@ -799,9 +804,10 @@ fn bind_table_macro_ref(
             "table function reference without a function call",
         ));
     };
-    let mut node = bind_table_macro(scope.binder, function, name, macros, location)?;
+    let mut node = bind_table_macro(scope.binder, function, entry.name(), macros, location)?;
     let mut binder = scope.binder.child()?;
     binder.can_contain_nulls = true;
+    binder.add_bound_table_macro(entry)?;
     binder.alias = if alias.is_empty() {
         ByteString::from("unnamed_query")
     } else {

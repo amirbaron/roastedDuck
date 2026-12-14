@@ -37,16 +37,108 @@ pub struct Planner {
     context: Arc<ClientContext>,
 }
 
-/// DuckDB's `CheckTreeDepth`.
-fn check_tree_depth(op: &LogicalOperator, max_depth: u64, depth: u64) -> Result<()> {
-    if depth >= max_depth {
-        return Err(Error::parser(format!(
-            "Maximum tree depth of {max_depth} exceeded in logical planner"
-        )));
+/// DuckDB's `CheckTreeDepth`, walking the plan without recursion.
+fn check_tree_depth(op: &LogicalOperator, max_depth: u64) -> Result<()> {
+    let mut pending = vec![(op, 0)];
+    while let Some((op, depth)) = pending.pop() {
+        if depth >= max_depth {
+            return Err(Error::parser(format!(
+                "Maximum tree depth of {max_depth} exceeded in logical planner"
+            )));
+        }
+        pending.extend(op.children.iter().map(|child| (child, depth + 1)));
     }
-    op.children
-        .iter()
-        .try_for_each(|child| check_tree_depth(child, max_depth, depth + 1))
+    Ok(())
+}
+
+/// How deeply a bound plan nests: its operator tree, its deepest expression and its most
+/// nested type. Optimizing, planning physically, executing and dropping a plan recurse along
+/// all three, so binding, which expands views, macros, CTEs and subqueries the parser could not
+/// measure, is followed by this measure of what it produced ([`PlanDepth::stack_size`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanDepth {
+    /// Operators on the longest path from the root to a leaf.
+    pub operators: usize,
+    /// Levels of the deepest expression of any operator.
+    pub expressions: usize,
+    /// Levels of the most nested type of an expression or an operator's output.
+    pub types: usize,
+}
+
+/// The stack the work after binding takes for each level of the operator tree, of an
+/// expression and of a type, at most, and for the rest of it. Measured on release builds
+/// over the re-review's nesting forms and more (peak stack of that work on a fresh segment):
+/// at most 15.1 KiB per operator level (INTERSECT and CTE chains), 3.4 KiB per expression
+/// level and 0.6 KiB per type level; the budgets keep a margin of three or more. Debug builds
+/// take about four times as much.
+const STACK_PER_OPERATOR: usize = 48 * 1024;
+const STACK_PER_EXPRESSION: usize = 16 * 1024;
+const STACK_PER_TYPE_LEVEL: usize = 2 * 1024;
+const PLAN_STACK_BASE: usize = 256 * 1024;
+const DEBUG_STACK_FACTOR: usize = if cfg!(debug_assertions) { 4 } else { 1 };
+
+impl PlanDepth {
+    /// Measures `plan`, walking it without recursion.
+    pub fn of(plan: &mut LogicalOperator) -> Self {
+        let mut depth = Self::default();
+        let mut pending = vec![(plan, 1)];
+        while let Some((op, level)) = pending.pop() {
+            depth.operators = depth.operators.max(level);
+            for ty in &op.types {
+                depth.types = depth.types.max(type_depth(ty));
+            }
+            op.for_each_expression_mut(|expression| {
+                let (levels, types) = expression_depth(expression);
+                depth.expressions = depth.expressions.max(levels);
+                depth.types = depth.types.max(types);
+            });
+            pending.extend(op.children.iter_mut().map(|child| (child, level + 1)));
+        }
+        depth
+    }
+
+    /// The stack that optimizing, planning physically, executing and dropping the plan take
+    /// at most: a frame chain along the operator tree, with the deepest expression and the
+    /// most nested type on top.
+    pub fn stack_size(&self) -> usize {
+        let operators = self.operators.saturating_mul(STACK_PER_OPERATOR);
+        let expressions = self.expressions.saturating_mul(STACK_PER_EXPRESSION);
+        let types = self.types.saturating_mul(STACK_PER_TYPE_LEVEL);
+        PLAN_STACK_BASE
+            .saturating_add(operators)
+            .saturating_add(expressions)
+            .saturating_add(types)
+            .saturating_mul(DEBUG_STACK_FACTOR)
+    }
+}
+
+/// The levels of `expression` and of the most nested type among its nodes, walked without
+/// recursion.
+fn expression_depth(expression: &crate::expression::Expression) -> (usize, usize) {
+    let (mut deepest, mut types) = (0, 0);
+    let mut pending = vec![(expression, 1)];
+    while let Some((expression, level)) = pending.pop() {
+        deepest = deepest.max(level);
+        types = types.max(type_depth(&expression.return_type));
+        pending.extend(expression.children().into_iter().map(|child| (child, level + 1)));
+    }
+    (deepest, types)
+}
+
+/// The levels of `ty` (a LIST of INTEGER has two), walked without recursion.
+fn type_depth(ty: &LogicalType) -> usize {
+    let mut deepest = 0;
+    let mut pending = vec![(ty, 1)];
+    while let Some((ty, level)) = pending.pop() {
+        deepest = deepest.max(level);
+        if let Some(child) = ty.child_type() {
+            pending.push((child, level + 1));
+        }
+        if let Some(children) = ty.struct_children() {
+            pending.extend(children.iter().map(|(_, child)| (child, level + 1)));
+        }
+    }
+    deepest
 }
 
 impl Planner {
@@ -112,7 +204,7 @@ impl Planner {
             Err(error) => return Err(error),
         };
         if let Some(bound_plan) = plan.take() {
-            check_tree_depth(&bound_plan, self.context.config.max_expression_depth, 0)?;
+            check_tree_depth(&bound_plan, self.context.config.max_expression_depth)?;
             plan = Some(crate::subquery::decorrelate_independent(&binder, bound_plan)?);
         }
         let table_index_count = binder.table_index_count();

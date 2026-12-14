@@ -302,15 +302,11 @@ pub fn entry_from_create_info(catalog: &Catalog, info: &CreateInfo) -> Result<Ca
         ),
         CreateInfoKind::Macro(function) => catalog.new_entry(
             function.name.clone(),
-            EntryKind::Macro(MacroEntry {
-                macros: function.macros.clone(),
-            }),
+            EntryKind::Macro(MacroEntry::new(function.macros.clone())),
         ),
         CreateInfoKind::TableMacro(function) => catalog.new_entry(
             function.name.clone(),
-            EntryKind::TableMacro(MacroEntry {
-                macros: function.macros.clone(),
-            }),
+            EntryKind::TableMacro(MacroEntry::new(function.macros.clone())),
         ),
         _ => return Err(Error::internal("expected a type or macro")),
     };
@@ -1359,14 +1355,18 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                 };
                 let mut entry = catalog.new_entry(
                     view.view_name.clone(),
-                    EntryKind::View(ViewEntry {
-                        query: (*view.query).clone(),
-                        aliases: view.aliases.clone(),
-                        types: view.types.clone(),
-                        names: view.names.clone(),
-                        column_comments: view.column_comments.clone(),
-                        sql: info.sql.clone(),
-                    }),
+                    EntryKind::View(
+                        ViewEntry {
+                            query: (*view.query).clone(),
+                            aliases: view.aliases.clone(),
+                            types: view.types.clone(),
+                            names: view.names.clone(),
+                            column_comments: view.column_comments.clone(),
+                            sql: info.sql.clone(),
+                            depth: roastedduck_ast::StatementDepth::default(),
+                        }
+                        .measured(),
+                    ),
                 );
                 entry.temporary = info.temporary;
                 entry.logical_dependencies.clone_from(&info.dependencies.set);

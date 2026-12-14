@@ -91,14 +91,21 @@ struct BoundCteData {
 }
 
 /// Binds and plans a query node with its CTEs (DuckDB's `Binder::BindNode(QueryNode &)`).
+///
+/// Every nested query is bound here (subqueries, views, table macros, CTEs, set operation
+/// operands), so binding recursion grows the stack here when it runs low
+/// ([`roastedduck_common::stack::grow`]): what a node expands to is not known before it is
+/// bound.
 pub fn bind_node(scope: &mut BindScope<'_>, node: &mut QueryNode) -> Result<BoundStatement> {
-    let ctes: Vec<(roastedduck_common::ByteString, CommonTableExpressionInfo)> = node
-        .cte_map
-        .map
-        .iter()
-        .map(|(name, info)| (name.to_owned(), info.clone()))
-        .collect();
-    bind_node_with_ctes(scope, node, &ctes)
+    roastedduck_common::stack::grow(|| {
+        let ctes: Vec<(roastedduck_common::ByteString, CommonTableExpressionInfo)> = node
+            .cte_map
+            .map
+            .iter()
+            .map(|(name, info)| (name.to_owned(), info.clone()))
+            .collect();
+        bind_node_with_ctes(scope, node, &ctes)
+    })
 }
 
 /// Prepares the first CTE in a child binder, binds the rest and the node in it, then
@@ -160,7 +167,8 @@ fn bind_with_ctes(
             binder: &mut child,
             outer: Some(scope),
         };
-        bind_with_ctes(&mut child_scope, rest, bind_inner)?
+        // One child binder per CTE: a `WITH` of many CTEs recurses as deep as it is long.
+        roastedduck_common::stack::grow(|| bind_with_ctes(&mut child_scope, rest, bind_inner))?
     };
     Ok(finish_cte(scope, cte, child, child_result))
 }

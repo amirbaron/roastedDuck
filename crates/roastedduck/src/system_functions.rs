@@ -787,14 +787,18 @@ pub(crate) fn register_default_views(system: &Catalog) -> Result<()> {
         system.register_default_entry(
             schema,
             *name,
-            EntryKind::View(roastedduck_catalog::ViewEntry {
-                query: select,
-                aliases: Vec::new(),
-                types: Vec::new(),
-                names: Vec::new(),
-                column_comments: roastedduck_common::OrderedMap::default(),
-                sql: roastedduck_common::ByteString::from(*sql),
-            }),
+            EntryKind::View(
+                roastedduck_catalog::ViewEntry {
+                    query: select,
+                    aliases: Vec::new(),
+                    types: Vec::new(),
+                    names: Vec::new(),
+                    column_comments: roastedduck_common::OrderedMap::default(),
+                    sql: roastedduck_common::ByteString::from(*sql),
+                    depth: roastedduck_ast::StatementDepth::default(),
+                }
+                .measured(),
+            ),
         );
     }
     Ok(())
@@ -868,7 +872,7 @@ pub(crate) fn register_default_macros(system: &Catalog) -> Result<()> {
                 macros.push(default_macro_function(&defaults[index], table)?);
                 index += 1;
             }
-            let entry = roastedduck_catalog::MacroEntry { macros };
+            let entry = roastedduck_catalog::MacroEntry::new(macros);
             let kind = if table {
                 EntryKind::TableMacro(entry)
             } else {
@@ -897,9 +901,7 @@ pub(crate) fn register_json_macros(system: &Catalog) -> Result<()> {
             named_parameters: &[],
             body: json_macro.body,
         };
-        let entry = roastedduck_catalog::MacroEntry {
-            macros: vec![default_macro_function(&default, false)?],
-        };
+        let entry = roastedduck_catalog::MacroEntry::new(vec![default_macro_function(&default, false)?]);
         let mut entry = system.new_entry(json_macro.name, EntryKind::Macro(entry));
         entry.internal = true;
         system.create_entry_committed("main", entry)?;

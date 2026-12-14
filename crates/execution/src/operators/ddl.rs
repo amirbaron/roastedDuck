@@ -198,14 +198,18 @@ impl DdlAction for CreateViewAction {
         };
         let mut entry = self.catalog.new_entry(
             view.view_name.clone(),
-            EntryKind::View(ViewEntry {
-                query: (*view.query).clone(),
-                aliases: view.aliases.clone(),
-                types: view.types.clone(),
-                names: view.names.clone(),
-                column_comments: view.column_comments.clone(),
-                sql: self.info.sql.clone(),
-            }),
+            EntryKind::View(
+                ViewEntry {
+                    query: (*view.query).clone(),
+                    aliases: view.aliases.clone(),
+                    types: view.types.clone(),
+                    names: view.names.clone(),
+                    column_comments: view.column_comments.clone(),
+                    sql: self.info.sql.clone(),
+                    depth: roastedduck_ast::StatementDepth::default(),
+                }
+                .measured(),
+            ),
         );
         entry.logical_dependencies.clone_from(&self.info.dependencies.set);
         entry.dependencies = roastedduck_catalog::dependencies::manager_dependencies(

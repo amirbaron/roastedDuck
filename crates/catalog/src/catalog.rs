@@ -1819,7 +1819,7 @@ mod tests {
         catalog.register_default_entry(
             "pg_catalog",
             "lazy_macro",
-            EntryKind::Macro(crate::MacroEntry { macros: vec![] }),
+            EntryKind::Macro(crate::MacroEntry::new(vec![])),
         );
         assert!(catalog.schemas.get_committed_existing("pg_catalog").is_none());
         let marker = catalog.new_entry("marker", EntryKind::Schema(SchemaEntry::default()));
@@ -1852,7 +1852,7 @@ mod tests {
         catalog.register_default_entry(
             "main",
             "lazy_macro",
-            EntryKind::Macro(crate::MacroEntry { macros: vec![] }),
+            EntryKind::Macro(crate::MacroEntry::new(vec![])),
         );
         let entries = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..8)
@@ -1884,17 +1884,14 @@ mod tests {
         catalog.register_default_entry(
             "main",
             "lazy_macro",
-            EntryKind::Macro(crate::MacroEntry { macros: vec![] }),
+            EntryKind::Macro(crate::MacroEntry::new(vec![])),
         );
         let manager = TransactionManager::default();
         let transaction = manager.begin();
         let schema = catalog.schema(&transaction, "main").unwrap();
         let functions = &schema.as_schema().unwrap().functions;
         assert!(functions.get_committed_existing("lazy_macro").is_none());
-        let attempted = catalog.new_entry(
-            "lazy_macro",
-            EntryKind::Macro(crate::MacroEntry { macros: vec![] }),
-        );
+        let attempted = catalog.new_entry("lazy_macro", EntryKind::Macro(crate::MacroEntry::new(vec![])));
         assert!(!functions.create(&transaction, attempted).unwrap());
         let generated = functions.get(&transaction, "lazy_macro").unwrap();
         assert!(generated.internal);
@@ -1912,10 +1909,7 @@ mod tests {
         let schema = catalog.schema(&Transaction::system(), "main").unwrap();
         let functions = &schema.as_schema().unwrap().functions;
         let transaction = manager.begin();
-        let mut entry = catalog.new_entry(
-            "user_macro",
-            EntryKind::Macro(crate::MacroEntry { macros: vec![] }),
-        );
+        let mut entry = catalog.new_entry("user_macro", EntryKind::Macro(crate::MacroEntry::new(vec![])));
         entry.temporary = true;
         let original_oid = entry.oid;
         assert!(functions.create(&transaction, entry).unwrap());
@@ -1950,14 +1944,14 @@ mod tests {
         let schema = catalog.schema(&Transaction::system(), "main").unwrap();
         let set = &schema.as_schema().unwrap().functions;
         let create = manager.begin();
-        let mut entry = catalog.new_entry("old", EntryKind::Macro(crate::MacroEntry { macros: vec![] }));
+        let mut entry = catalog.new_entry("old", EntryKind::Macro(crate::MacroEntry::new(vec![])));
         entry.temporary = true;
         let oid = entry.oid;
         assert!(set.create(&create, entry).unwrap());
         manager.commit(&create).unwrap();
         let reader = manager.begin();
         let rename = manager.begin();
-        let renamed = catalog.new_entry("new", EntryKind::Macro(crate::MacroEntry { macros: vec![] }));
+        let renamed = catalog.new_entry("new", EntryKind::Macro(crate::MacroEntry::new(vec![])));
         let allocated_before = renamed.oid;
         assert!(
             set.rename(&rename, "old", renamed, StorageHook::None, None)
@@ -1979,7 +1973,7 @@ mod tests {
         assert!(set.get(&Transaction::system(), "new").is_none());
         manager.rollback(&reader);
         let rename = manager.begin();
-        let renamed = catalog.new_entry("new", EntryKind::Macro(crate::MacroEntry { macros: vec![] }));
+        let renamed = catalog.new_entry("new", EntryKind::Macro(crate::MacroEntry::new(vec![])));
         assert!(
             set.rename(&rename, "old", renamed, StorageHook::None, None)
                 .unwrap()
