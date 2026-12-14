@@ -722,12 +722,21 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<QualifiedName> {
-        // CatalogQualification ReservedSchemaQualification+ ReservedIdentifierOrStringLiteral
+        let path = self.catalog_reserved_schema_identifier_path(parse_result)?;
+        QualifiedName::from_path(path)
+    }
+
+    /// The parts of `CatalogQualification ReservedSchemaQualification+
+    /// ReservedIdentifierOrStringLiteral`.
+    pub(super) fn catalog_reserved_schema_identifier_path(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<Vec<String>> {
         let list = parse_result.list()?;
         let mut path: Vec<String> = vec![self.transform_child(list, 0)?];
         path.extend(self.transform_qualifications(list.child(1)?)?);
         path.push(self.transform_child(list, 2)?);
-        QualifiedName::from_path(path)
+        Ok(path)
     }
 
     /// `catalog.schema.name` of three rules.

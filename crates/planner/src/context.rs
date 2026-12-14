@@ -252,6 +252,12 @@ impl ClientContext {
             .find(|catalog| catalog.name().eq_ignore_ascii_case(name))
     }
 
+    /// Whether catalog `catalog` has a schema called `schema`.
+    pub fn has_schema(&self, catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>) -> bool {
+        self.catalog(catalog)
+            .is_some_and(|found| found.schema(&self.transaction, schema.as_ref()).is_some())
+    }
+
     /// The name of the default catalog (`DatabaseManager::GetDefaultDatabase`): the
     /// catalog of the first `search_path` entry, else the database opened first.
     pub fn default_catalog(&self) -> ByteString {
