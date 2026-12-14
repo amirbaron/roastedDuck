@@ -868,18 +868,22 @@ struct PendingIndex {
 
 impl Replayer {
     /// Reads and applies one entry; returns whether it was a `WAL_FLUSH` (`ReplayEntry`).
-    /// Reading grows the stack where it runs low; creating the entry copies the trees it
-    /// stores and dropping it recurses along them, on the stack they take
-    /// ([`roastedduck_ast::visit::create_info_depth`]).
+    /// Creating an entry copies the trees it stores and dropping it recurses along them,
+    /// on the stack they take ([`roastedduck_ast::visit::create_info_depth`]); rows of the
+    /// current table are read and appended on the stack its nested columns add
+    /// ([`DataTable::stack_size`]).
     fn replay_entry(&mut self, connection: &mut Connection, d: &mut dyn Deserializer) -> Result<bool> {
-        let mut entry = parse_entry(d, &self.catalog.name(), Some(&self.storage))?;
+        let rows = self.current_table.as_ref().map_or(0, |table| table.stack_size());
+        let catalog = self.catalog.name();
+        let mut entry =
+            roastedduck_common::stack::grow_to(rows, || parse_entry(d, &catalog, Some(&self.storage)))?;
         let stack = match &mut entry {
             WalEntry::CreateTable(info)
             | WalEntry::CreateView(info)
             | WalEntry::CreateSequence(info)
             | WalEntry::CreateIndex(info, _)
             | WalEntry::CreateEntry(info) => roastedduck_ast::visit::create_info_depth(info).stack_size(),
-            _ => 0,
+            _ => rows,
         };
         roastedduck_common::stack::grow_to(stack, move || self.apply(connection, entry))
     }

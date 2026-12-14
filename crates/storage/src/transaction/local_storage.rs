@@ -531,7 +531,10 @@ impl LocalStorage {
     ) -> Result<()> {
         let tables = std::mem::take(&mut *self.tables());
         for (index, storage) in tables.iter().enumerate() {
-            if let Err(error) = storage.flush(transaction, commit_state.as_deref_mut()) {
+            let flushed = roastedduck_common::stack::grow_to(storage.table().stack_size(), || {
+                storage.flush(transaction, commit_state.as_deref_mut())
+            });
+            if let Err(error) = flushed {
                 for storage in &tables[index..] {
                     storage.rollback()?;
                 }

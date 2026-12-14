@@ -167,7 +167,9 @@ impl UndoBuffer {
                     table,
                     start_row,
                     count,
-                } => Self::write_append(batch, transaction, commit_state, table, *start_row, *count)?,
+                } => roastedduck_common::stack::grow_to(table.stack_size(), || {
+                    Self::write_append(batch, transaction, commit_state, table, *start_row, *count)
+                })?,
                 UndoEntry::Delete { table, record } => {
                     batch.switch_table(table.info())?;
                     batch.delete(&record.row_ids())?;

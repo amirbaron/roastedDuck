@@ -508,12 +508,13 @@ fn deep_lambdas_in_macros() {
 }
 
 /// Deep stored objects (a view of 400 nested subqueries, a 400-deep CASE in a view and in a
-/// macro, a 400-deep STRUCT column, CHECK, DEFAULT, generated column and index key) are
-/// opened (WAL replay, then a
-/// checkpoint's load), committed, checkpointed, listed by `duckdb_views()`/`duckdb_tables()`
-/// and exported on a 512 KiB thread, as C++ 2.0.1 does (re-review 2, R3): reading and
-/// writing them grows the stack at every object, and copying, rendering and dropping an
-/// entry's trees runs on the stack they take.
+/// macro, a 400-deep CHECK, DEFAULT, generated column and index key, a 900-deep STRUCT
+/// column) are opened (WAL replay, then a checkpoint's load), committed, checkpointed,
+/// listed by `duckdb_views()`/`duckdb_tables()` and exported on a 512 KiB thread, as C++
+/// 2.0.1 does (re-review 2, R3), and so are rows of the STRUCT column: reading and writing
+/// them grows the stack at every object, and copying, rendering and dropping an entry's
+/// trees, and logging, replaying and checkpointing a table's nested values, run on the
+/// stack they take.
 #[test]
 fn deep_stored_objects_on_small_stacks() {
     let dir = std::env::temp_dir().join(format!("roastedduck-deep-stored-{}", std::process::id()));
@@ -529,7 +530,8 @@ fn deep_stored_objects_on_small_stacks() {
     let case = format!("{}1{}", "CASE WHEN true THEN ".repeat(n), " END".repeat(n));
     let case_x = format!("{}a{}", "CASE WHEN true THEN ".repeat(n), " END".repeat(n));
     let nested_sum = format!("a{}{}", " + (a".repeat(n), ")".repeat(n));
-    let struct_type = format!("{}INT{}", "STRUCT(a ".repeat(n), ")".repeat(n));
+    // A column type nests as deep as `max_expression_depth` lets a statement write it.
+    let struct_type = format!("{}INT{}", "STRUCT(a ".repeat(900), ")".repeat(900));
     let creates = [
         format!("CREATE VIEW v_subq AS {subqueries}"),
         format!("CREATE VIEW v_case AS SELECT {case} AS c"),
@@ -563,6 +565,8 @@ fn deep_stored_objects_on_small_stacks() {
         connection.query("INSERT INTO t_generated (a) VALUES (1)").unwrap();
         assert_eq!(value(connection, "SELECT max(b) FROM t_generated"), "401");
         connection.query("INSERT INTO t_index VALUES (1)").unwrap();
+        // The commit logs the nested value.
+        connection.query("INSERT INTO t_struct VALUES (NULL)").unwrap();
         assert!(
             value(
                 connection,
@@ -587,11 +591,25 @@ fn deep_stored_objects_on_small_stacks() {
         connection.query("CHECKPOINT").unwrap();
         drop(connection);
         drop(database);
-        // Loads the checkpoint.
+        // Loads the checkpoint, then checkpoints the rows the checks committed when it is
+        // closed.
         let database = Database::open(&open_path, &roastedduck::Config::default()).unwrap();
         let mut connection = database.connect().unwrap();
         check(&mut connection);
         connection.query("DROP VIEW v_subq").unwrap();
+        connection.query("INSERT INTO t_struct VALUES (NULL)").unwrap();
+        drop(connection);
+        drop(database);
+        // Replays the nested rows the last commit logged.
+        let database = Database::open(&open_path, &roastedduck::Config::default()).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection.query("PRAGMA disable_checkpoint_on_shutdown").unwrap();
+        connection.query("INSERT INTO t_struct VALUES (NULL)").unwrap();
+        drop(connection);
+        drop(database);
+        let database = Database::open(&open_path, &roastedduck::Config::default()).unwrap();
+        let mut connection = database.connect().unwrap();
+        assert_eq!(value(&mut connection, "SELECT count(*) FROM t_struct"), "4");
     });
     let _ = std::fs::remove_dir_all(&dir);
 }

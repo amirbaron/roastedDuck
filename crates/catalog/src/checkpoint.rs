@@ -692,7 +692,10 @@ pub fn write_checkpoint(
         &mut persisted,
     )?;
     for (table, data) in persisted {
-        finish_table_checkpoint(&table, data, replace_in_memory)?;
+        // Replacing the table's row groups drops the old ones, along its nested columns.
+        roastedduck_common::stack::grow_to(table.stack_size(), || {
+            finish_table_checkpoint(&table, data, replace_in_memory)
+        })?;
     }
     Ok(())
 }

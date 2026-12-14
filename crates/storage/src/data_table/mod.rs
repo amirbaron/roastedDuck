@@ -471,6 +471,22 @@ impl DataTable {
         self.columns.iter().map(|column| column.ty.clone()).collect()
     }
 
+    /// The stack that the table's nested columns add to work over its rows: appending,
+    /// scanning, serializing and reading a value of a STRUCT, LIST or ARRAY column recurse
+    /// once per level of its type, and a table stores types as deep as
+    /// `max_expression_depth` lets a statement write them. A commit logging the rows and
+    /// a WAL replay appending them, which no plan measures, run on that much more
+    /// ([`roastedduck_common::stack::grow_to`]).
+    pub fn stack_size(&self) -> usize {
+        /// The stack one level of a nested value takes in those paths, with room to spare.
+        const LEVEL_STACK: usize = 4 * 1024;
+        self.columns
+            .iter()
+            .map(|column| roastedduck_ast::visit::type_depth(&column.ty))
+            .max()
+            .map_or(0, |levels| usize::try_from(levels).unwrap_or(usize::MAX).saturating_mul(LEVEL_STACK))
+    }
+
     pub fn name(&self) -> roastedduck_common::ByteString {
         self.info.table_name()
     }
