@@ -95,16 +95,6 @@ fn apply_join_or_pivot(source: TableRef, mut join_or_pivot: TableRef) -> Result<
     Ok(join_or_pivot)
 }
 
-#[allow(dead_code, reason = "DuckDB 2.0 nests joins in the grammar instead")]
-fn is_conditionless_join(join: &JoinRef) -> bool {
-    join.condition.is_none()
-        && join.using_columns.is_empty()
-        && matches!(
-            join.ref_type,
-            JoinRefType::Cross | JoinRefType::Positional | JoinRefType::Natural
-        )
-}
-
 /// `TransformPivotInList`: the values a PIVOT IN entry stands for, if they are unqualified
 /// names (or rows of them); constants and other expressions are kept as they are and
 /// folded by the binder.

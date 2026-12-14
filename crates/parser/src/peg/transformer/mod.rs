@@ -1,7 +1,7 @@
 //! The PEG transformer (DuckDB's `PEGTransformer` and `PEGTransformerFactory`,
-//! `extension/autocomplete/transformer/`): the parse tree the grammar matcher builds is
-//! turned into the same parse tree DuckDB's Postgres transformer produces. With
-//! `allow_parser_override_extension` set, it replaces the Postgres parser.
+//! `src/parser/peg/transformer/`): the parse tree the grammar matcher builds is turned into
+//! DuckDB's parse tree. It is the default parser; the 1.5 Postgres-derived parser stays as the
+//! `legacy_parser` extension.
 //!
 //! DuckDB registers one transform function per grammar rule, by rule name, and
 //! `Transform<T>(parse_result)` runs the function of the rule the parse result was

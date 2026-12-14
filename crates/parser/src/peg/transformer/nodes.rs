@@ -1,5 +1,5 @@
 //! The intermediate values transform rules hand to each other (DuckDB's
-//! `extension/autocomplete/include/ast/*.hpp`, `QualifiedName` and `GroupByNode`), and
+//! `src/include/duckdb/parser/peg/ast/*.hpp`, `QualifiedName` and `GroupByNode`), and
 //! the newtypes that keep DuckDB's distinction between a node and its base class where
 //! the parse tree of the Rust port merges them.
 
