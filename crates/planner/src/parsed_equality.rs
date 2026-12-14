@@ -21,11 +21,9 @@ impl VisitorMut for Normalize {
                     name.make_ascii_lowercase();
                 }
             }
-            // A type written in the query (`x::BIGINT`) is equal wherever it is written.
-            ParsedExpressionKind::Cast(cast) => {
-                cast.cast_type.query_location = None;
-                cast.cast_type.query_location_length = 0;
-            }
+            // A type written in the query (`x::INT[]`) is equal wherever it is written, its
+            // child types included.
+            ParsedExpressionKind::Cast(cast) => self.visit_expression(&mut cast.cast_type),
             _ => {}
         }
         walk_expression(self, expression);

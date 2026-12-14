@@ -35,9 +35,9 @@ fn set_copy_options(info: &mut CopyInfo, options: Vec<GenericCopyOption>) -> Res
             "partition_by".clone_into(&mut option.name);
         }
         if option_names.contains_key(&option.name) {
-            return Err(Error::parser(format!(
-                "Unexpected duplicate option \"{}\"",
-                option.name
+            return Err(Error::parser(byte_format!(
+                "Unexpected duplicate option {}",
+                roastedduck_types::identifier::write_quoted_bytes(option.name.as_bytes(), b'"')
             )));
         }
         option_names.insert(option.name.clone(), ());

@@ -200,7 +200,11 @@ impl PegTransformer {
             let mut names = std::collections::HashSet::new();
             for option in &options {
                 if !names.insert(option.name.to_lowercase()) {
-                    return Err(Error::parser(format!("Unexpected duplicate option {}", option.name)));
+                    // an Identifier formats quoted (`SQLQuotedIdentifier`)
+                    return Err(Error::parser(byte_format!(
+                        "Unexpected duplicate option {}",
+                        roastedduck_types::identifier::write_quoted_bytes(option.name.as_bytes(), b'"')
+                    )));
                 }
             }
         }

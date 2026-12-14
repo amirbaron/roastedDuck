@@ -20,19 +20,6 @@ fn bigint_value(value: &Value) -> Result<i64> {
         .ok_or_else(|| Error::internal("BIGINT value without payload"))
 }
 
-/// `Value::GetValue<hugeint_t>`.
-fn hugeint_value(value: &Value) -> Result<i128> {
-    if value.is_null() {
-        return Err(Error::internal(
-            "Calling GetValueInternal on a value that is NULL",
-        ));
-    }
-    value
-        .default_cast_as(&LogicalType::HUGEINT)?
-        .as_i128()
-        .ok_or_else(|| Error::internal("HUGEINT value without payload"))
-}
-
 /// `Value::GetValue<bool>`.
 fn bool_value(value: &Value) -> Result<bool> {
     if value.is_null() {
@@ -44,17 +31,6 @@ fn bool_value(value: &Value) -> Result<bool> {
         .default_cast_as(&LogicalType::BOOLEAN)?
         .as_bool()
         .ok_or_else(|| Error::internal("BOOLEAN value without payload"))
-}
-
-/// `CheckIntegerSequenceOption`: sequence options take integer constants (or NULL).
-fn check_integer_sequence_option(option: &str, value: &Value) -> Result<()> {
-    if !value.is_null() && !value.logical_type().is_integral() {
-        return Err(Error::parser(format!(
-            "Expected an integer argument for {option}, got {}",
-            value.to_varchar()?
-        )));
-    }
-    Ok(())
 }
 
 /// The value of a sequence option that must not be NULL.
@@ -74,9 +50,8 @@ fn option_value(option: &SequenceOption) -> Result<&Value> {
     }
 }
 
-/// `-constant` written as the `-` function: the negated constant, as a BIGINT
-/// (`Value::Numeric(BIGINT, -value)`: negation wraps, and a value out of the BIGINT
-/// range becomes 0). Other expressions are returned as they are.
+/// `-constant` written as the `-` function: the constant's literal negated
+/// (`Literal::Negate`). Other expressions are returned as they are.
 fn fold_negated_constant(expr: ParsedExpression) -> Result<ParsedExpression> {
     if !matches!(expr.kind, ParsedExpressionKind::Function(_)) {
         return Ok(expr);
@@ -84,33 +59,42 @@ fn fold_negated_constant(expr: ParsedExpression) -> Result<ParsedExpression> {
     let ParsedExpressionKind::Function(func_expr) = expr.kind else {
         return Err(Error::internal("Expected a function expression"));
     };
-    let mut func_expr = *func_expr;
     if func_expr.function_name().clone() != "-" {
         return Err(Error::invalid_input(byte_format!(
             "Expected a minus function instead of {}",
             func_expr.function_name().clone()
         )));
     }
-    if func_expr.arguments.is_empty() {
+    let Some(argument) = func_expr.arguments.first() else {
         return Err(Error::internal("Expected a child of the minus function"));
-    }
-    let mut const_expr = *func_expr.arguments.swap_remove(0).expression;
-    let ParsedExpressionKind::Constant(constant) = &mut const_expr.kind else {
+    };
+    let ParsedExpressionKind::Constant(constant) = &argument.expression.kind else {
         return Err(Error::invalid_input(
             "Expected constant expression as child of minus function",
         ));
     };
-    let negated = hugeint_value(&constant.value()?)?.wrapping_neg();
-    constant.literal = Literal::integer(i64::try_from(negated).unwrap_or(0));
-    Ok(const_expr)
+    if !constant.literal.is_numeric() {
+        return Err(Error::invalid_input(
+            "Expected constant expression as child of minus function",
+        ));
+    }
+    Ok(ParsedExpression::literal(constant.literal.negate()))
 }
 
-/// The value of a constant option expression.
-fn constant_option_value(expr: ParsedExpression) -> Result<Value> {
-    match expr.kind {
-        ParsedExpressionKind::Constant(constant) => Ok(constant.value()?),
-        _ => Err(Error::parser("Expected constant expression.")),
+/// The value of a constant option expression, after `CheckIntegerSequenceOption`: sequence
+/// options take integer literals (or NULL).
+fn integer_option_value(option: &str, expr: ParsedExpression) -> Result<Value> {
+    let ParsedExpressionKind::Constant(constant) = expr.kind else {
+        return Err(Error::parser("Expected constant expression."));
+    };
+    let literal = &constant.literal;
+    if !literal.is_null() && literal.kind != LiteralKind::Integer {
+        return Err(Error::parser(byte_format!(
+            "Expected an integer argument for {option}, got {}",
+            literal.to_sql()
+        )));
     }
+    literal.to_value()
 }
 
 /// `CREATE SEQUENCE`'s message for an option given twice: `Name should be passed at
@@ -276,8 +260,7 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<(String, SequenceOption)> {
         let expr: ParsedExpression = self.transform_child(parse_result.list()?, 2)?;
-        let value = constant_option_value(fold_negated_constant(expr)?)?;
-        check_integer_sequence_option("INCREMENT", &value)?;
+        let value = integer_option_value("INCREMENT", fold_negated_constant(expr)?)?;
         Ok((
             "increment".to_owned(),
             SequenceOption::Value(SequenceInfo::Increment, value),
@@ -292,8 +275,12 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let expr: ParsedExpression = self.transform_child(list, 1)?;
         let rule_name: String = self.transform_child(list, 0)?;
-        let value = constant_option_value(fold_negated_constant(expr)?)?;
-        check_integer_sequence_option(if rule_name == "minvalue" { "MINVALUE" } else { "MAXVALUE" }, &value)?;
+        let option = if rule_name == "minvalue" {
+            "MINVALUE"
+        } else {
+            "MAXVALUE"
+        };
+        let value = integer_option_value(option, fold_negated_constant(expr)?)?;
         let seq_info = if rule_name == "minvalue" {
             SequenceInfo::Min
         } else {
@@ -330,8 +317,7 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<(String, SequenceOption)> {
         let expr: ParsedExpression = self.transform_child(parse_result.list()?, 2)?;
-        let value = constant_option_value(expr)?;
-        check_integer_sequence_option("START", &value)?;
+        let value = integer_option_value("START", expr)?;
         Ok((
             "start".to_owned(),
             SequenceOption::Value(SequenceInfo::Start, value),

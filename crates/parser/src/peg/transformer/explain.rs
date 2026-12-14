@@ -60,8 +60,14 @@ impl PegTransformer {
         let mut format_is_set = false;
         let mut sql_is_set = false;
         let mut explain_format = ExplainFormat::Default;
-        if let Some(explain_options) = list.optional(2)? {
-            let options: Vec<GenericCopyOption> = self.transform(explain_options)?;
+        // The options and the statement are transformed before the options are read (the
+        // statement's PIVOT entries are what `PivotEntryCheck` looks at).
+        let options: Option<Vec<GenericCopyOption>> = match list.optional(2)? {
+            Some(explain_options) => Some(self.transform(explain_options)?),
+            None => None,
+        };
+        let statement: SqlStatement = self.transform_child(list, 3)?;
+        if let Some(options) = options {
             for option in options {
                 let option_name = option.name.to_ascii_lowercase();
                 if option_name == "format" {
@@ -109,7 +115,6 @@ impl PegTransformer {
             // EXPLAIN output as SQL text: bound in a later milestone (M6)
             explain_type = ExplainType::ExplainSql;
         }
-        let statement: SqlStatement = self.transform_child(list, 3)?;
         Ok(SqlStatement::new(SqlStatementKind::Explain(ExplainStatement {
             statement: Box::new(statement),
             explain_type,

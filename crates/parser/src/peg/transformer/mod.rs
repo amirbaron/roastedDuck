@@ -430,7 +430,12 @@ impl PegTransformer {
             .last()
             .and_then(|windows| windows.get(name))
             .cloned()
-            .ok_or_else(|| Error::parser(format!("window \"{name}\" does not exist")))
+            .ok_or_else(|| {
+                Error::parser(roastedduck_common::byte_format!(
+                    "window {} does not exist",
+                    roastedduck_types::identifier::write_quoted_bytes(name.as_bytes(), b'"')
+                ))
+            })
     }
 
     /// `PEGTransformer::PivotEntryCheck`: CREATE VIEW / MACRO cannot use a PIVOT that

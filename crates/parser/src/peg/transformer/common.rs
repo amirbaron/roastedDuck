@@ -522,8 +522,10 @@ impl PegTransformer {
 
     /// `TransformSetofType`: `SETOF type` is the type.
     pub(super) fn transform_setof_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
-        let ty: LogicalType = self.transform_child(parse_result.list()?, 1)?;
-        type_expression_of(&ty)
+        // the nested type keeps its own location
+        let nested = parse_result.list()?.child(1)?;
+        let ty: LogicalType = self.transform(nested)?;
+        type_expression_of(&located_type(ty, nested))
     }
 
     /// `TransformStringLiteral`: the string without quotes.
