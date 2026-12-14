@@ -885,7 +885,36 @@ pub fn serialize_index_storage_info(
         })?;
     }
     if !info.options.is_empty() {
-        serializer.write_property(103, "options", &info.options)?;
+        serializer.write_property(103, "options", &LibcxxOrderedOptions(&info.options))?;
     }
     Ok(())
+}
+
+/// Index storage options as DuckDB writes its `case_insensitive_map_t<Value>`: in the
+/// iteration order of libc++'s hash table, which got the options by insertions in the
+/// order the map holds them (the writer's, or the stored order of options read back).
+struct LibcxxOrderedOptions<'a>(&'a roastedduck_common::CaseInsensitiveMap<roastedduck_types::Value>);
+
+impl roastedduck_serde::Serialize for LibcxxOrderedOptions<'_> {
+    fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        let entries: Vec<_> = self.0.iter_keys().collect();
+        let mut table = roastedduck_common::libcxx::UnorderedOrder::default();
+        for (index, (key, _)) in entries.iter().enumerate() {
+            table.insert(
+                roastedduck_common::libcxx::ci_hash(key.as_bytes()),
+                index,
+                |a, b| a == b,
+            );
+        }
+        serializer.on_list_begin(entries.len());
+        for slot in table.order() {
+            let (key, value) = entries[table.keys()[slot]];
+            serializer.on_object_begin();
+            serializer.write_property(0, "key", key)?;
+            serializer.write_property(1, "value", value)?;
+            serializer.on_object_end();
+        }
+        serializer.on_list_end();
+        Ok(())
+    }
 }

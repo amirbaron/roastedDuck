@@ -41,7 +41,9 @@ pub enum WalRecord {
 fn index_options(batch: &WalBatch) -> CaseInsensitiveMap<Value> {
     let mut options = CaseInsensitiveMap::default();
     if batch.options().compatibility.storage_version >= roastedduck_serde::StorageVersion::V1_2_0 {
-        options.insert("v1_0_0_storage".to_owned(), Value::boolean(false));
+        // `options["v1_0_0_storage"] = false` assigns the bool as an INTEGER (`Value(int32_t)`;
+        // `Value(bool)` is explicit), unlike the checkpoint's `emplace`.
+        options.insert("v1_0_0_storage".to_owned(), Value::integer(0));
     }
     options
 }
