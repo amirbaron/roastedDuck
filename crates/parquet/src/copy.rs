@@ -395,7 +395,8 @@ fn parquet_write_bind(
                     "lz4" | "lz4_raw" => CompressionCodec::LZ4_RAW,
                     _ => {
                         return Err(Error::binder(roastedduck_common::byte_format!(
-                            "Expected {option} argument to be any of [uncompressed, brotli, gzip, snappy, lz4, lz4_raw or zstd]"
+                            "Expected {} argument to be any of [uncompressed, brotli, gzip, snappy, lz4, lz4_raw or zstd]",
+                            roastedduck_types::identifier::write_quoted_bytes(option.as_ref(), b'"')
                         )));
                     }
                 };

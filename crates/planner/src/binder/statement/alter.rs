@@ -437,7 +437,8 @@ fn rename_column(table: &TableEntry, table_name: &[u8], old: &[u8], new: &[u8]) 
         .any(|(i, column)| i != index && column.name.eq_ignore_ascii_case(new))
     {
         return Err(Error::catalog(roastedduck_common::byte_format!(
-            "Column with name {new} already exists!"
+            "Column with name {} already exists!",
+            roastedduck_types::identifier::write_quoted_bytes(new.as_ref(), b'"')
         )));
     }
     let old = table.columns[index].name.clone();
@@ -501,7 +502,7 @@ fn add_column(
             roastedduck_common::ErrorKind::Catalog,
             [
                 "Column with name ".as_bytes(),
-                column.name.as_bytes(),
+                roastedduck_types::identifier::write_quoted_bytes(column.name.as_bytes(), b'"').as_bytes(),
                 " already exists!".as_bytes(),
             ]
             .concat(),

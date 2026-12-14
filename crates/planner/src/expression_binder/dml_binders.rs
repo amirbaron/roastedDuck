@@ -103,7 +103,8 @@ impl<'a> CheckBinder<'a> {
             .find(|column| column.name.eq_ignore_ascii_case(name))
         else {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Table does not contain column {name} referenced in check constraint!"
+                "Table does not contain column {} referenced in check constraint!",
+                roastedduck_types::identifier::write_quoted_bytes(name.as_ref(), b'"')
             )));
         };
         if let Some(generated) = &column.generated {
@@ -352,7 +353,8 @@ impl<'a> AlterBinder<'a> {
             .find(|column| column.name.eq_ignore_ascii_case(name))
         else {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Table does not contain column {name} referenced in alter statement!"
+                "Table does not contain column {} referenced in alter statement!",
+                roastedduck_types::identifier::write_quoted_bytes(name.as_ref(), b'"')
             )));
         };
         let Some(physical) = column.physical else {

@@ -90,6 +90,9 @@ fn union_tables_query(inputs: &[Value]) -> Result<String> {
         let Some((head, rest)) = children.split_first() else {
             return Err(Error::invalid_input("Input list is empty"));
         };
+        if children.iter().any(Value::is_null) {
+            return Err(Error::binder("Cannot use NULL as function argument"));
+        }
         let mut result = format!("FROM {}", qualified_name(&head.to_varchar()?)?);
         for child in rest {
             let _ = write!(
@@ -109,6 +112,10 @@ fn union_tables_query(inputs: &[Value]) -> Result<String> {
 pub fn query_functions() -> TableFunctionSet {
     let mut function = TableFunction::new("query", vec![LogicalType::VARCHAR]);
     function.bind_replace = Some(std::sync::Arc::new(|input: &TableFunctionBindInput<'_>| {
+        // `QueryBindReplace` (2.0.1): a NULL query is a binder error, not the text "NULL"
+        if input.inputs.first().is_some_and(Value::is_null) {
+            return Err(Error::binder("Cannot use NULL as function argument"));
+        }
         let query = input
             .inputs
             .first()

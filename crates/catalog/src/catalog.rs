@@ -807,7 +807,8 @@ impl Catalog {
             }
             if old.catalog_type() != ty {
                 return Err(Error::catalog(roastedduck_common::byte_format!(
-                    "Existing object {name} is of type {}, trying to replace with type {}",
+                    "Existing object {} is of type {}, trying to replace with type {}",
+                    roastedduck_types::identifier::write_quoted_bytes(name.as_ref(), b'"'),
                     old.catalog_type().display_name(),
                     ty.display_name()
                 )));
@@ -1007,7 +1008,8 @@ impl Catalog {
         };
         if existing.catalog_type() != ty {
             return Err(Error::catalog(roastedduck_common::byte_format!(
-                "Existing object {name} is of type {}, trying to drop type {}",
+                "Existing object {} is of type {}, trying to drop type {}",
+                roastedduck_types::identifier::write_quoted_bytes(name.as_ref(), b'"'),
                 existing.catalog_type().display_name(),
                 ty.display_name()
             )));

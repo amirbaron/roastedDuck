@@ -8,7 +8,8 @@
 //!     target/corpus/statements.jsonl [report-file]
 //! ```
 //!
-//! `PEG_CHECK_FILTER=<text>` checks only the statements containing the text.
+//! `PEG_CHECK_FILTER=<text>` checks only the statements containing the text;
+//! `PEG_CHECK_NORMALIZE` blanks the fields 2.0 changed on purpose before comparing.
 //!
 //! Prints the number of statements per outcome and writes a sample of each outcome to
 //! the report file (default `target/peg-check/report.txt`).
@@ -115,7 +116,42 @@ fn rendering(statements: &[SqlStatement]) -> String {
         result.push('_');
     }
     result.push_str(rest);
+    if std::env::var_os("PEG_CHECK_NORMALIZE").is_some() {
+        result = normalized(&result);
+    }
     result
+}
+
+/// With `PEG_CHECK_NORMALIZE`, the fields where 2.0 differs from 1.5 on purpose are
+/// blanked, so the comparison reaches the differences behind them: the schema of function
+/// calls (2.0 leaves constructed functions unqualified) and the format of `COPY` (2.0
+/// derives it from the file name).
+fn normalized(text: &str) -> String {
+    let mut text = text.to_owned();
+    for (context, field) in [
+        ("FunctionExpression { function_name: ByteString([", "schema: ByteString(["),
+        ("is_from: ", "format: ByteString(["),
+    ] {
+        let mut result = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(position) = rest.find(context) {
+            let after_context = position + context.len();
+            result.push_str(&rest[..after_context]);
+            rest = &rest[after_context..];
+            // the field follows the context within the same struct
+            let Some(field_position) = rest.find(field).filter(|&p| p < 200) else {
+                continue;
+            };
+            let field_end = field_position + field.len();
+            result.push_str(&rest[..field_end]);
+            rest = &rest[field_end..];
+            let close = rest.find("])").unwrap_or(0);
+            rest = &rest[close..];
+        }
+        result.push_str(rest);
+        text = result;
+    }
+    text
 }
 
 /// Which parts of two parses with the same debug rendering differ.

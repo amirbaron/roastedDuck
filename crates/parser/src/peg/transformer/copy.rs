@@ -217,11 +217,26 @@ impl PegTransformer {
         let file_name: ParsedExpression = self.transform_child(list, 3)?;
         set_file_name(&mut info, file_name)?;
         info.format = extract_format(&info.file_path);
-        if let Some(copy_options) = list.optional(4)? {
-            let generic_options: Vec<GenericCopyOption> = self.transform(copy_options)?;
+        // `CopyTable <- BaseTableName InsertColumnList? FromOrTo CopyFileName
+        // CopyLegacyOption? CopyOptions?`
+        let mut generic_options: Vec<GenericCopyOption> = Vec::new();
+        if let Some(legacy_option) = list.optional(4)? {
+            generic_options.push(self.transform_copy_legacy_option(legacy_option)?);
+        }
+        if let Some(copy_options) = list.optional(5)? {
+            let copy_options: Vec<GenericCopyOption> = self.transform(copy_options)?;
+            generic_options.extend(copy_options);
+        }
+        if !generic_options.is_empty() {
             set_copy_options(&mut info, generic_options)?;
         }
         Ok(SqlStatement::new(SqlStatementKind::Copy(Box::new(info))))
+    }
+
+    /// `TransformCopyLegacyOption`: `[USING] DELIMITERS 'x'` is the option `delimiter`.
+    fn transform_copy_legacy_option(&mut self, parse_result: &ParseResult) -> Result<GenericCopyOption> {
+        let delimiter: String = self.transform_child(parse_result.list()?, 2)?;
+        Ok(GenericCopyOption::new("delimiter", Value::varchar(delimiter)))
     }
 
     /// `TransformFromOrTo`: true for `FROM`.

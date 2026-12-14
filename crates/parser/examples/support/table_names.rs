@@ -47,7 +47,11 @@ pub fn compare(line: &str) -> Result<()> {
         (&mut writer as &mut dyn Serializer).write_property(100, "payload", &value)?;
         writer.end();
         assert_eq!(writer.bytes(), wire, "pivot AST round trip");
-        assert_eq!(value.to_sql_bytes().as_bytes(), decode(fields[3])?, "pivot SQL");
+        // 2.0 prints empty names as `""` (`KeywordHelper::RequiresQuotesForPrinting`); the
+        // frozen 1.5.6 renderings are compared for the other names
+        if !fields[1].is_empty() {
+            assert_eq!(value.to_sql_bytes().as_bytes(), decode(fields[3])?, "pivot SQL");
+        }
     } else {
         let name = ByteString::from(decode(fields[1])?);
         let row = Value::struct_value(vec![(name.clone(), Value::integer(42))]);

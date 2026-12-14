@@ -68,7 +68,7 @@ mod use_statement;
 mod vacuum;
 
 use roastedduck_ast::{CommonTableExpressionMap, ParsedExpression, SqlStatement, SqlStatementKind, TableRef};
-use roastedduck_common::{CaseInsensitiveMap, Error, ErrorKind, Result};
+use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use crate::ParserOptions;
 
 
@@ -110,6 +110,10 @@ pub(crate) struct PegTransformer {
     /// An upper bound of the depth of the expression trees being transformed
     /// (`expression_depth`): nested expressions and operator-chain links count.
     pub expression_depth: u64,
+    /// The length of the source each expression location (by offset) was taken from:
+    /// 2.0's `query_location_length`, which roastedDuck's 1.5-shaped expressions do not
+    /// carry, for the `location` of positioned errors.
+    pub location_lengths: std::collections::HashMap<u64, u64>,
 }
 
 /// A value transform rules produce (the `T` of DuckDB's `PEGTransformer::Transform<T>`).
@@ -124,8 +128,10 @@ pub(crate) trait TransformResult: Sized {
     fn transform_function(rule: &str) -> Option<TransformFunction<Self>>;
 
     /// `SetResultLocation`: expressions and table refs without a location get the
-    /// position of the parse result.
-    fn set_location(&mut self, _offset: Option<usize>) {}
+    /// position of the parse result; true when an expression got it now.
+    fn set_location(&mut self, _offset: Option<usize>) -> bool {
+        false
+    }
 }
 
 /// A value enum rules stand for (the `T` of DuckDB's `PEGTransformer::TransformEnum<T>`).
@@ -134,22 +140,25 @@ pub(crate) trait TransformEnum: Sized {
     fn from_rule(rule: &str) -> Option<Self>;
 }
 
-/// `SetResultLocation` of expressions.
-fn set_expression_location(expression: &mut ParsedExpression, offset: Option<usize>) {
+/// `SetResultLocation` of expressions; true when the expression got its location now.
+fn set_expression_location(expression: &mut ParsedExpression, offset: Option<usize>) -> bool {
     if let Some(offset) = offset
         && expression.query_location.is_none()
     {
         expression.query_location = Some(offset as u64);
+        return true;
     }
+    false
 }
 
 /// `SetResultLocation` of table refs.
-fn set_table_ref_location(table_ref: &mut TableRef, offset: Option<usize>) {
+fn set_table_ref_location(table_ref: &mut TableRef, offset: Option<usize>) -> bool {
     if let Some(offset) = offset
         && table_ref.query_location.is_none()
     {
         table_ref.query_location = Some(offset as u64);
     }
+    false
 }
 
 /// The child a pass-through rule returns: the alternative a choice matched, or the one
@@ -228,6 +237,7 @@ impl PegTransformer {
             stored_cte_map: Vec::new(),
             in_window_definition: false,
             expression_depth: 0,
+            location_lengths: std::collections::HashMap::new(),
         }
     }
 
@@ -248,14 +258,27 @@ impl PegTransformer {
         if weight > 0 {
             self.expression_depth -= weight;
         }
-        // internal errors name the rules they happened in, innermost first
-        result.map_err(|error| {
-            if error.kind() == ErrorKind::Internal && std::env::var_os("ROASTEDDUCK_PEG_TRACE").is_some() {
-                error.with_message_suffix(&format!(" <{}>", parse_result.name))
-            } else {
-                error
-            }
-        })
+        result
+    }
+
+    /// Remembers the length of the parse result an expression took its location from.
+    fn record_location_length(&mut self, parse_result: &ParseResult) {
+        if let (Some(offset), Some(length)) = (parse_result.offset, parse_result.length) {
+            self.location_lengths.entry(offset as u64).or_insert(length as u64);
+        }
+    }
+
+    /// A parser error at the location of `expression` (`ParserException(location, ...)`):
+    /// `position` and, when the length is known, `location`.
+    pub(crate) fn located_error(&self, error: Error, expression: &ParsedExpression) -> Error {
+        let Some(offset) = expression.query_location else {
+            return error;
+        };
+        let error = error.with_position(Some(offset));
+        match self.location_lengths.get(&offset) {
+            Some(length) => error.with_extra_info("location", format!("[{offset},{length}]")),
+            None => error,
+        }
     }
 
     /// The transform of the rule `parse_result` was matched by, with the result located at
@@ -264,13 +287,17 @@ impl PegTransformer {
         match T::transform_function(parse_result.name) {
             Some(function) => {
                 let mut result = function(self, parse_result)?;
-                result.set_location(parse_result.offset);
+                if result.set_location(parse_result.offset) {
+                    self.record_location_length(parse_result);
+                }
                 Ok(result)
             }
             None if passthrough::is_passthrough_rule(parse_result.name) => {
                 let child = passthrough_child(parse_result)?;
                 let mut result: T = self.transform(child)?;
-                result.set_location(parse_result.offset);
+                if result.set_location(parse_result.offset) {
+                    self.record_location_length(parse_result);
+                }
                 Ok(result)
             }
             None if rules::is_transform_rule(parse_result.name) => Err(Error::internal(format!(

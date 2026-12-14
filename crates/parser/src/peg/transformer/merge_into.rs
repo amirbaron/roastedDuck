@@ -55,25 +55,23 @@ impl PegTransformer {
             result.using_columns = join_condition.using_columns;
         }
 
-        let mut unconditional_actions: BTreeMap<MergeActionCondition, MergeIntoAction> = BTreeMap::new();
+        // once a condition type has an unconditional clause, a following clause of that
+        // type would be unreachable
+        let mut unconditional_actions: std::collections::BTreeSet<MergeActionCondition> =
+            std::collections::BTreeSet::new();
         for merge_match in list.repeat(6)? {
             let (action_condition, action): (MergeActionCondition, MergeIntoAction) =
                 self.transform(merge_match)?;
-            if action.condition.is_none() {
-                if unconditional_actions.contains_key(&action_condition) {
-                    let action_condition_str = action_condition_to_string(action_condition);
-                    return Err(Error::parser(format!(
-                        "Unconditional {action_condition_str} clause was already defined - only one unconditional \
-                         {action_condition_str} clause is supported"
-                    )));
-                }
-                unconditional_actions.insert(action_condition, action);
-                continue;
+            if unconditional_actions.contains(&action_condition) {
+                let action_condition_str = action_condition_to_string(action_condition);
+                return Err(Error::parser(format!(
+                    "Unconditional {action_condition_str} clause was already defined - any following \
+                     {action_condition_str} clause would be unreachable"
+                )));
             }
-            result.actions.entry(action_condition).or_default().push(action);
-        }
-        // Finally add the unconditional actions.
-        for (action_condition, action) in unconditional_actions {
+            if action.condition.is_none() {
+                unconditional_actions.insert(action_condition);
+            }
             result.actions.entry(action_condition).or_default().push(action);
         }
         if let Some(returning_list) = self.transform_optional(list, 7)? {

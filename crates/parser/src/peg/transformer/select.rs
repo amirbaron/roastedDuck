@@ -1344,14 +1344,17 @@ impl PegTransformer {
             let entries = |count: usize| if count == 1 { "entry" } else { "entries" };
             for row in values.iter().skip(1) {
                 if row.len() != expected_size {
-                    return Err(Error::parser(format!(
+                    let error = Error::parser(format!(
                         "VALUES lists must all be the same length, expected {expected_size} {} but found a list \
                          with {} {}",
                         entries(expected_size),
                         row.len(),
                         entries(row.len())
-                    ))
-                    .with_position(row.first().and_then(|expr| expr.query_location)));
+                    ));
+                    return Err(match row.first() {
+                        Some(first) => self.located_error(error, first),
+                        None => error,
+                    });
                 }
             }
         }
@@ -1659,6 +1662,7 @@ impl PegTransformer {
             for child in inner.list_elements()? {
                 let child_expr = child.list()?.choice(0)?;
                 result_sets.extend(self.group_by_expression_unfolding(child_expr, map, result)?);
+                check_grouping_set_max(result_sets.len())?;
             }
         } else if name.eq_ignore_ascii_case("CubeOrRollupClause") {
             let list = group_by_expr.list()?;
@@ -1765,6 +1769,9 @@ impl PegTransformer {
         let is_recursive = list.has(1)?;
         let mut result = CommonTableExpressionMap::default();
         for entry in list.child(2)?.list_elements()? {
+            if is_recursive {
+                self.reject_recursive_dml_cte(entry)?;
+            }
             let (name, mut info): (ByteString, CommonTableExpressionInfo) = self.transform(entry)?;
             if is_recursive {
                 let node = std::mem::replace(&mut info.query.node, Box::new(new_select_node()));
@@ -1818,23 +1825,39 @@ impl PegTransformer {
     /// statement into a DML query node, which roastedDuck's parse tree and binder do not
     /// have yet.
     pub(super) fn transform_cte_dml_body(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
+        self.cte_dml_body_is_copy(parse_result)?;
+        Err(Error::not_implemented(
+            "Data-modifying statements (INSERT, UPDATE, DELETE, COPY) in a WITH clause are not supported yet",
+        ))
+    }
+
+    /// The checks of `TransformCTEDMLBody`: whether the statement is a `COPY TO`.
+    fn cte_dml_body_is_copy(&mut self, parse_result: &ParseResult) -> Result<bool> {
         let statement: SqlStatement = self.transform(parse_result.list()?.child(0)?.parens_content()?)?;
         match &statement.kind {
-            SqlStatementKind::Insert(_) | SqlStatementKind::Update(_) | SqlStatementKind::Delete(_) => {}
+            SqlStatementKind::Insert(_) | SqlStatementKind::Update(_) | SqlStatementKind::Delete(_) => Ok(false),
             SqlStatementKind::Copy(copy) => {
                 if copy.is_from {
                     return Err(Error::parser("COPY FROM cannot be used as a CTE body"));
                 }
+                Ok(true)
             }
-            _ => {
-                return Err(Error::parser(
-                    "A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement",
-                ));
-            }
+            _ => Err(Error::parser(
+                "A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement",
+            )),
         }
-        Err(Error::not_implemented(
-            "Data-modifying statements (INSERT, UPDATE, DELETE, COPY) in a WITH clause are not supported yet",
-        ))
+    }
+
+    /// `ValidateRecursiveCTEQueryNode` of a data-modifying CTE body.
+    fn reject_recursive_dml_cte(&mut self, entry: &ParseResult) -> Result<()> {
+        let body = entry.list()?.child(5)?.list()?.choice(0)?;
+        if body.name != "CTEDMLBody" {
+            return Ok(());
+        }
+        if self.cte_dml_body_is_copy(body)? {
+            return Err(Error::parser("Recursive CTEs with COPY statements are not supported"));
+        }
+        Err(Error::parser("Recursive CTEs with DML statements are not supported"))
     }
 
     /// `TransformMaterialized`: whether `NOT MATERIALIZED`.
@@ -1961,10 +1984,10 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let expression: ParsedExpression = self.transform_child(list, 0)?;
         let ParsedExpressionKind::Constant(constant) = &expression.kind else {
-            return Err(
-                Error::parser("Only constants are supported in sample clause currently")
-                    .with_position(expression.query_location),
-            );
+            return Err(self.located_error(
+                Error::parser("Only constants are supported in sample clause currently"),
+                &expression,
+            ));
         };
         let value = &constant.value;
         let is_percentage: bool = self.transform_optional(list, 1)?.unwrap_or(false);

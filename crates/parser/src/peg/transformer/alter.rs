@@ -269,8 +269,11 @@ impl PegTransformer {
         )
     }
 
-    /// `TransformAlterSchemaStmt`: not supported.
-    pub(super) fn transform_alter_schema_stmt(&mut self, _parse_result: &ParseResult) -> Result<AlterInfo> {
+    /// `TransformAlterSchemaStmt`: `SCHEMA [IF EXISTS] name options`. The options are
+    /// transformed (and checked) first; 2.0's schema options (`SET` / `RESET`) belong to a
+    /// later milestone, and renaming is not supported in 2.0.1 either.
+    pub(super) fn transform_alter_schema_stmt(&mut self, parse_result: &ParseResult) -> Result<AlterInfo> {
+        let _options: AlterInfo = self.transform_child(parse_result.list()?, 3)?;
         Err(Error::not_implemented("Altering schemas is not yet supported"))
     }
 
@@ -567,17 +570,21 @@ impl PegTransformer {
         })))
     }
 
-    /// `TransformAlterType`: `[SET DATA] TYPE [type] [USING expr]`.
+    /// `TransformAlterType`: `[SET DATA] TYPE [type] [COLLATE c] [USING expr]`.
     pub(super) fn transform_alter_type(&mut self, parse_result: &ParseResult) -> Result<AlterInfo> {
         let list = parse_result.list()?;
-        let target_type = self.transform_optional(list, 2)?.unwrap_or(LogicalType::UNKNOWN);
-        let using_expr_opt = list.optional(3)?;
-        if target_type == LogicalType::UNKNOWN && using_expr_opt.is_none() {
+        let ty: Option<LogicalType> = self.transform_optional(list, 2)?;
+        let collation: Option<ParsedExpression> = self.transform_optional(list, 3)?;
+        let expr: Option<ParsedExpression> = self.transform_optional(list, 4)?;
+        if ty.is_none() && expr.is_none() {
             return Err(Error::parser(
                 "Omitting the type is only possible in combination with USING",
             ));
         }
-        let expr: Option<ParsedExpression> = self.transform_optional(list, 3)?;
+        let mut target_type = ty.clone().unwrap_or(LogicalType::UNKNOWN);
+        if let Some(collation) = collation {
+            target_type = apply_column_collation(ty.as_ref(), collation)?;
+        }
         Ok(alter_table_info(AlterTableInfo::AlterColumnType(
             ChangeColumnTypeInfo {
                 column_name: String::new().into(),

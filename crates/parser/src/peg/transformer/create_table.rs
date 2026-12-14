@@ -74,7 +74,7 @@ fn add_column(columns: &mut ColumnList, column: ColumnDefinition) -> Result<()> 
     {
         return Err(Error::catalog(byte_format!(
             "Column with name {} already exists!",
-            column.name
+            roastedduck_types::identifier::write_quoted_bytes(column.name.as_ref(), b'"')
         )));
     }
     columns.columns.push(column);
@@ -105,6 +105,10 @@ impl PegTransformer {
     pub(super) fn transform_create_statement(&mut self, parse_result: &ParseResult) -> Result<SqlStatement> {
         let list = parse_result.list()?;
         let replace = list.has(1)?;
+        let variation = list.child(3)?.list()?.choice(0)?;
+        if variation.name == "CreateTriggerStmt" {
+            return self.reject_create_trigger(list, variation);
+        }
         let mut info: CreateInfo = self.transform_child(list, 3)?;
         if replace {
             if info.on_conflict == OnCreateConflict::IgnoreOnConflict {
@@ -257,15 +261,14 @@ impl PegTransformer {
     }
 
     /// `TransformCreateTableColumnList`: the column definitions and table constraints.
-    /// Column constraints get the index of their element in the list (constraints
-    /// included).
+    /// Column constraints get the logical index of their column.
     pub(super) fn transform_create_table_column_list(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<ColumnElements> {
         let column_elements = parse_result.list()?.child(0)?.list_elements()?;
         let mut result = ColumnElements::default();
-        for (col_idx, column_element) in column_elements.into_iter().enumerate() {
+        for column_element in column_elements {
             // CreateTableColumnElement <- CreateTableColumnDefinition / CreateTableConstraint
             let alternative = column_element.list()?.choice(0)?;
             let column_element_child = alternative.list()?.child(0)?;
@@ -273,7 +276,7 @@ impl PegTransformer {
                 "ColumnDefinition" => {
                     let column_result: ConstraintColumnDefinition = self.transform(column_element_child)?;
                     result.constraints.extend(column_result.constraints);
-                    let index = LogicalIndex(col_idx as u64);
+                    let index = LogicalIndex(result.columns.columns.len() as u64);
                     for (is_primary_key, constraint_type) in column_result.constraint_types {
                         match constraint_type {
                             ConstraintType::NotNull => {
@@ -622,7 +625,8 @@ impl PegTransformer {
             .collect()
     }
 
-    /// `TransformTypeFuncName`.
+    /// `TypeFuncName` and `TypeFuncKeyword` (generated choice trampolines): the matched
+    /// alternative's name, or its identifier text.
     pub(super) fn transform_type_func_name(&mut self, parse_result: &ParseResult) -> Result<String> {
         let choice = parse_result.list()?.choice(0)?;
         if choice.result_type() == ParseResultType::Identifier {

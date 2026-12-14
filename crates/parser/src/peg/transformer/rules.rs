@@ -44,8 +44,8 @@ macro_rules! transform_rules {
                 }
 
                 $(
-                    fn set_location(&mut self, offset: Option<usize>) {
-                        $locate(self, offset);
+                    fn set_location(&mut self, offset: Option<usize>) -> bool {
+                        $locate(self, offset)
                     }
                 )?
             }
@@ -321,6 +321,7 @@ transform_rules! {
         "ColLabelOrString" => transform_col_label_or_string,
         "ColId" => transform_col_id,
         "TypeFuncName" => transform_type_func_name,
+        "TypeFuncKeyword" => transform_type_func_name,
         "Identifier" => transform_identifier,
         "KeyAction" => transform_key_action,
         "NoKeyAction" => transform_no_key_action,

@@ -40,6 +40,55 @@ impl PegTransformer {
         Err(not_supported_yet("CREATE TRIGGER"))
     }
 
+    /// `CREATE [OR REPLACE] [TEMPORARY] TRIGGER ...`: the parser's checks of the trigger
+    /// (`TransformReferencingClause`) and of `TransformCreateStatement`, then not supported
+    /// yet. `create` is the `CreateStatement` list, `trigger` its `CreateTriggerStmt`.
+    pub(super) fn reject_create_trigger(&mut self, create: List<'_>, trigger: &ParseResult) -> Result<SqlStatement> {
+        // 'TRIGGER' IfNotExists? TriggerName TriggerTiming TriggerEvent 'ON' BaseTableName
+        // ReferencingClause? ForEachClause? TriggerBody
+        let trigger_list = trigger.list()?;
+        if let Some(referencing) = trigger_list.optional(7)? {
+            // ReferencingClause <- 'REFERENCING' ReferencingItem ReferencingItem?
+            let referencing = referencing.list()?;
+            let mut new_table: Option<String> = None;
+            let mut old_table: Option<String> = None;
+            let items = [Some(referencing.child(1)?), referencing.optional(2)?];
+            for item in items.into_iter().flatten() {
+                // ReferencingItem <- ReferencingNewTableAs / ReferencingOldTableAs
+                let alternative = item.list()?.choice(0)?;
+                let name: String = self.transform_child(alternative.list()?, 3)?;
+                let is_new = alternative.name == "ReferencingNewTableAs";
+                let slot = if is_new { &mut new_table } else { &mut old_table };
+                if slot.is_some() {
+                    return Err(Error::parser(if is_new {
+                        "NEW TABLE cannot be specified multiple times in REFERENCING clause"
+                    } else {
+                        "OLD TABLE cannot be specified multiple times in REFERENCING clause"
+                    }));
+                }
+                *slot = Some(name);
+            }
+            if let (Some(new_table), Some(old_table)) = (&new_table, &old_table)
+                && new_table.eq_ignore_ascii_case(old_table)
+            {
+                return Err(Error::parser("REFERENCING aliases must be distinct"));
+            }
+        }
+        if create.has(1)? && trigger_list.has(1)? {
+            return Err(Error::parser(
+                "Cannot specify both OR REPLACE and IF NOT EXISTS within single create statement",
+            ));
+        }
+        let persistent_type: Option<SecretPersistType> = self.transform_optional(create, 2)?;
+        match persistent_type {
+            Some(SecretPersistType::Persistent) => {
+                Err(Error::parser("PERSISTENT is only supported for CREATE SECRET"))
+            }
+            Some(SecretPersistType::Temporary) => Err(Error::parser("Temporary triggers are not supported")),
+            _ => Err(not_supported_yet("CREATE TRIGGER")),
+        }
+    }
+
     /// `DROP TRIGGER` (triggers: milestone M3).
     pub(super) fn transform_drop_trigger(&mut self, _parse_result: &ParseResult) -> Result<DropInfo> {
         Err(not_supported_yet("DROP TRIGGER"))
@@ -54,11 +103,24 @@ impl PegTransformer {
         Err(not_supported_yet("External resources"))
     }
 
-    /// `CREATE/DROP EXTENSION REPOSITORY` (extension repositories: milestone M3).
+    /// `CREATE/DROP EXTENSION REPOSITORY` (extension repositories: milestone M3), after the
+    /// check of `TransformRepositoryPrefix`.
     pub(super) fn transform_extension_repository_statement(
         &mut self,
-        _parse_result: &ParseResult,
+        parse_result: &ParseResult,
     ) -> Result<SqlStatement> {
+        let statement = parse_result.list()?.choice(0)?;
+        if statement.name == "CreateExtensionRepositoryStmt" {
+            // 'CREATE' OrReplace? 'EXTENSION' 'REPOSITORY' IfNotExists? Name RepositoryPrefix ...
+            // RepositoryPrefix <- 'WITH'? 'PREFIX' StringLiteral
+            let prefix: String = self.transform_child(statement.list()?.child(6)?.list()?, 2)?;
+            if prefix.is_empty() {
+                return Err(Error::parser(
+                    "CREATE EXTENSION REPOSITORY: the prefix cannot be empty. Leave WITH PREFIX out to resolve \
+                     the repository from its host",
+                ));
+            }
+        }
         Err(not_supported_yet("Extension repositories"))
     }
 
@@ -72,8 +134,34 @@ impl PegTransformer {
         Err(not_supported_yet("DISCONNECT"))
     }
 
-    /// `... JOIN ... [APPROX | EXACT] NEAREST [k] BY ...` (nearest joins: milestone M3).
-    pub(super) fn transform_nearest_join(&mut self, _parse_result: &ParseResult) -> Result<TableRef> {
+    /// `... JOIN ... [APPROX | EXACT] NEAREST [k] BY ...` (nearest joins: milestone M3): the
+    /// checks of `BuildNearestJoin`, then not supported yet.
+    pub(super) fn transform_nearest_join(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
+        // `[JoinType] 'JOIN' ref [ApproxOrExact] 'NEAREST' [NumberLiteral] 'BY' ...`
+        let list = parse_result.list()?;
+        let join_type: JoinType = self.transform_optional(list, 0)?.unwrap_or(JoinType::Inner);
+        if join_type != JoinType::Inner && join_type != JoinType::Left {
+            return Err(Error::parser(format!(
+                "NEAREST BY only supports INNER and LEFT OUTER joins, not {}",
+                join_type.name()
+            )));
+        }
+        if let Some(number) = self.transform_optional::<ParsedExpression>(list, 5)? {
+            if let ParsedExpressionKind::Constant(constant) = &number.kind {
+                // `Literal::TryGetInt64`: only an integer counts
+                let count = if constant.value.logical_type().is_integral() {
+                    constant.value.to_varchar()?.parse::<i64>().unwrap_or(0)
+                } else {
+                    0
+                };
+                if count < 1 {
+                    return Err(Error::parser(format!(
+                        "NEAREST expects a positive integer literal, got \"{}\"",
+                        constant.value.to_varchar()?
+                    )));
+                }
+            }
+        }
         Err(not_supported_yet("NEAREST joins"))
     }
 

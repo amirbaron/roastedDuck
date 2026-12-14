@@ -108,8 +108,8 @@ fn add_field_to_struct(
 ) -> Result<std::result::Result<(LogicalType, ParsedExpression), Error>> {
     if !ty.is_nested() {
         return Err(Error::binder(roastedduck_common::byte_format!(
-            "Column '{}' is not a nested type, ADD COLUMN can only be used on nested types",
-            path[depth]
+            "Column {} is not a nested type, ADD COLUMN can only be used on nested types",
+            roastedduck_types::identifier::write_quoted_bytes(&path[depth], b'"')
         )));
     }
     let mut children = child_list(ty)?;
@@ -118,7 +118,8 @@ fn add_field_to_struct(
     if depth + 1 == path.len() {
         if ty.id() != LogicalTypeId::Struct {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Column {current} is not a struct - ALTER TABLE can only add fields to structs"
+                "Column {} is not a struct - ALTER TABLE can only add fields to structs",
+                roastedduck_types::identifier::write_quoted_bytes(current, b'"')
             )));
         }
         if children
@@ -126,8 +127,9 @@ fn add_field_to_struct(
             .any(|(name, _)| name.eq_ignore_ascii_case(&field.name))
         {
             return Ok(Err(Error::catalog(roastedduck_common::byte_format!(
-                "Duplicate field \"{}\" - field already exists in struct {current}",
-                field.name
+                "Duplicate field {} - field already exists in struct {}",
+                roastedduck_types::identifier::write_quoted_bytes(&field.name, b'"'),
+                roastedduck_types::identifier::write_quoted_bytes(current, b'"')
             ))));
         }
         children.push((field.name.clone(), field.logical_type.clone()));

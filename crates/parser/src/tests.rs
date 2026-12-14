@@ -35,7 +35,8 @@ fn error(sql: &str) -> roastedduck_common::Error {
 fn splits_statements_and_their_text() {
     let statements = parse("SELECT 1; SELECT 2").expect("parses");
     assert_eq!(statements.len(), 2);
-    assert_eq!(statements[0].query, "SELECT 1");
+    // 2.0: a statement's text runs to the end of its `;`
+    assert_eq!(statements[0].query, "SELECT 1;");
     assert_eq!(statements[1].query, " SELECT 2");
     assert_eq!(statements[1].location, 0);
     assert_eq!(statements[1].length, 9);
@@ -49,7 +50,7 @@ fn syntax_errors_are_tagged() {
     assert_eq!(error.position(), Some(0));
     assert_eq!(
         json("SELEC 1"),
-        r#"{"error":true,"error_type":"parser","error_message":"syntax error at or near \"SELEC\"","error_subtype":"SYNTAX_ERROR","position":"0"}"#
+        r#"{"error":true,"error_type":"parser","error_message":"syntax error at or near \"SELEC\"","location":"[0,5]","position":"0","error_subtype":"SYNTAX_ERROR"}"#
     );
 }
 
@@ -62,18 +63,20 @@ fn non_select_statements_are_not_serialized() {
 }
 
 #[test]
-fn not_in_negates_the_comparison() {
-    let SqlStatementKind::Select(select) = one("SELECT NOT (a IN (1, 2))").kind else {
+fn not_of_in_stays_a_negation() {
+    // 2.0: both `NOT (a IN (...))` and `a NOT IN (...)` are NOT over IN
+    let SqlStatementKind::Select(select) = one("SELECT NOT (a IN (1, 2)), a NOT IN (1, 2)").kind else {
         panic!("not a select");
     };
     let QueryNodeKind::Select(node) = &select.node.kind else {
         panic!("not a select node");
     };
-    assert_eq!(node.select_list[0].expression_type, ExpressionType::CompareNotIn);
-    assert!(matches!(
-        node.select_list[0].kind,
-        ParsedExpressionKind::Operator(_)
-    ));
+    assert_eq!(node.select_list[0].expression_type, ExpressionType::OperatorNot);
+    let ParsedExpressionKind::Operator(not) = &node.select_list[0].kind else {
+        panic!("not an operator");
+    };
+    assert_eq!(not.children[0].expression_type, ExpressionType::CompareIn);
+    assert_eq!(node.select_list[1].expression_type, ExpressionType::OperatorNot);
 }
 
 #[test]
@@ -108,11 +111,8 @@ fn parameters_are_numbered_per_statement() {
         error("SELECT $a, ?").raw_message(),
         "Mixing named and positional parameters is not supported yet"
     );
-    // Like DuckDB, the kind of the last parameter carries over to the next statement.
-    assert_eq!(
-        error("SELECT $a; SELECT ?").raw_message(),
-        "Mixing named and positional parameters is not supported yet"
-    );
+    // 2.0: each statement numbers its parameters on its own
+    assert_eq!(parse("SELECT $a; SELECT ?").expect("parses").len(), 2);
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn create_table_with_constraints() {
     assert!(matches!(table.constraints[2], Constraint::ForeignKey(_)));
     assert_eq!(
         error("CREATE TABLE t (HELLO INT, hello INT)").to_string(),
-        "Catalog Error: Column with name hello already exists!"
+        "Catalog Error: Column with name \"hello\" already exists!"
     );
 }
 
@@ -215,11 +215,13 @@ fn copy_options_stay_expressions() {
     assert_eq!(copy.file_path, "f.csv");
     assert!(copy.is_from);
     assert_eq!(copy.select_list, ["a"]);
+    // 2.0 (`SetCopyOptions`): HEADER without a value stays an empty expression, constant
+    // values are options
     assert!(copy.parsed_options.get("header").is_some_and(Option::is_none));
-    assert!(copy.parsed_options.get("delimiter").is_some_and(Option::is_some));
+    assert!(copy.options.get("delimiter").is_some_and(|values| values.len() == 1));
     assert_eq!(
         error("COPY t TO 'f' (a 1, A 2)").raw_message(),
-        "Unexpected duplicate option \"A\""
+        "Unexpected duplicate option \"a\""
     );
 }
 
@@ -272,11 +274,13 @@ fn secrets_types_and_sequences() {
 
 #[test]
 fn compression_names_ignore_ascii_case_and_preserve_native_column_names() {
+    // 2.0's parser rejects invalid UTF-8; the legacy parser keeps native bytes
+    assert!(crate::parse_bytes(b"CREATE TABLE t (\"col\xff\" INT)").is_err());
     for name in ["zstd", "ZSTD", "ZsTd"] {
         let mut sql = b"CREATE TABLE t (\"col\xff\" JSON USING COMPRESSION '".to_vec();
         sql.extend_from_slice(name.as_bytes());
         sql.extend_from_slice(b"')");
-        let mut statements = crate::parse_bytes(&sql).expect("case-insensitive compression name");
+        let mut statements = crate::legacy::parse_bytes(&sql).expect("case-insensitive compression name");
         let SqlStatementKind::Create(info) = statements.remove(0).kind else {
             panic!("not a CREATE");
         };

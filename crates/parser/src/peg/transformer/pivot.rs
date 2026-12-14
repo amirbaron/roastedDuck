@@ -198,14 +198,16 @@ impl PegTransformer {
             }
             for expr in &col.pivot_expressions {
                 if is_scalar(expr) {
-                    return Err(
-                        Error::parser(format!("Cannot pivot on constant value \"{expr}\""))
-                            .with_position(expr.query_location),
-                    );
+                    return Err(self.located_error(
+                        Error::parser(format!("Cannot pivot on constant value \"{expr}\"")),
+                        expr,
+                    ));
                 }
                 if has_subquery(expr) {
-                    return Err(Error::parser(format!("Cannot pivot on subquery \"{expr}\""))
-                        .with_position(expr.query_location));
+                    return Err(self.located_error(
+                        Error::parser(format!("Cannot pivot on subquery \"{expr}\"")),
+                        expr,
+                    ));
                 }
             }
             result.push(col);

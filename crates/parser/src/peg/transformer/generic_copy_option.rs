@@ -204,8 +204,16 @@ impl PegTransformer {
     /// `TransformExplainOption`: `name [value]` of `EXPLAIN (...)`.
     pub(super) fn transform_explain_option(&mut self, parse_result: &ParseResult) -> Result<GenericCopyOption> {
         let list = parse_result.list()?;
+        // `ExplainOptionName <- AnalyzeKeyword / ColId / ...`: both spellings of ANALYZE
+        // are the option `analyze` (`TransformAnalyzeKeyword`)
+        let name_result = list.child(0)?;
+        let name = if matched_by(name_result, "AnalyzeKeyword") {
+            "analyze".to_owned()
+        } else {
+            super::names::name_text(name_result)?.to_lowercase()
+        };
         let mut copy_option = GenericCopyOption {
-            name: super::names::name_text(list.child(0)?)?.to_lowercase(),
+            name,
             ..GenericCopyOption::default()
         };
         let Some(expression) = self.transform_optional::<ParsedExpression>(list, 1)? else {
@@ -231,5 +239,17 @@ impl PegTransformer {
             options.push(self.transform_explain_option(option)?);
         }
         Ok(options)
+    }
+}
+
+/// Whether `parse_result`, or the single result it wraps, was matched by `rule`.
+fn matched_by(parse_result: &ParseResult, rule: &str) -> bool {
+    if parse_result.name == rule {
+        return true;
+    }
+    match &parse_result.kind {
+        ParseResultKind::Choice { result, .. } => matched_by(result, rule),
+        ParseResultKind::List(children) if children.len() == 1 => matched_by(&children[0], rule),
+        _ => false,
     }
 }

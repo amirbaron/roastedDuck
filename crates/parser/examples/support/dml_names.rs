@@ -1,4 +1,5 @@
-//! Frozen C++ INSERT rendering, JOIN USING and COPY-name codecs.
+//! Frozen C++ INSERT rendering, JOIN USING and COPY-name codecs (1.5.6 renderings; 2.0
+//! quotes empty names, which are only round-tripped).
 use roastedduck_ast::{ParseInfo, SelectStatement, SqlStatementKind};
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
@@ -33,17 +34,23 @@ fn check<T: Deserialize + Serialize>(
     (&mut writer as &mut dyn Serializer).write_property(100, "payload", &value)?;
     writer.end();
     assert_eq!(writer.bytes(), wire, "native statement-name wire");
-    assert_eq!(render(&value)?.as_bytes(), expected, "native statement names/SQL");
+    let rendered = render(&value)?;
+    if !expected.is_empty() {
+        assert_eq!(rendered.as_bytes(), expected, "native statement names/SQL");
+    }
     Ok(())
 }
 pub fn compare(line: &str) -> Result<()> {
     let fields: Vec<_> = line.split('\t').collect();
     let name = ByteString::from(decode(fields[1])?);
-    let expected = decode(fields[3])?;
+    // 2.0 prints empty names as `""` (`KeywordHelper::RequiresQuotesForPrinting`); the
+    // frozen renderings are 1.5.6's, so they are only compared for names that print alike
+    let renders_alike = !name.is_empty();
+    let expected = if renders_alike { decode(fields[3])? } else { Vec::new() };
     match fields[0] {
         "insert" => {
             let mut statements =
-                roastedduck_parser::parse("INSERT INTO t (x) VALUES (1) ON CONFLICT(x) DO UPDATE SET x = 2")?;
+                roastedduck_parser::legacy::parse("INSERT INTO t (x) VALUES (1) ON CONFLICT(x) DO UPDATE SET x = 2")?;
             let Some(statement) = statements.pop() else {
                 return Err(Error::internal("missing INSERT"));
             };
@@ -66,7 +73,9 @@ pub fn compare(line: &str) -> Result<()> {
                 .as_mut()
                 .ok_or_else(|| Error::internal("missing UPDATE SET"))?
                 .columns = vec![name];
-            assert_eq!(insert.to_sql_bytes().as_bytes(), expected, "native INSERT SQL");
+            if renders_alike {
+                assert_eq!(insert.to_sql_bytes().as_bytes(), expected, "native INSERT SQL");
+            }
             Ok(())
         }
         "join" => check::<SelectStatement>(&decode(fields[2])?, &expected, |value| Ok(value.to_sql_bytes())),
