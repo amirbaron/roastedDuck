@@ -252,6 +252,32 @@ fn deep_statements_of_the_legacy_parser() {
     });
 }
 
+/// A JSON document nests as deep as its text, which only its values tell: the walks of
+/// `json_structure` and `json_transform` grow the stack at every level, and a structure is
+/// taken apart without recursing. C++ 2.0.1 answers these on 512 KiB.
+#[test]
+fn deep_json_documents() {
+    on_small_stack(|connection| {
+        let array = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        let structure = |n: usize| format!("SELECT length(json_structure('{}')::VARCHAR)", array(n));
+        assert_eq!(value(connection, &structure(900)), "1809");
+        assert_eq!(value(connection, &structure(5_000)), "10009");
+        let object = format!(
+            "SELECT json_structure('{}1{}') IS NOT NULL",
+            "{\"a\":".repeat(5_000),
+            "}".repeat(5_000)
+        );
+        assert_eq!(value(connection, &object), "true");
+        let transform = format!(
+            "SELECT json_transform('{}', '{}\"INTEGER\"{}') IS NOT NULL",
+            array(900),
+            "[".repeat(900),
+            "]".repeat(900)
+        );
+        assert_eq!(value(connection, &transform), "true");
+    });
+}
+
 #[test]
 fn deep_statements_serialized_as_json() {
     on_small_stack(|connection| {

@@ -68,7 +68,10 @@ impl StructureDescription {
         } else {
             self.children.push(StructureNode {
                 key: Some(key.to_owned()),
-                ..StructureNode::default()
+                initialized: false,
+                descriptions: Vec::new(),
+                count: 0,
+                null_count: 0,
             });
             let index = self.children.len() - 1;
             self.key_map.insert(key.to_owned(), index);
@@ -318,8 +321,37 @@ fn eliminate_candidate_formats(
     })
 }
 
-/// `JSONStructure::ExtractStructure`: adds the structure of value `val` to `node`.
+impl Drop for StructureNode {
+    /// A node holds the nodes of the levels below it: they are taken apart level by level,
+    /// without recursing as deep as the document nests.
+    fn drop(&mut self) {
+        let mut pending: Vec<StructureNode> = Vec::new();
+        let take = |node: &mut StructureNode, pending: &mut Vec<StructureNode>| {
+            for description in &mut node.descriptions {
+                pending.append(&mut description.children);
+            }
+        };
+        take(self, &mut pending);
+        while let Some(mut node) = pending.pop() {
+            take(&mut node, &mut pending);
+        }
+    }
+}
+
+/// `JSONStructure::ExtractStructure`: adds the structure of value `val` to `node`. It
+/// recurses once per level of the document, which only its values tell: each level grows
+/// the stack where it runs low ([`roastedduck_common::stack::grow`]), as do the other walks
+/// of a structure here.
 pub(crate) fn extract_structure(
+    doc: &Doc<'_>,
+    val: ValId,
+    node: &mut StructureNode,
+    ignore_errors: bool,
+) -> Result<()> {
+    roastedduck_common::stack::grow(|| extract_structure_level(doc, val, node, ignore_errors))
+}
+
+fn extract_structure_level(
     doc: &Doc<'_>,
     val: ValId,
     node: &mut StructureNode,
@@ -400,6 +432,10 @@ pub(crate) fn type_id_name(ty: LogicalTypeId) -> &'static str {
 
 /// `ConvertStructure`: the structure as a JSON value of type names.
 fn convert_structure(node: &StructureNode) -> MutVal {
+    roastedduck_common::stack::grow(|| convert_structure_level(node))
+}
+
+fn convert_structure_level(node: &StructureNode) -> MutVal {
     let [description] = node.descriptions.as_slice() else {
         if node.descriptions.is_empty() {
             return MutVal::Str(b"NULL".to_vec());
@@ -487,6 +523,10 @@ fn merge_node_val(merged: &mut StructureNode, child: &StructureDescription, node
 
 /// `JSONStructure::MergeNodes`.
 pub(crate) fn merge_nodes(merged: &mut StructureNode, node: &StructureNode) {
+    roastedduck_common::stack::grow(|| merge_nodes_level(merged, node));
+}
+
+fn merge_nodes_level(merged: &mut StructureNode, node: &StructureNode) {
     merged.count += node.count;
     merged.null_count += node.null_count;
     for child_desc in &node.descriptions {
@@ -722,6 +762,15 @@ pub(crate) fn candidate_logical_type(ty: LogicalTypeId) -> LogicalType {
 
 /// `JSONStructure::StructureToType`.
 pub(crate) fn structure_to_type(
+    node: &StructureNode,
+    options: InferenceOptions,
+    depth: u64,
+    null_type: &LogicalType,
+) -> LogicalType {
+    roastedduck_common::stack::grow(|| structure_to_type_level(node, options, depth, null_type))
+}
+
+fn structure_to_type_level(
     node: &StructureNode,
     options: InferenceOptions,
     depth: u64,
