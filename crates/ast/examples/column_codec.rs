@@ -1,6 +1,6 @@
 //! Compares actual persisted column definitions and SQL bytes with DuckDB's native oracle.
 use roastedduck_ast::{ColumnDefinition, ColumnList, CompressionType, TableColumnType, columns_to_sql};
-use roastedduck_common::{ByteString, OrderedMap};
+use roastedduck_common::ByteString;
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
 use roastedduck_serde::{Deserializer, SerializationOptions, Serializer};
 use roastedduck_types::{LogicalType, Value};
@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             category: TableColumnType::Standard,
             compression_type: CompressionType::CompressionAuto,
             comment: Value::default(),
-            tags: OrderedMap::new(),
+            tags: roastedduck_common::CaseInsensitiveMap::default(),
         };
         assert_eq!(column, expected_column);
         let mut writer = BinarySerializer::new(SerializationOptions::default());

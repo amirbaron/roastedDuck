@@ -244,7 +244,7 @@ fn pragma_show_tables(database: &[u8], schema: &[u8]) -> Result<String> {
 
 /// `SHOW TABLES`, `SHOW <table>` and friends (DuckDB's `Binder::BindShowTable`).
 fn bind_show_table(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundStatement> {
-    let lname = show.table_name.to_ascii_lowercase();
+    let lname = show.table_name().clone().to_ascii_lowercase();
     let sql = match lname.as_bytes() {
         b"\"databases\"" => "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY database_name;".to_owned(),
         b"\"schemas\"" => "SELECT  schema.database_name,  schema.schema_name,  ((select current_schema() = \
@@ -254,7 +254,7 @@ fn bind_show_table(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundSta
             .to_owned(),
         b"\"tables\"" => pragma_show_tables(b"", b"")?,
         _ if show.show_type == ShowType::ShowFrom => {
-            let (mut catalog, mut schema): (ByteString, ByteString) = (show.catalog_name.clone(), show.schema_name.clone());
+            let (mut catalog, mut schema): (ByteString, ByteString) = (show.catalog_name().clone().clone(), show.schema_name().clone().clone());
             if catalog.is_empty() && !schema.is_empty() && scope.context.catalog(&schema).is_some() {
                 catalog = std::mem::take(&mut schema);
             }
@@ -289,7 +289,7 @@ fn bind_show_table(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundSta
         }
         b"\"variables\"" => "SELECT * FROM duckdb_variables() ORDER BY name".to_owned(),
         b"__show_tables_expanded" => SHOW_TABLES_EXPANDED.to_owned(),
-        _ => format!("SELECT * FROM pragma_show({});", show_filter_literal(&show.table_name)?),
+        _ => format!("SELECT * FROM pragma_show({});", show_filter_literal(&show.table_name().clone())?),
     };
     let mut statements = roastedduck_parser::parse(&sql)?;
     let Some(statement) = statements.pop() else {
@@ -319,14 +319,7 @@ fn summarize_cast(
     child: roastedduck_ast::ParsedExpression,
     ty: LogicalType,
 ) -> roastedduck_ast::ParsedExpression {
-    roastedduck_ast::ParsedExpression::new(
-        roastedduck_ast::ExpressionType::OperatorCast,
-        roastedduck_ast::ParsedExpressionKind::Cast(roastedduck_ast::CastExpression {
-            child: Box::new(child),
-            cast_type: ty,
-            try_cast: false,
-        }),
-    )
+    roastedduck_ast::ParsedExpression::cast(child, ty)
 }
 
 /// `SummarizeCreateAggregate`: `CAST(aggregate(column[, modifier]) AS VARCHAR)`.
@@ -484,6 +477,7 @@ fn bind_summarize(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundStat
             }),
             column_name_alias: names,
         }),
+        query_location_length: 0,
     };
     let node = QueryNode {
         modifiers: Vec::new(),

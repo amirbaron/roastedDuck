@@ -687,11 +687,10 @@ fn parse_with_appended_data(
     *select.from_table = table_ref;
     let cte = CommonTableExpressionInfo {
         aliases: Vec::new(),
-        query: Box::new(build::select_statement(build::query_node(QueryNodeKind::Select(
-            Box::new(select),
-        )))),
+        query_node: Box::new(build::query_node(QueryNodeKind::Select(Box::new(select)))),
         materialized: CteMaterialize::CteMaterializeNever,
         key_targets: Vec::new(),
+        payload_aggregates: Vec::new(),
     };
     let cte_map = match &mut statement.kind {
         SqlStatementKind::Insert(insert) => &mut insert.cte_map,

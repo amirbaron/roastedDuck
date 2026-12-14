@@ -41,6 +41,14 @@ pub struct Member {
     /// The `StorageVersion` constant of the release the member was introduced in, as
     /// DuckDB's generator names it in `ShouldSerialize` (`V1_5_0`).
     pub version_constant: String,
+    /// `serialize_until`: the `StorageVersion` constant from which it is no longer written.
+    pub serialize_until: Option<String>,
+    /// `required_until`: the `StorageVersion` constant below which it is written as a
+    /// required property.
+    pub required_until: Option<String>,
+    /// Held by the struct (rather than read into a local for `finalize` only, like the
+    /// arguments of the spec's `methods` and read-only members).
+    pub is_field: bool,
 }
 
 impl Member {
@@ -249,8 +257,17 @@ impl Model {
                     format!("{name}: hand-written C++ (de)serialization; configure a custom class").into(),
                 );
             }
-            if spec.finalize_deserialization.is_some() && class.config.finalize_ported_in.is_none() {
+            if spec.finalize_deserialization.is_some()
+                && class.config.finalize_ported_in.is_none()
+                && class.config.finalize.is_none()
+            {
                 return Err(format!("{name}: `finalize_deserialization` is not ported").into());
+            }
+            if !spec.methods.is_empty() && class.config.finalize.is_none() {
+                return Err(format!("{name}: the `methods` calls need a `finalize`").into());
+            }
+            if spec.use_legacy_serialization.is_some() {
+                return Err(format!("{name}: `use_legacy_serialization` needs a custom class").into());
             }
             let unit_child = spec.base.is_some() && spec.members.is_empty();
             if spec.custom_switch_code.is_some() && class.config.deserialize_arm.is_none() && !unit_child {
@@ -269,9 +286,33 @@ impl Model {
                     )
                     .into());
                 }
-                if member.spec.deserialize_property.is_some() {
+                if member
+                    .spec
+                    .deserialize_property
+                    .as_deref()
+                    .is_some_and(|property| property != member.spec.name)
+                {
                     return Err(format!(
                         "{name}.{}: `deserialize_property` needs a custom class",
+                        member.spec.name
+                    )
+                    .into());
+                }
+                if member.spec.serialize_condition.is_some()
+                    && member.config.and_then(|c| c.serialize_condition).is_none()
+                {
+                    return Err(format!(
+                        "{name}.{}: `serialize_condition` needs a Rust `serialize_condition`",
+                        member.spec.name
+                    )
+                    .into());
+                }
+                if !member.is_field
+                    && member.status != MemberStatus::Deleted
+                    && class.config.finalize.is_none()
+                {
+                    return Err(format!(
+                        "{name}.{}: a member read into a local needs a `finalize`",
                         member.spec.name
                     )
                     .into());
@@ -296,6 +337,20 @@ impl Model {
             })
             .collect();
         files.sort();
+        // The legacy (1.5.6) spec files some modules still generate from.
+        let mut legacy: Vec<_> = TARGETS
+            .iter()
+            .flat_map(|target| target.modules)
+            .filter_map(|module| match &module.content {
+                Content::Classes { spec, .. } | Content::Properties { spec, .. } if spec.starts_with("..") => {
+                    Some(specs.join(spec))
+                }
+                _ => None,
+            })
+            .collect();
+        legacy.sort();
+        legacy.dedup();
+        files.extend(legacy);
         for file in files {
             for class in read_spec_file(&file)? {
                 // Members declared through a hierarchy root are written as that root.
@@ -355,6 +410,7 @@ fn collect_usage(
             }
         }
         CppType::Pointer(inner) => collect_usage(inner, true, pointers, values),
+        CppType::Optional(inner) => collect_usage(inner, false, pointers, values),
         CppType::Vector(inner)
         | CppType::Set(inner)
         | CppType::CaseInsensitiveMap(inner)
@@ -375,7 +431,19 @@ fn resolve_class(spec: SpecClass, home: Home, versions: &VersionMap) -> Result<C
         .rust_name
         .map_or_else(|| rust_type_name(&spec.class), str::to_owned);
     let mut members = Vec::new();
-    for member in &spec.members {
+    let mut spec = spec;
+    for member in &mut spec.members {
+        let as_base = config
+            .fields
+            .iter()
+            .any(|f| f.member == member.name && f.as_base);
+        if as_base {
+            let base = member.base.take().ok_or("as_base member without a base")?;
+            member.cpp_type = base;
+        }
+    }
+    let method_args: BTreeSet<&str> = spec.methods.values().flatten().map(String::as_str).collect();
+    for member in spec.members.iter().filter(|m| !m.serialize_skip) {
         let field_config = config.fields.iter().find(|f| f.member == member.name);
         let rust_name = field_config
             .and_then(|f| f.rename)
@@ -386,9 +454,22 @@ fn resolve_class(spec: SpecClass, home: Home, versions: &VersionMap) -> Result<C
         if crate::names::is_keyword(&rust_name) && !is_class_type && !deleted {
             return Err(format!("{}.{}: Rust keyword, add a rename", spec.class, member.name).into());
         }
+        let status = member.status()?;
+        let is_field = status == MemberStatus::Existing
+            && (!method_args.contains(member.name.as_str()) || field_config.is_some_and(|f| f.field))
+            && !field_config.is_some_and(|f| f.local);
         members.push(Member {
             ty: CppType::parse(&member.cpp_type)?,
-            status: member.status()?,
+            serialize_until: member
+                .serialize_until
+                .as_deref()
+                .map(|v| versions.storage_version_constant(v)),
+            required_until: member
+                .required_until
+                .as_deref()
+                .map(|v| versions.storage_version_constant(v)),
+            is_field,
+            status,
             version: versions.lookup(member.version.as_deref().unwrap_or("v0.10.2")),
             version_constant: versions
                 .storage_version_constant(member.version.as_deref().unwrap_or("v0.10.2")),

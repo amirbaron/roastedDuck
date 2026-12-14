@@ -7,8 +7,8 @@
 
 use crate::create_info::{qualified_path, read_qualified_name, split_qualified_path, write_qualified_name};
 use crate::{
-    AlterDatabaseInfo, AlterTableInfo, AlterType, AlterViewInfo, ChangeOwnershipInfo, OnEntryNotFound,
-    SetColumnCommentInfo, SetCommentInfo,
+    AlterDatabaseInfo, AlterSchemaInfo, AlterTableInfo, AlterType, AlterViewInfo, ChangeOwnershipInfo,
+    OnEntryNotFound, SetColumnCommentInfo, SetCommentInfo,
 };
 use roastedduck_common::ByteString;
 use roastedduck_serde::{
@@ -54,6 +54,8 @@ pub enum AlterInfoKind {
     AlterView(AlterViewInfo),
     /// `AlterDatabaseInfo` (`AlterType::ALTER_DATABASE`).
     AlterDatabase(AlterDatabaseInfo),
+    /// `AlterSchemaInfo` (`AlterType::ALTER_SCHEMA`).
+    AlterSchema(AlterSchemaInfo),
 }
 
 impl AlterInfoKind {
@@ -66,6 +68,7 @@ impl AlterInfoKind {
             Self::SetColumnComment(_) => AlterType::SetColumnComment,
             Self::AlterView(_) => AlterType::AlterView,
             Self::AlterDatabase(_) => AlterType::AlterDatabase,
+            Self::AlterSchema(_) => AlterType::AlterSchema,
         }
     }
 
@@ -77,6 +80,7 @@ impl AlterInfoKind {
             Self::SetColumnComment(value) => value.serialize_fields(serializer),
             Self::AlterView(value) => value.serialize_fields(serializer),
             Self::AlterDatabase(value) => value.serialize_fields(serializer),
+            Self::AlterSchema(value) => value.serialize_fields(serializer),
         }
     }
 }
@@ -132,6 +136,9 @@ impl DeserializeObject for AlterInfo {
             AlterType::AlterDatabase => {
                 AlterInfoKind::AlterDatabase(AlterDatabaseInfo::deserialize_fields(deserializer)?)
             }
+            AlterType::AlterSchema => {
+                AlterInfoKind::AlterSchema(AlterSchemaInfo::deserialize_fields(deserializer)?)
+            }
             AlterType::Invalid
             | AlterType::AlterSequence
             | AlterType::AlterScalarFunction
@@ -150,4 +157,10 @@ impl DeserializeObject for AlterInfo {
             kind,
         })
     }
+}
+
+/// The `column_path` an `ALTER ... COLUMN` writes: only a nested path (a struct field);
+/// a plain column is its `column_name`.
+pub(crate) fn serialized_column_path(path: &[ByteString]) -> Vec<ByteString> {
+    if path.len() > 1 { path.to_vec() } else { Vec::new() }
 }

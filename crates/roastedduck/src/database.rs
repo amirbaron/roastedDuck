@@ -3999,7 +3999,7 @@ impl Connection {
                     &self.function_client,
                 )? {
                     info.catalog.clone_from(&target_name);
-                    info.on_conflict = if matches!(info.kind, roastedduck_ast::CreateInfoKind::Schema) {
+                    info.on_conflict = if matches!(info.kind, roastedduck_ast::CreateInfoKind::Schema(_)) {
                         roastedduck_ast::OnCreateConflict::IgnoreOnConflict
                     } else {
                         roastedduck_ast::OnCreateConflict::ErrorOnConflict
@@ -4008,7 +4008,7 @@ impl Connection {
                     // in their infos instead of round-tripping them through SQL.
                     if matches!(
                         info.kind,
-                        roastedduck_ast::CreateInfoKind::Schema
+                        roastedduck_ast::CreateInfoKind::Schema(_)
                             | roastedduck_ast::CreateInfoKind::Sequence(_)
                             | roastedduck_ast::CreateInfoKind::Type(_)
                     ) {
@@ -4106,6 +4106,12 @@ impl Connection {
             repository: roastedduck_common::ByteString::new(),
             version: roastedduck_common::ByteString::new(),
             repo_is_alias: false,
+            alias: roastedduck_common::ByteString::new(),
+            repository_url: String::new(),
+            public_keys: Vec::new(),
+            on_conflict: roastedduck_ast::OnCreateConflict::ErrorOnConflict,
+            missing_ok: false,
+            load_after_install: false,
         };
         self.in_query_scope(|connection| connection.run_load(&info))
     }
@@ -4119,6 +4125,12 @@ impl Connection {
             repository: String::new().into(),
             version: String::new().into(),
             repo_is_alias: false,
+            alias: roastedduck_common::ByteString::new(),
+            repository_url: String::new(),
+            public_keys: Vec::new(),
+            on_conflict: roastedduck_ast::OnCreateConflict::ErrorOnConflict,
+            missing_ok: false,
+            load_after_install: false,
         })
     }
 
@@ -4177,7 +4189,7 @@ impl Connection {
                 .iter()
                 .map(|parameter| match &parameter.kind {
                     roastedduck_ast::ParsedExpressionKind::Constant(constant) => {
-                        Ok(Some(constant.value.clone()))
+                        Ok(Some(constant.value()?.clone()))
                     }
                     roastedduck_ast::ParsedExpressionKind::ColumnRef(column) => {
                         Ok(Some(roastedduck_types::Value::try_varchar(
@@ -4220,10 +4232,10 @@ impl Connection {
             let transaction = self.transactions.current();
             let client = self.client_context(transaction);
             let found = client.get_entry(
-                &base.catalog_name,
-                &base.schema_name,
+                &base.catalog_name().clone(),
+                &base.schema_name().clone(),
                 roastedduck_catalog::CatalogType::Table,
-                &base.table_name,
+                &base.table_name().clone(),
                 true,
             )?;
             if let Some(found) = found
@@ -5267,7 +5279,7 @@ impl Connection {
                     Some(roastedduck_ast::ExtraDropInfo::Secret(extra)) => {
                         (extra.persist_mode, extra.secret_storage.clone())
                     }
-                    None => (
+                    Some(roastedduck_ast::ExtraDropInfo::Trigger(_)) | None => (
                         roastedduck_ast::SecretPersistType::Default,
                         roastedduck_common::ByteString::new(),
                     ),

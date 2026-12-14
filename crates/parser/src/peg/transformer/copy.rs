@@ -9,9 +9,8 @@ use super::prelude::*;
 /// `CopyInfo()`: the defaults of a COPY.
 fn copy_info() -> CopyInfo {
     CopyInfo {
-        catalog: String::new().into(),
-        schema: "main".to_owned().into(),
-        table: String::new().into(),
+        // `QualifiedName({DEFAULT_SCHEMA}, Identifier())`
+        qualified_name: ast::QualifiedName::from_path(vec!["main".into(), ByteString::new()]),
         select_list: Vec::new(),
         is_from: false,
         format: String::new().into(),
@@ -119,7 +118,7 @@ fn extract_format(file_path: &[u8]) -> ByteString {
 /// Sets the file of a COPY: a constant is the path, anything else an expression.
 fn set_file_name(info: &mut CopyInfo, file_name: ParsedExpression) -> Result<()> {
     if let ParsedExpressionKind::Constant(const_expr) = &file_name.kind {
-        info.file_path = const_expr.value.to_varchar_bytes()?;
+        info.file_path = const_expr.value()?.to_varchar_bytes()?;
     } else {
         info.file_path_expression = Some(Box::new(file_name));
     }
@@ -203,9 +202,7 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let mut info = copy_info();
         let base_table = base_table_ref(self.transform_child(list, 0)?)?;
-        info.table = base_table.table_name;
-        info.schema = base_table.schema_name;
-        info.catalog = base_table.catalog_name;
+        info.qualified_name = base_table.qualified_name.clone();
         if let Some(insert_column_list) = list.optional(1)? {
             info.select_list = self.transform(insert_column_list)?;
         }

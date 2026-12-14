@@ -30,13 +30,12 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
         alias: roastedduck_common::ByteString::new(),
         sample: None,
         query_location: None,
-        kind: TableRefKind::BaseTable(Box::new(BaseTableRef {
-            schema_name: info.schema.clone(),
-            table_name: index.table.clone(),
-            column_name_alias: Vec::new(),
-            catalog_name: info.catalog.clone(),
-            at_clause: None,
-        })),
+        kind: TableRefKind::BaseTable(Box::new(BaseTableRef::new(
+            info.catalog.clone(),
+            info.schema.clone(),
+            index.table.clone(),
+        ))),
+        query_location_length: 0,
     };
     let mut parsed_expressions = index.parsed_expressions.clone();
     let mut plan = bind_table_ref(scope, &mut table_ref)?.plan;
@@ -106,10 +105,10 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
         TableRefKind::BaseTable(base) => scope
             .context
             .get_entry(
-                &base.catalog_name,
-                &base.schema_name,
+                &base.catalog_name().clone(),
+                &base.schema_name().clone(),
                 roastedduck_catalog::CatalogType::Table,
-                &base.table_name,
+                &base.table_name().clone(),
                 true,
             )?
             .map(|lookup| (lookup.catalog, lookup.schema)),

@@ -100,18 +100,16 @@ fn new_window(
     name: &[u8],
 ) -> WindowExpression {
     WindowExpression {
-        function_name: name.to_ascii_lowercase().into(),
-        schema,
-        catalog,
-        children: Vec::new(),
+        qualified_name: roastedduck_ast::QualifiedName::from_parts(catalog, schema, name.to_ascii_lowercase()),
+        arguments: Vec::new(),
         partitions: Vec::new(),
         orders: Vec::new(),
         start: WindowBoundary::Invalid,
         end: WindowBoundary::Invalid,
         start_expr: None,
         end_expr: None,
-        offset_expr: None,
-        default_expr: None,
+        has_ignore_nulls: false,
+        is_legacy_function_call: false,
         ignore_nulls: false,
         filter_expr: None,
         exclude_clause: WindowExcludeMode::NoOther,
@@ -242,7 +240,7 @@ impl<'a> Transformer<'a> {
         {
             return Err(Error::parser(roastedduck_common::byte_format!(
                 "EXCLUDE is not supported for the window function \"{}\"",
-                expr.function_name
+                expr.function_name().clone()
             )));
         }
         Ok(())
@@ -467,17 +465,13 @@ impl<'a> Transformer<'a> {
             self.transform_order_by(&root.agg_order, &mut expr.arg_orders)?;
         }
         if win_fun_type == ExpressionType::WindowAggregate {
-            expr.children = children;
+            expr.arguments = children.drain(..).map(roastedduck_ast::FunctionArgument::from_child).collect();
         } else {
             let count = children.len();
-            let mut rest = children.drain(..);
-            if let Some(first) = rest.next() {
-                expr.children.push(first);
-            }
+            // 2.0: the offset and default of lead/lag are arguments too
+            expr.arguments = children.drain(..).map(roastedduck_ast::FunctionArgument::from_child).collect();
             match win_fun_type {
                 ExpressionType::WindowLead | ExpressionType::WindowLag => {
-                    expr.offset_expr = rest.next().map(Box::new);
-                    expr.default_expr = rest.next().map(Box::new);
                     if count > 3 {
                         return Err(Error::parser(roastedduck_common::byte_format!(
                             "Incorrect number of parameters for function {lowercase_name}"
@@ -485,9 +479,6 @@ impl<'a> Transformer<'a> {
                     }
                 }
                 ExpressionType::WindowNthValue => {
-                    if let Some(second) = rest.next() {
-                        expr.children.push(second);
-                    }
                     if count > 2 {
                         return Err(Error::parser(roastedduck_common::byte_format!(
                             "Incorrect number of parameters for function {lowercase_name}"
@@ -544,5 +535,5 @@ impl<'a> Transformer<'a> {
 /// The expression type a window expression was created with; the window function's
 /// name determines it.
 fn window_type_of(expr: &WindowExpression) -> ExpressionType {
-    window_to_expression_type(&expr.function_name)
+    window_to_expression_type(&expr.function_name().clone())
 }

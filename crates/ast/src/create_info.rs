@@ -36,6 +36,8 @@ pub struct CreateInfo {
     pub tags: CaseInsensitiveMap<String>,
     /// `dependencies` (property 109).
     pub dependencies: LogicalDependencyList,
+    /// `extension_name` (property 110): the extension that created the entry, or empty.
+    pub extension_name: ByteString,
     /// The subclass, serialized as `type` (property 100).
     pub kind: CreateInfoKind,
 }
@@ -56,7 +58,8 @@ impl CreateInfo {
             CreateInfoKind::Type(ty) => &ty.name,
             CreateInfoKind::Macro(function) | CreateInfoKind::TableMacro(function) => &function.name,
             CreateInfoKind::Sequence(sequence) => &sequence.name,
-            CreateInfoKind::Schema | CreateInfoKind::Secret(_) => b"",
+            CreateInfoKind::Trigger(trigger) => &trigger.trigger_name,
+            CreateInfoKind::Schema(_) | CreateInfoKind::Secret(_) => b"",
         }
     }
 
@@ -64,7 +67,7 @@ impl CreateInfo {
     /// `QualifiedName(catalog, schema, name)` builds it, and for a schema (whose name is
     /// its own schema) `schema` followed by an empty name (`SchemaCatalogEntry::GetInfo`).
     fn qualified_path(&self) -> Vec<ByteString> {
-        if matches!(self.kind, CreateInfoKind::Schema) {
+        if matches!(self.kind, CreateInfoKind::Schema(_)) {
             return vec![self.schema.clone(), ByteString::new()];
         }
         qualified_path(&self.catalog, &self.schema, self.entry_name())
@@ -109,7 +112,7 @@ pub enum CreateInfoKind {
     /// `CreateTableInfo` (`CatalogType::TABLE_ENTRY`).
     Table(Box<CreateTableInfo>),
     /// `CreateSchemaInfo` (`CatalogType::SCHEMA_ENTRY`).
-    Schema,
+    Schema(crate::CreateSchemaInfo),
     /// `CreateViewInfo` (`CatalogType::VIEW_ENTRY`).
     View(Box<CreateViewInfo>),
     /// `CreateTypeInfo` (`CatalogType::TYPE_ENTRY`).
@@ -122,6 +125,8 @@ pub enum CreateInfoKind {
     Sequence(Box<CreateSequenceInfo>),
     /// `CreateSecretInfo` (`CatalogType::SECRET_ENTRY`); never serialized.
     Secret(Box<crate::CreateSecretInfo>),
+    /// `CreateTriggerInfo` (`CatalogType::TRIGGER_ENTRY`).
+    Trigger(Box<crate::CreateTriggerInfo>),
 }
 
 impl CreateInfoKind {
@@ -130,13 +135,14 @@ impl CreateInfoKind {
         match self {
             Self::Index(_) => CatalogType::IndexEntry,
             Self::Table(_) => CatalogType::TableEntry,
-            Self::Schema => CatalogType::SchemaEntry,
+            Self::Schema(_) => CatalogType::SchemaEntry,
             Self::View(_) => CatalogType::ViewEntry,
             Self::Type(_) => CatalogType::TypeEntry,
             Self::Macro(_) => CatalogType::MacroEntry,
             Self::TableMacro(_) => CatalogType::TableMacroEntry,
             Self::Sequence(_) => CatalogType::SequenceEntry,
             Self::Secret(_) => CatalogType::SecretEntry,
+            Self::Trigger(_) => CatalogType::TriggerEntry,
         }
     }
 
@@ -148,7 +154,8 @@ impl CreateInfoKind {
             Self::Type(value) => value.serialize_fields(serializer),
             Self::Macro(value) | Self::TableMacro(value) => value.serialize_fields(serializer),
             Self::Sequence(value) => value.serialize_fields(serializer),
-            Self::Schema => Ok(()),
+            Self::Schema(value) => value.serialize_fields(serializer),
+            Self::Trigger(value) => value.serialize_fields(serializer),
             Self::Secret(_) => Err(Error::serialization("Cannot serialize a CREATE SECRET")),
         }
     }
@@ -211,7 +218,7 @@ impl SerializeObject for CreateInfo {
                 &LogicalDependencyList::default(),
             )?;
         }
-        // `extension_name` (110) is empty for every entry roastedduck creates.
+        serializer.write_property_with_default(110, "extension_name", &self.extension_name)?;
         // A path longer than catalog.schema.name (nested schemas) is written for older
         // versions too; roastedduck has none.
         if v2 {
@@ -240,8 +247,7 @@ impl DeserializeObject for CreateInfo {
             "dependencies",
             LogicalDependencyList::default(),
         )?;
-        // TODO(M3): keep the `extension_name` of entries extensions create.
-        let _extension_name: ByteString = deserializer.read_property_with_default(110, "extension_name")?;
+        let extension_name: ByteString = deserializer.read_property_with_default(110, "extension_name")?;
         let qualified_name = read_qualified_name(deserializer, 111, "qualified_name")?;
         if !qualified_name.is_empty() {
             // The name is the subclass's own property.
@@ -254,7 +260,10 @@ impl DeserializeObject for CreateInfo {
             CatalogType::TableEntry => {
                 CreateInfoKind::Table(Box::new(CreateTableInfo::deserialize_fields(deserializer)?))
             }
-            CatalogType::SchemaEntry => CreateInfoKind::Schema,
+            CatalogType::SchemaEntry => CreateInfoKind::Schema(crate::CreateSchemaInfo::deserialize_fields(deserializer)?),
+            CatalogType::TriggerEntry => {
+                CreateInfoKind::Trigger(Box::new(crate::CreateTriggerInfo::deserialize_fields(deserializer)?))
+            }
             CatalogType::ViewEntry => {
                 CreateInfoKind::View(Box::new(CreateViewInfo::deserialize_fields(deserializer)?))
             }
@@ -283,7 +292,8 @@ impl DeserializeObject for CreateInfo {
             | CatalogType::SecretEntry
             | CatalogType::SecretTypeEntry
             | CatalogType::SecretFunctionEntry
-            | CatalogType::DependencyEntry => {
+            | CatalogType::DependencyEntry
+            | CatalogType::WindowFunctionEntry => {
                 return Err(Error::serialization(
                     "Unsupported type for deserialization of CreateInfo!",
                 ));
@@ -299,6 +309,7 @@ impl DeserializeObject for CreateInfo {
             comment,
             tags,
             dependencies,
+            extension_name,
             kind,
         })
     }

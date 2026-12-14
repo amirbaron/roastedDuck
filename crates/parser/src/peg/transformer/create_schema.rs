@@ -17,7 +17,7 @@ impl PegTransformer {
                 "CREATE SCHEMA too many dots: expected \"catalog.schema\" or \"schema\"",
             ));
         }
-        let mut info = create_info(DEFAULT_SCHEMA, CreateInfoKind::Schema);
+        let mut info = create_info(DEFAULT_SCHEMA, CreateInfoKind::Schema(CreateSchemaInfo::default()));
         info.on_conflict = on_create_conflict(if_not_exists);
         info.catalog = qualified_name.schema;
         info.schema = qualified_name.name;

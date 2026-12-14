@@ -130,8 +130,16 @@ fn version_map_source(model: &Model) -> String {
 /// Every generated file with its expected contents.
 fn generate() -> Result<Vec<(PathBuf, String)>> {
     let specs = specs_dir();
-    let enums: BTreeMap<String, EnumDef> =
+    let mut enums: BTreeMap<String, EnumDef> =
         serde_json::from_str(&std::fs::read_to_string(specs.join("enums.json"))?)?;
+    let legacy: BTreeMap<String, EnumDef> =
+        serde_json::from_str(&std::fs::read_to_string(specs.join("../specs-1.5.6/enums.json"))?)?;
+    for name in config::LEGACY_ENUMS {
+        let def = legacy
+            .get(*name)
+            .ok_or_else(|| format!("enum {name} missing from specs-1.5.6/enums.json"))?;
+        enums.insert((*name).to_owned(), def.clone());
+    }
     let model = Model::load(&specs, enums)?;
     let root = workspace_root();
     let mut files = Vec::new();
@@ -164,7 +172,11 @@ fn generate() -> Result<Vec<(PathBuf, String)>> {
                         };
                         emitted.map_err(|e| format!("{}: {e}", class.spec.class))?;
                     }
-                    emitter.finish(&format!("`{spec}`"))
+                    let source = spec.strip_prefix("../specs-1.5.6/").map_or_else(
+                        || format!("`{spec}`"),
+                        |legacy| format!("1.5.6 `{legacy}`"),
+                    );
+                    emitter.finish(&source)
                 }
             };
             files.push((dir.join(format!("{}.rs", module.name)), rustfmt(&source)?));

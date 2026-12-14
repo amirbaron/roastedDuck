@@ -172,7 +172,7 @@ fn prepare_cte(
         materialized: info.materialized,
         setop_index,
         bind_state: Arc::new(Mutex::new(CteBindState {
-            definition: (*info.query.node).clone(),
+            definition: (*info.query_node).clone(),
             aliases: info.aliases.clone(),
             bound: None,
             query_binder: None,
@@ -223,5 +223,13 @@ fn bind_node_kind(scope: &mut BindScope<'_>, node: &mut QueryNode) -> Result<Bou
         QueryNodeKind::Select(_) => bind_select_node::bind_select(scope, node),
         QueryNodeKind::SetOperation(_) => bind_setop_node::bind_set_operation(scope, node),
         QueryNodeKind::RecursiveCte(_) => bind_recursive_cte_node::bind_recursive_cte(scope, node),
+        // TODO(M3): data-modifying CTEs.
+        QueryNodeKind::Insert(_)
+        | QueryNodeKind::Update(_)
+        | QueryNodeKind::Delete(_)
+        | QueryNodeKind::Merge(_)
+        | QueryNodeKind::Copy(_) => Err(roastedduck_common::Error::not_implemented(
+            "Data-modifying statements (INSERT, UPDATE, DELETE, COPY) in a WITH clause are not supported yet",
+        )),
     }
 }

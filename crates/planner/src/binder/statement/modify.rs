@@ -483,19 +483,19 @@ pub fn bind_update(scope: &mut BindScope<'_>, stmt: &mut UpdateStatement) -> Res
     let saved_context = if stmt.prioritize_table_when_binding
         && let TableRefKind::BaseTable(base) = &stmt.table.kind
     {
-        let catalog = if base.catalog_name.is_empty() {
+        let catalog = if base.catalog_name().clone().is_empty() {
             scope.context.default_catalog()
         } else {
-            base.catalog_name.clone()
+            base.catalog_name().clone().clone()
         };
-        let schema = if base.schema_name.is_empty() {
+        let schema = if base.schema_name().clone().is_empty() {
             if table.backend.is_some() {
                 scope.context.default_schema_for(&catalog)
             } else {
                 roastedduck_common::ByteString::from("main")
             }
         } else {
-            base.schema_name.clone()
+            base.schema_name().clone().clone()
         };
         let mut context = (*scope.binder.context).clone();
         context.search_path = vec![(catalog.clone(), schema.clone())];

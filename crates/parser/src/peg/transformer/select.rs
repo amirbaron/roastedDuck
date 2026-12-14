@@ -46,19 +46,17 @@ fn new_join(ref_type: JoinRefType, join_type: JoinType, right: TableRef) -> Join
         delim_flipped: false,
         duplicate_eliminated_columns: Vec::new(),
         is_implicit: false,
+        ranking_expression: None,
+        nearest_count: 1,
+        nearest_order_type: OrderType::Ascending,
+        nearest_approx: false,
     }
 }
 
 /// `BaseTableRef(TableDescription(catalog, schema, table))`.
 fn base_table(catalog: &str, schema: &str, table: &str) -> BaseTable {
     BaseTable(build::table_ref(TableRefKind::BaseTable(Box::new(
-        BaseTableRef {
-            schema_name: schema.to_owned().into(),
-            table_name: table.to_owned().into(),
-            column_name_alias: Vec::new(),
-            catalog_name: catalog.to_owned().into(),
-            at_clause: None,
-        },
+        BaseTableRef::new(catalog, schema, table),
     ))))
 }
 
@@ -133,10 +131,10 @@ fn transform_pivot_in_list(expression: &ParsedExpression, entry: &mut PivotColum
         ParsedExpressionKind::Function(function)
             if expression.expression_type == ExpressionType::Function =>
         {
-            if function.function_name != "row" || function.children.is_empty() {
+            if function.function_name().clone() != "row" || function.arguments.is_empty() {
                 return Ok(false);
             }
-            for child in &function.children {
+            for child in function.children() {
                 if !transform_pivot_in_list(child, entry)? {
                     entry.values.truncate(initial_size);
                     return Ok(false);
@@ -156,7 +154,7 @@ fn pivot_entry_is_tuple(entry: &PivotColumnEntry) -> bool {
     }
     matches!(
         entry.star_expr.as_deref().map(|expr| &expr.kind),
-        Some(ParsedExpressionKind::Function(function)) if function.function_name == "row"
+        Some(ParsedExpressionKind::Function(function)) if function.function_name().clone() == "row"
     )
 }
 
@@ -169,9 +167,10 @@ fn verify_limit_offset(
         return Err(Error::parser("Percentage for offsets are not supported."));
     }
     if limit.is_percent {
-        return Ok(Some(ResultModifier::LimitPercent(LimitPercentModifier {
+        return Ok(Some(ResultModifier::Limit(LimitModifier {
             limit: limit.expression.map(Box::new),
             offset: offset.expression.map(Box::new),
+            limit_type: LimitValueType::Percentage,
         })));
     }
     if limit.expression.is_none() && offset.expression.is_none() {
@@ -180,6 +179,7 @@ fn verify_limit_offset(
     Ok(Some(ResultModifier::Limit(LimitModifier {
         limit: limit.expression.map(Box::new),
         offset: offset.expression.map(Box::new),
+        limit_type: LimitValueType::RowCount,
     })))
 }
 
@@ -250,12 +250,12 @@ fn add_group_by_expression(
 ) {
     if expression.expression_type == ExpressionType::Function
         && let ParsedExpressionKind::Function(function) = &expression.kind
-        && function.function_name == "row"
+        && function.function_name().clone() == "row"
     {
         let ParsedExpressionKind::Function(function) = expression.kind else {
             return;
         };
-        for child in function.children {
+        for child in function.arguments.into_iter().map(|argument| *argument.expression) {
             add_group_by_expression(child, map, result, result_set);
         }
         return;
@@ -988,9 +988,11 @@ impl PegTransformer {
         let has_tuple_entries = result.entries.iter().any(pivot_entry_is_tuple);
         match pivot_expression.kind {
             ParsedExpressionKind::Function(function)
-                if function.function_name == "row" && has_tuple_entries =>
+                if function.function_name().clone() == "row" && has_tuple_entries =>
             {
-                result.pivot_expressions.extend(function.children);
+                result
+                    .pivot_expressions
+                    .extend(function.arguments.into_iter().map(|argument| *argument.expression));
             }
             kind => result.pivot_expressions.push(ParsedExpression {
                 kind,
@@ -1777,8 +1779,8 @@ impl PegTransformer {
             }
             let (name, mut info): (ByteString, CommonTableExpressionInfo) = self.transform(entry)?;
             if is_recursive {
-                let node = std::mem::replace(&mut info.query.node, Box::new(new_select_node()));
-                info.query.node = Box::new(to_recursive_cte(*node, &name, &info.aliases, &info.key_targets)?);
+                let node = std::mem::replace(&mut info.query_node, Box::new(new_select_node()));
+                info.query_node = Box::new(to_recursive_cte(*node, &name, &info.aliases, &info.key_targets)?);
             }
             if result.map.contains_key(&name) {
                 return Err(Error::parser(byte_format!("Duplicate CTE name \"{name}\"")));
@@ -1815,9 +1817,10 @@ impl PegTransformer {
             name,
             CommonTableExpressionInfo {
                 aliases,
-                query: subquery.subquery,
+                query_node: subquery.subquery.node,
                 materialized,
                 key_targets,
+                payload_aggregates: Vec::new(),
             },
         ))
     }
@@ -1996,7 +1999,7 @@ impl PegTransformer {
                 &expression,
             ));
         };
-        let value = &constant.value;
+        let value = &constant.value()?;
         let is_percentage: bool = self.transform_optional(list, 1)?.unwrap_or(false);
         let mut result = SampleOptions {
             sample_size: Value::default(),
@@ -2004,6 +2007,7 @@ impl PegTransformer {
             method: SampleMethod::Invalid,
             seed: None,
             repeatable: false,
+            sample_rate: -1.0,
         };
         if is_percentage {
             let percentage = crate::get_value_f64(value)?;
@@ -2063,7 +2067,7 @@ impl PegTransformer {
         let ParsedExpressionKind::Constant(constant) = &expression.kind else {
             return Err(Error::internal("Expected a constant sample seed"));
         };
-        let seed = constant.value.default_cast_as(&LogicalType::UBIGINT)?;
+        let seed = constant.value()?.default_cast_as(&LogicalType::UBIGINT)?;
         if let Some(seed) = seed.as_u64()
             && seed > i64::MAX as u64
         {

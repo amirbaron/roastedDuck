@@ -13,6 +13,12 @@ impl PegTransformer {
             repository: ByteString::new(),
             version: ByteString::new(),
             repo_is_alias: false,
+            alias: ByteString::new(),
+            repository_url: String::new(),
+            public_keys: Vec::new(),
+            on_conflict: OnCreateConflict::ErrorOnConflict,
+            missing_ok: false,
+            load_after_install: false,
         })))
     }
 
@@ -36,6 +42,12 @@ impl PegTransformer {
             repository: ByteString::new(),
             version: ByteString::new(),
             repo_is_alias: false,
+            alias: ByteString::new(),
+            repository_url: String::new(),
+            public_keys: Vec::new(),
+            on_conflict: OnCreateConflict::ErrorOnConflict,
+            missing_ok: false,
+            load_after_install: false,
         };
         if let Some(from_source) = list.optional(4)? {
             let repository_info: ExtensionRepositoryInfo = self.transform(from_source)?;

@@ -83,11 +83,11 @@ pub fn compare(line: &str) -> Result<()> {
             let ParseInfo::Copy(info) = value else {
                 return Err(Error::internal("not COPY info"));
             };
-            assert_eq!(info.catalog, name);
-            assert_eq!(info.schema, name);
-            assert_eq!(info.table, name);
+            assert_eq!(info.catalog().clone(), name);
+            assert_eq!(info.schema().clone(), name);
+            assert_eq!(info.table().clone(), name);
             assert_eq!(info.select_list, vec![name.clone()]);
-            Ok(info.table.clone())
+            Ok(info.table().clone().clone())
         }),
         _ => Err(Error::invalid_input("unknown statement-name oracle kind")),
     }

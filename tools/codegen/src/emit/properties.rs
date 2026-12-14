@@ -134,7 +134,9 @@ impl Emitter<'_> {
                 }
             }
             CppType::String => ("&'a str".to_owned(), Pass::Reference),
+            CppType::Identifier => ("&'a roastedduck_common::ByteString".to_owned(), Pass::Reference),
             CppType::OptionalIdx => ("Option<u64>".to_owned(), Pass::Value),
+            CppType::Optional(inner) => (format!("Option<{}>", self.element_type(inner)?), Pass::Value),
             CppType::Named(name) if self.model.is_enum(name) => (self.data_path(name)?, Pass::Value),
             CppType::Named(name) => (format!("&'a {}", self.data_path(name)?), Pass::Reference),
             CppType::Vector(inner) | CppType::IndexVector(inner) => {
@@ -143,7 +145,8 @@ impl Emitter<'_> {
             CppType::Set(_)
             | CppType::Map(..)
             | CppType::CaseInsensitiveMap(_)
-            | CppType::CaseInsensitiveSet => {
+            | CppType::CaseInsensitiveSet
+            | CppType::IdentifierSet => {
                 (format!("&'a {}", self.element_type(&member.ty)?), Pass::Reference)
             }
             CppType::Pair(..) => (self.element_type(&member.ty)?, Pass::Value),
@@ -168,6 +171,8 @@ impl Emitter<'_> {
             CppType::I128 => "i128".into(),
             CppType::U128 => "u128".into(),
             CppType::String => "String".into(),
+            CppType::Identifier => "roastedduck_common::ByteString".into(),
+            CppType::Optional(inner) => format!("Option<{}>", self.element_type(inner)?),
             CppType::Named(name) => self.data_path(name)?,
             CppType::Pointer(inner) => self.element_type(inner)?,
             CppType::Vector(inner) | CppType::IndexVector(inner) => {
@@ -186,6 +191,9 @@ impl Emitter<'_> {
                 )
             }
             CppType::CaseInsensitiveSet => "roastedduck_common::CaseInsensitiveSet".into(),
+            CppType::IdentifierSet => {
+                "roastedduck_common::CaseInsensitiveSet<roastedduck_common::ByteString>".into()
+            }
             CppType::Pair(a, b) => format!("({}, {})", self.element_type(a)?, self.element_type(b)?),
         })
     }

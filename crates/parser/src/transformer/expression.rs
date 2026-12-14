@@ -501,7 +501,7 @@ impl<'a> Transformer<'a> {
                 Node::AIndices(indices) => {
                     if indices.is_slice {
                         let empty_list =
-                            || build::constant(DuckValue::list(LogicalType::INTEGER, Vec::new()));
+                            || ParsedExpression::empty_slice_bound();
                         let lower = match &indices.lidx {
                             Some(lower) => self.transform_expression(lower)?,
                             None => empty_list(),
@@ -534,7 +534,9 @@ impl<'a> Transformer<'a> {
                     let ParsedExpressionKind::Function(function_expr) = &mut function.kind else {
                         return Err(Error::internal("Function expression without a function"));
                     };
-                    function_expr.children.insert(0, result);
+                    function_expr
+                        .arguments
+                        .insert(0, roastedduck_ast::FunctionArgument::from_child(result));
                     function
                 }
                 _ => return Err(Error::not_implemented("Unimplemented subscript type")),

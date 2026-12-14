@@ -82,6 +82,33 @@
       }
     ]
   },
+  "AlterSchemaType": {
+    "header": "duckdb/parser/parsed_data/alter_schema_info.hpp",
+    "underlying": "uint8_t",
+    "members": [
+      {
+        "name": "INVALID",
+        "value": 0,
+        "strings": [
+          "INVALID"
+        ]
+      },
+      {
+        "name": "SET_SCHEMA_OPTIONS",
+        "value": 1,
+        "strings": [
+          "SET_SCHEMA_OPTIONS"
+        ]
+      },
+      {
+        "name": "RESET_SCHEMA_OPTIONS",
+        "value": 2,
+        "strings": [
+          "RESET_SCHEMA_OPTIONS"
+        ]
+      }
+    ]
+  },
   "AlterTableType": {
     "header": "duckdb/parser/parsed_data/alter_table_info.hpp",
     "underlying": "uint8_t",
@@ -294,6 +321,13 @@
         "strings": [
           "ALTER_DATABASE"
         ]
+      },
+      {
+        "name": "ALTER_SCHEMA",
+        "value": 10,
+        "strings": [
+          "ALTER_SCHEMA"
+        ]
       }
     ]
   },
@@ -429,6 +463,13 @@
         ]
       },
       {
+        "name": "TRIGGER_ENTRY",
+        "value": 11,
+        "strings": [
+          "TRIGGER_ENTRY"
+        ]
+      },
+      {
         "name": "TABLE_FUNCTION_ENTRY",
         "value": 25,
         "strings": [
@@ -476,6 +517,13 @@
         "value": 31,
         "strings": [
           "TABLE_MACRO_ENTRY"
+        ]
+      },
+      {
+        "name": "WINDOW_FUNCTION_ENTRY",
+        "value": 32,
+        "strings": [
+          "WINDOW_FUNCTION_ENTRY"
         ]
       },
       {
@@ -673,10 +721,10 @@
         ]
       },
       {
-        "name": "COMPRESSION_COUNT",
+        "name": "ENUM_SIZE",
         "value": 16,
         "strings": [
-          "COMPRESSION_COUNT"
+          "ENUM_SIZE"
         ],
         "doc": "This has to stay the last entry of the type!"
       }
@@ -751,6 +799,28 @@
         "value": 2,
         "strings": [
           "WRITTEN_FILE_STATISTICS"
+        ]
+      },
+      {
+        "name": "CHANGED_ROWS_AND_COLUMN_TYPES",
+        "value": 3,
+        "strings": [
+          "CHANGED_ROWS_AND_COLUMN_TYPES"
+        ],
+        "doc": "! The above, followed by a \"columns\" column with the name and type of every copied column (RETURN_COLUMN_TYPES)"
+      },
+      {
+        "name": "CHANGED_ROWS_AND_FILE_LIST_AND_COLUMN_TYPES",
+        "value": 4,
+        "strings": [
+          "CHANGED_ROWS_AND_FILE_LIST_AND_COLUMN_TYPES"
+        ]
+      },
+      {
+        "name": "WRITTEN_FILE_STATISTICS_AND_COLUMN_TYPES",
+        "value": 5,
+        "strings": [
+          "WRITTEN_FILE_STATISTICS_AND_COLUMN_TYPES"
         ]
       }
     ]
@@ -839,61 +909,6 @@
       }
     ]
   },
-  "ExplainFormat": {
-    "header": "duckdb/common/enums/explain_format.hpp",
-    "underlying": "uint8_t",
-    "members": [
-      {
-        "name": "DEFAULT",
-        "value": 0,
-        "strings": [
-          "DEFAULT"
-        ]
-      },
-      {
-        "name": "TEXT",
-        "value": 1,
-        "strings": [
-          "TEXT"
-        ]
-      },
-      {
-        "name": "JSON",
-        "value": 2,
-        "strings": [
-          "JSON"
-        ]
-      },
-      {
-        "name": "HTML",
-        "value": 3,
-        "strings": [
-          "HTML"
-        ]
-      },
-      {
-        "name": "GRAPHVIZ",
-        "value": 4,
-        "strings": [
-          "GRAPHVIZ"
-        ]
-      },
-      {
-        "name": "YAML",
-        "value": 5,
-        "strings": [
-          "YAML"
-        ]
-      },
-      {
-        "name": "MERMAID",
-        "value": 6,
-        "strings": [
-          "MERMAID"
-        ]
-      }
-    ]
-  },
   "ExplainType": {
     "header": "duckdb/parser/statement/explain_statement.hpp",
     "underlying": "uint8_t",
@@ -910,6 +925,13 @@
         "value": 1,
         "strings": [
           "EXPLAIN_ANALYZE"
+        ]
+      },
+      {
+        "name": "EXPLAIN_SQL",
+        "value": 2,
+        "strings": [
+          "EXPLAIN_SQL"
         ]
       }
     ]
@@ -1080,10 +1102,10 @@
         ]
       },
       {
-        "name": "BOUND_CAST",
+        "name": "LEGACY_BOUND_CAST",
         "value": 27,
         "strings": [
-          "BOUND_CAST"
+          "LEGACY_BOUND_CAST"
         ]
       },
       {
@@ -1094,10 +1116,10 @@
         ]
       },
       {
-        "name": "BOUND_COMPARISON",
+        "name": "LEGACY_BOUND_COMPARISON",
         "value": 29,
         "strings": [
-          "BOUND_COMPARISON"
+          "LEGACY_BOUND_COMPARISON"
         ]
       },
       {
@@ -1164,10 +1186,10 @@
         ]
       },
       {
-        "name": "BOUND_BETWEEN",
+        "name": "LEGACY_BOUND_BETWEEN",
         "value": 39,
         "strings": [
-          "BOUND_BETWEEN"
+          "LEGACY_BOUND_BETWEEN"
         ]
       },
       {
@@ -1189,13 +1211,6 @@
         "value": 42,
         "strings": [
           "BOUND_LAMBDA_REF"
-        ]
-      },
-      {
-        "name": "BOUND_EXPRESSION",
-        "value": 50,
-        "strings": [
-          "BOUND_EXPRESSION"
         ]
       },
       {
@@ -1448,6 +1463,13 @@
         "value": 110,
         "strings": [
           "WINDOW_AGGREGATE"
+        ]
+      },
+      {
+        "name": "WINDOW_FUNCTION",
+        "value": 111,
+        "strings": [
+          "WINDOW_FUNCTION"
         ]
       },
       {
@@ -1785,6 +1807,63 @@
       }
     ]
   },
+  "ExtensionRepositoryType": {
+    "header": "duckdb/main/extension_install_info.hpp",
+    "underlying": "uint8_t",
+    "members": [
+      {
+        "name": "CORE",
+        "value": 0,
+        "strings": [
+          "CORE"
+        ],
+        "doc": "! The repositories that are maintained by DuckDB itself - this is also the fallback for unknown repositories, ! custom paths and urls"
+      },
+      {
+        "name": "COMMUNITY",
+        "value": 1,
+        "strings": [
+          "COMMUNITY"
+        ],
+        "doc": "! The community extension repository"
+      },
+      {
+        "name": "USER_PROVIDED",
+        "value": 2,
+        "strings": [
+          "USER_PROVIDED"
+        ],
+        "doc": "! A trusted repository that was added by the user"
+      }
+    ]
+  },
+  "ExternalResourceOperation": {
+    "header": "duckdb/parser/statement/external_resource_statement.hpp",
+    "underlying": "uint8_t",
+    "members": [
+      {
+        "name": "CREATE",
+        "value": 0,
+        "strings": [
+          "CREATE"
+        ]
+      },
+      {
+        "name": "REGISTER",
+        "value": 1,
+        "strings": [
+          "REGISTER"
+        ]
+      },
+      {
+        "name": "DESTROY",
+        "value": 2,
+        "strings": [
+          "DESTROY"
+        ]
+      }
+    ]
+  },
   "ExtraDropInfoType": {
     "header": "duckdb/parser/parsed_data/extra_drop_info.hpp",
     "underlying": "uint8_t",
@@ -1802,143 +1881,12 @@
         "strings": [
           "SECRET_INFO"
         ]
-      }
-    ]
-  },
-  "ExtraTypeInfoType": {
-    "header": "duckdb/common/extra_type_info.hpp",
-    "underlying": "uint8_t",
-    "members": [
-      {
-        "name": "INVALID_TYPE_INFO",
-        "value": 0,
-        "strings": [
-          "INVALID_TYPE_INFO"
-        ]
       },
       {
-        "name": "GENERIC_TYPE_INFO",
-        "value": 1,
-        "strings": [
-          "GENERIC_TYPE_INFO"
-        ]
-      },
-      {
-        "name": "DECIMAL_TYPE_INFO",
+        "name": "TRIGGER_INFO",
         "value": 2,
         "strings": [
-          "DECIMAL_TYPE_INFO"
-        ]
-      },
-      {
-        "name": "STRING_TYPE_INFO",
-        "value": 3,
-        "strings": [
-          "STRING_TYPE_INFO"
-        ]
-      },
-      {
-        "name": "LIST_TYPE_INFO",
-        "value": 4,
-        "strings": [
-          "LIST_TYPE_INFO"
-        ]
-      },
-      {
-        "name": "STRUCT_TYPE_INFO",
-        "value": 5,
-        "strings": [
-          "STRUCT_TYPE_INFO"
-        ]
-      },
-      {
-        "name": "ENUM_TYPE_INFO",
-        "value": 6,
-        "strings": [
-          "ENUM_TYPE_INFO"
-        ]
-      },
-      {
-        "name": "UNBOUND_TYPE_INFO",
-        "value": 7,
-        "strings": [
-          "UNBOUND_TYPE_INFO"
-        ]
-      },
-      {
-        "name": "AGGREGATE_STATE_TYPE_INFO",
-        "value": 8,
-        "strings": [
-          "AGGREGATE_STATE_TYPE_INFO"
-        ]
-      },
-      {
-        "name": "ARRAY_TYPE_INFO",
-        "value": 9,
-        "strings": [
-          "ARRAY_TYPE_INFO"
-        ]
-      },
-      {
-        "name": "ANY_TYPE_INFO",
-        "value": 10,
-        "strings": [
-          "ANY_TYPE_INFO"
-        ]
-      },
-      {
-        "name": "INTEGER_LITERAL_TYPE_INFO",
-        "value": 11,
-        "strings": [
-          "INTEGER_LITERAL_TYPE_INFO"
-        ]
-      },
-      {
-        "name": "TEMPLATE_TYPE_INFO",
-        "value": 12,
-        "strings": [
-          "TEMPLATE_TYPE_INFO"
-        ]
-      },
-      {
-        "name": "GEO_TYPE_INFO",
-        "value": 13,
-        "strings": [
-          "GEO_TYPE_INFO"
-        ]
-      }
-    ]
-  },
-  "FileCompressionType": {
-    "header": "duckdb/common/enums/file_compression_type.hpp",
-    "underlying": "uint8_t",
-    "members": [
-      {
-        "name": "AUTO_DETECT",
-        "value": 0,
-        "strings": [
-          "AUTO_DETECT"
-        ]
-      },
-      {
-        "name": "UNCOMPRESSED",
-        "value": 1,
-        "strings": [
-          "UNCOMPRESSED"
-        ]
-      },
-      {
-        "name": "GZIP",
-        "value": 2,
-        "strings": [
-          "GZIP"
-        ]
-      },
-      {
-        "name": "ZSTD",
-        "value": 3,
-        "strings": [
-          "ZSTD"
+          "TRIGGER_INFO"
         ]
       }
     ]
@@ -2003,7 +1951,7 @@
         "strings": [
           "FK_TYPE_SELF_REFERENCE_TABLE"
         ],
-        "doc": "self refrencing table"
+        "doc": "self referencing table"
       }
     ]
   },
@@ -2308,6 +2256,14 @@
           "DEPENDENT"
         ],
         "doc": "Dependent join conditions"
+      },
+      {
+        "name": "NEAREST",
+        "value": 6,
+        "strings": [
+          "NEAREST"
+        ],
+        "doc": "Nearest-neighbour (top-k per left row) conditions"
       }
     ]
   },
@@ -2473,6 +2429,104 @@
       }
     ]
   },
+  "LimitValueType": {
+    "header": "duckdb/parser/result_modifier.hpp",
+    "underlying": "uint8_t",
+    "members": [
+      {
+        "name": "ROW_COUNT",
+        "value": 0,
+        "strings": [
+          "ROW_COUNT"
+        ]
+      },
+      {
+        "name": "PERCENTAGE",
+        "value": 1,
+        "strings": [
+          "PERCENTAGE"
+        ]
+      }
+    ]
+  },
+  "LiteralKind": {
+    "header": "duckdb/parser/literal.hpp",
+    "underlying": "uint8_t",
+    "members": [
+      {
+        "name": "INVALID",
+        "value": 0,
+        "strings": [
+          "INVALID"
+        ],
+        "doc": "! Default-constructed; never produced by the parser"
+      },
+      {
+        "name": "NULL_LITERAL",
+        "value": 1,
+        "strings": [
+          "NULL_LITERAL"
+        ],
+        "doc": "! NULL"
+      },
+      {
+        "name": "BOOLEAN",
+        "value": 2,
+        "strings": [
+          "BOOLEAN"
+        ],
+        "doc": "! TRUE / FALSE - text is \"true\" or \"false\""
+      },
+      {
+        "name": "INTEGER",
+        "value": 3,
+        "strings": [
+          "INTEGER"
+        ],
+        "doc": "! Digits with an optional leading '-' and '_' separators; no '.' and no exponent"
+      },
+      {
+        "name": "NUMERIC",
+        "value": 4,
+        "strings": [
+          "NUMERIC"
+        ],
+        "doc": "! Number text with a '.' and/or an exponent"
+      },
+      {
+        "name": "STRING",
+        "value": 5,
+        "strings": [
+          "STRING"
+        ],
+        "doc": "! Decoded string text: quotes stripped, '' collapsed, E'' escapes decoded"
+      },
+      {
+        "name": "HEX",
+        "value": 6,
+        "strings": [
+          "HEX"
+        ],
+        "doc": "! X'..' - even-length hex digits without the prefix and quotes"
+      },
+      {
+        "name": "BIT",
+        "value": 7,
+        "strings": [
+          "BIT"
+        ],
+        "doc": "! B'..' - validated bit digits without the prefix and quotes"
+      },
+      {
+        "name": "POINTER",
+        "value": 8,
+        "strings": [
+          "POINTER"
+        ],
+        "doc": "! An address supplied by the host program as 0x-prefixed hex; never produced by the parser"
+      }
+    ]
+  },
   "LoadType": {
     "header": "duckdb/parser/parsed_data/load_info.hpp",
     "underlying": "uint8_t",
@@ -2496,6 +2550,27 @@
         "value": 2,
         "strings": [
           "FORCE_INSTALL"
+        ]
+      },
+      {
+        "name": "LOAD_AS",
+        "value": 3,
+        "strings": [
+          "LOAD_AS"
+        ]
+      },
+      {
+        "name": "CREATE_REPOSITORY",
+        "value": 4,
+        "strings": [
+          "CREATE_REPOSITORY"
+        ]
+      },
+      {
+        "name": "DROP_REPOSITORY",
+        "value": 5,
+        "strings": [
+          "DROP_REPOSITORY"
         ]
       }
     ]
@@ -2600,6 +2675,13 @@
         "value": 15,
         "strings": [
           "LOGICAL_COPY_DATABASE"
+        ]
+      },
+      {
+        "name": "LOGICAL_SECURE_VIEW",
+        "value": 16,
+        "strings": [
+          "LOGICAL_SECURE_VIEW"
         ]
       },
       {
@@ -2771,6 +2853,13 @@
         ]
       },
       {
+        "name": "LOGICAL_TRIGGER",
+        "value": 104,
+        "strings": [
+          "LOGICAL_TRIGGER"
+        ]
+      },
+      {
         "name": "LOGICAL_ALTER",
         "value": 125,
         "strings": [
@@ -2862,6 +2951,13 @@
         ]
       },
       {
+        "name": "LOGICAL_CREATE_TRIGGER",
+        "value": 138,
+        "strings": [
+          "LOGICAL_CREATE_TRIGGER"
+        ]
+      },
+      {
         "name": "LOGICAL_EXPLAIN",
         "value": 150,
         "strings": [
@@ -2922,6 +3018,27 @@
         "value": 182,
         "strings": [
           "LOGICAL_UPDATE_EXTENSIONS"
+        ]
+      },
+      {
+        "name": "LOGICAL_CONNECT",
+        "value": 183,
+        "strings": [
+          "LOGICAL_CONNECT"
+        ]
+      },
+      {
+        "name": "LOGICAL_DISCONNECT",
+        "value": 184,
+        "strings": [
+          "LOGICAL_DISCONNECT"
+        ]
+      },
+      {
+        "name": "LOGICAL_EXTERNAL_RESOURCE",
+        "value": 185,
+        "strings": [
+          "LOGICAL_EXTERNAL_RESOURCE"
         ]
       },
       {
@@ -3162,6 +3279,13 @@
         ]
       },
       {
+        "name": "TIMESTAMP_TZ_NS",
+        "value": 33,
+        "strings": [
+          "TIMESTAMPTZ_NS"
+        ]
+      },
+      {
         "name": "TIME_TZ",
         "value": 34,
         "strings": [
@@ -3283,10 +3407,10 @@
         ]
       },
       {
-        "name": "AGGREGATE_STATE",
+        "name": "LEGACY_AGGREGATE_STATE",
         "value": 105,
         "strings": [
-          "AGGREGATE_STATE"
+          "LEGACY_AGGREGATE_STATE"
         ]
       },
       {
@@ -3315,6 +3439,118 @@
         "value": 109,
         "strings": [
           "VARIANT"
+        ]
+      },
+      {
+        "name": "TUPLE",
+        "value": 110,
+        "strings": [
+          "TUPLE"
+        ],
+        "doc": "unnamed struct - shares the physical representation of STRUCT"
+      }
+    ]
+  },
+  "LogicalTypeInfoType": {
+    "header": "duckdb/common/types.hpp",
+    "underlying": "uint8_t",
+    "members": [
+      {
+        "name": "INVALID_TYPE_INFO",
+        "value": 0,
+        "strings": [
+          "INVALID_TYPE_INFO"
+        ]
+      },
+      {
+        "name": "GENERIC_TYPE_INFO",
+        "value": 1,
+        "strings": [
+          "GENERIC_TYPE_INFO"
+        ]
+      },
+      {
+        "name": "DECIMAL_TYPE_INFO",
+        "value": 2,
+        "strings": [
+          "DECIMAL_TYPE_INFO"
+        ]
+      },
+      {
+        "name": "STRING_TYPE_INFO",
+        "value": 3,
+        "strings": [
+          "STRING_TYPE_INFO"
+        ]
+      },
+      {
+        "name": "LIST_TYPE_INFO",
+        "value": 4,
+        "strings": [
+          "LIST_TYPE_INFO"
+        ]
+      },
+      {
+        "name": "STRUCT_TYPE_INFO",
+        "value": 5,
+        "strings": [
+          "STRUCT_TYPE_INFO"
+        ]
+      },
+      {
+        "name": "ENUM_TYPE_INFO",
+        "value": 6,
+        "strings": [
+          "ENUM_TYPE_INFO"
+        ]
+      },
+      {
+        "name": "UNBOUND_TYPE_INFO",
+        "value": 7,
+        "strings": [
+          "UNBOUND_TYPE_INFO"
+        ]
+      },
+      {
+        "name": "LEGACY_AGGREGATE_STATE_TYPE_INFO",
+        "value": 8,
+        "strings": [
+          "LEGACY_AGGREGATE_STATE_TYPE_INFO"
+        ]
+      },
+      {
+        "name": "ARRAY_TYPE_INFO",
+        "value": 9,
+        "strings": [
+          "ARRAY_TYPE_INFO"
+        ]
+      },
+      {
+        "name": "ANY_TYPE_INFO",
+        "value": 10,
+        "strings": [
+          "ANY_TYPE_INFO"
+        ]
+      },
+      {
+        "name": "INTEGER_LITERAL_TYPE_INFO",
+        "value": 11,
+        "strings": [
+          "INTEGER_LITERAL_TYPE_INFO"
+        ]
+      },
+      {
+        "name": "TEMPLATE_TYPE_INFO",
+        "value": 12,
+        "strings": [
+          "TEMPLATE_TYPE_INFO"
+        ]
+      },
+      {
+        "name": "GEO_TYPE_INFO",
+        "value": 13,
+        "strings": [
+          "GEO_TYPE_INFO"
         ]
       }
     ]
@@ -3508,7 +3744,7 @@
     ]
   },
   "OrderByColumnType": {
-    "header": "duckdb/storage/table/row_group_reorderer.hpp",
+    "header": "duckdb/storage/table/row_group_order_options.hpp",
     "underlying": "uint8_t",
     "members": [
       {
@@ -3565,7 +3801,7 @@
     ]
   },
   "OrderByStatistics": {
-    "header": "duckdb/storage/table/row_group_reorderer.hpp",
+    "header": "duckdb/storage/table/row_group_order_options.hpp",
     "underlying": "uint8_t",
     "members": [
       {
@@ -3763,6 +3999,20 @@
         "strings": [
           "UPDATE_EXTENSIONS_INFO"
         ]
+      },
+      {
+        "name": "CONNECT_INFO",
+        "value": 17,
+        "strings": [
+          "CONNECT_INFO"
+        ]
+      },
+      {
+        "name": "DISCONNECT_INFO",
+        "value": 18,
+        "strings": [
+          "DISCONNECT_INFO"
+        ]
       }
     ]
   },
@@ -3838,6 +4088,41 @@
         "strings": [
           "STATEMENT_NODE"
         ]
+      },
+      {
+        "name": "UPDATE_QUERY_NODE",
+        "value": 7,
+        "strings": [
+          "UPDATE_QUERY_NODE"
+        ]
+      },
+      {
+        "name": "DELETE_QUERY_NODE",
+        "value": 8,
+        "strings": [
+          "DELETE_QUERY_NODE"
+        ]
+      },
+      {
+        "name": "INSERT_QUERY_NODE",
+        "value": 9,
+        "strings": [
+          "INSERT_QUERY_NODE"
+        ]
+      },
+      {
+        "name": "MERGE_QUERY_NODE",
+        "value": 10,
+        "strings": [
+          "MERGE_QUERY_NODE"
+        ]
+      },
+      {
+        "name": "COPY_QUERY_NODE",
+        "value": 11,
+        "strings": [
+          "COPY_QUERY_NODE"
+        ]
       }
     ]
   },
@@ -3867,10 +4152,10 @@
         ]
       },
       {
-        "name": "LIMIT_PERCENT_MODIFIER",
+        "name": "LEGACY_LIMIT_PERCENT_MODIFIER",
         "value": 4,
         "strings": [
-          "LIMIT_PERCENT_MODIFIER"
+          "LEGACY_LIMIT_PERCENT_MODIFIER"
         ]
       }
     ]
@@ -3959,6 +4244,13 @@
         "value": 2,
         "strings": [
           "PERSISTENT"
+        ]
+      },
+      {
+        "name": "TRANSACTION",
+        "value": 3,
+        "strings": [
+          "TRANSACTION"
         ]
       }
     ]
@@ -4085,18 +4377,28 @@
         ]
       },
       {
-        "name": "SHOW_FROM",
+        "name": "SHOW",
         "value": 2,
         "strings": [
-          "SHOW_FROM"
-        ]
+          "SHOW"
+        ],
+        "doc": "! \"SHOW name\" - shows the value of the setting \"name\", or falls back to describing a table named \"name\""
       },
       {
-        "name": "SHOW_UNQUALIFIED",
+        "name": "SHOW_FROM",
         "value": 3,
         "strings": [
-          "SHOW_UNQUALIFIED"
-        ]
+          "SHOW_FROM"
+        ],
+        "doc": "! \"SHOW TABLES FROM schema\" / \"SHOW TABLES FROM db.schema\""
+      },
+      {
+        "name": "SHOW_SPECIAL",
+        "value": 4,
+        "strings": [
+          "SHOW_SPECIAL"
+        ],
+        "doc": "! MySQL-inherited special forms: SHOW TABLES, SHOW DATABASES, SHOW SCHEMAS, SHOW VARIABLES, SHOW ALL TABLES"
       }
     ]
   },
@@ -4342,6 +4644,42 @@
         "strings": [
           "MERGE_INTO_STATEMENT"
         ]
+      },
+      {
+        "name": "CONNECT_STATEMENT",
+        "value": 31,
+        "strings": [
+          "CONNECT_STATEMENT"
+        ]
+      },
+      {
+        "name": "DISCONNECT_STATEMENT",
+        "value": 32,
+        "strings": [
+          "DISCONNECT_STATEMENT"
+        ]
+      },
+      {
+        "name": "EXTERNAL_RESOURCE_STATEMENT",
+        "value": 33,
+        "strings": [
+          "EXTERNAL_RESOURCE_STATEMENT"
+        ]
+      },
+      {
+        "name": "PASSTHROUGH_STATEMENT",
+        "value": 34,
+        "strings": [
+          "PASSTHROUGH_STATEMENT"
+        ]
+      },
+      {
+        "name": "ENUM_SIZE",
+        "value": 35,
+        "strings": [
+          "ENUM_SIZE"
+        ],
+        "doc": "This has to stay the last entry of the type!"
       }
     ]
   },
@@ -4435,74 +4773,74 @@
     "underlying": "uint8_t",
     "members": [
       {
-        "name": "CONSTANT_COMPARISON",
+        "name": "LEGACY_CONSTANT_COMPARISON",
         "value": 0,
         "strings": [
-          "CONSTANT_COMPARISON"
+          "LEGACY_CONSTANT_COMPARISON"
         ],
         "doc": "constant comparison (e.g. =C, >C, >=C, <C, <=C)"
       },
       {
-        "name": "IS_NULL",
+        "name": "LEGACY_IS_NULL",
         "value": 1,
         "strings": [
-          "IS_NULL"
+          "LEGACY_IS_NULL"
         ],
         "doc": "C IS NULL"
       },
       {
-        "name": "IS_NOT_NULL",
+        "name": "LEGACY_IS_NOT_NULL",
         "value": 2,
         "strings": [
-          "IS_NOT_NULL"
+          "LEGACY_IS_NOT_NULL"
         ],
         "doc": "C IS NOT NULL"
       },
       {
-        "name": "CONJUNCTION_OR",
+        "name": "LEGACY_CONJUNCTION_OR",
         "value": 3,
         "strings": [
-          "CONJUNCTION_OR"
+          "LEGACY_CONJUNCTION_OR"
         ],
         "doc": "OR of different filters"
       },
       {
-        "name": "CONJUNCTION_AND",
+        "name": "LEGACY_CONJUNCTION_AND",
         "value": 4,
         "strings": [
-          "CONJUNCTION_AND"
+          "LEGACY_CONJUNCTION_AND"
         ],
         "doc": "AND of different filters"
       },
       {
-        "name": "STRUCT_EXTRACT",
+        "name": "LEGACY_STRUCT_EXTRACT",
         "value": 5,
         "strings": [
-          "STRUCT_EXTRACT"
+          "LEGACY_STRUCT_EXTRACT"
         ],
         "doc": "filter applies to child-column of struct"
       },
       {
-        "name": "OPTIONAL_FILTER",
+        "name": "LEGACY_OPTIONAL_FILTER",
         "value": 6,
         "strings": [
-          "OPTIONAL_FILTER"
+          "LEGACY_OPTIONAL_FILTER"
         ],
         "doc": "executing filter is not required for query correctness"
       },
       {
-        "name": "IN_FILTER",
+        "name": "LEGACY_IN_FILTER",
         "value": 7,
         "strings": [
-          "IN_FILTER"
+          "LEGACY_IN_FILTER"
         ],
         "doc": "col IN (C1, C2, C3, ...)"
       },
       {
-        "name": "DYNAMIC_FILTER",
+        "name": "LEGACY_DYNAMIC_FILTER",
         "value": 8,
         "strings": [
-          "DYNAMIC_FILTER"
+          "LEGACY_DYNAMIC_FILTER"
         ],
         "doc": "dynamic filters can be updated at run-time"
       },
@@ -4515,12 +4853,20 @@
         "doc": "an arbitrary expression"
       },
       {
-        "name": "BLOOM_FILTER",
+        "name": "LEGACY_BLOOM_FILTER",
         "value": 10,
         "strings": [
-          "BLOOM_FILTER"
+          "LEGACY_BLOOM_FILTER"
         ],
         "doc": "a probabilistic filter that can test whether a value is in a set of other value"
+      },
+      {
+        "name": "LEGACY_PREFIX_RANGE_FILTER",
+        "value": 12,
+        "strings": [
+          "LEGACY_PREFIX_RANGE_FILTER"
+        ],
+        "doc": "probabilistic range-based filter"
       }
     ]
   },
@@ -4646,8 +4992,15 @@
         ]
       },
       {
-        "name": "ALL_ERRORS_INVALIDATE_TRANSACTION",
+        "name": "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE",
         "value": 1,
+        "strings": [
+          "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE"
+        ]
+      },
+      {
+        "name": "ALL_ERRORS_INVALIDATE_TRANSACTION",
+        "value": 2,
         "strings": [
           "ALL_ERRORS_INVALIDATE_TRANSACTION"
         ]
@@ -4715,6 +5068,80 @@
       }
     ]
   },
+  "TriggerEventType": {
+    "header": "duckdb/common/enums/trigger_type.hpp",
+    "underlying": "uint8_t",
+    "members": [
+      {
+        "name": "INSERT_EVENT",
+        "value": 0,
+        "strings": [
+          "INSERT"
+        ]
+      },
+      {
+        "name": "DELETE_EVENT",
+        "value": 1,
+        "strings": [
+          "DELETE"
+        ]
+      },
+      {
+        "name": "UPDATE_EVENT",
+        "value": 2,
+        "strings": [
+          "UPDATE"
+        ]
+      }
+    ]
+  },
+  "TriggerForEach": {
+    "header": "duckdb/common/enums/trigger_type.hpp",
+    "underlying": "uint8_t",
+    "members": [
+      {
+        "name": "STATEMENT",
+        "value": 0,
+        "strings": [
+          "STATEMENT"
+        ]
+      },
+      {
+        "name": "ROW",
+        "value": 1,
+        "strings": [
+          "ROW"
+        ]
+      }
+    ]
+  },
+  "TriggerTiming": {
+    "header": "duckdb/common/enums/trigger_type.hpp",
+    "underlying": "uint8_t",
+    "members": [
+      {
+        "name": "BEFORE",
+        "value": 0,
+        "strings": [
+          "BEFORE"
+        ]
+      },
+      {
+        "name": "AFTER",
+        "value": 1,
+        "strings": [
+          "AFTER"
+        ]
+      },
+      {
+        "name": "INSTEAD_OF",
+        "value": 2,
+        "strings": [
+          "INSTEAD OF"
+        ]
+      }
+    ]
+  },
   "TupleDataValidityType": {
     "header": "duckdb/common/enums/tuple_data_layout_enums.hpp",
     "underlying": "uint8_t",
@@ -4731,6 +5158,26 @@
         "value": 1,
         "strings": [
           "CANNOT_HAVE_NULL_VALUES"
+        ]
+      }
+    ]
+  },
+  "ViewSecurityType": {
+    "header": "duckdb/common/enums/view_security_type.hpp",
+    "underlying": "uint8_t",
+    "members": [
+      {
+        "name": "REGULAR_VIEW",
+        "value": 0,
+        "strings": [
+          "REGULAR_VIEW"
+        ]
+      },
+      {
+        "name": "SECURE_VIEW",
+        "value": 1,
+        "strings": [
+          "SECURE_VIEW"
         ]
       }
     ]

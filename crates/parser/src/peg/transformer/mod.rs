@@ -129,7 +129,7 @@ pub(crate) trait TransformResult: Sized {
 
     /// `SetResultLocation`: expressions and table refs without a location get the
     /// position of the parse result; true when an expression got it now.
-    fn set_location(&mut self, _offset: Option<usize>) -> bool {
+    fn set_location(&mut self, _offset: Option<usize>, _length: Option<usize>) -> bool {
         false
     }
 }
@@ -141,22 +141,24 @@ pub(crate) trait TransformEnum: Sized {
 }
 
 /// `SetResultLocation` of expressions; true when the expression got its location now.
-fn set_expression_location(expression: &mut ParsedExpression, offset: Option<usize>) -> bool {
+fn set_expression_location(expression: &mut ParsedExpression, offset: Option<usize>, length: Option<usize>) -> bool {
     if let Some(offset) = offset
         && expression.query_location.is_none()
     {
         expression.query_location = Some(offset as u64);
+        expression.query_location_length = length.map_or(0, |length| length as u32);
         return true;
     }
     false
 }
 
 /// `SetResultLocation` of table refs.
-fn set_table_ref_location(table_ref: &mut TableRef, offset: Option<usize>) -> bool {
+fn set_table_ref_location(table_ref: &mut TableRef, offset: Option<usize>, length: Option<usize>) -> bool {
     if let Some(offset) = offset
         && table_ref.query_location.is_none()
     {
         table_ref.query_location = Some(offset as u64);
+        table_ref.query_location_length = length.map_or(0, |length| length as u32);
     }
     false
 }
@@ -287,7 +289,7 @@ impl PegTransformer {
         match T::transform_function(parse_result.name) {
             Some(function) => {
                 let mut result = function(self, parse_result)?;
-                if result.set_location(parse_result.offset) {
+                if result.set_location(parse_result.offset, parse_result.length) {
                     self.record_location_length(parse_result);
                 }
                 Ok(result)
@@ -295,7 +297,7 @@ impl PegTransformer {
             None if passthrough::is_passthrough_rule(parse_result.name) => {
                 let child = passthrough_child(parse_result)?;
                 let mut result: T = self.transform(child)?;
-                if result.set_location(parse_result.offset) {
+                if result.set_location(parse_result.offset, parse_result.length) {
                     self.record_location_length(parse_result);
                 }
                 Ok(result)

@@ -296,13 +296,11 @@ fn param_is_empty(input: &BindInput<'_>, index: usize) -> Result<bool> {
     if input.argument_types[index].id() != LogicalTypeId::List {
         return Ok(false);
     }
-    // Only the `INTEGER[]` empty list the parser puts for an omitted bound counts
-    // (`param->Equals(Value::LIST(INTEGER, {}))`); a written `[]` does not.
-    let empty = input.constants[index].as_ref().is_some_and(|value| {
-        !value.is_null()
-            && value.logical_type() == &LogicalType::list(LogicalType::INTEGER)
-            && value.children().is_some_and(<[_]>::is_empty)
-    });
+    // An omitted bound is `list_value()` (2.0's `OperatorExpression::EmptySliceBound`) or
+    // an empty list constant (older trees): either folds to an empty, non-NULL list.
+    let empty = input.constants[index]
+        .as_ref()
+        .is_some_and(|value| !value.is_null() && value.children().is_some_and(<[_]>::is_empty));
     if !empty {
         return Err(Error::binder(
             "The upper and lower bounds of the slice must be a BIGINT",

@@ -59,6 +59,7 @@ fn create_info(schema: impl Into<ByteString>, kind: CreateInfoKind) -> CreateInf
         tags: CaseInsensitiveMap::default(),
         dependencies: LogicalDependencyList::default(),
         kind,
+        extension_name: roastedduck_common::ByteString::new(),
     }
 }
 
@@ -71,7 +72,7 @@ fn column_definition(name: ByteString, logical_type: LogicalType) -> ColumnDefin
         category: TableColumnType::Standard,
         compression_type: CompressionType::CompressionAuto,
         comment: Value::default(),
-        tags: roastedduck_common::OrderedMap::default(),
+        tags: roastedduck_common::CaseInsensitiveMap::default(),
     }
 }
 
@@ -277,7 +278,7 @@ fn secret_persist_type(text: &[u8]) -> Result<SecretPersistType> {
 fn constant_expression_value(expr: &ParsedExpression) -> Result<Value> {
     Ok(match &expr.kind {
         ParsedExpressionKind::Constant(constant) if expr.expression_type == ExpressionType::ValueConstant => {
-            constant.value.clone()
+            constant.value()?.clone()
         }
         ParsedExpressionKind::ColumnRef(column_ref) if expr.expression_type == ExpressionType::ColumnRef => {
             let name = if expr.alias.is_empty() {
@@ -374,6 +375,7 @@ impl<'a> Transformer<'a> {
                     name: "collation".to_owned().into(),
                     value: TypeParameterValue::Constant(Value::try_varchar(&collation)?),
                     query_location: None,
+                    query_location_length: 0,
                 });
                 unbound_type(type_expr)
             }
@@ -585,8 +587,9 @@ impl<'a> Transformer<'a> {
             limit_node.select_list.push(build::star());
             let mut node = build::query_node(QueryNodeKind::Select(Box::new(limit_node)));
             node.modifiers.push(ResultModifier::Limit(LimitModifier {
-                limit: Some(Box::new(build::constant(Value::bigint(0)))),
+                limit: Some(Box::new(ParsedExpression::integer_constant(0))),
                 offset: None,
+                limit_type: roastedduck_ast::LimitValueType::RowCount,
             }));
             query = build::select_statement(node);
         }
@@ -613,7 +616,7 @@ impl<'a> Transformer<'a> {
 
     /// `TransformCreateSchema`.
     pub(crate) fn transform_create_schema(stmt: &CreateSchemaStmt) -> Result<SqlStatementKind> {
-        let mut info = create_info(DEFAULT_SCHEMA, CreateInfoKind::Schema);
+        let mut info = create_info(DEFAULT_SCHEMA, CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()));
         info.catalog = stmt.catalogname.clone().unwrap_or_default();
         info.schema = stmt.schemaname.clone().unwrap_or_default();
         info.on_conflict = transform_on_conflict(stmt.onconflict);
@@ -655,6 +658,7 @@ impl<'a> Transformer<'a> {
             query: Box::new(query),
             names: Vec::new(),
             column_comments: roastedduck_common::OrderedMap::default(),
+            security_type: roastedduck_ast::ViewSecurityType::RegularView,
         };
         let mut info = create_info("", CreateInfoKind::View(Box::new(view_info)));
         info.catalog = catalog;
@@ -858,7 +862,7 @@ impl<'a> Transformer<'a> {
                             "Create index option must be a constant value",
                         ));
                     };
-                    constant.value
+                    constant.value()?
                 }
                 None => Value::boolean(true),
             };
@@ -1287,6 +1291,8 @@ impl<'a> Transformer<'a> {
                         AlterTableInfo::AddColumn(Box::new(AddColumnInfo {
                             new_column: column,
                             if_column_not_exists: command.missing_ok,
+                            add_not_null: false,
+                            add_unique: false,
                         })),
                     )
                 } else {
@@ -1329,7 +1335,7 @@ impl<'a> Transformer<'a> {
                 alter_table(
                     &data,
                     AlterTableInfo::SetDefault(SetDefaultInfo {
-                        column_name: command.name.clone().unwrap_or_default(),
+                        column_path: vec![command.name.clone().unwrap_or_default()],
                         expression,
                     }),
                 )
@@ -1357,7 +1363,7 @@ impl<'a> Transformer<'a> {
                 alter_table(
                     &data,
                     AlterTableInfo::AlterColumnType(ChangeColumnTypeInfo {
-                        column_name,
+                        column_path: vec![column_name],
                         target_type: column.logical_type,
                         expression: Some(Box::new(expression)),
                     }),
@@ -1366,13 +1372,13 @@ impl<'a> Transformer<'a> {
             AlterTableType::SetNotNull => alter_table(
                 &data,
                 AlterTableInfo::SetNotNull(SetNotNullInfo {
-                    column_name: command.name.clone().unwrap_or_default(),
+                    column_path: vec![command.name.clone().unwrap_or_default()],
                 }),
             ),
             AlterTableType::DropNotNull => alter_table(
                 &data,
                 AlterTableInfo::DropNotNull(DropNotNullInfo {
-                    column_name: command.name.clone().unwrap_or_default(),
+                    column_path: vec![command.name.clone().unwrap_or_default()],
                 }),
             ),
             AlterTableType::AddConstraint => {
@@ -1618,7 +1624,7 @@ impl<'a> Transformer<'a> {
         let ParsedExpressionKind::Constant(constant) = value.kind else {
             return Err(Error::not_implemented("Can only use constants as comments"));
         };
-        let comment_value = constant.value;
+        let comment_value = constant.value()?;
         let catalog_type = match stmt.object_type {
             ObjectType::Table => Some(CatalogType::TableEntry),
             ObjectType::Index => Some(CatalogType::IndexEntry),
@@ -1684,15 +1690,15 @@ fn transform_and_materialize_alter(
         AlterTableInfo::AddColumn(Box::new(AddColumnInfo {
             new_column: null_column,
             if_column_not_exists: missing_ok,
+            add_not_null: false,
+            add_unique: false,
         })),
     );
-    let table = build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef {
-        schema_name: data.schema.clone(),
-        table_name: data.name.clone(),
-        column_name_alias: Vec::new(),
-        catalog_name: data.catalog.clone(),
-        at_clause: None,
-    })));
+    let table = build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef::new(
+        data.catalog.clone(),
+        data.schema.clone(),
+        data.name.clone(),
+    ))));
     let update = UpdateStatement {
         table: Box::new(table),
         from_table: None,
@@ -1708,7 +1714,7 @@ fn transform_and_materialize_alter(
     let set_default = alter_table(
         data,
         AlterTableInfo::SetDefault(SetDefaultInfo {
-            column_name: column_name.into(),
+            column_path: vec![column_name.into()],
             expression: default,
         }),
     );

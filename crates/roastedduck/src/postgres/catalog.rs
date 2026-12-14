@@ -527,7 +527,7 @@ impl CatalogBackend for PgCatalog {
                         ));
                     };
                     sql.push_str(" DEFAULT ");
-                    sql.push_str(utf8(&value.value.try_to_sql_string()?)?);
+                    sql.push_str(utf8(&value.value()?.try_to_sql_string()?)?);
                 }
                 sql
             }
@@ -615,7 +615,7 @@ impl CatalogBackend for PgCatalog {
         };
         info.catalog.clear();
         let (kind, name) = match &mut info.kind {
-            K::Schema => (CatalogType::Schema, info.schema.clone()),
+            K::Schema(_) => (CatalogType::Schema, info.schema.clone()),
             K::Table(table) => {
                 table.query = None;
                 for column in &mut table.columns.columns {

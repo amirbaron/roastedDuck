@@ -7,8 +7,6 @@ use roastedduck_types::{TypeInfo, TypeParameter, TypeParameterValue, UnboundType
 
 use super::prelude::*;
 
-/// `Decimal::MAX_WIDTH_DECIMAL`.
-const MAX_WIDTH_DECIMAL: usize = 38;
 
 /// `TypeExpression(catalog, schema, name, children)`.
 pub(super) fn type_expression(
@@ -20,10 +18,8 @@ pub(super) fn type_expression(
     ParsedExpression::new(
         ExpressionType::Type,
         ParsedExpressionKind::Type(Box::new(TypeExpression {
-            catalog: catalog.into(),
-            schema: schema.into(),
-            type_name: name.into(),
             children,
+            qualified_name: ast::QualifiedName::from_parts(catalog, schema, name),
         })),
     )
 }
@@ -46,20 +42,27 @@ pub(super) fn unbound_type(expression: ParsedExpression) -> Result<LogicalType> 
 /// parameters, its type children nested types; aliases name the parameters.
 fn unbound_type_info(expression: ParsedExpression) -> Result<UnboundTypeInfo> {
     let query_location = expression.query_location;
+    let query_location_length = expression.query_location_length;
     let ParsedExpressionKind::Type(ty) = expression.kind else {
         return Err(Error::internal(format!(
             "Expected a type expression, found {:?}",
             expression.expression_class()
         )));
     };
+    let (catalog, schema, name) = (
+        ty.catalog().clone(),
+        ty.schema().clone(),
+        ty.type_name().clone(),
+    );
     let parameters = ty
         .children
         .into_iter()
         .map(|child| {
             let name = child.alias.clone();
             let query_location = child.query_location;
+            let query_location_length = child.query_location_length;
             let value = match child.kind {
-                ParsedExpressionKind::Constant(constant) => TypeParameterValue::Constant(constant.value),
+                ParsedExpressionKind::Constant(constant) => TypeParameterValue::Constant(constant.value()?),
                 ParsedExpressionKind::Type(_) => TypeParameterValue::Type(unbound_type_info(child)?),
                 _ => {
                     return Err(Error::parser("Expected a constant or a type as type parameter"));
@@ -69,15 +72,17 @@ fn unbound_type_info(expression: ParsedExpression) -> Result<UnboundTypeInfo> {
                 name,
                 value,
                 query_location,
+                query_location_length,
             })
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(UnboundTypeInfo {
-        catalog: ty.catalog,
-        schema: ty.schema,
-        name: ty.type_name,
+        catalog,
+        schema,
+        name,
         parameters,
         query_location,
+        query_location_length,
     })
 }
 
@@ -102,18 +107,20 @@ fn type_expression_from_info(info: &UnboundTypeInfo) -> ParsedExpression {
             };
             child.alias.clone_from(&parameter.name);
             child.query_location = parameter.query_location;
+            child.query_location_length = parameter.query_location_length;
             child
         })
         .collect();
     let mut expression = type_expression(&info.catalog, &info.schema, &info.name, children);
     expression.query_location = info.query_location;
+    expression.query_location_length = info.query_location_length;
     expression
 }
 
 /// The value of a constant expression, or the parser error `message`.
 fn constant_value(expression: &ParsedExpression, message: &str) -> Result<Value> {
     match &expression.kind {
-        ParsedExpressionKind::Constant(constant) => Ok(constant.value.clone()),
+        ParsedExpressionKind::Constant(constant) => Ok(constant.value()?.clone()),
         _ => Err(Error::parser(message.to_owned())),
     }
 }
@@ -126,81 +133,10 @@ fn bigint_value(value: &Value) -> Result<i64> {
         .ok_or_else(|| Error::internal("BIGINT value without payload"))
 }
 
-/// `NumberToValue` (`Literal::ToValue` of a number, `src/parser/literal.cpp`): the
-/// constant of a numeric literal: the smallest integer type that holds it
-/// (`-2147483648` is a BIGINT), a BIGNUM beyond UHUGEINT, a DECIMAL if it has a decimal
-/// point and at most 38 digits, else a DOUBLE.
+/// `ConstantExpression::Number`: a numeric literal keeps its text (`1_000`, `1e3`); the
+/// binder gives it its value (`Literal::ToValue`).
 pub(super) fn number_literal_expression(text: &str) -> Result<ParsedExpression> {
-    let bytes = text.as_bytes();
-    let mut try_cast_as_integer = true;
-    let mut try_cast_as_decimal = true;
-    let mut decimal_position = None;
-    let mut num_underscores = 0;
-    let mut num_integer_underscores = 0;
-    for (i, &byte) in bytes.iter().enumerate() {
-        match byte {
-            b'.' => {
-                try_cast_as_integer = false;
-                decimal_position = Some(i);
-            }
-            b'e' | b'E' => {
-                try_cast_as_integer = false;
-                try_cast_as_decimal = false;
-            }
-            b'_' => {
-                num_underscores += 1;
-                if decimal_position.is_none() {
-                    num_integer_underscores += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    let varchar = Value::varchar(text);
-    if try_cast_as_integer {
-        if let Ok(value) = varchar.try_cast(&LogicalType::INTEGER)
-            && value.as_i128() != Some(i128::from(i32::MIN))
-        {
-            // the magnitude of INT32_MIN does not fit an INTEGER, so it is typed BIGINT
-            return Ok(ParsedExpression::constant(value));
-        }
-        for ty in [
-            LogicalType::BIGINT,
-            LogicalType::HUGEINT,
-            LogicalType::UHUGEINT,
-            LogicalType::BIGNUM,
-        ] {
-            if let Ok(value) = varchar.try_cast(&ty) {
-                return Ok(ParsedExpression::constant(value));
-            }
-        }
-    }
-    let negative = bytes.first() == Some(&b'-');
-    let decimal_offset = if negative { 3 } else { 2 };
-    if try_cast_as_decimal
-        && let Some(position) = decimal_position
-        && bytes.len() - num_underscores < MAX_WIDTH_DECIMAL + decimal_offset
-    {
-        let mut width = bytes.len() - 1 - num_underscores;
-        if position > width + num_integer_underscores {
-            return Err(Error::parser(format!(
-                "Could not convert string \"{text}\" to a decimal value"
-            )));
-        }
-        let scale = width + num_integer_underscores - position;
-        if negative {
-            width -= 1;
-        }
-        if width <= MAX_WIDTH_DECIMAL {
-            let value = varchar.default_cast_as(&LogicalType::decimal(width as u8, scale as u8))?;
-            return Ok(ParsedExpression::constant(value));
-        }
-    }
-    // an exponent, or too wide for a DECIMAL
-    let value = varchar
-        .try_cast(&LogicalType::DOUBLE)
-        .map_err(|_| Error::conversion(format!("Could not convert string \"{text}\" to DOUBLE")))?;
-    Ok(ParsedExpression::constant(value))
+    Ok(ParsedExpression::literal(Literal::number(text)))
 }
 
 /// The constant of a numeric literal (see [`number_literal_expression`]).
@@ -258,7 +194,7 @@ impl PegTransformer {
                 } else {
                     simple_type_expression(
                         "array",
-                        vec![ty, ParsedExpression::constant(Value::bigint(array_size))],
+                        vec![ty, ParsedExpression::integer_constant(array_size)],
                     )
                 };
             }

@@ -15,16 +15,16 @@ impl PegTransformer {
         } else {
             "checkpoint"
         };
-        let mut function = ParsedExpression::function(checkpoint_name, Vec::new());
-        if let ParsedExpressionKind::Function(function) = &mut function.kind {
-            function.catalog = "system".into();
-            function.schema = "main".into();
-            if let Some(catalog_name) = list.optional(2)? {
-                function.children.push(ParsedExpression::constant(Value::varchar(
-                    catalog_name.identifier()?,
-                )));
-            }
+        let mut arguments = Vec::new();
+        if let Some(catalog_name) = list.optional(2)? {
+            arguments.push(FunctionArgument::new(ParsedExpression::string_constant(
+                catalog_name.identifier()?,
+            )));
         }
+        let function = ParsedExpression::function_with_arguments(
+            ast::QualifiedName::from_parts("system", "main", checkpoint_name),
+            arguments,
+        );
         Ok(SqlStatement::new(SqlStatementKind::Call(CallStatement {
             function: Box::new(function),
         })))

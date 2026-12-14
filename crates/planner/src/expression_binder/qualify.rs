@@ -127,7 +127,7 @@ fn qualify_recursive<Q: ColumnQualifier + ?Sized>(
         ExpressionType::Function => {
             let location = expr.query_location;
             if let ParsedExpressionKind::Function(function) = &mut expr.kind {
-                if !is_unnest_function(&function.function_name) {
+                if !is_unnest_function(&function.function_name().clone()) {
                     bind_and_qualify_function(qualifier, function, location, false)?;
                 }
                 if is_lambda_function(function) {
@@ -145,10 +145,9 @@ fn qualify_recursive<Q: ColumnQualifier + ?Sized>(
 
 /// Whether a function has a lambda argument (DuckDB's `FunctionExpression::IsLambdaFunction`).
 pub fn is_lambda_function(function: &FunctionExpression) -> bool {
-    function.function_name != "->>"
+    function.function_name().clone() != "->>"
         && function
-            .children
-            .iter()
+            .children()
             .any(|child| child.expression_class() == ExpressionClass::Lambda)
 }
 
@@ -158,7 +157,7 @@ fn qualify_in_lambda<Q: ColumnQualifier + ?Sized>(
     function: &mut FunctionExpression,
     lambda_params: &mut LambdaParameters,
 ) -> Result<()> {
-    for child in &mut function.children {
+    for child in function.children_mut() {
         let ParsedExpressionKind::Lambda(lambda) = &mut child.kind else {
             qualify_recursive(qualifier, child, lambda_params, true)?;
             continue;
@@ -208,7 +207,7 @@ pub fn for_each_child(
             }
         }
         ParsedExpressionKind::Function(function) => {
-            for child in &mut function.children {
+            for child in function.children_mut() {
                 callback(child)?;
             }
             if let Some(filter) = &mut function.filter {
@@ -241,7 +240,7 @@ pub fn for_each_child(
             }
         }
         ParsedExpressionKind::Window(window) => {
-            for child in &mut window.children {
+            for child in window.children_mut() {
                 callback(child)?;
             }
             for partition in &mut window.partitions {
@@ -250,13 +249,7 @@ pub fn for_each_child(
             for order in &mut window.orders {
                 callback(&mut order.expression)?;
             }
-            for bound in [
-                &mut window.start_expr,
-                &mut window.end_expr,
-                &mut window.offset_expr,
-                &mut window.default_expr,
-                &mut window.filter_expr,
-            ]
+            for bound in [&mut window.start_expr, &mut window.end_expr, &mut window.filter_expr]
             .into_iter()
             .flatten()
             {
@@ -559,38 +552,39 @@ pub fn bind_and_qualify_function<Q: ColumnQualifier + ?Sized>(
 ) -> Result<Option<EntryLookup>> {
     let binder = qualifier.binder_ref();
     let context = binder.context.clone();
-    if !function.schema.is_empty()
-        && function.catalog.is_empty()
-        && context.catalog(&function.schema).is_some()
-    {
-        function.catalog = std::mem::take(&mut function.schema);
+    let (mut catalog, mut schema) = (
+        function.qualified_name.catalog().clone(),
+        function.qualified_name.schema().clone(),
+    );
+    if !schema.is_empty() && catalog.is_empty() && context.catalog(&schema).is_some() {
+        catalog = std::mem::take(&mut schema);
+        let name = function.function_name().clone();
+        function.qualified_name = roastedduck_ast::QualifiedName::from_parts(catalog.clone(), "", name);
     }
+    let function_name = function.function_name().clone();
     let lookup = |catalog: &[u8], schema: &[u8], ty: CatalogType| {
-        context.get_entry(catalog, schema, ty, &function.function_name, true)
+        context.get_entry(catalog, schema, ty, &function_name, true)
     };
-    let found = lookup(&function.catalog, &function.schema, CatalogType::ScalarFunction)?;
+    let found = lookup(&catalog, &schema, CatalogType::ScalarFunction)?;
     if found.is_some() {
         return Ok(found);
     }
-    if lookup(&function.catalog, &function.schema, CatalogType::TableFunction)?.is_some() {
+    if lookup(&catalog, &schema, CatalogType::TableFunction)?.is_some() {
         if !allow_throw {
             return Ok(None);
         }
         return Err(Error::binder(roastedduck_common::byte_format!(
             "Function \"{}\" is a table function but it was used as a scalar function. This function has to be \
              called in a FROM clause (similar to a table).",
-            function.function_name
+            function.function_name().clone()
         )));
     }
-    if !function.schema.is_empty() && lookup(b"", b"", CatalogType::ScalarFunction)?.is_some() {
+    if !schema.is_empty() && lookup(b"", b"", CatalogType::ScalarFunction)?.is_some() {
         // `x.f()` where `f` is a built-in: a method call on the column `x`.
-        let names = if function.catalog.is_empty() {
-            vec![ByteString::from(&function.schema)]
+        let names = if catalog.is_empty() {
+            vec![schema.clone()]
         } else {
-            vec![
-                ByteString::from(&function.catalog),
-                ByteString::from(&function.schema),
-            ]
+            vec![catalog.clone(), schema.clone()]
         };
         let column = ParsedExpression::column_ref(names.clone());
         if let Err(error) = qualifier.qualify_column_name(&names, None)?
@@ -601,17 +595,16 @@ pub fn bind_and_qualify_function<Q: ColumnQualifier + ?Sized>(
             }
             return Err(error.error);
         }
-        function.children.insert(0, column);
-        function.catalog.clear();
-        function.schema.clear();
+        function.arguments.insert(0, roastedduck_ast::FunctionArgument::new(column));
+        function.qualified_name = roastedduck_ast::QualifiedName::new(function_name.clone());
         return lookup(b"", b"", CatalogType::ScalarFunction);
     }
     context
         .get_entry(
-            &function.catalog,
-            &function.schema,
+            &catalog,
+            &schema,
             CatalogType::ScalarFunction,
-            &function.function_name,
+            &function_name,
             !allow_throw,
         )
         .map_err(|error| crate::context::position_missing_entry(error, location))

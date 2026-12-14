@@ -212,7 +212,7 @@ impl CreateInfo {
             }
             CreateInfoKind::Index(index) => Some(self.index_to_sql(index)),
             CreateInfoKind::Sequence(sequence) => Some(sequence_to_sql(sequence)),
-            CreateInfoKind::Schema => Some(format!(
+            CreateInfoKind::Schema(_) => Some(format!(
                 "{}{};",
                 self.create_prefix("SCHEMA"),
                 write_optionally_quoted(&self.schema)
@@ -227,7 +227,7 @@ impl CreateInfo {
                     ByteString::join(&definitions, ", ")
                 ))
             }
-            CreateInfoKind::Secret(_) => None,
+            CreateInfoKind::Secret(_) | CreateInfoKind::Trigger(_) => None,
         }
     }
 

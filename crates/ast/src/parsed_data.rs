@@ -7,7 +7,7 @@ use roastedduck_types::{LogicalType, Value};
 
 use crate::{
     MacroType, ParsedExpression, ParsedExpressionKind, SampleMethod, ScalarMacroFunction, SecretPersistType,
-    SelectStatement, TableMacroFunction,
+    SelectStatement, TableMacroFunction, ViewSecurityType,
 };
 
 /// `USING SAMPLE` / `TABLESAMPLE` options (DuckDB's `SampleOptions`).
@@ -21,8 +21,10 @@ pub struct SampleOptions {
     pub method: SampleMethod,
     /// `REPEATABLE (seed)`; `None` for a random sample.
     pub seed: Option<u64>,
-    /// Whether the seed was given by the user (not serialized).
+    /// Whether the seed was given by the user (`repeatable`, property 104, v2.0.0).
     pub repeatable: bool,
+    /// The fraction of rows a pushed-down sample keeps, or -1 (`sample_rate`, 105).
+    pub sample_rate: f64,
 }
 
 impl SerializeObject for SampleOptions {
@@ -32,22 +34,33 @@ impl SerializeObject for SampleOptions {
         serializer.write_property(102, "method", &self.method)?;
         // A missing seed is written as -1.
         let seed = self.seed.map_or(-1, |seed| seed as i64);
-        serializer.write_property_with_default(103, "seed", &seed)
+        serializer.write_property_with_default(103, "seed", &seed)?;
+        if serializer.should_serialize(roastedduck_serde::StorageVersion::V2_0_0) {
+            serializer.write_property(104, "repeatable", &self.repeatable)?;
+        }
+        serializer.write_property_with_explicit_default(105, "sample_rate", &self.sample_rate, &-1.0)
     }
 }
 
 impl DeserializeObject for SampleOptions {
     fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
-        let sample_size = deserializer.read_property(100, "sample_size")?;
+        let sample_size: Value = deserializer.read_property(100, "sample_size")?;
         let is_percentage = deserializer.read_property_with_default(101, "is_percentage")?;
         let method = deserializer.read_property(102, "method")?;
         let seed: i64 = deserializer.read_property_with_default(103, "seed")?;
+        let seed = u64::try_from(seed).ok();
+        let repeatable = deserializer.read_property_with_explicit_default(104, "repeatable", seed.is_some())?;
+        let sample_rate = deserializer.read_property_with_explicit_default(105, "sample_rate", -1.0)?;
+        if sample_size.is_null() {
+            return Err(Error::serialization("Sample size cannot be NULL"));
+        }
         Ok(Self {
             sample_size,
             is_percentage,
             method,
-            seed: u64::try_from(seed).ok(),
-            repeatable: false,
+            seed,
+            repeatable,
+            sample_rate,
         })
     }
 }
@@ -236,6 +249,8 @@ pub struct CreateViewInfo {
     pub names: Vec<roastedduck_common::ByteString>,
     /// `COMMENT ON COLUMN` values, by column name.
     pub column_comments: OrderedMap<roastedduck_common::ByteString, Value>,
+    /// `CREATE SECURE VIEW` (`security_type`, property 207, v2.0.0).
+    pub security_type: ViewSecurityType,
 }
 
 impl CreateViewInfo {
@@ -271,11 +286,20 @@ impl SerializeObject for CreateViewInfo {
         serializer.write_optional(203, "query", false, &self.query)?;
         serializer.write_property_with_default(204, "names", &self.names)?;
         if serializer.should_serialize(COMMENT_MAP_VERSION) {
-            serializer.write_property_with_default(206, "column_comments_map", &self.column_comments)
+            serializer.write_property_with_default(206, "column_comments_map", &self.column_comments)?;
         } else {
             let list = self.column_comments_list()?;
-            serializer.write_property_with_default(205, "column_comments", &list)
+            serializer.write_property_with_default(205, "column_comments", &list)?;
         }
+        if serializer.should_serialize(roastedduck_serde::StorageVersion::V2_0_0) {
+            serializer.write_property_with_explicit_default(
+                207,
+                "security_type",
+                &self.security_type,
+                &ViewSecurityType::RegularView,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -290,12 +314,8 @@ impl DeserializeObject for CreateViewInfo {
         let list: Vec<Value> = deserializer.read_property_with_default(205, "column_comments")?;
         let mut column_comments: OrderedMap<roastedduck_common::ByteString, Value> =
             deserializer.read_property_with_default(206, "column_comments_map")?;
-        // `security_type` (v2.0.0; `ViewSecurityType::REGULAR_VIEW` unless written).
-        // TODO(M3): secure views (`CREATE SECURE VIEW`); a regular view reads as 0.
-        let security_type: u8 = deserializer.read_property_with_default(207, "security_type")?;
-        if security_type != 0 {
-            return Err(Error::not_implemented("reading a secure view"));
-        }
+        let security_type =
+            deserializer.read_property_with_explicit_default(207, "security_type", ViewSecurityType::RegularView)?;
         if !list.is_empty() {
             if !column_comments.is_empty() {
                 return Err(Error::serialization(
@@ -315,6 +335,7 @@ impl DeserializeObject for CreateViewInfo {
             query: required(query, "CreateViewInfo", "query")?,
             names,
             column_comments,
+            security_type,
         })
     }
 }
@@ -343,31 +364,108 @@ pub struct CreateSecretInfo {
 impl crate::LoadInfo {
     /// DuckDB's `LoadInfo::ToString`; the version is metadata, omitted by C++ here.
     pub fn to_sql_bytes(&self) -> roastedduck_common::ByteString {
-        use roastedduck_common::{ByteString, byte_write};
-        let command = match self.load_type {
-            crate::LoadType::Load => "LOAD",
-            crate::LoadType::Install => "INSTALL",
-            crate::LoadType::ForceInstall => "FORCE INSTALL",
-        };
+        use crate::keyword::{sql_identifier_bytes, sql_string_bytes};
+        use crate::{LoadType, OnCreateConflict};
+        use roastedduck_common::ByteString;
         let mut output = ByteString::new();
-        let _ = byte_write!(output, "{command} '{}'", self.filename);
+        match self.load_type {
+            LoadType::CreateRepository => {
+                output.push_bytes("CREATE ");
+                if self.on_conflict == OnCreateConflict::ReplaceOnConflict {
+                    output.push_bytes("OR REPLACE ");
+                }
+                output.push_bytes("EXTENSION REPOSITORY ");
+                if self.on_conflict == OnCreateConflict::IgnoreOnConflict {
+                    output.push_bytes("IF NOT EXISTS ");
+                }
+                output.push_bytes(sql_identifier_bytes(&self.repository));
+                if !self.repository_url.is_empty() {
+                    output.push_bytes(" WITH PREFIX ");
+                    output.push_bytes(sql_string_bytes(self.repository_url.as_bytes()));
+                    if !self.public_keys.is_empty() {
+                        output.push_bytes(if self.public_keys.len() > 1 {
+                            " USING PUBLIC KEYS "
+                        } else {
+                            " USING PUBLIC KEY "
+                        });
+                        for (i, key) in self.public_keys.iter().enumerate() {
+                            if i > 0 {
+                                output.push_bytes(", ");
+                            }
+                            output.push_bytes(sql_string_bytes(key.as_bytes()));
+                        }
+                    }
+                }
+                output.push(b';');
+                return output;
+            }
+            LoadType::DropRepository => {
+                output.push_bytes("DROP EXTENSION REPOSITORY ");
+                if self.missing_ok {
+                    output.push_bytes("IF EXISTS ");
+                }
+                output.push_bytes(sql_identifier_bytes(&self.repository));
+                output.push(b';');
+                return output;
+            }
+            LoadType::Load | LoadType::LoadAs => output.push_bytes("LOAD"),
+            LoadType::Install => output.push_bytes("INSTALL"),
+            LoadType::ForceInstall => output.push_bytes("FORCE INSTALL"),
+        }
+        if self.load_after_install && matches!(self.load_type, LoadType::Install | LoadType::ForceInstall) {
+            output.push_bytes(" AND LOAD");
+        }
+        output.push(b' ');
+        output.push_bytes(sql_string_bytes(&self.filename));
         if !self.repository.is_empty() {
             output.push_bytes(" FROM ");
             output.push_bytes(if self.repo_is_alias {
-                crate::keyword::write_optionally_quoted_bytes(&self.repository)
+                sql_identifier_bytes(&self.repository)
             } else {
-                let mut quoted = ByteString::from(b"'");
-                for &byte in self.repository.as_bytes() {
-                    if byte == b'\'' {
-                        quoted.push(byte);
-                    }
-                    quoted.push(byte);
-                }
-                quoted.push(b'\'');
-                quoted
+                sql_string_bytes(&self.repository)
             });
+        }
+        if !self.alias.is_empty() {
+            output.push_bytes(" AS ");
+            output.push_bytes(sql_identifier_bytes(&self.alias));
         }
         output.push(b';');
         output
     }
 }
+
+/// The external resource of `ATTACH ... (EXTERNAL RESOURCE ...)` and `CONNECT` (DuckDB's
+/// `ExternalResourceOptions`): a reference to a registered resource, or the provider and
+/// parameters of a new temporary one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExternalResourceOptions {
+    /// `provider` (property 101).
+    pub provider: String,
+    /// `params` (property 102): the evaluated parameters.
+    pub params: OrderedMap<String, Value>,
+    /// `reference_name` (property 103): the resource referenced by name.
+    pub reference_name: String,
+    /// The parameters as written, before the binder evaluates them (not serialized).
+    pub parsed_params: CaseInsensitiveMap<ParsedExpression, roastedduck_common::ByteString>,
+}
+
+impl SerializeObject for ExternalResourceOptions {
+    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_property_with_default(101, "provider", &self.provider)?;
+        serializer.write_property_with_default(102, "params", &self.params)?;
+        serializer.write_property_with_default(103, "reference_name", &self.reference_name)
+    }
+}
+
+impl DeserializeObject for ExternalResourceOptions {
+    fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        Ok(Self {
+            provider: deserializer.read_property_with_default(101, "provider")?,
+            params: deserializer.read_property_with_default(102, "params")?,
+            reference_name: deserializer.read_property_with_default(103, "reference_name")?,
+            parsed_params: CaseInsensitiveMap::default(),
+        })
+    }
+}
+
+roastedduck_serde::impl_pointee_serde!(ExternalResourceOptions);

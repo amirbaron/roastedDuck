@@ -505,9 +505,7 @@ impl PyRelation {
         options: roastedduck_common::CaseInsensitiveMap<Vec<Value>, ByteString>,
     ) -> PyResult<()> {
         let statement = SqlStatement::new(SqlStatementKind::Copy(Box::new(roastedduck_ast::CopyInfo {
-            schema: ByteString::new(),
-            catalog: ByteString::new(),
-            table: ByteString::new(),
+            qualified_name: roastedduck_ast::QualifiedName::default(),
             select_list: Vec::new(),
             is_from: false,
             format: format.into(),
@@ -530,7 +528,7 @@ impl PyRelation {
         let alias = if let TableRefKind::TableFunction(function) = &table.kind
             && let ParsedExpressionKind::Function(function) = &function.function.kind
         {
-            function.function_name.clone()
+            function.function_name().clone().clone()
         } else {
             table.alias.clone()
         };
@@ -685,13 +683,11 @@ impl PyRelation {
         let mut node = roastedduck_parser::build::select_node();
         node.select_list.push(roastedduck_parser::build::star());
         *node.from_table =
-            roastedduck_parser::build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef {
-                table_name: table_name.clone(),
-                schema_name,
+            roastedduck_parser::build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef::new(
                 catalog_name,
-                column_name_alias: Vec::new(),
-                at_clause: None,
-            })));
+                schema_name,
+                table_name.clone(),
+            ))));
         // A programmatically constructed table has no parser location. Give its
         // sole reference a stable position so relation binding can retain the
         // injected external scan just as it does for parsed SELECT statements.
@@ -1817,15 +1813,15 @@ impl PyRelation {
         let source = roastedduck_parser::build::select_statement(roastedduck_parser::build::query_node(
             QueryNodeKind::Select(Box::new(source)),
         ));
-        let sql = byte_format!("INSERT INTO {} SELECT 42", quoted(&table.table_name));
+        let sql = byte_format!("INSERT INTO {} SELECT 42", quoted(&table.table_name().clone()));
         let mut statement = roastedduck_parser::parse_bytes(&sql)
             .map_err(|e| error::native(py, &e))?
             .pop()
             .ok_or_else(|| error::InternalException::new_err("Expected insert statement"))?;
         if let SqlStatementKind::Insert(info) = &mut statement.kind {
-            info.catalog = table.catalog_name.clone();
-            info.schema = table.schema_name.clone();
-            info.table = table.table_name.clone();
+            info.catalog = table.catalog_name().clone().clone();
+            info.schema = table.schema_name().clone().clone();
+            info.table = table.table_name().clone().clone();
             info.select_statement = Some(Box::new(source));
         }
         py.detach(|| {
@@ -1837,7 +1833,7 @@ impl PyRelation {
                 let mut source = SqlStatement::new(SqlStatementKind::Select((**source).clone()));
                 connection.relation_columns(&mut source)?;
             }
-            execute_insert(&mut connection, &sql, statement, &table.table_name)
+            execute_insert(&mut connection, &sql, statement, &table.table_name().clone())
         })
         .map_err(|e| error::native(py, &e))
     }

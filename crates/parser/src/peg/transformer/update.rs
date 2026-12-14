@@ -82,16 +82,16 @@ impl PegTransformer {
         let expr: ParsedExpression = self.transform_child(list, 2)?;
         match expr.kind {
             ParsedExpressionKind::Function(func_expr)
-                if func_expr.function_name.eq_ignore_ascii_case("row") =>
+                if func_expr.function_name().clone().eq_ignore_ascii_case("row") =>
             {
-                if func_expr.children.len() != result.columns.len() {
+                if func_expr.arguments.len() != result.columns.len() {
                     return Err(Error::parser(format!(
                         "Could not perform assignment, expected {} values, got {}",
                         result.columns.len(),
-                        func_expr.children.len()
+                        func_expr.arguments.len()
                     )));
                 }
-                result.expressions = func_expr.children;
+                result.expressions = func_expr.arguments.into_iter().map(|argument| *argument.expression).collect();
             }
             kind => result.expressions = vec![ParsedExpression { kind, ..expr }; result.columns.len()],
         }

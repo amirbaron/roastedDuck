@@ -28,8 +28,11 @@ mod expression;
 mod generated;
 pub mod json;
 pub mod keyword;
+mod literal;
 mod parsed_data;
+mod qualified_name;
 mod query_node;
+mod result_modifier;
 mod sql_statement;
 mod tableref;
 pub mod visit;
@@ -42,7 +45,12 @@ pub use display::{
     expression_type_to_operator, expression_type_to_string, lambda_parameters, logical_type_to_string,
     value_to_sql_string,
 };
-pub use expression::{BoundExpression, StarExpression};
+pub use expression::{
+    BoundExpression, CastExpression, FunctionExpression, OperatorExpression, StarExpression, WindowExpression,
+};
+pub use literal::{ConstantExpression, number_to_value, type_expression_from_unbound, verify_literal};
+pub use qualified_name::{QualifiedName, QualifiedNameToStringMode};
+pub use result_modifier::LimitModifier;
 pub use generated::constraint::*;
 pub use generated::create_info::*;
 pub use generated::dependency::*;
@@ -57,13 +65,14 @@ pub use generated::result_modifier::*;
 pub use generated::statement::*;
 pub use generated::tableref::*;
 pub use parsed_data::{
-    CreateMacroInfo, CreateSecretInfo, CreateViewInfo, MacroFunction, MacroFunctionKind, SampleOptions,
+    CreateMacroInfo, CreateSecretInfo, CreateViewInfo, ExternalResourceOptions, MacroFunction, MacroFunctionKind,
+    SampleOptions,
 };
-pub use query_node::SetOperationNode;
+pub use query_node::{CommonTableExpressionInfo, SetOperationNode};
 pub use sql_statement::{
     CallStatement, CopyDatabaseStatement, CopyDatabaseType, DeleteStatement, ExecuteStatement,
-    ExplainStatement, ExportStatement, InsertStatement, MergeIntoAction, MergeIntoStatement, OnConflictInfo,
-    PrepareStatement, SetStatement, SqlStatement, SqlStatementKind, UpdateSetInfo, UpdateStatement,
+    ExplainStatement, ExportStatement, InsertStatement, MergeIntoStatement, PrepareStatement, SetStatement,
+    SqlStatement, SqlStatementKind, UpdateStatement,
 };
 pub use tableref::{
     BoundPivotSpec, ExternalDependency, PivotValueElement, retain_external_replacement_list,

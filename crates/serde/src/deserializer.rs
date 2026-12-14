@@ -12,6 +12,12 @@ pub trait Deserializer {
     /// Whether enums are stored by name (JSON) rather than by number (binary).
     fn deserialize_enum_from_string(&self) -> bool;
 
+    /// The storage version of the database being read, when reading a catalog (DuckDB's
+    /// `deserializer.TryGet<Catalog>()` and its storage manager's version).
+    fn storage_version(&self) -> Option<crate::StorageVersion> {
+        None
+    }
+
     /// Starts a property that must be present.
     fn on_property_begin(&mut self, field_id: FieldId, tag: &'static str) -> Result<()>;
     /// Ends a property started by `on_property_begin`.

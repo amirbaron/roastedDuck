@@ -31,15 +31,16 @@ impl PegTransformer {
             on_conflict,
             parsed_options: CaseInsensitiveMap::default(),
             parsed_path: None,
+            external_resource: None,
         };
         // The binder evaluates the path expression (`parsed_path`); a string constant or a
         // bare name is the path itself.
         let database_path: ParsedExpression = self.transform_child(list, 4)?;
         match &database_path.kind {
             ParsedExpressionKind::Constant(constant)
-                if constant.value.logical_type().id() == LogicalTypeId::Varchar =>
+                if constant.value()?.logical_type().id() == LogicalTypeId::Varchar =>
             {
-                info.path = constant.value.to_varchar_bytes()?;
+                info.path = constant.value()?.to_varchar_bytes()?;
             }
             ParsedExpressionKind::ColumnRef(column_ref) if column_ref.column_names.len() == 1 => {
                 info.path.clone_from(&column_ref.column_names[0]);

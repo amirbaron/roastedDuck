@@ -89,9 +89,7 @@ fn dummy_on_conflict_clause(alias: OnConflictActionAlias) -> Result<OnConflictIn
 /// `CopyInfo()`: the defaults of a COPY / EXPORT.
 pub(crate) fn copy_info() -> CopyInfo {
     CopyInfo {
-        catalog: String::new().into(),
-        schema: "main".to_owned().into(),
-        table: String::new().into(),
+        qualified_name: roastedduck_ast::QualifiedName::from_path(vec!["main".into(), roastedduck_common::ByteString::new()]),
         select_list: Vec::new(),
         is_from: false,
         format: roastedduck_common::ByteString::new(),
@@ -373,9 +371,9 @@ impl<'a> Transformer<'a> {
         let file_path = self.transform_required(stmt.filename.as_ref(), "file name")?;
         match &file_path.kind {
             ParsedExpressionKind::Constant(constant)
-                if constant.value.logical_type().id() == LogicalTypeId::Varchar =>
+                if constant.value()?.logical_type().id() == LogicalTypeId::Varchar =>
             {
-                info.file_path = constant.value.as_bytes().unwrap_or_default().into();
+                info.file_path = constant.value()?.as_bytes().unwrap_or_default().into();
             }
             _ => info.file_path_expression = Some(Box::new(file_path)),
         }
@@ -389,9 +387,7 @@ impl<'a> Transformer<'a> {
             let TableRefKind::BaseTable(table) = table_ref.kind else {
                 return Err(Error::internal("COPY relation is not a base table"));
             };
-            info.table = table.table_name;
-            info.schema = table.schema_name;
-            info.catalog = table.catalog_name;
+            info.qualified_name = table.qualified_name.clone();
         } else {
             let query = self.transform_select_node(required(stmt.query.as_ref(), "query")?, true)?;
             info.select_statement = Some(Box::new(query));

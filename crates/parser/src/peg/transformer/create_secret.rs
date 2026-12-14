@@ -14,7 +14,7 @@ const DEFAULT_SCHEMA: &str = "main";
 fn constant_expression_value(expr: &ParsedExpression) -> Result<Value> {
     match &expr.kind {
         ParsedExpressionKind::Constant(constant) if expr.expression_type == ExpressionType::ValueConstant => {
-            Ok(constant.value.clone())
+            Ok(constant.value()?.clone())
         }
         ParsedExpressionKind::ColumnRef(column_ref) if expr.expression_type == ExpressionType::ColumnRef => {
             // `ColumnRefExpression::GetName`.

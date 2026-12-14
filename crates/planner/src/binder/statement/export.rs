@@ -62,13 +62,8 @@ fn export_select(
                 alias: roastedduck_common::ByteString::new(),
                 sample: None,
                 query_location: None,
-                kind: TableRefKind::BaseTable(Box::new(roastedduck_ast::BaseTableRef {
-                    catalog_name: catalog.into(),
-                    schema_name: schema.into(),
-                    table_name: table.into(),
-                    column_name_alias: Vec::new(),
-                    at_clause: None,
-                })),
+                kind: TableRefKind::BaseTable(Box::new(roastedduck_ast::BaseTableRef::new(catalog, schema, table))),
+                query_location_length: 0,
             }),
             where_clause: None,
             group_expressions: Vec::new(),
@@ -169,9 +164,11 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
             not_null_columns,
         });
         let mut copy_info = CopyInfo {
-            catalog: requested_catalog.clone(),
-            schema: schema.clone(),
-            table: entry.name().to_owned(),
+            qualified_name: roastedduck_ast::QualifiedName::from_parts(
+                requested_catalog.clone(),
+                schema.clone(),
+                entry.name().to_owned(),
+            ),
             select_list: Vec::new(),
             is_from: false,
             format: info.format.clone(),
@@ -237,7 +234,7 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
             })?;
         }
     }
-    info.catalog.clone_from(&requested_catalog);
+    info.catalog().clone().clone_from(&requested_catalog);
     if info.format == "csv" {
         if info.options.get("header").is_none() {
             info.options.insert("header".to_owned(), vec![Value::integer(1)]);

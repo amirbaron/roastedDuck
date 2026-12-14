@@ -32,6 +32,11 @@ impl QualifiedName {
         Self::from_parts(path)
     }
 
+    /// The non-empty parts as a path (`QualifiedName::Path()`).
+    pub fn path(&self) -> Vec<ByteString> {
+        roastedduck_ast::QualifiedName::from_parts(self.catalog.clone(), self.schema.clone(), self.name.clone()).path
+    }
+
     /// `StringToQualifiedName`: `[name]`, `[schema, name]` or `[catalog, schema, name]`.
     pub fn from_parts(mut parts: Vec<String>) -> Result<Self> {
         let name = parts

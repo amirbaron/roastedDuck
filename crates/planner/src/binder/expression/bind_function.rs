@@ -37,7 +37,7 @@ pub fn bind_function_expression<B: ExpressionBinder + ?Sized>(
         return Err(Error::invalid_input(roastedduck_common::byte_format!(
             "Function \"{}\" is a {}. \"DISTINCT\", \"FILTER\", and \"ORDER BY\" are only applicable to aggregate \
              functions.",
-            function.function_name,
+            function.function_name().clone(),
             entry.catalog_type().display_name()
         )));
     }
@@ -80,7 +80,7 @@ fn bind_scalar_function<B: ExpressionBinder + ?Sized>(
         return Err(Error::internal("expected a function call"));
     };
     let mut error = None;
-    for child in &mut function.children {
+    for child in function.children_mut() {
         binder.bind_child(child, depth, &mut error)?;
     }
     if let Some(error) = error {
@@ -89,8 +89,8 @@ fn bind_scalar_function<B: ExpressionBinder + ?Sized>(
     if binder.binder_ref().binding_mode().extracts_names() {
         return Ok(Expression::constant(Value::null(LogicalType::SQLNULL)).into());
     }
-    let mut children: Vec<Expression> = Vec::with_capacity(function.children.len());
-    for child in &mut function.children {
+    let mut children: Vec<Expression> = Vec::with_capacity(function.arguments.len());
+    for child in function.children_mut() {
         children.push(take_bound(child)?);
     }
     let context = binder.binder_ref().context.clone();
@@ -132,7 +132,7 @@ fn try_bind_lambda_or_json<B: ExpressionBinder + ?Sized>(
     use roastedduck_ast::LambdaSyntaxType;
     let syntax = match &expr.kind {
         ParsedExpressionKind::Function(function) => {
-            function.children.iter().find_map(|child| match &child.kind {
+            function.children().find_map(|child| match &child.kind {
                 ParsedExpressionKind::Lambda(lambda) => Some(lambda.syntax_type),
                 _ => None,
             })
@@ -244,16 +244,16 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
         ))
     };
     if function
-        .children
+        .arguments
         .get(LAMBDA_INDEX)
-        .map(ParsedExpression::expression_class)
+        .map(|argument| argument.expression.expression_class())
         != Some(ExpressionClass::Lambda)
     {
         return Ok(no_match());
     }
-    let mut child_types = Vec::with_capacity(function.children.len());
+    let mut child_types = Vec::with_capacity(function.arguments.len());
     let mut error = None;
-    for (index, child) in function.children.iter_mut().enumerate() {
+    for (index, child) in function.children_mut().enumerate() {
         if index == LAMBDA_INDEX {
             child_types.push(LogicalType::simple(LogicalTypeId::Lambda));
             continue;
@@ -278,7 +278,7 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
     }
 
     // Bind the lambda body with a dummy binding for its parameters.
-    let ParsedExpressionKind::Lambda(lambda) = &mut function.children[LAMBDA_INDEX].kind else {
+    let ParsedExpressionKind::Lambda(lambda) = &mut function.arguments[LAMBDA_INDEX].expression.kind else {
         return Err(Error::internal("expected a lambda"));
     };
     let parameters = lambda_parameters(lambda).ok_or_else(|| Error::binder(INVALID_LAMBDA_PARAMETERS))?;
@@ -346,13 +346,13 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
         parameter_count: parameter_count as usize,
         return_type: bound_lambda.lambda_expr.return_type.clone(),
     };
-    let mut children = Vec::with_capacity(function.children.len());
+    let mut children = Vec::with_capacity(function.arguments.len());
     let mut lambda_node = Some(Expression::new(
         ExpressionType::Lambda,
         LogicalType::simple(LogicalTypeId::Lambda),
         ExpressionKind::Lambda(Box::new(bound_lambda)),
     ));
-    for (index, child) in function.children.iter_mut().enumerate() {
+    for (index, child) in function.children_mut().enumerate() {
         if index == LAMBDA_INDEX {
             children.push(
                 lambda_node

@@ -343,12 +343,11 @@ fn table_select(info: &CopyInfo) -> QueryNode {
                 sample: None,
                 query_location: None,
                 kind: TableRefKind::BaseTable(Box::new(roastedduck_ast::BaseTableRef {
-                    catalog_name: info.catalog.clone(),
-                    schema_name: info.schema.clone(),
-                    table_name: info.table.clone(),
                     column_name_alias: Vec::new(),
                     at_clause: None,
+                    qualified_name: info.qualified_name.clone(),
                 })),
+                query_location_length: 0,
             }),
             where_clause: None,
             group_expressions: Vec::new(),
@@ -443,6 +442,7 @@ fn bind_copy_plan(
             }),
             column_name_alias: Vec::new(),
         }),
+        query_location_length: 0,
     };
     let mut rewritten = info.clone();
     rewritten.format = rewrite.format;
@@ -768,7 +768,7 @@ fn bind_copy_from(
     info: &CopyInfo,
     function: &CopyFunction,
 ) -> Result<BoundStatement> {
-    if info.table.is_empty() {
+    if info.table().clone().is_empty() {
         return Err(Error::parser("COPY FROM requires a table name to be specified"));
     }
     let (Some(copy_from_bind), Some(copy_from_function)) = (
@@ -783,9 +783,9 @@ fn bind_copy_from(
     let mut insert = InsertStatement {
         select_statement: None,
         columns: info.select_list.clone(),
-        catalog: info.catalog.clone(),
-        schema: info.schema.clone(),
-        table: info.table.clone(),
+        catalog: info.catalog().clone().clone(),
+        schema: info.schema().clone().clone(),
+        table: info.table().clone().clone(),
         table_ref: None,
         returning_list: Vec::new(),
         on_conflict_info: None,

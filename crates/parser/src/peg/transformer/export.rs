@@ -9,9 +9,8 @@ use super::prelude::*;
 /// `CopyInfo()`: DuckDB's defaults of a COPY / EXPORT.
 fn copy_info() -> CopyInfo {
     CopyInfo {
-        catalog: String::new().into(),
-        schema: "main".to_owned().into(),
-        table: String::new().into(),
+        // `QualifiedName({DEFAULT_SCHEMA}, Identifier())`
+        qualified_name: ast::QualifiedName::from_path(vec!["main".into(), ByteString::new()]),
         select_list: Vec::new(),
         is_from: false,
         format: String::new().into(),

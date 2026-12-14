@@ -683,10 +683,10 @@ pub(super) fn view_source(mut source: roastedduck_ast::SelectStatement) -> roast
         fn visit_table_ref(&mut self, table: &mut roastedduck_ast::TableRef) {
             if let roastedduck_ast::TableRefKind::TableFunction(function) = &table.kind
                 && let roastedduck_ast::ParsedExpressionKind::Function(function) = &function.function.kind
-                && (function.function_name.eq_ignore_ascii_case(b"read_csv_auto")
-                    || function.function_name.eq_ignore_ascii_case(b"parquet_scan")
-                    || function.function_name.eq_ignore_ascii_case(b"read_json_auto")
-                    || function.function_name.eq_ignore_ascii_case(b"read_json"))
+                && (function.function_name().clone().eq_ignore_ascii_case(b"read_csv_auto")
+                    || function.function_name().clone().eq_ignore_ascii_case(b"parquet_scan")
+                    || function.function_name().clone().eq_ignore_ascii_case(b"read_json_auto")
+                    || function.function_name().clone().eq_ignore_ascii_case(b"read_json"))
             {
                 table.external_dependency = roastedduck_ast::ExternalDependency::default();
             }

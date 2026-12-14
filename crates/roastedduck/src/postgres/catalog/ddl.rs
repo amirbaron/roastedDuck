@@ -148,7 +148,7 @@ pub(super) fn create_sql(info: &CreateInfo) -> Result<Option<String>> {
     use roastedduck_ast::{Constraint, ForeignKeyType, TableColumnType};
     let schema = identifier(utf8(&info.schema)?);
     Ok(Some(match &info.kind {
-        CreateInfoKind::Schema => format!("CREATE SCHEMA {schema}"),
+        CreateInfoKind::Schema(_) => format!("CREATE SCHEMA {schema}"),
         CreateInfoKind::View(view) => {
             let aliases = view
                 .aliases

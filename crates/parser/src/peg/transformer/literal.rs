@@ -9,41 +9,13 @@ use crate::peg::parse_result::SpecialStringCharacter;
 /// `B'..'` a BIT string (`Literal::Bit`) and `E'..'` decodes its backslash escapes.
 pub(crate) fn string_literal_expression(text: &str, string_type: SpecialStringCharacter) -> Result<ParsedExpression> {
     match string_type {
-        SpecialStringCharacter::Standard => Ok(ParsedExpression::constant(Value::varchar(text))),
+        SpecialStringCharacter::Standard => Ok(ParsedExpression::string_constant(text)),
         SpecialStringCharacter::NationalString => Ok(ParsedExpression::cast(
-            ParsedExpression::constant(Value::varchar(text)),
+            ParsedExpression::string_constant(text),
             LogicalType::VARCHAR,
         )),
-        SpecialStringCharacter::HexadecimalString => {
-            if !text.len().is_multiple_of(2) {
-                return Err(Error::parser(
-                    "Hex string literal must have an even number of hex digits",
-                ));
-            }
-            if let Some(c) = text.chars().find(|c| !c.is_ascii_hexdigit()) {
-                return Err(Error::parser(format!(
-                    "Hex string literal contains a non-hexadecimal character '{c}'"
-                )));
-            }
-            let digit = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
-            let bytes: Vec<u8> = text
-                .as_bytes()
-                .chunks(2)
-                .map(|pair| digit(pair[0]) * 16 + digit(pair[1]))
-                .collect();
-            Ok(ParsedExpression::constant(Value::blob(&bytes)))
-        }
-        SpecialStringCharacter::BitString => {
-            if let Some(c) = text.chars().find(|c| *c != '0' && *c != '1') {
-                return Err(Error::parser(format!(
-                    "Bit string literal contains a non-binary character '{c}'"
-                )));
-            }
-            let mut bits = Vec::new();
-            roastedduck_types::bit::parse_text(text.as_bytes(), &mut bits)
-                .map_err(|error| Error::new_bytes(ErrorKind::Conversion, error.into_bytes()))?;
-            Ok(ParsedExpression::constant(Value::bytes(LogicalType::BIT, &bits)))
-        }
+        SpecialStringCharacter::HexadecimalString => Ok(ParsedExpression::literal(Literal::hex(text)?)),
+        SpecialStringCharacter::BitString => Ok(ParsedExpression::literal(Literal::bit(text)?)),
         SpecialStringCharacter::EscapeString => escape_string_expression(text),
     }
 }
@@ -102,7 +74,7 @@ fn escape_string_expression(text: &str) -> Result<ParsedExpression> {
         return Err(Error::parser("Null character not permitted in escape string literal"));
     }
     match std::str::from_utf8(&escaped) {
-        Ok(text) => Ok(ParsedExpression::constant(Value::varchar(text))),
+        Ok(text) => Ok(ParsedExpression::string_constant(text)),
         Err(error) => {
             // `Utf8Proc::Analyze`'s reason
             let reason = match roastedduck_common::utf8::analyze(&escaped) {

@@ -216,14 +216,16 @@ impl Constants {
                     self.query_node(child);
                 }
             }
+            // TODO(M3): data-modifying CTE bodies (not bound yet).
+            QueryNodeKind::Insert(_)
+            | QueryNodeKind::Update(_)
+            | QueryNodeKind::Delete(_)
+            | QueryNodeKind::Merge(_)
+            | QueryNodeKind::Copy(_) => {}
         }
         for modifier in &mut node.modifiers {
             match modifier {
                 ResultModifier::Limit(limit) => {
-                    self.optional(&mut limit.limit);
-                    self.optional(&mut limit.offset);
-                }
-                ResultModifier::LimitPercent(limit) => {
                     self.optional(&mut limit.limit);
                     self.optional(&mut limit.offset);
                 }
@@ -232,7 +234,7 @@ impl Constants {
             }
         }
         for (_, cte) in node.cte_map.map.iter_mut() {
-            self.query_node(&mut cte.query.node);
+            self.query_node(&mut cte.query_node);
         }
     }
 
@@ -272,7 +274,7 @@ impl Constants {
                     .values
                     .iter()
                     .position(|(_, existing)| {
-                        matches!(&existing.kind, ParsedExpressionKind::Constant(value) if value.value == constant.value)
+                        matches!(&existing.kind, ParsedExpressionKind::Constant(value) if value.literal == constant.literal)
                     })
                     .unwrap_or(self.values.len());
                 let identifier: ByteString = (index + 1).to_string().into();
@@ -286,6 +288,7 @@ impl Constants {
                     alias: expression.alias.clone(),
                     query_location: None,
                     kind: ParsedExpressionKind::Parameter(roastedduck_ast::ParameterExpression { identifier }),
+                    query_location_length: 0,
                 };
             }
             ParsedExpressionKind::Between(between) => {
@@ -308,7 +311,9 @@ impl Constants {
             }
             ParsedExpressionKind::Conjunction(conjunction) => self.all(&mut conjunction.children),
             ParsedExpressionKind::Function(function) => {
-                self.all(&mut function.children);
+                for argument in &mut function.arguments {
+                    self.expression(&mut argument.expression);
+                }
                 self.optional(&mut function.filter);
                 self.orders(&mut function.order_bys.orders);
             }
@@ -328,12 +333,12 @@ impl Constants {
             ParsedExpressionKind::Window(window) => {
                 self.all(&mut window.partitions);
                 self.orders(&mut window.orders);
-                self.all(&mut window.children);
+                for argument in &mut window.arguments {
+                    self.expression(&mut argument.expression);
+                }
                 self.optional(&mut window.filter_expr);
                 self.optional(&mut window.start_expr);
                 self.optional(&mut window.end_expr);
-                self.optional(&mut window.offset_expr);
-                self.optional(&mut window.default_expr);
                 self.orders(&mut window.arg_orders);
             }
             ParsedExpressionKind::ColumnRef(_)

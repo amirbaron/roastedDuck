@@ -193,6 +193,69 @@ impl Deserialize for AlterForeignKeyType {
     }
 }
 
+/// DuckDB's `AlterSchemaType` (`duckdb/parser/parsed_data/alter_schema_info.hpp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum AlterSchemaType {
+    Invalid = 0,
+    SetSchemaOptions = 1,
+    ResetSchemaOptions = 2,
+}
+
+impl AlterSchemaType {
+    /// Every member, in declaration order.
+    pub const ALL: [Self; 3] = [Self::Invalid, Self::SetSchemaOptions, Self::ResetSchemaOptions];
+
+    /// The name `EnumUtil::ToChars` prints.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Invalid => "INVALID",
+            Self::SetSchemaOptions => "SET_SCHEMA_OPTIONS",
+            Self::ResetSchemaOptions => "RESET_SCHEMA_OPTIONS",
+        }
+    }
+
+    /// Parses any name `EnumUtil::FromString` accepts (ASCII case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        const NAMES: &[(&str, AlterSchemaType)] = &[
+            ("INVALID", AlterSchemaType::Invalid),
+            ("SET_SCHEMA_OPTIONS", AlterSchemaType::SetSchemaOptions),
+            ("RESET_SCHEMA_OPTIONS", AlterSchemaType::ResetSchemaOptions),
+        ];
+        NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// The member with this numeric value.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Invalid),
+            1 => Some(Self::SetSchemaOptions),
+            2 => Some(Self::ResetSchemaOptions),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for AlterSchemaType {
+    fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        write_enum(serializer, self.name(), |serializer| {
+            serializer.write_u8(*self as u8);
+        });
+        Ok(())
+    }
+}
+
+impl Deserialize for AlterSchemaType {
+    fn deserialize(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        read_enum(deserializer, "AlterSchemaType", Self::from_name, |deserializer| {
+            Ok(Self::from_repr(deserializer.read_u8()?))
+        })
+    }
+}
+
 /// DuckDB's `AlterTableType` (`duckdb/parser/parsed_data/alter_table_info.hpp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -354,11 +417,12 @@ pub enum AlterType {
     SetComment = 7,
     SetColumnComment = 8,
     AlterDatabase = 9,
+    AlterSchema = 10,
 }
 
 impl AlterType {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Invalid,
         Self::AlterTable,
         Self::AlterView,
@@ -369,6 +433,7 @@ impl AlterType {
         Self::SetComment,
         Self::SetColumnComment,
         Self::AlterDatabase,
+        Self::AlterSchema,
     ];
 
     /// The name `EnumUtil::ToChars` prints.
@@ -384,6 +449,7 @@ impl AlterType {
             Self::SetComment => "SET_COMMENT",
             Self::SetColumnComment => "SET_COLUMN_COMMENT",
             Self::AlterDatabase => "ALTER_DATABASE",
+            Self::AlterSchema => "ALTER_SCHEMA",
         }
     }
 
@@ -400,6 +466,7 @@ impl AlterType {
             ("SET_COMMENT", AlterType::SetComment),
             ("SET_COLUMN_COMMENT", AlterType::SetColumnComment),
             ("ALTER_DATABASE", AlterType::AlterDatabase),
+            ("ALTER_SCHEMA", AlterType::AlterSchema),
         ];
         NAMES
             .iter()
@@ -420,6 +487,7 @@ impl AlterType {
             7 => Some(Self::SetComment),
             8 => Some(Self::SetColumnComment),
             9 => Some(Self::AlterDatabase),
+            10 => Some(Self::AlterSchema),
             _ => None,
         }
     }
@@ -586,6 +654,7 @@ pub enum CatalogType {
     TypeEntry = 8,
     DatabaseEntry = 9,
     CoordinateSystemEntry = 10,
+    TriggerEntry = 11,
     /// functions
     TableFunctionEntry = 25,
     ScalarFunctionEntry = 26,
@@ -594,6 +663,7 @@ pub enum CatalogType {
     CopyFunctionEntry = 29,
     MacroEntry = 30,
     TableMacroEntry = 31,
+    WindowFunctionEntry = 32,
     /// version info
     DeletedEntry = 51,
     RenamedEntry = 52,
@@ -607,7 +677,7 @@ pub enum CatalogType {
 
 impl CatalogType {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 26] = [
         Self::Invalid,
         Self::TableEntry,
         Self::SchemaEntry,
@@ -619,6 +689,7 @@ impl CatalogType {
         Self::TypeEntry,
         Self::DatabaseEntry,
         Self::CoordinateSystemEntry,
+        Self::TriggerEntry,
         Self::TableFunctionEntry,
         Self::ScalarFunctionEntry,
         Self::AggregateFunctionEntry,
@@ -626,6 +697,7 @@ impl CatalogType {
         Self::CopyFunctionEntry,
         Self::MacroEntry,
         Self::TableMacroEntry,
+        Self::WindowFunctionEntry,
         Self::DeletedEntry,
         Self::RenamedEntry,
         Self::SecretEntry,
@@ -648,6 +720,7 @@ impl CatalogType {
             Self::TypeEntry => "TYPE_ENTRY",
             Self::DatabaseEntry => "DATABASE_ENTRY",
             Self::CoordinateSystemEntry => "COORDINATE_SYSTEM_ENTRY",
+            Self::TriggerEntry => "TRIGGER_ENTRY",
             Self::TableFunctionEntry => "TABLE_FUNCTION_ENTRY",
             Self::ScalarFunctionEntry => "SCALAR_FUNCTION_ENTRY",
             Self::AggregateFunctionEntry => "AGGREGATE_FUNCTION_ENTRY",
@@ -655,6 +728,7 @@ impl CatalogType {
             Self::CopyFunctionEntry => "COPY_FUNCTION_ENTRY",
             Self::MacroEntry => "MACRO_ENTRY",
             Self::TableMacroEntry => "TABLE_MACRO_ENTRY",
+            Self::WindowFunctionEntry => "WINDOW_FUNCTION_ENTRY",
             Self::DeletedEntry => "DELETED_ENTRY",
             Self::RenamedEntry => "RENAMED_ENTRY",
             Self::SecretEntry => "SECRET_ENTRY",
@@ -678,6 +752,7 @@ impl CatalogType {
             ("TYPE_ENTRY", CatalogType::TypeEntry),
             ("DATABASE_ENTRY", CatalogType::DatabaseEntry),
             ("COORDINATE_SYSTEM_ENTRY", CatalogType::CoordinateSystemEntry),
+            ("TRIGGER_ENTRY", CatalogType::TriggerEntry),
             ("TABLE_FUNCTION_ENTRY", CatalogType::TableFunctionEntry),
             ("SCALAR_FUNCTION_ENTRY", CatalogType::ScalarFunctionEntry),
             ("AGGREGATE_FUNCTION_ENTRY", CatalogType::AggregateFunctionEntry),
@@ -685,6 +760,7 @@ impl CatalogType {
             ("COPY_FUNCTION_ENTRY", CatalogType::CopyFunctionEntry),
             ("MACRO_ENTRY", CatalogType::MacroEntry),
             ("TABLE_MACRO_ENTRY", CatalogType::TableMacroEntry),
+            ("WINDOW_FUNCTION_ENTRY", CatalogType::WindowFunctionEntry),
             ("DELETED_ENTRY", CatalogType::DeletedEntry),
             ("RENAMED_ENTRY", CatalogType::RenamedEntry),
             ("SECRET_ENTRY", CatalogType::SecretEntry),
@@ -712,6 +788,7 @@ impl CatalogType {
             8 => Some(Self::TypeEntry),
             9 => Some(Self::DatabaseEntry),
             10 => Some(Self::CoordinateSystemEntry),
+            11 => Some(Self::TriggerEntry),
             25 => Some(Self::TableFunctionEntry),
             26 => Some(Self::ScalarFunctionEntry),
             27 => Some(Self::AggregateFunctionEntry),
@@ -719,6 +796,7 @@ impl CatalogType {
             29 => Some(Self::CopyFunctionEntry),
             30 => Some(Self::MacroEntry),
             31 => Some(Self::TableMacroEntry),
+            32 => Some(Self::WindowFunctionEntry),
             51 => Some(Self::DeletedEntry),
             52 => Some(Self::RenamedEntry),
             71 => Some(Self::SecretEntry),
@@ -1131,17 +1209,19 @@ impl Deserialize for ExplainFormat {
 pub enum ExplainType {
     ExplainStandard = 0,
     ExplainAnalyze = 1,
+    ExplainSql = 2,
 }
 
 impl ExplainType {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 2] = [Self::ExplainStandard, Self::ExplainAnalyze];
+    pub const ALL: [Self; 3] = [Self::ExplainStandard, Self::ExplainAnalyze, Self::ExplainSql];
 
     /// The name `EnumUtil::ToChars` prints.
     pub const fn name(self) -> &'static str {
         match self {
             Self::ExplainStandard => "EXPLAIN_STANDARD",
             Self::ExplainAnalyze => "EXPLAIN_ANALYZE",
+            Self::ExplainSql => "EXPLAIN_SQL",
         }
     }
 
@@ -1150,6 +1230,7 @@ impl ExplainType {
         const NAMES: &[(&str, ExplainType)] = &[
             ("EXPLAIN_STANDARD", ExplainType::ExplainStandard),
             ("EXPLAIN_ANALYZE", ExplainType::ExplainAnalyze),
+            ("EXPLAIN_SQL", ExplainType::ExplainSql),
         ];
         NAMES
             .iter()
@@ -1162,6 +1243,7 @@ impl ExplainType {
         match value {
             0 => Some(Self::ExplainStandard),
             1 => Some(Self::ExplainAnalyze),
+            2 => Some(Self::ExplainSql),
             _ => None,
         }
     }
@@ -1492,6 +1574,7 @@ pub enum ExpressionType {
     BoundAggregate = 101,
     GroupingFunction = 102,
     WindowAggregate = 110,
+    WindowFunction = 111,
     WindowRank = 120,
     WindowRankDense = 121,
     WindowNtile = 122,
@@ -1537,7 +1620,7 @@ pub enum ExpressionType {
 
 impl ExpressionType {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 73] = [
+    pub const ALL: [Self; 74] = [
         Self::Invalid,
         Self::OperatorCast,
         Self::OperatorNot,
@@ -1570,6 +1653,7 @@ impl ExpressionType {
         Self::BoundAggregate,
         Self::GroupingFunction,
         Self::WindowAggregate,
+        Self::WindowFunction,
         Self::WindowRank,
         Self::WindowRankDense,
         Self::WindowNtile,
@@ -1648,6 +1732,7 @@ impl ExpressionType {
             Self::BoundAggregate => "BOUND_AGGREGATE",
             Self::GroupingFunction => "GROUPING_FUNCTION",
             Self::WindowAggregate => "WINDOW_AGGREGATE",
+            Self::WindowFunction => "WINDOW_FUNCTION",
             Self::WindowRank => "WINDOW_RANK",
             Self::WindowRankDense => "WINDOW_RANK_DENSE",
             Self::WindowNtile => "WINDOW_NTILE",
@@ -1736,6 +1821,7 @@ impl ExpressionType {
             ("BOUND_AGGREGATE", ExpressionType::BoundAggregate),
             ("GROUPING_FUNCTION", ExpressionType::GroupingFunction),
             ("WINDOW_AGGREGATE", ExpressionType::WindowAggregate),
+            ("WINDOW_FUNCTION", ExpressionType::WindowFunction),
             ("WINDOW_RANK", ExpressionType::WindowRank),
             ("WINDOW_RANK_DENSE", ExpressionType::WindowRankDense),
             ("WINDOW_NTILE", ExpressionType::WindowNtile),
@@ -1819,6 +1905,7 @@ impl ExpressionType {
             101 => Some(Self::BoundAggregate),
             102 => Some(Self::GroupingFunction),
             110 => Some(Self::WindowAggregate),
+            111 => Some(Self::WindowFunction),
             120 => Some(Self::WindowRank),
             121 => Some(Self::WindowRankDense),
             122 => Some(Self::WindowNtile),
@@ -1888,17 +1975,19 @@ impl Deserialize for ExpressionType {
 pub enum ExtraDropInfoType {
     Invalid = 0,
     SecretInfo = 1,
+    TriggerInfo = 2,
 }
 
 impl ExtraDropInfoType {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 2] = [Self::Invalid, Self::SecretInfo];
+    pub const ALL: [Self; 3] = [Self::Invalid, Self::SecretInfo, Self::TriggerInfo];
 
     /// The name `EnumUtil::ToChars` prints.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Invalid => "INVALID",
             Self::SecretInfo => "SECRET_INFO",
+            Self::TriggerInfo => "TRIGGER_INFO",
         }
     }
 
@@ -1907,6 +1996,7 @@ impl ExtraDropInfoType {
         const NAMES: &[(&str, ExtraDropInfoType)] = &[
             ("INVALID", ExtraDropInfoType::Invalid),
             ("SECRET_INFO", ExtraDropInfoType::SecretInfo),
+            ("TRIGGER_INFO", ExtraDropInfoType::TriggerInfo),
         ];
         NAMES
             .iter()
@@ -1919,6 +2009,7 @@ impl ExtraDropInfoType {
         match value {
             0 => Some(Self::Invalid),
             1 => Some(Self::SecretInfo),
+            2 => Some(Self::TriggerInfo),
             _ => None,
         }
     }
@@ -1952,7 +2043,7 @@ pub enum ForeignKeyType {
     FkTypePrimaryKeyTable = 0,
     /// referencing table
     FkTypeForeignKeyTable = 1,
-    /// self refrencing table
+    /// self referencing table
     FkTypeSelfReferenceTable = 2,
 }
 
@@ -2169,17 +2260,20 @@ pub enum JoinRefType {
     Asof = 4,
     /// Dependent join conditions
     Dependent = 5,
+    /// Nearest-neighbour (top-k per left row) conditions
+    Nearest = 6,
 }
 
 impl JoinRefType {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Regular,
         Self::Natural,
         Self::Cross,
         Self::Positional,
         Self::Asof,
         Self::Dependent,
+        Self::Nearest,
     ];
 
     /// The name `EnumUtil::ToChars` prints.
@@ -2191,6 +2285,7 @@ impl JoinRefType {
             Self::Positional => "POSITIONAL",
             Self::Asof => "ASOF",
             Self::Dependent => "DEPENDENT",
+            Self::Nearest => "NEAREST",
         }
     }
 
@@ -2203,6 +2298,7 @@ impl JoinRefType {
             ("POSITIONAL", JoinRefType::Positional),
             ("ASOF", JoinRefType::Asof),
             ("DEPENDENT", JoinRefType::Dependent),
+            ("NEAREST", JoinRefType::Nearest),
         ];
         NAMES
             .iter()
@@ -2219,6 +2315,7 @@ impl JoinRefType {
             3 => Some(Self::Positional),
             4 => Some(Self::Asof),
             5 => Some(Self::Dependent),
+            6 => Some(Self::Nearest),
             _ => None,
         }
     }
@@ -2425,6 +2522,171 @@ impl Deserialize for LambdaSyntaxType {
     }
 }
 
+/// DuckDB's `LimitValueType` (`duckdb/parser/result_modifier.hpp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum LimitValueType {
+    RowCount = 0,
+    Percentage = 1,
+}
+
+impl LimitValueType {
+    /// Every member, in declaration order.
+    pub const ALL: [Self; 2] = [Self::RowCount, Self::Percentage];
+
+    /// The name `EnumUtil::ToChars` prints.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::RowCount => "ROW_COUNT",
+            Self::Percentage => "PERCENTAGE",
+        }
+    }
+
+    /// Parses any name `EnumUtil::FromString` accepts (ASCII case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        const NAMES: &[(&str, LimitValueType)] = &[
+            ("ROW_COUNT", LimitValueType::RowCount),
+            ("PERCENTAGE", LimitValueType::Percentage),
+        ];
+        NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// The member with this numeric value.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::RowCount),
+            1 => Some(Self::Percentage),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for LimitValueType {
+    fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        write_enum(serializer, self.name(), |serializer| {
+            serializer.write_u8(*self as u8);
+        });
+        Ok(())
+    }
+}
+
+impl Deserialize for LimitValueType {
+    fn deserialize(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        read_enum(deserializer, "LimitValueType", Self::from_name, |deserializer| {
+            Ok(Self::from_repr(deserializer.read_u8()?))
+        })
+    }
+}
+
+/// DuckDB's `LiteralKind` (`duckdb/parser/literal.hpp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum LiteralKind {
+    /// ! Default-constructed; never produced by the parser
+    Invalid = 0,
+    /// ! NULL
+    NullLiteral = 1,
+    /// ! TRUE / FALSE - text is "true" or "false"
+    Boolean = 2,
+    /// ! Digits with an optional leading '-' and `'_'` separators; no '.' and no exponent
+    Integer = 3,
+    /// ! Number text with a '.' and/or an exponent
+    Numeric = 4,
+    /// ! Decoded string text: quotes stripped, '' collapsed, E'' escapes decoded
+    String = 5,
+    /// ! X'..' - even-length hex digits without the prefix and quotes
+    Hex = 6,
+    /// ! B'..' - validated bit digits without the prefix and quotes
+    Bit = 7,
+    /// ! An address supplied by the host program as 0x-prefixed hex; never produced by the parser
+    Pointer = 8,
+}
+
+impl LiteralKind {
+    /// Every member, in declaration order.
+    pub const ALL: [Self; 9] = [
+        Self::Invalid,
+        Self::NullLiteral,
+        Self::Boolean,
+        Self::Integer,
+        Self::Numeric,
+        Self::String,
+        Self::Hex,
+        Self::Bit,
+        Self::Pointer,
+    ];
+
+    /// The name `EnumUtil::ToChars` prints.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Invalid => "INVALID",
+            Self::NullLiteral => "NULL_LITERAL",
+            Self::Boolean => "BOOLEAN",
+            Self::Integer => "INTEGER",
+            Self::Numeric => "NUMERIC",
+            Self::String => "STRING",
+            Self::Hex => "HEX",
+            Self::Bit => "BIT",
+            Self::Pointer => "POINTER",
+        }
+    }
+
+    /// Parses any name `EnumUtil::FromString` accepts (ASCII case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        const NAMES: &[(&str, LiteralKind)] = &[
+            ("INVALID", LiteralKind::Invalid),
+            ("NULL_LITERAL", LiteralKind::NullLiteral),
+            ("BOOLEAN", LiteralKind::Boolean),
+            ("INTEGER", LiteralKind::Integer),
+            ("NUMERIC", LiteralKind::Numeric),
+            ("STRING", LiteralKind::String),
+            ("HEX", LiteralKind::Hex),
+            ("BIT", LiteralKind::Bit),
+            ("POINTER", LiteralKind::Pointer),
+        ];
+        NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// The member with this numeric value.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Invalid),
+            1 => Some(Self::NullLiteral),
+            2 => Some(Self::Boolean),
+            3 => Some(Self::Integer),
+            4 => Some(Self::Numeric),
+            5 => Some(Self::String),
+            6 => Some(Self::Hex),
+            7 => Some(Self::Bit),
+            8 => Some(Self::Pointer),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for LiteralKind {
+    fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        write_enum(serializer, self.name(), |serializer| {
+            serializer.write_u8(*self as u8);
+        });
+        Ok(())
+    }
+}
+
+impl Deserialize for LiteralKind {
+    fn deserialize(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        read_enum(deserializer, "LiteralKind", Self::from_name, |deserializer| {
+            Ok(Self::from_repr(deserializer.read_u8()?))
+        })
+    }
+}
+
 /// DuckDB's `LoadType` (`duckdb/parser/parsed_data/load_info.hpp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -2432,11 +2694,21 @@ pub enum LoadType {
     Load = 0,
     Install = 1,
     ForceInstall = 2,
+    LoadAs = 3,
+    CreateRepository = 4,
+    DropRepository = 5,
 }
 
 impl LoadType {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 3] = [Self::Load, Self::Install, Self::ForceInstall];
+    pub const ALL: [Self; 6] = [
+        Self::Load,
+        Self::Install,
+        Self::ForceInstall,
+        Self::LoadAs,
+        Self::CreateRepository,
+        Self::DropRepository,
+    ];
 
     /// The name `EnumUtil::ToChars` prints.
     pub const fn name(self) -> &'static str {
@@ -2444,6 +2716,9 @@ impl LoadType {
             Self::Load => "LOAD",
             Self::Install => "INSTALL",
             Self::ForceInstall => "FORCE_INSTALL",
+            Self::LoadAs => "LOAD_AS",
+            Self::CreateRepository => "CREATE_REPOSITORY",
+            Self::DropRepository => "DROP_REPOSITORY",
         }
     }
 
@@ -2453,6 +2728,9 @@ impl LoadType {
             ("LOAD", LoadType::Load),
             ("INSTALL", LoadType::Install),
             ("FORCE_INSTALL", LoadType::ForceInstall),
+            ("LOAD_AS", LoadType::LoadAs),
+            ("CREATE_REPOSITORY", LoadType::CreateRepository),
+            ("DROP_REPOSITORY", LoadType::DropRepository),
         ];
         NAMES
             .iter()
@@ -2466,6 +2744,9 @@ impl LoadType {
             0 => Some(Self::Load),
             1 => Some(Self::Install),
             2 => Some(Self::ForceInstall),
+            3 => Some(Self::LoadAs),
+            4 => Some(Self::CreateRepository),
+            5 => Some(Self::DropRepository),
             _ => None,
         }
     }
@@ -3143,11 +3424,13 @@ pub enum ParseInfoType {
     CommentOnColumnInfo = 14,
     CopyDatabaseInfo = 15,
     UpdateExtensionsInfo = 16,
+    ConnectInfo = 17,
+    DisconnectInfo = 18,
 }
 
 impl ParseInfoType {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::AlterInfo,
         Self::AttachInfo,
         Self::CopyInfo,
@@ -3165,6 +3448,8 @@ impl ParseInfoType {
         Self::CommentOnColumnInfo,
         Self::CopyDatabaseInfo,
         Self::UpdateExtensionsInfo,
+        Self::ConnectInfo,
+        Self::DisconnectInfo,
     ];
 
     /// The name `EnumUtil::ToChars` prints.
@@ -3187,6 +3472,8 @@ impl ParseInfoType {
             Self::CommentOnColumnInfo => "COMMENT_ON_COLUMN_INFO",
             Self::CopyDatabaseInfo => "COPY_DATABASE_INFO",
             Self::UpdateExtensionsInfo => "UPDATE_EXTENSIONS_INFO",
+            Self::ConnectInfo => "CONNECT_INFO",
+            Self::DisconnectInfo => "DISCONNECT_INFO",
         }
     }
 
@@ -3210,6 +3497,8 @@ impl ParseInfoType {
             ("COMMENT_ON_COLUMN_INFO", ParseInfoType::CommentOnColumnInfo),
             ("COPY_DATABASE_INFO", ParseInfoType::CopyDatabaseInfo),
             ("UPDATE_EXTENSIONS_INFO", ParseInfoType::UpdateExtensionsInfo),
+            ("CONNECT_INFO", ParseInfoType::ConnectInfo),
+            ("DISCONNECT_INFO", ParseInfoType::DisconnectInfo),
         ];
         NAMES
             .iter()
@@ -3237,6 +3526,8 @@ impl ParseInfoType {
             14 => Some(Self::CommentOnColumnInfo),
             15 => Some(Self::CopyDatabaseInfo),
             16 => Some(Self::UpdateExtensionsInfo),
+            17 => Some(Self::ConnectInfo),
+            18 => Some(Self::DisconnectInfo),
             _ => None,
         }
     }
@@ -3269,17 +3560,27 @@ pub enum QueryNodeType {
     RecursiveCteNode = 4,
     CteNode = 5,
     StatementNode = 6,
+    UpdateQueryNode = 7,
+    DeleteQueryNode = 8,
+    InsertQueryNode = 9,
+    MergeQueryNode = 10,
+    CopyQueryNode = 11,
 }
 
 impl QueryNodeType {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 11] = [
         Self::SelectNode,
         Self::SetOperationNode,
         Self::BoundSubqueryNode,
         Self::RecursiveCteNode,
         Self::CteNode,
         Self::StatementNode,
+        Self::UpdateQueryNode,
+        Self::DeleteQueryNode,
+        Self::InsertQueryNode,
+        Self::MergeQueryNode,
+        Self::CopyQueryNode,
     ];
 
     /// The name `EnumUtil::ToChars` prints.
@@ -3291,6 +3592,11 @@ impl QueryNodeType {
             Self::RecursiveCteNode => "RECURSIVE_CTE_NODE",
             Self::CteNode => "CTE_NODE",
             Self::StatementNode => "STATEMENT_NODE",
+            Self::UpdateQueryNode => "UPDATE_QUERY_NODE",
+            Self::DeleteQueryNode => "DELETE_QUERY_NODE",
+            Self::InsertQueryNode => "INSERT_QUERY_NODE",
+            Self::MergeQueryNode => "MERGE_QUERY_NODE",
+            Self::CopyQueryNode => "COPY_QUERY_NODE",
         }
     }
 
@@ -3303,6 +3609,11 @@ impl QueryNodeType {
             ("RECURSIVE_CTE_NODE", QueryNodeType::RecursiveCteNode),
             ("CTE_NODE", QueryNodeType::CteNode),
             ("STATEMENT_NODE", QueryNodeType::StatementNode),
+            ("UPDATE_QUERY_NODE", QueryNodeType::UpdateQueryNode),
+            ("DELETE_QUERY_NODE", QueryNodeType::DeleteQueryNode),
+            ("INSERT_QUERY_NODE", QueryNodeType::InsertQueryNode),
+            ("MERGE_QUERY_NODE", QueryNodeType::MergeQueryNode),
+            ("COPY_QUERY_NODE", QueryNodeType::CopyQueryNode),
         ];
         NAMES
             .iter()
@@ -3319,6 +3630,11 @@ impl QueryNodeType {
             4 => Some(Self::RecursiveCteNode),
             5 => Some(Self::CteNode),
             6 => Some(Self::StatementNode),
+            7 => Some(Self::UpdateQueryNode),
+            8 => Some(Self::DeleteQueryNode),
+            9 => Some(Self::InsertQueryNode),
+            10 => Some(Self::MergeQueryNode),
+            11 => Some(Self::CopyQueryNode),
             _ => None,
         }
     }
@@ -3348,7 +3664,7 @@ pub enum ResultModifierType {
     LimitModifier = 1,
     OrderModifier = 2,
     DistinctModifier = 3,
-    LimitPercentModifier = 4,
+    LegacyLimitPercentModifier = 4,
 }
 
 impl ResultModifierType {
@@ -3357,7 +3673,7 @@ impl ResultModifierType {
         Self::LimitModifier,
         Self::OrderModifier,
         Self::DistinctModifier,
-        Self::LimitPercentModifier,
+        Self::LegacyLimitPercentModifier,
     ];
 
     /// The name `EnumUtil::ToChars` prints.
@@ -3366,7 +3682,7 @@ impl ResultModifierType {
             Self::LimitModifier => "LIMIT_MODIFIER",
             Self::OrderModifier => "ORDER_MODIFIER",
             Self::DistinctModifier => "DISTINCT_MODIFIER",
-            Self::LimitPercentModifier => "LIMIT_PERCENT_MODIFIER",
+            Self::LegacyLimitPercentModifier => "LEGACY_LIMIT_PERCENT_MODIFIER",
         }
     }
 
@@ -3376,7 +3692,10 @@ impl ResultModifierType {
             ("LIMIT_MODIFIER", ResultModifierType::LimitModifier),
             ("ORDER_MODIFIER", ResultModifierType::OrderModifier),
             ("DISTINCT_MODIFIER", ResultModifierType::DistinctModifier),
-            ("LIMIT_PERCENT_MODIFIER", ResultModifierType::LimitPercentModifier),
+            (
+                "LEGACY_LIMIT_PERCENT_MODIFIER",
+                ResultModifierType::LegacyLimitPercentModifier,
+            ),
         ];
         NAMES
             .iter()
@@ -3390,7 +3709,7 @@ impl ResultModifierType {
             1 => Some(Self::LimitModifier),
             2 => Some(Self::OrderModifier),
             3 => Some(Self::DistinctModifier),
-            4 => Some(Self::LimitPercentModifier),
+            4 => Some(Self::LegacyLimitPercentModifier),
             _ => None,
         }
     }
@@ -3774,17 +4093,22 @@ impl Deserialize for SetType {
 pub enum ShowType {
     Summary = 0,
     Describe = 1,
-    ShowFrom = 2,
-    ShowUnqualified = 3,
+    /// ! "SHOW name" - shows the value of the setting "name", or falls back to describing a table named "name"
+    Show = 2,
+    /// ! "SHOW TABLES FROM schema" / "SHOW TABLES FROM db.schema"
+    ShowFrom = 3,
+    /// ! `MySQL-inherited` special forms: SHOW TABLES, SHOW DATABASES, SHOW SCHEMAS, SHOW VARIABLES, SHOW ALL TABLES
+    ShowSpecial = 4,
 }
 
 impl ShowType {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Summary,
         Self::Describe,
+        Self::Show,
         Self::ShowFrom,
-        Self::ShowUnqualified,
+        Self::ShowSpecial,
     ];
 
     /// The name `EnumUtil::ToChars` prints.
@@ -3792,8 +4116,9 @@ impl ShowType {
         match self {
             Self::Summary => "SUMMARY",
             Self::Describe => "DESCRIBE",
+            Self::Show => "SHOW",
             Self::ShowFrom => "SHOW_FROM",
-            Self::ShowUnqualified => "SHOW_UNQUALIFIED",
+            Self::ShowSpecial => "SHOW_SPECIAL",
         }
     }
 
@@ -3802,8 +4127,9 @@ impl ShowType {
         const NAMES: &[(&str, ShowType)] = &[
             ("SUMMARY", ShowType::Summary),
             ("DESCRIBE", ShowType::Describe),
+            ("SHOW", ShowType::Show),
             ("SHOW_FROM", ShowType::ShowFrom),
-            ("SHOW_UNQUALIFIED", ShowType::ShowUnqualified),
+            ("SHOW_SPECIAL", ShowType::ShowSpecial),
         ];
         NAMES
             .iter()
@@ -3816,8 +4142,9 @@ impl ShowType {
         match value {
             0 => Some(Self::Summary),
             1 => Some(Self::Describe),
-            2 => Some(Self::ShowFrom),
-            3 => Some(Self::ShowUnqualified),
+            2 => Some(Self::Show),
+            3 => Some(Self::ShowFrom),
+            4 => Some(Self::ShowSpecial),
             _ => None,
         }
     }
@@ -3897,11 +4224,17 @@ pub enum StatementType {
     CopyDatabaseStatement = 28,
     UpdateExtensionsStatement = 29,
     MergeIntoStatement = 30,
+    ConnectStatement = 31,
+    DisconnectStatement = 32,
+    ExternalResourceStatement = 33,
+    PassthroughStatement = 34,
+    /// This has to stay the last entry of the type!
+    EnumSize = 35,
 }
 
 impl StatementType {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 36] = [
         Self::InvalidStatement,
         Self::SelectStatement,
         Self::InsertStatement,
@@ -3933,6 +4266,11 @@ impl StatementType {
         Self::CopyDatabaseStatement,
         Self::UpdateExtensionsStatement,
         Self::MergeIntoStatement,
+        Self::ConnectStatement,
+        Self::DisconnectStatement,
+        Self::ExternalResourceStatement,
+        Self::PassthroughStatement,
+        Self::EnumSize,
     ];
 
     /// The name `EnumUtil::ToChars` prints.
@@ -3969,6 +4307,11 @@ impl StatementType {
             Self::CopyDatabaseStatement => "COPY_DATABASE_STATEMENT",
             Self::UpdateExtensionsStatement => "UPDATE_EXTENSIONS_STATEMENT",
             Self::MergeIntoStatement => "MERGE_INTO_STATEMENT",
+            Self::ConnectStatement => "CONNECT_STATEMENT",
+            Self::DisconnectStatement => "DISCONNECT_STATEMENT",
+            Self::ExternalResourceStatement => "EXTERNAL_RESOURCE_STATEMENT",
+            Self::PassthroughStatement => "PASSTHROUGH_STATEMENT",
+            Self::EnumSize => "ENUM_SIZE",
         }
     }
 
@@ -4009,6 +4352,14 @@ impl StatementType {
                 StatementType::UpdateExtensionsStatement,
             ),
             ("MERGE_INTO_STATEMENT", StatementType::MergeIntoStatement),
+            ("CONNECT_STATEMENT", StatementType::ConnectStatement),
+            ("DISCONNECT_STATEMENT", StatementType::DisconnectStatement),
+            (
+                "EXTERNAL_RESOURCE_STATEMENT",
+                StatementType::ExternalResourceStatement,
+            ),
+            ("PASSTHROUGH_STATEMENT", StatementType::PassthroughStatement),
+            ("ENUM_SIZE", StatementType::EnumSize),
         ];
         NAMES
             .iter()
@@ -4050,6 +4401,11 @@ impl StatementType {
             28 => Some(Self::CopyDatabaseStatement),
             29 => Some(Self::UpdateExtensionsStatement),
             30 => Some(Self::MergeIntoStatement),
+            31 => Some(Self::ConnectStatement),
+            32 => Some(Self::DisconnectStatement),
+            33 => Some(Self::ExternalResourceStatement),
+            34 => Some(Self::PassthroughStatement),
+            35 => Some(Self::EnumSize),
             _ => None,
         }
     }
@@ -4561,6 +4917,256 @@ impl Deserialize for TransactionType {
     }
 }
 
+/// DuckDB's `TriggerEventType` (`duckdb/common/enums/trigger_type.hpp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum TriggerEventType {
+    InsertEvent = 0,
+    DeleteEvent = 1,
+    UpdateEvent = 2,
+}
+
+impl TriggerEventType {
+    /// Every member, in declaration order.
+    pub const ALL: [Self; 3] = [Self::InsertEvent, Self::DeleteEvent, Self::UpdateEvent];
+
+    /// The name `EnumUtil::ToChars` prints.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::InsertEvent => "INSERT",
+            Self::DeleteEvent => "DELETE",
+            Self::UpdateEvent => "UPDATE",
+        }
+    }
+
+    /// Parses any name `EnumUtil::FromString` accepts (ASCII case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        const NAMES: &[(&str, TriggerEventType)] = &[
+            ("INSERT", TriggerEventType::InsertEvent),
+            ("DELETE", TriggerEventType::DeleteEvent),
+            ("UPDATE", TriggerEventType::UpdateEvent),
+        ];
+        NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// The member with this numeric value.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::InsertEvent),
+            1 => Some(Self::DeleteEvent),
+            2 => Some(Self::UpdateEvent),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for TriggerEventType {
+    fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        write_enum(serializer, self.name(), |serializer| {
+            serializer.write_u8(*self as u8);
+        });
+        Ok(())
+    }
+}
+
+impl Deserialize for TriggerEventType {
+    fn deserialize(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        read_enum(
+            deserializer,
+            "TriggerEventType",
+            Self::from_name,
+            |deserializer| Ok(Self::from_repr(deserializer.read_u8()?)),
+        )
+    }
+}
+
+/// DuckDB's `TriggerForEach` (`duckdb/common/enums/trigger_type.hpp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum TriggerForEach {
+    Statement = 0,
+    Row = 1,
+}
+
+impl TriggerForEach {
+    /// Every member, in declaration order.
+    pub const ALL: [Self; 2] = [Self::Statement, Self::Row];
+
+    /// The name `EnumUtil::ToChars` prints.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Statement => "STATEMENT",
+            Self::Row => "ROW",
+        }
+    }
+
+    /// Parses any name `EnumUtil::FromString` accepts (ASCII case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        const NAMES: &[(&str, TriggerForEach)] = &[
+            ("STATEMENT", TriggerForEach::Statement),
+            ("ROW", TriggerForEach::Row),
+        ];
+        NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// The member with this numeric value.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Statement),
+            1 => Some(Self::Row),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for TriggerForEach {
+    fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        write_enum(serializer, self.name(), |serializer| {
+            serializer.write_u8(*self as u8);
+        });
+        Ok(())
+    }
+}
+
+impl Deserialize for TriggerForEach {
+    fn deserialize(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        read_enum(deserializer, "TriggerForEach", Self::from_name, |deserializer| {
+            Ok(Self::from_repr(deserializer.read_u8()?))
+        })
+    }
+}
+
+/// DuckDB's `TriggerTiming` (`duckdb/common/enums/trigger_type.hpp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum TriggerTiming {
+    Before = 0,
+    After = 1,
+    InsteadOf = 2,
+}
+
+impl TriggerTiming {
+    /// Every member, in declaration order.
+    pub const ALL: [Self; 3] = [Self::Before, Self::After, Self::InsteadOf];
+
+    /// The name `EnumUtil::ToChars` prints.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Before => "BEFORE",
+            Self::After => "AFTER",
+            Self::InsteadOf => "INSTEAD OF",
+        }
+    }
+
+    /// Parses any name `EnumUtil::FromString` accepts (ASCII case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        const NAMES: &[(&str, TriggerTiming)] = &[
+            ("BEFORE", TriggerTiming::Before),
+            ("AFTER", TriggerTiming::After),
+            ("INSTEAD OF", TriggerTiming::InsteadOf),
+        ];
+        NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// The member with this numeric value.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Before),
+            1 => Some(Self::After),
+            2 => Some(Self::InsteadOf),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for TriggerTiming {
+    fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        write_enum(serializer, self.name(), |serializer| {
+            serializer.write_u8(*self as u8);
+        });
+        Ok(())
+    }
+}
+
+impl Deserialize for TriggerTiming {
+    fn deserialize(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        read_enum(deserializer, "TriggerTiming", Self::from_name, |deserializer| {
+            Ok(Self::from_repr(deserializer.read_u8()?))
+        })
+    }
+}
+
+/// DuckDB's `ViewSecurityType` (`duckdb/common/enums/view_security_type.hpp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum ViewSecurityType {
+    RegularView = 0,
+    SecureView = 1,
+}
+
+impl ViewSecurityType {
+    /// Every member, in declaration order.
+    pub const ALL: [Self; 2] = [Self::RegularView, Self::SecureView];
+
+    /// The name `EnumUtil::ToChars` prints.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::RegularView => "REGULAR_VIEW",
+            Self::SecureView => "SECURE_VIEW",
+        }
+    }
+
+    /// Parses any name `EnumUtil::FromString` accepts (ASCII case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        const NAMES: &[(&str, ViewSecurityType)] = &[
+            ("REGULAR_VIEW", ViewSecurityType::RegularView),
+            ("SECURE_VIEW", ViewSecurityType::SecureView),
+        ];
+        NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// The member with this numeric value.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::RegularView),
+            1 => Some(Self::SecureView),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for ViewSecurityType {
+    fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        write_enum(serializer, self.name(), |serializer| {
+            serializer.write_u8(*self as u8);
+        });
+        Ok(())
+    }
+}
+
+impl Deserialize for ViewSecurityType {
+    fn deserialize(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        read_enum(
+            deserializer,
+            "ViewSecurityType",
+            Self::from_name,
+            |deserializer| Ok(Self::from_repr(deserializer.read_u8()?)),
+        )
+    }
+}
+
 /// DuckDB's `WindowBoundary` (`duckdb/parser/expression/window_expression.hpp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -4737,6 +5343,141 @@ impl Deserialize for WindowExcludeMode {
         read_enum(
             deserializer,
             "WindowExcludeMode",
+            Self::from_name,
+            |deserializer| Ok(Self::from_repr(deserializer.read_u8()?)),
+        )
+    }
+}
+
+/// DuckDB's `ExtensionRepositoryType` (`duckdb/main/extension_install_info.hpp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum ExtensionRepositoryType {
+    /// ! The repositories that are maintained by `DuckDB` itself - this is also the fallback for unknown repositories, ! custom paths and urls
+    Core = 0,
+    /// ! The community extension repository
+    Community = 1,
+    /// ! A trusted repository that was added by the user
+    UserProvided = 2,
+}
+
+impl ExtensionRepositoryType {
+    /// Every member, in declaration order.
+    pub const ALL: [Self; 3] = [Self::Core, Self::Community, Self::UserProvided];
+
+    /// The name `EnumUtil::ToChars` prints.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Core => "CORE",
+            Self::Community => "COMMUNITY",
+            Self::UserProvided => "USER_PROVIDED",
+        }
+    }
+
+    /// Parses any name `EnumUtil::FromString` accepts (ASCII case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        const NAMES: &[(&str, ExtensionRepositoryType)] = &[
+            ("CORE", ExtensionRepositoryType::Core),
+            ("COMMUNITY", ExtensionRepositoryType::Community),
+            ("USER_PROVIDED", ExtensionRepositoryType::UserProvided),
+        ];
+        NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// The member with this numeric value.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Core),
+            1 => Some(Self::Community),
+            2 => Some(Self::UserProvided),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for ExtensionRepositoryType {
+    fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        write_enum(serializer, self.name(), |serializer| {
+            serializer.write_u8(*self as u8);
+        });
+        Ok(())
+    }
+}
+
+impl Deserialize for ExtensionRepositoryType {
+    fn deserialize(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        read_enum(
+            deserializer,
+            "ExtensionRepositoryType",
+            Self::from_name,
+            |deserializer| Ok(Self::from_repr(deserializer.read_u8()?)),
+        )
+    }
+}
+
+/// DuckDB's `ExternalResourceOperation` (`duckdb/parser/statement/external_resource_statement.hpp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum ExternalResourceOperation {
+    Create = 0,
+    Register = 1,
+    Destroy = 2,
+}
+
+impl ExternalResourceOperation {
+    /// Every member, in declaration order.
+    pub const ALL: [Self; 3] = [Self::Create, Self::Register, Self::Destroy];
+
+    /// The name `EnumUtil::ToChars` prints.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Create => "CREATE",
+            Self::Register => "REGISTER",
+            Self::Destroy => "DESTROY",
+        }
+    }
+
+    /// Parses any name `EnumUtil::FromString` accepts (ASCII case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        const NAMES: &[(&str, ExternalResourceOperation)] = &[
+            ("CREATE", ExternalResourceOperation::Create),
+            ("REGISTER", ExternalResourceOperation::Register),
+            ("DESTROY", ExternalResourceOperation::Destroy),
+        ];
+        NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// The member with this numeric value.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Create),
+            1 => Some(Self::Register),
+            2 => Some(Self::Destroy),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for ExternalResourceOperation {
+    fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        write_enum(serializer, self.name(), |serializer| {
+            serializer.write_u8(*self as u8);
+        });
+        Ok(())
+    }
+}
+
+impl Deserialize for ExternalResourceOperation {
+    fn deserialize(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        read_enum(
+            deserializer,
+            "ExternalResourceOperation",
             Self::from_name,
             |deserializer| Ok(Self::from_repr(deserializer.read_u8()?)),
         )

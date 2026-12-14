@@ -72,11 +72,13 @@ impl<'a> Transformer<'a> {
         };
         let sample = self.transform_sample_options(root.sample.as_ref())?;
         let mut result = build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef {
-            schema_name: root.schemaname.clone().unwrap_or_default(),
-            table_name: root.relname.clone().unwrap_or_default(),
             column_name_alias: column_name_alias.into_iter().collect(),
-            catalog_name: root.catalogname.clone().unwrap_or_default(),
             at_clause,
+            qualified_name: roastedduck_ast::QualifiedName::from_parts(
+                root.catalogname.clone().unwrap_or_default(),
+                root.schemaname.clone().unwrap_or_default(),
+                root.relname.clone().unwrap_or_default(),
+            ),
         })));
         result.alias = alias;
         result.sample = sample;
@@ -122,6 +124,10 @@ impl<'a> Transformer<'a> {
             delim_flipped: false,
             duplicate_eliminated_columns: Vec::new(),
             is_implicit: false,
+            ranking_expression: None,
+            nearest_count: 1,
+            nearest_order_type: roastedduck_ast::OrderType::Ascending,
+            nearest_approx: false,
         };
         if !root.using_clause.is_empty() {
             join.using_columns = string_list(&root.using_clause)?.into_iter().collect();
@@ -311,5 +317,9 @@ fn cross_product(left: TableRef, right: TableRef) -> TableRef {
         delim_flipped: false,
         duplicate_eliminated_columns: Vec::new(),
         is_implicit: true,
+        ranking_expression: None,
+        nearest_count: 1,
+        nearest_order_type: roastedduck_ast::OrderType::Ascending,
+        nearest_approx: false,
     })))
 }

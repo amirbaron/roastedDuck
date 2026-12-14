@@ -80,9 +80,10 @@ impl<'a> Transformer<'a> {
             };
             let info = CommonTableExpressionInfo {
                 aliases: aliases.into_iter().collect(),
-                query: Box::new(query),
+                query_node: query.node,
                 materialized,
                 key_targets,
+                payload_aggregates: Vec::new(),
             };
             if let Some(slot) = slot {
                 self.frame().stored_cte_maps[slot]

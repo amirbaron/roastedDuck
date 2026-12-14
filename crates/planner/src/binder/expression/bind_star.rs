@@ -49,12 +49,15 @@ fn is_qualified_star(expr: &ParsedExpression) -> bool {
 
 /// `Binder::IsQualifiedCountStar`: `COUNT(tbl.*)`, as an aggregate or a window function.
 pub fn is_qualified_count_star(expr: &ParsedExpression) -> bool {
-    let (function_name, distinct, children) = match &expr.kind {
-        ParsedExpressionKind::Function(function) => (&function.function_name, function.distinct, &function.children),
-        ParsedExpressionKind::Window(window) => (&window.function_name, window.distinct, &window.children),
+    let (function_name, distinct, arguments) = match &expr.kind {
+        ParsedExpressionKind::Function(function) => (function.function_name(), function.distinct, &function.arguments),
+        ParsedExpressionKind::Window(window) => (window.function_name(), window.distinct, &window.arguments),
         _ => return false,
     };
-    function_name.eq_ignore_ascii_case("count") && !distinct && children.len() == 1 && is_qualified_star(&children[0])
+    function_name.eq_ignore_ascii_case("count")
+        && !distinct
+        && arguments.len() == 1
+        && is_qualified_star(&arguments[0].expression)
 }
 
 /// `Binder::TryRewriteQualifiedCountStar`: DuckDB 2.0 parses `COUNT(tbl.*)` with its star
@@ -70,8 +73,8 @@ pub fn try_rewrite_qualified_count_star(expr: &ParsedExpression) -> Option<Parse
         result.alias = expr.to_sql_bytes();
     }
     match &mut result.kind {
-        ParsedExpressionKind::Function(function) => function.children.clear(),
-        ParsedExpressionKind::Window(window) => window.children.clear(),
+        ParsedExpressionKind::Function(function) => function.arguments.clear(),
+        ParsedExpressionKind::Window(window) => window.arguments.clear(),
         _ => {}
     }
     Some(result)
@@ -273,10 +276,10 @@ fn try_transform_star_like(root: &mut ParsedExpression) -> Result<()> {
     let ParsedExpressionKind::Function(function) = &mut target.kind else {
         return Ok(());
     };
-    if !(2..=3).contains(&function.children.len()) {
+    if !(2..=3).contains(&function.arguments.len()) {
         return Ok(());
     }
-    let ParsedExpressionKind::Star(star) = &function.children[0].kind else {
+    let ParsedExpressionKind::Star(star) = &function.arguments[0].expression.kind else {
         return Ok(());
     };
     if star.columns {
@@ -284,15 +287,15 @@ fn try_transform_star_like(root: &mut ParsedExpression) -> Result<()> {
     }
     if !SUPPORTED
         .iter()
-        .any(|name| name.as_bytes() == function.function_name.as_bytes())
+        .any(|name| name.as_bytes() == function.function_name().clone().as_bytes())
     {
         return Err(Error::binder(roastedduck_common::byte_format!(
             "Function \"{}\" cannot be applied to a star expression",
-            function.function_name
+            function.function_name().clone()
         ))
         .with_position(location));
     }
-    if function.children[1].expression_class() != ExpressionClass::Constant {
+    if function.arguments[1].expression.expression_class() != ExpressionClass::Constant {
         return Err(
             Error::binder("Pattern applied to a star expression must be a constant").with_position(location),
         );
@@ -312,14 +315,14 @@ fn try_transform_star_like(root: &mut ParsedExpression) -> Result<()> {
     let star = (**star).clone();
     let original_alias = root.alias.clone();
     let star_expr = std::mem::replace(
-        &mut function_child(root, inverse)?.children[0],
+        &mut *function_child(root, inverse)?.arguments[0].expression,
         ParsedExpression::column_ref(["__lambda_col"]),
     );
     let regex_shortcut = !inverse
-        && function_child(root, inverse)?.function_name == "regexp_full_match"
+        && function_child(root, inverse)?.function_name().clone() == "regexp_full_match"
         && star.exclude_list.is_empty();
     let child_expr = if regex_shortcut {
-        function_child(root, inverse)?.children.remove(1)
+        *function_child(root, inverse)?.arguments.remove(1).expression
     } else {
         let body = std::mem::replace(
             root,
@@ -583,11 +586,11 @@ fn replace_unpacked_star_expression(
     let expression_type = expr.expression_type;
     match &mut expr.kind {
         ParsedExpressionKind::Function(function) => {
-            let mut new_children = Vec::with_capacity(function.children.len());
-            for child in std::mem::take(&mut function.children) {
-                add_unpacked_child(child, &mut new_children, star_list, star, regex)?;
+            let mut new_children = Vec::with_capacity(function.arguments.len());
+            for child in std::mem::take(&mut function.arguments) {
+                add_unpacked_child(*child.expression, &mut new_children, star_list, star, regex)?;
             }
-            function.children = new_children;
+            function.arguments = new_children.into_iter().map(roastedduck_ast::FunctionArgument::from_child).collect();
             let orders = &mut function.order_bys.orders;
             if !orders.is_empty() {
                 let mut new_orders = Vec::with_capacity(orders.len());

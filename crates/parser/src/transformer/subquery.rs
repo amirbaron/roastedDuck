@@ -158,7 +158,7 @@ fn transform_array_subquery(mut subquery: SelectStatement, location: Option<u64>
     for order in &mut order_bys.orders {
         if order.expression.expression_type == ExpressionType::ValueConstant {
             if let ParsedExpressionKind::Constant(constant) = &order.expression.kind
-                && let Ok(value) = constant.value.try_cast(&LogicalType::BIGINT)
+                && let Ok(value) = constant.value()?.try_cast(&LogicalType::BIGINT)
             {
                 let index = value.as_i128().unwrap_or(0);
                 let positional = u64::try_from(index).unwrap_or(u64::MAX);

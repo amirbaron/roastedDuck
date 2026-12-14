@@ -27,7 +27,7 @@ impl PegTransformer {
         let table = base_table_ref(self.transform_child(list, 6)?)?;
         let mut index_info = CreateIndexInfo {
             name: index_name.into(),
-            table: table.table_name.clone(),
+            table: table.table_name().clone().clone(),
             constraint_type,
             parsed_expressions: Vec::new(),
             scan_types: Vec::new(),
@@ -45,7 +45,7 @@ impl PegTransformer {
                 && column_ref.column_names.len() == 1
             {
                 let location = expr.query_location;
-                expr = ParsedExpression::column_ref(vec![table.table_name.clone(), column_ref.column_names[0].clone()]);
+                expr = ParsedExpression::column_ref(vec![table.table_name().clone().clone(), column_ref.column_names[0].clone()]);
                 expr.query_location = location;
             }
             if expr.expression_type == ExpressionType::Collate {
@@ -67,7 +67,7 @@ impl PegTransformer {
                         "Create index option must be a constant value",
                     ));
                 };
-                options.set(name.to_owned(), const_expr.value.clone());
+                options.set(name.to_owned(), const_expr.value()?.clone());
             }
             index_info.options = options.into_ordered().into_iter().collect();
         }
@@ -76,8 +76,8 @@ impl PegTransformer {
                 "Creating partial indexes is not supported currently",
             ));
         }
-        let mut info = create_info(&table.schema_name, CreateInfoKind::Index(Box::new(index_info)));
-        info.catalog = table.catalog_name;
+        let mut info = create_info(&table.schema_name().clone(), CreateInfoKind::Index(Box::new(index_info)));
+        info.catalog = table.catalog_name().clone();
         info.on_conflict = on_create_conflict(if_not_exists);
         Ok(info)
     }

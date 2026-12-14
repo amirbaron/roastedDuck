@@ -26,6 +26,8 @@ pub struct UnboundTypeInfo {
     pub parameters: Vec<TypeParameter>,
     /// Position of the type name in the query text.
     pub query_location: Option<u64>,
+    /// Length of the type in the query text (2.0's `query_location_length`).
+    pub query_location_length: u32,
 }
 
 /// One parameter of an unbound type: `DECIMAL(18, 3)`, `STRUCT(a INTEGER)`, `MAP(k := INT, ...)`.
@@ -36,6 +38,8 @@ pub struct TypeParameter {
     pub value: TypeParameterValue,
     /// Position of the parameter in the query text.
     pub query_location: Option<u64>,
+    /// Length of the parameter in the query text (2.0's `query_location_length`).
+    pub query_location_length: u32,
 }
 
 /// The value of a [`TypeParameter`]: the transformer only produces types and constants.
@@ -183,6 +187,7 @@ impl UnboundTypeInfo {
             name,
             parameters,
             query_location,
+            query_location_length: 0,
         })
     }
 }
@@ -202,6 +207,7 @@ impl TypeParameter {
             name,
             value,
             query_location,
+            query_location_length: 0,
         })
     }
 }
@@ -275,6 +281,7 @@ impl DeserializeObject for UnboundTypeInfo {
                 name: ByteString::new(),
                 value: TypeParameterValue::Constant(value),
                 query_location: None,
+                query_location_length: 0,
             })
             .collect();
         Ok(Self {
@@ -283,6 +290,7 @@ impl DeserializeObject for UnboundTypeInfo {
             name,
             parameters,
             query_location: None,
+            query_location_length: 0,
         })
     }
 }
@@ -386,8 +394,10 @@ mod tests {
                     name: ByteString::new(),
                     value: TypeParameterValue::Constant(Value::integer(3)),
                     query_location: None,
+                    query_location_length: 0,
                 }],
                 query_location: None,
+                query_location_length: 0,
             }),
         );
         assert_eq!(round_trip(&unbound, SerializationOptions::default()), unbound);

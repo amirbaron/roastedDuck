@@ -17,7 +17,7 @@ use roastedduck_ast::{
     CreateViewInfo, LogicalDependencyList, OnCreateConflict, TableColumnType,
 };
 use roastedduck_catalog::{Catalog, CatalogEntry, EntryKind, SchemaEntry, TableEntry};
-use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, OrderedMap, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::{
     FunctionData, FunctionState, PragmaFunction, PragmaFunctionSet, ScalarFunction, ScalarFunctionSet,
     Stability, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
@@ -303,7 +303,7 @@ fn table_create_info(
                 category,
                 compression_type: CompressionType::CompressionAuto,
                 comment: column.comment.clone(),
-                tags: OrderedMap::default(),
+                tags: roastedduck_common::CaseInsensitiveMap::default(),
             }
         })
         .collect();
@@ -340,6 +340,7 @@ fn base_info(
         tags: CaseInsensitiveMap::default(),
         dependencies: LogicalDependencyList::default(),
         kind,
+        extension_name: roastedduck_common::ByteString::new(),
     }
 }
 
@@ -451,6 +452,7 @@ fn view_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                     query: Box::new(view.query.clone()),
                     names: view.names.clone(),
                     column_comments: view.column_comments.clone(),
+                    security_type: roastedduck_ast::ViewSecurityType::RegularView,
                 })),
             );
             rows.push(vec![
@@ -1219,6 +1221,7 @@ fn make_type_function() -> ScalarFunctionSet {
                 name: alias.clone(),
                 value: TypeParameterValue::Constant(value.clone()),
                 query_location: None,
+                query_location_length: 0,
             })
             .collect();
         let unbound = LogicalType::with_info(
@@ -1229,6 +1232,7 @@ fn make_type_function() -> ScalarFunctionSet {
                 name: name.into(),
                 parameters,
                 query_location: None,
+                query_location_length: 0,
             }),
         );
         let context = input

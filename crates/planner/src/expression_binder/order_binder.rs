@@ -75,7 +75,7 @@ impl<'a> OrderBinder<'a> {
     fn projection_index(&self, expr: &ParsedExpression) -> Result<Option<u64>> {
         match &expr.kind {
             ParsedExpressionKind::Constant(constant) => {
-                if !constant.value.logical_type().is_integral() {
+                if !constant.value()?.logical_type().is_integral() {
                     let allowed = self
                         .binders
                         .first()
@@ -90,7 +90,7 @@ impl<'a> OrderBinder<'a> {
                     }
                     return Ok(None);
                 }
-                let value = constant.value.as_i128().unwrap_or_default();
+                let value = constant.value()?.as_i128().unwrap_or_default();
                 Ok(Some(if value <= 0 {
                     i64::MAX as u64
                 } else {

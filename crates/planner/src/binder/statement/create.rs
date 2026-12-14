@@ -28,7 +28,7 @@ fn count_result(plan: LogicalOperator) -> BoundStatement {
 /// `CREATE ...` (DuckDB's `Binder::Bind(CreateStatement &)`).
 pub fn bind_create(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<BoundStatement> {
     let plan = match &info.kind {
-        CreateInfoKind::Schema => {
+        CreateInfoKind::Schema(_) => {
             let catalog = bind_catalog(scope, &info.catalog);
             // `PhysicalCreateSchema` and `CatalogSet::CheckCatalogEntryInvariants`.
             if catalog.eq_ignore_ascii_case("system") {
@@ -84,6 +84,8 @@ pub fn bind_create(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<B
                 info: Box::new(info.clone()),
             })
         }
+        // TODO(M3): triggers.
+        CreateInfoKind::Trigger(_) => return Err(Error::not_implemented("CREATE TRIGGER is not supported yet")),
         CreateInfoKind::Secret(secret) => {
             let input = bind_create_secret(scope, secret, info.on_conflict)?;
             scope.with_properties(|properties| properties.return_type = StatementReturnType::QueryResult);
@@ -368,7 +370,7 @@ fn column(name: impl Into<roastedduck_common::ByteString>, ty: LogicalType) -> C
         category: TableColumnType::Standard,
         compression_type: CompressionType::CompressionAuto,
         comment: Value::null(LogicalType::SQLNULL),
-        tags: roastedduck_common::OrderedMap::default(),
+        tags: roastedduck_common::CaseInsensitiveMap::default(),
     }
 }
 
@@ -692,13 +694,9 @@ fn bind_generated_columns(
             // `ColumnDefinition::ChangeGeneratedExpressionType`.
             column.logical_type = bound.return_type.clone();
             if let Some(expression) = column.expression.take() {
-                column.expression = Some(Box::new(roastedduck_ast::ParsedExpression::new(
-                    roastedduck_ast::ExpressionType::OperatorCast,
-                    roastedduck_ast::ParsedExpressionKind::Cast(roastedduck_ast::CastExpression {
-                        child: expression,
-                        cast_type: bound.return_type.clone(),
-                        try_cast: false,
-                    }),
+                column.expression = Some(Box::new(roastedduck_ast::ParsedExpression::cast(
+                    *expression,
+                    &bound.return_type,
                 )));
             }
         }

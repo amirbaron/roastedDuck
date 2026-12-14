@@ -8,7 +8,6 @@ use super::enums::variant_name;
 use super::{Emitter, SERDE};
 use crate::Result;
 use crate::model::{Child, Class, Member, Shape};
-use crate::spec::MemberStatus;
 
 impl<'m> Emitter<'m> {
     pub fn emit_class(&mut self, class: &Class) -> Result<()> {
@@ -61,10 +60,7 @@ impl<'m> Emitter<'m> {
     /// Fields of a struct: data members that are still part of the format, plus extra
     /// in-memory fields.
     pub(super) fn emit_fields(&mut self, class: &Class) -> Result<()> {
-        let members: Vec<&Member> = class
-            .data_members()
-            .filter(|m| m.status == MemberStatus::Existing)
-            .collect();
+        let members: Vec<&Member> = class.data_members().filter(|m| m.is_field).collect();
         for member in members {
             let ty = self.member_type(member)?;
             let doc = Self::field_doc(member);
@@ -119,6 +115,9 @@ impl<'m> Emitter<'m> {
         for member in &class.members {
             body.push_str(&self.read_member(class, member, false)?);
         }
+        if let Some(finalize) = class.config.finalize {
+            let _ = writeln!(body, "        {finalize}");
+        }
         let fields = Self::field_list(class);
         let _ = writeln!(self.body, "impl {trait_name} for {} {{", class.rust_name);
         let _ = writeln!(
@@ -133,7 +132,7 @@ impl<'m> Emitter<'m> {
     pub(super) fn field_list(class: &Class) -> String {
         class
             .data_members()
-            .filter(|m| m.status == MemberStatus::Existing)
+            .filter(|m| m.is_field)
             .map(|m| m.rust_name.clone())
             .chain(
                 class
@@ -227,9 +226,12 @@ impl<'m> Emitter<'m> {
         // Variants of the same subclass (several `class_type` values) share one arm.
         let mut patterns: Vec<(&str, Vec<String>)> = Vec::new();
         let mut units = Vec::new();
+        let mut custom_arms = Vec::new();
         for child in class.children.iter().filter(|c| !c.variant.is_empty()) {
             let child_class = self.child_class(child)?;
-            if child_class.members.is_empty() && !child_class.config.custom {
+            if let Some(arm) = child_class.config.serialize_arm {
+                custom_arms.push(format!("Self::{}(value) => {arm},", child.variant));
+            } else if child_class.members.is_empty() && !child_class.config.custom {
                 units.push(format!("Self::{}", child.variant));
             } else if let Some((_, group)) = patterns.iter_mut().find(|(class, _)| *class == child.class) {
                 group.push(format!("Self::{}(value)", child.variant));
@@ -241,6 +243,7 @@ impl<'m> Emitter<'m> {
             .iter()
             .map(|(_, group)| format!("{} => value.serialize_fields(serializer),", group.join(" | ")))
             .collect();
+        arms.extend(custom_arms);
         if !units.is_empty() {
             arms.push(format!("{} => Ok(()),", units.join(" | ")));
         }
@@ -325,9 +328,13 @@ impl<'m> Emitter<'m> {
             self.body,
             "    fn serialize_fields(&self, serializer: &mut dyn {serializer}) -> {result}<()> {{"
         );
+        let discriminant = class
+            .config
+            .serialize_discriminant
+            .map_or_else(|| format!("self.{method}()"), |expr| format!("({expr})"));
         let _ = writeln!(
             self.body,
-            "        serializer.write_property({}, {:?}, &self.{method}())?;",
+            "        serializer.write_property({}, {:?}, &{discriminant})?;",
             disc.spec.id, disc.spec.name
         );
         let _ = writeln!(self.body, "        {kind_match}\n    }}\n}}\n");
@@ -388,11 +395,17 @@ impl<'m> Emitter<'m> {
         );
         self.emit_kind_enum(class, &kind_name, &doc)?;
         let kind_match = self.serialize_kind_match(class)?;
+        let (context_param, context_arg) = class
+            .config
+            .kind_context
+            .map_or((String::new(), String::new()), |(param, arg)| {
+                (format!(", {param}"), format!(", {arg}"))
+            });
         let serializer = self.serde("Serializer");
         let result = self.serde("Result");
         let _ = writeln!(
             self.body,
-            "    fn serialize_fields(&self, serializer: &mut dyn {serializer}) -> {result}<()> {{\n        {kind_match}\n    }}\n}}\n"
+            "    fn serialize_fields(&self, serializer: &mut dyn {serializer}{context_param}) -> {result}<()> {{\n        {kind_match}\n    }}\n}}\n"
         );
 
         // Serialization of the root: members in order, the discriminant taken from `kind`.
@@ -417,7 +430,7 @@ impl<'m> Emitter<'m> {
         self.body.push_str(&body);
         let _ = writeln!(
             self.body,
-            "        self.kind.serialize_fields(serializer)\n    }}\n}}\n"
+            "        self.kind.serialize_fields(serializer{context_arg})\n    }}\n}}\n"
         );
 
         // Deserialization: members, then the subclass selected by the discriminant.
@@ -450,6 +463,9 @@ impl<'m> Emitter<'m> {
             }
         }
         let kind_match = self.deserialize_kind_match(class, &kind_name)?;
+        if let Some(finalize) = class.config.finalize {
+            let _ = writeln!(body, "        {finalize}");
+        }
         let fields = Self::field_list(class);
         let fields = if fields.is_empty() {
             "kind".to_owned()

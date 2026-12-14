@@ -54,7 +54,7 @@ use roastedduck_ast::{
     LogicalDependencyList, NotNullConstraint, OnCreateConflict, TableColumnType, UniqueConstraint,
 };
 use roastedduck_catalog::{Catalog, CatalogType, EntryKind, Transaction};
-use roastedduck_common::{CaseInsensitiveMap, Error, LogicalIndex, OrderedMap, Result};
+use roastedduck_common::{CaseInsensitiveMap, Error, LogicalIndex, Result};
 use roastedduck_execution::operators::{CatalogTableCreator, TableCreator};
 use roastedduck_storage::{DataTable, LocalAppendState, TableConstraints};
 use roastedduck_types::{DataChunk, Value};
@@ -115,7 +115,7 @@ fn create_tpcds_table(
             category: TableColumnType::Standard,
             compression_type: CompressionType::CompressionAuto,
             comment: Value::default(),
-            tags: OrderedMap::default(),
+            tags: roastedduck_common::CaseInsensitiveMap::default(),
         })
         .collect();
     let mut constraints = Vec::new();
@@ -157,6 +157,7 @@ fn create_tpcds_table(
             sort_keys: Vec::new(),
             options: CaseInsensitiveMap::default(),
         })),
+        extension_name: roastedduck_common::ByteString::new(),
     };
     let creator = CatalogTableCreator {
         catalog: Arc::clone(&target.catalog),

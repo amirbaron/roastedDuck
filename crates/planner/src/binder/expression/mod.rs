@@ -80,10 +80,10 @@ fn bind_expression_kind<B: ExpressionBinder + ?Sized>(
         ParsedExpressionKind::LambdaRef(_) => bind_lambda_ref(binder, expr, depth),
         ParsedExpressionKind::Comparison(_) => bind_comparison(binder, expr, depth),
         ParsedExpressionKind::Conjunction(_) => bind_conjunction(binder, expr, depth),
-        ParsedExpressionKind::Constant(constant) => Ok(Expression::constant(constant.value.clone()).into()),
+        ParsedExpressionKind::Constant(constant) => Ok(Expression::constant(constant.value()?.clone()).into()),
         ParsedExpressionKind::Type(_) => Err(Error::not_implemented("binding of type expressions")),
         ParsedExpressionKind::Function(function) => {
-            if is_unnest_function(&function.function_name) {
+            if is_unnest_function(&function.function_name().clone()) {
                 binder.bind_unnest(expr, depth, root_expression)
             } else {
                 bind_function_expression(binder, expr, depth)
@@ -165,7 +165,7 @@ fn is_double_arrow_rhs(expr: &ParsedExpression) -> bool {
     matches!(
         &expr.kind,
         ParsedExpressionKind::Function(function)
-            if function.is_operator && function.function_name == "->>" && function.children.len() == 2
+            if function.is_operator && function.function_name().clone() == "->>" && function.arguments.len() == 2
     )
 }
 
@@ -183,7 +183,7 @@ fn restructure_arrow_chain(expr: &mut ParsedExpression) -> Result<()> {
     let ParsedExpressionKind::Function(function) = body.kind else {
         return Err(Error::internal("expected a ->> operator"));
     };
-    let mut operands = function.children.into_iter();
+    let mut operands = function.arguments.into_iter().map(|argument| *argument.expression);
     let (Some(middle), Some(right)) = (operands.next(), operands.next()) else {
         return Err(Error::internal("expected a ->> operator with two operands"));
     };
@@ -198,15 +198,14 @@ fn restructure_arrow_chain(expr: &mut ParsedExpression) -> Result<()> {
     *expr = ParsedExpression::new(
         ExpressionType::Function,
         ParsedExpressionKind::Function(Box::new(roastedduck_ast::FunctionExpression {
-            function_name: "->>".to_owned().into(),
-            schema: String::new().into(),
-            children: vec![inner_lambda, right],
-            filter: None,
-            order_bys: roastedduck_ast::OrderModifier { orders: Vec::new() },
-            distinct: false,
             is_operator: true,
-            export_state: false,
-            catalog: String::new().into(),
+            ..roastedduck_ast::FunctionExpression::new(
+                roastedduck_ast::QualifiedName::new("->>"),
+                vec![
+                    roastedduck_ast::FunctionArgument::from_child(inner_lambda),
+                    roastedduck_ast::FunctionArgument::from_child(right),
+                ],
+            )
         })),
     );
     Ok(())
@@ -420,7 +419,7 @@ fn bind_cast<B: ExpressionBinder + ?Sized>(
         return Ok(BindResult::Unbound(error));
     }
     let context = binder.binder_ref().context.clone();
-    let target = bind_logical_type(&context, &cast.cast_type)?;
+    let target = bind_logical_type(&context, &cast.target_logical_type()?)?;
     let child = take_bound(&mut cast.child)?;
     if cast.try_cast && crate::expression_binder::expression_return_type(&child) == target {
         return Ok(child.into());

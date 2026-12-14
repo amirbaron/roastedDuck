@@ -404,7 +404,7 @@ impl<'a> SelectBinder<'a> {
         }
         // Ordered-set aggregates (`quantile_cont(0.5) WITHIN GROUP (ORDER BY x)`): the
         // ordering expression becomes the first argument when it is missing.
-        let ordered_set_agg = match (function.order_bys.orders.len(), function.function_name.as_bytes()) {
+        let ordered_set_agg = match (function.order_bys.orders.len(), function.function_name().clone().as_bytes()) {
             (1, b"mode") => 1,
             (1, b"quantile_cont" | b"quantile_disc") => 2,
             _ => 0,
@@ -414,8 +414,8 @@ impl<'a> SelectBinder<'a> {
                 .config
                 .resolve_order(function.order_bys.orders[0].order_type)
                 == OrderType::Descending;
-        let child_count = function.children.len();
-        for (index, child) in function.children.iter_mut().enumerate() {
+        let child_count = function.arguments.len();
+        for (index, child) in function.children_mut().enumerate() {
             aggregate_binder.bind_child(child, 0, &mut error)?;
             // `PERCENTILE_XXX ... ORDER BY x DESC` negates the fractions.
             if error.is_none() && ordered_set_agg > 0 && index + 1 == child_count {
@@ -424,7 +424,7 @@ impl<'a> SelectBinder<'a> {
         }
         for order in &mut function.order_bys.orders {
             if let ParsedExpressionKind::Constant(constant) = &order.expression.kind
-                && !constant.value.logical_type().is_integral()
+                && !constant.value()?.logical_type().is_integral()
                 && !context.config.order_by_non_integer_literal
             {
                 return Err(Error::binder(
@@ -442,7 +442,8 @@ impl<'a> SelectBinder<'a> {
                 return Ok(BindResult::Unbound(error));
             }
             // The aggregate belongs here: its unbound parts are correlated columns.
-            let mut targets: Vec<&mut ParsedExpression> = function.children.iter_mut().collect();
+            let mut targets: Vec<&mut ParsedExpression> =
+                function.arguments.iter_mut().map(|argument| &mut *argument.expression).collect();
             if let Some(filter) = &mut function.filter {
                 targets.push(filter);
             }
@@ -472,10 +473,10 @@ impl<'a> SelectBinder<'a> {
             )?),
             None => None,
         };
-        let mut children = Vec::with_capacity(function.children.len() + 1);
+        let mut children = Vec::with_capacity(function.arguments.len() + 1);
         if ordered_set_agg > 0 {
-            let order_sensitive = function.function_name == "mode";
-            if function.children.len() < ordered_set_agg {
+            let order_sensitive = function.function_name().clone() == "mode";
+            if function.arguments.len() < ordered_set_agg {
                 for order in &function.order_bys.orders {
                     if let Some(bound) = peek_bound(&order.expression) {
                         children.push(bound.clone());
@@ -486,7 +487,7 @@ impl<'a> SelectBinder<'a> {
                 function.order_bys.orders.clear();
             }
         }
-        for child in &mut function.children {
+        for child in function.children_mut() {
             children.push(take_bound(child)?);
         }
         // The arguments' own types: unlike scalar calls, constants are not literals here.
@@ -914,10 +915,10 @@ impl SelectBinder<'_> {
         let entry = if window_type == ExpressionType::WindowAggregate {
             context
                 .get_entry(
-                    &window.catalog,
-                    &window.schema,
+                    window.qualified_name.catalog(),
+                    window.qualified_name.schema(),
                     roastedduck_catalog::CatalogType::ScalarFunction,
-                    &window.function_name,
+                    &window.function_name().clone(),
                     true,
                 )
                 .map_err(|error| error.with_position(location))?
@@ -929,15 +930,14 @@ impl SelectBinder<'_> {
         {
             // A macro used as a windowed aggregate: its body takes the window's place.
             let mut function = roastedduck_ast::FunctionExpression {
-                function_name: window.function_name.clone(),
-                schema: window.schema.clone(),
-                children: window.children.clone(),
+                qualified_name: window.qualified_name.clone(),
+                arguments: window.arguments.clone(),
                 filter: window.filter_expr.clone(),
                 order_bys: roastedduck_ast::OrderModifier { orders: Vec::new() },
                 distinct: window.distinct,
                 is_operator: false,
                 export_state: false,
-                catalog: window.catalog.clone(),
+                is_legacy_function_call: window.is_legacy_function_call,
             };
             let macros = macro_entry.macros.clone();
             let name = found.entry.name().to_owned();
@@ -979,7 +979,7 @@ impl SelectBinder<'_> {
         self.inside_window = true;
         let mut error: Option<BindError> = None;
         let bound = (|| -> Result<()> {
-            for child in &mut window.children {
+            for child in window.children_mut() {
                 self.bind_child(child, depth, &mut error)?;
             }
             for child in &mut window.partitions {
@@ -1004,13 +1004,7 @@ impl SelectBinder<'_> {
                     super::set_bound(&mut order.expression, shifted);
                 }
             }
-            for child in [
-                &mut window.filter_expr,
-                &mut window.start_expr,
-                &mut window.end_expr,
-                &mut window.offset_expr,
-                &mut window.default_expr,
-            ]
+            for child in [&mut window.filter_expr, &mut window.start_expr, &mut window.end_expr]
             .into_iter()
             .flatten()
             {
@@ -1044,8 +1038,8 @@ impl SelectBinder<'_> {
         for order in &mut window.orders {
             orders.push(take(&mut order.expression)?);
         }
-        let mut children = Vec::with_capacity(window.children.len());
-        for child in &mut window.children {
+        let mut children = Vec::with_capacity(window.arguments.len());
+        for child in window.children_mut() {
             let mut bound = take_bound(child)?;
             let position = children.len();
             if (window_type == ExpressionType::WindowNtile && position == 0)
@@ -1055,6 +1049,15 @@ impl SelectBinder<'_> {
             }
             children.push(bound);
         }
+        // 2.0: the offset and default of lead/lag are its second and third arguments
+        let (offset_bound, default_bound) =
+            if matches!(window_type, ExpressionType::WindowLead | ExpressionType::WindowLag) {
+                let default = (children.len() > 2).then(|| children.remove(2));
+                let offset = (children.len() > 1).then(|| children.remove(1));
+                (offset, default)
+            } else {
+                (None, None)
+            };
         // The children's own types (`bound->return_type`), not their literal types.
         let types: Vec<LogicalType> = children.iter().map(|child| child.return_type.clone()).collect();
         let (aggregate, bind_info, return_type) = if window_type == ExpressionType::WindowAggregate {
@@ -1063,17 +1066,17 @@ impl SelectBinder<'_> {
                 Some(_) => {
                     return Err(Error::catalog(roastedduck_common::byte_format!(
                         "{} is not an aggregate function",
-                        window.function_name
+                        window.function_name().clone()
                     ))
                     .with_position(location));
                 }
                 None => {
                     let error = context
                         .get_entry(
-                            &window.catalog,
-                            &window.schema,
+                            window.qualified_name.catalog(),
+                            window.qualified_name.schema(),
                             roastedduck_catalog::CatalogType::AggregateFunction,
-                            &window.function_name,
+                            &window.function_name().clone(),
                             false,
                         )
                         .err()
@@ -1196,8 +1199,8 @@ impl SelectBinder<'_> {
         let filter_expr = cast(take_optional(&mut window.filter_expr)?, &LogicalType::BOOLEAN)?;
         let start_expr = cast(start_expr, &start_type)?;
         let end_expr = cast(end_expr, &end_type)?;
-        let offset_expr = cast(take_optional(&mut window.offset_expr)?, &LogicalType::BIGINT)?;
-        let default_expr = cast(take_optional(&mut window.default_expr)?, &return_type)?;
+        let offset_expr = cast(offset_bound, &LogicalType::BIGINT)?;
+        let default_expr = cast(default_bound, &return_type)?;
         let result = Expression::new(
             window_type,
             return_type.clone(),
@@ -1249,7 +1252,7 @@ impl SelectBinder<'_> {
                 "UNNEST() for correlated expressions is not supported yet".into(),
             ));
         }
-        if function.children.is_empty() {
+        if function.arguments.is_empty() {
             return Ok(positioned("UNNEST() requires at least one argument".into()));
         }
         if self.inside_window {
@@ -1263,11 +1266,11 @@ impl SelectBinder<'_> {
         let mut max_depth = 1_u64;
         let mut keep_parent_names = false;
         let mut error: Option<BindError> = None;
-        if function.children.len() != 1 {
+        if function.arguments.len() != 1 {
             let mut supported_argument = false;
             let context = self.base.binder.context.clone();
-            for i in 1..function.children.len() {
-                let child = &mut function.children[i];
+            for i in 1..function.arguments.len() {
+                let child = &mut function.arguments[i].expression;
                 if super::parsed_has_parameter(child) {
                     return Err(Error::new(
                         roastedduck_common::ErrorKind::ParameterNotAllowed,
@@ -1318,7 +1321,7 @@ impl SelectBinder<'_> {
             }
         }
         self.unnest_level += 1;
-        let first = &mut function.children[0];
+        let first = &mut function.arguments[0].expression;
         self.bind_child(first, depth, &mut error)?;
         if let Some(bind_error) = error.take() {
             if let Some(correlated_error) = self.bind_correlated_columns(first, bind_error)? {

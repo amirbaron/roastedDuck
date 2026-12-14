@@ -5,7 +5,7 @@ use roastedduck_ast::{
     SqlStatement, SqlStatementKind, TableColumnType, TableRefKind,
 };
 use roastedduck_common::ErrorKind;
-use roastedduck_types::{LogicalTypeId, TypeInfo};
+use roastedduck_types::LogicalTypeId;
 
 use crate::json::serialize_sql;
 use crate::{SYNTAX_ERROR, parse};
@@ -320,9 +320,9 @@ fn drop_and_casts() {
     let ParsedExpressionKind::Cast(cast) = &node.select_list[0].kind else {
         panic!("not a cast");
     };
-    let Some(TypeInfo::Unbound(list)) = cast.cast_type.info() else {
-        panic!("not an unbound type");
+    let Some(list) = cast.cast_type.as_type_expression() else {
+        panic!("not a type expression");
     };
-    assert_eq!(list.name, "list");
+    assert_eq!(list.type_name(), "list");
     assert!(matches!(node.from_table.kind, TableRefKind::Empty));
 }

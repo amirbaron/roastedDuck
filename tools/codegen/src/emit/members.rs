@@ -9,7 +9,25 @@ use crate::spec::MemberStatus;
 
 impl<'m> Emitter<'m> {
     pub(super) fn default_expr(&mut self, member: &Member) -> Result<Option<DefaultExpr>> {
-        let Some(default) = &member.spec.default else {
+        self.default_value_expr(member, member.spec.default.as_ref())
+    }
+
+    /// The default to read a member with: `deserialize_default`, else `default`.
+    pub(super) fn read_default_expr(&mut self, member: &Member) -> Result<Option<DefaultExpr>> {
+        let default = member
+            .spec
+            .deserialize_default
+            .as_ref()
+            .or(member.spec.default.as_ref());
+        self.default_value_expr(member, default)
+    }
+
+    fn default_value_expr(
+        &mut self,
+        member: &Member,
+        default: Option<&serde_json::Value>,
+    ) -> Result<Option<DefaultExpr>> {
+        let Some(default) = default else {
             return Ok(None);
         };
         let text = match default {
@@ -18,7 +36,7 @@ impl<'m> Emitter<'m> {
             serde_json::Value::String(s) => s.clone(),
             other => return Err(format!("unsupported default {other}").into()),
         };
-        if text == "true" || text == "false" {
+        if text == "true" || text == "false" || text.parse::<f64>().is_ok() {
             return Ok(Some(DefaultExpr::Expr(text)));
         }
         if text == "optional_idx()" {
@@ -76,8 +94,16 @@ impl<'m> Emitter<'m> {
         let (id, tag) = (member.spec.id, &member.spec.name);
         let value = match serialize_with {
             Some(expr) => format!("({expr})"),
-            None => format!("self.{}", member.rust_name),
+            None if member.is_field => format!("self.{}", member.rust_name),
+            None => {
+                return Err(format!(
+                    "{}.{}: not a field; needs serialize_with",
+                    class.spec.class, member.spec.name
+                )
+                .into());
+            }
         };
+        let required_stmt = || format!("serializer.write_property({id}, {tag:?}, &{value})?;");
         let stmt = if member.spec.base.is_some() {
             self.write_base_member(class, member)?
         } else {
@@ -94,7 +120,7 @@ impl<'m> Emitter<'m> {
                 Some(DefaultExpr::Expr(default)) => format!(
                     "serializer.write_property_with_explicit_default({id}, {tag:?}, &{value}, &{default})?;"
                 ),
-                None if has_default_by_default(&member.spec.cpp_type) => {
+                None if has_default_by_default(&member.spec.cpp_type) || member.required_until.is_some() => {
                     if member.required() {
                         format!("serializer.write_optional({id}, {tag:?}, false, &{value})?;")
                     } else {
@@ -105,18 +131,41 @@ impl<'m> Emitter<'m> {
                     let idx = self.serde("OptionalIdx");
                     format!("serializer.write_property({id}, {tag:?}, &{idx}({value}))?;")
                 }
-                None => format!("serializer.write_property({id}, {tag:?}, &{value})?;"),
+                None => required_stmt(),
             }
         };
+        if let Some(until) = &member.serialize_until {
+            let storage_version = self.serde("StorageVersion");
+            return Ok(format!(
+                "        if !serializer.should_serialize({storage_version}::{until}) {{\n            {stmt}\n        }}\n"
+            ));
+        }
+        if let Some(until) = &member.required_until {
+            let storage_version = self.serde("StorageVersion");
+            return Ok(format!(
+                "        if serializer.should_serialize({storage_version}::{until}) {{\n            {stmt}\n        }} else {{\n            {}\n        }}\n",
+                required_stmt()
+            ));
+        }
         if member.status == MemberStatus::Existing && !conditional {
             return Ok(format!("        {stmt}\n"));
+        }
+        let condition = member.config.and_then(|c| c.serialize_condition);
+        if let Some(condition) = condition
+            && member.spec.serialize_only_condition
+        {
+            return Ok(format!("        if {condition} {{\n            {stmt}\n        }}\n"));
         }
         let version = format!("{}::{}", self.serde("StorageVersion"), member.version_constant);
         Ok(match (member.status, conditional) {
             (MemberStatus::Existing, false) => format!("        {stmt}\n"),
-            (MemberStatus::Existing, true) => format!(
-                "        if serializer.should_serialize({version}) {{\n            {stmt}\n        }}\n"
-            ),
+            (MemberStatus::Existing, true) => {
+                let test = match condition {
+                    Some(condition) => format!("serializer.should_serialize({version}) || ({condition})"),
+                    None => format!("serializer.should_serialize({version})"),
+                };
+                format!("        if {test} {{\n            {stmt}\n        }}\n")
+            }
             _ => format!(
                 "        if !serializer.should_serialize({version}) {{\n            {stmt}\n        }}\n"
             ),
@@ -179,14 +228,7 @@ impl<'m> Emitter<'m> {
     /// A `let` statement reading one member into a local of the same name.
     pub(super) fn read_member(&mut self, class: &Class, member: &Member, mutable: bool) -> Result<String> {
         let (id, tag) = (member.spec.id, &member.spec.name);
-        if member.status != MemberStatus::Existing {
-            if member.status == MemberStatus::ReadOnly {
-                return Err(format!(
-                    "{}.{}: read-only members need a custom class",
-                    class.spec.class, member.spec.name
-                )
-                .into());
-            }
+        if member.status == MemberStatus::Deleted {
             let ty = self.rust_type(&member.ty, true, false)?;
             return Ok(format!(
                 "        deserializer.read_deleted_property::<{ty}>({id}, {tag:?})?;\n"
@@ -201,7 +243,7 @@ impl<'m> Emitter<'m> {
         let expr = if member.spec.base.is_some() {
             self.read_base_member(class, member)?
         } else {
-            match self.default_expr(member)? {
+            match self.read_default_expr(member)? {
                 Some(DefaultExpr::NullValue) => {
                     let value = self.named("Value")?;
                     format!(
@@ -215,7 +257,7 @@ impl<'m> Emitter<'m> {
                 Some(DefaultExpr::Expr(default)) => {
                     format!("deserializer.read_property_with_explicit_default({id}, {tag:?}, {default})?")
                 }
-                None if has_default_by_default(&member.spec.cpp_type) => {
+                None if has_default_by_default(&member.spec.cpp_type) || member.required_until.is_some() => {
                     if member.required() {
                         let required = self.serde("required");
                         format!(

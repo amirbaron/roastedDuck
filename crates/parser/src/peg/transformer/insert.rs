@@ -31,9 +31,9 @@ impl PegTransformer {
         let mut result = InsertStatement {
             select_statement: None,
             columns: Vec::new(),
-            catalog: base_table.catalog_name.clone(),
-            schema: base_table.schema_name.clone(),
-            table: base_table.table_name.clone(),
+            catalog: base_table.catalog_name().clone().clone(),
+            schema: base_table.schema_name().clone().clone(),
+            table: base_table.table_name().clone().clone(),
             table_ref: None,
             returning_list: Vec::new(),
             on_conflict_info: None,

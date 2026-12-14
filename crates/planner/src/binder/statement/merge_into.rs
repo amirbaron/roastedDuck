@@ -558,7 +558,7 @@ fn do_update_set_qualify(
             return Ok(());
         }
         ParsedExpressionKind::Function(function) if is_lambda_function(function) => {
-            for child in &mut function.children {
+            for child in function.children_mut() {
                 let ParsedExpressionKind::Lambda(lambda) = &mut child.kind else {
                     do_update_set_qualify(child, table_name, lambda_params)?;
                     continue;
@@ -701,6 +701,7 @@ fn subquery_ref(subquery: SelectStatement, column_name_alias: Vec<ByteString>) -
             subquery: Box::new(subquery),
             column_name_alias,
         }),
+        query_location_length: 0,
     }
 }
 
@@ -764,13 +765,12 @@ pub fn generate_merge_into(stmt: &mut InsertStatement, entry: &CatalogEntry) -> 
             alias: ByteString::new(),
             sample: None,
             query_location: None,
-            kind: TableRefKind::BaseTable(Box::new(BaseTableRef {
-                schema_name: stmt.schema.clone(),
-                table_name: stmt.table.clone(),
-                column_name_alias: Vec::new(),
-                catalog_name: stmt.catalog.clone(),
-                at_clause: None,
-            })),
+            kind: TableRefKind::BaseTable(Box::new(BaseTableRef::new(
+                stmt.catalog.clone(),
+                stmt.schema.clone(),
+                stmt.table.clone(),
+            ))),
+            query_location_length: 0,
         }),
     };
     let table_name = if target.alias.is_empty() {
@@ -877,6 +877,7 @@ pub fn generate_merge_into(stmt: &mut InsertStatement, entry: &CatalogEntry) -> 
             sample: None,
             query_location: None,
             kind: TableRefKind::Empty,
+            query_location_length: 0,
         },
     };
     if stmt.column_order == InsertColumnOrder::InsertByPosition {

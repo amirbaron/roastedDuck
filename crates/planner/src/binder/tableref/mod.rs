@@ -358,17 +358,17 @@ fn extract_base_name(path: &[u8]) -> ByteString {
 
 /// `ReplacementScan::GetFullPath`: the catalog, schema and table names joined by dots.
 fn replacement_full_path(base: &BaseTableRef) -> ByteString {
-    let mut full_path = base.catalog_name.clone();
-    if !base.schema_name.is_empty() {
+    let mut full_path = base.catalog_name().clone().clone();
+    if !base.schema_name().clone().is_empty() {
         if !full_path.is_empty() {
             full_path.push(b'.');
         }
-        full_path.push_bytes(&base.schema_name);
+        full_path.push_bytes(&base.schema_name().clone());
     }
     if !full_path.is_empty() {
         full_path.push(b'.');
     }
-    full_path.push_bytes(&base.table_name);
+    full_path.push_bytes(&base.table_name().clone());
     full_path
 }
 
@@ -417,26 +417,19 @@ fn csv_replacement_scan(base: &BaseTableRef, alias: &[u8]) -> Result<Option<Tabl
     } else {
         return Ok(None);
     };
-    let function = roastedduck_ast::FunctionExpression {
-        function_name: function_name.to_owned().into(),
-        schema: String::new().into(),
-        children: vec![roastedduck_ast::ParsedExpression::constant(
+    let function = roastedduck_ast::FunctionExpression::new(
+        roastedduck_ast::QualifiedName::new(function_name),
+        vec![roastedduck_ast::FunctionArgument::new(roastedduck_ast::ParsedExpression::constant(
             roastedduck_types::Value::try_varchar(full_path.as_bytes())?,
-        )],
-        filter: None,
-        order_bys: roastedduck_ast::OrderModifier { orders: Vec::new() },
-        distinct: false,
-        is_operator: false,
-        export_state: false,
-        catalog: String::new().into(),
-    };
+        ))],
+    );
     let has_glob = full_path.iter().any(|byte| matches!(byte, b'*' | b'?' | b'['));
     let alias = if !alias.is_empty() {
         ByteString::from(alias)
     } else if !has_glob {
         extract_base_name(&full_path)
     } else {
-        base.table_name.clone()
+        base.table_name().clone().clone()
     };
     Ok(Some(TableRef {
         external_dependency: roastedduck_ast::ExternalDependency::default(),
@@ -451,6 +444,7 @@ fn csv_replacement_scan(base: &BaseTableRef, alias: &[u8]) -> Result<Option<Tabl
             column_name_alias: base.column_name_alias.clone(),
             with_ordinality: roastedduck_ast::OrdinalityType::WithoutOrdinality,
         }),
+        query_location_length: 0,
     }))
 }
 
@@ -465,9 +459,9 @@ fn client_replacement_scan(
 ) -> Result<Option<TableRef>> {
     let input = crate::context::ReplacementScanInput {
         context,
-        catalog_name: &base.catalog_name,
-        schema_name: &base.schema_name,
-        table_name: &base.table_name,
+        catalog_name: &base.catalog_name().clone(),
+        schema_name: &base.schema_name().clone(),
+        table_name: &base.table_name().clone(),
     };
     for scan in &context.replacement_scans {
         let Some(mut replacement) = (scan.0)(&input)? else {
@@ -476,7 +470,7 @@ fn client_replacement_scan(
         if !alias.is_empty() {
             replacement.alias = alias.into();
         } else if replacement.alias.is_empty() {
-            replacement.alias.clone_from(&base.table_name);
+            replacement.alias.clone_from(&base.table_name().clone());
         }
         match &mut replacement.kind {
             TableRefKind::TableFunction(function) => {
@@ -507,14 +501,15 @@ fn bind_extracted_table_name(
             sample: None,
             query_location: None,
             kind: TableRefKind::BaseTable(Box::new(base.clone())),
+            query_location_length: 0,
         }
         .to_sql_bytes()
     } else {
-        base.table_name.clone()
+        base.table_name().clone().clone()
     };
     scope.binder.add_table_name(name);
     let table_index = scope.generate_table_index();
-    let binding_alias = if alias.is_empty() { &base.table_name } else { alias };
+    let binding_alias = if alias.is_empty() { &base.table_name().clone() } else { alias };
     let types = vec![LogicalType::INTEGER];
     let names = vec![roastedduck_common::byte_format!("__dummy_col{table_index}")];
     scope
@@ -532,7 +527,7 @@ fn bind_base_table(
     location: Option<u64>,
     external_replacement: &mut Option<TableRef>,
 ) -> Result<BoundStatement> {
-    let cte_alias = BindingAlias::qualified("", &base.schema_name, &base.table_name);
+    let cte_alias = BindingAlias::qualified("", &base.schema_name().clone(), &base.table_name().clone());
     let lookup = {
         let (holder, defining) = scope.split();
         reference_cte(holder, defining, &cte_alias)?
@@ -540,7 +535,7 @@ fn bind_base_table(
     if let CteLookup::Found(cte_index, cte_names, types) = lookup {
         let index = scope.generate_table_index();
         let alias = if alias.is_empty() {
-            base.table_name.clone()
+            base.table_name().clone().clone()
         } else {
             ByteString::from(alias)
         };
@@ -554,7 +549,7 @@ fn bind_base_table(
             chunk_types: types.clone(),
             bound_columns: names.clone(),
             correlated_columns: 0,
-            is_recurring: base.schema_name == "recurring",
+            is_recurring: base.schema_name().clone() == "recurring",
         });
         return Ok(BoundStatement::new(plan, names, types));
     }
@@ -569,18 +564,19 @@ fn bind_base_table(
         scope.context.evaluator.evaluate_scalar(&bound)?;
         return Err(Error::binder("Catalog type does not support time travel"));
     }
-    if !base.schema_name.is_empty()
-        && base.catalog_name.is_empty()
-        && scope.context.catalog(&base.schema_name).is_some()
+    if !base.schema_name().clone().is_empty()
+        && base.catalog_name().clone().is_empty()
+        && scope.context.catalog(&base.schema_name().clone()).is_some()
     {
-        base.catalog_name = std::mem::take(&mut base.schema_name);
+        let (schema, table) = (base.schema_name().clone(), base.table_name().clone());
+        base.qualified_name = roastedduck_ast::QualifiedName::from_parts(schema, "", table);
     }
     let context = scope.context.clone();
     let found = context.get_entry(
-        &base.catalog_name,
-        &base.schema_name,
+        &base.catalog_name().clone(),
+        &base.schema_name().clone(),
         CatalogType::Table,
-        &base.table_name,
+        &base.table_name().clone(),
         true,
     )?;
     let mode = scope.binder.binding_mode();
@@ -615,16 +611,16 @@ fn bind_base_table(
         if matches!(lookup, CteLookup::Circular) {
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Circular reference to CTE \"{}\", use WITH RECURSIVE to use recursive CTEs.",
-                base.table_name
+                base.table_name().clone()
             ))
             .with_position(location));
         }
         let error = context
             .get_entry(
-                &base.catalog_name,
-                &base.schema_name,
+                &base.catalog_name().clone(),
+                &base.schema_name().clone(),
                 CatalogType::Table,
-                &base.table_name,
+                &base.table_name().clone(),
                 false,
             )
             .err()
@@ -646,7 +642,7 @@ fn bind_base_table(
                 .collect();
             let column_names: Vec<ByteString> =
                 table.columns.iter().map(|column| column.name.clone()).collect();
-            let names = alias_column_names(&base.table_name, &column_names, &base.column_name_alias)?;
+            let names = alias_column_names(&base.table_name().clone(), &column_names, &base.column_name_alias)?;
             let binding_alias = if alias.is_empty() {
                 BindingAlias::qualified(&found.catalog, &found.schema, found.entry.name())
             } else {

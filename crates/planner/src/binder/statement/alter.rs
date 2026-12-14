@@ -34,6 +34,10 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
             .ok_or_else(|| Error::internal("ALTER OWNED BY of an unexpected entry"))?,
         AlterInfoKind::SetComment(comment) => CatalogType::from_ast(comment.entry_catalog_type)
             .ok_or_else(|| Error::internal("COMMENT ON an unexpected entry"))?,
+        // TODO(M3): schema options (`ALTER SCHEMA ... SET / RESET`).
+        AlterInfoKind::AlterSchema(_) => {
+            return Err(Error::not_implemented("Altering schemas is not yet supported"));
+        }
         // `ALTER DATABASE` changes the database manager, not a catalog.
         AlterInfoKind::AlterDatabase(_) => {
             return Ok(BoundStatement::new(
@@ -222,7 +226,11 @@ fn bind_alter_table(
         ),
         AlterTableInfo::RemoveColumn(remove) => remove_column(scope, table, table_name, remove),
         AlterTableInfo::SetDefault(set) => {
-            let index = column_index(table, table_name, &set.column_name)?;
+            let column_name = single_column(
+                &set.column_path,
+                "Setting a default value on a nested field is not yet supported",
+            )?;
+            let index = column_index(table, table_name, column_name)?;
             let mut columns = table.columns.clone();
             let column = &mut columns[index];
             if column.generated.is_some() {
@@ -246,7 +254,11 @@ fn bind_alter_table(
             )))
         }
         AlterTableInfo::SetNotNull(set) => {
-            let index = column_index(table, table_name, &set.column_name)?;
+            let column_name = single_column(
+                &set.column_path,
+                "Setting a NOT NULL constraint on a nested field is not yet supported",
+            )?;
+            let index = column_index(table, table_name, column_name)?;
             if table.columns[index].generated.is_some() {
                 return Err(Error::binder("Unsupported constraint for generated column!"));
             }
@@ -269,7 +281,11 @@ fn bind_alter_table(
             })
         }
         AlterTableInfo::DropNotNull(drop) => {
-            let index = column_index(table, table_name, &drop.column_name)?;
+            let column_name = single_column(
+                &drop.column_path,
+                "Dropping a NOT NULL constraint on a nested field is not yet supported",
+            )?;
+            let index = column_index(table, table_name, column_name)?;
             let mut constraints = table.constraints.clone();
             if let Some(position) = constraints
                 .iter()
@@ -287,7 +303,7 @@ fn bind_alter_table(
             table_schema,
             table,
             table_name,
-            &change.column_name,
+            single_column(&change.column_path, "Changing the type of a nested field is not yet supported")?,
             &change.target_type,
             change.expression.as_deref(),
         ),
@@ -825,4 +841,14 @@ fn add_constraint(table: &TableEntry, table_name: &[u8], constraint: &Constraint
         index_name,
         existing: if unique.is_primary_key { existing } else { None },
     })
+}
+
+/// The column an `ALTER COLUMN` names: DuckDB 2.0 keeps the whole (nested) path, and
+/// rejects a nested field (`DuckTableEntry::SetDefault` and friends).
+fn single_column<'a>(path: &'a [roastedduck_common::ByteString], nested: &'static str) -> Result<&'a [u8]> {
+    match path {
+        [column] => Ok(column.as_bytes()),
+        [] => Err(Error::internal("ALTER COLUMN without a column")),
+        _ => Err(Error::not_implemented(nested)),
+    }
 }

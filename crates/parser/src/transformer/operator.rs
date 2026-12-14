@@ -192,14 +192,14 @@ impl<'a> Transformer<'a> {
         let ParsedExpressionKind::Function(similar) = right.kind else {
             return Err(Error::internal("SIMILAR TO pattern is not similar_escape"));
         };
-        let mut children = similar.children.into_iter();
+        let mut children = similar.arguments.into_iter().map(|argument| *argument.expression);
         let (Some(pattern), Some(escape)) = (children.next(), children.next()) else {
             return Err(Error::internal("similar_escape needs two arguments"));
         };
         let ParsedExpressionKind::Constant(constant) = &escape.kind else {
             return Err(Error::not_implemented("Custom escape in SIMILAR TO"));
         };
-        if escape.expression_type != ExpressionType::ValueConstant || !constant.value.is_null() {
+        if escape.expression_type != ExpressionType::ValueConstant || !constant.value()?.is_null() {
             return Err(Error::not_implemented("Custom escape in SIMILAR TO"));
         }
         let result = build::function("regexp_full_match", vec![left, pattern]);

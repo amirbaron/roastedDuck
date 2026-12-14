@@ -112,9 +112,7 @@ fn physical_export_writes_native_sql_files() {
     let raw_path = roastedduck_common::ByteString::from(b"raw\xff'\\file.csv");
     let export = LogicalExport {
         copy_info: roastedduck_ast::CopyInfo {
-            catalog: "".into(),
-            schema: "main".into(),
-            table: "".into(),
+            qualified_name: roastedduck_ast::QualifiedName::from_path(vec!["main".into(), "".into()]),
             select_list: Vec::new(),
             is_from: false,
             format: "csv".into(),

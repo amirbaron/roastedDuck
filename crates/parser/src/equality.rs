@@ -40,7 +40,7 @@ pub fn for_each_child_mut(expr: &mut ParsedExpression, callback: &mut dyn FnMut(
         }
         ParsedExpressionKind::Conjunction(conjunction) => conjunction.children.iter_mut().for_each(callback),
         ParsedExpressionKind::Function(function) => {
-            function.children.iter_mut().for_each(&mut *callback);
+            function.children_mut().for_each(&mut *callback);
             if let Some(filter) = &mut function.filter {
                 callback(filter);
             }
@@ -72,14 +72,8 @@ pub fn for_each_child_mut(expr: &mut ParsedExpression, callback: &mut dyn FnMut(
             for order in &mut window.orders {
                 callback(&mut order.expression);
             }
-            window.children.iter_mut().for_each(&mut *callback);
-            for child in [
-                &mut window.filter_expr,
-                &mut window.start_expr,
-                &mut window.end_expr,
-                &mut window.offset_expr,
-                &mut window.default_expr,
-            ]
+            window.children_mut().for_each(&mut *callback);
+            for child in [&mut window.filter_expr, &mut window.start_expr, &mut window.end_expr]
             .into_iter()
             .flatten()
             {
@@ -133,7 +127,7 @@ pub fn children(expr: &ParsedExpression, callback: &mut dyn FnMut(&ParsedExpress
         }
         ParsedExpressionKind::Conjunction(conjunction) => conjunction.children.iter().for_each(callback),
         ParsedExpressionKind::Function(function) => {
-            function.children.iter().for_each(&mut *callback);
+            function.children().for_each(&mut *callback);
             if let Some(filter) = &function.filter {
                 callback(filter);
             }
@@ -165,14 +159,8 @@ pub fn children(expr: &ParsedExpression, callback: &mut dyn FnMut(&ParsedExpress
             for order in &window.orders {
                 callback(&order.expression);
             }
-            window.children.iter().for_each(&mut *callback);
-            for child in [
-                &window.filter_expr,
-                &window.start_expr,
-                &window.end_expr,
-                &window.offset_expr,
-                &window.default_expr,
-            ]
+            window.children().for_each(&mut *callback);
+            for child in [&window.filter_expr, &window.start_expr, &window.end_expr]
             .into_iter()
             .flatten()
             {
@@ -224,7 +212,7 @@ pub fn expression_hash(expr: &ParsedExpression) -> u64 {
                 name.to_ascii_lowercase().hash(&mut hasher);
             }
         }
-        ParsedExpressionKind::Function(function) => function.function_name.hash(&mut hasher),
+        ParsedExpressionKind::Function(function) => function.function_name().to_ascii_lowercase().hash(&mut hasher),
         _ => {}
     }
     hasher.finish()
@@ -324,6 +312,20 @@ fn parameters_equal(a: &TypeParameter, b: &TypeParameter) -> bool {
 }
 
 /// `LogicalType::operator==`, where unbound types compare their type expressions.
+/// `FunctionArgument::Equals`: the names and the expressions.
+fn arguments_equal(a: &[roastedduck_ast::FunctionArgument], b: &[roastedduck_ast::FunctionArgument]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.name.eq_ignore_ascii_case(&b.name) && expressions_equal(&a.expression, &b.expression)
+        })
+}
+
+/// `TypeExpression::Equals`: the qualified name and the parameters.
+fn type_expressions_equal(a: &roastedduck_ast::TypeExpression, b: &roastedduck_ast::TypeExpression) -> bool {
+    a.qualified_name == b.qualified_name && list_equal(&a.children, &b.children)
+}
+
+#[allow(dead_code, reason = "the 1.5.6 comparison of LogicalType casts")]
 fn types_equal(a: &LogicalType, b: &LogicalType) -> bool {
     match (a.info(), b.info()) {
         (Some(TypeInfo::Unbound(a_info)), Some(TypeInfo::Unbound(b_info))) => {
@@ -380,7 +382,7 @@ pub fn expressions_equal(a: &ParsedExpression, b: &ParsedExpression) -> bool {
         }
         (ParsedExpressionKind::Cast(a), ParsedExpressionKind::Cast(b)) => {
             expressions_equal(&a.child, &b.child)
-                && types_equal(&a.cast_type, &b.cast_type)
+                && expressions_equal(&a.cast_type, &b.cast_type)
                 && a.try_cast == b.try_cast
         }
         (ParsedExpressionKind::Collate(a), ParsedExpressionKind::Collate(b)) => {
@@ -399,16 +401,13 @@ pub fn expressions_equal(a: &ParsedExpression, b: &ParsedExpression) -> bool {
         (ParsedExpressionKind::Conjunction(a), ParsedExpressionKind::Conjunction(b)) => {
             set_equal(&a.children, &b.children)
         }
-        (ParsedExpressionKind::Constant(a), ParsedExpressionKind::Constant(b)) => {
-            values_equal(&a.value, &b.value)
-        }
+        // `ConstantExpression::Equals`: the literals as written
+        (ParsedExpressionKind::Constant(a), ParsedExpressionKind::Constant(b)) => a.literal == b.literal,
         (ParsedExpressionKind::Default, ParsedExpressionKind::Default) => true,
         (ParsedExpressionKind::Function(a), ParsedExpressionKind::Function(b)) => {
-            a.catalog == b.catalog
-                && a.schema == b.schema
-                && a.function_name == b.function_name
+            a.qualified_name == b.qualified_name
                 && a.distinct == b.distinct
-                && list_equal(&a.children, &b.children)
+                && arguments_equal(&a.arguments, &b.arguments)
                 && optional_equal(a.filter.as_deref(), b.filter.as_deref())
                 && order_modifiers_equal(&a.order_bys, &b.order_bys)
                 && a.export_state == b.export_state
@@ -433,27 +432,22 @@ pub fn expressions_equal(a: &ParsedExpression, b: &ParsedExpression) -> bool {
                 && statements_equal(&a.subquery, &b.subquery)
         }
         (ParsedExpressionKind::Window(a), ParsedExpressionKind::Window(b)) => {
-            a.ignore_nulls == b.ignore_nulls
+            a.qualified_name == b.qualified_name
+                && a.ignore_nulls == b.ignore_nulls
+                && a.has_ignore_nulls == b.has_ignore_nulls
                 && a.distinct == b.distinct
-                && list_equal(&a.children, &b.children)
+                && arguments_equal(&a.arguments, &b.arguments)
                 && a.start == b.start
                 && a.end == b.end
                 && a.exclude_clause == b.exclude_clause
                 && optional_equal(a.start_expr.as_deref(), b.start_expr.as_deref())
                 && optional_equal(a.end_expr.as_deref(), b.end_expr.as_deref())
-                && optional_equal(a.offset_expr.as_deref(), b.offset_expr.as_deref())
-                && optional_equal(a.default_expr.as_deref(), b.default_expr.as_deref())
                 && orders_equal(&a.arg_orders, &b.arg_orders)
                 && list_equal(&a.partitions, &b.partitions)
                 && orders_equal(&a.orders, &b.orders)
                 && optional_equal(a.filter_expr.as_deref(), b.filter_expr.as_deref())
         }
-        (ParsedExpressionKind::Type(a), ParsedExpressionKind::Type(b)) => {
-            a.catalog == b.catalog
-                && a.schema == b.schema
-                && a.type_name == b.type_name
-                && list_equal(&a.children, &b.children)
-        }
+        (ParsedExpressionKind::Type(a), ParsedExpressionKind::Type(b)) => type_expressions_equal(a, b),
         (ParsedExpressionKind::LambdaRef(a), ParsedExpressionKind::LambdaRef(b)) => a == b,
         (ParsedExpressionKind::Bound(a), ParsedExpressionKind::Bound(b)) => a == b,
         _ => false,

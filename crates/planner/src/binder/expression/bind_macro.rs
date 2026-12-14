@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use roastedduck_ast::visit::{VisitorMut, walk_expression, walk_query_node};
 use roastedduck_ast::{
-    CastExpression, ExpressionType, FunctionExpression, MacroFunction, MacroFunctionKind, ParsedExpression,
+    FunctionExpression, MacroFunction, MacroFunctionKind, ParsedExpression,
     ParsedExpressionKind, QueryNode, lambda_parameters,
 };
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
@@ -74,14 +74,7 @@ pub fn format_macro_function(function: &MacroFunction, name: impl AsRef<[u8]>) -
 
 /// A cast of a macro argument to its parameter's type.
 fn cast_argument(ty: &LogicalType, argument: ParsedExpression) -> ParsedExpression {
-    ParsedExpression::new(
-        ExpressionType::OperatorCast,
-        ParsedExpressionKind::Cast(CastExpression {
-            child: Box::new(argument),
-            cast_type: ty.clone(),
-            try_cast: false,
-        }),
-    )
+    ParsedExpression::cast(argument, ty)
 }
 
 /// The cost of passing an argument of type `argument` to a parameter of type `parameter`;
@@ -159,7 +152,7 @@ pub fn bind_macro_function(
     let mut positional_types = Vec::new();
     let mut named: CaseInsensitiveMap<ParsedExpression, ByteString> = CaseInsensitiveMap::default();
     let mut named_types: CaseInsensitiveMap<LogicalType, ByteString> = CaseInsensitiveMap::default();
-    for argument in std::mem::take(&mut function.children) {
+    for argument in std::mem::take(&mut function.arguments).into_iter().map(|argument| *argument.expression) {
         let mut argument_type = LogicalType::UNKNOWN;
         if requires_bind {
             let mut copy = argument.clone();
@@ -310,7 +303,7 @@ impl ParameterReplacer<'_> {
 
     /// `ReplaceMacroParametersInLambda`: only the bodies of lambdas are replaced in.
     fn replace_in_lambda(&mut self, function: &mut FunctionExpression) {
-        for child in &mut function.children {
+        for child in function.children_mut() {
             let ParsedExpressionKind::Lambda(lambda) = &mut child.kind else {
                 self.visit_expression(child);
                 continue;
@@ -415,10 +408,8 @@ pub fn unfold_macro_expression(
             return Err(Error::binder("Window function macros must be functions"));
         };
         let body = body.clone();
-        window.catalog = body.catalog;
-        window.schema = body.schema;
-        window.function_name = body.function_name;
-        window.children = body.children;
+        window.qualified_name = body.qualified_name;
+        window.arguments = body.arguments;
         window.distinct = body.distinct;
         window.filter_expr = body.filter;
     } else {
@@ -450,15 +441,5 @@ pub fn bind_macro<B: ExpressionBinder + ?Sized>(
 }
 
 fn empty_function() -> FunctionExpression {
-    FunctionExpression {
-        function_name: String::new().into(),
-        schema: String::new().into(),
-        children: Vec::new(),
-        filter: None,
-        order_bys: roastedduck_ast::OrderModifier { orders: Vec::new() },
-        distinct: false,
-        is_operator: false,
-        export_state: false,
-        catalog: String::new().into(),
-    }
+    FunctionExpression::new(roastedduck_ast::QualifiedName::default(), Vec::new())
 }

@@ -44,8 +44,8 @@ macro_rules! transform_rules {
                 }
 
                 $(
-                    fn set_location(&mut self, offset: Option<usize>) -> bool {
-                        $locate(self, offset)
+                    fn set_location(&mut self, offset: Option<usize>, length: Option<usize>) -> bool {
+                        $locate(self, offset, length)
                     }
                 )?
             }
@@ -1080,7 +1080,7 @@ enum_rules! {
     }
     ShowType {
         "SummarizeRule" => ShowType::Summary,
-        "ShowRule" => ShowType::Describe,
+        "ShowRule" => ShowType::Show,
         "DescribeLongRule" => ShowType::Describe,
         "DescRule" => ShowType::Describe,
         "DescribeRule" => ShowType::Describe,

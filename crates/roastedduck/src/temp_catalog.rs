@@ -9,7 +9,7 @@ use roastedduck_ast::{
     LogicalDependencyList, OnCreateConflict, TableColumnType,
 };
 use roastedduck_catalog::{Catalog, CatalogType, DEFAULT_SCHEMA, EntryKind, Transaction, TypeEntry};
-use roastedduck_common::{CaseInsensitiveMap, Error, OrderedMap, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_common::{CaseInsensitiveMap, Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_execution::operators::{CatalogTableCreator, TableCreator};
 use roastedduck_function::cast::ValueCast;
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
@@ -53,7 +53,7 @@ impl roastedduck_function::TempCatalog for StatementTempCatalog {
                 category: TableColumnType::Standard,
                 compression_type: CompressionType::CompressionAuto,
                 comment: Value::default(),
-                tags: OrderedMap::default(),
+                tags: roastedduck_common::CaseInsensitiveMap::default(),
             })
             .collect();
         let info = CreateInfo {
@@ -75,6 +75,7 @@ impl roastedduck_function::TempCatalog for StatementTempCatalog {
                 sort_keys: Vec::new(),
                 options: CaseInsensitiveMap::default(),
             })),
+            extension_name: roastedduck_common::ByteString::new(),
         };
         let creator = CatalogTableCreator {
             catalog: Arc::clone(&self.catalog),

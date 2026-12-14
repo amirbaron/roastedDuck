@@ -37,7 +37,7 @@ pub(super) fn to_recursive_cte(
     };
     for modifier in &modifiers {
         match modifier {
-            ResultModifier::Limit(_) | ResultModifier::LimitPercent(_) => {
+            ResultModifier::Limit(_) => {
                 return Err(Error::parser("LIMIT or OFFSET in a recursive query is not allowed"));
             }
             ResultModifier::Order(_) => {
@@ -93,22 +93,19 @@ fn wrap_recursive_view(
 ) -> SelectStatement {
     let cte_info = CommonTableExpressionInfo {
         aliases: aliases.to_vec(),
-        query: Box::new(build::select_statement(inner_node)),
+        query_node: Box::new(inner_node),
         materialized: CteMaterialize::CteMaterializeDefault,
         key_targets: Vec::new(),
+        payload_aggregates: Vec::new(),
     };
     let mut outer_select = build::select_node();
     outer_select.select_list = aliases
         .iter()
         .map(|column| ParsedExpression::column_ref([column.clone()]))
         .collect();
-    *outer_select.from_table = build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef {
-        schema_name: schema.to_owned().into(),
-        table_name: view_name.to_owned().into(),
-        column_name_alias: Vec::new(),
-        catalog_name: catalog.to_owned().into(),
-        at_clause: None,
-    })));
+    *outer_select.from_table = build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef::new(
+        catalog, schema, view_name,
+    ))));
     let mut outer_node = build::query_node(QueryNodeKind::Select(Box::new(outer_select)));
     outer_node.cte_map.map.insert(view_name, cte_info);
     build::select_statement(outer_node)
@@ -182,6 +179,7 @@ impl PegTransformer {
             query: Box::new(query),
             names: Vec::new(),
             column_comments: OrderedMap::default(),
+            security_type: ViewSecurityType::RegularView,
         };
         let mut info = create_info(&qualified_name.schema, CreateInfoKind::View(Box::new(view_info)));
         info.catalog = qualified_name.catalog;

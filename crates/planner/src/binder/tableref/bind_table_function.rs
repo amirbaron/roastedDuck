@@ -44,7 +44,7 @@ impl NamedParameters {
 /// The name a table function's columns are bound under (DuckDB's `GetAlias`).
 fn function_alias(alias: &[u8], function: &FunctionExpression) -> ByteString {
     if alias.is_empty() {
-        function.function_name.clone()
+        function.function_name().clone().clone()
     } else {
         alias.into()
     }
@@ -104,6 +104,7 @@ fn bind_in_out_arguments(scope: &mut BindScope<'_>, children: &[ParsedExpression
                 sample: None,
                 query_location: None,
                 kind: roastedduck_ast::TableRefKind::Empty,
+                query_location_length: 0,
             }),
             where_clause: None,
             group_expressions: Vec::new(),
@@ -472,19 +473,20 @@ pub fn bind_table_function(
             "table function reference without a function call",
         ));
     };
-    if !function.schema.is_empty()
-        && function.catalog.is_empty()
-        && scope.context.catalog(&function.schema).is_some()
+    if !function.schema().is_empty()
+        && function.catalog().is_empty()
+        && scope.context.catalog(function.schema()).is_some()
     {
-        function.catalog = std::mem::take(&mut function.schema);
+        let (schema, name) = (function.schema().clone(), function.function_name().clone());
+        function.qualified_name = roastedduck_ast::QualifiedName::from_parts(schema, "", name);
     }
     let context = scope.context.clone();
     let entry = context
         .get_entry(
-            &function.catalog,
-            &function.schema,
+            function.catalog(),
+            function.schema(),
             CatalogType::TableFunction,
-            &function.function_name,
+            &function.function_name().clone(),
             false,
         )
         .map_err(|error| crate::context::position_missing_entry(error, location))?
@@ -515,12 +517,12 @@ pub fn bind_table_function(
             .functions
             .iter()
             .any(|candidate| candidate.in_out_function.is_some())
-        && !function.children.iter_mut().all(is_scalar_expression)
+        && !function.children_mut().all(is_scalar_expression)
     {
         return bind_in_out_function(
             scope,
             functions,
-            &function.children.clone(),
+            &function.children().cloned().collect::<Vec<_>>(),
             function_ref,
             alias,
             location,
@@ -535,6 +537,8 @@ pub fn bind_table_function(
                 .iter()
                 .any(|argument| argument.id() == LogicalTypeId::Table)
     });
+    let mut argument_children: Vec<ParsedExpression> =
+        function.arguments.iter().map(|argument| (*argument.expression).clone()).collect();
     let BoundParameters {
         arguments,
         mut parameters,
@@ -543,12 +547,15 @@ pub fn bind_table_function(
     } = bind_parameters(
         scope,
         &function_name,
-        &mut function.children,
+        &mut argument_children,
         location,
         table_parameters,
         has_table_parameter.then_some(functions),
     )
     .map_err(|error| error.with_position(location))?;
+    for (argument, child) in function.arguments.iter_mut().zip(argument_children) {
+        *argument.expression = child;
+    }
     let function_binder = FunctionBinder::new(&context);
     let table_function = function_binder
         .bind_table_function_overload(functions, &arguments)?

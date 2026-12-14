@@ -14,7 +14,7 @@ use roastedduck_ast::{
     IndexConstraintType as AstIndexConstraintType, LogicalDependencyList, OnCreateConflict,
     ParsedExpressionKind, TableColumnType,
 };
-use roastedduck_common::{CaseInsensitiveMap, Error, OrderedMap, Result};
+use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use roastedduck_serde::binary::BinarySerializer;
 use roastedduck_serde::{Deserializer, Serializer};
 use roastedduck_storage::checkpoint::pointers::deserialize_index_storage_info;
@@ -80,6 +80,7 @@ pub(crate) fn base_info(
         tags: CaseInsensitiveMap::default(),
         dependencies: LogicalDependencyList::default(),
         kind,
+        extension_name: roastedduck_common::ByteString::new(),
     }
 }
 
@@ -87,7 +88,7 @@ pub(crate) fn base_info(
 pub fn schema_create_info(catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>) -> CreateInfo {
     let catalog = catalog.as_ref();
     let schema = schema.as_ref();
-    base_info(catalog, schema, false, CreateInfoKind::Schema)
+    base_info(catalog, schema, false, CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()))
 }
 
 /// [`base_info`] carrying the dependencies `entry` records.
@@ -130,7 +131,7 @@ pub fn table_create_info(
                 category,
                 compression_type: column.compression_type,
                 comment: column.comment.clone(),
-                tags: OrderedMap::default(),
+                tags: roastedduck_common::CaseInsensitiveMap::default(),
             }
         })
         .collect();
@@ -172,6 +173,7 @@ pub(crate) fn view_create_info(
             query: Box::new(view.query.clone()),
             names: view.names.clone(),
             column_comments: view.column_comments.clone(),
+            security_type: roastedduck_ast::ViewSecurityType::RegularView,
         })),
     )
 }
@@ -472,13 +474,14 @@ pub fn export_create_infos(
 /// The name of the entry `info` creates.
 fn create_info_name(info: &CreateInfo) -> &[u8] {
     match &info.kind {
-        CreateInfoKind::Schema => &info.schema,
+        CreateInfoKind::Schema(_) => &info.schema,
         CreateInfoKind::Table(table) => &table.table,
         CreateInfoKind::View(view) => &view.view_name,
         CreateInfoKind::Sequence(sequence) => &sequence.name,
         CreateInfoKind::Type(ty) => &ty.name,
         CreateInfoKind::Macro(function) | CreateInfoKind::TableMacro(function) => &function.name,
         CreateInfoKind::Index(index) => &index.name,
+        CreateInfoKind::Trigger(trigger) => &trigger.trigger_name,
         CreateInfoKind::Secret(_) => b"",
     }
 }
@@ -634,7 +637,7 @@ pub fn write_checkpoint(
                 EntryKind::Schema(_) => {
                     serializer.write_property(99, "catalog_type", &AstCatalogType::SchemaEntry)?;
                     // `SchemaCatalogEntry::GetInfo`: the schema name and comment, no catalog.
-                    let mut info = base_info("", entry.name(), false, CreateInfoKind::Schema);
+                    let mut info = base_info("", entry.name(), false, CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()));
                     info.comment.clone_from(&entry.comment);
                     write_create_info(serializer, 100, "schema", &info)?;
                 }

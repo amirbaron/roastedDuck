@@ -150,15 +150,15 @@ impl PegTransformer {
             && let ParsedExpressionKind::Constant(constant) = &number.kind
         {
             // `Literal::TryGetInt64`: only an integer counts
-            let count = if constant.value.logical_type().is_integral() {
-                constant.value.to_varchar()?.parse::<i64>().unwrap_or(0)
+            let count = if constant.value()?.logical_type().is_integral() {
+                constant.value()?.to_varchar()?.parse::<i64>().unwrap_or(0)
             } else {
                 0
             };
             if count < 1 {
                 return Err(Error::parser(format!(
                     "NEAREST expects a positive integer literal, got \"{}\"",
-                    constant.value.to_varchar()?
+                    constant.value()?.to_varchar()?
                 )));
             }
         }
@@ -196,6 +196,10 @@ impl PegTransformer {
             delim_flipped: false,
             duplicate_eliminated_columns: Vec::new(),
             is_implicit: false,
+            ranking_expression: None,
+            nearest_count: 1,
+            nearest_order_type: OrderType::Ascending,
+            nearest_approx: false,
         };
         let qualifier: JoinQualifier = self.transform_child(list, 4)?;
         if let Some(on_clause) = qualifier.on_clause {

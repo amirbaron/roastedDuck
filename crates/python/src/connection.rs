@@ -945,6 +945,12 @@ impl PyConnection {
                 repository: repository.unwrap_or_default().into(),
                 version: version.unwrap_or_default().into(),
                 repo_is_alias,
+                alias: roastedduck_common::ByteString::new(),
+                repository_url: String::new(),
+                public_keys: Vec::new(),
+                on_conflict: roastedduck_ast::OnCreateConflict::ErrorOnConflict,
+                missing_ok: false,
+                load_after_install: false,
             },
         ));
         py.detach(|| {

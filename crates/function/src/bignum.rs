@@ -10,39 +10,16 @@
 
 use roastedduck_common::{Error, Result};
 
+pub use roastedduck_types::bignum::{from_magnitude, from_text, header, zero};
+
 /// Size of the header.
 pub const HEADER_SIZE: usize = 3;
 /// The largest number of data bytes (`Bignum::MAX_DATA_SIZE`).
 pub const MAX_DATA_SIZE: usize = 8_388_607;
 
-/// `Bignum::SetHeader`.
-pub fn header(number_of_bytes: usize, negative: bool) -> [u8; 3] {
-    let mut header = (number_of_bytes as u32) | 0x0080_0000;
-    if negative {
-        header = !header;
-    }
-    [(header >> 16) as u8, (header >> 8) as u8, header as u8]
-}
-
 /// Whether a stored bignum is negative.
 pub fn is_negative(bignum: &[u8]) -> bool {
     bignum.first().is_some_and(|byte| byte & 0x80 == 0)
-}
-
-/// The bignum `0` (`Bignum::InitializeBignumZero`).
-pub fn zero() -> Vec<u8> {
-    let mut result = header(1, false).to_vec();
-    result.push(0);
-    result
-}
-
-/// A bignum from its magnitude bytes (big-endian, as many as given)
-/// (`Bignum::FromByteArray`).
-pub fn from_magnitude(magnitude: &[u8], negative: bool) -> Vec<u8> {
-    let mut result = Vec::with_capacity(HEADER_SIZE + magnitude.len());
-    result.extend_from_slice(&header(magnitude.len(), negative));
-    result.extend(magnitude.iter().map(|&byte| if negative { !byte } else { byte }));
-    result
 }
 
 /// The magnitude bytes (big-endian) and the sign of a stored bignum
@@ -143,93 +120,6 @@ pub fn from_f64(value: f64) -> Option<Vec<u8>> {
     }
     bytes.reverse();
     Some(from_magnitude(&bytes, negative))
-}
-
-/// `Bignum::VarcharFormatting` followed by `Bignum::EncodeBignum`: `None` if the text is
-/// not a number (a fraction is truncated).
-pub fn from_text(text: &[u8]) -> Option<Vec<u8>> {
-    let (start, end, negative, is_zero) = varchar_formatting(text)?;
-    if is_zero {
-        return Some(zero());
-    }
-    Some(encode(&text[start..end], negative))
-}
-
-/// `Bignum::VarcharFormatting`: the digit range, the sign and whether the value is zero.
-fn varchar_formatting(text: &[u8]) -> Option<(usize, usize, bool, bool)> {
-    let first = *text.first()?;
-    let mut start = 0;
-    let mut end = text.len();
-    let negative = first == b'-';
-    if negative || first == b'+' {
-        start += 1;
-    }
-    let mut at_least_one_zero = false;
-    while start < end && text[start] == b'0' {
-        start += 1;
-        at_least_one_zero = true;
-    }
-    if start == end {
-        return at_least_one_zero.then_some((start, end, negative, true));
-    }
-    let mut position = start;
-    while position < end && text[position].is_ascii_digit() {
-        position += 1;
-    }
-    if position < end {
-        let possible_end = position;
-        if text[position] != b'.' {
-            return None;
-        }
-        position += 1;
-        let mut digit_after_point = false;
-        while position < end {
-            if !text[position].is_ascii_digit() {
-                return None;
-            }
-            digit_after_point = true;
-            position += 1;
-        }
-        if possible_end == start {
-            if !at_least_one_zero && !digit_after_point {
-                return None;
-            }
-            return Some((start, end, negative, true));
-        }
-        end = possible_end;
-    }
-    Some((start, end, negative, false))
-}
-
-/// `Bignum::EncodeBignum` of a digit string without leading zeros.
-fn encode(digits_text: &[u8], negative: bool) -> Vec<u8> {
-    const MAX_DIGITS: usize = 16;
-    const CHUNK: u64 = 10_000_000_000_000_000;
-    // Chunks of 16 decimal digits, least significant first.
-    let mut digits: Vec<u64> = digits_text
-        .rchunks(MAX_DIGITS)
-        .map(|chunk| {
-            chunk
-                .iter()
-                .fold(0u64, |value, &c| value * 10 + u64::from(c - b'0'))
-        })
-        .collect();
-    let mut bytes = Vec::new();
-    while !digits.is_empty() {
-        let mut remainder: u64 = 0;
-        let size = digits.len();
-        for index in (0..size).rev() {
-            digits[index] += remainder * CHUNK;
-            remainder = digits[index] % 256;
-            digits[index] /= 256;
-            if digits[index] == 0 && index == digits.len() - 1 {
-                digits.pop();
-            }
-        }
-        bytes.push(remainder as u8);
-    }
-    bytes.reverse();
-    from_magnitude(&bytes, negative)
 }
 
 /// `Bignum::BignumToVarchar`.

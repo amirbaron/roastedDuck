@@ -1,10 +1,11 @@
 //! Constructors of parse-tree nodes with the defaults of DuckDB's C++ constructors.
 
 use roastedduck_ast::{
-    CaseCheck, CaseExpression, CastExpression, ColumnRefExpression, CommonTableExpressionMap,
-    ComparisonExpression, ConjunctionExpression, ExpressionType, FunctionExpression, OperatorExpression,
-    OrderModifier, ParsedExpression, ParsedExpressionKind, PositionalReferenceExpression, QueryNode,
-    QueryNodeKind, SelectNode, SelectStatement, StarExpression, SubqueryRef, TableRef, TableRefKind,
+    CaseCheck, CaseExpression, ColumnRefExpression, CommonTableExpressionMap,
+    ComparisonExpression, ConjunctionExpression, ExpressionType, FunctionArgument, FunctionExpression,
+    OperatorExpression, OrderModifier, ParsedExpression, ParsedExpressionKind, PositionalReferenceExpression,
+    QualifiedName, QueryNode, QueryNodeKind, SelectNode, SelectStatement, StarExpression, SubqueryRef,
+    TableRef, TableRefKind,
 };
 use roastedduck_common::{CaseInsensitiveMap, OrderedMap};
 use roastedduck_types::{LogicalType, Value};
@@ -84,18 +85,18 @@ pub fn function_full(
     is_operator: bool,
     export_state: bool,
 ) -> ParsedExpression {
+    let name = roastedduck_common::ByteString::from(name.as_ref().to_ascii_lowercase());
     ParsedExpression::new(
         ExpressionType::Function,
         ParsedExpressionKind::Function(Box::new(FunctionExpression {
-            function_name: name.as_ref().to_ascii_lowercase().into(),
-            schema: schema.into(),
-            children,
+            qualified_name: QualifiedName::from_parts(catalog, schema, name),
+            arguments: children.into_iter().map(FunctionArgument::from_child).collect(),
             filter,
             order_bys,
             distinct,
             is_operator,
             export_state,
-            catalog: catalog.into(),
+            is_legacy_function_call: false,
         })),
     )
 }
@@ -161,16 +162,10 @@ pub fn conjunction(
     )
 }
 
-/// `CastExpression(target, child, try_cast)`.
+/// `CastExpression(target, child, try_cast)`: the target is the type expression of the
+/// (UNBOUND or resolved) type.
 pub fn cast(target: LogicalType, child: ParsedExpression, try_cast: bool) -> ParsedExpression {
-    ParsedExpression::new(
-        ExpressionType::OperatorCast,
-        ParsedExpressionKind::Cast(CastExpression {
-            child: Box::new(child),
-            cast_type: target,
-            try_cast,
-        }),
-    )
+    ParsedExpression::cast_to(child, ParsedExpression::type_of(&target), try_cast)
 }
 
 /// A one-armed `CASE WHEN when THEN then ELSE else END`.
@@ -200,6 +195,7 @@ pub fn table_ref(kind: TableRefKind) -> TableRef {
         sample: None,
         query_location: None,
         kind,
+        query_location_length: 0,
     }
 }
 

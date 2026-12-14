@@ -85,30 +85,30 @@ fn fold_negated_constant(expr: ParsedExpression) -> Result<ParsedExpression> {
         return Err(Error::internal("Expected a function expression"));
     };
     let mut func_expr = *func_expr;
-    if func_expr.function_name != "-" {
+    if func_expr.function_name().clone() != "-" {
         return Err(Error::invalid_input(byte_format!(
             "Expected a minus function instead of {}",
-            func_expr.function_name
+            func_expr.function_name().clone()
         )));
     }
-    if func_expr.children.is_empty() {
+    if func_expr.arguments.is_empty() {
         return Err(Error::internal("Expected a child of the minus function"));
     }
-    let mut const_expr = func_expr.children.swap_remove(0);
+    let mut const_expr = *func_expr.arguments.swap_remove(0).expression;
     let ParsedExpressionKind::Constant(constant) = &mut const_expr.kind else {
         return Err(Error::invalid_input(
             "Expected constant expression as child of minus function",
         ));
     };
-    let negated = hugeint_value(&constant.value)?.wrapping_neg();
-    constant.value = Value::bigint(i64::try_from(negated).unwrap_or(0));
+    let negated = hugeint_value(&constant.value()?)?.wrapping_neg();
+    constant.literal = Literal::integer(i64::try_from(negated).unwrap_or(0));
     Ok(const_expr)
 }
 
 /// The value of a constant option expression.
 fn constant_option_value(expr: ParsedExpression) -> Result<Value> {
     match expr.kind {
-        ParsedExpressionKind::Constant(constant) => Ok(constant.value),
+        ParsedExpressionKind::Constant(constant) => Ok(constant.value()?),
         _ => Err(Error::parser("Expected constant expression.")),
     }
 }

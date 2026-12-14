@@ -300,7 +300,7 @@ impl<'a> Transformer<'a> {
                         return Err(Error::internal("Value is not a constant"));
                     };
                     format_is_set = true;
-                    explain_format = parse_explain_format(&constant.value)?;
+                    explain_format = parse_explain_format(&constant.value()?)?;
                 }
             } else {
                 return Err(Error::not_implemented(roastedduck_common::byte_format!(
@@ -418,8 +418,8 @@ impl<'a> Transformer<'a> {
             .collect::<Result<_>>()?;
         let mut function = build::function(name, children);
         if let ParsedExpressionKind::Function(function) = &mut function.kind {
-            function.catalog = "system".into();
-            function.schema = "main".into();
+            let name = function.function_name().clone();
+            function.qualified_name = roastedduck_ast::QualifiedName::from_parts("system", "main", name);
         }
         Ok(SqlStatementKind::Call(CallStatement {
             function: Box::new(function),
@@ -438,6 +438,12 @@ impl<'a> Transformer<'a> {
             repository: stmt.repository.clone().unwrap_or_default(),
             version: stmt.version.clone().unwrap_or_default(),
             repo_is_alias: stmt.repo_is_alias,
+            alias: roastedduck_common::ByteString::new(),
+            repository_url: String::new(),
+            public_keys: Vec::new(),
+            on_conflict: roastedduck_ast::OnCreateConflict::ErrorOnConflict,
+            missing_ok: false,
+            load_after_install: false,
         })
     }
 
@@ -467,6 +473,7 @@ impl<'a> Transformer<'a> {
             on_conflict: transform_on_conflict(stmt.onconflict),
             parsed_options: parsed_options.into_ordered().into_iter().collect(),
             parsed_path: None,
+            external_resource: None,
         })))
     }
 

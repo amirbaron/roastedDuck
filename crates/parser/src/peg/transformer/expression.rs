@@ -335,44 +335,26 @@ impl PegTransformer {
         let mut expr: WindowExpr = self.transform(over)?;
         expr.0.expression_type = window_type;
         let window = window_mut(&mut expr)?;
-        window.catalog.clone_from(&function.catalog);
-        window.schema.clone_from(&function.schema);
-        window.function_name = lowercase_name;
+        window.qualified_name =
+            ast::QualifiedName::from_parts(function.catalog.clone(), function.schema.clone(), lowercase_name);
         let wrong_arguments = || {
             Error::parser(byte_format!(
                 "Incorrect number of parameters for function {}",
                 function.name
             ))
         };
-        if window_type == ExpressionType::WindowAggregate {
-            window.children = children;
-        } else {
-            let argument_count = children.len();
-            let mut arguments_iter = children.drain(..);
-            if let Some(first) = arguments_iter.next() {
-                window.children.push(first);
-            }
-            match window_type {
-                ExpressionType::WindowLead | ExpressionType::WindowLag => {
-                    window.offset_expr = arguments_iter.next().map(Box::new);
-                    window.default_expr = arguments_iter.next().map(Box::new);
-                    if argument_count > 3 {
-                        return Err(wrong_arguments());
-                    }
-                }
-                ExpressionType::WindowNthValue => {
-                    window.children.extend(arguments_iter.next());
-                    if argument_count > 2 {
-                        return Err(wrong_arguments());
-                    }
-                }
-                _ => {
-                    if argument_count > 1 {
-                        return Err(wrong_arguments());
-                    }
-                }
-            }
+        let maximum = match window_type {
+            ExpressionType::WindowAggregate => usize::MAX,
+            ExpressionType::WindowLead | ExpressionType::WindowLag => 3,
+            ExpressionType::WindowNthValue => 2,
+            _ => 1,
+        };
+        if children.len() > maximum {
+            return Err(wrong_arguments());
         }
+        // 2.0: the offset and default of lead/lag are arguments too
+        window.arguments = children.drain(..).map(FunctionArgument::from_child).collect();
+        window.has_ignore_nulls = arguments.has_ignore_nulls_result;
         window.ignore_nulls = arguments.ignore_nulls;
         window.filter_expr = arguments.filter_expr.map(Box::new);
         window.arg_orders = arguments.orders;
@@ -383,7 +365,7 @@ impl PegTransformer {
         {
             return Err(Error::parser(byte_format!(
                 "EXCLUDE is not supported for the window function \"{}\"",
-                window.function_name
+                window.function_name()
             )));
         }
         self.in_window_definition = false;
@@ -538,7 +520,7 @@ impl PegTransformer {
                     let ParsedExpressionKind::Constant(constant) = &order.expression.kind else {
                         continue;
                     };
-                    if let Ok(index) = constant.value.try_cast(&LogicalType::BIGINT)
+                    if let Ok(index) = constant.value()?.try_cast(&LogicalType::BIGINT)
                         && let Some(index) = index.as_i64()
                     {
                         let positional_index = u64::try_from(index).unwrap_or(u64::MAX);
@@ -777,11 +759,11 @@ fn integer_constant(expression: &ParsedExpression) -> Result<(i32, Value)> {
         return Err(Error::internal("Expected a constant"));
     };
     let number = constant
-        .value
+        .value()?
         .default_cast_as(&LogicalType::INTEGER)?
         .as_i32()
         .ok_or_else(|| Error::internal("INTEGER value without payload"))?;
-    Ok((number, constant.value.clone()))
+    Ok((number, constant.value()?.clone()))
 }
 
 /// `LambdaExpression(named_parameters, expr)`: `lambda x, y: expr`.
@@ -804,18 +786,16 @@ fn new_window_expression(expression_type: ExpressionType, name: &str) -> WindowE
     WindowExpr(ParsedExpression::new(
         expression_type,
         ParsedExpressionKind::Window(Box::new(WindowExpression {
-            function_name: name.to_ascii_lowercase().into(),
-            schema: ByteString::new(),
-            catalog: ByteString::new(),
-            children: Vec::new(),
+            qualified_name: ast::QualifiedName::new(name.to_ascii_lowercase()),
+            arguments: Vec::new(),
             partitions: Vec::new(),
             orders: Vec::new(),
             start: WindowBoundary::Invalid,
             end: WindowBoundary::Invalid,
             start_expr: None,
             end_expr: None,
-            offset_expr: None,
-            default_expr: None,
+            has_ignore_nulls: false,
+            is_legacy_function_call: false,
             ignore_nulls: false,
             filter_expr: None,
             exclude_clause: WindowExcludeMode::NoOther,
@@ -1345,8 +1325,6 @@ impl PegTransformer {
         copied_window.exclude_clause = contents.exclude_clause;
         copied_window.start_expr = contents.start_expr.take();
         copied_window.end_expr = contents.end_expr.take();
-        copied_window.offset_expr = contents.offset_expr.take();
-        copied_window.default_expr = contents.default_expr.take();
         if !copied_window.orders.is_empty() && !contents.orders.is_empty() {
             return Err(Error::parser(byte_format!(
                 "Cannot override ORDER BY clause of window \"{window_name}\""

@@ -42,25 +42,24 @@ fn wire<T: Serialize>(value: &T, latest: bool) -> Result<Vec<u8>> {
 }
 fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteString)> {
     if mode.starts_with("show-") {
-        let mut show = ShowRef {
-            table_name: "t".into(),
-            catalog_name: "c".into(),
-            schema_name: "s".into(),
+        let qualified_name = match mode {
+            "show-table" => roastedduck_ast::QualifiedName::from_parts("c", "s", name),
+            "show-catalog" => roastedduck_ast::QualifiedName::from_parts(name, "s", "t"),
+            "show-schema" => roastedduck_ast::QualifiedName::from_parts("c", name, "t"),
+            _ => return Err(Error::invalid_input("unknown SHOW mode")),
+        };
+        let show = ShowRef {
             query: None,
             show_type: ShowType::ShowFrom,
+            qualified_name,
         };
-        match mode {
-            "show-table" => show.table_name = name,
-            "show-catalog" => show.catalog_name = name,
-            "show-schema" => show.schema_name = name,
-            _ => return Err(Error::invalid_input("unknown SHOW mode")),
-        }
         let table = Box::new(TableRef {
             external_dependency: roastedduck_ast::ExternalDependency::default(),
             alias: ByteString::new(),
             sample: None,
             query_location: None,
             kind: TableRefKind::Show(Box::new(show)),
+            query_location_length: 0,
         });
         return Ok((wire(&table, latest)?, roastedduck_common::byte_format!("{table}")));
     }
@@ -70,6 +69,7 @@ fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteS
         name: "custom".into(),
         parameters: Vec::new(),
         query_location: None,
+        query_location_length: 0,
     };
     match mode {
         "name" => info.name = name,
@@ -81,6 +81,7 @@ fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteS
                 name,
                 value: TypeParameterValue::Constant(Value::varchar("x")),
                 query_location: None,
+                query_location_length: 0,
             });
         }
         "field" | "bind-mix" => {
@@ -93,8 +94,10 @@ fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteS
                     schema: ByteString::new(),
                     parameters: Vec::new(),
                     query_location: None,
+                    query_location_length: 0,
                 }),
                 query_location: None,
+                query_location_length: 0,
             });
             if mode == "bind-mix" {
                 info.parameters.push(TypeParameter {
@@ -105,8 +108,10 @@ fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteS
                         schema: ByteString::new(),
                         parameters: Vec::new(),
                         query_location: None,
+                        query_location_length: 0,
                     }),
                     query_location: None,
+                    query_location_length: 0,
                 });
             }
         }

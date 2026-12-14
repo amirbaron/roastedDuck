@@ -23,7 +23,7 @@ pub(super) fn apply_column_collation(ty: Option<&LogicalType>, collation: Parsed
     let ParsedExpressionKind::Type(type_expr) = &expr.kind else {
         return Err(Error::internal("Expected a type expression"));
     };
-    if roastedduck_types::builtin_type_id(type_expr.type_name.as_bytes())
+    if roastedduck_types::builtin_type_id(type_expr.type_name().clone().as_bytes())
         != Some(LogicalTypeId::Varchar)
     {
         return Err(Error::parser("Only VARCHAR columns can have collations!"));
@@ -104,13 +104,11 @@ fn add_update_to_multi_statement(
     table_data: &AlterEntryData,
     original_expression: &ParsedExpression,
 ) {
-    let table_ref = crate::build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef {
-        schema_name: table_data.schema.clone(),
-        table_name: table_data.name.clone(),
-        column_name_alias: Vec::new(),
-        catalog_name: table_data.catalog.clone(),
-        at_clause: None,
-    })));
+    let table_ref = crate::build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef::new(
+        table_data.catalog.clone(),
+        table_data.schema.clone(),
+        table_data.name.clone(),
+    ))));
     let update_statement = UpdateStatement {
         table: Box::new(table_ref),
         from_table: None,
@@ -148,7 +146,7 @@ fn transform_and_materialize_alter(
         &mut multi_statement,
         data.alter_info(AlterInfoKind::AlterTable(AlterTableInfo::SetDefault(
             SetDefaultInfo {
-                column_name: column_name.to_owned().into(),
+                column_path: vec![column_name.to_owned().into()],
                 expression: Some(Box::new(expression)),
             },
         ))),
@@ -184,6 +182,8 @@ impl PegTransformer {
             AlterTableInfo::AddColumn(Box::new(AddColumnInfo {
                 new_column: null_column,
                 if_column_not_exists: info.if_not_found == OnEntryNotFound::ReturnNull,
+                add_not_null: false,
+                add_unique: false,
             })),
         ));
         Ok(transform_and_materialize_alter(
@@ -213,9 +213,9 @@ impl PegTransformer {
             .ok_or_else(|| Error::internal("ALTER TABLE without an option"))?;
         let mut result: AlterInfo = self.transform(alter_option)?;
         result.if_not_found = on_entry_not_found(if_exists);
-        result.catalog = table.catalog_name;
-        result.schema = table.schema_name;
-        result.name = table.table_name;
+        result.catalog = table.catalog_name().clone();
+        result.schema = table.schema_name().clone();
+        result.name = table.table_name().clone();
         Ok(result)
     }
 
@@ -252,9 +252,9 @@ impl PegTransformer {
             return Err(Error::internal("Expected a RENAME TO in ALTER VIEW"));
         };
         let data = AlterEntryData {
-            catalog: base_table.catalog_name,
-            schema: base_table.schema_name,
-            name: base_table.table_name,
+            catalog: base_table.catalog_name().clone(),
+            schema: base_table.schema_name().clone(),
+            name: base_table.table_name().clone(),
             if_not_found: on_entry_not_found(if_exists),
         };
         Ok(
@@ -378,6 +378,8 @@ impl PegTransformer {
                 AddColumnInfo {
                     new_column: column,
                     if_column_not_exists: if_not_exists,
+                    add_not_null: false,
+                    add_unique: false,
                 },
             ))));
         }
@@ -504,23 +506,23 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let nested_column_name: ColumnRefExpression = self.transform_child(list, 2)?;
         let mut alter_column_entry: AlterInfo = self.transform_child(list, 3)?;
-        let column_name = nested_column_name
-            .column_names
-            .first()
-            .cloned()
-            .ok_or_else(|| Error::internal("ALTER COLUMN without a column name"))?;
+        // the whole (possibly nested) column path
+        let column_path = nested_column_name.column_names.clone();
+        if column_path.is_empty() {
+            return Err(Error::internal("ALTER COLUMN without a column name"));
+        }
         match &mut alter_column_entry.kind {
             AlterInfoKind::AlterTable(AlterTableInfo::SetDefault(set_default)) => {
-                set_default.column_name = column_name;
+                set_default.column_path = column_path;
             }
             AlterInfoKind::AlterTable(AlterTableInfo::DropNotNull(drop_not_null)) => {
-                drop_not_null.column_name = column_name;
+                drop_not_null.column_path = column_path;
             }
             AlterInfoKind::AlterTable(AlterTableInfo::SetNotNull(set_not_null)) => {
-                set_not_null.column_name = column_name;
+                set_not_null.column_path = column_path;
             }
             AlterInfoKind::AlterTable(AlterTableInfo::AlterColumnType(change_column_type)) => {
-                change_column_type.column_name = column_name;
+                change_column_type.column_path = column_path;
                 if change_column_type.expression.is_none() {
                     let column_ref = ParsedExpression::new(
                         ExpressionType::ColumnRef,
@@ -528,7 +530,7 @@ impl PegTransformer {
                     );
                     change_column_type.expression = Some(Box::new(ParsedExpression::cast(
                         column_ref,
-                        change_column_type.target_type.clone(),
+                        &change_column_type.target_type,
                     )));
                 }
             }
@@ -549,7 +551,7 @@ impl PegTransformer {
     /// `TransformDropDefault`: `DROP DEFAULT`.
     pub(super) fn transform_drop_default(&mut self, _parse_result: &ParseResult) -> Result<AlterInfo> {
         Ok(alter_table_info(AlterTableInfo::SetDefault(SetDefaultInfo {
-            column_name: String::new().into(),
+            column_path: Vec::new(),
             expression: None,
         })))
     }
@@ -559,11 +561,11 @@ impl PegTransformer {
         let drop_or_set: String = self.transform_child(parse_result.list()?, 0)?;
         if drop_or_set.eq_ignore_ascii_case("drop") {
             return Ok(alter_table_info(AlterTableInfo::DropNotNull(DropNotNullInfo {
-                column_name: String::new().into(),
+                column_path: Vec::new(),
             })));
         }
         Ok(alter_table_info(AlterTableInfo::SetNotNull(SetNotNullInfo {
-            column_name: String::new().into(),
+            column_path: Vec::new(),
         })))
     }
 
@@ -584,7 +586,7 @@ impl PegTransformer {
         }
         Ok(alter_table_info(AlterTableInfo::AlterColumnType(
             ChangeColumnTypeInfo {
-                column_name: String::new().into(),
+                column_path: Vec::new(),
                 target_type,
                 expression: expr.map(Box::new),
             },
@@ -613,7 +615,7 @@ impl PegTransformer {
     pub(super) fn transform_add_default(&mut self, parse_result: &ParseResult) -> Result<AlterInfo> {
         let expr: ParsedExpression = self.transform_child(parse_result.list()?, 2)?;
         Ok(alter_table_info(AlterTableInfo::SetDefault(SetDefaultInfo {
-            column_name: String::new().into(),
+            column_path: Vec::new(),
             expression: Some(Box::new(expr)),
         })))
     }
@@ -722,7 +724,7 @@ impl PegTransformer {
                     "Reset option \"{name}\" cannot set any value. Did you mean to use SET?"
                 )));
             };
-            if !const_expr.value.is_null() {
+            if !const_expr.value()?.is_null() {
                 return Err(Error::parser(roastedduck_common::byte_format!(
                     "Reset option \"{name}\" cannot set any value. Did you mean to use SET?"
                 )));

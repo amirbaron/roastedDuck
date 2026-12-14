@@ -103,6 +103,7 @@ fn generate_create_enum_stmt(entry: CreatePivotEntry) -> Result<SqlStatement> {
         comment: Value::default(),
         tags: CaseInsensitiveMap::default(),
         dependencies: LogicalDependencyList::default(),
+        extension_name: ByteString::new(),
         kind: CreateInfoKind::Type(CreateTypeInfo {
             name: entry.enum_name.into(),
             logical_type: LogicalType::INVALID,

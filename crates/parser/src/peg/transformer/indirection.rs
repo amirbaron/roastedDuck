@@ -11,7 +11,7 @@ use crate::build;
 /// `list_value()` and stores it as the 1.5 constant `INTEGER[] []`, which is what
 /// roastedDuck's binder reads.
 fn empty_slice_bound() -> ParsedExpression {
-    ParsedExpression::constant(Value::list(LogicalType::INTEGER, Vec::new()))
+    ParsedExpression::empty_slice_bound()
 }
 
 impl PegTransformer {

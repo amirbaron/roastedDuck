@@ -89,10 +89,10 @@ impl ExpressionBinder for GroupBinder<'_> {
             match &expr.kind {
                 ParsedExpressionKind::ColumnRef(_) => return bind_column_ref(self, expr, 0, true),
                 ParsedExpressionKind::Constant(constant) => {
-                    if !constant.value.logical_type().is_integral() {
-                        return Ok(Expression::constant(constant.value.clone()).into());
+                    if !constant.value()?.logical_type().is_integral() {
+                        return Ok(Expression::constant(constant.value()?.clone()).into());
                     }
-                    let index = constant.value.as_i128().unwrap_or_default();
+                    let index = constant.value()?.as_i128().unwrap_or_default();
                     return self.bind_select_ref((index - 1) as usize);
                 }
                 ParsedExpressionKind::Parameter(_) => {

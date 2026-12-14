@@ -230,6 +230,7 @@ pub fn set_bound(expr: &mut ParsedExpression, bound: Expression) {
         alias,
         query_location: expr.query_location,
         kind: ParsedExpressionKind::Bound(BoundExpression::new(bound, text)),
+        query_location_length: 0,
     };
 }
 
@@ -385,17 +386,10 @@ pub fn sql_value_function_name(column_name: impl AsRef<[u8]>) -> Option<&'static
 pub fn function_call(name: &str, children: Vec<ParsedExpression>) -> ParsedExpression {
     ParsedExpression::new(
         ExpressionType::Function,
-        ParsedExpressionKind::Function(Box::new(FunctionExpression {
-            function_name: name.to_owned().into(),
-            schema: String::new().into(),
-            children,
-            filter: None,
-            order_bys: roastedduck_ast::OrderModifier { orders: Vec::new() },
-            distinct: false,
-            is_operator: false,
-            export_state: false,
-            catalog: String::new().into(),
-        })),
+        ParsedExpressionKind::Function(Box::new(FunctionExpression::new(
+            roastedduck_ast::QualifiedName::new(name),
+            children.into_iter().map(roastedduck_ast::FunctionArgument::from_child).collect(),
+        ))),
     )
 }
 
@@ -514,7 +508,7 @@ pub trait ExpressionBinder: ColumnQualifier {
         // A window function partly bound in an inner query cannot be retried here
         // (DuckDB's `WindowExpression::HasBoundedParts` check).
         if let ParsedExpressionKind::Window(window) = &expr.kind
-            && (window.children.iter().any(is_bound)
+            && (window.children().any(is_bound)
                 || window.partitions.iter().any(is_bound)
                 || window.orders.iter().any(|order| is_bound(&order.expression))
                 || window.arg_orders.iter().any(|order| is_bound(&order.expression)))

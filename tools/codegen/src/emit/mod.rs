@@ -14,7 +14,6 @@ use crate::config::Module;
 use crate::cpp_type::CppType;
 use crate::model::{Class, Home, Member, Model};
 use crate::names::rust_type_name;
-use crate::spec::MemberStatus;
 
 /// Variants whose payload is estimated to be larger than this are boxed, keeping the
 /// kind enums (and so every tree node) small.
@@ -125,7 +124,9 @@ impl<'m> Emitter<'m> {
             CppType::I128 => "i128".into(),
             CppType::U128 => "u128".into(),
             CppType::String => "String".into(),
+            CppType::Identifier => "roastedduck_common::ByteString".into(),
             CppType::OptionalIdx => "Option<u64>".into(),
+            CppType::Optional(inner) => format!("Option<{}>", self.rust_type(inner, false, false)?),
             CppType::Named(name) => self.named(name)?,
             CppType::Pointer(inner) => {
                 let inner = self.rust_type(inner, false, false)?;
@@ -145,6 +146,10 @@ impl<'m> Emitter<'m> {
                 format!("{map}<{}>", self.rust_type(inner, false, false)?)
             }
             CppType::CaseInsensitiveSet => self.import("roastedduck_common::CaseInsensitiveSet"),
+            CppType::IdentifierSet => {
+                let set = self.import("roastedduck_common::CaseInsensitiveSet");
+                format!("{set}<roastedduck_common::ByteString>")
+            }
             CppType::Map(key, value) => {
                 let map = self.import("roastedduck_common::OrderedMap");
                 let key = self.rust_type(key, false, false)?;
@@ -186,7 +191,10 @@ impl<'m> Emitter<'m> {
             CppType::U32 | CppType::I32 | CppType::F32 => 4,
             CppType::U64 | CppType::I64 | CppType::F64 | CppType::Pointer(_) => 8,
             CppType::I128 | CppType::U128 | CppType::OptionalIdx => 16,
+            CppType::Optional(inner) => 8 + self.estimate_size(inner, depth),
             CppType::String
+            | CppType::Identifier
+            | CppType::IdentifierSet
             | CppType::Vector(_)
             | CppType::Set(_)
             | CppType::CaseInsensitiveMap(_)
@@ -211,13 +219,16 @@ impl<'m> Emitter<'m> {
     fn class_size(&self, class: &Class, depth: usize) -> usize {
         class
             .data_members()
-            .filter(|m| m.status == MemberStatus::Existing)
+            .filter(|m| m.is_field)
             .map(|m| self.estimate_size(&m.ty, depth))
             .sum()
     }
 
     fn is_boxed(&self, child: &Class) -> bool {
-        self.class_size(child, 0) > BOX_THRESHOLD
+        child
+            .config
+            .boxed
+            .unwrap_or_else(|| self.class_size(child, 0) > BOX_THRESHOLD)
     }
 }
 

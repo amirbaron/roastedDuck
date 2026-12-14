@@ -526,6 +526,7 @@ mod tests {
             name: name.into(),
             parameters,
             query_location: None,
+            query_location_length: 0,
         }
     }
 
@@ -534,6 +535,7 @@ mod tests {
             name: ByteString::new(),
             value: TypeParameterValue::Constant(value),
             query_location: None,
+            query_location_length: 0,
         }
     }
 
@@ -542,6 +544,7 @@ mod tests {
             name: name.into(),
             value: TypeParameterValue::Type(ty),
             query_location: None,
+            query_location_length: 0,
         }
     }
 

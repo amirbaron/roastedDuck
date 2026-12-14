@@ -32,11 +32,12 @@ fn unquote(mut name: &[u8]) -> ByteString {
 impl VisitorMut for References {
     fn visit_expression(&mut self, expression: &mut ParsedExpression) {
         if let ParsedExpressionKind::Function(function) = &expression.kind {
-            let name = function.function_name.to_ascii_lowercase();
+            let name = function.function_name().clone().to_ascii_lowercase();
             if (name == "nextval" || name == "currval")
                 && let Some(ParsedExpressionKind::Constant(constant)) =
-                    function.children.first().map(|c| &c.kind)
-                && let Some(text) = constant.value.as_bytes()
+                    function.children().next().map(|c| &c.kind)
+                && constant.literal.kind == roastedduck_ast::LiteralKind::String
+                && let text = constant.literal.text.as_bytes()
             {
                 let mut parts: Vec<&[u8]> = text.split(|byte| *byte == b'.').collect();
                 let sequence = unquote(parts.pop().unwrap_or_default());

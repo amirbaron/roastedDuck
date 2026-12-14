@@ -4,15 +4,15 @@
 //! they wrap (`CreateInfo`, `AlterInfo`, `CopyInfo`, ...) are what the catalog and WAL
 //! store — so these types are written by hand after `src/include/duckdb/parser/statement/`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use roastedduck_common::CaseInsensitiveMap;
 
 use crate::{
     AlterInfo, AttachInfo, CommonTableExpressionMap, CopyInfo, CreateInfo, DetachInfo, DropInfo,
-    ExplainFormat, ExplainType, InsertColumnOrder, LoadInfo, MergeActionCondition, MergeActionType,
-    OnConflictAction, ParsedExpression, PragmaInfo, SelectStatement, SetScope, StatementType, TableRef,
-    TransactionInfo, UpdateExtensionsInfo, VacuumInfo,
+    ExplainFormat, ExplainType, InsertColumnOrder, LoadInfo, MergeActionCondition, MergeIntoAction,
+    OnConflictInfo, ParsedExpression, PragmaInfo, SelectStatement, SetScope, StatementType, TableRef,
+    TransactionInfo, UpdateExtensionsInfo, UpdateSetInfo, VacuumInfo,
 };
 
 /// One statement of a query string, with its position in it.
@@ -160,28 +160,6 @@ pub struct InsertStatement {
     pub column_order: InsertColumnOrder,
 }
 
-/// `ON CONFLICT ...` of an `INSERT` (DuckDB's `OnConflictInfo`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct OnConflictInfo {
-    pub action_type: OnConflictAction,
-    /// The conflict target columns.
-    pub indexed_columns: Vec<roastedduck_common::ByteString>,
-    /// `DO UPDATE SET ...`
-    pub set_info: Option<Box<UpdateSetInfo>>,
-    /// The `WHERE` of the conflict target.
-    pub condition: Option<Box<ParsedExpression>>,
-}
-
-/// The `SET` assignments of an `UPDATE` (DuckDB's `UpdateSetInfo`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct UpdateSetInfo {
-    /// `WHERE ...`
-    pub condition: Option<Box<ParsedExpression>>,
-    /// The assigned columns, parallel to `expressions`.
-    pub columns: Vec<roastedduck_common::ByteString>,
-    pub expressions: Vec<ParsedExpression>,
-}
-
 /// `UPDATE` (DuckDB's `UpdateStatement`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct UpdateStatement {
@@ -223,26 +201,6 @@ pub struct MergeIntoStatement {
     /// `RETURNING ...`
     pub returning_list: Vec<ParsedExpression>,
     pub cte_map: CommonTableExpressionMap,
-}
-
-/// One `WHEN ... THEN ...` of a `MERGE INTO` (DuckDB's `MergeIntoAction`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct MergeIntoAction {
-    pub action_type: MergeActionType,
-    /// `AND ...` after `WHEN [NOT] MATCHED`.
-    pub condition: Option<Box<ParsedExpression>>,
-    /// `UPDATE SET ...`
-    pub update_info: Option<Box<UpdateSetInfo>>,
-    /// `INSERT (columns)`
-    pub insert_columns: Vec<roastedduck_common::ByteString>,
-    /// `INSERT VALUES (...)`
-    pub expressions: Vec<ParsedExpression>,
-    /// `BY POSITION` or `BY NAME`.
-    pub column_order: InsertColumnOrder,
-    /// `INSERT DEFAULT VALUES`.
-    pub default_values: bool,
-    /// Columns left out of an `INSERT BY NAME` / `UPDATE BY NAME`.
-    pub exclude_columns: BTreeSet<roastedduck_common::ByteString>,
 }
 
 /// `PREPARE name AS statement` (DuckDB's `PrepareStatement`).

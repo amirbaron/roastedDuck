@@ -42,6 +42,7 @@ fn select_constant(value: i32) -> QueryNode {
                 sample: None,
                 query_location: None,
                 kind: TableRefKind::Empty,
+                query_location_length: 0,
             }),
             where_clause: None,
             group_expressions: Vec::new(),
@@ -72,6 +73,7 @@ fn external_scan_ownership_survives_copies_without_changing_serialization() {
         query_location: None,
         external_dependency: crate::ExternalDependency::default(),
         kind: TableRefKind::Empty,
+        query_location_length: 0,
     };
     let plain_json = json(&table, StorageCompatibility::latest());
     table.external_dependency = crate::ExternalDependency::new(owner);
@@ -99,17 +101,12 @@ fn retaining_external_scans_preserves_unbound_expressions_and_sampling() {
         method: crate::SampleMethod::ReservoirSample,
         seed: Some(1),
         repeatable: true,
+        sample_rate: -1.0,
     }));
     let QueryNodeKind::Select(node) = &mut original.node.kind else {
         panic!("Expected SELECT");
     };
-    node.from_table.kind = TableRefKind::BaseTable(Box::new(crate::BaseTableRef {
-        table_name: "external".into(),
-        schema_name: roastedduck_common::ByteString::default(),
-        catalog_name: roastedduck_common::ByteString::default(),
-        column_name_alias: Vec::new(),
-        at_clause: None,
-    }));
+    node.from_table.kind = TableRefKind::BaseTable(Box::new(crate::BaseTableRef::new("", "", "external")));
     node.from_table.query_location = Some(9);
     node.from_table.sample.clone_from(&sample);
     let expressions = node.select_list.clone();

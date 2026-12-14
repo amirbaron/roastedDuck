@@ -837,6 +837,12 @@ fn update_extension(
         repository: info.repository_url.clone(),
         version: ByteString::new(),
         repo_is_alias: false,
+        alias: roastedduck_common::ByteString::new(),
+        repository_url: String::new(),
+        public_keys: Vec::new(),
+        on_conflict: roastedduck_ast::OnCreateConflict::ErrorOnConflict,
+        missing_ok: false,
+        load_after_install: false,
     };
     install_extension_options(&load, config, database, true).map_err(|error| {
         Error::new_bytes(

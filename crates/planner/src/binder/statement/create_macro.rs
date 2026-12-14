@@ -169,7 +169,7 @@ fn verify_macro_functions(
                 && scope
                     .context
                     .casts
-                    .implicit_cast_cost(constant.value.logical_type(), ty)
+                    .implicit_cast_cost(constant.value()?.logical_type(), ty)
                     < 0
             {
                 return Err(Error::binder(roastedduck_common::byte_format!(

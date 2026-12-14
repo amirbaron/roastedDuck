@@ -145,7 +145,7 @@ fn apply_is_test(expr: ParsedExpression, mut test: ParsedExpression) -> Result<P
 
 /// Whether `expr` is the operand placeholder.
 fn is_placeholder(expr: &ParsedExpression) -> bool {
-    matches!(&expr.kind, ParsedExpressionKind::Constant(constant) if constant.value.is_null())
+    matches!(&expr.kind, ParsedExpressionKind::Constant(constant) if constant.literal.is_null())
         && expr.query_location.is_none()
         && expr.alias.is_empty()
 }
@@ -283,15 +283,15 @@ fn apply_between_in_like_operator(
             *between.input = expr;
         }
         ParsedExpressionKind::Function(function) => {
-            if function.function_name.as_bytes() == b"contains" {
-                function.children.push(expr);
+            if function.function_name().as_bytes() == b"contains" {
+                function.arguments.push(FunctionArgument::from_child(expr));
             } else {
-                function.children.insert(0, expr);
+                function.arguments.insert(0, FunctionArgument::from_child(expr));
             }
-            let mut name = String::from_utf8_lossy(function.function_name.as_bytes()).into_owned();
+            let mut name = String::from_utf8_lossy(function.function_name().as_bytes()).into_owned();
             let regex_negated = try_remove_regex_operator_negation(&mut name);
             let negated_like = has_not && !regex_negated && try_negate_like_function(&mut name);
-            function.function_name = name.into();
+            function.set_function_name(name);
             if (has_not && !regex_negated && !negated_like) || (!has_not && regex_negated) {
                 return not(predicate_expr);
             }
@@ -599,7 +599,7 @@ impl PegTransformer {
                 let expression: ParsedExpression = self.transform_child(op_list, 1)?;
                 if has_not
                     && let ParsedExpressionKind::Function(function) = &expression.kind
-                    && function.function_name.as_bytes().starts_with(b"!")
+                    && function.function_name().clone().as_bytes().starts_with(b"!")
                 {
                     return Err(Error::parser(
                         "NOT cannot precede an operator that is already negated (!~~, !~~*, !~ or !~*)",
@@ -1063,7 +1063,7 @@ impl PegTransformer {
         for tail in tails(list, 1)? {
             let collation: ParsedExpression = self.transform_child(tail.list()?, 1)?;
             let collation = match &collation.kind {
-                ParsedExpressionKind::Constant(constant) => constant.value.to_varchar()?,
+                ParsedExpressionKind::Constant(constant) => constant.value()?.to_varchar()?,
                 ParsedExpressionKind::ColumnRef(column) => column
                     .column_names
                     .iter()
@@ -1189,12 +1189,13 @@ impl PegTransformer {
                     prev_indirection_was_cast = false;
                 }
                 ParsedExpressionKind::Function(function) => {
-                    function.children.insert(0, expr);
+                    function.arguments.insert(0, FunctionArgument::from_child(expr));
                     // a method-chained call names a function too, so it takes the same rewrites
-                    let lowercase_name = String::from_utf8_lossy(function.function_name.as_bytes()).to_lowercase();
+                    let lowercase_name = String::from_utf8_lossy(function.function_name().as_bytes()).to_lowercase();
                     let distinct = function.distinct;
                     let has_order_by = !function.order_bys.orders.is_empty();
-                    let mut children = std::mem::take(&mut function.children);
+                    let mut children: Vec<ParsedExpression> =
+                        std::mem::take(&mut function.arguments).into_iter().map(|argument| *argument.expression).collect();
                     if let Some(rewritten) =
                         super::expression::parser_function_rewrite(&lowercase_name, &mut children, true)?
                     {
@@ -1211,7 +1212,7 @@ impl PegTransformer {
                         }
                         indirection = rewritten;
                     } else {
-                        function.children = children;
+                        function.arguments = children.into_iter().map(FunctionArgument::from_child).collect();
                     }
                     prev_indirection_was_cast = false;
                 }

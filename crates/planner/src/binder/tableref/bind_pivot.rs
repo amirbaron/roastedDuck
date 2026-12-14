@@ -92,6 +92,7 @@ fn table_ref(kind: TableRefKind) -> TableRef {
         sample: None,
         query_location: None,
         kind,
+        query_location_length: 0,
     }
 }
 
@@ -212,10 +213,10 @@ fn is_aggregate_call(scope: &BindScope<'_>, expression: &ParsedExpression) -> Re
         return Ok(false);
     };
     let entry = scope.context.get_entry(
-        &function.catalog,
-        &function.schema,
+        function.catalog(),
+        function.schema(),
         CatalogType::AggregateFunction,
-        &function.function_name,
+        &function.function_name().clone(),
         false,
     )?;
     Ok(entry.is_some_and(|lookup| lookup.entry.catalog_type() == CatalogType::AggregateFunction))
@@ -318,13 +319,13 @@ fn bind_pivot_in_list(
             )?);
         }
         ParsedExpressionKind::Function(function) => {
-            if function.function_name != "row" {
+            if function.function_name().clone() != "row" {
                 return Err(
                     Error::binder("PIVOT IN list must contain columns or lists of columns")
                         .with_position(expression.query_location),
                 );
             }
-            for child in &mut function.children {
+            for child in function.children_mut() {
                 bind_pivot_in_list(scope, child, values)?;
             }
         }

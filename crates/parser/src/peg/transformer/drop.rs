@@ -57,9 +57,9 @@ impl PegTransformer {
         let base_table_pr = single_entry(list.child(2)?)?;
         let base_table = base_table_ref(self.transform(base_table_pr)?)?;
         let mut info = drop_info(catalog_type);
-        info.catalog = base_table.catalog_name;
-        info.schema = base_table.schema_name;
-        info.name = base_table.table_name;
+        info.catalog = base_table.catalog_name().clone();
+        info.schema = base_table.schema_name().clone();
+        info.name = base_table.table_name().clone();
         info.if_not_found = on_entry_not_found(if_exists);
         Ok(info)
     }

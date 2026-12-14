@@ -167,6 +167,12 @@ pub(crate) fn statement_type_to_c(ty: StatementType) -> DuckdbStatementType {
         S::CopyDatabaseStatement => 28,
         S::UpdateExtensionsStatement => 29,
         S::MergeIntoStatement => 30,
+        // `default: return DUCKDB_STATEMENT_TYPE_INVALID`
+        S::ConnectStatement
+        | S::DisconnectStatement
+        | S::ExternalResourceStatement
+        | S::PassthroughStatement
+        | S::EnumSize => DUCKDB_STATEMENT_TYPE_INVALID,
     }
 }
 

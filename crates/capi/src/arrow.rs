@@ -704,7 +704,9 @@ impl VisitorMut for PointerArguments {
         if let ParsedExpressionKind::Constant(constant) = &mut expression.kind
             && let Some(pointer) = self.0.next()
         {
-            constant.value = pointer;
+            if let Some(address) = pointer.as_u64() {
+                constant.literal = roastedduck_ast::Literal::pointer(address);
+            }
         }
         walk_expression(self, expression);
     }

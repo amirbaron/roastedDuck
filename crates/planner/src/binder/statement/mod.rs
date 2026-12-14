@@ -213,6 +213,7 @@ fn bind_call(scope: &mut BindScope<'_>, call: &mut roastedduck_ast::CallStatemen
             column_name_alias: Vec::new(),
             with_ordinality: OrdinalityType::WithoutOrdinality,
         }),
+        query_location_length: 0,
     };
     let mut node = QueryNode {
         modifiers: Vec::new(),
@@ -271,6 +272,7 @@ fn bind_set(scope: &mut BindScope<'_>, set: &mut SetStatement) -> Result<BoundSt
                 sample: None,
                 query_location: None,
                 kind: roastedduck_ast::TableRefKind::Empty,
+                query_location_length: 0,
             }),
             where_clause: None,
             group_expressions: Vec::new(),

@@ -8,23 +8,20 @@ use super::prelude::*;
 /// `ShowRef()`: a `DESCRIBE` of nothing yet.
 const fn show_ref() -> ShowRef {
     ShowRef {
-        table_name: ByteString::new(),
         query: None,
         show_type: ShowType::Describe,
-        catalog_name: ByteString::new(),
-        schema_name: ByteString::new(),
+        qualified_name: ast::QualifiedName { path: Vec::new() },
     }
+}
+
+/// `ShowRef::SetTableName`.
+fn set_table_name(showref: &mut ShowRef, name: impl Into<ByteString>) {
+    showref.qualified_name = showref.qualified_name.with_name(name);
 }
 
 /// `make_uniq<BaseTableRef>()` with a table name.
 fn base_table_ref(table_name: String) -> TableRef {
-    build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef {
-        schema_name: ByteString::new(),
-        table_name: table_name.into(),
-        column_name_alias: Vec::new(),
-        catalog_name: ByteString::new(),
-        at_clause: None,
-    })))
+    build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef::new("", "", table_name))))
 }
 
 /// `SELECT * FROM from_table`.
@@ -56,8 +53,8 @@ const fn has_no_target(target: &DescribeTarget) -> bool {
 /// `SetShowAllTables`: the "list all tables" form (bare `SHOW`/`DESCRIBE` and `SHOW ALL
 /// TABLES`), recognized by the binder by name.
 fn set_show_all_tables(showref: &mut ShowRef) {
-    showref.table_name = "__show_tables_expanded".into();
-    showref.show_type = ShowType::ShowUnqualified;
+    set_table_name(showref, "__show_tables_expanded");
+    showref.show_type = ShowType::ShowSpecial;
 }
 
 /// `BuildDescribeSelect`: describe the columns of a query (`DESCRIBE (query)`,
@@ -75,16 +72,16 @@ fn try_set_special_show_form(showref: &mut ShowRef, relation: &TableRef) -> bool
     let TableRefKind::BaseTable(base_table) = &relation.kind else {
         return false;
     };
-    if !base_table.schema_name.is_empty() {
+    if !base_table.schema_name().clone().is_empty() {
         // A qualified name is never a special form.
         return false;
     }
-    let name = base_table.table_name.to_ascii_lowercase();
+    let name = base_table.table_name().clone().to_ascii_lowercase();
     if !matches!(name.as_bytes(), b"databases" | b"tables" | b"schemas" | b"variables") {
         return false;
     }
-    showref.table_name = byte_format!("\"{name}\"");
-    showref.show_type = ShowType::ShowUnqualified;
+    set_table_name(showref, byte_format!("\"{name}\""));
+    showref.show_type = ShowType::ShowSpecial;
     true
 }
 
@@ -94,11 +91,9 @@ fn set_describe_query(showref: &mut ShowRef, relation: TableRef) {
     showref.query = Some(Box::new(select_star_from(relation)));
 }
 
-/// `BuildShowByName`: the show ref of `SHOW target`.
-///
-/// DuckDB 2.0.1 parses a bare `SHOW name` as `ShowType::SHOW` (a setting first, then a
-/// table); roastedDuck's parse tree has no such show type yet, so a bare name describes the
-/// table as in 1.5.6.
+/// `BuildShowByName`: the show ref of `SHOW target`. `SHOW` is settings-first: a bare
+/// name is offered to the binder as a setting (falling back to describing a table); a
+/// qualified name or the special forms describe or list directly.
 fn build_show_by_name(show_type: ShowType, show_target: Option<DescribeTarget>) -> ShowRef {
     let mut showref = show_ref();
     showref.show_type = show_type;
@@ -109,7 +104,7 @@ fn build_show_by_name(show_type: ShowType, show_target: Option<DescribeTarget>) 
     };
     if target.is_table_name {
         // "SHOW 'literal'": the string names the table directly.
-        showref.table_name = target.table_name.into();
+        set_table_name(&mut showref, target.table_name);
         return showref;
     }
     let Some(table_ref) = target.table_ref else {
@@ -118,7 +113,20 @@ fn build_show_by_name(show_type: ShowType, show_target: Option<DescribeTarget>) 
     if try_set_special_show_form(&mut showref, &table_ref) {
         return showref;
     }
-    set_describe_query(&mut showref, table_ref);
+    let TableRefKind::BaseTable(base_table) = &table_ref.kind else {
+        set_describe_query(&mut showref, table_ref);
+        return showref;
+    };
+    if !base_table.schema_name().is_empty() {
+        // "SHOW cat.tbl" (deprecated): a qualified name can't be a setting, so record it and
+        // describe the table via a query.
+        showref.qualified_name = base_table.qualified_name.clone();
+        set_describe_query(&mut showref, table_ref);
+        return showref;
+    }
+    // A bare "SHOW name" is settings-first: name the table so the binder tries a setting.
+    let name = base_table.table_name().clone();
+    set_table_name(&mut showref, name);
     showref
 }
 
@@ -136,7 +144,7 @@ fn build_describe_by_name(show_type: ShowType, describe_target: Option<DescribeT
     };
     if target.is_table_name {
         // "DESCRIBE 'literal'": the string names the table directly.
-        showref.table_name = target.table_name.into();
+        set_table_name(&mut showref, target.table_name);
         return Ok(showref);
     }
     let Some(table_ref) = target.table_ref else {
@@ -185,21 +193,17 @@ impl PegTransformer {
                  database.schema\"",
             ));
         }
-        if qualified_name.schema.is_empty() {
-            showref.schema_name = qualified_name.name;
-        } else {
-            showref.catalog_name = qualified_name.schema;
-            showref.schema_name = qualified_name.name;
-        }
+        // `QualifiedName(qualified_name.Path(), Identifier())`
+        let mut path = qualified_name.path();
+        path.push(ByteString::new());
+        showref.qualified_name = ast::QualifiedName::from_path(path);
         Ok(select_star_from_show(showref))
     }
 
     /// `TransformShowAllTables`: `ShowOrDescribe ALL TABLES`.
     pub(super) fn transform_show_all_tables(&mut self, _parse_result: &ParseResult) -> Result<QueryNode> {
         let mut result = show_ref();
-        // Legacy reasons, see bind_showref.cpp.
-        result.table_name = "__show_tables_expanded".into();
-        result.show_type = ShowType::ShowUnqualified;
+        set_show_all_tables(&mut result);
         Ok(select_star_from_show(result))
     }
 

@@ -73,9 +73,25 @@ pub struct ClassConfig {
     pub deserialize_arm: Option<&'static str>,
     /// Subclasses: no variant in the kind enum (classes that only exist to read old data).
     pub no_variant: bool,
+    /// Subclasses: Rust expression replacing `value.serialize_fields(serializer)` in the
+    /// kind's serialization (it may use the root's `kind_context` parameter).
+    pub serialize_arm: Option<&'static str>,
+    /// Hierarchy roots with shared members: a parameter the kind's serialization receives
+    /// from the root (`("expression_type: ExpressionType", "self.expression_type")`).
+    pub kind_context: Option<(&'static str, &'static str)>,
+    /// Hierarchy roots: Rust expression for the discriminant to write, when a subclass
+    /// writes itself as another subclass for older versions (C++ `LegacySerialize`).
+    pub serialize_discriminant: Option<&'static str>,
+    /// Subclasses: box the variant (or not) regardless of its estimated size, to keep the
+    /// Rust shape it had before a spec change.
+    pub boxed: Option<bool>,
     /// Where the spec's C++ `finalize_deserialization` code is ported, if not in a custom
     /// class (the generator refuses unported custom C++ code).
     pub finalize_ported_in: Option<&'static str>,
+    /// Rust statements run after the members are read into locals and before the object
+    /// is built: the port of the spec's `methods` calls and `finalize_deserialization`.
+    /// They may rebind locals (`let qualified_name = ...;`) and `return` early.
+    pub finalize: Option<&'static str>,
     pub fields: &'static [FieldConfig],
     /// Additional derives.
     pub derives: &'static [&'static str],
@@ -104,7 +120,12 @@ impl ClassConfig {
         null_variants: &[],
         deserialize_arm: None,
         no_variant: false,
+        serialize_arm: None,
+        kind_context: None,
+        serialize_discriminant: None,
+        boxed: None,
         finalize_ported_in: None,
+        finalize: None,
         fields: &[],
         derives: &[],
         extra_variants: &[],
@@ -160,6 +181,17 @@ pub struct FieldConfig {
     /// An owned Rust field type with the same wire representation as the spec type.
     /// Used while replacing C++ byte strings at their actual name boundaries.
     pub field_type: Option<&'static str>,
+    /// Rust condition for the spec's C++ `serialize_condition` (may use `self`).
+    pub serialize_condition: Option<&'static str>,
+    /// Read into a local for `finalize` only, not a field of the struct (the C++ class
+    /// has no such member: the value is applied through a method or a computed property).
+    pub local: bool,
+    /// A struct field even though the spec passes it to a `methods` call (the Rust type
+    /// keeps the C++ 1.5.6 member).
+    pub field: bool,
+    /// A pointer declared as a subclass (`"base"` in the spec) that is held as its
+    /// hierarchy root (whose members are shared, so it has no plain subclass type).
+    pub as_base: bool,
 }
 
 impl FieldConfig {
@@ -170,6 +202,10 @@ impl FieldConfig {
         serialize_with: None,
         property_type: None,
         field_type: None,
+        serialize_condition: None,
+        local: false,
+        field: false,
+        as_base: false,
     };
 }
 
@@ -212,6 +248,35 @@ const fn rename(member: &'static str, to: &'static str) -> FieldConfig {
     }
 }
 
+/// A name kept as a field although the spec passes it to `SetQualifiedName` and writes
+/// it from the qualified name (`write`: the field, as an expression).
+const fn name_field(member: &'static str, write: &'static str) -> FieldConfig {
+    FieldConfig {
+        member,
+        field: true,
+        serialize_with: Some(write),
+        ..FieldConfig::DEFAULT
+    }
+}
+
+const fn serialize_with(member: &'static str, expr: &'static str) -> FieldConfig {
+    FieldConfig {
+        member,
+        serialize_with: Some(expr),
+        ..FieldConfig::DEFAULT
+    }
+}
+
+/// A `qualified_name` property: written from v2.0.0, or earlier when the catalog, schema
+/// and name properties cannot hold the path (a nested schema).
+const fn qualified_name_condition(member: &'static str) -> FieldConfig {
+    FieldConfig {
+        member,
+        serialize_condition: Some("self.qualified_name.path.len() > 3"),
+        ..FieldConfig::DEFAULT
+    }
+}
+
 const fn property_type(member: &'static str, ty: &'static str) -> FieldConfig {
     FieldConfig {
         member,
@@ -235,11 +300,19 @@ pub const EXTERNAL_TYPES: &[(&str, &str, &str)] = &[
         "roastedduck_types",
         "CoordinateReferenceSystem",
     ),
+    // Hand-written in `crates/ast/src/qualified_name.rs` (C++ `Serialize` is hand-written too).
+    ("QualifiedName", "roastedduck_ast", "QualifiedName"),
+    // Hand-written in `crates/ast/src/parsed_data.rs` (C++ `Serialize` is hand-written too).
+    ("ExternalResourceOptions", "roastedduck_ast", "ExternalResourceOptions"),
     ("LogicalIndex", "roastedduck_common", "LogicalIndex"),
     ("PhysicalIndex", "roastedduck_common", "PhysicalIndex"),
 ];
 
 /// Every generated file.
+///
+/// Specs are read from `specs/` (DuckDB 2.0.1). The planner's plan serialization, the
+/// storage's table filters and the type infos still follow the DuckDB 1.5.6 specs in
+/// `specs-1.5.6/` (`../specs-1.5.6/<file>`), until those classes are ported to 2.0.1.
 pub const TARGETS: &[Target] = &[
     Target {
         crate_dir: "crates/serde",
@@ -268,7 +341,7 @@ pub const TARGETS: &[Target] = &[
             Module {
                 name: "type_info",
                 content: Content::Classes {
-                    spec: "types.json",
+                    spec: "../specs-1.5.6/types.json",
                     classes: None,
                 },
             },
@@ -299,6 +372,7 @@ pub const TARGETS: &[Target] = &[
                     "AggregateHandling",
                     "AlterDatabaseType",
                     "AlterForeignKeyType",
+                    "AlterSchemaType",
                     "AlterTableType",
                     "AlterType",
                     "AlterViewType",
@@ -318,6 +392,8 @@ pub const TARGETS: &[Target] = &[
                     "JoinRefType",
                     "JoinType",
                     "LambdaSyntaxType",
+                    "LimitValueType",
+                    "LiteralKind",
                     "LoadType",
                     "MacroType",
                     "MergeActionCondition",
@@ -344,8 +420,14 @@ pub const TARGETS: &[Target] = &[
                     "TransactionInvalidationPolicy",
                     "TransactionModifierType",
                     "TransactionType",
+                    "TriggerEventType",
+                    "TriggerForEach",
+                    "TriggerTiming",
+                    "ViewSecurityType",
                     "WindowBoundary",
                     "WindowExcludeMode",
+                    "ExtensionRepositoryType",
+                    "ExternalResourceOperation",
                 ]),
             },
             Module {
@@ -371,7 +453,7 @@ pub const TARGETS: &[Target] = &[
                         "LimitModifier",
                         "DistinctModifier",
                         "OrderModifier",
-                        "LimitPercentModifier",
+                        "LegacyLimitPercentModifier",
                     ]),
                 },
             },
@@ -410,6 +492,8 @@ pub const TARGETS: &[Target] = &[
                         "CommonTableExpressionMap",
                         "OrderByNode",
                         "CaseCheck",
+                        "FunctionArgument",
+                        "Literal",
                         "SampleOptions",
                         "PivotColumn",
                         "PivotColumnEntry",
@@ -483,14 +567,14 @@ pub const TARGETS: &[Target] = &[
             Module {
                 name: "table_filter",
                 content: Content::Properties {
-                    spec: "table_filter.json",
+                    spec: "../specs-1.5.6/table_filter.json",
                     classes: None,
                 },
             },
             Module {
                 name: "nodes",
                 content: Content::Properties {
-                    spec: "nodes.json",
+                    spec: "../specs-1.5.6/nodes.json",
                     classes: Some(&["TableFilterSet", "RowGroupOrderOptions", "StorageIndex"]),
                 },
             },
@@ -518,21 +602,21 @@ pub const TARGETS: &[Target] = &[
             Module {
                 name: "logical_operator",
                 content: Content::Properties {
-                    spec: "logical_operator.json",
+                    spec: "../specs-1.5.6/logical_operator.json",
                     classes: None,
                 },
             },
             Module {
                 name: "expression",
                 content: Content::Properties {
-                    spec: "expression.json",
+                    spec: "../specs-1.5.6/expression.json",
                     classes: None,
                 },
             },
             Module {
                 name: "nodes",
                 content: Content::Properties {
-                    spec: "nodes.json",
+                    spec: "../specs-1.5.6/nodes.json",
                     classes: Some(&[
                         "BoundOrderByNode",
                         "BoundLimitNode",
@@ -548,12 +632,28 @@ pub const TARGETS: &[Target] = &[
             Module {
                 name: "result_modifier",
                 content: Content::Properties {
-                    spec: "result_modifier.json",
+                    spec: "../specs-1.5.6/result_modifier.json",
                     classes: Some(&["BoundOrderModifier"]),
                 },
             },
         ],
     },
+];
+
+/// Enums still generated from DuckDB 1.5.6 (`specs-1.5.6/enums.json`): their 2.0.1 changes
+/// belong to classes not ported to 2.0.1 yet (bound expressions and plans, table filters,
+/// type infos, compression, settings), or they are not `enum class`es in 2.0.1 headers.
+pub const LEGACY_ENUMS: &[&str] = &[
+    "ExpressionClass",
+    "LogicalTypeId",
+    "ExtraTypeInfoType",
+    "TableFilterType",
+    "CompressionType",
+    "TransactionInvalidationPolicy",
+    "ExplainFormat",
+    "LogicalOperatorType",
+    "CopyFunctionReturnType",
+    "SecretPersistType",
 ];
 
 /// Rust variant names for C++ enum members whose mechanical CamelCase is awkward.
@@ -578,12 +678,22 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "ExportedTableData",
         fields: &[
-            byte_string("table_name"),
-            byte_string("schema_name"),
-            byte_string("database_name"),
+            name_field("table_name", "self.table_name"),
+            name_field("schema_name", "self.schema_name"),
+            name_field("database_name", "self.database_name"),
             byte_string("file_path"),
-            byte_strings("not_null_columns"),
+            FieldConfig {
+                member: "qualified_name",
+                local: true,
+                serialize_with: Some(
+                    "crate::QualifiedName::from_parts(self.database_name.clone(), self.schema_name.clone(), self.table_name.clone())",
+                ),
+                ..FieldConfig::DEFAULT
+            },
         ],
+        finalize: Some(
+            "let (database_name, schema_name, table_name) = qualified_name.into_parts_or(database_name, schema_name, table_name);",
+        ),
         ..ClassConfig::DEFAULT
     },
     // types.json
@@ -649,14 +759,9 @@ pub const CLASSES: &[ClassConfig] = &[
     // parsed_expression.json
     ClassConfig {
         class: "ParsedExpression",
-        fields: &[
-            rename("type", "expression_type"),
-            FieldConfig {
-                member: "alias",
-                field_type: Some("roastedduck_common::ByteString"),
-                ..FieldConfig::DEFAULT
-            },
-        ],
+        fields: &[rename("type", "expression_type")],
+        finalize_ported_in: Some("not ported: `VerifyDeserialized` only re-checks invariants the parser keeps"),
+        kind_context: Some(("expression_type: ExpressionType", "self.expression_type")),
         extra_variants: &[ExtraVariant {
             variant: "Bound",
             ty: "crate::BoundExpression",
@@ -687,7 +792,9 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "CastExpression",
-        fields: &[required("child")],
+        // Hand-written (`crates/ast/src/expression.rs`): the target is a `TypeExpression`
+        // from v2.0.0 and a `LogicalType` before.
+        custom: true,
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -702,11 +809,9 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "WindowExpression",
-        fields: &[
-            byte_string("function_name"),
-            byte_string("catalog"),
-            byte_string("schema"),
-        ],
+        // Hand-written (`crates/ast/src/expression.rs`): `children` before v2.0.0,
+        // `arguments` and `qualified_name` from it.
+        custom: true,
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -725,17 +830,15 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "FunctionExpression",
-        fields: &[
-            required("order_bys"),
-            byte_string("function_name"),
-            byte_string("catalog"),
-            byte_string("schema"),
-        ],
+        // Hand-written (`crates/ast/src/expression.rs`): `children` before v2.0.0,
+        // `arguments` and `qualified_name` from it.
+        custom: true,
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
         class: "LambdaExpression",
         fields: &[required("lhs"), required("expr")],
+        finalize: Some("let syntax_type = crate::expression::finalize_lambda_syntax(syntax_type, deserializer);"),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -753,13 +856,23 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "QueryNode",
         strip_suffix: Some("_NODE"),
-        finalize_ported_in: Some("the CTE_NODE arm (`read_legacy_cte_node`)"),
-        variant_names: &[("RECURSIVE_CTE_NODE", "RecursiveCte")],
+        finalize_ported_in: Some("the CTE_NODE arm (`read_legacy_cte_node`); `VerifyDeserialized` is not ported"),
+        variant_names: &[
+            ("RECURSIVE_CTE_NODE", "RecursiveCte"),
+            ("UPDATE_QUERY_NODE", "Update"),
+            ("DELETE_QUERY_NODE", "Delete"),
+            ("INSERT_QUERY_NODE", "Insert"),
+            ("MERGE_QUERY_NODE", "Merge"),
+            ("COPY_QUERY_NODE", "Copy"),
+        ],
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
         class: "SelectNode",
         fields: &[required("from_table")],
+        finalize_ported_in: Some(
+            "not ported: a SELECT without `from_table` stays an error; grouping sets are checked by the binder",
+        ),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -788,25 +901,34 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "ResultModifier",
         strip_suffix: Some("_MODIFIER"),
+        serialize_discriminant: Some("crate::result_modifier::serialized_type(self, serializer)"),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
         class: "TypeExpression",
         fields: &[
-            byte_string("catalog"),
-            byte_string("schema"),
-            byte_string("type_name"),
+            serialize_with("catalog", "*self.qualified_name.catalog()"),
+            serialize_with("schema", "*self.qualified_name.schema()"),
+            serialize_with("type_name", "*self.qualified_name.name()"),
+            qualified_name_condition("qualified_name"),
         ],
+        finalize: Some("let qualified_name = qualified_name.or_parts(catalog, schema, type_name);"),
+        // boxed in the kind enum, as before the 2.0 fields
+        boxed: Some(true),
         ..ClassConfig::DEFAULT
     },
     // tableref.json
     ClassConfig {
         class: "ShowRef",
         fields: &[
-            byte_string("table_name"),
-            byte_string("catalog_name"),
-            byte_string("schema_name"),
+            serialize_with("table_name", "*self.qualified_name.name()"),
+            serialize_with("catalog_name", "*self.qualified_name.catalog()"),
+            serialize_with("schema_name", "*self.qualified_name.schema()"),
+            qualified_name_condition("qualified_name"),
         ],
+        finalize: Some("let qualified_name = qualified_name.or_parts(catalog_name, schema_name, table_name);"),
+        // boxed in the kind enum, as before the 2.0 fields
+        boxed: Some(true),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -817,6 +939,7 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "ColumnDataRef",
         fields: &[byte_strings("expected_names")],
+        finalize_ported_in: Some("the collection is a required member"),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -826,7 +949,7 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "TableRef",
-        fields: &[byte_string("alias")],
+        finalize_ported_in: Some("not ported: `VerifyDeserialized` only re-checks invariants the parser keeps"),
         extra_fields: &[ExtraField {
             name: "external_dependency",
             ty: "crate::ExternalDependency",
@@ -839,16 +962,23 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "BaseTableRef",
         fields: &[
-            byte_string("schema_name"),
-            byte_string("table_name"),
-            byte_string("catalog_name"),
-            byte_strings("column_name_alias"),
+            serialize_with("schema_name", "*self.qualified_name.schema()"),
+            serialize_with("table_name", "*self.qualified_name.name()"),
+            serialize_with("catalog_name", "*self.qualified_name.catalog()"),
+            qualified_name_condition("qualified_name"),
         ],
+        finalize: Some("let qualified_name = qualified_name.or_parts(catalog_name, schema_name, table_name);"),
+        // boxed in the kind enum, as before the 2.0 fields
+        boxed: Some(true),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
         class: "JoinRef",
-        fields: &[required("left"), required("right"), byte_strings("using_columns")],
+        fields: &[
+            required("left"),
+            required("right"),
+            serialize_with("ref_type", "crate::tableref::serialized_ref_type(self, serializer)?"),
+        ],
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -858,7 +988,14 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "TableFunctionRef",
-        fields: &[required("function"), byte_strings("column_name_alias")],
+        fields: &[
+            FieldConfig {
+                member: "function",
+                required: true,
+                serialize_with: Some("self.function"),
+                ..FieldConfig::DEFAULT
+            },
+        ],
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -879,7 +1016,7 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "AtClause",
-        fields: &[required("expr"), byte_string("unit")],
+        fields: &[required("expr")],
         ..ClassConfig::DEFAULT
     },
     // statement.json
@@ -900,18 +1037,9 @@ pub const CLASSES: &[ClassConfig] = &[
     // nodes.json
     ClassConfig {
         class: "CommonTableExpressionInfo",
-        fields: &[
-            byte_strings("aliases"),
-            required("query"),
-            FieldConfig {
-                member: "materialized",
-                serialize_with: Some(
-                    "if serializer.should_serialize(roastedduck_serde::StorageVersion::V1_5_0) { self.materialized } \
-                     else { crate::CteMaterialize::CteMaterializeDefault }",
-                ),
-                ..FieldConfig::DEFAULT
-            },
-        ],
+        // Hand-written (`crates/ast/src/query_node.rs`): the body is a `query_node` from
+        // v2.0.0 and a `query` select statement before.
+        custom: true,
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -919,7 +1047,7 @@ pub const CLASSES: &[ClassConfig] = &[
         fields: &[FieldConfig {
             member: "map",
             field_type: Some(
-                "roastedduck_common::CaseInsensitiveMap<CommonTableExpressionInfo, roastedduck_common::ByteString>",
+                "roastedduck_common::CaseInsensitiveMap<crate::CommonTableExpressionInfo, roastedduck_common::ByteString>",
             ),
             ..FieldConfig::DEFAULT
         }],
@@ -934,11 +1062,6 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "CaseCheck",
         fields: &[required("when_expr"), required("then_expr")],
-        ..ClassConfig::DEFAULT
-    },
-    ClassConfig {
-        class: "SampleOptions",
-        custom: true,
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -962,14 +1085,8 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "ColumnDefinition",
-        fields: &[
-            rename("type", "logical_type"),
-            FieldConfig {
-                member: "name",
-                field_type: Some("roastedduck_common::ByteString"),
-                ..FieldConfig::DEFAULT
-            },
-        ],
+        fields: &[rename("type", "logical_type")],
+        finalize_ported_in: Some("the binder of generated columns, which requires their expression"),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1006,12 +1123,20 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "ForeignKeyConstraint",
+        // The referenced table keeps its 1.5.6 `schema`/`table` members; `referenced_table`
+        // only carries nested schema paths (M3).
         fields: &[
-            byte_strings("pk_columns"),
-            byte_strings("fk_columns"),
-            byte_string("schema"),
-            byte_string("table"),
+            FieldConfig {
+                member: "referenced_table",
+                local: true,
+                serialize_with: Some("crate::QualifiedName::default()"),
+                serialize_condition: Some("false"),
+                ..FieldConfig::DEFAULT
+            },
         ],
+        finalize: Some(
+            "let (_, schema, table) = referenced_table.into_parts_or(roastedduck_common::ByteString::new(), schema, table);",
+        ),
         ..ClassConfig::DEFAULT
     },
     // create_info.json
@@ -1033,7 +1158,14 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "CreateTypeInfo",
-        fields: &[byte_string("name")],
+        // The entry name stays a member of the subclass (see `CreateInfo`).
+        fields: &[FieldConfig {
+            member: "name",
+            field: true,
+            serialize_with: Some("self.name"),
+            ..FieldConfig::DEFAULT
+        }],
+        finalize: Some(""),
         extra_fields: &[ExtraField {
             name: "query",
             ty: "Option<Box<crate::SelectStatement>>",
@@ -1054,27 +1186,39 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "CreateTableInfo",
+        // The entry name stays a member of the subclass (see `CreateInfo`).
         fields: &[
-            byte_string("table"),
+            FieldConfig {
+                member: "table",
+                field: true,
+                serialize_with: Some("self.table"),
+                ..FieldConfig::DEFAULT
+            },
             typed_field(
                 "options",
                 "roastedduck_common::CaseInsensitiveMap<ParsedExpression,roastedduck_common::ByteString>",
             ),
         ],
+        finalize: Some(""),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
         class: "CreateIndexInfo",
+        // The entry name stays a member of the subclass (see `CreateInfo`).
         fields: &[
-            byte_string("name"),
-            byte_string("table"),
-            byte_strings("names"),
+            FieldConfig {
+                member: "name",
+                field: true,
+                serialize_with: Some("self.name"),
+                ..FieldConfig::DEFAULT
+            },
             byte_string("index_type_name"),
             typed_field(
                 "options",
                 "roastedduck_common::CaseInsensitiveMap<roastedduck_types::Value,roastedduck_common::ByteString>",
             ),
         ],
+        finalize: Some(""),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1107,7 +1251,16 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "ChangeColumnTypeInfo",
-        fields: &[byte_string("column_name")],
+        fields: &[
+            FieldConfig {
+                member: "column_name",
+                local: true,
+                serialize_with: Some("self.column_path.first().cloned().unwrap_or_default()"),
+                ..FieldConfig::DEFAULT
+            },
+            serialize_with("column_path", "crate::alter_info::serialized_column_path(&self.column_path)"),
+        ],
+        finalize: Some("let column_path = if column_path.is_empty() { vec![column_name] } else { column_path };"),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1117,7 +1270,16 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "DropNotNullInfo",
-        fields: &[byte_string("column_name")],
+        fields: &[
+            FieldConfig {
+                member: "column_name",
+                local: true,
+                serialize_with: Some("self.column_path.first().cloned().unwrap_or_default()"),
+                ..FieldConfig::DEFAULT
+            },
+            serialize_with("column_path", "crate::alter_info::serialized_column_path(&self.column_path)"),
+        ],
+        finalize: Some("let column_path = if column_path.is_empty() { vec![column_name] } else { column_path };"),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1157,12 +1319,30 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "SetDefaultInfo",
-        fields: &[byte_string("column_name")],
+        fields: &[
+            FieldConfig {
+                member: "column_name",
+                local: true,
+                serialize_with: Some("self.column_path.first().cloned().unwrap_or_default()"),
+                ..FieldConfig::DEFAULT
+            },
+            serialize_with("column_path", "crate::alter_info::serialized_column_path(&self.column_path)"),
+        ],
+        finalize: Some("let column_path = if column_path.is_empty() { vec![column_name] } else { column_path };"),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
         class: "SetNotNullInfo",
-        fields: &[byte_string("column_name")],
+        fields: &[
+            FieldConfig {
+                member: "column_name",
+                local: true,
+                serialize_with: Some("self.column_path.first().cloned().unwrap_or_default()"),
+                ..FieldConfig::DEFAULT
+            },
+            serialize_with("column_path", "crate::alter_info::serialized_column_path(&self.column_path)"),
+        ],
+        finalize: Some("let column_path = if column_path.is_empty() { vec![column_name] } else { column_path };"),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1234,6 +1414,7 @@ pub const CLASSES: &[ClassConfig] = &[
         // `qualified_name`, which the 1.5.6 specs do not describe.
         custom: true,
         fields: &[byte_string("catalog"), byte_string("schema"), byte_string("name")],
+        boxed: Some(true),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1269,36 +1450,38 @@ pub const CLASSES: &[ClassConfig] = &[
                 "options",
                 "roastedduck_common::CaseInsensitiveMap<Vec<Value>, roastedduck_common::ByteString>",
             ),
-            byte_string("catalog"),
-            byte_string("schema"),
-            byte_string("table"),
-            byte_strings("select_list"),
+            typed_field(
+                "parsed_options",
+                "roastedduck_common::CaseInsensitiveMap<Option<ParsedExpression>, roastedduck_common::ByteString>",
+            ),
+            serialize_with("catalog", "*self.qualified_name.catalog()"),
+            serialize_with("schema", "*self.qualified_name.schema()"),
+            serialize_with("table", "*self.qualified_name.name()"),
+            qualified_name_condition("qualified_name"),
         ],
-        extra_fields: &[
-            ExtraField {
-                name: "parsed_options",
-                ty: "roastedduck_common::CaseInsensitiveMap<Option<crate::ParsedExpression>,roastedduck_common::ByteString>",
-                doc: "`parsed_options`: the options as written (`None` for a bare option name), before \
-                      the binder evaluates them.",
-                default: "roastedduck_common::CaseInsensitiveMap::default()",
-            },
-            ExtraField {
-                name: "file_path_expression",
-                ty: "Option<Box<crate::ParsedExpression>>",
-                doc: "`file_path_expression`: the file name when it is not a string constant.",
-                default: "None",
-            },
-        ],
+        finalize: Some("let qualified_name = qualified_name.or_parts(catalog, schema, table);"),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
         class: "DropInfo",
+        // The entry keeps its 1.5.6 `catalog`/`schema`/`name` members: nested schema paths in
+        // DDL come with nested-schema catalogs (M3).
         fields: &[
             rename("type", "catalog_type"),
-            byte_string("catalog"),
-            byte_string("schema"),
-            byte_string("name"),
+            name_field("catalog", "self.catalog"),
+            name_field("schema", "self.schema"),
+            name_field("name", "self.name"),
+            FieldConfig {
+                member: "qualified_name",
+                local: true,
+                serialize_with: Some(
+                    "crate::QualifiedName::from_parts(self.catalog.clone(), self.schema.clone(), self.name.clone())",
+                ),
+                serialize_condition: Some("false"),
+                ..FieldConfig::DEFAULT
+            },
         ],
+        finalize: Some("let (catalog, schema, name) = qualified_name.into_parts_or(catalog, schema, name);"),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1354,6 +1537,130 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "LogicalDependencyList",
         derives: &["Default"],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "ConstantExpression",
+        // Hand-written (`crates/ast/src/literal.rs`): a `Literal` from v2.0.0, its value
+        // before (`ConstantExpression::DeserializeConstant`).
+        custom: true,
+        deserialize_arm: Some("crate::literal::deserialize_constant(deserializer, &mut expression_type)?"),
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "OperatorExpression",
+        // Hand-written (`crates/ast/src/expression.rs`): empty slice bounds are written as
+        // the legacy `INTEGER[] []` constant before v2.0.0.
+        custom: true,
+        serialize_arm: Some("value.serialize_with_type(expression_type, serializer)"),
+        deserialize_arm: Some(
+            "ParsedExpressionKind::Operator(crate::OperatorExpression::deserialize_with_type(expression_type, deserializer)?)",
+        ),
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "UpdateQueryNode",
+        fields: &[required("table"), required("set_info")],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "DeleteQueryNode",
+        fields: &[required("table")],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "InsertQueryNode",
+        fields: &[
+            serialize_with("table", "*self.qualified_name.name()"),
+            serialize_with("schema", "*self.qualified_name.schema()"),
+            serialize_with("catalog", "*self.qualified_name.catalog()"),
+            qualified_name_condition("qualified_name"),
+        ],
+        finalize: Some("let qualified_name = qualified_name.or_parts(catalog, schema, table);"),
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "MergeQueryNode",
+        fields: &[required("target"), required("source")],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "CopyQueryNode",
+        fields: &[required("info")],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "LimitModifier",
+        // Hand-written (`crates/ast/src/result_modifier.rs`): a percentage limit is written
+        // as the legacy `LIMIT_PERCENT_MODIFIER` before v2.0.0.
+        custom: true,
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "LegacyLimitPercentModifier",
+        // `DeserializeLegacyLimitPercentModifier`: a `LimitModifier` with a percentage.
+        custom: true,
+        no_variant: true,
+        deserialize_arm: Some("return crate::result_modifier::read_legacy_limit_percent(deserializer)"),
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "MergeIntoAction",
+        fields: &[typed_field(
+            "exclude_columns",
+            "std::collections::BTreeSet<roastedduck_common::ByteString>",
+        )],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "SampleOptions",
+        custom: true,
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "FunctionArgument",
+        fields: &[required("expression")],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "Literal",
+        fields: &[byte_string("text")],
+        finalize: Some("crate::literal::verify_literal(kind, &text)?;"),
+        derives: &["Eq", "Hash"],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "CreateSchemaInfo",
+        fields: &[typed_field(
+            "options",
+            "roastedduck_common::CaseInsensitiveMap<ParsedExpression,roastedduck_common::ByteString>",
+        )],
+        derives: &["Default"],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "CreateTriggerInfo",
+        // The entry name stays a member of the subclass (see `CreateInfo`).
+        fields: &[
+            FieldConfig {
+                member: "trigger_name",
+                field: true,
+                serialize_with: Some("self.trigger_name"),
+                ..FieldConfig::DEFAULT
+            },
+            FieldConfig {
+                member: "base_table",
+                as_base: true,
+                ..FieldConfig::DEFAULT
+            },
+        ],
+        finalize: Some(""),
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "DependencyDependentFlags",
+        // Hand-written into `LogicalDependency` (`crates/ast/src/dependency.rs`) as its raw `flags`.
+        custom: true,
         ..ClassConfig::DEFAULT
     },
     // table_filter.json and nodes.json (property structs of the storage's table filters)

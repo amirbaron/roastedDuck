@@ -21,6 +21,7 @@ pub(super) fn create_info(schema: impl AsRef<[u8]>, kind: CreateInfoKind) -> Cre
         comment: Value::default(),
         tags: CaseInsensitiveMap::default(),
         dependencies: LogicalDependencyList::default(),
+        extension_name: ByteString::new(),
         kind,
     }
 }
@@ -52,7 +53,7 @@ pub(super) fn column_definition(name: impl Into<ByteString>, logical_type: Logic
         category: TableColumnType::Standard,
         compression_type: CompressionType::CompressionAuto,
         comment: Value::default(),
-        tags: OrderedMap::default(),
+        tags: CaseInsensitiveMap::default(),
     }
 }
 
@@ -218,8 +219,9 @@ impl PegTransformer {
                 .node
                 .modifiers
                 .push(ResultModifier::Limit(LimitModifier {
-                    limit: Some(Box::new(ParsedExpression::constant(Value::integer(0)))),
+                    limit: Some(Box::new(ParsedExpression::integer_constant(0))),
                     offset: None,
+                    limit_type: LimitValueType::RowCount,
                 }));
         }
         result.select_statement = Some(select_statement);
@@ -651,8 +653,8 @@ impl PegTransformer {
             pk_columns: pk_list,
             fk_columns: Vec::new(),
             fk_type: ForeignKeyType::FkTypeForeignKeyTable,
-            schema: base_table.schema_name,
-            table: base_table.table_name,
+            schema: base_table.schema_name().clone(),
+            table: base_table.table_name().clone(),
             pk_keys: Vec::new(),
             fk_keys: Vec::new(),
         })

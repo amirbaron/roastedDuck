@@ -23,7 +23,7 @@ use roastedduck_ast::{
     LogicalDependencyList, NotNullConstraint, OnCreateConflict, TableColumnType,
 };
 use roastedduck_catalog::{Catalog, CatalogType, EntryKind, Transaction};
-use roastedduck_common::{CaseInsensitiveMap, Error, LogicalIndex, OrderedMap, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_common::{CaseInsensitiveMap, Error, LogicalIndex, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_execution::operators::{CatalogTableCreator, TableCreator};
 use roastedduck_storage::{DataTable, LocalAppendState, TableConstraints};
 use roastedduck_types::{DataChunk, LogicalType, StringHeap, StringT, Value, Vector};
@@ -236,7 +236,7 @@ pub(crate) fn create_tpch_schema(target: &DbgenTarget, suffix: &[u8]) -> Result<
                 category: TableColumnType::Standard,
                 compression_type: CompressionType::CompressionAuto,
                 comment: Value::default(),
-                tags: OrderedMap::default(),
+                tags: roastedduck_common::CaseInsensitiveMap::default(),
             })
             .collect();
         let constraints = (0..table.columns.len())
@@ -265,6 +265,7 @@ pub(crate) fn create_tpch_schema(target: &DbgenTarget, suffix: &[u8]) -> Result<
                 sort_keys: Vec::new(),
                 options: CaseInsensitiveMap::default(),
             })),
+            extension_name: roastedduck_common::ByteString::new(),
         };
         let creator = CatalogTableCreator {
             catalog: Arc::clone(&target.catalog),

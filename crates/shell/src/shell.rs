@@ -701,14 +701,14 @@ impl Shell {
         if show.show_type != ShowType::Describe {
             return None;
         }
-        if !show.table_name.is_empty() {
-            return Some(show.table_name.clone());
+        if !show.table_name().clone().is_empty() {
+            return Some(show.table_name().clone().clone());
         }
         if let Some(query) = &show.query
             && let QueryNodeKind::Select(show_select) = &query.kind
             && let TableRefKind::BaseTable(base_table) = &show_select.from_table.kind
         {
-            return Some(base_table.table_name.clone());
+            return Some(base_table.table_name().clone().clone());
         }
         Some("Describe".into())
     }
