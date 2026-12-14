@@ -39,18 +39,21 @@ const MAXIMUM_QUERY_TIMEOUT: f64 = 3600.0;
 /// names tests) on `engine` and returns its verdict.
 pub fn run_file<E: Engine>(engine: &E, environment: &TestEnvironment, file: &str) -> FileResult {
     let started = Instant::now();
-    let (outcome, skip_reason) = match Runner::new(engine, environment) {
+    let (outcome, skip_reason, unset_options) = match Runner::new(engine, environment) {
         Ok(mut runner) => {
             runner.set_test_variables(file);
             let outcome = runner.execute_file(file);
             let skip_reason = runner.skip_reason();
+            let unset_options = std::mem::take(&mut runner.unset_options);
             runner.close();
-            (outcome, skip_reason)
+            (outcome, skip_reason, unset_options)
         }
-        Err(failure) => (Err(failure), None),
+        Err(failure) => (Err(failure), None, Vec::new()),
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    FileResult::from_run(file.to_owned(), outcome, skip_reason, duration_ms)
+    let mut result = FileResult::from_run(file.to_owned(), outcome, skip_reason, duration_ms);
+    result.unset_options = unset_options;
+    result
 }
 
 /// Mutable flow information for one pass over a file.
@@ -109,6 +112,8 @@ pub struct Runner<'a, E: Engine> {
     hash_threshold: i64,
     /// `set query_timeout` (seconds, 0 = none) at the current position of the file.
     query_timeout: f64,
+    /// Runner settings the engine does not have (`FileResult::unset_options`).
+    unset_options: Vec<String>,
     /// Loops whose bodies are being collected, innermost last.
     loop_stack: Vec<LoopCommand>,
     original_sqlite_test: bool,
@@ -157,6 +162,7 @@ impl<'a, E: Engine> Runner<'a, E> {
         // still enables autoloading from a local repository like in DuckDB's runner.
         let local_extension_repo = std::env::var("LOCAL_EXTENSION_REPO").unwrap_or_default();
         let autoload = !local_extension_repo.is_empty();
+        let mut unset_options = Vec::new();
         for (name, value) in [
             ("allow_unredacted_secrets", "true"),
             ("allow_unsigned_extensions", "true"),
@@ -173,8 +179,10 @@ impl<'a, E: Engine> Runner<'a, E> {
         ] {
             if !engine.knows_option(name) {
                 // An option the engine does not have yet would make every database fail to open
-                // and hide every other difference; the gap is the setting itself.
+                // and hide every other difference; the gap is the setting itself, recorded in the
+                // file's result.
                 eprintln!("note: the {} engine has no option {name}; the runner does not set it", engine.name());
+                unset_options.push(format!("{name}={value}"));
                 continue;
             }
             engine
@@ -197,6 +205,7 @@ impl<'a, E: Engine> Runner<'a, E> {
             finished_processing_file: AtomicBool::new(false),
             hash_threshold: 0,
             query_timeout: 0.0,
+            unset_options,
             loop_stack: Vec::new(),
             original_sqlite_test: false,
             skip_reload: false,

@@ -1,4 +1,4 @@
-# Test files that pass on the Rust engine (see tools/slt). CI fails if any of them stops passing.
+# Test files that pass on the Rust engine (see tools/slt). `slt ratchet check` (scripts/conformance.sh) fails if any of them stops passing.
 # Update with: slt ratchet update <rust-results.jsonl>
 test/common/test_cast_hugeint.test
 test/common/test_local_file_urls.test

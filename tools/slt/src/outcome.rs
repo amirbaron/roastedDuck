@@ -98,6 +98,10 @@ pub struct FileResult {
     pub failure: Option<Failure>,
     #[serde(default)]
     pub duration_ms: u64,
+    /// Runner settings the engine does not have, so that the file ran without them (the
+    /// other engine had them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset_options: Vec<String>,
 }
 
 impl FileResult {
@@ -119,6 +123,7 @@ impl FileResult {
             reason,
             failure,
             duration_ms,
+            unset_options: Vec::new(),
         }
     }
 }
