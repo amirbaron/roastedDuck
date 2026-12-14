@@ -648,11 +648,10 @@ impl DataTable {
     }
 
     /// `IndexEntry::RemapRowIds` for every index: the rows `remap` moved get their new row
-    /// ids (or, with `undo`, their old ones back). Per index, the old row ids are deleted
-    /// first, so that a key whose row id moved onto another moved row's old one does not
-    /// collide; the new ones are inserted without uniqueness checks (the rows were checked
-    /// when they were appended).
-    pub(crate) fn remap_index_row_ids(&self, remap: &IndexRemap, undo: bool) -> Result<()> {
+    /// ids. Per index, the old row ids are deleted first, so that a key whose row id moved
+    /// onto another moved row's old one does not collide; the new ones are inserted without
+    /// uniqueness checks (the rows were checked when they were appended).
+    pub(crate) fn remap_index_row_ids(&self, remap: &IndexRemap) -> Result<()> {
         if remap.rows.is_empty() {
             return Ok(());
         }
@@ -660,12 +659,11 @@ impl DataTable {
             .rows
             .iter()
             .map(|rows| {
-                let table_chunk = self.index_table_chunk(&remap.columns, &rows.keys);
-                if undo {
-                    (table_chunk, rows.new_row_ids.as_slice(), rows.old_row_ids.as_slice())
-                } else {
-                    (table_chunk, rows.old_row_ids.as_slice(), rows.new_row_ids.as_slice())
-                }
+                (
+                    self.index_table_chunk(&remap.columns, &rows.keys),
+                    rows.old_row_ids.as_slice(),
+                    rows.new_row_ids.as_slice(),
+                )
             })
             .collect();
         for entry in self.indexes().entries() {

@@ -673,21 +673,17 @@ pub fn write_checkpoint(
         return Ok(());
     }
     let mut persisted = Vec::new();
-    let written = write_checkpoint_data(
+    // A failure leaves the tables as they were, except for index row ids a vacuum moved:
+    // the caller invalidates the database (`StorageManager::CreateCheckpoint`), so they are
+    // never used.
+    write_checkpoint_data(
         catalog,
         storage,
         transaction,
         on_start,
         (replace_in_memory, vacuum, lowest_active_start),
         &mut persisted,
-    );
-    if let Err(error) = written {
-        // The tables keep their row groups, so their indexes keep their row ids.
-        for (table, data) in &persisted {
-            roastedduck_storage::checkpoint::table_writer::undo_index_remaps(table, &data.index_remaps);
-        }
-        return Err(error);
-    }
+    )?;
     for (table, data) in persisted {
         finish_table_checkpoint(&table, data, replace_in_memory)?;
     }
