@@ -5,6 +5,8 @@
 //! a stack of their own. The expected answers are C++ 2.0.1's.
 #![allow(clippy::unwrap_used)]
 
+use std::fmt::Write as _;
+
 use roastedduck::{Connection, Database};
 
 const SMALL_STACK: usize = 512 * 1024;
@@ -233,6 +235,15 @@ fn on_stack(size: usize, test: impl FnOnce(&mut Connection) + Send + 'static) {
         .unwrap();
 }
 
+/// `item` written for each number of `range`, one after the other.
+fn each(range: std::ops::RangeInclusive<usize>, item: impl Fn(&mut String, usize)) -> String {
+    let mut text = String::new();
+    for i in range {
+        item(&mut text, i);
+    }
+    text
+}
+
 /// Runs the statements of `script` (one per line) and returns the first value of the last
 /// one's result, or its error.
 fn last(connection: &mut Connection, script: &str) -> String {
@@ -253,23 +264,20 @@ fn last(connection: &mut Connection, script: &str) -> String {
 fn binder_expansions() {
     for stack in [SMALL_STACK, DEFAULT_THREAD_STACK] {
         on_stack(stack, |connection| {
-            let mut views = String::from("CREATE VIEW v0 AS SELECT 1 a\n");
-            for i in 1..=400 {
-                views.push_str(&format!("CREATE VIEW v{i} AS SELECT a FROM v{}\n", i - 1));
-            }
-            assert_eq!(last(connection, &(views + "SELECT * FROM v400")), "1");
-            let mut macros = String::from("CREATE MACRO tm0() AS TABLE SELECT 1 a\n");
-            for i in 1..=400 {
-                macros.push_str(&format!(
-                    "CREATE MACRO tm{i}() AS TABLE SELECT * FROM tm{}()\n",
-                    i - 1
-                ));
-            }
-            assert_eq!(last(connection, &(macros + "SELECT * FROM tm400()")), "1");
+            let views = each(1..=400, |text, i| {
+                let _ = writeln!(text, "CREATE VIEW v{i} AS SELECT a FROM v{}", i - 1);
+            });
+            let views = format!("CREATE VIEW v0 AS SELECT 1 a\n{views}SELECT * FROM v400");
+            assert_eq!(last(connection, &views), "1");
+            let macros = each(1..=400, |text, i| {
+                let _ = writeln!(text, "CREATE MACRO tm{i}() AS TABLE SELECT * FROM tm{}()", i - 1);
+            });
+            let macros = format!("CREATE MACRO tm0() AS TABLE SELECT 1 a\n{macros}SELECT * FROM tm400()");
+            assert_eq!(last(connection, &macros), "1");
             let ctes = |n: usize| {
-                let ctes: String = (1..=n)
-                    .map(|i| format!(", c{i} AS (SELECT a FROM c{})", i - 1))
-                    .collect();
+                let ctes = each(1..=n, |text, i| {
+                    let _ = write!(text, ", c{i} AS (SELECT a FROM c{})", i - 1);
+                });
                 format!("WITH c0 AS (SELECT 1 a){ctes} SELECT * FROM c{n}")
             };
             assert_eq!(value(connection, &ctes(400)), "1");
@@ -289,14 +297,16 @@ fn flat_statements_with_deep_plans() {
             let except = format!("SELECT 1{}", " EXCEPT SELECT 2".repeat(400));
             assert_eq!(value(connection, &except), "1");
             let joins = |n: usize| {
-                let joins: String = (1..=n).map(|i| format!(" JOIN range(1) t{i} ON true")).collect();
+                let joins = each(1..=n, |text, i| {
+                    let _ = write!(text, " JOIN range(1) t{i} ON true");
+                });
                 format!("SELECT count(*) FROM range(1) t0{joins}")
             };
             assert_eq!(value(connection, &joins(400)), "1");
             assert!(error(connection, &joins(999)).contains(DEPTH_ERROR));
-            let using: String = (1..=200)
-                .map(|i| format!(" JOIN (SELECT 1 a) t{i} USING (a)"))
-                .collect();
+            let using = each(1..=200, |text, i| {
+                let _ = write!(text, " JOIN (SELECT 1 a) t{i} USING (a)");
+            });
             assert_eq!(
                 value(
                     connection,

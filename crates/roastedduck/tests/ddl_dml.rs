@@ -203,15 +203,42 @@ fn dotted_drop_schema_names_resolve_like_duckdb() {
     con.query("CREATE SCHEMA a").unwrap();
     con.query("CREATE SCHEMA zz").unwrap();
     for (sql, message) in [
-        ("DROP SCHEMA a.zz", "Catalog Error: Schema with name zz does not exist!"),
-        ("DROP SCHEMA a.zz CASCADE", "Catalog Error: Schema with name zz does not exist!"),
-        ("DROP SCHEMA x.zz", "Catalog Error: Schema with name x does not exist!"),
-        ("DROP SCHEMA main.x", "Catalog Error: Schema with name x does not exist!"),
-        ("DROP SCHEMA memory.x", "Catalog Error: Schema with name x does not exist!"),
-        ("DROP SCHEMA memory.main.zz", "Catalog Error: Schema with name zz does not exist!"),
-        ("DROP SCHEMA memory.b.zz", "Catalog Error: Schema with name b does not exist!"),
-        ("DROP SCHEMA a.b.c", "Catalog Error: Schema with name b does not exist!"),
-        ("DROP SCHEMA system.x", "Catalog Error: Schema with name x does not exist!"),
+        (
+            "DROP SCHEMA a.zz",
+            "Catalog Error: Schema with name zz does not exist!",
+        ),
+        (
+            "DROP SCHEMA a.zz CASCADE",
+            "Catalog Error: Schema with name zz does not exist!",
+        ),
+        (
+            "DROP SCHEMA x.zz",
+            "Catalog Error: Schema with name x does not exist!",
+        ),
+        (
+            "DROP SCHEMA main.x",
+            "Catalog Error: Schema with name x does not exist!",
+        ),
+        (
+            "DROP SCHEMA memory.x",
+            "Catalog Error: Schema with name x does not exist!",
+        ),
+        (
+            "DROP SCHEMA memory.main.zz",
+            "Catalog Error: Schema with name zz does not exist!",
+        ),
+        (
+            "DROP SCHEMA memory.b.zz",
+            "Catalog Error: Schema with name b does not exist!",
+        ),
+        (
+            "DROP SCHEMA a.b.c",
+            "Catalog Error: Schema with name b does not exist!",
+        ),
+        (
+            "DROP SCHEMA system.x",
+            "Catalog Error: Schema with name x does not exist!",
+        ),
     ] {
         assert_eq!(error(&mut con, sql), message, "{sql}");
     }
@@ -252,7 +279,10 @@ fn drop_schema_lists_what_blocks_it() {
          Use DROP...CASCADE to drop all dependents."
     );
     con.query("DROP SCHEMA s2 CASCADE").unwrap();
-    assert_eq!(rows(&mut con, "SELECT count(*) FROM duckdb_indexes()"), vec![vec!["0"]]);
+    assert_eq!(
+        rows(&mut con, "SELECT count(*) FROM duckdb_indexes()"),
+        vec![vec!["0"]]
+    );
 }
 
 #[test]

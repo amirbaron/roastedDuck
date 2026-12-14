@@ -562,15 +562,17 @@ fn the_last_value_of_a_sequence_used_twice_survives_wal_replay() {
         }
         con.query("COMMIT").unwrap();
         con.query("SELECT nextval('c') FROM range(4)").unwrap();
-        con.query("BEGIN; SELECT nextval('q'); SELECT nextval('q'), nextval('q'); SELECT nextval('q'); COMMIT")
-            .unwrap();
+        con.query(
+            "BEGIN; SELECT nextval('q'); SELECT nextval('q'), nextval('q'); SELECT nextval('q'); COMMIT",
+        )
+        .unwrap();
         assert_eq!(currval(&mut con), expected);
     }
-    let (_database, mut con) = open_without_checkpoint(&path);
+    let (database, mut con) = open_without_checkpoint(&path);
     assert_eq!(currval(&mut con), expected, "replayed from the WAL");
     con.query("CHECKPOINT").unwrap();
     drop(con);
-    drop(_database);
+    drop(database);
     let (_database, mut con) = open(&path);
     assert_eq!(currval(&mut con), expected, "checkpointed after the replay");
 }

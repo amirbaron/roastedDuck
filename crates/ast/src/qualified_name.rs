@@ -45,7 +45,10 @@ mod nested_schema_error_tests {
             message(&["db", "a", "b", "t"]),
             "Nested schemas are not supported yet: \"db.a.b.t\""
         );
-        assert_eq!(message(&["a", "b"]), "Nested schemas are not supported yet: \"a.b\"");
+        assert_eq!(
+            message(&["a", "b"]),
+            "Nested schemas are not supported yet: \"a.b\""
+        );
     }
 }
 
