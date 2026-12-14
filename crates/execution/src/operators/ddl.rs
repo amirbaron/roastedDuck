@@ -891,25 +891,40 @@ pub fn bind_table_indexes_with_intent(
     })
 }
 
+impl CreateIndexAction {
+    /// Whether the index exists already, which is an error unless the statement says
+    /// `IF NOT EXISTS`. DuckDB checks before it plans the build (`CreatePlan(LogicalCreateIndex
+    /// &)`) and again when the build finishes (`PhysicalCreateIndex::Finalize`).
+    pub fn exists(&self, transaction: &Transaction) -> Result<bool> {
+        let CreateInfoKind::Index(index) = &self.info.kind else {
+            return Err(Error::internal("expected an index"));
+        };
+        if self
+            .catalog
+            .get_entry(transaction, CatalogType::Index, &self.info.schema, &index.name)
+            .is_none()
+        {
+            return Ok(false);
+        }
+        if self.info.on_conflict == OnCreateConflict::IgnoreOnConflict {
+            return Ok(true);
+        }
+        Err(Error::catalog(roastedduck_common::byte_format!(
+            "Index with name \"{}\" already exists!",
+            index.name
+        )))
+    }
+}
+
 impl DdlAction for CreateIndexAction {
     fn execute(&self, transaction: &Transaction) -> Result<()> {
         let CreateInfoKind::Index(index) = &self.info.kind else {
             return Err(Error::internal("expected an index"));
         };
-        let schema = &self.info.schema;
-        if self
-            .catalog
-            .get_entry(transaction, CatalogType::Index, schema, &index.name)
-            .is_some()
-        {
-            if self.info.on_conflict == OnCreateConflict::IgnoreOnConflict {
-                return Ok(());
-            }
-            return Err(Error::catalog(roastedduck_common::byte_format!(
-                "Index with name \"{}\" already exists!",
-                index.name
-            )));
+        if self.exists(transaction)? {
+            return Ok(());
         }
+        let schema = &self.info.schema;
         if self
             .expressions
             .iter()

@@ -1572,21 +1572,25 @@ impl PlanGenerator {
             }
             LogicalKind::CreateIndex(create) => {
                 let create = *create;
-                let catalog = self.context()?.catalog(&create.info.catalog)?;
-                self.ddl(
-                    "CREATE_INDEX",
-                    types,
-                    Arc::new(CreateIndexAction {
-                        settings: self.context()?.client.function_client.settings(),
-                        index_types: self.context()?.client.function_client.object_cache().and_then(
-                            |cache| roastedduck_storage::index::IndexTypeRegistry::from_cache(&cache),
-                        ),
-                        catalog,
-                        info: create.info,
-                        table: create.table,
-                        expressions: create.expressions,
+                let context = self.context()?;
+                let action = CreateIndexAction {
+                    settings: context.client.function_client.settings(),
+                    index_types: context.client.function_client.object_cache().and_then(|cache| {
+                        roastedduck_storage::index::IndexTypeRegistry::from_cache(&cache)
                     }),
-                )?
+                    catalog: context.catalog(&create.info.catalog)?,
+                    info: create.info,
+                    table: create.table,
+                    expressions: create.expressions,
+                };
+                // An index that exists already is not built (`CreatePlan(LogicalCreateIndex
+                // &)`): with IF NOT EXISTS, the statement returns its dummy scan's row,
+                // whose count DuckDB leaves as allocated (0).
+                if action.exists(&context.transaction)? {
+                    Arc::new(PhysicalDummyScan::with_row(types, vec![Value::bigint(0)]))
+                } else {
+                    self.ddl("CREATE_INDEX", types, Arc::new(action))?
+                }
             }
             LogicalKind::Alter(alter)
                 if alter.info.is_some() && self.context()?.catalog(&alter.catalog)?.backend().is_some() =>
