@@ -301,7 +301,9 @@ impl ClientContext {
                 .is_some_and(|found| found.schema(&self.transaction, schema).is_some())
             {
                 return Err(Error::binder(roastedduck_common::byte_format!(
-                    "Ambiguous reference to catalog or schema \"{schema}\" - use a fully qualified path like \"{catalog_name}.{schema}\""
+                    "Ambiguous reference to catalog or schema \"{schema}\" - use a fully qualified path like '{}.{}'",
+                    roastedduck_types::identifier::sql_identifier_bytes(&catalog_name),
+                    roastedduck_types::identifier::sql_identifier_bytes(schema)
                 )));
             }
         }

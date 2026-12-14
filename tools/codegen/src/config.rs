@@ -1633,8 +1633,11 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "DropInfo",
-        // The entry keeps its 1.5.6 `catalog`/`schema`/`name` members: nested schema paths in
-        // DDL come with nested-schema catalogs (M3).
+        // The entry keeps its 1.5.6 `catalog`/`schema`/`name` members, which name every
+        // entry of a flat catalog. A path deeper than `catalog.schema.name` (a `DROP SCHEMA`
+        // of a nested schema) is kept whole in `qualified_name`, which is empty otherwise
+        // and written only then (2.0.1's `serialize_condition`); nested-schema catalogs
+        // come later (M3).
         fields: &[
             rename("type", "catalog_type"),
             name_field("catalog", "self.catalog"),
@@ -1642,15 +1645,17 @@ pub const CLASSES: &[ClassConfig] = &[
             name_field("name", "self.name"),
             FieldConfig {
                 member: "qualified_name",
-                local: true,
                 serialize_with: Some(
-                    "crate::QualifiedName::from_parts(self.catalog.clone(), self.schema.clone(), self.name.clone())",
+                    "self.qualified_name.clone().or_parts(self.catalog.clone(), self.schema.clone(), self.name.clone())",
                 ),
-                serialize_condition: Some("false"),
+                serialize_condition: Some("self.qualified_name.path.len() > 3"),
                 ..FieldConfig::DEFAULT
             },
         ],
-        finalize: Some("let (catalog, schema, name) = qualified_name.into_parts_or(catalog, schema, name);"),
+        finalize: Some(
+            "let (catalog, schema, name) = qualified_name.clone().into_parts_or(catalog, schema, name); \
+             let qualified_name = if qualified_name.path.len() > 3 { qualified_name } else { QualifiedName::default() };",
+        ),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {

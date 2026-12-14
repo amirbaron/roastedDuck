@@ -1078,6 +1078,7 @@ impl Replayer {
             cascade: false,
             allow_drop_internal: false,
             extra_drop_info: None,
+            qualified_name: roastedduck_ast::QualifiedName::default(),
         };
         let referenced_dependencies = roastedduck_execution::operators::dropped_table_references(
             &connection.client_context(Arc::clone(transaction)),

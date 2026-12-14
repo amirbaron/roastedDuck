@@ -158,6 +158,7 @@ impl PegTransformer {
             extra_drop_info: Some(Box::new(ExtraDropInfo::Trigger(ExtraDropTriggerInfo {
                 base_table: Some(Box::new(base_table)),
             }))),
+            qualified_name: roastedduck_ast::QualifiedName::default(),
         })
     }
 

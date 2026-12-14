@@ -257,6 +257,41 @@ fn dotted_drop_schema_names_resolve_like_duckdb() {
         ),
         vec![vec!["memory", "zz"]]
     );
+    // Deeper paths name nested schemas: the first one that does not exist is the error
+    // (re-review 2, R7), and `IF EXISTS` drops nothing.
+    for (sql, message) in [
+        (
+            "DROP SCHEMA a.b.c.d",
+            "Catalog Error: Schema with name a does not exist!",
+        ),
+        (
+            "DROP SCHEMA main.b.c.d",
+            "Catalog Error: Schema with name b does not exist!",
+        ),
+        (
+            "DROP SCHEMA memory.main.c.d",
+            "Catalog Error: Schema with name c does not exist!",
+        ),
+        (
+            "DROP SCHEMA db2.b.c.d.e",
+            "Catalog Error: Schema with name b does not exist!",
+        ),
+    ] {
+        assert_eq!(error(&mut con, sql), message, "{sql}");
+    }
+    con.query("DROP SCHEMA IF EXISTS a.b.c.d").unwrap();
+    // `temp` and `system` are databases, but a lone qualifier that is also a schema of the
+    // default database is ambiguous (`BindSchemaOrCatalog`).
+    con.query("CREATE SCHEMA temp").unwrap();
+    assert_eq!(
+        error(&mut con, "DROP SCHEMA temp.x"),
+        r#"Binder Error: Ambiguous reference to catalog or schema "temp" - use a fully qualified path like 'memory."temp"'"#
+    );
+    con.query("CREATE SCHEMA db2").unwrap();
+    assert_eq!(
+        error(&mut con, "DROP SCHEMA db2.s"),
+        r#"Binder Error: Ambiguous reference to catalog or schema "db2" - use a fully qualified path like 'memory.db2'"#
+    );
 }
 
 /// `DROP SCHEMA` without CASCADE lists the entries that block it, as DuckDB 2.0.1's

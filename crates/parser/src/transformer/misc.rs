@@ -175,6 +175,7 @@ impl<'a> Transformer<'a> {
             cascade: false,
             allow_drop_internal: false,
             extra_drop_info: None,
+            qualified_name: roastedduck_ast::QualifiedName::default(),
         })))
     }
 

@@ -15,6 +15,7 @@ fn drop_info(catalog_type: CatalogType) -> DropInfo {
         cascade: false,
         allow_drop_internal: false,
         extra_drop_info: None,
+        qualified_name: roastedduck_ast::QualifiedName::default(),
     }
 }
 
@@ -102,22 +103,32 @@ impl PegTransformer {
         Ok(info)
     }
 
-    /// `TransformDropSchema`: `SCHEMA [IF EXISTS] [catalog.][parent.]schema`. The whole
-    /// dotted path is kept (`a`, `a.b` in `catalog` and `name`, `a.b.c` in all three): the
-    /// binder resolves its leading part into a catalog or a parent schema
-    /// (`Binder::Bind(DropStatement &)` with `ResolveCatalog`).
+    /// `TransformDropSchema`: `SCHEMA [IF EXISTS] [catalog.][parents.]schema`. The whole
+    /// dotted path is kept (`a`, `a.b` in `catalog` and `name`, `a.b.c` in all three, a
+    /// deeper one in `qualified_name` as well): the binder resolves its leading part into a
+    /// catalog or a parent schema (`Binder::Bind(DropStatement &)` with `ResolveCatalog`).
     pub(super) fn transform_drop_schema(&mut self, parse_result: &ParseResult) -> Result<DropInfo> {
         let list = parse_result.list()?;
         let if_exists = list.has(1)?;
-        let schema: QualifiedName = self.transform(single_entry(list.child(2)?)?)?;
+        let path = self.qualified_name_path(single_entry(list.child(2)?)?)?;
         let mut info = drop_info(CatalogType::SchemaEntry);
-        if schema.catalog.is_empty() {
-            info.catalog = schema.schema;
+        if path.len() > 3 {
+            info.qualified_name = roastedduck_ast::QualifiedName {
+                path: path.iter().map(|part| part.as_str().into()).collect(),
+            };
+            info.catalog = path[0].as_str().into();
+            info.schema = path[path.len() - 2].as_str().into();
+            info.name = path[path.len() - 1].as_str().into();
         } else {
-            info.catalog = schema.catalog;
-            info.schema = schema.schema;
+            let schema = QualifiedName::from_path(path)?;
+            if schema.catalog.is_empty() {
+                info.catalog = schema.schema;
+            } else {
+                info.catalog = schema.catalog;
+                info.schema = schema.schema;
+            }
+            info.name = schema.name;
         }
-        info.name = schema.name;
         info.if_not_found = on_entry_not_found(if_exists);
         Ok(info)
     }
