@@ -2829,8 +2829,8 @@ pub struct Connection {
     /// The id of the last query made active.
     next_query_id: u64,
     /// The stack the statement being started needs, the most any of its steps measured
-    /// ([`Connection::on_statement_stack`], [`Connection::on_plan_stack`]); its executor's
-    /// tasks run with that much, on whichever thread runs them.
+    /// ([`Connection::on_stack`]); its executor keeps it for every later step of the plan,
+    /// on whichever thread runs it.
     statement_stack: usize,
     /// The interrupt flag and progress other threads may use (DuckDB's
     /// `ClientContext::interrupted` and `query_progress`).
@@ -4166,8 +4166,8 @@ impl Connection {
     /// completion or, in [`RunMode::Pending`], is left to the caller to execute.
     ///
     /// Binding, planning, optimizing, executing and dropping a statement recurse along its
-    /// tree: a statement deeper than the caller's stack holds runs to completion on a stack
-    /// of its own ([`Connection::on_statement_stack`]).
+    /// tree: a statement deeper than the caller's stack holds runs on a segment of the
+    /// caller's stack that holds it ([`Connection::on_statement_stack`]).
     pub(crate) fn start_statement(&mut self, statement: SqlStatement, mode: RunMode) -> Result<StatementRun> {
         let mut depth = statement.depth;
         // `EXECUTE` binds the prepared statement again.
@@ -4181,41 +4181,26 @@ impl Connection {
         })
     }
 
-    /// Runs `start`, which binds and runs a statement as deep as `depth`, on the caller's
-    /// thread if its stack holds the statement ([`roastedduck_ast::StatementDepth::stack_size`]),
-    /// else on a thread with a stack that does, in the running query's scope. There the
-    /// statement runs to completion: a plan the caller would execute later
-    /// ([`RunMode::Pending`]) would recurse on the caller's stack again.
-    pub(crate) fn on_statement_stack<T: Send>(
+    /// Runs `start`, which binds and runs a statement as deep as `depth`, where the caller's
+    /// stack continues if it holds the statement
+    /// ([`roastedduck_ast::StatementDepth::stack_size`]), else on a segment of the caller's
+    /// stack that does ([`Connection::on_stack`]).
+    pub(crate) fn on_statement_stack<T>(
         &mut self,
         depth: roastedduck_ast::StatementDepth,
         mode: RunMode,
-        start: impl FnOnce(&mut Self, RunMode) -> Result<T> + Send,
+        start: impl FnOnce(&mut Self, RunMode) -> Result<T>,
     ) -> Result<T> {
-        let needed = depth.stack_size();
-        let previous = self.statement_stack;
-        self.statement_stack = previous.max(needed);
-        let result = if roastedduck_common::stack::fits(needed) {
-            start(self, mode)
-        } else {
-            let mode = RunMode::Materialize(mode.memory_type());
-            roastedduck_common::stack::with_stack(needed, "roastedduck-statement", || {
-                let _scope = self.query_scope();
-                start(self, mode)
-            })
-        };
-        self.statement_stack = previous;
-        result
+        self.on_stack(depth.stack_size(), |connection| start(connection, mode))
     }
 
     /// Runs `rest`, the work after binding a statement into `plan` (optimizing it, planning
-    /// it physically, executing and dropping it), where the stack continues if it holds what
+    /// it physically, starting its executor), where the stack continues if it holds what
     /// the plan's measure asks for ([`roastedduck_planner::PlanDepth::stack_size`]), else on a
-    /// segment of this thread's stack that does. Binding expands views, macros, CTEs and
-    /// subqueries that the parser's measure ([`Connection::on_statement_stack`]) cannot see,
-    /// and grows the stack itself where it recurses; the plan it produced is measured here.
-    /// A statement that continues on a segment runs to completion there, materialized: a
-    /// pending plan the caller executed later would recurse on the caller's stack again.
+    /// segment of this thread's stack that does ([`Connection::on_stack`]). Binding expands
+    /// views, macros, CTEs and subqueries that the parser's measure
+    /// ([`Connection::on_statement_stack`]) cannot see, and grows the stack itself where it
+    /// recurses; the plan it produced is measured here.
     pub(crate) fn on_plan_stack<T>(
         &mut self,
         mut plan: LogicalOperator,
@@ -4223,14 +4208,22 @@ impl Connection {
         rest: impl FnOnce(&mut Self, LogicalOperator, RunMode) -> Result<T>,
     ) -> Result<T> {
         let needed = roastedduck_planner::PlanDepth::of(&mut plan).stack_size();
+        self.on_stack(needed, |connection| rest(connection, plan, mode))
+    }
+
+    /// Runs `work`, a step of starting a statement that needs `needed` bytes of stack, where
+    /// the stack continues if that much is left, else on a new segment of this thread's
+    /// stack ([`roastedduck_common::stack::grow_to`]): reserved, committed as used, and
+    /// unmapped when the step returns. The statement stays on the caller's thread with its
+    /// thread-local state and runs as it would anywhere: a pending or streaming plan stays
+    /// pending. Its executor keeps the most any step asked for
+    /// ([`Connection::statement_stack`]), and every later step of the plan, on this thread
+    /// or a worker, runs on that much stack again: each task, each chunk a client fetches,
+    /// finishing the plan and dropping it ([`PlanExecution`]).
+    fn on_stack<T>(&mut self, needed: usize, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let previous = self.statement_stack;
         self.statement_stack = previous.max(needed);
-        let result = if roastedduck_common::stack::fits(needed) {
-            rest(self, plan, mode)
-        } else {
-            let mode = RunMode::Materialize(mode.memory_type());
-            roastedduck_common::stack::grow_to(needed, || rest(self, plan, mode))
-        };
+        let result = roastedduck_common::stack::grow_to(needed, || work(self));
         self.statement_stack = previous;
         result
     }
@@ -5612,6 +5605,7 @@ impl Connection {
                     .with_memory(env.buffer_manager.clone()),
             )
         });
+        let stack = self.statement_stack;
         let options = roastedduck_execution::QueryOptions {
             profiler: profiler.clone(),
             preserve_insertion_order,
@@ -5619,7 +5613,7 @@ impl Connection {
             estimates,
             streaming_result: streaming,
             force_external: self.settings.force_external(),
-            stack: self.statement_stack,
+            stack,
         };
         let execution = match QueryExecution::new(root, env, &options) {
             Ok(execution) => execution,
@@ -5630,35 +5624,40 @@ impl Connection {
                 return Err(error);
             }
         };
-        let run =
-            PlanExecution::new(execution, names, types, profiler, streaming).with_context(execution_client);
+        let run = PlanExecution::new(execution, names, types, profiler, streaming, stack)
+            .with_context(execution_client);
         match mode {
             RunMode::Materialize(_) => self.finish_execution(run).map(StatementRun::Done),
             RunMode::Pending { .. } => Ok(StatementRun::Executing(Box::new(run))),
         }
     }
 
-    /// Finish an exhausted streaming executor and flush its actual operator counters.
+    /// Finish an exhausted streaming executor and flush its actual operator counters, on
+    /// the stack the plan needs.
     pub(crate) fn finish_stream(&mut self, run: PlanExecution) -> Result<MaterializedResult> {
-        let (execution, _, _, profiler, _) = run.into_parts();
-        let state = execution.finish();
-        if let Some(profiler) = &profiler {
-            self.profiler.flush(&self.settings.profiler, profiler)?;
-        }
-        drop(state?);
-        Ok(MaterializedResult::default())
+        roastedduck_common::stack::grow_to(run.stack(), || {
+            let (execution, _, _, profiler, _) = run.into_parts();
+            let state = execution.finish();
+            if let Some(profiler) = &profiler {
+                self.profiler.flush(&self.settings.profiler, profiler)?;
+            }
+            drop(state?);
+            Ok(MaterializedResult::default())
+        })
     }
 
     /// Runs the remaining tasks of a plan and collects its result
-    /// (`ClientContext::ExecutePendingQueryInternal`).
+    /// (`ClientContext::ExecutePendingQueryInternal`), on the stack the plan needs.
     pub(crate) fn finish_execution(&mut self, run: PlanExecution) -> Result<MaterializedResult> {
-        let (execution, names, types, profiler, return_type) = run.into_parts();
-        let state = execution.finish();
-        if let Some(profiler) = &profiler {
-            self.profiler.flush(&self.settings.profiler, profiler)?;
-        }
-        let rows = PhysicalResultCollector::take_rows(&state?)?;
-        Ok(MaterializedResult::from_rows(names, types, rows).with_return_type(return_type))
+        roastedduck_common::stack::grow_to(run.stack(), || {
+            let (execution, names, types, profiler, return_type) = run.into_parts();
+            let state = execution.finish();
+            if let Some(profiler) = &profiler {
+                self.profiler.flush(&self.settings.profiler, profiler)?;
+            }
+            let rows = PhysicalResultCollector::take_rows(&state?)?;
+            Ok(MaterializedResult::from_rows(names, types, rows).with_return_type(return_type))
+        })
     }
 }
 

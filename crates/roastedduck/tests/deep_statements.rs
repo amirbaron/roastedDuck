@@ -207,16 +207,53 @@ fn deep_prepared_statements() {
     });
 }
 
+/// A pending, streaming query stays streaming on a small stack, however deep: every step
+/// of its plan (starting it, each fetched chunk, dropping it) runs on a segment of the
+/// caller's stack that holds it (re-review 2, R5: round 3 materialized such results).
 #[test]
 fn deep_pending_queries() {
-    on_small_stack(|connection| {
-        // A pending (streaming) query of a deep statement runs to completion where it starts.
-        let statement = connection.parse_statements(&case(600)).unwrap().remove(0);
+    fn streamed_rows(connection: &mut Connection, sql: &str) -> u64 {
+        let statement = connection.parse_statements(sql).unwrap().remove(0);
         let query = statement.query.clone();
         let pending = connection.pending_query(&query, statement, true).unwrap();
-        let result = connection.execute_pending(&pending).unwrap();
-        drop(result);
-    });
+        let roastedduck::QueryResult::Stream(stream) = connection.execute_pending(&pending).unwrap() else {
+            panic!("{sql}: the result is not streamed");
+        };
+        let mut rows = 0;
+        while let Some(chunk) = connection.fetch(&stream).unwrap() {
+            rows += chunk.len() as u64;
+        }
+        rows
+    }
+    for stack in [SMALL_STACK, 1024 * 1024, DEFAULT_THREAD_STACK] {
+        on_stack(stack, |connection| {
+            let nested = |k: usize| {
+                format!(
+                    "SELECT * FROM {}(SELECT range AS a, range * 2 AS b FROM range(300000)){}",
+                    "(SELECT * FROM ".repeat(k),
+                    ")".repeat(k)
+                )
+            };
+            for k in [0, 10, 40] {
+                assert_eq!(streamed_rows(connection, &nested(k)), 300_000, "{k}");
+            }
+            let deep_case = format!(
+                "SELECT {}range{} FROM range(300000)",
+                "CASE WHEN true THEN ".repeat(600),
+                " END".repeat(600)
+            );
+            assert_eq!(streamed_rows(connection, &deep_case), 300_000);
+            // A stream closed before its end drops the plan on its stack too.
+            let statement = connection.parse_statements(&nested(40)).unwrap().remove(0);
+            let query = statement.query.clone();
+            let pending = connection.pending_query(&query, statement, true).unwrap();
+            let roastedduck::QueryResult::Stream(stream) = connection.execute_pending(&pending).unwrap() else {
+                panic!("not streamed");
+            };
+            assert!(connection.fetch(&stream).unwrap().is_some());
+            connection.close_query(stream.id());
+        });
+    }
 }
 
 const DEFAULT_THREAD_STACK: usize = 2 * 1024 * 1024;

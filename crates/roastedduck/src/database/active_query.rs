@@ -89,9 +89,17 @@ impl StatementRun {
 
 /// A physical plan being executed for a statement (DuckDB's `ActiveQueryContext::executor`
 /// with the prepared statement's names and types).
+///
+/// Running the plan's tasks, filling and reading a streaming result and dropping the plan
+/// recurse along it, so each of them runs on the stack the statement measured (`stack`):
+/// where the caller's stack continues if that much is left, else on a new segment of it.
+/// A client thread with a small stack thus keeps a streaming result streaming, whatever
+/// the statement's depth.
 #[derive(Debug)]
 pub(crate) struct PlanExecution {
-    execution: QueryExecution,
+    /// Always set until [`PlanExecution::into_parts`] takes it; else dropped on the plan's
+    /// stack.
+    execution: Option<QueryExecution>,
     names: Vec<roastedduck_common::ByteString>,
     types: Vec<LogicalType>,
     return_type: StatementReturnType,
@@ -110,6 +118,17 @@ pub(crate) struct PlanExecution {
     /// initialize a pending plan before the running query installs its own context, so
     /// the plan keeps this one valid for as long as it executes.
     context: Option<Arc<roastedduck_planner::ClientContext>>,
+    /// The stack every step of the plan needs ([`Connection::on_stack`]).
+    stack: usize,
+}
+
+impl Drop for PlanExecution {
+    /// Dropping the executor drops the physical plan, recursively.
+    fn drop(&mut self) {
+        if let Some(execution) = self.execution.take() {
+            roastedduck_common::stack::grow_to(self.stack, move || drop(execution));
+        }
+    }
 }
 
 /// What a step of filling a streaming result's buffer reports (DuckDB's
@@ -129,9 +148,10 @@ impl PlanExecution {
         types: Vec<LogicalType>,
         profiler: Option<Arc<QueryProfiler>>,
         streaming: bool,
+        stack: usize,
     ) -> Self {
         Self {
-            execution,
+            execution: Some(execution),
             names,
             types,
             return_type: StatementReturnType::QueryResult,
@@ -140,7 +160,25 @@ impl PlanExecution {
             buffered: None,
             finished: false,
             context: None,
+            stack,
         }
+    }
+
+    /// The stack every step of the plan needs.
+    pub(crate) fn stack(&self) -> usize {
+        self.stack
+    }
+
+    fn execution(&self) -> &QueryExecution {
+        self.execution
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("the executor is only taken by into_parts"))
+    }
+
+    fn execution_mut(&mut self) -> &mut QueryExecution {
+        self.execution
+            .as_mut()
+            .unwrap_or_else(|| unreachable!("the executor is only taken by into_parts"))
     }
 
     /// Keeps the context the plan was created in valid while it executes.
@@ -150,8 +188,9 @@ impl PlanExecution {
     }
 
     /// The executor, names, types, profiler and return type, to finish a materialized run.
+    /// The caller runs on the plan's stack.
     pub(crate) fn into_parts(
-        self,
+        mut self,
     ) -> (
         QueryExecution,
         Vec<roastedduck_common::ByteString>,
@@ -159,21 +198,30 @@ impl PlanExecution {
         Option<Arc<QueryProfiler>>,
         StatementReturnType,
     ) {
+        let execution = self
+            .execution
+            .take()
+            .unwrap_or_else(|| unreachable!("the executor is only taken once"));
         (
-            self.execution,
-            self.names,
-            self.types,
-            self.profiler,
+            execution,
+            std::mem::take(&mut self.names),
+            std::mem::take(&mut self.types),
+            self.profiler.take(),
             self.return_type,
         )
     }
 
-    /// Works on the query's tasks for a step (`Executor::ExecuteTask`).
+    /// Works on the query's tasks for a step (`Executor::ExecuteTask`), on the plan's
+    /// stack.
     fn execute_step(&mut self) -> Result<ExecutionStep> {
+        roastedduck_common::stack::grow_to(self.stack, || self.execute_step_here())
+    }
+
+    fn execute_step_here(&mut self) -> Result<ExecutionStep> {
         if self.finished {
             return Ok(ExecutionStep::Finished);
         }
-        let step = self.execution.execute_task()?;
+        let step = self.execution_mut().execute_task()?;
         if step == ExecutionStep::Finished {
             self.finished = true;
         }
@@ -185,21 +233,23 @@ impl PlanExecution {
     /// buffer is full and its sink blocked. An error in the first rows thus fails the
     /// query before the caller reads any of them.
     fn execute_until_ready(&mut self) -> Result<()> {
-        loop {
-            match self.execute_step()? {
-                ExecutionStep::Finished | ExecutionStep::ResultReady => return Ok(()),
-                ExecutionStep::NotReady => {}
-                ExecutionStep::NoTasksAvailable => self.execution.wait_for_task(),
-                ExecutionStep::Blocked => self.execution.wait_for_blocked_task(),
+        roastedduck_common::stack::grow_to(self.stack, || {
+            loop {
+                match self.execute_step_here()? {
+                    ExecutionStep::Finished | ExecutionStep::ResultReady => return Ok(()),
+                    ExecutionStep::NotReady => {}
+                    ExecutionStep::NoTasksAvailable => self.execution().wait_for_task(),
+                    ExecutionStep::Blocked => self.execution().wait_for_blocked_task(),
+                }
             }
-        }
+        })
     }
 
     /// The streaming collector's buffer, once the collector's pipeline was initialized.
     fn buffered_data(&mut self) -> Result<Option<Arc<BufferedData>>> {
         if self.buffered.is_none() {
             self.buffered = self
-                .execution
+                .execution()
                 .with_root_sink_state(PhysicalResultCollector::buffered_data)
                 .transpose()?
                 .flatten();
@@ -225,7 +275,7 @@ impl PlanExecution {
             }
             buffered.unblock_sinks();
         }
-        let step = self.execute_step()?;
+        let step = self.execute_step_here()?;
         let buffered = match buffered {
             Some(buffered) => Some(buffered),
             None => self.buffered_data()?,
@@ -241,7 +291,7 @@ impl PlanExecution {
             ExecutionStep::NoTasksAvailable => {
                 // DuckDB polls again; waiting for a task, a blocked task or a chunk does
                 // not burn the thread.
-                self.execution.wait_for_task();
+                self.execution().wait_for_task();
                 StreamExecutionResult::ChunkNotReady
             }
             ExecutionStep::NotReady => StreamExecutionResult::ChunkNotReady,
@@ -251,21 +301,23 @@ impl PlanExecution {
 
     /// Runs the query until the buffer has a chunk for the client or the query finished
     /// (`BufferedData::ReplenishBuffer`), then takes the chunk (`Scan`); `None` once the
-    /// query finished and every chunk was handed out.
+    /// query finished and every chunk was handed out. Runs on the plan's stack.
     fn next_chunk(&mut self, interrupted: bool) -> Result<Option<DataChunk>> {
-        loop {
-            match self.execute_task_internal(interrupted)? {
-                StreamExecutionResult::ChunkReady | StreamExecutionResult::ExecutionFinished => break,
-                StreamExecutionResult::ChunkNotReady => {}
-                StreamExecutionResult::Blocked => {
-                    if let Some(buffered) = &self.buffered {
-                        buffered.unblock_sinks();
+        roastedduck_common::stack::grow_to(self.stack, || {
+            loop {
+                match self.execute_task_internal(interrupted)? {
+                    StreamExecutionResult::ChunkReady | StreamExecutionResult::ExecutionFinished => break,
+                    StreamExecutionResult::ChunkNotReady => {}
+                    StreamExecutionResult::Blocked => {
+                        if let Some(buffered) = &self.buffered {
+                            buffered.unblock_sinks();
+                        }
+                        self.execution().wait_for_blocked_task();
                     }
-                    self.execution.wait_for_blocked_task();
                 }
             }
-        }
-        Ok(self.buffered.as_ref().and_then(|buffered| buffered.scan()))
+            Ok(self.buffered.as_ref().and_then(|buffered| buffered.scan()))
+        })
     }
 }
 
@@ -637,7 +689,7 @@ impl Connection {
     pub fn wait_for_task(&mut self, pending: &PendingQuery) -> Result<()> {
         let active = self.active(pending.id).ok_or_else(closed_pending_error)?;
         if let ActiveState::Running(run) = &active.state {
-            run.execution.wait_for_blocked_task();
+            run.execution().wait_for_blocked_task();
         }
         Ok(())
     }
@@ -649,7 +701,7 @@ impl Connection {
             .as_ref()
             .is_some_and(|active| match &active.state {
                 ActiveState::Ended(_) => true,
-                ActiveState::Running(run) => run.finished || run.execution.execution_is_finished(),
+                ActiveState::Running(run) => run.finished || run.execution().execution_is_finished(),
             })
     }
 
@@ -782,7 +834,7 @@ impl Connection {
         let ActiveState::Running(run) = &active.state else {
             return;
         };
-        if let Some(progress) = run.execution.progress() {
+        if let Some(progress) = run.execution().progress() {
             active.progress.rows_processed = progress.done as u64;
             active.progress.total_rows_to_process = progress.total as u64;
             // An empty completed pipeline set has0/0 progress, like C++: NaN
