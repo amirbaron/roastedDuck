@@ -147,6 +147,7 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
             let mut logged = info.clone();
             logged.catalog.clone_from(&found.catalog);
             logged.schema.clone_from(&found.schema);
+            bind_alter_types(scope, (&found.catalog, &found.schema), &mut logged)?;
             if let AlterInfoKind::SetColumnComment(comment) = &mut logged.kind {
                 // `SetColumnCommentInfo::TryResolveCatalogEntry`: the logged entry type is
                 // the table or view found; DuckDB cannot replay an unresolved one.
@@ -170,6 +171,39 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
         vec!["Success".into()],
         vec![LogicalType::BOOLEAN],
     ))
+}
+
+/// `BindAlterTypes`: the statement logged to the WAL carries the bound types of a new
+/// column or field and of an `ALTER COLUMN ... TYPE`, which without `USING` casts the column.
+/// The types resolve in the altered table's schema first.
+fn bind_alter_types(
+    scope: &BindScope<'_>,
+    (catalog, schema): (&[u8], &[u8]),
+    info: &mut AlterInfo,
+) -> Result<()> {
+    let AlterInfoKind::AlterTable(alter) = &mut info.kind else {
+        return Ok(());
+    };
+    let bind = |ty: &LogicalType| bind_logical_type_in_schema(&scope.context, ty, catalog, schema);
+    match alter {
+        AlterTableInfo::AddColumn(add) => {
+            add.new_column.logical_type = bind(&add.new_column.logical_type)?;
+        }
+        AlterTableInfo::AddField(add) => {
+            add.new_field.logical_type = bind(&add.new_field.logical_type)?;
+        }
+        AlterTableInfo::AlterColumnType(change) => {
+            change.target_type = bind(&change.target_type)?;
+            if change.expression.is_none() && change.target_type.id() != LogicalTypeId::Unknown {
+                change.expression = Some(Box::new(ParsedExpression::cast(
+                    ParsedExpression::column_ref(change.column_path.clone()),
+                    &change.target_type,
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// The dependencies an `ALTER` of a table makes it store. The changes of its definition
