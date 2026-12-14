@@ -1,0 +1,98 @@
+# name: conformance/regressions/commit_order.test
+# description: A commit flushes the transaction-local rows to their tables before it checks
+#              the catalog changes against other transactions' commits (DuckTransaction::Commit:
+#              LocalStorage::Commit, then UndoBuffer::Commit with VerifyExistenceOfDependency
+#              and CommitDrop), so a failure of the first is the one reported (re-review 2, R6).
+#              When the check fails after the rows reached their tables, they are reverted.
+#              Expectations are C++ DuckDB 2.0.1's; run on both engines by scripts/regressions.sh.
+# group: [regressions]
+
+require skip_reload
+
+statement ok
+ATTACH '__TEST_DIR__/commit_order.db' AS db;
+
+statement ok
+USE db;
+
+statement ok con1
+USE db;
+
+statement ok con2
+USE db;
+
+statement ok
+CREATE TABLE t(i INT);
+
+statement ok
+CREATE TABLE keep(i INT);
+
+# Both fail: the append to the dropped table is reported, not the index's dependency.
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO t VALUES (42);
+
+statement ok con1
+CREATE INDEX idx ON t(i);
+
+statement ok con2
+DROP TABLE t;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Transaction conflict: attempting to insert into table "t" but it has been dropped by a different transaction
+
+# Only the check fails: the rows appended to another table are reverted.
+statement ok
+CREATE TABLE t(i INT);
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO keep SELECT range FROM range(5000);
+
+statement ok con1
+CREATE INDEX idx ON t(i);
+
+statement ok con2
+DROP TABLE t;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "idx" has been deleted
+
+query I
+SELECT count(*) FROM keep;
+----
+0
+
+statement ok
+INSERT INTO keep VALUES (1);
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+USE memory;
+
+statement ok con1
+USE memory;
+
+statement ok con2
+USE memory;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '__TEST_DIR__/commit_order.db' AS db;
+
+query I
+SELECT count(*) FROM db.keep;
+----
+1
