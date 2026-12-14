@@ -287,6 +287,11 @@ pub fn write_val_pretty(out: &mut Vec<u8>, doc: &Doc<'_>, v: ValId) {
 
 /// Appends a mutable value as minified JSON (`yyjson_mut_val_write_opts`).
 pub(crate) fn write_mut(out: &mut Vec<u8>, val: &MutVal) {
+    // One level of the value: on a stack that grows where it runs low.
+    roastedduck_common::stack::grow(|| write_mut_level(out, val));
+}
+
+fn write_mut_level(out: &mut Vec<u8>, val: &MutVal) {
     match val {
         MutVal::Null => out.extend_from_slice(b"null"),
         MutVal::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
@@ -326,6 +331,10 @@ pub fn write_mut_pretty(out: &mut Vec<u8>, val: &MutVal) {
 }
 
 fn write_mut_pretty_at(out: &mut Vec<u8>, val: &MutVal, level: usize, no_indent: bool) {
+    roastedduck_common::stack::grow(|| write_mut_pretty_level(out, val, level, no_indent));
+}
+
+fn write_mut_pretty_level(out: &mut Vec<u8>, val: &MutVal, level: usize, no_indent: bool) {
     let indent = |out: &mut Vec<u8>| {
         if !no_indent {
             write_indent(out, level);

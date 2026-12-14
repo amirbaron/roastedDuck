@@ -706,6 +706,82 @@ fn dependencies_and_foreign_keys_survive_reopening() {
 /// An entry whose dependency another transaction drops (or drops and creates again)
 /// before it commits fails to commit, as DuckDB's `VerifyExistence` makes it, instead of
 /// committing an index without its table, which no engine could load again.
+/// A drop commits only if no other transaction committed an entry depending on the dropped
+/// one since the drop started (`VerifyCommitDrop`), judged in the committed view: a third
+/// transaction's uncommitted drop of the dependent, rolled back later, does not hide it
+/// (re-review 2, R1). Before, the schema, the type and the table were dropped under their
+/// dependents, and the type's file could not be opened by C++ 2.0.1.
+#[test]
+fn drops_do_not_commit_under_dependents_hidden_by_uncommitted_changes() {
+    let path = temp_path("drop_commit_race");
+    let (database, mut con) = open(&path);
+    con.query("CREATE TABLE keep AS SELECT range AS k FROM range(1000)")
+        .unwrap();
+    let mut creator = database.connect().unwrap();
+    let mut dropper = database.connect().unwrap();
+    let mut hider = database.connect().unwrap();
+    for (setup, drop, create, hide, name) in [
+        (
+            "CREATE SCHEMA s",
+            "DROP SCHEMA s",
+            "CREATE TABLE s.t AS SELECT range AS k FROM range(1000)",
+            "DROP TABLE s.t",
+            "s",
+        ),
+        (
+            "CREATE TYPE mood AS ENUM ('a', 'b')",
+            "DROP TYPE mood",
+            "CREATE TABLE t2 (x mood)",
+            "DROP TABLE t2",
+            "mood",
+        ),
+        (
+            "CREATE TABLE tbl (i INTEGER)",
+            "DROP TABLE tbl",
+            "CREATE INDEX idx ON tbl (i)",
+            "DROP INDEX idx",
+            "tbl",
+        ),
+    ] {
+        con.query(setup).unwrap();
+        dropper.query("BEGIN").unwrap();
+        dropper.query(drop).unwrap();
+        creator.query(create).unwrap();
+        hider.query("BEGIN").unwrap();
+        hider.query(hide).unwrap();
+        assert_eq!(
+            dropper.query("COMMIT").map(|_| ()).unwrap_err().to_string(),
+            format!(
+                "TransactionContext Error: Failed to commit: Could not commit DROP of \"{name}\" because a dependency was created after the transaction started"
+            ),
+            "{drop}"
+        );
+        hider.query("ROLLBACK").unwrap();
+    }
+    // Writing the links of an altered table again conflicts with dropping one of them.
+    hider.query("BEGIN").unwrap();
+    hider.query("ALTER TABLE tbl ADD COLUMN j INTEGER").unwrap();
+    assert_eq!(
+        dropper
+            .query("DROP INDEX idx")
+            .map(|_| ())
+            .unwrap_err()
+            .raw_message(),
+        r#"Catalog write-write conflict on alter with "Table\0main\0tbl\0Index\0main\0idx""#
+    );
+    hider.query("COMMIT").unwrap();
+    con.query("CHECKPOINT").unwrap();
+    drop((creator, dropper, hider, con, database));
+    let (_database, mut con) = open(&path);
+    assert_eq!(
+        rows(
+            &mut con,
+            "SELECT (SELECT count(*) FROM s.t), (SELECT count(*) FROM t2), (SELECT string_agg(index_name, ',') FROM duckdb_indexes())"
+        ),
+        [["1000", "0", "idx"]]
+    );
+}
+
 #[test]
 fn entries_whose_dependencies_were_dropped_concurrently_do_not_commit() {
     let path = temp_path("dependency_race");

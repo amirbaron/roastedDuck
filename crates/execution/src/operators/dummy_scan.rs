@@ -10,11 +10,21 @@ use crate::{ExecutionContext, Source, SourceResult};
 #[derive(Debug)]
 pub struct PhysicalDummyScan {
     types: Vec<LogicalType>,
+    /// The values of the row, where a statement returns it; NULLs otherwise.
+    row: Option<Vec<Value>>,
 }
 
 impl PhysicalDummyScan {
     pub fn new(types: Vec<LogicalType>) -> Self {
-        Self { types }
+        Self { types, row: None }
+    }
+
+    /// A dummy scan whose row a statement returns, holding `row` (one value per type).
+    pub fn with_row(types: Vec<LogicalType>, row: Vec<Value>) -> Self {
+        Self {
+            types,
+            row: Some(row),
+        }
     }
 }
 
@@ -54,11 +64,14 @@ impl Source for PhysicalDummyScan {
         (): &mut (),
     ) -> Result<SourceResult> {
         if !emitted.swap(true, Ordering::Relaxed) {
-            // DuckDB's dummy scan emits a single constant NULL row.
+            // DuckDB's dummy scan emits a single row without writing it: NULLs here,
+            // unless the row is returned.
             for column in 0..chunk.column_count() {
-                chunk
-                    .column_mut(column)
-                    .set_value(0, &Value::null(self.types[column].clone()))?;
+                let value = match &self.row {
+                    Some(row) => row[column].clone(),
+                    None => Value::null(self.types[column].clone()),
+                };
+                chunk.column_mut(column).set_value(0, &value)?;
             }
             chunk.set_len(1);
         }

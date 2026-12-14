@@ -31,7 +31,7 @@ impl PegTransformer {
     }
 
     /// Every part of a `QualifiedName`, however deep (`QualifiedName::Path`).
-    fn qualified_name_path(&mut self, parse_result: &ParseResult) -> Result<Vec<String>> {
+    pub(super) fn qualified_name_path(&mut self, parse_result: &ParseResult) -> Result<Vec<String>> {
         let choice = parse_result.list()?.choice(0)?;
         if choice.name == "CatalogReservedSchemaIdentifier" {
             return self.catalog_reserved_schema_identifier_path(choice);

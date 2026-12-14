@@ -30,6 +30,10 @@ pub fn bind_logical_type_from(
     ty: &LogicalType,
     initial_depth: u64,
 ) -> Result<LogicalType> {
+    // A type without names to resolve is not bound again.
+    if !contains_unbound(ty) {
+        return Ok(ty.clone());
+    }
     let max_depth = context.config.max_expression_depth;
     if initial_depth.saturating_add(type_expression_levels(ty)) >= max_depth {
         return Err(Error::binder(format!(
@@ -82,15 +86,15 @@ fn type_expression_levels(ty: &LogicalType) -> u64 {
 }
 
 /// [`bind_logical_type`] looking for user types in `catalog.schema` first (the binder of
-/// `CREATE TABLE` searches the schema of the new table first).
+/// `CREATE TABLE` and `ALTER TABLE` searches the schema of the table first), with the same
+/// depth limit.
 pub fn bind_logical_type_in_schema(
     context: &ClientContext,
     ty: &LogicalType,
     catalog: impl AsRef<[u8]>,
     schema: impl AsRef<[u8]>,
 ) -> Result<LogicalType> {
-    let context = context.with_type_search_path(catalog, schema);
-    TypeBinder { context: &context }.bind(ty)
+    bind_logical_type(&context.with_type_search_path(catalog, schema), ty)
 }
 
 /// Whether `ty` contains an UNBOUND type (`TypeVisitor::Contains`).

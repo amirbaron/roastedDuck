@@ -177,8 +177,14 @@ impl ParsedExpression {
 }
 
 impl ParsedExpression {
-    /// DuckDB's `ParsedExpression::ToString`.
+    /// DuckDB's `ParsedExpression::ToString`. Rendering recurses as deep as the tree,
+    /// which is only known while it runs (a stored view's or macro's): it grows the stack
+    /// where it runs low ([`roastedduck_common::stack::grow`]).
     fn write_sql_bytes(&self, f: &mut ByteString) -> fmt::Result {
+        roastedduck_common::stack::grow(|| self.write_sql_bytes_here(f))
+    }
+
+    fn write_sql_bytes_here(&self, f: &mut ByteString) -> fmt::Result {
         let ty = self.expression_type;
         match &self.kind {
             ParsedExpressionKind::Between(between) => write!(
@@ -862,8 +868,12 @@ impl QueryNode {
 }
 
 impl QueryNode {
-    /// DuckDB's `QueryNode::ToString`.
+    /// DuckDB's `QueryNode::ToString`, growing the stack as expressions do.
     fn write_sql_bytes(&self, f: &mut ByteString) -> fmt::Result {
+        roastedduck_common::stack::grow(|| self.write_sql_bytes_here(f))
+    }
+
+    fn write_sql_bytes_here(&self, f: &mut ByteString) -> fmt::Result {
         match &self.kind {
             QueryNodeKind::Select(select) => f.write_bytes(select_to_sql(self, select)),
             QueryNodeKind::SetOperation(setop) => f.write_bytes(setop_to_sql(self, setop)),
@@ -1064,8 +1074,12 @@ impl TableRef {
 }
 
 impl TableRef {
-    /// DuckDB's `TableRef::ToString`.
+    /// DuckDB's `TableRef::ToString`, growing the stack as expressions do.
     fn write_sql_bytes(&self, f: &mut ByteString) -> fmt::Result {
+        roastedduck_common::stack::grow(|| self.write_sql_bytes_here(f))
+    }
+
+    fn write_sql_bytes_here(&self, f: &mut ByteString) -> fmt::Result {
         let text = match &self.kind {
             TableRefKind::BaseTable(base) => base_table_to_sql(self, base),
             TableRefKind::Join(join) => join_to_sql(join),

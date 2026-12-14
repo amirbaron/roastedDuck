@@ -474,6 +474,12 @@ impl TransactionManager {
     /// one before the WAL lock is released, so that a checkpoint starting later includes
     /// it (`last_commit`). If stamping fails, the logged entries are cut off again
     /// (`RevertCommit`). Without a WAL, or with `skip_wal`, nothing is logged.
+    ///
+    /// The transaction-local rows reach their tables first (`LocalStorage::Commit`), then
+    /// the catalog changes are checked against what other transactions committed
+    /// (`VerifyExistenceOfDependency`, `CommitDrop`, which DuckDB runs while it stamps the
+    /// undo buffer), as in `DuckTransaction::Commit`: a failure of the first wins. A failed
+    /// check reverts the appended rows with the rest of the transaction.
     fn log_and_commit(
         &self,
         transaction: &Transaction,
@@ -482,12 +488,11 @@ impl TransactionManager {
         wal: Option<(&Arc<WriteAheadLog>, &mut WalGuard<'_>)>,
         skip_wal: bool,
     ) -> Result<()> {
-        transaction.undo().verify_commit(transaction.start_time)?;
         let Some((wal, guard)) = wal.filter(|_| !skip_wal) else {
             transaction.local_storage.commit(transaction, None)?;
-            transaction
-                .undo()
-                .commit(commit_id, transaction.transaction_id, others_active)?;
+            let undo = transaction.undo();
+            undo.verify_commit(transaction.start_time)?;
+            undo.commit(commit_id, transaction.transaction_id, others_active)?;
             self.last_commit.store(commit_id, Ordering::Release);
             return Ok(());
         };
@@ -501,6 +506,7 @@ impl TransactionManager {
             .commit(transaction, Some(&mut commit_state))?;
         commit_timer.end();
         let undo = transaction.undo();
+        undo.verify_commit(transaction.start_time)?;
         if !undo.is_empty() {
             let initial_size = guard.size();
             let mut wal_timer = start_timer(MetricType::WriteToWalLatency);

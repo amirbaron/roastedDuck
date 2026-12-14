@@ -867,10 +867,25 @@ struct PendingIndex {
 }
 
 impl Replayer {
-    /// Applies one entry; returns whether it was a `WAL_FLUSH` (`ReplayEntry`).
+    /// Reads and applies one entry; returns whether it was a `WAL_FLUSH` (`ReplayEntry`).
+    /// Creating an entry copies the trees it stores and dropping it recurses along them,
+    /// on the stack they take ([`roastedduck_ast::visit::create_info_depth`]); rows of the
+    /// current table are read and appended on the stack its nested columns add
+    /// ([`DataTable::stack_size`]).
     fn replay_entry(&mut self, connection: &mut Connection, d: &mut dyn Deserializer) -> Result<bool> {
-        let entry = parse_entry(d, &self.catalog.name(), Some(&self.storage))?;
-        self.apply(connection, entry)
+        let rows = self.current_table.as_ref().map_or(0, |table| table.stack_size());
+        let catalog = self.catalog.name();
+        let mut entry =
+            roastedduck_common::stack::grow_to(rows, || parse_entry(d, &catalog, Some(&self.storage)))?;
+        let stack = match &mut entry {
+            WalEntry::CreateTable(info)
+            | WalEntry::CreateView(info)
+            | WalEntry::CreateSequence(info)
+            | WalEntry::CreateIndex(info, _)
+            | WalEntry::CreateEntry(info) => roastedduck_ast::visit::create_info_depth(info).stack_size(),
+            _ => rows,
+        };
+        roastedduck_common::stack::grow_to(stack, move || self.apply(connection, entry))
     }
 
     /// Applies a parsed entry; returns whether it was a `WAL_FLUSH`.
@@ -1078,6 +1093,7 @@ impl Replayer {
             cascade: false,
             allow_drop_internal: false,
             extra_drop_info: None,
+            qualified_name: roastedduck_ast::QualifiedName::default(),
         };
         let referenced_dependencies = roastedduck_execution::operators::dropped_table_references(
             &connection.client_context(Arc::clone(transaction)),

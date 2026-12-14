@@ -68,7 +68,10 @@ impl StructureDescription {
         } else {
             self.children.push(StructureNode {
                 key: Some(key.to_owned()),
-                ..StructureNode::default()
+                initialized: false,
+                descriptions: Vec::new(),
+                count: 0,
+                null_count: 0,
             });
             let index = self.children.len() - 1;
             self.key_map.insert(key.to_owned(), index);
@@ -318,13 +321,69 @@ fn eliminate_candidate_formats(
     })
 }
 
-/// `JSONStructure::ExtractStructure`: adds the structure of value `val` to `node`.
+impl Drop for StructureNode {
+    /// A node holds the nodes of the levels below it: they are taken apart level by level,
+    /// without recursing as deep as the document nests.
+    fn drop(&mut self) {
+        let mut pending: Vec<StructureNode> = Vec::new();
+        let take = |node: &mut StructureNode, pending: &mut Vec<StructureNode>| {
+            for description in &mut node.descriptions {
+                pending.append(&mut description.children);
+            }
+        };
+        take(self, &mut pending);
+        while let Some(mut node) = pending.pop() {
+            take(&mut node, &mut pending);
+        }
+    }
+}
+
+/// `JSONCommon::MAX_RECURSION_DEPTH`: schema inference reads values nested less deep.
+const MAX_RECURSION_DEPTH: usize = 128;
+
+/// Adds the structure of value `val` to `node`, for `json_structure`. It recurses once per
+/// level of the document, which only its values tell: each level grows the stack where it
+/// runs low ([`roastedduck_common::stack::grow`]), as do the other walks of a structure
+/// here.
 pub(crate) fn extract_structure(
     doc: &Doc<'_>,
     val: ValId,
     node: &mut StructureNode,
     ignore_errors: bool,
 ) -> Result<()> {
+    extract_structure_at(doc, val, node, ignore_errors, None)
+}
+
+/// `JSONStructure::ExtractStructure` as schema inference runs it (`read_json`): a value
+/// nested [`MAX_RECURSION_DEPTH`] levels deep is an error.
+pub(crate) fn infer_structure(doc: &Doc<'_>, val: ValId, node: &mut StructureNode) -> Result<()> {
+    extract_structure_at(doc, val, node, true, Some(0))
+}
+
+/// One level of [`extract_structure`]; `depth` is the level of `val` when it is limited.
+fn extract_structure_at(
+    doc: &Doc<'_>,
+    val: ValId,
+    node: &mut StructureNode,
+    ignore_errors: bool,
+    depth: Option<usize>,
+) -> Result<()> {
+    roastedduck_common::stack::grow(|| extract_structure_level(doc, val, node, ignore_errors, depth))
+}
+
+fn extract_structure_level(
+    doc: &Doc<'_>,
+    val: ValId,
+    node: &mut StructureNode,
+    ignore_errors: bool,
+    depth: Option<usize>,
+) -> Result<()> {
+    if depth.is_some_and(|depth| depth >= MAX_RECURSION_DEPTH) {
+        return Err(Error::invalid_input(format!(
+            "JSON exceeds maximum recursion depth of {MAX_RECURSION_DEPTH}"
+        )));
+    }
+    let child_depth = depth.map(|depth| depth + 1);
     node.count += 1;
     let value_tag = doc.tag(val);
     if value_tag == tag::NULL {
@@ -335,7 +394,7 @@ pub(crate) fn extract_structure(
             let description = node.get_or_create_description(LogicalTypeId::List);
             let child = description.get_or_create_element();
             for element in doc.arr_iter(val) {
-                extract_structure(doc, element, child, ignore_errors)?;
+                extract_structure_at(doc, element, child, ignore_errors, child_depth)?;
             }
         }
         ValType::Obj => {
@@ -363,7 +422,7 @@ pub(crate) fn extract_structure(
                     ci_keys.insert(lower, key_text.clone());
                 }
                 let child = description.get_or_create_child(&key_text);
-                extract_structure(doc, value, child, ignore_errors)?;
+                extract_structure_at(doc, value, child, ignore_errors, child_depth)?;
             }
         }
         _ => {
@@ -400,6 +459,10 @@ pub(crate) fn type_id_name(ty: LogicalTypeId) -> &'static str {
 
 /// `ConvertStructure`: the structure as a JSON value of type names.
 fn convert_structure(node: &StructureNode) -> MutVal {
+    roastedduck_common::stack::grow(|| convert_structure_level(node))
+}
+
+fn convert_structure_level(node: &StructureNode) -> MutVal {
     let [description] = node.descriptions.as_slice() else {
         if node.descriptions.is_empty() {
             return MutVal::Str(b"NULL".to_vec());
@@ -487,6 +550,10 @@ fn merge_node_val(merged: &mut StructureNode, child: &StructureDescription, node
 
 /// `JSONStructure::MergeNodes`.
 pub(crate) fn merge_nodes(merged: &mut StructureNode, node: &StructureNode) {
+    roastedduck_common::stack::grow(|| merge_nodes_level(merged, node));
+}
+
+fn merge_nodes_level(merged: &mut StructureNode, node: &StructureNode) {
     merged.count += node.count;
     merged.null_count += node.null_count;
     for child_desc in &node.descriptions {
@@ -722,6 +789,15 @@ pub(crate) fn candidate_logical_type(ty: LogicalTypeId) -> LogicalType {
 
 /// `JSONStructure::StructureToType`.
 pub(crate) fn structure_to_type(
+    node: &StructureNode,
+    options: InferenceOptions,
+    depth: u64,
+    null_type: &LogicalType,
+) -> LogicalType {
+    roastedduck_common::stack::grow(|| structure_to_type_level(node, options, depth, null_type))
+}
+
+fn structure_to_type_level(
     node: &StructureNode,
     options: InferenceOptions,
     depth: u64,

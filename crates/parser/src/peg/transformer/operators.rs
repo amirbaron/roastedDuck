@@ -363,8 +363,15 @@ impl PegTransformer {
         Ok(expr)
     }
 
-    /// The number of `NOT`s of a `NotExpression <- NotKeyword+`.
-    fn not_count(parse_result: &ParseResult) -> Result<usize> {
+    /// `TransformNotExpression`: the number of `NOT`s of a `NotExpression <- NotKeyword+`.
+    /// DuckDB transforms the keywords before the operand, and while it does, each counts
+    /// as a level of the expression (a chain link): a chain of them under enclosing
+    /// expressions (a lambda's body in a function's argument) is the transformer's depth
+    /// error.
+    fn transform_not_expression(&mut self, parse_result: &ParseResult) -> Result<usize> {
+        let weight = self.expression_depth_weight(parse_result);
+        self.enter_expression(weight)?;
+        self.expression_depth -= weight;
         Ok(parse_result.list()?.repeat(0)?.len())
     }
 
@@ -374,9 +381,13 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<ParsedExpression> {
         let list = parse_result.list()?;
+        let count = match list.optional(0)? {
+            Some(not) => Some(self.transform_not_expression(not)?),
+            None => None,
+        };
         let expr: ParsedExpression = self.transform_child(list, 1)?;
-        match list.optional(0)? {
-            Some(not) => self.apply_not_keywords(Self::not_count(not)?, expr),
+        match count {
+            Some(count) => self.apply_not_keywords(count, expr),
             None => Ok(expr),
         }
     }
@@ -387,7 +398,7 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<ParsedExpression> {
         let list = parse_result.list()?;
-        let count = Self::not_count(list.child(0)?)?;
+        let count = self.transform_not_expression(list.child(0)?)?;
         let expr: ParsedExpression = self.transform_child(list, 1)?;
         self.apply_not_keywords(count, expr)
     }

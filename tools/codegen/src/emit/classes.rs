@@ -44,7 +44,17 @@ impl<'m> Emitter<'m> {
     }
 
     pub(super) fn derives(&self, class: &Class) -> String {
-        let mut derives = vec!["Clone", "Debug"];
+        self.derives_with_clone(class, !class.config.hand_written_clone)
+    }
+
+    /// The derives of a class's type, or of the enum of its subclasses (which always
+    /// derives `Clone`).
+    fn derives_with_clone(&self, class: &Class, clone: bool) -> String {
+        let mut derives = if clone {
+            vec!["Clone", "Debug"]
+        } else {
+            vec!["Debug"]
+        };
         for derive in self.derives.iter().chain(class.config.derives) {
             if !derives.contains(derive) {
                 derives.push(derive);
@@ -180,7 +190,7 @@ impl<'m> Emitter<'m> {
         let disc_ty = self.named(&disc_enum)?;
         let method = class.discriminant_method().ok_or("not a hierarchy root")?;
         let _ = writeln!(self.body, "{doc}");
-        let derives = self.derives(class);
+        let derives = self.derives_with_clone(class, true);
         let _ = writeln!(self.body, "{derives}");
         let _ = writeln!(self.body, "pub enum {enum_name} {{");
         let mut arms = Vec::new();

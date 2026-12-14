@@ -92,9 +92,42 @@ impl PlanDepth {
                 depth.expressions = depth.expressions.max(levels);
                 depth.types = depth.types.max(types);
             });
+            for expression in side_expressions(op) {
+                let (levels, types) = expression_depth(expression);
+                depth.expressions = depth.expressions.max(levels);
+                depth.types = depth.types.max(types);
+            }
             pending.extend(op.children.iter_mut().map(|child| (child, level + 1)));
         }
         depth
+    }
+
+    /// Measures `expressions` evaluated outside a plan (an index's keys), as a plan of one
+    /// operator.
+    pub fn of_expressions(expressions: &[crate::expression::Expression]) -> Self {
+        let mut depth = Self {
+            operators: 1,
+            ..Self::default()
+        };
+        for expression in expressions {
+            let (levels, types) = expression_depth(expression);
+            depth.expressions = depth.expressions.max(levels);
+            depth.types = depth.types.max(types);
+        }
+        depth
+    }
+
+    /// The stack that working on values of `types` outside a plan (casting a result for a
+    /// client, copying it, dropping it) takes beyond flat values: a level of the most nested
+    /// type each, as in a plan.
+    pub fn nested_types_stack<'a>(types: impl IntoIterator<Item = &'a LogicalType>) -> usize {
+        types
+            .into_iter()
+            .map(type_depth)
+            .max()
+            .unwrap_or(0)
+            .saturating_mul(STACK_PER_TYPE_LEVEL)
+            .saturating_mul(DEBUG_STACK_FACTOR)
     }
 
     /// The stack that optimizing, planning physically, executing and dropping the plan take
@@ -114,16 +147,80 @@ impl PlanDepth {
 
 /// The levels of `expression` and of the most nested type among its nodes, walked without
 /// recursion. Every statement is measured, so leaves and flat types take no allocation.
+/// The body of a lambda function (`list_transform(l, x -> ...)`) counts as a level below
+/// its call: it is not a child, but it is copied, executed and dropped with the call.
 fn expression_depth(expression: &crate::expression::Expression) -> (usize, usize) {
-    let children = expression.children();
+    let children = nested(expression);
     let (mut deepest, mut types) = (1, type_depth(&expression.return_type));
     let mut pending: Vec<_> = children.into_iter().map(|child| (child, 2)).collect();
     while let Some((expression, level)) = pending.pop() {
         deepest = deepest.max(level);
         types = types.max(type_depth(&expression.return_type));
-        pending.extend(expression.children().into_iter().map(|child| (child, level + 1)));
+        pending.extend(nested(expression).into_iter().map(|child| (child, level + 1)));
     }
     (deepest, types)
+}
+
+/// The expressions one level below `expression`: its children and a lambda's body.
+fn nested(expression: &crate::expression::Expression) -> Vec<&crate::expression::Expression> {
+    let mut children = expression.children();
+    match &expression.kind {
+        crate::expression::ExpressionKind::Function(function) => {
+            children.extend(function.lambda.as_deref());
+        }
+        crate::expression::ExpressionKind::Lambda(lambda) => {
+            children.push(&lambda.lambda_expr);
+            children.extend(&lambda.captures);
+        }
+        _ => {}
+    }
+    children
+}
+
+/// The expressions an operator evaluates besides its own (`expressions`): the defaults,
+/// CHECKs and generated columns of the table an INSERT, UPDATE, DELETE or MERGE writes,
+/// which the table stores at any depth, and the conditions and values of MERGE actions.
+fn side_expressions(op: &LogicalOperator) -> Vec<&crate::expression::Expression> {
+    use crate::operator::{BoundConstraint, LogicalKind};
+    fn constraints(constraints: &[BoundConstraint]) -> Vec<&crate::expression::Expression> {
+        constraints
+            .iter()
+            .filter_map(|constraint| match constraint {
+                BoundConstraint::Check { expression, .. } | BoundConstraint::Generated { expression, .. } => {
+                    Some(expression)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    match &op.kind {
+        LogicalKind::Insert(insert) => {
+            let mut expressions: Vec<_> = insert.bound_defaults.iter().collect();
+            expressions.extend(constraints(&insert.bound_constraints));
+            expressions
+        }
+        LogicalKind::Update(update) => {
+            let mut expressions: Vec<_> = update.bound_defaults.iter().collect();
+            expressions.extend(constraints(&update.bound_constraints));
+            expressions
+        }
+        LogicalKind::Delete(delete) => constraints(&delete.bound_constraints),
+        LogicalKind::MergeInto(merge) => {
+            let mut expressions: Vec<_> = merge.bound_defaults.iter().collect();
+            expressions.extend(constraints(&merge.bound_constraints));
+            for action in merge.actions.values().flatten() {
+                expressions.extend(action.condition.iter());
+                expressions.extend(action.expressions.iter());
+            }
+            expressions
+        }
+        LogicalKind::CreateIndex(index) => index
+            .expressions
+            .iter()
+            .chain(&index.unbound_expressions)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The levels of `ty` (a LIST of INTEGER has two), walked without recursion.

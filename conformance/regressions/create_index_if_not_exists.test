@@ -1,0 +1,55 @@
+# name: conformance/regressions/create_index_if_not_exists.test
+# description: CREATE INDEX of an index that exists already is not built: the physical planner
+#              checks first (CreatePlan(LogicalCreateIndex &)). Without IF NOT EXISTS it is an
+#              error; with it, the statement returns its dummy scan's row, a count of 0
+#              (re-review 2, nits). Expectations are C++ DuckDB 2.0.1's; run on both engines by
+#              scripts/regressions.sh.
+# group: [regressions]
+
+statement ok
+CREATE TABLE t(i INT);
+
+statement ok
+INSERT INTO t VALUES (1), (2);
+
+statement ok
+CREATE INDEX idx ON t(i);
+
+statement error
+CREATE INDEX idx ON t(i);
+----
+Catalog Error: Index with name "idx" already exists!
+
+query I
+CREATE INDEX IF NOT EXISTS idx ON t(i);
+----
+0
+
+query I
+CREATE UNIQUE INDEX IF NOT EXISTS idx ON t((i + 1));
+----
+0
+
+# The name is looked up in the schema: an index of another table counts.
+statement ok
+CREATE TABLE u(i INT);
+
+statement error
+CREATE INDEX idx ON u(i);
+----
+Catalog Error: Index with name "idx" already exists!
+
+query I
+CREATE INDEX IF NOT EXISTS idx ON u(i);
+----
+0
+
+# A new index is built.
+statement ok
+CREATE INDEX IF NOT EXISTS idx2 ON u(i);
+
+query T
+SELECT index_name FROM duckdb_indexes() ORDER BY ALL;
+----
+idx
+idx2

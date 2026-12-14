@@ -19,6 +19,23 @@ pub enum MutVal {
     Obj(Vec<(Vec<u8>, MutVal)>),
 }
 
+impl Drop for MutVal {
+    /// A container holds the values of the levels below it: they are taken apart level by
+    /// level, without recursing as deep as the value nests.
+    fn drop(&mut self) {
+        let mut pending: Vec<MutVal> = Vec::new();
+        let take = |value: &mut MutVal, pending: &mut Vec<MutVal>| match value {
+            MutVal::Arr(items) => pending.append(items),
+            MutVal::Obj(pairs) => pending.extend(pairs.drain(..).map(|(_, value)| value)),
+            _ => {}
+        };
+        take(self, &mut pending);
+        while let Some(mut value) = pending.pop() {
+            take(&mut value, &mut pending);
+        }
+    }
+}
+
 impl MutVal {
     /// A deep copy of value `v` of `doc` (`yyjson_val_mut_copy`).
     pub fn from_doc(doc: &Doc<'_>, v: ValId) -> Self {

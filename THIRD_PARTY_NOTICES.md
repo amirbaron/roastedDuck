@@ -6,7 +6,7 @@ does not replace those terms or grant rights to third-party trademarks.
 
 | Component | Origin / retained notice |
 | --- | --- |
-| DuckDB algorithms, interfaces, fixtures, Python/Swift helpers | Copyright 2018–2026 Stichting DuckDB Foundation; MIT. [Retained upstream text](python/LICENSE-UPSTREAM). Compatibility target: 1.5.6. |
+| DuckDB algorithms, interfaces, fixtures, Python/Swift helpers | Copyright 2018–2026 Stichting DuckDB Foundation; MIT. [Retained upstream text](python/LICENSE-UPSTREAM). Compatibility target: 2.0.1. |
 | DuckDB Go client | Pinned in `go/upstream.json`; its MIT license is retained in each distributed source copy. |
 | Snowball stemmers and byte runtime | Pinned Snowball algorithms translated to Rust; [BSD-3-Clause notice](crates/snowball/LICENSE). Provenance and regeneration are recorded in [the crate](crates/snowball/README.md). |
 | DuckDB FTS indexing SQL and stopwords | Pinned `duckdb-fts` source; [retained MIT notice](crates/roastedduck/src/fts/LICENSE). |
@@ -28,6 +28,7 @@ does not replace those terms or grant rights to third-party trademarks.
 | Modified rustls-webpki | [ISC-style notice](third_party/rustls-webpki/LICENSE) |
 | Modified ureq-proto | [MIT](third_party/ureq-proto/LICENSE-MIT.txt), [Apache-2.0](third_party/ureq-proto/LICENSE-APACHE.txt) |
 | Native cryptography | OpenSSL, ring, and their bundled license texts are retained with the generated dependency notices. |
+| Stack growth for deep statements | `stacker` 0.1.25 and `psm` 0.1.32 (the Rust compiler's stack-growth crates), MIT OR Apache-2.0, pinned in `Cargo.lock`. psm's build-time helpers `ar_archive_writer` (Apache-2.0 WITH LLVM-exception) and `object` (Apache-2.0 OR MIT) are not linked into the product. Their license texts are retained with the generated dependency notices. |
 | Other Rust dependencies | Versions and source identifiers are pinned in `Cargo.lock`; distributions include generated dependency-license notices. |
 | Documentation theme | Material for MkDocs, MIT; installed by `website/requirements.txt`. |
 

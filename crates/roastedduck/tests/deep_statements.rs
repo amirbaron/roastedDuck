@@ -53,6 +53,29 @@ fn deep_case_expressions() {
     });
 }
 
+/// A column type is bound as a TYPE expression, one binder level per nested type, as in a
+/// cast or `CREATE TYPE`: `CREATE TABLE` and `ALTER TABLE ADD COLUMN` allow 993 levels and
+/// refuse 994, as C++ 2.0.1 does.
+#[test]
+fn deep_column_types() {
+    on_small_stack(|connection| {
+        let structs = |n: usize| format!("{}INT{}", "STRUCT(a ".repeat(n), ")".repeat(n));
+        let lists = |n: usize| format!("INT{}", "[]".repeat(n));
+        for ty in [structs(993), lists(993)] {
+            connection.query(format!("CREATE TABLE t(x {ty})")).unwrap();
+            connection
+                .query(format!("ALTER TABLE t ADD COLUMN y {ty}"))
+                .unwrap();
+            connection.query("DROP TABLE t").unwrap();
+        }
+        connection.query("CREATE TABLE t(i INT)").unwrap();
+        for ty in [structs(994), lists(994)] {
+            assert!(error(connection, &format!("CREATE TABLE u(x {ty})")).contains(DEPTH_ERROR));
+            assert!(error(connection, &format!("ALTER TABLE t ADD COLUMN x {ty}")).contains(DEPTH_ERROR));
+        }
+    });
+}
+
 #[test]
 fn deep_subqueries() {
     on_small_stack(|connection| {
@@ -119,6 +142,54 @@ fn deep_function_calls() {
     });
 }
 
+/// While the NOTs of a chain are transformed, before their operand, each counts as a level
+/// of the transformer's depth (DuckDB's `NotExpression` chain rule): 999 under a function
+/// call and a lambda exceed it, a parser error as in C++ 2.0.1; 998 are the binder's error.
+#[test]
+fn not_chains_in_lambdas() {
+    on_small_stack(|connection| {
+        let filter = |n: usize| {
+            format!(
+                "SELECT list_filter([1, 2], lambda x: {}(x > 1))",
+                "NOT ".repeat(n)
+            )
+        };
+        assert_eq!(value(connection, &filter(980)), "[2]");
+        let binder = error(connection, &filter(998));
+        assert!(
+            binder.starts_with("Binder Error: ") && binder.contains(DEPTH_ERROR),
+            "{binder}"
+        );
+        let parser = error(connection, &filter(999));
+        assert!(
+            parser.starts_with("Parser Error: ") && parser.contains(DEPTH_ERROR),
+            "{parser}"
+        );
+    });
+}
+
+/// A column reference in a select list is bound by the base expression binder, as a level of
+/// its depth (`BaseSelectBinder::BindColumnRef`), and a lambda parameter is bound again as
+/// its reference: the depth errors come where C++ 2.0.1's do.
+#[test]
+fn column_references_are_binder_levels() {
+    on_small_stack(|connection| {
+        let transforms = |n: usize| {
+            format!(
+                "SELECT {}[1]{}",
+                "list_transform(".repeat(n),
+                ", lambda x: x + 1)".repeat(n)
+            )
+        };
+        assert_eq!(value(connection, &transforms(991)), "[992]");
+        assert!(error(connection, &transforms(992)).contains(DEPTH_ERROR));
+        connection.query("CREATE TABLE t AS SELECT true AS b").unwrap();
+        let nots = |n: usize| format!("SELECT {}b FROM t", "NOT ".repeat(n));
+        assert_eq!(value(connection, &nots(993)), "false");
+        assert!(error(connection, &nots(994)).contains(DEPTH_ERROR));
+    });
+}
+
 #[test]
 fn deep_and_long_in_lists() {
     on_small_stack(|connection| {
@@ -174,7 +245,54 @@ fn deep_statements_of_the_legacy_parser() {
             " UNION ALL SELECT 1".repeat(5_000)
         );
         assert_eq!(value(connection, &union), "5001");
+        // Array bounds nest the type in a loop of the transformer; the measure counts them.
+        let lists = format!("SELECT NULL::INT{} IS NULL", "[]".repeat(900));
+        assert_eq!(value(connection, &lists), "true");
         assert!(error(connection, &case(999)).contains(DEPTH_ERROR));
+    });
+}
+
+/// A JSON document nests as deep as its text, which only its values tell: the walks of
+/// `json_structure` and `json_transform` grow the stack at every level, and a structure is
+/// taken apart without recursing. C++ 2.0.1 answers these on 512 KiB.
+#[test]
+fn deep_json_documents() {
+    on_small_stack(|connection| {
+        let array = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        let structure = |n: usize| format!("SELECT length(json_structure('{}')::VARCHAR)", array(n));
+        assert_eq!(value(connection, &structure(900)), "1809");
+        assert_eq!(value(connection, &structure(5_000)), "10009");
+        let object = format!(
+            "SELECT json_structure('{}1{}') IS NOT NULL",
+            "{\"a\":".repeat(5_000),
+            "}".repeat(5_000)
+        );
+        assert_eq!(value(connection, &object), "true");
+        let transform = format!(
+            "SELECT json_transform('{}', '{}\"INTEGER\"{}') IS NOT NULL",
+            array(900),
+            "[".repeat(900),
+            "]".repeat(900)
+        );
+        assert_eq!(value(connection, &transform), "true");
+    });
+}
+
+/// A client casts result values to text outside any plan (the shell renders every column
+/// that way): a nested value is cast on the stack its type takes. C++ 2.0.1's shell renders
+/// a 400-deep struct on 512 KiB.
+#[test]
+fn deep_values_cast_for_clients() {
+    on_small_stack(|connection| {
+        // (Binding a struct literal takes time cubic in its depth, in C++ 2.0.1 too.)
+        let n = 400;
+        let literal = format!("SELECT {}1{} AS s", "{'a': ".repeat(n), "}".repeat(n));
+        let result = connection.query(&literal).unwrap();
+        let vector = roastedduck::Vector::constant(&result.value(0, 0)).unwrap();
+        let text = connection
+            .cast_vector(&vector, &roastedduck::LogicalType::VARCHAR, 1)
+            .unwrap();
+        assert_eq!(text.string_bytes(0).len(), 7 * n + 1);
     });
 }
 
@@ -207,16 +325,54 @@ fn deep_prepared_statements() {
     });
 }
 
+/// A pending, streaming query stays streaming on a small stack, however deep: every step
+/// of its plan (starting it, each fetched chunk, dropping it) runs on a segment of the
+/// caller's stack that holds it (re-review 2, R5: round 3 materialized such results).
 #[test]
 fn deep_pending_queries() {
-    on_small_stack(|connection| {
-        // A pending (streaming) query of a deep statement runs to completion where it starts.
-        let statement = connection.parse_statements(&case(600)).unwrap().remove(0);
+    fn streamed_rows(connection: &mut Connection, sql: &str) -> u64 {
+        let statement = connection.parse_statements(sql).unwrap().remove(0);
         let query = statement.query.clone();
         let pending = connection.pending_query(&query, statement, true).unwrap();
-        let result = connection.execute_pending(&pending).unwrap();
-        drop(result);
-    });
+        let roastedduck::QueryResult::Stream(stream) = connection.execute_pending(&pending).unwrap() else {
+            panic!("{sql}: the result is not streamed");
+        };
+        let mut rows = 0;
+        while let Some(chunk) = connection.fetch(&stream).unwrap() {
+            rows += chunk.len() as u64;
+        }
+        rows
+    }
+    for stack in [SMALL_STACK, 1024 * 1024, DEFAULT_THREAD_STACK] {
+        on_stack(stack, |connection| {
+            let nested = |k: usize| {
+                format!(
+                    "SELECT * FROM {}(SELECT range AS a, range * 2 AS b FROM range(300000)){}",
+                    "(SELECT * FROM ".repeat(k),
+                    ")".repeat(k)
+                )
+            };
+            for k in [0, 10, 40] {
+                assert_eq!(streamed_rows(connection, &nested(k)), 300_000, "{k}");
+            }
+            let deep_case = format!(
+                "SELECT {}range{} FROM range(300000)",
+                "CASE WHEN true THEN ".repeat(600),
+                " END".repeat(600)
+            );
+            assert_eq!(streamed_rows(connection, &deep_case), 300_000);
+            // A stream closed before its end drops the plan on its stack too.
+            let statement = connection.parse_statements(&nested(40)).unwrap().remove(0);
+            let query = statement.query.clone();
+            let pending = connection.pending_query(&query, statement, true).unwrap();
+            let roastedduck::QueryResult::Stream(stream) = connection.execute_pending(&pending).unwrap()
+            else {
+                panic!("not streamed");
+            };
+            assert!(connection.fetch(&stream).unwrap().is_some());
+            connection.close_query(stream.id());
+        });
+    }
 }
 
 const DEFAULT_THREAD_STACK: usize = 2 * 1024 * 1024;
@@ -421,4 +577,166 @@ fn recursive_and_nested_macros() {
         assert_eq!(value(connection, "SELECT m200(1)"), "2");
         assert!(error(connection, "SELECT m248(1)").contains(DEPTH_ERROR));
     });
+}
+
+/// Deep expressions over a table scanned in parallel: the pipeline tasks run on the
+/// scheduler's workers, whose stacks hold what the plan's measure asks for (re-review 2, R2:
+/// workers had 2 MiB stacks, and `sum(r + r + ...)` of 800 terms aborted on the default
+/// 8 MiB main thread where C++ answers). With one thread, the caller runs them.
+#[test]
+fn deep_expressions_run_by_worker_threads() {
+    on_stack(DEFAULT_THREAD_STACK, |connection| {
+        // Two row groups, so two scan tasks.
+        connection
+            .query("CREATE TABLE big AS SELECT range AS r FROM range(130000)")
+            .unwrap();
+        let plus = format!("SELECT sum({}) FROM big", vec!["r"; 800].join(" + "));
+        let case = format!(
+            "SELECT sum({}r{}) FROM big",
+            "CASE WHEN r >= 0 THEN ".repeat(900),
+            " END".repeat(900)
+        );
+        for threads in ["4", "1"] {
+            connection.query(format!("SET threads = {threads}")).unwrap();
+            assert_eq!(value(connection, &plus), "6759948000000", "{threads}");
+            assert_eq!(value(connection, &case), "8449935000", "{threads}");
+        }
+    });
+}
+
+/// A lambda's body is no child of its call, but the plan copies, runs and drops it with
+/// the call: the plan's measure counts it (re-review 2, R4: a scalar macro whose body holds
+/// a 200-level lambda aborted on 512 KiB, where the same body written inline answered).
+#[test]
+fn deep_lambdas_in_macros() {
+    on_small_stack(|connection| {
+        for n in [200, 400] {
+            let body = format!("{}x{}", "(".repeat(n), " + 1)".repeat(n));
+            connection
+                .query(format!(
+                    "CREATE OR REPLACE MACRO lm(l) AS list_transform(l, lambda x: {body})"
+                ))
+                .unwrap();
+            assert_eq!(
+                value(connection, "SELECT lm([1, 2])"),
+                format!("[{}, {}]", n + 1, n + 2)
+            );
+            assert_eq!(
+                value(
+                    connection,
+                    "SELECT lm([r]) FROM range(3) t(r) ORDER BY r DESC LIMIT 1"
+                ),
+                format!("[{}]", n + 2)
+            );
+        }
+    });
+}
+
+/// Deep stored objects (a view of 400 nested subqueries, a 400-deep CASE in a view and in a
+/// macro, a 400-deep CHECK, DEFAULT, generated column and index key, a 900-deep STRUCT
+/// column) are opened (WAL replay, then a checkpoint's load), committed, checkpointed,
+/// listed by `duckdb_views()`/`duckdb_tables()` and exported on a 512 KiB thread, as C++
+/// 2.0.1 does (re-review 2, R3), and so are rows of the STRUCT column: reading and writing
+/// them grows the stack at every object, and copying, rendering and dropping an entry's
+/// trees, and logging, replaying and checkpointing a table's nested values, run on the
+/// stack they take.
+#[test]
+fn deep_stored_objects_on_small_stacks() {
+    let dir = std::env::temp_dir().join(format!("roastedduck-deep-stored-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("deep.db").to_string_lossy().into_owned();
+    let n = 400;
+    let subqueries = format!(
+        "SELECT * FROM {}(SELECT 1 a){}",
+        "(SELECT * FROM ".repeat(n),
+        ") s".repeat(n)
+    );
+    let case = format!("{}1{}", "CASE WHEN true THEN ".repeat(n), " END".repeat(n));
+    let case_x = format!("{}a{}", "CASE WHEN true THEN ".repeat(n), " END".repeat(n));
+    let nested_sum = format!("a{}{}", " + (a".repeat(n), ")".repeat(n));
+    // A column type nests as deep as `max_expression_depth` lets a statement write it.
+    let struct_type = format!("{}INT{}", "STRUCT(a ".repeat(900), ")".repeat(900));
+    let creates = [
+        format!("CREATE VIEW v_subq AS {subqueries}"),
+        format!("CREATE VIEW v_case AS SELECT {case} AS c"),
+        format!("CREATE MACRO m_case(a) AS {case_x}"),
+        format!("CREATE TABLE t_struct(x {struct_type})"),
+        format!("CREATE TABLE t_check(a INT CHECK ({nested_sum} > 0))"),
+        format!(
+            "CREATE TABLE t_default(a INT DEFAULT ({}), b INT)",
+            nested_sum.replace('a', "1")
+        ),
+        format!("CREATE TABLE t_generated(a INT, b AS ({nested_sum}))"),
+        format!("CREATE TABLE t_index(a INT); CREATE INDEX t_index_key ON t_index(({nested_sum}))"),
+    ];
+    // Created on a large stack, left in the WAL.
+    let (open_path, statements) = (path.clone(), creates.clone());
+    on_stack(64 * 1024 * 1024, move |_| {
+        let database = Database::open(&open_path, &roastedduck::Config::default()).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection.query("PRAGMA disable_checkpoint_on_shutdown").unwrap();
+        for statement in statements {
+            connection.query(statement).unwrap();
+        }
+    });
+    let check = |connection: &mut Connection| {
+        assert_eq!(value(connection, "SELECT count(*) FROM v_subq"), "1");
+        assert_eq!(value(connection, "SELECT * FROM v_case"), "1");
+        assert_eq!(value(connection, "SELECT m_case(1)"), "1");
+        connection.query("INSERT INTO t_check VALUES (1)").unwrap();
+        connection.query("INSERT INTO t_default (b) VALUES (1)").unwrap();
+        assert_eq!(value(connection, "SELECT max(a) FROM t_default"), "401");
+        connection
+            .query("INSERT INTO t_generated (a) VALUES (1)")
+            .unwrap();
+        assert_eq!(value(connection, "SELECT max(b) FROM t_generated"), "401");
+        connection.query("INSERT INTO t_index VALUES (1)").unwrap();
+        // The commit logs the nested value.
+        connection.query("INSERT INTO t_struct VALUES (NULL)").unwrap();
+        assert!(
+            value(
+                connection,
+                "SELECT sum(length(sql)) FROM (SELECT sql FROM duckdb_views() WHERE NOT internal \
+                 UNION ALL SELECT sql FROM duckdb_tables())"
+            )
+            .parse::<u64>()
+            .unwrap()
+                > 10_000
+        );
+    };
+    let (open_path, export) = (path.clone(), dir.join("export").to_string_lossy().into_owned());
+    let deep_view = format!("CREATE VIEW v_subq2 AS {subqueries}");
+    on_stack(SMALL_STACK, move |_| {
+        // Replays the WAL.
+        let database = Database::open(&open_path, &roastedduck::Config::default()).unwrap();
+        let mut connection = database.connect().unwrap();
+        check(&mut connection);
+        connection.query(format!("EXPORT DATABASE '{export}'")).unwrap();
+        // Logged by the commit, then written by the checkpoint.
+        connection.query(&deep_view).unwrap();
+        connection.query("CHECKPOINT").unwrap();
+        drop(connection);
+        drop(database);
+        // Loads the checkpoint, then checkpoints the rows the checks committed when it is
+        // closed.
+        let database = Database::open(&open_path, &roastedduck::Config::default()).unwrap();
+        let mut connection = database.connect().unwrap();
+        check(&mut connection);
+        connection.query("DROP VIEW v_subq").unwrap();
+        connection.query("INSERT INTO t_struct VALUES (NULL)").unwrap();
+        drop(connection);
+        drop(database);
+        // Replays the nested rows the last commit logged.
+        let database = Database::open(&open_path, &roastedduck::Config::default()).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection.query("PRAGMA disable_checkpoint_on_shutdown").unwrap();
+        connection.query("INSERT INTO t_struct VALUES (NULL)").unwrap();
+        drop(connection);
+        drop(database);
+        let database = Database::open(&open_path, &roastedduck::Config::default()).unwrap();
+        let mut connection = database.connect().unwrap();
+        assert_eq!(value(&mut connection, "SELECT count(*) FROM t_struct"), "4");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }

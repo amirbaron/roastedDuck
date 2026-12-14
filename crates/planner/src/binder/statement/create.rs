@@ -1366,22 +1366,25 @@ pub fn bind_drop(scope: &mut BindScope<'_>, drop: &mut DropInfo) -> Result<Bound
 /// EXISTS` nothing is dropped (`drop.schema` then holds the first parent, which the drop
 /// takes as nothing to do).
 fn bind_drop_schema(scope: &BindScope<'_>, drop: &mut DropInfo) -> Result<()> {
-    let mut path: Vec<ByteString> = [&drop.catalog, &drop.schema, &drop.name]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .cloned()
-        .collect();
+    // The whole path: a deep one is kept in `qualified_name`, a flat one in its parts.
+    let mut path: Vec<ByteString> = if drop.qualified_name.path.is_empty() {
+        [&drop.catalog, &drop.schema, &drop.name]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .cloned()
+            .collect()
+    } else {
+        std::mem::take(&mut drop.qualified_name.path)
+    };
     let target = path
         .pop()
         .ok_or_else(|| Error::internal("DROP SCHEMA without a name"))?;
-    // `temp` and `system` are databases in DuckDB whether or not they are attached here.
-    let is_system_database = |name: &[u8]| {
-        name.eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG.as_bytes())
-            || name.eq_ignore_ascii_case(b"system")
-    };
+    // `ResolveCatalog`: a lone qualifier is the catalog when it names a database (`temp`
+    // and `system` included) and the schemas it could also name do not exist, which is
+    // ambiguous otherwise (`BindSchemaOrCatalog`); of several, the first is the catalog
+    // when it names a database.
     let leading_is_catalog = match path.first() {
         None => false,
-        Some(first) if is_system_database(first) => true,
         Some(first) if path.len() == 1 => !scope.context.bind_schema_or_catalog(b"", first)?.0.is_empty(),
         Some(first) => scope.context.catalog(first).is_some(),
     };

@@ -1157,6 +1157,7 @@ impl<'a> Transformer<'a> {
             cascade: false,
             allow_drop_internal: false,
             extra_drop_info: None,
+            qualified_name: roastedduck_ast::QualifiedName::default(),
         };
         let Some(Node::List(names)) = stmt.objects.first() else {
             return Err(Error::internal("DROP object is not a name list"));
@@ -1226,6 +1227,7 @@ impl<'a> Transformer<'a> {
                 persist_mode,
                 secret_storage,
             }))),
+            qualified_name: roastedduck_ast::QualifiedName::default(),
         };
         Ok(SqlStatementKind::Drop(Box::new(info)))
     }

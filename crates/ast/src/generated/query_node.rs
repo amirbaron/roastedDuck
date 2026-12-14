@@ -12,7 +12,7 @@ use roastedduck_serde::{
 use std::collections::BTreeSet;
 
 /// DuckDB's `QueryNode`: the members shared by all subclasses, with the subclass in `kind`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct QueryNode {
     /// `modifiers` (property 101).
     pub modifiers: Vec<ResultModifier>,

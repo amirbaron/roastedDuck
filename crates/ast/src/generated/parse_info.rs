@@ -1476,6 +1476,8 @@ pub struct DropInfo {
     pub allow_drop_internal: bool,
     /// `extra_drop_info` (property 207).
     pub extra_drop_info: Option<Box<ExtraDropInfo>>,
+    /// `qualified_name` (property 208).
+    pub qualified_name: QualifiedName,
 }
 
 impl SerializeObject for DropInfo {
@@ -1488,11 +1490,11 @@ impl SerializeObject for DropInfo {
         serializer.write_property_with_default(205, "cascade", &self.cascade)?;
         serializer.write_property_with_default(206, "allow_drop_internal", &self.allow_drop_internal)?;
         serializer.write_property_with_default(207, "extra_drop_info", &self.extra_drop_info)?;
-        if serializer.should_serialize(StorageVersion::V2_0_0) {
+        if serializer.should_serialize(StorageVersion::V2_0_0) || (self.qualified_name.path.len() > 3) {
             serializer.write_property(
                 208,
                 "qualified_name",
-                &(crate::QualifiedName::from_parts(
+                &(self.qualified_name.clone().or_parts(
                     self.catalog.clone(),
                     self.schema.clone(),
                     self.name.clone(),
@@ -1522,7 +1524,12 @@ impl DeserializeObject for DropInfo {
             "qualified_name",
             QualifiedName::default(),
         )?;
-        let (catalog, schema, name) = qualified_name.into_parts_or(catalog, schema, name);
+        let (catalog, schema, name) = qualified_name.clone().into_parts_or(catalog, schema, name);
+        let qualified_name = if qualified_name.path.len() > 3 {
+            qualified_name
+        } else {
+            QualifiedName::default()
+        };
         Ok(Self {
             catalog_type,
             catalog,
@@ -1532,6 +1539,7 @@ impl DeserializeObject for DropInfo {
             cascade,
             allow_drop_internal,
             extra_drop_info,
+            qualified_name,
         })
     }
 }

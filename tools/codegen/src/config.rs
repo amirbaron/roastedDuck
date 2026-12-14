@@ -51,6 +51,10 @@ pub enum Content {
 
 /// Overrides for one spec class.
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent per-class overrides, each defaulting to off"
+)]
 pub struct ClassConfig {
     pub class: &'static str,
     /// Rust name, if not derived from the C++ name.
@@ -107,6 +111,9 @@ pub struct ClassConfig {
     /// Property structs: the hand-written type holding the class's data (a path from its
     /// crate's root), as members of other classes refer to it.
     pub data_type: Option<&'static str>,
+    /// The class's `Clone` is hand-written instead of derived: the roots of the parse tree
+    /// copy a level on a stack that holds it (`crate::deep_clone`).
+    pub hand_written_clone: bool,
 }
 
 impl ClassConfig {
@@ -132,6 +139,7 @@ impl ClassConfig {
         extra_fields: &[],
         repr_c: false,
         data_type: None,
+        hand_written_clone: false,
     };
 }
 
@@ -816,6 +824,7 @@ pub const CLASSES: &[ClassConfig] = &[
     // parsed_expression.json
     ClassConfig {
         class: "ParsedExpression",
+        hand_written_clone: true,
         fields: &[rename("type", "expression_type")],
         finalize_ported_in: Some(
             "not ported: `VerifyDeserialized` only re-checks invariants the parser keeps",
@@ -916,6 +925,7 @@ pub const CLASSES: &[ClassConfig] = &[
     // query_node.json
     ClassConfig {
         class: "QueryNode",
+        hand_written_clone: true,
         strip_suffix: Some("_NODE"),
         finalize_ported_in: Some(
             "the CTE_NODE arm (`read_legacy_cte_node`); `VerifyDeserialized` is not ported",
@@ -1014,6 +1024,7 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "TableRef",
+        hand_written_clone: true,
         finalize_ported_in: Some(
             "not ported: `VerifyDeserialized` only re-checks invariants the parser keeps",
         ),
@@ -1633,8 +1644,11 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "DropInfo",
-        // The entry keeps its 1.5.6 `catalog`/`schema`/`name` members: nested schema paths in
-        // DDL come with nested-schema catalogs (M3).
+        // The entry keeps its 1.5.6 `catalog`/`schema`/`name` members, which name every
+        // entry of a flat catalog. A path deeper than `catalog.schema.name` (a `DROP SCHEMA`
+        // of a nested schema) is kept whole in `qualified_name`, which is empty otherwise
+        // and written only then (2.0.1's `serialize_condition`); nested-schema catalogs
+        // come later (M3).
         fields: &[
             rename("type", "catalog_type"),
             name_field("catalog", "self.catalog"),
@@ -1642,15 +1656,17 @@ pub const CLASSES: &[ClassConfig] = &[
             name_field("name", "self.name"),
             FieldConfig {
                 member: "qualified_name",
-                local: true,
                 serialize_with: Some(
-                    "crate::QualifiedName::from_parts(self.catalog.clone(), self.schema.clone(), self.name.clone())",
+                    "self.qualified_name.clone().or_parts(self.catalog.clone(), self.schema.clone(), self.name.clone())",
                 ),
-                serialize_condition: Some("false"),
+                serialize_condition: Some("self.qualified_name.path.len() > 3"),
                 ..FieldConfig::DEFAULT
             },
         ],
-        finalize: Some("let (catalog, schema, name) = qualified_name.into_parts_or(catalog, schema, name);"),
+        finalize: Some(
+            "let (catalog, schema, name) = qualified_name.clone().into_parts_or(catalog, schema, name); \
+             let qualified_name = if qualified_name.path.len() > 3 { qualified_name } else { QualifiedName::default() };",
+        ),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {

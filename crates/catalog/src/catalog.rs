@@ -704,14 +704,46 @@ impl Catalog {
         self.schemas.create_committed(entry)
     }
 
-    /// Adds an entry read from a checkpoint or replayed from the WAL to `schema`, visible
-    /// to every transaction.
+    /// Adds an entry read from a checkpoint to `schema`, visible to every transaction.
+    /// What it depends on must exist: the dependency manager cannot link a missing entry
+    /// (`CreateDependency` while `CheckpointReader` creates the entry), so a database whose
+    /// stored dependency is missing does not load.
     pub fn create_entry_committed(&self, schema: impl AsRef<[u8]>, entry: CatalogEntry) -> Result<()> {
         let schema = schema.as_ref();
 
-        let schema_entry = self.schema_entry(&Transaction::system(), schema)?;
+        let system = Transaction::system();
+        let schema_entry = self.schema_entry(&system, schema)?;
+        if !entry.internal {
+            let catalog = self.name();
+            for dependency in &entry.dependencies {
+                let other_catalog =
+                    !dependency.catalog.is_empty() && !dependency.catalog.eq_ignore_ascii_case(&catalog);
+                if other_catalog || self.committed_entry_exists(&system, &dependency.entry) {
+                    continue;
+                }
+                return Err(Error::internal(roastedduck_common::byte_format!(
+                    "Couldn't locate entry: '{}'",
+                    crate::dependency_manager::describe(&dependency.entry)
+                )));
+            }
+        }
         let schema_entry = schema_entry.as_schema().ok_or_else(missing_main)?;
         Self::set_for(schema_entry, entry.catalog_type()).create_committed(entry)
+    }
+
+    /// Whether the entry `info` names exists (`DependencyManager::LookupEntry`).
+    fn committed_entry_exists(
+        &self,
+        transaction: &Transaction,
+        info: &roastedduck_ast::CatalogEntryInfo,
+    ) -> bool {
+        if info.catalog_type == roastedduck_ast::CatalogType::SchemaEntry {
+            return self.schema(transaction, &info.name).is_some();
+        }
+        CatalogType::from_ast(info.catalog_type).is_some_and(|ty| {
+            self.get_entry(transaction, ty, &info.schema, &info.name)
+                .is_some()
+        })
     }
 
     /// `CREATE SCHEMA` (DuckDB's `DuckCatalog::CreateSchema`).
@@ -1203,36 +1235,7 @@ impl Catalog {
                 true,
             )?;
         }
-        // `CatalogSet::CommitDrop`: entries other transactions made depend on it or
-        // owned by it since this one started make the drop fail to commit.
-        transaction.push_catalog_undo(Box::new(crate::transaction::CommitCheck::EntryDropped {
-            entry: existing.info(&schema_name),
-            sets: self.dependent_sets(transaction),
-        }));
         Ok(())
-    }
-
-    /// The sets of this catalog whose entries can depend on others or be owned.
-    fn dependent_sets(&self, transaction: &Transaction) -> Vec<Arc<CatalogSet>> {
-        let mut result = Vec::new();
-        for schema_entry in self.schemas.scan(transaction) {
-            let Some(contents) = schema_entry.as_schema() else {
-                continue;
-            };
-            result.extend(
-                [
-                    &contents.tables,
-                    &contents.functions,
-                    &contents.table_functions,
-                    &contents.sequences,
-                    &contents.types,
-                    &contents.indexes,
-                ]
-                .into_iter()
-                .map(Arc::clone),
-            );
-        }
-        result
     }
 
     /// The table or sequence that owns `entry`, if it is visible to `transaction`.
@@ -1341,16 +1344,14 @@ impl Catalog {
         let mut owned = entry
             .try_copy_with_oid(self.name.next_oid())
             .ok_or_else(|| Error::internal("OWNED BY an entry that cannot be copied"))?;
-        owned.owned_by = Some(owner.info(&owner_schema));
-        self.alter_entry(
-            transaction,
-            schema,
-            entry.catalog_type(),
-            entry.name(),
-            owned,
-            StorageHook::None,
-            info,
-        )?;
+        let owner_info = owner.info(&owner_schema);
+        owned.owned_by = Some(owner_info.clone());
+        let owned_schema = self.schema_entry(transaction, schema)?;
+        let owned_contents = owned_schema.as_schema().ok_or_else(missing_main)?;
+        let owned_set = Self::set_for(owned_contents, entry.catalog_type());
+        if !owned_set.alter_ownership(transaction, entry.name(), owned, owner_info, info)? {
+            return Err(missing_entry(entry.catalog_type(), entry.name()));
+        }
         // `VerifyExistence` of an ownership: the owner must still exist when this commits,
         // whatever its object id (an owner this transaction wrote commits first).
         let owner_set = if owner.catalog_type() == CatalogType::Table {
@@ -1660,17 +1661,6 @@ impl Catalog {
             }
         }
         self.schemas.drop_entry(transaction, name, false)?;
-        transaction.push_catalog_undo(Box::new(crate::transaction::CommitCheck::SchemaDropped {
-            name: schema.name().to_owned(),
-            sets: vec![
-                Arc::clone(&contents.tables),
-                Arc::clone(&contents.functions),
-                Arc::clone(&contents.table_functions),
-                Arc::clone(&contents.sequences),
-                Arc::clone(&contents.types),
-                Arc::clone(&contents.indexes),
-            ],
-        }));
         Ok(())
     }
 }
@@ -1796,6 +1786,39 @@ mod tests {
             &transform,
             &schema.functions.get_committed("test_transform").unwrap()
         ));
+    }
+
+    /// A loaded entry whose stored dependency is missing is refused, as DuckDB's
+    /// `CreateDependency` refuses it while `CheckpointReader` creates the entry: the database
+    /// does not open (re-review 2, R1).
+    #[test]
+    fn a_loaded_entry_whose_dependency_is_missing_is_refused() {
+        let catalog = Catalog::new("db").unwrap();
+        let with_dependency = |name: &str| {
+            let mut entry = catalog.new_entry(name, EntryKind::Table(crate::TableEntry::default()));
+            entry.dependencies = vec![roastedduck_ast::LogicalDependency::on_entry(
+                "db",
+                roastedduck_ast::CatalogType::TypeEntry,
+                "main",
+                "mood",
+            )];
+            entry
+        };
+        let error = catalog
+            .create_entry_committed("main", with_dependency("t2"))
+            .unwrap_err();
+        assert_eq!(error.kind(), roastedduck_common::ErrorKind::Internal);
+        assert_eq!(error.raw_message(), "Couldn't locate entry: 'main.mood(Type)'");
+        let mood = catalog.new_entry(
+            "mood",
+            EntryKind::Type(TypeEntry {
+                user_type: LogicalType::INTEGER,
+            }),
+        );
+        catalog.create_entry_committed("main", mood).unwrap();
+        catalog
+            .create_entry_committed("main", with_dependency("t2"))
+            .unwrap();
     }
 
     #[test]

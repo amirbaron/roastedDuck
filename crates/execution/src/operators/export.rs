@@ -54,15 +54,20 @@ impl PhysicalExport {
     /// `WriteCatalogEntries`.
     fn schema_sql(&self) -> Result<ByteString> {
         let mut result = ByteString::new();
-        for info in roastedduck_catalog::checkpoint::export_create_infos(
+        for mut info in roastedduck_catalog::checkpoint::export_create_infos(
             &self.catalog,
             &self.transaction,
             &self.client,
         )? {
-            if let Some(sql) = info.to_sql() {
-                result.push_bytes(&sql);
-                result.push_bytes(";\n");
-            }
+            // Rendering grows the stack itself; dropping the copied trees recurses along them.
+            let stack = roastedduck_ast::visit::create_info_depth(&mut info).stack_size();
+            roastedduck_common::stack::grow_to(stack, || {
+                if let Some(sql) = info.to_sql() {
+                    result.push_bytes(&sql);
+                    result.push_bytes(";\n");
+                }
+                drop(info);
+            });
         }
         result.push(b'\n');
         Ok(result)

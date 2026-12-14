@@ -163,20 +163,28 @@ impl dyn Serializer + '_ {
     }
 
     /// Writes a class as an object (`WriteValue` for types with a `Serialize` method).
+    ///
+    /// Objects nest as deep as the trees they hold: each object grows the stack where it
+    /// runs low ([`roastedduck_common::stack::grow`]), so committing (the WAL),
+    /// checkpointing and serializing a plan never run off a small stack.
     pub fn write_object<T: SerializeObject + ?Sized>(&mut self, value: &T) -> Result<()> {
-        self.on_object_begin();
-        value.serialize_fields(self)?;
-        self.on_object_end();
-        Ok(())
+        roastedduck_common::stack::grow(|| {
+            self.on_object_begin();
+            value.serialize_fields(self)?;
+            self.on_object_end();
+            Ok(())
+        })
     }
 
     /// An object whose properties `write` writes (`WriteValue` of a class, at the current
-    /// position).
+    /// position), growing the stack as [`Self::write_object`] does.
     pub fn write_object_with(&mut self, write: impl FnOnce(&mut dyn Serializer) -> Result<()>) -> Result<()> {
-        self.on_object_begin();
-        write(self)?;
-        self.on_object_end();
-        Ok(())
+        roastedduck_common::stack::grow(|| {
+            self.on_object_begin();
+            write(self)?;
+            self.on_object_end();
+            Ok(())
+        })
     }
 
     /// `WriteObject`: a property holding an object built by `write`.
@@ -186,12 +194,14 @@ impl dyn Serializer + '_ {
         tag: &'static str,
         write: impl FnOnce(&mut dyn Serializer) -> Result<()>,
     ) -> Result<()> {
-        self.on_property_begin(field_id, tag);
-        self.on_object_begin();
-        write(self)?;
-        self.on_object_end();
-        self.on_property_end();
-        Ok(())
+        roastedduck_common::stack::grow(|| {
+            self.on_property_begin(field_id, tag);
+            self.on_object_begin();
+            write(self)?;
+            self.on_object_end();
+            self.on_property_end();
+            Ok(())
+        })
     }
 
     /// `WriteList`: a property holding `count` elements, each written by `write_element`.

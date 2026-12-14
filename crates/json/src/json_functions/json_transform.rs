@@ -928,6 +928,16 @@ pub(crate) fn transform(
     target: &LogicalType,
     options: &mut TransformOptions,
 ) -> Result<(Vector, bool)> {
+    // A nested target recurses once per level: on a stack that grows where it runs low.
+    roastedduck_common::stack::grow(|| transform_level(doc, vals, target, options))
+}
+
+fn transform_level(
+    doc: &Doc<'_>,
+    vals: &Vals,
+    target: &LogicalType,
+    options: &mut TransformOptions,
+) -> Result<(Vector, bool)> {
     use LogicalTypeId as L;
     let count = vals.len();
     if matches!(target.id(), L::Timestamp | L::Date)
@@ -1152,8 +1162,17 @@ pub(crate) fn string_to_logical_type(
     }
 }
 
-/// `StructureStringToType`: the type described by a JSON structure.
+/// `StructureStringToType`: the type described by a JSON structure, a level of it at a
+/// time on a stack that grows where it runs low.
 fn structure_string_to_type(
+    doc: &Doc<'_>,
+    val: ValId,
+    context: Option<&roastedduck_planner::ClientContext>,
+) -> Result<LogicalType> {
+    roastedduck_common::stack::grow(|| structure_string_to_type_level(doc, val, context))
+}
+
+fn structure_string_to_type_level(
     doc: &Doc<'_>,
     val: ValId,
     context: Option<&roastedduck_planner::ClientContext>,

@@ -626,6 +626,9 @@ impl DdlAction for DropAction {
 #[derive(Debug)]
 struct IndexExpressionExecutor {
     executor: std::sync::Mutex<ExpressionExecutor>,
+    /// The stack evaluating the keys takes: an index stored with keys of any depth is
+    /// evaluated by whatever statement or checkpoint touches its table.
+    stack: usize,
     names: Vec<roastedduck_common::ByteString>,
     /// The single key expression with its column read as `BOUND_REF #0`, the form of
     /// a pushed-down expression filter; `None` for compound keys or keys over several
@@ -636,9 +639,12 @@ struct IndexExpressionExecutor {
 }
 
 impl IndexExpressionExecutor {
+    /// Copying and walking the keys recurses along them: on the stack they take.
     fn new(expressions: &[Expression]) -> Self {
-        Self {
+        let stack = roastedduck_planner::PlanDepth::of_expressions(expressions).stack_size();
+        roastedduck_common::stack::grow_to(stack, || Self {
             executor: std::sync::Mutex::new(ExpressionExecutor::new(expressions.to_vec())),
+            stack,
             names: expressions.iter().map(Expression::name).collect(),
             key: match expressions {
                 [expression] => Some(expression.clone()),
@@ -648,7 +654,7 @@ impl IndexExpressionExecutor {
                 [expression] => single_column_key(expression),
                 _ => None,
             },
-        }
+        })
     }
 }
 
@@ -707,12 +713,14 @@ fn flip_compare_op(op: CompareOp) -> CompareOp {
 
 impl IndexKeyExecutor for IndexExpressionExecutor {
     fn execute(&self, table_chunk: &DataChunk) -> Result<DataChunk> {
-        let mut keys = DataChunk::default();
-        self.executor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .execute(table_chunk, &mut keys)?;
-        Ok(keys)
+        roastedduck_common::stack::grow_to(self.stack, || {
+            let mut keys = DataChunk::default();
+            self.executor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .execute(table_chunk, &mut keys)?;
+            Ok(keys)
+        })
     }
 
     fn names(&self) -> &[roastedduck_common::ByteString] {
@@ -868,14 +876,44 @@ pub fn bind_table_indexes_with_intent(
             ));
         }
         let expressions = roastedduck_planner::bind_index_expressions(Arc::clone(client), entry, index)?;
-        let mut art = index_art(storage, index, &expressions)?;
-        // The index holds the latest committed rows, like the stored one plus the
-        // replayed changes (`ApplyBufferedReplays`).
-        if !storage.restore_unbound_index(&mut art, unbound)? {
-            storage.build_index(&Transaction::system(), &mut art, false)?;
-        }
-        Ok(art)
+        // The keys are copied, walked, evaluated and dropped on the stack they take.
+        let stack = roastedduck_planner::PlanDepth::of_expressions(&expressions).stack_size();
+        roastedduck_common::stack::grow_to(stack, move || {
+            let mut art = index_art(storage, index, &expressions)?;
+            // The index holds the latest committed rows, like the stored one plus the
+            // replayed changes (`ApplyBufferedReplays`).
+            if !storage.restore_unbound_index(&mut art, unbound)? {
+                storage.build_index(&Transaction::system(), &mut art, false)?;
+            }
+            drop(expressions);
+            Ok(art)
+        })
     })
+}
+
+impl CreateIndexAction {
+    /// Whether the index exists already, which is an error unless the statement says
+    /// `IF NOT EXISTS`. DuckDB checks before it plans the build (`CreatePlan(LogicalCreateIndex
+    /// &)`) and again when the build finishes (`PhysicalCreateIndex::Finalize`).
+    pub fn exists(&self, transaction: &Transaction) -> Result<bool> {
+        let CreateInfoKind::Index(index) = &self.info.kind else {
+            return Err(Error::internal("expected an index"));
+        };
+        if self
+            .catalog
+            .get_entry(transaction, CatalogType::Index, &self.info.schema, &index.name)
+            .is_none()
+        {
+            return Ok(false);
+        }
+        if self.info.on_conflict == OnCreateConflict::IgnoreOnConflict {
+            return Ok(true);
+        }
+        Err(Error::catalog(roastedduck_common::byte_format!(
+            "Index with name \"{}\" already exists!",
+            index.name
+        )))
+    }
 }
 
 impl DdlAction for CreateIndexAction {
@@ -883,20 +921,10 @@ impl DdlAction for CreateIndexAction {
         let CreateInfoKind::Index(index) = &self.info.kind else {
             return Err(Error::internal("expected an index"));
         };
-        let schema = &self.info.schema;
-        if self
-            .catalog
-            .get_entry(transaction, CatalogType::Index, schema, &index.name)
-            .is_some()
-        {
-            if self.info.on_conflict == OnCreateConflict::IgnoreOnConflict {
-                return Ok(());
-            }
-            return Err(Error::catalog(roastedduck_common::byte_format!(
-                "Index with name \"{}\" already exists!",
-                index.name
-            )));
+        if self.exists(transaction)? {
+            return Ok(());
         }
+        let schema = &self.info.schema;
         if self
             .expressions
             .iter()
