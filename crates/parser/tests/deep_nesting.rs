@@ -2,7 +2,7 @@
 //! stack overflow, whatever the nesting form; tests run on 2 MiB test threads.
 #![allow(clippy::unwrap_used)]
 
-use roastedduck_parser::peg::{INLINE_PARSE_DEPTH, statement_tree_depths};
+use roastedduck_parser::peg::{STACK_PER_PARSE_LEVEL, statement_tree_depths};
 use roastedduck_parser::{ParserOptions, parse};
 
 const DEPTH_ERROR: &str = "Max expression depth limit of 1000 exceeded";
@@ -33,15 +33,20 @@ fn nesting_without_brackets_hits_the_depth_limit() {
 
 #[test]
 fn nesting_within_the_limit_parses_on_a_small_stack() {
-    // Deep enough to be transformed on a stack of its own.
+    // Deeper than a test thread's 2 MiB hold: transformed on a stack of its own.
     let query = case_nest(900);
-    assert!(statement_tree_depths(&query, &ParserOptions::default()).unwrap()[0] > INLINE_PARSE_DEPTH);
-    assert_eq!(parse(&query).unwrap().len(), 1);
+    let depth = statement_tree_depths(&query, &ParserOptions::default()).unwrap()[0];
+    assert!(depth * STACK_PER_PARSE_LEVEL > 2 * 1024 * 1024);
+    let statements = parse(&query).unwrap();
+    assert_eq!(statements.len(), 1);
+    assert_eq!(statements[0].depth.parse_tree, depth);
+    // The CASEs and the select list entry around them.
+    assert_eq!(statements[0].depth.expressions, 901);
 }
 
 #[test]
 fn ordinary_statements_parse_on_the_callers_stack() {
-    // TPC-H's queries are far from the depth that moves a statement to its own stack.
+    // TPC-H's queries transform on a 512 KiB stack.
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tpch/queries");
     let mut deepest = 0;
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -50,5 +55,8 @@ fn ordinary_statements_parse_on_the_callers_stack() {
             deepest = deepest.max(depth);
         }
     }
-    assert!(deepest > 0 && deepest * 4 < INLINE_PARSE_DEPTH, "deepest TPC-H statement: {deepest}");
+    assert!(
+        deepest > 0 && deepest * STACK_PER_PARSE_LEVEL <= 512 * 1024,
+        "deepest TPC-H statement: {deepest}"
+    );
 }

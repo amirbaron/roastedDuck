@@ -2,7 +2,7 @@
 //! error parsing it.
 
 use roastedduck_ast::json::{JsonSerializeOptions, serialize_error, serialize_statements};
-use roastedduck_ast::{SelectStatement, SqlStatement, SqlStatementKind};
+use roastedduck_ast::{SelectStatement, SqlStatement, SqlStatementKind, StatementDepth};
 use roastedduck_common::{Error, Result};
 
 /// DuckDB's `json_serialize_sql(sql, ...)`: `{"error":false,"statements":[...]}`, or
@@ -46,6 +46,19 @@ fn serialize(
     options: &JsonSerializeOptions,
 ) -> Result<String> {
     let statements = parse(sql)?;
+    // Serializing and dropping the statements recurse along them: deep ones go to a stack
+    // that fits them.
+    let depth = statements
+        .iter()
+        .fold(StatementDepth::default(), |depth, statement| {
+            depth.max(statement.depth)
+        });
+    roastedduck_common::stack::with_stack(depth.stack_size(), "roastedduck-json", move || {
+        serialize_parsed(statements, options)
+    })
+}
+
+fn serialize_parsed(statements: Vec<SqlStatement>, options: &JsonSerializeOptions) -> Result<String> {
     let mut selects: Vec<SelectStatement> = Vec::with_capacity(statements.len());
     let mut only_select = true;
     for statement in statements {

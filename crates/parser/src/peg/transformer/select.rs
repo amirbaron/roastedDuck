@@ -359,6 +359,7 @@ impl PegTransformer {
                 )
             {
                 existing.children.push(*right.node);
+                self.widest_set_operation = self.widest_set_operation.max(existing.children.len());
                 continue;
             }
             let left = std::mem::replace(&mut select.node, Box::new(new_select_node()));
@@ -367,6 +368,11 @@ impl PegTransformer {
             select.node = Box::new(setop);
             chain_node = true;
         }
+        // Binding plans a set operation as a chain of binary ones, as deep as it has
+        // operands; nested chains add up.
+        self.widest_set_operation = self
+            .widest_set_operation
+            .max(operations.repeat()?.len().saturating_add(1));
         Ok(select)
     }
 
@@ -390,6 +396,9 @@ impl PegTransformer {
             setop.children.push(*right.node);
             select.node = Box::new(node);
         }
+        self.widest_set_operation = self
+            .widest_set_operation
+            .max(intersections.repeat()?.len().saturating_add(1));
         Ok(select)
     }
 

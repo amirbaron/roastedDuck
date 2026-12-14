@@ -70,7 +70,7 @@ pub use result_modifier::LimitModifier;
 pub use sql_statement::{
     CallStatement, CopyDatabaseStatement, CopyDatabaseType, DeleteStatement, ExecuteStatement,
     ExplainStatement, ExportStatement, InsertStatement, MergeIntoStatement, PrepareStatement, SetStatement,
-    SqlStatement, SqlStatementKind, UpdateStatement,
+    SqlStatement, SqlStatementKind, StatementDepth, UpdateStatement,
 };
 pub use tableref::{
     BoundPivotSpec, ExternalDependency, PivotValueElement, retain_external_replacement_list,

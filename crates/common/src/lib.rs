@@ -20,6 +20,7 @@ pub mod libstdcxx_sort;
 pub mod platform_order;
 pub mod profiling;
 mod query_context;
+pub mod stack;
 pub mod string_util;
 pub mod tree_renderer;
 pub mod utf8;

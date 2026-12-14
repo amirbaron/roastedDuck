@@ -30,6 +30,8 @@ pub struct SqlStatement {
     pub named_param_map: CaseInsensitiveMap<u64, roastedduck_common::ByteString>,
     /// What the statement does.
     pub kind: SqlStatementKind,
+    /// How deeply the statement nests, as the parser measured it.
+    pub depth: StatementDepth,
 }
 
 impl SqlStatement {
@@ -41,12 +43,75 @@ impl SqlStatement {
             query: roastedduck_common::ByteString::new(),
             named_param_map: CaseInsensitiveMap::default(),
             kind,
+            depth: StatementDepth::default(),
         }
     }
 
     /// The `StatementType` of this statement.
     pub const fn statement_type(&self) -> StatementType {
         self.kind.statement_type()
+    }
+}
+
+/// How deeply a statement nests, as the parser measured it while transforming it: binding,
+/// planning, optimizing, executing, serializing and dropping it all recurse along its tree,
+/// so the stack they take grows with both measures. A statement that was not parsed from
+/// text (built by a client API, read from JSON) has none. Equality ignores it: it describes
+/// how the statement was written, not what it is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatementDepth {
+    /// The depth of the statement's parse tree: brackets, subqueries, `CASE`, function
+    /// calls, ... each add several levels.
+    pub parse_tree: usize,
+    /// The deepest expression nesting (`max_expression_depth` units, a link of an operator
+    /// chain counting as one), which a flat parse tree can hide (`1 + 1 + ... + 1`).
+    pub expressions: u64,
+    /// The most operands of one set operation (`SELECT 1 UNION ALL SELECT 2 ...`): a flat
+    /// parse tree and query node, but a plan of nested binary operations.
+    pub set_operation_operands: usize,
+}
+
+impl PartialEq for StatementDepth {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+/// The stack statement processing takes for each parse-tree level, each expression level
+/// and each set operation operand, at most, and for the rest of it (measured on release
+/// builds, with a margin of about three: a parse-tree level takes below 600 bytes, an
+/// expression level below 6 KiB, an operand below 400 bytes; debug builds take about four
+/// times as much).
+const STACK_PER_PARSE_TREE_LEVEL: usize = 2 * 1024;
+const STACK_PER_EXPRESSION_LEVEL: usize = 16 * 1024;
+const STACK_PER_SET_OPERATION_OPERAND: usize = 1024;
+const STACK_BASE: usize = 256 * 1024;
+const DEBUG_STACK_FACTOR: usize = if cfg!(debug_assertions) { 4 } else { 1 };
+
+impl StatementDepth {
+    /// The stack binding, planning, optimizing, executing, serializing and dropping the
+    /// statement takes at most.
+    pub fn stack_size(&self) -> usize {
+        let parse_tree = self.parse_tree.saturating_mul(STACK_PER_PARSE_TREE_LEVEL);
+        let expressions = usize::try_from(self.expressions)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(STACK_PER_EXPRESSION_LEVEL);
+        let set_operations = self
+            .set_operation_operands
+            .saturating_mul(STACK_PER_SET_OPERATION_OPERAND);
+        STACK_BASE
+            .saturating_add(parse_tree.max(expressions).max(set_operations))
+            .saturating_mul(DEBUG_STACK_FACTOR)
+    }
+
+    /// The deeper of two measures, for work that handles several statements.
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            parse_tree: self.parse_tree.max(other.parse_tree),
+            expressions: self.expressions.max(other.expressions),
+            set_operation_operands: self.set_operation_operands.max(other.set_operation_operands),
+        }
     }
 }
 

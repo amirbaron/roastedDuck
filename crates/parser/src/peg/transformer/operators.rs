@@ -309,8 +309,12 @@ fn apply_between_in_like_operator(
 }
 
 impl PegTransformer {
-    /// `StackCheck(extra)`: chains as long as `max_expression_depth` are rejected.
-    pub(super) fn stack_check(&self, extra: usize) -> Result<()> {
+    /// `StackCheck(extra)`: chains as long as `max_expression_depth` are rejected. A chain
+    /// nests its expressions `extra` levels below the current one.
+    pub(super) fn stack_check(&mut self, extra: usize) -> Result<()> {
+        self.deepest_expression = self
+            .deepest_expression
+            .max(self.expression_depth.saturating_add(extra as u64));
         if extra as u64 >= self.options.max_expression_depth {
             return Err(Error::parser(format!(
                 "Max expression depth limit of {} exceeded. Use \"SET max_expression_depth TO x\" to increase the \
@@ -351,7 +355,7 @@ impl PegTransformer {
     }
 
     /// `ApplyNotKeywords`: `NOT NOT x`.
-    fn apply_not_keywords(&self, count: usize, mut expr: ParsedExpression) -> Result<ParsedExpression> {
+    fn apply_not_keywords(&mut self, count: usize, mut expr: ParsedExpression) -> Result<ParsedExpression> {
         self.stack_check(count)?;
         for _ in 0..count {
             expr = ParsedExpression::operator(ExpressionType::OperatorNot, vec![expr]);

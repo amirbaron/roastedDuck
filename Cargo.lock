@@ -2454,6 +2454,7 @@ dependencies = [
 name = "roastedduck-common"
 version = "2.0.1"
 dependencies = [
+ "libc",
  "roastedduck-byte-format",
  "unicode-segmentation",
  "unicode-width",

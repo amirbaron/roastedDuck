@@ -110,6 +110,10 @@ pub(crate) struct PegTransformer {
     /// An upper bound of the depth of the expression trees being transformed
     /// (`expression_depth`): nested expressions and operator-chain links count.
     pub expression_depth: u64,
+    /// The deepest `expression_depth` reached (the statement's `StatementDepth::expressions`).
+    pub deepest_expression: u64,
+    /// The most operands of one set operation (`StatementDepth::set_operation_operands`).
+    pub widest_set_operation: usize,
     /// The length of the source each expression location (by offset) was taken from:
     /// 2.0's `query_location_length`, which roastedDuck's 1.5-shaped expressions do not
     /// carry, for the `location` of positioned errors.
@@ -219,6 +223,7 @@ impl PegTransformer {
     /// here already.
     fn enter_expression(&mut self, weight: u64) -> Result<()> {
         self.expression_depth += weight;
+        self.deepest_expression = self.deepest_expression.max(self.expression_depth);
         if self.expression_depth > self.options.max_expression_depth {
             self.expression_depth -= weight;
             return Err(Error::parser(format!(
@@ -243,6 +248,8 @@ impl PegTransformer {
             stored_cte_map: Vec::new(),
             in_window_definition: false,
             expression_depth: 0,
+            deepest_expression: 0,
+            widest_set_operation: 0,
             location_lengths: std::collections::HashMap::new(),
         }
     }
