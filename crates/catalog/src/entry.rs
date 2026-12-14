@@ -701,13 +701,3 @@ impl CatalogEntry {
         }
     }
 }
-
-/// Whether `a` and `b` name the same entry.
-pub(crate) fn same_entry(
-    a: &roastedduck_ast::CatalogEntryInfo,
-    b: &roastedduck_ast::CatalogEntryInfo,
-) -> bool {
-    a.catalog_type == b.catalog_type
-        && a.schema.eq_ignore_ascii_case(&b.schema)
-        && a.name.eq_ignore_ascii_case(&b.name)
-}

@@ -137,17 +137,16 @@ impl CatalogUndo for CatalogChange {
 /// A check made when a transaction commits, without changes of its own.
 #[derive(Debug)]
 pub(crate) enum CommitCheck {
-    /// A dropped schema: no other transaction may have created entries in it since this
-    /// one started (`VerifyCommitDrop`; DuckDB's entries depend on their schema).
-    SchemaDropped {
+    /// A dropped entry, `name` of `object` (`CatalogSet::CommitDrop`): no other transaction
+    /// may have committed an entry depending on it or owned by it since this one started.
+    /// That is judged by the dependency manager's links in the committed view
+    /// (`DependencyManager::VerifyCommitDrop`), so another transaction's uncommitted change
+    /// of the dependent never hides it. Every entry depends on its schema, so this covers a
+    /// dropped schema too.
+    Dropped {
+        manager: Arc<crate::dependency_manager::DependencyManager>,
+        object: roastedduck_ast::CatalogEntryInfo,
         name: roastedduck_common::ByteString,
-        sets: Vec<Arc<CatalogSet>>,
-    },
-    /// A dropped entry: no other transaction may have committed an entry depending on
-    /// it or owned by it since this one started (`VerifyCommitDrop`).
-    EntryDropped {
-        entry: roastedduck_ast::CatalogEntryInfo,
-        sets: Vec<Arc<CatalogSet>>,
     },
     /// A dependency the transaction recorded (`DependencyManager::VerifyExistence`, run
     /// for each subject entry of the dependency manager the transaction created): the
@@ -171,42 +170,8 @@ impl CatalogUndo for CommitCheck {
 
     fn verify_commit(&self, start_time: u64) -> Result<()> {
         match self {
-            Self::SchemaDropped { name, sets } => {
-                if sets
-                    .iter()
-                    .any(|set| set.created_since(start_time, |_| true).is_some())
-                {
-                    return Err(roastedduck_common::Error::new_bytes(
-                        roastedduck_common::ErrorKind::Dependency,
-                        roastedduck_common::byte_format!(
-                            "Could not commit DROP of \"{name}\" because a dependency was created after the transaction started"
-                        ),
-                    ));
-                }
-            }
-            Self::EntryDropped { entry, sets } => {
-                let refers = |candidate: &crate::CatalogEntry| {
-                    candidate
-                        .dependencies
-                        .iter()
-                        .any(|dependency| crate::entry::same_entry(&dependency.entry, entry))
-                        || candidate
-                            .owned_by
-                            .as_ref()
-                            .is_some_and(|owner| crate::entry::same_entry(owner, entry))
-                };
-                if sets
-                    .iter()
-                    .any(|set| set.created_since(start_time, refers).is_some())
-                {
-                    return Err(roastedduck_common::Error::new_bytes(
-                        roastedduck_common::ErrorKind::Dependency,
-                        roastedduck_common::byte_format!(
-                            "Could not commit DROP of \"{}\" because a dependency was created after the transaction started",
-                            entry.name
-                        ),
-                    ));
-                }
+            Self::Dropped { manager, object, name } => {
+                manager.verify_commit_drop(start_time, object, name)?;
             }
             Self::DependencyExists {
                 dependent,

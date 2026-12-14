@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 
-use crate::transaction::{StorageHook, TRANSACTION_ID_START, Transaction, TransactionExt};
+use crate::dependency_manager::{DependencyManager, Link};
+use crate::transaction::{CommitCheck, StorageHook, TRANSACTION_ID_START, Transaction, TransactionExt};
 use crate::{CatalogEntry, WalRecord};
 
 /// One version in an entry chain.
@@ -140,9 +141,14 @@ impl std::fmt::Debug for DeferredEntry {
 
 /// The name of a catalog, shared by its sets: `ALTER DATABASE ... SET ALIAS TO` renames
 /// the attached database, and DuckDB's catalog name is the attached database's
-/// (`Catalog::GetName`).
+/// (`Catalog::GetName`). The sets also share the catalog's object ids and its dependency
+/// manager.
 #[derive(Clone, Debug, Default)]
-pub struct CatalogName(Arc<std::sync::RwLock<Arc<[u8]>>>, Arc<crate::OidAllocator>);
+pub struct CatalogName(
+    Arc<std::sync::RwLock<Arc<[u8]>>>,
+    Arc<crate::OidAllocator>,
+    Arc<DependencyManager>,
+);
 
 impl CatalogName {
     pub fn new(name: impl AsRef<[u8]>) -> Self {
@@ -151,7 +157,16 @@ impl CatalogName {
 
     pub fn with_oid_allocator(name: impl AsRef<[u8]>, allocator: Arc<crate::OidAllocator>) -> Self {
         let name = name.as_ref();
-        Self(Arc::new(std::sync::RwLock::new(Arc::from(name))), allocator)
+        Self(
+            Arc::new(std::sync::RwLock::new(Arc::from(name))),
+            allocator,
+            Arc::default(),
+        )
+    }
+
+    /// The catalog's dependency manager.
+    pub(crate) fn dependency_manager(&self) -> &Arc<DependencyManager> {
+        &self.2
     }
 
     pub fn next_oid(&self) -> u64 {
@@ -310,18 +325,76 @@ impl CatalogSet {
         }
     }
 
-    /// Adds an entry visible to every transaction (built-in objects).
+    /// Adds an entry visible to every transaction (built-in objects, and entries of a
+    /// loaded checkpoint, whose dependency links are committed with them).
     pub fn create_committed(&self, entry: CatalogEntry) -> Result<()> {
-        let mut chains = self.lock();
-        let name = key(entry.name());
-        if chains.contains_key(&name) {
-            return Err(Error::internal(roastedduck_common::byte_format!(
-                "Entry with name \"{}\" already exists",
-                entry.name()
-            )));
+        let links = if entry.internal { Vec::new() } else { self.entry_links(&entry) };
+        {
+            let mut chains = self.lock();
+            let name = key(entry.name());
+            if chains.contains_key(&name) {
+                return Err(Error::internal(roastedduck_common::byte_format!(
+                    "Entry with name \"{}\" already exists",
+                    entry.name()
+                )));
+            }
+            chains.insert(name, EntryChain::committed(entry));
         }
-        chains.insert(name, EntryChain::committed(entry));
+        for link in links {
+            self.links().create_dependency(None, link)?;
+        }
         Ok(())
+    }
+
+    /// The catalog's dependency manager.
+    fn links(&self) -> &Arc<DependencyManager> {
+        self.catalog.dependency_manager()
+    }
+
+    /// `entry` of this set as the dependency manager names it.
+    fn entry_info(&self, entry: &CatalogEntry) -> roastedduck_ast::CatalogEntryInfo {
+        entry.info(&self.schema)
+    }
+
+    /// The links the dependency manager records for `entry` (`AddEntryInternal` with
+    /// `CreateDependencies`): one on its schema, which every entry depends on (without
+    /// flags for an index, `CreateDependencies`' legacy correction), one per entry it
+    /// depends on in this catalog, and the ownership of its owner.
+    fn entry_links(&self, entry: &CatalogEntry) -> Vec<Link> {
+        use roastedduck_ast::{CatalogType as AstCatalogType, LogicalDependency};
+        let dependent = self.entry_info(entry);
+        let mut links = Vec::new();
+        if !self.schema.is_empty() {
+            let flags = if entry.catalog_type() == crate::CatalogType::Index {
+                LogicalDependency::NO_FLAGS
+            } else {
+                LogicalDependency::BLOCKING
+            };
+            let schema = roastedduck_ast::CatalogEntryInfo {
+                catalog_type: AstCatalogType::SchemaEntry,
+                schema: ByteString::new(),
+                name: self.schema.clone(),
+                nested_schema_path: Vec::new(),
+            };
+            links.push(Link::dependency(&dependent, schema, flags));
+        }
+        let catalog = self.catalog.get();
+        for dependency in &entry.dependencies {
+            let other_catalog =
+                !dependency.catalog.is_empty() && !dependency.catalog.eq_ignore_ascii_case(&catalog);
+            if other_catalog || dependency.entry.catalog_type == AstCatalogType::SchemaEntry {
+                continue;
+            }
+            links.push(Link::dependency(
+                &dependent,
+                dependency.entry.clone(),
+                dependency.flags,
+            ));
+        }
+        if let Some(owner) = &entry.owned_by {
+            links.push(Link::ownership(owner, &dependent));
+        }
+        links
     }
 
     /// Bootstrap's ordinary `CreateEntry` has an INVALID chain root too; generated
@@ -403,6 +476,13 @@ impl CatalogSet {
         // StartChain checks generated defaults before constructing a new root.
         // A default is committed independently of the user's transaction.
         self.create_default(&original_name);
+        // `CatalogSet::CreateEntry`: the dependency manager records the new entry's links
+        // before the entry is added (`AddObject`).
+        if !entry.internal {
+            for link in self.entry_links(&entry) {
+                self.links().create_dependency(Some(transaction), link)?;
+            }
+        }
         let hook = match &entry.kind {
             crate::EntryKind::Index(index) => index.storage.as_ref().map_or(StorageHook::None, |info| {
                 StorageHook::CreatedIndex(Arc::clone(info), entry.name().to_owned())
@@ -482,6 +562,7 @@ impl CatalogSet {
         let tombstone;
         let renamed_new;
         let replacement;
+        let mut renamed_links = None;
         {
             let mut chains = self.lock();
             if let Some(chain) = chains.get(&new_name) {
@@ -517,6 +598,9 @@ impl CatalogSet {
             };
             // A renamed entry keeps its identity.
             entry.oid = current.oid;
+            if !current.internal {
+                renamed_links = Some((self.entry_info(current), self.entry_info(&entry)));
+            }
             renamed_old = Version::renamed(transaction.transaction_id, Arc::clone(current), &self.catalog);
             tombstone = Version::tombstone(transaction.transaction_id, &self.catalog);
             chain.insert(0, Arc::clone(&renamed_old));
@@ -548,6 +632,10 @@ impl CatalogSet {
         );
         let wal = info.map_or(WalRecord::None, |info| WalRecord::Alter(Box::new(info)));
         transaction.push_catalog_change(Arc::clone(self), new_name, replacement, StorageHook::None, wal);
+        // `AlterEntry` then `AlterObject`: the links follow the new name.
+        if let Some((old, new)) = renamed_links {
+            self.links().alter_object(transaction, &old, &new, None)?;
+        }
         Ok(true)
     }
 
@@ -561,11 +649,38 @@ impl CatalogSet {
         hook: StorageHook,
         info: Option<roastedduck_ast::AlterInfo>,
     ) -> Result<bool> {
+        self.alter_versioned(transaction, name, entry, hook, info, None)
+    }
+
+    /// `ALTER ... OWNED BY` (`CatalogSet::AlterOwnership`): the entry `name` gets the
+    /// version `entry`, which `owner` owns. Its links are not written again: the dependency
+    /// manager only adds the ownership (`AddOwnership`).
+    pub(crate) fn alter_ownership(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        name: impl AsRef<[u8]>,
+        entry: CatalogEntry,
+        owner: roastedduck_ast::CatalogEntryInfo,
+        info: Option<roastedduck_ast::AlterInfo>,
+    ) -> Result<bool> {
+        self.alter_versioned(transaction, name, entry, StorageHook::None, info, Some(owner))
+    }
+
+    fn alter_versioned(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        name: impl AsRef<[u8]>,
+        entry: CatalogEntry,
+        hook: StorageHook,
+        info: Option<roastedduck_ast::AlterInfo>,
+        owner: Option<roastedduck_ast::CatalogEntryInfo>,
+    ) -> Result<bool> {
         let name = name.as_ref();
 
         let name = key(name);
         let mut entry = entry;
         let version;
+        let mut links = None;
         {
             let mut chains = self.lock();
             let Some(chain) = chains.get_mut(&name) else {
@@ -586,11 +701,33 @@ impl CatalogSet {
             };
             // An altered entry keeps its identity.
             entry.oid = current.oid;
+            if !current.internal {
+                let new_dependencies = (current.dependencies != entry.dependencies).then(|| {
+                    self.entry_links(&entry)
+                        .into_iter()
+                        .filter(|link| !link.ownership)
+                        .collect()
+                });
+                links = Some((self.entry_info(current), self.entry_info(&entry), new_dependencies));
+            }
             version = Version::new(transaction.transaction_id, Some(Arc::new(entry)));
             chain.insert(0, Arc::clone(&version));
         }
         let wal = info.map_or(WalRecord::None, |info| WalRecord::Alter(Box::new(info)));
         transaction.push_catalog_change(Arc::clone(self), name, version, hook, wal);
+        match (links, owner) {
+            (Some((_, owned, _)), Some(owner)) => {
+                self.links()
+                    .create_dependency(Some(transaction), Link::ownership(&owner, &owned))?;
+            }
+            // `AlterEntry` then `AlterObject`: the links are written again, with the
+            // entry's new dependencies if binding it again changed them.
+            (Some((old, new, new_dependencies)), None) => {
+                self.links()
+                    .alter_object(transaction, &old, &new, new_dependencies)?;
+            }
+            (None, _) => {}
+        }
         Ok(true)
     }
 
@@ -604,6 +741,20 @@ impl CatalogSet {
         let name = name.as_ref();
 
         let name = key(name);
+        // `DropDependencies`: the dependency manager drops the links of the entry this
+        // transaction sees before the entry is dropped (`CleanupDependencies`).
+        let visible = {
+            let chains = self.lock();
+            let Some(chain) = chains.get(&name) else {
+                return Ok(false);
+            };
+            version_for(transaction, chain).0.entry.clone()
+        };
+        if let Some(entry) = visible
+            && !entry.internal
+        {
+            self.links().cleanup(transaction, &self.entry_info(&entry))?;
+        }
         let version;
         let mut hook = StorageHook::None;
         let dropped;
@@ -650,7 +801,17 @@ impl CatalogSet {
             version = Version::tombstone(transaction.transaction_id, &self.catalog);
             chain.insert(0, Arc::clone(&version));
         }
+        let check = (!dropped.internal).then(|| CommitCheck::Dropped {
+            manager: Arc::clone(self.links()),
+            object: self.entry_info(&dropped),
+            name: dropped.name().to_owned(),
+        });
         transaction.push_catalog_change(Arc::clone(self), name, version, hook, WalRecord::Drop(dropped));
+        // `CatalogSet::CommitDrop`: the drop commits only if no other transaction committed
+        // an entry depending on the dropped one since this one started.
+        if let Some(check) = check {
+            transaction.push_catalog_undo(Box::new(check));
+        }
         Ok(true)
     }
 
@@ -677,22 +838,6 @@ impl CatalogSet {
             ));
         }
         Ok(())
-    }
-
-    /// The name of an entry matching `filter` that another transaction committed into
-    /// this set after `start_time`.
-    pub(crate) fn created_since(
-        &self,
-        start_time: u64,
-        filter: impl Fn(&CatalogEntry) -> bool,
-    ) -> Option<ByteString> {
-        self.lock().values().find_map(|chain| {
-            let head = chain.first()?;
-            let timestamp = head.timestamp();
-            let entry = head.entry.as_ref()?;
-            (timestamp < TRANSACTION_ID_START && timestamp > start_time && filter(entry))
-                .then(|| entry.name().to_owned())
-        })
     }
 
     /// `name` as the catalog holds it once every running transaction has committed or

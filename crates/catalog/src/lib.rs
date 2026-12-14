@@ -9,6 +9,7 @@ mod catalog;
 mod catalog_set;
 pub mod checkpoint;
 pub mod dependencies;
+mod dependency_manager;
 mod entry;
 mod transaction;
 mod wal;
