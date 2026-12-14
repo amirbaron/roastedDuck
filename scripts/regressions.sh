@@ -5,15 +5,12 @@
 #
 # Usage: scripts/regressions.sh [test files...]   (default: every file in conformance/regressions)
 # Env: REF (DuckDB 2.0.1 source root with its release build, as for scripts/conformance.sh),
-#      SHIM (oracle shim library; default: slt's), SLT (a built slt binary; default: build it).
+#      SHIM (oracle shim library; default: slt's), SLT (a built slt binary; default: build it),
+#      ENGINES (default "cpp rust"; "rust" runs roastedDuck alone and needs no C++ build, as CI
+#      does).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-if [[ -z "${REF:-}" ]]; then
-  REF="$ROOT/.context/artifacts/duckdb-src/duckdb-2.0.1"
-  if [[ ! -d "$REF" ]]; then
-    REF="/Users/amirbaron/conductor/workspaces/duckdb-rust/montreal/.context/artifacts/duckdb-src/duckdb-2.0.1"
-  fi
-fi
+ENGINES="${ENGINES:-cpp rust}"
 FILES=("$@")
 if [[ ${#FILES[@]} -eq 0 ]]; then
   FILES=("$ROOT"/conformance/regressions/*.test)
@@ -30,10 +27,23 @@ if [[ -n "${SHIM:-}" ]]; then
 fi
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
+if [[ " $ENGINES " == *" cpp "* ]]; then
+  if [[ -z "${REF:-}" ]]; then
+    REF="$ROOT/.context/artifacts/duckdb-src/duckdb-2.0.1"
+    if [[ ! -d "$REF" ]]; then
+      REF="/Users/amirbaron/conductor/workspaces/duckdb-rust/montreal/.context/artifacts/duckdb-src/duckdb-2.0.1"
+    fi
+  fi
+else
+  # roastedDuck alone reads no C++ test data: the runner's working root (where
+  # `__TEST_DIR__` lives) is a scratch directory.
+  REF="${REF:-$OUT/root}"
+  mkdir -p "$REF"
+fi
 failed=0
-for engine in cpp rust; do
-  "$SLT" run --engine "$engine" --root "$REF" "${SHIM_ARGS[@]}" --jobs 1 --timeout-secs 300 \
-    --out "$OUT/$engine.jsonl" "${FILES[@]}" >/dev/null
+for engine in $ENGINES; do
+  "$SLT" run --engine "$engine" --root "$REF" ${SHIM_ARGS[@]+"${SHIM_ARGS[@]}"} --jobs 1 \
+    --timeout-secs 300 --out "$OUT/$engine.jsonl" "${FILES[@]}" >/dev/null
   python3 - "$engine" "$OUT/$engine.jsonl" <<'PY' || failed=1
 import json, sys
 engine, path = sys.argv[1], sys.argv[2]

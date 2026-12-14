@@ -41,6 +41,32 @@ jobs:
         run: >-
           cargo test --locked -p roastedduck-parser -p roastedduck-ast -p roastedduck-catalog
           -p roastedduck-storage -j 1 -- --test-threads=2
+  engine:
+    # The engine's own integration tests (the roastedduck crate): persistence, WAL and
+    # checkpoint round trips, deep statements on small stacks and worker threads, DDL/DML,
+    # aggregate identities and row-id gaps; then the sqllogictest regressions of
+    # conformance/regressions on roastedDuck alone. Release builds without LTO, as the stack
+    # budgets of the deep-statement tests are measured on release builds.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust
+        run: rustup show
+      - name: Engine integration tests
+        run: >-
+          cargo test --locked --release -p roastedduck -j 2 --test persistence
+          --test deep_statements --test ddl_dml --test aggregate_identity --test rowid_gaps
+          -- --test-threads=2
+      - name: sqllogictest regressions (roastedDuck)
+        run: |
+          cargo build --locked --release -p slt -j 2
+          SLT=target/release/slt ENGINES=rust scripts/regressions.sh
   packaging:
     runs-on: ubuntu-24.04
     steps:
