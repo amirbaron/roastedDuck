@@ -340,6 +340,27 @@ fn deep_view_and_macro_bodies() {
     });
 }
 
+/// A cast's type is bound as a TYPE expression, one level of the binder's depth per nested
+/// type or constant parameter, from the depth of the expression binder (2.0.1's thresholds:
+/// 994 nested lists at the top, 981 two subqueries down).
+#[test]
+fn deeply_nested_types_reach_the_depth_limit() {
+    on_stack(8 * 1024 * 1024, |connection| {
+        let lists = |n: usize| format!("NULL::INT{}", "[]".repeat(n));
+        assert_eq!(
+            value(connection, &format!("SELECT {} IS NULL", lists(993))),
+            "true"
+        );
+        assert!(error(connection, &format!("SELECT {} IS NULL", lists(994))).contains(DEPTH_ERROR));
+        let nested = |n: usize| format!("SELECT (SELECT (SELECT {} IS NULL) IS NULL)", lists(n));
+        assert_eq!(value(connection, &nested(980)), "false");
+        assert!(error(connection, &nested(981)).contains(DEPTH_ERROR));
+        let decimals = |n: usize| format!("SELECT NULL::STRUCT(a DECIMAL(10, 2)){} IS NULL", "[]".repeat(n));
+        assert_eq!(value(connection, &decimals(991)), "true");
+        assert!(error(connection, &decimals(992)).contains(DEPTH_ERROR));
+    });
+}
+
 /// DuckDB's recursion checks for macros: a table macro that expands itself
 /// (`Binder::AddBoundTableMacro`), and the depth of nested scalar macros (`BindMacro`'s
 /// `StackCheck(*expr, 3)`), which make a chain of 249 macros fail where 2.0.1 does.

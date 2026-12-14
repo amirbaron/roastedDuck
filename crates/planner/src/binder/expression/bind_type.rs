@@ -13,7 +13,72 @@ use crate::context::{ClientContext, position_missing_entry};
 /// Resolves a type written in SQL (DuckDB's `Binder::BindLogicalType`): every UNBOUND
 /// type within `ty` is replaced by the builtin or user type it names.
 pub fn bind_logical_type(context: &ClientContext, ty: &LogicalType) -> Result<LogicalType> {
+    bind_logical_type_from(context, ty, TYPE_BINDER_INITIAL_DEPTH)
+}
+
+/// The depth a constant binder starts at without an enclosing expression binder
+/// (`ExpressionBinder::InitializeStackCheck`).
+const TYPE_BINDER_INITIAL_DEPTH: u64 = 5;
+
+/// [`bind_logical_type`] by a binder whose depth starts at `initial_depth`. DuckDB binds a
+/// type as a TYPE expression, one level per nested type or constant parameter, each
+/// checked against `max_expression_depth` (`StackCheck` in a `ConstantBinder` that continues
+/// the depth of the one binding the enclosing type): a type nested that deep is the
+/// binder's depth error.
+pub fn bind_logical_type_from(
+    context: &ClientContext,
+    ty: &LogicalType,
+    initial_depth: u64,
+) -> Result<LogicalType> {
+    let max_depth = context.config.max_expression_depth;
+    if initial_depth.saturating_add(type_expression_levels(ty)) >= max_depth {
+        return Err(Error::binder(format!(
+            "Max expression depth limit of {max_depth} exceeded. Use \"SET max_expression_depth TO x\" to \
+             increase the maximum expression depth."
+        )));
+    }
     TypeBinder { context }.bind(ty)
+}
+
+/// The levels of the TYPE expression `ty` stands for, walked without recursion: one per
+/// nested type, and one more for constant parameters (`DECIMAL(18, 3)`).
+fn type_expression_levels(ty: &LogicalType) -> u64 {
+    enum Node<'a> {
+        Type(&'a LogicalType),
+        Unbound(&'a UnboundTypeInfo),
+    }
+    let mut deepest = 0;
+    let mut pending = vec![(Node::Type(ty), 1)];
+    while let Some((node, level)) = pending.pop() {
+        deepest = deepest.max(level);
+        match node {
+            Node::Type(ty) => {
+                if let Some(TypeInfo::Unbound(info)) = ty.info() {
+                    pending.push((Node::Unbound(info), level));
+                    continue;
+                }
+                if let Some(child) = ty.child_type() {
+                    pending.push((Node::Type(child), level + 1));
+                }
+                if let Some(children) = ty.struct_children() {
+                    pending.extend(children.iter().map(|(_, child)| (Node::Type(child), level + 1)));
+                }
+            }
+            Node::Unbound(info) => {
+                for parameter in &info.parameters {
+                    match &parameter.value {
+                        roastedduck_types::TypeParameterValue::Type(nested) => {
+                            pending.push((Node::Unbound(nested), level + 1));
+                        }
+                        roastedduck_types::TypeParameterValue::Constant(_) => {
+                            deepest = deepest.max(level + 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    deepest
 }
 
 /// [`bind_logical_type`] looking for user types in `catalog.schema` first (the binder of

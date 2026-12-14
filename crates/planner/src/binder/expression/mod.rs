@@ -440,7 +440,11 @@ fn bind_cast<B: ExpressionBinder + ?Sized>(
         return Ok(BindResult::Unbound(error));
     }
     let context = binder.binder_ref().context.clone();
-    let target = bind_logical_type(&context, &cast.target_logical_type()?)?;
+    let target = bind_type::bind_logical_type_from(
+        &context,
+        &cast.target_logical_type()?,
+        binder.state_ref().initial_stack_depth,
+    )?;
     let child = take_bound(&mut cast.child)?;
     if cast.try_cast && crate::expression_binder::expression_return_type(&child) == target {
         return Ok(child.into());

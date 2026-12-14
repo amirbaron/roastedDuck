@@ -41,6 +41,7 @@ impl<'a> BinderBase<'a> {
             outer,
             state: ExpressionBinderState {
                 stack_depth,
+                initial_stack_depth: stack_depth,
                 ..ExpressionBinderState::default()
             },
         }
