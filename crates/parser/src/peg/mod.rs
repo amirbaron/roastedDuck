@@ -190,9 +190,10 @@ fn transform_top_level_statement(
     tokens: &mut TokenIterator,
     options: &ParserOptions,
     grammar: &'static CompiledGrammar,
-) -> Result<Option<SqlStatement>> {
+    inline: bool,
+) -> Result<Matched> {
     if tokens.current().is_none() {
-        return Ok(None);
+        return Ok(Matched::Statement(None));
     }
     let start = tokens.position();
     let mut ctx = MatchContext::new(
@@ -221,11 +222,19 @@ fn transform_top_level_statement(
             Some(token.length),
         ));
     };
+    // The transformer recurses along the parse tree (up to `max_expression_depth`): a
+    // statement whose tree is deep is transformed on a stack that fits it.
+    if inline {
+        let depth = parse_result::tree_depth(&parse_result, INLINE_PARSE_DEPTH);
+        if depth > INLINE_PARSE_DEPTH {
+            return Ok(Matched::Deep(parse_result::tree_depth(&parse_result, usize::MAX)));
+        }
+    }
     tokens.set_position(end)?;
     // child 0: Optional<Statement>; child 1: the bracket list around (';'+ / EndOfInput)
     let list = parse_result.list()?;
     let Some(statement) = list.optional(0)? else {
-        return Ok(None);
+        return Ok(Matched::Statement(None));
     };
     let terminator = list.list(1)?.choice(0)?;
     let terminator_offset = match &terminator.kind {
@@ -239,7 +248,15 @@ fn transform_top_level_statement(
         statement.location = start as u64;
         statement.length = end.saturating_sub(start) as u64;
     }
-    Ok(Some(statement))
+    Ok(Matched::Statement(Some(Box::new(statement))))
+}
+
+/// What matching one top-level statement gave.
+enum Matched {
+    /// The statement (`None` for a separator only).
+    Statement(Option<Box<SqlStatement>>),
+    /// The parse tree of the statement is this deep: it is transformed on its own stack.
+    Deep(usize),
 }
 
 fn statement_offset(list: &parse_result::List<'_>) -> Option<usize> {
@@ -248,31 +265,86 @@ fn statement_offset(list: &parse_result::List<'_>) -> Option<usize> {
 
 /// The PEG part of `Parser::ParseQuery`: the statements of `query` (already validated and
 /// with Unicode spaces replaced), each with its own text.
+///
+/// The matcher runs on an explicit stack and dropping a parse tree does not recurse, but the
+/// transformer recurses along the parse tree (DuckDB's trampoline transformer does not),
+/// down to `max_expression_depth`. So every statement is matched first and its tree
+/// measured: when any is deeper than the caller's stack is trusted with
+/// ([`INLINE_PARSE_DEPTH`], whatever the nesting form: brackets, `CASE`, operators, ...),
+/// the query is parsed again on a thread with a stack that fits its depth. Many brackets
+/// skip the first attempt.
 pub fn parse_query(query: &str, options: &ParserOptions) -> Result<Vec<SqlStatement>> {
     let tokens = tokenize_for_parser(query)?;
-    // The matcher runs on an explicit stack, but the transformer (and dropping the parse
-    // result) recurse once per nesting level; DuckDB's trampoline transformer does not. A
-    // deeply nested query is parsed on a thread with a stack that fits its depth.
-    let depth = nesting_depth(&tokens.tokens);
-    if depth <= DEEP_NESTING {
-        return parse_tokens(query, tokens, options);
-    }
-    let stack_size = (depth.saturating_mul(STACK_PER_LEVEL)).clamp(MIN_DEEP_STACK, MAX_DEEP_STACK);
+    let bracket_depth = nesting_depth(&tokens.tokens);
+    let depth = if bracket_depth <= DEEP_NESTING {
+        match parse_tokens(query, tokens, options, true)? {
+            Parsed::Statements(statements) => return Ok(statements),
+            Parsed::Deep(depth) => depth,
+        }
+    } else {
+        bracket_depth.saturating_mul(PARSE_LEVELS_PER_BRACKET)
+    };
+    let stack_size = depth
+        .saturating_mul(STACK_PER_PARSE_LEVEL)
+        .clamp(MIN_DEEP_STACK, MAX_DEEP_STACK);
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("roastedduck-parse".to_owned())
             .stack_size(stack_size)
-            .spawn_scoped(scope, || parse_tokens(query, tokens, options))
+            .spawn_scoped(scope, || {
+                let tokens = tokenize_for_parser(query)?;
+                match parse_tokens(query, tokens, options, false)? {
+                    Parsed::Statements(statements) => Ok(statements),
+                    Parsed::Deep(_) => Err(Error::internal("a deep statement was not transformed")),
+                }
+            })
             .map_err(|error| Error::internal(format!("Failed to start the parser thread: {error}")))?
             .join()
             .unwrap_or_else(|_| Err(Error::internal("The parser thread panicked")))
     })
 }
 
-/// Nesting levels up to which the transformer runs on the caller's stack.
+/// The parse-tree depth of each statement of `query` (diagnostics and tests: a statement
+/// deeper than [`INLINE_PARSE_DEPTH`] is transformed on a stack of its own).
+pub fn statement_tree_depths(query: &str, options: &ParserOptions) -> Result<Vec<usize>> {
+    let grammar = CompiledGrammar::default_grammar()?;
+    let mut tokens = tokenize_for_parser(query)?;
+    let mut depths = Vec::new();
+    while tokens.current().is_some() {
+        let start = tokens.position();
+        let mut ctx = MatchContext::new(
+            &tokens.tokens,
+            MatchMode::BuildParseResult,
+            options.identifier_case_mode(),
+            true,
+        );
+        ctx.max_token_index = start;
+        let (result, end) =
+            matcher_stack::execute(grammar, grammar.top_level_statement_matcher(), &mut ctx, start)?;
+        let MatcherResult::Success(Some(parse_result)) = result else {
+            return Err(Error::parser("syntax error"));
+        };
+        depths.push(parse_result::tree_depth(&parse_result, usize::MAX));
+        tokens.set_position(end)?;
+    }
+    Ok(depths)
+}
+
+/// What parsing the statements of a query gave.
+enum Parsed {
+    Statements(Vec<SqlStatement>),
+    /// A statement's parse tree is this deep (only when parsing on the caller's stack).
+    Deep(usize),
+}
+
+/// Bracket nesting from which a query skips the attempt on the caller's stack.
 const DEEP_NESTING: usize = 200;
-/// The stack a deeply nested query gets per level of nesting, and its bounds.
-const STACK_PER_LEVEL: usize = 32 * 1024;
+/// The parse-tree depth up to which a statement is transformed on the caller's stack.
+pub const INLINE_PARSE_DEPTH: usize = 500;
+/// Parse-tree levels a bracket adds at least.
+const PARSE_LEVELS_PER_BRACKET: usize = 8;
+/// The stack a deep statement gets per parse-tree level, and its bounds.
+const STACK_PER_PARSE_LEVEL: usize = 4 * 1024;
 const MIN_DEEP_STACK: usize = 64 * 1024 * 1024;
 const MAX_DEEP_STACK: usize = 1024 * 1024 * 1024;
 
@@ -296,15 +368,19 @@ fn nesting_depth(tokens: &[MatcherToken]) -> usize {
     max_depth
 }
 
-/// [`parse_query`] after tokenizing.
-fn parse_tokens(query: &str, mut tokens: TokenIterator, options: &ParserOptions) -> Result<Vec<SqlStatement>> {
+/// [`parse_query`] after tokenizing; with `inline`, stops at a statement whose parse tree
+/// is deeper than [`INLINE_PARSE_DEPTH`].
+fn parse_tokens(query: &str, mut tokens: TokenIterator, options: &ParserOptions, inline: bool) -> Result<Parsed> {
     let grammar = CompiledGrammar::default_grammar()?;
     let mut statements: Vec<SqlStatement> = Vec::new();
     // a statement's text starts where the previous one ended, so the comments and
     // whitespace before its first token belong to it
     let mut statement_start = 0usize;
     while tokens.current().is_some() {
-        let statement = transform_top_level_statement(&mut tokens, options, grammar)?;
+        let statement = match transform_top_level_statement(&mut tokens, options, grammar, inline)? {
+            Matched::Statement(statement) => statement.map(|statement| *statement),
+            Matched::Deep(depth) => return Ok(Parsed::Deep(depth)),
+        };
         let statement_end = tokens.consumed_end_offset();
         if let Some(mut statement) = statement {
             statement.location = statement_start as u64;
@@ -328,5 +404,5 @@ fn parse_tokens(query: &str, mut tokens: TokenIterator, options: &ParserOptions)
             statement.query.clone_into(&mut info.sql);
         }
     }
-    Ok(statements)
+    Ok(Parsed::Statements(statements))
 }

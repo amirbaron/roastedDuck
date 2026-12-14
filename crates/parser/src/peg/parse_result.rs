@@ -123,6 +123,56 @@ pub struct ParseResult {
     pub kind: ParseResultKind,
 }
 
+impl Drop for ParseResult {
+    /// Drops the subtree without recursing once per level: a deeply nested statement
+    /// (30,000 nested `CASE`s) would overflow the stack. Children only this result holds
+    /// are unlinked onto an explicit stack and dropped from there; shared ones (the packrat
+    /// cache hands results to several parents) only lose a reference.
+    fn drop(&mut self) {
+        let mut pending: Vec<ParseResultRef> = Vec::new();
+        take_children(&mut self.kind, &mut pending);
+        while let Some(child) = pending.pop() {
+            if let Ok(mut owned) = Rc::try_unwrap(child) {
+                take_children(&mut owned.kind, &mut pending);
+            }
+        }
+    }
+}
+
+/// Moves the children of `kind` to `pending`, leaving it without any.
+fn take_children(kind: &mut ParseResultKind, pending: &mut Vec<ParseResultRef>) {
+    match std::mem::replace(kind, ParseResultKind::EndOfInput) {
+        ParseResultKind::List(children) | ParseResultKind::Repeat(children) => pending.extend(children),
+        ParseResultKind::Optional(Some(child)) | ParseResultKind::Choice { result: child, .. } => {
+            pending.push(child);
+        }
+        other => *kind = other,
+    }
+}
+
+/// The depth of the parse tree under `root` (a leaf is 1), counted without recursion; the
+/// count stops at `limit + 1`.
+pub fn tree_depth(root: &ParseResult, limit: usize) -> usize {
+    let mut deepest = 0;
+    let mut pending: Vec<(&ParseResult, usize)> = vec![(root, 1)];
+    while let Some((node, depth)) = pending.pop() {
+        deepest = deepest.max(depth);
+        if deepest > limit {
+            return deepest;
+        }
+        match &node.kind {
+            ParseResultKind::List(children) | ParseResultKind::Repeat(children) => {
+                pending.extend(children.iter().map(|child| (child.as_ref(), depth + 1)));
+            }
+            ParseResultKind::Optional(Some(child)) | ParseResultKind::Choice { result: child, .. } => {
+                pending.push((child.as_ref(), depth + 1));
+            }
+            _ => {}
+        }
+    }
+    deepest
+}
+
 impl ParseResult {
     pub fn new(kind: ParseResultKind, offset: Option<usize>, length: Option<usize>) -> Self {
         Self {
