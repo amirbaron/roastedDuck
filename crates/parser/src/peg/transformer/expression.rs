@@ -14,7 +14,10 @@ pub(super) fn expression_is_empty_star(expression: &ParsedExpression) -> bool {
     matches!(
         &expression.kind,
         ParsedExpressionKind::Star(star)
-            if !star.columns && star.exclude_list.is_empty() && star.replace_list.is_empty()
+            if !star.columns
+                && star.exclude_list.is_empty()
+                && star.replace_list.is_empty()
+                && star.rename_list.is_empty()
     )
 }
 
@@ -2050,7 +2053,7 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<ParsedExpression> {
         let list = parse_result.list()?;
-        let mut result_expr: ParsedExpression = self.transform_child(list, 1)?;
+        let result_expr: ParsedExpression = self.transform_child(list, 1)?;
         let columns = list
             .child(3)?
             .list_elements()?
@@ -2063,11 +2066,15 @@ impl PegTransformer {
             return Ok(build::function("list_apply", vec![in_expr, lambda],
             ));
         };
-        let mut filter_expr: ParsedExpression = self.transform(filter)?;
+        let filter_expr: ParsedExpression = self.transform(filter)?;
         // Stage 1: list_apply(list, x -> struct_pack(filter := ..., result := ...)).
-        filter_expr.alias = "filter".into();
-        result_expr.alias = "result".into();
-        let struct_pack = build::function("struct_pack", vec![filter_expr, result_expr]);
+        let struct_pack = ParsedExpression::function_with_arguments(
+            ast::QualifiedName::new("struct_pack"),
+            vec![
+                FunctionArgument::named("filter", filter_expr),
+                FunctionArgument::named("result", result_expr),
+            ],
+        );
         let stage1 = build::function("list_apply", vec![in_expr, keyword_lambda(&columns, struct_pack)],
         );
         // Stage 2: list_filter(stage1, elem -> struct_extract(elem, 'filter')).

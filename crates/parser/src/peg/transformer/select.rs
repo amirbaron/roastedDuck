@@ -887,7 +887,8 @@ impl PegTransformer {
         if let Some(include_nulls) = self.transform_optional(list, 1)? {
             result.include_nulls = include_nulls;
         }
-        let inner = list.child(2)?.parens_content()?.list()?;
+        let body = list.child(2)?.parens_content()?;
+        let inner = body.list()?;
         result.unpivot_names = self.transform(inner.child(0)?)?;
         for pivot_value in inner.repeat(2)? {
             result.pivots.push(self.transform(pivot_value)?);
@@ -899,6 +900,7 @@ impl PegTransformer {
         result.column_name_alias = alias.column_name_alias;
         let mut table_ref = build::table_ref(TableRefKind::Pivot(Box::new(result)));
         table_ref.alias = alias.name;
+        set_body_location(&mut table_ref, body);
         Ok(table_ref)
     }
 
@@ -940,7 +942,8 @@ impl PegTransformer {
     /// without its source.
     pub(super) fn transform_table_pivot_clause(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
         let list = parse_result.list()?;
-        let inner = list.child(1)?.parens_content()?.list()?;
+        let body = list.child(1)?.parens_content()?;
+        let inner = body.list()?;
         let mut result = new_pivot_ref();
         result.aggregates = self.transform_child(inner, 0)?;
         for pivot_value in inner.repeat(2)? {
@@ -953,6 +956,7 @@ impl PegTransformer {
         result.column_name_alias = alias.column_name_alias;
         let mut table_ref = build::table_ref(TableRefKind::Pivot(Box::new(result)));
         table_ref.alias = alias.name;
+        set_body_location(&mut table_ref, body);
         Ok(table_ref)
     }
 
@@ -1608,10 +1612,13 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<LimitPercentResult> {
-        let number = parse_result.list()?.child(0)?.number()?;
+        // a bare NumberLiteral carries no location
+        let mut number: ParsedExpression = self.transform_child(parse_result.list()?, 0)?;
+        number.query_location = None;
+        number.query_location_length = 0;
         Ok(LimitPercentResult {
             is_percent: true,
-            expression: Some(build::varchar_constant(number)),
+            expression: Some(number),
         })
     }
 
@@ -2238,4 +2245,15 @@ pub(super) fn dml_query_node(kind: SqlStatementKind) -> std::result::Result<Quer
     let mut node = build::query_node(kind);
     node.cte_map = cte_map;
     Ok(node)
+}
+
+/// The location of the pivot a `TablePivotClauseBody` / `TableUnpivotClauseBody` rule
+/// returns (`SetResultLocation` of the body inside the parentheses).
+fn set_body_location(table_ref: &mut TableRef, body: &ParseResult) {
+    if table_ref.query_location.is_none()
+        && let Some(offset) = body.offset
+    {
+        table_ref.query_location = Some(offset as u64);
+        table_ref.query_location_length = body.length.map_or(0, |length| length as u32);
+    }
 }

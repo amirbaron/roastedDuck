@@ -112,7 +112,7 @@ const BUILTIN_TYPES: &[(&str, LogicalTypeId, Option<BindFunction>)] = &[
     ("guid", LogicalTypeId::Uuid, None),
     ("enum", LogicalTypeId::Enum, Some(bind_enum)),
     ("null", LogicalTypeId::SqlNull, None),
-    ("float", LogicalTypeId::Float, None),
+    ("float", LogicalTypeId::Float, Some(bind_float)),
     ("real", LogicalTypeId::Float, None),
     ("float4", LogicalTypeId::Float, None),
     ("double", LogicalTypeId::Double, None),
@@ -297,6 +297,26 @@ fn bind_varchar(arguments: &[TypeArgument]) -> Result<LogicalType> {
         return Err(Error::binder("VARCHAR type takes at most one type modifier"));
     }
     Ok(LogicalType::VARCHAR)
+}
+
+/// `RegisterFloatConstructors`: `FLOAT(precision)` is a FLOAT up to 24 bits of precision,
+/// a DOUBLE up to 53.
+fn bind_float(arguments: &[TypeArgument]) -> Result<LogicalType> {
+    let Some(argument) = arguments.first() else {
+        return Ok(LogicalType::FLOAT);
+    };
+    let precision = argument
+        .value
+        .to_varchar()
+        .ok()
+        .and_then(|text| text.parse::<i64>().ok())
+        .ok_or_else(|| Error::binder("precision for type float must be at least 1 bit"))?;
+    match precision {
+        ..1 => Err(Error::binder("precision for type float must be at least 1 bit")),
+        1..=24 => Ok(LogicalType::FLOAT),
+        25..=53 => Ok(LogicalType::DOUBLE),
+        _ => Err(Error::binder("precision for type float must be less than 54 bits")),
+    }
 }
 
 fn bind_bit(arguments: &[TypeArgument]) -> Result<LogicalType> {

@@ -333,9 +333,18 @@ impl PegTransformer {
         self.transform(parse_result.list()?.choice(0)?)
     }
 
-    /// `TransformFloatType`: `FLOAT [(n)]` is a FLOAT whatever the precision.
-    pub(super) fn transform_float_type(&mut self, _parse_result: &ParseResult) -> Result<ParsedExpression> {
-        Ok(simple_type_expression("FLOAT", Vec::new()))
+    /// `TransformFloatType`: `FLOAT [(precision)]`; the binder picks FLOAT or DOUBLE by the
+    /// precision.
+    pub(super) fn transform_float_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        // FloatType <- 'FLOAT' Parens(NumberLiteral)?
+        let Some(precision) = parse_result.list()?.optional(1)? else {
+            return Ok(simple_type_expression("FLOAT", Vec::new()));
+        };
+        // a bare NumberLiteral carries no location
+        let mut precision: ParsedExpression = self.transform(precision.parens_content()?)?;
+        precision.query_location = None;
+        precision.query_location_length = 0;
+        Ok(simple_type_expression("FLOAT", vec![precision]))
     }
 
     /// `TransformDecimalType`: `DECIMAL` / `DEC` / `NUMERIC [(width, scale)]`.
@@ -371,7 +380,7 @@ impl PegTransformer {
         if let Some(parens) = parse_result.list()?.optional(1)? {
             for nested in parens.parens_content()?.list_elements()? {
                 let ty: LogicalType = self.transform(nested)?;
-                children.push(type_expression_of(&ty)?);
+                children.push(type_expression_of(&located_type(ty, nested))?);
             }
         }
         Ok(simple_type_expression("MAP", children))
@@ -382,7 +391,7 @@ impl PegTransformer {
         let mut children = Vec::new();
         for nested in parse_result.list()?.child(1)?.parens_content()?.list_elements()? {
             let ty: LogicalType = self.transform(nested)?;
-            children.push(type_expression_of(&ty)?);
+            children.push(type_expression_of(&located_type(ty, nested))?);
         }
         Ok(simple_type_expression("TUPLE", children))
     }
@@ -443,7 +452,8 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let name: String = self.transform_child(list, 0)?;
         let ty: LogicalType = self.transform_child(list, 1)?;
-        Ok((name, ty))
+        // the NestedType rule's result gets the rule's location (`SetResultLocation`)
+        Ok((name, located_type(ty, list.child(1)?)))
     }
 
     /// `TransformBitType`: `BIT [VARYING] [(n)]`.
@@ -528,4 +538,18 @@ fn named_type_expressions(members: Vec<(String, LogicalType)>) -> Result<Vec<Par
         .into_iter()
         .map(|(name, ty)| Ok(type_expression_of(&ty)?.with_alias(name)))
         .collect()
+}
+
+/// An UNBOUND type without a location with the location of the rule that returned it
+/// (`SetResultLocation` of a rule returning the type expression).
+fn located_type(ty: LogicalType, parse_result: &ParseResult) -> LogicalType {
+    match (ty.info(), parse_result.offset) {
+        (Some(TypeInfo::Unbound(info)), Some(offset)) if info.query_location.is_none() => {
+            let mut info = info.clone();
+            info.query_location = Some(offset as u64);
+            info.query_location_length = parse_result.length.map_or(0, |length| length as u32);
+            LogicalType::with_info(LogicalTypeId::Unbound, TypeInfo::Unbound(info))
+        }
+        _ => ty,
+    }
 }
