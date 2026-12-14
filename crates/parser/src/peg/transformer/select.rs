@@ -338,7 +338,7 @@ impl PegTransformer {
     }
 
     /// `TransformSelectSetOpChain`: `a UNION b EXCEPT c ...`; consecutive unions of the
-    /// same kind share one node.
+    /// same kind in the chain share one node.
     pub(super) fn transform_select_set_op_chain(
         &mut self,
         parse_result: &ParseResult,
@@ -348,12 +348,17 @@ impl PegTransformer {
         let Some(operations) = list.optional(1)? else {
             return Ok(select);
         };
+        // the chain only extends the N-ary nodes it builds itself: an operand that already is
+        // a set operation was written in parentheses and resolves its own result type before
+        // the outer operation unifies over it
+        let mut chain_node = false;
         for operation in operations.repeat()? {
             let operation = operation.list()?;
             let mut setop: QueryNode = self.transform_child(operation, 0)?;
             let right: SelectStatement = self.transform_child(operation, 1)?;
             let setop_node = set_operation_mut(&mut setop)?;
-            if select.node.modifiers.is_empty()
+            if chain_node
+                && select.node.modifiers.is_empty()
                 && select.node.cte_map.map.is_empty()
                 && let QueryNodeKind::SetOperation(existing) = &mut select.node.kind
                 && existing.setop_type == setop_node.setop_type
@@ -370,6 +375,7 @@ impl PegTransformer {
             setop_node.children.push(*left);
             setop_node.children.push(*right.node);
             select.node = Box::new(setop);
+            chain_node = true;
         }
         Ok(select)
     }
