@@ -5458,7 +5458,11 @@ impl Connection {
         }
         // `PhysicalDrop`: dropping the current schema resets the schema to `main`.
         let dropped_schema = match &plan.kind {
-            LogicalKind::Drop(info) if info.catalog_type == roastedduck_ast::CatalogType::SchemaEntry => {
+            // (A schema below a parent schema is never dropped: see `bind_drop_schema`.)
+            LogicalKind::Drop(info)
+                if info.catalog_type == roastedduck_ast::CatalogType::SchemaEntry
+                    && info.schema.is_empty() =>
+            {
                 Some((info.catalog.clone(), info.name.clone()))
             }
             _ => None,

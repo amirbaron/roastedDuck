@@ -193,6 +193,45 @@ fn dotted_create_schema_names_resolve_like_duckdb() {
     );
 }
 
+/// `DROP SCHEMA` resolves its dotted name as DuckDB 2.0.1's binder does (`ResolveCatalog`):
+/// the leading part is the catalog when it names an attached database, otherwise a parent
+/// schema, and the first schema of the path that does not exist is the error. The messages
+/// are C++ 2.0.1's.
+#[test]
+fn dotted_drop_schema_names_resolve_like_duckdb() {
+    let mut con = connect();
+    con.query("CREATE SCHEMA a").unwrap();
+    con.query("CREATE SCHEMA zz").unwrap();
+    for (sql, message) in [
+        ("DROP SCHEMA a.zz", "Catalog Error: Schema with name zz does not exist!"),
+        ("DROP SCHEMA a.zz CASCADE", "Catalog Error: Schema with name zz does not exist!"),
+        ("DROP SCHEMA x.zz", "Catalog Error: Schema with name x does not exist!"),
+        ("DROP SCHEMA main.x", "Catalog Error: Schema with name x does not exist!"),
+        ("DROP SCHEMA memory.x", "Catalog Error: Schema with name x does not exist!"),
+        ("DROP SCHEMA memory.main.zz", "Catalog Error: Schema with name zz does not exist!"),
+        ("DROP SCHEMA memory.b.zz", "Catalog Error: Schema with name b does not exist!"),
+        ("DROP SCHEMA a.b.c", "Catalog Error: Schema with name b does not exist!"),
+        ("DROP SCHEMA system.x", "Catalog Error: Schema with name x does not exist!"),
+    ] {
+        assert_eq!(error(&mut con, sql), message, "{sql}");
+    }
+    // `IF EXISTS` drops nothing, and never the top-level schema of the same name.
+    for sql in ["DROP SCHEMA IF EXISTS a.zz", "DROP SCHEMA IF EXISTS x.zz"] {
+        con.query(sql).unwrap();
+    }
+    con.query("ATTACH ':memory:' AS db2").unwrap();
+    con.query("CREATE SCHEMA db2.s").unwrap();
+    con.query("DROP SCHEMA db2.s").unwrap();
+    con.query("DROP SCHEMA memory.a").unwrap();
+    assert_eq!(
+        rows(
+            &mut con,
+            "SELECT database_name, schema_name FROM duckdb_schemas() WHERE schema_name IN ('a', 's', 'zz')"
+        ),
+        vec![vec!["memory", "zz"]]
+    );
+}
+
 /// `DROP SCHEMA` without CASCADE lists the entries that block it, as DuckDB 2.0.1's
 /// dependency manager does: an index depends on its schema without blocking its drop.
 #[test]

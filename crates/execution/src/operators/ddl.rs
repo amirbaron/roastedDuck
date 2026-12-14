@@ -568,6 +568,12 @@ impl DdlAction for DropAction {
                 )));
             }
         };
+        if ty == CatalogType::Schema && !info.schema.is_empty() {
+            // `DROP SCHEMA IF EXISTS parent.schema`: a schema below another one, which
+            // roastedDuck does not have yet (M3), so there is nothing to drop; without `IF
+            // EXISTS` the binder failed (`bind_drop_schema`).
+            return Ok(());
+        }
         if ty == CatalogType::Table
             && let Some(existing) =
                 self.catalog
