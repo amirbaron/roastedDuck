@@ -946,9 +946,12 @@ pub fn type_expression_from_unbound(info: &UnboundTypeInfo) -> Result<TypeExpres
                     })
                 }
                 TypeParameterValue::Constant(value) => ParsedExpression::from_value(value)?,
+                // nested types (`INT[][]...`) recurse once per level, on a grown stack
                 TypeParameterValue::Type(inner) => ParsedExpression::new(
                     ExpressionType::Type,
-                    ParsedExpressionKind::Type(Box::new(type_expression_from_unbound(inner)?)),
+                    ParsedExpressionKind::Type(Box::new(roastedduck_common::stack::grow(|| {
+                        type_expression_from_unbound(inner)
+                    })?)),
                 ),
             };
             child.alias.clone_from(&parameter.name);

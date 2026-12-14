@@ -137,6 +137,8 @@ impl<'a> Transformer<'a> {
                 parse_tree: 0,
                 expressions: self.deepest,
                 set_operation_operands: self.widest_set_operation,
+                // Joins nest through `nested`, counted as expression levels.
+                join_tables: 0,
             };
             if let SqlStatementKind::Prepare(prepare) = &mut statement.kind {
                 prepare.statement.depth = statement.depth;

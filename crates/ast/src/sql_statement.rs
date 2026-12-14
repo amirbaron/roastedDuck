@@ -69,6 +69,10 @@ pub struct StatementDepth {
     /// The most operands of one set operation (`SELECT 1 UNION ALL SELECT 2 ...`): a flat
     /// parse tree and query node, but a plan of nested binary operations.
     pub set_operation_operands: usize,
+    /// The most tables of one join chain (`FROM a JOIN b ON ... JOIN c ...`, or `FROM a, b,
+    /// c`): a flat parse tree, but a table reference that nests one level per table, which
+    /// copying, serializing and dropping the statement recurse along.
+    pub join_tables: usize,
 }
 
 impl PartialEq for StatementDepth {
@@ -77,14 +81,16 @@ impl PartialEq for StatementDepth {
     }
 }
 
-/// The stack statement processing takes for each parse-tree level, each expression level
-/// and each set operation operand, at most, and for the rest of it (measured on release
-/// builds, with a margin of about three: a parse-tree level takes below 600 bytes, an
-/// expression level below 6 KiB, an operand below 400 bytes; debug builds take about four
-/// times as much).
+/// The stack statement processing takes for each parse-tree level, each expression level,
+/// each set operation operand and each joined table, at most, and for the rest of it
+/// (measured on release builds, with a margin of about three: a parse-tree level takes
+/// below 600 bytes, an expression level below 6 KiB, an operand below 400 bytes; debug
+/// builds take about four times as much).
 const STACK_PER_PARSE_TREE_LEVEL: usize = 2 * 1024;
 const STACK_PER_EXPRESSION_LEVEL: usize = 16 * 1024;
 const STACK_PER_SET_OPERATION_OPERAND: usize = 1024;
+/// A joined table takes a few parse-tree levels' worth of copying and dropping.
+const STACK_PER_JOINED_TABLE: usize = 4 * 1024;
 const STACK_BASE: usize = 256 * 1024;
 const DEBUG_STACK_FACTOR: usize = if cfg!(debug_assertions) { 4 } else { 1 };
 
@@ -99,8 +105,9 @@ impl StatementDepth {
         let set_operations = self
             .set_operation_operands
             .saturating_mul(STACK_PER_SET_OPERATION_OPERAND);
+        let joins = self.join_tables.saturating_mul(STACK_PER_JOINED_TABLE);
         STACK_BASE
-            .saturating_add(parse_tree.max(expressions).max(set_operations))
+            .saturating_add(parse_tree.max(expressions).max(set_operations).max(joins))
             .saturating_mul(DEBUG_STACK_FACTOR)
     }
 
@@ -111,6 +118,7 @@ impl StatementDepth {
             parse_tree: self.parse_tree.max(other.parse_tree),
             expressions: self.expressions.max(other.expressions),
             set_operation_operands: self.set_operation_operands.max(other.set_operation_operands),
+            join_tables: self.join_tables.max(other.join_tables),
         }
     }
 }

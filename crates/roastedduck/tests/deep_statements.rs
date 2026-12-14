@@ -320,6 +320,39 @@ fn flat_statements_with_deep_plans() {
     }
 }
 
+/// Statements whose parse tree is flat but whose parsed form nests: a join chain is one
+/// table reference per table, which storing a view, copying a prepared statement and
+/// dropping the statement recurse along; `INT[][]...` is one type per bracket pair.
+#[test]
+fn flat_parses_that_nest() {
+    on_small_stack(|connection| {
+        let joins = |n: usize| {
+            let joins = each(1..=n, |text, i| {
+                let _ = write!(text, " JOIN range(1) t{i} ON true");
+            });
+            format!("SELECT count(*) AS c FROM range(1) t0{joins}")
+        };
+        connection
+            .query(format!("CREATE VIEW vj AS {}", joins(990)))
+            .unwrap();
+        assert_eq!(value(connection, "SELECT * FROM vj"), "1");
+        assert!(error(connection, &format!("CREATE VIEW vk AS {}", joins(999))).contains(DEPTH_ERROR));
+        connection.query(format!("PREPARE p AS {}", joins(990))).unwrap();
+        assert_eq!(value(connection, "EXECUTE p"), "1");
+        let commas = each(1..=990, |text, i| {
+            let _ = write!(text, ", range(1) t{i}");
+        });
+        connection
+            .query(format!(
+                "CREATE TABLE tc AS SELECT count(*) AS c FROM range(1) t0{commas}"
+            ))
+            .unwrap();
+        assert_eq!(value(connection, "SELECT * FROM tc"), "1");
+        let lists = format!("SELECT NULL::INT{} IS NULL", "[]".repeat(800));
+        assert_eq!(value(connection, &lists), "true");
+    });
+}
+
 /// Views and macros whose stored bodies nest deeply: expanding one copies, binds and drops
 /// the body on a stack sized to its measured depth.
 #[test]

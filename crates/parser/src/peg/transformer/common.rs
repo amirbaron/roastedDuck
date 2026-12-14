@@ -58,7 +58,11 @@ fn unbound_type_info(expression: ParsedExpression) -> Result<UnboundTypeInfo> {
             let query_location_length = child.query_location_length;
             let value = match child.kind {
                 ParsedExpressionKind::Constant(constant) => TypeParameterValue::Constant(constant.value()?),
-                ParsedExpressionKind::Type(_) => TypeParameterValue::Type(unbound_type_info(child)?),
+                // Array bounds nest a type without nesting the parse tree (`INT[][]...`), so
+                // the transformer's measure of the statement comes too late for this.
+                ParsedExpressionKind::Type(_) => {
+                    TypeParameterValue::Type(roastedduck_common::stack::grow(|| unbound_type_info(child))?)
+                }
                 _ => {
                     return Err(Error::parser("Expected a constant or a type as type parameter"));
                 }
