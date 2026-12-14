@@ -2017,7 +2017,13 @@ fn dependency_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 .iter()
                 .find(|(schema, entry)| entry.is_described_by(schema, &dependency.entry))
             {
-                rows.push(row(object.oid, dependent.oid, "n")?);
+                // `n` for a blocking dependency, `a` for one that is dropped along.
+                let kind = if dependency.flags & roastedduck_ast::LogicalDependency::BLOCKING != 0 {
+                    "n"
+                } else {
+                    "a"
+                };
+                rows.push(row(object.oid, dependent.oid, kind)?);
             }
         }
         if let Some(owner) = &dependent.owned_by

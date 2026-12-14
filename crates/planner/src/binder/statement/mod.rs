@@ -23,6 +23,7 @@ mod merge_into;
 mod modify;
 mod table;
 
+pub use create::rebind_table_dependencies;
 pub use create_index::bind_index_expressions;
 
 use super::query_node::{bind_node, bind_statement_with_ctes};

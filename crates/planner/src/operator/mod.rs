@@ -683,6 +683,20 @@ pub struct LogicalAlter {
     pub dependents_allowed: bool,
     /// The statement with the entry's catalog and schema filled in, as the WAL logs it.
     pub info: Option<Box<roastedduck_ast::AlterInfo>>,
+    /// The dependencies an altered table stores when the `ALTER` binds it again; `None`
+    /// keeps the table's.
+    pub dependencies: Option<AlterDependencies>,
+}
+
+/// The dependencies a table stores after an `ALTER` that binds it again
+/// (`Binder::BindCreateTableInfo` of the altered table's `GetInfo()`).
+#[derive(Clone, Debug)]
+pub struct AlterDependencies {
+    /// The dependencies the new version of the table stores.
+    pub stored: Vec<roastedduck_ast::LogicalDependency>,
+    /// Whether the dependency manager takes them too (`AlterInfo::new_dependencies`, set
+    /// by `SetAlterDependencies`); otherwise it keeps the table's.
+    pub replace_manager: bool,
 }
 
 /// What an `ALTER` does. `definition` is the table's new definition (without storage).
@@ -740,6 +754,21 @@ pub enum AlterAction {
         /// The existing primary key, as `PRIMARY KEY(a, b)`, if any.
         existing: Option<roastedduck_common::ByteString>,
     },
+}
+
+impl AlterAction {
+    /// The table's new definition, for the actions that change it.
+    pub fn definition(&self) -> Option<&roastedduck_catalog::TableEntry> {
+        match self {
+            Self::Definition(definition)
+            | Self::AddColumn { definition, .. }
+            | Self::RemoveColumn { definition, .. }
+            | Self::AlterType { definition, .. }
+            | Self::SetNotNull { definition, .. }
+            | Self::AddPrimaryKey { definition, .. } => Some(definition),
+            _ => None,
+        }
+    }
 }
 
 /// `CREATE INDEX` (DuckDB's `LogicalCreateIndex`). The table is scanned by the index

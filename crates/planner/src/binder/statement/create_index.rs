@@ -49,12 +49,23 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
     if entry.temporary {
         info.temporary = true;
     }
+    // `IndexBinder::BindCreateIndex` records what binding the key expressions looks up.
+    let previous = scope.context.start_recording_dependencies();
     let mut expressions = Vec::with_capacity(parsed_expressions.len());
+    let mut bound = Ok(());
     for expression in &mut parsed_expressions {
         let (inner, outer) = scope.split();
         let mut binder = IndexBinder::new(inner, outer);
-        expressions.push(binder.bind(expression, true)?);
+        match binder.bind(expression, true) {
+            Ok(expression) => expressions.push(expression),
+            Err(error) => {
+                bound = Err(error);
+                break;
+            }
+        }
     }
+    let recorded = scope.context.stop_recording_dependencies(previous);
+    bound?;
     // `InitCreateIndexInfo`: the scanned columns are the indexed ones.
     let column_ids: Vec<ColumnIndex> = match &get.shared_column_ids {
         Some(shared) => shared
@@ -124,6 +135,7 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
     } else if info.catalog.is_empty() {
         scope.context.default_catalog().clone_into(&mut info.catalog);
     }
+    add_index_dependencies(&mut info.dependencies, recorded, &info.catalog, &entry);
     if let CreateInfoKind::Index(index) = &mut info.kind {
         if table.backend.is_some() {
             entry.name().clone_into(&mut index.table);
@@ -146,6 +158,33 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
             scan: Box::new(plan),
         },
     ))))
+}
+
+/// Adds the dependencies of an index on table `table` of `catalog` that the lookups in
+/// `recorded` give (`IndexBinder::BindCreateIndex`'s lookup callback): the table blocks
+/// nothing, as an index is dropped along with it; other entries the key expressions use
+/// (macros, types) can be neither dropped nor altered while the index exists.
+fn add_index_dependencies(
+    dependencies: &mut roastedduck_ast::LogicalDependencyList,
+    recorded: Vec<crate::context::EntryLookup>,
+    catalog: &[u8],
+    table: &Arc<CatalogEntry>,
+) {
+    let mut set = roastedduck_ast::DependencySet::from_list(dependencies);
+    for lookup in recorded {
+        if !lookup.catalog.eq_ignore_ascii_case(catalog)
+            || (lookup.entry.internal && matches!(lookup.entry.kind, roastedduck_catalog::EntryKind::Type(_)))
+        {
+            continue;
+        }
+        let flags = if Arc::ptr_eq(&lookup.entry, table) {
+            roastedduck_ast::LogicalDependency::NO_FLAGS
+        } else {
+            roastedduck_ast::LogicalDependency::BLOCKING | roastedduck_ast::LogicalDependency::ALTER_BLOCKING
+        };
+        set.add(super::create::lookup_dependency(lookup, flags));
+    }
+    *dependencies = set.to_list();
 }
 
 /// Replaces references to the scan's columns by references to the table's physical

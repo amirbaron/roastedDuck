@@ -872,6 +872,102 @@ impl Catalog {
         Ok(())
     }
 
+    /// `DuckTableEntry::AddForeignKeyConstraint` and `DropForeignKeyConstraint`: the table
+    /// `info` names, which a foreign key of table `fk_table` references, gets the
+    /// constraint that tells it so (`AFT_ADD`), or loses the ones of `fk_table`
+    /// (`AFT_DELETE`).
+    ///
+    /// DuckDB builds the new version of the table from a fresh `CreateTableInfo`, so after
+    /// adding the reference it stores no dependencies, and after dropping it the ones
+    /// binding the table again records (`rebound`; `None` keeps them). The dependency
+    /// manager keeps the table's dependencies when a reference is added and takes `rebound`
+    /// when one is dropped (`SetAlterDependencies`). Adding always appends the constraint,
+    /// as DuckDB does, even to a table that holds it already: a stored table gets it again
+    /// when the referencing table is loaded.
+    ///
+    /// With a `transaction` the change is a logged `ALTER`; without one it changes the
+    /// committed table (loading a checkpoint).
+    pub fn alter_foreign_key(
+        &self,
+        transaction: Option<&Transaction>,
+        info: &roastedduck_ast::AlterInfo,
+        rebound: Option<Vec<roastedduck_ast::LogicalDependency>>,
+    ) -> Result<()> {
+        use roastedduck_ast::{
+            AlterForeignKeyType, AlterInfoKind, AlterTableInfo, Constraint, ForeignKeyType,
+        };
+        let AlterInfoKind::AlterTable(AlterTableInfo::ForeignKeyConstraint(fk)) = &info.kind else {
+            return Err(Error::internal("expected a foreign key ALTER"));
+        };
+        let lookup = Transaction::system();
+        let Some(existing) = self.get_entry(
+            transaction.unwrap_or(&lookup),
+            CatalogType::Table,
+            &info.schema,
+            &info.name,
+        ) else {
+            return Ok(());
+        };
+        let EntryKind::Table(table) = &existing.kind else {
+            return Ok(());
+        };
+        let mut table = table.clone();
+        let mut entry_dependencies = existing.logical_dependencies.clone();
+        let mut manager = existing.dependencies.clone();
+        match fk.alter_fk_type {
+            AlterForeignKeyType::AftAdd => {
+                table.constraints.push(Constraint::ForeignKey(Box::new(
+                    roastedduck_ast::ForeignKeyConstraint {
+                        pk_columns: fk.pk_columns.clone(),
+                        fk_columns: fk.fk_columns.clone(),
+                        fk_type: ForeignKeyType::FkTypePrimaryKeyTable,
+                        schema: info.schema.clone(),
+                        table: fk.fk_table.clone(),
+                        pk_keys: fk.pk_keys.clone(),
+                        fk_keys: fk.fk_keys.clone(),
+                        referenced_table: roastedduck_ast::QualifiedName::default(),
+                    },
+                )));
+                entry_dependencies.clear();
+            }
+            AlterForeignKeyType::AftDelete => {
+                table.constraints.retain(|constraint| {
+                    !matches!(constraint, Constraint::ForeignKey(other)
+                        if other.fk_type == ForeignKeyType::FkTypePrimaryKeyTable
+                            && other.table.eq_ignore_ascii_case(&fk.fk_table))
+                });
+                if let Some(rebound) = rebound {
+                    manager = crate::dependencies::manager_dependencies(
+                        roastedduck_ast::CatalogType::TableEntry,
+                        &rebound,
+                    );
+                    entry_dependencies = rebound;
+                }
+            }
+        }
+        let mut entry = self.new_entry(existing.name(), EntryKind::Table(table));
+        entry.inherit_links(&existing);
+        entry.logical_dependencies = entry_dependencies;
+        entry.dependencies = manager;
+        match transaction {
+            Some(transaction) => self.alter_entry(
+                transaction,
+                &info.schema,
+                CatalogType::Table,
+                existing.name(),
+                entry,
+                StorageHook::None,
+                Some(info.clone()),
+            ),
+            None => {
+                let schema_entry = self.schema_entry(&lookup, &info.schema)?;
+                let schema_entry = schema_entry.as_schema().ok_or_else(missing_main)?;
+                Self::set_for(schema_entry, CatalogType::Table).replace_committed(entry);
+                Ok(())
+            }
+        }
+    }
+
     /// Renames the entry `name` of type `ty` in `schema`; `entry` is the renamed entry
     /// (`CatalogSet::AlterEntry` with `RENAME`), `info` the logged ALTER.
     #[allow(clippy::too_many_arguments, reason = "mirrors CatalogSet::AlterEntry")]
@@ -1245,6 +1341,7 @@ impl Catalog {
         schema: impl AsRef<[u8]>,
         entry: &CatalogEntry,
         (column, comment): (impl AsRef<[u8]>, Value),
+        stored_dependencies: Option<Vec<roastedduck_ast::LogicalDependency>>,
         info: Option<roastedduck_ast::AlterInfo>,
     ) -> Result<()> {
         let schema = schema.as_ref();
@@ -1253,6 +1350,11 @@ impl Catalog {
         let mut copy = entry
             .try_copy_with_oid(self.name.next_oid())
             .ok_or_else(|| Error::internal("COMMENT ON COLUMN of an entry that cannot be copied"))?;
+        // A table is bound again, which records its stored dependencies anew; the
+        // dependency manager keeps its own.
+        if let Some(stored) = stored_dependencies {
+            copy.logical_dependencies = stored;
+        }
         match &mut copy.kind {
             EntryKind::Table(table) => {
                 let Some(target) = table
@@ -1322,14 +1424,13 @@ impl Catalog {
                 &contents.indexes,
             ] {
                 for candidate in set.scan(transaction) {
-                    if candidate
-                        .dependencies
-                        .iter()
-                        .any(|dependency| entry.is_described_by(schema, &dependency.entry))
-                        || entry
-                            .owned_by
-                            .as_ref()
-                            .is_some_and(|owner| candidate.is_described_by(schema_entry.name(), owner))
+                    if candidate.dependencies.iter().any(|dependency| {
+                        crate::dependencies::blocks_drop(dependency)
+                            && entry.is_described_by(schema, &dependency.entry)
+                    }) || entry
+                        .owned_by
+                        .as_ref()
+                        .is_some_and(|owner| candidate.is_described_by(schema_entry.name(), owner))
                     {
                         result.push((schema_entry.name().to_owned(), candidate));
                     }
@@ -1449,12 +1550,33 @@ impl Catalog {
                     entry.name(),
                     schema.name()
                 );
+                // `CollectDependents` goes on to what depends on the entry.
+                let nested = self.dependents(transaction, schema.name(), entry);
+                if !nested.is_empty() {
+                    self.collect_dependents(transaction, &nested, entry, &mut message);
+                }
             }
             message.push_bytes("Use DROP...CASCADE to drop all dependents.");
             return Err(Error::new_bytes(
                 roastedduck_common::ErrorKind::Dependency,
                 message,
             ));
+        }
+        // With CASCADE the entries depending on the schema's entries go too, also those in
+        // other schemas (`DependencyManager::DropObject` drops each dependent with CASCADE).
+        for entry in &dependents {
+            for (dependent_schema, dependent) in self.dependents(transaction, schema.name(), entry) {
+                if !dependent_schema.eq_ignore_ascii_case(schema.name()) {
+                    self.drop_entry(
+                        transaction,
+                        dependent.catalog_type(),
+                        &dependent_schema,
+                        dependent.name(),
+                        true,
+                        true,
+                    )?;
+                }
+            }
         }
         for set in sets {
             for entry in set.scan(transaction) {
@@ -1479,13 +1601,14 @@ impl Catalog {
     }
 }
 
-/// `EntryToString` of the dependency manager (sequences print as indexes, like DuckDB).
+/// `EntryToString` of the dependency manager.
 fn entry_to_string(entry: &CatalogEntry) -> ByteString {
     let kind = match entry.catalog_type() {
         CatalogType::Table => "table",
         CatalogType::Schema => "schema",
         CatalogType::View => "view",
-        CatalogType::Index | CatalogType::Sequence => "index",
+        CatalogType::Index => "index",
+        CatalogType::Sequence => "sequence",
         CatalogType::Collation => "collation",
         CatalogType::Type => "type",
         CatalogType::TableFunction => "table function",

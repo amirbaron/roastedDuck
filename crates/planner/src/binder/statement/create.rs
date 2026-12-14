@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use roastedduck_ast::{
     CatalogEntryInfo, CatalogType as AstCatalogType, ColumnDefinition, CompressionType, Constraint,
-    CreateInfo, CreateInfoKind, DropInfo, ForeignKeyConstraint, ForeignKeyType, LogicalDependency,
-    LogicalDependencyList, NotNullConstraint, OnEntryNotFound, TableColumnType,
+    CreateInfo, CreateInfoKind, DependencySet, DropInfo, ForeignKeyConstraint, ForeignKeyType,
+    LogicalDependency, LogicalDependencyList, NotNullConstraint, OnEntryNotFound, TableColumnType,
 };
 use roastedduck_catalog::{CatalogType, EntryKind, TableEntry};
 use roastedduck_common::{ByteString, CaseInsensitiveSet, Error, LogicalIndex, PhysicalIndex, Result};
@@ -224,7 +224,12 @@ fn bind_create_type(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<
         }
         Some(plan)
     } else {
-        create_type.logical_type = bind_logical_type(&scope.context, &create_type.logical_type)?;
+        // The type depends on the types binding it looks up (`dependency_callback`).
+        let previous = scope.context.start_recording_dependencies();
+        let bound = bind_logical_type(&scope.context, &create_type.logical_type);
+        let recorded = scope.context.stop_recording_dependencies(previous);
+        create_type.logical_type = bound?;
+        add_recorded_dependencies(&mut info.dependencies, recorded, &info.catalog, info.temporary);
         None
     };
     let mut plan = LogicalOperator::new(LogicalKind::Create {
@@ -390,9 +395,10 @@ fn bind_create_view_info(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
 }
 
 /// Adds the dependencies the catalog lookups in `recorded` give an entry created in
-/// `catalog` (DuckDB's catalog lookup callbacks): entries of other catalogs and internal
-/// types are no dependencies. Temporary entries belong to DuckDB's `temp` catalog, so a
-/// temporary entry only depends on temporary entries and vice versa.
+/// `catalog` (DuckDB's catalog lookup callbacks, each lookup an `AddDependency`): entries
+/// of other catalogs and internal types are no dependencies. Temporary entries belong to
+/// DuckDB's `temp` catalog, so a temporary entry only depends on temporary entries and
+/// vice versa.
 pub(crate) fn add_recorded_dependencies(
     dependencies: &mut LogicalDependencyList,
     recorded: Vec<crate::context::EntryLookup>,
@@ -400,6 +406,7 @@ pub(crate) fn add_recorded_dependencies(
     temporary: bool,
 ) {
     let catalog = catalog.as_ref();
+    let mut set = DependencySet::from_list(dependencies);
     for lookup in recorded {
         if !lookup.catalog.eq_ignore_ascii_case(catalog)
             || lookup.entry.temporary != temporary
@@ -407,20 +414,34 @@ pub(crate) fn add_recorded_dependencies(
         {
             continue;
         }
-        let dependency = LogicalDependency {
-            entry: CatalogEntryInfo {
-                catalog_type: lookup.entry.dependency_type(),
-                schema: lookup.schema,
-                name: lookup.entry.name().to_owned(),
-                nested_schema_path: Vec::new(),
-            },
-            catalog: lookup.catalog,
-            flags: LogicalDependency::BLOCKING,
-        };
-        if !dependencies.set.contains(&dependency) {
-            dependencies.set.push(dependency);
-        }
+        set.add(lookup_dependency(lookup, LogicalDependency::BLOCKING));
     }
+    *dependencies = set.to_list();
+}
+
+/// The dependency on the entry a lookup found (`LogicalDependency(CatalogEntry &)`).
+pub(crate) fn lookup_dependency(lookup: crate::context::EntryLookup, flags: u8) -> LogicalDependency {
+    LogicalDependency {
+        entry: CatalogEntryInfo {
+            catalog_type: lookup.entry.dependency_type(),
+            schema: lookup.schema,
+            name: lookup.entry.name().to_owned(),
+            nested_schema_path: Vec::new(),
+        },
+        catalog: lookup.catalog,
+        flags,
+    }
+}
+
+/// The dependency of an entry created in schema `schema` of `catalog` on that schema
+/// (`AddDependency(schema)`); `catalog` and `schema` are the bound, canonical names.
+pub(crate) fn schema_dependency(catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>) -> LogicalDependency {
+    LogicalDependency::on_entry(
+        catalog.as_ref(),
+        roastedduck_ast::CatalogType::SchemaEntry,
+        roastedduck_common::ByteString::new(),
+        schema.as_ref(),
+    )
 }
 
 /// A column definition with `name` and `ty`.
@@ -465,6 +486,11 @@ pub fn bind_create_table_info(
     bind_create_schema(scope, &mut info)?;
     let catalog = info.catalog.clone();
     let schema = info.schema.clone();
+    // The table depends on its schema first, then on what binding its definition looks
+    // up (`CREATE TABLE AS` looks up nothing for it).
+    let mut dependencies = DependencySet::default();
+    dependencies.add(schema_dependency(&catalog, &schema));
+    info.dependencies = dependencies.to_list();
     let CreateInfoKind::Table(table) = &mut info.kind else {
         return Err(Error::internal("expected a table"));
     };
@@ -500,7 +526,7 @@ pub fn bind_create_table_info(
         query_plan = Some(bound.plan);
     } else {
         let previous = scope.context.start_recording_dependencies();
-        let result = bind_table_definition(scope, &catalog, &schema, table);
+        let result = bind_table_definition(scope, &catalog, &schema, table, true);
         let recorded = scope.context.stop_recording_dependencies(previous);
         add_recorded_dependencies(&mut info.dependencies, recorded, &catalog, info.temporary);
         result?;
@@ -575,6 +601,7 @@ fn bind_table_definition(
     catalog: impl AsRef<[u8]>,
     schema: impl AsRef<[u8]>,
     table: &mut roastedduck_ast::CreateTableInfo,
+    bind_defaults: bool,
 ) -> Result<()> {
     let catalog = catalog.as_ref();
     let schema = schema.as_ref();
@@ -614,6 +641,9 @@ fn bind_table_definition(
         }
     }
     bind_new_constraints(&table.table, &table.columns.columns, &mut table.constraints)?;
+    if !bind_defaults {
+        return Ok(());
+    }
     // Validate the default values (`BindDefaultValues`); names resolve in the table's
     // catalog and schema.
     let path = (ByteString::from(catalog), ByteString::from(schema));
@@ -628,6 +658,90 @@ fn bind_table_definition(
         }
     }
     Ok(())
+}
+
+/// The dependencies table `name` (of `schema` in `catalog`, defined as `table`) stores
+/// after an `ALTER` binds it again (`Binder::BindCreateTableInfo` of the table's
+/// `GetInfo()`, whose column types and foreign keys are bound already): its schema, then
+/// the entries its generated columns, CHECK constraints and, unless `skip_defaults`
+/// (`AlterBindMode::SKIP_BINDING`, an `ALTER` replayed from the WAL), its defaults look up.
+/// With `referenced` the tables its foreign keys reference are added last
+/// (`SetAlterDependencies`).
+#[allow(clippy::too_many_arguments, reason = "the table and how to bind it")]
+pub fn rebound_table_dependencies(
+    scope: &mut BindScope<'_>,
+    catalog: &[u8],
+    schema: &[u8],
+    name: &[u8],
+    table: &TableEntry,
+    temporary: bool,
+    skip_defaults: bool,
+    referenced: bool,
+) -> Result<Vec<LogicalDependency>> {
+    let mut definition = roastedduck_catalog::checkpoint::table_definition(name, table);
+    let mut dependencies = DependencySet::default();
+    dependencies.add(schema_dependency(catalog, schema));
+    let mut dependencies = dependencies.to_list();
+    let previous = scope.context.start_recording_dependencies();
+    let result = bind_table_definition(scope, catalog, schema, &mut definition, !skip_defaults);
+    let recorded = scope.context.stop_recording_dependencies(previous);
+    result?;
+    add_recorded_dependencies(&mut dependencies, recorded, catalog, temporary);
+    if referenced {
+        let mut set = DependencySet::from_list(&dependencies);
+        let found = scope.context.catalog(catalog);
+        for constraint in &table.constraints {
+            let Constraint::ForeignKey(fk) = constraint else {
+                continue;
+            };
+            if fk.fk_type != ForeignKeyType::FkTypeForeignKeyTable {
+                continue;
+            }
+            if let Some(parent) = found.and_then(|found| {
+                found.get_entry(&scope.context.transaction, CatalogType::Table, schema, &fk.table)
+            }) {
+                set.add(LogicalDependency::on_entry(
+                    catalog,
+                    AstCatalogType::TableEntry,
+                    schema,
+                    parent.name().clone(),
+                ));
+            }
+        }
+        dependencies = set.to_list();
+    }
+    Ok(dependencies.set)
+}
+
+/// [`rebound_table_dependencies`] with a binder of its own, for the catalog changes that
+/// bind a table again outside a statement's binding (the referenced table of a dropped
+/// foreign key, `DropForeignKeyConstraint`).
+#[allow(clippy::too_many_arguments, reason = "the table and how to bind it")]
+pub fn rebind_table_dependencies(
+    context: &Arc<crate::context::ClientContext>,
+    catalog: &[u8],
+    schema: &[u8],
+    name: &[u8],
+    table: &TableEntry,
+    temporary: bool,
+    skip_defaults: bool,
+    referenced: bool,
+) -> Result<Vec<LogicalDependency>> {
+    let mut binder = super::super::Binder::new(Arc::clone(context))?;
+    let mut scope = BindScope {
+        binder: &mut binder,
+        outer: None,
+    };
+    rebound_table_dependencies(
+        &mut scope,
+        catalog,
+        schema,
+        name,
+        table,
+        temporary,
+        skip_defaults,
+        referenced,
+    )
 }
 
 /// The names of the columns `expression` references (`ColumnDefinition::

@@ -1,7 +1,7 @@
 """Cross-engine storage checks between roastedDuck and C++ DuckDB 2.0.1.
 
 Usage: cross_engine_v2.py RUST_CLI CPP_CLI OUT [--entries-tool TOOL]
-       [--cases expression,plain,gap,nested,sequence,statistics]
+       [--cases expression,plain,gap,nested,sequence,statistics,catalog]
 
 For every storage version (the default, v2.0.0, v1.5.0, v1.0.0) both engines run the
 same script, a schema whose catalog stores expressions (views, macros, table macros,
@@ -32,8 +32,16 @@ string statistics with 12-byte bounds and minimum and total lengths, INTERVAL mi
 v1.5.0 (8-byte bounds, no INTERVAL statistics): C++ must read the same segment and column
 statistics from both files. Each engine then changes and checkpoints a copy of the C++ file,
 and C++ must read the same statistics from both, so that a roastedDuck checkpoint keeps what
-C++ wrote; both engines answer the same filtered queries over all files. Results go to
-OUT/report.json; OUT must not exist. File names have the same length for both engines, so that the query locations
+C++ wrote; both engines answer the same filtered queries over all files. The catalog
+cases (`catalog_cases`, which need `--entries-tool`) compare catalog metadata byte for byte:
+both engines write tables with sequences, enums (also nested and in casts), macros, CHECKs,
+generated columns, foreign keys (several children, two keys, a self reference) and indexes
+(on columns, on expressions with a macro) in two schemas, then ALTER and drop some of them,
+at every storage version that stores dependencies. Compared are the `CreateInfo` of every
+checkpointed catalog entry, every WAL entry (the foreign key `ALTER`s included), and the
+catalogs each engine checkpoints after loading, and after replaying the WAL of, C++'s files
+attached under another name (the dependencies move to that catalog, which reorders them).
+Results go to OUT/report.json; OUT must not exist. File names have the same length for both engines, so that the query locations
 stored in the catalog (offsets in the script, which starts with the file's path) agree.
 """
 import argparse
@@ -263,6 +271,62 @@ STATS_QUERIES = [
     "SELECT count(*), count(s), count(iv) FROM e WHERE s IS NULL AND iv IS NULL",
 ]
 STATS_VERSIONS = ['v2.0.0', 'v1.5.0']
+
+# Catalog entries with dependencies (DuckDB's `LogicalDependencyList`s, serialized in the
+# order of a libc++ hash set): tables on sequences, enums, macros and the tables their
+# foreign keys reference, in two schemas, indexes on their tables (and a macro), CTAS.
+# One line, so that both shells give the statements the same query locations.
+CATALOG_SCHEMA = ' '.join([
+    "CREATE SCHEMA s;",
+    "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');",
+    "CREATE TYPE moods AS mood[];",
+    "CREATE SEQUENCE seq START 10;",
+    "CREATE SEQUENCE s.seq2;",
+    "CREATE MACRO plus1(x) AS x + 1;",
+    "CREATE TABLE p (id INTEGER PRIMARY KEY DEFAULT nextval('seq'), m mood DEFAULT 'ok', ms mood[],",
+    "st STRUCT(a mood, b INTEGER), code VARCHAR UNIQUE, CHECK (m <> 'sad'::mood OR id > 0));",
+    "CREATE TABLE c1 (pid INTEGER REFERENCES p(id), k INTEGER DEFAULT nextval('seq') + plus1(1),",
+    "g INTEGER GENERATED ALWAYS AS (k * 2) VIRTUAL, note VARCHAR);",
+    "CREATE TABLE c2 (pid INTEGER, code VARCHAR, note VARCHAR, FOREIGN KEY (pid) REFERENCES p(id),",
+    "FOREIGN KEY (code) REFERENCES p(code));",
+    "CREATE TABLE selfref (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES selfref(id));",
+    "CREATE TABLE s.t (a INTEGER DEFAULT nextval('s.seq2'), b mood, c INTEGER DEFAULT nextval('seq'),",
+    "d moods);",
+    "CREATE TABLE s.u (x INTEGER PRIMARY KEY, y mood);",
+    "CREATE TABLE s.w (x INTEGER REFERENCES s.u(x), z INTEGER DEFAULT nextval('s.seq2'));",
+    "CREATE TABLE ctas AS SELECT 'ok'::mood AS m, 1 AS i;",
+    "CREATE INDEX p_m ON p(m);",
+    "CREATE INDEX p_expr ON p(plus1(id));",
+    "CREATE INDEX p_cast ON p((m::VARCHAR));",
+    "CREATE INDEX t_b ON s.t(b);",
+    "CREATE VIEW vw AS SELECT id FROM p;",
+])
+# ALTERs that bind the table again (new dependencies), copy it (renames, comments), drop a
+# foreign key's referencing table, and add one.
+CATALOG_ALTERS = ' '.join([
+    "ALTER TABLE p ADD COLUMN extra INTEGER DEFAULT nextval('s.seq2');",
+    "ALTER TABLE c1 ALTER COLUMN k SET DEFAULT 5;",
+    "ALTER TABLE s.t ALTER COLUMN a DROP DEFAULT;",
+    "ALTER TABLE c2 RENAME COLUMN note TO note2;",
+    "COMMENT ON TABLE s.u IS 'c';",
+    "COMMENT ON COLUMN s.w.z IS 'cc';",
+    "ALTER TABLE s.w RENAME TO w2;",
+    "DROP TABLE c1;",
+    "ALTER TABLE s.t ADD COLUMN m2 mood;",
+    "CREATE TABLE c3 (pid INTEGER REFERENCES p(id));",
+])
+# Binding a table again binds its CHECKs, and a WAL replays before the database is the
+# default one: a cast to a user type in the CHECK of an altered table fails the replay of
+# the ALTER in both engines (`Type with name mood does not exist!`). The altered tables
+# check without one; a table that is only commented on keeps it.
+CATALOG_ALTER_SCHEMA = (CATALOG_SCHEMA
+                        .replace("CHECK (m <> 'sad'::mood OR id > 0)", "CHECK (id > 0)")
+                        .replace("y mood);", "y mood CHECK (y <> 'sad'::mood));"))
+CATALOG_SCRIPTS = {'create': CATALOG_SCHEMA, 'alter': CATALOG_ALTER_SCHEMA + ' ' + CATALOG_ALTERS}
+# Storage versions that store dependencies (v0.10.3 and up); before v2.0.0 without flags.
+CATALOG_VERSIONS = [None, 'v1.5.0', 'v1.0.0']
+# The name the files are loaded under to be checkpointed again.
+CATALOG_RELOAD_ALIAS = 'zz'
 
 # Same-length file name tags of the two engines.
 TAGS = {'rust': 'R', 'cpp': 'C'}
@@ -597,6 +661,146 @@ def statistics_cases(engines, out, env):
     return cases
 
 
+def varint(data, position):
+    """An unsigned LEB128 value at `position`; returns it and the position after it."""
+    result, shift = 0, 0
+    while True:
+        byte = data[position]
+        position += 1
+        result |= (byte & 0x7F) << shift
+        shift += 7
+        if not byte & 0x80:
+            return result, position
+
+
+def wal_entries(path):
+    """The entries of a WAL file (`[u64 size][u64 checksum][payload]` after the header
+    object), as (WALType, payload) pairs; [] without a WAL."""
+    if not path.exists():
+        return []
+    data = path.read_bytes()
+    position = 0
+    while True:
+        field = int.from_bytes(data[position:position + 2], 'little')
+        position += 2
+        if field == 0xFFFF:
+            break
+        if field == 102:
+            count, position = varint(data, position)
+            for _ in range(count):
+                _, position = varint(data, position)
+        else:
+            _, position = varint(data, position)
+    entries = []
+    while position < len(data):
+        size = int.from_bytes(data[position:position + 8], 'little')
+        payload = data[position + 16:position + 16 + size]
+        position += 16 + size
+        wal_type = varint(payload, 2)[0] if payload[:2] == bytes([100, 0]) else None
+        entries.append((wal_type, payload))
+    return entries
+
+
+def compare_wals(rust_path, cpp_path):
+    """The WAL entries of the two files, compared one by one."""
+    rust, cpp = wal_entries(Path(f'{rust_path}.wal')), wal_entries(Path(f'{cpp_path}.wal'))
+    differing = []
+    for index in range(max(len(rust), len(cpp))):
+        a = rust[index] if index < len(rust) else (None, b'')
+        b = cpp[index] if index < len(cpp) else (None, b'')
+        if a[1] != b[1]:
+            differing.append({'entry': index, 'types': [a[0], b[0]], 'sizes': [len(a[1]), len(b[1])],
+                              'first_difference': first_difference(a[1], b[1])})
+    return {'entries': [len(rust), len(cpp)], 'identical': not differing, 'differing': differing}
+
+
+def catalog_infos(tool, version, path):
+    """The checkpointed catalog entries of a file: type, `CreateInfo` bytes, JSON and the
+    whole entry (with a table's storage pointers and index storage)."""
+    sys.path.insert(0, str(Path(__file__).parent))
+    from catalog_stream import catalog_stream, entries
+    result = []
+    for entry in entries(str(tool), version or 'v2.0.0', catalog_stream(path)):
+        data = bytes.fromhex(entry['bytes'])
+        result.append({'type': entry['type'], 'info': data[:entry['info_end'] - entry['start']],
+                       'json': entry['info'], 'bytes': data})
+    return result
+
+
+def compare_catalog_infos(tool, version, rust_path, cpp_path, report_path):
+    """The `CreateInfo` of every checkpointed catalog entry of the two files, compared
+    byte for byte (the storage pointers that follow a table's are not compared); the
+    differing entries go to `report_path`."""
+    try:
+        rust, cpp = (catalog_infos(tool, version, path) for path in (rust_path, cpp_path))
+    except SystemExit as error:
+        report_path.write_text(f'{error}\n')
+        return {'entries': None, 'identical': False, 'differing': [], 'error': str(error)[:300]}
+    lines, differing = [], []
+    for index in range(max(len(rust), len(cpp))):
+        a = rust[index] if index < len(rust) else None
+        b = cpp[index] if index < len(cpp) else None
+        if a and b and a['info'] == b['info']:
+            continue
+        differing.append(index)
+        lines.append(f'entry {index}: ' + ('only in C++' if a is None else 'only in roastedDuck' if b is None else
+                                           f"differs at byte {first_difference(a['info'], b['info'])}"))
+        for side, entry in (('R', a), ('C', b)):
+            if entry:
+                lines.append(f"  {side} {entry['json']}")
+    report_path.write_text('\n'.join(lines) + '\n')
+    whole = [index for index, (a, b) in enumerate(zip(rust, cpp)) if a['bytes'] != b['bytes']]
+    return {'entries': [len(rust), len(cpp)], 'identical': not differing, 'differing': differing,
+            'whole_entries_differing': whole}
+
+
+def catalog_cases(engines, out, env, tool):
+    """CATALOG_SCRIPTS per storage version: the catalog metadata both engines checkpoint and
+    log compared byte for byte, and the catalogs each engine checkpoints after loading and
+    after replaying C++'s files under CATALOG_RELOAD_ALIAS."""
+    if tool is None:
+        raise SystemExit('the catalog cases need --entries-tool')
+    cases = []
+    for name, script in CATALOG_SCRIPTS.items():
+        for version in CATALOG_VERSIONS:
+            label = f"catalog-{name}-{version or 'default'}"
+            case = {'version': label, 'write': {}, 'read': {}}
+            files, wal_files = {}, {}
+            for writer, cli in engines.items():
+                path = out / f'{label}-{TAGS[writer]}.db'
+                code, _, stderr = run(cli, attach(path, version) + ' ' + script + ' CHECKPOINT;', out, env)
+                case['write'][writer] = {'exit': code, 'stderr': stderr.strip()[:500]}
+                files[writer] = path
+                wal_path = out / f'{label}-wal-{TAGS[writer]}.db'
+                code, _, stderr = run(cli, "PRAGMA disable_checkpoint_on_shutdown; SET checkpoint_threshold = '1TB'; "
+                                      + attach(wal_path, version) + ' ' + script, out, env)
+                case['write'][f'{writer}-wal'] = {'exit': code, 'stderr': stderr.strip()[:500]}
+                wal_files[writer] = wal_path
+            case['catalog'] = compare_catalog_infos(tool, version, files['rust'], files['cpp'],
+                                                    out / f'{label}-catalog.txt')
+            case['wal'] = compare_wals(wal_files['rust'], wal_files['cpp'])
+            # Each engine opens C++'s file under another name, as its default database (a WAL
+            # replays in it), and checkpoints it.
+            for stage, source in (('reload', files['cpp']), ('replay', wal_files['cpp'])):
+                written = {}
+                for writer, cli in engines.items():
+                    directory = out / f'{label}-{stage}-C-by-{TAGS[writer]}'
+                    directory.mkdir()
+                    copy = directory / f'{CATALOG_RELOAD_ALIAS}.db'
+                    copy_database(source, copy)
+                    result = subprocess.run([str(cli), str(copy), '-csv', '-c',
+                                             'CREATE TABLE zz_marker (i INTEGER); FORCE CHECKPOINT;'],
+                                            cwd=directory, env=env, capture_output=True, timeout=300)
+                    case['write'][f'{stage}:{writer}'] = {
+                        'exit': result.returncode, 'stderr': result.stderr.decode(errors='replace').strip()[:500]}
+                    written[writer] = copy
+                case[stage] = compare_catalog_infos(tool, version, written['rust'], written['cpp'],
+                                                    out / f'{label}-{stage}-catalog.txt')
+            case['bytes'] = {'identical': None, 'first_difference': None, 'headers_identical': None}
+            cases.append(case)
+    return cases
+
+
 def read_queries(engines, out, env, case, label, files, queries):
     """Each engine reads (a copy of) each file through `queries`; the answers must agree."""
     for name, path in files.items():
@@ -629,8 +833,8 @@ def main():
     parser.add_argument('out', type=Path)
     parser.add_argument('--entries-tool', type=Path, default=None)
     parser.add_argument('--cases', default=None,
-                        help='comma-separated subset of expression,plain,gap,nested,sequence,statistics '
-                             '(default: all)')
+                        help='comma-separated subset of expression,plain,gap,nested,sequence,statistics,catalog '
+                             '(default: all; catalog needs --entries-tool)')
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -639,7 +843,8 @@ def main():
     engines = {'rust': args.rust.resolve(), 'cpp': args.cpp.resolve()}
     tool = args.entries_tool.resolve() if args.entries_tool else None
     selected = (args.cases.split(',') if args.cases
-                else ['expression', 'plain', 'gap', 'nested', 'sequence', 'statistics'])
+                else ['expression', 'plain', 'gap', 'nested', 'sequence', 'statistics']
+                + (['catalog'] if tool else []))
     cases = []
     if 'expression' in selected:
         cases += expression_cases(engines, out, env, tool)
@@ -653,6 +858,8 @@ def main():
         cases += sequence_cases(engines, out, env)
     if 'statistics' in selected:
         cases += statistics_cases(engines, out, env)
+    if 'catalog' in selected:
+        cases += catalog_cases(engines, out, env, tool)
     report = {'cases': cases}
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     for case in report['cases']:
@@ -660,6 +867,12 @@ def main():
         exits = {k: v['exit'] for k, v in list(case['write'].items()) + list(case['read'].items())
                  if isinstance(v, dict) and v.get('exit')}
         layouts = {k: v['identical'] for k, v in case.items() if 'layout' in k}
+        if case['version'].startswith('catalog-'):
+            summary = {stage: {key: case[stage][key] for key in ('identical', 'entries', 'differing',
+                                                                 'whole_entries_differing') if key in case[stage]}
+                       for stage in ('catalog', 'wal', 'reload', 'replay')}
+            print(case['version'], json.dumps({'nonzero_exits': exits, **summary}))
+            continue
         print(case['version'], json.dumps({'agree': reads, 'nonzero_exits': exits, 'bytes': case['bytes'],
                                            'catalog': case.get('catalog', {}).get('summary'),
                                            'layout': layouts or None}))

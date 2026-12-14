@@ -7,19 +7,11 @@ use roastedduck_types::{LogicalType, NativeType, PhysicalType, StringT, Vector, 
 use crate::compare::Interval;
 use crate::format::{FormatKind, VectorFormat};
 
+pub use roastedduck_common::hash::{hash_bytes, murmur_hash64};
+
 /// Hash of NULL.
 pub const NULL_HASH: u64 = 0xbf58_476d_1ce4_e5b9;
 const MULTIPLIER: u64 = 0xd6e8_feb8_6659_fd93;
-
-/// Avalanche mix of a 64-bit value (`MurmurHash64`).
-#[inline]
-pub const fn murmur_hash64(mut x: u64) -> u64 {
-    x ^= x >> 32;
-    x = x.wrapping_mul(MULTIPLIER);
-    x ^= x >> 32;
-    x = x.wrapping_mul(MULTIPLIER);
-    x ^ (x >> 32)
-}
 
 /// Combines a running hash with the next one (`CombineHashScalar`).
 #[inline]
@@ -27,30 +19,6 @@ pub const fn combine_hash(mut a: u64, b: u64) -> u64 {
     a ^= a >> 32;
     a = a.wrapping_mul(MULTIPLIER);
     a ^ b
-}
-
-/// Hash of a byte string (`Hash(const char *, size_t)`, also used for VARCHAR/BLOB).
-pub fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut h = 0xe17a_1465 ^ (bytes.len() as u64).wrapping_mul(0xc6a4_a793_5bd1_e995);
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for &block in chunks {
-        h ^= u64::from_le_bytes(block);
-        h = h.wrapping_mul(MULTIPLIER);
-    }
-    if !remainder.is_empty() {
-        // The remainder zero-padded to 8 bytes, read without a `memcpy` call: from the
-        // (overlapping) last 8 bytes when there are that many, byte by byte otherwise.
-        let block = if let Some(last) = bytes.last_chunk::<8>() {
-            u64::from_le_bytes(*last) >> (8 * (8 - remainder.len()))
-        } else {
-            remainder.iter().enumerate().fold(0u64, |block, (index, &byte)| {
-                block | (u64::from(byte) << (8 * index))
-            })
-        };
-        h ^= block;
-        h = h.wrapping_mul(MULTIPLIER);
-    }
-    murmur_hash64(h)
 }
 
 /// Hash of a fixed-width value of physical type `physical` stored in `bytes`.

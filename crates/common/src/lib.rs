@@ -11,6 +11,7 @@ mod byte_string;
 pub mod collections;
 mod error;
 pub mod glob;
+pub mod hash;
 mod index;
 pub mod libcxx;
 pub mod libcxx_sort;

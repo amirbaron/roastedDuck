@@ -68,6 +68,9 @@ pub struct PlannerConfig {
     /// `ignore_unknown_crs`: GEOMETRY types with an unrecognized coordinate system drop it
     /// instead of failing to bind.
     pub ignore_unknown_crs: bool,
+    /// Whether the statements are replayed from the WAL: an `ALTER` binds the table again
+    /// without its defaults (`AlterBindMode::SKIP_BINDING`). Not a setting.
+    pub replaying_wal: bool,
 }
 
 /// The `default_null_order` setting (DuckDB's `DefaultOrderByNullType`).
@@ -97,6 +100,7 @@ impl Default for PlannerConfig {
             flip_right_joins: true,
             old_implicit_casting: false,
             ignore_unknown_crs: false,
+            replaying_wal: false,
         }
     }
 }

@@ -16,7 +16,7 @@ enum Before {
 }
 
 /// A hash table recording only key identity and order.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct UnorderedOrder<K> {
     keys: Vec<K>,
     hashes: Vec<u64>,
@@ -56,6 +56,18 @@ fn constrain(hash: u64, bucket_count: usize) -> usize {
 /// libc++'s `__is_hash_power2`.
 fn is_hash_power2(count: usize) -> bool {
     count > 2 && count.is_power_of_two()
+}
+
+/// The bucket count `__rehash_unique(requested)` asks for: 2 for 1, a power of two as is,
+/// else the next prime.
+fn rehashed_count(requested: usize) -> usize {
+    if requested == 1 {
+        2
+    } else if requested & (requested - 1) != 0 {
+        next_prime(requested)
+    } else {
+        requested
+    }
 }
 
 /// libc++'s `__next_prime`: the smallest prime at least `n`.
@@ -190,16 +202,70 @@ impl<K> UnorderedOrder<K> {
 
     /// libc++'s `__rehash_unique`.
     fn rehash(&mut self, requested: usize) {
-        let count = if requested == 1 {
-            2
-        } else if requested & (requested - 1) != 0 {
-            next_prime(requested)
-        } else {
-            requested
-        };
+        let count = rehashed_count(requested);
         if count > self.buckets.len() {
             self.rehash_to(count);
         }
+    }
+
+    /// The bucket count of a table that grew to `size` keys by insertions into an empty
+    /// table (`emplace`, `insert`, and copies of such a table, which keep the count;
+    /// erasing a key and inserting it again never grows the table).
+    pub fn grown_bucket_count(size: usize) -> usize {
+        let mut count = 0;
+        for len in 0..size {
+            if len + 1 > count || count == 0 {
+                let grow = 2 * count + usize::from(!is_hash_power2(count));
+                count = count.max(rehashed_count(grow.max(len + 1)));
+            }
+        }
+        count
+    }
+
+    /// The table that iterates `entries` (key hashes and keys) in this order over
+    /// `bucket_count` buckets: a libc++ table is its node list and its bucket count, as
+    /// every bucket points at the node before its first key. The keys of a bucket must be
+    /// adjacent, as in every libc++ table.
+    pub fn from_iteration_order(entries: impl IntoIterator<Item = (u64, K)>, bucket_count: usize) -> Self {
+        let mut table = Self {
+            buckets: vec![None; bucket_count],
+            ..Self::default()
+        };
+        let mut previous = Before::Head;
+        for (hash, key) in entries {
+            assert!(bucket_count > 0, "a table with keys has buckets");
+            let index = table.keys.len();
+            table.keys.push(key);
+            table.hashes.push(hash);
+            table.next.push(None);
+            table.set_next(previous, Some(index));
+            let bucket = constrain(hash, bucket_count);
+            match table.buckets[bucket] {
+                None => table.buckets[bucket] = Some(previous),
+                Some(_) => debug_assert!(
+                    matches!(previous, Before::Node(node) if constrain(table.hashes[node], bucket_count) == bucket),
+                    "the keys of a bucket are adjacent"
+                ),
+            }
+            previous = Before::Node(index);
+            table.size += 1;
+        }
+        table
+    }
+
+    /// The bucket count (`bucket_count()`).
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    /// The hash stored with the key in slot `index`.
+    pub fn hash_at(&self, index: usize) -> u64 {
+        self.hashes[index]
+    }
+
+    /// The slot of the key equal to `key` (with hash `hash`), if present (`find`).
+    pub fn position(&self, hash: u64, key: &K, eq: impl Fn(&K, &K) -> bool) -> Option<usize> {
+        self.find(hash, key, &eq)
     }
 
     /// Inserts `key` unless an equal key is present (`emplace`); returns whether it was
@@ -567,6 +633,70 @@ mod tests {
                 .join(",");
             assert_eq!(actual, fields[4], "step {step}");
             assert_eq!(table.keys.len(), table.size + table.free.len());
+        }
+    }
+
+    #[test]
+    fn a_table_rebuilt_from_its_iteration_order_behaves_like_it() {
+        // After every step of the native oracle's operations, a table rebuilt from the
+        // iteration order and the bucket count goes through the next operations exactly
+        // as the original.
+        let operations: Vec<(bool, u64, u64)> = include_str!("../tests/data/libcxx_erase_order.tsv")
+            .lines()
+            .map(|line| {
+                let fields: Vec<_> = line.split('\t').collect();
+                (
+                    fields[0] == "I",
+                    fields[1].parse().unwrap(),
+                    fields[2].parse().unwrap(),
+                )
+            })
+            .collect();
+        let apply = |table: &mut UnorderedOrder<u64>, &(insert, key, hash): &(bool, u64, u64)| {
+            if insert {
+                table.insert(hash, key, |a, b| a == b);
+            } else {
+                table.remove(hash, &key, |a, b| a == b);
+            }
+        };
+        let keys = |table: &UnorderedOrder<u64>| -> Vec<u64> {
+            table
+                .order()
+                .into_iter()
+                .map(|index| table.keys()[index])
+                .collect()
+        };
+        let mut table = UnorderedOrder::default();
+        for (step, operation) in operations.iter().enumerate() {
+            apply(&mut table, operation);
+            let mut rebuilt = UnorderedOrder::from_iteration_order(
+                table
+                    .order()
+                    .into_iter()
+                    .map(|index| (table.hash_at(index), table.keys()[index])),
+                table.bucket_count(),
+            );
+            let mut original = table.clone();
+            assert_eq!(keys(&rebuilt), keys(&original), "step {step}");
+            for (offset, next) in operations[step + 1..].iter().take(40).enumerate() {
+                apply(&mut original, next);
+                apply(&mut rebuilt, next);
+                assert_eq!(keys(&rebuilt), keys(&original), "step {step} + {offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn grown_bucket_counts_follow_insertions() {
+        let mut table = UnorderedOrder::default();
+        assert_eq!(UnorderedOrder::<u64>::grown_bucket_count(0), 0);
+        for key in 0..300u64 {
+            table.insert(key.wrapping_mul(0x9e37_79b9_7f4a_7c15), key, |a, b| a == b);
+            assert_eq!(
+                UnorderedOrder::<u64>::grown_bucket_count(key as usize + 1),
+                table.bucket_count(),
+                "{key}"
+            );
         }
     }
 

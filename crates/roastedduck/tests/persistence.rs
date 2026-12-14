@@ -576,3 +576,88 @@ fn string_and_interval_statistics_survive_reopening() {
         con.query("DETACH db").unwrap();
     }
 }
+
+/// DuckDB 2.0.1's dependencies in session, after the WAL is replayed and after the
+/// checkpoint is loaded. Adding a foreign key builds its referenced table anew, without
+/// stored dependencies (`AddForeignKeyConstraint`): the dependency manager keeps the
+/// table's until the file is loaded again. An index never blocks dropping its table.
+#[test]
+fn dependencies_and_foreign_keys_survive_reopening() {
+    let path = temp_path("dependencies");
+    let error = |con: &mut Connection, sql: &str| con.query(sql).map(|_| ()).unwrap_err().to_string();
+    let setup = [
+        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+        "CREATE SEQUENCE seq",
+        "CREATE TABLE p (id INTEGER PRIMARY KEY DEFAULT nextval('seq'), m mood)",
+        "CREATE TABLE c (pid INTEGER REFERENCES p(id))",
+        "CREATE INDEX p_m ON p(m)",
+        "CREATE TABLE lone (x INTEGER DEFAULT nextval('seq'))",
+        "CREATE INDEX lone_x ON lone(x)",
+        "INSERT INTO p (m) VALUES ('ok'), ('sad')",
+        "INSERT INTO c VALUES (1)",
+    ];
+    {
+        let (_database, mut con) = open(&path);
+        con.query("PRAGMA disable_checkpoint_on_shutdown").unwrap();
+        for statement in setup {
+            con.query(statement).unwrap();
+        }
+        let message = error(&mut con, "DROP SEQUENCE seq");
+        assert!(
+            message.contains("table \"p\" depends on sequence \"seq\""),
+            "{message}"
+        );
+        assert!(
+            message.contains("table \"c\" depends on table \"p\""),
+            "{message}"
+        );
+        // The index on `lone` is dropped with it, without CASCADE.
+        con.query("BEGIN").unwrap();
+        con.query("DROP TABLE lone").unwrap();
+        con.query("ROLLBACK").unwrap();
+        assert_eq!(
+            rows(
+                &mut con,
+                "SELECT deptype, count(*) FROM duckdb_dependencies() GROUP BY ALL ORDER BY ALL"
+            ),
+            [["a", "2"], ["n", "4"]]
+        );
+    }
+    // Replaying the WAL creates `p` with its dependencies, then adds the reference of `c`
+    // to it twice (the `CREATE` of `c` and the logged `ALTER`), keeping the dependency
+    // manager's dependencies of `p`.
+    {
+        let (_database, mut con) = open(&path);
+        let message = error(&mut con, "INSERT INTO c VALUES (99)");
+        assert!(message.contains("foreign key constraint"), "{message}");
+        let message = error(&mut con, "DELETE FROM p WHERE id = 1");
+        assert!(message.contains("foreign key constraint"), "{message}");
+        let message = error(&mut con, "DROP SEQUENCE seq");
+        assert!(
+            message.contains("table \"p\" depends on sequence \"seq\""),
+            "{message}"
+        );
+        con.query("CHECKPOINT").unwrap();
+    }
+    // Loaded from the checkpoint, `p` has no stored dependencies left: only `lone` keeps
+    // the sequence.
+    {
+        let (_database, mut con) = open(&path);
+        let message = error(&mut con, "DROP SEQUENCE seq");
+        assert!(
+            message.contains("table \"lone\" depends on sequence \"seq\""),
+            "{message}"
+        );
+        assert!(!message.contains("table \"p\""), "{message}");
+        con.query("DROP TABLE lone").unwrap();
+        con.query("DROP SEQUENCE seq").unwrap();
+        let message = error(&mut con, "INSERT INTO c VALUES (99)");
+        assert!(message.contains("foreign key constraint"), "{message}");
+        // Dropping `c` binds `p` again (`DropForeignKeyConstraint`), defaults included.
+        let message = error(&mut con, "DROP TABLE c");
+        assert!(
+            message.contains("Sequence with name seq does not exist!"),
+            "{message}"
+        );
+    }
+}

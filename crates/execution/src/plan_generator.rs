@@ -1617,6 +1617,7 @@ impl PlanGenerator {
                         action: alter.action,
                         dependents_allowed: alter.dependents_allowed,
                         info: alter.info,
+                        dependencies: alter.dependencies,
                     }),
                 )?
             }
@@ -1645,8 +1646,23 @@ impl PlanGenerator {
                 )?
             }
             LogicalKind::Drop(info) => {
-                let catalog = self.context()?.catalog(&info.catalog)?;
-                self.ddl("DROP", types, Arc::new(DropAction { catalog, info: *info }))?
+                let context = self.context()?;
+                let catalog = context.catalog(&info.catalog)?;
+                let referenced_dependencies = crate::operators::dropped_table_references(
+                    &context.client,
+                    &catalog,
+                    &context.transaction,
+                    &info,
+                )?;
+                self.ddl(
+                    "DROP",
+                    types,
+                    Arc::new(DropAction {
+                        catalog,
+                        info: *info,
+                        referenced_dependencies,
+                    }),
+                )?
             }
             LogicalKind::Get(get) if has_children => {
                 // A table in-out function over its arguments' rows (`CreatePlan(LogicalGet &)`

@@ -26,6 +26,9 @@ pub struct AlterEntryAction {
     pub dependents_allowed: bool,
     /// The statement the WAL logs.
     pub info: Option<Box<roastedduck_ast::AlterInfo>>,
+    /// The dependencies the altered table stores when the `ALTER` binds it again; `None`
+    /// keeps the table's.
+    pub dependencies: Option<roastedduck_planner::operator::AlterDependencies>,
 }
 
 /// Evaluates `expression` over `input` into a single vector.
@@ -119,14 +122,17 @@ impl AlterEntryAction {
         hook: StorageHook,
     ) -> Result<()> {
         definition.storage = storage;
-        let dependencies = roastedduck_catalog::dependencies::altered_table_dependencies(
-            &definition,
-            &entry.dependencies,
-            "main",
-        );
         let mut new_entry = self.catalog.new_entry(entry.name(), EntryKind::Table(definition));
         new_entry.inherit_links(entry);
-        new_entry.dependencies = dependencies;
+        if let Some(dependencies) = &self.dependencies {
+            new_entry.logical_dependencies.clone_from(&dependencies.stored);
+            if dependencies.replace_manager {
+                new_entry.dependencies = roastedduck_catalog::dependencies::manager_dependencies(
+                    roastedduck_ast::CatalogType::TableEntry,
+                    &dependencies.stored,
+                );
+            }
+        }
         self.catalog.alter_entry(
             transaction,
             &self.schema,
@@ -216,6 +222,9 @@ impl AlterEntryAction {
                 &self.schema,
                 entry,
                 (column, comment.clone()),
+                self.dependencies
+                    .as_ref()
+                    .map(|dependencies| dependencies.stored.clone()),
                 self.info.as_deref().cloned(),
             ),
             AlterAction::ChangeOwnership {

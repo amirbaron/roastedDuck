@@ -11,8 +11,8 @@ use std::sync::Arc;
 use roastedduck_ast::{
     CatalogType as AstCatalogType, ColumnDefinition, ColumnList, Constraint, CreateInfo, CreateInfoKind,
     CreateMacroInfo, CreateSequenceInfo, CreateTableInfo, CreateTypeInfo, CreateViewInfo, ForeignKeyType,
-    IndexConstraintType as AstIndexConstraintType, LogicalDependencyList, OnCreateConflict,
-    ParsedExpressionKind, TableColumnType,
+    IndexConstraintType as AstIndexConstraintType, LogicalDependency, LogicalDependencyList,
+    OnCreateConflict, ParsedExpressionKind, TableColumnType,
 };
 use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use roastedduck_serde::binary::BinarySerializer;
@@ -108,7 +108,8 @@ fn entry_info(
     let catalog = catalog.as_ref();
     let schema = schema.as_ref();
     let mut info = base_info(catalog, schema, temporary, kind);
-    info.dependencies.set.clone_from(&entry.dependencies);
+    // A copy of the entry's set iterates as it does.
+    info.dependencies.set.clone_from(&entry.logical_dependencies);
     info.comment.clone_from(&entry.comment);
     info
 }
@@ -122,6 +123,18 @@ pub fn table_create_info(
 ) -> CreateInfo {
     let catalog = catalog.as_ref();
     let schema = schema.as_ref();
+    entry_info(
+        catalog,
+        schema,
+        entry,
+        entry.temporary,
+        CreateInfoKind::Table(Box::new(table_definition(entry.name(), table))),
+    )
+}
+
+/// The `CreateTableInfo` of table `name` with definition `table` (the table part of
+/// `TableCatalogEntry::GetInfo`).
+pub fn table_definition(name: impl AsRef<[u8]>, table: &TableEntry) -> CreateTableInfo {
     let columns = table
         .columns
         .iter()
@@ -141,21 +154,15 @@ pub fn table_create_info(
             }
         })
         .collect();
-    entry_info(
-        catalog,
-        schema,
-        entry,
-        entry.temporary,
-        CreateInfoKind::Table(Box::new(CreateTableInfo {
-            table: entry.name().to_owned(),
-            columns: ColumnList { columns },
-            constraints: table.constraints.clone(),
-            query: None,
-            partition_keys: Vec::new(),
-            sort_keys: Vec::new(),
-            options: CaseInsensitiveMap::default(),
-        })),
-    )
+    CreateTableInfo {
+        table: name.as_ref().into(),
+        columns: ColumnList { columns },
+        constraints: table.constraints.clone(),
+        query: None,
+        partition_keys: Vec::new(),
+        sort_keys: Vec::new(),
+        options: CaseInsensitiveMap::default(),
+    }
 }
 
 /// `ViewCatalogEntry::GetInfo`.
@@ -309,7 +316,9 @@ pub fn entry_from_create_info(catalog: &Catalog, info: &CreateInfo) -> Result<Ca
     };
     entry.temporary = info.temporary;
     entry.internal = info.internal;
-    entry.dependencies.clone_from(&info.dependencies.set);
+    entry.logical_dependencies.clone_from(&info.dependencies.set);
+    entry.dependencies =
+        crate::dependencies::manager_dependencies(info.catalog_type(), &info.dependencies.set);
     entry.comment.clone_from(&info.comment);
     Ok(entry)
 }
@@ -514,6 +523,102 @@ fn create_info_name(info: &CreateInfo) -> &[u8] {
     }
 }
 
+/// `MangledEntryName` (`Type\0schema\0name`), lowercased: the key DuckDB's dependency
+/// manager keeps an entry's dependencies under, compared without case.
+fn mangled_name(
+    catalog_type: CatalogType,
+    schema_path: &[roastedduck_common::ByteString],
+    name: &[u8],
+) -> Vec<u8> {
+    let mut mangled = catalog_type.display_name().as_bytes().to_vec();
+    mangled.push(0);
+    for schema in schema_path {
+        mangled.extend_from_slice(schema.as_bytes());
+        mangled.push(0);
+    }
+    mangled.extend_from_slice(name);
+    mangled.make_ascii_lowercase();
+    mangled
+}
+
+/// `DependencyManager::ReorderEntries` of a checkpoint: every entry comes after the
+/// entries the dependency manager records it depends on (its schema, the entries its
+/// dependencies name and the entries it owns), which are visited in the order of their
+/// mangled names; the rest keep their order (`GetCatalogEntries`).
+fn reorder_entries(
+    entries: Vec<(roastedduck_common::ByteString, Arc<CatalogEntry>)>,
+) -> Vec<(roastedduck_common::ByteString, Arc<CatalogEntry>)> {
+    let entry_name = |(schema, entry): &(roastedduck_common::ByteString, Arc<CatalogEntry>)| {
+        let path = if entry.catalog_type() == CatalogType::Schema {
+            Vec::new()
+        } else {
+            vec![schema.clone()]
+        };
+        mangled_name(entry.catalog_type(), &path, entry.name())
+    };
+    let names: Vec<Vec<u8>> = entries.iter().map(entry_name).collect();
+    let position = |name: &[u8]| names.iter().position(|candidate| candidate == name);
+    let subjects: Vec<Vec<usize>> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, (schema, entry))| {
+            let mut keys = Vec::new();
+            if entry.catalog_type() != CatalogType::Schema {
+                keys.push(mangled_name(CatalogType::Schema, &[], schema));
+            }
+            for dependency in &entry.dependencies {
+                if let Some(ty) = CatalogType::from_ast(dependency.entry.catalog_type) {
+                    keys.push(mangled_name(
+                        ty,
+                        &dependency.entry.schema_path(),
+                        &dependency.entry.name,
+                    ));
+                }
+            }
+            // An owner depends on the entries it owns.
+            for (owned_schema, owned) in &entries {
+                if owned
+                    .owned_by
+                    .as_ref()
+                    .is_some_and(|owner| entry.is_described_by(schema, owner))
+                {
+                    keys.push(mangled_name(
+                        owned.catalog_type(),
+                        &[owned_schema.clone()],
+                        owned.name(),
+                    ));
+                }
+            }
+            keys.sort();
+            keys.dedup();
+            keys.iter()
+                .filter_map(|key| position(key))
+                .filter(|&subject| subject != index)
+                .collect()
+        })
+        .collect();
+    fn visit(index: usize, subjects: &[Vec<usize>], visited: &mut [bool], order: &mut Vec<usize>) {
+        if visited[index] {
+            return;
+        }
+        visited[index] = true;
+        for &subject in &subjects[index] {
+            visit(subject, subjects, visited, order);
+        }
+        order.push(index);
+    }
+    let mut visited = vec![false; entries.len()];
+    let mut order = Vec::with_capacity(entries.len());
+    for index in 0..entries.len() {
+        visit(index, &subjects, &mut visited, &mut order);
+    }
+    let mut slots: Vec<Option<_>> = entries.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|index| slots[index].take())
+        .collect()
+}
+
 /// `DependencyManager::ReorderEntries`: every entry comes after the entries it depends on.
 fn reorder_by_dependencies(infos: Vec<CreateInfo>) -> Vec<CreateInfo> {
     fn visit(index: usize, infos: &[CreateInfo], visited: &mut [bool], order: &mut Vec<usize>) {
@@ -667,6 +772,7 @@ fn write_checkpoint_data(
             entries.push((schema_name.clone(), index));
         }
     }
+    let entries = reorder_entries(entries);
 
     // The tables with indexes are locked before commits continue.
     let indexed_tables: Vec<Arc<DataTable>> = entries
@@ -987,6 +1093,19 @@ fn read_create_info(
     read_create_info_property(deserializer, 100, expected, tag)
 }
 
+/// [`read_create_info`] of an entry loaded into `catalog`, with its dependencies as
+/// DuckDB holds them after reading ([`crate::dependencies::read_dependencies`]).
+fn read_loaded_info(
+    deserializer: &mut dyn Deserializer,
+    expected: AstCatalogType,
+    tag: &'static str,
+    catalog: &Catalog,
+) -> Result<CreateInfo> {
+    let mut info = read_create_info(deserializer, expected, tag)?;
+    info.dependencies.set = crate::dependencies::read_dependencies(&info.dependencies.set, catalog.name());
+    Ok(info)
+}
+
 /// Reads the `unique_ptr<CreateInfo>` property `field` of an entry of type `expected`.
 pub fn read_create_info_property(
     deserializer: &mut dyn Deserializer,
@@ -1042,7 +1161,7 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
         let ty: AstCatalogType = d.read_property(99, "type")?;
         match ty {
             AstCatalogType::SchemaEntry => {
-                let info = read_create_info(d, ty, "schema")?;
+                let info = read_loaded_info(d, ty, "schema", catalog)?;
                 catalog.create_schema_committed(&info.schema)?;
             }
             AstCatalogType::TypeEntry | AstCatalogType::MacroEntry | AstCatalogType::TableMacroEntry => {
@@ -1051,11 +1170,11 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                     AstCatalogType::MacroEntry => "macro",
                     _ => "table_macro",
                 };
-                let info = read_create_info(d, ty, tag)?;
+                let info = read_loaded_info(d, ty, tag, catalog)?;
                 catalog.create_entry_committed(&info.schema, entry_from_create_info(catalog, &info)?)?;
             }
             AstCatalogType::SequenceEntry => {
-                let info = read_create_info(d, ty, "sequence")?;
+                let info = read_loaded_info(d, ty, "sequence", catalog)?;
                 let CreateInfoKind::Sequence(sequence) = &info.kind else {
                     return Err(Error::internal("expected a sequence"));
                 };
@@ -1071,7 +1190,7 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                 catalog.create_entry_committed(&info.schema, entry)?;
             }
             AstCatalogType::TableEntry => {
-                let info = read_create_info(d, ty, "table")?;
+                let info = read_loaded_info(d, ty, "table", catalog)?;
                 let table_pointer: MetaBlockPointer =
                     d.read_object_property(101, "table_pointer", deserialize_meta_block_pointer)?;
                 let total_rows: u64 = d.read_property(102, "total_rows")?;
@@ -1182,12 +1301,40 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                 }
                 let mut catalog_entry = catalog.new_entry(create.table.clone(), EntryKind::Table(entry));
                 catalog_entry.temporary = info.temporary;
-                catalog_entry.dependencies.clone_from(&info.dependencies.set);
                 catalog_entry.comment.clone_from(&info.comment);
+                // `DuckSchemaEntry::CreateTable`, as for a new table: the referenced tables of
+                // the foreign keys are dependencies and get the reference again.
+                let alters = crate::dependencies::foreign_key_alters(
+                    catalog.name(),
+                    &info.schema,
+                    &create.table,
+                    &create.constraints,
+                    roastedduck_ast::AlterForeignKeyType::AftAdd,
+                );
+                let referenced: Vec<LogicalDependency> = alters
+                    .iter()
+                    .filter_map(|alter| {
+                        let parent =
+                            catalog.get_entry(&transaction, CatalogType::Table, &info.schema, &alter.name)?;
+                        Some(LogicalDependency::on_entry(
+                            &*catalog.name(),
+                            AstCatalogType::TableEntry,
+                            info.schema.clone(),
+                            parent.name().clone(),
+                        ))
+                    })
+                    .collect();
+                let (stored, manager) =
+                    crate::dependencies::created_table_dependencies(&info.dependencies.set, referenced);
+                catalog_entry.logical_dependencies = stored;
+                catalog_entry.dependencies = manager;
                 catalog.create_entry_committed(&info.schema, catalog_entry)?;
+                for alter in &alters {
+                    catalog.alter_foreign_key(None, alter, None)?;
+                }
             }
             AstCatalogType::ViewEntry => {
-                let info = read_create_info(d, ty, "view")?;
+                let info = read_loaded_info(d, ty, "view", catalog)?;
                 let CreateInfoKind::View(view) = &info.kind else {
                     return Err(Error::internal("expected a view"));
                 };
@@ -1203,12 +1350,13 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                     }),
                 );
                 entry.temporary = info.temporary;
-                entry.dependencies.clone_from(&info.dependencies.set);
+                entry.logical_dependencies.clone_from(&info.dependencies.set);
+                entry.dependencies = crate::dependencies::manager_dependencies(ty, &info.dependencies.set);
                 entry.comment.clone_from(&info.comment);
                 catalog.create_entry_committed(&info.schema, entry)?;
             }
             AstCatalogType::IndexEntry => {
-                let info = read_create_info(d, ty, "index")?;
+                let info = read_loaded_info(d, ty, "index", catalog)?;
                 // Files of DuckDB versions before v0.10 store the index behind a root
                 // block pointer (`ReadIndex`).
                 let root = if d.on_optional_property_begin(101, "root_block_pointer")? {
@@ -1438,6 +1586,17 @@ fn build_index_entry(
         }),
     );
     entry.temporary = info.temporary;
+    entry.logical_dependencies = crate::dependencies::created_index_dependencies(
+        &info.dependencies.set,
+        LogicalDependency::on_entry(
+            &*catalog.name(),
+            AstCatalogType::TableEntry,
+            info.schema.clone(),
+            table_entry.name().clone(),
+        ),
+    );
+    entry.dependencies =
+        crate::dependencies::manager_dependencies(AstCatalogType::IndexEntry, &entry.logical_dependencies);
     Ok((entry, storage))
 }
 

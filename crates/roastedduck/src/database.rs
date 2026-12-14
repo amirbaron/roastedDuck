@@ -3480,6 +3480,7 @@ impl Connection {
             action: alter.action,
             dependents_allowed: alter.dependents_allowed,
             info: alter.info,
+            dependencies: alter.dependencies,
         }
         .execute_replayed_primary_key(&transaction, stored)
     }
@@ -3908,8 +3909,14 @@ impl Connection {
         catalogs
     }
 
+    /// Marks the connection as the one replaying a WAL: its `ALTER`s bind the altered
+    /// table again without the defaults (`AlterBindMode::SKIP_BINDING`).
+    pub(crate) fn set_replaying_wal(&mut self) {
+        self.settings.planner.replaying_wal = true;
+    }
+
     /// The planner's view of this connection, in `transaction`.
-    fn client_context(&self, transaction: Arc<Transaction>) -> Arc<ClientContext> {
+    pub(crate) fn client_context(&self, transaction: Arc<Transaction>) -> Arc<ClientContext> {
         self.function_client
             .observe_transaction(transaction.transaction_id);
         self.function_client

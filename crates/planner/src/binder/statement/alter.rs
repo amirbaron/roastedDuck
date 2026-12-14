@@ -20,7 +20,9 @@ use super::table::{
     unique_keys,
 };
 use crate::expression_binder::{AlterBinder, ExpressionBinder};
-use crate::operator::{AlterAction, BoundConstraint, LogicalAlter, LogicalKind, LogicalOperator};
+use crate::operator::{
+    AlterAction, AlterDependencies, BoundConstraint, LogicalAlter, LogicalKind, LogicalOperator,
+};
 use crate::prepared::StatementReturnType;
 
 /// Binds `ALTER TABLE` / `ALTER VIEW`.
@@ -61,6 +63,7 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
             action: AlterAction::Nothing,
             dependents_allowed: true,
             info: None,
+            dependencies: None,
         },
         Some(found) => {
             if found.catalog.eq_ignore_ascii_case("system") {
@@ -92,6 +95,7 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
                     action: AlterAction::Nothing,
                     dependents_allowed: true,
                     info: Some(Box::new(logged)),
+                    dependencies: None,
                 };
                 return Ok(BoundStatement::new(
                     LogicalOperator::new(LogicalKind::Alter(Box::new(plan))),
@@ -148,6 +152,8 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
                 // the table or view found; DuckDB cannot replay an unresolved one.
                 comment.catalog_entry_type = found.entry.dependency_type();
             }
+            let dependencies =
+                alter_dependencies(scope, (&found.catalog, &found.schema), &found.entry, &action)?;
             LogicalAlter {
                 catalog: found.catalog,
                 schema: found.schema,
@@ -155,6 +161,7 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
                 action,
                 dependents_allowed,
                 info: Some(Box::new(logged)),
+                dependencies,
             }
         }
     };
@@ -163,6 +170,50 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
         vec!["Success".into()],
         vec![LogicalType::BOOLEAN],
     ))
+}
+
+/// The dependencies an `ALTER` of a table makes it store. The changes of its definition
+/// bind the new definition again (`BindCreateTableInfo` on the altered `GetInfo()`) and the
+/// dependency manager takes the result (`SetAlterDependencies`); a column comment binds the
+/// table again too, but neither adds the referenced tables of its foreign keys nor changes
+/// the dependency manager's (`DuckTableEntry::SetColumnComment`). Renames and comments copy
+/// the table with its dependencies (`None`). An `ALTER` replayed from the WAL does not bind
+/// the defaults (`AlterBindMode::SKIP_BINDING`).
+fn alter_dependencies(
+    scope: &mut BindScope<'_>,
+    (catalog, schema): (&[u8], &[u8]),
+    entry: &roastedduck_catalog::CatalogEntry,
+    action: &AlterAction,
+) -> Result<Option<AlterDependencies>> {
+    let (definition, replace_manager) = match (action, &entry.kind) {
+        (AlterAction::SetColumnComment { .. }, EntryKind::Table(table)) => (table, false),
+        // A second primary key fails before the table is bound again (`AddConstraint`).
+        (
+            AlterAction::AddPrimaryKey {
+                existing: Some(_), ..
+            },
+            _,
+        ) => return Ok(None),
+        _ => match action.definition() {
+            Some(definition) => (definition, true),
+            None => return Ok(None),
+        },
+    };
+    let skip_defaults = scope.context.config.replaying_wal;
+    let stored = super::create::rebound_table_dependencies(
+        scope,
+        catalog,
+        schema,
+        entry.name(),
+        definition,
+        entry.temporary,
+        skip_defaults,
+        replace_manager,
+    )?;
+    Ok(Some(AlterDependencies {
+        stored,
+        replace_manager,
+    }))
 }
 
 /// The logical index of column `name`; a missing column is an error.

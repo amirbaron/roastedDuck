@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use roastedduck_ast::{
     CatalogType as AstCatalogType, Constraint, CreateIndexInfo, CreateInfo, CreateInfoKind, DropInfo,
-    ForeignKeyConstraint, ForeignKeyType, IndexConstraintType as AstIndexConstraintType, OnCreateConflict,
-    OnEntryNotFound, TableColumnType,
+    ForeignKeyType, IndexConstraintType as AstIndexConstraintType, OnCreateConflict, OnEntryNotFound,
+    TableColumnType,
 };
 use roastedduck_catalog::{
     Catalog, CatalogEntry, CatalogType, EntryKind, IndexEntry, SequenceEntry, TableEntry, ViewEntry,
@@ -207,7 +207,11 @@ impl DdlAction for CreateViewAction {
                 sql: self.info.sql.clone(),
             }),
         );
-        entry.dependencies.clone_from(&self.info.dependencies.set);
+        entry.logical_dependencies.clone_from(&self.info.dependencies.set);
+        entry.dependencies = roastedduck_catalog::dependencies::manager_dependencies(
+            AstCatalogType::ViewEntry,
+            &self.info.dependencies.set,
+        );
         entry.temporary = self.info.temporary;
         self.catalog
             .create_entry(transaction, &self.info.schema, entry, self.info.on_conflict)?;
@@ -400,7 +404,32 @@ impl TableCreator for CatalogTableCreator {
         entry.storage = Some(Arc::clone(&storage));
         let name = table.table.clone();
         let mut catalog_entry = self.catalog.new_entry(name.clone(), EntryKind::Table(entry));
-        catalog_entry.dependencies.clone_from(&self.info.dependencies.set);
+        // The tables the foreign keys reference (`FindForeignKeyInformation`), which the
+        // table depends on and which learn about it (`AlterForeignKeyInfo`).
+        let alters = roastedduck_catalog::dependencies::foreign_key_alters(
+            self.catalog.name(),
+            &self.schema,
+            &name,
+            &table.constraints,
+            roastedduck_ast::AlterForeignKeyType::AftAdd,
+        );
+        let referenced = alters.iter().filter_map(|alter| {
+            let parent =
+                self.catalog
+                    .get_entry(transaction, CatalogType::Table, &self.schema, &alter.name)?;
+            Some(roastedduck_ast::LogicalDependency::on_entry(
+                &*self.catalog.name(),
+                AstCatalogType::TableEntry,
+                self.schema.clone(),
+                parent.name().clone(),
+            ))
+        });
+        let (stored, manager) = roastedduck_catalog::dependencies::created_table_dependencies(
+            &self.info.dependencies.set,
+            referenced.collect::<Vec<_>>(),
+        );
+        catalog_entry.logical_dependencies = stored;
+        catalog_entry.dependencies = manager;
         catalog_entry.temporary = self.info.temporary;
         let created =
             self.catalog
@@ -408,26 +437,8 @@ impl TableCreator for CatalogTableCreator {
         if !created {
             return Ok(None);
         }
-        // Register the foreign keys at the referenced tables (`AlterForeignKeyInfo`).
-        for constraint in &table.constraints {
-            let Constraint::ForeignKey(fk) = constraint else {
-                continue;
-            };
-            if fk.fk_type != ForeignKeyType::FkTypeForeignKeyTable {
-                continue;
-            }
-            alter_referenced_table(&self.catalog, transaction, &fk.schema, &fk.table, |constraints| {
-                constraints.push(Constraint::ForeignKey(Box::new(ForeignKeyConstraint {
-                    pk_columns: fk.pk_columns.clone(),
-                    fk_columns: fk.fk_columns.clone(),
-                    fk_type: ForeignKeyType::FkTypePrimaryKeyTable,
-                    schema: self.schema.clone(),
-                    table: name.clone(),
-                    pk_keys: fk.pk_keys.clone(),
-                    fk_keys: fk.fk_keys.clone(),
-                    referenced_table: roastedduck_ast::QualifiedName::default(),
-                })));
-            })?;
+        for alter in &alters {
+            self.catalog.alter_foreign_key(Some(transaction), alter, None)?;
         }
         Ok(Some(storage))
     }
@@ -453,27 +464,6 @@ fn unique_keys(entry: &TableEntry, unique: &roastedduck_ast::UniqueConstraint) -
         .collect()
 }
 
-/// Replaces the table `name` by a version whose constraints `alter` changed.
-fn alter_referenced_table(
-    catalog: &Catalog,
-    transaction: &Transaction,
-    schema: &[u8],
-    name: &[u8],
-    alter: impl FnOnce(&mut Vec<Constraint>),
-) -> Result<()> {
-    let Some(existing) = catalog.get_entry(transaction, CatalogType::Table, schema, name) else {
-        return Ok(());
-    };
-    let EntryKind::Table(table) = &existing.kind else {
-        return Ok(());
-    };
-    let mut table = table.clone();
-    alter(&mut table.constraints);
-    let mut entry = catalog.new_entry(existing.name(), EntryKind::Table(table));
-    entry.inherit_links(&existing);
-    catalog.replace_entry(transaction, schema, CatalogType::Table, existing.name(), entry)
-}
-
 /// A DDL statement with nothing to do (`DROP ... IF EXISTS` of an entry in a catalog that
 /// is not attached).
 #[derive(Debug)]
@@ -490,6 +480,68 @@ impl DdlAction for NoAction {
 pub struct DropAction {
     pub catalog: Arc<Catalog>,
     pub info: DropInfo,
+    /// For a dropped table, the dependencies the tables its foreign keys reference store
+    /// once they lose the reference ([`dropped_table_references`]), by table name.
+    pub referenced_dependencies: Vec<(
+        roastedduck_common::ByteString,
+        Vec<roastedduck_ast::LogicalDependency>,
+    )>,
+}
+
+/// The dependencies the tables the foreign keys of the table `info` drops reference store
+/// once they lose the reference: `DropForeignKeyConstraint` binds each of them again
+/// (`rebind_table_dependencies`), defaults included (`AlterBindMode::BIND_ON_ALTER`).
+pub fn dropped_table_references(
+    client: &Arc<ClientContext>,
+    catalog: &Catalog,
+    transaction: &Transaction,
+    info: &DropInfo,
+) -> Result<
+    Vec<(
+        roastedduck_common::ByteString,
+        Vec<roastedduck_ast::LogicalDependency>,
+    )>,
+> {
+    if info.catalog_type != AstCatalogType::TableEntry {
+        return Ok(Vec::new());
+    }
+    let Some(existing) = catalog.get_entry(transaction, CatalogType::Table, &info.schema, &info.name) else {
+        return Ok(Vec::new());
+    };
+    let EntryKind::Table(table) = &existing.kind else {
+        return Ok(Vec::new());
+    };
+    let Some(schema) = catalog.schema(transaction, &info.schema) else {
+        return Ok(Vec::new());
+    };
+    let mut result = Vec::new();
+    for constraint in &table.constraints {
+        let Constraint::ForeignKey(fk) = constraint else {
+            continue;
+        };
+        if fk.fk_type != ForeignKeyType::FkTypeForeignKeyTable {
+            continue;
+        }
+        let Some(parent) = catalog.get_entry(transaction, CatalogType::Table, schema.name(), &fk.table)
+        else {
+            continue;
+        };
+        let EntryKind::Table(parent_table) = &parent.kind else {
+            continue;
+        };
+        let dependencies = roastedduck_planner::rebind_table_dependencies(
+            client,
+            &catalog.name(),
+            schema.name(),
+            parent.name(),
+            parent_table,
+            parent.temporary,
+            false,
+            true,
+        )?;
+        result.push((parent.name().clone(), dependencies));
+    }
+    Ok(result)
 }
 
 impl DdlAction for DropAction {
@@ -530,23 +582,28 @@ impl DdlAction for DropAction {
                     )));
                 }
             }
-            let name = existing.name().to_owned();
+            let schema = self
+                .catalog
+                .schema(transaction, &info.schema)
+                .map_or_else(|| info.schema.clone(), |schema| schema.name().clone());
+            let alters = roastedduck_catalog::dependencies::foreign_key_alters(
+                self.catalog.name(),
+                &schema,
+                existing.name(),
+                &table.constraints,
+                roastedduck_ast::AlterForeignKeyType::AftDelete,
+            );
             self.catalog
                 .drop_entry(transaction, ty, &info.schema, &info.name, info.cascade, if_exists)?;
-            for constraint in &table.constraints {
-                let Constraint::ForeignKey(fk) = constraint else {
-                    continue;
-                };
-                if fk.fk_type != ForeignKeyType::FkTypeForeignKeyTable {
-                    continue;
-                }
-                alter_referenced_table(&self.catalog, transaction, &fk.schema, &fk.table, |constraints| {
-                    constraints.retain(|c| {
-                        !matches!(c, Constraint::ForeignKey(other)
-                            if other.fk_type == ForeignKeyType::FkTypePrimaryKeyTable
-                                && other.table.eq_ignore_ascii_case(&name))
-                    });
-                })?;
+            // The referenced tables lose the reference (`DropForeignKeyConstraint`).
+            for alter in &alters {
+                let rebound = self
+                    .referenced_dependencies
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(&alter.name))
+                    .map(|(_, dependencies)| dependencies.clone());
+                self.catalog
+                    .alter_foreign_key(Some(transaction), alter, rebound)?;
             }
             return Ok(());
         }
@@ -930,6 +987,19 @@ impl DdlAction for CreateIndexAction {
             }),
         );
         entry.temporary = self.info.temporary;
+        entry.logical_dependencies = roastedduck_catalog::dependencies::created_index_dependencies(
+            &self.info.dependencies.set,
+            roastedduck_ast::LogicalDependency::on_entry(
+                &*self.catalog.name(),
+                AstCatalogType::TableEntry,
+                schema.clone(),
+                self.table.name().clone(),
+            ),
+        );
+        entry.dependencies = roastedduck_catalog::dependencies::manager_dependencies(
+            AstCatalogType::IndexEntry,
+            &entry.logical_dependencies,
+        );
         if let Err(error) = self
             .catalog
             .create_entry(transaction, schema, entry, self.info.on_conflict)

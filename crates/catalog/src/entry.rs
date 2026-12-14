@@ -537,9 +537,15 @@ pub struct CatalogEntry {
     pub internal: bool,
     pub temporary: bool,
     pub kind: EntryKind,
-    /// The entries this one depends on (DuckDB's dependency manager subjects); dropping
-    /// one of them requires CASCADE.
+    /// The entries this one depends on (DuckDB's dependency manager subjects, see
+    /// [`crate::dependencies::manager_dependencies`]); dropping one that a blocking
+    /// dependency names requires CASCADE.
     pub dependencies: Vec<roastedduck_ast::LogicalDependency>,
+    /// The dependencies the entry stores (DuckDB's `StandardEntry::dependencies`), which
+    /// its `CreateInfo` carries into checkpoints and the WAL, in the iteration order of
+    /// DuckDB's set. Mostly the same entries as `dependencies`, but an `ALTER` can change
+    /// one and not the other, as in DuckDB.
+    pub logical_dependencies: Vec<roastedduck_ast::LogicalDependency>,
     /// The table or sequence that owns this entry (`ALTER SEQUENCE ... OWNED BY`), which
     /// drops it along with itself. The link is part of the owned entry's version, as
     /// DuckDB keeps it in a dependency entry of its own: giving an entry an owner does
@@ -563,6 +569,7 @@ impl CatalogEntry {
             temporary: false,
             kind,
             dependencies: Vec::new(),
+            logical_dependencies: Vec::new(),
             owned_by: None,
             comment: roastedduck_types::Value::default(),
         }
@@ -596,6 +603,8 @@ impl CatalogEntry {
     pub fn inherit_links(&mut self, previous: &Self) {
         self.temporary = previous.temporary;
         self.dependencies.clone_from(&previous.dependencies);
+        self.logical_dependencies
+            .clone_from(&previous.logical_dependencies);
         self.owned_by.clone_from(&previous.owned_by);
         self.comment.clone_from(&previous.comment);
     }

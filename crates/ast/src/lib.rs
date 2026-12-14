@@ -37,7 +37,7 @@ mod sql_statement;
 mod tableref;
 pub mod visit;
 
-pub use dependency::{CatalogEntryInfo, LogicalDependency};
+pub use dependency::{CatalogEntryInfo, DependencySet, LogicalDependency};
 pub use create_sql::{columns_to_sql, index_expressions_to_sql, qualifier_to_string, sequence_to_sql};
 pub use display::{
     expression_type_to_operator, expression_type_to_string, lambda_parameters, logical_type_to_string,

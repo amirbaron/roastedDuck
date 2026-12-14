@@ -452,6 +452,7 @@ fn replay_log(
     }
     reader.reset()?;
     let mut connection = database.connect()?;
+    connection.set_replaying_wal();
     let mut replayer = Replayer {
         catalog: Arc::clone(&attached.catalog),
         storage: Arc::clone(storage),
@@ -716,6 +717,9 @@ fn parse_entry(
         let mut info = checked_create_info(info, expected)?;
         info.reject_nested_schema()?;
         info.catalog = catalog.into();
+        // The dependencies are read into the replayed catalog too.
+        info.dependencies.set =
+            roastedduck_catalog::dependencies::read_dependencies(&info.dependencies.set, catalog);
         Ok::<_, Error>(info)
     };
     let entry = match wal_type {
@@ -737,6 +741,8 @@ fn parse_entry(
         WalType::CreateIndex => {
             let mut info = read_create_info_property(d, 101, AstCatalogType::IndexEntry, "index_catalog_entry")?;
             info.catalog = catalog.into();
+            info.dependencies.set =
+                roastedduck_catalog::dependencies::read_dependencies(&info.dependencies.set, catalog);
             WalEntry::CreateIndex(info, UnboundIndexStorage::Disk(read_index_storage(d, storage)?))
         }
         // `ReplayCreateMacro`, `ReplayCreateTableMacro` and `ReplayCreateType`.
@@ -949,7 +955,7 @@ impl Replayer {
                 {
                     self.current_table = None;
                 }
-                self.drop(&transaction, catalog_type, schema, name)?;
+                self.drop(connection, &transaction, catalog_type, schema, name)?;
             }
             WalEntry::Alter(mut alter, index) => self.alter(connection, &mut alter, index)?,
             WalEntry::SequenceValue {
@@ -1057,43 +1063,71 @@ impl Replayer {
 
     fn drop(
         &self,
-        transaction: &Transaction,
+        connection: &Connection,
+        transaction: &Arc<Transaction>,
         catalog_type: AstCatalogType,
         schema: ByteString,
         name: ByteString,
     ) -> Result<()> {
+        let info = DropInfo {
+            catalog_type,
+            catalog: (&*self.catalog.name()).into(),
+            schema,
+            name,
+            if_not_found: OnEntryNotFound::ThrowException,
+            cascade: false,
+            allow_drop_internal: false,
+            extra_drop_info: None,
+        };
+        let referenced_dependencies = roastedduck_execution::operators::dropped_table_references(
+            &connection.client_context(Arc::clone(transaction)),
+            &self.catalog,
+            transaction,
+            &info,
+        )?;
         DropAction {
             catalog: Arc::clone(&self.catalog),
-            info: DropInfo {
-                catalog_type,
-                catalog: (&*self.catalog.name()).into(),
-                schema,
-                name,
-                if_not_found: OnEntryNotFound::ThrowException,
-                cascade: false,
-                allow_drop_internal: false,
-                extra_drop_info: None,
-            },
+            info,
+            referenced_dependencies,
         }
         .execute(transaction)
     }
 
-    /// Replays an `ALTER` through the binder (`Catalog::Alter`). Foreign key bookkeeping
-    /// on the referenced table is skipped: replaying the referencing table's `CREATE` and
-    /// `DROP` redoes it.
+    /// Replays an `ALTER` (`Catalog::Alter` with `AlterBindMode::SKIP_BINDING`): through
+    /// the binder, except the foreign key changes of a referenced table, which go to the
+    /// catalog as they are; like DuckDB, the reference is added again although replaying
+    /// the referencing table's `CREATE` already added it.
     fn alter(
         &mut self,
         connection: &mut Connection,
         info: &mut AlterInfo,
         index: Option<roastedduck_storage::index::art::ArtStorageInfo>,
     ) -> Result<()> {
-        if matches!(
-            &info.kind,
-            AlterInfoKind::AlterTable(AlterTableInfo::ForeignKeyConstraint(_))
-        ) {
-            return Ok(());
-        }
         info.catalog = (&*self.catalog.name()).into();
+        if let AlterInfoKind::AlterTable(AlterTableInfo::ForeignKeyConstraint(fk)) = &info.kind {
+            let transaction = connection.current_transaction();
+            let rebound = match fk.alter_fk_type {
+                roastedduck_ast::AlterForeignKeyType::AftAdd => None,
+                roastedduck_ast::AlterForeignKeyType::AftDelete => self
+                    .catalog
+                    .get_entry(&transaction, CatalogType::Table, &info.schema, &info.name)
+                    .map(|parent| match &parent.kind {
+                        EntryKind::Table(table) => roastedduck_planner::rebind_table_dependencies(
+                            &connection.client_context(Arc::clone(&transaction)),
+                            &self.catalog.name(),
+                            &info.schema,
+                            parent.name(),
+                            table,
+                            parent.temporary,
+                            true,
+                            true,
+                        ),
+                        _ => Ok(parent.logical_dependencies.clone()),
+                    })
+                    .transpose()?,
+            };
+            return self.catalog.alter_foreign_key(Some(&transaction), info, rebound);
+        }
         // Missing legacy storage retains the ordinary rebuild/commit append path.
         if let Some(index) = index.filter(|index| !index.allocator_infos.is_empty()) {
             let (table, index) = connection.replay_primary_key(info.clone(), &index)?;
