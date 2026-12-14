@@ -168,6 +168,28 @@ fn not_chains_in_lambdas() {
     });
 }
 
+/// A column reference in a select list is bound by the base expression binder, as a level of
+/// its depth (`BaseSelectBinder::BindColumnRef`), and a lambda parameter is bound again as
+/// its reference: the depth errors come where C++ 2.0.1's do.
+#[test]
+fn column_references_are_binder_levels() {
+    on_small_stack(|connection| {
+        let transforms = |n: usize| {
+            format!(
+                "SELECT {}[1]{}",
+                "list_transform(".repeat(n),
+                ", lambda x: x + 1)".repeat(n)
+            )
+        };
+        assert_eq!(value(connection, &transforms(991)), "[992]");
+        assert!(error(connection, &transforms(992)).contains(DEPTH_ERROR));
+        connection.query("CREATE TABLE t AS SELECT true AS b").unwrap();
+        let nots = |n: usize| format!("SELECT {}b FROM t", "NOT ".repeat(n));
+        assert_eq!(value(connection, &nots(993)), "false");
+        assert!(error(connection, &nots(994)).contains(DEPTH_ERROR));
+    });
+}
+
 #[test]
 fn deep_and_long_in_lists() {
     on_small_stack(|connection| {

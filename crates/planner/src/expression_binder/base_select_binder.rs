@@ -343,7 +343,8 @@ impl<'a> SelectBinder<'a> {
     ) -> Result<BindResult> {
         let text = expr.to_string();
         let location = expr.query_location;
-        if let BindResult::Bound(bound) = bind_column_ref(self, expr, depth, root_expression)? {
+        // `BaseSelectBinder::BindColumnRef` first.
+        if let BindResult::Bound(bound) = bind_expression_base(self, expr, depth, false)? {
             return Ok(bound.into());
         }
         if let Some(result) = self.bind_alias(expr, depth, root_expression)? {
@@ -634,7 +635,8 @@ impl ExpressionBinder for SelectBinder<'_> {
         }
         match &expr.kind {
             ParsedExpressionKind::ColumnRef(_) => match self.role {
-                SelectRole::Select => bind_column_ref(self, expr, depth, root_expression),
+                // `BaseSelectBinder::BindColumnRef`: the base binder's, a level of its depth.
+                SelectRole::Select => bind_expression_base(self, expr, depth, false),
                 SelectRole::Having { .. } => self.bind_having_column_ref(expr, depth, root_expression),
                 SelectRole::Qualify { .. } => self.bind_qualify_column_ref(expr, depth, root_expression),
             },
