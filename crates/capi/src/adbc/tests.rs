@@ -63,12 +63,12 @@ fn streaming_results_survive_reuse_statement_and_connection_release() {
         );
         let mut first = query(
             &mut stmt,
-            b"SELECT i::BIGINT AS \"caf\xe9\" FROM range(5000) t(i)",
+            b"SELECT i::BIGINT AS \"caf\xc3\xa9\" FROM range(5000) t(i)",
             &mut error,
         );
         let mut schema = ArrowSchema::empty();
         assert_eq!(first.get_schema.unwrap()(&raw mut first, &raw mut schema), 0);
-        assert_eq!(CStr::from_ptr((**schema.children).name).to_bytes(), b"caf\xe9");
+        assert_eq!(CStr::from_ptr((**schema.children).name).to_bytes(), b"caf\xc3\xa9");
         schema.release.unwrap()(&raw mut schema);
         // Preparing a new query materializes only the unread portion of the previous stream.
         let mut batch = ArrowArray::empty();
@@ -514,7 +514,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
             statement::new(&raw mut conn, &raw mut target, &raw mut error),
             &mut error,
         );
-        let table = to_cstring(b"table-\xe9");
+        let table = to_cstring(b"table-\xc3\xa9");
         ok(
             options::statement_set(
                 &raw mut target,
@@ -527,7 +527,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
         let (code, rows) = ingest_batch(
             &mut producer,
             &mut target,
-            b"SELECT 7::BIGINT AS \"caf\xe9\"",
+            b"SELECT 7::BIGINT AS \"caf\xc3\xa9\"",
             &mut error,
         );
         ok(code, &mut error);
@@ -536,7 +536,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
             ingest_batch(
                 &mut producer,
                 &mut target,
-                b"SELECT 8::BIGINT AS \"caf\xe9\"",
+                b"SELECT 8::BIGINT AS \"caf\xc3\xa9\"",
                 &mut error
             )
             .0,
@@ -557,14 +557,14 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
                 ),
                 &mut error,
             );
-            let name = b"caf\xe9".as_slice();
+            let name = b"caf\xc3\xa9".as_slice();
             let sql = byte_format!("SELECT {value}::BIGINT AS \"{name}\"");
             let (code, rows) = ingest_batch(&mut producer, &mut target, &sql, &mut error);
             ok(code, &mut error);
             assert_eq!(rows, 1);
             let mut result = query(
                 &mut producer,
-                b"SELECT sum(\"caf\xe9\")::BIGINT FROM memory.main.\"table-\xe9\"",
+                b"SELECT sum(\"caf\xc3\xa9\")::BIGINT FROM memory.main.\"table-\xc3\xa9\"",
                 &mut error,
             );
             assert_eq!(values(&mut result), vec![expected]);
@@ -604,7 +604,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
             ingest_batch(
                 &mut producer,
                 &mut target,
-                b"SELECT 3::BIGINT AS \"caf\xe9\"",
+                b"SELECT 3::BIGINT AS \"caf\xc3\xa9\"",
                 &mut error,
             )
             .0,
@@ -612,7 +612,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
         );
         let mut result = query(
             &mut producer,
-            b"SELECT sum(\"caf\xe9\")::BIGINT FROM temp.main.\"table-\xe9\"",
+            b"SELECT sum(\"caf\xc3\xa9\")::BIGINT FROM temp.main.\"table-\xc3\xa9\"",
             &mut error,
         );
         assert_eq!(values(&mut result), vec![3]);
@@ -630,7 +630,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
             ingest_batch(
                 &mut producer,
                 &mut target,
-                b"SELECT 5::BIGINT AS \"caf\xe9\"",
+                b"SELECT 5::BIGINT AS \"caf\xc3\xa9\"",
                 &mut error,
             )
             .0,
@@ -638,7 +638,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
         );
         let mut result = query(
             &mut producer,
-            b"SELECT sum(\"caf\xe9\")::BIGINT FROM memory.main.\"table-\xe9\"",
+            b"SELECT sum(\"caf\xc3\xa9\")::BIGINT FROM memory.main.\"table-\xc3\xa9\"",
             &mut error,
         );
         assert_eq!(values(&mut result), vec![29]);

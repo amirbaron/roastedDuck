@@ -17,10 +17,16 @@ fn decode(hex: &str) -> Vec<u8> {
         })
         .collect()
 }
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+/// The records are DuckDB 1.5.6's, with the renderings 2.0.1 changed (empty member names
+/// print as `""`, `KeywordHelper::RequiresQuotesForPrinting`).
 #[test]
 fn raw_name_cast_outcomes_match_cpp() -> Result<(), Box<dyn std::error::Error>> {
     let set = CastFunctionSet::new();
     let mut count = 0;
+    let mut failures = Vec::new();
     for line in include_str!("data/raw_cast_names_1.5.6.tsv").lines() {
         let fields: Vec<_> = line.split('\t').collect();
         let name = ByteString::from(decode(fields[1]));
@@ -65,11 +71,9 @@ fn raw_name_cast_outcomes_match_cpp() -> Result<(), Box<dyn std::error::Error>> 
             let outcome = value.default_cast_as(&target);
             if let Some(expected) = fields[2].strip_prefix("OK:") {
                 let actual = outcome?;
-                assert_eq!(
-                    actual.to_sql_string().as_bytes(),
-                    decode(expected),
-                    "cast value case {count}"
-                );
+                if actual.to_sql_string().as_bytes() != decode(expected) {
+                    failures.push(format!("LINE {count} FIELD 2: OK:{}", hex(actual.to_sql_string().as_bytes())));
+                }
                 count += 1;
                 continue;
             }
@@ -79,9 +83,12 @@ fn raw_name_cast_outcomes_match_cpp() -> Result<(), Box<dyn std::error::Error>> 
             error
         };
         assert_ne!(fields[2], "OK");
-        assert_eq!(error.to_bytes(), decode(fields[2]), "cast name case {count}");
+        if error.to_bytes() != decode(fields[2]) {
+            failures.push(format!("LINE {count} FIELD 2: {}", hex(&error.to_bytes())));
+        }
         count += 1;
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(count, 30);
     Ok(())
 }

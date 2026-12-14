@@ -10,7 +10,8 @@ use roastedduck::{Database, Result};
 #[test]
 fn aggregate_sharing_matches_frozen_cpp_plans_and_values() -> Result<()> {
     let mut connection = Database::open_in_memory()?.connect()?;
-    // The frozen plans and column names are DuckDB 1.5.6's (`main.list_value(...)`): parse
+    // The frozen plans and column names are DuckDB 1.5.6's (`main.list_value(...)`, built-in type
+    // names unquoted as 2.0.1 prints them): parse
     // with the 1.5 parser, which 2.0 keeps as the legacy parser.
     connection.query("LOAD legacy_parser")?;
     connection.query("SET enable_legacy_parser = true")?;
