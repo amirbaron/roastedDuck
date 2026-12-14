@@ -12,7 +12,7 @@ pub use roastedduck_storage::transaction::{
 use roastedduck_storage::wal::WalBatch;
 
 use crate::WalRecord;
-use crate::catalog_set::{CatalogSet, Version};
+use crate::catalog_set::{CatalogSet, Lookup, Version};
 
 /// What a catalog change does to storage when it commits or rolls back.
 #[derive(Debug)]
@@ -149,12 +149,18 @@ pub(crate) enum CommitCheck {
         entry: roastedduck_ast::CatalogEntryInfo,
         sets: Vec<Arc<CatalogSet>>,
     },
-    /// An entry created in a schema, or an entry given an owner: no other transaction
-    /// may have dropped the schema or the owner `name` of `set` since
-    /// (`VerifyExistence`).
-    SubjectExists {
-        name: roastedduck_common::ByteString,
+    /// A dependency the transaction recorded (`DependencyManager::VerifyExistence`, run
+    /// for each subject entry of the dependency manager the transaction created): the
+    /// entry `subject` of `set` must not have been dropped by a transaction that committed
+    /// since, nor dropped and created again (`oid`, the object id the transaction saw;
+    /// `None` for an ownership, which DuckDB does not compare). `dependent` is the name
+    /// the error reports (`DependencyEntry::SourceInfo`): the entry that depends on
+    /// `subject`, or the owner of an owned entry.
+    DependencyExists {
+        dependent: roastedduck_common::ByteString,
+        subject: roastedduck_common::ByteString,
         set: Arc<CatalogSet>,
+        oid: Option<u64>,
     },
 }
 
@@ -202,14 +208,33 @@ impl CatalogUndo for CommitCheck {
                     ));
                 }
             }
-            Self::SubjectExists { name, set } => {
-                if set.dropped_since(name, start_time) {
-                    return Err(roastedduck_common::Error::new_bytes(
-                        roastedduck_common::ErrorKind::Dependency,
-                        roastedduck_common::byte_format!(
-                            "Could not commit creation of dependency, subject \"{name}\" has been deleted"
-                        ),
-                    ));
+            Self::DependencyExists {
+                dependent,
+                subject,
+                set,
+                oid,
+            } => {
+                let quoted = |name: &[u8]| roastedduck_types::identifier::write_quoted_bytes(name, b'"');
+                match set.lookup_committed(subject) {
+                    Lookup::Deleted => {
+                        return Err(roastedduck_common::Error::new_bytes(
+                            roastedduck_common::ErrorKind::Dependency,
+                            roastedduck_common::byte_format!(
+                                "Could not commit creation of dependency, subject {} has been deleted",
+                                quoted(dependent)
+                            ),
+                        ));
+                    }
+                    Lookup::Found(entry) if oid.is_some_and(|oid| oid != entry.oid) => {
+                        return Err(roastedduck_common::Error::new_bytes(
+                            roastedduck_common::ErrorKind::Dependency,
+                            roastedduck_common::byte_format!(
+                                "Could not commit creation of dependency, subject {} was dropped and re-created by another transaction",
+                                quoted(subject)
+                            ),
+                        ));
+                    }
+                    Lookup::Found(_) | Lookup::NotPresent | Lookup::Invisible => {}
                 }
             }
         }

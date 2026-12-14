@@ -50,17 +50,33 @@ pub fn bind_expression_base<B: ExpressionBinder + ?Sized>(
     depth: u64,
     root_expression: bool,
 ) -> Result<BindResult> {
-    // DuckDB's `StackCheck`.
+    // A macro's body and a lambda's are bound in place of the call, so the depth of the
+    // bound expression is not the parsed one: grow the stack here when it runs low.
+    roastedduck_common::stack::grow(|| {
+        with_stack_check(binder, 1, |binder| {
+            bind_expression_kind(binder, expr, depth, root_expression)
+        })
+    })
+}
+
+/// Runs `bind` as `extra` more levels of the expression binder's depth (DuckDB's
+/// `ExpressionBinder::StackCheck` and the `StackChecker` it returns): fails with the depth
+/// error when the binder would reach `max_expression_depth`.
+pub fn with_stack_check<B: ExpressionBinder + ?Sized, T>(
+    binder: &mut B,
+    extra: u64,
+    bind: impl FnOnce(&mut B) -> Result<T>,
+) -> Result<T> {
     let max_depth = binder.binder_ref().context.config.max_expression_depth;
-    if binder.state_ref().stack_depth + 1 >= max_depth {
+    if binder.state_ref().stack_depth + extra >= max_depth {
         return Err(Error::binder(format!(
             "Max expression depth limit of {max_depth} exceeded. Use \"SET max_expression_depth TO x\" to \
              increase the maximum expression depth."
         )));
     }
-    binder.state().stack_depth += 1;
-    let result = bind_expression_kind(binder, expr, depth, root_expression);
-    binder.state().stack_depth -= 1;
+    binder.state().stack_depth += extra;
+    let result = bind(binder);
+    binder.state().stack_depth -= extra;
     result
 }
 
@@ -424,7 +440,11 @@ fn bind_cast<B: ExpressionBinder + ?Sized>(
         return Ok(BindResult::Unbound(error));
     }
     let context = binder.binder_ref().context.clone();
-    let target = bind_logical_type(&context, &cast.target_logical_type()?)?;
+    let target = bind_type::bind_logical_type_from(
+        &context,
+        &cast.target_logical_type()?,
+        binder.state_ref().initial_stack_depth,
+    )?;
     let child = take_bound(&mut cast.child)?;
     if cast.try_cast && crate::expression_binder::expression_return_type(&child) == target {
         return Ok(child.into());

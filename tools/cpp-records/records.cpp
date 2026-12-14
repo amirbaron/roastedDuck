@@ -11,6 +11,7 @@
 //   select legacy|peg    kind, query binary wire (v0.10.2) and SQL of one SELECT, or the error
 //   statements           kind, query wire (v0.10.2) and source of a SELECT/CREATE/ALTER/COPY
 //   dml-names            kind, name  INSERT rendering, JOIN USING and COPY wires (v1.5.0)
+//   json-serialize-sql   query       `json_serialize_sql` with the legacy parser (v0.10.2)
 //
 // Byte strings are lowercase hex. Parse errors are the exception's JSON (`what()`),
 // other errors `ErrorData::Message()`.
@@ -289,6 +290,31 @@ int AggregateIdentity() {
 	return 0;
 }
 
+//! `json-serialize-sql`: `json_serialize_sql` of each statement with the legacy parser, in a
+//! database whose storage compatibility is v0.10.2 (what the function serializes for).
+int JsonSerializeSql() {
+	DBConfig config;
+	config.options.storage_compatibility = StorageCompatibility::FromString("v0.10.2");
+	DuckDB db(nullptr, &config);
+	db.LoadStaticExtension<LegacyParserExtension>();
+	Connection con(db);
+	Run(con, "SET enable_legacy_parser = true");
+	auto serialize = con.Prepare("SELECT json_serialize_sql($1::VARCHAR)");
+	if (serialize->HasError()) {
+		throw std::runtime_error(serialize->GetError());
+	}
+	string line;
+	while (std::getline(std::cin, line)) {
+		auto sql = Unhex(Fields(line)[0]);
+		auto result = serialize->Execute(Value(sql));
+		if (result->HasError()) {
+			result->ThrowError();
+		}
+		std::cout << Hex(sql) << '\t' << Rows(*result)[0][0].GetValue<string>() << '\n';
+	}
+	return 0;
+}
+
 //! `select legacy|peg`: one SELECT's binary wire at v0.10.2 and its SQL, or the parse error.
 int Select(bool legacy) {
 	string line;
@@ -424,7 +450,7 @@ int DmlNames() {
 int main(int argc, char **argv) {
 	if (argc < 2) {
 		std::cerr << "usage: records cast-names|current-query|aggregate-identity|select legacy|peg|statements|"
-		             "dml-names\n";
+		             "dml-names|json-serialize-sql\n";
 		return 2;
 	}
 	string mode = argv[1];
@@ -446,6 +472,9 @@ int main(int argc, char **argv) {
 		}
 		if (mode == "dml-names") {
 			return DmlNames();
+		}
+		if (mode == "json-serialize-sql") {
+			return JsonSerializeSql();
 		}
 	} catch (std::exception &ex) {
 		std::cerr << mode << ": " << ErrorData(ex).Message() << '\n';

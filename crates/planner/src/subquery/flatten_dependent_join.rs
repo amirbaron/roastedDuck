@@ -227,8 +227,21 @@ impl<'a> FlattenDependentJoins<'a> {
             .ok_or_else(|| Error::internal("operator missing from the correlation analysis"))
     }
 
-    /// Flattens the dependent joins in `plan` (DuckDB's `Decorrelate`).
+    /// Flattens the dependent joins in `plan` (DuckDB's `Decorrelate`). Like the other
+    /// passes over the plan here, it recurses along it and grows the stack when it runs low
+    /// ([`roastedduck_common::stack::grow`]).
     fn decorrelate(
+        &mut self,
+        plan: LogicalOperator,
+        parent_propagate_null_values: bool,
+        lateral_depth: u64,
+    ) -> Result<LogicalOperator> {
+        roastedduck_common::stack::grow(|| {
+            self.decorrelate_here(plan, parent_propagate_null_values, lateral_depth)
+        })
+    }
+
+    fn decorrelate_here(
         &mut self,
         mut plan: LogicalOperator,
         parent_propagate_null_values: bool,
@@ -458,6 +471,18 @@ impl<'a> FlattenDependentJoins<'a> {
         lateral_depth: u64,
         parent_is_dependent_join: bool,
     ) -> Result<bool> {
+        roastedduck_common::stack::grow(|| {
+            self.detect_correlated_expressions_here(op, lateral, lateral_depth, parent_is_dependent_join)
+        })
+    }
+
+    fn detect_correlated_expressions_here(
+        &mut self,
+        op: &mut LogicalOperator,
+        lateral: bool,
+        lateral_depth: u64,
+        parent_is_dependent_join: bool,
+    ) -> Result<bool> {
         let is_lateral_join = matches!(op.kind, LogicalKind::DependentJoin(_));
         let mut has_correlation =
             has_correlated_expressions(op, &self.correlated_columns, lateral, lateral_depth)?;
@@ -551,6 +576,10 @@ impl<'a> FlattenDependentJoins<'a> {
 
     /// DuckDB's `MarkSubtreeCorrelated`.
     fn mark_subtree_correlated(&mut self, op: &mut LogicalOperator, cte_index: u64) -> Result<bool> {
+        roastedduck_common::stack::grow(|| self.mark_subtree_correlated_here(op, cte_index))
+    }
+
+    fn mark_subtree_correlated_here(&mut self, op: &mut LogicalOperator, cte_index: u64) -> Result<bool> {
         let mut has_correlation = self.correlation(op)?;
         for child in &mut op.children {
             has_correlation |= self.mark_subtree_correlated(child, cte_index)?;
@@ -694,8 +723,19 @@ impl<'a> FlattenDependentJoins<'a> {
     }
 
     /// DuckDB's `PushDownDependentJoinInternal`.
-    #[allow(clippy::too_many_lines)]
     fn push_down_internal(
+        &mut self,
+        plan: LogicalOperator,
+        parent_propagate_null_values: &mut bool,
+        lateral_depth: u64,
+    ) -> Result<LogicalOperator> {
+        roastedduck_common::stack::grow(|| {
+            self.push_down_internal_here(plan, parent_propagate_null_values, lateral_depth)
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn push_down_internal_here(
         &mut self,
         mut plan: LogicalOperator,
         parent_propagate_null_values: &mut bool,

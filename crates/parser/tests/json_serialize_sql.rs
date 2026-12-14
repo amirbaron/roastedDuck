@@ -1,24 +1,24 @@
-//! `json_serialize_sql` output of DuckDB 1.5.6 for a sample of the sqllogictest corpus
-//! (`fixtures/json_serialize_sql.jsonl`: SELECTs, other statements, and one or two
-//! statements per distinct parse error): `roastedduck_parser::json::serialize_sql` must
-//! reproduce it byte for byte with the legacy parser (`legacy_serialize_sql`). The full
-//! comparison is `examples/json_check`.
+//! `json_serialize_sql` of C++ DuckDB 2.0.1 with its `legacy_parser` extension, for a sample of
+//! the sqllogictest corpus (SELECTs, other statements, and one or two statements per distinct
+//! parse error): `fixtures/json_serialize_sql_2.0.1.tsv` holds each statement (hex) and the
+//! JSON, written by `tools/cpp-records` (`json-serialize-sql`, storage compatibility v0.10.2).
+//! `roastedduck_parser::json::legacy_serialize_sql` must reproduce it byte for byte, except:
+//!
+//! - 2.0.1 errors carry the error's source range (`location`), and their extra fields
+//!   (`location`, `position`, `error_subtype`) in another order than roastedDuck's, whose
+//!   errors have no source ranges yet (M2): an error is compared without those fields when it
+//!   differs only there.
+//! - [`KNOWN_DIFFERENCES`]: statements the 2.0.1 legacy parser handles differently from
+//!   roastedDuck's 1.5.6 one, asserted exactly, so a fix shows up here.
+//!
+//! The full comparison is `examples/json_check`.
 
 #![cfg(test)]
 
 use roastedduck_ast::json::JsonSerializeOptions;
 use roastedduck_parser::json::legacy_serialize_sql;
-use roastedduck_serde::json::{JsonValue, parse_json, write_json};
 
-fn string_field(row: &JsonValue, key: &str) -> String {
-    match row.get(key) {
-        Some(JsonValue::Str(text)) => text.clone(),
-        _ => panic!("fixture row without {key}"),
-    }
-}
-
-/// The options the frozen output was produced with: DuckDB 1.5.6's default storage
-/// version, v0.10.2.
+/// The options the records were written with: storage compatibility v0.10.2.
 fn fixture_options() -> JsonSerializeOptions {
     JsonSerializeOptions {
         compatibility: roastedduck_serde::StorageCompatibility::from_version_name("v0.10.2")
@@ -27,107 +27,75 @@ fn fixture_options() -> JsonSerializeOptions {
     }
 }
 
-/// The frozen output with what 2.0 changed in code both parsers share:
-/// `ColumnList::AddColumn` names the duplicate column as a quoted identifier, and
-/// `LimitModifier` and `SampleOptions` write their 2.0 `limit_type` and `sample_rate` at
-/// every storage version (with their defaults, `ROW_COUNT` and -1).
-fn expected_in_2_0(expected: String) -> String {
-    const PREFIX: &str = "Column with name ";
-    const SUFFIX: &str = " already exists!";
-    let expected = with_2_0_properties(expected);
-    let Some(start) = expected.find(PREFIX).map(|position| position + PREFIX.len()) else {
-        return expected;
-    };
-    let Some(length) = expected[start..].find(SUFFIX) else {
-        return expected;
-    };
-    let name = &expected[start..start + length];
-    format!(
-        "{}\\\"{name}\\\"{}",
-        &expected[..start],
-        &expected[start + length..]
-    )
-}
-
-/// Statements whose 2.0 output differs from the frozen one beyond `expected_in_2_0`.
-const CHANGED_IN_2_0: &[(&str, &str)] = &[
-    (
-        // 2.0 writes a cast's target before v2.0.0 through `UnboundType::TryDefaultBind`, whose
-        // ARRAY constructor rejects the size (1.5 kept the unbound type and failed to write it)
-        "SELECT ([1,2,3]::INTEGER[3])::INTEGER[0];",
-        r#"{"error":true,"error_type":"binder","error_message":"ARRAY type size must be at least 1"}"#,
-    ),
-    (
-        // the 2.0.1 `legacy_parser` extension lowercases COPY option names
-        // (`transform_copy.cpp`), as the PEG parser does
-        "COPY test4 (a,c) FROM '{TEMP_DIR}/test4.csv' (FORMAT 'some_other_copy_function', FORMAT 'csv');",
-        r#"{"error":true,"error_type":"parser","error_message":"Unexpected duplicate option \"format\""}"#,
-    ),
-    (
-        "COPY test4 (a,c) FROM '{TEMP_DIR}/test4.csv' (FORMAT 'csv', FORMAT );",
-        r#"{"error":true,"error_type":"parser","error_message":"Unexpected duplicate option \"format\""}"#,
-    ),
+/// Statements whose JSON differs from 2.0.1's beyond the error source range (M2, the
+/// 2.0.1 `legacy_parser` extension):
+/// - 2.0.1 formats the identifier of these messages as a quoted identifier inside quotes
+///   (`Duplicate CTE name ""cte1""`);
+/// - 2.0.1 parses data-modifying CTEs, so the statement fails to serialize as not a SELECT
+///   instead of failing to parse;
+/// - 2.0.1 checks a window function's `EXCLUDE` and argument count when binding, not when
+///   parsing, so the statement serializes.
+const KNOWN_DIFFERENCES: &[&str] = &[
+    "CREATE TABLE unit2 (\n\tprice INTEGER,\n\tamount_sold INTEGER,\n\ttotal_profit INTEGER GENERATED ALWAYS AS (price * amount_sold) VIRTUAL DEFAULT 1\n);",
+    "SELECT * EXCLUDE (i) REPLACE (i+100 AS i) FROM integers",
+    "with cte1 as (select 42), cte1 as (select 42) select * FROM cte1;",
+    "with cte1 as MATERIALIZED (select 42), cte1 as MATERIALIZED (select 42) select * FROM cte1;",
+    "SELECT * REPLACE (i+100 AS i, i+200 AS i) FR",
+    "SELECT * REPLACE (i+100 AS i, i+200 AS i) FROM integers",
+    "INSERT INTO table2 WITH cte AS (INSERT INTO table1 SELECT 1, 2 RETURNING id) SELECT id FROM cte;",
+    "INSERT INTO table2 WITH cte AS (INSERT INTO table1 SELECT 1, 2 RETURNING id) SELECT id  cte;",
+    "SELECT \n\ti,\n\tlead(i ORDER BY i // 2, i) OVER w AS f,\nFROM range(10) tbl(i)\nWINDOW w AS (\n\t\tORDER BY i // 2\n\t\tROWS BETWEEN 3 PRECEDING AND 3 FOLLOWING \n\t\tEXCLUDE TIES\n\t)\nORDER BY i;",
+    "SELECT\n  TeamName,\n  Player,\n  Score,\n  NTILE(1,2,3) OVER (PARTITION BY TeamName ORDER BY Score ASC) AS NTILE\nFROM ScoreBoard s\nORDER BY TeamName, Score;",
+    "SELECT\n  TeamName,\n  Player,\n  Score,\n  NTILE(1,2,3) OVER (PARTITION BY TeamName ORDER BY Score ASC) AS NTILE\nFROM ScoreBo",
 ];
 
-fn with_2_0_properties(expected: String) -> String {
-    fn add(value: &mut JsonValue) {
-        match value {
-            JsonValue::Object(entries) => {
-                for (_, child) in entries.iter_mut() {
-                    add(child);
-                }
-                let has =
-                    |entries: &[(String, JsonValue)], key: &str| entries.iter().any(|(name, _)| name == key);
-                if entries.iter().any(|(name, value)| {
-                    name == "type" && matches!(value, JsonValue::Str(t) if t == "LIMIT_MODIFIER")
-                }) {
-                    entries.push(("limit_type".to_owned(), JsonValue::Str("ROW_COUNT".to_owned())));
-                }
-                if has(entries, "sample_size") && has(entries, "seed") && !has(entries, "sample_rate") {
-                    entries.push(("sample_rate".to_owned(), JsonValue::Real(-1.0)));
-                }
-            }
-            JsonValue::Array(items) => items.iter_mut().for_each(add),
-            _ => {}
+/// `json` without an error's source range fields.
+fn without_source_range(json: &str) -> String {
+    let mut result = json.to_owned();
+    for field in [",\"location\":\"", ",\"position\":\"", ",\"error_subtype\":\""] {
+        while let Some(start) = result.find(field) {
+            let value = start + field.len();
+            let Some(length) = result[value..].find('"') else {
+                break;
+            };
+            result.replace_range(start..=value + length, "");
         }
     }
-    if !expected.contains("\"LIMIT_MODIFIER\"") && !expected.contains("\"seed\"") {
-        return expected;
-    }
-    let mut value = parse_json(&expected).expect("fixture JSON");
-    add(&mut value);
-    write_json(&value, false)
+    result
+}
+
+fn unhex(hex: &str) -> String {
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex fixture"))
+        .collect();
+    String::from_utf8(bytes).expect("UTF-8 statement")
 }
 
 #[test]
-fn reproduces_duckdb_json_serialize_sql() {
-    let fixture = include_str!("fixtures/json_serialize_sql.jsonl");
-    let mut checked = 0;
+fn reproduces_duckdb_2_0_1_json_serialize_sql() {
+    let fixture = include_str!("fixtures/json_serialize_sql_2.0.1.tsv");
+    let (mut checked, mut source_ranges) = (0, 0);
+    let mut differing = Vec::new();
     let mut failures = Vec::new();
     for line in fixture.lines() {
-        let row = parse_json(line).expect("fixture line is JSON");
-        let sql = string_field(&row, "sql");
-        let expected = CHANGED_IN_2_0
-            .iter()
-            .find(|(changed, _)| *changed == sql)
-            .map_or_else(
-                || expected_in_2_0(string_field(&row, "json")),
-                |(_, json)| (*json).to_owned(),
-            );
+        let (sql, expected) = line.split_once('\t').expect("statement and JSON");
+        let sql = unhex(sql);
         let actual = legacy_serialize_sql(&sql, &fixture_options());
-        if actual != expected {
-            let at = actual
-                .bytes()
-                .zip(expected.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
-            failures.push(format!(
-                "{sql}\n  actual   {}\n  expected {}",
-                &actual[at.saturating_sub(80)..(at + 80).min(actual.len())],
-                &expected[at.saturating_sub(80)..(at + 80).min(expected.len())]
-            ));
-        }
         checked += 1;
+        if actual == expected {
+            continue;
+        }
+        if expected.starts_with("{\"error\":true")
+            && without_source_range(expected) == without_source_range(&actual)
+        {
+            source_ranges += 1;
+            continue;
+        }
+        differing.push(sql.clone());
+        if !KNOWN_DIFFERENCES.contains(&sql.as_str()) {
+            failures.push(format!("{sql}\n  actual   {actual}\n  expected {expected}"));
+        }
     }
     assert!(
         failures.is_empty(),
@@ -135,5 +103,11 @@ fn reproduces_duckdb_json_serialize_sql() {
         failures.len(),
         failures.join("\n")
     );
-    assert!(checked > 300);
+    let mut known: Vec<&str> = KNOWN_DIFFERENCES.to_vec();
+    known.sort_unstable();
+    differing.sort();
+    assert_eq!(differing, known, "the statements that differ from 2.0.1 changed");
+    assert_eq!(checked, 316);
+    // The errors whose source range alone differs (M2).
+    assert_eq!(source_ranges, 43);
 }

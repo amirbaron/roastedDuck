@@ -1343,8 +1343,8 @@ pub fn bind_drop(scope: &mut BindScope<'_>, drop: &mut DropInfo) -> Result<Bound
             drop.catalog = catalog;
             drop.schema = schema;
         }
-    } else if drop.catalog.is_empty() {
-        scope.context.default_catalog().clone_into(&mut drop.catalog);
+    } else {
+        bind_drop_schema(scope, drop)?;
     }
     let plan = LogicalOperator::new(LogicalKind::Drop(Box::new(drop.clone())));
     Ok(BoundStatement::new(
@@ -1352,6 +1352,63 @@ pub fn bind_drop(scope: &mut BindScope<'_>, drop: &mut DropInfo) -> Result<Bound
         vec!["Success".into()],
         vec![LogicalType::BOOLEAN],
     ))
+}
+
+/// The dotted name of `DROP SCHEMA` (`Binder::Bind(DropStatement &)`: `ResolveCatalog`, then
+/// `Catalog::DropEntry` walking the schema path). A lone qualifier is the catalog when it
+/// names an attached database rather than a schema (`BindSchemaOrCatalog`, ambiguous when it
+/// names both); of several, the first is when it names an attached database. Otherwise the
+/// path starts in the catalog the search path gives its first schema (the default catalog
+/// for an unqualified name), and the parts before the dropped schema are its parents.
+///
+/// roastedDuck has no nested schemas yet (M3), so a schema below a parent does not exist:
+/// the first schema of the path that is missing is the error, as in DuckDB, and with `IF
+/// EXISTS` nothing is dropped (`drop.schema` then holds the first parent, which the drop
+/// takes as nothing to do).
+fn bind_drop_schema(scope: &BindScope<'_>, drop: &mut DropInfo) -> Result<()> {
+    let mut path: Vec<ByteString> = [&drop.catalog, &drop.schema, &drop.name]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .cloned()
+        .collect();
+    let target = path
+        .pop()
+        .ok_or_else(|| Error::internal("DROP SCHEMA without a name"))?;
+    // `temp` and `system` are databases in DuckDB whether or not they are attached here.
+    let is_system_database = |name: &[u8]| {
+        name.eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG.as_bytes())
+            || name.eq_ignore_ascii_case(b"system")
+    };
+    let leading_is_catalog = match path.first() {
+        None => false,
+        Some(first) if is_system_database(first) => true,
+        Some(first) if path.len() == 1 => !scope.context.bind_schema_or_catalog(b"", first)?.0.is_empty(),
+        Some(first) => scope.context.catalog(first).is_some(),
+    };
+    drop.catalog = if leading_is_catalog {
+        path.remove(0)
+    } else if let Some(first) = path.first() {
+        scope.context.default_catalog_for(first)
+    } else {
+        scope.context.default_catalog()
+    };
+    drop.schema.clear();
+    drop.name = target;
+    let Some(first) = path.first() else {
+        return Ok(());
+    };
+    if drop.if_not_found != OnEntryNotFound::ReturnNull {
+        let missing = if scope.context.has_schema(&drop.catalog, first) {
+            path.get(1).unwrap_or(&drop.name)
+        } else {
+            first
+        };
+        return Err(Error::catalog(roastedduck_common::byte_format!(
+            "Schema with name {missing} does not exist!"
+        )));
+    }
+    drop.schema.clone_from(first);
+    Ok(())
 }
 
 /// Whether the logical type is fully bound.

@@ -5,6 +5,8 @@
 //! a stack of their own. The expected answers are C++ 2.0.1's.
 #![allow(clippy::unwrap_used)]
 
+use std::fmt::Write as _;
+
 use roastedduck::{Connection, Database};
 
 const SMALL_STACK: usize = 512 * 1024;
@@ -158,6 +160,24 @@ fn case(n: usize) -> String {
     format!("SELECT {}1{}", "CASE WHEN true THEN ".repeat(n), " END".repeat(n))
 }
 
+/// Statements of the legacy parser (`SET enable_legacy_parser = true`) carry the same depth
+/// measure as the PEG parser's, and its transformer grows the stack where it recurses.
+#[test]
+fn deep_statements_of_the_legacy_parser() {
+    on_small_stack(|connection| {
+        connection.query("SET enable_legacy_parser = true").unwrap();
+        assert_eq!(value(connection, &case(400)), "1");
+        let brackets = format!("SELECT {}1{}", "(".repeat(400), ")".repeat(400));
+        assert_eq!(value(connection, &brackets), "1");
+        let union = format!(
+            "SELECT count(*) FROM (SELECT 1{})",
+            " UNION ALL SELECT 1".repeat(5_000)
+        );
+        assert_eq!(value(connection, &union), "5001");
+        assert!(error(connection, &case(999)).contains(DEPTH_ERROR));
+    });
+}
+
 #[test]
 fn deep_statements_serialized_as_json() {
     on_small_stack(|connection| {
@@ -196,5 +216,209 @@ fn deep_pending_queries() {
         let pending = connection.pending_query(&query, statement, true).unwrap();
         let result = connection.execute_pending(&pending).unwrap();
         drop(result);
+    });
+}
+
+const DEFAULT_THREAD_STACK: usize = 2 * 1024 * 1024;
+
+/// Runs `test` with a fresh connection on a thread with a stack of `size` bytes.
+fn on_stack(size: usize, test: impl FnOnce(&mut Connection) + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(size)
+        .spawn(move || {
+            let database = Database::open_in_memory().unwrap();
+            let mut connection = database.connect().unwrap();
+            test(&mut connection);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// `item` written for each number of `range`, one after the other.
+fn each(range: std::ops::RangeInclusive<usize>, item: impl Fn(&mut String, usize)) -> String {
+    let mut text = String::new();
+    for i in range {
+        item(&mut text, i);
+    }
+    text
+}
+
+/// Runs the statements of `script` (one per line) and returns the first value of the last
+/// one's result, or its error.
+fn last(connection: &mut Connection, script: &str) -> String {
+    let mut statements: Vec<&str> = script.lines().filter(|line| !line.trim().is_empty()).collect();
+    let final_statement = statements.pop().unwrap();
+    for statement in statements {
+        connection.query(statement).unwrap();
+    }
+    match connection.query(final_statement) {
+        Ok(result) => result.value(0, 0).to_varchar().unwrap().clone(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// Statements whose parse is shallow but whose binding expands views, table macros and
+/// CTEs, which binding measures as it goes (the stack grows at its recursion points).
+#[test]
+fn binder_expansions() {
+    for stack in [SMALL_STACK, DEFAULT_THREAD_STACK] {
+        on_stack(stack, |connection| {
+            let views = each(1..=400, |text, i| {
+                let _ = writeln!(text, "CREATE VIEW v{i} AS SELECT a FROM v{}", i - 1);
+            });
+            let views = format!("CREATE VIEW v0 AS SELECT 1 a\n{views}SELECT * FROM v400");
+            assert_eq!(last(connection, &views), "1");
+            let macros = each(1..=400, |text, i| {
+                let _ = writeln!(text, "CREATE MACRO tm{i}() AS TABLE SELECT * FROM tm{}()", i - 1);
+            });
+            let macros = format!("CREATE MACRO tm0() AS TABLE SELECT 1 a\n{macros}SELECT * FROM tm400()");
+            assert_eq!(last(connection, &macros), "1");
+            let ctes = |n: usize| {
+                let ctes = each(1..=n, |text, i| {
+                    let _ = write!(text, ", c{i} AS (SELECT a FROM c{})", i - 1);
+                });
+                format!("WITH c0 AS (SELECT 1 a){ctes} SELECT * FROM c{n}")
+            };
+            assert_eq!(value(connection, &ctes(400)), "1");
+            assert!(error(connection, &ctes(999)).contains(DEPTH_ERROR));
+        });
+    }
+}
+
+/// Statements that parse flat into a deep plan: set operation chains, join chains,
+/// conjunctions of subqueries. The bound plan is measured before it is optimized and run.
+#[test]
+fn flat_statements_with_deep_plans() {
+    for stack in [SMALL_STACK, DEFAULT_THREAD_STACK] {
+        on_stack(stack, |connection| {
+            let intersect = format!("SELECT 1{}", " INTERSECT SELECT 1".repeat(400));
+            assert_eq!(value(connection, &intersect), "1");
+            let except = format!("SELECT 1{}", " EXCEPT SELECT 2".repeat(400));
+            assert_eq!(value(connection, &except), "1");
+            let joins = |n: usize| {
+                let joins = each(1..=n, |text, i| {
+                    let _ = write!(text, " JOIN range(1) t{i} ON true");
+                });
+                format!("SELECT count(*) FROM range(1) t0{joins}")
+            };
+            assert_eq!(value(connection, &joins(400)), "1");
+            assert!(error(connection, &joins(999)).contains(DEPTH_ERROR));
+            let using = each(1..=200, |text, i| {
+                let _ = write!(text, " JOIN (SELECT 1 a) t{i} USING (a)");
+            });
+            assert_eq!(
+                value(
+                    connection,
+                    &format!("SELECT count(*) FROM (SELECT 1 a) t0{using}")
+                ),
+                "1"
+            );
+            let exists = vec!["EXISTS (SELECT 1)"; 401].join(" AND ");
+            assert_eq!(value(connection, &format!("SELECT {exists}")), "true");
+        });
+    }
+}
+
+/// Statements whose parse tree is flat but whose parsed form nests: a join chain is one
+/// table reference per table, which storing a view, copying a prepared statement and
+/// dropping the statement recurse along; `INT[][]...` is one type per bracket pair.
+#[test]
+fn flat_parses_that_nest() {
+    on_small_stack(|connection| {
+        let joins = |n: usize| {
+            let joins = each(1..=n, |text, i| {
+                let _ = write!(text, " JOIN range(1) t{i} ON true");
+            });
+            format!("SELECT count(*) AS c FROM range(1) t0{joins}")
+        };
+        connection
+            .query(format!("CREATE VIEW vj AS {}", joins(990)))
+            .unwrap();
+        assert_eq!(value(connection, "SELECT * FROM vj"), "1");
+        assert!(error(connection, &format!("CREATE VIEW vk AS {}", joins(999))).contains(DEPTH_ERROR));
+        connection.query(format!("PREPARE p AS {}", joins(990))).unwrap();
+        assert_eq!(value(connection, "EXECUTE p"), "1");
+        let commas = each(1..=990, |text, i| {
+            let _ = write!(text, ", range(1) t{i}");
+        });
+        connection
+            .query(format!(
+                "CREATE TABLE tc AS SELECT count(*) AS c FROM range(1) t0{commas}"
+            ))
+            .unwrap();
+        assert_eq!(value(connection, "SELECT * FROM tc"), "1");
+        let lists = format!("SELECT NULL::INT{} IS NULL", "[]".repeat(800));
+        assert_eq!(value(connection, &lists), "true");
+    });
+}
+
+/// Views and macros whose stored bodies nest deeply: expanding one copies, binds and drops
+/// the body on a stack sized to its measured depth.
+#[test]
+fn deep_view_and_macro_bodies() {
+    on_small_stack(|connection| {
+        let body = "CASE WHEN true THEN ".repeat(400) + "1" + &" END".repeat(400);
+        connection
+            .query(format!("CREATE VIEW dv AS SELECT {body} AS c"))
+            .unwrap();
+        assert_eq!(value(connection, "SELECT * FROM dv"), "1");
+        connection
+            .query(format!("CREATE MACRO tb() AS TABLE SELECT {body} AS c"))
+            .unwrap();
+        assert_eq!(value(connection, "SELECT * FROM tb()"), "1");
+        let body = "CASE WHEN true THEN ".repeat(400) + "x" + &" END".repeat(400);
+        connection.query(format!("CREATE MACRO mb(x) AS {body}")).unwrap();
+        assert_eq!(value(connection, "SELECT mb(1)"), "1");
+    });
+}
+
+/// A cast's type is bound as a TYPE expression, one level of the binder's depth per nested
+/// type or constant parameter, from the depth of the expression binder (2.0.1's thresholds:
+/// 994 nested lists at the top, 981 two subqueries down).
+#[test]
+fn deeply_nested_types_reach_the_depth_limit() {
+    on_stack(8 * 1024 * 1024, |connection| {
+        let lists = |n: usize| format!("NULL::INT{}", "[]".repeat(n));
+        assert_eq!(
+            value(connection, &format!("SELECT {} IS NULL", lists(993))),
+            "true"
+        );
+        assert!(error(connection, &format!("SELECT {} IS NULL", lists(994))).contains(DEPTH_ERROR));
+        let nested = |n: usize| format!("SELECT (SELECT (SELECT {} IS NULL) IS NULL)", lists(n));
+        assert_eq!(value(connection, &nested(980)), "false");
+        assert!(error(connection, &nested(981)).contains(DEPTH_ERROR));
+        let decimals = |n: usize| format!("SELECT NULL::STRUCT(a DECIMAL(10, 2)){} IS NULL", "[]".repeat(n));
+        assert_eq!(value(connection, &decimals(991)), "true");
+        assert!(error(connection, &decimals(992)).contains(DEPTH_ERROR));
+    });
+}
+
+/// DuckDB's recursion checks for macros: a table macro that expands itself
+/// (`Binder::AddBoundTableMacro`), and the depth of nested scalar macros (`BindMacro`'s
+/// `StackCheck(*expr, 3)`), which make a chain of 249 macros fail where 2.0.1 does.
+#[test]
+fn recursive_and_nested_macros() {
+    on_small_stack(|connection| {
+        for statement in [
+            "CREATE MACRO u(x) AS TABLE SELECT 1 a",
+            "CREATE MACRO t(x) AS TABLE SELECT * FROM u(x)",
+            "CREATE OR REPLACE MACRO u(x) AS TABLE SELECT * FROM t(x)",
+        ] {
+            connection.query(statement).unwrap();
+        }
+        assert_eq!(
+            error(connection, "SELECT * FROM t(1)"),
+            "Binder Error: infinite recursion detected: attempting to recursively expand table macro \"t\""
+        );
+        connection.query("CREATE MACRO m0(x) AS x + 1").unwrap();
+        for i in 1..249 {
+            connection
+                .query(format!("CREATE MACRO m{i}(x) AS m{}(x)", i - 1))
+                .unwrap();
+        }
+        assert!(error(connection, "CREATE MACRO m249(x) AS m248(x)").contains(DEPTH_ERROR));
+        assert_eq!(value(connection, "SELECT m200(1)"), "2");
+        assert!(error(connection, "SELECT m248(1)").contains(DEPTH_ERROR));
     });
 }

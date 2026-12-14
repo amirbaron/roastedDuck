@@ -102,21 +102,21 @@ impl PegTransformer {
         Ok(info)
     }
 
-    /// `TransformDropSchema`: `SCHEMA [IF EXISTS] [catalog.]schema`.
+    /// `TransformDropSchema`: `SCHEMA [IF EXISTS] [catalog.][parent.]schema`. The whole
+    /// dotted path is kept (`a`, `a.b` in `catalog` and `name`, `a.b.c` in all three): the
+    /// binder resolves its leading part into a catalog or a parent schema
+    /// (`Binder::Bind(DropStatement &)` with `ResolveCatalog`).
     pub(super) fn transform_drop_schema(&mut self, parse_result: &ParseResult) -> Result<DropInfo> {
         let list = parse_result.list()?;
         let if_exists = list.has(1)?;
-        // The path is `schema` or `catalog.schema`; a longer path names a nested schema.
         let schema: QualifiedName = self.transform(single_entry(list.child(2)?)?)?;
-        if !schema.catalog.is_empty() {
-            return Err(super::nodes::nested_schema_error(&[
-                String::from_utf8_lossy(&schema.catalog).into_owned(),
-                String::from_utf8_lossy(&schema.schema).into_owned(),
-                String::from_utf8_lossy(&schema.name).into_owned(),
-            ]));
-        }
         let mut info = drop_info(CatalogType::SchemaEntry);
-        info.catalog = schema.schema;
+        if schema.catalog.is_empty() {
+            info.catalog = schema.schema;
+        } else {
+            info.catalog = schema.catalog;
+            info.schema = schema.schema;
+        }
         info.name = schema.name;
         info.if_not_found = on_entry_not_found(if_exists);
         Ok(info)

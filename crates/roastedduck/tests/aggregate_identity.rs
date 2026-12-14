@@ -55,8 +55,24 @@ const KNOWN_PLAN_DIFFERENCES: &[&str] = &[
 /// `reservoir_quantile` picks other rows (M4).
 const KNOWN_VALUE_DIFFERENCES: &[&str] = &["reservoir_duplicate", "reservoir_size_diff"];
 
+/// roastedDuck's own plans of the queries in [`KNOWN_PLAN_DIFFERENCES`], pinned until its
+/// plans are 2.0.1's (M6): with every plan known to differ from C++'s, a change in which
+/// aggregates roastedDuck shares would otherwise go unnoticed. A plan that changes on purpose
+/// is pinned again with `AGGREGATE_IDENTITY_PIN=1`, which rewrites this file.
+const PINNED_PLANS: &str = include_str!("data/aggregate_identity_roastedduck_plans.tsv");
+const PINNED_PLANS_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/data/aggregate_identity_roastedduck_plans.tsv"
+);
+
 #[test]
 fn aggregate_sharing_matches_frozen_cpp_plans_and_values() -> Result<()> {
+    let pin = std::env::var_os("AGGREGATE_IDENTITY_PIN").is_some();
+    let pinned: std::collections::BTreeMap<&str, &str> = PINNED_PLANS
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .collect();
+    let mut plans = Vec::new();
     let mut connection = Database::open_in_memory()?.connect()?;
     // C++ DuckDB 2.0.1's values, column names and plans with the `legacy_parser` extension
     // (records written by `tools/cpp-records`, `aggregate-identity`).
@@ -110,13 +126,24 @@ fn aggregate_sharing_matches_frozen_cpp_plans_and_values() -> Result<()> {
             .value(1, 0);
         let text = plan.as_str().unwrap().replace('\'', "''");
         let canonical = connection.query(format!("SELECT json('{text}')"))?.value(0, 0);
-        if canonical.as_str() != Some(*expected_plan) {
-            eprintln!(
-                "{name} plan\nACTUAL {}\nEXPECTED {expected_plan}",
-                canonical.as_str().unwrap()
-            );
+        let canonical = canonical.as_str().unwrap();
+        if canonical != *expected_plan {
+            eprintln!("{name} plan\nACTUAL {canonical}\nEXPECTED {expected_plan}");
             differences.push(format!("{name} plan"));
         }
+        if KNOWN_PLAN_DIFFERENCES.contains(name) {
+            plans.push(format!("{name}\t{canonical}\n"));
+            if !pin && pinned.get(name) != Some(&canonical) {
+                eprintln!(
+                    "{name} pinned plan\nACTUAL {canonical}\nPINNED {}",
+                    pinned.get(name).copied().unwrap_or("(none)")
+                );
+                differences.push(format!("{name} pinned plan"));
+            }
+        }
+    }
+    if pin {
+        std::fs::write(PINNED_PLANS_PATH, plans.concat()).unwrap();
     }
     let known: Vec<String> = KNOWN_PLAN_DIFFERENCES
         .iter()

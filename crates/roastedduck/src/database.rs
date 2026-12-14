@@ -2412,7 +2412,9 @@ impl Database {
                 names: Vec::new(),
                 column_comments: roastedduck_common::OrderedMap::default(),
                 sql: roastedduck_common::ByteString::new(),
-            };
+                depth: roastedduck_ast::StatementDepth::default(),
+            }
+            .measured();
             attached.catalog.create_entry_committed(
                 roastedduck_catalog::DEFAULT_SCHEMA,
                 attached
@@ -4196,6 +4198,28 @@ impl Connection {
         })
     }
 
+    /// Runs `rest`, the work after binding a statement into `plan` (optimizing it, planning
+    /// it physically, executing and dropping it), where the stack continues if it holds what
+    /// the plan's measure asks for ([`roastedduck_planner::PlanDepth::stack_size`]), else on a
+    /// segment of this thread's stack that does. Binding expands views, macros, CTEs and
+    /// subqueries that the parser's measure ([`Connection::on_statement_stack`]) cannot see,
+    /// and grows the stack itself where it recurses; the plan it produced is measured here.
+    /// A statement that continues on a segment runs to completion there, materialized: a
+    /// pending plan the caller executed later would recurse on the caller's stack again.
+    pub(crate) fn on_plan_stack<T>(
+        &mut self,
+        mut plan: LogicalOperator,
+        mode: RunMode,
+        rest: impl FnOnce(&mut Self, LogicalOperator, RunMode) -> Result<T>,
+    ) -> Result<T> {
+        let needed = roastedduck_planner::PlanDepth::of(&mut plan).stack_size();
+        if roastedduck_common::stack::fits(needed) {
+            return rest(self, plan, mode);
+        }
+        let mode = RunMode::Materialize(mode.memory_type());
+        roastedduck_common::stack::grow_to(needed, || rest(self, plan, mode))
+    }
+
     fn start_statement_here(&mut self, statement: SqlStatement, mode: RunMode) -> Result<StatementRun> {
         if let roastedduck_ast::SqlStatementKind::Multi(statements) = statement.kind {
             return self.run_multi_statement(statements).map(StatementRun::Done);
@@ -4666,7 +4690,9 @@ impl Connection {
             Some(plan) if properties.bound_all_parameters => plan,
             _ => return Err(Error::invalid_input("Not all parameters were bound")),
         };
-        self.start_bound_plan(plan, names, types, &properties, statement_type, mode)
+        self.on_plan_stack(plan, mode, |connection, plan, mode| {
+            connection.start_bound_plan(plan, names, types, &properties, statement_type, mode)
+        })
     }
 
     /// Starts the bound plan of a statement (`PendingPreparedStatementInternal`): the
@@ -5432,7 +5458,11 @@ impl Connection {
         }
         // `PhysicalDrop`: dropping the current schema resets the schema to `main`.
         let dropped_schema = match &plan.kind {
-            LogicalKind::Drop(info) if info.catalog_type == roastedduck_ast::CatalogType::SchemaEntry => {
+            // (A schema below a parent schema is never dropped: see `bind_drop_schema`.)
+            LogicalKind::Drop(info)
+                if info.catalog_type == roastedduck_ast::CatalogType::SchemaEntry
+                    && info.schema.is_empty() =>
+            {
                 Some((info.catalog.clone(), info.name.clone()))
             }
             _ => None,

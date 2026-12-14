@@ -565,6 +565,7 @@ impl PegTransformer {
             cross_product.is_implicit = true;
             result = build::table_ref(TableRefKind::Join(Box::new(cross_product)));
         }
+        self.record_join_chain(&result);
         Ok(result)
     }
 
@@ -888,7 +889,24 @@ impl PegTransformer {
             let transformed: TableRef = self.transform(join_or_pivot)?;
             inner = apply_join_or_pivot(inner, transformed)?;
         }
+        self.record_join_chain(&inner);
         Ok(inner)
+    }
+
+    /// Records the tables along the left side of `table_ref`, a chain the parse tree holds
+    /// flat (`StatementDepth::join_tables`).
+    fn record_join_chain(&mut self, table_ref: &TableRef) {
+        let mut tables = 1;
+        let mut current = table_ref;
+        loop {
+            current = match &current.kind {
+                TableRefKind::Join(join) => &join.left,
+                TableRefKind::Pivot(pivot) => &pivot.source,
+                _ => break,
+            };
+            tables += 1;
+        }
+        self.longest_join_chain = self.longest_join_chain.max(tables);
     }
 
     /// `TransformJoinOrPivot`.

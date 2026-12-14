@@ -695,17 +695,45 @@ impl CatalogSet {
         })
     }
 
-    /// Whether another transaction committed a drop of `name` after `start_time`.
-    pub(crate) fn dropped_since(&self, name: impl AsRef<[u8]>, start_time: u64) -> bool {
+    /// `name` as the catalog holds it once every running transaction has committed or
+    /// rolled back, without what they changed: the newest committed version
+    /// (`CatalogTransaction(MAX_TRANSACTION_ID, VisibilityBound::Through(commit_id))`, the
+    /// view `VerifyExistenceOfDependency` checks with). Commits run one at a time, so a
+    /// committing transaction sees every earlier commit.
+    pub(crate) fn lookup_committed(&self, name: impl AsRef<[u8]>) -> Lookup {
         let name = name.as_ref();
 
-        self.lock()
-            .get(&key(name))
-            .and_then(|chain| chain.first())
-            .is_some_and(|head| {
-                let timestamp = head.timestamp();
-                head.is_tombstone() && timestamp < TRANSACTION_ID_START && timestamp > start_time
-            })
+        let chains = self.lock();
+        let Some(chain) = chains.get(&key(name)) else {
+            return Lookup::NotPresent;
+        };
+        match chain
+            .iter()
+            .find(|version| version.timestamp() < TRANSACTION_ID_START)
+            .map(|version| &version.entry)
+        {
+            Some(Some(entry)) => Lookup::Found(Arc::clone(entry)),
+            Some(None) => Lookup::Deleted,
+            None => Lookup::Invisible,
+        }
+    }
+
+    /// The entry called `name` that `transaction` sees (as [`CatalogSet::get`]), and
+    /// whether `transaction` wrote that version itself.
+    pub(crate) fn get_with_origin(
+        &self,
+        transaction: &Transaction,
+        name: impl AsRef<[u8]>,
+    ) -> Option<(Arc<CatalogEntry>, bool)> {
+        let name = name.as_ref();
+
+        self.create_default(name);
+        let mut chains = self.lock();
+        let name_key = key(name);
+        self.create_default_type(&mut chains, name, &name_key);
+        let (version, _) = version_for(transaction, chains.get(&name_key)?);
+        let entry = Arc::clone(version.entry.as_ref()?);
+        Some((entry, version.timestamp() == transaction.transaction_id))
     }
 
     /// Looks up `name` as seen by `transaction`.

@@ -945,18 +945,21 @@ impl SelectBinder<'_> {
                 export_state: false,
                 is_legacy_function_call: window.is_legacy_function_call,
             };
-            let macros = macro_entry.macros.clone();
-            let name = found.entry.name().to_owned();
-            let mut macro_expr = expr.clone();
-            crate::binder::expression::bind_macro::unfold_macro_expression(
-                self.base.binder,
-                &mut function,
-                &name,
-                &macros,
-                &mut macro_expr,
-                depth,
-            )?;
-            return self.bind_expression(&mut macro_expr, depth, false);
+            // As for any macro call, on a stack that fits the body.
+            return roastedduck_common::stack::grow_to(macro_entry.depth.stack_size(), || {
+                let macros = macro_entry.macros.clone();
+                let name = found.entry.name().to_owned();
+                let mut macro_expr = expr.clone();
+                crate::binder::expression::bind_macro::unfold_macro_expression(
+                    self.base.binder,
+                    &mut function,
+                    &name,
+                    &macros,
+                    &mut macro_expr,
+                    depth,
+                )?;
+                self.bind_expression(&mut macro_expr, depth, false)
+            });
         }
         if self.inside_window {
             return Err(Error::binder("window function calls cannot be nested").with_position(location));

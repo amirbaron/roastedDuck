@@ -246,6 +246,7 @@ fn transform_top_level_statement(
         parse_tree: parse_depth,
         expressions: transformer.deepest_expression,
         set_operation_operands: transformer.widest_set_operation,
+        join_tables: transformer.longest_join_chain,
     };
     // `PREPARE` keeps the statement it prepares, which `EXECUTE` binds again.
     if let SqlStatementKind::Prepare(prepare) = &mut statement.kind {

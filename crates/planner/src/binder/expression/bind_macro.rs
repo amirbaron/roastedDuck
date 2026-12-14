@@ -426,7 +426,9 @@ pub fn unfold_macro_expression(
 }
 
 /// A call of a scalar macro (DuckDB's `ExpressionBinder::BindMacro`): unfolds the macro
-/// and binds the result.
+/// and binds the result. The unfolded body counts three more levels of the expression
+/// binder's depth (`StackCheck(*expr, 3)`), so nesting macros reaches
+/// `max_expression_depth` (a macro calling itself, directly or not, among them).
 pub fn bind_macro<B: ExpressionBinder + ?Sized>(
     binder: &mut B,
     expr: &mut ParsedExpression,
@@ -435,12 +437,14 @@ pub fn bind_macro<B: ExpressionBinder + ?Sized>(
     depth: u64,
 ) -> Result<BindResult> {
     let name = name.as_ref();
-    let ParsedExpressionKind::Function(function) = &mut expr.kind else {
-        return Err(Error::internal("expected a function call"));
-    };
-    let mut function = std::mem::replace(function, Box::new(empty_function()));
-    unfold_macro_expression(binder.binder(), &mut function, name, macros, expr, depth)?;
-    binder.bind_expression(expr, depth, false)
+    super::with_stack_check(binder, 3, |binder| {
+        let ParsedExpressionKind::Function(function) = &mut expr.kind else {
+            return Err(Error::internal("expected a function call"));
+        };
+        let mut function = std::mem::replace(function, Box::new(empty_function()));
+        unfold_macro_expression(binder.binder(), &mut function, name, macros, expr, depth)?;
+        binder.bind_expression(expr, depth, false)
+    })
 }
 
 fn empty_function() -> FunctionExpression {

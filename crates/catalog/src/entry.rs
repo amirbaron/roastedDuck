@@ -418,6 +418,18 @@ pub struct ViewEntry {
     /// The `CREATE VIEW` statement as written (`ViewCatalogEntry::sql`); empty for views
     /// created without one, whose `ToSQL` is empty.
     pub sql: roastedduck_common::ByteString,
+    /// How deeply `query` nests ([`ViewEntry::measured`]): binding a statement that reads
+    /// the view copies, binds and drops it on a stack that fits it.
+    pub depth: roastedduck_ast::StatementDepth,
+}
+
+impl ViewEntry {
+    /// The view with the depth of its query measured.
+    #[must_use]
+    pub fn measured(mut self) -> Self {
+        self.depth = roastedduck_ast::visit::query_depth(&mut self.query.node);
+        self
+    }
 }
 
 /// A user-defined type (DuckDB's `TypeCatalogEntry`): `CREATE TYPE name AS ...`.
@@ -433,6 +445,30 @@ pub struct TypeEntry {
 pub struct MacroEntry {
     /// The overloads, in definition order; never empty.
     pub macros: Vec<MacroFunction>,
+    /// How deeply the deepest body nests: expanding a call copies, walks, binds and drops
+    /// the body on a stack that fits it.
+    pub depth: roastedduck_ast::StatementDepth,
+}
+
+impl MacroEntry {
+    /// The overloads `macros`, with the depth of their bodies measured.
+    pub fn new(mut macros: Vec<MacroFunction>) -> Self {
+        let depth = macros
+            .iter_mut()
+            .map(|function| match &mut function.kind {
+                roastedduck_ast::MacroFunctionKind::Scalar(scalar) => {
+                    roastedduck_ast::visit::expression_depth(&mut scalar.expression)
+                }
+                roastedduck_ast::MacroFunctionKind::Table(table) => {
+                    roastedduck_ast::visit::query_depth(&mut table.query_node)
+                }
+            })
+            .fold(
+                roastedduck_ast::StatementDepth::default(),
+                roastedduck_ast::StatementDepth::max,
+            );
+        Self { macros, depth }
+    }
 }
 
 /// Type-specific contents of a catalog entry.

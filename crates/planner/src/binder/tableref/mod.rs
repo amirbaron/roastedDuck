@@ -31,8 +31,15 @@ use crate::expression_binder::{ExpressionBinder, InsertBinder, expression_return
 use crate::function_binder::{add_cast_to_type, max_logical_type, normalize_type};
 use crate::operator::{ColumnIndex, LogicalGet, LogicalKind, LogicalOperator};
 
-/// Binds a FROM-clause item (DuckDB's `Binder::Bind(TableRef &)`).
+/// Binds a FROM-clause item (DuckDB's `Binder::Bind(TableRef &)`). A join chain recurses
+/// here without nested queries, and a view or table macro expands to a query the parser
+/// never saw, so binding grows the stack here when it runs low
+/// ([`roastedduck_common::stack::grow`]).
 pub fn bind_table_ref(scope: &mut BindScope<'_>, table_ref: &mut TableRef) -> Result<BoundStatement> {
+    roastedduck_common::stack::grow(|| bind_table_ref_here(scope, table_ref))
+}
+
+fn bind_table_ref_here(scope: &mut BindScope<'_>, table_ref: &mut TableRef) -> Result<BoundStatement> {
     let mut external_replacement = None;
     let mut result = match &mut table_ref.kind {
         TableRefKind::Empty => Ok(BoundStatement::new(
@@ -734,7 +741,9 @@ fn bind_base_table(
                 types,
             ))
         }
-        EntryKind::View(view) => {
+        // Binding the view copies, binds and drops its query, as deep as the query nests: on
+        // a stack that fits it.
+        EntryKind::View(view) => roastedduck_common::stack::grow_to(view.depth.stack_size(), || {
             let mut view_binder = scope.binder.child_of_type(BinderType::View)?;
             view_binder.add_bound_view(&found.entry)?;
             view_binder.can_contain_nulls = true;
@@ -789,7 +798,7 @@ fn bind_base_table(
                 .with_entry_parent(&found.catalog, &found.schema),
             );
             Ok(bound)
-        }
+        }),
         _ => Err(Error::internal("Catalog entry type")),
     }
 }

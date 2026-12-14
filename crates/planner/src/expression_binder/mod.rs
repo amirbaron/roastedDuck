@@ -211,6 +211,9 @@ pub struct ExpressionBinderState {
     /// The nesting depth checked against `max_expression_depth` (DuckDB's
     /// `stack_depth`).
     pub stack_depth: u64,
+    /// The depth the binder started at (`InitializeStackCheck`), where a binder created
+    /// beside it, such as the one binding a cast's type, starts too.
+    pub initial_stack_depth: u64,
     /// Binding the child of `TRY(...)`, where aggregates are not allowed (DuckDB's
     /// `TryOperatorBinder`).
     pub inside_try: bool,

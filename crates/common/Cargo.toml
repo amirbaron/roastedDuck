@@ -7,8 +7,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-libc = "0.2"
 roastedduck-byte-format = { path = "../byte-format" }
+stacker = "0.1.25"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 

@@ -536,6 +536,47 @@ fn sequence_last_values_survive_reopening() {
     assert_eq!(currval(&mut con, "seq_cyc").unwrap(), "2");
 }
 
+/// A transaction that takes several values of a sequence logs its last state, `last_value`
+/// included (`PushSequenceUsage`): replaying the WAL gives the session's `currval`, in one
+/// statement, over statements of a transaction and across a cycle.
+#[test]
+fn the_last_value_of_a_sequence_used_twice_survives_wal_replay() {
+    let path = temp_path("sequence_twice");
+    let currval = |con: &mut Connection| {
+        rows(
+            con,
+            "SELECT currval('c'), currval('q'), currval('r'), \
+             (SELECT string_agg(last_value::VARCHAR, ',' ORDER BY sequence_name) FROM duckdb_sequences())",
+        )
+    };
+    let expected = [["1", "8", "5", "1,8,5"]];
+    {
+        let (_database, mut con) = open_without_checkpoint(&path);
+        con.query("CREATE SEQUENCE q START 3; CREATE SEQUENCE r START 3; CREATE SEQUENCE c START 1 MAXVALUE 3 CYCLE")
+            .unwrap();
+        con.query("CHECKPOINT").unwrap();
+        con.query("SELECT nextval('q'), nextval('q')").unwrap();
+        con.query("BEGIN").unwrap();
+        for _ in 0..3 {
+            con.query("SELECT nextval('r')").unwrap();
+        }
+        con.query("COMMIT").unwrap();
+        con.query("SELECT nextval('c') FROM range(4)").unwrap();
+        con.query(
+            "BEGIN; SELECT nextval('q'); SELECT nextval('q'), nextval('q'); SELECT nextval('q'); COMMIT",
+        )
+        .unwrap();
+        assert_eq!(currval(&mut con), expected);
+    }
+    let (database, mut con) = open_without_checkpoint(&path);
+    assert_eq!(currval(&mut con), expected, "replayed from the WAL");
+    con.query("CHECKPOINT").unwrap();
+    drop(con);
+    drop(database);
+    let (_database, mut con) = open(&path);
+    assert_eq!(currval(&mut con), expected, "checkpointed after the replay");
+}
+
 /// String statistics keep exact or truncated 12-byte bounds and INTERVAL columns have
 /// statistics (v2.0.0), or 8-byte bounds and none (v1.5.0): either way, filters pruned by
 /// them and min/max answered from them give the values' answers after reopening.
@@ -660,4 +701,124 @@ fn dependencies_and_foreign_keys_survive_reopening() {
             "{message}"
         );
     }
+}
+
+/// An entry whose dependency another transaction drops (or drops and creates again)
+/// before it commits fails to commit, as DuckDB's `VerifyExistence` makes it, instead of
+/// committing an index without its table, which no engine could load again.
+#[test]
+fn entries_whose_dependencies_were_dropped_concurrently_do_not_commit() {
+    let path = temp_path("dependency_race");
+    let (database, mut con) = open(&path);
+    con.query("CREATE TABLE tbl (i INTEGER)").unwrap();
+    con.query("CREATE TABLE keep AS SELECT range AS k FROM range(1000)")
+        .unwrap();
+    let mut other = database.connect().unwrap();
+    let commit_error = |con1: &mut Connection, con2: &mut Connection, create: &str, drop: &str| {
+        con1.query("BEGIN").unwrap();
+        con1.query(create).unwrap();
+        con2.query(drop).unwrap();
+        con1.query("COMMIT").map(|_| ()).unwrap_err().to_string()
+    };
+    let deleted = |name: &str| {
+        format!(
+            "TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject \"{name}\" has been deleted"
+        )
+    };
+    assert_eq!(
+        commit_error(
+            &mut con,
+            &mut other,
+            "CREATE INDEX idx1 ON tbl (i)",
+            "DROP TABLE tbl"
+        ),
+        deleted("idx1")
+    );
+    con.query("CREATE TABLE tbl (i INTEGER)").unwrap();
+    assert_eq!(
+        commit_error(
+            &mut con,
+            &mut other,
+            "CREATE INDEX idx1 ON tbl (i)",
+            "DROP TABLE tbl; CREATE TABLE tbl (i INTEGER)"
+        ),
+        "TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject \"tbl\" was dropped and re-created by another transaction"
+    );
+    // Types, sequences and macros of columns, defaults, CHECKs and generated columns.
+    for (setup, create, drop, dependent) in [
+        (
+            "CREATE TYPE mood AS ENUM ('a')",
+            "CREATE TABLE t (m mood[])",
+            "DROP TYPE mood",
+            "t",
+        ),
+        (
+            "CREATE SEQUENCE sq",
+            "CREATE TABLE t (i INTEGER DEFAULT nextval('sq'))",
+            "DROP SEQUENCE sq",
+            "t",
+        ),
+        (
+            "CREATE MACRO m(x) AS x + 1",
+            "CREATE TABLE t (i INTEGER CHECK (m(i) > 0))",
+            "DROP MACRO m",
+            "t",
+        ),
+        (
+            "CREATE MACRO m(x) AS x + 1",
+            "CREATE TABLE t (i INTEGER, j INTEGER AS (m(i)))",
+            "DROP MACRO m",
+            "t",
+        ),
+        (
+            "CREATE MACRO m(x) AS x + 1",
+            "CREATE INDEX idx2 ON tbl (m(i))",
+            "DROP MACRO m",
+            "idx2",
+        ),
+        (
+            "CREATE TYPE mood AS ENUM ('a')",
+            "CREATE TYPE st AS STRUCT(a mood)",
+            "DROP TYPE mood",
+            "st",
+        ),
+        (
+            "CREATE SCHEMA s",
+            "CREATE TABLE s.t (i INTEGER)",
+            "DROP SCHEMA s",
+            "t",
+        ),
+        (
+            "CREATE SEQUENCE sq",
+            "ALTER TABLE tbl ADD COLUMN j INTEGER DEFAULT nextval('sq')",
+            "DROP SEQUENCE sq",
+            "tbl",
+        ),
+    ] {
+        con.query(setup).unwrap();
+        assert_eq!(
+            commit_error(&mut con, &mut other, create, drop),
+            deleted(dependent),
+            "{create}"
+        );
+    }
+    // An entry the transaction made itself is no other transaction's to drop.
+    con.query("BEGIN").unwrap();
+    con.query("CREATE TABLE own (i INTEGER); CREATE INDEX own_i ON own (i)")
+        .unwrap();
+    con.query("CREATE SEQUENCE own_s; ALTER SEQUENCE own_s OWNED BY own")
+        .unwrap();
+    con.query("COMMIT").unwrap();
+    con.query("CHECKPOINT").unwrap();
+    drop(other);
+    drop(con);
+    drop(database);
+    let (_database, mut con) = open(&path);
+    assert_eq!(
+        rows(
+            &mut con,
+            "SELECT (SELECT count(*) FROM keep), (SELECT string_agg(index_name, ',' ORDER BY index_name) FROM duckdb_indexes())"
+        ),
+        [["1000", "own_i"]]
+    );
 }

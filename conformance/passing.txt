@@ -1129,6 +1129,7 @@ test/sql/catalog/function/test_macro_relpersistence_conflict.test
 test/sql/catalog/function/test_macro_with_unknown_types.test
 test/sql/catalog/function/test_recursive_macro.test
 test/sql/catalog/function/test_recursive_macro_no_dependency.test
+test/sql/catalog/function/test_recursive_table_macro.test
 test/sql/catalog/function/test_sequence_macro.test
 test/sql/catalog/function/test_subquery_macro.test
 test/sql/catalog/function/test_table_macro.test

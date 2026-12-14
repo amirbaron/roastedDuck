@@ -114,6 +114,8 @@ pub(crate) struct PegTransformer {
     pub deepest_expression: u64,
     /// The most operands of one set operation (`StatementDepth::set_operation_operands`).
     pub widest_set_operation: usize,
+    /// The most tables of one join chain (`StatementDepth::join_tables`).
+    pub longest_join_chain: usize,
     /// The length of the source each expression location (by offset) was taken from:
     /// 2.0's `query_location_length`, which roastedDuck's 1.5-shaped expressions do not
     /// carry, for the `location` of positioned errors.
@@ -250,6 +252,7 @@ impl PegTransformer {
             expression_depth: 0,
             deepest_expression: 0,
             widest_set_operation: 0,
+            longest_join_chain: 0,
             location_lengths: std::collections::HashMap::new(),
         }
     }

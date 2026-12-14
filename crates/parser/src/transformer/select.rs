@@ -151,6 +151,7 @@ impl<'a> Transformer<'a> {
                 i += 1;
             }
         }
+        self.record_set_operation(children.len());
         Ok(children)
     }
 

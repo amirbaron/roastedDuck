@@ -136,13 +136,14 @@ impl UndoBuffer {
 
     /// Records the state of the sequence identified by `key` after the transaction took
     /// a value from it (`PushSequenceUsage`): one entry per sequence, holding the last
-    /// state.
+    /// state, which the WAL logs (`last_value` included, from v2.0.0).
     pub fn push_sequence_value(&mut self, key: usize, value: SequenceValue) {
         if let Some(&index) = self.sequences.get(&key)
             && let Some(UndoEntry::Sequence(existing)) = self.entries.get_mut(index)
         {
             existing.usage_count = value.usage_count;
             existing.counter = value.counter;
+            existing.last_value = value.last_value;
             return;
         }
         self.sequences.insert(key, self.entries.len());

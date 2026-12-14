@@ -755,15 +755,74 @@ impl Catalog {
     ) -> Result<bool> {
         let schema = schema.as_ref();
 
+        let name = entry.name().to_owned();
+        let dependencies: Vec<roastedduck_ast::CatalogEntryInfo> = entry
+            .dependencies
+            .iter()
+            .map(|dependency| dependency.entry.clone())
+            .collect();
         let created = self.create_entry_in_schema(transaction, schema, entry, on_conflict)?;
         if created {
-            // The entry depends on its schema, which must still exist when it commits.
-            transaction.push_catalog_undo(Box::new(crate::transaction::CommitCheck::SubjectExists {
+            // `AddEntryInternal` adds the schema to the entry's dependencies, which the
+            // dependency manager records (`CreateDependencies`).
+            let schema = roastedduck_ast::CatalogEntryInfo {
+                catalog_type: roastedduck_ast::CatalogType::SchemaEntry,
+                schema: ByteString::new(),
                 name: schema.into(),
-                set: Arc::clone(&self.schemas),
-            }));
+                nested_schema_path: Vec::new(),
+            };
+            self.verify_dependencies_on_commit(
+                transaction,
+                &name,
+                std::iter::once(&schema).chain(&dependencies),
+            );
         }
         Ok(created)
+    }
+
+    /// `DependencyManager::CreateDependencies` as far as commits are concerned: every entry
+    /// of `dependencies`, which entry `dependent` depends on, must still exist when
+    /// `transaction` commits, and be the object `transaction` sees now
+    /// (`CreateDependency` records its object id); otherwise the commit fails
+    /// (`VerifyExistence`). An entry `transaction` wrote itself commits before the
+    /// dependency is checked and needs no check: no other transaction can drop it first.
+    pub fn verify_dependencies_on_commit<'a>(
+        &self,
+        transaction: &Transaction,
+        dependent: impl AsRef<[u8]>,
+        dependencies: impl IntoIterator<Item = &'a roastedduck_ast::CatalogEntryInfo>,
+    ) {
+        let dependent = dependent.as_ref();
+
+        for subject in dependencies {
+            let set = if subject.catalog_type == roastedduck_ast::CatalogType::SchemaEntry {
+                Arc::clone(&self.schemas)
+            } else {
+                let Some(ty) = CatalogType::from_ast(subject.catalog_type) else {
+                    continue;
+                };
+                let Some(schema) = self.schema(transaction, &subject.schema) else {
+                    continue;
+                };
+                let Some(contents) = schema.as_schema() else {
+                    continue;
+                };
+                Arc::clone(Self::set_for(contents, ty))
+            };
+            let Some((entry, written_by_transaction)) = set.get_with_origin(transaction, &subject.name)
+            else {
+                continue;
+            };
+            if written_by_transaction {
+                continue;
+            }
+            transaction.push_catalog_undo(Box::new(crate::transaction::CommitCheck::DependencyExists {
+                dependent: dependent.into(),
+                subject: subject.name.clone(),
+                set,
+                oid: Some(entry.oid),
+            }));
+        }
     }
 
     fn create_entry_in_schema(
@@ -1292,16 +1351,24 @@ impl Catalog {
             StorageHook::None,
             info,
         )?;
-        // `VerifyExistence`: the owner must still exist when this commits.
+        // `VerifyExistence` of an ownership: the owner must still exist when this commits,
+        // whatever its object id (an owner this transaction wrote commits first).
         let owner_set = if owner.catalog_type() == CatalogType::Table {
             &contents.tables
         } else {
             &contents.sequences
         };
-        transaction.push_catalog_undo(Box::new(crate::transaction::CommitCheck::SubjectExists {
-            name: owner.name().to_owned(),
-            set: Arc::clone(owner_set),
-        }));
+        if owner_set
+            .get_with_origin(transaction, owner.name())
+            .is_some_and(|(_, written_by_transaction)| !written_by_transaction)
+        {
+            transaction.push_catalog_undo(Box::new(crate::transaction::CommitCheck::DependencyExists {
+                dependent: owner.name().to_owned(),
+                subject: owner.name().to_owned(),
+                set: Arc::clone(owner_set),
+                oid: None,
+            }));
+        }
         Ok(())
     }
 
@@ -1536,12 +1603,20 @@ impl Catalog {
             .flat_map(|set| set.scan(transaction))
             .filter(|entry| !entry.internal)
             .collect();
-        if !dependents.is_empty() && !cascade {
+        // Every entry depends on its schema (`AddEntryInternal`), but an index's dependency
+        // carries the default flags, which `CreateDependencies` turns into none for indexes:
+        // it blocks nothing, and an index goes with its table (`CheckDropDependencies` lists
+        // only the dependents `CascadeDrop` refuses).
+        let blocking: Vec<&Arc<CatalogEntry>> = dependents
+            .iter()
+            .filter(|entry| entry.catalog_type() != CatalogType::Index)
+            .collect();
+        if !blocking.is_empty() && !cascade {
             let mut message = roastedduck_common::byte_format!(
                 "Cannot drop entry \"{}\" because there are entries that depend on it.\n",
                 schema.name()
             );
-            for entry in dependents.iter().rev() {
+            for entry in blocking.into_iter().rev() {
                 let _ = roastedduck_common::byte_write!(
                     message,
                     "{} \"{}\" depends on schema \"{}\".\n",
@@ -1752,7 +1827,7 @@ mod tests {
         catalog.register_default_entry(
             "pg_catalog",
             "lazy_macro",
-            EntryKind::Macro(crate::MacroEntry { macros: vec![] }),
+            EntryKind::Macro(crate::MacroEntry::new(vec![])),
         );
         assert!(catalog.schemas.get_committed_existing("pg_catalog").is_none());
         let marker = catalog.new_entry("marker", EntryKind::Schema(SchemaEntry::default()));
@@ -1785,7 +1860,7 @@ mod tests {
         catalog.register_default_entry(
             "main",
             "lazy_macro",
-            EntryKind::Macro(crate::MacroEntry { macros: vec![] }),
+            EntryKind::Macro(crate::MacroEntry::new(vec![])),
         );
         let entries = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..8)
@@ -1817,17 +1892,14 @@ mod tests {
         catalog.register_default_entry(
             "main",
             "lazy_macro",
-            EntryKind::Macro(crate::MacroEntry { macros: vec![] }),
+            EntryKind::Macro(crate::MacroEntry::new(vec![])),
         );
         let manager = TransactionManager::default();
         let transaction = manager.begin();
         let schema = catalog.schema(&transaction, "main").unwrap();
         let functions = &schema.as_schema().unwrap().functions;
         assert!(functions.get_committed_existing("lazy_macro").is_none());
-        let attempted = catalog.new_entry(
-            "lazy_macro",
-            EntryKind::Macro(crate::MacroEntry { macros: vec![] }),
-        );
+        let attempted = catalog.new_entry("lazy_macro", EntryKind::Macro(crate::MacroEntry::new(vec![])));
         assert!(!functions.create(&transaction, attempted).unwrap());
         let generated = functions.get(&transaction, "lazy_macro").unwrap();
         assert!(generated.internal);
@@ -1845,10 +1917,7 @@ mod tests {
         let schema = catalog.schema(&Transaction::system(), "main").unwrap();
         let functions = &schema.as_schema().unwrap().functions;
         let transaction = manager.begin();
-        let mut entry = catalog.new_entry(
-            "user_macro",
-            EntryKind::Macro(crate::MacroEntry { macros: vec![] }),
-        );
+        let mut entry = catalog.new_entry("user_macro", EntryKind::Macro(crate::MacroEntry::new(vec![])));
         entry.temporary = true;
         let original_oid = entry.oid;
         assert!(functions.create(&transaction, entry).unwrap());
@@ -1883,14 +1952,14 @@ mod tests {
         let schema = catalog.schema(&Transaction::system(), "main").unwrap();
         let set = &schema.as_schema().unwrap().functions;
         let create = manager.begin();
-        let mut entry = catalog.new_entry("old", EntryKind::Macro(crate::MacroEntry { macros: vec![] }));
+        let mut entry = catalog.new_entry("old", EntryKind::Macro(crate::MacroEntry::new(vec![])));
         entry.temporary = true;
         let oid = entry.oid;
         assert!(set.create(&create, entry).unwrap());
         manager.commit(&create).unwrap();
         let reader = manager.begin();
         let rename = manager.begin();
-        let renamed = catalog.new_entry("new", EntryKind::Macro(crate::MacroEntry { macros: vec![] }));
+        let renamed = catalog.new_entry("new", EntryKind::Macro(crate::MacroEntry::new(vec![])));
         let allocated_before = renamed.oid;
         assert!(
             set.rename(&rename, "old", renamed, StorageHook::None, None)
@@ -1912,7 +1981,7 @@ mod tests {
         assert!(set.get(&Transaction::system(), "new").is_none());
         manager.rollback(&reader);
         let rename = manager.begin();
-        let renamed = catalog.new_entry("new", EntryKind::Macro(crate::MacroEntry { macros: vec![] }));
+        let renamed = catalog.new_entry("new", EntryKind::Macro(crate::MacroEntry::new(vec![])));
         assert!(
             set.rename(&rename, "old", renamed, StorageHook::None, None)
                 .unwrap()

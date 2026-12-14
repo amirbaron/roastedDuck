@@ -1023,9 +1023,6 @@ pub struct TableDataPointer {
     /// their first row (relative to the collection's base row id), its row count and its
     /// next row id.
     pub vacuumed: Option<VacuumedLayout>,
-    /// The row ids the vacuum moved in the table's indexes, already applied (the `Remap`
-    /// index strategy); moved back if the checkpoint fails.
-    pub index_remaps: Vec<IndexRemap>,
     /// The table's indexes built over the vacuumed row groups, in the order of its index
     /// list, when the vacuum moved row ids (`vacuum_rebuild_indexes`).
     pub rebuilt_indexes: Option<Vec<crate::index::BoundIndex>>,
@@ -1428,8 +1425,6 @@ struct CheckpointedRowGroups<W> {
     next_row_id: u64,
     /// Whether the indexes must be built anew (row ids moved under `vacuum_rebuild_indexes`).
     rebuild_indexes: bool,
-    /// The row ids the merges moved in the table's indexes (already applied).
-    remaps: Vec<IndexRemap>,
 }
 
 /// `RowGroupCollection::Checkpoint` up to installing the result: drops the row groups
@@ -1440,44 +1435,19 @@ struct CheckpointedRowGroups<W> {
 /// the checkpoint moved row ids. From storage version v2.0.0 on, a row group keeps its row
 /// ids and a merged one starts at the first row id of the row groups it replaces, so row
 /// ids have gaps where rows were removed; older storage versions number the row ids
-/// densely. On error, moved index row ids are moved back.
+/// densely.
+///
+/// The `Remap` index strategy moves the row ids of the merged rows in the indexes as each
+/// merge runs, and nothing moves them back: if the checkpoint fails afterwards, the
+/// database is invalidated (`checkpoint_failed`, as `StorageManager::CreateCheckpoint`
+/// does), so no statement uses those indexes again; the file still holds the last
+/// checkpoint and the WAL, which reattaching reads.
 fn checkpoint_row_groups<W>(
     table: &DataTable,
     settings: TableWriteSettings,
     write_kept: bool,
     row_group_limit: Option<usize>,
     mut write: impl FnMut(&Arc<RowGroup>, u64, bool) -> Result<W>,
-) -> Result<CheckpointedRowGroups<W>> {
-    let mut remaps = Vec::new();
-    let result = checkpoint_row_groups_inner(table, settings, write_kept, row_group_limit, &mut remaps, &mut write);
-    match result {
-        Ok(mut result) => {
-            result.remaps = remaps;
-            Ok(result)
-        }
-        Err(error) => {
-            undo_index_remaps(table, &remaps);
-            Err(error)
-        }
-    }
-}
-
-/// Moves the row ids `remaps` moved in the indexes of `table` back, newest first.
-pub fn undo_index_remaps(table: &DataTable, remaps: &[IndexRemap]) {
-    for remap in remaps.iter().rev() {
-        // The rows are moved back as they were moved; this cannot fail where moving them
-        // did not.
-        let _ = table.remap_index_row_ids(remap, true);
-    }
-}
-
-fn checkpoint_row_groups_inner<W>(
-    table: &DataTable,
-    settings: TableWriteSettings,
-    write_kept: bool,
-    row_group_limit: Option<usize>,
-    remaps: &mut Vec<IndexRemap>,
-    write: &mut impl FnMut(&Arc<RowGroup>, u64, bool) -> Result<W>,
 ) -> Result<CheckpointedRowGroups<W>> {
     let collection = table.row_groups();
     // `BindIndexesForCheckpoint`: indexes holding replayed changes are bound first.
@@ -1526,8 +1496,7 @@ fn checkpoint_row_groups_inner<W>(
                     merge_rows,
                 )?;
                 if let Some(remap) = remap {
-                    table.remap_index_row_ids(&remap, false)?;
-                    remaps.push(remap);
+                    table.remap_index_row_ids(&remap)?;
                 }
                 for (offset, target) in targets.into_iter().enumerate() {
                     segments[segment_idx + offset] = Some(target);
@@ -1593,7 +1562,6 @@ fn checkpoint_row_groups_inner<W>(
         total_rows: new_total_rows,
         next_row_id: new_next_row_id,
         rebuild_indexes,
-        remaps: Vec::new(),
     })
 }
 
@@ -1636,8 +1604,7 @@ pub fn write_table_data(
             write_row_group_data(&context, row_group, row_start, blocks, row_ids_changed)
         },
     )?;
-    let index_remaps = checkpointed.remaps;
-    let result = finalize_table(
+    finalize_table(
         table,
         &context,
         metadata,
@@ -1653,17 +1620,7 @@ pub fn write_table_data(
             checkpointed.rebuild_indexes,
         ),
         row_group_count,
-    );
-    match result {
-        Ok(mut data) => {
-            data.index_remaps = index_remaps;
-            Ok(data)
-        }
-        Err(error) => {
-            undo_index_remaps(table, &index_remaps);
-            Err(error)
-        }
-    }
+    )
 }
 
 /// The part of [`write_table_data`] after the row groups were vacuumed and their data
@@ -1726,7 +1683,6 @@ fn finalize_table(
             metadata_pointer: None,
             statistics: None,
             vacuumed: None,
-            index_remaps: Vec::new(),
             rebuilt_indexes: None,
             row_group_count,
         });
@@ -1896,7 +1852,6 @@ fn finalize_table(
         }),
         statistics: Some(table_stats),
         vacuumed: (settings.full_checkpoint && dropped_any).then_some((layout, new_total_rows, new_next_row_id)),
-        index_remaps: Vec::new(),
         rebuilt_indexes,
         row_group_count,
     })
@@ -1921,7 +1876,7 @@ pub fn checkpoint_in_memory_table(
     let table_name =
         roastedduck_common::byte_format!("{}.{}", table.info().schema_name(), table.info().table_name());
     let mut blocks = BlockWriter::in_memory(Arc::clone(io), config);
-    let mut checkpointed =
+    let checkpointed =
         checkpoint_row_groups(table, settings, !vacuum_only, None, |row_group, row_start, _| {
             let count = row_group.count();
             (0..row_group.column_count())
@@ -1942,13 +1897,7 @@ pub fn checkpoint_in_memory_table(
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
-    let remaps = std::mem::take(&mut checkpointed.remaps);
-    let result = install_in_memory_checkpoint(table, blocks, checkpointed);
-    if result.is_err() {
-        // The table keeps its row groups, so the indexes keep their row ids.
-        undo_index_remaps(table, &remaps);
-    }
-    result
+    install_in_memory_checkpoint(table, blocks, checkpointed)
 }
 
 /// Makes `table` consist of the row groups an in-memory checkpoint vacuumed and
