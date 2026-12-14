@@ -25,6 +25,17 @@ pub enum UnicodeInvalidReason {
 
 /// Classifies `bytes` (`Utf8Proc::Analyze`).
 pub fn analyze(bytes: &[u8]) -> UnicodeType {
+    match analyze_with_position(bytes) {
+        Ok(kind) => kind,
+        Err((reason, _)) => UnicodeType::Invalid(reason),
+    }
+}
+
+/// `Utf8Proc::Analyze` with its `invalid_pos`: for invalid input, the reason and the offset
+/// it reports, the byte that breaks a sequence (a bad start byte, a continuation byte not of
+/// the form `10xxxxxx`) or the start of a sequence that is truncated or encodes no valid
+/// code point.
+pub fn analyze_with_position(bytes: &[u8]) -> Result<UnicodeType, (UnicodeInvalidReason, usize)> {
     let mut kind = UnicodeType::Ascii;
     let mut i = 0;
     while i < bytes.len() {
@@ -40,36 +51,36 @@ pub fn analyze(bytes: &[u8]) -> UnicodeType {
         } else if c & 0xF8 == 0xF0 {
             (3, 0x1F_0000, c & 0x07)
         } else {
-            return UnicodeType::Invalid(UnicodeInvalidReason::ByteMismatch);
+            return Err((UnicodeInvalidReason::ByteMismatch, i));
         };
-        match extra_byte_loop(&bytes[i..], extra_bytes, mask, u32::from(first)) {
-            Ok(()) => kind = UnicodeType::Utf8,
-            Err(reason) => return UnicodeType::Invalid(reason),
-        }
+        extra_byte_loop(&bytes[i..], extra_bytes, mask, u32::from(first))
+            .map_err(|(reason, offset)| (reason, i + offset))?;
+        kind = UnicodeType::Utf8;
         i += extra_bytes + 1;
     }
-    kind
+    Ok(kind)
 }
 
 /// Validates the sequence starting at `sequence[0]` with `extra_bytes` continuation bytes
-/// (`UTF8ExtraByteLoop`); `mask` selects the bits an overlong encoding leaves zero.
+/// (`UTF8ExtraByteLoop`); `mask` selects the bits an overlong encoding leaves zero. An error
+/// carries the offset in `sequence` DuckDB reports.
 fn extra_byte_loop(
     sequence: &[u8],
     extra_bytes: usize,
     mask: u32,
     mut code_point: u32,
-) -> Result<(), UnicodeInvalidReason> {
+) -> Result<(), (UnicodeInvalidReason, usize)> {
     let Some(continuation) = sequence.get(1..=extra_bytes) else {
-        return Err(UnicodeInvalidReason::ByteMismatch);
+        return Err((UnicodeInvalidReason::ByteMismatch, 0));
     };
-    for &c in continuation {
+    for (index, &c) in continuation.iter().enumerate() {
         if c & 0xC0 != 0x80 {
-            return Err(UnicodeInvalidReason::ByteMismatch);
+            return Err((UnicodeInvalidReason::ByteMismatch, index + 1));
         }
         code_point = (code_point << 6) | u32::from(c & 0x3F);
     }
     if code_point & mask == 0 || code_point > 0x10_FFFF || code_point & 0x1FF_F800 == 0xD800 {
-        return Err(UnicodeInvalidReason::InvalidUnicode);
+        return Err((UnicodeInvalidReason::InvalidUnicode, 0));
     }
     Ok(())
 }

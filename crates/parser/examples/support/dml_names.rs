@@ -1,5 +1,5 @@
-//! Frozen C++ INSERT rendering, JOIN USING and COPY-name codecs (1.5.6 renderings; 2.0
-//! quotes empty names, which are only round-tripped).
+//! Frozen C++ INSERT rendering, JOIN USING and COPY-name codecs (DuckDB 2.0.1, written by
+//! `tools/cpp-records`).
 use roastedduck_ast::{ParseInfo, SelectStatement, SqlStatementKind};
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
@@ -30,7 +30,7 @@ fn check<T: Deserialize + Serialize>(
     let value: T = (&mut reader as &mut dyn Deserializer).read_property(100, "payload")?;
     reader.end()?;
     let mut writer = BinarySerializer::new(SerializationOptions {
-        // the frozen wires are DuckDB 1.5.6's, which DuckDB 2.0.1 writes at v1.5.0
+        // the records are written at v1.5.0
         compatibility: roastedduck_serde::StorageCompatibility::from_version_name("v1.5.0")?,
         ..SerializationOptions::default()
     });
@@ -39,18 +39,13 @@ fn check<T: Deserialize + Serialize>(
     writer.end();
     assert_eq!(writer.bytes(), wire, "native statement-name wire");
     let rendered = render(&value)?;
-    if !expected.is_empty() {
-        assert_eq!(rendered.as_bytes(), expected, "native statement names/SQL");
-    }
+    assert_eq!(rendered.as_bytes(), expected, "native statement names/SQL");
     Ok(())
 }
 pub fn compare(line: &str) -> Result<()> {
     let fields: Vec<_> = line.split('\t').collect();
     let name = ByteString::from(decode(fields[1])?);
-    // 2.0 prints empty names as `""` (`KeywordHelper::RequiresQuotesForPrinting`); the
-    // frozen renderings are 1.5.6's, so they are only compared for names that print alike
-    let renders_alike = !name.is_empty();
-    let expected = if renders_alike { decode(fields[3])? } else { Vec::new() };
+    let expected = decode(fields[3])?;
     match fields[0] {
         "insert" => {
             let mut statements =
@@ -78,7 +73,7 @@ pub fn compare(line: &str) -> Result<()> {
                 .ok_or_else(|| Error::internal("missing UPDATE SET"))?
                 .columns = vec![name];
             let sql = insert.to_sql_bytes();
-            if renders_alike && sql.as_bytes() != expected {
+            if sql.as_bytes() != expected {
                 let hex: String = sql
                     .as_bytes()
                     .iter()

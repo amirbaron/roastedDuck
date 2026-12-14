@@ -215,14 +215,15 @@ pub fn parse_bytes_with_options(query: &[u8], options: &ParserOptions) -> Result
 /// and replaces Unicode spaces outside quotes and comments with spaces of the same width.
 pub fn normalize_sql_string(query: &[u8]) -> Result<std::borrow::Cow<'_, str>> {
     let text = std::str::from_utf8(query).map_err(|error| {
-        // `Utf8Proc::Analyze`'s reason
-        let reason = match roastedduck_common::utf8::analyze(query) {
-            roastedduck_common::utf8::UnicodeType::Invalid(
-                roastedduck_common::utf8::UnicodeInvalidReason::InvalidUnicode,
-            ) => "invalid unicode",
-            _ => "byte sequence mismatch",
+        // `Utf8Proc::Analyze`'s reason and position
+        let (reason, position) = match roastedduck_common::utf8::analyze_with_position(query) {
+            Err((roastedduck_common::utf8::UnicodeInvalidReason::InvalidUnicode, position)) => {
+                ("invalid unicode", position)
+            }
+            Err((_, position)) => ("byte sequence mismatch", position),
+            Ok(_) => ("byte sequence mismatch", error.valid_up_to()),
         };
-        peg::syntax_error(format!("Invalid UTF-8 in query ({reason})"), error.valid_up_to(), None)
+        peg::syntax_error(format!("Invalid UTF-8 in query ({reason})"), position, None)
     })?;
     if text.is_ascii() {
         return Ok(std::borrow::Cow::Borrowed(text));
