@@ -245,6 +245,9 @@ fn deep_statements_of_the_legacy_parser() {
             " UNION ALL SELECT 1".repeat(5_000)
         );
         assert_eq!(value(connection, &union), "5001");
+        // Array bounds nest the type in a loop of the transformer; the measure counts them.
+        let lists = format!("SELECT NULL::INT{} IS NULL", "[]".repeat(900));
+        assert_eq!(value(connection, &lists), "true");
         assert!(error(connection, &case(999)).contains(DEPTH_ERROR));
     });
 }

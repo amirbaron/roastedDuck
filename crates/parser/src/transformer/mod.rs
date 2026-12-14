@@ -246,8 +246,11 @@ impl<'a> Transformer<'a> {
     // ------------------------------------------------------------------------------
 
     /// `StackCheck(extra)` without keeping the depth: fails when the depth would reach
-    /// `max_expression_depth`.
-    pub(crate) fn check_depth(&self, extra: u64) -> Result<()> {
+    /// `max_expression_depth`. A chain the transformer builds in a loop (array bounds,
+    /// subscripts, a `FROM` list) nests `extra` levels below the current one, which the
+    /// statement's depth counts.
+    pub(crate) fn check_depth(&mut self, extra: u64) -> Result<()> {
+        self.deepest = self.deepest.max(self.depth + extra);
         if self.depth + extra >= self.options.max_expression_depth {
             return Err(Error::parser(roastedduck_common::byte_format!(
                 "Max expression depth limit of {} exceeded. Use \"SET max_expression_depth TO x\" to increase the \
