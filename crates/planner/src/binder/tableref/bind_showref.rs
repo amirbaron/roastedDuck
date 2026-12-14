@@ -254,6 +254,17 @@ fn bind_show_table(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundSta
             .to_owned(),
         b"\"tables\"" => pragma_show_tables(b"", b"")?,
         _ if show.show_type == ShowType::ShowFrom => {
+            // `catalog.s1.s2`: nested schemas are a later milestone of the 2.0 port
+            if show.qualified_name.path.len() > 3 {
+                let parent: Vec<String> = show.qualified_name.path[..show.qualified_name.path.len() - 1]
+                    .iter()
+                    .map(|part| String::from_utf8_lossy(part.as_bytes()).into_owned())
+                    .collect();
+                return Err(Error::not_implemented(format!(
+                    "Nested schemas are not supported yet: \"{}\"",
+                    parent.join(".")
+                )));
+            }
             let (mut catalog, mut schema): (ByteString, ByteString) = (show.catalog_name().clone().clone(), show.schema_name().clone().clone());
             if catalog.is_empty() && !schema.is_empty() && scope.context.catalog(&schema).is_some() {
                 catalog = std::mem::take(&mut schema);

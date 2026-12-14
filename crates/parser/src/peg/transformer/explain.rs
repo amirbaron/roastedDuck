@@ -105,8 +105,9 @@ impl PegTransformer {
                     "EXPLAIN (SQL) cannot be combined with ANALYZE or FORMAT",
                 ));
             }
-            // `ExplainType::EXPLAIN_SQL` (EXPLAIN output as SQL text: milestone M6).
-            return Err(Error::not_implemented("EXPLAIN (SQL) is not supported yet"));
+            self.pivot_entry_check("EXPLAIN (SQL) statement")?;
+            // EXPLAIN output as SQL text: bound in a later milestone (M6)
+            explain_type = ExplainType::ExplainSql;
         }
         let statement: SqlStatement = self.transform_child(list, 3)?;
         Ok(SqlStatement::new(SqlStatementKind::Explain(ExplainStatement {

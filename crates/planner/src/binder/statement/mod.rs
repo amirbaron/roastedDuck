@@ -236,6 +236,10 @@ fn bind_call(scope: &mut BindScope<'_>, call: &mut roastedduck_ast::CallStatemen
 
 /// `EXPLAIN statement` (DuckDB's `Binder::Bind(ExplainStatement &)`).
 fn bind_explain(scope: &mut BindScope<'_>, explain: &mut ExplainStatement) -> Result<BoundStatement> {
+    // EXPLAIN output as SQL text: a later milestone of the 2.0 port (M6)
+    if explain.explain_type == roastedduck_ast::ExplainType::ExplainSql {
+        return Err(Error::not_implemented("EXPLAIN (SQL) is not supported yet"));
+    }
     let bound = bind_statement(scope, &mut explain.statement)?;
     let logical_plan_unopt = bound.plan.to_explain_string(explain.explain_format)?;
     let plan = LogicalOperator::new(LogicalKind::Explain {

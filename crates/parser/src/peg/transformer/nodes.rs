@@ -77,6 +77,24 @@ pub(crate) fn nested_schema_error(path: &[String]) -> Error {
     ))
 }
 
+/// The nested-schema error for a base table named deeper than `catalog.schema.name` where
+/// the statement keeps only those three parts (the parse tree of a `FROM` clause keeps the
+/// whole path, for the binder to reject).
+pub(crate) fn flat_base_table(table: &TableRef) -> Result<()> {
+    if let roastedduck_ast::TableRefKind::BaseTable(base) = &table.kind
+        && base.qualified_name.path.len() > 3
+    {
+        let path: Vec<String> = base
+            .qualified_name
+            .path
+            .iter()
+            .map(|part| String::from_utf8_lossy(part.as_bytes()).into_owned())
+            .collect();
+        return Err(nested_schema_error(&path));
+    }
+    Ok(())
+}
+
 /// An option of `COPY`, `ATTACH`, `EXPORT`, ... (DuckDB's `GenericCopyOption`): a name
 /// with constant values, or with an expression.
 #[derive(Clone, Debug, Default, PartialEq)]

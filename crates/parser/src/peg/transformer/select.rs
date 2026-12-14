@@ -27,7 +27,7 @@ fn new_select_node() -> QueryNode {
 }
 
 /// `SELECT * FROM from_table`.
-fn select_star_from(from_table: TableRef) -> SelectStatement {
+pub(super) fn select_star_from(from_table: TableRef) -> SelectStatement {
     let mut select = build::select_node();
     select.select_list.push(build::star());
     select.from_table = Box::new(from_table);
@@ -671,6 +671,12 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<BaseTable> {
         let path = self.transform_catalog_qualified_path(parse_result.list()?)?;
+        if path.len() > 3 {
+            // a table in a nested schema (bound in a later milestone)
+            let mut table = BaseTableRef::new("", "", "");
+            table.qualified_name = ast::QualifiedName::from_path(path.into_iter().map(ByteString::from).collect());
+            return Ok(BaseTable(build::table_ref(TableRefKind::BaseTable(Box::new(table)))));
+        }
         let name = QualifiedName::from_path(path)?;
         Ok(base_table(
             &String::from_utf8_lossy(name.catalog.as_bytes()),
@@ -1838,14 +1844,30 @@ impl PegTransformer {
         Ok(build::subquery_ref(select))
     }
 
-    /// `TransformCTEDMLBody`: a data-modifying statement as a CTE. DuckDB 2.0 turns the
-    /// statement into a DML query node, which roastedDuck's parse tree and binder do not
-    /// have yet.
+    /// `TransformCTEDMLBody`: a data-modifying statement as a CTE, its DML query node
+    /// (bound in a later milestone).
     pub(super) fn transform_cte_dml_body(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
-        self.cte_dml_body_is_copy(parse_result)?;
-        Err(Error::not_implemented(
-            "Data-modifying statements (INSERT, UPDATE, DELETE, COPY) in a WITH clause are not supported yet",
-        ))
+        let statement: SqlStatement = self.transform(parse_result.list()?.child(0)?.parens_content()?)?;
+        let node = match statement.kind {
+            SqlStatementKind::Copy(copy) => {
+                if copy.is_from {
+                    return Err(Error::parser("COPY FROM cannot be used as a CTE body"));
+                }
+                build::query_node(QueryNodeKind::Copy(CopyQueryNode { info: *copy }))
+            }
+            SqlStatementKind::MergeInto(_) => {
+                return Err(Error::parser(
+                    "A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement",
+                ));
+            }
+            kind => dml_query_node(kind).map_err(|_| {
+                Error::parser("A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement")
+            })?,
+        };
+        Ok(build::subquery_ref(SelectStatement {
+            node: Box::new(node),
+            named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
+        }))
     }
 
     /// The checks of `TransformCTEDMLBody`: whether the statement is a `COPY TO`.
@@ -2131,7 +2153,7 @@ fn new_pivot_column() -> PivotColumn {
 }
 
 /// A `TableFunctionRef` calling `function` with `arguments`.
-fn table_function_ref(
+pub(super) fn table_function_ref(
     function: &QualifiedName,
     arguments: Vec<ParsedExpression>,
     with_ordinality: bool,
@@ -2156,4 +2178,64 @@ fn table_function_ref(
             OrdinalityType::WithoutOrdinality
         },
     }))
+}
+
+/// The query node of a data-modifying statement (`InsertStatement::node` and the like, which
+/// 2.0 statements hold): its `WITH` clause becomes the node's CTE map. Other statements are
+/// returned as they are.
+pub(super) fn dml_query_node(kind: SqlStatementKind) -> std::result::Result<QueryNode, SqlStatementKind> {
+    let (cte_map, kind) = match kind {
+        SqlStatementKind::Insert(insert) => {
+            let insert = *insert;
+            let qualified_name = ast::QualifiedName::from_parts(insert.catalog, insert.schema, insert.table);
+            let node = InsertQueryNode {
+                select_statement: insert.select_statement,
+                columns: insert.columns,
+                returning_list: insert.returning_list,
+                on_conflict_info: insert.on_conflict_info,
+                table_ref: insert.table_ref,
+                default_values: insert.default_values,
+                column_order: insert.column_order,
+                qualified_name,
+            };
+            (insert.cte_map, QueryNodeKind::Insert(Box::new(node)))
+        }
+        SqlStatementKind::Update(update) => {
+            let update = *update;
+            let node = UpdateQueryNode {
+                table: update.table,
+                from_table: update.from_table,
+                returning_list: update.returning_list,
+                set_info: update.set_info,
+                prioritize_table_when_binding: update.prioritize_table_when_binding,
+            };
+            (update.cte_map, QueryNodeKind::Update(node))
+        }
+        SqlStatementKind::Delete(delete) => {
+            let delete = *delete;
+            let node = DeleteQueryNode {
+                condition: delete.condition,
+                table: delete.table,
+                using_clauses: delete.using_clauses,
+                returning_list: delete.returning_list,
+            };
+            (delete.cte_map, QueryNodeKind::Delete(node))
+        }
+        SqlStatementKind::MergeInto(merge) => {
+            let merge = *merge;
+            let node = MergeQueryNode {
+                target: merge.target,
+                source: merge.source,
+                join_condition: merge.join_condition,
+                using_columns: merge.using_columns,
+                actions: merge.actions.into_iter().collect(),
+                returning_list: merge.returning_list,
+            };
+            (merge.cte_map, QueryNodeKind::Merge(Box::new(node)))
+        }
+        other => return Err(other),
+    };
+    let mut node = build::query_node(kind);
+    node.cte_map = cte_map;
+    Ok(node)
 }

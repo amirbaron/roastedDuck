@@ -192,12 +192,6 @@ impl PegTransformer {
         let mut showref = show_ref();
         showref.show_type = ShowType::ShowFrom;
         let qualified_name: QualifiedName = self.transform_child(list, 3)?;
-        if !qualified_name.catalog.is_empty() {
-            return Err(Error::parser(
-                "Expected \"SHOW TABLES FROM database\", \"SHOW TABLES FROM schema\", or \"SHOW TABLES FROM \
-                 database.schema\"",
-            ));
-        }
         // `QualifiedName(qualified_name.Path(), Identifier())`
         let mut path = qualified_name.path();
         path.push(ByteString::new());
@@ -255,6 +249,7 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<DescribeTarget> {
         let BaseTable(table) = self.transform(parse_result.list()?.child(0)?)?;
+        super::nodes::flat_base_table(&table)?;
         Ok(DescribeTarget {
             table_ref: Some(table),
             ..DescribeTarget::default()

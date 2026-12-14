@@ -158,9 +158,6 @@ impl PegTransformer {
                 "CREATE VIEW ... WITH (DEFER_BINDING) is not supported yet",
             ));
         }
-        if list.has(0)? {
-            return Err(Error::not_implemented("CREATE SECURE VIEW is not supported yet"));
-        }
         let select_statement: SelectStatement = self.transform_child(list, 8)?;
         let query = if recursive {
             convert_to_recursive_view(
@@ -181,7 +178,11 @@ impl PegTransformer {
             query: Box::new(query),
             names: Vec::new(),
             column_comments: OrderedMap::default(),
-            security_type: ViewSecurityType::RegularView,
+            security_type: if list.has(0)? {
+                ViewSecurityType::SecureView
+            } else {
+                ViewSecurityType::RegularView
+            },
         };
         let mut info = create_info(&qualified_name.schema, CreateInfoKind::View(Box::new(view_info)));
         info.catalog = qualified_name.catalog;

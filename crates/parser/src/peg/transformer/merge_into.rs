@@ -38,6 +38,7 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let cte_map = self.transform_optional(list, 0)?.unwrap_or_default();
         let BaseTable(target) = self.transform_child(list, 3)?;
+        super::nodes::flat_base_table(&target)?;
         let source: TableRef = self.transform_child(list, 4)?;
         let mut result = MergeIntoStatement {
             target: Box::new(target),

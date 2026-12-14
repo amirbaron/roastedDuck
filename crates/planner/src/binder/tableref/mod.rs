@@ -533,6 +533,19 @@ fn bind_base_table(
     location: Option<u64>,
     external_replacement: &mut Option<TableRef>,
 ) -> Result<BoundStatement> {
+    // nested schemas (`catalog.s1.s2.table`): a later milestone of the 2.0 port
+    if base.qualified_name.path.len() > 3 {
+        let path: Vec<String> = base
+            .qualified_name
+            .path
+            .iter()
+            .map(|part| String::from_utf8_lossy(part.as_bytes()).into_owned())
+            .collect();
+        return Err(Error::not_implemented(format!(
+            "Nested schemas are not supported yet: \"{}\"",
+            path.join(".")
+        )));
+    }
     let cte_alias = BindingAlias::qualified("", base.schema_name().clone(), base.table_name().clone());
     let lookup = {
         let (holder, defining) = scope.split();

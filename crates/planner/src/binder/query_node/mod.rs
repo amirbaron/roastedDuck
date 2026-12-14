@@ -136,6 +136,11 @@ fn bind_with_ctes(
     let Some(((name, info), rest)) = ctes.split_first() else {
         return bind_inner(scope);
     };
+    // A data-modifying CTE runs whether or not it is referenced, so it cannot wait for
+    // the lazy binding of its first reference.
+    if is_data_modifying(&info.query_node) {
+        return Err(data_modifying_cte_error());
+    }
     let cte = prepare_cte(scope, name, info);
     let mut child = scope.binder.child()?;
     let binding = Binding::new(
@@ -228,8 +233,24 @@ fn bind_node_kind(scope: &mut BindScope<'_>, node: &mut QueryNode) -> Result<Bou
         | QueryNodeKind::Update(_)
         | QueryNodeKind::Delete(_)
         | QueryNodeKind::Merge(_)
-        | QueryNodeKind::Copy(_) => Err(roastedduck_common::Error::not_implemented(
-            "Data-modifying statements (INSERT, UPDATE, DELETE, COPY) in a WITH clause are not supported yet",
-        )),
+        | QueryNodeKind::Copy(_) => Err(data_modifying_cte_error()),
     }
+}
+
+/// Whether `node` is the DML node of a data-modifying CTE.
+const fn is_data_modifying(node: &QueryNode) -> bool {
+    matches!(
+        node.kind,
+        QueryNodeKind::Insert(_)
+            | QueryNodeKind::Update(_)
+            | QueryNodeKind::Delete(_)
+            | QueryNodeKind::Merge(_)
+            | QueryNodeKind::Copy(_)
+    )
+}
+
+fn data_modifying_cte_error() -> roastedduck_common::Error {
+    roastedduck_common::Error::not_implemented(
+        "Data-modifying statements (INSERT, UPDATE, DELETE, COPY) in a WITH clause are not supported yet",
+    )
 }

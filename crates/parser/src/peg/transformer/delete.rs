@@ -12,6 +12,7 @@ impl PegTransformer {
             cte_map = self.transform(with)?;
         }
         let BaseTable(table) = self.transform_child(list, 3)?;
+        super::nodes::flat_base_table(&table)?;
         let mut result = DeleteStatement {
             table: Box::new(table),
             condition: None,
@@ -63,6 +64,7 @@ impl PegTransformer {
     ) -> Result<SqlStatement> {
         let list = parse_result.list()?;
         let BaseTable(table) = self.transform_child(list, 2)?;
+        super::nodes::flat_base_table(&table)?;
         // TruncateOptions <- TruncateDropBehavior / TruncateAliasOptions (TargetAlias
         // TruncateDropBehavior?)
         if let Some(options) = list.optional(3)? {

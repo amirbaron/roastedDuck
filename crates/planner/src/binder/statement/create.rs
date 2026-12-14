@@ -306,6 +306,10 @@ fn bind_create_view_info(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
     let CreateInfoKind::View(view) = &mut info.kind else {
         return Err(Error::internal("expected a view"));
     };
+    // secure views: a later milestone of the 2.0 port
+    if view.security_type == roastedduck_ast::ViewSecurityType::SecureView {
+        return Err(Error::not_implemented("CREATE SECURE VIEW is not supported yet"));
+    }
     let mut query = view.query.clone();
     let mut view_binder = super::super::Binder::new(Arc::new(
         scope.context.with_view_search_path(&info.catalog, &info.schema),
@@ -1116,6 +1120,10 @@ pub fn bind_drop(scope: &mut BindScope<'_>, drop: &mut DropInfo) -> Result<Bound
             vec!["Success".into()],
             vec![LogicalType::BOOLEAN],
         ));
+    }
+    if drop.catalog_type == AstCatalogType::TriggerEntry {
+        // triggers: a later milestone of the 2.0 port
+        return Err(Error::not_implemented("DROP TRIGGER is not supported yet"));
     }
     let ty = match drop.catalog_type {
         AstCatalogType::SchemaEntry => None,

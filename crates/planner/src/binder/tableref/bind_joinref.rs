@@ -222,6 +222,10 @@ pub fn bind_join(
     join: &mut JoinRef,
     location: Option<u64>,
 ) -> Result<BoundStatement> {
+    // `BindNearestJoin` (a lateral top-k join): a later milestone of the 2.0 port
+    if join.ref_type == JoinRefType::Nearest {
+        return Err(Error::not_implemented("NEAREST joins is not supported yet"));
+    }
     let mut left_binder = scope.binder.child()?;
     let mut right_binder = scope.binder.child()?;
     let mut unnamed_index = scope.binder.unnamed_subquery_index;

@@ -1,6 +1,6 @@
 # roastedduck conformance dashboard
 
-Rust passing: **4760 / 7024 files** (4669 pass on both engines). "Passing" means the Rust run passed, or both engines skipped the file for the same reason.
+Rust passing: **4765 / 7024 files** (4674 pass on both engines). "Passing" means the Rust run passed, or both engines skipped the file for the same reason.
 
 | group | files | C++ pass | C++ skip | C++ fail | Rust passing | both pass | Rust fail | Rust crash/timeout | Rust skip (C++ pass) | Rust % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -39,13 +39,13 @@ Rust passing: **4760 / 7024 files** (4669 pass on both engines). "Passing" means
 | test/planner | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 100.0% |
 | test/sakila | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 100.0% |
 | test/sql/aggregate | 247 | 246 | 1 | 0 | 151 | 150 | 96 | 0 | 0 | 61.1% |
-| test/sql/alter | 135 | 135 | 0 | 0 | 96 | 96 | 39 | 0 | 0 | 71.1% |
+| test/sql/alter | 135 | 135 | 0 | 0 | 97 | 97 | 38 | 0 | 0 | 71.9% |
 | test/sql/aoc24 | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 100.0% |
 | test/sql/append | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 100.0% |
 | test/sql/attach | 116 | 106 | 10 | 0 | 90 | 81 | 26 | 0 | 0 | 77.6% |
 | test/sql/binder | 44 | 44 | 0 | 0 | 38 | 38 | 6 | 0 | 0 | 86.4% |
 | test/sql/cast | 53 | 53 | 0 | 0 | 25 | 25 | 28 | 0 | 0 | 47.2% |
-| test/sql/catalog | 189 | 188 | 1 | 0 | 118 | 117 | 70 | 1 | 0 | 62.4% |
+| test/sql/catalog | 189 | 188 | 1 | 0 | 119 | 118 | 69 | 1 | 0 | 63.0% |
 | test/sql/collate | 42 | 42 | 0 | 0 | 26 | 26 | 16 | 0 | 0 | 61.9% |
 | test/sql/conjunction | 3 | 3 | 0 | 0 | 3 | 3 | 0 | 0 | 0 | 100.0% |
 | test/sql/connect | 7 | 2 | 5 | 0 | 5 | 0 | 2 | 0 | 0 | 71.4% |
@@ -59,10 +59,10 @@ Rust passing: **4760 / 7024 files** (4669 pass on both engines). "Passing" means
 | test/sql/error | 23 | 23 | 0 | 0 | 13 | 13 | 10 | 0 | 0 | 56.5% |
 | test/sql/execution | 5 | 5 | 0 | 0 | 1 | 1 | 4 | 0 | 0 | 20.0% |
 | test/sql/explain | 10 | 10 | 0 | 0 | 3 | 3 | 7 | 0 | 0 | 30.0% |
-| test/sql/export | 27 | 27 | 0 | 0 | 21 | 21 | 6 | 0 | 0 | 77.8% |
+| test/sql/export | 27 | 27 | 0 | 0 | 22 | 22 | 5 | 0 | 0 | 81.5% |
 | test/sql/extensions | 18 | 14 | 4 | 0 | 7 | 4 | 11 | 0 | 0 | 38.9% |
 | test/sql/filter | 24 | 24 | 0 | 0 | 16 | 16 | 8 | 0 | 0 | 66.7% |
-| test/sql/function | 505 | 503 | 2 | 0 | 323 | 321 | 180 | 2 | 0 | 64.0% |
+| test/sql/function | 505 | 503 | 2 | 0 | 324 | 322 | 179 | 2 | 0 | 64.2% |
 | test/sql/generated_columns | 40 | 40 | 0 | 0 | 37 | 37 | 3 | 0 | 0 | 92.5% |
 | test/sql/index | 169 | 169 | 0 | 0 | 156 | 156 | 13 | 0 | 0 | 92.3% |
 | test/sql/insert | 19 | 19 | 0 | 0 | 18 | 18 | 1 | 0 | 0 | 94.7% |
@@ -98,7 +98,7 @@ Rust passing: **4760 / 7024 files** (4669 pass on both engines). "Passing" means
 | test/sql/settings | 57 | 56 | 1 | 0 | 30 | 29 | 27 | 0 | 0 | 52.6% |
 | test/sql/show_select | 14 | 14 | 0 | 0 | 10 | 10 | 4 | 0 | 0 | 71.4% |
 | test/sql/sql_export | 98 | 98 | 0 | 0 | 17 | 17 | 81 | 0 | 0 | 17.3% |
-| test/sql/storage | 845 | 822 | 23 | 0 | 633 | 613 | 210 | 1 | 1 | 74.9% |
+| test/sql/storage | 845 | 822 | 23 | 0 | 634 | 614 | 209 | 1 | 1 | 75.0% |
 | test/sql/storage_version | 3 | 3 | 0 | 0 | 3 | 3 | 0 | 0 | 0 | 100.0% |
 | test/sql/subquery | 125 | 125 | 0 | 0 | 89 | 89 | 36 | 0 | 0 | 71.2% |
 | test/sql/table_function | 69 | 67 | 2 | 0 | 43 | 41 | 26 | 0 | 0 | 62.3% |
@@ -120,4 +120,4 @@ Rust passing: **4760 / 7024 files** (4669 pass on both engines). "Passing" means
 | test/sqlite | 4 | 4 | 0 | 0 | 4 | 4 | 0 | 0 | 0 | 100.0% |
 | test/sqlite/tags | 4 | 0 | 4 | 0 | 4 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sqlserver | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 100.0% |
-| **total** | 7024 | 6919 | 105 | 0 | 4760 | 4669 | 2250 | 12 | 2 | 67.8% |
+| **total** | 7024 | 6919 | 105 | 0 | 4765 | 4674 | 2245 | 12 | 2 | 67.8% |

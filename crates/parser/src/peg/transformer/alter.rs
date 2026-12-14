@@ -266,12 +266,38 @@ impl PegTransformer {
         )
     }
 
-    /// `TransformAlterSchemaStmt`: `SCHEMA [IF EXISTS] name options`. The options are
-    /// transformed (and checked) first; 2.0's schema options (`SET` / `RESET`) belong to a
-    /// later milestone, and renaming is not supported in 2.0.1 either.
+    /// `TransformAlterSchemaStmt`: `SCHEMA [IF EXISTS] name SET (...) | RESET (...)`, the
+    /// schema options (bound in a later milestone); renaming is not supported in 2.0.1
+    /// either. The schema is in the `Schema()` slot, as for `CreateSchemaInfo`.
     pub(super) fn transform_alter_schema_stmt(&mut self, parse_result: &ParseResult) -> Result<AlterInfo> {
-        let _options: AlterInfo = self.transform_child(parse_result.list()?, 3)?;
-        Err(Error::not_implemented("Altering schemas is not yet supported"))
+        // 'SCHEMA' IfExists? QualifiedName AlterSchemaOptions
+        let list = parse_result.list()?;
+        let if_exists = list.has(1)?;
+        let qualified_name: QualifiedName = self.transform_child(list, 2)?;
+        let options: AlterInfo = self.transform_child(list, 3)?;
+        let kind = match options.kind {
+            AlterInfoKind::AlterTable(AlterTableInfo::SetTableOptions(set)) => {
+                let mut options = CaseInsensitiveMap::default();
+                for (name, value) in set.table_options.iter() {
+                    options.insert(String::from_utf8_lossy(name.as_bytes()).into_owned(), value.clone());
+                }
+                AlterSchemaInfo::SetSchemaOptions(SetSchemaOptionsInfo { options })
+            }
+            AlterInfoKind::AlterTable(AlterTableInfo::ResetTableOptions(reset)) => {
+                AlterSchemaInfo::ResetSchemaOptions(ResetSchemaOptionsInfo {
+                    options: reset.table_options,
+                })
+            }
+            _ => return Err(Error::not_implemented("Altering schemas is not yet supported")),
+        };
+        Ok(AlterInfo {
+            catalog: qualified_name.schema,
+            schema: qualified_name.name,
+            name: ByteString::new(),
+            if_not_found: on_entry_not_found(if_exists),
+            allow_internal: false,
+            kind: AlterInfoKind::AlterSchema(kind),
+        })
     }
 
     /// `TransformAlterSequenceStmt`: `SEQUENCE [IF EXISTS] name options`.

@@ -59,6 +59,7 @@ pub(super) fn column_definition(name: impl Into<ByteString>, logical_type: Logic
 
 /// The `BaseTableRef` of a `BaseTableName` result.
 pub(super) fn base_table_ref(table: BaseTable) -> Result<BaseTableRef> {
+    super::nodes::flat_base_table(&table.0)?;
     match table.0.kind {
         TableRefKind::BaseTable(table) => Ok(*table),
         _ => Err(Error::internal("Expected a base table reference")),
@@ -105,10 +106,6 @@ impl PegTransformer {
     pub(super) fn transform_create_statement(&mut self, parse_result: &ParseResult) -> Result<SqlStatement> {
         let list = parse_result.list()?;
         let replace = list.has(1)?;
-        let variation = list.child(3)?.list()?.choice(0)?;
-        if variation.name == "CreateTriggerStmt" {
-            return self.reject_create_trigger(list, variation);
-        }
         let mut info: CreateInfo = self.transform_child(list, 3)?;
         if replace {
             if info.on_conflict == OnCreateConflict::IgnoreOnConflict {
@@ -133,6 +130,9 @@ impl PegTransformer {
         // it from its table.
         if info.temporary && matches!(info.kind, CreateInfoKind::Index(_)) {
             return Err(Error::parser("Temporary indexes are not supported"));
+        }
+        if info.temporary && matches!(info.kind, CreateInfoKind::Trigger(_)) {
+            return Err(Error::parser("Temporary triggers are not supported"));
         }
         Ok(SqlStatement::new(SqlStatementKind::Create(Box::new(info))))
     }
