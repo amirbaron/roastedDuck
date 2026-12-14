@@ -717,6 +717,7 @@ fn parse_entry(
     let wal_type = entry_type(d)?;
     let create_info = |d: &mut dyn Deserializer, expected: AstCatalogType, tag: &'static str| {
         let mut info = read_create_info_property(d, 101, expected, tag)?;
+        info.reject_nested_schema()?;
         info.catalog = catalog.into();
         Ok::<_, Error>(info)
     };
@@ -786,6 +787,7 @@ fn parse_entry(
             let roastedduck_ast::ParseInfo::Alter(alter) = info else {
                 return Err(Error::serialization("ALTER entry with another statement"));
             };
+            alter.reject_nested_schema()?;
             let index = if is_add_primary_key(&alter) {
                 Some(read_index_storage(d, storage)?)
             } else {

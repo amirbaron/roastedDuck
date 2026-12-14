@@ -1142,17 +1142,13 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "ForeignKeyConstraint",
         // The referenced table keeps its 1.5.6 `schema`/`table` members; `referenced_table`
-        // only carries nested schema paths (M3).
+        // only carries nested schema paths (bound in M3), written when it is longer than
+        // `catalog.schema.name`.
         fields: &[FieldConfig {
             member: "referenced_table",
-            local: true,
-            serialize_with: Some("crate::QualifiedName::default()"),
-            serialize_condition: Some("false"),
+            serialize_condition: Some("self.referenced_table.path.len() > 3"),
             ..FieldConfig::DEFAULT
         }],
-        finalize: Some(
-            "let (_, schema, table) = referenced_table.into_parts_or(roastedduck_common::ByteString::new(), schema, table);",
-        ),
         ..ClassConfig::DEFAULT
     },
     // create_info.json

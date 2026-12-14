@@ -81,6 +81,7 @@ pub(crate) fn base_info(
         dependencies: LogicalDependencyList::default(),
         kind,
         extension_name: roastedduck_common::ByteString::new(),
+        nested_path: Vec::new(),
     }
 }
 
@@ -970,6 +971,7 @@ pub fn read_create_info_property(
     let info: CreateInfo = deserializer.read_object()?;
     deserializer.on_nullable_end()?;
     deserializer.on_property_end()?;
+    info.reject_nested_schema()?;
     if info.catalog_type() != expected {
         return Err(Error::new_bytes(
             roastedduck_common::ErrorKind::Io,

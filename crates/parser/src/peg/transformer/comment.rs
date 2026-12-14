@@ -41,6 +41,7 @@ impl PegTransformer {
                         comment_value,
                         column_name: column_name.into(),
                     })),
+                    nested_path: Vec::new(),
                 }
             }
             CatalogType::DatabaseEntry => {
@@ -65,6 +66,7 @@ impl PegTransformer {
                         entry_catalog_type,
                         comment_value,
                     }),
+                    nested_path: Vec::new(),
                 }
             }
         };

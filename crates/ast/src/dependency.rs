@@ -20,6 +20,10 @@ pub struct CatalogEntryInfo {
     pub schema: ByteString,
     /// `name` (property 102).
     pub name: ByteString,
+    /// The whole `schema_path` (property 103) of an entry in a nested schema (`schema` is
+    /// its last element), or of a nested schema; empty otherwise. Nested schemas are bound
+    /// in a later milestone (M3).
+    pub nested_schema_path: Vec<ByteString>,
 }
 
 impl SerializeObject for CatalogEntryInfo {
@@ -32,8 +36,10 @@ impl SerializeObject for CatalogEntryInfo {
         }
         serializer.write_property_with_default(102, "name", &self.name)?;
         if v2 {
-            // A schema is not inside one.
-            let schema_path = if self.schema.is_empty() || self.catalog_type == CatalogType::SchemaEntry {
+            // A schema is not inside one, unless it is nested.
+            let schema_path = if !self.nested_schema_path.is_empty() {
+                self.nested_schema_path.clone()
+            } else if self.schema.is_empty() || self.catalog_type == CatalogType::SchemaEntry {
                 Vec::new()
             } else {
                 vec![self.schema.clone()]
@@ -59,10 +65,16 @@ impl DeserializeObject for CatalogEntryInfo {
         if let Some(last) = schema_path.last() {
             schema.clone_from(last);
         }
+        let nested_schema_path = if schema_path.len() > 1 || catalog_type == CatalogType::SchemaEntry {
+            schema_path
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             catalog_type,
             schema,
             name,
+            nested_schema_path,
         })
     }
 }

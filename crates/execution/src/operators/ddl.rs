@@ -425,6 +425,7 @@ impl TableCreator for CatalogTableCreator {
                     table: name.clone(),
                     pk_keys: fk.pk_keys.clone(),
                     fk_keys: fk.fk_keys.clone(),
+                    referenced_table: roastedduck_ast::QualifiedName::default(),
                 })));
             })?;
         }

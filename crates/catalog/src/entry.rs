@@ -609,6 +609,7 @@ impl CatalogEntry {
             catalog_type: self.dependency_type(),
             schema: schema.as_ref().into(),
             name: self.name.clone(),
+            nested_schema_path: Vec::new(),
         }
     }
 

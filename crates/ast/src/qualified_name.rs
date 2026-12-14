@@ -9,6 +9,19 @@ use roastedduck_serde::{DeserializeObject, Deserializer, Result, SerializeObject
 
 use crate::keyword::sql_identifier_bytes;
 
+/// The error for an entry of a nested schema (a path longer than `catalog.schema.name`):
+/// nested schemas are bound in a later milestone (M3).
+pub fn nested_schema_error(path: &[ByteString]) -> roastedduck_common::Error {
+    let parts: Vec<String> = path
+        .iter()
+        .map(|part| String::from_utf8_lossy(part.as_bytes()).into_owned())
+        .collect();
+    roastedduck_common::Error::not_implemented(format!(
+        "Nested schemas are not supported yet: \"{}\"",
+        parts.join(".")
+    ))
+}
+
 /// The default schema, hidden by [`QualifiedNameToStringMode::HideDefaultSchema`].
 const DEFAULT_SCHEMA: &[u8] = b"main";
 

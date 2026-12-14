@@ -25,6 +25,7 @@ use crate::prepared::StatementReturnType;
 
 /// Binds `ALTER TABLE` / `ALTER VIEW`.
 pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<BoundStatement> {
+    info.reject_nested_schema()?;
     scope.with_properties(|properties| properties.return_type = StatementReturnType::Nothing);
     let ty = match &info.kind {
         // `SetColumnCommentInfo::TryResolveCatalogEntry` looks up a table or a view.

@@ -28,11 +28,24 @@ pub struct AlterInfo {
     pub if_not_found: OnEntryNotFound,
     /// `allow_internal` (property 205).
     pub allow_internal: bool,
+    /// The whole `qualified_name` path (property 206) of an entry in a nested schema
+    /// (longer than `catalog.schema.name`), empty otherwise. Nested schemas are bound in a
+    /// later milestone (M3).
+    pub nested_path: Vec<ByteString>,
     /// The subclass, serialized as `type` (property 200).
     pub kind: AlterInfoKind,
 }
 
 impl AlterInfo {
+    /// An error for an entry of a nested schema, which cannot be altered yet.
+    pub fn reject_nested_schema(&self) -> roastedduck_common::Result<()> {
+        if self.nested_path.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::qualified_name::nested_schema_error(&self.nested_path))
+        }
+    }
+
     /// The `AlterType` of this object's subclass.
     pub const fn alter_type(&self) -> AlterType {
         self.kind.alter_type()
@@ -95,8 +108,10 @@ impl SerializeObject for AlterInfo {
         serializer.write_property(204, "if_not_found", &self.if_not_found)?;
         serializer.write_property_with_default(205, "allow_internal", &self.allow_internal)?;
         // A path longer than catalog.schema.name (nested schemas) is written for older
-        // versions too; roastedduck has none.
-        if serializer.should_serialize(StorageVersion::V2_0_0) {
+        // versions too.
+        if !self.nested_path.is_empty() {
+            write_qualified_name(serializer, 206, "qualified_name", &self.nested_path)?;
+        } else if serializer.should_serialize(StorageVersion::V2_0_0) {
             let path = qualified_path(&self.catalog, &self.schema, &self.name);
             write_qualified_name(serializer, 206, "qualified_name", &path)?;
         }
@@ -117,6 +132,11 @@ impl DeserializeObject for AlterInfo {
         if !qualified_name.is_empty() {
             (catalog, schema, name) = split_qualified_path(&qualified_name);
         }
+        let nested_path = if qualified_name.len() > 3 {
+            qualified_name
+        } else {
+            Vec::new()
+        };
         let kind = match alter_type {
             AlterType::AlterTable => {
                 AlterInfoKind::AlterTable(AlterTableInfo::deserialize_fields(deserializer)?)
@@ -154,6 +174,7 @@ impl DeserializeObject for AlterInfo {
             name,
             if_not_found,
             allow_internal,
+            nested_path,
             kind,
         })
     }

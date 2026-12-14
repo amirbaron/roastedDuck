@@ -125,6 +125,7 @@ pub fn altered_table_dependencies(
                         schema
                     },
                     name: sequence,
+                    nested_schema_path: Vec::new(),
                 },
                 catalog: ByteString::new(),
                 flags: LogicalDependency::BLOCKING,

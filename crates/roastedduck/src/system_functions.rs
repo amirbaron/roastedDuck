@@ -341,6 +341,7 @@ fn base_info(
         dependencies: LogicalDependencyList::default(),
         kind,
         extension_name: roastedduck_common::ByteString::new(),
+        nested_path: Vec::new(),
     }
 }
 

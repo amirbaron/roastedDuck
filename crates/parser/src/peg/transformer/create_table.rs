@@ -23,6 +23,7 @@ pub(super) fn create_info(schema: impl AsRef<[u8]>, kind: CreateInfoKind) -> Cre
         dependencies: LogicalDependencyList::default(),
         extension_name: ByteString::new(),
         kind,
+        nested_path: Vec::new(),
     }
 }
 
@@ -657,6 +658,7 @@ impl PegTransformer {
             table: base_table.table_name().clone(),
             pk_keys: Vec::new(),
             fk_keys: Vec::new(),
+            referenced_table: roastedduck_ast::QualifiedName::default(),
         })
     }
 

@@ -66,7 +66,7 @@ pub use parsed_data::{
     CreateMacroInfo, CreateSecretInfo, CreateViewInfo, ExternalResourceOptions, MacroFunction,
     MacroFunctionKind, SampleOptions,
 };
-pub use qualified_name::{QualifiedName, QualifiedNameToStringMode};
+pub use qualified_name::{QualifiedName, QualifiedNameToStringMode, nested_schema_error};
 pub use query_node::{CommonTableExpressionInfo, SetOperationNode};
 pub use result_modifier::LimitModifier;
 pub use sql_statement::{

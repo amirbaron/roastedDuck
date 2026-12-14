@@ -38,11 +38,34 @@ pub struct CreateInfo {
     pub dependencies: LogicalDependencyList,
     /// `extension_name` (property 110): the extension that created the entry, or empty.
     pub extension_name: ByteString,
+    /// The whole `qualified_name` path (property 111) of an entry in a nested schema
+    /// (longer than `catalog.schema.name`), empty otherwise; `catalog` and `schema` hold
+    /// its `Catalog()` and `Schema()`. Nested schemas are bound in a later milestone (M3).
+    pub nested_path: Vec<ByteString>,
     /// The subclass, serialized as `type` (property 100).
     pub kind: CreateInfoKind,
 }
 
 impl CreateInfo {
+    /// An error for an entry of a nested schema, which cannot be created yet.
+    pub fn reject_nested_schema(&self) -> roastedduck_common::Result<()> {
+        if !self.nested_path.is_empty() {
+            return Err(crate::qualified_name::nested_schema_error(&self.nested_path));
+        }
+        if let CreateInfoKind::Table(table) = &self.kind {
+            for constraint in &table.constraints {
+                if let crate::Constraint::ForeignKey(foreign_key) = constraint
+                    && foreign_key.referenced_table.path.len() > 3
+                {
+                    return Err(crate::qualified_name::nested_schema_error(
+                        &foreign_key.referenced_table.path,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The `CatalogType` of this object's subclass.
     pub const fn catalog_type(&self) -> CatalogType {
         self.kind.catalog_type()
@@ -67,6 +90,9 @@ impl CreateInfo {
     /// `QualifiedName(catalog, schema, name)` builds it, and for a schema (whose name is
     /// its own schema) `schema` followed by an empty name (`SchemaCatalogEntry::GetInfo`).
     fn qualified_path(&self) -> Vec<ByteString> {
+        if !self.nested_path.is_empty() {
+            return self.nested_path.clone();
+        }
         if matches!(self.kind, CreateInfoKind::Schema(_)) {
             return vec![self.schema.clone(), ByteString::new()];
         }
@@ -220,8 +246,8 @@ impl SerializeObject for CreateInfo {
         }
         serializer.write_property_with_default(110, "extension_name", &self.extension_name)?;
         // A path longer than catalog.schema.name (nested schemas) is written for older
-        // versions too; roastedduck has none.
-        if v2 {
+        // versions too.
+        if v2 || !self.nested_path.is_empty() {
             write_qualified_name(serializer, 111, "qualified_name", &self.qualified_path())?;
         }
         self.kind.serialize_fields(serializer)
@@ -253,6 +279,11 @@ impl DeserializeObject for CreateInfo {
             // The name is the subclass's own property.
             (catalog, schema, _) = split_qualified_path(&qualified_name);
         }
+        let nested_path = if qualified_name.len() > 3 {
+            qualified_name
+        } else {
+            Vec::new()
+        };
         let kind = match catalog_type {
             CatalogType::IndexEntry => {
                 CreateInfoKind::Index(Box::new(CreateIndexInfo::deserialize_fields(deserializer)?))
@@ -312,6 +343,7 @@ impl DeserializeObject for CreateInfo {
             tags,
             dependencies,
             extension_name,
+            nested_path,
             kind,
         })
     }

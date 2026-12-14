@@ -266,6 +266,7 @@ pub(crate) fn create_tpch_schema(target: &DbgenTarget, suffix: &[u8]) -> Result<
                 options: CaseInsensitiveMap::default(),
             })),
             extension_name: roastedduck_common::ByteString::new(),
+            nested_path: Vec::new(),
         };
         let creator = CatalogTableCreator {
             catalog: Arc::clone(&target.catalog),

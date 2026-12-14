@@ -27,6 +27,7 @@ fn count_result(plan: LogicalOperator) -> BoundStatement {
 
 /// `CREATE ...` (DuckDB's `Binder::Bind(CreateStatement &)`).
 pub fn bind_create(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<BoundStatement> {
+    info.reject_nested_schema()?;
     let plan = match &info.kind {
         CreateInfoKind::Schema(_) => {
             let catalog = bind_catalog(scope, &info.catalog);
@@ -357,6 +358,7 @@ pub(crate) fn add_recorded_dependencies(
                 catalog_type: lookup.entry.dependency_type(),
                 schema: lookup.schema,
                 name: lookup.entry.name().to_owned(),
+                nested_schema_path: Vec::new(),
             },
             catalog: lookup.catalog,
             flags: LogicalDependency::BLOCKING,

@@ -127,6 +127,8 @@ pub struct ForeignKeyConstraint {
     pub pk_keys: Vec<PhysicalIndex>,
     /// `fk_keys` (property 206).
     pub fk_keys: Vec<PhysicalIndex>,
+    /// `referenced_table` (property 207).
+    pub referenced_table: QualifiedName,
 }
 
 impl SerializeObject for ForeignKeyConstraint {
@@ -138,8 +140,8 @@ impl SerializeObject for ForeignKeyConstraint {
         serializer.write_property_with_default(204, "table", &self.table)?;
         serializer.write_property_with_default(205, "pk_keys", &self.pk_keys)?;
         serializer.write_property_with_default(206, "fk_keys", &self.fk_keys)?;
-        if false {
-            serializer.write_property(207, "referenced_table", &(crate::QualifiedName::default()))?;
+        if self.referenced_table.path.len() > 3 {
+            serializer.write_property(207, "referenced_table", &self.referenced_table)?;
         }
         Ok(())
     }
@@ -162,8 +164,6 @@ impl DeserializeObject for ForeignKeyConstraint {
             "referenced_table",
             QualifiedName::default(),
         )?;
-        let (_, schema, table) =
-            referenced_table.into_parts_or(roastedduck_common::ByteString::new(), schema, table);
         Ok(Self {
             pk_columns,
             fk_columns,
@@ -172,6 +172,7 @@ impl DeserializeObject for ForeignKeyConstraint {
             table,
             pk_keys,
             fk_keys,
+            referenced_table,
         })
     }
 }
