@@ -44,9 +44,8 @@ impl PegTransformer {
                 && let ParsedExpressionKind::ColumnRef(column_ref) = &expr.kind
                 && column_ref.column_names.len() == 1
             {
-                let location = expr.query_location;
-                expr = ParsedExpression::column_ref(vec![table.table_name().clone().clone(), column_ref.column_names[0].clone()]);
-                expr.query_location = location;
+                // a new expression, without the location of the original (as in C++)
+                expr = ParsedExpression::column_ref(vec![table.table_name().clone(), column_ref.column_names[0].clone()]);
             }
             if expr.expression_type == ExpressionType::Collate {
                 return Err(Error::not_implemented("Index with collation not supported yet!"));

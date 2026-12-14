@@ -834,6 +834,9 @@ pub struct WalReader {
     /// How the entries of an encrypted WAL are encrypted: the encryption of its database
     /// file.
     encryption: Option<FileEncryption>,
+    /// The storage version of the database the WAL belongs to, which the entries' parse
+    /// trees see (`Deserializer::storage_version`).
+    storage_version: Option<roastedduck_serde::StorageVersion>,
 }
 
 impl ReadStream for WalReader {
@@ -905,6 +908,7 @@ impl WalReader {
             file_size,
             version: WAL_VERSION_NUMBER,
             encryption: None,
+            storage_version: None,
         }))
     }
 
@@ -915,6 +919,7 @@ impl WalReader {
         Ok(
             Self::open_with_file_system(path, block_manager.file_system())?.map(|reader| Self {
                 encryption: block_manager.encryption().cloned(),
+                storage_version: Some(block_manager.storage_version()),
                 ..reader
             }),
         )
@@ -998,11 +1003,20 @@ impl WalReader {
     /// Reads the next entry with `read` (`GetEntryDeserializer`): from its sized and
     /// checksummed frame, or straight from the file for version 1.
     pub fn read_entry<R>(&mut self, read: impl FnOnce(&mut dyn Deserializer) -> Result<R>) -> Result<R> {
+        let storage_version = self.storage_version;
         if self.version == 1 {
-            return read(&mut StreamDeserializer::new(self));
+            let deserializer = StreamDeserializer::new(self);
+            return match storage_version {
+                Some(version) => read(&mut deserializer.with_storage_version(version)),
+                None => read(&mut { deserializer }),
+            };
         }
         let payload = self.next_entry()?;
-        read(&mut roastedduck_serde::binary::BinaryDeserializer::new(&payload))
+        let deserializer = roastedduck_serde::binary::BinaryDeserializer::new(&payload);
+        match storage_version {
+            Some(version) => read(&mut deserializer.with_storage_version(version)),
+            None => read(&mut { deserializer }),
+        }
     }
 
     /// Reads the payload of the next entry and verifies its checksum. A torn entry is a

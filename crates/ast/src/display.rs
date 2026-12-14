@@ -646,7 +646,9 @@ pub(crate) fn type_expression_to_string(ty: &TypeExpression) -> ByteString {
             });
             format!("{kind}({fields})")
         };
-        match (name, params.as_slice()) {
+        // type names compare like identifiers: case-insensitively
+        let upper = name.to_ascii_uppercase();
+        match (upper.as_slice(), params.as_slice()) {
             (b"LIST", [element]) => return format!("{}[]", child(element)),
             (b"ARRAY", [element, size]) => return format!("{}[{}]", child(element), child(size)),
             (b"STRUCT", []) => return "STRUCT".into(),
@@ -810,6 +812,7 @@ impl CommonTableExpressionMap {
             });
             let _ = write!(result, "{})", cte.query_node);
         }
+        result.push(b' ');
         result
     }
 }

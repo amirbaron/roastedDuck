@@ -29,8 +29,9 @@ enum Slot {
 struct Frame {
     value: JsonValue,
     slot: Slot,
-    /// Objects opened through `on_object_begin` are dropped when empty under `skip_empty`.
-    removable: bool,
+    /// Whether the container is the value of a property that may be left out (DuckDB's
+    /// `stack_can_be_omitted`): an empty object then is dropped under `skip_empty`.
+    can_be_omitted: bool,
 }
 
 /// Builds the JSON document DuckDB's `JsonSerializer` produces (on top of yyjson).
@@ -44,6 +45,9 @@ pub struct JsonSerializer {
     skip_null: bool,
     skip_empty: bool,
     stack: Vec<Frame>,
+    /// Per open property, whether it may be left out (DuckDB's `property_can_be_omitted`):
+    /// only properties written with a default (`on_optional_property_begin`) may be.
+    property_can_be_omitted: Vec<bool>,
     current_tag: &'static str,
     invalid_utf8: bool,
 }
@@ -60,8 +64,9 @@ impl JsonSerializer {
             stack: vec![Frame {
                 value: JsonValue::Object(Vec::new()),
                 slot: Slot::Root,
-                removable: false,
+                can_be_omitted: false,
             }],
+            property_can_be_omitted: Vec::new(),
             current_tag: "",
             invalid_utf8: false,
         }
@@ -111,12 +116,20 @@ impl JsonSerializer {
         }
     }
 
-    fn open(&mut self, value: JsonValue, slot: Slot, removable: bool) {
+    fn open(&mut self, value: JsonValue, slot: Slot, can_be_omitted: bool) {
         self.stack.push(Frame {
             value,
             slot,
-            removable,
+            can_be_omitted,
         });
+    }
+
+    /// Whether a value written now may be left out: it is the value of a property written
+    /// with a default, directly in an object (`yyjson_mut_is_obj(Current()) &&
+    /// CurrentPropertyCanBeOmitted()`).
+    fn can_be_omitted(&self) -> bool {
+        matches!(self.stack.last(), Some(Frame { value: JsonValue::Object(_), .. }))
+            && self.property_can_be_omitted.last().copied().unwrap_or(false)
     }
 
     fn close(&mut self) {
@@ -124,7 +137,7 @@ impl JsonSerializer {
             return;
         };
         let empty = matches!(&frame.value, JsonValue::Object(entries) if entries.is_empty());
-        if frame.removable && empty && self.skip_empty {
+        if frame.can_be_omitted && empty && self.skip_empty {
             return;
         }
         if let Slot::Attach(tag) = frame.slot {
@@ -135,6 +148,20 @@ impl JsonSerializer {
     }
 }
 
+/// `DoubleToJSONValue`: a finite double as a number, infinities and NaN as the raw
+/// `Infinity`, `-Infinity` and `NAN`.
+fn double_value(value: f64) -> JsonValue {
+    if value.is_finite() {
+        JsonValue::Real(value)
+    } else if value.is_nan() {
+        JsonValue::Raw("NAN".to_owned())
+    } else if value < 0.0 {
+        JsonValue::Raw("-Infinity".to_owned())
+    } else {
+        JsonValue::Raw("Infinity".to_owned())
+    }
+}
+
 impl Serializer for JsonSerializer {
     fn options(&self) -> &SerializationOptions {
         &self.options
@@ -142,15 +169,28 @@ impl Serializer for JsonSerializer {
 
     fn on_property_begin(&mut self, _field_id: FieldId, tag: &'static str) {
         self.current_tag = tag;
+        self.property_can_be_omitted.push(false);
     }
 
-    fn on_optional_property_begin(&mut self, _field_id: FieldId, tag: &'static str, _present: bool) {
-        self.current_tag = tag;
+    fn on_property_end(&mut self) {
+        self.property_can_be_omitted.pop();
+    }
+
+    fn on_optional_property_begin(&mut self, _field_id: FieldId, tag: &'static str, present: bool) {
+        if present {
+            self.current_tag = tag;
+        }
+        self.property_can_be_omitted.push(present);
+    }
+
+    fn on_optional_property_end(&mut self, _present: bool) {
+        self.property_can_be_omitted.pop();
     }
 
     fn on_object_begin(&mut self) {
         let tag = self.current_tag;
-        self.open(JsonValue::Object(Vec::new()), Slot::Attach(tag), true);
+        let can_be_omitted = self.can_be_omitted();
+        self.open(JsonValue::Object(Vec::new()), Slot::Attach(tag), can_be_omitted);
     }
 
     fn on_object_end(&mut self) {
@@ -158,12 +198,13 @@ impl Serializer for JsonSerializer {
     }
 
     fn on_list_begin(&mut self, count: usize) {
-        let slot = if count == 0 && self.skip_empty {
+        let can_be_omitted = self.can_be_omitted();
+        let slot = if count == 0 && self.skip_empty && can_be_omitted {
             Slot::Detached
         } else {
             Slot::Attach(self.current_tag)
         };
-        self.open(JsonValue::Array(Vec::new()), slot, false);
+        self.open(JsonValue::Array(Vec::new()), slot, can_be_omitted);
     }
 
     fn on_list_end(&mut self) {
@@ -171,15 +212,16 @@ impl Serializer for JsonSerializer {
     }
 
     fn on_nullable_begin(&mut self, present: bool) {
-        if !present && !self.skip_null {
+        if !present {
             self.write_null();
         }
     }
 
     fn write_null(&mut self) {
-        if !self.skip_null {
-            self.push_value(JsonValue::Null);
+        if self.skip_null && self.can_be_omitted() {
+            return;
         }
+        self.push_value(JsonValue::Null);
     }
 
     fn write_bool(&mut self, value: bool) {
@@ -239,15 +281,15 @@ impl Serializer for JsonSerializer {
     }
 
     fn write_f32(&mut self, value: f32) {
-        self.push_value(JsonValue::Real(value.into()));
+        self.push_value(double_value(value.into()));
     }
 
     fn write_f64(&mut self, value: f64) {
-        self.push_value(JsonValue::Real(value));
+        self.push_value(double_value(value));
     }
 
     fn write_string_bytes(&mut self, value: &[u8]) {
-        if self.skip_empty && value.is_empty() {
+        if self.skip_empty && value.is_empty() && self.can_be_omitted() {
             return;
         }
         if let Ok(text) = std::str::from_utf8(value) {

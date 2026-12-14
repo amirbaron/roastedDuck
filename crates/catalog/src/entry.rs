@@ -258,6 +258,8 @@ pub struct IndexEntry {
     pub schema: roastedduck_common::ByteString,
     /// The indexed table's storage info (`IndexDataTableInfo`).
     pub storage: Option<Arc<roastedduck_storage::DataTableInfo>>,
+    /// The `CREATE INDEX` statement as written (`IndexCatalogEntry::sql`).
+    pub sql: roastedduck_common::ByteString,
 }
 
 /// The state of a sequence (DuckDB's `SequenceData`).
@@ -416,6 +418,9 @@ pub struct ViewEntry {
     /// `COMMENT ON COLUMN` values, by column name.
     pub column_comments:
         roastedduck_common::OrderedMap<roastedduck_common::ByteString, roastedduck_types::Value>,
+    /// The `CREATE VIEW` statement as written (`ViewCatalogEntry::sql`); empty for views
+    /// created without one, whose `ToSQL` is empty.
+    pub sql: roastedduck_common::ByteString,
 }
 
 /// A user-defined type (DuckDB's `TypeCatalogEntry`): `CREATE TYPE name AS ...`.

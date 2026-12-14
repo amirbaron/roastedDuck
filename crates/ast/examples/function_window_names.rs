@@ -23,8 +23,13 @@ fn decode(hex: &str) -> Result<Vec<u8>> {
         )
         .collect()
 }
+/// The frozen wires are DuckDB 1.5.6's, which DuckDB 2.0.1 reproduces at storage version
+/// v1.5.0.
 fn wire<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let mut writer = BinarySerializer::new(SerializationOptions::default());
+    let mut writer = BinarySerializer::new(SerializationOptions {
+        compatibility: roastedduck_serde::StorageCompatibility::from_version_name("v1.5.0")?,
+        ..SerializationOptions::default()
+    });
     writer.begin();
     (&mut writer as &mut dyn Serializer).write_property(100, "payload", value)?;
     writer.end();
@@ -65,7 +70,7 @@ fn outcome(mode: &str, name: ByteString) -> Result<(Vec<u8>, ByteString)> {
     let expr = if mode.starts_with("window-") {
         let qualified_name = match mode {
             "window-name" => roastedduck_ast::QualifiedName::new(name),
-            "window-catalog" => roastedduck_ast::QualifiedName::from_parts(name, "s", "fn"),
+            "window-catalog" => roastedduck_ast::QualifiedName::from_parts(name, "", "fn"),
             "window-schema" => roastedduck_ast::QualifiedName::from_parts("", name, "fn"),
             _ => return Err(Error::invalid_input("unknown window mode")),
         };
@@ -112,7 +117,7 @@ fn outcome(mode: &str, name: ByteString) -> Result<(Vec<u8>, ByteString)> {
         };
         match mode {
             "function-name" => function.qualified_name = roastedduck_ast::QualifiedName::new(name),
-            "function-catalog" => function.qualified_name = roastedduck_ast::QualifiedName::from_parts(name, "s", "fn"),
+            "function-catalog" => function.qualified_name = roastedduck_ast::QualifiedName::from_parts(name, "", "fn"),
             "function-schema" => function.qualified_name = roastedduck_ast::QualifiedName::from_parts("", name, "fn"),
             "postfix" => {
                 let mut name = name;

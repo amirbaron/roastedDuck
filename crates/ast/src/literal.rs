@@ -842,6 +842,12 @@ impl TypeExpression {
                     ParsedExpressionKind::Type(ty) => TypeParameterValue::Type(
                         ty.to_unbound_info(child.query_location, child.query_location_length)?,
                     ),
+                    // `UnwrapIntegerParameterCasts`: an integer literal cast to an integral
+                    // type, as a 1.x type parameter value reads back (`CAST(3 AS BIGINT)`)
+                    ParsedExpressionKind::Cast(cast) if integral_parameter(cast).is_some() => {
+                        let (target, value) = integral_parameter(cast).unwrap_or_default();
+                        TypeParameterValue::Constant(Value::from_i64_as(&target, value))
+                    }
                     _ => {
                         return Err(Error::parser("Expected a constant or a type as type parameter"));
                     }
@@ -867,7 +873,11 @@ impl TypeExpression {
     /// `UnboundType::TryDefaultBind`: a built-in type, or the UNBOUND type of this
     /// expression.
     pub fn try_default_bind(&self) -> Result<LogicalType> {
-        self.to_unbound_info(None, 0)?.default_bind()
+        self.to_unbound_info(None, 0)
+            .map_err(|_| {
+                Error::invalid_input("Cannot default bind unbound type with non-type, non-expression parameter")
+            })?
+            .default_bind()
     }
 }
 
@@ -878,6 +888,14 @@ pub fn type_expression_from_unbound(info: &UnboundTypeInfo) -> Result<TypeExpres
         .iter()
         .map(|parameter| {
             let mut child = match &parameter.value {
+                // `UnwrapIntegerParameterCasts`: the width of an integer parameter does not
+                // matter, so a 1.x typed value (the size of `FLOAT[3]` is a BIGINT) becomes
+                // the literal the parser produces
+                TypeParameterValue::Constant(value)
+                    if value.logical_type().is_integral() && !value.is_null() && value.to_varchar_bytes().is_ok() =>
+                {
+                    ParsedExpression::literal(Literal { kind: LiteralKind::Integer, text: value.to_varchar_bytes()? })
+                }
                 TypeParameterValue::Constant(value) => ParsedExpression::from_value(value)?,
                 TypeParameterValue::Type(inner) => ParsedExpression::new(
                     ExpressionType::Type,
@@ -999,4 +1017,19 @@ impl FunctionExpression {
             is_legacy_function_call: false,
         }
     }
+}
+
+/// The integral type and value of `CAST(<integer literal> AS <integral type>)`.
+fn integral_parameter(cast: &CastExpression) -> Option<(LogicalType, i64)> {
+    let ParsedExpressionKind::Constant(constant) = &cast.child.kind else {
+        return None;
+    };
+    if constant.literal.kind != LiteralKind::Integer {
+        return None;
+    }
+    let target = cast.target_type().try_default_bind().ok()?;
+    if !target.is_integral() {
+        return None;
+    }
+    Some((target, constant.literal.try_get_i64()?))
 }

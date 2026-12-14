@@ -7,11 +7,20 @@ use super::expression::{MethodArguments, expression_is_unqualified_star};
 use super::prelude::*;
 use crate::build;
 
-/// `OperatorExpression::EmptySliceBound`: a missing slice bound. DuckDB 2.0 builds
-/// `list_value()` and stores it as the 1.5 constant `INTEGER[] []`, which is what
-/// roastedDuck's binder reads.
+/// `OperatorExpression::EmptySliceBound`: a missing slice bound, `list_value()` (stored
+/// as the 1.5 constant `INTEGER[] []` before v2.0.0).
 fn empty_slice_bound() -> ParsedExpression {
     ParsedExpression::empty_slice_bound()
+}
+
+/// An empty slice bound returned by a rule of its own, which takes the rule's location.
+fn located_empty_slice_bound(parse_result: &ParseResult) -> ParsedExpression {
+    let mut bound = empty_slice_bound();
+    if let Some(offset) = parse_result.offset {
+        bound.query_location = Some(offset as u64);
+        bound.query_location_length = parse_result.length.map_or(0, |length| length as u32);
+    }
+    bound
 }
 
 impl PegTransformer {
@@ -127,7 +136,8 @@ impl PegTransformer {
     fn transform_end_slice_bound(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
         match parse_result.list()?.optional(1)? {
             Some(expression) => self.transform(expression),
-            None => Ok(empty_slice_bound()),
+            // the rule's result gets the rule's location (`SetResultLocation`)
+            None => Ok(located_empty_slice_bound(parse_result)),
         }
     }
 
@@ -135,7 +145,8 @@ impl PegTransformer {
     fn transform_step_slice_bound(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
         match parse_result.list()?.optional(1)? {
             Some(expression) => self.transform(expression),
-            None => Ok(empty_slice_bound()),
+            // the rule's result gets the rule's location (`SetResultLocation`)
+            None => Ok(located_empty_slice_bound(parse_result)),
         }
     }
 }

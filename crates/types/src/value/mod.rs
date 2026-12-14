@@ -453,7 +453,7 @@ impl Value {
 
     /// A value of integral type `ty` holding `value` (wrapping like a C cast), as produced
     /// by sequence vectors.
-    pub(crate) fn from_i64_as(ty: &LogicalType, value: i64) -> Self {
+    pub fn from_i64_as(ty: &LogicalType, value: i64) -> Self {
         let payload = match ty.physical_type() {
             PhysicalType::Int8 => Payload::I8(value as i8),
             PhysicalType::Int16 => Payload::I16(value as i16),

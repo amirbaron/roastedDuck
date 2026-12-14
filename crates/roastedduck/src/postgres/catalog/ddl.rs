@@ -62,6 +62,7 @@ impl PgCatalog {
                 info,
                 schema: schema.into(),
                 storage: None,
+                sql: ByteString::new(),
             }),
         );
         entry.internal = schema_entry.internal;
@@ -129,6 +130,7 @@ impl PgCatalog {
                 info: index,
                 schema: info.schema.clone(),
                 storage: None,
+                sql: info.sql.clone(),
             }),
         );
         entry.internal = table.internal;

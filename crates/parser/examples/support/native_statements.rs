@@ -116,7 +116,12 @@ pub fn compare(line: &str) -> Result<()> {
     }
     let expected = unhex(fields[2])?;
     if actual != expected {
-        return Err(Error::internal("native statement wire differs"));
+        let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        return Err(Error::internal(format!(
+            "native statement wire differs: expected {} actual {}",
+            hex(&expected),
+            hex(&actual)
+        )));
     }
     match kind {
         "select" => round_trip::<roastedduck_ast::SelectStatement>(&expected)?,

@@ -1,7 +1,7 @@
 use roastedduck_common::{Error, ErrorKind, Result};
 
 use super::leb128::{decode_signed, decode_unsigned};
-use crate::{DeserializeObject, Deserializer, FieldId, MESSAGE_TERMINATOR_FIELD_ID};
+use crate::{DeserializeObject, Deserializer, FieldId, MESSAGE_TERMINATOR_FIELD_ID, StorageVersion};
 
 /// Reads DuckDB's binary format from a byte slice.
 #[derive(Debug)]
@@ -10,6 +10,8 @@ pub struct BinaryDeserializer<'a> {
     position: usize,
     /// One field id of look-ahead, used to detect absent optional properties.
     buffered_field: Option<FieldId>,
+    /// The storage version of the database being read (`Deserializer::storage_version`).
+    storage_version: Option<StorageVersion>,
 }
 
 impl<'a> BinaryDeserializer<'a> {
@@ -19,7 +21,16 @@ impl<'a> BinaryDeserializer<'a> {
             data,
             position: 0,
             buffered_field: None,
+            storage_version: None,
         }
+    }
+
+    /// Reads entries of a database stored at `version` (DuckDB's `deserializer.Set<Catalog &>`,
+    /// whose storage manager knows the version).
+    #[must_use]
+    pub const fn with_storage_version(mut self, version: StorageVersion) -> Self {
+        self.storage_version = Some(version);
+        self
     }
 
     /// Reads a top-level object (DuckDB's `BinaryDeserializer::Deserialize<T>`).
@@ -119,6 +130,10 @@ fn corrupt_varint() -> Error {
 impl Deserializer for BinaryDeserializer<'_> {
     fn deserialize_enum_from_string(&self) -> bool {
         false
+    }
+
+    fn storage_version(&self) -> Option<StorageVersion> {
+        self.storage_version
     }
 
     fn on_property_begin(&mut self, field_id: FieldId, _tag: &'static str) -> Result<()> {

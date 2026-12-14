@@ -56,8 +56,10 @@ pub fn compare(line: &str) -> Result<()> {
     if writer.bytes() != unhex(fields[2])? {
         return Err(Error::internal("native SELECT wire differs"));
     }
-    if select.to_sql_bytes().as_bytes() != unhex(fields[3])? {
-        return Err(Error::internal("native SELECT SQL differs"));
+    let sql = select.to_sql_bytes();
+    if sql.as_bytes() != unhex(fields[3])? {
+        let hex: String = sql.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+        return Err(Error::internal(format!("native SELECT SQL differs: SQL of {}: {hex}", fields[1])));
     }
     Ok(())
 }

@@ -467,7 +467,12 @@ fn view_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 Value::boolean(entry.internal),
                 Value::boolean(entry.temporary),
                 count(view.types.len()),
-                info.to_sql().map_or_else(|| Ok(null_text()), text)?,
+                // `ViewCatalogEntry::ToSQL`: empty for a view stored without its statement
+                if view.sql.is_empty() {
+                    text("")?
+                } else {
+                    info.to_sql().map_or_else(|| Ok(null_text()), text)?
+                },
                 Value::boolean(true),
             ]);
         }
@@ -788,6 +793,7 @@ pub(crate) fn register_default_views(system: &Catalog) -> Result<()> {
                 types: Vec::new(),
                 names: Vec::new(),
                 column_comments: roastedduck_common::OrderedMap::default(),
+                sql: roastedduck_common::ByteString::from(*sql),
             }),
         );
     }

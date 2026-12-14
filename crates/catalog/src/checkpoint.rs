@@ -161,7 +161,7 @@ pub(crate) fn view_create_info(
 ) -> CreateInfo {
     let catalog = catalog.as_ref();
     let schema = schema.as_ref();
-    entry_info(
+    let mut info = entry_info(
         catalog,
         schema,
         entry,
@@ -175,7 +175,30 @@ pub(crate) fn view_create_info(
             column_comments: view.column_comments.clone(),
             security_type: roastedduck_ast::ViewSecurityType::RegularView,
         })),
-    )
+    );
+    info.sql.clone_from(&view.sql);
+    info
+}
+
+/// `IndexCatalogEntry::GetInfo`: the definition without the scan types and column names
+/// the binder used to build the index.
+pub(crate) fn index_create_info(
+    catalog: impl AsRef<[u8]>,
+    entry: &CatalogEntry,
+    index: &IndexEntry,
+) -> CreateInfo {
+    let mut definition = index.info.clone();
+    definition.scan_types.clear();
+    definition.names.clear();
+    let mut info = entry_info(
+        catalog,
+        &index.schema,
+        entry,
+        entry.temporary,
+        CreateInfoKind::Index(Box::new(definition)),
+    );
+    info.sql.clone_from(&index.sql);
+    info
 }
 
 /// `SequenceCatalogEntry::GetInfo`: the counter is stored as the start value.
@@ -750,13 +773,7 @@ pub fn write_checkpoint(
                 }
                 EntryKind::Index(index) => {
                     serializer.write_property(99, "catalog_type", &AstCatalogType::IndexEntry)?;
-                    let info = entry_info(
-                        &catalog_name,
-                        schema,
-                        entry,
-                        entry.temporary,
-                        CreateInfoKind::Index(Box::new(index.info.clone())),
-                    );
+                    let info = index_create_info(&catalog_name, entry, index);
                     write_create_info(serializer, 100, "index", &info)?;
                 }
                 _ => {}
@@ -969,7 +986,8 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
         Vec<ArtStorageInfo>,
     )> = Vec::new();
     let mut reader = MetadataReader::new(metadata, meta_block, true)?;
-    let mut deserializer = StreamDeserializer::new(&mut reader);
+    let mut deserializer =
+        StreamDeserializer::new(&mut reader).with_storage_version(storage.block_manager().storage_version());
     deserializer.begin()?;
     let d: &mut dyn Deserializer = &mut deserializer;
     d.on_property_begin(100, "catalog_entries")?;
@@ -1129,6 +1147,7 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                         types: view.types.clone(),
                         names: view.names.clone(),
                         column_comments: view.column_comments.clone(),
+                        sql: info.sql.clone(),
                     }),
                 );
                 entry.temporary = info.temporary;
@@ -1361,6 +1380,7 @@ fn build_index_entry(
             info: (**index).clone(),
             schema: info.schema.clone(),
             storage: Some(Arc::clone(storage.info())),
+            sql: info.sql.clone(),
         }),
     );
     entry.temporary = info.temporary;

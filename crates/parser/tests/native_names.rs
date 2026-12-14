@@ -1,4 +1,5 @@
-//! Frozen C++ parser AST bytes and original SQL rendering, including Unicode names.
+//! Frozen C++ parser AST bytes and original SQL rendering, including Unicode names (the
+//! renderings follow DuckDB 2.0.1, which prints built-in type names unquoted).
 use roastedduck_ast::SqlStatementKind;
 use roastedduck_serde::binary::BinarySerializer;
 use roastedduck_serde::{SerializationOptions, Serializer};
@@ -20,6 +21,7 @@ fn decode(hex: &str) -> Vec<u8> {
 #[test]
 fn parsed_name_wires_and_sql_match_cpp() -> Result<(), Box<dyn std::error::Error>> {
     let mut count = 0;
+    let mut failures = Vec::new();
     for line in include_str!("fixtures/native_names_1.5.6.tsv").lines() {
         let fields: Vec<_> = line.split('\t').collect();
         let bytes = decode(fields[1]);
@@ -41,9 +43,14 @@ fn parsed_name_wires_and_sql_match_cpp() -> Result<(), Box<dyn std::error::Error
         (&mut writer as &mut dyn Serializer).write_property(100, "payload", select)?;
         writer.end();
         assert_eq!(writer.bytes(), decode(fields[2]));
-        assert_eq!(select.to_sql_bytes().as_bytes(), decode(fields[3]));
+        let sql = select.to_sql_bytes();
+        if sql.as_bytes() != decode(fields[3]) {
+            let hex: String = sql.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+            failures.push(format!("SQL of {}: {hex}", fields[1]));
+        }
         count += 1;
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(count, 8);
     Ok(())
 }

@@ -152,7 +152,9 @@ fn try_bind_lambda_or_json<B: ExpressionBinder + ?Sized>(
     };
     // DuckDB 2.0 rejects the single arrow unless `lambda_syntax = 'ENABLE_SINGLE_ARROW'`.
     let invalid_syntax = setting != "ENABLE_SINGLE_ARROW" && syntax == Some(LambdaSyntaxType::SingleArrow);
-    let warn_deprecated_syntax = setting == "DEFAULT" && syntax == Some(LambdaSyntaxType::SingleArrow);
+    // every arrow lambda warns, also those stored before v2.0.0 (`SINGLE_ARROW_STORAGE`)
+    let warn_deprecated_syntax = setting == "DEFAULT"
+        && matches!(syntax, Some(LambdaSyntaxType::SingleArrow | LambdaSyntaxType::SingleArrowStorage));
     // `DUCKDB_LOG_WARNING(context, msg)`.
     let warn_deprecated = || -> Result<()> {
         if !warn_deprecated_syntax {

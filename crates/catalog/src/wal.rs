@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use roastedduck_ast::{AlterInfo, AlterInfoKind, AlterTableInfo, Constraint, CreateInfoKind, ParseInfo};
+use roastedduck_ast::{AlterInfo, AlterInfoKind, AlterTableInfo, Constraint, ParseInfo};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
 use roastedduck_serde::{Serializer, StorageVersion};
 use roastedduck_storage::checkpoint::pointers::serialize_index_storage_info;
@@ -13,7 +13,7 @@ use roastedduck_storage::wal::{WalBatch, WalType, write_wal_qualified_name};
 use roastedduck_types::Value;
 
 use crate::checkpoint::{
-    base_info, macro_create_info, sequence_create_info, table_create_info, type_create_info,
+    index_create_info, macro_create_info, sequence_create_info, table_create_info, type_create_info,
     view_create_info, write_create_info,
 };
 use crate::{CatalogEntry, EntryKind};
@@ -135,12 +135,7 @@ pub(crate) fn write_create(
             batch.entry(wal_type, |s| write_create_info(s, 101, tag, &info))
         }
         EntryKind::Index(index) => {
-            let info = base_info(
-                catalog,
-                &index.schema,
-                entry.temporary,
-                CreateInfoKind::Index(Box::new(index.info.clone())),
-            );
+            let info = index_create_info(catalog, entry, index);
             let storage = serialize_index(batch, index.storage.as_ref(), entry.name())?;
             batch.entry(WalType::CreateIndex, |s| {
                 write_create_info(s, 101, "index_catalog_entry", &info)?;

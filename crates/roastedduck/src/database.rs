@@ -2406,6 +2406,7 @@ impl Database {
                 types: Vec::new(),
                 names: Vec::new(),
                 column_comments: roastedduck_common::OrderedMap::default(),
+                sql: roastedduck_common::ByteString::new(),
             };
             attached.catalog.create_entry_committed(
                 roastedduck_catalog::DEFAULT_SCHEMA,

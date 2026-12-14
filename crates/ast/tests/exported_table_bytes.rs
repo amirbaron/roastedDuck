@@ -1,4 +1,5 @@
-//! Frozen DuckDB 1.5.6 `ExportedTableData` wires, including native names and paths.
+//! Frozen DuckDB 1.5.6 `ExportedTableData` wires, including native names and paths, read
+//! and written back the way DuckDB 2.0.1 writes them.
 use roastedduck_ast::ExportedTableData;
 use roastedduck_common::ByteString;
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
@@ -39,7 +40,19 @@ fn native_export_metadata_round_trips_exact_cpp_property_bytes() -> roastedduck_
         writer.begin();
         (&mut writer as &mut dyn Serializer).write_property(100, "payload", &value)?;
         writer.end();
-        assert_eq!(writer.bytes(), wire);
+        // DuckDB 2.0.1 writes the 1.5.6 properties, then the table's `qualified_name`
+        // (property 6), before the two object terminators.
+        let written = writer.bytes();
+        let properties = wire.len() - 4;
+        assert_eq!(&written[..properties], &wire[..properties]);
+        assert_eq!(&written[properties..properties + 2], &[6, 0]);
+        assert_eq!(&written[written.len() - 4..], &wire[properties..]);
+        let mut reader = BinaryDeserializer::new(written);
+        reader.begin()?;
+        let reread: ExportedTableData =
+            (&mut reader as &mut dyn Deserializer).read_property(100, "payload")?;
+        reader.end()?;
+        assert_eq!(reread, value);
         count += 1;
     }
     assert_eq!(count, 7);

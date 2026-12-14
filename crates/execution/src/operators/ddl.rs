@@ -204,6 +204,7 @@ impl DdlAction for CreateViewAction {
                 types: view.types.clone(),
                 names: view.names.clone(),
                 column_comments: view.column_comments.clone(),
+                sql: self.info.sql.clone(),
             }),
         );
         entry.dependencies.clone_from(&self.info.dependencies.set);
@@ -908,6 +909,7 @@ impl DdlAction for CreateIndexAction {
                 info: (**index).clone(),
                 schema: schema.clone(),
                 storage: Some(Arc::clone(storage.info())),
+                sql: self.info.sql.clone(),
             }),
         );
         entry.temporary = self.info.temporary;
