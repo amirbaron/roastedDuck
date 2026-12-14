@@ -63,7 +63,9 @@ fn deep_column_types() {
         let lists = |n: usize| format!("INT{}", "[]".repeat(n));
         for ty in [structs(993), lists(993)] {
             connection.query(format!("CREATE TABLE t(x {ty})")).unwrap();
-            connection.query(format!("ALTER TABLE t ADD COLUMN y {ty}")).unwrap();
+            connection
+                .query(format!("ALTER TABLE t ADD COLUMN y {ty}"))
+                .unwrap();
             connection.query("DROP TABLE t").unwrap();
         }
         connection.query("CREATE TABLE t(i INT)").unwrap();
@@ -268,7 +270,8 @@ fn deep_pending_queries() {
             let statement = connection.parse_statements(&nested(40)).unwrap().remove(0);
             let query = statement.query.clone();
             let pending = connection.pending_query(&query, statement, true).unwrap();
-            let roastedduck::QueryResult::Stream(stream) = connection.execute_pending(&pending).unwrap() else {
+            let roastedduck::QueryResult::Stream(stream) = connection.execute_pending(&pending).unwrap()
+            else {
                 panic!("not streamed");
             };
             assert!(connection.fetch(&stream).unwrap().is_some());
@@ -519,9 +522,15 @@ fn deep_lambdas_in_macros() {
                     "CREATE OR REPLACE MACRO lm(l) AS list_transform(l, lambda x: {body})"
                 ))
                 .unwrap();
-            assert_eq!(value(connection, "SELECT lm([1, 2])"), format!("[{}, {}]", n + 1, n + 2));
             assert_eq!(
-                value(connection, "SELECT lm([r]) FROM range(3) t(r) ORDER BY r DESC LIMIT 1"),
+                value(connection, "SELECT lm([1, 2])"),
+                format!("[{}, {}]", n + 1, n + 2)
+            );
+            assert_eq!(
+                value(
+                    connection,
+                    "SELECT lm([r]) FROM range(3) t(r) ORDER BY r DESC LIMIT 1"
+                ),
                 format!("[{}]", n + 2)
             );
         }
@@ -583,7 +592,9 @@ fn deep_stored_objects_on_small_stacks() {
         connection.query("INSERT INTO t_check VALUES (1)").unwrap();
         connection.query("INSERT INTO t_default (b) VALUES (1)").unwrap();
         assert_eq!(value(connection, "SELECT max(a) FROM t_default"), "401");
-        connection.query("INSERT INTO t_generated (a) VALUES (1)").unwrap();
+        connection
+            .query("INSERT INTO t_generated (a) VALUES (1)")
+            .unwrap();
         assert_eq!(value(connection, "SELECT max(b) FROM t_generated"), "401");
         connection.query("INSERT INTO t_index VALUES (1)").unwrap();
         // The commit logs the nested value.

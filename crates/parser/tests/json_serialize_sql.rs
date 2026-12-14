@@ -99,7 +99,9 @@ fn same_error_but_source_range(expected: &str, actual: &str) -> bool {
             fields
         })
     };
-    expected.starts_with("{\"error\":true") && fields(expected).is_some() && fields(expected) == fields(actual)
+    expected.starts_with("{\"error\":true")
+        && fields(expected).is_some()
+        && fields(expected) == fields(actual)
 }
 
 /// roastedDuck's pinned output for [`KNOWN_DIFFERENCES`] (hex statement, JSON).
@@ -159,7 +161,10 @@ fn reproduces_duckdb_2_0_1_json_serialize_sql() {
     // roastedDuck's own output for the known differences is what was pinned.
     let pinned = known_actual.join("\n") + "\n";
     if std::env::var_os("JSON_SERIALIZE_SQL_PIN").is_some() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/json_serialize_sql_known_roastedduck.tsv");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/json_serialize_sql_known_roastedduck.tsv"
+        );
         std::fs::write(path, &pinned).expect("write the pinned output");
         return;
     }
@@ -167,7 +172,10 @@ fn reproduces_duckdb_2_0_1_json_serialize_sql() {
     let mut actual: Vec<&str> = pinned.lines().collect();
     expected.sort_unstable();
     actual.sort_unstable();
-    assert_eq!(actual, expected, "roastedDuck's output for a known difference changed");
+    assert_eq!(
+        actual, expected,
+        "roastedDuck's output for a known difference changed"
+    );
 }
 
 /// The comparison of errors keeps every field but the source range.
@@ -178,7 +186,8 @@ fn errors_differ_only_in_their_source_range() {
     assert!(same_error_but_source_range(expected, reordered));
     let moved = r#"{"error":true,"error_type":"parser","error_message":"syntax error","error_subtype":"SYNTAX_ERROR","position":"8"}"#;
     assert!(!same_error_but_source_range(expected, moved));
-    let other_subtype = r#"{"error":true,"error_type":"parser","error_message":"syntax error","position":"7"}"#;
+    let other_subtype =
+        r#"{"error":true,"error_type":"parser","error_message":"syntax error","position":"7"}"#;
     assert!(!same_error_but_source_range(expected, other_subtype));
     let escaped = r#"{"error":true,"error_type":"parser","error_message":"\"a\", \"b\"","position":"1"}"#;
     assert!(same_error_but_source_range(escaped, escaped));

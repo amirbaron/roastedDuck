@@ -716,8 +716,8 @@ impl Catalog {
         if !entry.internal {
             let catalog = self.name();
             for dependency in &entry.dependencies {
-                let other_catalog = !dependency.catalog.is_empty()
-                    && !dependency.catalog.eq_ignore_ascii_case(&catalog);
+                let other_catalog =
+                    !dependency.catalog.is_empty() && !dependency.catalog.eq_ignore_ascii_case(&catalog);
                 if other_catalog || self.committed_entry_exists(&system, &dependency.entry) {
                     continue;
                 }
@@ -732,12 +732,18 @@ impl Catalog {
     }
 
     /// Whether the entry `info` names exists (`DependencyManager::LookupEntry`).
-    fn committed_entry_exists(&self, transaction: &Transaction, info: &roastedduck_ast::CatalogEntryInfo) -> bool {
+    fn committed_entry_exists(
+        &self,
+        transaction: &Transaction,
+        info: &roastedduck_ast::CatalogEntryInfo,
+    ) -> bool {
         if info.catalog_type == roastedduck_ast::CatalogType::SchemaEntry {
             return self.schema(transaction, &info.name).is_some();
         }
-        CatalogType::from_ast(info.catalog_type)
-            .is_some_and(|ty| self.get_entry(transaction, ty, &info.schema, &info.name).is_some())
+        CatalogType::from_ast(info.catalog_type).is_some_and(|ty| {
+            self.get_entry(transaction, ty, &info.schema, &info.name)
+                .is_some()
+        })
     }
 
     /// `CREATE SCHEMA` (DuckDB's `DuckCatalog::CreateSchema`).

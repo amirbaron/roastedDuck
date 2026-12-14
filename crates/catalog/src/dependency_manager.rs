@@ -335,7 +335,10 @@ impl LinkSet {
         prefix.push(0);
         let chains = self.lock();
         chains
-            .range::<[u8], _>((std::ops::Bound::Included(prefix.as_bytes()), std::ops::Bound::Unbounded))
+            .range::<[u8], _>((
+                std::ops::Bound::Included(prefix.as_bytes()),
+                std::ops::Bound::Unbounded,
+            ))
             .take_while(|(key, _)| key.starts_with(prefix.as_bytes()))
             .filter_map(|(_, chain)| pick(chain))
             .filter(|version| {
@@ -529,11 +532,7 @@ impl DependencyManager {
     ) -> Result<()> {
         let mangled = mangle(object);
         let created_since = |version: &Arc<LinkVersion>| version.timestamp() >= start_time;
-        let dependent_since = self
-            .dependents
-            .scan_committed(&mangled)
-            .iter()
-            .any(created_since);
+        let dependent_since = self.dependents.scan_committed(&mangled).iter().any(created_since);
         let owned_since = self
             .subjects
             .scan_committed(&mangled)
@@ -573,7 +572,10 @@ mod tests {
         let schema = info(AstCatalogType::SchemaEntry, "", "main");
         assert_eq!(mangle(&table), "Table\0main\0t");
         assert_eq!(mangle(&schema), "Schema\0main");
-        assert_eq!(key(&mangle(&schema), &mangle(&table)), "Schema\0main\0Table\0main\0t");
+        assert_eq!(
+            key(&mangle(&schema), &mangle(&table)),
+            "Schema\0main\0Table\0main\0t"
+        );
         assert_eq!(
             describe(&info(AstCatalogType::TypeEntry, "main", "mood")),
             "main.mood(Type)"
@@ -593,13 +595,19 @@ mod tests {
         let t2 = manager.begin();
         let t1 = manager.begin();
         links
-            .create_dependency(Some(&t1), Link::dependency(&d, x.clone(), LogicalDependency::BLOCKING))
+            .create_dependency(
+                Some(&t1),
+                Link::dependency(&d, x.clone(), LogicalDependency::BLOCKING),
+            )
             .unwrap();
         manager.commit(&t1).unwrap();
         let t3 = manager.begin();
         links.cleanup(&t3, &d).unwrap();
         let error = links.verify_commit_drop(t2.start_time, &x, b"mood").unwrap_err();
-        assert!(error.to_string().contains("Could not commit DROP of \"mood\""), "{error}");
+        assert!(
+            error.to_string().contains("Could not commit DROP of \"mood\""),
+            "{error}"
+        );
         manager.rollback(&t3);
         assert!(links.verify_commit_drop(t2.start_time, &x, b"mood").is_err());
         manager.rollback(&t2);

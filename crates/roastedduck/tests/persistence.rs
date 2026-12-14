@@ -762,7 +762,11 @@ fn drops_do_not_commit_under_dependents_hidden_by_uncommitted_changes() {
     hider.query("BEGIN").unwrap();
     hider.query("ALTER TABLE tbl ADD COLUMN j INTEGER").unwrap();
     assert_eq!(
-        dropper.query("DROP INDEX idx").map(|_| ()).unwrap_err().raw_message(),
+        dropper
+            .query("DROP INDEX idx")
+            .map(|_| ())
+            .unwrap_err()
+            .raw_message(),
         r#"Catalog write-write conflict on alter with "Table\0main\0tbl\0Index\0main\0idx""#
     );
     hider.query("COMMIT").unwrap();

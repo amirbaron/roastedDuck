@@ -50,7 +50,11 @@ impl<'m> Emitter<'m> {
     /// The derives of a class's type, or of the enum of its subclasses (which always
     /// derives `Clone`).
     fn derives_with_clone(&self, class: &Class, clone: bool) -> String {
-        let mut derives = if clone { vec!["Clone", "Debug"] } else { vec!["Debug"] };
+        let mut derives = if clone {
+            vec!["Clone", "Debug"]
+        } else {
+            vec!["Debug"]
+        };
         for derive in self.derives.iter().chain(class.config.derives) {
             if !derives.contains(derive) {
                 derives.push(derive);

@@ -204,7 +204,8 @@ impl QueryExecution {
             return Ok(ExecutionStep::Blocked);
         };
         let stack = shared.producer.stack();
-        match super::task_scheduler::on_task_stack(stack, || task.execute(TaskExecutionMode::ProcessPartial)) {
+        match super::task_scheduler::on_task_stack(stack, || task.execute(TaskExecutionMode::ProcessPartial))
+        {
             TaskExecutionResult::NotFinished => {}
             TaskExecutionResult::Blocked => {
                 if let Some(task) = current.take() {

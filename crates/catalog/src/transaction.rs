@@ -182,7 +182,11 @@ impl CatalogUndo for CommitCheck {
 
     fn verify_commit(&self, start_time: u64) -> Result<()> {
         match self {
-            Self::Dropped { manager, object, name } => {
+            Self::Dropped {
+                manager,
+                object,
+                name,
+            } => {
                 manager.verify_commit_drop(start_time, object, name)?;
             }
             Self::DependencyExists {

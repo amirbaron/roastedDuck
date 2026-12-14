@@ -340,7 +340,11 @@ impl CatalogSet {
     /// Adds an entry visible to every transaction (built-in objects, and entries of a
     /// loaded checkpoint, whose dependency links are committed with them).
     pub fn create_committed(&self, entry: CatalogEntry) -> Result<()> {
-        let links = if entry.internal { Vec::new() } else { self.entry_links(&entry) };
+        let links = if entry.internal {
+            Vec::new()
+        } else {
+            self.entry_links(&entry)
+        };
         {
             let mut chains = self.lock();
             let name = key(entry.name());
@@ -725,7 +729,11 @@ impl CatalogSet {
                         .filter(|link| !link.ownership)
                         .collect()
                 });
-                links = Some((self.entry_info(current), self.entry_info(&entry), new_dependencies));
+                links = Some((
+                    self.entry_info(current),
+                    self.entry_info(&entry),
+                    new_dependencies,
+                ));
             }
             version = Version::new(transaction.transaction_id, Some(Arc::new(entry)));
             chain.insert(0, Arc::clone(&version));

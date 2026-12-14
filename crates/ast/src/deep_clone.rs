@@ -59,10 +59,8 @@ mod tests {
             .spawn(|| {
                 let mut expression = ParsedExpression::star();
                 for _ in 0..20_000 {
-                    expression = ParsedExpression::operator(
-                        crate::ExpressionType::OperatorNot,
-                        vec![expression],
-                    );
+                    expression =
+                        ParsedExpression::operator(crate::ExpressionType::OperatorNot, vec![expression]);
                 }
                 let copy = expression.clone();
                 let mut depth = 0;
