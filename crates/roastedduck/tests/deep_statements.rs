@@ -53,6 +53,27 @@ fn deep_case_expressions() {
     });
 }
 
+/// A column type is bound as a TYPE expression, one binder level per nested type, as in a
+/// cast or `CREATE TYPE`: `CREATE TABLE` and `ALTER TABLE ADD COLUMN` allow 993 levels and
+/// refuse 994, as C++ 2.0.1 does.
+#[test]
+fn deep_column_types() {
+    on_small_stack(|connection| {
+        let structs = |n: usize| format!("{}INT{}", "STRUCT(a ".repeat(n), ")".repeat(n));
+        let lists = |n: usize| format!("INT{}", "[]".repeat(n));
+        for ty in [structs(993), lists(993)] {
+            connection.query(format!("CREATE TABLE t(x {ty})")).unwrap();
+            connection.query(format!("ALTER TABLE t ADD COLUMN y {ty}")).unwrap();
+            connection.query("DROP TABLE t").unwrap();
+        }
+        connection.query("CREATE TABLE t(i INT)").unwrap();
+        for ty in [structs(994), lists(994)] {
+            assert!(error(connection, &format!("CREATE TABLE u(x {ty})")).contains(DEPTH_ERROR));
+            assert!(error(connection, &format!("ALTER TABLE t ADD COLUMN x {ty}")).contains(DEPTH_ERROR));
+        }
+    });
+}
+
 #[test]
 fn deep_subqueries() {
     on_small_stack(|connection| {
