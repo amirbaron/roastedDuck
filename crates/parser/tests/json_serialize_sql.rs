@@ -108,7 +108,11 @@ fn same_error_but_source_range(expected: &str, actual: &str) -> bool {
 const PINNED_KNOWN: &str = include_str!("fixtures/json_serialize_sql_known_roastedduck.tsv");
 
 fn hex(text: &str) -> String {
-    text.bytes().map(|byte| format!("{byte:02x}")).collect()
+    use std::fmt::Write as _;
+    text.bytes().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
 }
 
 fn unhex(hex: &str) -> String {

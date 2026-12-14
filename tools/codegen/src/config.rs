@@ -51,6 +51,10 @@ pub enum Content {
 
 /// Overrides for one spec class.
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent per-class overrides, each defaulting to off"
+)]
 pub struct ClassConfig {
     pub class: &'static str,
     /// Rust name, if not derived from the C++ name.
