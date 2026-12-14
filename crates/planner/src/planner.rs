@@ -114,16 +114,34 @@ impl PlanDepth {
 
 /// The levels of `expression` and of the most nested type among its nodes, walked without
 /// recursion. Every statement is measured, so leaves and flat types take no allocation.
+/// The body of a lambda function (`list_transform(l, x -> ...)`) counts as a level below
+/// its call: it is not a child, but it is copied, executed and dropped with the call.
 fn expression_depth(expression: &crate::expression::Expression) -> (usize, usize) {
-    let children = expression.children();
+    let children = nested(expression);
     let (mut deepest, mut types) = (1, type_depth(&expression.return_type));
     let mut pending: Vec<_> = children.into_iter().map(|child| (child, 2)).collect();
     while let Some((expression, level)) = pending.pop() {
         deepest = deepest.max(level);
         types = types.max(type_depth(&expression.return_type));
-        pending.extend(expression.children().into_iter().map(|child| (child, level + 1)));
+        pending.extend(nested(expression).into_iter().map(|child| (child, level + 1)));
     }
     (deepest, types)
+}
+
+/// The expressions one level below `expression`: its children and a lambda's body.
+fn nested(expression: &crate::expression::Expression) -> Vec<&crate::expression::Expression> {
+    let mut children = expression.children();
+    match &expression.kind {
+        crate::expression::ExpressionKind::Function(function) => {
+            children.extend(function.lambda.as_deref());
+        }
+        crate::expression::ExpressionKind::Lambda(lambda) => {
+            children.push(&lambda.lambda_expr);
+            children.extend(&lambda.captures);
+        }
+        _ => {}
+    }
+    children
 }
 
 /// The levels of `ty` (a LIST of INTEGER has two), walked without recursion.

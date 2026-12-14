@@ -484,3 +484,25 @@ fn deep_expressions_run_by_worker_threads() {
         }
     });
 }
+
+/// A lambda's body is no child of its call, but the plan copies, runs and drops it with
+/// the call: the plan's measure counts it (re-review 2, R4: a scalar macro whose body holds
+/// a 200-level lambda aborted on 512 KiB, where the same body written inline answered).
+#[test]
+fn deep_lambdas_in_macros() {
+    on_small_stack(|connection| {
+        for n in [200, 400] {
+            let body = format!("{}x{}", "(".repeat(n), " + 1)".repeat(n));
+            connection
+                .query(format!(
+                    "CREATE OR REPLACE MACRO lm(l) AS list_transform(l, lambda x: {body})"
+                ))
+                .unwrap();
+            assert_eq!(value(connection, "SELECT lm([1, 2])"), format!("[{}, {}]", n + 1, n + 2));
+            assert_eq!(
+                value(connection, "SELECT lm([r]) FROM range(3) t(r) ORDER BY r DESC LIMIT 1"),
+                format!("[{}]", n + 2)
+            );
+        }
+    });
+}
