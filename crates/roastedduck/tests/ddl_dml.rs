@@ -193,6 +193,29 @@ fn dotted_create_schema_names_resolve_like_duckdb() {
     );
 }
 
+/// `DROP SCHEMA` without CASCADE lists the entries that block it, as DuckDB 2.0.1's
+/// dependency manager does: an index depends on its schema without blocking its drop.
+#[test]
+fn drop_schema_lists_what_blocks_it() {
+    let mut con = connect();
+    for sql in [
+        "CREATE SCHEMA s2",
+        "CREATE TABLE s2.t (i INTEGER)",
+        "CREATE INDEX q_expr ON s2.t ((i + 1))",
+        "CREATE INDEX q_plain ON s2.t (i)",
+    ] {
+        con.query(sql).unwrap();
+    }
+    assert_eq!(
+        error(&mut con, "DROP SCHEMA s2"),
+        "Dependency Error: Cannot drop entry \"s2\" because there are entries that depend on it.\n\
+         table \"t\" depends on schema \"s2\".\n\
+         Use DROP...CASCADE to drop all dependents."
+    );
+    con.query("DROP SCHEMA s2 CASCADE").unwrap();
+    assert_eq!(rows(&mut con, "SELECT count(*) FROM duckdb_indexes()"), vec![vec!["0"]]);
+}
+
 #[test]
 fn rolled_back_ddl_and_dml_disappear() {
     let mut con = connect();

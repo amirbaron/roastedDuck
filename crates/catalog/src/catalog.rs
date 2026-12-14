@@ -1603,12 +1603,20 @@ impl Catalog {
             .flat_map(|set| set.scan(transaction))
             .filter(|entry| !entry.internal)
             .collect();
-        if !dependents.is_empty() && !cascade {
+        // Every entry depends on its schema (`AddEntryInternal`), but an index's dependency
+        // carries the default flags, which `CreateDependencies` turns into none for indexes:
+        // it blocks nothing, and an index goes with its table (`CheckDropDependencies` lists
+        // only the dependents `CascadeDrop` refuses).
+        let blocking: Vec<&Arc<CatalogEntry>> = dependents
+            .iter()
+            .filter(|entry| entry.catalog_type() != CatalogType::Index)
+            .collect();
+        if !blocking.is_empty() && !cascade {
             let mut message = roastedduck_common::byte_format!(
                 "Cannot drop entry \"{}\" because there are entries that depend on it.\n",
                 schema.name()
             );
-            for entry in dependents.iter().rev() {
+            for entry in blocking.into_iter().rev() {
                 let _ = roastedduck_common::byte_write!(
                     message,
                     "{} \"{}\" depends on schema \"{}\".\n",
