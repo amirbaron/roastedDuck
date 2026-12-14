@@ -2628,9 +2628,11 @@ impl Database {
             || self.external_extensions().contains(b"httpfs")
     }
 
-    /// Register roastedDuck's compatible HTTPFS transports and secret providers.
+    /// Register roastedDuck's compatible HTTPFS transports and secret providers: loads the
+    /// bundled httpfs extension, as `LOAD httpfs` does, so that loading it again (autoloading
+    /// a secret type or a URL scheme of it, for example) does nothing.
     pub fn register_http_file_system(&self) -> Result<()> {
-        self.instance.register_http_file_system()
+        self.instance.load_static_extension(StaticExtension::Httpfs)
     }
 
     /// Runs queued tasks of the database's queries on the calling thread (DuckDB's
