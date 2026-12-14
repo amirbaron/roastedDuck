@@ -2595,6 +2595,7 @@ impl Database {
             verification_running: false,
             active_query: None,
             next_query_id: 0,
+            statement_stack: 0,
             client: Arc::default(),
         };
         connection
@@ -2827,6 +2828,10 @@ pub struct Connection {
     active_query: Option<active_query::ActiveQuery>,
     /// The id of the last query made active.
     next_query_id: u64,
+    /// The stack the statement being started needs, the most any of its steps measured
+    /// ([`Connection::on_statement_stack`], [`Connection::on_plan_stack`]); its executor's
+    /// tasks run with that much, on whichever thread runs them.
+    statement_stack: usize,
     /// The interrupt flag and progress other threads may use (DuckDB's
     /// `ClientContext::interrupted` and `query_progress`).
     client: Arc<ClientHandle>,
@@ -4188,14 +4193,19 @@ impl Connection {
         start: impl FnOnce(&mut Self, RunMode) -> Result<T> + Send,
     ) -> Result<T> {
         let needed = depth.stack_size();
-        if roastedduck_common::stack::fits(needed) {
-            return start(self, mode);
-        }
-        let mode = RunMode::Materialize(mode.memory_type());
-        roastedduck_common::stack::with_stack(needed, "roastedduck-statement", || {
-            let _scope = self.query_scope();
+        let previous = self.statement_stack;
+        self.statement_stack = previous.max(needed);
+        let result = if roastedduck_common::stack::fits(needed) {
             start(self, mode)
-        })
+        } else {
+            let mode = RunMode::Materialize(mode.memory_type());
+            roastedduck_common::stack::with_stack(needed, "roastedduck-statement", || {
+                let _scope = self.query_scope();
+                start(self, mode)
+            })
+        };
+        self.statement_stack = previous;
+        result
     }
 
     /// Runs `rest`, the work after binding a statement into `plan` (optimizing it, planning
@@ -4213,11 +4223,16 @@ impl Connection {
         rest: impl FnOnce(&mut Self, LogicalOperator, RunMode) -> Result<T>,
     ) -> Result<T> {
         let needed = roastedduck_planner::PlanDepth::of(&mut plan).stack_size();
-        if roastedduck_common::stack::fits(needed) {
-            return rest(self, plan, mode);
-        }
-        let mode = RunMode::Materialize(mode.memory_type());
-        roastedduck_common::stack::grow_to(needed, || rest(self, plan, mode))
+        let previous = self.statement_stack;
+        self.statement_stack = previous.max(needed);
+        let result = if roastedduck_common::stack::fits(needed) {
+            rest(self, plan, mode)
+        } else {
+            let mode = RunMode::Materialize(mode.memory_type());
+            roastedduck_common::stack::grow_to(needed, || rest(self, plan, mode))
+        };
+        self.statement_stack = previous;
+        result
     }
 
     fn start_statement_here(&mut self, statement: SqlStatement, mode: RunMode) -> Result<StatementRun> {
@@ -5604,6 +5619,7 @@ impl Connection {
             estimates,
             streaming_result: streaming,
             force_external: self.settings.force_external(),
+            stack: self.statement_stack,
         };
         let execution = match QueryExecution::new(root, env, &options) {
             Ok(execution) => execution,

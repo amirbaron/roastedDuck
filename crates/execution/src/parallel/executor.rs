@@ -43,6 +43,9 @@ pub struct QueryOptions {
     pub streaming_result: bool,
     /// The `debug_force_external` setting (`ClientConfig::force_external`).
     pub force_external: bool,
+    /// The stack the plan's measure asks for: every task of the query, on whichever thread
+    /// runs it, has at least that much (`task_scheduler::on_task_stack`).
+    pub stack: usize,
 }
 
 impl Default for QueryOptions {
@@ -53,6 +56,7 @@ impl Default for QueryOptions {
             client_interrupted: None,
             estimates: CardinalityEstimates::default(),
             streaming_result: false,
+            stack: 0,
             force_external: false,
         }
     }
@@ -126,7 +130,7 @@ impl QueryExecution {
     /// and schedules the events whose dependencies are met (`Executor::Initialize`).
     pub fn new(root: PhysicalRef, env: Arc<ClientEnv>, options: &QueryOptions) -> Result<Self> {
         let graph = PipelineBuilder::build(&root, options.preserve_insertion_order)?;
-        let producer = env.scheduler.create_producer();
+        let producer = env.scheduler.create_producer(options.stack);
         let opener = roastedduck_function::file_system::opener();
         let client = Arc::new(QueryClient {
             force_external: options.force_external,
@@ -199,7 +203,8 @@ impl QueryExecution {
             }
             return Ok(ExecutionStep::Blocked);
         };
-        match task.execute(TaskExecutionMode::ProcessPartial) {
+        let stack = shared.producer.stack();
+        match super::task_scheduler::on_task_stack(stack, || task.execute(TaskExecutionMode::ProcessPartial)) {
             TaskExecutionResult::NotFinished => {}
             TaskExecutionResult::Blocked => {
                 if let Some(task) = current.take() {

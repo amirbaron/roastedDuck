@@ -39,6 +39,10 @@ const MAX_THREAD_STACK: usize = 1024 * 1024 * 1024;
 const GROW_RED_ZONE: usize = 256 * 1024 + RED_ZONE;
 /// The size of a segment [`grow`] adds.
 const GROW_SEGMENT: usize = MIN_THREAD_STACK;
+/// The stack of the threads that run any query's tasks (the scheduler's workers): what a
+/// thread or segment gets for deep work. Reserved, it costs address space only; a task of
+/// a deeper plan still grows its stack ([`grow_to`]).
+pub const WORKER_STACK: usize = MIN_THREAD_STACK;
 
 /// The bytes of stack left below the caller's frame, if the platform tells.
 #[inline]

@@ -422,3 +422,28 @@ fn recursive_and_nested_macros() {
         assert!(error(connection, "SELECT m248(1)").contains(DEPTH_ERROR));
     });
 }
+
+/// Deep expressions over a table scanned in parallel: the pipeline tasks run on the
+/// scheduler's workers, whose stacks hold what the plan's measure asks for (re-review 2, R2:
+/// workers had 2 MiB stacks, and `sum(r + r + ...)` of 800 terms aborted on the default
+/// 8 MiB main thread where C++ answers). With one thread, the caller runs them.
+#[test]
+fn deep_expressions_run_by_worker_threads() {
+    on_stack(DEFAULT_THREAD_STACK, |connection| {
+        // Two row groups, so two scan tasks.
+        connection
+            .query("CREATE TABLE big AS SELECT range AS r FROM range(130000)")
+            .unwrap();
+        let plus = format!("SELECT sum({}) FROM big", vec!["r"; 800].join(" + "));
+        let case = format!(
+            "SELECT sum({}r{}) FROM big",
+            "CASE WHEN r >= 0 THEN ".repeat(900),
+            " END".repeat(900)
+        );
+        for threads in ["4", "1"] {
+            connection.query(format!("SET threads = {threads}")).unwrap();
+            assert_eq!(value(connection, &plus), "6759948000000", "{threads}");
+            assert_eq!(value(connection, &case), "8449935000", "{threads}");
+        }
+    });
+}
