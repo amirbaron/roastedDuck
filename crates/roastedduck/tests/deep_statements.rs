@@ -142,6 +142,32 @@ fn deep_function_calls() {
     });
 }
 
+/// While the NOTs of a chain are transformed, before their operand, each counts as a level
+/// of the transformer's depth (DuckDB's `NotExpression` chain rule): 999 under a function
+/// call and a lambda exceed it, a parser error as in C++ 2.0.1; 998 are the binder's error.
+#[test]
+fn not_chains_in_lambdas() {
+    on_small_stack(|connection| {
+        let filter = |n: usize| {
+            format!(
+                "SELECT list_filter([1, 2], lambda x: {}(x > 1))",
+                "NOT ".repeat(n)
+            )
+        };
+        assert_eq!(value(connection, &filter(980)), "[2]");
+        let binder = error(connection, &filter(998));
+        assert!(
+            binder.starts_with("Binder Error: ") && binder.contains(DEPTH_ERROR),
+            "{binder}"
+        );
+        let parser = error(connection, &filter(999));
+        assert!(
+            parser.starts_with("Parser Error: ") && parser.contains(DEPTH_ERROR),
+            "{parser}"
+        );
+    });
+}
+
 #[test]
 fn deep_and_long_in_lists() {
     on_small_stack(|connection| {
