@@ -269,8 +269,10 @@ pub struct SequenceData {
     pub usage_count: u64,
     /// The next value.
     pub counter: i64,
-    /// The value `currval` returns.
-    pub last_value: i64,
+    /// The value `currval` returns: the last value `nextval` returned, `None` before the
+    /// first one, and for a sequence stored before v2.0.0 whose last value cannot be
+    /// derived from its counter.
+    pub last_value: Option<i64>,
     pub increment: i64,
     pub start_value: i64,
     pub min_value: i64,
@@ -291,10 +293,9 @@ impl SequenceEntry {
             data: Arc::new(std::sync::Mutex::new(SequenceData {
                 usage_count: info.usage_count,
                 counter: info.start_value,
-                // The stored `last_value` (v2.0.0).
-                // TODO(M3): the 2.0 sequence semantics: an unset `last_value` (`currval`
-                // before `nextval`) and `DeriveLastValue` for older files.
-                last_value: info.last_value.unwrap_or(info.start_value),
+                // The stored `last_value` (v2.0.0); older files derive it once loaded
+                // (`derive_last_value`).
+                last_value: info.last_value,
                 increment: info.increment,
                 start_value: info.start_value,
                 min_value: info.min_value,
@@ -348,7 +349,7 @@ impl SequenceEntry {
                 )));
             }
         }
-        data.last_value = result;
+        data.last_value = Some(result);
         data.usage_count += 1;
         Ok(result)
     }
@@ -357,28 +358,28 @@ impl SequenceEntry {
     /// already (`SequenceCatalogEntry::ReplayValue`).
     /// The value `currval` returns after loading a sequence used before but stored before
     /// v2.0.0, which did not store it (`SequenceCatalogEntry::DeriveLastValue`): the one
-    /// before the counter, unless that lies outside the range (a cycle wrapped).
+    /// before the counter, unless that lies outside the range (a cycle wrapped), in which
+    /// case it stays unknown.
     pub fn derive_last_value(&self) {
         let mut data = self.lock();
-        if data.usage_count == 0 {
+        if data.last_value.is_some() || data.usage_count == 0 {
             return;
         }
         if let Some(last_value) = data.counter.checked_sub(data.increment)
             && (data.min_value..=data.max_value).contains(&last_value)
         {
-            data.last_value = last_value;
+            data.last_value = Some(last_value);
         }
     }
 
-    /// `last_value` is the value `currval` returns, logged since storage version v2.0.0.
+    /// `last_value` is the value `currval` returns, logged since storage version v2.0.0
+    /// (`SequenceCatalogEntry::ReplayValue`).
     pub fn replay_value(&self, usage_count: u64, counter: i64, last_value: Option<i64>) {
         let mut data = self.lock();
         if usage_count > data.usage_count {
             data.usage_count = usage_count;
             data.counter = counter;
-            if let Some(last_value) = last_value {
-                data.last_value = last_value;
-            }
+            data.last_value = last_value;
         }
     }
 
@@ -389,13 +390,9 @@ impl SequenceEntry {
 
     /// `SequenceCatalogEntry::CurrentValue`.
     pub fn current_value(&self) -> roastedduck_common::Result<i64> {
-        let data = self.lock();
-        if data.usage_count == 0 {
-            return Err(sequence_error(
-                "currval: sequence is not yet defined in this session".to_owned(),
-            ));
-        }
-        Ok(data.last_value)
+        self.lock().last_value.ok_or_else(|| {
+            sequence_error("currval: sequence is not yet defined in this session".to_owned())
+        })
     }
 }
 

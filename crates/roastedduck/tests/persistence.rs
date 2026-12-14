@@ -475,3 +475,63 @@ fn rolled_back_bulk_inserts_free_their_blocks() {
     );
     assert_eq!(rows(&mut con, "SELECT count(*) FROM t"), vec![vec!["0"]]);
 }
+
+/// `currval` after reopening: from v2.0.0 on the last value is stored; older storage
+/// versions derive it from the counter, unless a cycle wrapped it (then it is undefined,
+/// as in DuckDB 2.0.1, instead of an invented one), and an upgrade keeps it undefined.
+#[test]
+fn sequence_last_values_survive_reopening() {
+    let path = temp_path("sequences");
+    let old = format!("{path}.v150.db");
+    let _ = std::fs::remove_file(&old);
+    let (database, mut con) = open(&path);
+    let currval = |con: &mut Connection, sequence: &str| {
+        con.query(format!("SELECT currval('{sequence}')"))
+            .map(|result| result.value(0, 0).to_varchar().unwrap())
+            .map_err(|error| error.to_string())
+    };
+    con.query(format!("ATTACH '{old}' AS old (STORAGE_VERSION 'v1.5.0')"))
+        .unwrap();
+    con.query("CREATE SEQUENCE seq_cyc START 1 MAXVALUE 2 CYCLE").unwrap();
+    con.query("CREATE SEQUENCE old.cyc START 1 MAXVALUE 2 CYCLE").unwrap();
+    con.query("CREATE SEQUENCE old.plain START 10 INCREMENT 5").unwrap();
+    con.query("CREATE SEQUENCE old.unused").unwrap();
+    assert!(currval(&mut con, "old.cyc").unwrap_err().contains("is not yet defined"));
+    // One database per transaction.
+    con.query("SELECT nextval('seq_cyc'), nextval('seq_cyc')").unwrap();
+    con.query("SELECT nextval('old.cyc'), nextval('old.cyc')").unwrap();
+    con.query("SELECT nextval('old.plain'), nextval('old.plain')").unwrap();
+    assert_eq!(currval(&mut con, "old.cyc").unwrap(), "2");
+    con.query("CHECKPOINT").unwrap();
+    con.query("CHECKPOINT old").unwrap();
+    con.query("DETACH old").unwrap();
+    con.query(format!("ATTACH '{old}' AS old")).unwrap();
+    // v1.5.0 stores no last value: the cycled counter (1) gives none, the other one 15.
+    let error = currval(&mut con, "old.cyc").unwrap_err();
+    assert!(error.contains("currval: sequence is not yet defined in this session"), "{error}");
+    assert_eq!(currval(&mut con, "old.plain").unwrap(), "15");
+    assert!(currval(&mut con, "old.unused").is_err());
+    // Upgrading to v2.0.0 writes no invented value.
+    con.query("DETACH old").unwrap();
+    con.query(format!("ATTACH '{old}' AS old (STORAGE_VERSION 'v2.0.0')"))
+        .unwrap();
+    con.query("CREATE TABLE old.dummy(x INTEGER)").unwrap();
+    con.query("CHECKPOINT old").unwrap();
+    con.query("DETACH old").unwrap();
+    con.query(format!("ATTACH '{old}' AS old")).unwrap();
+    assert!(currval(&mut con, "old.cyc").is_err());
+    assert_eq!(
+        rows(
+            &mut con,
+            "SELECT sequence_name, last_value FROM duckdb_sequences() WHERE database_name = 'old' ORDER BY 1"
+        ),
+        vec![vec!["cyc", "NULL"], vec!["plain", "NULL"], vec!["unused", "NULL"]]
+    );
+    assert_eq!(rows(&mut con, "SELECT nextval('old.cyc')"), vec![vec!["1"]]);
+    assert_eq!(currval(&mut con, "old.cyc").unwrap(), "1");
+    // From v2.0.0 on the last value is stored, cycled or not.
+    drop(con);
+    drop(database);
+    let (_database, mut con) = open(&path);
+    assert_eq!(currval(&mut con, "seq_cyc").unwrap(), "2");
+}

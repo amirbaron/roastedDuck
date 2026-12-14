@@ -230,9 +230,8 @@ pub fn sequence_create_info(
             max_value: data.max_value,
             start_value: data.counter,
             cycle: data.cycle,
-            // `SequenceCatalogEntry::GetInfo`: the value `currval` returns once one was
-            // taken.
-            last_value: (data.usage_count > 0).then_some(data.last_value),
+            // `SequenceCatalogEntry::GetInfo`: the value `currval` returns, if known.
+            last_value: data.last_value,
         })),
     )
 }

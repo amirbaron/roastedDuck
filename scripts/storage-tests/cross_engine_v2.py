@@ -1,6 +1,6 @@
 """Cross-engine storage checks between roastedDuck and C++ DuckDB 2.0.1.
 
-Usage: cross_engine_v2.py RUST_CLI CPP_CLI OUT [--entries-tool TOOL] [--cases expression,plain,gap,nested]
+Usage: cross_engine_v2.py RUST_CLI CPP_CLI OUT [--entries-tool TOOL] [--cases expression,plain,gap,nested,sequence]
 
 For every storage version (the default, v2.0.0, v1.5.0, v1.0.0) both engines run the
 same script, a schema whose catalog stores expressions (views, macros, table macros,
@@ -22,8 +22,11 @@ replays the other's WAL of deletes and updates by row id. The nested-schema case
 (`nested_cases`) leave C++ 2.0.1 WAL entries of nested schemas (`CREATE SCHEMA a.b`,
 entries in it, sequence values, drops); roastedDuck has no nested schemas yet, so its
 replay must refuse them with the nested-schema error and leave the files as they were,
-instead of replaying them into top-level schemas. Results go to OUT/report.json; OUT must
-not exist. File names have the same length for both engines, so that the query locations
+instead of replaying them into top-level schemas. The sequence cases (`sequence_cases`)
+have C++ write sequences at v1.5.0, which does not store the value `currval` returns: each
+engine reads them, upgrades the file to v2.0.0 and C++ reads both upgrades; a cycled
+sequence whose last value cannot be derived must stay without one. Results go to
+OUT/report.json; OUT must not exist. File names have the same length for both engines, so that the query locations
 stored in the catalog (offsets in the script, which starts with the file's path) agree.
 """
 import argparse
@@ -209,6 +212,19 @@ NESTED_WALS = {
     'checkpointed-schema': "CREATE SCHEMA a; CREATE SCHEMA a.b; CHECKPOINT; CREATE TABLE a.b.t (i INTEGER);",
 }
 NESTED_ERROR = 'Nested schemas are not supported yet'
+
+# Sequences written at v1.5.0 (no `last_value`): a cycled one whose counter wrapped, one
+# whose last value is the counter minus the increment, and one never used.
+SEQUENCE_SCHEMA = ("CREATE SEQUENCE cyc START 1 MAXVALUE 2 CYCLE; SELECT nextval('cyc'), nextval('cyc'); "
+                   "CREATE SEQUENCE plain START 10 INCREMENT 5; SELECT nextval('plain'), nextval('plain'); "
+                   "CREATE SEQUENCE unused;")
+SEQUENCE_QUERIES = [
+    "SELECT sequence_name, start_value, last_value FROM duckdb_sequences() WHERE database_name = 'db' ORDER BY 1",
+    "SELECT currval('cyc')",
+    "SELECT currval('plain')",
+    "SELECT currval('unused')",
+    "SELECT nextval('cyc'), nextval('plain'), nextval('unused')",
+]
 
 # Same-length file name tags of the two engines.
 TAGS = {'rust': 'R', 'cpp': 'C'}
@@ -467,6 +483,45 @@ def nested_cases(engines, out, env):
     return [case]
 
 
+def sequence_cases(engines, out, env):
+    """Sequences of a v1.5.0 file C++ wrote: read by both engines, then upgraded to v2.0.0
+    by each engine (a checkpoint writes `last_value`) and read by both engines."""
+    case = {'version': 'sequence-v1.5.0', 'write': {}, 'read': {}}
+    path = out / 'seq-v150.db'
+    code, _, stderr = run(engines['cpp'], attach(path, 'v1.5.0') + SEQUENCE_SCHEMA + 'CHECKPOINT;', out, env)
+    case['write']['cpp'] = {'exit': code, 'stderr': stderr.strip()[:500]}
+    files = {'C': path}
+    for writer, cli in engines.items():
+        upgraded = out / f'seq-v200-{TAGS[writer]}.db'
+        copy_database(path, upgraded)
+        script = (f"ATTACH '{upgraded}' AS db (STORAGE_VERSION 'v2.0.0'); USE db; "
+                  "CREATE TABLE dummy (x INTEGER); CHECKPOINT;")
+        code, _, stderr = run(cli, script, out, env)
+        case['write'][f'upgrade:{writer}'] = {'exit': code, 'stderr': stderr.strip()[:500]}
+        files[f'upgrade-{TAGS[writer]}'] = upgraded
+    by_cpp = {}
+    for name, file in files.items():
+        answers = {}
+        for reader, cli in engines.items():
+            outputs = []
+            # One query per run: a failing `currval` ends a script.
+            for query in SEQUENCE_QUERIES:
+                copy = out / f'seq-{name}-for-{TAGS[reader]}.db'
+                copy_database(file, copy)
+                code, stdout, stderr = run(cli, f"ATTACH '{copy}' AS db; USE db; {query};", out, env)
+                # An error is compared by its message (the shells print headers differently).
+                outputs.append((code, stderr.strip() if code else stdout.strip()))
+            answers[reader] = outputs
+        agree = answers['rust'] == answers['cpp']
+        case['read'][f'{name}:agree'] = agree
+        by_cpp[name] = answers['cpp']
+        (out / f'seq-{name}.out').write_text(json.dumps(answers, indent=1))
+    # C++ reads the same sequences from both engines' upgrades.
+    case['read']['upgrade-R=upgrade-C:agree'] = by_cpp['upgrade-R'] == by_cpp['upgrade-C']
+    case['bytes'] = {'identical': None, 'first_difference': None, 'headers_identical': None}
+    return [case]
+
+
 def gap_read(engines, out, env, case, label, files):
     """Each engine reads (a copy of) each file through GAP_QUERIES; the answers must agree."""
     for name, path in files.items():
@@ -494,7 +549,7 @@ def main():
     parser.add_argument('out', type=Path)
     parser.add_argument('--entries-tool', type=Path, default=None)
     parser.add_argument('--cases', default=None,
-                        help='comma-separated subset of expression,plain,gap,nested (default: all)')
+                        help='comma-separated subset of expression,plain,gap,nested,sequence (default: all)')
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -502,7 +557,7 @@ def main():
     env.update(TZ='UTC', DUCKDB_AGENT_MODE='0')
     engines = {'rust': args.rust.resolve(), 'cpp': args.cpp.resolve()}
     tool = args.entries_tool.resolve() if args.entries_tool else None
-    selected = args.cases.split(',') if args.cases else ['expression', 'plain', 'gap', 'nested']
+    selected = args.cases.split(',') if args.cases else ['expression', 'plain', 'gap', 'nested', 'sequence']
     cases = []
     if 'expression' in selected:
         cases += expression_cases(engines, out, env, tool)
@@ -512,6 +567,8 @@ def main():
         cases += gap_cases(engines, out, env)
     if 'nested' in selected:
         cases += nested_cases(engines, out, env)
+    if 'sequence' in selected:
+        cases += sequence_cases(engines, out, env)
     report = {'cases': cases}
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     for case in report['cases']:

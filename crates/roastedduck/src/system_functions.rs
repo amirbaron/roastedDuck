@@ -621,10 +621,9 @@ fn sequence_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 Value::bigint(data.max_value),
                 Value::bigint(data.increment),
                 Value::boolean(data.cycle),
-                if data.usage_count == 0 {
-                    Value::null(LogicalType::BIGINT)
-                } else {
-                    Value::bigint(data.last_value)
+                match data.last_value {
+                    Some(last_value) if data.usage_count > 0 => Value::bigint(last_value),
+                    _ => Value::null(LogicalType::BIGINT),
                 },
                 text(sql)?,
             ]);
