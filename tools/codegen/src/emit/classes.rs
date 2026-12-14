@@ -139,7 +139,13 @@ impl<'m> Emitter<'m> {
                     .config
                     .extra_fields
                     .iter()
-                    .map(|extra| format!("{}: {}", extra.name, extra.default)),
+                    .map(|extra| {
+                        if extra.default == extra.name {
+                            extra.name.to_owned()
+                        } else {
+                            format!("{}: {}", extra.name, extra.default)
+                        }
+                    }),
             )
             .collect::<Vec<_>>()
             .join(", ")

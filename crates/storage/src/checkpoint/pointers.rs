@@ -66,6 +66,22 @@ pub fn deserialize_meta_block_pointer(deserializer: &mut dyn Deserializer) -> Re
     Ok(MetaBlockPointer::new(block_pointer, offset))
 }
 
+impl roastedduck_serde::SerializeObject for MetaBlockPointer {
+    /// `MetaBlockPointer::Serialize`.
+    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serialize_meta_block_pointer(serializer, *self)
+    }
+}
+
+impl roastedduck_serde::DeserializeObject for MetaBlockPointer {
+    /// `MetaBlockPointer::Deserialize`.
+    fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        deserialize_meta_block_pointer(deserializer)
+    }
+}
+
+roastedduck_serde::impl_object_serde!(MetaBlockPointer);
+
 /// Writes a list of `MetaBlockPointer`s as property `field_id`.
 pub fn write_meta_pointer_list(
     serializer: &mut dyn Serializer,

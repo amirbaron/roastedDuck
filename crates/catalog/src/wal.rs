@@ -4,12 +4,16 @@
 
 use std::sync::Arc;
 
-use roastedduck_ast::{AlterInfo, AlterInfoKind, AlterTableInfo, Constraint, ParseInfo};
+use roastedduck_ast::{AlterInfo, AlterInfoKind, AlterTableInfo, Constraint, CreateInfo, ParseInfo, QualifiedName};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
-use roastedduck_serde::{Serializer, StorageVersion};
+use roastedduck_serde::{SerializeObject, Serializer};
 use roastedduck_storage::checkpoint::pointers::serialize_index_storage_info;
 use roastedduck_storage::index::art::ArtStorageInfo;
-use roastedduck_storage::wal::{WalBatch, WalType, write_wal_qualified_name};
+use roastedduck_storage::wal::{
+    WalBatch, WalCreateMacro, WalCreateSchema, WalCreateSequence, WalCreateTable, WalCreateTableMacro,
+    WalCreateType, WalCreateView, WalDropIndex, WalDropMacro, WalDropSchema, WalDropSequence, WalDropTable,
+    WalDropTableMacro, WalDropType, WalDropView, WalType,
+};
 use roastedduck_types::Value;
 
 use crate::checkpoint::{
@@ -96,43 +100,52 @@ pub(crate) fn write_create(
     if entry.temporary || entry.internal {
         return Ok(());
     }
+    let info = |info: CreateInfo| Some(Box::new(info));
     match &entry.kind {
-        // `WALCreateSchema`: from v2.0.0 the schema's `qualified_name` (its path).
-        EntryKind::Schema(_) => batch.entry(WalType::CreateSchema, |s| {
-            if s.should_serialize(StorageVersion::V2_0_0) {
-                return write_wal_qualified_name(s, 102, &[entry.name().as_bytes()]);
-            }
-            s.write_property(101, "schema", entry.name())
-        }),
+        // `WriteCreateSchema`: the schema's path (a top-level schema here).
+        EntryKind::Schema(_) => {
+            let wal_entry = WalCreateSchema {
+                schema: entry.name().to_owned(),
+                qualified_name: QualifiedName::new(entry.name().to_owned()),
+            };
+            batch.entry(WalType::CreateSchema, |s| wal_entry.serialize_fields(s))
+        }
         EntryKind::Table(table) => {
-            let info = table_create_info(catalog, schema, entry, table);
-            batch.entry(WalType::CreateTable, |s| {
-                write_create_info(s, 101, "table", &info)
-            })
+            let wal_entry = WalCreateTable {
+                table: info(table_create_info(catalog, schema, entry, table)),
+            };
+            batch.entry(WalType::CreateTable, |s| wal_entry.serialize_fields(s))
         }
         EntryKind::View(view) => {
-            let info = view_create_info(catalog, schema, entry, view);
-            batch.entry(WalType::CreateView, |s| write_create_info(s, 101, "view", &info))
+            let wal_entry = WalCreateView {
+                view: info(view_create_info(catalog, schema, entry, view)),
+            };
+            batch.entry(WalType::CreateView, |s| wal_entry.serialize_fields(s))
         }
         EntryKind::Sequence(sequence) => {
-            let info = sequence_create_info(catalog, schema, entry, sequence);
-            batch.entry(WalType::CreateSequence, |s| {
-                write_create_info(s, 101, "sequence", &info)
-            })
+            let wal_entry = WalCreateSequence {
+                sequence: info(sequence_create_info(catalog, schema, entry, sequence)),
+            };
+            batch.entry(WalType::CreateSequence, |s| wal_entry.serialize_fields(s))
         }
         EntryKind::Type(ty) => {
-            let info = type_create_info(catalog, schema, entry, ty);
-            batch.entry(WalType::CreateType, |s| write_create_info(s, 101, "type", &info))
+            let wal_entry = WalCreateType {
+                info: info(type_create_info(catalog, schema, entry, ty)),
+            };
+            batch.entry(WalType::CreateType, |s| wal_entry.serialize_fields(s))
         }
         EntryKind::Macro(_) | EntryKind::TableMacro(_) => {
-            let info = macro_create_info(catalog, schema, entry)
+            let create = macro_create_info(catalog, schema, entry)
                 .ok_or_else(|| roastedduck_common::Error::internal("expected a macro"))?;
-            let (wal_type, tag) = if matches!(entry.kind, EntryKind::Macro(_)) {
-                (WalType::CreateMacro, "macro")
+            if matches!(entry.kind, EntryKind::Macro(_)) {
+                let wal_entry = WalCreateMacro { info: info(create) };
+                batch.entry(WalType::CreateMacro, |s| wal_entry.serialize_fields(s))
             } else {
-                (WalType::CreateTableMacro, "table")
-            };
-            batch.entry(wal_type, |s| write_create_info(s, 101, tag, &info))
+                let wal_entry = WalCreateTableMacro {
+                    table_macro: info(create),
+                };
+                batch.entry(WalType::CreateTableMacro, |s| wal_entry.serialize_fields(s))
+            }
         }
         EntryKind::Index(index) => {
             let info = index_create_info(catalog, entry, index);
@@ -152,32 +165,48 @@ pub(crate) fn write_drop(batch: &mut WalBatch, schema: impl AsRef<[u8]>, entry: 
     if entry.temporary || entry.internal {
         return Ok(());
     }
-    let wal_type = match &entry.kind {
-        EntryKind::Schema(_) => {
-            return batch.entry(WalType::DropSchema, |s| {
-                if s.should_serialize(StorageVersion::V2_0_0) {
-                    return write_wal_qualified_name(s, 102, &[entry.name().as_bytes()]);
-                }
-                s.write_property(101, "schema", entry.name())
-            });
-        }
-        EntryKind::Table(_) => WalType::DropTable,
-        EntryKind::View(_) => WalType::DropView,
-        EntryKind::Sequence(_) => WalType::DropSequence,
-        EntryKind::Index(_) => WalType::DropIndex,
-        EntryKind::Type(_) => WalType::DropType,
-        EntryKind::Macro(_) => WalType::DropMacro,
-        EntryKind::TableMacro(_) => WalType::DropTableMacro,
-        _ => return Ok(()),
+    if matches!(entry.kind, EntryKind::Schema(_)) {
+        let wal_entry = WalDropSchema {
+            schema: entry.name().to_owned(),
+            qualified_name: QualifiedName::new(entry.name().to_owned()),
+        };
+        return batch.entry(WalType::DropSchema, |s| wal_entry.serialize_fields(s));
+    }
+    // `WriteDropTable` and the like: the entry's schema path and its name.
+    let qualified_name = QualifiedName {
+        path: vec![schema.into(), entry.name().to_owned()],
     };
-    batch.entry(wal_type, |s| {
-        // `WALDropTable` and the like: from v2.0.0 the entry's `qualified_name`.
-        if s.should_serialize(StorageVersion::V2_0_0) {
-            return write_wal_qualified_name(s, 103, &[schema, entry.name().as_bytes()]);
+    match &entry.kind {
+        EntryKind::Table(_) => {
+            let wal_entry = WalDropTable { qualified_name };
+            batch.entry(WalType::DropTable, |s| wal_entry.serialize_fields(s))
         }
-        s.write_property(101, "schema", schema)?;
-        s.write_property(102, "name", entry.name())
-    })
+        EntryKind::View(_) => {
+            let wal_entry = WalDropView { qualified_name };
+            batch.entry(WalType::DropView, |s| wal_entry.serialize_fields(s))
+        }
+        EntryKind::Sequence(_) => {
+            let wal_entry = WalDropSequence { qualified_name };
+            batch.entry(WalType::DropSequence, |s| wal_entry.serialize_fields(s))
+        }
+        EntryKind::Index(_) => {
+            let wal_entry = WalDropIndex { qualified_name };
+            batch.entry(WalType::DropIndex, |s| wal_entry.serialize_fields(s))
+        }
+        EntryKind::Type(_) => {
+            let wal_entry = WalDropType { qualified_name };
+            batch.entry(WalType::DropType, |s| wal_entry.serialize_fields(s))
+        }
+        EntryKind::Macro(_) => {
+            let wal_entry = WalDropMacro { qualified_name };
+            batch.entry(WalType::DropMacro, |s| wal_entry.serialize_fields(s))
+        }
+        EntryKind::TableMacro(_) => {
+            let wal_entry = WalDropTableMacro { qualified_name };
+            batch.entry(WalType::DropTableMacro, |s| wal_entry.serialize_fields(s))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The name of the index an `ADD PRIMARY KEY` creates (`UniqueConstraint::GetName`).

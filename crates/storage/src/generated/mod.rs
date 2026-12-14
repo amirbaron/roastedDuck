@@ -13,3 +13,4 @@ pub mod nodes;
     reason = "property structs of every class of the spec, with its member names"
 )]
 pub mod table_filter;
+pub mod wal;

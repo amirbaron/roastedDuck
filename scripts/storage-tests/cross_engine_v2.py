@@ -1,6 +1,6 @@
 """Cross-engine storage checks between roastedDuck and C++ DuckDB 2.0.1.
 
-Usage: cross_engine_v2.py RUST_CLI CPP_CLI OUT [--entries-tool TOOL] [--cases expression,plain,gap]
+Usage: cross_engine_v2.py RUST_CLI CPP_CLI OUT [--entries-tool TOOL] [--cases expression,plain,gap,nested]
 
 For every storage version (the default, v2.0.0, v1.5.0, v1.0.0) both engines run the
 same script, a schema whose catalog stores expressions (views, macros, table macros,
@@ -18,8 +18,12 @@ whole leading row group of a table with and without an index and checkpoint it, 
 default storage version (v2.0.0 keeps the gap) and at v1.5.0 (row ids are made dense):
 the files are compared byte for byte and read by both engines, each engine appends to
 and checkpoints each engine's file (the writes C++ must read back), and each engine
-replays the other's WAL of deletes and updates by row id. Results go to OUT/report.json;
-OUT must not exist. File names have the same length for both engines, so that the query locations
+replays the other's WAL of deletes and updates by row id. The nested-schema cases
+(`nested_cases`) leave C++ 2.0.1 WAL entries of nested schemas (`CREATE SCHEMA a.b`,
+entries in it, sequence values, drops); roastedDuck has no nested schemas yet, so its
+replay must refuse them with the nested-schema error and leave the files as they were,
+instead of replaying them into top-level schemas. Results go to OUT/report.json; OUT must
+not exist. File names have the same length for both engines, so that the query locations
 stored in the catalog (offsets in the script, which starts with the file's path) agree.
 """
 import argparse
@@ -194,6 +198,17 @@ GAP_VERSIONS = [None, 'v1.5.0']
 # The row group layout C++ reads from a file: which rows each row group holds.
 GAP_LAYOUT = ("SELECT row_group_id, column_name, segment_id, start, count, segment_type FROM pragma_storage_info('t') "
               "ORDER BY ALL")
+
+# WAL entries of nested schemas (C++ 2.0.1), one script per kind of entry.
+NESTED_WALS = {
+    'create-schema': "CREATE SCHEMA a; CREATE SCHEMA a.b;",
+    'schema-created-and-dropped': "CREATE SCHEMA a; CREATE SCHEMA a.b; DROP SCHEMA a.b;",
+    'entries': "CREATE SCHEMA a; CREATE SCHEMA a.b; CREATE TABLE a.b.t (i INTEGER); INSERT INTO a.b.t VALUES (1); "
+               "CREATE SEQUENCE a.b.s; SELECT nextval('a.b.s'); DROP TABLE a.b.t;",
+    # A checkpointed nested schema fails when the checkpoint is loaded, before the WAL.
+    'checkpointed-schema': "CREATE SCHEMA a; CREATE SCHEMA a.b; CHECKPOINT; CREATE TABLE a.b.t (i INTEGER);",
+}
+NESTED_ERROR = 'Nested schemas are not supported yet'
 
 # Same-length file name tags of the two engines.
 TAGS = {'rust': 'R', 'cpp': 'C'}
@@ -426,6 +441,32 @@ def compare_layout(cpp, out, env, rust_path, cpp_path):
     return {'identical': layouts[0] == layouts[1], 'exit': [layouts[0][0], layouts[1][0]]}
 
 
+def nested_cases(engines, out, env):
+    """C++ 2.0.1 WALs of nested-schema entries replayed by roastedDuck: each must be refused
+    with the nested-schema error (no misplaced top-level entries) and the files left alone.
+    Until nested schemas exist (M3) the first nested entry of a WAL ends the replay, so the
+    later ones are refused by the same check without being reached."""
+    case = {'version': 'nested-schema-wal', 'write': {}, 'read': {}}
+    for name, script in NESTED_WALS.items():
+        path = out / f'nested-{name}.db'
+        sql = ("PRAGMA disable_checkpoint_on_shutdown; SET checkpoint_threshold = '1TB';"
+               f"ATTACH '{path}' AS db; USE db; CREATE TABLE dummy (x INTEGER); CHECKPOINT; {script}")
+        code, _, stderr = run(engines['cpp'], sql, out, env)
+        case['write'][f'cpp:{name}'] = {'exit': code, 'stderr': stderr.strip()[:500],
+                                        'wal': Path(f'{path}.wal').exists()}
+        copy = out / f'nested-{name}-for-R.db'
+        copy_database(path, copy)
+        files = [Path(f'{copy}{suffix}') for suffix in ('', '.wal')]
+        before = [file.read_bytes() if file.exists() else b'' for file in files]
+        code, _, stderr = run(engines['rust'], f"ATTACH '{copy}' AS db; CHECKPOINT db;", out, env)
+        after = [file.read_bytes() if file.exists() else b'' for file in files]
+        refused = code != 0 and NESTED_ERROR in stderr
+        case['read'][f'{name}:rust-refuses'] = {'exit': code, 'stderr': stderr.strip()[:500]}
+        case['read'][f'{name}:agree<-cpp'] = refused and before == after
+    case['bytes'] = {'identical': None, 'first_difference': None, 'headers_identical': None}
+    return [case]
+
+
 def gap_read(engines, out, env, case, label, files):
     """Each engine reads (a copy of) each file through GAP_QUERIES; the answers must agree."""
     for name, path in files.items():
@@ -453,7 +494,7 @@ def main():
     parser.add_argument('out', type=Path)
     parser.add_argument('--entries-tool', type=Path, default=None)
     parser.add_argument('--cases', default=None,
-                        help='comma-separated subset of expression,plain,gap (default: all)')
+                        help='comma-separated subset of expression,plain,gap,nested (default: all)')
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -461,7 +502,7 @@ def main():
     env.update(TZ='UTC', DUCKDB_AGENT_MODE='0')
     engines = {'rust': args.rust.resolve(), 'cpp': args.cpp.resolve()}
     tool = args.entries_tool.resolve() if args.entries_tool else None
-    selected = args.cases.split(',') if args.cases else ['expression', 'plain', 'gap']
+    selected = args.cases.split(',') if args.cases else ['expression', 'plain', 'gap', 'nested']
     cases = []
     if 'expression' in selected:
         cases += expression_cases(engines, out, env, tool)
@@ -469,6 +510,8 @@ def main():
         cases += plain_cases(engines, out, env)
     if 'gap' in selected:
         cases += gap_cases(engines, out, env)
+    if 'nested' in selected:
+        cases += nested_cases(engines, out, env)
     report = {'cases': cases}
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     for case in report['cases']:

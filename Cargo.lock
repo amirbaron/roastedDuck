@@ -860,6 +860,7 @@ dependencies = [
  "roastedduck-ast",
  "roastedduck-common",
  "roastedduck-serde",
+ "roastedduck-storage",
  "serde",
  "serde_json",
 ]
@@ -2737,6 +2738,7 @@ name = "roastedduck-storage"
 version = "1.5.6"
 dependencies = [
  "libc",
+ "roastedduck-ast",
  "roastedduck-buffer",
  "roastedduck-common",
  "roastedduck-crypto",

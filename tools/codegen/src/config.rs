@@ -309,6 +309,7 @@ pub const EXTERNAL_TYPES: &[(&str, &str, &str)] = &[
         "roastedduck_ast",
         "ExternalResourceOptions",
     ),
+    ("MetaBlockPointer", "roastedduck_storage", "metadata::MetaBlockPointer"),
     ("LogicalIndex", "roastedduck_common", "LogicalIndex"),
     ("PhysicalIndex", "roastedduck_common", "PhysicalIndex"),
 ];
@@ -583,6 +584,13 @@ pub const TARGETS: &[Target] = &[
                     classes: Some(&["TableFilterSet", "RowGroupOrderOptions", "StorageIndex"]),
                 },
             },
+            Module {
+                name: "wal",
+                content: Content::Classes {
+                    spec: "wal.json",
+                    classes: None,
+                },
+            },
         ],
     },
     Target {
@@ -677,6 +685,50 @@ pub const ENUM_VARIANT_NAMES: &[(&str, &[(&str, &str)])] = &[(
         ("UHUGEINT", "UHugeInt"),
     ],
 )];
+
+/// A legacy `schema` or `name` property of a WAL entry: written for storage versions
+/// before v2.0.0 from the entry's `qualified_name` (`LegacySchema()`, `LegacyName()`), and
+/// read only to name an entry logged before v2.0.0.
+const fn wal_legacy(member: &'static str, write: &'static str) -> FieldConfig {
+    FieldConfig {
+        member,
+        local: true,
+        serialize_with: Some(write),
+        ..FieldConfig::DEFAULT
+    }
+}
+
+/// The `finalize_deserialization` of the WAL entries that name a catalog entry: an entry
+/// logged before v2.0.0 is named by its legacy schema and name.
+const WAL_LEGACY_QUALIFIED_NAME: &str = "let qualified_name = if qualified_name.path.is_empty() { \
+     roastedduck_ast::QualifiedName { path: vec![schema, name] } } else { qualified_name };";
+
+/// A WAL entry naming a catalog entry by its `qualified_name` (the schema path and the name),
+/// with the legacy `schema` and `name` properties of storage versions before v2.0.0.
+const fn wal_named_entry(class: &'static str, rust_name: &'static str) -> ClassConfig {
+    ClassConfig {
+        class,
+        rust_name: Some(rust_name),
+        fields: WAL_LEGACY_FIELDS,
+        finalize: Some(WAL_LEGACY_QUALIFIED_NAME),
+        ..ClassConfig::DEFAULT
+    }
+}
+
+const WAL_LEGACY_FIELDS: &[FieldConfig] = &[
+    wal_legacy("schema", "*self.qualified_name.schema()"),
+    wal_legacy("name", "*self.qualified_name.name()"),
+];
+
+/// A WAL entry carrying the `CreateInfo` of a new catalog entry.
+const fn wal_create_entry(class: &'static str, rust_name: &'static str, fields: &'static [FieldConfig]) -> ClassConfig {
+    ClassConfig {
+        class,
+        rust_name: Some(rust_name),
+        fields,
+        ..ClassConfig::DEFAULT
+    }
+}
 
 /// Per-class overrides.
 pub const CLASSES: &[ClassConfig] = &[
@@ -1154,10 +1206,47 @@ pub const CLASSES: &[ClassConfig] = &[
     // create_info.json
     ClassConfig {
         class: "CreateInfo",
-        // Hand-written (`crates/ast/src/create_info.rs`): its v2.0.0 form names the entry
-        // with a `qualified_name`, which the 1.5.6 specs do not describe.
-        custom: true,
-        fields: &[byte_string("catalog"), byte_string("schema"), byte_string("sql")],
+        // The entry keeps its 1.5.6 `catalog` and `schema` members (and the subclass its
+        // name), which binder and catalog use; `qualified_name` is written from them. An
+        // entry of a nested schema keeps its whole path in `nested_path` (nested schemas
+        // are bound in M3; `crates/ast/src/create_info.rs`).
+        fields: &[
+            FieldConfig {
+                member: "catalog",
+                field: true,
+                serialize_with: Some("self.catalog"),
+                field_type: Some("roastedduck_common::ByteString"),
+                ..FieldConfig::DEFAULT
+            },
+            FieldConfig {
+                member: "schema",
+                field: true,
+                serialize_with: Some("self.schema"),
+                field_type: Some("roastedduck_common::ByteString"),
+                ..FieldConfig::DEFAULT
+            },
+            byte_string("sql"),
+            FieldConfig {
+                member: "qualified_name",
+                local: true,
+                serialize_with: Some("crate::QualifiedName { path: self.qualified_path() }"),
+                serialize_condition: Some("self.nested_path.len() > 3"),
+                ..FieldConfig::DEFAULT
+            },
+        ],
+        // `SetQualification(catalog, schema)` and `finalize_deserialization`: a stored
+        // `qualified_name` names the entry.
+        finalize: Some(
+            "let (catalog, schema, nested_path) = crate::create_info::qualification(catalog, schema, qualified_name);",
+        ),
+        extra_fields: &[ExtraField {
+            name: "nested_path",
+            ty: "Vec<roastedduck_common::ByteString>",
+            doc: "The whole `qualified_name` path of an entry in a nested schema (longer than \
+                  `catalog.schema.name`), empty otherwise; `catalog` and `schema` hold its `Catalog()` and \
+                  `Schema()`. Nested schemas are bound in a later milestone (M3).",
+            default: "nested_path",
+        }],
         strip_suffix: Some("_ENTRY"),
         extra_variants: &[ExtraVariant {
             variant: "Secret",
@@ -1235,9 +1324,15 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "CreateSequenceInfo",
-        // Hand-written (`crates/ast/src/create_info.rs`): the v2.0.0 `last_value`.
-        custom: true,
-        fields: &[byte_string("name")],
+        // The entry name stays a member of the subclass (see `CreateInfo`).
+        fields: &[FieldConfig {
+            member: "name",
+            field: true,
+            serialize_with: Some("self.name"),
+            field_type: Some("roastedduck_common::ByteString"),
+            ..FieldConfig::DEFAULT
+        }],
+        finalize: Some(""),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1442,10 +1537,52 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "AlterInfo",
-        // Hand-written (`crates/ast/src/alter_info.rs`): its v2.0.0 form adds the entry's
-        // `qualified_name`, which the 1.5.6 specs do not describe.
-        custom: true,
-        fields: &[byte_string("catalog"), byte_string("schema"), byte_string("name")],
+        // The entry keeps its 1.5.6 `catalog`, `schema` and `name` members, which binder and
+        // catalog use; `qualified_name` is written from them, and an entry of a nested schema
+        // keeps its whole path in `nested_path` (`crates/ast/src/alter_info.rs`).
+        fields: &[
+            FieldConfig {
+                member: "catalog",
+                field: true,
+                serialize_with: Some("self.catalog"),
+                field_type: Some("roastedduck_common::ByteString"),
+                ..FieldConfig::DEFAULT
+            },
+            FieldConfig {
+                member: "schema",
+                field: true,
+                serialize_with: Some("self.schema"),
+                field_type: Some("roastedduck_common::ByteString"),
+                ..FieldConfig::DEFAULT
+            },
+            FieldConfig {
+                member: "name",
+                field: true,
+                serialize_with: Some("self.name"),
+                field_type: Some("roastedduck_common::ByteString"),
+                ..FieldConfig::DEFAULT
+            },
+            FieldConfig {
+                member: "qualified_name",
+                local: true,
+                serialize_with: Some("crate::QualifiedName { path: self.qualified_path() }"),
+                serialize_condition: Some("self.nested_path.len() > 3"),
+                ..FieldConfig::DEFAULT
+            },
+        ],
+        // `SetQualifiedName(catalog, schema, name)` and `finalize_deserialization`: a stored
+        // `qualified_name` names the entry.
+        finalize: Some(
+            "let (catalog, schema, name, nested_path) = crate::alter_info::qualification(catalog, schema, name, \
+             qualified_name);",
+        ),
+        extra_fields: &[ExtraField {
+            name: "nested_path",
+            ty: "Vec<roastedduck_common::ByteString>",
+            doc: "The whole `qualified_name` path of an entry in a nested schema (longer than \
+                  `catalog.schema.name`), empty otherwise. Nested schemas are bound in a later milestone (M3).",
+            default: "nested_path",
+        }],
         boxed: Some(true),
         ..ClassConfig::DEFAULT
     },
@@ -1992,6 +2129,57 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "BoundOrderModifier",
         data_type: Some("expression::BoundOrderModifier"),
+        ..ClassConfig::DEFAULT
+    },
+    // wal.json: the WAL entries (`duckdb/storage/wal_entry.hpp`).
+    ClassConfig {
+        class: "WALCheckpoint",
+        rust_name: Some("WalCheckpoint"),
+        ..ClassConfig::DEFAULT
+    },
+    wal_create_entry("WALCreateTable", "WalCreateTable", &[]),
+    wal_named_entry("WALDropTable", "WalDropTable"),
+    ClassConfig {
+        class: "WALCreateSchema",
+        rust_name: Some("WalCreateSchema"),
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "WALDropSchema",
+        rust_name: Some("WalDropSchema"),
+        ..ClassConfig::DEFAULT
+    },
+    wal_create_entry("WALCreateView", "WalCreateView", &[]),
+    wal_named_entry("WALDropView", "WalDropView"),
+    wal_create_entry("WALCreateSequence", "WalCreateSequence", &[]),
+    wal_named_entry("WALDropSequence", "WalDropSequence"),
+    wal_named_entry("WALSequenceValue", "WalSequenceValue"),
+    wal_create_entry("WALCreateMacro", "WalCreateMacro", &[rename("macro", "info")]),
+    wal_named_entry("WALDropMacro", "WalDropMacro"),
+    wal_create_entry("WALCreateTableMacro", "WalCreateTableMacro", &[]),
+    wal_named_entry("WALDropTableMacro", "WalDropTableMacro"),
+    wal_create_entry("WALCreateType", "WalCreateType", &[rename("type", "info")]),
+    wal_named_entry("WALDropType", "WalDropType"),
+    wal_create_entry("WALCreateTrigger", "WalCreateTrigger", &[]),
+    ClassConfig {
+        class: "WALDropTrigger",
+        rust_name: Some("WalDropTrigger"),
+        fields: WAL_LEGACY_FIELDS,
+        finalize: Some(WAL_LEGACY_QUALIFIED_NAME),
+        ..ClassConfig::DEFAULT
+    },
+    wal_named_entry("WALDropIndex", "WalDropIndex"),
+    ClassConfig {
+        class: "WALUseTable",
+        rust_name: Some("WalUseTable"),
+        fields: &[
+            wal_legacy("schema", "*self.qualified_name.schema()"),
+            wal_legacy("table", "*self.qualified_name.name()"),
+        ],
+        finalize: Some(
+            "let qualified_name = if qualified_name.path.is_empty() { \
+             roastedduck_ast::QualifiedName { path: vec![schema, table] } } else { qualified_name };",
+        ),
         ..ClassConfig::DEFAULT
     },
 ];

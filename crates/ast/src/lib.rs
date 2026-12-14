@@ -37,8 +37,6 @@ mod sql_statement;
 mod tableref;
 pub mod visit;
 
-pub use alter_info::{AlterInfo, AlterInfoKind};
-pub use create_info::{CreateInfo, CreateInfoKind, CreateSequenceInfo};
 pub use dependency::{CatalogEntryInfo, LogicalDependency};
 pub use create_sql::{columns_to_sql, index_expressions_to_sql, qualifier_to_string, sequence_to_sql};
 pub use display::{

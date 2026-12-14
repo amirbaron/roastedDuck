@@ -12,27 +12,30 @@ use std::sync::Arc;
 
 use roastedduck_ast::{
     AlterInfo, AlterInfoKind, AlterTableInfo, CatalogType as AstCatalogType, CreateInfo, DropInfo,
-    OnEntryNotFound, SqlStatement, SqlStatementKind,
+    OnEntryNotFound, QualifiedName, SqlStatement, SqlStatementKind,
 };
 use roastedduck_catalog::checkpoint::{read_create_info_property, replay_create_index};
 use roastedduck_catalog::{Catalog, CatalogType, EntryKind, Transaction};
-use roastedduck_common::{Error, ErrorKind, Result};
+use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 use roastedduck_execution::operators::{
     CatalogTableCreator, CreateEntryAction, CreateSchemaAction, CreateSequenceAction, CreateViewAction,
     DdlAction, DropAction, TableCreator,
 };
 use roastedduck_function::registered_files::OpenFlags;
-use roastedduck_serde::Deserializer;
+use roastedduck_serde::{DeserializeObject, Deserializer};
 use roastedduck_storage::DataTable;
-use roastedduck_storage::checkpoint::pointers::{
-    PersistentCollectionData, deserialize_index_storage_info, deserialize_meta_block_pointer,
-};
+use roastedduck_storage::checkpoint::pointers::{PersistentCollectionData, deserialize_index_storage_info};
 use roastedduck_storage::checkpoint::vector_serde::deserialize_chunk;
 use roastedduck_storage::file_system::StorageFile;
 use roastedduck_storage::index::{IndexBufferWriter, UnboundIndexStorage};
 use roastedduck_storage::metadata::MetaBlockPointer;
 use roastedduck_storage::storage_manager::{CheckpointAbort, StorageManager};
-use roastedduck_storage::wal::{WAL_ENCRYPTED_VERSION_NUMBER, WAL_VERSION_NUMBER, WalReader, WalType};
+use roastedduck_storage::wal::{
+    WAL_ENCRYPTED_VERSION_NUMBER, WAL_VERSION_NUMBER, WalCheckpoint, WalCreateMacro, WalCreateSchema,
+    WalCreateSequence, WalCreateTable, WalCreateTableMacro, WalCreateType, WalCreateView, WalDropIndex,
+    WalDropMacro, WalDropSchema, WalDropSequence, WalDropTable, WalDropTableMacro, WalDropType, WalDropView,
+    WalReader, WalSequenceValue, WalType, WalUseTable,
+};
 use roastedduck_types::DataChunk;
 
 use crate::attached::AttachedDatabase;
@@ -154,54 +157,50 @@ fn check_header(
     Ok(header.version)
 }
 
-/// A `QualifiedName` property of a WAL entry, written with its default (the empty path,
-/// as entries before v2.0.0 have none).
-fn read_wal_qualified_name(d: &mut dyn Deserializer, field_id: u16) -> Result<Vec<String>> {
-    if !d.on_optional_property_begin(field_id, "qualified_name")? {
-        return Ok(Vec::new());
+/// The schema and name of the catalog entry a WAL entry names by its `qualified_name`
+/// (the schema path and the name; `ReplayEntryName`). An entry of a nested schema (a path
+/// longer than `[schema, name]`) is refused: nested schemas are M3's catalog work, and
+/// replaying it into its innermost schema would put it into another schema.
+fn wal_entry_name(qualified_name: QualifiedName) -> Result<(ByteString, ByteString)> {
+    let mut path = qualified_name.path;
+    if path.len() > 2 {
+        return Err(roastedduck_ast::nested_schema_error(&path));
     }
-    d.on_object_begin()?;
-    let path: Vec<String> = d.read_property_with_default(100, "path")?;
-    d.on_object_end()?;
-    d.on_optional_property_end(true)?;
-    Ok(path)
+    let name = path.pop().unwrap_or_default();
+    let schema = path.pop().unwrap_or_default();
+    Ok((schema, name))
 }
 
-/// The schema and name of an entry: those of its `qualified_name` (schema path and name,
-/// from v2.0.0), else the legacy properties. A nested schema path keeps its innermost
-/// schema (nested schemas are M3's).
-fn qualified_or(mut path: Vec<String>, schema: String, name: String) -> (String, String) {
-    let Some(entry) = path.pop() else {
-        return (schema, name);
-    };
-    (path.pop().unwrap_or_default(), entry)
-}
-
-/// The legacy `schema` (101) and `name_tag` (102) properties of a WAL entry, or its
-/// `qualified_name` (`field_id`) from v2.0.0 on (`WALDropTable::Deserialize`, ...).
-fn read_wal_entry_name(
-    d: &mut dyn Deserializer,
-    name_tag: &'static str,
-    field_id: u16,
-) -> Result<(String, String)> {
-    let schema: String = d.read_property_with_default(101, "schema")?;
-    let name: String = d.read_property_with_default(102, name_tag)?;
-    Ok(qualified_or(read_wal_qualified_name(d, field_id)?, schema, name))
-}
-
-/// An `optional<int64_t>` property written with its default (absent when empty).
-fn read_optional_i64(d: &mut dyn Deserializer, field_id: u16, tag: &'static str) -> Result<Option<i64>> {
-    if !d.on_optional_property_begin(field_id, tag)? {
-        return Ok(None);
+/// The name of the schema a `CREATE SCHEMA` or `DROP SCHEMA` entry names: the legacy
+/// `schema` property before v2.0.0, else the schema's path (`ReplayCreateSchema`). A nested
+/// schema is refused (see [`wal_entry_name`]).
+fn wal_schema_name(schema: ByteString, qualified_name: QualifiedName) -> Result<ByteString> {
+    let mut path = qualified_name.path;
+    if path.is_empty() {
+        path.push(schema);
     }
-    let value = if d.on_nullable_begin()? {
-        Some(d.read_i64()?)
-    } else {
-        None
-    };
-    d.on_nullable_end()?;
-    d.on_optional_property_end(true)?;
-    Ok(value)
+    if path.len() > 1 {
+        return Err(roastedduck_ast::nested_schema_error(&path));
+    }
+    Ok(path.pop().unwrap_or_default())
+}
+
+/// The `CreateInfo` of a `CREATE` entry, which must be there and create an entry of type
+/// `expected` (`CheckedCreateInfo`).
+fn checked_create_info(info: Option<Box<CreateInfo>>, expected: AstCatalogType) -> Result<CreateInfo> {
+    let info = info.ok_or_else(|| {
+        Error::new(
+            ErrorKind::DataCorruption,
+            "Corrupt WAL file: entry is missing its catalog information",
+        )
+    })?;
+    if info.catalog_type() != expected {
+        return Err(Error::new(
+            ErrorKind::DataCorruption,
+            "Corrupt WAL file: entry carries catalog information of an unexpected type",
+        ));
+    }
+    Ok(*info)
 }
 
 /// Opens an entry and reads its type.
@@ -235,11 +234,7 @@ fn scan_entry(d: &mut dyn Deserializer, whole: bool) -> Result<ScannedEntry> {
     }
     Ok(match entry_type(d)? {
         WalType::WalFlush => ScannedEntry::Flush,
-        WalType::Checkpoint => ScannedEntry::Checkpoint(d.read_object_property(
-            101,
-            "meta_block",
-            deserialize_meta_block_pointer,
-        )?),
+        WalType::Checkpoint => ScannedEntry::Checkpoint(WalCheckpoint::deserialize_fields(d)?.meta_block),
         WalType::RowGroupData => ScannedEntry::RowGroupData(read_row_group_data(d)?),
         _ => ScannedEntry::Other,
     })
@@ -673,29 +668,29 @@ enum WalEntry {
     CreateTable(CreateInfo),
     CreateView(CreateInfo),
     CreateSequence(CreateInfo),
-    CreateSchema(String),
+    CreateSchema(ByteString),
     CreateIndex(CreateInfo, UnboundIndexStorage),
     /// Macros, table macros and types.
     CreateEntry(CreateInfo),
     Drop {
         catalog_type: AstCatalogType,
-        schema: String,
-        name: String,
+        schema: ByteString,
+        name: ByteString,
     },
     Alter(
         Box<AlterInfo>,
         Option<roastedduck_storage::index::art::ArtStorageInfo>,
     ),
     SequenceValue {
-        schema: String,
-        name: String,
+        schema: ByteString,
+        name: ByteString,
         usage_count: u64,
         counter: i64,
         last_value: Option<i64>,
     },
     UseTable {
-        schema: String,
-        name: String,
+        schema: ByteString,
+        name: ByteString,
     },
     Insert(DataChunk),
     RowGroupData(PersistentCollectionData),
@@ -715,35 +710,46 @@ fn parse_entry(
     storage: Option<&StorageManager>,
 ) -> Result<WalEntry> {
     let wal_type = entry_type(d)?;
-    let create_info = |d: &mut dyn Deserializer, expected: AstCatalogType, tag: &'static str| {
-        let mut info = read_create_info_property(d, 101, expected, tag)?;
+    // The `CreateInfo` of a `CREATE` entry goes to `catalog`; entries of nested schemas are
+    // refused (`ReplayQualifiedName`).
+    let create = |info: Option<Box<CreateInfo>>, expected: AstCatalogType| {
+        let mut info = checked_create_info(info, expected)?;
         info.reject_nested_schema()?;
         info.catalog = catalog.into();
         Ok::<_, Error>(info)
     };
     let entry = match wal_type {
         WalType::WalFlush => WalEntry::Flush,
-        WalType::CreateTable => WalEntry::CreateTable(create_info(d, AstCatalogType::TableEntry, "table")?),
-        WalType::CreateView => WalEntry::CreateView(create_info(d, AstCatalogType::ViewEntry, "view")?),
-        WalType::CreateSequence => {
-            WalEntry::CreateSequence(create_info(d, AstCatalogType::SequenceEntry, "sequence")?)
+        WalType::CreateTable => {
+            WalEntry::CreateTable(create(WalCreateTable::deserialize_fields(d)?.table, AstCatalogType::TableEntry)?)
         }
-        // `WALCreateSchema`: from v2.0.0 the schema is named by a `qualified_name`.
+        WalType::CreateView => {
+            WalEntry::CreateView(create(WalCreateView::deserialize_fields(d)?.view, AstCatalogType::ViewEntry)?)
+        }
+        WalType::CreateSequence => WalEntry::CreateSequence(create(
+            WalCreateSequence::deserialize_fields(d)?.sequence,
+            AstCatalogType::SequenceEntry,
+        )?),
         WalType::CreateSchema => {
-            let schema: String = d.read_property_with_default(101, "schema")?;
-            let path = read_wal_qualified_name(d, 102)?;
-            WalEntry::CreateSchema(path.last().cloned().unwrap_or(schema))
+            let entry = WalCreateSchema::deserialize_fields(d)?;
+            WalEntry::CreateSchema(wal_schema_name(entry.schema, entry.qualified_name)?)
         }
         WalType::CreateIndex => {
-            let info = create_info(d, AstCatalogType::IndexEntry, "index_catalog_entry")?;
+            let mut info = read_create_info_property(d, 101, AstCatalogType::IndexEntry, "index_catalog_entry")?;
+            info.catalog = catalog.into();
             WalEntry::CreateIndex(info, UnboundIndexStorage::Disk(read_index_storage(d, storage)?))
         }
         // `ReplayCreateMacro`, `ReplayCreateTableMacro` and `ReplayCreateType`.
-        WalType::CreateMacro => WalEntry::CreateEntry(create_info(d, AstCatalogType::MacroEntry, "macro")?),
-        WalType::CreateTableMacro => {
-            WalEntry::CreateEntry(create_info(d, AstCatalogType::TableMacroEntry, "table")?)
+        WalType::CreateMacro => {
+            WalEntry::CreateEntry(create(WalCreateMacro::deserialize_fields(d)?.info, AstCatalogType::MacroEntry)?)
         }
-        WalType::CreateType => WalEntry::CreateEntry(create_info(d, AstCatalogType::TypeEntry, "type")?),
+        WalType::CreateTableMacro => WalEntry::CreateEntry(create(
+            WalCreateTableMacro::deserialize_fields(d)?.table_macro,
+            AstCatalogType::TableMacroEntry,
+        )?),
+        WalType::CreateType => {
+            WalEntry::CreateEntry(create(WalCreateType::deserialize_fields(d)?.info, AstCatalogType::TypeEntry)?)
+        }
         WalType::DropTable
         | WalType::DropView
         | WalType::DropSequence
@@ -751,16 +757,31 @@ fn parse_entry(
         | WalType::DropMacro
         | WalType::DropTableMacro
         | WalType::DropType => {
-            let (schema, name) = read_wal_entry_name(d, "name", 103)?;
-            let catalog_type = match wal_type {
-                WalType::DropTable => AstCatalogType::TableEntry,
-                WalType::DropView => AstCatalogType::ViewEntry,
-                WalType::DropSequence => AstCatalogType::SequenceEntry,
-                WalType::DropIndex => AstCatalogType::IndexEntry,
-                WalType::DropMacro => AstCatalogType::MacroEntry,
-                WalType::DropTableMacro => AstCatalogType::TableMacroEntry,
-                _ => AstCatalogType::TypeEntry,
+            let (catalog_type, qualified_name) = match wal_type {
+                WalType::DropTable => (
+                    AstCatalogType::TableEntry,
+                    WalDropTable::deserialize_fields(d)?.qualified_name,
+                ),
+                WalType::DropView => (AstCatalogType::ViewEntry, WalDropView::deserialize_fields(d)?.qualified_name),
+                WalType::DropSequence => (
+                    AstCatalogType::SequenceEntry,
+                    WalDropSequence::deserialize_fields(d)?.qualified_name,
+                ),
+                WalType::DropIndex => (
+                    AstCatalogType::IndexEntry,
+                    WalDropIndex::deserialize_fields(d)?.qualified_name,
+                ),
+                WalType::DropMacro => (
+                    AstCatalogType::MacroEntry,
+                    WalDropMacro::deserialize_fields(d)?.qualified_name,
+                ),
+                WalType::DropTableMacro => (
+                    AstCatalogType::TableMacroEntry,
+                    WalDropTableMacro::deserialize_fields(d)?.qualified_name,
+                ),
+                _ => (AstCatalogType::TypeEntry, WalDropType::deserialize_fields(d)?.qualified_name),
             };
+            let (schema, name) = wal_entry_name(qualified_name)?;
             WalEntry::Drop {
                 catalog_type,
                 schema,
@@ -768,12 +789,11 @@ fn parse_entry(
             }
         }
         WalType::DropSchema => {
-            let schema: String = d.read_property_with_default(101, "schema")?;
-            let path = read_wal_qualified_name(d, 102)?;
+            let entry = WalDropSchema::deserialize_fields(d)?;
             WalEntry::Drop {
                 catalog_type: AstCatalogType::SchemaEntry,
-                schema: String::new(),
-                name: path.last().cloned().unwrap_or(schema),
+                schema: ByteString::new(),
+                name: wal_schema_name(entry.schema, entry.qualified_name)?,
             }
         }
         WalType::AlterInfo => {
@@ -796,23 +816,18 @@ fn parse_entry(
             WalEntry::Alter(alter, index)
         }
         WalType::SequenceValue => {
-            let schema: String = d.read_property_with_default(101, "schema")?;
-            let name: String = d.read_property_with_default(102, "name")?;
-            let usage_count = d.read_property_with_default(103, "usage_count")?;
-            let counter = d.read_property_with_default(104, "counter")?;
-            // The value `currval` returns (v2.0.0).
-            let last_value = read_optional_i64(d, 105, "last_value")?;
-            let (schema, name) = qualified_or(read_wal_qualified_name(d, 106)?, schema, name);
+            let entry = WalSequenceValue::deserialize_fields(d)?;
+            let (schema, name) = wal_entry_name(entry.qualified_name)?;
             WalEntry::SequenceValue {
                 schema,
                 name,
-                usage_count,
-                counter,
-                last_value,
+                usage_count: entry.usage_count,
+                counter: entry.counter,
+                last_value: entry.last_value,
             }
         }
         WalType::UseTable => {
-            let (schema, name) = read_wal_entry_name(d, "table", 103)?;
+            let (schema, name) = wal_entry_name(WalUseTable::deserialize_fields(d)?.qualified_name)?;
             WalEntry::UseTable { schema, name }
         }
         WalType::InsertTuple => WalEntry::Insert(d.read_object_property(101, "chunk", deserialize_chunk)?),
@@ -821,9 +836,7 @@ fn parse_entry(
             column_path: d.read_property(101, "column_indexes")?,
             chunk: d.read_object_property(102, "chunk", deserialize_chunk)?,
         },
-        WalType::Checkpoint => {
-            WalEntry::Checkpoint(d.read_object_property(101, "meta_block", deserialize_meta_block_pointer)?)
-        }
+        WalType::Checkpoint => WalEntry::Checkpoint(WalCheckpoint::deserialize_fields(d)?.meta_block),
         WalType::RowGroupData => WalEntry::RowGroupData(read_row_group_data(d)?),
         WalType::WalVersion => return Err(Error::internal("Invalid WAL entry type!")),
     };
@@ -1046,16 +1059,16 @@ impl Replayer {
         &self,
         transaction: &Transaction,
         catalog_type: AstCatalogType,
-        schema: String,
-        name: String,
+        schema: ByteString,
+        name: ByteString,
     ) -> Result<()> {
         DropAction {
             catalog: Arc::clone(&self.catalog),
             info: DropInfo {
                 catalog_type,
                 catalog: (&*self.catalog.name()).into(),
-                schema: schema.into(),
-                name: name.into(),
+                schema,
+                name,
                 if_not_found: OnEntryNotFound::ThrowException,
                 cascade: false,
                 allow_drop_internal: false,
@@ -1141,4 +1154,35 @@ fn read_index_storage(
         writer.flush()?;
     }
     Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(path: &[&str]) -> QualifiedName {
+        QualifiedName {
+            path: path.iter().map(|part| ByteString::from(*part)).collect(),
+        }
+    }
+
+    #[test]
+    fn nested_schema_paths_are_refused_not_truncated() {
+        let (schema, entry) = wal_entry_name(name(&["s", "t"])).unwrap();
+        assert_eq!((schema.as_bytes(), entry.as_bytes()), (&b"s"[..], &b"t"[..]));
+        let error = wal_entry_name(name(&["a", "b", "t"])).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotImplemented);
+        assert!(error.to_string().contains("Nested schemas are not supported yet: \"a.b.t\""));
+        assert_eq!(wal_schema_name("b".into(), name(&[])).unwrap(), "b");
+        assert_eq!(wal_schema_name(ByteString::new(), name(&["b"])).unwrap(), "b");
+        let error = wal_schema_name(ByteString::new(), name(&["a", "b"])).unwrap_err();
+        assert!(error.to_string().contains("Nested schemas are not supported yet: \"a.b\""));
+    }
+
+    #[test]
+    fn create_entries_need_their_catalog_information() {
+        let error = checked_create_info(None, AstCatalogType::TableEntry).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DataCorruption);
+        assert!(error.to_string().contains("entry is missing its catalog information"));
+    }
 }
