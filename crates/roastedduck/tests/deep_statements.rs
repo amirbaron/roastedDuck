@@ -158,6 +158,24 @@ fn case(n: usize) -> String {
     format!("SELECT {}1{}", "CASE WHEN true THEN ".repeat(n), " END".repeat(n))
 }
 
+/// Statements of the legacy parser (`SET enable_legacy_parser = true`) carry the same depth
+/// measure as the PEG parser's, and its transformer grows the stack where it recurses.
+#[test]
+fn deep_statements_of_the_legacy_parser() {
+    on_small_stack(|connection| {
+        connection.query("SET enable_legacy_parser = true").unwrap();
+        assert_eq!(value(connection, &case(400)), "1");
+        let brackets = format!("SELECT {}1{}", "(".repeat(400), ")".repeat(400));
+        assert_eq!(value(connection, &brackets), "1");
+        let union = format!(
+            "SELECT count(*) FROM (SELECT 1{})",
+            " UNION ALL SELECT 1".repeat(5_000)
+        );
+        assert_eq!(value(connection, &union), "5001");
+        assert!(error(connection, &case(999)).contains(DEPTH_ERROR));
+    });
+}
+
 #[test]
 fn deep_statements_serialized_as_json() {
     on_small_stack(|connection| {
