@@ -31,7 +31,10 @@ fn set_copy_options(info: &mut CopyInfo, options: Vec<GenericCopyOption>) -> Res
     let mut option_names: CiHashMap<()> = CiHashMap::new();
     let mut parsed_options: CiHashMap<Option<ParsedExpression>> = CiHashMap::new();
     let mut copy_options: CiHashMap<Vec<Value>> = CiHashMap::new();
-    for option in options {
+    for mut option in options {
+        if option.name.eq_ignore_ascii_case("PARTITIONED_BY") {
+            option.name = "partition_by".to_owned();
+        }
         if option_names.contains_key(&option.name) {
             return Err(Error::parser(format!(
                 "Unexpected duplicate option \"{}\"",
@@ -55,24 +58,17 @@ fn set_copy_options(info: &mut CopyInfo, options: Vec<GenericCopyOption>) -> Res
                     .iter()
                     .map(|partition| Ok(ParsedExpression::column_ref([partition.to_varchar_bytes()?])))
                     .collect::<Result<Vec<_>>>()?;
-                let row_func = crate::build::function_full(
-                    String::new(),
-                    "main".to_owned(),
-                    "row",
-                    func_children,
-                    None,
-                    OrderModifier { orders: Vec::new() },
-                    false,
-                    false,
-                    false,
-                );
+                let row_func = crate::build::function("row", func_children);
                 parsed_options.set(option.name, Some(row_func));
             }
         } else if is("HEADER") || is("ESCAPE") {
-            let value = option
-                .children
-                .first()
-                .map(|value| ParsedExpression::constant(value.clone()));
+            let value = match option.expression {
+                Some(expression) => Some(expression),
+                None => option
+                    .children
+                    .first()
+                    .map(|value| ParsedExpression::constant(value.clone())),
+            };
             parsed_options.set(option.name, value);
         } else if is("NULL") || is("NULLSTR") {
             let value = match option.children.first() {

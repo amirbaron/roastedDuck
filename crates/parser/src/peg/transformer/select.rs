@@ -1768,6 +1768,9 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let is_recursive = list.has(1)?;
         let mut result = CommonTableExpressionMap::default();
+        // earlier CTEs are visible while the later ones are transformed (the enum query of
+        // a PIVOT reads its source through them)
+        self.stored_cte_map.push(CommonTableExpressionMap::default());
         for entry in list.child(2)?.list_elements()? {
             if is_recursive {
                 self.reject_recursive_dml_cte(entry)?;
@@ -1780,8 +1783,12 @@ impl PegTransformer {
             if result.map.contains_key(&name) {
                 return Err(Error::parser(byte_format!("Duplicate CTE name \"{name}\"")));
             }
+            if let Some(visible) = self.stored_cte_map.last_mut() {
+                visible.map.insert(&name, info.clone());
+            }
             result.map.insert(&name, info);
         }
+        self.stored_cte_map.pop();
         Ok(result)
     }
 

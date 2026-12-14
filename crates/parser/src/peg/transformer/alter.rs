@@ -10,9 +10,9 @@ use crate::hash_order::CiHashMap;
 use super::common::{simple_type_expression, type_expression_of, unbound_type};
 use super::create_table::{base_table_ref, column_definition, on_entry_not_found};
 
-/// `PEGTransformerFactory::ApplyColumnCollation`: a `VARCHAR` type with the collation as
-/// its parameter.
-fn apply_column_collation(ty: Option<&LogicalType>, collation: ParsedExpression) -> Result<LogicalType> {
+/// `ApplyColumnCollation`: the type with a collation; only the builtin VARCHAR type (or one
+/// of its aliases, `DefaultTypeGenerator::GetDefaultType`) takes one.
+pub(super) fn apply_column_collation(ty: Option<&LogicalType>, collation: ParsedExpression) -> Result<LogicalType> {
     let Some(ty) = ty else {
         return Err(Error::parser("Specify the VARCHAR type to set a collation"));
     };
@@ -23,12 +23,9 @@ fn apply_column_collation(ty: Option<&LogicalType>, collation: ParsedExpression)
     let ParsedExpressionKind::Type(type_expr) = &expr.kind else {
         return Err(Error::internal("Expected a type expression"));
     };
-    let type_name = type_expr.type_name.to_ascii_lowercase();
-    let is_varchar = matches!(
-        type_name.as_ref(),
-        b"varchar" | b"string" | b"text" | b"char" | b"bpchar" | b"nvarchar"
-    );
-    if !is_varchar {
+    if roastedduck_types::builtin_type_id(type_expr.type_name.as_bytes())
+        != Some(LogicalTypeId::Varchar)
+    {
         return Err(Error::parser("Only VARCHAR columns can have collations!"));
     }
     unbound_type(simple_type_expression("VARCHAR", vec![collation]))

@@ -4,7 +4,6 @@
 
 use roastedduck_common::LogicalIndex;
 
-use super::common::{simple_type_expression, type_expression_of, unbound_type};
 use super::prelude::*;
 
 /// `DConstants::INVALID_INDEX`: the column index of table-level `UNIQUE` constraints.
@@ -435,28 +434,10 @@ impl PegTransformer {
                         if generated_opt.is_some() {
                             return Err(Error::parser("Collations are not supported on generated columns"));
                         }
-                        if ty.id() == LogicalTypeId::Any {
-                            return Err(Error::parser(byte_format!(
-                                "Specify the VARCHAR type for column \"{}\" with collation.",
-                                qualifier_to_string(
-                                    &qualified_name.catalog,
-                                    &qualified_name.schema,
-                                    &qualified_name.name
-                                )
-                            )));
-                        } else if ty.id() == LogicalTypeId::Unbound {
-                            let expr = type_expression_of(&ty)?;
-                            let ParsedExpressionKind::Type(type_expr) = &expr.kind else {
-                                return Err(Error::internal("Expected a type expression"));
-                            };
-                            if !type_expr.type_name.eq_ignore_ascii_case("VARCHAR") {
-                                return Err(Error::parser("Only VARCHAR columns can have collations!"));
-                            }
-                        } else {
-                            return Err(Error::internal("Expected only unbound types here"));
-                        }
                         let collation: ParsedExpression = self.transform(constraint)?;
-                        ty = unbound_type(simple_type_expression("VARCHAR", vec![collation]))?;
+                        // a column without a type (`ANY`) has none to collate
+                        let column_type = (ty.id() != LogicalTypeId::Any).then_some(&ty);
+                        ty = super::alter::apply_column_collation(column_type, collation)?;
                     }
                     _ => constraints.push(self.transform(constraint)?),
                 }

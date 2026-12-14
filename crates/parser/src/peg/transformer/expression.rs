@@ -236,7 +236,7 @@ impl PegTransformer {
                 _ => {
                     return Err(Error::parser(byte_format!(
                         "Unknown ordered aggregate {}.",
-                        function.name
+                        roastedduck_types::identifier::write_quoted_bytes(function.name.as_bytes(), b'"')
                     )));
                 }
             }
