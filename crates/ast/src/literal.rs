@@ -910,7 +910,11 @@ impl TypeExpression {
 
     /// [`Self::try_default_bind`] of the type expression written at `query_location`, which
     /// an UNBOUND result keeps (`LogicalType::UNBOUND(type_expr.Copy())`).
-    pub fn try_default_bind_at(&self, query_location: Option<u64>, query_location_length: u32) -> Result<LogicalType> {
+    pub fn try_default_bind_at(
+        &self,
+        query_location: Option<u64>,
+        query_location_length: u32,
+    ) -> Result<LogicalType> {
         self.to_unbound_info(query_location, query_location_length)
             .map_err(|_| {
                 Error::invalid_input(

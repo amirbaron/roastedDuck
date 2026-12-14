@@ -83,11 +83,17 @@ pub fn compare(line: &str) -> Result<()> {
                     .as_bytes()
                     .iter()
                     .flat_map(|&byte| {
-                        [b"0123456789abcdef"[usize::from(byte >> 4)], b"0123456789abcdef"[usize::from(byte & 15)]]
+                        [
+                            b"0123456789abcdef"[usize::from(byte >> 4)],
+                            b"0123456789abcdef"[usize::from(byte & 15)],
+                        ]
                     })
                     .map(char::from)
                     .collect();
-                return Err(Error::internal(format!("native INSERT SQL differs: SQL of {}: {hex}", fields[1])));
+                return Err(Error::internal(format!(
+                    "native INSERT SQL differs: SQL of {}: {hex}",
+                    fields[1]
+                )));
             }
             Ok(())
         }

@@ -315,7 +315,9 @@ fn bind_float(arguments: &[TypeArgument]) -> Result<LogicalType> {
         ..1 => Err(Error::binder("precision for type float must be at least 1 bit")),
         1..=24 => Ok(LogicalType::FLOAT),
         25..=53 => Ok(LogicalType::DOUBLE),
-        _ => Err(Error::binder("precision for type float must be less than 54 bits")),
+        _ => Err(Error::binder(
+            "precision for type float must be less than 54 bits",
+        )),
     }
 }
 

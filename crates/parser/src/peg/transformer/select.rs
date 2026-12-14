@@ -680,8 +680,11 @@ impl PegTransformer {
         if path.len() > 3 {
             // a table in a nested schema (bound in a later milestone)
             let mut table = BaseTableRef::new("", "", "");
-            table.qualified_name = ast::QualifiedName::from_path(path.into_iter().map(ByteString::from).collect());
-            return Ok(BaseTable(build::table_ref(TableRefKind::BaseTable(Box::new(table)))));
+            table.qualified_name =
+                ast::QualifiedName::from_path(path.into_iter().map(ByteString::from).collect());
+            return Ok(BaseTable(build::table_ref(TableRefKind::BaseTable(Box::new(
+                table,
+            )))));
         }
         let name = QualifiedName::from_path(path)?;
         Ok(base_table(

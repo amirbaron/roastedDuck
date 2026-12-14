@@ -2063,8 +2063,7 @@ impl PegTransformer {
         let in_expr: ParsedExpression = self.transform_child(list, 5)?;
         let Some(filter) = list.optional(6)? else {
             let lambda = keyword_lambda(&columns, result_expr);
-            return Ok(build::function("list_apply", vec![in_expr, lambda],
-            ));
+            return Ok(build::function("list_apply", vec![in_expr, lambda]));
         };
         let filter_expr: ParsedExpression = self.transform(filter)?;
         // Stage 1: list_apply(list, x -> struct_pack(filter := ..., result := ...)).
@@ -2075,8 +2074,7 @@ impl PegTransformer {
                 FunctionArgument::named("result", result_expr),
             ],
         );
-        let stage1 = build::function("list_apply", vec![in_expr, keyword_lambda(&columns, struct_pack)],
-        );
+        let stage1 = build::function("list_apply", vec![in_expr, keyword_lambda(&columns, struct_pack)]);
         // Stage 2: list_filter(stage1, elem -> struct_extract(elem, 'filter')).
         let element = || vec!["elem".to_owned()];
         let extract = |field: &str| {

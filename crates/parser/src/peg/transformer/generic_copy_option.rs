@@ -232,7 +232,10 @@ impl PegTransformer {
                 copy_option.children.push(constant.value()?.clone());
             }
             ParsedExpressionKind::ColumnRef(column_ref) => {
-                let name = column_ref.column_names.last().map_or(b"".as_slice(), ByteString::as_bytes);
+                let name = column_ref
+                    .column_names
+                    .last()
+                    .map_or(b"".as_slice(), ByteString::as_bytes);
                 copy_option.children.push(Value::try_varchar(name)?);
             }
             _ => copy_option.expression = Some(expression),

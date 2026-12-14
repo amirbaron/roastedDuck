@@ -281,7 +281,10 @@ impl PegTransformer {
             AlterInfoKind::AlterTable(AlterTableInfo::SetTableOptions(set)) => {
                 let mut options = CaseInsensitiveMap::default();
                 for (name, value) in set.table_options.iter() {
-                    options.insert(String::from_utf8_lossy(name.as_bytes()).into_owned(), value.clone());
+                    options.insert(
+                        String::from_utf8_lossy(name.as_bytes()).into_owned(),
+                        value.clone(),
+                    );
                 }
                 AlterSchemaInfo::SetSchemaOptions(SetSchemaOptionsInfo { options })
             }

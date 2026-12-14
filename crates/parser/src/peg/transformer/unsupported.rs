@@ -33,7 +33,9 @@ impl PegTransformer {
     /// `TransformDropConstraint`: `ALTER TABLE ... DROP CONSTRAINT` (not supported by DuckDB
     /// either).
     pub(super) fn transform_drop_constraint(&mut self, _parse_result: &ParseResult) -> Result<AlterInfo> {
-        Err(Error::not_implemented("No support for that ALTER TABLE option yet!"))
+        Err(Error::not_implemented(
+            "No support for that ALTER TABLE option yet!",
+        ))
     }
 
     /// `TransformCreateTriggerStmt`: `TRIGGER [IF NOT EXISTS] name timing event ON table
@@ -78,24 +80,30 @@ impl PegTransformer {
         let body: SqlStatement = self.transform(list.child(9)?.list()?.choice(0)?)?;
         let trigger_action = super::select::dml_query_node(body.kind)
             .ok_or_else(|| Error::parser("Trigger body must be an INSERT, UPDATE, or DELETE statement"))?;
-        let mut info = super::create_table::create_info("", CreateInfoKind::Trigger(Box::new(CreateTriggerInfo {
-            trigger_name: trigger_name.into(),
-            base_table,
-            timing,
-            event_type,
-            columns,
-            for_each,
-            trigger_action: Some(Box::new(trigger_action)),
-            referencing_new_table,
-            referencing_old_table,
-        })));
+        let mut info = super::create_table::create_info(
+            "",
+            CreateInfoKind::Trigger(Box::new(CreateTriggerInfo {
+                trigger_name: trigger_name.into(),
+                base_table,
+                timing,
+                event_type,
+                columns,
+                for_each,
+                trigger_action: Some(Box::new(trigger_action)),
+                referencing_new_table,
+                referencing_old_table,
+            })),
+        );
         info.on_conflict = super::create_table::on_create_conflict(if_not_exists);
         Ok(info)
     }
 
     /// `TransformReferencingClause`: `REFERENCING NEW|OLD TABLE AS name [NEW|OLD TABLE AS
     /// name]`, the new and the old table aliases.
-    fn transform_referencing_clause(&mut self, parse_result: &ParseResult) -> Result<(ByteString, ByteString)> {
+    fn transform_referencing_clause(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<(ByteString, ByteString)> {
         // 'REFERENCING' ReferencingItem ReferencingItem?
         let referencing = parse_result.list()?;
         let mut new_table: Option<String> = None;
@@ -258,20 +266,33 @@ impl PegTransformer {
     }
 
     /// `TransformNearestTableFunction`: `[LATERAL] f(args) [WITH ORDINALITY]`.
-    pub(super) fn transform_nearest_table_function(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
+    pub(super) fn transform_nearest_table_function(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<TableRef> {
         let list = parse_result.list()?;
         let function: QualifiedName = self.transform_child(list, 1)?;
         let arguments: Vec<ParsedExpression> = self.transform_child(list, 2)?;
-        Ok(super::select::table_function_ref(&function, arguments, list.has(3)?))
+        Ok(super::select::table_function_ref(
+            &function,
+            arguments,
+            list.has(3)?,
+        ))
     }
 
     /// `TransformNearestTableSubquery`: `[LATERAL] (subquery)`.
-    pub(super) fn transform_nearest_table_subquery(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
+    pub(super) fn transform_nearest_table_subquery(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<TableRef> {
         self.transform_child(parse_result.list()?, 1)
     }
 
     /// `TransformNearestBaseTableRef`: `table [AT (...)] [sample]`.
-    pub(super) fn transform_nearest_base_table_ref(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
+    pub(super) fn transform_nearest_base_table_ref(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<TableRef> {
         let list = parse_result.list()?;
         let super::nodes::BaseTable(mut result) = self.transform_child(list, 0)?;
         if let Some(at_clause) = self.transform_optional::<AtClause>(list, 1)?
@@ -287,7 +308,10 @@ impl PegTransformer {
 
     /// `TransformNearestParensTableRef`: `(table ref) [sample]`; with a sample it is
     /// `(SELECT * FROM ref)` sampled.
-    pub(super) fn transform_nearest_parens_table_ref(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
+    pub(super) fn transform_nearest_parens_table_ref(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<TableRef> {
         let list = parse_result.list()?;
         let table_ref: TableRef = self.transform(list.child(0)?.parens_content()?)?;
         let Some(sample) = self.transform_optional::<SampleOptions>(list, 1)? else {
