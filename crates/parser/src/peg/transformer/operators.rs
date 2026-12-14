@@ -124,7 +124,7 @@ impl IsExpressionTail {
 fn apply_is_test(expr: ParsedExpression, mut test: ParsedExpression) -> Result<ParsedExpression> {
     match &mut test.kind {
         ParsedExpressionKind::Comparison(comparison) => {
-            *comparison.left = build::cast(LogicalType::BOOLEAN, expr, false);
+            *comparison.left = build::cast(&LogicalType::BOOLEAN, expr, false);
         }
         ParsedExpressionKind::Operator(operator) => {
             if operator.children.first().is_some_and(is_placeholder) {

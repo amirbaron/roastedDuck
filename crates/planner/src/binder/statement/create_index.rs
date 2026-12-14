@@ -105,10 +105,10 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
         TableRefKind::BaseTable(base) => scope
             .context
             .get_entry(
-                &base.catalog_name().clone(),
-                &base.schema_name().clone(),
+                base.catalog_name().clone(),
+                base.schema_name().clone(),
                 roastedduck_catalog::CatalogType::Table,
-                &base.table_name().clone(),
+                base.table_name().clone(),
                 true,
             )?
             .map(|lookup| (lookup.catalog, lookup.schema)),

@@ -58,7 +58,10 @@ pub fn compare(line: &str) -> Result<()> {
     }
     let sql = select.to_sql_bytes();
     if sql.as_bytes() != unhex(fields[3])? {
-        let hex: String = sql.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex: String = sql.as_bytes().iter()
+            .flat_map(|&byte| [b"0123456789abcdef"[usize::from(byte >> 4)], b"0123456789abcdef"[usize::from(byte & 15)]])
+            .map(char::from)
+            .collect();
         return Err(Error::internal(format!("native SELECT SQL differs: SQL of {}: {hex}", fields[1])));
     }
     Ok(())

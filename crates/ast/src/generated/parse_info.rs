@@ -1160,9 +1160,9 @@ pub struct CopyInfo {
 
 impl SerializeObject for CopyInfo {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
-        serializer.write_property_with_default(200, "catalog", &(*self.qualified_name.catalog()))?;
-        serializer.write_property_with_default(201, "schema", &(*self.qualified_name.schema()))?;
-        serializer.write_property_with_default(202, "table", &(*self.qualified_name.name()))?;
+        serializer.write_property_with_default(200, "catalog", self.qualified_name.catalog())?;
+        serializer.write_property_with_default(201, "schema", self.qualified_name.schema())?;
+        serializer.write_property_with_default(202, "table", self.qualified_name.name())?;
         serializer.write_property_with_default(203, "select_list", &self.select_list)?;
         serializer.write_property_with_default(204, "is_from", &self.is_from)?;
         serializer.write_property_with_default(205, "format", &self.format)?;
@@ -1335,7 +1335,7 @@ impl SerializeObject for DropInfo {
         serializer.write_property_with_default(205, "cascade", &self.cascade)?;
         serializer.write_property_with_default(206, "allow_drop_internal", &self.allow_drop_internal)?;
         serializer.write_property_with_default(207, "extra_drop_info", &self.extra_drop_info)?;
-        if serializer.should_serialize(StorageVersion::V2_0_0) || (false) {
+        if serializer.should_serialize(StorageVersion::V2_0_0) {
             serializer.write_property(
                 208,
                 "qualified_name",

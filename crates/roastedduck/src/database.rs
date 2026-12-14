@@ -4233,10 +4233,10 @@ impl Connection {
             let transaction = self.transactions.current();
             let client = self.client_context(transaction);
             let found = client.get_entry(
-                &base.catalog_name().clone(),
-                &base.schema_name().clone(),
+                base.catalog_name().clone(),
+                base.schema_name().clone(),
                 roastedduck_catalog::CatalogType::Table,
-                &base.table_name().clone(),
+                base.table_name().clone(),
                 true,
             )?;
             if let Some(found) = found

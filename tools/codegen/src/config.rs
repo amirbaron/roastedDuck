@@ -164,6 +164,7 @@ pub struct ExtraVariant {
 
 /// Overrides for one member.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools, reason = "independent per-member switches")]
 pub struct FieldConfig {
     /// The spec member name.
     pub member: &'static str,

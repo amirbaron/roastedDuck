@@ -20,7 +20,10 @@ use roastedduck_storage::checkpoint::pointers::{
 };
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes.iter()
+            .flat_map(|&byte| [b"0123456789abcdef"[usize::from(byte >> 4)], b"0123456789abcdef"[usize::from(byte & 15)]])
+            .map(char::from)
+            .collect()
 }
 
 fn quoted(text: &str) -> String {

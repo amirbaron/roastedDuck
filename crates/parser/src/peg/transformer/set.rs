@@ -135,7 +135,7 @@ impl PegTransformer {
             let _: DatePartSpecifier = self.transform(interval)?;
         }
         Ok(build::cast(
-            LogicalType::INTERVAL,
+            &LogicalType::INTERVAL,
             build::varchar_constant(&string_literal),
             false,
         ))

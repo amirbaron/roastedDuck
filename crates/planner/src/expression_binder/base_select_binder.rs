@@ -918,7 +918,7 @@ impl SelectBinder<'_> {
                     window.qualified_name.catalog(),
                     window.qualified_name.schema(),
                     roastedduck_catalog::CatalogType::ScalarFunction,
-                    &window.function_name().clone(),
+                    window.function_name().clone(),
                     true,
                 )
                 .map_err(|error| error.with_position(location))?
@@ -1076,7 +1076,7 @@ impl SelectBinder<'_> {
                             window.qualified_name.catalog(),
                             window.qualified_name.schema(),
                             roastedduck_catalog::CatalogType::AggregateFunction,
-                            &window.function_name().clone(),
+                            window.function_name().clone(),
                             false,
                         )
                         .err()

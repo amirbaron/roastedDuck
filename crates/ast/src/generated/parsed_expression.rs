@@ -619,9 +619,9 @@ pub struct TypeExpression {
 
 impl SerializeObject for TypeExpression {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
-        serializer.write_property_with_default(200, "catalog", &(*self.qualified_name.catalog()))?;
-        serializer.write_property_with_default(201, "schema", &(*self.qualified_name.schema()))?;
-        serializer.write_property_with_default(202, "type_name", &(*self.qualified_name.name()))?;
+        serializer.write_property_with_default(200, "catalog", self.qualified_name.catalog())?;
+        serializer.write_property_with_default(201, "schema", self.qualified_name.schema())?;
+        serializer.write_property_with_default(202, "type_name", self.qualified_name.name())?;
         serializer.write_property_with_default(203, "children", &self.children)?;
         if serializer.should_serialize(StorageVersion::V2_0_0) || (self.qualified_name.path.len() > 3) {
             serializer.write_property(204, "qualified_name", &self.qualified_name)?;

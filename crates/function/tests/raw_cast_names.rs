@@ -18,7 +18,10 @@ fn decode(hex: &str) -> Vec<u8> {
         .collect()
 }
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes.iter()
+            .flat_map(|&byte| [b"0123456789abcdef"[usize::from(byte >> 4)], b"0123456789abcdef"[usize::from(byte & 15)]])
+            .map(char::from)
+            .collect()
 }
 /// The records are DuckDB 1.5.6's, with the renderings 2.0.1 changed (empty member names
 /// print as `""`, `KeywordHelper::RequiresQuotesForPrinting`).

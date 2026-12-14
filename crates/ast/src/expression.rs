@@ -276,27 +276,24 @@ impl DeserializeObject for CastExpression {
         let type_expression: Option<Box<ParsedExpression>> =
             deserializer.read_property_with_default(203, "type_expr")?;
         let child = child.ok_or_else(|| Error::serialization("Failed to deserialize CAST expression: no child"))?;
-        let cast_type = match type_expression {
-            Some(expression) => {
-                if !matches!(expression.kind, ParsedExpressionKind::Type(_)) {
-                    return Err(Error::serialization(
-                        "Failed to deserialize CAST expression: the target is not a type expression",
-                    ));
-                }
-                expression
+        let cast_type = if let Some(expression) = type_expression {
+            if !matches!(expression.kind, ParsedExpressionKind::Type(_)) {
+                return Err(Error::serialization(
+                    "Failed to deserialize CAST expression: the target is not a type expression",
+                ));
             }
-            None => {
-                // written by a version that stored the target as a LogicalType
-                if cast_type == LogicalType::INVALID {
-                    return Err(Error::serialization(
-                        "Failed to deserialize CAST expression: missing target type",
-                    ));
-                }
-                Box::new(ParsedExpression::type_expression(
-                    TypeExpression::from_logical_type(&cast_type)
-                        .map_err(|e| Error::serialization(e.to_string()))?,
-                ))
+            expression
+        } else {
+            // written by a version that stored the target as a LogicalType
+            if cast_type == LogicalType::INVALID {
+                return Err(Error::serialization(
+                    "Failed to deserialize CAST expression: missing target type",
+                ));
             }
+            Box::new(ParsedExpression::type_expression(
+                TypeExpression::from_logical_type(&cast_type)
+                    .map_err(|e| Error::serialization(e.to_string()))?,
+            ))
         };
         Ok(Self {
             child,
@@ -335,6 +332,7 @@ fn legacy_children(arguments: &[FunctionArgument]) -> Vec<ParsedExpression> {
 
 /// DuckDB's `FunctionExpression`: a function call.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::struct_excessive_bools, reason = "the flags of DuckDB's FunctionExpression")]
 pub struct FunctionExpression {
     /// The function's name with its (possibly nested) schema qualification.
     pub qualified_name: QualifiedName,
@@ -461,6 +459,7 @@ impl DeserializeObject for FunctionExpression {
 
 /// DuckDB's `WindowExpression`: a window function call.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::struct_excessive_bools, reason = "the flags of DuckDB's WindowExpression")]
 pub struct WindowExpression {
     /// The function's name with its qualification.
     pub qualified_name: QualifiedName,
@@ -603,13 +602,13 @@ impl DeserializeObject for WindowExpression {
         let distinct = deserializer.read_property_with_default(215, "distinct")?;
         let arg_orders = deserializer.read_property_with_default(216, "arg_orders")?;
         let has_ignore_nulls = deserializer.read_property_with_default(217, "has_ignore_nulls")?;
-        if !legacy {
+        if legacy {
+            let _: Vec<FunctionArgument> = deserializer.read_property_with_default(218, "arguments")?;
+        } else {
             let new_arguments: Vec<FunctionArgument> = deserializer.read_property_with_default(218, "arguments")?;
             if !new_arguments.is_empty() {
                 arguments = new_arguments;
             }
-        } else {
-            let _: Vec<FunctionArgument> = deserializer.read_property_with_default(218, "arguments")?;
         }
         let qualified_name: QualifiedName =
             deserializer.read_property_with_explicit_default(219, "qualified_name", QualifiedName::default())?;

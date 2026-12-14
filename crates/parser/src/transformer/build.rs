@@ -164,8 +164,8 @@ pub fn conjunction(
 
 /// `CastExpression(target, child, try_cast)`: the target is the type expression of the
 /// (UNBOUND or resolved) type.
-pub fn cast(target: LogicalType, child: ParsedExpression, try_cast: bool) -> ParsedExpression {
-    ParsedExpression::cast_to(child, ParsedExpression::type_of(&target), try_cast)
+pub fn cast(target: &LogicalType, child: ParsedExpression, try_cast: bool) -> ParsedExpression {
+    ParsedExpression::cast_to(child, ParsedExpression::type_of(target), try_cast)
 }
 
 /// A one-armed `CASE WHEN when THEN then ELSE else END`.

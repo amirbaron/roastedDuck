@@ -707,7 +707,7 @@ pub(super) fn parser_function_rewrite(
                 ));
             }
             let child = children.remove(0);
-            Ok(Some(build::cast(LogicalType::DATE, child, false)))
+            Ok(Some(build::cast(&LogicalType::DATE, child, false)))
         }
         _ => Ok(None),
     }
@@ -1095,7 +1095,7 @@ impl PegTransformer {
     /// `TransformCastOperator`: `::type`; the operand replaces the placeholder later.
     pub(super) fn transform_cast_operator(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
         let ty: LogicalType = self.transform_child(parse_result.list()?, 1)?;
-        Ok(build::cast(ty, operand_placeholder(), false))
+        Ok(build::cast(&ty, operand_placeholder(), false))
     }
 
     /// `TransformTableReservedColumnName`: `table.column`.
@@ -1872,7 +1872,7 @@ impl PegTransformer {
         let arguments = list.child(1)?.parens_content()?.list()?;
         let expr: ParsedExpression = self.transform_child(arguments, 0)?;
         let ty: LogicalType = self.transform_child(arguments, 2)?;
-        Ok(build::cast(ty, expr, try_cast))
+        Ok(build::cast(&ty, expr, try_cast))
     }
 
     /// `TransformCaseExpression`: `CASE [expr] WHEN ... THEN ... [ELSE ...] END`.
@@ -1922,7 +1922,7 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let ty: LogicalType = self.transform_child(list, 0)?;
         let text = list.child(1)?.string_literal()?.0;
-        Ok(build::cast(ty, build::varchar_constant(text), false))
+        Ok(build::cast(&ty, build::varchar_constant(text), false))
     }
 
     /// `TransformDefaultExpression`: `DEFAULT`.
@@ -1946,12 +1946,12 @@ impl PegTransformer {
         let unit: Option<DatePartSpecifier> = self.transform_optional(list, 2)?;
         let expr: ParsedExpression = self.transform_child(list, 1)?;
         let Some(unit) = unit else {
-            return Ok(build::cast(LogicalType::INTERVAL, expr, false));
+            return Ok(build::cast(&LogicalType::INTERVAL, expr, false));
         };
-        let mut expr = build::cast(LogicalType::DOUBLE, expr, false);
+        let mut expr = build::cast(&LogicalType::DOUBLE, expr, false);
         let target_type = unit.interval_target_type();
         if target_type != LogicalType::DOUBLE {
-            expr = build::cast(target_type, build::function("trunc", vec![expr]), false);
+            expr = build::cast(&target_type, build::function("trunc", vec![expr]), false);
         }
         Ok(build::function(date_part_to_function(unit), vec![expr]))
     }

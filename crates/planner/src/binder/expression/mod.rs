@@ -83,7 +83,7 @@ fn bind_expression_kind<B: ExpressionBinder + ?Sized>(
         ParsedExpressionKind::Constant(constant) => Ok(Expression::constant(constant.value()?.clone()).into()),
         ParsedExpressionKind::Type(_) => Err(Error::not_implemented("binding of type expressions")),
         ParsedExpressionKind::Function(function) => {
-            if is_unnest_function(&function.function_name().clone()) {
+            if is_unnest_function(function.function_name().clone()) {
                 binder.bind_unnest(expr, depth, root_expression)
             } else {
                 bind_function_expression(binder, expr, depth)

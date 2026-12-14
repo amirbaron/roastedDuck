@@ -32,9 +32,9 @@ fn fixture_options() -> JsonSerializeOptions {
 /// `LimitModifier` and `SampleOptions` write their 2.0 `limit_type` and `sample_rate` at
 /// every storage version (with their defaults, `ROW_COUNT` and -1).
 fn expected_in_2_0(expected: String) -> String {
-    let expected = with_2_0_properties(expected);
     const PREFIX: &str = "Column with name ";
     const SUFFIX: &str = " already exists!";
+    let expected = with_2_0_properties(expected);
     let Some(start) = expected.find(PREFIX).map(|position| position + PREFIX.len()) else {
         return expected;
     };

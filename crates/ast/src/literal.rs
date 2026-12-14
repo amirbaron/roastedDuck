@@ -3,6 +3,8 @@
 //! as written in the query, and `ConstantExpression::FromValue` (`value_expression.cpp`),
 //! which spells a value as the expression the parser would produce for it.
 
+use std::fmt::Write as _;
+
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_serde::{Deserializer, Serializer, StorageVersion};
 use roastedduck_types::{LogicalType, LogicalTypeId, TypeInfo, TypeParameter, TypeParameterValue, UnboundTypeInfo, Value};
@@ -118,13 +120,10 @@ impl Literal {
     /// `Negate`: toggles the leading `-` of a number.
     #[must_use]
     pub fn negate(&self) -> Self {
-        let text = match self.text.as_bytes().strip_prefix(b"-") {
-            Some(rest) => ByteString::from(rest),
-            None => {
-                let mut text = b"-".to_vec();
-                text.extend_from_slice(&self.text);
-                ByteString::from(text)
-            }
+        let text = if let Some(rest) = self.text.as_bytes().strip_prefix(b"-") { ByteString::from(rest) } else {
+            let mut text = b"-".to_vec();
+            text.extend_from_slice(&self.text);
+            ByteString::from(text)
         };
         Self::new(self.kind, text)
     }
@@ -227,7 +226,7 @@ pub fn verify_literal(kind: LiteralKind, text: &[u8]) -> roastedduck_serde::Resu
         LiteralKind::Numeric if !has_digit() || !all_of(b"0123456789_.eE+-") => {
             error(format!("Invalid NUMERIC literal text '{}'", shown()))
         }
-        LiteralKind::Hex if text.len() % 2 != 0 || !text.iter().all(u8::is_ascii_hexdigit) => {
+        LiteralKind::Hex if !text.len().is_multiple_of(2) || !text.iter().all(u8::is_ascii_hexdigit) => {
             error(format!("Invalid HEX literal text '{}'", shown()))
         }
         LiteralKind::Bit if !all_of(b"01") => error(format!("Invalid BIT literal text '{}'", shown())),
@@ -412,14 +411,14 @@ impl ConstantExpression {
     /// The members written after those of `ParsedExpression`: the `value` before v2.0.0
     /// (`GetValueForSerialization`), the `literal` from it.
     pub(crate) fn serialize_fields(&self, serializer: &mut dyn Serializer) -> roastedduck_serde::Result<()> {
-        if !serializer.should_serialize(StorageVersion::V2_0_0) {
+        if serializer.should_serialize(StorageVersion::V2_0_0) {
+            serializer.write_property(201, "literal", &self.literal)?;
+        } else {
             let value = self
                 .literal
                 .to_value()
                 .map_err(|e| roastedduck_serde::Error::serialization(e.to_string()))?;
             serializer.write_property(200, "value", &value)?;
-        } else {
-            serializer.write_property(201, "literal", &self.literal)?;
         }
         Ok(())
     }
@@ -473,6 +472,10 @@ impl ParsedExpression {
 
     /// The expression the parser produces for `value` (`ConstantExpression::FromValue`);
     /// a value without a SQL spelling becomes a cast of its text.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "callers build the value in place, as for the C++ ConstantExpression(Value)"
+    )]
     pub fn constant(value: Value) -> Self {
         Self::from_value(&value).unwrap_or_else(|_| {
             let text = value.to_varchar_bytes().unwrap_or_default();
@@ -591,7 +594,10 @@ impl ParsedExpression {
             | LogicalTypeId::Decimal => literal_or_cast(Literal::number(value.to_varchar()?), value),
             LogicalTypeId::Blob => {
                 let bytes = value.as_bytes().unwrap_or_default();
-                let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+                let hex = bytes.iter().fold(String::new(), |mut hex, b| {
+                    let _ = write!(hex, "{b:02X}");
+                    hex
+                });
                 literal_or_cast(Literal::hex(hex)?, value)
             }
             LogicalTypeId::Bit => literal_or_cast(Literal::bit(value.to_varchar()?)?, value),
@@ -1004,10 +1010,12 @@ impl CaseExpression {
 
 impl FunctionExpression {
     /// A call with `arguments`, its name lowercased (the C++ constructors).
-    pub fn new(name: QualifiedName, arguments: Vec<FunctionArgument>) -> Self {
-        let lowered = name.name().to_ascii_lowercase();
+    pub fn new(mut name: QualifiedName, arguments: Vec<FunctionArgument>) -> Self {
+        if let Some(last) = name.path.last_mut() {
+            *last = last.to_ascii_lowercase();
+        }
         Self {
-            qualified_name: name.with_name(lowered),
+            qualified_name: name,
             arguments,
             filter: None,
             order_bys: crate::OrderModifier { orders: Vec::new() },

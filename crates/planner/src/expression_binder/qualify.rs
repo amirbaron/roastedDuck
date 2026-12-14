@@ -127,7 +127,7 @@ fn qualify_recursive<Q: ColumnQualifier + ?Sized>(
         ExpressionType::Function => {
             let location = expr.query_location;
             if let ParsedExpressionKind::Function(function) = &mut expr.kind {
-                if !is_unnest_function(&function.function_name().clone()) {
+                if !is_unnest_function(function.function_name().clone()) {
                     bind_and_qualify_function(qualifier, function, location, false)?;
                 }
                 if is_lambda_function(function) {

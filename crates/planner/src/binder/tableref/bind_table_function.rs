@@ -486,7 +486,7 @@ pub fn bind_table_function(
             function.catalog(),
             function.schema(),
             CatalogType::TableFunction,
-            &function.function_name().clone(),
+            function.function_name().clone(),
             false,
         )
         .map_err(|error| crate::context::position_missing_entry(error, location))?

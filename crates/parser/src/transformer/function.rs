@@ -394,7 +394,7 @@ impl<'a> Transformer<'a> {
                 let [child]: [ParsedExpression; 1] = children
                     .try_into()
                     .map_err(|_| Error::parser("Wrong number of arguments provided to DATE function"))?;
-                return Ok(build::cast(LogicalType::DATE, child, false));
+                return Ok(build::cast(&LogicalType::DATE, child, false));
             }
             _ => {}
         }
@@ -535,5 +535,5 @@ impl<'a> Transformer<'a> {
 /// The expression type a window expression was created with; the window function's
 /// name determines it.
 fn window_type_of(expr: &WindowExpression) -> ExpressionType {
-    window_to_expression_type(&expr.function_name().clone())
+    window_to_expression_type(expr.function_name().clone())
 }

@@ -131,7 +131,7 @@ fn set_generated_expression(column: &mut ColumnDefinition, expr: ParsedExpressio
     let expression = if column.logical_type.id() == LogicalTypeId::Any {
         expr
     } else {
-        build::cast(column.logical_type.clone(), expr, false)
+        build::cast(&column.logical_type, expr, false)
     };
     column.expression = Some(Box::new(expression));
     Ok(())
@@ -1355,7 +1355,7 @@ impl<'a> Transformer<'a> {
                 let expression = match &column_def.raw_default {
                     Some(raw_default) => self.transform_expression(raw_default)?,
                     None => build::cast(
-                        column.logical_type.clone(),
+                        &column.logical_type,
                         build::column_ref(vec![column_name.clone()]),
                         false,
                     ),

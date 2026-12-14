@@ -392,9 +392,9 @@ impl SerializeObject for InsertQueryNode {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_property_with_default(200, "select_statement", &self.select_statement)?;
         serializer.write_property_with_default(201, "columns", &self.columns)?;
-        serializer.write_property_with_default(202, "table", &(*self.qualified_name.name()))?;
-        serializer.write_property_with_default(203, "schema", &(*self.qualified_name.schema()))?;
-        serializer.write_property_with_default(204, "catalog", &(*self.qualified_name.catalog()))?;
+        serializer.write_property_with_default(202, "table", self.qualified_name.name())?;
+        serializer.write_property_with_default(203, "schema", self.qualified_name.schema())?;
+        serializer.write_property_with_default(204, "catalog", self.qualified_name.catalog())?;
         serializer.write_property_with_default(205, "returning_list", &self.returning_list)?;
         serializer.write_property_with_default(206, "on_conflict_info", &self.on_conflict_info)?;
         serializer.write_property_with_default(207, "table_ref", &self.table_ref)?;

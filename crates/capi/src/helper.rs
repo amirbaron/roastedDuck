@@ -136,7 +136,6 @@ pub(crate) fn c_type_size(ty: DuckdbType) -> usize {
 pub(crate) fn statement_type_to_c(ty: StatementType) -> DuckdbStatementType {
     use StatementType as S;
     match ty {
-        S::InvalidStatement => DUCKDB_STATEMENT_TYPE_INVALID,
         S::SelectStatement => 1,
         S::InsertStatement => 2,
         S::UpdateStatement => 3,
@@ -168,7 +167,8 @@ pub(crate) fn statement_type_to_c(ty: StatementType) -> DuckdbStatementType {
         S::UpdateExtensionsStatement => 29,
         S::MergeIntoStatement => 30,
         // `default: return DUCKDB_STATEMENT_TYPE_INVALID`
-        S::ConnectStatement
+        S::InvalidStatement
+        | S::ConnectStatement
         | S::DisconnectStatement
         | S::ExternalResourceStatement
         | S::PassthroughStatement

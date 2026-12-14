@@ -182,10 +182,10 @@ pub struct BaseTableRef {
 
 impl SerializeObject for BaseTableRef {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
-        serializer.write_property_with_default(200, "schema_name", &(*self.qualified_name.schema()))?;
-        serializer.write_property_with_default(201, "table_name", &(*self.qualified_name.name()))?;
+        serializer.write_property_with_default(200, "schema_name", self.qualified_name.schema())?;
+        serializer.write_property_with_default(201, "table_name", self.qualified_name.name())?;
         serializer.write_property_with_default(202, "column_name_alias", &self.column_name_alias)?;
-        serializer.write_property_with_default(203, "catalog_name", &(*self.qualified_name.catalog()))?;
+        serializer.write_property_with_default(203, "catalog_name", self.qualified_name.catalog())?;
         serializer.write_property_with_default(204, "at_clause", &self.at_clause)?;
         if serializer.should_serialize(StorageVersion::V2_0_0) || (self.qualified_name.path.len() > 3) {
             serializer.write_property(205, "qualified_name", &self.qualified_name)?;
@@ -568,11 +568,11 @@ pub struct ShowRef {
 
 impl SerializeObject for ShowRef {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
-        serializer.write_property_with_default(200, "table_name", &(*self.qualified_name.name()))?;
+        serializer.write_property_with_default(200, "table_name", self.qualified_name.name())?;
         serializer.write_property_with_default(201, "query", &self.query)?;
         serializer.write_property(202, "show_type", &self.show_type)?;
-        serializer.write_property_with_default(203, "catalog_name", &(*self.qualified_name.catalog()))?;
-        serializer.write_property_with_default(204, "schema_name", &(*self.qualified_name.schema()))?;
+        serializer.write_property_with_default(203, "catalog_name", self.qualified_name.catalog())?;
+        serializer.write_property_with_default(204, "schema_name", self.qualified_name.schema())?;
         if serializer.should_serialize(StorageVersion::V2_0_0) || (self.qualified_name.path.len() > 3) {
             serializer.write_property(205, "qualified_name", &self.qualified_name)?;
         }

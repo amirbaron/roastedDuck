@@ -216,7 +216,7 @@ fn is_aggregate_call(scope: &BindScope<'_>, expression: &ParsedExpression) -> Re
         function.catalog(),
         function.schema(),
         CatalogType::AggregateFunction,
-        &function.function_name().clone(),
+        function.function_name().clone(),
         false,
     )?;
     Ok(entry.is_some_and(|lookup| lookup.entry.catalog_type() == CatalogType::AggregateFunction))

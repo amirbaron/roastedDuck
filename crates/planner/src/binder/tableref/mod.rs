@@ -363,12 +363,12 @@ fn replacement_full_path(base: &BaseTableRef) -> ByteString {
         if !full_path.is_empty() {
             full_path.push(b'.');
         }
-        full_path.push_bytes(&base.schema_name().clone());
+        full_path.push_bytes(base.schema_name().clone());
     }
     if !full_path.is_empty() {
         full_path.push(b'.');
     }
-    full_path.push_bytes(&base.table_name().clone());
+    full_path.push_bytes(base.table_name().clone());
     full_path
 }
 
@@ -527,7 +527,7 @@ fn bind_base_table(
     location: Option<u64>,
     external_replacement: &mut Option<TableRef>,
 ) -> Result<BoundStatement> {
-    let cte_alias = BindingAlias::qualified("", &base.schema_name().clone(), &base.table_name().clone());
+    let cte_alias = BindingAlias::qualified("", base.schema_name().clone(), base.table_name().clone());
     let lookup = {
         let (holder, defining) = scope.split();
         reference_cte(holder, defining, &cte_alias)?
@@ -566,17 +566,17 @@ fn bind_base_table(
     }
     if !base.schema_name().clone().is_empty()
         && base.catalog_name().clone().is_empty()
-        && scope.context.catalog(&base.schema_name().clone()).is_some()
+        && scope.context.catalog(base.schema_name().clone()).is_some()
     {
         let (schema, table) = (base.schema_name().clone(), base.table_name().clone());
         base.qualified_name = roastedduck_ast::QualifiedName::from_parts(schema, "", table);
     }
     let context = scope.context.clone();
     let found = context.get_entry(
-        &base.catalog_name().clone(),
-        &base.schema_name().clone(),
+        base.catalog_name().clone(),
+        base.schema_name().clone(),
         CatalogType::Table,
-        &base.table_name().clone(),
+        base.table_name().clone(),
         true,
     )?;
     let mode = scope.binder.binding_mode();
@@ -617,10 +617,10 @@ fn bind_base_table(
         }
         let error = context
             .get_entry(
-                &base.catalog_name().clone(),
-                &base.schema_name().clone(),
+                base.catalog_name().clone(),
+                base.schema_name().clone(),
                 CatalogType::Table,
-                &base.table_name().clone(),
+                base.table_name().clone(),
                 false,
             )
             .err()
@@ -642,7 +642,7 @@ fn bind_base_table(
                 .collect();
             let column_names: Vec<ByteString> =
                 table.columns.iter().map(|column| column.name.clone()).collect();
-            let names = alias_column_names(&base.table_name().clone(), &column_names, &base.column_name_alias)?;
+            let names = alias_column_names(base.table_name().clone(), &column_names, &base.column_name_alias)?;
             let binding_alias = if alias.is_empty() {
                 BindingAlias::qualified(&found.catalog, &found.schema, found.entry.name())
             } else {

@@ -150,7 +150,7 @@ impl PyExpression {
             PyType::parse(py, &name)?.native
         };
         Ok(Self::new(roastedduck_parser::build::cast(
-            kind,
+            &kind,
             self.native.clone(),
             false,
         )))

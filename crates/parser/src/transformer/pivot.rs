@@ -137,7 +137,7 @@ fn generate_create_enum_statement(entry: PivotEntry) -> SqlStatementKind {
         let mut select = entry.base.unwrap_or_else(build::select_node);
         select
             .select_list
-            .push(build::cast(LogicalType::VARCHAR, entry.column.clone(), false));
+            .push(build::cast(&LogicalType::VARCHAR, entry.column.clone(), false));
         select.where_clause = Some(Box::new(build::operator(
             ExpressionType::OperatorIsNotNull,
             vec![entry.column],

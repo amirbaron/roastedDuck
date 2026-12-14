@@ -103,13 +103,18 @@ impl<'m> Emitter<'m> {
                 .into());
             }
         };
-        let required_stmt = || format!("serializer.write_property({id}, {tag:?}, &{value})?;");
+        // `*place` (a reference the expression dereferences) is passed as the reference
+        let borrowed = match serialize_with.and_then(|expr| expr.strip_prefix('*')) {
+            Some(reference) => reference.to_owned(),
+            None => format!("&{value}"),
+        };
+        let required_stmt = || format!("serializer.write_property({id}, {tag:?}, {borrowed})?;");
         let stmt = if member.spec.base.is_some() {
             self.write_base_member(class, member)?
         } else {
             match self.default_expr(member)? {
                 Some(DefaultExpr::NullValue) => {
-                    format!("serializer.write_optional({id}, {tag:?}, {value}.is_null(), &{value})?;")
+                    format!("serializer.write_optional({id}, {tag:?}, {value}.is_null(), {borrowed})?;")
                 }
                 Some(DefaultExpr::InvalidIndex) => {
                     let idx = self.serde("OptionalIdx");
@@ -118,13 +123,13 @@ impl<'m> Emitter<'m> {
                     )
                 }
                 Some(DefaultExpr::Expr(default)) => format!(
-                    "serializer.write_property_with_explicit_default({id}, {tag:?}, &{value}, &{default})?;"
+                    "serializer.write_property_with_explicit_default({id}, {tag:?}, {borrowed}, &{default})?;"
                 ),
                 None if has_default_by_default(&member.spec.cpp_type) || member.required_until.is_some() => {
                     if member.required() {
-                        format!("serializer.write_optional({id}, {tag:?}, false, &{value})?;")
+                        format!("serializer.write_optional({id}, {tag:?}, false, {borrowed})?;")
                     } else {
-                        format!("serializer.write_property_with_default({id}, {tag:?}, &{value})?;")
+                        format!("serializer.write_property_with_default({id}, {tag:?}, {borrowed})?;")
                     }
                 }
                 None if member.ty == CppType::OptionalIdx => {
@@ -161,8 +166,11 @@ impl<'m> Emitter<'m> {
             (MemberStatus::Existing, false) => format!("        {stmt}\n"),
             (MemberStatus::Existing, true) => {
                 let test = match condition {
-                    Some(condition) => format!("serializer.should_serialize({version}) || ({condition})"),
-                    None => format!("serializer.should_serialize({version})"),
+                    // `false`: the extra condition never holds here
+                    Some(condition) if condition != "false" => {
+                        format!("serializer.should_serialize({version}) || ({condition})")
+                    }
+                    _ => format!("serializer.should_serialize({version})"),
                 };
                 format!("        if {test} {{\n            {stmt}\n        }}\n")
             }

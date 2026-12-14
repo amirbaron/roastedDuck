@@ -214,7 +214,7 @@ impl<'a> Transformer<'a> {
         let comparison = |comparison_type: ExpressionType, value: bool, argument: ParsedExpression| {
             let mut constant = build::constant(DuckValue::boolean(value));
             set_location(&mut constant, node.location);
-            let cast_argument = build::cast(LogicalType::BOOLEAN, argument, false);
+            let cast_argument = build::cast(&LogicalType::BOOLEAN, argument, false);
             let mut result = build::comparison(comparison_type, cast_argument, constant);
             set_location(&mut result, node.location);
             result
@@ -283,7 +283,7 @@ impl<'a> Transformer<'a> {
             return Ok(result);
         }
         let expression = self.transform_required(root.arg.as_ref(), "cast argument")?;
-        let mut result = build::cast(target_type, expression, try_cast);
+        let mut result = build::cast(&target_type, expression, try_cast);
         set_location(&mut result, root.location);
         Ok(result)
     }
@@ -563,7 +563,7 @@ impl<'a> Transformer<'a> {
         };
         set_location(&mut expr, node.location);
         let Some(first) = node.typmods.first() else {
-            let mut result = build::cast(LogicalType::INTERVAL, expr, false);
+            let mut result = build::cast(&LogicalType::INTERVAL, expr, false);
             set_location(&mut result, node.location);
             return Ok(result);
         };
@@ -609,10 +609,10 @@ impl<'a> Transformer<'a> {
         else {
             return Err(Error::internal("Unsupported interval post-fix"));
         };
-        let mut expr = build::cast(LogicalType::DOUBLE, expr, false);
+        let mut expr = build::cast(&LogicalType::DOUBLE, expr, false);
         set_location(&mut expr, node.location);
         if target_type != LogicalType::DOUBLE {
-            expr = build::cast(target_type, build::function("trunc", vec![expr]), false);
+            expr = build::cast(&target_type, build::function("trunc", vec![expr]), false);
         }
         let mut result = build::function(function_name, vec![expr]);
         set_location(&mut result, node.location);
