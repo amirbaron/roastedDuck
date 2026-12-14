@@ -117,6 +117,19 @@ impl PlanDepth {
         depth
     }
 
+    /// The stack that working on values of `types` outside a plan (casting a result for a
+    /// client, copying it, dropping it) takes beyond flat values: a level of the most nested
+    /// type each, as in a plan.
+    pub fn nested_types_stack<'a>(types: impl IntoIterator<Item = &'a LogicalType>) -> usize {
+        types
+            .into_iter()
+            .map(type_depth)
+            .max()
+            .unwrap_or(0)
+            .saturating_mul(STACK_PER_TYPE_LEVEL)
+            .saturating_mul(DEBUG_STACK_FACTOR)
+    }
+
     /// The stack that optimizing, planning physically, executing and dropping the plan take
     /// at most: a frame chain along the operator tree, with the deepest expression and the
     /// most nested type on top.

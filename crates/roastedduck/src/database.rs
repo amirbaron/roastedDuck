@@ -2905,7 +2905,12 @@ impl Connection {
         self.function_client
             .set_settings(Arc::new(self.settings_snapshot()));
         let mut params = roastedduck_function::cast::CastParameters::new();
-        roastedduck_function::cast::cast_vector(&self.casts(), source, target, count, &mut params)
+        // A nested value is cast level by level (a client renders results of any type): on
+        // the stack its type takes, as in a plan.
+        let stack = roastedduck_planner::PlanDepth::nested_types_stack([source.logical_type(), target]);
+        roastedduck_common::stack::grow_to(stack, || {
+            roastedduck_function::cast::cast_vector(&self.casts(), source, target, count, &mut params)
+        })
     }
 
     /// Whether the connection commits every statement, being outside an explicit

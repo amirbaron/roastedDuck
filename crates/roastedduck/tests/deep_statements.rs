@@ -278,6 +278,24 @@ fn deep_json_documents() {
     });
 }
 
+/// A client casts result values to text outside any plan (the shell renders every column
+/// that way): a nested value is cast on the stack its type takes. C++ 2.0.1's shell renders
+/// a 400-deep struct on 512 KiB.
+#[test]
+fn deep_values_cast_for_clients() {
+    on_small_stack(|connection| {
+        // (Binding a struct literal takes time cubic in its depth, in C++ 2.0.1 too.)
+        let n = 400;
+        let literal = format!("SELECT {}1{} AS s", "{'a': ".repeat(n), "}".repeat(n));
+        let result = connection.query(&literal).unwrap();
+        let vector = roastedduck::Vector::constant(&result.value(0, 0)).unwrap();
+        let text = connection
+            .cast_vector(&vector, &roastedduck::LogicalType::VARCHAR, 1)
+            .unwrap();
+        assert_eq!(text.string_bytes(0).len(), 7 * n + 1);
+    });
+}
+
 #[test]
 fn deep_statements_serialized_as_json() {
     on_small_stack(|connection| {
