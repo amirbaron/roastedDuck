@@ -279,9 +279,10 @@ pub fn bind_create_schema(scope: &BindScope<'_>, info: &mut CreateInfo) -> Resul
         }
     }
     let Some(found) = scope.context.catalog(&catalog) else {
-        // `Catalog::GetSchema` (`BindSchema`).
+        // DuckDB 2.0 reads an unknown catalog as the first schema of a nested schema path
+        // in the default catalog (`Catalog::GetSchema`).
         return Err(Error::catalog(roastedduck_common::byte_format!(
-            "Catalog with name {catalog} does not exist!"
+            "Schema with name {catalog} does not exist!"
         )));
     };
     if found.name().eq_ignore_ascii_case(b"system") {

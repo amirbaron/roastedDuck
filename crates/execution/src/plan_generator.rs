@@ -1616,6 +1616,18 @@ impl PlanGenerator {
                     }),
                 )?
             }
+            // DuckDB 2.0 reads an unknown catalog as the first schema of a nested schema path in
+            // the default catalog: the entry's lookup in the binder reported it, `IF EXISTS`
+            // drops nothing and a schema names its missing parent.
+            LogicalKind::Drop(info) if self.context()?.catalog(&info.catalog).is_err() => {
+                if info.if_not_found != roastedduck_ast::OnEntryNotFound::ReturnNull {
+                    return Err(Error::catalog(roastedduck_common::byte_format!(
+                        "Schema with name {} does not exist!",
+                        info.catalog
+                    )));
+                }
+                self.ddl("DROP", types, Arc::new(crate::operators::NoAction))?
+            }
             LogicalKind::Drop(info) if self.context()?.catalog(&info.catalog)?.backend().is_some() => {
                 let context = self.context()?;
                 self.ddl(

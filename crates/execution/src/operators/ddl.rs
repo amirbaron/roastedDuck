@@ -474,6 +474,17 @@ fn alter_referenced_table(
     catalog.replace_entry(transaction, schema, CatalogType::Table, existing.name(), entry)
 }
 
+/// A DDL statement with nothing to do (`DROP ... IF EXISTS` of an entry in a catalog that
+/// is not attached).
+#[derive(Debug)]
+pub struct NoAction;
+
+impl DdlAction for NoAction {
+    fn execute(&self, _transaction: &Transaction) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// `DROP` (DuckDB's `PhysicalDrop` / `DuckSchemaEntry::DropEntry`).
 #[derive(Debug)]
 pub struct DropAction {

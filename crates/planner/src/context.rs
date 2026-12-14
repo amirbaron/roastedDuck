@@ -597,6 +597,9 @@ impl ClientContext {
                 if if_exists {
                     return Ok(None);
                 }
+                if !catalog.is_empty() {
+                    return Err(missing_catalog_error(ty, catalog, schema, name));
+                }
                 return Err(Error::binder(roastedduck_common::byte_format!(
                     "Catalog \"{catalog_name}\" does not exist!"
                 )));
@@ -635,9 +638,7 @@ impl ClientContext {
             return Ok(None);
         }
         if !catalog.is_empty() && self.catalog(catalog).is_none() {
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "Catalog \"{catalog}\" does not exist!"
-            )));
+            return Err(missing_catalog_error(ty, catalog, schema, name));
         }
         // Metadata providers may need I/O to distinguish a missing schema from
         // a missing table. Preserve errors from that lookup as well.
@@ -1013,5 +1014,21 @@ fn default_table_ambiguity(
         default_table.catalog,
         default_table.schema,
         default_table.entry.name()
+    ))
+}
+
+/// The error for an entry qualified with a catalog that is not attached. DuckDB 2.0 reads
+/// `a.b.name` then as the nested schema `a.b` of the default catalog
+/// (`Catalog::TryLookupEntry`), and reports that schema as missing.
+fn missing_catalog_error(ty: CatalogType, catalog: &[u8], schema: &[u8], name: &[u8]) -> Error {
+    let mut schema_path = ByteString::from(catalog);
+    if !schema.is_empty() {
+        schema_path.push_bytes(b".");
+        schema_path.push_bytes(schema);
+    }
+    Error::catalog(roastedduck_common::byte_format!(
+        "{} with name \"{schema_path}.{}\" does not exist because schema \"{schema_path}\" does not exist.",
+        ty.display_name(),
+        ByteString::from(name)
     ))
 }

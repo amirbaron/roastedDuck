@@ -59,7 +59,7 @@ pub use cte::{CteData, PhysicalCte, PhysicalCteScan, PhysicalRecursiveCte, Recur
 pub use ddl::{
     BackendAlterAction, BackendCreateAction, BackendDropAction, CatalogTableCreator, CreateEntryAction,
     CreateIndexAction, CreateSchemaAction, CreateSequenceAction, CreateViewAction, DdlAction, DropAction,
-    IndexBindIntent, PhysicalDdl, bind_table_indexes, bind_table_indexes_with_intent,
+    IndexBindIntent, NoAction, PhysicalDdl, bind_table_indexes, bind_table_indexes_with_intent,
 };
 pub use delete::PhysicalDelete;
 pub use delim::{DelimData, DelimGlobal, DelimShared, PhysicalDelimJoin, PhysicalDelimScan};
