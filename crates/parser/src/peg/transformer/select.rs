@@ -1867,7 +1867,7 @@ impl PegTransformer {
                     "A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement",
                 ));
             }
-            kind => dml_query_node(kind).map_err(|_| {
+            kind => dml_query_node(kind).ok_or_else(|| {
                 Error::parser("A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement")
             })?,
         };
@@ -2188,9 +2188,9 @@ pub(super) fn table_function_ref(
 }
 
 /// The query node of a data-modifying statement (`InsertStatement::node` and the like, which
-/// 2.0 statements hold): its `WITH` clause becomes the node's CTE map. Other statements are
-/// returned as they are.
-pub(super) fn dml_query_node(kind: SqlStatementKind) -> std::result::Result<QueryNode, SqlStatementKind> {
+/// 2.0 statements hold): its `WITH` clause becomes the node's CTE map. `None` for other
+/// statements.
+pub(super) fn dml_query_node(kind: SqlStatementKind) -> Option<QueryNode> {
     let (cte_map, kind) = match kind {
         SqlStatementKind::Insert(insert) => {
             let insert = *insert;
@@ -2240,11 +2240,11 @@ pub(super) fn dml_query_node(kind: SqlStatementKind) -> std::result::Result<Quer
             };
             (merge.cte_map, QueryNodeKind::Merge(Box::new(node)))
         }
-        other => return Err(other),
+        _ => return None,
     };
     let mut node = build::query_node(kind);
     node.cte_map = cte_map;
-    Ok(node)
+    Some(node)
 }
 
 /// The location of the pivot a `TablePivotClauseBody` / `TableUnpivotClauseBody` rule

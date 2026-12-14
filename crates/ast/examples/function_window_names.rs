@@ -120,10 +120,10 @@ fn outcome(mode: &str, name: ByteString) -> Result<(Vec<u8>, ByteString)> {
         match mode {
             "function-name" => function.qualified_name = roastedduck_ast::QualifiedName::new(name),
             "function-catalog" => {
-                function.qualified_name = roastedduck_ast::QualifiedName::from_parts(name, "", "fn")
+                function.qualified_name = roastedduck_ast::QualifiedName::from_parts(name, "", "fn");
             }
             "function-schema" => {
-                function.qualified_name = roastedduck_ast::QualifiedName::from_parts("", name, "fn")
+                function.qualified_name = roastedduck_ast::QualifiedName::from_parts("", name, "fn");
             }
             "postfix" => {
                 let mut name = name;

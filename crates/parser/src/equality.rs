@@ -217,7 +217,7 @@ pub fn expression_hash(expr: &ParsedExpression) -> u64 {
             }
         }
         ParsedExpressionKind::Function(function) => {
-            function.function_name().to_ascii_lowercase().hash(&mut hasher)
+            function.function_name().to_ascii_lowercase().hash(&mut hasher);
         }
         _ => {}
     }

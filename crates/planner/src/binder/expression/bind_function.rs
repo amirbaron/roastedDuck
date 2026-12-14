@@ -90,8 +90,14 @@ fn bind_scalar_function<B: ExpressionBinder + ?Sized>(
         return Ok(Expression::constant(Value::null(LogicalType::SQLNULL)).into());
     }
     let mut children: Vec<Expression> = Vec::with_capacity(function.arguments.len());
-    for child in function.children_mut() {
-        children.push(take_bound(child)?);
+    for argument in &mut function.arguments {
+        let mut child = take_bound(&mut argument.expression)?;
+        // a named argument aliases its bound expression (alias-capturing functions such as
+        // struct_pack read the names from the aliases)
+        if !argument.name.is_empty() {
+            child.alias.clone_from(&argument.name);
+        }
+        children.push(child);
     }
     let context = binder.binder_ref().context.clone();
     let result =

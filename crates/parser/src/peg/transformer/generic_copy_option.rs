@@ -36,10 +36,10 @@ fn set_generic_copy_option_expression(copy_option: &mut GenericCopyOption, expre
             for child in &operator.children {
                 match &child.kind {
                     ParsedExpressionKind::Constant(constant) => {
-                        copy_option.children.push(constant.value()?.clone())
+                        copy_option.children.push(constant.value()?.clone());
                     }
                     ParsedExpressionKind::ColumnRef(column_ref) => {
-                        copy_option.children.push(column_name(column_ref)?)
+                        copy_option.children.push(column_name(column_ref)?);
                     }
                     _ => {
                         return Err(Error::internal(format!(
