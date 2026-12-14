@@ -736,12 +736,10 @@ impl WalGuard<'_> {
     /// Records that a checkpoint with root `meta_block` started and switches commits to
     /// the checkpoint WAL (`WALStartCheckpoint`): if the process dies before the
     /// checkpoint finishes, replay sees whether it completed, and replays the commits it
-    /// did not include from the checkpoint WAL. Returns whether the WAL had entries;
-    /// without, nothing changes.
+    /// did not include from the checkpoint WAL. An empty WAL gets the marker too (a
+    /// forced checkpoint), so that commits during the checkpoint go to the checkpoint WAL
+    /// of the next iteration. Returns whether commits were switched.
     pub fn start_checkpoint(&mut self, meta_block: MetaBlockPointer) -> Result<bool> {
-        if self.state.size == 0 {
-            return Ok(false);
-        }
         if self.state.checkpoint_iteration.is_some() {
             return Err(Error::internal(roastedduck_common::byte_format!(
                 "Current WAL path \"{}\" does not match base WAL path \"{}\" in WALStartCheckpoint",

@@ -1,6 +1,7 @@
 //! The indexes of a table (DuckDB's `TableIndexList` and `IndexEntry`).
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use roastedduck_common::{ByteString, Result};
@@ -37,7 +38,21 @@ pub struct IndexEntry {
     is_primary: bool,
     is_foreign: bool,
     state: Mutex<IndexEntryState>,
+    /// DuckDB's `IndexBindState` of the index: one read from storage or replayed from the
+    /// WAL stays unbound in DuckDB until a statement uses it, although this port loads it
+    /// right away. It decides whether a checkpoint's vacuum may move row ids
+    /// (`VacuumIndexStrategy`), so it is tracked: [`BIND_BOUND`], [`BIND_STORED`] or
+    /// [`BIND_REPLAYED`].
+    bind_state: AtomicU8,
 }
+
+/// The index is bound in DuckDB.
+const BIND_BOUND: u8 = 0;
+/// The index was read from storage and is unbound in DuckDB.
+const BIND_STORED: u8 = 1;
+/// As [`BIND_STORED`], with changes replayed from the WAL that DuckDB buffers until the
+/// index is bound (`HasBufferedReplays`), which the next checkpoint does.
+const BIND_REPLAYED: u8 = 2;
 
 impl IndexEntry {
     fn new(index: impl Into<BoundIndex>) -> Self {
@@ -52,7 +67,13 @@ impl IndexEntry {
                 index,
                 deleted_rows_in_use: None,
             }),
+            bind_state: AtomicU8::new(BIND_BOUND),
         }
+    }
+
+    /// Whether DuckDB has the index bound (`IndexBindState::BOUND`).
+    pub fn is_bound_in_duckdb(&self) -> bool {
+        self.bind_state.load(Ordering::Acquire) == BIND_BOUND
     }
 
     pub fn name(&self) -> &ByteString {
@@ -182,8 +203,12 @@ impl TableIndexList {
         Some(entries.remove(position))
     }
 
-    /// Publishes the native index after the replayed transaction has committed.
+    /// Publishes the native index after the replayed transaction has committed. DuckDB
+    /// replays it as an `UnboundIndex`.
     pub fn publish_replayed(&self, index: IndexSlot) {
+        if let IndexSlot::Bound(entry) = &index {
+            entry.bind_state.store(BIND_STORED, Ordering::Release);
+        }
         self.write().push(index);
     }
 
@@ -222,6 +247,48 @@ impl TableIndexList {
     /// The number of indexes, bound or not (`Count`).
     pub fn len(&self) -> usize {
         self.read().len()
+    }
+
+    /// Marks the index `name` as read from storage: DuckDB keeps a stored `CREATE INDEX`
+    /// unbound until a statement binds it (`UnboundIndex`); constraint indexes are bound
+    /// ARTs from the start.
+    pub fn mark_stored(&self, name: impl AsRef<[u8]>) {
+        if let Some(entry) = self.find(name) {
+            entry.bind_state.store(BIND_STORED, Ordering::Release);
+        }
+    }
+
+    /// WAL replay changed the table's rows: DuckDB buffers the changes in its unbound
+    /// indexes (`BufferChunk`).
+    pub fn note_replayed_changes(&self) {
+        for entry in self.entries() {
+            let _ = entry.bind_state.compare_exchange(
+                BIND_STORED,
+                BIND_REPLAYED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    /// A statement bound the indexes (`DataTableInfo::BindIndexes`).
+    pub fn mark_bound(&self) {
+        for entry in self.entries() {
+            entry.bind_state.store(BIND_BOUND, Ordering::Release);
+        }
+    }
+
+    /// A checkpoint binds the indexes that buffered replayed changes
+    /// (`BindIndexesForCheckpoint`).
+    pub fn bind_replayed(&self) {
+        for entry in self.entries() {
+            let _ = entry.bind_state.compare_exchange(
+                BIND_REPLAYED,
+                BIND_BOUND,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
     }
 
     /// Whether some index is not bound yet (`unbound_count != 0`).

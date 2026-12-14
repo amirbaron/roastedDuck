@@ -50,6 +50,9 @@ pub enum ErrorKind {
     Autoload = 40,
     Sequence = 41,
     InvalidConfiguration = 42,
+    /// Data corruption was detected in persistent storage (`DataCorruptionException`,
+    /// DuckDB 2.0).
+    DataCorruption = 43,
 }
 
 impl ErrorKind {
@@ -99,6 +102,7 @@ impl ErrorKind {
             Self::Autoload => "Extension Autoloading",
             Self::Sequence => "Sequence",
             Self::InvalidConfiguration => "Invalid Configuration",
+            Self::DataCorruption => "Data Corruption",
         }
     }
 }

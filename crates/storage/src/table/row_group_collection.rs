@@ -144,7 +144,12 @@ pub struct RowGroupCollection {
     io: Arc<TableIoManager>,
     types: Vec<LogicalType>,
     row_group_size: u64,
+    /// The rows of the row groups, deleted ones included.
     total_rows: AtomicU64,
+    /// The row id the next append gets, relative to the base row id (`next_row_id`). It
+    /// exceeds `total_rows` when checkpoints dropped deleted row groups: from storage
+    /// version v2.0.0 on, the row ids of the rows after them do not move (row-id gaps).
+    next_row_id: AtomicU64,
     /// The bytes of transient segments appends allocated, never reduced
     /// (`allocation_size`).
     allocation_size: AtomicU64,
@@ -185,6 +190,7 @@ impl RowGroupCollection {
             types,
             row_group_size,
             total_rows: AtomicU64::new(0),
+            next_row_id: AtomicU64::new(0),
             allocation_size: AtomicU64::new(0),
             row_groups: RwLock::new(Arc::new(RowGroupSegmentTree::new(base_row_id))),
             stats: Mutex::new(stats),
@@ -207,9 +213,11 @@ impl RowGroupCollection {
             .clone()
     }
 
-    /// Sets the row count after a vacuum replaced the row groups.
-    pub fn set_total_rows(&self, total_rows: u64) {
+    /// Sets the row count and the next row id after a checkpoint replaced the row groups.
+    pub fn set_row_counts(&self, total_rows: u64, next_row_id: u64) {
+        debug_assert!(next_row_id >= total_rows);
         self.total_rows.store(total_rows, Ordering::Release);
+        self.next_row_id.store(next_row_id, Ordering::Release);
     }
 
     /// Records where the table data is on disk (`FinalizeCheckpoint`).
@@ -239,6 +247,12 @@ impl RowGroupCollection {
 
     pub fn total_rows(&self) -> u64 {
         self.total_rows.load(Ordering::Acquire)
+    }
+
+    /// The row id the next append gets, relative to the base row id (`GetNextRowId`); at
+    /// least `total_rows`, more when the table has row-id gaps.
+    pub fn next_row_id(&self) -> u64 {
+        self.next_row_id.load(Ordering::Acquire)
     }
 
     /// The bytes appends allocated for transient segments (`GetAllocationSize`).
@@ -352,17 +366,61 @@ impl RowGroupCollection {
         }
     }
 
-    /// Adds an existing row group at the end of the collection.
+    /// Adds an existing row group at the end of the collection, after the last row id.
     pub fn append_existing_row_group(&self, row_group: Arc<RowGroup>) {
+        let start = self.row_groups().base_row_id + self.next_row_id();
+        self.push_existing_row_group(row_group, start);
+    }
+
+    /// Adds an existing row group starting at row id `row_start` at the end of the
+    /// collection (`RowGroupSegmentTree::LoadSegment`, which places a checkpointed row
+    /// group at its stored `row_start`). Row ids between the previous row group and
+    /// `row_start` are a gap: no row has them.
+    pub fn append_existing_row_group_at(&self, row_group: Arc<RowGroup>, row_start: u64) -> Result<()> {
         let row_groups = self.row_groups();
-        let start = row_groups.base_row_id + self.total_rows();
-        self.total_rows.fetch_add(row_group.count(), Ordering::AcqRel);
+        let end = row_groups.base_row_id + self.next_row_id();
+        if row_start < end {
+            return Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                format!(
+                    "corrupt database file - row group starting at row {row_start} overlaps the rows before it, \
+                     which end at row {end}"
+                ),
+            ));
+        }
+        self.push_existing_row_group(row_group, row_start);
+        Ok(())
+    }
+
+    fn push_existing_row_group(&self, row_group: Arc<RowGroup>, row_start: u64) {
+        let row_groups = self.row_groups();
+        let count = row_group.count();
+        self.total_rows.fetch_add(count, Ordering::AcqRel);
+        self.next_row_id
+            .store(row_start + count - row_groups.base_row_id, Ordering::Release);
         {
             let mut stats = self.stats();
             // Statistics of a whole row group are merged from its columns.
             let _ = row_group.merge_into_statistics(&mut stats.columns);
         }
-        row_groups.tree.push(start, row_group);
+        row_groups.tree.push(row_start, row_group);
+    }
+
+    /// Sets the row id the next append gets, read with a checkpoint (`next_row_id`): at
+    /// least the end of the last row group.
+    pub fn set_next_row_id(&self, next_row_id: u64) -> Result<()> {
+        let current = self.next_row_id();
+        if next_row_id < current {
+            return Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                format!(
+                    "corrupt database file - next row id {next_row_id} is lower than the end of the last row \
+                     group {current}"
+                ),
+            ));
+        }
+        self.next_row_id.store(next_row_id, Ordering::Release);
+        Ok(())
     }
 
     // ----------------------------------------------------------------------------------
@@ -377,7 +435,7 @@ impl RowGroupCollection {
         filters: &mut ScanFilterInfo,
     ) -> Result<()> {
         let row_groups = self.row_groups();
-        state.max_row = row_groups.base_row_id + self.total_rows();
+        state.max_row = row_groups.base_row_id + self.next_row_id();
         state.column_scans = RowGroup::column_scan_states(&self.types, column_ids, state.casts.as_ref())?;
         state.row_group = None;
         let mut position = 0;
@@ -493,7 +551,7 @@ impl RowGroupCollection {
     ) {
         let row_groups = self.row_groups();
         let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.max_row = row_groups.base_row_id + self.total_rows();
+        inner.max_row = row_groups.base_row_id + self.next_row_id();
         inner.order = order
             .map(|(options, transaction)| order_row_groups(&row_groups.tree.nodes(), options, transaction));
         inner.row_groups = Some(row_groups);
@@ -631,28 +689,32 @@ impl RowGroupCollection {
         self.initialize_append_with_indexes(transaction, false)
     }
 
-    /// `InitializeAppend` of a table with indexes (`has_indexes`): `SuggestNew` is only
-    /// honored when a vacuum can compact the row groups later, which it cannot for tables
-    /// with indexes.
+    /// `InitializeAppend` of a table whose indexes keep its row ids fixed
+    /// (`indexes_keep_row_ids`, `VacuumIndexStrategy::KEEP_ROW_IDS`): `SuggestNew` is
+    /// only honored when a vacuum can compact the row groups later, which it cannot when
+    /// the indexes can neither be remapped nor rebuilt. The append starts at the next row
+    /// id, after any row-id gap.
     pub fn initialize_append_with_indexes(
         &self,
         transaction: TransactionData,
-        has_indexes: bool,
+        indexes_keep_row_ids: bool,
     ) -> Result<TableAppendState> {
         let row_groups = self.row_groups();
-        let total = self.total_rows();
+        let next_row_id = row_groups.base_row_id + self.next_row_id();
         let needs_new = match row_groups.tree.last() {
             None => true,
+            // A row group that does not end at the next row id cannot take the rows.
+            Some(last) if last.row_end() != next_row_id => true,
             Some(last) => match self.append_mode() {
                 RowGroupAppendMode::RequireNew => true,
-                RowGroupAppendMode::SuggestNew if !has_indexes => true,
+                RowGroupAppendMode::SuggestNew if !indexes_keep_row_ids => true,
                 RowGroupAppendMode::SuggestNew | RowGroupAppendMode::AppendToExisting => {
                     last.node.count() >= self.row_group_size
                 }
             },
         };
         let (position, current) = if needs_new {
-            let node = self.append_row_group(&row_groups, row_groups.base_row_id + total);
+            let node = self.append_row_group(&row_groups, next_row_id);
             (row_groups.tree.len() - 1, node)
         } else {
             let position = row_groups.tree.len() - 1;
@@ -663,7 +725,7 @@ impl RowGroupCollection {
             (position, node)
         };
         let row_group_append = current.node.initialize_append()?;
-        let row_start = row_groups.base_row_id + total;
+        let row_start = next_row_id;
         Ok(TableAppendState {
             row_groups,
             start_row_group: position,
@@ -771,6 +833,8 @@ impl RowGroupCollection {
         }
         self.total_rows
             .fetch_add(state.total_append_count, Ordering::AcqRel);
+        self.next_row_id
+            .fetch_add(state.total_append_count, Ordering::AcqRel);
         state.total_append_count = 0;
         let local = std::mem::take(&mut state.stats);
         self.stats().merge_distinct(&local);
@@ -822,6 +886,7 @@ impl RowGroupCollection {
             return Ok(());
         }
         let reverted = RowGroupSegmentTree::new(row_groups.base_row_id);
+        let mut total_rows = 0;
         for node in nodes {
             if node.row_start >= new_end {
                 break;
@@ -829,10 +894,13 @@ impl RowGroupCollection {
             if node.row_end() > new_end {
                 node.node.revert_append(new_end - node.row_start)?;
             }
+            total_rows += node.node.count();
             reverted.tree.push(node.row_start, node.node);
         }
         self.set_row_groups(Arc::new(reverted));
-        self.total_rows
+        // The rows before `new_end` stay, row-id gaps included.
+        self.total_rows.store(total_rows, Ordering::Release);
+        self.next_row_id
             .store(new_end - row_groups.base_row_id, Ordering::Release);
         Ok(())
     }
@@ -841,7 +909,8 @@ impl RowGroupCollection {
     /// collection (`MergeStorage`).
     pub fn merge_storage(&self, other: &Self) -> Result<()> {
         let row_groups = self.row_groups();
-        let mut index = row_groups.base_row_id + self.total_rows();
+        // The row groups go after the last row id, row-id gaps included.
+        let mut index = row_groups.base_row_id + self.next_row_id();
         let nodes = other.row_groups().tree.nodes();
         let is_persistent = nodes.last().is_some_and(|node| node.node.is_persistent());
         for node in nodes {
@@ -860,6 +929,8 @@ impl RowGroupCollection {
             stats.merge_distinct(&other_stats);
         }
         self.total_rows.fetch_add(other.total_rows(), Ordering::AcqRel);
+        self.next_row_id
+            .store(index - row_groups.base_row_id, Ordering::Release);
         // Appends do not change a row group an optimistic write stored.
         if is_persistent {
             self.set_append_mode(RowGroupAppendMode::SuggestNew);
@@ -876,7 +947,7 @@ impl RowGroupCollection {
         &self,
         other: &Self,
     ) -> Result<Option<(u64, u64, PersistentCollectionData)>> {
-        let start = self.row_groups().base_row_id + self.total_rows();
+        let start = self.row_groups().base_row_id + self.next_row_id();
         let mut index = start;
         let mut data = PersistentCollectionData::default();
         for node in other.row_groups().tree.nodes() {
@@ -1076,6 +1147,7 @@ impl RowGroupCollection {
         let row_groups = self.row_groups();
         let result = Self::new(Arc::clone(&self.io), types, row_groups.base_row_id);
         result.total_rows.store(self.total_rows(), Ordering::Release);
+        result.next_row_id.store(self.next_row_id(), Ordering::Release);
         *result.stats() = stats;
         let mode = self.append_mode();
         if mode != RowGroupAppendMode::AppendToExisting || result.can_append_to_checkpointed_row_group {

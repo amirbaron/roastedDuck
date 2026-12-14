@@ -312,7 +312,8 @@ pub(crate) fn create_checkpoint(
     } else {
         None
     };
-    if !always && with_wal(wal, &mut held_wal, |guard| guard.size()) == 0 {
+    // Only a WAL with entries is checkpointed, unless `force_checkpoint` is on.
+    if !always && !storage.checkpoint_config().force && with_wal(wal, &mut held_wal, |guard| guard.size()) == 0 {
         return Ok(());
     }
     let mut has_wal = false;
@@ -418,7 +419,7 @@ pub(crate) fn create_in_memory_checkpoint(
     }
     // `TryGetVacuumLock`: no transaction inserts or deletes rows.
     let vacuum_lock = exclusive.as_ref().and_then(|_| locks.vacuum.try_exclusive());
-    if vacuum_lock.is_none() || storage.wal_size() == 0 {
+    if vacuum_lock.is_none() || (storage.wal_size() == 0 && !storage.checkpoint_config().force) {
         return Ok(());
     }
     let full_checkpoint = vacuum_allowed(transactions)

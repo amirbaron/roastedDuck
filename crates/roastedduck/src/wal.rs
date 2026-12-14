@@ -985,20 +985,28 @@ impl Replayer {
                 let table = self.current_table("insert")?;
                 // Appended without verifying constraints (`LocalWALAppend`).
                 table.append_wal_chunk(&transaction, &chunk)?;
+                table.indexes().note_replayed_changes();
             }
             WalEntry::RowGroupData(data) => {
                 // The stored row groups join the table directly (`ReplayRowGroupData`).
-                self.current_table("insert")?.replay_row_group_data(data)?;
+                let table = self.current_table("insert")?;
+                table.replay_row_group_data(data)?;
+                table.indexes().note_replayed_changes();
             }
             WalEntry::Delete(chunk) => {
                 let table = self.current_table("delete")?;
                 let ids = chunk.column(0).flattened(chunk.len());
                 let row_ids = &ids.values::<i64>()[..chunk.len()];
-                let total_rows = table.total_rows();
-                if row_ids.iter().any(|&id| id < 0 || id as u64 >= total_rows) {
-                    return Err(Error::serialization("invalid row ID delete in WAL"));
+                // Row ids address the table's rows, row-id gaps included.
+                let next_row_id = table.next_row_id();
+                if row_ids.iter().any(|&id| id < 0 || id as u64 >= next_row_id) {
+                    return Err(Error::new(
+                        roastedduck_common::ErrorKind::DataCorruption,
+                        "Corrupt WAL: row ID for delete out of bounds",
+                    ));
                 }
                 table.delete(&transaction, row_ids)?;
+                table.indexes().note_replayed_changes();
             }
             WalEntry::Update { column_path, chunk } => {
                 let table = self.current_table("update")?;

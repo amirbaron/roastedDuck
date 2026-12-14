@@ -210,6 +210,9 @@ pub struct CheckpointConfig {
     /// `geometry_minimum_shredding_size`: the rows a row group needs before its GEOMETRY
     /// columns are shredded; negative disables shredding.
     pub geometry_minimum_shredding_size: i64,
+    /// `force_checkpoint` (`PRAGMA force_checkpoint`): a checkpoint is written even when
+    /// the WAL is empty.
+    pub force: bool,
 }
 
 impl Default for CheckpointConfig {
@@ -221,6 +224,7 @@ impl Default for CheckpointConfig {
             abort: CheckpointAbort::NoAbort,
             sleep_ms: 0,
             geometry_minimum_shredding_size: 30_000,
+            force: false,
         }
     }
 }

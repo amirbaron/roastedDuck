@@ -25,14 +25,14 @@ use crate::compression::uncompressed::{
     BIG_STRING_MARKER_SIZE, DICTIONARY_HEADER_SIZE, read_overflow_string_bytes,
 };
 use crate::compression::{CompressionConfig, CompressionInfo, CompressionType};
-use crate::data_table::{DataTable, TableIoManager};
+use crate::data_table::{DataTable, IndexRemap, TableIoManager, VacuumIndexStrategy};
 use crate::metadata::{MetaBlockPointer, MetadataManager, MetadataReader, MetadataWriter};
 use crate::single_file_block_manager::SingleFileBlockManager;
 use crate::statistics::{BaseStatistics, serialize_table_statistics};
 use crate::table::column_data::ColumnData;
 use crate::table::column_segment::{ColumnSegment, Layout};
 use crate::table::{
-    PerColumnMetadataBlocks, RowGroup, RowGroupCollection, RowGroupMetadata, TableMetadataPointer,
+    PerColumnMetadataBlocks, RowGroup, RowGroupCollection, RowGroupMetadata, SegmentNode, TableMetadataPointer,
 };
 
 /// The number of segments that may share a block (`DEFAULT_MAX_USE_COUNT`).
@@ -975,6 +975,12 @@ impl TableWriteSettings {
     pub fn require_legacy_start_row(&self) -> bool {
         self.storage_version < roastedduck_serde::StorageVersion::V1_4_4
     }
+
+    /// `TableDataWriter::CanPersistRowIdGaps`: from storage version v2.0.0 on, a table
+    /// stores its next row id, so its row ids can have gaps.
+    pub fn can_persist_row_id_gaps(&self) -> bool {
+        self.storage_version >= roastedduck_serde::StorageVersion::V2_0_0
+    }
 }
 
 /// How a checkpoint writes a row group (DuckDB's `RowGroupWriteAction`).
@@ -1003,6 +1009,9 @@ struct RowGroupWriteData {
 pub struct TableDataPointer {
     pub table_pointer: MetaBlockPointer,
     pub total_rows: u64,
+    /// The row id after the last row group (`next_row_id`): the row count, unless the row
+    /// ids have gaps.
+    pub next_row_id: u64,
     /// The written row groups.
     pub persisted: Vec<PersistedRowGroup>,
     /// Where the table data was written, or `None` when the table was unchanged and its
@@ -1011,8 +1020,12 @@ pub struct TableDataPointer {
     /// The statistics written (`RowGroupCollection::SetStats` after the checkpoint).
     pub statistics: Option<Vec<BaseStatistics>>,
     /// When row groups were vacuumed: the row groups the table consists of now, with
-    /// their first row (relative to the collection's base row id), and its row count.
+    /// their first row (relative to the collection's base row id), its row count and its
+    /// next row id.
     pub vacuumed: Option<VacuumedLayout>,
+    /// The row ids the vacuum moved in the table's indexes, already applied (the `Remap`
+    /// index strategy); moved back if the checkpoint fails.
+    pub index_remaps: Vec<IndexRemap>,
     /// The table's indexes built over the vacuumed row groups, in the order of its index
     /// list, when the vacuum moved row ids (`vacuum_rebuild_indexes`).
     pub rebuilt_indexes: Option<Vec<crate::index::BoundIndex>>,
@@ -1022,8 +1035,8 @@ pub struct TableDataPointer {
 }
 
 /// The row groups a table consists of after a vacuum, each with its first row (relative to
-/// the collection's base row id), and the table's row count.
-pub type VacuumedLayout = (Vec<(Arc<RowGroup>, u64)>, u64);
+/// the collection's base row id), the table's row count and its next row id.
+pub type VacuumedLayout = (Vec<(Arc<RowGroup>, u64)>, u64, u64);
 
 /// The checkpointed columns of one row group.
 #[derive(Debug)]
@@ -1140,7 +1153,7 @@ pub fn finish_table_checkpoint(
         stats.columns = columns;
         collection.set_statistics(stats);
     }
-    if let Some((layout, total_rows)) = data.vacuumed {
+    if let Some((layout, total_rows, next_row_id)) = data.vacuumed {
         // Row groups were merged or dropped: the table is made of the checkpointed row
         // groups now (only full checkpoints vacuum, so `replace_in_memory` holds).
         let mut written: Vec<PersistedRowGroup> = data.persisted;
@@ -1167,7 +1180,7 @@ pub fn finish_table_checkpoint(
             });
         }
         row_groups.tree().replace(nodes);
-        collection.set_total_rows(total_rows);
+        collection.set_row_counts(total_rows, next_row_id);
         if let Some(rebuilt) = data.rebuilt_indexes {
             table.install_rebuilt_indexes(rebuilt);
         }
@@ -1400,41 +1413,90 @@ fn merge_kept_column_statistics(
 }
 
 /// A row group of a table checkpoint once the vacuum ran: the row group (a merged one is
-/// new), its first row (relative to the collection's base row id), and what writing it
+/// new), its first row id (relative to the collection's base row id), and what writing it
 /// produced, `None` when it was not written.
 type CheckpointedRowGroup<W> = (Arc<RowGroup>, u64, Option<W>);
 
+/// The row groups of a table checkpoint once the vacuum ran (`RowGroupCollection::Checkpoint`).
+struct CheckpointedRowGroups<W> {
+    row_groups: Vec<CheckpointedRowGroup<W>>,
+    /// Whether a row group was dropped or merged.
+    dropped_any: bool,
+    /// The rows of the row groups.
+    total_rows: u64,
+    /// The row id after the last row group, relative to the base row id (`next_row_id`).
+    next_row_id: u64,
+    /// Whether the indexes must be built anew (row ids moved under `vacuum_rebuild_indexes`).
+    rebuild_indexes: bool,
+    /// The row ids the merges moved in the table's indexes (already applied).
+    remaps: Vec<IndexRemap>,
+}
+
 /// `RowGroupCollection::Checkpoint` up to installing the result: drops the row groups
-/// without committed rows and merges row groups with deletes (`VacuumTask`), compresses
-/// the version information of the kept ones and writes (the `CheckpointTask`s) every
-/// merged row group and, with `write_kept`, every kept one; `write` gets the row group,
-/// its new first row and whether the row ids of the table moved so far. Returns the
-/// row groups, whether any was dropped or merged, the table's new row count and whether
-/// its indexes must be rebuilt (row ids moved under `vacuum_rebuild_indexes`).
+/// without committed rows and merges row groups with deletes (`VacuumTask`), remapping the
+/// moved row ids in the indexes; then compresses the version information of the kept row
+/// groups and writes (the `CheckpointTask`s) every merged row group and, with
+/// `write_kept`, every kept one; `write` gets the row group, its first row id and whether
+/// the checkpoint moved row ids. From storage version v2.0.0 on, a row group keeps its row
+/// ids and a merged one starts at the first row id of the row groups it replaces, so row
+/// ids have gaps where rows were removed; older storage versions number the row ids
+/// densely. On error, moved index row ids are moved back.
 fn checkpoint_row_groups<W>(
     table: &DataTable,
     settings: TableWriteSettings,
     write_kept: bool,
     row_group_limit: Option<usize>,
     mut write: impl FnMut(&Arc<RowGroup>, u64, bool) -> Result<W>,
-) -> Result<(Vec<CheckpointedRowGroup<W>>, bool, u64, bool)> {
+) -> Result<CheckpointedRowGroups<W>> {
+    let mut remaps = Vec::new();
+    let result = checkpoint_row_groups_inner(table, settings, write_kept, row_group_limit, &mut remaps, &mut write);
+    match result {
+        Ok(mut result) => {
+            result.remaps = remaps;
+            Ok(result)
+        }
+        Err(error) => {
+            undo_index_remaps(table, &remaps);
+            Err(error)
+        }
+    }
+}
+
+/// Moves the row ids `remaps` moved in the indexes of `table` back, newest first.
+pub fn undo_index_remaps(table: &DataTable, remaps: &[IndexRemap]) {
+    for remap in remaps.iter().rev() {
+        // The rows are moved back as they were moved; this cannot fail where moving them
+        // did not.
+        let _ = table.remap_index_row_ids(remap, true);
+    }
+}
+
+fn checkpoint_row_groups_inner<W>(
+    table: &DataTable,
+    settings: TableWriteSettings,
+    write_kept: bool,
+    row_group_limit: Option<usize>,
+    remaps: &mut Vec<IndexRemap>,
+    write: &mut impl FnMut(&Arc<RowGroup>, u64, bool) -> Result<W>,
+) -> Result<CheckpointedRowGroups<W>> {
     let collection = table.row_groups();
+    // `BindIndexesForCheckpoint`: indexes holding replayed changes are bound first.
+    table.indexes().bind_replayed();
     let row_groups = collection.row_groups();
+    let base = row_groups.base_row_id();
     let mut nodes = row_groups.tree().nodes();
     // Row groups appended while the checkpoint runs are logged in the checkpoint WAL.
     if let Some(limit) = row_group_limit {
         nodes.truncate(limit);
     }
     let segment_count = nodes.len();
-    // `CollectionCheckpointState`: the row group at each position, `None` once dropped.
-    let mut segments: Vec<Option<Arc<RowGroup>>> =
-        nodes.iter().map(|node| Some(Arc::clone(&node.node))).collect();
+    // `CollectionCheckpointState`: the row group at each position with its first row id,
+    // `None` once dropped.
+    let mut segments: Vec<Option<SegmentNode<RowGroup>>> = nodes.iter().cloned().map(Some).collect();
     let mut vacuum = initialize_vacuum_state(table, &nodes, &mut segments, settings);
     let mut dropped_any = segments.iter().any(Option::is_none);
-    // Every row group with the first row it has once the row groups before it were
-    // vacuumed.
-    let mut written: Vec<CheckpointedRowGroup<W>> = Vec::with_capacity(segment_count);
-    let mut new_total_rows = 0u64;
+    // Whether the row group at a position is a merged one, written in any case.
+    let mut merged = vec![false; segment_count];
     let mut total_vacuum_tasks = 0u64;
     for segment_idx in 0..segment_count {
         let schedule = total_vacuum_tasks < settings.max_vacuum_tasks;
@@ -1451,11 +1513,10 @@ fn checkpoint_row_groups<W>(
                 merge_rows,
             } => {
                 total_vacuum_tasks += 1;
-                vacuum.row_ids_changed = true;
                 dropped_any = true;
                 // `VacuumTask`: the merged row groups become `target_count` new ones at
                 // the position of the first.
-                let targets = vacuum_row_groups(
+                let (targets, remap) = vacuum_row_groups(
                     collection,
                     &vacuum,
                     &mut segments,
@@ -1464,40 +1525,76 @@ fn checkpoint_row_groups<W>(
                     target_count,
                     merge_rows,
                 )?;
-                for (offset, target) in targets.into_iter().enumerate() {
-                    segments[segment_idx + offset] = Some(Arc::clone(&target));
-                    let data = write(&target, new_total_rows, true)?;
-                    let count = target.count();
-                    written.push((target, new_total_rows, Some(data)));
-                    new_total_rows += count;
+                if let Some(remap) = remap {
+                    table.remap_index_row_ids(&remap, false)?;
+                    remaps.push(remap);
                 }
-                continue;
+                for (offset, target) in targets.into_iter().enumerate() {
+                    segments[segment_idx + offset] = Some(target);
+                    merged[segment_idx + offset] = true;
+                }
             }
-            VacuumDecision::Skip => {
-                total_vacuum_tasks += 1;
-                vacuum.row_ids_changed = true;
-                continue;
+            VacuumDecision::Skip => total_vacuum_tasks += 1,
+            VacuumDecision::Keep => {
+                // The row group is kept as it is: try to compress its version information.
+                if let Some(version_info) = segments[segment_idx]
+                    .as_ref()
+                    .and_then(|segment| segment.node.version_info())
+                {
+                    version_info.compress_version_ids(settings.lowest_active_start);
+                }
             }
-            VacuumDecision::Keep => {}
         }
-        let Some(row_group) = segments[segment_idx].clone() else {
+    }
+    let can_persist_row_id_gaps = settings.can_persist_row_id_gaps();
+    if !can_persist_row_id_gaps && !vacuum.can_change_row_ids {
+        // Older storage numbers row ids densely, which would move rows the indexes pin.
+        let mut end = base;
+        for segment in segments.iter().flatten() {
+            if segment.row_start != end {
+                return Err(Error::not_implemented(roastedduck_common::byte_format!(
+                    "Cannot checkpoint table \"{}\" at storage version {}: its row ids have gaps, which this \
+                     storage version cannot store, and its indexes keep the row ids from moving",
+                    table.info().table_name(),
+                    settings.storage_version.name(false)
+                )));
+            }
+            end = segment.row_end();
+        }
+    }
+    let mut written = Vec::with_capacity(segment_count);
+    let mut new_total_rows = 0u64;
+    let mut new_next_row_id = 0u64;
+    for (segment, is_merged) in segments.into_iter().zip(merged) {
+        let Some(segment) = segment else {
             continue;
         };
-        // The row group is kept as it is: try to compress its version information.
-        if let Some(version_info) = row_group.version_info() {
-            version_info.compress_version_ids(settings.lowest_active_start);
-        }
-        let data = if write_kept {
-            Some(write(&row_group, new_total_rows, vacuum.row_ids_changed)?)
+        // Older storage versions do not store `next_row_id`: their row ids are dense.
+        let row_start = if can_persist_row_id_gaps {
+            segment.row_start - base
+        } else {
+            new_total_rows
+        };
+        let row_group = segment.node;
+        let data = if is_merged || write_kept {
+            Some(write(&row_group, row_start, vacuum.row_ids_changed)?)
         } else {
             None
         };
         let count = row_group.count();
-        written.push((row_group, new_total_rows, data));
         new_total_rows += count;
+        new_next_row_id = new_next_row_id.max(row_start + count);
+        written.push((row_group, row_start, data));
     }
-    let rebuild_indexes = vacuum.can_rebuild_indexes && vacuum.row_ids_changed;
-    Ok((written, dropped_any, new_total_rows, rebuild_indexes))
+    let rebuild_indexes = vacuum.index_strategy == VacuumIndexStrategy::Rebuild && vacuum.row_ids_changed;
+    Ok(CheckpointedRowGroups {
+        row_groups: written,
+        dropped_any,
+        total_rows: new_total_rows,
+        next_row_id: new_next_row_id,
+        rebuild_indexes,
+        remaps: Vec::new(),
+    })
 }
 
 /// Writes a table's committed data (`DataTable::Checkpoint`, `RowGroupCollection::Checkpoint`
@@ -1514,7 +1611,6 @@ pub fn write_table_data(
     settings: TableWriteSettings,
 ) -> Result<TableDataPointer> {
     let collection = table.row_groups();
-    let types = collection.types().to_vec();
     // `RowGroupWriter::compression_types`: the declared compression of each column.
     let compression_types: Vec<CompressionType> =
         table.columns().iter().map(|column| column.compression).collect();
@@ -1531,7 +1627,7 @@ pub fn write_table_data(
     // (`CheckpointRowGroupCount`).
     let row_group_limit = table.info().checkpoint_row_group_count(checkpoint_id);
     let row_group_count = row_group_limit.unwrap_or_else(|| collection.row_group_count());
-    let (written, dropped_any, new_total_rows, rebuild_indexes) = checkpoint_row_groups(
+    let checkpointed = checkpoint_row_groups(
         table,
         settings,
         true,
@@ -1540,6 +1636,58 @@ pub fn write_table_data(
             write_row_group_data(&context, row_group, row_start, blocks, row_ids_changed)
         },
     )?;
+    let index_remaps = checkpointed.remaps;
+    let result = finalize_table(
+        table,
+        &context,
+        metadata,
+        table_writer,
+        blocks,
+        options,
+        checkpoint_id,
+        checkpointed.row_groups,
+        (
+            checkpointed.dropped_any,
+            checkpointed.total_rows,
+            checkpointed.next_row_id,
+            checkpointed.rebuild_indexes,
+        ),
+        row_group_count,
+    );
+    match result {
+        Ok(mut data) => {
+            data.index_remaps = index_remaps;
+            Ok(data)
+        }
+        Err(error) => {
+            undo_index_remaps(table, &index_remaps);
+            Err(error)
+        }
+    }
+}
+
+/// The part of [`write_table_data`] after the row groups were vacuumed and their data
+/// written: their metadata, the table statistics and the row group pointers
+/// (`SingleFileTableDataWriter::FinalizeTable`). `outcome` is whether a row group was
+/// dropped or merged, the row count, the next row id and whether the indexes must be
+/// rebuilt.
+#[allow(clippy::too_many_arguments, reason = "the state of a table checkpoint")]
+fn finalize_table(
+    table: &DataTable,
+    context: &TableWriteContext<'_>,
+    metadata: &MetadataManager,
+    table_writer: &mut MetadataWriter<'_>,
+    blocks: &mut BlockWriter,
+    options: &SerializationOptions,
+    checkpoint_id: u64,
+    written: Vec<CheckpointedRowGroup<RowGroupWriteData>>,
+    outcome: (bool, u64, u64, bool),
+    row_group_count: usize,
+) -> Result<TableDataPointer> {
+    let (dropped_any, new_total_rows, new_next_row_id, rebuild_indexes) = outcome;
+    let collection = context.collection;
+    let settings = context.settings;
+    let types = collection.types().to_vec();
     let written: Vec<(Arc<RowGroup>, u64, RowGroupWriteData)> = written
         .into_iter()
         .map(|(row_group, row_start, data)| {
@@ -1573,10 +1721,12 @@ pub fn write_table_data(
         return Ok(TableDataPointer {
             table_pointer: existing.pointer,
             total_rows: new_total_rows,
+            next_row_id: new_next_row_id,
             persisted: Vec::new(),
             metadata_pointer: None,
             statistics: None,
             vacuumed: None,
+            index_remaps: Vec::new(),
             rebuilt_indexes: None,
             row_group_count,
         });
@@ -1725,8 +1875,10 @@ pub fn write_table_data(
     })?;
     table_writer.write_u64(row_group_pointers.len() as u64)?;
     let mut total_rows = 0;
+    let mut next_row_id = 0;
     for pointer in &row_group_pointers {
-        total_rows = total_rows.max(pointer.row_start + pointer.tuple_count);
+        total_rows += pointer.tuple_count;
+        next_row_id = next_row_id.max(pointer.row_start + pointer.tuple_count);
         write_unit(table_writer, options, |s| {
             pointer.serialize_fields(s, supports_per_column_writes)
         })?;
@@ -1735,13 +1887,15 @@ pub fn write_table_data(
     Ok(TableDataPointer {
         table_pointer,
         total_rows,
+        next_row_id,
         persisted,
         metadata_pointer: Some(TableMetadataPointer {
             pointer: table_pointer,
             blocks: written_pointers,
         }),
         statistics: Some(table_stats),
-        vacuumed: (settings.full_checkpoint && dropped_any).then_some((layout, new_total_rows)),
+        vacuumed: (settings.full_checkpoint && dropped_any).then_some((layout, new_total_rows, new_next_row_id)),
+        index_remaps: Vec::new(),
         rebuilt_indexes,
         row_group_count,
     })
@@ -1766,7 +1920,7 @@ pub fn checkpoint_in_memory_table(
     let table_name =
         roastedduck_common::byte_format!("{}.{}", table.info().schema_name(), table.info().table_name());
     let mut blocks = BlockWriter::in_memory(Arc::clone(io), config);
-    let (row_groups, _, new_total_rows, rebuild_indexes) =
+    let mut checkpointed =
         checkpoint_row_groups(table, settings, !vacuum_only, None, |row_group, row_start, _| {
             let count = row_group.count();
             (0..row_group.column_count())
@@ -1787,6 +1941,24 @@ pub fn checkpoint_in_memory_table(
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
+    let remaps = std::mem::take(&mut checkpointed.remaps);
+    let result = install_in_memory_checkpoint(table, blocks, checkpointed);
+    if result.is_err() {
+        // The table keeps its row groups, so the indexes keep their row ids.
+        undo_index_remaps(table, &remaps);
+    }
+    result
+}
+
+/// Makes `table` consist of the row groups an in-memory checkpoint vacuumed and
+/// compressed into `blocks` (the end of [`checkpoint_in_memory_table`]).
+fn install_in_memory_checkpoint(
+    table: &DataTable,
+    mut blocks: BlockWriter,
+    checkpointed: CheckpointedRowGroups<Vec<PersistentColumnData>>,
+) -> Result<()> {
+    let collection = table.row_groups();
+    let io = collection.io();
     // `InMemoryCheckpointer::WriteTable` flushes the partial blocks after each table.
     blocks.flush()?;
     let blocks = blocks
@@ -1811,8 +1983,8 @@ pub fn checkpoint_in_memory_table(
         .collect();
     let tree = collection.row_groups();
     let base = tree.base_row_id();
-    let mut nodes = Vec::with_capacity(row_groups.len());
-    for (row_group, row_start, written) in row_groups {
+    let mut nodes = Vec::with_capacity(checkpointed.row_groups.len());
+    for (row_group, row_start, written) in checkpointed.row_groups {
         let node = match written {
             Some(data) => Arc::new(row_group.with_in_memory_checkpoint(io, types, &data, &blocks)?),
             None => row_group,
@@ -1826,7 +1998,7 @@ pub fn checkpoint_in_memory_table(
         });
     }
     // `DataTable::Checkpoint`: with row ids moved, the indexes are built anew.
-    let rebuilt_indexes = if rebuild_indexes {
+    let rebuilt_indexes = if checkpointed.rebuild_indexes {
         let _timer = roastedduck_common::profiling::start_timer(
             roastedduck_common::profiling::MetricType::CumulativeVacuumTime,
         );
@@ -1839,7 +2011,7 @@ pub fn checkpoint_in_memory_table(
         None
     };
     tree.tree().replace(nodes);
-    collection.set_total_rows(new_total_rows);
+    collection.set_row_counts(checkpointed.total_rows, checkpointed.next_row_id);
     stats.columns = columns;
     collection.set_statistics(stats);
     if let Some(rebuilt) = rebuilt_indexes {
@@ -1849,15 +2021,19 @@ pub fn checkpoint_in_memory_table(
 }
 
 /// What the vacuum knows about a table checkpoint (DuckDB's `VacuumState`).
-#[derive(Debug, Default)]
-#[allow(clippy::struct_excessive_bools, reason = "the flags of DuckDB's VacuumState")]
+#[derive(Debug)]
 struct VacuumState {
     can_vacuum_deletes: bool,
+    /// Whether row ids may move: the table has no indexes, or they are remapped or
+    /// rebuilt after the vacuum.
     can_change_row_ids: bool,
-    /// Whether the table's indexes are rebuilt after the vacuum, so that its row ids may
-    /// move (`vacuum_rebuild_indexes`).
-    can_rebuild_indexes: bool,
-    /// Whether dropping or merging row groups moved row ids.
+    /// How the vacuum treats the table's indexes when it moves row ids.
+    index_strategy: VacuumIndexStrategy,
+    /// The table's indexed columns, for remapping (`VacuumIndexRemapper`).
+    remap_columns: Vec<usize>,
+    /// Whether the checkpoint moved row ids (`TableDataWriter::RowIdsChanged`, an
+    /// over-approximation): a row group after a dropped one when row-id gaps cannot be
+    /// kept, or a merge across a gap or of a row group with deletes.
     row_ids_changed: bool,
     next_vacuum_idx: usize,
     /// Per row group, its committed row count, `None` when it cannot be vacuumed.
@@ -1880,17 +2056,25 @@ enum VacuumDecision {
 }
 
 /// `RowGroupCollection::InitializeVacuumState`: the committed row count of every row
-/// group; row groups without committed rows are dropped (`segments` set to `None`).
+/// group; row groups without committed rows are dropped (`segments` set to `None`). From
+/// storage version v2.0.0 on the row ids after a dropped row group stay where they are
+/// (a row-id gap); before, they move down unless indexes pin them, in which case only
+/// trailing row groups are dropped.
 fn initialize_vacuum_state(
     table: &DataTable,
-    nodes: &[crate::table::SegmentNode<RowGroup>],
-    segments: &mut [Option<Arc<RowGroup>>],
+    nodes: &[SegmentNode<RowGroup>],
+    segments: &mut [Option<SegmentNode<RowGroup>>],
     settings: TableWriteSettings,
 ) -> VacuumState {
     let mut state = VacuumState {
         // Deletes can only be vacuumed by a full checkpoint.
         can_vacuum_deletes: settings.full_checkpoint,
-        ..VacuumState::default()
+        can_change_row_ids: false,
+        index_strategy: VacuumIndexStrategy::KeepRowIds,
+        remap_columns: Vec::new(),
+        row_ids_changed: false,
+        next_vacuum_idx: 0,
+        row_group_counts: Vec::with_capacity(nodes.len()),
     };
     if !state.can_vacuum_deletes {
         // Row groups without rows (an append rolled back) are left out; this moves no
@@ -1902,39 +2086,56 @@ fn initialize_vacuum_state(
         }
         return state;
     }
-    // With indexes, row ids cannot move, unless the indexes are rebuilt afterwards.
-    state.can_rebuild_indexes = can_rebuild_indexes_after_vacuum(table);
-    state.can_change_row_ids = !table.has_indexes() || state.can_rebuild_indexes;
-    let mut committed_counts: Vec<Option<u64>> = Vec::with_capacity(nodes.len());
-    let mut dropped_any = false;
+    // The index strategy decides whether the vacuum may move surviving row ids.
+    state.index_strategy = table.vacuum_index_strategy();
+    state.can_change_row_ids = state.index_strategy != VacuumIndexStrategy::KeepRowIds;
+    if state.index_strategy == VacuumIndexStrategy::Remap {
+        state.remap_columns = table.indexes().required_columns();
+    }
+    let can_persist_row_id_gaps = settings.can_persist_row_id_gaps();
+    let legacy_vacuum_with_stable_row_ids = !can_persist_row_id_gaps && !state.can_change_row_ids;
+    // Older storage cannot keep a row-id gap: once a row group was dropped, the row ids
+    // of every later row group with rows move down.
+    let mut row_id_gap_seen = false;
+    let mut committed_counts = Vec::with_capacity(nodes.len());
     for (index, node) in nodes.iter().enumerate() {
         let row_group = &node.node;
         let count = row_group.committed_row_count();
-        if !state.can_change_row_ids {
-            committed_counts.push(Some(count));
-            if row_group.count() != count {
-                // Vacuuming this row group would alter row ids.
-                state.row_group_counts.push(None);
-                continue;
-            }
+        if legacy_vacuum_with_stable_row_ids {
+            committed_counts.push(count);
         }
         if count == 0 {
-            // An empty row group is dropped entirely.
+            if !can_persist_row_id_gaps {
+                if !state.can_change_row_ids {
+                    // Dropping it would need dense row ids, which the indexes prevent;
+                    // a trailing one is still dropped below.
+                    state.row_group_counts.push(None);
+                    continue;
+                }
+                row_id_gap_seen = true;
+            }
+            // Newer storage versions keep the row-id gap; older ones only get here when
+            // the row ids can be made dense.
             segments[index] = None;
-            dropped_any = true;
             state.row_group_counts.push(Some(0));
             continue;
         }
-        if dropped_any {
-            // The row ids of the row groups after a dropped one move forward.
+        if !state.can_change_row_ids && row_group.count() != count {
+            // Vacuuming the deletes of this row group would move row ids.
+            state.row_group_counts.push(None);
+            continue;
+        }
+        if row_id_gap_seen {
+            // The checkpoint numbers the row ids densely from here on.
             state.row_ids_changed = true;
         }
         state.row_group_counts.push(Some(count));
     }
-    if !state.can_change_row_ids {
-        // Trailing row groups without committed rows can still go: no row id moves.
-        for index in (0..state.row_group_counts.len()).rev() {
-            if committed_counts.get(index).copied().flatten() != Some(0) {
+    if legacy_vacuum_with_stable_row_ids {
+        // Trailing row groups without committed rows can still go: no row id moves and no
+        // gap remains before rows.
+        for index in (0..committed_counts.len()).rev() {
+            if committed_counts[index] != 0 {
                 break;
             }
             segments[index] = None;
@@ -1943,22 +2144,13 @@ fn initialize_vacuum_state(
     state
 }
 
-/// `CanRebuildExistingIndexesAfterVacuum`: `vacuum_rebuild_indexes` is set and the table
-/// has at most that many rows and only bound, rebuildable indexes.
-fn can_rebuild_indexes_after_vacuum(table: &DataTable) -> bool {
-    let indexes = table.info().indexes();
-    if indexes.is_empty() || indexes.has_unbound() {
-        return false;
-    }
-    let threshold = table.row_groups().io().vacuum_rebuild_index_threshold();
-    threshold != 0 && table.row_groups().total_rows() <= threshold
-}
-
 /// `RowGroupCollection::ScheduleVacuumTasks`: whether the row groups from `segment_idx`
 /// on are merged into fewer ones (batches of up to three, preferring the fewest targets).
+/// Without moving row ids, only adjacent row groups without deletes merge; a merge that
+/// crosses a row-id gap or includes deletes moves row ids.
 fn schedule_vacuum(
     state: &mut VacuumState,
-    segments: &[Option<Arc<RowGroup>>],
+    segments: &[Option<SegmentNode<RowGroup>>],
     segment_idx: usize,
     schedule_vacuum: bool,
     row_group_size: u64,
@@ -1982,24 +2174,52 @@ fn schedule_vacuum(
     let mut merge_rows = 0;
     let mut merge_count = 0;
     let mut next_idx = 0;
-    let mut target_count = 1;
     let mut perform_merge = false;
+    let mut target_count = 1;
     while target_count <= MAX_MERGE_COUNT {
         let total_target_size = target_count as u64 * row_group_size;
         merge_count = 0;
         merge_rows = 0;
+        let mut expected_row_start = None;
+        // Whether this merge would move row ids: it crosses a row-id gap or includes a
+        // row group with deletes (an over-approximation).
+        let mut candidate_changes_row_ids = false;
         next_idx = segment_idx;
         while next_idx < segment_count {
             let Some(next_row_count) = state.row_group_counts[next_idx] else {
                 break;
             };
             if next_row_count == 0 {
+                if !state.can_change_row_ids {
+                    // A row-id gap the row ids must keep.
+                    break;
+                }
                 next_idx += 1;
                 continue;
             }
+            let Some(next_segment) = &segments[next_idx] else {
+                break;
+            };
+            let next_total_count = next_segment.node.count();
             if merge_rows + next_row_count > total_target_size {
                 break;
             }
+            match expected_row_start {
+                Some(expected) if next_segment.row_start != expected => {
+                    if !state.can_change_row_ids {
+                        break;
+                    }
+                    candidate_changes_row_ids = true;
+                }
+                _ => {}
+            }
+            if next_row_count != next_total_count {
+                if !state.can_change_row_ids {
+                    break;
+                }
+                candidate_changes_row_ids = true;
+            }
+            expected_row_start = Some(next_segment.row_start + next_total_count);
             merge_rows += next_row_count;
             merge_count += 1;
             next_idx += 1;
@@ -2018,6 +2238,9 @@ fn schedule_vacuum(
         }
         if target_count < merge_count {
             perform_merge = true;
+            if candidate_changes_row_ids {
+                state.row_ids_changed = true;
+            }
             break;
         }
         target_count += 1;
@@ -2034,32 +2257,46 @@ fn schedule_vacuum(
 }
 
 /// `VacuumTask::ExecuteTask`: the committed rows of the `merge_count` row groups from
-/// `segment_idx` on, appended to `target_count` new row groups; the merged ones are
-/// dropped.
+/// `segment_idx` on, appended to `target_count` new row groups that start at the first
+/// row id of the first merged one; the merged ones are dropped. With the `Remap` index
+/// strategy, the rows whose row id changed are returned for the indexes
+/// (`VacuumIndexRemapper`).
 fn vacuum_row_groups(
     collection: &RowGroupCollection,
     state: &VacuumState,
-    segments: &mut [Option<Arc<RowGroup>>],
+    segments: &mut [Option<SegmentNode<RowGroup>>],
     segment_idx: usize,
     merge_count: usize,
     target_count: usize,
     merge_rows: u64,
-) -> Result<Vec<Arc<RowGroup>>> {
+) -> Result<(Vec<SegmentNode<RowGroup>>, Option<IndexRemap>)> {
     use crate::table::{
         CollectionScanState, ColumnDataType, RowGroupAppendState, ScanFilterInfo, StorageIndex, TableScanType,
     };
+    use roastedduck_types::{DataChunk, SelectionVector, Vector};
     let _timer = roastedduck_common::profiling::start_timer(
         roastedduck_common::profiling::MetricType::CumulativeVacuumTime,
     );
     let row_group_size = collection.row_group_size();
     let types = collection.types();
     let io = collection.io();
+    let mut remap = (state.index_strategy == VacuumIndexStrategy::Remap && !state.remap_columns.is_empty())
+        .then(|| IndexRemap {
+            columns: state.remap_columns.clone(),
+            rows: Vec::new(),
+        });
     let mut targets: Vec<RowGroup> = Vec::with_capacity(target_count);
     let mut append_counts = vec![0u64; target_count];
     for _ in 0..target_count {
         targets.push(RowGroup::new_empty(io, types, ColumnDataType::MainTable));
     }
-    let column_ids: Vec<StorageIndex> = (0..types.len()).map(StorageIndex::from).collect();
+    // The table's columns, and the row id when the indexes are remapped.
+    let mut column_ids: Vec<StorageIndex> = (0..types.len()).map(StorageIndex::from).collect();
+    let mut scan_types = types.to_vec();
+    if remap.is_some() {
+        column_ids.push(StorageIndex::row_id());
+        scan_types.push(LogicalType::BIGINT);
+    }
     let options = RowGroup::scan_options(
         TableScanType::CommittedRows,
         crate::transaction::TransactionData::new(0, crate::transaction::TRANSACTION_ID_START),
@@ -2068,6 +2305,9 @@ fn vacuum_row_groups(
     let mut append: RowGroupAppendState = targets[current].initialize_append()?;
     let mut merged = 0;
     let mut index = segment_idx;
+    // The first row id of the merged rows, and how many were merged so far.
+    let mut row_start = None;
+    let mut live_row_offset = 0u64;
     while merged < merge_count && index < state.row_group_counts.len() {
         if state.row_group_counts[index] == Some(0) {
             index += 1;
@@ -2077,40 +2317,79 @@ fn vacuum_row_groups(
         let source = segments[index]
             .take()
             .ok_or_else(|| Error::internal("vacuum of a dropped row group"))?;
+        let first_row = *row_start.get_or_insert(source.row_start);
         let mut filters = ScanFilterInfo::default();
         let mut scan = CollectionScanState {
             max_row: u64::MAX,
             column_scans: RowGroup::column_scan_states(types, &column_ids, None)?,
             ..CollectionScanState::default()
         };
-        if source.initialize_scan(&mut scan, &column_ids, &mut filters, 0, 0)? {
-            let mut chunk =
-                roastedduck_types::DataChunk::with_types(types, roastedduck_common::STANDARD_VECTOR_SIZE);
+        if source
+            .node
+            .initialize_scan(&mut scan, &column_ids, &mut filters, source.row_start, 0)?
+        {
+            let mut chunk = DataChunk::with_types(&scan_types, roastedduck_common::STANDARD_VECTOR_SIZE);
             loop {
                 chunk.reset();
-                source.scan(options, &mut scan, &column_ids, &mut filters, 0, &mut chunk)?;
+                source.node.scan(
+                    options,
+                    &mut scan,
+                    &column_ids,
+                    &mut filters,
+                    source.row_start,
+                    &mut chunk,
+                )?;
                 if chunk.is_empty() {
                     break;
                 }
-                let columns: Vec<roastedduck_types::Vector> = chunk
+                let chunk_count = chunk.len();
+                let mut columns: Vec<Vector> = chunk
                     .columns()
                     .iter()
-                    .map(|vector| vector.flattened(chunk.len()))
+                    .map(|vector| vector.flattened(chunk_count))
                     .collect();
-                let mut remaining = chunk.len();
+                if let Some(remap) = &mut remap {
+                    // `VacuumIndexRemapper::BufferShiftedRows`: the rows whose row id changes.
+                    let row_ids = columns
+                        .pop()
+                        .ok_or_else(|| Error::internal("vacuum scan without row ids"))?;
+                    let old_ids = &row_ids.values::<i64>()[..chunk_count];
+                    let new_start = first_row + live_row_offset;
+                    let shifted: Vec<u32> = (0..chunk_count)
+                        .filter(|&row| old_ids[row] != (new_start + row as u64) as i64)
+                        .map(|row| row as u32)
+                        .collect();
+                    if !shifted.is_empty() {
+                        let sel = SelectionVector::new(&shifted[..]);
+                        let keys = DataChunk::new(
+                            remap
+                                .columns
+                                .iter()
+                                .map(|&column| columns[column].slice(&sel))
+                                .collect(),
+                            shifted.len(),
+                        );
+                        remap.rows.push(crate::data_table::RemappedRows {
+                            keys,
+                            old_row_ids: shifted.iter().map(|&row| old_ids[row as usize]).collect(),
+                            new_row_ids: shifted
+                                .iter()
+                                .map(|&row| (new_start + u64::from(row)) as i64)
+                                .collect(),
+                        });
+                    }
+                }
+                let mut remaining = chunk_count;
                 let mut offset = 0;
                 while remaining > 0 {
                     let append_count =
                         (remaining as u64).min(row_group_size - append_counts[current]) as usize;
                     let part = if offset == 0 {
-                        roastedduck_types::DataChunk::new(columns.clone(), remaining)
+                        DataChunk::new(columns.clone(), remaining)
                     } else {
                         let rows: Vec<u32> = (offset as u32..(offset + remaining) as u32).collect();
-                        let sel = roastedduck_types::SelectionVector::new(&rows[..]);
-                        roastedduck_types::DataChunk::new(
-                            roastedduck_types::Vector::slice_all(&columns, &sel),
-                            remaining,
-                        )
+                        let sel = SelectionVector::new(&rows[..]);
+                        DataChunk::new(Vector::slice_all(&columns, &sel), remaining)
                     };
                     targets[current].append(&mut append, &part, append_count)?;
                     append_counts[current] += append_count as u64;
@@ -2126,6 +2405,7 @@ fn vacuum_row_groups(
                         append = targets[current].initialize_append()?;
                     }
                 }
+                live_row_offset += chunk_count as u64;
             }
         }
         index += 1;
@@ -2136,12 +2416,20 @@ fn vacuum_row_groups(
             "Mismatch in row group count {merge_rows} vs verify count {total} in RowGroupCollection::Checkpoint"
         )));
     }
-    Ok(targets
+    let row_start = row_start.ok_or_else(|| Error::internal("vacuum without row groups to merge"))?;
+    let mut next_start = row_start;
+    let result = targets
         .into_iter()
         .zip(append_counts)
         .map(|(target, count)| {
             target.set_vacuumed_count(count);
-            Arc::new(target)
+            let node = SegmentNode {
+                row_start: next_start,
+                node: Arc::new(target),
+            };
+            next_start += count;
+            node
         })
-        .collect())
+        .collect();
+    Ok((result, remap))
 }

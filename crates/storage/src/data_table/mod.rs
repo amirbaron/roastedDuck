@@ -3,7 +3,7 @@
 mod indexes;
 mod optimistic;
 
-pub use indexes::{BoundForeignKey, ForeignKeyKind};
+pub use indexes::{BoundForeignKey, ForeignKeyKind, IndexRemap, RemappedRows, VacuumIndexStrategy};
 pub use optimistic::OptimisticCollection;
 
 use std::collections::HashMap;
@@ -96,12 +96,19 @@ impl TableIoManager {
 
     /// Held by an index scan while it uses the row ids it found: with
     /// `vacuum_rebuild_indexes` set, a vacuum moves row ids and rebuilds the indexes, and
-    /// waits for the scan (`TableScanState::vacuum_lock`). `None` when no vacuum can.
+    /// from storage version v2.0.0 on it moves them and remaps the indexes; it waits for
+    /// the scan (`TableScanState::vacuum_lock`). `None` when no vacuum can.
     pub fn index_scan_vacuum_guard(&self) -> Option<crate::checkpoint_lock::SharedCheckpointGuard> {
-        if self.vacuum_rebuild_index_threshold() == 0 {
+        if self.vacuum_rebuild_index_threshold() == 0 && !self.can_persist_row_id_gaps() {
             return None;
         }
         self.vacuum_lock.get().map(CheckpointLock::shared)
+    }
+
+    /// Whether the storage version keeps row-id gaps (`CanPersistRowIdGaps`, v2.0.0): a
+    /// checkpoint drops deleted row groups without moving the row ids after them.
+    pub fn can_persist_row_id_gaps(&self) -> bool {
+        self.storage_version >= roastedduck_serde::StorageVersion::V2_0_0
     }
 
     /// The I/O manager of the tables of the database file of `block_manager`.
@@ -483,6 +490,12 @@ impl DataTable {
 
     pub fn total_rows(&self) -> u64 {
         self.row_groups.total_rows()
+    }
+
+    /// The row id the next append gets (`GetNextRowId`): every row id is below it, and
+    /// with row-id gaps it exceeds the row count.
+    pub fn next_row_id(&self) -> u64 {
+        self.row_groups.next_row_id()
     }
 
     pub fn row_group_count(&self) -> usize {
@@ -981,7 +994,7 @@ impl DataTable {
     /// completes (`WriteAheadLogDeserializer::ReplayRowGroupData`).
     pub fn replay_row_group_data(&self, data: PersistentCollectionData) -> Result<()> {
         let _lock = self.append_lock();
-        let base_row = self.total_rows();
+        let base_row = self.next_row_id();
         let collection =
             RowGroupCollection::from_persistent_data(Arc::clone(self.io()), self.types(), base_row, data)?;
         if self.has_indexes() {
@@ -1170,7 +1183,7 @@ impl DataTable {
         self.check_main_table("update")?;
         if row_ids
             .iter()
-            .any(|&id| id < 0 || id as u64 >= self.row_groups.total_rows())
+            .any(|&id| id < 0 || id as u64 >= self.row_groups.next_row_id())
         {
             return Err(Error::internal(
                 "Corrupt WAL: update of a row that does not exist",

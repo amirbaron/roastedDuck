@@ -416,7 +416,11 @@ impl PlanGenerator {
         }
         let projection = get.projection_ids.iter().map(|&id| id as usize).collect();
         let filters = table_filter_set(get)?;
-        // `TableScanInitGlobal` binds the ART indexes before it tries an index scan.
+        // `TableScanInitGlobal` binds the ART indexes before it tries an index scan, which
+        // it only does for a single filter.
+        if filters.as_ref().is_some_and(|filters| filters.filters.len() == 1) {
+            storage.indexes().mark_bound();
+        }
         if (filters.is_some() || get.dynamic_filters.is_some())
             && let Some(table_entry) = &get.table
         {

@@ -25,6 +25,10 @@ pub struct PersistentTableData {
     pub distinct: Vec<Option<DistinctStatistics>>,
     pub row_groups: Vec<RowGroupPointer>,
     pub total_rows: u64,
+    /// The row id the next append gets (`next_row_id`, stored from v2.0.0 on; the row
+    /// count before). Row groups keep their stored `row_start`, so the row ids of a table
+    /// whose checkpoints dropped deleted row groups have gaps.
+    pub next_row_id: u64,
     /// Where the statistics and row group pointers start, and every metadata block they
     /// span (`base_table_pointer` and `read_metadata_pointers`).
     pub metadata_pointer: TableMetadataPointer,
@@ -37,6 +41,7 @@ pub fn read_table_data(
     table_pointer: MetaBlockPointer,
     types: &[LogicalType],
     total_rows: u64,
+    next_row_id: u64,
 ) -> Result<PersistentTableData> {
     let mut reader = MetadataReader::new(metadata, table_pointer, true)?;
     reader.track_read_pointers();
@@ -60,6 +65,7 @@ pub fn read_table_data(
         distinct,
         row_groups,
         total_rows,
+        next_row_id,
         metadata_pointer: TableMetadataPointer {
             pointer: table_pointer,
             blocks: reader.take_read_pointers(),
@@ -163,7 +169,8 @@ fn read_deletes(metadata: &MetadataManager, pointer: MetaBlockPointer) -> Result
 }
 
 /// Builds the row groups of a table from its checkpoint data; their columns are read when
-/// first used.
+/// first used. Each row group starts at its stored row id (`RowGroupSegmentTree::LoadSegment`),
+/// and appends continue at the stored next row id.
 pub fn load_row_groups(
     io: &Arc<TableIoManager>,
     metadata: &Arc<MetadataManager>,
@@ -194,8 +201,9 @@ pub fn load_row_groups(
         if let Some(first) = pointer.deletes_pointers.first() {
             row_group.set_version_info(Arc::new(read_deletes(metadata, *first)?));
         }
-        collection.append_existing_row_group(Arc::new(row_group));
+        collection.append_existing_row_group_at(Arc::new(row_group), pointer.row_start)?;
     }
+    collection.set_next_row_id(data.next_row_id)?;
     // Types that keep distinct statistics get empty ones when none were stored
     // (`ColumnStatistics::CreateEmptyStats` before `SetDistinct`).
     let distinct = types

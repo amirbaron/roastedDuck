@@ -259,7 +259,8 @@ impl LocalTableStorage {
         let table_lock = table.info().checkpoint_lock().shared();
         let append_lock = table.append_lock();
         table.check_main_table("insert into")?;
-        let row_start = table.total_rows();
+        // The rows go after the table's last row id, row-id gaps included (`AppendLock`).
+        let row_start = table.next_row_id();
         // A running checkpoint writes the row groups the table has now; the appended rows
         // go to new ones, which the checkpoint WAL logs.
         if table.info().append_requires_new_row_group(
@@ -294,7 +295,10 @@ impl LocalTableStorage {
             }
             let mut append = table
                 .row_groups()
-                .initialize_append_with_indexes(transaction.data(), table.has_indexes())?;
+                .initialize_append_with_indexes(
+                    transaction.data(),
+                    table.vacuum_index_strategy() == crate::data_table::VacuumIndexStrategy::KeepRowIds,
+                )?;
             let result = Self::scan_visible(transaction.data(), &collection, |chunk| {
                 table.row_groups().append(chunk, &mut append).map(|_| ())
             });

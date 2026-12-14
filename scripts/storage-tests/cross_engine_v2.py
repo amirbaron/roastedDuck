@@ -1,6 +1,6 @@
 """Cross-engine storage checks between roastedDuck and C++ DuckDB 2.0.1.
 
-Usage: cross_engine_v2.py RUST_CLI CPP_CLI OUT [--entries-tool TOOL]
+Usage: cross_engine_v2.py RUST_CLI CPP_CLI OUT [--entries-tool TOOL] [--cases expression,plain,gap]
 
 For every storage version (the default, v2.0.0, v1.5.0, v1.0.0) both engines run the
 same script, a schema whose catalog stores expressions (views, macros, table macros,
@@ -13,8 +13,13 @@ roastedduck-catalog) the catalog metadata of the two files is also compared entr
 entry (`catalog_stream.py`, report in OUT/<version>-catalog.txt). The same script then
 runs with checkpoints disabled and each engine replays the other's WAL. The plain cases
 repeat both checks at v1.5.0 and v2.0.0 for a schema without stored expressions, with
-DML, catalog changes and ALTERs in the WAL. Results go to OUT/report.json; OUT must not
-exist. File names have the same length for both engines, so that the query locations
+DML, catalog changes and ALTERs in the WAL. The row-id gap cases (`gap_cases`) delete a
+whole leading row group of a table with and without an index and checkpoint it, at the
+default storage version (v2.0.0 keeps the gap) and at v1.5.0 (row ids are made dense):
+the files are compared byte for byte and read by both engines, each engine appends to
+and checkpoints each engine's file (the writes C++ must read back), and each engine
+replays the other's WAL of deletes and updates by row id. Results go to OUT/report.json;
+OUT must not exist. File names have the same length for both engines, so that the query locations
 stored in the catalog (offsets in the script, which starts with the file's path) agree.
 """
 import argparse
@@ -163,6 +168,32 @@ PLAIN_QUERIES = [
 PLAIN_CHECKPOINT_QUERIES = [q.replace('a2', 'a') for q in PLAIN_QUERIES]
 
 PLAIN_VERSIONS = ['v1.5.0', 'v2.0.0']
+
+# Row-id gaps (DuckDB 2.0.1 `RowGroupCollection::InitializeVacuumState`): a checkpoint
+# drops a fully deleted row group, and from v2.0.0 on the rows after it keep their row ids.
+GAP_TABLES = {
+    'indexed': 'CREATE TABLE t (i INTEGER PRIMARY KEY, j INTEGER);',
+    'plain': 'CREATE TABLE t (i INTEGER, j INTEGER);',
+}
+GAP_FILL = ("INSERT INTO t SELECT range, range * 10 FROM range(300000); CHECKPOINT; "
+            "DELETE FROM t WHERE i < 122880; CHECKPOINT;")
+# Appended to a gap file and checkpointed again (the write C++ must read back).
+GAP_APPEND = "INSERT INTO t VALUES (1, 10), (2, 20); CHECKPOINT;"
+# Left in the WAL of a gap file: deletes and updates address rows by row id.
+GAP_WAL_CHANGES = ("DELETE FROM t WHERE i = 130000; UPDATE t SET j = -1 WHERE i = 140000; "
+                   "INSERT INTO t VALUES (3, 30);")
+GAP_QUERIES = [
+    "SELECT count(*), min(rowid), max(rowid), sum(i), sum(j) FROM t",
+    "SELECT rowid, i, j FROM t WHERE i IN (1, 2, 3, 122879, 122880, 130000, 140000, 200000, 252880, 262880, "
+    "299999) ORDER BY i",
+    "SELECT rowid, i, j FROM t WHERE rowid IN (0, 1, 122879, 122880, 200000, 299999, 300000, 300001) ORDER BY rowid",
+    "SELECT count(*) FROM t WHERE i < 122880",
+    "SELECT count(DISTINCT row_group_id) FROM pragma_storage_info('t')",
+]
+GAP_VERSIONS = [None, 'v1.5.0']
+# The row group layout C++ reads from a file: which rows each row group holds.
+GAP_LAYOUT = ("SELECT row_group_id, column_name, segment_id, start, count, segment_type FROM pragma_storage_info('t') "
+              "ORDER BY ALL")
 
 # Same-length file name tags of the two engines.
 TAGS = {'rust': 'R', 'cpp': 'C'}
@@ -330,12 +361,99 @@ def plain_cases(engines, out, env):
     return cases
 
 
+def gap_cases(engines, out, env):
+    """Row-id gaps per table kind and storage version: the checkpointed files byte for byte
+    and read by both engines, appends checkpointed by each engine into each engine's file,
+    and each engine's WAL of deletes and updates by row id replayed by each engine."""
+    cases = []
+    for kind, table in GAP_TABLES.items():
+        for version in GAP_VERSIONS:
+            label = f"gap-{kind}-{version or 'default'}"
+            case = {'version': label, 'write': {}, 'read': {}}
+            files = {}
+            for writer, cli in engines.items():
+                path = out / f'{label}-{TAGS[writer]}.db'
+                code, _, stderr = run(cli, attach(path, version) + table + GAP_FILL, out, env)
+                case['write'][writer] = {'exit': code, 'stderr': stderr.strip()[:500]}
+                files[writer] = path
+            case['bytes'] = compare_bytes(files['rust'], files['cpp'])
+            case['layout'] = compare_layout(engines['cpp'], out, env, files['rust'], files['cpp'])
+            gap_read(engines, out, env, case, label, files)
+            # Each engine appends to each engine's file and checkpoints it.
+            appended = {}
+            for writer in engines:
+                for appender, cli in engines.items():
+                    path = out / f'{label}-{TAGS[writer]}-app-{TAGS[appender]}.db'
+                    copy_database(files[writer], path)
+                    code, _, stderr = run(cli, f"ATTACH '{path}' AS db; USE db;" + GAP_APPEND, out, env)
+                    case['write'][f'append:{appender}->{writer}'] = {'exit': code, 'stderr': stderr.strip()[:500]}
+                    appended[f'{TAGS[writer]}-app-{TAGS[appender]}'] = path
+            # The engines write the same bytes when they append to the same file.
+            for writer in engines:
+                case[f'append-bytes-{TAGS[writer]}'] = compare_bytes(
+                    appended[f'{TAGS[writer]}-app-R'], appended[f'{TAGS[writer]}-app-C'])
+                case[f'append-layout-{TAGS[writer]}'] = compare_layout(
+                    engines['cpp'], out, env, appended[f'{TAGS[writer]}-app-R'], appended[f'{TAGS[writer]}-app-C'])
+            gap_read(engines, out, env, case, f'{label}-append', appended)
+            # Deletes and updates by row id in each engine's WAL.
+            wal_files = {}
+            for writer, cli in engines.items():
+                path = out / f'{label}-wal-{TAGS[writer]}.db'
+                copy_database(files[writer], path)
+                script = ("PRAGMA disable_checkpoint_on_shutdown; SET checkpoint_threshold = '1TB';"
+                          f"ATTACH '{path}' AS db; USE db;" + GAP_WAL_CHANGES)
+                code, _, stderr = run(cli, script, out, env)
+                case['write'][f'{writer}-wal'] = {'exit': code, 'stderr': stderr.strip()[:500],
+                                                  'wal': Path(f'{path}.wal').exists()}
+                wal_files[TAGS[writer]] = path
+            gap_read(engines, out, env, case, f'{label}-wal', wal_files)
+            cases.append(case)
+    return cases
+
+
+def compare_layout(cpp, out, env, rust_path, cpp_path):
+    """Whether C++ reads the same row group layout (row ids per row group, segments) from
+    the file roastedDuck wrote as from the one C++ wrote."""
+    layouts = []
+    for path in (rust_path, cpp_path):
+        copy = out / f'{path.name}-layout.db'
+        copy_database(path, copy)
+        code, stdout, stderr = run(cpp, f"ATTACH '{copy}' AS db (READ_ONLY); USE db; {GAP_LAYOUT};", out, env)
+        layouts.append((code, stdout, stderr.strip()))
+    if layouts[0] != layouts[1]:
+        (out / f'{rust_path.name}-layout.out').write_text(layouts[0][1] + layouts[0][2])
+        (out / f'{cpp_path.name}-layout.out').write_text(layouts[1][1] + layouts[1][2])
+    return {'identical': layouts[0] == layouts[1], 'exit': [layouts[0][0], layouts[1][0]]}
+
+
+def gap_read(engines, out, env, case, label, files):
+    """Each engine reads (a copy of) each file through GAP_QUERIES; the answers must agree."""
+    for name, path in files.items():
+        answers = {}
+        for reader, cli in engines.items():
+            copy = out / f'{label}-{name}-for-{TAGS[reader]}.db'
+            copy_database(path, copy)
+            sql = f"ATTACH '{copy}' AS db; USE db;" + ';'.join(GAP_QUERIES) + ';'
+            code, stdout, stderr = run(cli, sql, out, env)
+            answers[reader] = (code, stdout)
+            case['read'][f'{label}:{reader}<-{name}'] = {'exit': code, 'stderr': stderr.strip()[:500]}
+        agree = answers['rust'] == answers['cpp']
+        case['read'][f'{label}:agree<-{name}'] = agree
+        if agree:
+            (out / f'{label}-{name}.out').write_text(answers['cpp'][1])
+        else:
+            for reader, (_, stdout) in answers.items():
+                (out / f'{label}-{name}-read-by-{TAGS[reader]}.out').write_text(stdout)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('rust', type=Path)
     parser.add_argument('cpp', type=Path)
     parser.add_argument('out', type=Path)
     parser.add_argument('--entries-tool', type=Path, default=None)
+    parser.add_argument('--cases', default=None,
+                        help='comma-separated subset of expression,plain,gap (default: all)')
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -343,14 +461,24 @@ def main():
     env.update(TZ='UTC', DUCKDB_AGENT_MODE='0')
     engines = {'rust': args.rust.resolve(), 'cpp': args.cpp.resolve()}
     tool = args.entries_tool.resolve() if args.entries_tool else None
-    report = {'cases': expression_cases(engines, out, env, tool) + plain_cases(engines, out, env)}
+    selected = args.cases.split(',') if args.cases else ['expression', 'plain', 'gap']
+    cases = []
+    if 'expression' in selected:
+        cases += expression_cases(engines, out, env, tool)
+    if 'plain' in selected:
+        cases += plain_cases(engines, out, env)
+    if 'gap' in selected:
+        cases += gap_cases(engines, out, env)
+    report = {'cases': cases}
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     for case in report['cases']:
         reads = {k: v for k, v in case['read'].items() if 'agree' in k}
         exits = {k: v['exit'] for k, v in list(case['write'].items()) + list(case['read'].items())
                  if isinstance(v, dict) and v.get('exit')}
+        layouts = {k: v['identical'] for k, v in case.items() if 'layout' in k}
         print(case['version'], json.dumps({'agree': reads, 'nonzero_exits': exits, 'bytes': case['bytes'],
-                                           'catalog': case.get('catalog', {}).get('summary')}))
+                                           'catalog': case.get('catalog', {}).get('summary'),
+                                           'layout': layouts or None}))
     return 0
 
 

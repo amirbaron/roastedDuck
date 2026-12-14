@@ -1534,6 +1534,11 @@ impl DatabaseInstance {
                 };
                 Box::new(move |config| config.geometry_minimum_shredding_size = rows)
             }
+            // `PRAGMA force_checkpoint` (`DBConfigOptions::force_checkpoint`).
+            ("force_checkpoint", value) => {
+                let force = value.and_then(roastedduck_types::Value::as_bool).unwrap_or(false);
+                Box::new(move |config| config.force = force)
+            }
             // `DebugCheckpointAbortSetting::OnSet`.
             ("debug_checkpoint_abort", Some(value)) => {
                 if value.is_null() {
@@ -5350,6 +5355,13 @@ impl Connection {
                         lower.starts_with(b"disable"),
                         std::sync::atomic::Ordering::Relaxed,
                     );
+                }
+                // `PragmaForceCheckpoint`: checkpoints are written even when the WAL is
+                // empty, from now on.
+                if lower == "force_checkpoint" {
+                    self.database
+                        .instance()
+                        .set_checkpoint_setting("force_checkpoint", Some(&roastedduck_types::Value::boolean(true)))?;
                 }
                 if NO_OP_PRAGMAS
                     .iter()
