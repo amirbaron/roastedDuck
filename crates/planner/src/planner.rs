@@ -113,10 +113,11 @@ impl PlanDepth {
 }
 
 /// The levels of `expression` and of the most nested type among its nodes, walked without
-/// recursion.
+/// recursion. Every statement is measured, so leaves and flat types take no allocation.
 fn expression_depth(expression: &crate::expression::Expression) -> (usize, usize) {
-    let (mut deepest, mut types) = (0, 0);
-    let mut pending = vec![(expression, 1)];
+    let children = expression.children();
+    let (mut deepest, mut types) = (1, type_depth(&expression.return_type));
+    let mut pending: Vec<_> = children.into_iter().map(|child| (child, 2)).collect();
     while let Some((expression, level)) = pending.pop() {
         deepest = deepest.max(level);
         types = types.max(type_depth(&expression.return_type));
@@ -127,6 +128,9 @@ fn expression_depth(expression: &crate::expression::Expression) -> (usize, usize
 
 /// The levels of `ty` (a LIST of INTEGER has two), walked without recursion.
 fn type_depth(ty: &LogicalType) -> usize {
+    if ty.child_type().is_none() && ty.struct_children().is_none() {
+        return 1;
+    }
     let mut deepest = 0;
     let mut pending = vec![(ty, 1)];
     while let Some((ty, level)) = pending.pop() {
