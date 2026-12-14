@@ -769,6 +769,25 @@ fn write_checkpoint_data(
             }
         }
         for index in schema_entry.indexes.scan(transaction) {
+            // DuckDB drops an index with its table, and a commit that would leave an index
+            // without its table fails (`VerifyExistence`), so the load can always find the
+            // table (`CheckpointReader::ReadIndex`). A file that broke that would be lost
+            // to both engines: refuse to write it.
+            let EntryKind::Index(info) = &index.kind else {
+                continue;
+            };
+            let has_table = schema_entry
+                .tables
+                .get(transaction, &info.info.table)
+                .is_some_and(|table| matches!(table.kind, EntryKind::Table(_)));
+            if !has_table {
+                return Err(Error::internal(roastedduck_common::byte_format!(
+                    "Checkpoint of index \"{}\" without its table \"{}.{}\"",
+                    index.name(),
+                    schema_name,
+                    info.info.table
+                )));
+            }
             entries.push((schema_name.clone(), index));
         }
     }
@@ -1505,7 +1524,7 @@ fn build_index_entry(
         .get_entry(transaction, CatalogType::Table, &info.schema, &index.table)
         .ok_or_else(|| {
             Error::new_bytes(
-                roastedduck_common::ErrorKind::Io,
+                roastedduck_common::ErrorKind::DataCorruption,
                 b"corrupt database file - index entry without table entry".as_slice(),
             )
         })?;
@@ -1621,4 +1640,83 @@ pub fn replay_create_index(
         OnCreateConflict::ErrorOnConflict,
     )?;
     Ok((Arc::clone(storage.info()), index))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DuckDB's load fails on an index without its table (`CheckpointReader::ReadIndex`),
+    /// and its commits never leave one (`VerifyExistence`): a checkpoint refuses to write
+    /// one, before it changes the file.
+    #[test]
+    fn a_checkpoint_refuses_an_index_without_its_table() {
+        let dir =
+            std::env::temp_dir().join(format!("roastedduck-catalog-orphan-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("orphan.db");
+        let _ = std::fs::remove_file(&path);
+        let buffer =
+            roastedduck_buffer::BufferManager::new(roastedduck_buffer::BufferManagerConfig::default())
+                .unwrap();
+        let storage = Arc::new(
+            StorageManager::open(
+                path.to_str().unwrap(),
+                buffer,
+                roastedduck_storage::storage_manager::StorageOptions::default(),
+            )
+            .unwrap(),
+        );
+        let catalog = Catalog::new("orphan").unwrap();
+        catalog.set_io(Arc::clone(storage.io())).unwrap();
+        catalog.set_storage(&storage);
+        let info = roastedduck_ast::CreateIndexInfo {
+            name: "idx1".into(),
+            table: "tbl".into(),
+            constraint_type: roastedduck_ast::IndexConstraintType::None,
+            parsed_expressions: Vec::new(),
+            scan_types: Vec::new(),
+            names: Vec::new(),
+            column_ids: Vec::new(),
+            options: CaseInsensitiveMap::default(),
+            index_type_name: "ART".into(),
+        };
+        let index = catalog.new_entry(
+            "idx1",
+            EntryKind::Index(crate::IndexEntry {
+                info,
+                schema: "main".into(),
+                storage: None,
+                sql: "CREATE INDEX idx1 ON tbl (i)".into(),
+            }),
+        );
+        catalog.create_entry_committed("main", index).unwrap();
+        let size_before = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
+        let mut started = false;
+        let mut on_start = |_: MetaBlockPointer, lock: &mut dyn FnMut()| {
+            started = true;
+            lock();
+            Ok(0)
+        };
+        let error = write_checkpoint(
+            &catalog,
+            &storage,
+            &Transaction::system(),
+            &mut on_start,
+            false,
+            false,
+            u64::MAX,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.raw_message(),
+            "Checkpoint of index \"idx1\" without its table \"main.tbl\""
+        );
+        assert_eq!(error.kind(), roastedduck_common::ErrorKind::Internal);
+        assert!(!started, "the checkpoint failed before it started");
+        assert_eq!(
+            std::fs::metadata(&path).map_or(0, |metadata| metadata.len()),
+            size_before
+        );
+    }
 }

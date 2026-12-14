@@ -124,6 +124,7 @@ impl AlterEntryAction {
         definition.storage = storage;
         let mut new_entry = self.catalog.new_entry(entry.name(), EntryKind::Table(definition));
         new_entry.inherit_links(entry);
+        let mut new_dependencies = None;
         if let Some(dependencies) = &self.dependencies {
             new_entry.logical_dependencies.clone_from(&dependencies.stored);
             if dependencies.replace_manager {
@@ -131,6 +132,7 @@ impl AlterEntryAction {
                     roastedduck_ast::CatalogType::TableEntry,
                     &dependencies.stored,
                 );
+                new_dependencies = Some(&dependencies.stored);
             }
         }
         self.catalog.alter_entry(
@@ -141,7 +143,17 @@ impl AlterEntryAction {
             new_entry,
             hook,
             self.info.as_deref().cloned(),
-        )
+        )?;
+        // `AlterObject` records the alter's new dependencies (`CreateDependencies`), which
+        // must still exist when the transaction commits.
+        if let Some(stored) = new_dependencies {
+            self.catalog.verify_dependencies_on_commit(
+                transaction,
+                entry.name(),
+                stored.iter().map(|dependency| &dependency.entry),
+            );
+        }
+        Ok(())
     }
 
     /// Runs a storage change that creates a new version of `storage`; if the catalog

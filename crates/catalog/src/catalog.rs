@@ -755,15 +755,74 @@ impl Catalog {
     ) -> Result<bool> {
         let schema = schema.as_ref();
 
+        let name = entry.name().to_owned();
+        let dependencies: Vec<roastedduck_ast::CatalogEntryInfo> = entry
+            .dependencies
+            .iter()
+            .map(|dependency| dependency.entry.clone())
+            .collect();
         let created = self.create_entry_in_schema(transaction, schema, entry, on_conflict)?;
         if created {
-            // The entry depends on its schema, which must still exist when it commits.
-            transaction.push_catalog_undo(Box::new(crate::transaction::CommitCheck::SubjectExists {
+            // `AddEntryInternal` adds the schema to the entry's dependencies, which the
+            // dependency manager records (`CreateDependencies`).
+            let schema = roastedduck_ast::CatalogEntryInfo {
+                catalog_type: roastedduck_ast::CatalogType::SchemaEntry,
+                schema: ByteString::new(),
                 name: schema.into(),
-                set: Arc::clone(&self.schemas),
-            }));
+                nested_schema_path: Vec::new(),
+            };
+            self.verify_dependencies_on_commit(
+                transaction,
+                &name,
+                std::iter::once(&schema).chain(&dependencies),
+            );
         }
         Ok(created)
+    }
+
+    /// `DependencyManager::CreateDependencies` as far as commits are concerned: every entry
+    /// of `dependencies`, which entry `dependent` depends on, must still exist when
+    /// `transaction` commits, and be the object `transaction` sees now
+    /// (`CreateDependency` records its object id); otherwise the commit fails
+    /// (`VerifyExistence`). An entry `transaction` wrote itself commits before the
+    /// dependency is checked and needs no check: no other transaction can drop it first.
+    pub fn verify_dependencies_on_commit<'a>(
+        &self,
+        transaction: &Transaction,
+        dependent: impl AsRef<[u8]>,
+        dependencies: impl IntoIterator<Item = &'a roastedduck_ast::CatalogEntryInfo>,
+    ) {
+        let dependent = dependent.as_ref();
+
+        for subject in dependencies {
+            let set = if subject.catalog_type == roastedduck_ast::CatalogType::SchemaEntry {
+                Arc::clone(&self.schemas)
+            } else {
+                let Some(ty) = CatalogType::from_ast(subject.catalog_type) else {
+                    continue;
+                };
+                let Some(schema) = self.schema(transaction, &subject.schema) else {
+                    continue;
+                };
+                let Some(contents) = schema.as_schema() else {
+                    continue;
+                };
+                Arc::clone(Self::set_for(contents, ty))
+            };
+            let Some((entry, written_by_transaction)) = set.get_with_origin(transaction, &subject.name)
+            else {
+                continue;
+            };
+            if written_by_transaction {
+                continue;
+            }
+            transaction.push_catalog_undo(Box::new(crate::transaction::CommitCheck::DependencyExists {
+                dependent: dependent.into(),
+                subject: subject.name.clone(),
+                set,
+                oid: Some(entry.oid),
+            }));
+        }
     }
 
     fn create_entry_in_schema(
@@ -1292,16 +1351,24 @@ impl Catalog {
             StorageHook::None,
             info,
         )?;
-        // `VerifyExistence`: the owner must still exist when this commits.
+        // `VerifyExistence` of an ownership: the owner must still exist when this commits,
+        // whatever its object id (an owner this transaction wrote commits first).
         let owner_set = if owner.catalog_type() == CatalogType::Table {
             &contents.tables
         } else {
             &contents.sequences
         };
-        transaction.push_catalog_undo(Box::new(crate::transaction::CommitCheck::SubjectExists {
-            name: owner.name().to_owned(),
-            set: Arc::clone(owner_set),
-        }));
+        if owner_set
+            .get_with_origin(transaction, owner.name())
+            .is_some_and(|(_, written_by_transaction)| !written_by_transaction)
+        {
+            transaction.push_catalog_undo(Box::new(crate::transaction::CommitCheck::DependencyExists {
+                dependent: owner.name().to_owned(),
+                subject: owner.name().to_owned(),
+                set: Arc::clone(owner_set),
+                oid: None,
+            }));
+        }
         Ok(())
     }
 

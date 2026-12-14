@@ -1,0 +1,294 @@
+# name: conformance/regressions/dependency_race.test
+# description: An entry whose dependency another transaction dropped (or dropped and created
+#              again) before it commits fails to commit (DependencyManager::VerifyExistence),
+#              so no checkpoint writes an index without its table and the file opens again.
+#              Expectations are C++ DuckDB 2.0.1's; run on both engines by scripts/regressions.sh.
+# group: [regressions]
+
+require skip_reload
+
+statement ok
+ATTACH '__TEST_DIR__/dependency_race.db' AS source;
+
+statement ok
+CREATE TABLE source.tbl (i INT); CREATE TABLE source.keep AS SELECT range AS k FROM range(1000);
+
+# The reviewer's case (re-review 1, N1): the index's table is dropped by another transaction.
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE INDEX idx1 ON source.tbl (i);
+
+statement ok con2
+DROP TABLE source.tbl;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "idx1" has been deleted
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'source';
+----
+0
+
+# Dropped and created again: the index would sit on a table it was not built for.
+statement ok
+CREATE TABLE source.tbl (i INT);
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE INDEX idx1 ON source.tbl (i);
+
+statement ok con2
+DROP TABLE source.tbl; CREATE TABLE source.tbl (i INT);
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "tbl" was dropped and re-created by another transaction
+
+# Renamed away.
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE INDEX idx1 ON source.tbl (i);
+
+statement ok con2
+ALTER TABLE source.tbl RENAME TO tbl2;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "idx1" has been deleted
+
+# The check runs even when the transaction dropped the index again.
+statement ok
+CREATE TABLE source.tbl (i INT);
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE INDEX idx1 ON source.tbl (i);
+
+statement ok con1
+DROP INDEX source.idx1;
+
+statement ok con2
+DROP TABLE source.tbl;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "idx1" has been deleted
+
+# A type of a column.
+statement ok
+CREATE TYPE source.mood AS ENUM ('a', 'b');
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE TABLE source.t (m source.mood[]);
+
+statement ok con2
+DROP TYPE source.mood;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "t" has been deleted
+
+# A sequence of a default.
+statement ok
+CREATE SEQUENCE source.sq;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE TABLE source.t (i INT DEFAULT nextval('source.sq'));
+
+statement ok con2
+DROP SEQUENCE source.sq;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "t" has been deleted
+
+# A macro of a CHECK.
+statement ok
+CREATE MACRO source.m(x) AS x + 1;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE TABLE source.t (i INT CHECK (source.m(i) > 0));
+
+statement ok con2
+DROP MACRO source.m;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "t" has been deleted
+
+# A macro of a generated column.
+statement ok
+CREATE MACRO source.m(x) AS x + 1;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE TABLE source.t (i INT, j INT AS (source.m(i)));
+
+statement ok con2
+DROP MACRO source.m;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "t" has been deleted
+
+# A macro of an index expression.
+statement ok
+CREATE TABLE source.tbl (i INT); CREATE MACRO source.m(x) AS x + 1;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE INDEX idx2 ON source.tbl (source.m(i));
+
+statement ok con2
+DROP MACRO source.m;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "idx2" has been deleted
+
+# A type of a type.
+statement ok
+CREATE TYPE source.mood AS ENUM ('a', 'b');
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE TYPE source.st AS STRUCT(a source.mood);
+
+statement ok con2
+DROP TYPE source.mood;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "st" has been deleted
+
+# The schema.
+statement ok
+CREATE SCHEMA source.s;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE TABLE source.s.t (i INT);
+
+statement ok con2
+DROP SCHEMA source.s;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "t" has been deleted
+
+# The new dependencies of an ALTER.
+statement ok
+CREATE SEQUENCE source.sq;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+ALTER TABLE source.tbl ADD COLUMN j INT DEFAULT nextval('source.sq');
+
+statement ok con2
+DROP SEQUENCE source.sq;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "tbl" has been deleted
+
+# The owner of an owned sequence.
+statement ok
+CREATE TABLE source.owner (i INT); CREATE SEQUENCE source.owned;
+
+statement ok con1
+USE source;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+ALTER SEQUENCE owned OWNED BY owner;
+
+statement ok con2
+DROP TABLE source.owner;
+
+statement error con1
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit creation of dependency, subject "owner" has been deleted
+
+statement ok con1
+USE memory;
+
+# Entries a transaction created itself are no other transaction's to drop.
+statement ok con1
+USE source;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE TABLE own (i INT); CREATE INDEX own_i ON own (i); CREATE SEQUENCE own_s; ALTER SEQUENCE own_s OWNED BY own;
+
+statement ok con2
+DROP TABLE source.tbl2;
+
+statement ok con1
+COMMIT;
+
+statement ok con1
+USE memory;
+
+statement ok
+CHECKPOINT source;
+
+statement ok
+DETACH source;
+
+statement ok
+ATTACH '__TEST_DIR__/dependency_race.db' AS source;
+
+query II
+SELECT (SELECT count(*) FROM source.keep), (SELECT string_agg(index_name, ',' ORDER BY index_name) FROM duckdb_indexes() WHERE database_name = 'source');
+----
+1000	own_i
+
+query I
+SELECT string_agg(table_name, ',' ORDER BY table_name) FROM duckdb_tables() WHERE database_name = 'source';
+----
+keep,own,tbl
