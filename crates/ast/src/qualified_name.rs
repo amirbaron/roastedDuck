@@ -10,8 +10,13 @@ use roastedduck_serde::{DeserializeObject, Deserializer, Result, SerializeObject
 use crate::keyword::sql_identifier_bytes;
 
 /// The error for an entry of a nested schema (a path longer than `catalog.schema.name`):
-/// nested schemas are bound in a later milestone (M3).
+/// nested schemas are bound in a later milestone (M3). A schema's own qualified name ends
+/// in an empty name (`SchemaCatalogEntry::GetInfo`), which the message leaves out.
 pub fn nested_schema_error(path: &[ByteString]) -> roastedduck_common::Error {
+    let path = match path.split_last() {
+        Some((name, schemas)) if name.is_empty() => schemas,
+        _ => path,
+    };
     let parts: Vec<String> = path
         .iter()
         .map(|part| String::from_utf8_lossy(part.as_bytes()).into_owned())
@@ -20,6 +25,28 @@ pub fn nested_schema_error(path: &[ByteString]) -> roastedduck_common::Error {
         "Nested schemas are not supported yet: \"{}\"",
         parts.join(".")
     ))
+}
+
+#[cfg(test)]
+mod nested_schema_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_schema_path_is_named_without_its_empty_name() {
+        let message = |path: &[&str]| {
+            let path: Vec<ByteString> = path.iter().map(|part| ByteString::from(*part)).collect();
+            nested_schema_error(&path).raw_message().into_owned()
+        };
+        assert_eq!(
+            message(&["db", "a", "b", ""]),
+            "Nested schemas are not supported yet: \"db.a.b\""
+        );
+        assert_eq!(
+            message(&["db", "a", "b", "t"]),
+            "Nested schemas are not supported yet: \"db.a.b.t\""
+        );
+        assert_eq!(message(&["a", "b"]), "Nested schemas are not supported yet: \"a.b\"");
+    }
 }
 
 /// The default schema, hidden by [`QualifiedNameToStringMode::HideDefaultSchema`].
