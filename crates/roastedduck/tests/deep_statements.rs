@@ -27,7 +27,7 @@ fn on_small_stack(test: impl FnOnce(&mut Connection) + Send + 'static) {
 /// The first value of `sql`'s result, as text.
 fn value(connection: &mut Connection, sql: &str) -> String {
     let result = connection.query(sql).unwrap();
-    result.value(0, 0).to_varchar().unwrap().to_string()
+    result.value(0, 0).to_varchar().unwrap().clone()
 }
 
 fn error(connection: &mut Connection, sql: &str) -> String {

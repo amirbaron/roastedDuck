@@ -949,8 +949,8 @@ impl Catalog {
         entry.inherit_links(&existing);
         entry.logical_dependencies = entry_dependencies;
         entry.dependencies = manager;
-        match transaction {
-            Some(transaction) => self.alter_entry(
+        if let Some(transaction) = transaction {
+            self.alter_entry(
                 transaction,
                 &info.schema,
                 CatalogType::Table,
@@ -958,13 +958,12 @@ impl Catalog {
                 entry,
                 StorageHook::None,
                 Some(info.clone()),
-            ),
-            None => {
-                let schema_entry = self.schema_entry(&lookup, &info.schema)?;
-                let schema_entry = schema_entry.as_schema().ok_or_else(missing_main)?;
-                Self::set_for(schema_entry, CatalogType::Table).replace_committed(entry);
-                Ok(())
-            }
+            )
+        } else {
+            let schema_entry = self.schema_entry(&lookup, &info.schema)?;
+            let schema_entry = schema_entry.as_schema().ok_or_else(missing_main)?;
+            Self::set_for(schema_entry, CatalogType::Table).replace_committed(entry);
+            Ok(())
         }
     }
 

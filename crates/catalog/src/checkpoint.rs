@@ -548,6 +548,16 @@ fn mangled_name(
 fn reorder_entries(
     entries: Vec<(roastedduck_common::ByteString, Arc<CatalogEntry>)>,
 ) -> Vec<(roastedduck_common::ByteString, Arc<CatalogEntry>)> {
+    fn visit(index: usize, subjects: &[Vec<usize>], visited: &mut [bool], order: &mut Vec<usize>) {
+        if visited[index] {
+            return;
+        }
+        visited[index] = true;
+        for &subject in &subjects[index] {
+            visit(subject, subjects, visited, order);
+        }
+        order.push(index);
+    }
     let entry_name = |(schema, entry): &(roastedduck_common::ByteString, Arc<CatalogEntry>)| {
         let path = if entry.catalog_type() == CatalogType::Schema {
             Vec::new()
@@ -584,7 +594,7 @@ fn reorder_entries(
                 {
                     keys.push(mangled_name(
                         owned.catalog_type(),
-                        &[owned_schema.clone()],
+                        std::slice::from_ref(owned_schema),
                         owned.name(),
                     ));
                 }
@@ -597,16 +607,6 @@ fn reorder_entries(
                 .collect()
         })
         .collect();
-    fn visit(index: usize, subjects: &[Vec<usize>], visited: &mut [bool], order: &mut Vec<usize>) {
-        if visited[index] {
-            return;
-        }
-        visited[index] = true;
-        for &subject in &subjects[index] {
-            visit(subject, subjects, visited, order);
-        }
-        order.push(index);
-    }
     let mut visited = vec![false; entries.len()];
     let mut order = Vec::with_capacity(entries.len());
     for index in 0..entries.len() {
