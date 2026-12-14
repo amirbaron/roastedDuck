@@ -272,12 +272,16 @@ impl Connection {
         self.function_client.set_query(&query);
         self.function_client
             .set_settings(Arc::new(self.settings_snapshot()));
-        let transaction = self.transactions.current();
-        let planner = Planner::new(self.client_context(transaction));
+        let depth = statement.depth;
         let prepared = self.in_query_scope(|connection| -> Result<PreparedStatementData> {
-            let mut prepared = planner.prepare(statement)?;
-            connection.prepare_aggregate_layouts(&mut prepared)?;
-            Ok(prepared)
+            // Binding recurses along the statement (`Connection::on_statement_stack`).
+            connection.on_statement_stack(depth, RunMode::MATERIALIZE, |connection, _| {
+                let transaction = connection.transactions.current();
+                let planner = Planner::new(connection.client_context(transaction));
+                let mut prepared = planner.prepare(statement)?;
+                connection.prepare_aggregate_layouts(&mut prepared)?;
+                Ok(prepared)
+            })
         });
         let invalidates = prepared
             .as_ref()
@@ -375,14 +379,27 @@ impl Connection {
         values: &CaseInsensitiveMap<Value, K>,
         mode: RunMode,
     ) -> Result<StatementRun> {
+        // Binding and running recurse along the statement (`Connection::on_statement_stack`).
+        let values: Vec<(roastedduck_common::ByteString, Value)> = values
+            .iter_keys()
+            .map(|(identifier, value)| (identifier.as_ref().into(), value.clone()))
+            .collect();
+        self.on_statement_stack(prepared.unbound_statement.depth, mode, |connection, mode| {
+            connection.start_prepared_here(prepared, &values, mode)
+        })
+    }
+
+    fn start_prepared_here(
+        &mut self,
+        prepared: &PreparedStatementData,
+        values: &[(roastedduck_common::ByteString, Value)],
+        mode: RunMode,
+    ) -> Result<StatementRun> {
         use roastedduck_common::profiling::MetricType;
         prepared.check_parameter_count(values.len())?;
         let mut parameters = CaseInsensitiveMap::default();
-        for (identifier, value) in values.iter_keys() {
-            parameters.insert(
-                roastedduck_common::ByteString::from(identifier.as_ref()),
-                parameter_data(value.clone()),
-            );
+        for (identifier, value) in values {
+            parameters.insert(identifier.clone(), parameter_data(value.clone()));
         }
         let transaction = self.transactions.current();
         let planner = Planner::new(self.client_context(transaction));

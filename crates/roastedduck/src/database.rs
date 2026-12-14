@@ -4157,7 +4157,46 @@ impl Connection {
     /// Starts one parsed statement (DuckDB's `PendingStatementInternal`): statements the
     /// connection runs itself complete right away; a query's physical plan runs to
     /// completion or, in [`RunMode::Pending`], is left to the caller to execute.
+    ///
+    /// Binding, planning, optimizing, executing and dropping a statement recurse along its
+    /// tree: a statement deeper than the caller's stack holds runs to completion on a stack
+    /// of its own ([`Connection::on_statement_stack`]).
     pub(crate) fn start_statement(&mut self, statement: SqlStatement, mode: RunMode) -> Result<StatementRun> {
+        let mut depth = statement.depth;
+        // `EXECUTE` binds the prepared statement again.
+        if let roastedduck_ast::SqlStatementKind::Execute(execute) = &statement.kind
+            && let Some(prepared) = self.prepared_statements.get(&execute.name)
+        {
+            depth = depth.max(prepared.unbound_statement.depth);
+        }
+        self.on_statement_stack(depth, mode, |connection, mode| {
+            connection.start_statement_here(statement, mode)
+        })
+    }
+
+    /// Runs `start`, which binds and runs a statement as deep as `depth`, on the caller's
+    /// thread if its stack holds the statement ([`roastedduck_ast::StatementDepth::stack_size`]),
+    /// else on a thread with a stack that does, in the running query's scope. There the
+    /// statement runs to completion: a plan the caller would execute later
+    /// ([`RunMode::Pending`]) would recurse on the caller's stack again.
+    pub(crate) fn on_statement_stack<T: Send>(
+        &mut self,
+        depth: roastedduck_ast::StatementDepth,
+        mode: RunMode,
+        start: impl FnOnce(&mut Self, RunMode) -> Result<T> + Send,
+    ) -> Result<T> {
+        let needed = depth.stack_size();
+        if roastedduck_common::stack::fits(needed) {
+            return start(self, mode);
+        }
+        let mode = RunMode::Materialize(mode.memory_type());
+        roastedduck_common::stack::with_stack(needed, "roastedduck-statement", || {
+            let _scope = self.query_scope();
+            start(self, mode)
+        })
+    }
+
+    fn start_statement_here(&mut self, statement: SqlStatement, mode: RunMode) -> Result<StatementRun> {
         if let roastedduck_ast::SqlStatementKind::Multi(statements) = statement.kind {
             return self.run_multi_statement(statements).map(StatementRun::Done);
         }

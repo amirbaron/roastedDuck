@@ -12,6 +12,7 @@ use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
 use roastedduck_serde::{SerializationOptions, StorageCompatibility};
 use roastedduck_types::Vector;
 
+use super::active_query::RunMode;
 use super::{CastFunctionSet, Connection, Error, ErrorKind, MaterializedResult, Result, SqlStatement, Value};
 
 const PREPARED_NAME: &str = "__duckdb_verification_prepared_statement";
@@ -28,6 +29,16 @@ impl Connection {
         if !self.settings.query_verification || self.verification_running {
             return Ok(());
         }
+        if !matches!(statement.kind, SqlStatementKind::Select(_)) {
+            return Ok(());
+        }
+        // Serializing and running the statement again recurse along it.
+        self.on_statement_stack(statement.depth, RunMode::MATERIALIZE, |connection, _| {
+            connection.verify_select_statement(statement)
+        })
+    }
+
+    fn verify_select_statement(&mut self, statement: &SqlStatement) -> Result<()> {
         let SqlStatementKind::Select(select) = &statement.kind else {
             return Ok(());
         };
