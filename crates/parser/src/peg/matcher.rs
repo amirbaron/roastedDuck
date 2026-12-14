@@ -774,8 +774,10 @@ fn terminal_rule_override(name: &str, keyword_helper: &KeywordHelper) -> Option<
     };
     let _ = keyword_helper;
     Some(match name {
-        "Identifier" => identifier(SuggestionState::Variable, false),
-        "ReservedIdentifier" => identifier(SuggestionState::Variable, true),
+        "Identifier" | "IndexName" | "SequenceName" => identifier(SuggestionState::Variable, false),
+        "ReservedIdentifier" | "ReservedIndexName" | "ReservedKeyword" | "CopyOptionName" => {
+            identifier(SuggestionState::Variable, true)
+        }
         "BareColLabel" => identifier(SuggestionState::BareLabel, false),
         "CatalogName" => identifier(SuggestionState::CatalogName, false),
         "SchemaName" => identifier(SuggestionState::SchemaName, false),
@@ -784,8 +786,6 @@ fn terminal_rule_override(name: &str, keyword_helper: &KeywordHelper) -> Option<
         "ReservedTableName" => identifier(SuggestionState::TableName, true),
         "ColumnName" => identifier(SuggestionState::ColumnName, false),
         "ReservedColumnName" => identifier(SuggestionState::ColumnName, true),
-        "IndexName" | "SequenceName" => identifier(SuggestionState::Variable, false),
-        "ReservedIndexName" | "ReservedKeyword" | "CopyOptionName" => identifier(SuggestionState::Variable, true),
         "FunctionName" => identifier(SuggestionState::ScalarFunctionName, false),
         "ReservedFunctionName" => identifier(SuggestionState::ScalarFunctionName, true),
         "TableFunctionName" => identifier(SuggestionState::TableFunctionName, false),
@@ -1209,8 +1209,7 @@ pub fn compute_first_sets(matchers: &mut Matchers, root: MatcherId) {
         changed = false;
         for id in &composites {
             let mut first = matchers.get(*id).first_set.clone();
-            let nullable;
-            match &matchers.get(*id).kind {
+            let nullable = match &matchers.get(*id).kind {
                 MatcherKind::List { matchers: list, .. } => {
                     let mut all_nullable = true;
                     for child in list {
@@ -1221,7 +1220,7 @@ pub fn compute_first_sets(matchers: &mut Matchers, root: MatcherId) {
                             break;
                         }
                     }
-                    nullable = all_nullable;
+                    all_nullable
                 }
                 MatcherKind::Choice { matchers: list, .. } => {
                     let mut any_nullable = false;
@@ -1230,19 +1229,19 @@ pub fn compute_first_sets(matchers: &mut Matchers, root: MatcherId) {
                         changed |= first.merge(child_first);
                         any_nullable = any_nullable || child_first.nullable;
                     }
-                    nullable = any_nullable;
+                    any_nullable
                 }
                 MatcherKind::Optional(child) => {
                     changed |= first.merge(&matchers.get(*child).first_set);
-                    nullable = true;
+                    true
                 }
                 MatcherKind::Repeat(child) => {
                     let child_first = &matchers.get(*child).first_set;
                     changed |= first.merge(child_first);
-                    nullable = child_first.nullable;
+                    child_first.nullable
                 }
                 _ => continue,
-            }
+            };
             if nullable && !first.nullable {
                 first.nullable = true;
                 changed = true;

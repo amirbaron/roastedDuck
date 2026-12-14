@@ -7,6 +7,7 @@
 //! ```
 
 use std::fs::File;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 
 use roastedduck_ast::json::JsonSerializeOptions;
@@ -35,7 +36,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 '\n' => quoted.push_str("\\n"),
                 '\r' => quoted.push_str("\\r"),
                 '\t' => quoted.push_str("\\t"),
-                c if (c as u32) < 0x20 => quoted.push_str(&format!("\\u{:04x}", c as u32)),
+                c if (c as u32) < 0x20 => {
+                let _ = write!(quoted, "\\u{:04x}", c as u32);
+            }
                 c => quoted.push(c),
             }
         }

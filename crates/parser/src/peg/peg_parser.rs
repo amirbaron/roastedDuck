@@ -202,6 +202,7 @@ impl ExpressionParser<'_, '_> {
 
 /// The parse state of the grammar reader (DuckDB's `PEGParseState`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names, reason = "DuckDB's RULE_NAME, RULE_SEPARATOR, RULE_DEFINITION")]
 enum ParseState {
     RuleName,
     RuleSeparator,

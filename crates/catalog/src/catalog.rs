@@ -1009,7 +1009,7 @@ impl Catalog {
         if existing.catalog_type() != ty {
             return Err(Error::catalog(roastedduck_common::byte_format!(
                 "Existing object {} is of type {}, trying to drop type {}",
-                roastedduck_types::identifier::write_quoted_bytes(name.as_ref(), b'"'),
+                roastedduck_types::identifier::write_quoted_bytes(name, b'"'),
                 existing.catalog_type().display_name(),
                 ty.display_name()
             )));

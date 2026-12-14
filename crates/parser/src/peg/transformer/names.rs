@@ -8,8 +8,9 @@ use super::prelude::*;
 /// The text of a name: an identifier, keyword or string, or a rule of one of them.
 pub(super) fn name_text(parse_result: &ParseResult) -> Result<String> {
     match &parse_result.kind {
-        ParseResultKind::Identifier(text) | ParseResultKind::Keyword(text) => Ok(text.clone()),
-        ParseResultKind::String { text, .. } => Ok(text.clone()),
+        ParseResultKind::Identifier(text)
+        | ParseResultKind::Keyword(text)
+        | ParseResultKind::String { text, .. } => Ok(text.clone()),
         ParseResultKind::Choice { result, .. } => name_text(result),
         ParseResultKind::List(children) if children.len() == 1 => name_text(&children[0]),
         _ => Err(Error::internal(format!(

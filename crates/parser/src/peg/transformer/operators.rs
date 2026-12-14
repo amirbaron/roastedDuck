@@ -543,27 +543,24 @@ impl PegTransformer {
     fn transform_comparison_tail(&mut self, parse_result: &ParseResult) -> Result<(ExpressionType, ParsedExpression)> {
         let list = parse_result.list()?;
         let operator = list.child(0)?;
-        let ty = match operator.name {
-            "IsDistinctFromOp" => {
-                if operator.list()?.has(1)? {
-                    ExpressionType::CompareNotDistinctFrom
-                } else {
-                    ExpressionType::CompareDistinctFrom
-                }
+        let ty = if operator.name == "IsDistinctFromOp" {
+            if operator.list()?.has(1)? {
+                ExpressionType::CompareNotDistinctFrom
+            } else {
+                ExpressionType::CompareDistinctFrom
             }
-            _ => {
-                // ComparisonOperator <- OperatorEqual / OperatorNotEqual / ...
-                let alternative = operator.list()?.choice(0)?;
-                match alternative.name {
-                    "OperatorEqual" => ExpressionType::CompareEqual,
-                    "OperatorNotEqual" => ExpressionType::CompareNotequal,
-                    "OperatorLessThan" => ExpressionType::CompareLessthan,
-                    "OperatorGreaterThan" => ExpressionType::CompareGreaterthan,
-                    "OperatorLessThanEquals" => ExpressionType::CompareLessthanorequalto,
-                    "OperatorGreaterThanEquals" => ExpressionType::CompareGreaterthanorequalto,
-                    other => {
-                        return Err(Error::internal(format!("Unexpected comparison operator '{other}'")));
-                    }
+        } else {
+            // ComparisonOperator <- OperatorEqual / OperatorNotEqual / ...
+            let alternative = operator.list()?.choice(0)?;
+            match alternative.name {
+                "OperatorEqual" => ExpressionType::CompareEqual,
+                "OperatorNotEqual" => ExpressionType::CompareNotequal,
+                "OperatorLessThan" => ExpressionType::CompareLessthan,
+                "OperatorGreaterThan" => ExpressionType::CompareGreaterthan,
+                "OperatorLessThanEquals" => ExpressionType::CompareLessthanorequalto,
+                "OperatorGreaterThanEquals" => ExpressionType::CompareGreaterthanorequalto,
+                other => {
+                    return Err(Error::internal(format!("Unexpected comparison operator '{other}'")));
                 }
             }
         };

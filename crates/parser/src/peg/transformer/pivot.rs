@@ -215,8 +215,8 @@ impl PegTransformer {
         Ok(result)
     }
 
-    /// `TransformPivotColumnEntry`: `PivotColumnSubquery / PivotValueList /
-    /// PivotColumnEntryInternal`.
+    // `TransformPivotColumnEntry` (`PivotColumnSubquery / PivotValueList /
+    // PivotColumnEntryInternal`) is a pass-through rule.
 
     /// `TransformPivotColumnSubquery`: `BaseExpression IN Parens(SelectStatementInternal)`.
     pub(super) fn transform_pivot_column_subquery(

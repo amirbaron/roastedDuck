@@ -438,7 +438,7 @@ fn rename_column(table: &TableEntry, table_name: &[u8], old: &[u8], new: &[u8]) 
     {
         return Err(Error::catalog(roastedduck_common::byte_format!(
             "Column with name {} already exists!",
-            roastedduck_types::identifier::write_quoted_bytes(new.as_ref(), b'"')
+            roastedduck_types::identifier::write_quoted_bytes(new, b'"')
         )));
     }
     let old = table.columns[index].name.clone();

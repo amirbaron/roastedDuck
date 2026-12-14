@@ -146,20 +146,20 @@ impl PegTransformer {
                 join_type.name()
             )));
         }
-        if let Some(number) = self.transform_optional::<ParsedExpression>(list, 5)? {
-            if let ParsedExpressionKind::Constant(constant) = &number.kind {
-                // `Literal::TryGetInt64`: only an integer counts
-                let count = if constant.value.logical_type().is_integral() {
-                    constant.value.to_varchar()?.parse::<i64>().unwrap_or(0)
-                } else {
-                    0
-                };
-                if count < 1 {
-                    return Err(Error::parser(format!(
-                        "NEAREST expects a positive integer literal, got \"{}\"",
-                        constant.value.to_varchar()?
-                    )));
-                }
+        if let Some(number) = self.transform_optional::<ParsedExpression>(list, 5)?
+            && let ParsedExpressionKind::Constant(constant) = &number.kind
+        {
+            // `Literal::TryGetInt64`: only an integer counts
+            let count = if constant.value.logical_type().is_integral() {
+                constant.value.to_varchar()?.parse::<i64>().unwrap_or(0)
+            } else {
+                0
+            };
+            if count < 1 {
+                return Err(Error::parser(format!(
+                    "NEAREST expects a positive integer literal, got \"{}\"",
+                    constant.value.to_varchar()?
+                )));
             }
         }
         Err(not_supported_yet("NEAREST joins"))

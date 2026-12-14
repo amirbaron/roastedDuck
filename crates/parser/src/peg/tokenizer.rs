@@ -461,7 +461,7 @@ fn skip_tokenizer_bytes(sql: &[u8], mut pos: usize, first: u8, second: u8) -> us
 }
 
 /// `Tokenizer::PushOperatorToken`: PostgreSQL's rule that an operator cannot end in `+`
-/// or `-` unless it contains one of `~ ! @ # % ^ & | \` ?`.
+/// or `-` unless it contains one of ``~ ! @ # % ^ & | ` ?``.
 fn push_operator_token(behavior: &mut TokenizerBehavior<'_>, start: usize, end: usize) -> Result<()> {
     let sql = behavior.sql.as_bytes();
     let has_special = sql[start..end].iter().any(|c| {
@@ -477,10 +477,10 @@ fn push_operator_token(behavior: &mut TokenizerBehavior<'_>, start: usize, end: 
         }
     }
     behavior.push_token(start, end_pos, TokenType::Operator, false)?;
-    for pos in end_pos..end {
+    for (pos, &byte) in sql.iter().enumerate().take(end).skip(end_pos) {
         behavior
             .tokens
-            .push(MatcherToken::new((sql[pos] as char).to_string(), pos, TokenType::Operator));
+            .push(MatcherToken::new((byte as char).to_string(), pos, TokenType::Operator));
     }
     Ok(())
 }

@@ -145,6 +145,7 @@ pub const SYNTAX_ERROR: &str = "SYNTAX_ERROR";
 
 /// Options of the parser (DuckDB's `ParserOptions`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "the flags of DuckDB's ParserOptions")]
 pub struct ParserOptions {
     /// Keep the case of unquoted identifiers (`preserve_identifier_case = 'preserve_case'`,
     /// the default); off is `lowercase`.

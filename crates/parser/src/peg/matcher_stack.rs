@@ -467,6 +467,7 @@ fn find_collapsible_result(results: &[ParseResultRef]) -> Option<ParseResultRef>
 
 /// Resumes the frame on top of the stack with the result of the child it asked for.
 #[allow(clippy::too_many_lines, reason = "one state machine per frame kind, like DuckDB's")]
+#[allow(clippy::unnecessary_wraps, reason = "the frame kinds share the signature of the fallible steps")]
 fn resume(
     grammar: &CompiledGrammar,
     frame: &mut Frame,

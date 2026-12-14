@@ -591,6 +591,10 @@ struct ParenInfo {
 }
 
 /// The output and state of phase 1 (`FormatMultiline`'s locals and lambdas).
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the flags of DuckDB's FormatMultiline, kept one to one"
+)]
 struct Multiline {
     result: String,
     at_line_start: bool,
@@ -1189,14 +1193,14 @@ impl SqlFormatter<'_> {
                 continue;
             }
             out.push(merged_first);
-            for k in i + 2..j {
-                let ctrimmed = trim_left(&lines[k]);
+            for content in &lines[i + 2..j] {
+                let ctrimmed = trim_left(content);
                 // `StartsWithConjunction`
                 let upper_content = upper(ctrimmed);
                 if upper_content.starts_with("AND ") || upper_content.starts_with("OR ") {
                     out.push(format!("{}{ctrimmed}", spaces(clause_ind + 2)));
                 } else {
-                    out.push(lines[k].clone());
+                    out.push(content.clone());
                 }
             }
             i = j;

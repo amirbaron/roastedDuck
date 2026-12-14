@@ -33,7 +33,7 @@ fn set_copy_options(info: &mut CopyInfo, options: Vec<GenericCopyOption>) -> Res
     let mut copy_options: CiHashMap<Vec<Value>> = CiHashMap::new();
     for mut option in options {
         if option.name.eq_ignore_ascii_case("PARTITIONED_BY") {
-            option.name = "partition_by".to_owned();
+            "partition_by".clone_into(&mut option.name);
         }
         if option_names.contains_key(&option.name) {
             return Err(Error::parser(format!(
@@ -273,7 +273,7 @@ impl PegTransformer {
         } else {
             identifier
         };
-        Ok(ParsedExpression::constant(Value::varchar(file_name.to_owned())))
+        Ok(ParsedExpression::constant(Value::varchar(file_name)))
     }
 
     /// `TransformIdentifierColId`: `Identifier CopyFileNameSuffix+`, the parts joined by

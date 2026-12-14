@@ -429,7 +429,8 @@ impl StaticExtension {
             Self::Aws => {
                 system.register_table_functions(crate::aws::legacy_function())?;
             }
-            Self::Httpfs | Self::Azure => {}
+            // legacy_parser: the parser override and its option are registered by the database
+            Self::Httpfs | Self::Azure | Self::LegacyParser => {}
             Self::Avro => crate::avro::register(system)?,
             Self::Fts => {
                 system.register_scalar_functions(crate::fts::stem_function())?;
@@ -477,8 +478,6 @@ impl StaticExtension {
                     system.register_scalar_functions(set)?;
                 }
             }
-            // The parser override and its option are registered by the database.
-            Self::LegacyParser => {}
             Self::Icu => {
                 use roastedduck_icu::IcuExtension;
                 for set in IcuExtension::scalar_functions() {

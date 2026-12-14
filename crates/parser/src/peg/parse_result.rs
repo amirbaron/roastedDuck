@@ -148,7 +148,9 @@ impl ParseResult {
             };
             match &result.kind {
                 ParseResultKind::List(children) | ParseResultKind::Repeat(children) => {
-                    children.iter().for_each(|child| enclose(child));
+                    for child in children {
+                        enclose(child);
+                    }
                 }
                 ParseResultKind::Optional(Some(child)) | ParseResultKind::Choice { result: child, .. } => {
                     enclose(child);

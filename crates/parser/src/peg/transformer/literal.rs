@@ -15,7 +15,7 @@ pub(crate) fn string_literal_expression(text: &str, string_type: SpecialStringCh
             LogicalType::VARCHAR,
         )),
         SpecialStringCharacter::HexadecimalString => {
-            if text.len() % 2 != 0 {
+            if !text.len().is_multiple_of(2) {
                 return Err(Error::parser(
                     "Hex string literal must have an even number of hex digits",
                 ));
