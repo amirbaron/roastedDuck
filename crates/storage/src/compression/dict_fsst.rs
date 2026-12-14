@@ -22,11 +22,11 @@ use super::bitpacking_primitives::{
 };
 use super::libfsst::{FSST_DECODER_SIZE, FsstDecoder, FsstEncoder};
 use super::primitive::{
-    align8, corrupt, load, set_invalid_where, unified_strings, update_string_stats, write_string_ranges,
+    align8, corrupt, load, set_invalid_where, take_string_stats, unified_strings, write_string_ranges,
 };
 use super::{Analyzer, CompressionInfo, CompressionType, Compressor, SegmentScan};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
-use crate::statistics::BaseStatistics;
+use crate::statistics::StringStatsWriter;
 use crate::table::ColumnSegment;
 
 /// The size of `dict_fsst_compression_header_t` (`DICTIONARY_HEADER_SIZE`).
@@ -301,7 +301,7 @@ impl Analyzer for DictFsstAnalyzer {
     fn into_compressor(self: Box<Self>) -> Result<Box<dyn Compressor>> {
         let map_capacity = self.total_count.min(self.info.block_size) / 2;
         let mut compressor = DictFsstCompressor {
-            stats: BaseStatistics::create_empty(self.ty.clone()),
+            stats: StringStatsWriter::new(&self.ty),
             ty: self.ty,
             info: self.info,
             contains_nulls: self.contains_nulls,
@@ -405,7 +405,7 @@ struct DictFsstCompressor {
     contains_nulls: bool,
     disable_fsst: bool,
     buffer: Vec<u8>,
-    stats: BaseStatistics,
+    stats: StringStatsWriter,
     /// Bytes of dictionary written (`dictionary_offset`).
     dictionary_offset: usize,
     string_lengths_space: usize,
@@ -436,7 +436,7 @@ impl DictFsstCompressor {
     /// `CreateEmptySegment`.
     fn create_empty_segment(&mut self) {
         self.buffer = vec![0; self.info.block_size];
-        self.stats = BaseStatistics::create_empty(self.ty.clone());
+        self.stats.clear();
         self.append_state = if self.disable_fsst {
             AppendState::NotEncoded
         } else {
@@ -715,7 +715,7 @@ impl DictFsstCompressor {
             self.dictionary_indices_width,
             &mut self.buffer[indices_dest..indices_dest + indices_size],
         );
-        let stats = std::mem::replace(&mut self.stats, BaseStatistics::create_empty(self.ty.clone()));
+        let stats = take_string_stats(&mut self.stats, &self.ty);
         FinishedSegment {
             data: self.buffer[..required].to_vec(),
             count: self.tuple_count as u64,
@@ -747,13 +747,14 @@ impl DictFsstCompressor {
     }
 
     /// `CompressInternal`: tries to add row `index` of `strings` (`encoded` holds the
-    /// rows' encodings in `FSST_ONLY` mode).
+    /// rows' encodings in `FSST_ONLY` mode). `None` if it does not fit, otherwise whether
+    /// the string is new to the dictionary (`DictFSSTCompressResult`).
     fn compress_internal(
         &mut self,
         strings: &[Option<&[u8]>],
         index: usize,
         encoded: &mut Option<(usize, Vec<Vec<u8>>)>,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         let state = self.append_state;
         let recalculate =
             state != AppendState::EncodedAllUnique && self.tuple_count.is_multiple_of(GROUP_SIZE);
@@ -770,7 +771,8 @@ impl DictFsstCompressor {
                     (None, Some(bytes)) => Addition::New(bytes),
                     (None, None) => Addition::Lookup(0),
                 };
-                Ok(self.add(state, &addition, recalculate))
+                let new_string = matches!(addition, Addition::New(_));
+                Ok(self.add(state, &addition, recalculate).then_some(new_string))
             }
             AppendState::Encoded => {
                 let addition = match (lookup, string) {
@@ -778,14 +780,15 @@ impl DictFsstCompressor {
                     (None, Some(bytes)) => Addition::New(bytes),
                     (None, None) => Addition::Lookup(0),
                 };
+                let new_string = matches!(addition, Addition::New(_));
                 if self.add(state, &addition, recalculate) {
-                    return Ok(true);
+                    return Ok(Some(new_string));
                 }
                 if self.encoding_buffer.is_empty() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 self.flush_encoding_buffer()?;
-                Ok(self.add(state, &addition, recalculate))
+                Ok(self.add(state, &addition, recalculate).then_some(new_string))
             }
             AppendState::EncodedAllUnique => {
                 if encoded.is_none() {
@@ -803,7 +806,7 @@ impl DictFsstCompressor {
                     .get(index - offset)
                     .cloned()
                     .ok_or_else(|| Error::internal("DICT_FSST encoded input out of range"))?;
-                Ok(self.add_to_dictionary(state, &value, recalculate))
+                Ok(self.add_to_dictionary(state, &value, recalculate).then_some(true))
             }
         }
     }
@@ -815,24 +818,27 @@ impl Compressor for DictFsstCompressor {
         let strings: Vec<Option<&[u8]>> = unified_strings(input, count).collect();
         let mut encoded = None;
         for index in 0..count {
-            let mut fits = self.compress_internal(&strings, index, &mut encoded)?;
-            if !fits && self.append_state == AppendState::Regular {
+            let mut new_string = self.compress_internal(&strings, index, &mut encoded)?;
+            if new_string.is_none() && self.append_state == AppendState::Regular {
                 self.append_state = self.try_encode();
-                fits = self.compress_internal(&strings, index, &mut encoded)?;
+                new_string = self.compress_internal(&strings, index, &mut encoded)?;
             }
-            if !fits {
+            if new_string.is_none() {
                 self.flush(sink, false)?;
                 encoded = None;
-                if !self.compress_internal(&strings, index, &mut encoded)? {
+                new_string = self.compress_internal(&strings, index, &mut encoded)?;
+                if new_string.is_none() {
                     return Err(Error::new(
                         ErrorKind::Fatal,
                         "Compressing directly after Flush doesn't fit - expected to throw earlier!",
                     ));
                 }
             }
+            // A string found in the dictionary only adds to the total length again.
             match strings[index] {
-                Some(bytes) => update_string_stats(&mut self.stats, bytes)?,
-                None => self.stats.set_has_null_fast(),
+                Some(bytes) if new_string == Some(false) => self.stats.update_repeated(bytes)?,
+                Some(bytes) => self.stats.update(bytes)?,
+                None => self.stats.set_has_null(),
             }
             self.tuple_count += 1;
         }

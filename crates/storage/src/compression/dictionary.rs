@@ -17,11 +17,11 @@ use super::bitpacking_primitives::{
     GROUP_SIZE, minimum_bit_width_unsigned, pack_buffer_u64, required_size, round_up_to_group,
     unpack_buffer_u32,
 };
-use super::primitive::{corrupt, load, unified_strings, update_string_stats};
+use super::primitive::{corrupt, load, take_string_stats, unified_strings};
 use super::uncompressed::string_block_limit;
 use super::{Analyzer, CompressionInfo, CompressionType, Compressor, SegmentScan};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
-use crate::statistics::BaseStatistics;
+use crate::statistics::StringStatsWriter;
 use crate::table::ColumnSegment;
 use crate::table::column_segment::PersistentData;
 use crate::table_filter::TableFilter;
@@ -458,7 +458,7 @@ impl Analyzer for DictionaryAnalyzer {
 
     fn into_compressor(self: Box<Self>) -> Result<Box<dyn Compressor>> {
         let mut compressor = DictionaryCompressor {
-            stats: BaseStatistics::create_empty(self.ty.clone()),
+            stats: StringStatsWriter::new(&self.ty),
             ty: self.ty,
             info: self.info,
             buffer: Vec::new(),
@@ -485,7 +485,7 @@ struct DictionaryCompressor {
     info: CompressionInfo,
     buffer: Vec<u8>,
     count: u64,
-    stats: BaseStatistics,
+    stats: StringStatsWriter,
     dict_size: usize,
     /// String -> its index in the index buffer minus one.
     map: HashMap<Vec<u8>, u32>,
@@ -503,7 +503,7 @@ impl DictionaryCompressor {
     fn create_empty_segment(&mut self) {
         self.buffer = vec![0; self.info.block_size];
         self.count = 0;
-        self.stats = BaseStatistics::create_empty(self.ty.clone());
+        self.stats.clear();
         self.dict_size = 0;
         self.map.clear();
         self.index_buffer.clear();
@@ -545,7 +545,7 @@ impl DictionaryCompressor {
         };
         self.buffer[..4].copy_from_slice(&(self.dict_size as u32).to_le_bytes());
         self.buffer[4..8].copy_from_slice(&(dict_end as u32).to_le_bytes());
-        let stats = std::mem::replace(&mut self.stats, BaseStatistics::create_empty(self.ty.clone()));
+        let stats = take_string_stats(&mut self.stats, &self.ty);
         FinishedSegment {
             data: self.buffer[..segment_size].to_vec(),
             count: self.count,
@@ -600,13 +600,13 @@ impl DictionaryState for DictionaryCompressor {
     }
 
     fn add_null(&mut self) {
-        self.stats.set_has_null_fast();
+        self.stats.set_has_null();
         self.selection_buffer.push(0);
         self.count += 1;
     }
 
     fn add_new_string(&mut self, string: &[u8]) -> Result<()> {
-        update_string_stats(&mut self.stats, string)?;
+        self.stats.update(string)?;
         self.dict_size += string.len();
         let position = self.info.block_size - self.dict_size;
         self.buffer[position..position + string.len()].copy_from_slice(string);
@@ -618,8 +618,9 @@ impl DictionaryState for DictionaryCompressor {
         Ok(())
     }
 
+    /// The string is in the dictionary already: only the total length counts it again.
     fn add_last_lookup(&mut self, string: &[u8]) -> Result<()> {
-        update_string_stats(&mut self.stats, string)?;
+        self.stats.update_repeated(string)?;
         self.selection_buffer.push(u64::from(self.latest_lookup));
         self.count += 1;
         Ok(())

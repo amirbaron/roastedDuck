@@ -15,7 +15,7 @@ use super::scan_state::{CollectionScanState, ParallelCollectionScanState, ScanFi
 use super::segment_tree::{SegmentNode, SegmentTree};
 use crate::checkpoint::pointers::PersistentCollectionData;
 use crate::data_table::TableIoManager;
-use crate::statistics::{BaseStatistics, DistinctStatistics};
+use crate::statistics::{BaseStatistics, DistinctStatistics, StatsMergeType};
 use crate::transaction::TransactionData;
 use crate::{MAX_ROW_ID, VECTOR_SIZE};
 
@@ -1118,10 +1118,12 @@ impl RowGroupCollection {
             apply(&node, &slice, &ids[start..position], records)?;
             let mut stats = self.stats();
             for &column in column_ids {
+                // The row group's statistics count values the table's already hold: the
+                // bounds widen, the totals become unknown until the next checkpoint.
                 if let (Some(target), Ok(column_stats)) =
                     (stats.columns.get_mut(column), node.node.column_statistics(column))
                 {
-                    target.merge(&column_stats);
+                    target.merge_with(&column_stats, StatsMergeType::ExpandBounds);
                 }
             }
         }

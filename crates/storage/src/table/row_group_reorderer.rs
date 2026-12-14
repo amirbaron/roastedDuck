@@ -148,14 +148,11 @@ pub fn retrieve_stat(
             }
         }
         OrderByColumnType::String => {
-            // Without non-NULL values the bounds mean nothing.
-            if !stats.can_have_no_null() {
-                return None;
-            }
+            // A row group of NULLs, or with unknown bounds, cannot be ordered.
             let string = stats.string()?;
             Some(Value::blob(match order_by {
-                OrderByStatistics::Min => string.min_bytes(),
-                OrderByStatistics::Max => string.max_bytes(),
+                OrderByStatistics::Min => string.min()?,
+                OrderByStatistics::Max => string.max()?,
             }))
         }
     }

@@ -1,6 +1,7 @@
 """Cross-engine storage checks between roastedDuck and C++ DuckDB 2.0.1.
 
-Usage: cross_engine_v2.py RUST_CLI CPP_CLI OUT [--entries-tool TOOL] [--cases expression,plain,gap,nested,sequence]
+Usage: cross_engine_v2.py RUST_CLI CPP_CLI OUT [--entries-tool TOOL]
+       [--cases expression,plain,gap,nested,sequence,statistics]
 
 For every storage version (the default, v2.0.0, v1.5.0, v1.0.0) both engines run the
 same script, a schema whose catalog stores expressions (views, macros, table macros,
@@ -25,7 +26,13 @@ replay must refuse them with the nested-schema error and leave the files as they
 instead of replaying them into top-level schemas. The sequence cases (`sequence_cases`)
 have C++ write sequences at v1.5.0, which does not store the value `currval` returns: each
 engine reads them, upgrades the file to v2.0.0 and C++ reads both upgrades; a cycled
-sequence whose last value cannot be derived must stay without one. Results go to
+sequence whose last value cannot be derived must stay without one. The statistics cases
+(`statistics_cases`) have both engines write string and INTERVAL columns at v2.0.0 (packed
+string statistics with 12-byte bounds and minimum and total lengths, INTERVAL min/max) and
+v1.5.0 (8-byte bounds, no INTERVAL statistics): C++ must read the same segment and column
+statistics from both files. Each engine then changes and checkpoints a copy of the C++ file,
+and C++ must read the same statistics from both, so that a roastedDuck checkpoint keeps what
+C++ wrote; both engines answer the same filtered queries over all files. Results go to
 OUT/report.json; OUT must not exist. File names have the same length for both engines, so that the query locations
 stored in the catalog (offsets in the script, which starts with the file's path) agree.
 """
@@ -225,6 +232,37 @@ SEQUENCE_QUERIES = [
     "SELECT currval('unused')",
     "SELECT nextval('cyc'), nextval('plain'), nextval('unused')",
 ]
+
+# String columns of every kind (short, 9 to 12 bytes, truncated, empty, non-ASCII,
+# dictionary-compressible with NULLs, BLOB) and INTERVAL columns, with a table of NULLs only.
+STATS_SCHEMA = (
+    "CREATE TABLE t AS SELECT i, (i || ' days')::INTERVAL iv, "
+    "CASE WHEN i % 10 = 0 THEN NULL ELSE to_months(i % 7) + to_microseconds(i) END iv2, "
+    "'prefix_' || i s, "
+    "CASE WHEN i % 3 = 0 THEN '' WHEN i % 3 = 1 THEN 'abcdefghijkl' || i ELSE 'ü' || i END u, "
+    "repeat('x', i % 20) || i r, ('blob' || i)::BLOB b, "
+    "CASE WHEN i % 5 = 0 THEN NULL ELSE 'cat' || (i % 4) END d FROM range(5000) t(i); "
+    "CREATE TABLE e (s VARCHAR, iv INTERVAL); INSERT INTO e VALUES (NULL, NULL);"
+)
+STATS_CHANGES = (
+    "UPDATE t SET s = s || 'abcdefghijkl', iv = iv + INTERVAL 1 MONTH WHERE i < 10; DELETE FROM t WHERE i > 4990; "
+    "INSERT INTO t SELECT i, to_days(-i), NULL, 'zz' || i, 'ü', '', NULL, 'cat9' FROM range(5000, 5100) t(i);"
+)
+STATS_INFO = [
+    "SELECT row_group_id, column_name, segment_id, segment_type, stats FROM pragma_storage_info('t') ORDER BY ALL",
+    "SELECT row_group_id, column_name, segment_id, segment_type, stats FROM pragma_storage_info('e') ORDER BY ALL",
+    # Table statistics; the distinct counts are estimates from samples.
+    "SELECT regexp_replace(stats(iv) || stats(iv2) || stats(s) || stats(u) || stats(r) || stats(b) || stats(d), "
+    "'''approx_unique'': [0-9]+, ', '', 'g') FROM t LIMIT 1",
+    "SELECT regexp_replace(stats(s) || stats(iv), '''approx_unique'': [0-9]+, ', '', 'g') FROM e LIMIT 1",
+]
+STATS_QUERIES = [
+    "SELECT min(s), max(s), min(u), max(u), min(r), max(r), min(iv), max(iv), min(iv2), max(iv2) FROM t",
+    "SELECT count(*) FROM t WHERE s = 'prefix_42' OR s > 'prefix_9' OR r < 'x1' OR u = 'abcdefghijkl1'",
+    "SELECT count(*) FROM t WHERE iv BETWEEN INTERVAL 10 DAYS AND INTERVAL 20 DAYS OR iv2 > INTERVAL 6 MONTHS",
+    "SELECT count(*), count(s), count(iv) FROM e WHERE s IS NULL AND iv IS NULL",
+]
+STATS_VERSIONS = ['v2.0.0', 'v1.5.0']
 
 # Same-length file name tags of the two engines.
 TAGS = {'rust': 'R', 'cpp': 'C'}
@@ -522,14 +560,51 @@ def sequence_cases(engines, out, env):
     return [case]
 
 
-def gap_read(engines, out, env, case, label, files):
-    """Each engine reads (a copy of) each file through GAP_QUERIES; the answers must agree."""
+def statistics_cases(engines, out, env):
+    """String and INTERVAL statistics written by both engines, and by each engine's
+    checkpoint of a changed C++ file: C++ must read the same statistics from the files of
+    both engines, and both engines must answer STATS_QUERIES alike."""
+    cases = []
+    for version in STATS_VERSIONS:
+        case = {'version': f'statistics-{version}', 'write': {}, 'read': {}}
+        files = {}
+        for writer, cli in engines.items():
+            path = out / f'stats-{version}-{TAGS[writer]}.db'
+            code, _, stderr = run(cli, attach(path, version) + STATS_SCHEMA + 'CHECKPOINT;', out, env)
+            case['write'][writer] = {'exit': code, 'stderr': stderr.strip()[:500]}
+            files[TAGS[writer]] = path
+        case['bytes'] = compare_bytes(files['R'], files['C'])
+        for writer, cli in engines.items():
+            changed = out / f'stats-{version}-C-changed-by-{TAGS[writer]}.db'
+            copy_database(files['C'], changed)
+            code, _, stderr = run(cli, attach(changed, None) + STATS_CHANGES + 'CHECKPOINT;', out, env)
+            case['write'][f'change:{writer}'] = {'exit': code, 'stderr': stderr.strip()[:500]}
+            files[f'C-changed-by-{TAGS[writer]}'] = changed
+        # C++ reads the statistics of each pair of files.
+        for label, (rust_file, cpp_file) in {'written': ('R', 'C'),
+                                             'changed': ('C-changed-by-R', 'C-changed-by-C')}.items():
+            infos = []
+            for name in (rust_file, cpp_file):
+                copy = out / f'stats-{version}-{name}-info.db'
+                copy_database(files[name], copy)
+                sql = f"ATTACH '{copy}' AS db (READ_ONLY); USE db;" + ';'.join(STATS_INFO) + ';'
+                code, stdout, stderr = run(engines['cpp'], sql, out, env)
+                infos.append((code, stdout, stderr.strip()))
+                (out / f'stats-{version}-{name}-info.out').write_text(stdout + stderr)
+            case['read'][f'{label}:statistics-agree'] = infos[0] == infos[1] and infos[0][0] == 0
+        read_queries(engines, out, env, case, f'stats-{version}', files, STATS_QUERIES)
+        cases.append(case)
+    return cases
+
+
+def read_queries(engines, out, env, case, label, files, queries):
+    """Each engine reads (a copy of) each file through `queries`; the answers must agree."""
     for name, path in files.items():
         answers = {}
         for reader, cli in engines.items():
             copy = out / f'{label}-{name}-for-{TAGS[reader]}.db'
             copy_database(path, copy)
-            sql = f"ATTACH '{copy}' AS db; USE db;" + ';'.join(GAP_QUERIES) + ';'
+            sql = f"ATTACH '{copy}' AS db; USE db;" + ';'.join(queries) + ';'
             code, stdout, stderr = run(cli, sql, out, env)
             answers[reader] = (code, stdout)
             case['read'][f'{label}:{reader}<-{name}'] = {'exit': code, 'stderr': stderr.strip()[:500]}
@@ -542,6 +617,11 @@ def gap_read(engines, out, env, case, label, files):
                 (out / f'{label}-{name}-read-by-{TAGS[reader]}.out').write_text(stdout)
 
 
+def gap_read(engines, out, env, case, label, files):
+    """Each engine reads (a copy of) each file through GAP_QUERIES; the answers must agree."""
+    read_queries(engines, out, env, case, label, files, GAP_QUERIES)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('rust', type=Path)
@@ -549,7 +629,8 @@ def main():
     parser.add_argument('out', type=Path)
     parser.add_argument('--entries-tool', type=Path, default=None)
     parser.add_argument('--cases', default=None,
-                        help='comma-separated subset of expression,plain,gap,nested,sequence (default: all)')
+                        help='comma-separated subset of expression,plain,gap,nested,sequence,statistics '
+                             '(default: all)')
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -557,7 +638,8 @@ def main():
     env.update(TZ='UTC', DUCKDB_AGENT_MODE='0')
     engines = {'rust': args.rust.resolve(), 'cpp': args.cpp.resolve()}
     tool = args.entries_tool.resolve() if args.entries_tool else None
-    selected = args.cases.split(',') if args.cases else ['expression', 'plain', 'gap', 'nested', 'sequence']
+    selected = (args.cases.split(',') if args.cases
+                else ['expression', 'plain', 'gap', 'nested', 'sequence', 'statistics'])
     cases = []
     if 'expression' in selected:
         cases += expression_cases(engines, out, env, tool)
@@ -569,6 +651,8 @@ def main():
         cases += nested_cases(engines, out, env)
     if 'sequence' in selected:
         cases += sequence_cases(engines, out, env)
+    if 'statistics' in selected:
+        cases += statistics_cases(engines, out, env)
     report = {'cases': cases}
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     for case in report['cases']:

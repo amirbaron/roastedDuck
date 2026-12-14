@@ -8,9 +8,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, ErrorKind, Result};
-use roastedduck_types::{PhysicalType, StringT, ValidityMask, Vector};
+use roastedduck_types::{LogicalType, PhysicalType, StringT, ValidityMask, Vector};
 
-use crate::statistics::BaseStatistics;
+use crate::statistics::{BaseStatistics, StringStatsWriter};
 
 /// A value with a little-endian on-disk representation of `SIZE` bytes (the `T` of
 /// DuckDB's templated codecs).
@@ -240,9 +240,11 @@ pub(crate) fn unified_strings(input: &Vector, count: usize) -> impl Iterator<Ite
     (0..count).map(move |row| validity.is_valid(sel.slot(row)).then(|| input.string_bytes(row)))
 }
 
-/// `UncompressedStringStorage::UpdateStringStats`.
-pub(crate) fn update_string_stats(stats: &mut BaseStatistics, bytes: &[u8]) -> Result<()> {
-    stats.set_has_no_null_fast();
-    let check_unicode = stats.logical_type().id() == roastedduck_types::LogicalTypeId::Varchar;
-    stats.update_string(bytes, check_unicode)
+/// The statistics of a finished segment of type `ty`: what `writer` saw, merged into empty
+/// statistics; the writer starts over for the next segment (`FlushCurrentSegment`).
+pub(crate) fn take_string_stats(writer: &mut StringStatsWriter, ty: &LogicalType) -> BaseStatistics {
+    let mut stats = BaseStatistics::create_empty(ty.clone());
+    writer.merge_into(&mut stats);
+    writer.clear();
+    stats
 }

@@ -17,11 +17,11 @@ use super::bitpacking_primitives::{
     unpack_buffer_u32,
 };
 use super::libfsst::{FSST_DECODER_SIZE, FsstDecoder, FsstEncoder};
-use super::primitive::{corrupt, load, unified_strings, update_string_stats};
+use super::primitive::{corrupt, load, take_string_stats, unified_strings};
 use super::uncompressed::string_block_limit;
 use super::{Analyzer, CompressionInfo, CompressionType, Compressor, SegmentScan};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
-use crate::statistics::BaseStatistics;
+use crate::statistics::StringStatsWriter;
 use crate::table::ColumnSegment;
 use crate::table::column_segment::PersistentData;
 use crate::table_filter::TableFilter;
@@ -351,7 +351,7 @@ impl Analyzer for FsstAnalyzer {
             .ok_or_else(|| Error::internal("No encoder found during FSST compression"))?;
         let symbol_table = encoder.export();
         let mut compressor = FsstCompressor {
-            stats: BaseStatistics::create_empty(self.ty.clone()),
+            stats: StringStatsWriter::new(&self.ty),
             ty: self.ty,
             info: self.info,
             encoder,
@@ -379,7 +379,7 @@ struct FsstCompressor {
     symbol_table: Vec<u8>,
     buffer: Vec<u8>,
     count: u64,
-    stats: BaseStatistics,
+    stats: StringStatsWriter,
     dict_size: usize,
     index_buffer: Vec<u64>,
     max_compressed_length: usize,
@@ -392,7 +392,7 @@ impl FsstCompressor {
     fn create_empty_segment(&mut self) {
         self.buffer = vec![0; self.info.block_size];
         self.count = 0;
-        self.stats = BaseStatistics::create_empty(self.ty.clone());
+        self.stats.clear();
         self.dict_size = 0;
         self.index_buffer.clear();
         self.current_width = 0;
@@ -440,7 +440,7 @@ impl FsstCompressor {
     /// `UpdateState`.
     fn add_string(&mut self, sink: &mut SegmentSink<'_>, string: &[u8], compressed: &[u8]) -> Result<()> {
         self.reserve(sink, compressed.len())?;
-        update_string_stats(&mut self.stats, string)?;
+        self.stats.update(string)?;
         self.dict_size += compressed.len();
         let position = self.info.block_size - self.dict_size;
         self.buffer[position..position + compressed.len()].copy_from_slice(compressed);
@@ -457,9 +457,9 @@ impl FsstCompressor {
         self.index_buffer.push(0);
         self.count += 1;
         if null {
-            self.stats.set_has_null_fast();
+            self.stats.set_has_null();
         } else {
-            update_string_stats(&mut self.stats, b"")?;
+            self.stats.update(b"")?;
         }
         Ok(())
     }
@@ -495,7 +495,7 @@ impl FsstCompressor {
         };
         self.buffer[..4].copy_from_slice(&(dict_size as u32).to_le_bytes());
         self.buffer[4..8].copy_from_slice(&(dict_end as u32).to_le_bytes());
-        let stats = std::mem::replace(&mut self.stats, BaseStatistics::create_empty(self.ty.clone()));
+        let stats = take_string_stats(&mut self.stats, &self.ty);
         sink.flush(FinishedSegment {
             data: self.buffer[..segment_size].to_vec(),
             count: self.count,

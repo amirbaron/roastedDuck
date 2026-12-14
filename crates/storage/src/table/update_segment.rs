@@ -12,12 +12,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Rw
 
 use roastedduck_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_types::{
-    DataChunk, Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, SelectionVector, StringHeap,
-    StringT, ValidityMask, Vector,
+    DataChunk, Interval, LogicalType, NativeType, PhysicalType, SelectionVector, StringHeap, StringT,
+    ValidityMask, Vector,
 };
 
 use crate::VECTOR_SIZE;
-use crate::statistics::BaseStatistics;
+use crate::statistics::{BaseStatistics, StringStatsWriter};
 use crate::transaction::TransactionData;
 
 /// The version of a transaction's update node: the transaction id until it commits, then
@@ -83,10 +83,18 @@ trait UpdateType: NativeType {
     fn own(self, _source: &Vector, _heap: &mut StringHeap) -> Self {
         self
     }
-    /// Accounts for a new value in the update statistics.
-    fn update_stats(_stats: &mut BaseStatistics, _value: Self, _source: &Vector) -> Result<()> {
-        Ok(())
+    /// The writer that collects one update's statistics before they are merged in, for
+    /// types that use one (`StatsWriter<string_t>`).
+    fn stats_writer(_stats: &BaseStatistics) -> Option<StringStatsWriter> {
+        None
     }
+    /// Accounts for a new value in the update statistics, or in `writer`.
+    fn update_stats(
+        stats: &mut BaseStatistics,
+        writer: Option<&mut StringStatsWriter>,
+        value: Self,
+        source: &Vector,
+    ) -> Result<()>;
 }
 
 macro_rules! numeric_update_type {
@@ -105,7 +113,12 @@ macro_rules! numeric_update_type {
             fn same(self, other: Self, _: &Vector, _: &Vector) -> bool {
                 self == other
             }
-            fn update_stats(stats: &mut BaseStatistics, value: Self, _: &Vector) -> Result<()> {
+            fn update_stats(
+                stats: &mut BaseStatistics,
+                _: Option<&mut StringStatsWriter>,
+                value: Self,
+                _: &Vector,
+            ) -> Result<()> {
                 if let Some(numeric) = stats.numeric_mut() {
                     numeric.update([value]);
                 }
@@ -133,6 +146,17 @@ impl UpdateType for Interval {
     fn same(self, other: Self, _: &Vector, _: &Vector) -> bool {
         self == other
     }
+    fn update_stats(
+        stats: &mut BaseStatistics,
+        _: Option<&mut StringStatsWriter>,
+        value: Self,
+        _: &Vector,
+    ) -> Result<()> {
+        if let Some(numeric) = stats.numeric_mut() {
+            numeric.update([value]);
+        }
+        Ok(())
+    }
 }
 
 impl UpdateType for StringT {
@@ -155,12 +179,19 @@ impl UpdateType for StringT {
             heap.add(source.string_value(&self))
         }
     }
-    fn update_stats(stats: &mut BaseStatistics, value: Self, source: &Vector) -> Result<()> {
-        let check_unicode = stats.logical_type().id() == LogicalTypeId::Varchar;
-        if let Some(string) = stats.string_mut() {
-            string.update(source.string_value(&value), check_unicode)?;
+    fn stats_writer(stats: &BaseStatistics) -> Option<StringStatsWriter> {
+        Some(StringStatsWriter::new(stats.logical_type()))
+    }
+    fn update_stats(
+        _: &mut BaseStatistics,
+        writer: Option<&mut StringStatsWriter>,
+        value: Self,
+        source: &Vector,
+    ) -> Result<()> {
+        match writer {
+            Some(writer) => writer.update(source.string_value(&value)),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -560,14 +591,18 @@ impl UpdateSegment {
         let mut rows: Vec<u32> = Vec::with_capacity(ids.len());
         {
             let mut stats = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut writer = T::stats_writer(&stats);
             for row in 0..ids.len() {
                 if let Some(value) = source.get(row) {
                     stats.set_has_no_null_fast();
-                    T::update_stats(&mut stats, value, update)?;
+                    T::update_stats(&mut stats, writer.as_mut(), value, update)?;
                     rows.push(row as u32);
                 } else {
                     stats.set_has_null_fast();
                 }
+            }
+            if let Some(writer) = writer {
+                writer.merge_into(&mut stats);
             }
         }
         if rows.is_empty() {

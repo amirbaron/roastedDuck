@@ -535,3 +535,44 @@ fn sequence_last_values_survive_reopening() {
     let (_database, mut con) = open(&path);
     assert_eq!(currval(&mut con, "seq_cyc").unwrap(), "2");
 }
+
+/// String statistics keep exact or truncated 12-byte bounds and INTERVAL columns have
+/// statistics (v2.0.0), or 8-byte bounds and none (v1.5.0): either way, filters pruned by
+/// them and min/max answered from them give the values' answers after reopening.
+#[test]
+fn string_and_interval_statistics_survive_reopening() {
+    let path = temp_path("string_interval_stats");
+    let files: Vec<String> = ["v200", "v150"].iter().map(|tag| format!("{path}.{tag}.db")).collect();
+    for file in &files {
+        let _ = std::fs::remove_file(file);
+    }
+    let (_database, mut con) = open(&path);
+    let queries = [
+        "SELECT min(s), max(s), min(r), max(r), min(iv), max(iv) FROM db.t",
+        "SELECT count(*) FROM db.t WHERE s = 'prefix_42' OR s > 'prefix_9' OR r < 'x1'",
+        // The maximum of r is a truncated bound equal to the constant: nothing is pruned.
+        "SELECT count(*) FROM db.t WHERE r > 'xxxxxxxxxxxx' OR r = 'xxxxxxxxxxxx'",
+        "SELECT count(*) FROM db.t WHERE iv BETWEEN INTERVAL 10 DAYS AND INTERVAL 20 DAYS OR iv > INTERVAL 4990 DAYS",
+    ];
+    let expected = vec![
+        vec![vec!["prefix_0", "prefix_999", "0", "xxxxxxxxxxxxxxxxxxx999", "00:00:00", "4999 days"]],
+        vec![vec!["356"]],
+        vec![vec!["2000"]],
+        vec![vec!["20"]],
+    ];
+    for (file, version) in files.iter().zip(["v2.0.0", "v1.5.0"]) {
+        con.query(format!("ATTACH '{file}' AS db (STORAGE_VERSION '{version}')")).unwrap();
+        con.query(
+            "CREATE TABLE db.t AS SELECT (i || ' days')::INTERVAL iv, 'prefix_' || i s, repeat('x', i % 20) || i r \
+             FROM range(5000) t(i)",
+        )
+        .unwrap();
+        con.query("CHECKPOINT db").unwrap();
+        con.query("DETACH db").unwrap();
+        con.query(format!("ATTACH '{file}' AS db")).unwrap();
+        for (query, expected) in queries.iter().zip(&expected) {
+            assert_eq!(&rows(&mut con, query), expected, "{version}: {query}");
+        }
+        con.query("DETACH db").unwrap();
+    }
+}

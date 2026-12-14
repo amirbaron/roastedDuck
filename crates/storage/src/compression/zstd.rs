@@ -14,10 +14,10 @@ use roastedduck_buffer::{BlockId, INVALID_BLOCK};
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{LogicalType, Vector};
 
-use super::primitive::{corrupt, load, unified_strings, update_string_stats, write_string_ranges};
+use super::primitive::{corrupt, load, take_string_stats, unified_strings, write_string_ranges};
 use super::{Analyzer, CompressionInfo, CompressionType, Compressor, SegmentScan};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
-use crate::statistics::BaseStatistics;
+use crate::statistics::StringStatsWriter;
 use crate::table::ColumnSegment;
 use crate::table::column_segment::{PersistentData, SegmentBuffer};
 
@@ -293,7 +293,7 @@ impl Analyzer for ZstdAnalyzer {
 
     fn into_compressor(self: Box<Self>) -> Result<Box<dyn Compressor>> {
         Ok(Box::new(ZstdCompressor {
-            stats: BaseStatistics::create_empty(self.ty.clone()),
+            stats: StringStatsWriter::new(&self.ty),
             ty: self.ty,
             info: self.info,
             total_count: self.count,
@@ -349,7 +349,7 @@ struct ZstdCompressor {
     segment: Option<ZstdSegment>,
     /// The current extra page (`None`: writing on the segment's page).
     page: Option<ExtraPage>,
-    stats: BaseStatistics,
+    stats: StringStatsWriter,
     /// The bytes and lengths of the strings of the current vector, and which rows are NULL.
     rows: Vec<u8>,
     lengths: Vec<u32>,
@@ -430,7 +430,7 @@ impl ZstdCompressor {
         }
         // `AddNull` marks the segment before `InitializeVector` may start a new one.
         if self.has_null.first() == Some(&true) {
-            self.stats.set_has_null_fast();
+            self.stats.set_has_null();
         }
         // `InitializeVector`.
         {
@@ -469,10 +469,10 @@ impl ZstdCompressor {
             if *null {
                 // The first row's NULL was recorded before the vector started.
                 if row > 0 {
-                    self.stats.set_has_null_fast();
+                    self.stats.set_has_null();
                 }
             } else {
-                update_string_stats(&mut self.stats, &rows[position..end])?;
+                self.stats.update(&rows[position..end])?;
             }
             position = end;
         }
@@ -563,7 +563,7 @@ impl ZstdCompressor {
         {
             sink.writer.write_block(page.block_id, page.buffer)?;
         }
-        let stats = std::mem::replace(&mut self.stats, BaseStatistics::create_empty(self.ty.clone()));
+        let stats = take_string_stats(&mut self.stats, &self.ty);
         sink.flush(FinishedSegment {
             data: segment.buffer[..segment.offset].to_vec(),
             count: segment.count,

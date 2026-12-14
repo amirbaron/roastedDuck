@@ -620,6 +620,7 @@ fn select_constant(vector: &Vector, op: CompareOp, constant: &Value, sel: &mut V
         NumericValue::U128(c) => select_native(vector, op, c, sel),
         NumericValue::F32(c) => select_native(vector, op, c, sel),
         NumericValue::F64(c) => select_native(vector, op, c, sel),
+        NumericValue::Interval(c) => select_native(vector, op, c, sel),
     }
     Ok(())
 }

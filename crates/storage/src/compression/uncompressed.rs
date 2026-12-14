@@ -13,13 +13,13 @@ use std::sync::Arc;
 
 use roastedduck_buffer::{MAXIMUM_BLOCK, MemoryTag};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
-use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Sel, StringT, ValidityMask, Vector};
+use roastedduck_types::{Interval, LogicalType, PhysicalType, Sel, StringT, ValidityMask, Vector};
 
 use super::{Analyzer, CompressionInfo, CompressionType, Compressor};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
 use crate::checkpoint::table_writer::segment_bytes;
 use crate::data_table::TableIoManager;
-use crate::statistics::BaseStatistics;
+use crate::statistics::{BaseStatistics, StringStatsWriter};
 use crate::table::column_segment::{ColumnSegment, Layout, OverflowBlock, SegmentAppendState, SegmentBuffer};
 
 /// Size of the string dictionary header (`DICTIONARY_HEADER_SIZE`).
@@ -192,6 +192,7 @@ fn update_numeric_stats(stats: &mut BaseStatistics, vector: &Vector, offset: usi
         PhysicalType::UInt128 => update!(u128),
         PhysicalType::Float => update!(f32),
         PhysicalType::Double => update!(f64),
+        PhysicalType::Interval => update!(Interval),
         _ => {}
     }
 }
@@ -256,7 +257,8 @@ fn append_strings(
     let base = segment.count() as usize;
     let segment_size = segment.segment_size();
     let block_limit = string_block_limit(segment.block_size());
-    let check_unicode = stats.logical_type().id() == LogicalTypeId::Varchar;
+    // The appended strings' statistics are merged in once, after the loop.
+    let mut writer = StringStatsWriter::new(stats.logical_type());
     // SAFETY: the header and the offsets of published rows are only written by this
     // appender; the dictionary end does not change while appending.
     let (mut dictionary_size, dictionary_end) =
@@ -279,7 +281,7 @@ fn append_strings(
         }
         remaining -= 4;
         let Some(value) = data.get(offset + index) else {
-            stats.set_has_null_fast();
+            writer.set_has_null();
             offsets.push(previous);
             appended += 1;
             continue;
@@ -290,8 +292,7 @@ fn append_strings(
         if required > remaining {
             break;
         }
-        stats.set_has_no_null_fast();
-        stats.update_string(bytes, check_unicode)?;
+        writer.update(bytes)?;
         dictionary_size += required;
         let position = dictionary_end - dictionary_size;
         if big {
@@ -310,6 +311,7 @@ fn append_strings(
         offsets.push(previous);
         appended += 1;
     }
+    writer.merge_into(stats);
     let offset_bytes: Vec<u8> = offsets.iter().flat_map(|value| value.to_le_bytes()).collect();
     // SAFETY: offsets of unpublished rows and the dictionary size are only read by this
     // appender.

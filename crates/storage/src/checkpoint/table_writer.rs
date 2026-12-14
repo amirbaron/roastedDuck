@@ -28,7 +28,7 @@ use crate::compression::{CompressionConfig, CompressionInfo, CompressionType};
 use crate::data_table::{DataTable, IndexRemap, TableIoManager, VacuumIndexStrategy};
 use crate::metadata::{MetaBlockPointer, MetadataManager, MetadataReader, MetadataWriter};
 use crate::single_file_block_manager::SingleFileBlockManager;
-use crate::statistics::{BaseStatistics, serialize_table_statistics};
+use crate::statistics::{BaseStatistics, StatsMergeType, serialize_table_statistics};
 use crate::table::column_data::ColumnData;
 use crate::table::column_segment::{ColumnSegment, Layout};
 use crate::table::{
@@ -1860,10 +1860,11 @@ fn finalize_table(
         });
         row_group_pointers.push(pointer);
     }
-    // The statistics of columns that were not built are the previous ones.
+    // The statistics of columns that were not built are the previous ones, which count
+    // the kept row groups again: totals become unknown rather than double counted.
     for index in incomplete {
         if let (Some(stats), Some(previous)) = (table_stats.get_mut(index), previous.columns.get(index)) {
-            stats.merge(previous);
+            stats.merge_with(previous, StatsMergeType::ExpandBounds);
         }
     }
     blocks.flush()?;
