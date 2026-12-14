@@ -115,7 +115,11 @@ pub fn walk_expression<V: VisitorMut + ?Sized>(visitor: &mut V, expression: &mut
             }
             visit_all(visitor, &mut window.partitions);
             visit_orders(visitor, &mut window.orders);
-            for bound in [&mut window.start_expr, &mut window.end_expr, &mut window.filter_expr] {
+            for bound in [
+                &mut window.start_expr,
+                &mut window.end_expr,
+                &mut window.filter_expr,
+            ] {
                 visit_optional(visitor, bound);
             }
             visit_orders(visitor, &mut window.arg_orders);

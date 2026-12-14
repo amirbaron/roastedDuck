@@ -537,8 +537,11 @@ pub fn bind_table_function(
                 .iter()
                 .any(|argument| argument.id() == LogicalTypeId::Table)
     });
-    let mut argument_children: Vec<ParsedExpression> =
-        function.arguments.iter().map(|argument| (*argument.expression).clone()).collect();
+    let mut argument_children: Vec<ParsedExpression> = function
+        .arguments
+        .iter()
+        .map(|argument| (*argument.expression).clone())
+        .collect();
     let BoundParameters {
         arguments,
         mut parameters,

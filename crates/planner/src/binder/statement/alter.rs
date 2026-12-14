@@ -303,7 +303,10 @@ fn bind_alter_table(
             table_schema,
             table,
             table_name,
-            single_column(&change.column_path, "Changing the type of a nested field is not yet supported")?,
+            single_column(
+                &change.column_path,
+                "Changing the type of a nested field is not yet supported",
+            )?,
             &change.target_type,
             change.expression.as_deref(),
         ),

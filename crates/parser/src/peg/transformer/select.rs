@@ -255,7 +255,11 @@ fn add_group_by_expression(
         let ParsedExpressionKind::Function(function) = expression.kind else {
             return;
         };
-        for child in function.arguments.into_iter().map(|argument| *argument.expression) {
+        for child in function
+            .arguments
+            .into_iter()
+            .map(|argument| *argument.expression)
+        {
             add_group_by_expression(child, map, result, result_set);
         }
         return;
@@ -990,9 +994,12 @@ impl PegTransformer {
             ParsedExpressionKind::Function(function)
                 if function.function_name().clone() == "row" && has_tuple_entries =>
             {
-                result
-                    .pivot_expressions
-                    .extend(function.arguments.into_iter().map(|argument| *argument.expression));
+                result.pivot_expressions.extend(
+                    function
+                        .arguments
+                        .into_iter()
+                        .map(|argument| *argument.expression),
+                );
             }
             kind => result.pivot_expressions.push(ParsedExpression {
                 kind,

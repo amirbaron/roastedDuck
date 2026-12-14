@@ -24,6 +24,9 @@ fn raw_select_names_and_errors_match_cpp() {
 }
 #[test]
 fn native_statement_codecs_source_and_copy_keys_match_cpp() {
-    let failures = failures(include_str!("fixtures/raw_statements_1.5.6.tsv"), statements::compare);
+    let failures = failures(
+        include_str!("fixtures/raw_statements_1.5.6.tsv"),
+        statements::compare,
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

@@ -249,7 +249,11 @@ pub fn for_each_child(
             for order in &mut window.orders {
                 callback(&mut order.expression)?;
             }
-            for bound in [&mut window.start_expr, &mut window.end_expr, &mut window.filter_expr]
+            for bound in [
+                &mut window.start_expr,
+                &mut window.end_expr,
+                &mut window.filter_expr,
+            ]
             .into_iter()
             .flatten()
             {
@@ -595,7 +599,9 @@ pub fn bind_and_qualify_function<Q: ColumnQualifier + ?Sized>(
             }
             return Err(error.error);
         }
-        function.arguments.insert(0, roastedduck_ast::FunctionArgument::new(column));
+        function
+            .arguments
+            .insert(0, roastedduck_ast::FunctionArgument::new(column));
         function.qualified_name = roastedduck_ast::QualifiedName::new(function_name.clone());
         return lookup(b"", b"", CatalogType::ScalarFunction);
     }

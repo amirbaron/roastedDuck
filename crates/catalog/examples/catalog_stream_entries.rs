@@ -20,10 +20,16 @@ use roastedduck_storage::checkpoint::pointers::{
 };
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter()
-            .flat_map(|&byte| [b"0123456789abcdef"[usize::from(byte >> 4)], b"0123456789abcdef"[usize::from(byte & 15)]])
-            .map(char::from)
-            .collect()
+    bytes
+        .iter()
+        .flat_map(|&byte| {
+            [
+                b"0123456789abcdef"[usize::from(byte >> 4)],
+                b"0123456789abcdef"[usize::from(byte & 15)],
+            ]
+        })
+        .map(char::from)
+        .collect()
 }
 
 fn quoted(text: &str) -> String {
@@ -68,7 +74,8 @@ fn run() -> Result<()> {
     };
     let stream = std::fs::read(path).map_err(|error| Error::invalid_input(error.to_string()))?;
     let compatibility = StorageCompatibility::from_version_name(version)?;
-    let mut deserializer = BinaryDeserializer::new(&stream).with_storage_version(compatibility.storage_version);
+    let mut deserializer =
+        BinaryDeserializer::new(&stream).with_storage_version(compatibility.storage_version);
     deserializer.begin()?;
     let d: &mut dyn Deserializer = &mut deserializer;
     d.on_property_begin(100, "catalog_entries")?;
@@ -96,8 +103,12 @@ fn run() -> Result<()> {
             CatalogType::TableEntry => {
                 d.read_object_property(101, "table_pointer", deserialize_meta_block_pointer)?;
                 let _: u64 = d.read_property(102, "total_rows")?;
-                skip_list(d, 103, "index_pointers", |d| BlockPointer::deserialize_fields(d).map(drop))?;
-                skip_list(d, 104, "index_storage_infos", |d| deserialize_index_storage_info(d).map(drop))?;
+                skip_list(d, 103, "index_pointers", |d| {
+                    BlockPointer::deserialize_fields(d).map(drop)
+                })?;
+                skip_list(d, 104, "index_storage_infos", |d| {
+                    deserialize_index_storage_info(d).map(drop)
+                })?;
                 let _: Option<u64> = d.read_optional(105, "next_row_id")?;
             }
             CatalogType::IndexEntry => {

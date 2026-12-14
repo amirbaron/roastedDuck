@@ -172,10 +172,9 @@ fn generate() -> Result<Vec<(PathBuf, String)>> {
                         };
                         emitted.map_err(|e| format!("{}: {e}", class.spec.class))?;
                     }
-                    let source = spec.strip_prefix("../specs-1.5.6/").map_or_else(
-                        || format!("`{spec}`"),
-                        |legacy| format!("1.5.6 `{legacy}`"),
-                    );
+                    let source = spec
+                        .strip_prefix("../specs-1.5.6/")
+                        .map_or_else(|| format!("`{spec}`"), |legacy| format!("1.5.6 `{legacy}`"));
                     emitter.finish(&source)
                 }
             };

@@ -21,7 +21,9 @@ fn set_table_name(showref: &mut ShowRef, name: impl Into<ByteString>) {
 
 /// `make_uniq<BaseTableRef>()` with a table name.
 fn base_table_ref(table_name: String) -> TableRef {
-    build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef::new("", "", table_name))))
+    build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef::new(
+        "", "", table_name,
+    ))))
 }
 
 /// `SELECT * FROM from_table`.
@@ -77,7 +79,10 @@ fn try_set_special_show_form(showref: &mut ShowRef, relation: &TableRef) -> bool
         return false;
     }
     let name = base_table.table_name().clone().to_ascii_lowercase();
-    if !matches!(name.as_bytes(), b"databases" | b"tables" | b"schemas" | b"variables") {
+    if !matches!(
+        name.as_bytes(),
+        b"databases" | b"tables" | b"schemas" | b"variables"
+    ) {
         return false;
     }
     set_table_name(showref, byte_format!("\"{name}\""));

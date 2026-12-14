@@ -388,7 +388,10 @@ pub fn function_call(name: &str, children: Vec<ParsedExpression>) -> ParsedExpre
         ExpressionType::Function,
         ParsedExpressionKind::Function(Box::new(FunctionExpression::new(
             roastedduck_ast::QualifiedName::new(name),
-            children.into_iter().map(roastedduck_ast::FunctionArgument::from_child).collect(),
+            children
+                .into_iter()
+                .map(roastedduck_ast::FunctionArgument::from_child)
+                .collect(),
         ))),
     )
 }

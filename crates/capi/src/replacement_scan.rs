@@ -5,8 +5,8 @@ use std::ffi::{c_char, c_void};
 use std::sync::Arc;
 
 use roastedduck_ast::{
-    ExpressionType, FunctionExpression, OrdinalityType, ParsedExpression,
-    ParsedExpressionKind, TableFunctionRef, TableRef, TableRefKind,
+    ExpressionType, FunctionExpression, OrdinalityType, ParsedExpression, ParsedExpressionKind,
+    TableFunctionRef, TableRef, TableRefKind,
 };
 use roastedduck_common::{Error, Result};
 use roastedduck_planner::{ReplacementScan, ReplacementScanInput};

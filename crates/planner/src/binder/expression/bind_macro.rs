@@ -6,8 +6,8 @@ use std::collections::HashSet;
 
 use roastedduck_ast::visit::{VisitorMut, walk_expression, walk_query_node};
 use roastedduck_ast::{
-    FunctionExpression, MacroFunction, MacroFunctionKind, ParsedExpression,
-    ParsedExpressionKind, QueryNode, lambda_parameters,
+    FunctionExpression, MacroFunction, MacroFunctionKind, ParsedExpression, ParsedExpressionKind, QueryNode,
+    lambda_parameters,
 };
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId};
@@ -152,7 +152,10 @@ pub fn bind_macro_function(
     let mut positional_types = Vec::new();
     let mut named: CaseInsensitiveMap<ParsedExpression, ByteString> = CaseInsensitiveMap::default();
     let mut named_types: CaseInsensitiveMap<LogicalType, ByteString> = CaseInsensitiveMap::default();
-    for argument in std::mem::take(&mut function.arguments).into_iter().map(|argument| *argument.expression) {
+    for argument in std::mem::take(&mut function.arguments)
+        .into_iter()
+        .map(|argument| *argument.expression)
+    {
         let mut argument_type = LogicalType::UNKNOWN;
         if requires_bind {
             let mut copy = argument.clone();

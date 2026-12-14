@@ -91,7 +91,11 @@ impl PegTransformer {
                         func_expr.arguments.len()
                     )));
                 }
-                result.expressions = func_expr.arguments.into_iter().map(|argument| *argument.expression).collect();
+                result.expressions = func_expr
+                    .arguments
+                    .into_iter()
+                    .map(|argument| *argument.expression)
+                    .collect();
             }
             kind => result.expressions = vec![ParsedExpression { kind, ..expr }; result.columns.len()],
         }

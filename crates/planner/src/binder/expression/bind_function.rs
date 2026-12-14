@@ -131,12 +131,10 @@ fn try_bind_lambda_or_json<B: ExpressionBinder + ?Sized>(
 ) -> Result<BindResult> {
     use roastedduck_ast::LambdaSyntaxType;
     let syntax = match &expr.kind {
-        ParsedExpressionKind::Function(function) => {
-            function.children().find_map(|child| match &child.kind {
-                ParsedExpressionKind::Lambda(lambda) => Some(lambda.syntax_type),
-                _ => None,
-            })
-        }
+        ParsedExpressionKind::Function(function) => function.children().find_map(|child| match &child.kind {
+            ParsedExpressionKind::Lambda(lambda) => Some(lambda.syntax_type),
+            _ => None,
+        }),
         _ => None,
     };
     let keyword_syntax = syntax == Some(LambdaSyntaxType::LambdaKeyword);
@@ -154,7 +152,10 @@ fn try_bind_lambda_or_json<B: ExpressionBinder + ?Sized>(
     let invalid_syntax = setting != "ENABLE_SINGLE_ARROW" && syntax == Some(LambdaSyntaxType::SingleArrow);
     // every arrow lambda warns, also those stored before v2.0.0 (`SINGLE_ARROW_STORAGE`)
     let warn_deprecated_syntax = setting == "DEFAULT"
-        && matches!(syntax, Some(LambdaSyntaxType::SingleArrow | LambdaSyntaxType::SingleArrowStorage));
+        && matches!(
+            syntax,
+            Some(LambdaSyntaxType::SingleArrow | LambdaSyntaxType::SingleArrowStorage)
+        );
     // `DUCKDB_LOG_WARNING(context, msg)`.
     let warn_deprecated = || -> Result<()> {
         if !warn_deprecated_syntax {

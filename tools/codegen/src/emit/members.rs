@@ -159,7 +159,9 @@ impl<'m> Emitter<'m> {
         if let Some(condition) = condition
             && member.spec.serialize_only_condition
         {
-            return Ok(format!("        if {condition} {{\n            {stmt}\n        }}\n"));
+            return Ok(format!(
+                "        if {condition} {{\n            {stmt}\n        }}\n"
+            ));
         }
         let version = format!("{}::{}", self.serde("StorageVersion"), member.version_constant);
         Ok(match (member.status, conditional) {

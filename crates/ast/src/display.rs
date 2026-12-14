@@ -12,13 +12,13 @@ use roastedduck_types::{LogicalType, LogicalTypeId, TypeInfo, TypeParameterValue
 use crate::keyword::{KeywordCategory, sql_identifier_bytes, write_optionally_quoted_with_bytes};
 use crate::{
     AggregateHandling, BaseTableRef, CaseExpression, CommonTableExpressionMap, CteMaterialize,
-    ExpressionClass, ExpressionListRef, ExpressionType, FunctionArgument, FunctionExpression, JoinRef, JoinRefType,
-    QualifiedNameToStringMode,
-    LambdaExpression, LambdaSyntaxType, OperatorExpression, OrderByNode, OrderByNullType, OrderType,
-    OrdinalityType, ParsedExpression, ParsedExpressionKind, PivotColumn, PivotRef, QualifiedColumnName,
-    QueryNode, QueryNodeKind, RecursiveCteNode, ResultModifier, SampleOptions, SelectNode, SelectStatement,
-    SetOperationNode, SetOperationType, ShowRef, ShowType, StarExpression, SubqueryType, TableRef,
-    TableRefKind, TypeExpression, WindowBoundary, WindowExcludeMode, WindowExpression,
+    ExpressionClass, ExpressionListRef, ExpressionType, FunctionArgument, FunctionExpression, JoinRef,
+    JoinRefType, LambdaExpression, LambdaSyntaxType, OperatorExpression, OrderByNode, OrderByNullType,
+    OrderType, OrdinalityType, ParsedExpression, ParsedExpressionKind, PivotColumn, PivotRef,
+    QualifiedColumnName, QualifiedNameToStringMode, QueryNode, QueryNodeKind, RecursiveCteNode,
+    ResultModifier, SampleOptions, SelectNode, SelectStatement, SetOperationNode, SetOperationType, ShowRef,
+    ShowType, StarExpression, SubqueryType, TableRef, TableRefKind, TypeExpression, WindowBoundary,
+    WindowExcludeMode, WindowExpression,
 };
 
 /// The infix operator of a comparison or conjunction (DuckDB's `ExpressionTypeToOperator`),
@@ -322,7 +322,9 @@ fn function_to_string(function: &FunctionExpression) -> ByteString {
         }
     }
     // the full qualification: the schema path can be nested (s1.s2.s3.my_macro)
-    let mut result = function.qualified_name.qualification_to_sql(QualifiedNameToStringMode::Default);
+    let mut result = function
+        .qualified_name
+        .qualification_to_sql(QualifiedNameToStringMode::Default);
     result.push_bytes(sql_identifier_bytes(name));
     result.push(b'(');
     if function.distinct {
@@ -354,7 +356,11 @@ fn function_argument_to_string(argument: &FunctionArgument) -> ByteString {
     if argument.name.is_empty() {
         argument.expression.to_sql_bytes()
     } else {
-        format!("{} := {}", sql_identifier_bytes(&argument.name), argument.expression)
+        format!(
+            "{} := {}",
+            sql_identifier_bytes(&argument.name),
+            argument.expression
+        )
     }
 }
 
@@ -443,7 +449,9 @@ fn units(boundary: WindowBoundary, rows: WindowBoundary, range: WindowBoundary) 
 fn window_to_string(window: &WindowExpression) -> ByteString {
     use WindowBoundary as B;
     // the qualification (if any) already ends in a "."
-    let mut result = window.qualified_name.qualification_to_sql(QualifiedNameToStringMode::Default);
+    let mut result = window
+        .qualified_name
+        .qualification_to_sql(QualifiedNameToStringMode::Default);
     result.push_bytes(window.function_name());
     result.push(b'(');
     let mut first = true;
@@ -630,7 +638,9 @@ fn unbound_type_to_string(info: &UnboundTypeInfo) -> ByteString {
 
 /// DuckDB's `TypeExpression::ToString`.
 pub(crate) fn type_expression_to_string(ty: &TypeExpression) -> ByteString {
-    let qualification = ty.qualified_name.qualification_to_sql(QualifiedNameToStringMode::Default);
+    let qualification = ty
+        .qualified_name
+        .qualification_to_sql(QualifiedNameToStringMode::Default);
     let params = &ty.children;
     let name = ty.type_name().as_bytes();
     let child = |param: &ParsedExpression| -> ByteString {
@@ -1275,7 +1285,11 @@ fn show_to_sql(show: &ShowRef) -> ByteString {
         ShowType::Summary => result.push_bytes("SUMMARIZE "),
         ShowType::ShowFrom => {
             result.push_bytes("SHOW TABLES FROM ");
-            result.push_bytes(show.qualified_name.parent().to_sql(QualifiedNameToStringMode::Default));
+            result.push_bytes(
+                show.qualified_name
+                    .parent()
+                    .to_sql(QualifiedNameToStringMode::Default),
+            );
         }
         _ => result.push_bytes("DESCRIBE "),
     }
@@ -1464,7 +1478,12 @@ fn update_set_to_sql(set_info: &crate::UpdateSetInfo) -> ByteString {
 /// `UpdateQueryNode::ToString`.
 fn update_to_sql(node: &QueryNode, update: &crate::UpdateQueryNode) -> ByteString {
     let mut result = node.cte_map.to_sql();
-    let _ = write!(result, "UPDATE {} {}", update.table, update_set_to_sql(&update.set_info));
+    let _ = write!(
+        result,
+        "UPDATE {} {}",
+        update.table,
+        update_set_to_sql(&update.set_info)
+    );
     if let Some(from) = &update.from_table {
         let _ = write!(result, " FROM {from}");
     }
@@ -1480,7 +1499,11 @@ fn delete_to_sql(node: &QueryNode, delete: &crate::DeleteQueryNode) -> ByteStrin
     let mut result = node.cte_map.to_sql();
     let _ = write!(result, "DELETE FROM {}", delete.table);
     if !delete.using_clauses.is_empty() {
-        let _ = write!(result, " USING {}", join_list(&delete.using_clauses, ", ", |t| format!("{t}")));
+        let _ = write!(
+            result,
+            " USING {}",
+            join_list(&delete.using_clauses, ", ", |t| format!("{t}"))
+        );
     }
     if let Some(condition) = &delete.condition {
         let _ = write!(result, " WHERE {condition}");
@@ -1522,9 +1545,17 @@ fn merge_action_to_sql(action: &crate::MergeIntoAction) -> ByteString {
                 );
             }
             if action.expressions.is_empty() {
-                result.push_bytes(if action.default_values { "DEFAULT VALUES" } else { "*" });
+                result.push_bytes(if action.default_values {
+                    "DEFAULT VALUES"
+                } else {
+                    "*"
+                });
             } else {
-                let _ = write!(result, "VALUES ({})", join_list(&action.expressions, ", ", |e| format!("{e}")));
+                let _ = write!(
+                    result,
+                    "VALUES ({})",
+                    join_list(&action.expressions, ", ", |e| format!("{e}"))
+                );
             }
         }
         MergeActionType::MergeDoNothing => result.push_bytes("DO NOTHING"),

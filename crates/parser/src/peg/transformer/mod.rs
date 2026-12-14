@@ -141,7 +141,11 @@ pub(crate) trait TransformEnum: Sized {
 }
 
 /// `SetResultLocation` of expressions; true when the expression got its location now.
-fn set_expression_location(expression: &mut ParsedExpression, offset: Option<usize>, length: Option<usize>) -> bool {
+fn set_expression_location(
+    expression: &mut ParsedExpression,
+    offset: Option<usize>,
+    length: Option<usize>,
+) -> bool {
     if let Some(offset) = offset
         && expression.query_location.is_none()
     {

@@ -500,8 +500,7 @@ impl<'a> Transformer<'a> {
             result = match target {
                 Node::AIndices(indices) => {
                     if indices.is_slice {
-                        let empty_list =
-                            || ParsedExpression::empty_slice_bound();
+                        let empty_list = || ParsedExpression::empty_slice_bound();
                         let lower = match &indices.lidx {
                             Some(lower) => self.transform_expression(lower)?,
                             None => empty_list(),

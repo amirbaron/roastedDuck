@@ -68,7 +68,10 @@ fn streaming_results_survive_reuse_statement_and_connection_release() {
         );
         let mut schema = ArrowSchema::empty();
         assert_eq!(first.get_schema.unwrap()(&raw mut first, &raw mut schema), 0);
-        assert_eq!(CStr::from_ptr((**schema.children).name).to_bytes(), b"caf\xc3\xa9");
+        assert_eq!(
+            CStr::from_ptr((**schema.children).name).to_bytes(),
+            b"caf\xc3\xa9"
+        );
         schema.release.unwrap()(&raw mut schema);
         // Preparing a new query materializes only the unread portion of the previous stream.
         let mut batch = ArrowArray::empty();

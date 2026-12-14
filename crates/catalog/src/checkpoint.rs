@@ -88,7 +88,12 @@ pub(crate) fn base_info(
 pub fn schema_create_info(catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>) -> CreateInfo {
     let catalog = catalog.as_ref();
     let schema = schema.as_ref();
-    base_info(catalog, schema, false, CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()))
+    base_info(
+        catalog,
+        schema,
+        false,
+        CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()),
+    )
 }
 
 /// [`base_info`] carrying the dependencies `entry` records.
@@ -660,7 +665,12 @@ pub fn write_checkpoint(
                 EntryKind::Schema(_) => {
                     serializer.write_property(99, "catalog_type", &AstCatalogType::SchemaEntry)?;
                     // `SchemaCatalogEntry::GetInfo`: the schema name and comment, no catalog.
-                    let mut info = base_info("", entry.name(), false, CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()));
+                    let mut info = base_info(
+                        "",
+                        entry.name(),
+                        false,
+                        CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()),
+                    );
                     info.comment.clone_from(&entry.comment);
                     write_create_info(serializer, 100, "schema", &info)?;
                 }

@@ -71,7 +71,10 @@ impl OneOrMany {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
-#[allow(clippy::struct_excessive_bools, reason = "the boolean keys of the serialization specs")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the boolean keys of the serialization specs"
+)]
 pub struct SpecMember {
     /// Absent on `serialize_skip` members, which are never (de)serialized.
     #[serde(default)]

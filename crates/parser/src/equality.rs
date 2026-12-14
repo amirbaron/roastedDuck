@@ -73,7 +73,11 @@ pub fn for_each_child_mut(expr: &mut ParsedExpression, callback: &mut dyn FnMut(
                 callback(&mut order.expression);
             }
             window.children_mut().for_each(&mut *callback);
-            for child in [&mut window.filter_expr, &mut window.start_expr, &mut window.end_expr]
+            for child in [
+                &mut window.filter_expr,
+                &mut window.start_expr,
+                &mut window.end_expr,
+            ]
             .into_iter()
             .flatten()
             {
@@ -161,8 +165,8 @@ pub fn children(expr: &ParsedExpression, callback: &mut dyn FnMut(&ParsedExpress
             }
             window.children().for_each(&mut *callback);
             for child in [&window.filter_expr, &window.start_expr, &window.end_expr]
-            .into_iter()
-            .flatten()
+                .into_iter()
+                .flatten()
             {
                 callback(child);
             }
@@ -212,7 +216,9 @@ pub fn expression_hash(expr: &ParsedExpression) -> u64 {
                 name.to_ascii_lowercase().hash(&mut hasher);
             }
         }
-        ParsedExpressionKind::Function(function) => function.function_name().to_ascii_lowercase().hash(&mut hasher),
+        ParsedExpressionKind::Function(function) => {
+            function.function_name().to_ascii_lowercase().hash(&mut hasher)
+        }
         _ => {}
     }
     hasher.finish()

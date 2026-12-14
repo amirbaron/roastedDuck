@@ -18,10 +18,16 @@ fn decode(hex: &str) -> Vec<u8> {
         .collect()
 }
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter()
-            .flat_map(|&byte| [b"0123456789abcdef"[usize::from(byte >> 4)], b"0123456789abcdef"[usize::from(byte & 15)]])
-            .map(char::from)
-            .collect()
+    bytes
+        .iter()
+        .flat_map(|&byte| {
+            [
+                b"0123456789abcdef"[usize::from(byte >> 4)],
+                b"0123456789abcdef"[usize::from(byte & 15)],
+            ]
+        })
+        .map(char::from)
+        .collect()
 }
 /// The records are DuckDB 1.5.6's, with the renderings 2.0.1 changed (empty member names
 /// print as `""`, `KeywordHelper::RequiresQuotesForPrinting`).
@@ -75,7 +81,10 @@ fn raw_name_cast_outcomes_match_cpp() -> Result<(), Box<dyn std::error::Error>> 
             if let Some(expected) = fields[2].strip_prefix("OK:") {
                 let actual = outcome?;
                 if actual.to_sql_string().as_bytes() != decode(expected) {
-                    failures.push(format!("LINE {count} FIELD 2: OK:{}", hex(actual.to_sql_string().as_bytes())));
+                    failures.push(format!(
+                        "LINE {count} FIELD 2: OK:{}",
+                        hex(actual.to_sql_string().as_bytes())
+                    ));
                 }
                 count += 1;
                 continue;

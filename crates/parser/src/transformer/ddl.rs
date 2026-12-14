@@ -616,7 +616,10 @@ impl<'a> Transformer<'a> {
 
     /// `TransformCreateSchema`.
     pub(crate) fn transform_create_schema(stmt: &CreateSchemaStmt) -> Result<SqlStatementKind> {
-        let mut info = create_info(DEFAULT_SCHEMA, CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()));
+        let mut info = create_info(
+            DEFAULT_SCHEMA,
+            CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()),
+        );
         info.catalog = stmt.catalogname.clone().unwrap_or_default();
         info.schema = stmt.schemaname.clone().unwrap_or_default();
         info.on_conflict = transform_on_conflict(stmt.onconflict);

@@ -128,8 +128,13 @@ impl JsonSerializer {
     /// with a default, directly in an object (`yyjson_mut_is_obj(Current()) &&
     /// CurrentPropertyCanBeOmitted()`).
     fn can_be_omitted(&self) -> bool {
-        matches!(self.stack.last(), Some(Frame { value: JsonValue::Object(_), .. }))
-            && self.property_can_be_omitted.last().copied().unwrap_or(false)
+        matches!(
+            self.stack.last(),
+            Some(Frame {
+                value: JsonValue::Object(_),
+                ..
+            })
+        ) && self.property_can_be_omitted.last().copied().unwrap_or(false)
     }
 
     fn close(&mut self) {

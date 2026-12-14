@@ -419,9 +419,11 @@ fn csv_replacement_scan(base: &BaseTableRef, alias: &[u8]) -> Result<Option<Tabl
     };
     let function = roastedduck_ast::FunctionExpression::new(
         roastedduck_ast::QualifiedName::new(function_name),
-        vec![roastedduck_ast::FunctionArgument::new(roastedduck_ast::ParsedExpression::constant(
-            roastedduck_types::Value::try_varchar(full_path.as_bytes())?,
-        ))],
+        vec![roastedduck_ast::FunctionArgument::new(
+            roastedduck_ast::ParsedExpression::constant(roastedduck_types::Value::try_varchar(
+                full_path.as_bytes(),
+            )?),
+        )],
     );
     let has_glob = full_path.iter().any(|byte| matches!(byte, b'*' | b'?' | b'['));
     let alias = if !alias.is_empty() {
@@ -509,7 +511,11 @@ fn bind_extracted_table_name(
     };
     scope.binder.add_table_name(name);
     let table_index = scope.generate_table_index();
-    let binding_alias = if alias.is_empty() { &base.table_name().clone() } else { alias };
+    let binding_alias = if alias.is_empty() {
+        &base.table_name().clone()
+    } else {
+        alias
+    };
     let types = vec![LogicalType::INTEGER];
     let names = vec![roastedduck_common::byte_format!("__dummy_col{table_index}")];
     scope
@@ -642,7 +648,8 @@ fn bind_base_table(
                 .collect();
             let column_names: Vec<ByteString> =
                 table.columns.iter().map(|column| column.name.clone()).collect();
-            let names = alias_column_names(base.table_name().clone(), &column_names, &base.column_name_alias)?;
+            let names =
+                alias_column_names(base.table_name().clone(), &column_names, &base.column_name_alias)?;
             let binding_alias = if alias.is_empty() {
                 BindingAlias::qualified(&found.catalog, &found.schema, found.entry.name())
             } else {

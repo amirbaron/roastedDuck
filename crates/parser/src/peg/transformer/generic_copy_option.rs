@@ -35,8 +35,12 @@ fn set_generic_copy_option_expression(copy_option: &mut GenericCopyOption, expre
         (ExpressionType::Placeholder, ParsedExpressionKind::Operator(operator)) => {
             for child in &operator.children {
                 match &child.kind {
-                    ParsedExpressionKind::Constant(constant) => copy_option.children.push(constant.value()?.clone()),
-                    ParsedExpressionKind::ColumnRef(column_ref) => copy_option.children.push(column_name(column_ref)?),
+                    ParsedExpressionKind::Constant(constant) => {
+                        copy_option.children.push(constant.value()?.clone())
+                    }
+                    ParsedExpressionKind::ColumnRef(column_ref) => {
+                        copy_option.children.push(column_name(column_ref)?)
+                    }
                     _ => {
                         return Err(Error::internal(format!(
                             "Unexpected expression type {} encountered for GenericCopyOption",
@@ -49,7 +53,9 @@ fn set_generic_copy_option_expression(copy_option: &mut GenericCopyOption, expre
         (ExpressionType::Star, _) => copy_option.children.push(Value::varchar("*")),
         (ExpressionType::OperatorCast, ParsedExpressionKind::Cast(cast)) => {
             let text = match &cast.child.kind {
-                ParsedExpressionKind::Constant(constant) if constant.value()?.logical_type().id() == LogicalTypeId::Varchar => {
+                ParsedExpressionKind::Constant(constant)
+                    if constant.value()?.logical_type().id() == LogicalTypeId::Varchar =>
+                {
                     constant.value()?.to_varchar().ok()
                 }
                 _ => None,
@@ -220,7 +226,9 @@ impl PegTransformer {
             return Ok(copy_option);
         };
         match &expression.kind {
-            ParsedExpressionKind::Constant(constant) if expression.expression_type == ExpressionType::ValueConstant => {
+            ParsedExpressionKind::Constant(constant)
+                if expression.expression_type == ExpressionType::ValueConstant =>
+            {
                 copy_option.children.push(constant.value()?.clone());
             }
             ParsedExpressionKind::ColumnRef(column_ref) => {

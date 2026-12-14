@@ -342,7 +342,9 @@ impl Model {
             .iter()
             .flat_map(|target| target.modules)
             .filter_map(|module| match &module.content {
-                Content::Classes { spec, .. } | Content::Properties { spec, .. } if spec.starts_with("..") => {
+                Content::Classes { spec, .. } | Content::Properties { spec, .. }
+                    if spec.starts_with("..") =>
+                {
                     Some(specs.join(spec))
                 }
                 _ => None,
@@ -433,10 +435,7 @@ fn resolve_class(spec: SpecClass, home: Home, versions: &VersionMap) -> Result<C
     let mut members = Vec::new();
     let mut spec = spec;
     for member in &mut spec.members {
-        let as_base = config
-            .fields
-            .iter()
-            .any(|f| f.member == member.name && f.as_base);
+        let as_base = config.fields.iter().any(|f| f.member == member.name && f.as_base);
         if as_base {
             let base = member.base.take().ok_or("as_base member without a base")?;
             member.cpp_type = base;

@@ -42,7 +42,11 @@ fn expected_in_2_0(expected: String) -> String {
         return expected;
     };
     let name = &expected[start..start + length];
-    format!("{}\\\"{name}\\\"{}", &expected[..start], &expected[start + length..])
+    format!(
+        "{}\\\"{name}\\\"{}",
+        &expected[..start],
+        &expected[start + length..]
+    )
 }
 
 /// Statements whose 2.0 output differs from the frozen one beyond `expected_in_2_0`.
@@ -60,11 +64,11 @@ fn with_2_0_properties(expected: String) -> String {
                 for (_, child) in entries.iter_mut() {
                     add(child);
                 }
-                let has = |entries: &[(String, JsonValue)], key: &str| entries.iter().any(|(name, _)| name == key);
-                if entries
-                    .iter()
-                    .any(|(name, value)| name == "type" && matches!(value, JsonValue::Str(t) if t == "LIMIT_MODIFIER"))
-                {
+                let has =
+                    |entries: &[(String, JsonValue)], key: &str| entries.iter().any(|(name, _)| name == key);
+                if entries.iter().any(|(name, value)| {
+                    name == "type" && matches!(value, JsonValue::Str(t) if t == "LIMIT_MODIFIER")
+                }) {
                     entries.push(("limit_type".to_owned(), JsonValue::Str("ROW_COUNT".to_owned())));
                 }
                 if has(entries, "sample_size") && has(entries, "seed") && !has(entries, "sample_rate") {
@@ -94,10 +98,17 @@ fn reproduces_duckdb_json_serialize_sql() {
         let expected = CHANGED_IN_2_0
             .iter()
             .find(|(changed, _)| *changed == sql)
-            .map_or_else(|| expected_in_2_0(string_field(&row, "json")), |(_, json)| (*json).to_owned());
+            .map_or_else(
+                || expected_in_2_0(string_field(&row, "json")),
+                |(_, json)| (*json).to_owned(),
+            );
         let actual = legacy_serialize_sql(&sql, &fixture_options());
         if actual != expected {
-            let at = actual.bytes().zip(expected.bytes()).take_while(|(a, b)| a == b).count();
+            let at = actual
+                .bytes()
+                .zip(expected.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
             failures.push(format!(
                 "{sql}\n  actual   {}\n  expected {}",
                 &actual[at.saturating_sub(80)..(at + 80).min(actual.len())],
@@ -106,6 +117,11 @@ fn reproduces_duckdb_json_serialize_sql() {
         }
         checked += 1;
     }
-    assert!(failures.is_empty(), "{} of {checked} differ:\n{}", failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} of {checked} differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
     assert!(checked > 300);
 }

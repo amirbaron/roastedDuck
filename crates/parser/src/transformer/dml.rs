@@ -89,7 +89,10 @@ fn dummy_on_conflict_clause(alias: OnConflictActionAlias) -> Result<OnConflictIn
 /// `CopyInfo()`: the defaults of a COPY / EXPORT.
 pub(crate) fn copy_info() -> CopyInfo {
     CopyInfo {
-        qualified_name: roastedduck_ast::QualifiedName::from_path(vec!["main".into(), roastedduck_common::ByteString::new()]),
+        qualified_name: roastedduck_ast::QualifiedName::from_path(vec![
+            "main".into(),
+            roastedduck_common::ByteString::new(),
+        ]),
         select_list: Vec::new(),
         is_from: false,
         format: roastedduck_common::ByteString::new(),

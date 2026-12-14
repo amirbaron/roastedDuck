@@ -287,7 +287,9 @@ impl Constants {
                     expression_type: roastedduck_ast::ExpressionType::ValueParameter,
                     alias: expression.alias.clone(),
                     query_location: None,
-                    kind: ParsedExpressionKind::Parameter(roastedduck_ast::ParameterExpression { identifier }),
+                    kind: ParsedExpressionKind::Parameter(roastedduck_ast::ParameterExpression {
+                        identifier,
+                    }),
                     query_location_length: 0,
                 };
             }

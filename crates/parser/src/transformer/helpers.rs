@@ -148,7 +148,11 @@ fn add_group_by_expression(
         let ParsedExpressionKind::Function(function) = expression.kind else {
             return;
         };
-        for child in function.arguments.into_iter().map(|argument| *argument.expression) {
+        for child in function
+            .arguments
+            .into_iter()
+            .map(|argument| *argument.expression)
+        {
             add_group_by_expression(child, map, groups, result_set);
         }
         return;

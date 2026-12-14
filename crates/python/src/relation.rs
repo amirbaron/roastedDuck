@@ -682,12 +682,9 @@ impl PyRelation {
         }
         let mut node = roastedduck_parser::build::select_node();
         node.select_list.push(roastedduck_parser::build::star());
-        *node.from_table =
-            roastedduck_parser::build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef::new(
-                catalog_name,
-                schema_name,
-                table_name.clone(),
-            ))));
+        *node.from_table = roastedduck_parser::build::table_ref(TableRefKind::BaseTable(Box::new(
+            BaseTableRef::new(catalog_name, schema_name, table_name.clone()),
+        )));
         // A programmatically constructed table has no parser location. Give its
         // sole reference a stable position so relation binding can retain the
         // injected external scan just as it does for parsed SELECT statements.

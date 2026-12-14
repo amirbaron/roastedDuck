@@ -304,7 +304,11 @@ pub const EXTERNAL_TYPES: &[(&str, &str, &str)] = &[
     // Hand-written in `crates/ast/src/qualified_name.rs` (C++ `Serialize` is hand-written too).
     ("QualifiedName", "roastedduck_ast", "QualifiedName"),
     // Hand-written in `crates/ast/src/parsed_data.rs` (C++ `Serialize` is hand-written too).
-    ("ExternalResourceOptions", "roastedduck_ast", "ExternalResourceOptions"),
+    (
+        "ExternalResourceOptions",
+        "roastedduck_ast",
+        "ExternalResourceOptions",
+    ),
     ("LogicalIndex", "roastedduck_common", "LogicalIndex"),
     ("PhysicalIndex", "roastedduck_common", "PhysicalIndex"),
 ];
@@ -761,7 +765,9 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "ParsedExpression",
         fields: &[rename("type", "expression_type")],
-        finalize_ported_in: Some("not ported: `VerifyDeserialized` only re-checks invariants the parser keeps"),
+        finalize_ported_in: Some(
+            "not ported: `VerifyDeserialized` only re-checks invariants the parser keeps",
+        ),
         kind_context: Some(("expression_type: ExpressionType", "self.expression_type")),
         extra_variants: &[ExtraVariant {
             variant: "Bound",
@@ -839,7 +845,9 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "LambdaExpression",
         fields: &[required("lhs"), required("expr")],
-        finalize: Some("let syntax_type = crate::expression::finalize_lambda_syntax(syntax_type, deserializer);"),
+        finalize: Some(
+            "let syntax_type = crate::expression::finalize_lambda_syntax(syntax_type, deserializer);",
+        ),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -857,7 +865,9 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "QueryNode",
         strip_suffix: Some("_NODE"),
-        finalize_ported_in: Some("the CTE_NODE arm (`read_legacy_cte_node`); `VerifyDeserialized` is not ported"),
+        finalize_ported_in: Some(
+            "the CTE_NODE arm (`read_legacy_cte_node`); `VerifyDeserialized` is not ported",
+        ),
         variant_names: &[
             ("RECURSIVE_CTE_NODE", "RecursiveCte"),
             ("UPDATE_QUERY_NODE", "Update"),
@@ -927,7 +937,9 @@ pub const CLASSES: &[ClassConfig] = &[
             serialize_with("schema_name", "*self.qualified_name.schema()"),
             qualified_name_condition("qualified_name"),
         ],
-        finalize: Some("let qualified_name = qualified_name.or_parts(catalog_name, schema_name, table_name);"),
+        finalize: Some(
+            "let qualified_name = qualified_name.or_parts(catalog_name, schema_name, table_name);",
+        ),
         // boxed in the kind enum, as before the 2.0 fields
         boxed: Some(true),
         ..ClassConfig::DEFAULT
@@ -950,7 +962,9 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "TableRef",
-        finalize_ported_in: Some("not ported: `VerifyDeserialized` only re-checks invariants the parser keeps"),
+        finalize_ported_in: Some(
+            "not ported: `VerifyDeserialized` only re-checks invariants the parser keeps",
+        ),
         extra_fields: &[ExtraField {
             name: "external_dependency",
             ty: "crate::ExternalDependency",
@@ -968,7 +982,9 @@ pub const CLASSES: &[ClassConfig] = &[
             serialize_with("catalog_name", "*self.qualified_name.catalog()"),
             qualified_name_condition("qualified_name"),
         ],
-        finalize: Some("let qualified_name = qualified_name.or_parts(catalog_name, schema_name, table_name);"),
+        finalize: Some(
+            "let qualified_name = qualified_name.or_parts(catalog_name, schema_name, table_name);",
+        ),
         // boxed in the kind enum, as before the 2.0 fields
         boxed: Some(true),
         ..ClassConfig::DEFAULT
@@ -978,7 +994,10 @@ pub const CLASSES: &[ClassConfig] = &[
         fields: &[
             required("left"),
             required("right"),
-            serialize_with("ref_type", "crate::tableref::serialized_ref_type(self, serializer)?"),
+            serialize_with(
+                "ref_type",
+                "crate::tableref::serialized_ref_type(self, serializer)?",
+            ),
         ],
         ..ClassConfig::DEFAULT
     },
@@ -989,14 +1008,12 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "TableFunctionRef",
-        fields: &[
-            FieldConfig {
-                member: "function",
-                required: true,
-                serialize_with: Some("self.function"),
-                ..FieldConfig::DEFAULT
-            },
-        ],
+        fields: &[FieldConfig {
+            member: "function",
+            required: true,
+            serialize_with: Some("self.function"),
+            ..FieldConfig::DEFAULT
+        }],
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1126,15 +1143,13 @@ pub const CLASSES: &[ClassConfig] = &[
         class: "ForeignKeyConstraint",
         // The referenced table keeps its 1.5.6 `schema`/`table` members; `referenced_table`
         // only carries nested schema paths (M3).
-        fields: &[
-            FieldConfig {
-                member: "referenced_table",
-                local: true,
-                serialize_with: Some("crate::QualifiedName::default()"),
-                serialize_condition: Some("false"),
-                ..FieldConfig::DEFAULT
-            },
-        ],
+        fields: &[FieldConfig {
+            member: "referenced_table",
+            local: true,
+            serialize_with: Some("crate::QualifiedName::default()"),
+            serialize_condition: Some("false"),
+            ..FieldConfig::DEFAULT
+        }],
         finalize: Some(
             "let (_, schema, table) = referenced_table.into_parts_or(roastedduck_common::ByteString::new(), schema, table);",
         ),
@@ -1259,9 +1274,14 @@ pub const CLASSES: &[ClassConfig] = &[
                 serialize_with: Some("self.column_path.first().cloned().unwrap_or_default()"),
                 ..FieldConfig::DEFAULT
             },
-            serialize_with("column_path", "crate::alter_info::serialized_column_path(&self.column_path)"),
+            serialize_with(
+                "column_path",
+                "crate::alter_info::serialized_column_path(&self.column_path)",
+            ),
         ],
-        finalize: Some("let column_path = if column_path.is_empty() { vec![column_name] } else { column_path };"),
+        finalize: Some(
+            "let column_path = if column_path.is_empty() { vec![column_name] } else { column_path };",
+        ),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1278,9 +1298,14 @@ pub const CLASSES: &[ClassConfig] = &[
                 serialize_with: Some("self.column_path.first().cloned().unwrap_or_default()"),
                 ..FieldConfig::DEFAULT
             },
-            serialize_with("column_path", "crate::alter_info::serialized_column_path(&self.column_path)"),
+            serialize_with(
+                "column_path",
+                "crate::alter_info::serialized_column_path(&self.column_path)",
+            ),
         ],
-        finalize: Some("let column_path = if column_path.is_empty() { vec![column_name] } else { column_path };"),
+        finalize: Some(
+            "let column_path = if column_path.is_empty() { vec![column_name] } else { column_path };",
+        ),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1327,9 +1352,14 @@ pub const CLASSES: &[ClassConfig] = &[
                 serialize_with: Some("self.column_path.first().cloned().unwrap_or_default()"),
                 ..FieldConfig::DEFAULT
             },
-            serialize_with("column_path", "crate::alter_info::serialized_column_path(&self.column_path)"),
+            serialize_with(
+                "column_path",
+                "crate::alter_info::serialized_column_path(&self.column_path)",
+            ),
         ],
-        finalize: Some("let column_path = if column_path.is_empty() { vec![column_name] } else { column_path };"),
+        finalize: Some(
+            "let column_path = if column_path.is_empty() { vec![column_name] } else { column_path };",
+        ),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1341,9 +1371,14 @@ pub const CLASSES: &[ClassConfig] = &[
                 serialize_with: Some("self.column_path.first().cloned().unwrap_or_default()"),
                 ..FieldConfig::DEFAULT
             },
-            serialize_with("column_path", "crate::alter_info::serialized_column_path(&self.column_path)"),
+            serialize_with(
+                "column_path",
+                "crate::alter_info::serialized_column_path(&self.column_path)",
+            ),
         ],
-        finalize: Some("let column_path = if column_path.is_empty() { vec![column_name] } else { column_path };"),
+        finalize: Some(
+            "let column_path = if column_path.is_empty() { vec![column_name] } else { column_path };",
+        ),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {

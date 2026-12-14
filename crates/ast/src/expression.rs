@@ -237,8 +237,10 @@ impl CastExpression {
     /// The target as roastedDuck's UNBOUND type (with the target's query location), which
     /// the binder resolves.
     pub fn target_logical_type(&self) -> roastedduck_common::Result<LogicalType> {
-        self.target_type()
-            .to_unbound_type_at(self.cast_type.query_location, self.cast_type.query_location_length)
+        self.target_type().to_unbound_type_at(
+            self.cast_type.query_location,
+            self.cast_type.query_location_length,
+        )
     }
 
     /// `TargetType()`: the type expression cast to.
@@ -275,7 +277,8 @@ impl DeserializeObject for CastExpression {
         let try_cast: bool = deserializer.read_property_with_default(202, "try_cast")?;
         let type_expression: Option<Box<ParsedExpression>> =
             deserializer.read_property_with_default(203, "type_expr")?;
-        let child = child.ok_or_else(|| Error::serialization("Failed to deserialize CAST expression: no child"))?;
+        let child =
+            child.ok_or_else(|| Error::serialization("Failed to deserialize CAST expression: no child"))?;
         let cast_type = if let Some(expression) = type_expression {
             if !matches!(expression.kind, ParsedExpressionKind::Type(_)) {
                 return Err(Error::serialization(
@@ -318,7 +321,8 @@ fn read_arguments(
             .collect();
         return Ok((arguments, true));
     }
-    let arguments: Vec<FunctionArgument> = deserializer.read_property_with_default(arguments_id, "arguments")?;
+    let arguments: Vec<FunctionArgument> =
+        deserializer.read_property_with_default(arguments_id, "arguments")?;
     Ok((arguments, false))
 }
 
@@ -332,7 +336,10 @@ fn legacy_children(arguments: &[FunctionArgument]) -> Vec<ParsedExpression> {
 
 /// DuckDB's `FunctionExpression`: a function call.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(clippy::struct_excessive_bools, reason = "the flags of DuckDB's FunctionExpression")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the flags of DuckDB's FunctionExpression"
+)]
 pub struct FunctionExpression {
     /// The function's name with its (possibly nested) schema qualification.
     pub qualified_name: QualifiedName,
@@ -377,7 +384,9 @@ impl FunctionExpression {
 
     /// The argument expressions, mutably.
     pub fn children_mut(&mut self) -> impl ExactSizeIterator<Item = &mut ParsedExpression> + '_ {
-        self.arguments.iter_mut().map(|argument| &mut *argument.expression)
+        self.arguments
+            .iter_mut()
+            .map(|argument| &mut *argument.expression)
     }
 
     /// `IsLambdaFunction`: the first lambda argument (except for `->>`).
@@ -413,7 +422,11 @@ impl SerializeObject for FunctionExpression {
             serializer.write_property(210, "qualified_name", &self.qualified_name)?;
         }
         if v2 {
-            serializer.write_property_with_default(211, "is_legacy_function_call", &self.is_legacy_function_call)?;
+            serializer.write_property_with_default(
+                211,
+                "is_legacy_function_call",
+                &self.is_legacy_function_call,
+            )?;
         }
         Ok(())
     }
@@ -425,7 +438,8 @@ impl DeserializeObject for FunctionExpression {
         let schema: ByteString = deserializer.read_property_with_default(201, "schema")?;
         let children: Vec<ParsedExpression> = deserializer.read_property_with_default(202, "children")?;
         let filter = deserializer.read_property_with_default(203, "filter")?;
-        let order_bys: Option<Box<ResultModifier>> = deserializer.read_property_with_default(204, "order_bys")?;
+        let order_bys: Option<Box<ResultModifier>> =
+            deserializer.read_property_with_default(204, "order_bys")?;
         let order_bys = match order_bys.map(|modifier| *modifier) {
             None => OrderModifier { orders: Vec::new() },
             Some(ResultModifier::Order(order)) => order,
@@ -440,8 +454,11 @@ impl DeserializeObject for FunctionExpression {
         let export_state = deserializer.read_property_with_default(207, "export_state")?;
         let catalog: ByteString = deserializer.read_property_with_default(208, "catalog")?;
         let (arguments, legacy) = read_arguments(deserializer, 209, children)?;
-        let qualified_name: QualifiedName =
-            deserializer.read_property_with_explicit_default(210, "qualified_name", QualifiedName::default())?;
+        let qualified_name: QualifiedName = deserializer.read_property_with_explicit_default(
+            210,
+            "qualified_name",
+            QualifiedName::default(),
+        )?;
         let qualified_name = qualified_name.or_parts(catalog, schema, function_name);
         let is_legacy: bool = deserializer.read_property_with_default(211, "is_legacy_function_call")?;
         Ok(Self {
@@ -459,7 +476,10 @@ impl DeserializeObject for FunctionExpression {
 
 /// DuckDB's `WindowExpression`: a window function call.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(clippy::struct_excessive_bools, reason = "the flags of DuckDB's WindowExpression")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the flags of DuckDB's WindowExpression"
+)]
 pub struct WindowExpression {
     /// The function's name with its qualification.
     pub qualified_name: QualifiedName,
@@ -499,7 +519,9 @@ impl WindowExpression {
 
     /// The argument expressions, mutably.
     pub fn children_mut(&mut self) -> impl ExactSizeIterator<Item = &mut ParsedExpression> + '_ {
-        self.arguments.iter_mut().map(|argument| &mut *argument.expression)
+        self.arguments
+            .iter_mut()
+            .map(|argument| &mut *argument.expression)
     }
 
     fn is_lead_or_lag(&self) -> bool {
@@ -541,7 +563,10 @@ impl SerializeObject for WindowExpression {
         let (offset, default) = if v2 {
             (None, None)
         } else {
-            (self.serialized_lead_lag_argument(1), self.serialized_lead_lag_argument(2))
+            (
+                self.serialized_lead_lag_argument(1),
+                self.serialized_lead_lag_argument(2),
+            )
         };
         serializer.write_property_with_default(210, "offset_expr", &offset)?;
         serializer.write_property_with_default(211, "default_expr", &default)?;
@@ -563,7 +588,11 @@ impl SerializeObject for WindowExpression {
             serializer.write_property(219, "qualified_name", &self.qualified_name)?;
         }
         if v2 {
-            serializer.write_property_with_default(220, "is_legacy_function_call", &self.is_legacy_function_call)?;
+            serializer.write_property_with_default(
+                220,
+                "is_legacy_function_call",
+                &self.is_legacy_function_call,
+            )?;
         }
         Ok(())
     }
@@ -587,31 +616,40 @@ impl DeserializeObject for WindowExpression {
         let start_expr = deserializer.read_property_with_default(208, "start_expr")?;
         let end_expr = deserializer.read_property_with_default(209, "end_expr")?;
         // v1.x stores the offset and default of lead and lag here, 2.0 as arguments
-        let offset: Option<Box<ParsedExpression>> = deserializer.read_property_with_default(210, "offset_expr")?;
+        let offset: Option<Box<ParsedExpression>> =
+            deserializer.read_property_with_default(210, "offset_expr")?;
         if let Some(offset) = offset {
             arguments.push(FunctionArgument::new(*offset));
         }
-        let default: Option<Box<ParsedExpression>> = deserializer.read_property_with_default(211, "default_expr")?;
+        let default: Option<Box<ParsedExpression>> =
+            deserializer.read_property_with_default(211, "default_expr")?;
         if let Some(default) = default {
             arguments.push(FunctionArgument::new(*default));
         }
         let ignore_nulls = deserializer.read_property_with_default(212, "ignore_nulls")?;
         let filter_expr = deserializer.read_property_with_default(213, "filter_expr")?;
-        let exclude_clause =
-            deserializer.read_property_with_explicit_default(214, "exclude_clause", WindowExcludeMode::NoOther)?;
+        let exclude_clause = deserializer.read_property_with_explicit_default(
+            214,
+            "exclude_clause",
+            WindowExcludeMode::NoOther,
+        )?;
         let distinct = deserializer.read_property_with_default(215, "distinct")?;
         let arg_orders = deserializer.read_property_with_default(216, "arg_orders")?;
         let has_ignore_nulls = deserializer.read_property_with_default(217, "has_ignore_nulls")?;
         if legacy {
             let _: Vec<FunctionArgument> = deserializer.read_property_with_default(218, "arguments")?;
         } else {
-            let new_arguments: Vec<FunctionArgument> = deserializer.read_property_with_default(218, "arguments")?;
+            let new_arguments: Vec<FunctionArgument> =
+                deserializer.read_property_with_default(218, "arguments")?;
             if !new_arguments.is_empty() {
                 arguments = new_arguments;
             }
         }
-        let qualified_name: QualifiedName =
-            deserializer.read_property_with_explicit_default(219, "qualified_name", QualifiedName::default())?;
+        let qualified_name: QualifiedName = deserializer.read_property_with_explicit_default(
+            219,
+            "qualified_name",
+            QualifiedName::default(),
+        )?;
         let qualified_name = qualified_name.or_parts(catalog, schema, function_name);
         let is_legacy: bool = deserializer.read_property_with_default(220, "is_legacy_function_call")?;
         Ok(Self {
@@ -649,7 +687,9 @@ impl OperatorExpression {
         expression_type: ExpressionType,
         serializer: &mut dyn Serializer,
     ) -> Result<()> {
-        if serializer.should_serialize(StorageVersion::V2_0_0) || expression_type != ExpressionType::ArraySlice {
+        if serializer.should_serialize(StorageVersion::V2_0_0)
+            || expression_type != ExpressionType::ArraySlice
+        {
             return serializer.write_property_with_default(200, "children", &self.children);
         }
         serializer.write_list_property(200, "children", self.children.len(), |serializer, i| {
@@ -773,7 +813,8 @@ impl StarExpression {
     /// (`*COLUMNS(...)` before it became an `OPERATOR_UNPACK` around the star).
     fn deserialize_with_unpacked(deserializer: &mut dyn Deserializer) -> Result<(Self, bool)> {
         let relation_name = deserializer.read_property_with_default(200, "relation_name")?;
-        let plain: Vec<roastedduck_common::ByteString> = deserializer.read_property_with_default(201, "exclude_list")?;
+        let plain: Vec<roastedduck_common::ByteString> =
+            deserializer.read_property_with_default(201, "exclude_list")?;
         let replace_list = deserializer.read_property_with_default(202, "replace_list")?;
         let columns = deserializer.read_property_with_default(203, "columns")?;
         let expr = deserializer.read_property_with_default(204, "expr")?;

@@ -80,7 +80,9 @@ fn bind_expression_kind<B: ExpressionBinder + ?Sized>(
         ParsedExpressionKind::LambdaRef(_) => bind_lambda_ref(binder, expr, depth),
         ParsedExpressionKind::Comparison(_) => bind_comparison(binder, expr, depth),
         ParsedExpressionKind::Conjunction(_) => bind_conjunction(binder, expr, depth),
-        ParsedExpressionKind::Constant(constant) => Ok(Expression::constant(constant.value()?.clone()).into()),
+        ParsedExpressionKind::Constant(constant) => {
+            Ok(Expression::constant(constant.value()?.clone()).into())
+        }
         ParsedExpressionKind::Type(_) => Err(Error::not_implemented("binding of type expressions")),
         ParsedExpressionKind::Function(function) => {
             if is_unnest_function(function.function_name().clone()) {
@@ -183,7 +185,10 @@ fn restructure_arrow_chain(expr: &mut ParsedExpression) -> Result<()> {
     let ParsedExpressionKind::Function(function) = body.kind else {
         return Err(Error::internal("expected a ->> operator"));
     };
-    let mut operands = function.arguments.into_iter().map(|argument| *argument.expression);
+    let mut operands = function
+        .arguments
+        .into_iter()
+        .map(|argument| *argument.expression);
     let (Some(middle), Some(right)) = (operands.next(), operands.next()) else {
         return Err(Error::internal("expected a ->> operator with two operands"));
     };

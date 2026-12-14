@@ -3,9 +3,9 @@
 //! `transform_insert.cpp`).
 
 use roastedduck_ast::{
-    DistinctModifier, ExpressionListRef, LimitModifier, OrderModifier, QueryNode,
-    QueryNodeKind, ResultModifier, SelectStatement, SetOperationNode, SetOperationType, ShowRef, ShowType,
-    TableRef, TableRefKind,
+    DistinctModifier, ExpressionListRef, LimitModifier, OrderModifier, QueryNode, QueryNodeKind,
+    ResultModifier, SelectStatement, SetOperationNode, SetOperationType, ShowRef, ShowType, TableRef,
+    TableRefKind,
 };
 use roastedduck_common::{Error, Result};
 use roastedduck_pg_parser::nodes::{
@@ -309,8 +309,9 @@ impl<'a> Transformer<'a> {
                     table_name.as_slice(),
                     b"databases" | b"schemas" | b"tables" | b"variables"
                 ) {
-                    showref.qualified_name =
-                        roastedduck_ast::QualifiedName::new(roastedduck_common::byte_format!("\"{table_name}\""));
+                    showref.qualified_name = roastedduck_ast::QualifiedName::new(
+                        roastedduck_common::byte_format!("\"{table_name}\""),
+                    );
                     showref.show_type = ShowType::ShowSpecial;
                 }
             }

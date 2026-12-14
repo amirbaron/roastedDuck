@@ -85,7 +85,9 @@ pub fn bind_create(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<B
             })
         }
         // TODO(M3): triggers.
-        CreateInfoKind::Trigger(_) => return Err(Error::not_implemented("CREATE TRIGGER is not supported yet")),
+        CreateInfoKind::Trigger(_) => {
+            return Err(Error::not_implemented("CREATE TRIGGER is not supported yet"));
+        }
         CreateInfoKind::Secret(secret) => {
             let input = bind_create_secret(scope, secret, info.on_conflict)?;
             scope.with_properties(|properties| properties.return_type = StatementReturnType::QueryResult);

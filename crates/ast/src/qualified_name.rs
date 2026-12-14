@@ -109,16 +109,16 @@ impl QualifiedName {
         if self.path.is_empty() {
             return (catalog, schema, name);
         }
-        (
-            self.catalog().clone(),
-            self.schema().clone(),
-            self.name().clone(),
-        )
+        (self.catalog().clone(), self.schema().clone(), self.name().clone())
     }
 
     /// `Catalog()`: the first component of a fully qualified path, else empty.
     pub fn catalog(&self) -> &ByteString {
-        if self.path.len() >= 3 { &self.path[0] } else { &EMPTY }
+        if self.path.len() >= 3 {
+            &self.path[0]
+        } else {
+            &EMPTY
+        }
     }
 
     /// `Schema()`: the component before the name, else empty.

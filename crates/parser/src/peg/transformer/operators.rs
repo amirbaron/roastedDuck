@@ -1191,11 +1191,14 @@ impl PegTransformer {
                 ParsedExpressionKind::Function(function) => {
                     function.arguments.insert(0, FunctionArgument::from_child(expr));
                     // a method-chained call names a function too, so it takes the same rewrites
-                    let lowercase_name = String::from_utf8_lossy(function.function_name().as_bytes()).to_lowercase();
+                    let lowercase_name =
+                        String::from_utf8_lossy(function.function_name().as_bytes()).to_lowercase();
                     let distinct = function.distinct;
                     let has_order_by = !function.order_bys.orders.is_empty();
-                    let mut children: Vec<ParsedExpression> =
-                        std::mem::take(&mut function.arguments).into_iter().map(|argument| *argument.expression).collect();
+                    let mut children: Vec<ParsedExpression> = std::mem::take(&mut function.arguments)
+                        .into_iter()
+                        .map(|argument| *argument.expression)
+                        .collect();
                     if let Some(rewritten) =
                         super::expression::parser_function_rewrite(&lowercase_name, &mut children, true)?
                     {

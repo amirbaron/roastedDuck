@@ -7,7 +7,9 @@ use std::fmt::Write as _;
 
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_serde::{Deserializer, Serializer, StorageVersion};
-use roastedduck_types::{LogicalType, LogicalTypeId, TypeInfo, TypeParameter, TypeParameterValue, UnboundTypeInfo, Value};
+use roastedduck_types::{
+    LogicalType, LogicalTypeId, TypeInfo, TypeParameter, TypeParameterValue, UnboundTypeInfo, Value,
+};
 
 use crate::keyword::sql_string_bytes;
 use crate::{
@@ -120,7 +122,9 @@ impl Literal {
     /// `Negate`: toggles the leading `-` of a number.
     #[must_use]
     pub fn negate(&self) -> Self {
-        let text = if let Some(rest) = self.text.as_bytes().strip_prefix(b"-") { ByteString::from(rest) } else {
+        let text = if let Some(rest) = self.text.as_bytes().strip_prefix(b"-") {
+            ByteString::from(rest)
+        } else {
             let mut text = b"-".to_vec();
             text.extend_from_slice(&self.text);
             ByteString::from(text)
@@ -359,11 +363,7 @@ pub fn number_to_value(text: &[u8]) -> Result<Value> {
         }
     }
     // an exponent, or too wide for a decimal
-    let cleaned: String = text
-        .iter()
-        .filter(|&&c| c != b'_')
-        .map(|&c| c as char)
-        .collect();
+    let cleaned: String = text.iter().filter(|&&c| c != b'_').map(|&c| c as char).collect();
     let value: f64 = cleaned.parse().map_err(|_| {
         Error::conversion(format!(
             "Could not convert string \"{}\" to DOUBLE",
@@ -431,7 +431,8 @@ pub(crate) fn deserialize_constant(
     expression_type: &mut ExpressionType,
 ) -> roastedduck_serde::Result<ParsedExpressionKind> {
     let value: Value = deserializer.read_property_with_explicit_default(200, "value", Value::default())?;
-    let literal: Literal = deserializer.read_property_with_explicit_default(201, "literal", Literal::default())?;
+    let literal: Literal =
+        deserializer.read_property_with_explicit_default(201, "literal", Literal::default())?;
     if literal.kind != LiteralKind::Invalid {
         return Ok(ParsedExpressionKind::Constant(ConstantExpression { literal }));
     }
@@ -536,7 +537,9 @@ impl ParsedExpression {
             let interval = value
                 .as_interval()
                 .ok_or_else(|| Error::internal("INTERVAL value without payload"))?;
-            let part = |name: &str, v: Value| -> Result<Self> { Ok(value_function(name, vec![Self::from_value(&v)?])) };
+            let part = |name: &str, v: Value| -> Result<Self> {
+                Ok(value_function(name, vec![Self::from_value(&v)?]))
+            };
             let months_and_days = value_function(
                 "add",
                 vec![
@@ -546,7 +549,10 @@ impl ParsedExpression {
             );
             let result = value_function(
                 "add",
-                vec![months_and_days, part("to_microseconds", Value::bigint(interval.micros))?],
+                vec![
+                    months_and_days,
+                    part("to_microseconds", Value::bigint(interval.micros))?,
+                ],
             );
             return if ty.alias().is_some() {
                 cast_to(ty, result)
@@ -602,7 +608,9 @@ impl ParsedExpression {
             }
             LogicalTypeId::Bit => literal_or_cast(Literal::bit(value.to_varchar()?)?, value),
             LogicalTypeId::Struct => struct_expression(value),
-            LogicalTypeId::Pointer => Ok(Self::literal(Literal::pointer(value.as_u64().unwrap_or_default()))),
+            LogicalTypeId::Pointer => Ok(Self::literal(Literal::pointer(
+                value.as_u64().unwrap_or_default(),
+            ))),
             LogicalTypeId::List => {
                 let children = value.children().unwrap_or_default();
                 if children.is_empty() {
@@ -664,7 +672,9 @@ fn cast_to(ty: &LogicalType, child: ParsedExpression) -> Result<ParsedExpression
         ExpressionType::OperatorCast,
         ParsedExpressionKind::Cast(CastExpression {
             child: Box::new(child),
-            cast_type: Box::new(ParsedExpression::type_expression(TypeExpression::from_logical_type(ty)?)),
+            cast_type: Box::new(ParsedExpression::type_expression(
+                TypeExpression::from_logical_type(ty)?,
+            )),
             try_cast: false,
         }),
     ))
@@ -714,7 +724,10 @@ fn map_expression(value: &Value) -> Result<ParsedExpression> {
             values.push(ParsedExpression::from_value(value)?);
         }
     }
-    let map = value_function("map", vec![list_value_expression(keys), list_value_expression(values)]);
+    let map = value_function(
+        "map",
+        vec![list_value_expression(keys), list_value_expression(values)],
+    );
     // the map constructor cannot reproduce empty or NULL-only key/value types
     cast_to(value.logical_type(), map)
 }
@@ -767,8 +780,11 @@ impl TypeExpression {
         })?;
         let type_child = |ty: &LogicalType, name: &ByteString| -> Result<ParsedExpression> {
             let expression = Self::from_logical_type(ty)?;
-            Ok(ParsedExpression::new(ExpressionType::Type, ParsedExpressionKind::Type(Box::new(expression)))
-                .with_alias(name.clone()))
+            Ok(ParsedExpression::new(
+                ExpressionType::Type,
+                ParsedExpressionKind::Type(Box::new(expression)),
+            )
+            .with_alias(name.clone()))
         };
         let mut children = Vec::new();
         match ty.id() {
@@ -781,7 +797,9 @@ impl TypeExpression {
                 if let Some(TypeInfo::String(info)) = ty.info()
                     && !info.collation.is_empty()
                 {
-                    children.push(ParsedExpression::string_constant(info.collation.clone()).with_alias("collation"));
+                    children.push(
+                        ParsedExpression::string_constant(info.collation.clone()).with_alias("collation"),
+                    );
                 }
             }
             LogicalTypeId::Enum => {
@@ -829,14 +847,22 @@ impl TypeExpression {
     }
 
     /// The UNBOUND type of a type expression written at `query_location`.
-    pub fn to_unbound_type_at(&self, query_location: Option<u64>, query_location_length: u32) -> Result<LogicalType> {
+    pub fn to_unbound_type_at(
+        &self,
+        query_location: Option<u64>,
+        query_location_length: u32,
+    ) -> Result<LogicalType> {
         Ok(LogicalType::with_info(
             LogicalTypeId::Unbound,
             TypeInfo::Unbound(self.to_unbound_info(query_location, query_location_length)?),
         ))
     }
 
-    fn to_unbound_info(&self, query_location: Option<u64>, query_location_length: u32) -> Result<UnboundTypeInfo> {
+    fn to_unbound_info(
+        &self,
+        query_location: Option<u64>,
+        query_location_length: u32,
+    ) -> Result<UnboundTypeInfo> {
         let parameters = self
             .children
             .iter()
@@ -881,7 +907,9 @@ impl TypeExpression {
     pub fn try_default_bind(&self) -> Result<LogicalType> {
         self.to_unbound_info(None, 0)
             .map_err(|_| {
-                Error::invalid_input("Cannot default bind unbound type with non-type, non-expression parameter")
+                Error::invalid_input(
+                    "Cannot default bind unbound type with non-type, non-expression parameter",
+                )
             })?
             .default_bind()
     }
@@ -898,9 +926,14 @@ pub fn type_expression_from_unbound(info: &UnboundTypeInfo) -> Result<TypeExpres
                 // matter, so a 1.x typed value (the size of `FLOAT[3]` is a BIGINT) becomes
                 // the literal the parser produces
                 TypeParameterValue::Constant(value)
-                    if value.logical_type().is_integral() && !value.is_null() && value.to_varchar_bytes().is_ok() =>
+                    if value.logical_type().is_integral()
+                        && !value.is_null()
+                        && value.to_varchar_bytes().is_ok() =>
                 {
-                    ParsedExpression::literal(Literal { kind: LiteralKind::Integer, text: value.to_varchar_bytes()? })
+                    ParsedExpression::literal(Literal {
+                        kind: LiteralKind::Integer,
+                        text: value.to_varchar_bytes()?,
+                    })
                 }
                 TypeParameterValue::Constant(value) => ParsedExpression::from_value(value)?,
                 TypeParameterValue::Type(inner) => ParsedExpression::new(
@@ -916,7 +949,11 @@ pub fn type_expression_from_unbound(info: &UnboundTypeInfo) -> Result<TypeExpres
         .collect::<Result<Vec<_>>>()?;
     Ok(TypeExpression {
         children,
-        qualified_name: QualifiedName::from_parts(info.catalog.clone(), info.schema.clone(), info.name.clone()),
+        qualified_name: QualifiedName::from_parts(
+            info.catalog.clone(),
+            info.schema.clone(),
+            info.name.clone(),
+        ),
     })
 }
 

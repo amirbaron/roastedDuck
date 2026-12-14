@@ -43,10 +43,10 @@ pub fn compare(line: &str) -> Result<()> {
         let value: SelectStatement = (&mut reader as &mut dyn Deserializer).read_property(100, "payload")?;
         reader.end()?;
         let mut writer = BinarySerializer::new(SerializationOptions {
-        // the frozen wires are DuckDB 1.5.6's, which DuckDB 2.0.1 writes at v1.5.0
-        compatibility: roastedduck_serde::StorageCompatibility::from_version_name("v1.5.0")?,
-        ..SerializationOptions::default()
-    });
+            // the frozen wires are DuckDB 1.5.6's, which DuckDB 2.0.1 writes at v1.5.0
+            compatibility: roastedduck_serde::StorageCompatibility::from_version_name("v1.5.0")?,
+            ..SerializationOptions::default()
+        });
         writer.begin();
         (&mut writer as &mut dyn Serializer).write_property(100, "payload", &value)?;
         writer.end();

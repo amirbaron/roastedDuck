@@ -7,7 +7,6 @@ use roastedduck_types::{TypeInfo, TypeParameter, TypeParameterValue, UnboundType
 
 use super::prelude::*;
 
-
 /// `TypeExpression(catalog, schema, name, children)`.
 pub(super) fn type_expression(
     catalog: impl Into<ByteString>,
@@ -49,11 +48,7 @@ fn unbound_type_info(expression: ParsedExpression) -> Result<UnboundTypeInfo> {
             expression.expression_class()
         )));
     };
-    let (catalog, schema, name) = (
-        ty.catalog().clone(),
-        ty.schema().clone(),
-        ty.type_name().clone(),
-    );
+    let (catalog, schema, name) = (ty.catalog().clone(), ty.schema().clone(), ty.type_name().clone());
     let parameters = ty
         .children
         .into_iter()
@@ -192,10 +187,7 @@ impl PegTransformer {
                 ty = if array_size < 0 {
                     simple_type_expression("list", vec![ty])
                 } else {
-                    simple_type_expression(
-                        "array",
-                        vec![ty, ParsedExpression::integer_constant(array_size)],
-                    )
+                    simple_type_expression("array", vec![ty, ParsedExpression::integer_constant(array_size)])
                 };
             }
         }

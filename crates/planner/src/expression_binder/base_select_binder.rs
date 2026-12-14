@@ -404,7 +404,10 @@ impl<'a> SelectBinder<'a> {
         }
         // Ordered-set aggregates (`quantile_cont(0.5) WITHIN GROUP (ORDER BY x)`): the
         // ordering expression becomes the first argument when it is missing.
-        let ordered_set_agg = match (function.order_bys.orders.len(), function.function_name().clone().as_bytes()) {
+        let ordered_set_agg = match (
+            function.order_bys.orders.len(),
+            function.function_name().clone().as_bytes(),
+        ) {
             (1, b"mode") => 1,
             (1, b"quantile_cont" | b"quantile_disc") => 2,
             _ => 0,
@@ -442,8 +445,11 @@ impl<'a> SelectBinder<'a> {
                 return Ok(BindResult::Unbound(error));
             }
             // The aggregate belongs here: its unbound parts are correlated columns.
-            let mut targets: Vec<&mut ParsedExpression> =
-                function.arguments.iter_mut().map(|argument| &mut *argument.expression).collect();
+            let mut targets: Vec<&mut ParsedExpression> = function
+                .arguments
+                .iter_mut()
+                .map(|argument| &mut *argument.expression)
+                .collect();
             if let Some(filter) = &mut function.filter {
                 targets.push(filter);
             }
@@ -1004,7 +1010,11 @@ impl SelectBinder<'_> {
                     super::set_bound(&mut order.expression, shifted);
                 }
             }
-            for child in [&mut window.filter_expr, &mut window.start_expr, &mut window.end_expr]
+            for child in [
+                &mut window.filter_expr,
+                &mut window.start_expr,
+                &mut window.end_expr,
+            ]
             .into_iter()
             .flatten()
             {
@@ -1050,14 +1060,16 @@ impl SelectBinder<'_> {
             children.push(bound);
         }
         // 2.0: the offset and default of lead/lag are its second and third arguments
-        let (offset_bound, default_bound) =
-            if matches!(window_type, ExpressionType::WindowLead | ExpressionType::WindowLag) {
-                let default = (children.len() > 2).then(|| children.remove(2));
-                let offset = (children.len() > 1).then(|| children.remove(1));
-                (offset, default)
-            } else {
-                (None, None)
-            };
+        let (offset_bound, default_bound) = if matches!(
+            window_type,
+            ExpressionType::WindowLead | ExpressionType::WindowLag
+        ) {
+            let default = (children.len() > 2).then(|| children.remove(2));
+            let offset = (children.len() > 1).then(|| children.remove(1));
+            (offset, default)
+        } else {
+            (None, None)
+        };
         // The children's own types (`bound->return_type`), not their literal types.
         let types: Vec<LogicalType> = children.iter().map(|child| child.return_type.clone()).collect();
         let (aggregate, bind_info, return_type) = if window_type == ExpressionType::WindowAggregate {

@@ -138,13 +138,20 @@ impl DeserializeObject for SetOperationNode {
                 "SetOperationNode must have at least two children",
             ));
         }
-        if children.len() > 2 && !matches!(setop_type, SetOperationType::Union | SetOperationType::UnionByName) {
+        if children.len() > 2
+            && !matches!(
+                setop_type,
+                SetOperationType::Union | SetOperationType::UnionByName
+            )
+        {
             return Err(Error::serialization(
                 "SetOperationNode must have exactly two children, except for UNION",
             ));
         }
         if setop_type == SetOperationType::None {
-            return Err(Error::serialization("SetOperationNode must have a set operation type"));
+            return Err(Error::serialization(
+                "SetOperationNode must have a set operation type",
+            ));
         }
         Ok(Self {
             setop_type,
@@ -234,7 +241,8 @@ impl DeserializeObject for CommonTableExpressionInfo {
         let materialized = deserializer.read_property(102, "materialized")?;
         let key_targets = deserializer.read_property_with_default(103, "key_targets")?;
         let payload_aggregates = deserializer.read_property_with_default(104, "payload_aggregates")?;
-        let query_node: Option<Box<QueryNode>> = deserializer.read_property_with_default(105, "query_node")?;
+        let query_node: Option<Box<QueryNode>> =
+            deserializer.read_property_with_default(105, "query_node")?;
         let query_node = match (query_node, query) {
             (Some(node), _) => node,
             (None, Some(query)) => query.node,

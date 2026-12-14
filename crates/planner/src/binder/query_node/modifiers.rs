@@ -145,7 +145,9 @@ pub fn prepare_modifiers(
             ResultModifier::Limit(limit) => {
                 let is_percentage = limit.limit_type == roastedduck_ast::LimitValueType::Percentage;
                 let limit_node = match limit.limit {
-                    Some(value) => bind_limit_value(scope, &mut targets, bind_state, *value, is_percentage, false)?,
+                    Some(value) => {
+                        bind_limit_value(scope, &mut targets, bind_state, *value, is_percentage, false)?
+                    }
                     None => BoundLimitNode::Unset,
                 };
                 let offset_node = match limit.offset {

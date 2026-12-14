@@ -100,7 +100,11 @@ fn new_window(
     name: &[u8],
 ) -> WindowExpression {
     WindowExpression {
-        qualified_name: roastedduck_ast::QualifiedName::from_parts(catalog, schema, name.to_ascii_lowercase()),
+        qualified_name: roastedduck_ast::QualifiedName::from_parts(
+            catalog,
+            schema,
+            name.to_ascii_lowercase(),
+        ),
         arguments: Vec::new(),
         partitions: Vec::new(),
         orders: Vec::new(),
@@ -465,11 +469,17 @@ impl<'a> Transformer<'a> {
             self.transform_order_by(&root.agg_order, &mut expr.arg_orders)?;
         }
         if win_fun_type == ExpressionType::WindowAggregate {
-            expr.arguments = children.drain(..).map(roastedduck_ast::FunctionArgument::from_child).collect();
+            expr.arguments = children
+                .drain(..)
+                .map(roastedduck_ast::FunctionArgument::from_child)
+                .collect();
         } else {
             let count = children.len();
             // 2.0: the offset and default of lead/lag are arguments too
-            expr.arguments = children.drain(..).map(roastedduck_ast::FunctionArgument::from_child).collect();
+            expr.arguments = children
+                .drain(..)
+                .map(roastedduck_ast::FunctionArgument::from_child)
+                .collect();
             match win_fun_type {
                 ExpressionType::WindowLead | ExpressionType::WindowLag => {
                     if count > 3 {

@@ -3,8 +3,8 @@
 
 #![allow(unused_imports, reason = "a prelude: not every module uses every item")]
 
-pub(crate) use roastedduck_ast::*;
 pub(crate) use roastedduck_ast as ast;
+pub(crate) use roastedduck_ast::*;
 pub(crate) use roastedduck_common::{
     ByteString, CaseInsensitiveMap, Error, ErrorKind, OrderedMap, Result, byte_format,
 };

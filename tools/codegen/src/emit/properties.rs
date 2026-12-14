@@ -146,9 +146,7 @@ impl Emitter<'_> {
             | CppType::Map(..)
             | CppType::CaseInsensitiveMap(_)
             | CppType::CaseInsensitiveSet
-            | CppType::IdentifierSet => {
-                (format!("&'a {}", self.element_type(&member.ty)?), Pass::Reference)
-            }
+            | CppType::IdentifierSet => (format!("&'a {}", self.element_type(&member.ty)?), Pass::Reference),
             CppType::Pair(..) => (self.element_type(&member.ty)?, Pass::Value),
             scalar => (self.element_type(scalar)?, Pass::Value),
         })

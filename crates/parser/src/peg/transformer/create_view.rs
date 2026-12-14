@@ -38,7 +38,9 @@ pub(super) fn to_recursive_cte(
     for modifier in &modifiers {
         match modifier {
             ResultModifier::Limit(_) => {
-                return Err(Error::parser("LIMIT or OFFSET in a recursive query is not allowed"));
+                return Err(Error::parser(
+                    "LIMIT or OFFSET in a recursive query is not allowed",
+                ));
             }
             ResultModifier::Order(_) => {
                 return Err(Error::parser("ORDER BY in a recursive query is not allowed"));

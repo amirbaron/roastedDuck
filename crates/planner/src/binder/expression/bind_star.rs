@@ -50,7 +50,9 @@ fn is_qualified_star(expr: &ParsedExpression) -> bool {
 /// `Binder::IsQualifiedCountStar`: `COUNT(tbl.*)`, as an aggregate or a window function.
 pub fn is_qualified_count_star(expr: &ParsedExpression) -> bool {
     let (function_name, distinct, arguments) = match &expr.kind {
-        ParsedExpressionKind::Function(function) => (function.function_name(), function.distinct, &function.arguments),
+        ParsedExpressionKind::Function(function) => {
+            (function.function_name(), function.distinct, &function.arguments)
+        }
         ParsedExpressionKind::Window(window) => (window.function_name(), window.distinct, &window.arguments),
         _ => return false,
     };
@@ -590,7 +592,10 @@ fn replace_unpacked_star_expression(
             for child in std::mem::take(&mut function.arguments) {
                 add_unpacked_child(*child.expression, &mut new_children, star_list, star, regex)?;
             }
-            function.arguments = new_children.into_iter().map(roastedduck_ast::FunctionArgument::from_child).collect();
+            function.arguments = new_children
+                .into_iter()
+                .map(roastedduck_ast::FunctionArgument::from_child)
+                .collect();
             let orders = &mut function.order_bys.orders;
             if !orders.is_empty() {
                 let mut new_orders = Vec::with_capacity(orders.len());

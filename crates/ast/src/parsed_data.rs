@@ -49,7 +49,8 @@ impl DeserializeObject for SampleOptions {
         let method = deserializer.read_property(102, "method")?;
         let seed: i64 = deserializer.read_property_with_default(103, "seed")?;
         let seed = u64::try_from(seed).ok();
-        let repeatable = deserializer.read_property_with_explicit_default(104, "repeatable", seed.is_some())?;
+        let repeatable =
+            deserializer.read_property_with_explicit_default(104, "repeatable", seed.is_some())?;
         let sample_rate = deserializer.read_property_with_explicit_default(105, "sample_rate", -1.0)?;
         if sample_size.is_null() {
             return Err(Error::serialization("Sample size cannot be NULL"));
@@ -314,8 +315,11 @@ impl DeserializeObject for CreateViewInfo {
         let list: Vec<Value> = deserializer.read_property_with_default(205, "column_comments")?;
         let mut column_comments: OrderedMap<roastedduck_common::ByteString, Value> =
             deserializer.read_property_with_default(206, "column_comments_map")?;
-        let security_type =
-            deserializer.read_property_with_explicit_default(207, "security_type", ViewSecurityType::RegularView)?;
+        let security_type = deserializer.read_property_with_explicit_default(
+            207,
+            "security_type",
+            ViewSecurityType::RegularView,
+        )?;
         if !list.is_empty() {
             if !column_comments.is_empty() {
                 return Err(Error::serialization(

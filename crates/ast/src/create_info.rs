@@ -260,10 +260,12 @@ impl DeserializeObject for CreateInfo {
             CatalogType::TableEntry => {
                 CreateInfoKind::Table(Box::new(CreateTableInfo::deserialize_fields(deserializer)?))
             }
-            CatalogType::SchemaEntry => CreateInfoKind::Schema(crate::CreateSchemaInfo::deserialize_fields(deserializer)?),
-            CatalogType::TriggerEntry => {
-                CreateInfoKind::Trigger(Box::new(crate::CreateTriggerInfo::deserialize_fields(deserializer)?))
+            CatalogType::SchemaEntry => {
+                CreateInfoKind::Schema(crate::CreateSchemaInfo::deserialize_fields(deserializer)?)
             }
+            CatalogType::TriggerEntry => CreateInfoKind::Trigger(Box::new(
+                crate::CreateTriggerInfo::deserialize_fields(deserializer)?,
+            )),
             CatalogType::ViewEntry => {
                 CreateInfoKind::View(Box::new(CreateViewInfo::deserialize_fields(deserializer)?))
             }

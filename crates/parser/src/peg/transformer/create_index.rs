@@ -45,7 +45,10 @@ impl PegTransformer {
                 && column_ref.column_names.len() == 1
             {
                 // a new expression, without the location of the original (as in C++)
-                expr = ParsedExpression::column_ref(vec![table.table_name().clone(), column_ref.column_names[0].clone()]);
+                expr = ParsedExpression::column_ref(vec![
+                    table.table_name().clone(),
+                    column_ref.column_names[0].clone(),
+                ]);
             }
             if expr.expression_type == ExpressionType::Collate {
                 return Err(Error::not_implemented("Index with collation not supported yet!"));
@@ -75,7 +78,10 @@ impl PegTransformer {
                 "Creating partial indexes is not supported currently",
             ));
         }
-        let mut info = create_info(table.schema_name().clone(), CreateInfoKind::Index(Box::new(index_info)));
+        let mut info = create_info(
+            table.schema_name().clone(),
+            CreateInfoKind::Index(Box::new(index_info)),
+        );
         info.catalog = table.catalog_name().clone();
         info.on_conflict = on_create_conflict(if_not_exists);
         Ok(info)

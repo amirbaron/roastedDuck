@@ -116,10 +116,18 @@ pub fn compare(line: &str) -> Result<()> {
     }
     let expected = unhex(fields[2])?;
     if actual != expected {
-        let hex = |bytes: &[u8]| bytes.iter()
-            .flat_map(|&byte| [b"0123456789abcdef"[usize::from(byte >> 4)], b"0123456789abcdef"[usize::from(byte & 15)]])
-            .map(char::from)
-            .collect::<String>();
+        let hex = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .flat_map(|&byte| {
+                    [
+                        b"0123456789abcdef"[usize::from(byte >> 4)],
+                        b"0123456789abcdef"[usize::from(byte & 15)],
+                    ]
+                })
+                .map(char::from)
+                .collect::<String>()
+        };
         return Err(Error::internal(format!(
             "native statement wire differs: expected {} actual {}",
             hex(&expected),

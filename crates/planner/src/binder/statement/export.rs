@@ -62,7 +62,9 @@ fn export_select(
                 alias: roastedduck_common::ByteString::new(),
                 sample: None,
                 query_location: None,
-                kind: TableRefKind::BaseTable(Box::new(roastedduck_ast::BaseTableRef::new(catalog, schema, table))),
+                kind: TableRefKind::BaseTable(Box::new(roastedduck_ast::BaseTableRef::new(
+                    catalog, schema, table,
+                ))),
                 query_location_length: 0,
             }),
             where_clause: None,

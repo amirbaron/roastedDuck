@@ -2,7 +2,9 @@
 //! (`use_legacy_serialization`): `LIMIT x%` is a `LimitModifier` with a percentage, which
 //! storage versions before v2.0.0 hold as the legacy `LIMIT_PERCENT_MODIFIER`.
 
-use roastedduck_serde::{DeserializeObject, Deserializer, Result, SerializeObject, Serializer, StorageVersion};
+use roastedduck_serde::{
+    DeserializeObject, Deserializer, Result, SerializeObject, Serializer, StorageVersion,
+};
 
 use crate::{LimitValueType, ParsedExpression, ResultModifier, ResultModifierType};
 

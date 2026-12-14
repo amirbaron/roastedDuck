@@ -7,7 +7,10 @@ use crate::peg::parse_result::SpecialStringCharacter;
 /// `StringLiteralParseResult::ToExpression`: the constant a string literal stands for.
 /// `N'..'` is a cast to VARCHAR, `X'..'` a BLOB of its hex digits (`Literal::Hex`),
 /// `B'..'` a BIT string (`Literal::Bit`) and `E'..'` decodes its backslash escapes.
-pub(crate) fn string_literal_expression(text: &str, string_type: SpecialStringCharacter) -> Result<ParsedExpression> {
+pub(crate) fn string_literal_expression(
+    text: &str,
+    string_type: SpecialStringCharacter,
+) -> Result<ParsedExpression> {
     match string_type {
         SpecialStringCharacter::Standard => Ok(ParsedExpression::string_constant(text)),
         SpecialStringCharacter::NationalString => Ok(ParsedExpression::cast(
@@ -71,7 +74,9 @@ fn escape_string_expression(text: &str) -> Result<ParsedExpression> {
         i += 1;
     }
     if escaped.contains(&0) {
-        return Err(Error::parser("Null character not permitted in escape string literal"));
+        return Err(Error::parser(
+            "Null character not permitted in escape string literal",
+        ));
     }
     match std::str::from_utf8(&escaped) {
         Ok(text) => Ok(ParsedExpression::string_constant(text)),

@@ -104,7 +104,9 @@ fn outcome(mode: &str, name: ByteString) -> Result<(Vec<u8>, ByteString)> {
             }),
         )
     } else {
-        let arguments = vec![roastedduck_ast::FunctionArgument::new(ParsedExpression::constant(Value::integer(1)))];
+        let arguments = vec![roastedduck_ast::FunctionArgument::new(
+            ParsedExpression::constant(Value::integer(1)),
+        )];
         let mut function = FunctionExpression {
             qualified_name: roastedduck_ast::QualifiedName::new("fn"),
             arguments,
@@ -117,8 +119,12 @@ fn outcome(mode: &str, name: ByteString) -> Result<(Vec<u8>, ByteString)> {
         };
         match mode {
             "function-name" => function.qualified_name = roastedduck_ast::QualifiedName::new(name),
-            "function-catalog" => function.qualified_name = roastedduck_ast::QualifiedName::from_parts(name, "", "fn"),
-            "function-schema" => function.qualified_name = roastedduck_ast::QualifiedName::from_parts("", name, "fn"),
+            "function-catalog" => {
+                function.qualified_name = roastedduck_ast::QualifiedName::from_parts(name, "", "fn")
+            }
+            "function-schema" => {
+                function.qualified_name = roastedduck_ast::QualifiedName::from_parts("", name, "fn")
+            }
             "postfix" => {
                 let mut name = name;
                 name.push_bytes("__postfix__postfix");
