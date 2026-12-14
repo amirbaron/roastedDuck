@@ -1801,10 +1801,8 @@ mod tests {
         let error = catalog
             .create_entry_committed("main", with_dependency("t2"))
             .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "INTERNAL Error: Couldn't locate entry: 'main.mood(Type)'"
-        );
+        assert_eq!(error.kind(), roastedduck_common::ErrorKind::Internal);
+        assert_eq!(error.raw_message(), "Couldn't locate entry: 'main.mood(Type)'");
         let mood = catalog.new_entry(
             "mood",
             EntryKind::Type(TypeEntry {
