@@ -905,6 +905,7 @@ test/sql/alter/rename_view/test_rename_view_incorrect.test
 test/sql/alter/rename_view/test_rename_view_table.test
 test/sql/alter/struct/add_col_nested_struct.test
 test/sql/alter/struct/add_col_struct.test
+test/sql/alter/struct/alter_nested_struct_field_not_implemented.test
 test/sql/alter/struct/drop_col_nested_struct.test
 test/sql/alter/struct/drop_col_struct.test
 test/sql/alter/struct/rename_col_struct_case_insensitive.test
@@ -1072,8 +1073,10 @@ test/sql/catalog/case_insensitive_cte.test
 test/sql/catalog/case_insensitive_operations.test
 test/sql/catalog/case_insensitive_using.test
 test/sql/catalog/comment_on.test
+test/sql/catalog/comment_on_column.test
 test/sql/catalog/comment_on_column_remote_catalog.test
 test/sql/catalog/comment_on_dependencies.test
+test/sql/catalog/comment_on_extended.test
 test/sql/catalog/comment_on_pg_description.test
 test/sql/catalog/comment_on_sequence_counter.test
 test/sql/catalog/comment_on_wal.test
@@ -1144,6 +1147,7 @@ test/sql/catalog/sequence/sequence_offset_increment.test
 test/sql/catalog/sequence/sequence_wal_last_value_concurrent.test
 test/sql/catalog/sequence/test_duckdb_sequences.test
 test/sql/catalog/sequence/test_sequence_dependency.test
+test/sql/catalog/sequence/test_sequence_google_fuzz.test
 test/sql/catalog/table/create_table_as_abort.test
 test/sql/catalog/table/long_identifier.test
 test/sql/catalog/table/test_concurrent_constraints.test_slow
@@ -1925,6 +1929,7 @@ test/sql/export/export_macros.test
 test/sql/export/export_quoted_structs.test
 test/sql/export/export_quoted_union.test
 test/sql/export/export_temp_tables.test
+test/sql/export/export_typed_null.test
 test/sql/export/export_types.test
 test/sql/export/parquet/export_parquet_bit.test
 test/sql/export/parquet/export_parquet_enum.test
@@ -2078,6 +2083,7 @@ test/sql/function/list/generate_series_timestamp.test
 test/sql/function/list/generate_subscripts.test
 test/sql/function/list/icu_generate_series_timestamptz.test
 test/sql/function/list/lambda_constant_null.test
+test/sql/function/list/lambdas/arrow/arrow_storage_before_v2.test
 test/sql/function/list/lambdas/arrow/expression_iterator_cases_deprecated.test
 test/sql/function/list/lambdas/arrow/filter_deprecated.test
 test/sql/function/list/lambdas/arrow/lambda_scope_deprecated.test
@@ -2921,10 +2927,12 @@ test/sql/parser/bare_column_alias_keywords.test
 test/sql/parser/columns_aliases.test
 test/sql/parser/columns_issue9867.test
 test/sql/parser/columns_unpacked_empty.test
+test/sql/parser/cte_printing.test
 test/sql/parser/custom_prefix_operator.test
 test/sql/parser/digit_separators.test
 test/sql/parser/division_operator_precedence.test
 test/sql/parser/dollar_quotes_internal_issue2224.test
+test/sql/parser/drop_qualified_names.test
 test/sql/parser/empty_quoted_identifier.test
 test/sql/parser/expression_depth_limit.test
 test/sql/parser/fetch_first.test
@@ -3043,6 +3051,7 @@ test/sql/peg_parser/parser/window_function.test
 test/sql/peg_parser/parser/with_ordinality.test
 test/sql/peg_parser/peg_syntax_error.test
 test/sql/peg_parser/qualified_operator.test
+test/sql/peg_parser/transformer/alter_statement.test
 test/sql/peg_parser/transformer/attach_statement.test
 test/sql/peg_parser/transformer/between_asymmetric.test
 test/sql/peg_parser/transformer/delete_statement.test
@@ -3246,6 +3255,7 @@ test/sql/setops/test_union_by_name.test
 test/sql/setops/test_union_error.test
 test/sql/setops/test_union_except_empty.test
 test/sql/setops/test_union_order.test
+test/sql/setops/test_union_staged_types.test
 test/sql/setops/test_union_subquery.test
 test/sql/setops/test_union_type_cast.test
 test/sql/setops/union_aggregate.test
@@ -3280,6 +3290,7 @@ test/sql/settings/setting_null_order.test
 test/sql/settings/setting_order.test
 test/sql/settings/setting_preserve_identifier_case.test
 test/sql/settings/setting_profiling_mode.test
+test/sql/settings/test_disabled_file_systems.test
 test/sql/settings/test_disabled_local_filesystem_secrets.test
 test/sql/settings/test_external_access_metadata.test
 test/sql/settings/test_external_access_secrets.test
@@ -3333,6 +3344,7 @@ test/sql/storage/bc/test_broken_view_v092.test
 test/sql/storage/bc/test_lag_lead_v1_5.test
 test/sql/storage/bc/test_null_stats_v1_5.test
 test/sql/storage/bc/test_repeatable_sample_v1_5.test
+test/sql/storage/bc/test_slice_bounds_storage_version.test
 test/sql/storage/bc/test_slice_bounds_v1_5.test
 test/sql/storage/bc/test_view_v092.test
 test/sql/storage/buffer_manager.test_slow
@@ -4410,6 +4422,7 @@ test/sql/types/nested/list/test_list_index.test
 test/sql/types/nested/list/test_list_slice.test
 test/sql/types/nested/list/test_list_slice_negative_step.test
 test/sql/types/nested/list/test_list_slice_numeric_limits.test
+test/sql/types/nested/list/test_list_slice_step.test
 test/sql/types/nested/list/test_nested_list.test
 test/sql/types/nested/list/test_scalar_list.test
 test/sql/types/nested/map/map_from_entries/column.test
@@ -4473,6 +4486,7 @@ test/sql/types/numeric/utinyint_try_cast.test
 test/sql/types/string/test_big_strings.test
 test/sql/types/string/test_scan_big_varchar.test_slow
 test/sql/types/string/test_unicode.test
+test/sql/types/struct/create_qualified_type_array.test
 test/sql/types/struct/create_type_struct.test
 test/sql/types/struct/inet_struct_comparison.test
 test/sql/types/struct/nested_struct_projection_pushdown.test
@@ -4512,6 +4526,7 @@ test/sql/types/struct/unnest_struct_mix.test
 test/sql/types/struct/update_empty_row.test
 test/sql/types/test_date_cast.test
 test/sql/types/test_null_type.test
+test/sql/types/test_quotes.test
 test/sql/types/test_typeof.test
 test/sql/types/test_user_type_errors_18452.test
 test/sql/types/time/test_time.test
@@ -4678,6 +4693,7 @@ test/sql/variant/variant_nested_arrays.test
 test/sql/vector_types/list_vector_types.test
 test/sql/vector_types/struct_vector_types.test_slow
 test/sql/window/parallel_collection_combine.test
+test/sql/window/test_basic_window.test
 test/sql/window/test_constant_orderby.test
 test/sql/window/test_custom_spooling.test_slow
 test/sql/window/test_dense_rank.test
