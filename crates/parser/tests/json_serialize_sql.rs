@@ -58,7 +58,7 @@ fn without_source_range(json: &str) -> String {
             let Some(length) = result[value..].find('"') else {
                 break;
             };
-            result.replace_range(start..value + length + 1, "");
+            result.replace_range(start..=value + length, "");
         }
     }
     result
