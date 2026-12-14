@@ -13,6 +13,12 @@
 //! A checkpoint appends a `CHECKPOINT` entry with the root it will write, and commits go
 //! to `db.duckdb.wal.checkpoint` while it runs. Once the checkpoint wrote its header, that
 //! file replaces the WAL (or the WAL is removed if no commit wrote to it).
+//!
+//! # Entries
+//! The entries that name catalog entries or carry their `CreateInfo` are generated from
+//! DuckDB 2.0.1's `wal.json` ([`WalCheckpoint`], [`WalCreateTable`], [`WalDropTable`], ...,
+//! re-exported here): from storage version v2.0.0 on they name an entry by its whole
+//! `qualified_name` (the schema path and the name), before it by its schema and name.
 
 use std::io::{BufReader, ErrorKind as IoErrorKind, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -22,10 +28,11 @@ use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_crypto::{CipherType, EncryptionNonce, EncryptionState, EncryptionTag, EncryptionVersion};
 use roastedduck_function::registered_files::OpenFlags;
 use roastedduck_serde::binary::BinarySerializer;
-use roastedduck_serde::{Deserializer, SerializationOptions, Serializer, StorageVersion};
+use roastedduck_ast::QualifiedName;
+use roastedduck_serde::{Deserializer, SerializationOptions, SerializeObject, Serializer, StorageVersion};
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
-use crate::checkpoint::pointers::{PersistentCollectionData, serialize_meta_block_pointer};
+use crate::checkpoint::pointers::PersistentCollectionData;
 use crate::checkpoint::stream::{ReadStream, StreamDeserializer};
 use crate::checkpoint::vector_serde::serialize_chunk;
 use crate::data_table::{DataTable, DataTableInfo};
@@ -33,6 +40,12 @@ use crate::encryption::FileEncryption;
 use crate::metadata::MetaBlockPointer;
 use crate::single_file_block_manager::SingleFileBlockManager;
 use crate::storage_info::{DB_IDENTIFIER_LEN, checksum};
+
+pub use crate::generated::wal::{
+    WalCheckpoint, WalCreateMacro, WalCreateSchema, WalCreateSequence, WalCreateTable, WalCreateTableMacro,
+    WalCreateTrigger, WalCreateType, WalCreateView, WalDropIndex, WalDropMacro, WalDropSchema, WalDropSequence,
+    WalDropTable, WalDropTableMacro, WalDropTrigger, WalDropType, WalDropView, WalSequenceValue, WalUseTable,
+};
 
 /// The WAL version written (`WAL_VERSION_NUMBER`).
 pub const WAL_VERSION_NUMBER: u64 = 2;
@@ -198,15 +211,12 @@ impl WalBatch {
 
     /// Writes `USE_TABLE` for `table` (`WriteSetTable`).
     pub fn use_table(&mut self, table: &Arc<DataTableInfo>) -> Result<()> {
-        let schema = table.schema_name();
-        let name = table.table_name();
-        self.entry(WalType::UseTable, |s| {
-            if s.should_serialize(StorageVersion::V2_0_0) {
-                return write_wal_qualified_name(s, 103, &[schema.as_bytes(), name.as_bytes()]);
-            }
-            s.write_property(101, "schema", &schema)?;
-            s.write_property(102, "table", &name)
-        })?;
+        let entry = WalUseTable {
+            qualified_name: QualifiedName {
+                path: vec![table.schema_name(), table.table_name()],
+            },
+        };
+        self.entry(WalType::UseTable, |s| entry.serialize_fields(s))?;
         self.current_table = Some(Arc::clone(table));
         Ok(())
     }
@@ -259,41 +269,16 @@ impl WalBatch {
         counter: i64,
         last_value: Option<i64>,
     ) -> Result<()> {
-        self.entry(WalType::SequenceValue, |s| {
-            if s.should_serialize(StorageVersion::V2_0_0) {
-                // `WALSequenceValue` of v2.0.0: counts with their defaults, the value
-                // `currval` returns, then the name.
-                s.write_property_with_default(103, "usage_count", &usage_count)?;
-                s.write_property_with_default(104, "counter", &counter)?;
-                s.write_optional_with(105, "last_value", last_value.is_none(), |s| {
-                    s.on_nullable_begin(true);
-                    s.write_i64(last_value.unwrap_or_default());
-                    s.on_nullable_end();
-                    Ok(())
-                })?;
-                return write_wal_qualified_name(s, 106, &[schema.as_ref(), name.as_ref()]);
-            }
-            s.on_property_begin(101, "schema");
-            s.write_string_bytes(schema.as_ref());
-            s.on_property_end();
-            s.on_property_begin(102, "name");
-            s.write_string_bytes(name.as_ref());
-            s.on_property_end();
-            s.write_property(103, "usage_count", &usage_count)?;
-            s.write_property(104, "counter", &counter)
-        })
+        let entry = WalSequenceValue {
+            qualified_name: QualifiedName {
+                path: vec![schema.as_ref().into(), name.as_ref().into()],
+            },
+            usage_count,
+            counter,
+            last_value,
+        };
+        self.entry(WalType::SequenceValue, |s| entry.serialize_fields(s))
     }
-}
-
-/// A `QualifiedName` property of a WAL entry (`WritePropertyWithDefault<QualifiedName>`;
-/// a name is never empty): the schema path and the name.
-pub fn write_wal_qualified_name(s: &mut dyn Serializer, field_id: u16, path: &[&[u8]]) -> Result<()> {
-    s.write_object_property(field_id, "qualified_name", |s| {
-        s.write_list_property(100, "path", path.len(), |s, index| {
-            s.write_string_bytes(path[index]);
-            Ok(())
-        })
-    })
 }
 
 /// Row groups of one table an optimistic write stored and a commit moved into the table
@@ -736,12 +721,10 @@ impl WalGuard<'_> {
     /// Records that a checkpoint with root `meta_block` started and switches commits to
     /// the checkpoint WAL (`WALStartCheckpoint`): if the process dies before the
     /// checkpoint finishes, replay sees whether it completed, and replays the commits it
-    /// did not include from the checkpoint WAL. Returns whether the WAL had entries;
-    /// without, nothing changes.
+    /// did not include from the checkpoint WAL. An empty WAL gets the marker too (a
+    /// forced checkpoint), so that commits during the checkpoint go to the checkpoint WAL
+    /// of the next iteration. Returns whether commits were switched.
     pub fn start_checkpoint(&mut self, meta_block: MetaBlockPointer) -> Result<bool> {
-        if self.state.size == 0 {
-            return Ok(false);
-        }
         if self.state.checkpoint_iteration.is_some() {
             return Err(Error::internal(roastedduck_common::byte_format!(
                 "Current WAL path \"{}\" does not match base WAL path \"{}\" in WALStartCheckpoint",
@@ -750,9 +733,7 @@ impl WalGuard<'_> {
             )));
         }
         let mut batch = self.wal.batch();
-        batch.entry(WalType::Checkpoint, |s| {
-            s.write_object_property(101, "meta_block", |s| serialize_meta_block_pointer(s, meta_block))
-        })?;
+        batch.entry(WalType::Checkpoint, |s| WalCheckpoint { meta_block }.serialize_fields(s))?;
         // The marker is written even when commits are not (`WriteCheckpoint`).
         let no_writes = std::mem::take(&mut self.state.no_writes);
         let result = self.commit(batch);
@@ -1136,5 +1117,76 @@ mod tests {
             .read_property(100, "wal_type")
             .unwrap();
         assert_eq!(WalType::from_u8(wal_type), Some(WalType::DeleteTuple));
+    }
+
+    /// The bytes of `entry` written for storage version `version`.
+    fn entry_bytes(entry: &dyn SerializeObject, version: &str) -> Vec<u8> {
+        let options = SerializationOptions {
+            compatibility: roastedduck_serde::StorageCompatibility::from_version_name(version).unwrap(),
+            ..SerializationOptions::default()
+        };
+        let mut serializer = BinarySerializer::new(options);
+        serializer.begin();
+        entry.serialize_fields(&mut serializer).unwrap();
+        serializer.end();
+        serializer.into_bytes()
+    }
+
+    fn read_entry<T: roastedduck_serde::DeserializeObject>(bytes: &[u8]) -> T {
+        let mut deserializer = BinaryDeserializer::new(bytes);
+        deserializer.begin().unwrap();
+        let entry = T::deserialize_fields(&mut deserializer).unwrap();
+        deserializer.end().unwrap();
+        entry
+    }
+
+    #[test]
+    fn entries_keep_their_whole_qualified_name() {
+        // A nested schema path (`a.b`) survives from v2.0.0 on; older versions write the
+        // innermost schema and the name (`LegacySchema()`, `LegacyName()`).
+        let entry = WalDropTable {
+            qualified_name: QualifiedName {
+                path: vec!["a".into(), "b".into(), "t".into()],
+            },
+        };
+        let read: WalDropTable = read_entry(&entry_bytes(&entry, "v2.0.0"));
+        assert_eq!(read.qualified_name.path, entry.qualified_name.path);
+        let read: WalDropTable = read_entry(&entry_bytes(&entry, "v1.5.0"));
+        assert_eq!(read.qualified_name.path, vec!["b", "t"]);
+        let schema = WalCreateSchema {
+            schema: "b".into(),
+            qualified_name: QualifiedName {
+                path: vec!["a".into(), "b".into()],
+            },
+        };
+        let read: WalCreateSchema = read_entry(&entry_bytes(&schema, "v2.0.0"));
+        assert_eq!(read.qualified_name.path, vec!["a", "b"]);
+        let read: WalCreateSchema = read_entry(&entry_bytes(&schema, "v1.5.0"));
+        assert_eq!(read.qualified_name.path, Vec::<roastedduck_common::ByteString>::new());
+        assert_eq!(read.schema, "b");
+    }
+
+    #[test]
+    fn sequence_values_write_their_last_value_from_v2() {
+        let entry = WalSequenceValue {
+            qualified_name: QualifiedName {
+                path: vec!["main".into(), "s".into()],
+            },
+            usage_count: 3,
+            counter: 7,
+            last_value: Some(6),
+        };
+        let read: WalSequenceValue = read_entry(&entry_bytes(&entry, "v2.0.0"));
+        assert_eq!((read.usage_count, read.counter, read.last_value), (3, 7, Some(6)));
+        assert_eq!(read.qualified_name.path, vec!["main", "s"]);
+        let read: WalSequenceValue = read_entry(&entry_bytes(&entry, "v1.5.0"));
+        assert_eq!((read.usage_count, read.counter, read.last_value), (3, 7, None));
+        assert_eq!(read.qualified_name.path, vec!["main", "s"]);
+        let unset = WalSequenceValue {
+            last_value: None,
+            ..entry
+        };
+        let read: WalSequenceValue = read_entry(&entry_bytes(&unset, "v2.0.0"));
+        assert_eq!(read.last_value, None);
     }
 }

@@ -55,6 +55,21 @@ impl<T: DeserializePointee> DeserializePointee for Arc<T> {
     }
 }
 
+/// DuckDB's `optional<int64_t>` is written like a pointer: a presence flag, then the value
+/// (`Serializer::WriteValue(const optional<T> &)`).
+impl Pointee for i64 {
+    fn serialize_pointee(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_i64(*self);
+        Ok(())
+    }
+}
+
+impl DeserializePointee for i64 {
+    fn deserialize_pointee(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        deserializer.read_i64()
+    }
+}
+
 /// `Option` is a nullable pointer.
 impl<T: Pointee> Serialize for Option<T> {
     fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {

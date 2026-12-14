@@ -348,13 +348,21 @@ impl<'a> Transformer<'a> {
         })))
     }
 
-    /// `TransformCopyOptions`: `(FORMAT csv, HEADER, ...)`.
+    /// `TransformCopyOptions`: `(FORMAT csv, HEADER, ...)`. The names are lowercased, as the
+    /// 2.0.1 `legacy_parser` extension does (like the PEG parser).
     pub(crate) fn transform_copy_options(&mut self, info: &mut CopyInfo, options: &'a List) -> Result<()> {
         let mut parsed: CiHashMap<Option<ParsedExpression>, roastedduck_common::ByteString> =
             CiHashMap::new_with_keys();
         for node in options {
             let def_elem: &'a DefElem = cast_node(node)?;
-            let name = def_elem.defname.clone().unwrap_or_default();
+            let name = roastedduck_common::ByteString::from(
+                def_elem
+                    .defname
+                    .clone()
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .to_ascii_lowercase(),
+            );
             if parsed.contains_key(&name) {
                 return Err(Error::parser(roastedduck_common::byte_format!(
                     "Unexpected duplicate option \"{name}\""

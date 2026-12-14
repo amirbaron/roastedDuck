@@ -27,6 +27,9 @@ fn count_result(plan: LogicalOperator) -> BoundStatement {
 
 /// `CREATE ...` (DuckDB's `Binder::Bind(CreateStatement &)`).
 pub fn bind_create(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<BoundStatement> {
+    if matches!(info.kind, CreateInfoKind::Schema(_)) {
+        bind_schema_path(scope, info)?;
+    }
     info.reject_nested_schema()?;
     let plan = match &info.kind {
         CreateInfoKind::Schema(_) => {
@@ -235,6 +238,56 @@ fn bind_create_type(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<
 }
 
 /// The catalog a schema is created in (`Binder::BindCatalog`).
+/// The dotted name of `CREATE SCHEMA` (`Binder::BindCreateSchema` with `ResolveCatalog`, and
+/// the parent lookup of `DuckCatalog::CreateSchemaInternal`). The leading part is a catalog
+/// when it names an attached database; otherwise every part before the new schema is a parent
+/// schema in the catalog the search path gives it. The first parent must exist (`"a" is not a
+/// catalog or schema`); the next ones cannot, as roastedDuck has no nested schemas yet, and a
+/// schema inside an existing one is refused with the nested-schema error (M3).
+fn bind_schema_path(scope: &BindScope<'_>, info: &mut CreateInfo) -> Result<()> {
+    let path: Vec<ByteString> = if !info.nested_path.is_empty() {
+        info.nested_path.clone()
+    } else if !info.catalog.is_empty() {
+        vec![info.catalog.clone(), info.schema.clone()]
+    } else {
+        return Ok(());
+    };
+    // `temp` and `system` are databases in DuckDB whether or not they are attached here.
+    let is_catalog = scope.context.catalog(&path[0]).is_some()
+        || path[0].eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG)
+        || path[0].eq_ignore_ascii_case("system");
+    let (catalog, parents) = if is_catalog {
+        (path[0].clone(), &path[1..path.len() - 1])
+    } else {
+        (
+            scope.context.default_catalog_for(&path[0]),
+            &path[..path.len() - 1],
+        )
+    };
+    let Some(first) = parents.first() else {
+        // `catalog.schema`
+        return Ok(());
+    };
+    if !scope.context.has_schema(&catalog, first) {
+        // The identifier in double quotes, its quotes doubled.
+        let mut message = vec![b'"'];
+        for &byte in first.as_bytes() {
+            if byte == b'"' {
+                message.push(byte);
+            }
+            message.push(byte);
+        }
+        message.extend_from_slice(b"\" is not a catalog or schema");
+        return Err(Error::catalog(ByteString::from(message)));
+    }
+    if let Some(second) = parents.get(1) {
+        return Err(Error::catalog(roastedduck_common::byte_format!(
+            "Schema with name {second} does not exist!"
+        )));
+    }
+    Err(roastedduck_ast::nested_schema_error(&path))
+}
+
 fn bind_catalog(scope: &BindScope<'_>, catalog: impl AsRef<[u8]>) -> ByteString {
     let catalog = catalog.as_ref();
     match scope.context.catalog(catalog.as_ref()) {

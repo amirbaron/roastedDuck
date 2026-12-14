@@ -24,6 +24,40 @@ use crate::table::{
 use crate::table_filter::TableFilterSet;
 use crate::transaction::{LocalStorage, LocalTableStorage, Transaction, TransactionData};
 
+/// How a vacuum treats a table's indexes when it moves row ids (DuckDB's
+/// `VacuumIndexStrategy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VacuumIndexStrategy {
+    /// The indexes cannot follow moved row ids, so no row id moves.
+    KeepRowIds,
+    /// The moved rows are deleted from every index under their old row ids and inserted
+    /// under their new ones (`VacuumIndexRemapper`, storage version v2.0.0).
+    Remap,
+    /// The indexes are built anew after the vacuum (`vacuum_rebuild_indexes`).
+    Rebuild,
+    /// The table has no indexes.
+    NoIndexes,
+}
+
+/// The rows a vacuum merge moved, for the indexes (`VacuumIndexRemapper`'s buffer): their
+/// indexed columns and their old and new row ids.
+#[derive(Debug, Default)]
+pub struct IndexRemap {
+    /// The table's indexed columns, sorted (`TableIndexList::InitializeIndexChunk`).
+    pub columns: Vec<usize>,
+    /// The moved rows, a chunk at a time.
+    pub rows: Vec<RemappedRows>,
+}
+
+/// A chunk of rows a vacuum merge moved.
+#[derive(Debug)]
+pub struct RemappedRows {
+    /// The indexed columns of the rows, in the order of [`IndexRemap::columns`].
+    pub keys: DataChunk,
+    pub old_row_ids: Vec<i64>,
+    pub new_row_ids: Vec<i64>,
+}
+
 /// Lazy ART reads use the same block manager as the table: checksum validation and
 /// decryption happen when it pins the persisted block, not during catalog loading.
 #[derive(Debug)]
@@ -569,6 +603,85 @@ impl DataTable {
         }
     }
 
+    /// How a vacuum treats the table's indexes when it moves row ids
+    /// (`RowGroupCollection::GetVacuumIndexStrategy`).
+    pub fn vacuum_index_strategy(&self) -> VacuumIndexStrategy {
+        if self.can_vacuum_remap() {
+            VacuumIndexStrategy::Remap
+        } else if self.can_rebuild_indexes_after_vacuum() {
+            VacuumIndexStrategy::Rebuild
+        } else if !self.has_indexes() {
+            VacuumIndexStrategy::NoIndexes
+        } else {
+            VacuumIndexStrategy::KeepRowIds
+        }
+    }
+
+    /// `CanVacuumRemap`: row-id gaps are kept (v2.0.0) and every index is a bound ART
+    /// whose keys can be built again from column values (no legacy GEOMETRY keys).
+    fn can_vacuum_remap(&self) -> bool {
+        if !self.io().can_persist_row_id_gaps() || self.indexes().has_unbound() {
+            return false;
+        }
+        let entries = self.indexes().entries();
+        !entries.is_empty()
+            && entries.iter().all(|entry| {
+                entry.is_bound_in_duckdb()
+                    && entry
+                        .lock()
+                        .index
+                        .as_art()
+                        .is_some_and(|art| !art.has_legacy_geometry_key_types())
+            })
+    }
+
+    /// `CanRebuildExistingIndexesAfterVacuum`: `vacuum_rebuild_indexes` is set, the table
+    /// has at most that many rows, and all its indexes are bound. (DuckDB also requires
+    /// them to be ARTs; roastedDuck's secondary indexes rebuild as well.)
+    fn can_rebuild_indexes_after_vacuum(&self) -> bool {
+        let threshold = self.io().vacuum_rebuild_index_threshold();
+        if threshold == 0 || self.row_groups.total_rows() > threshold || self.indexes().has_unbound() {
+            return false;
+        }
+        let entries = self.indexes().entries();
+        !entries.is_empty() && entries.iter().all(|entry| entry.is_bound_in_duckdb())
+    }
+
+    /// `IndexEntry::RemapRowIds` for every index: the rows `remap` moved get their new row
+    /// ids (or, with `undo`, their old ones back). Per index, the old row ids are deleted
+    /// first, so that a key whose row id moved onto another moved row's old one does not
+    /// collide; the new ones are inserted without uniqueness checks (the rows were checked
+    /// when they were appended).
+    pub(crate) fn remap_index_row_ids(&self, remap: &IndexRemap, undo: bool) -> Result<()> {
+        if remap.rows.is_empty() {
+            return Ok(());
+        }
+        let chunks: Vec<(DataChunk, &[i64], &[i64])> = remap
+            .rows
+            .iter()
+            .map(|rows| {
+                let table_chunk = self.index_table_chunk(&remap.columns, &rows.keys);
+                if undo {
+                    (table_chunk, rows.new_row_ids.as_slice(), rows.old_row_ids.as_slice())
+                } else {
+                    (table_chunk, rows.old_row_ids.as_slice(), rows.new_row_ids.as_slice())
+                }
+            })
+            .collect();
+        for entry in self.indexes().entries() {
+            let mut state = entry.lock();
+            for (table_chunk, from, _) in &chunks {
+                state.index.as_art_mut().map_or(Ok(()), |art| art.delete(table_chunk, from))?;
+            }
+            for (table_chunk, _, to) in &chunks {
+                state
+                    .index
+                    .append(table_chunk, to, &[], IndexAppendMode::InsertDuplicates)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The distinct columns an index reads, sorted.
     fn index_columns(column_ids: &[usize]) -> Vec<usize> {
         let mut columns = column_ids.to_vec();
@@ -1025,8 +1138,8 @@ impl DataTable {
         if !self.has_indexes() {
             return Ok(());
         }
-        let total = self.row_groups.total_rows();
-        let end = (row_start + count).min(total);
+        // The appended rows end before the next row id (`GetNextRowId`).
+        let end = (row_start + count).min(self.row_groups.next_row_id());
         let columns = self.indexes().required_columns();
         let mut start = row_start;
         while start < end {

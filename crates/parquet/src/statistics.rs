@@ -4,7 +4,9 @@
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::cast::{CastFunctionSet, ValueCast as _};
-use roastedduck_storage::statistics::{BaseStatistics, NumericValue, StatsData, wrap_shredded_levels};
+use roastedduck_storage::statistics::{
+    BaseStatistics, NumericValue, StatsData, StringStats, StringStatsType, wrap_shredded_levels,
+};
 use roastedduck_types::{
     Date, LogicalType, LogicalTypeId, PhysicalType, Time, TimeNs, TimeTz, Timestamp, Value,
 };
@@ -285,8 +287,17 @@ pub fn transform_column_statistics(
         | L::Decimal => numeric_stats(ty, schema, parquet_stats, false, casts)?,
         L::Float | L::Double => numeric_stats(ty, schema, parquet_stats, can_have_nan, casts)?,
         L::Blob | L::Varchar => {
-            let mut stats = BaseStatistics::create_unknown(ty.clone());
             let is_varchar = ty.id() == L::Varchar;
+            // Bounds are prefixes unless the file says they are exact values.
+            let bound_type = |exact: Option<bool>| {
+                if exact == Some(true) {
+                    StringStatsType::ExactStats
+                } else {
+                    StringStatsType::TruncatedStats
+                }
+            };
+            let min_type = bound_type(parquet_stats.is_min_value_exact);
+            let max_type = bound_type(parquet_stats.is_max_value_exact);
             let min = [&parquet_stats.min_value, &parquet_stats.min]
                 .into_iter()
                 .flatten()
@@ -295,15 +306,33 @@ pub fn transform_column_statistics(
                 .into_iter()
                 .flatten()
                 .find(|value| string_is_valid(value, is_varchar));
-            if let Some(string) = stats.string_mut() {
-                if let Some(min) = min {
-                    string.min = prefix(min);
+            match (min, max) {
+                // One exact value: the statistics of a constant, NULLs not ruled out.
+                (Some(min), Some(max))
+                    if min_type == StringStatsType::ExactStats
+                        && max_type == StringStatsType::ExactStats
+                        && min == max =>
+                {
+                    let mut stats = BaseStatistics::create_empty(ty.clone());
+                    if let Some(string) = stats.string_mut() {
+                        *string = StringStats::from_constant(min, is_varchar);
+                    }
+                    stats.set_validity(true, true);
+                    stats
                 }
-                if let Some(max) = max {
-                    string.max = prefix(max);
+                _ => {
+                    let mut stats = BaseStatistics::create_unknown(ty.clone());
+                    if let Some(string) = stats.string_mut() {
+                        if let Some(min) = min {
+                            string.set_min(min, min_type);
+                        }
+                        if let Some(max) = max {
+                            string.set_max(max, max_type);
+                        }
+                    }
+                    stats
                 }
             }
-            stats
         }
         L::Geometry => {
             let mut stats = BaseStatistics::create_unknown(ty.clone());
@@ -440,9 +469,11 @@ fn convert_unshredded_stats(result: &mut BaseStatistics, input: Option<&BaseStat
     if !result.can_have_no_null() {
         return true;
     }
+    // A bound read up to its first zero byte is empty: VARIANT NULL or nothing.
+    let empty = |bound: Option<&[u8]>| bound.is_some_and(|bytes| bytes.first().is_none_or(|&byte| byte == 0));
     let all_null = input
         .string()
-        .is_some_and(|string| string.min_bytes().is_empty() && string.max_bytes().is_empty());
+        .is_some_and(|string| empty(string.min()) && empty(string.max()));
     if all_null && let Some(numeric) = result.numeric_mut() {
         numeric.min = Some(NumericValue::U32(0));
         numeric.max = Some(NumericValue::U32(0));
@@ -489,12 +520,4 @@ fn convert_shredded_stats_item(result: &mut BaseStatistics, input: &BaseStatisti
         return false;
     };
     convert_unshredded_stats(untyped, Some(value)) && convert_shredded_stats(typed, Some(typed_value))
-}
-
-/// The zero-padded 8-byte prefix kept by string statistics.
-fn prefix(bytes: &[u8]) -> [u8; 8] {
-    let mut target = [0; 8];
-    let len = bytes.len().min(8);
-    target[..len].copy_from_slice(&bytes[..len]);
-    target
 }

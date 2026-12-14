@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "bindcheck"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "corpus",
  "roastedduck",
@@ -804,7 +804,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "codegen"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -855,11 +855,12 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "corpus"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-ast",
  "roastedduck-common",
  "roastedduck-serde",
+ "roastedduck-storage",
  "serde",
  "serde_json",
 ]
@@ -2268,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "apache-avro",
  "crc32fast",
@@ -2311,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-arrow"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-common",
  "roastedduck-function",
@@ -2324,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-ast"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-common",
  "roastedduck-serde",
@@ -2333,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-autocomplete"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-ast",
  "roastedduck-catalog",
@@ -2348,7 +2349,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-aws"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -2370,7 +2371,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-bench"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "clap",
  "libc",
@@ -2382,7 +2383,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-buffer"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "libc",
  "roastedduck-common",
@@ -2392,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-byte-format"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2401,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-capi"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "libc",
  "libloading",
@@ -2419,7 +2420,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-catalog"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-ast",
  "roastedduck-buffer",
@@ -2432,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-cli"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "libc",
  "roastedduck",
@@ -2451,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-common"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-byte-format",
  "unicode-segmentation",
@@ -2460,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-crypto"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2474,7 +2475,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-csv"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "flate2",
  "roastedduck-ast",
@@ -2492,7 +2493,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-execution"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-ast",
  "roastedduck-buffer",
@@ -2509,7 +2510,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-function"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-ast",
  "roastedduck-buffer",
@@ -2520,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-functions"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "md-5 0.10.6",
  "memchr",
@@ -2539,14 +2540,14 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-hnsw"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-common",
 ]
 
 [[package]]
 name = "roastedduck-httpfs"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "httpdate",
  "libc",
@@ -2565,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-icu"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "jiff",
  "roastedduck-common",
@@ -2578,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-json"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "flate2",
  "memchr",
@@ -2599,7 +2600,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-optimizer"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "regex-syntax",
  "roastedduck-ast",
@@ -2614,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-parquet"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "brotli",
  "flate2",
@@ -2637,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-parser"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-ast",
  "roastedduck-common",
@@ -2649,14 +2650,14 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-pg-parser"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-common",
 ]
 
 [[package]]
 name = "roastedduck-planner"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "regex",
  "roastedduck-ast",
@@ -2672,7 +2673,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-postgres"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2692,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-python"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "pyo3",
  "roastedduck",
@@ -2709,7 +2710,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-row"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "libc",
  "roastedduck-buffer",
@@ -2720,23 +2721,24 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-serde"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-common",
 ]
 
 [[package]]
 name = "roastedduck-snowball"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-common",
 ]
 
 [[package]]
 name = "roastedduck-storage"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "libc",
+ "roastedduck-ast",
  "roastedduck-buffer",
  "roastedduck-common",
  "roastedduck-crypto",
@@ -2750,7 +2752,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-tpcds"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-ast",
  "roastedduck-buffer",
@@ -2765,7 +2767,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-tpch"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-ast",
  "roastedduck-buffer",
@@ -2780,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-types"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "roastedduck-common",
  "roastedduck-serde",
@@ -2788,7 +2790,7 @@ dependencies = [
 
 [[package]]
 name = "roastedduck-zstd"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "ruzstd",
 ]
@@ -3074,7 +3076,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slt"
-version = "1.5.6"
+version = "2.0.1"
 dependencies = [
  "clap",
  "flate2",

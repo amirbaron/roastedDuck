@@ -475,6 +475,17 @@ impl Art {
             .is_none_or(|v| v < GEOMETRY_KEY_STORAGE_VERSION)
     }
 
+    /// `ART::HasLegacyGeometryKeys`: whether the keys of a GEOMETRY column are in the
+    /// legacy representation, which keys built from column values cannot reproduce (so a
+    /// vacuum cannot remap the index's row ids).
+    pub fn has_legacy_geometry_key_types(&self) -> bool {
+        self.has_legacy_geometry_keys()
+            && self
+                .key_types()
+                .iter()
+                .any(|ty| ty.id() == roastedduck_types::LogicalTypeId::Geometry)
+    }
+
     /// `KeyInputNeedConversion`: GEOMETRY keys of old indexes are built from the legacy
     /// representation.
     fn key_input_needs_conversion(&self, chunk: &DataChunk) -> bool {

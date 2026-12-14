@@ -379,12 +379,14 @@ fn vacuum_relocates_secondary_candidates_together_with_art() {
         .unwrap();
     insert(&table, &create, &(0..4096).collect::<Vec<_>>());
     manager.commit(&create).unwrap();
+    // Every even row goes: the two half-deleted row groups are merged into one, which
+    // moves row ids (a fully deleted row group would leave a row-id gap instead).
     let delete = manager.begin();
-    table.delete(&delete, &(0..2048).collect::<Vec<_>>()).unwrap();
+    table.delete(&delete, &(0..4096).step_by(2).collect::<Vec<_>>()).unwrap();
     manager.commit(&delete).unwrap();
     assert_eq!(
         rows(&table, "secondary").0.first_key_value(),
-        Some((&2048, &2048))
+        Some((&1, &1))
     );
     checkpoint_in_memory_table(
         &table,
@@ -398,14 +400,14 @@ fn vacuum_relocates_secondary_candidates_together_with_art() {
     .unwrap();
     let candidates = rows(&table, "secondary").0;
     assert_eq!(candidates.len(), 2048);
-    assert_eq!(candidates.first_key_value(), Some((&0, &2048)));
+    assert_eq!(candidates.first_key_value(), Some((&0, &1)));
     assert_eq!(candidates.last_key_value(), Some((&2047, &4095)));
     let reader = manager.begin();
     let mut fetched = DataChunk::with_types(&[LogicalType::INTEGER], 2);
     table
         .fetch(&reader, &mut fetched, &[StorageIndex::new(0)], &[0, 2047])
         .unwrap();
-    assert_eq!(fetched.column(0).get_value(0), Value::integer(2048));
+    assert_eq!(fetched.column(0).get_value(0), Value::integer(1));
     assert_eq!(fetched.column(0).get_value(1), Value::integer(4095));
     let entry = table.indexes().find("ordinary").unwrap();
     let mut row_ids = BTreeSet::new();
@@ -415,12 +417,12 @@ fn vacuum_relocates_secondary_candidates_together_with_art() {
         .as_art()
         .unwrap()
         .search_equal(
-            &roastedduck_storage::index::art::create_key(&Value::integer(2048)).unwrap(),
+            &roastedduck_storage::index::art::create_key(&Value::integer(4095)).unwrap(),
             2,
             &mut row_ids,
         )
         .unwrap();
-    assert_eq!(row_ids, BTreeSet::from([0]));
+    assert_eq!(row_ids, BTreeSet::from([2047]));
     manager.rollback(&reader);
 }
 

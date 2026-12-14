@@ -149,6 +149,7 @@ fn run_one(options: &RunOptions, scratch: &Path, file: &str) -> FileResult {
             reason: Some(format!("no verdict after {} s", options.timeout.as_secs())),
             failure: None,
             duration_ms: 0,
+            unset_options: Vec::new(),
         },
         (Ok(Some(status)), Ok(output)) => match &options.worker {
             Worker::Slt { .. } => parse_slt_output(file, status, &output),
@@ -229,6 +230,7 @@ fn crash(file: &str, reason: String) -> FileResult {
         reason: Some(reason),
         failure: None,
         duration_ms: 0,
+        unset_options: Vec::new(),
     }
 }
 
@@ -294,6 +296,7 @@ fn parse_unittest_output(file: &str, status: ExitStatus, output: &str) -> FileRe
         reason,
         failure,
         duration_ms: 0,
+        unset_options: Vec::new(),
     };
     if output.contains("No test cases matched") {
         return result(

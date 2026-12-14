@@ -498,6 +498,9 @@ fn direct_install(
         repository_url: repository.unwrap_or_default().into(),
         version: ByteString::new(),
         etag: ByteString::new(),
+        repository_type: 0,
+        repository_name: ByteString::new(),
+        signature_key_fingerprint: ByteString::new(),
     };
     write_installed_extension(destination, name, metadata, database, |output| {
         let backend = roastedduck_storage::file_system::DatabaseFileSystem::for_path(&file);
@@ -650,6 +653,9 @@ fn install_from_http_url(
                 repository_url: repository.unwrap_or_default().into(),
                 version: ByteString::new(),
                 etag: response.etag,
+                repository_type: 0,
+                repository_name: ByteString::new(),
+                signature_key_fingerprint: ByteString::new(),
             };
             let result = write_installed_extension(destination, name, metadata, database, |output| {
                 crate::extension_http::decompress(&mut response.body, output)
@@ -935,7 +941,9 @@ impl InstallMode {
 }
 
 /// The `.info` file written next to an installed extension (DuckDB's
-/// `ExtensionInstallInfo`).
+/// `ExtensionInstallInfo`). DuckDB 2.0.1 adds the repository's type and name and the
+/// signing key's fingerprint, which roastedDuck reads back and writes as it found them
+/// (its own installs are from core repositories, unsigned: the defaults).
 #[derive(Debug)]
 struct InstallInfo {
     mode: InstallMode,
@@ -943,6 +951,10 @@ struct InstallInfo {
     repository_url: ByteString,
     version: ByteString,
     etag: ByteString,
+    /// `ExtensionRepositoryType`: `CORE` (0), `COMMUNITY` (1) or `USER_PROVIDED` (2).
+    repository_type: u8,
+    repository_name: ByteString,
+    signature_key_fingerprint: ByteString,
 }
 
 impl roastedduck_serde::SerializeObject for InstallInfo {
@@ -951,7 +963,14 @@ impl roastedduck_serde::SerializeObject for InstallInfo {
         serializer.write_property_with_default(101, "full_path", &self.full_path)?;
         serializer.write_property_with_default(102, "repository_url", &self.repository_url)?;
         serializer.write_property_with_default(103, "version", &self.version)?;
-        serializer.write_property_with_default(104, "etag", &self.etag)
+        serializer.write_property_with_default(104, "etag", &self.etag)?;
+        serializer.write_property_with_explicit_default(105, "repository_type", &self.repository_type, &0)?;
+        serializer.write_property_with_default(106, "repository_name", &self.repository_name)?;
+        serializer.write_property_with_default(
+            107,
+            "signature_key_fingerprint",
+            &self.signature_key_fingerprint,
+        )
     }
 }
 
@@ -975,12 +994,20 @@ impl roastedduck_serde::DeserializeObject for InstallInfo {
         let repository_url: ByteString = deserializer.read_property_with_default(102, "repository_url")?;
         let version: ByteString = deserializer.read_property_with_default(103, "version")?;
         let etag: ByteString = deserializer.read_property_with_default(104, "etag")?;
+        let repository_type: u8 =
+            deserializer.read_property_with_explicit_default(105, "repository_type", 0)?;
+        let repository_name: ByteString = deserializer.read_property_with_default(106, "repository_name")?;
+        let signature_key_fingerprint: ByteString =
+            deserializer.read_property_with_default(107, "signature_key_fingerprint")?;
         Ok(Self {
             mode: InstallMode::from_number(mode).unwrap_or(InstallMode::Unknown),
             full_path,
             repository_url,
             version,
             etag,
+            repository_type,
+            repository_name,
+            signature_key_fingerprint,
         })
     }
 }
@@ -995,6 +1022,9 @@ fn read_install_info(path: impl AsRef<[u8]>, name: impl AsRef<[u8]>) -> Result<I
         repository_url: ByteString::new(),
         version: ByteString::new(),
         etag: ByteString::new(),
+        repository_type: 0,
+        repository_name: ByteString::new(),
+        signature_key_fingerprint: ByteString::new(),
     };
     let Ok(bytes) = std::fs::read(native_path(path)?) else {
         return Ok(missing());

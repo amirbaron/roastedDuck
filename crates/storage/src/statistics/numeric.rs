@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use roastedduck_types::compare::{CompareOp, SqlOrd};
-use roastedduck_types::{Date, LogicalType, LogicalTypeId, NativeType, PhysicalType, Value};
+use roastedduck_types::{Date, Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, Value};
 
 use super::FilterPropagateResult;
 
@@ -23,6 +23,9 @@ pub enum NumericValue {
     U128(u128),
     F32(f32),
     F64(f64),
+    /// INTERVAL statistics exist from DuckDB 2.0 on; intervals order by their normalized
+    /// `(months, days, micros)`.
+    Interval(Interval),
 }
 
 impl NumericValue {
@@ -52,6 +55,7 @@ impl NumericValue {
             (Self::U128(l), Self::U128(r)) => ord(l, r),
             (Self::F32(l), Self::F32(r)) => ord(l, r),
             (Self::F64(l), Self::F64(r)) => ord(l, r),
+            (Self::Interval(l), Self::Interval(r)) => ord(l, r),
             _ => return None,
         })
     }
@@ -75,6 +79,7 @@ impl NumericValue {
             PhysicalType::UInt128 => Self::U128(value.as_u128()?),
             PhysicalType::Float => Self::F32(value.as_f32()?),
             PhysicalType::Double => Self::F64(value.as_f64()?),
+            PhysicalType::Interval => Self::Interval(value.as_interval()?),
             _ => return None,
         })
     }
@@ -95,6 +100,7 @@ impl NumericValue {
             Self::U128(v) => Value::uhugeint(v),
             Self::F32(v) => Value::float(v),
             Self::F64(v) => Value::double(v),
+            Self::Interval(v) => Value::interval(v),
         };
         value.reinterpret(ty.clone())
     }
@@ -127,6 +133,7 @@ macro_rules! stats_native {
 stats_native! {
     bool => Bool, i8 => I8, i16 => I16, i32 => I32, i64 => I64, i128 => I128,
     u8 => U8, u16 => U16, u32 => U32, u64 => U64, u128 => U128, f32 => F32, f64 => F64,
+    Interval => Interval,
 }
 
 /// Minimum and maximum of a numeric column; `None` means unknown.
@@ -338,6 +345,11 @@ pub fn minimum_value(ty: &LogicalType) -> Option<NumericValue> {
         // `NumericLimits<T>::Minimum`: -infinity for types that have it.
         L::Float => NumericValue::F32(f32::NEG_INFINITY),
         L::Double => NumericValue::F64(f64::NEG_INFINITY),
+        L::Interval => NumericValue::Interval(Interval {
+            months: i32::MIN,
+            days: i32::MIN,
+            micros: i64::MIN,
+        }),
         L::Decimal => return decimal_bound(ty, false),
         L::Enum => match ty.physical_type() {
             PhysicalType::UInt8 => NumericValue::U8(0),
@@ -377,6 +389,11 @@ pub fn maximum_value(ty: &LogicalType) -> Option<NumericValue> {
         // `NumericLimits<T>::Maximum`: infinity for types that have it.
         L::Float => NumericValue::F32(f32::INFINITY),
         L::Double => NumericValue::F64(f64::INFINITY),
+        L::Interval => NumericValue::Interval(Interval {
+            months: i32::MAX,
+            days: i32::MAX,
+            micros: i64::MAX,
+        }),
         L::Decimal => return decimal_bound(ty, true),
         L::Enum => {
             let size = ty.enum_values().map_or(0, <[_]>::len) as u64;

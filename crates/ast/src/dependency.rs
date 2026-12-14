@@ -1,8 +1,9 @@
 //! DuckDB's `CatalogEntryInfo` and `LogicalDependency` (`dependency.json`).
 //!
-//! Written by hand because their storage version v2.0.0 form (DuckDB 2.0.1's generated
-//! `serialize_dependency.cpp`) names the schema of an entry with a `schema_path` and adds
-//! dependency `flags`, which the 1.5.6 specs the generator reads do not describe.
+//! Written by hand after DuckDB 2.0.1's generated `serialize_dependency.cpp`: the members
+//! keep roastedDuck's flat `schema` with a nested `schema_path` beside it (nested schemas
+//! are M3's), and `flags` is the raw `DependencyDependentFlags` value, so the spec's member
+//! shapes and its `LogicalDependency` constructor (`?Catalog`) do not apply.
 
 use crate::CatalogType;
 use roastedduck_common::ByteString;

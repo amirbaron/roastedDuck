@@ -50,12 +50,24 @@ fn expected_in_2_0(expected: String) -> String {
 }
 
 /// Statements whose 2.0 output differs from the frozen one beyond `expected_in_2_0`.
-const CHANGED_IN_2_0: &[(&str, &str)] = &[(
-    // 2.0 writes a cast's target before v2.0.0 through `UnboundType::TryDefaultBind`, whose
-    // ARRAY constructor rejects the size (1.5 kept the unbound type and failed to write it)
-    "SELECT ([1,2,3]::INTEGER[3])::INTEGER[0];",
-    r#"{"error":true,"error_type":"binder","error_message":"ARRAY type size must be at least 1"}"#,
-)];
+const CHANGED_IN_2_0: &[(&str, &str)] = &[
+    (
+        // 2.0 writes a cast's target before v2.0.0 through `UnboundType::TryDefaultBind`, whose
+        // ARRAY constructor rejects the size (1.5 kept the unbound type and failed to write it)
+        "SELECT ([1,2,3]::INTEGER[3])::INTEGER[0];",
+        r#"{"error":true,"error_type":"binder","error_message":"ARRAY type size must be at least 1"}"#,
+    ),
+    (
+        // the 2.0.1 `legacy_parser` extension lowercases COPY option names
+        // (`transform_copy.cpp`), as the PEG parser does
+        "COPY test4 (a,c) FROM '{TEMP_DIR}/test4.csv' (FORMAT 'some_other_copy_function', FORMAT 'csv');",
+        r#"{"error":true,"error_type":"parser","error_message":"Unexpected duplicate option \"format\""}"#,
+    ),
+    (
+        "COPY test4 (a,c) FROM '{TEMP_DIR}/test4.csv' (FORMAT 'csv', FORMAT );",
+        r#"{"error":true,"error_type":"parser","error_message":"Unexpected duplicate option \"format\""}"#,
+    ),
+];
 
 fn with_2_0_properties(expected: String) -> String {
     fn add(value: &mut JsonValue) {

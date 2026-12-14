@@ -9,15 +9,11 @@ use roastedduck_catalog::EntryKind;
 use roastedduck_planner::{
     ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType,
 };
-use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult, NumericStats};
+use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult, NumericStats, StringStatsType};
 use roastedduck_storage::table::row_group::RowGroup;
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use super::StatisticsPropagator;
-
-/// The longest string whose min/max statistics are exact (DuckDB's
-/// `StringStatsData::MAX_STRING_MINMAX_SIZE`).
-const MAX_STRING_MINMAX_SIZE: u64 = 8;
 
 /// One row group's statistics (DuckDB's `PartitionStatistics`).
 struct Partition {
@@ -98,16 +94,12 @@ fn value_from_stats(partition: &Partition, column: usize, is_min: bool) -> Optio
         };
     }
     let string = stats.string()?;
-    let bytes = if is_min {
-        string.min_bytes()
-    } else {
-        string.max_bytes()
-    };
+    let bytes = if is_min { string.min() } else { string.max() }?;
     Some(Value::varchar(&*String::from_utf8_lossy(bytes)))
 }
 
 /// DuckDB's `DuckDBPartitionRowGroup::MinMaxIsExact`: no version information or updates,
-/// and for strings, all values as long as the (complete) stored bounds.
+/// and the bounds usable (`function_bounds_usable`).
 fn min_max_is_exact(partition: &Partition, stats: &BaseStatistics) -> bool {
     let PartitionSource::RowGroup(row_group) = &partition.source else {
         return false;
@@ -115,22 +107,16 @@ fn min_max_is_exact(partition: &Partition, stats: &BaseStatistics) -> bool {
     if !partition.exact || row_group.has_any_updates() {
         return false;
     }
-    if let Some(string) = stats.string() {
-        if !string.has_max_string_length || u64::from(string.max_string_length) > MAX_STRING_MINMAX_SIZE {
-            return false;
-        }
-        let length = string.max_string_length;
-        return usize::try_from(length)
-            .is_ok_and(|length| string.min_bytes().len() == length && string.max_bytes().len() == length);
-    }
-    stats.numeric().is_some_and(NumericStats::has_min_max)
+    function_bounds_usable(stats)
 }
 
-/// The checks of `TryGetValueFromStats` on a table function's statistics: numeric bounds
-/// must be set, string bounds complete (at most 8 bytes long).
+/// The checks of `TryGetValueFromStats` on the bounds: numeric bounds must be set, string
+/// bounds both exact values, not prefixes.
 fn function_bounds_usable(stats: &BaseStatistics) -> bool {
     if let Some(string) = stats.string() {
-        return string.has_max_string_length && u64::from(string.max_string_length) <= MAX_STRING_MINMAX_SIZE;
+        return string.has_min_max()
+            && string.min_type() == StringStatsType::ExactStats
+            && string.max_type() == StringStatsType::ExactStats;
     }
     stats.numeric().is_some_and(NumericStats::has_min_max)
 }

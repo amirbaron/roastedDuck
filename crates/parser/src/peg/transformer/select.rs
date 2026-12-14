@@ -95,16 +95,6 @@ fn apply_join_or_pivot(source: TableRef, mut join_or_pivot: TableRef) -> Result<
     Ok(join_or_pivot)
 }
 
-#[allow(dead_code, reason = "DuckDB 2.0 nests joins in the grammar instead")]
-fn is_conditionless_join(join: &JoinRef) -> bool {
-    join.condition.is_none()
-        && join.using_columns.is_empty()
-        && matches!(
-            join.ref_type,
-            JoinRefType::Cross | JoinRefType::Positional | JoinRefType::Natural
-        )
-}
-
 /// `TransformPivotInList`: the values a PIVOT IN entry stands for, if they are unqualified
 /// names (or rows of them); constants and other expressions are kept as they are and
 /// folded by the binder.
@@ -722,12 +712,21 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<QualifiedName> {
-        // CatalogQualification ReservedSchemaQualification+ ReservedIdentifierOrStringLiteral
+        let path = self.catalog_reserved_schema_identifier_path(parse_result)?;
+        QualifiedName::from_path(path)
+    }
+
+    /// The parts of `CatalogQualification ReservedSchemaQualification+
+    /// ReservedIdentifierOrStringLiteral`.
+    pub(super) fn catalog_reserved_schema_identifier_path(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<Vec<String>> {
         let list = parse_result.list()?;
         let mut path: Vec<String> = vec![self.transform_child(list, 0)?];
         path.extend(self.transform_qualifications(list.child(1)?)?);
         path.push(self.transform_child(list, 2)?);
-        QualifiedName::from_path(path)
+        Ok(path)
     }
 
     /// `catalog.schema.name` of three rules.

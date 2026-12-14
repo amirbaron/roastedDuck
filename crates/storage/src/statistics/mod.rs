@@ -13,7 +13,10 @@ pub use distinct::{DistinctStatistics, HLL_REGISTERS, HyperLogLog};
 pub use geometry::{GeometryStats, GeometryStatsFlags, GeometryTypeSet};
 pub use numeric::{NumericStats, NumericValue, StatsNative, maximum_value, minimum_value};
 pub use serialize::{deserialize_table_statistics, serialize_table_statistics};
-pub use string::{MAX_STRING_MINMAX_SIZE, StringStats};
+pub use string::{
+    LEGACY_MAX_STRING_MINMAX_SIZE, MAX_STRING_MINMAX_SIZE, MAXIMUM_MIN_STRING_LENGTH, StringStats, StringStatsType,
+    StringStatsWriter, compare_string_stats,
+};
 pub use variant::{
     TYPED_VALUE_INDEX, UNTYPED_VALUE_INDEX, VariantShreddingState, VariantStats, find_child_stats,
     is_fully_shredded, structured_type, typed_stats, wrap_shredded_levels,
@@ -21,7 +24,7 @@ pub use variant::{
 
 use std::fmt;
 
-use roastedduck_common::{ByteString, Result};
+use roastedduck_common::ByteString;
 use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Value};
 
 /// What a filter evaluates to on a set of values, judged from statistics
@@ -33,6 +36,16 @@ pub enum FilterPropagateResult {
     FilterAlwaysFalse,
     FilterTrueOrNull,
     FilterFalseOrNull,
+}
+
+/// How two statistics are merged (DuckDB's `StatsMergeType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StatsMergeType {
+    /// The two sides describe different values: totals add up.
+    MergeStats,
+    /// One side may describe values the other already counts (updated row groups): the
+    /// bounds widen, totals become unknown.
+    ExpandBounds,
 }
 
 /// The kind of type-specific statistics (DuckDB's `StatisticsType`).
@@ -70,7 +83,8 @@ impl StatisticsType {
             | PhysicalType::Int128
             | PhysicalType::UInt128
             | PhysicalType::Float
-            | PhysicalType::Double => Self::Numeric,
+            | PhysicalType::Double
+            | PhysicalType::Interval => Self::Numeric,
             PhysicalType::Varchar => Self::String,
             PhysicalType::Struct => Self::Struct,
             PhysicalType::List => Self::List,
@@ -83,7 +97,7 @@ impl StatisticsType {
 /// Type-specific part of [`BaseStatistics`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum StatsData {
-    /// No type-specific statistics (validity, interval, bit, ...).
+    /// No type-specific statistics (validity, bit, ...).
     Base,
     Numeric(NumericStats),
     String(StringStats),
@@ -192,8 +206,8 @@ impl BaseStatistics {
             StatsData::String(string) => write!(
                 f,
                 "[Min: {}, Max: {}, Has Unicode: {}, Max String Length: {}]",
-                bound_text(&string.min),
-                bound_text(&string.max),
+                bound_text(&string.legacy_bound(true)),
+                bound_text(&string.legacy_bound(false)),
                 string.has_unicode,
                 if string.has_max_string_length {
                     string.max_string_length.to_string()
@@ -312,7 +326,7 @@ impl BaseStatistics {
             }
             StatsData::String(string) => {
                 if let Some(bytes) = value.as_bytes() {
-                    string.update_from_value(bytes, value.logical_type().id() == LogicalTypeId::Varchar);
+                    *string = StringStats::from_constant(bytes, value.logical_type().id() == LogicalTypeId::Varchar);
                 }
             }
             StatsData::Geometry(geometry) => {
@@ -422,19 +436,26 @@ impl BaseStatistics {
         self.distinct_count = count;
     }
 
-    /// Whether every value is the same (`IsConstant`).
+    /// Whether every value is the same, so that a segment of them is stored as a constant
+    /// (`IsConstant`); INTERVAL segments have no constant compression.
     pub fn is_constant(&self) -> bool {
         if self.ty.id() == LogicalTypeId::Validity {
             return self.has_null != self.has_no_null;
         }
         match &self.data {
-            StatsData::Numeric(numeric) => numeric.is_constant(),
+            StatsData::Numeric(numeric) => self.ty.physical_type() != PhysicalType::Interval && numeric.is_constant(),
             _ => false,
         }
     }
 
     /// Merges `other` (statistics of more values of the same type) into this.
     pub fn merge(&mut self, other: &Self) {
+        self.merge_with(other, StatsMergeType::MergeStats);
+    }
+
+    /// Merges `other` into this (`BaseStatistics::Merge`); `merge_type` says whether the
+    /// two may describe the same values.
+    pub fn merge_with(&mut self, other: &Self, merge_type: StatsMergeType) {
         self.has_null |= other.has_null;
         self.has_no_null |= other.has_no_null;
         if other.ty.id() == LogicalTypeId::Validity || other.ty.id() == LogicalTypeId::SqlNull {
@@ -442,13 +463,13 @@ impl BaseStatistics {
         }
         match (&mut self.data, &other.data) {
             (StatsData::Numeric(own), StatsData::Numeric(theirs)) => own.merge(theirs),
-            (StatsData::String(own), StatsData::String(theirs)) => own.merge(theirs),
+            (StatsData::String(own), StatsData::String(theirs)) => own.merge(theirs, merge_type),
             (StatsData::Geometry(own), StatsData::Geometry(theirs)) => own.merge(theirs),
             (StatsData::List(own), StatsData::List(theirs))
-            | (StatsData::Array(own), StatsData::Array(theirs)) => own.merge(theirs),
+            | (StatsData::Array(own), StatsData::Array(theirs)) => own.merge_with(theirs, merge_type),
             (StatsData::Struct(own), StatsData::Struct(theirs)) => {
                 for (own, theirs) in own.iter_mut().zip(theirs) {
-                    own.merge(theirs);
+                    own.merge_with(theirs, merge_type);
                 }
             }
             (StatsData::Variant(own), StatsData::Variant(theirs)) => own.merge(theirs),
@@ -499,18 +520,6 @@ impl BaseStatistics {
             StatsData::Geometry(geometry) => Some(geometry),
             _ => None,
         }
-    }
-
-    /// Accounts for one non-NULL string value in string or GEOMETRY statistics
-    /// (`UncompressedStringStorage::UpdateStringStats` without the validity flag).
-    #[inline]
-    pub fn update_string(&mut self, bytes: &[u8], check_unicode: bool) -> Result<()> {
-        match &mut self.data {
-            StatsData::String(string) => string.update(bytes, check_unicode)?,
-            StatsData::Geometry(geometry) => geometry.update(bytes),
-            _ => {}
-        }
-        Ok(())
     }
 
     /// Copies the NULL flags and distinct count of `other` (`CopyBase`).
@@ -579,7 +588,7 @@ mod tests {
         stats.merge(&BaseStatistics::from_constant(&value));
         let children = stats.struct_children().unwrap();
         assert_eq!(children[0].numeric_min(), Some(Value::integer(4)));
-        assert_eq!(children[1].string().unwrap().min_bytes(), b"x");
+        assert_eq!(children[1].string().unwrap().min(), Some(&b"x"[..]));
         assert!(stats.can_have_no_null());
         assert!(!stats.can_have_null());
     }

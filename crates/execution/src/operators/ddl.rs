@@ -766,6 +766,11 @@ pub fn bind_table_indexes_with_intent(
     let Some(storage) = &table.storage else {
         return Ok(());
     };
+    // DuckDB binds its stored indexes before a statement changes the table and before
+    // an explicit checkpoint (a read marks them where it would try an index scan).
+    if intent != IndexBindIntent::Read {
+        storage.indexes().mark_bound();
+    }
     if !storage.indexes().has_unbound() {
         return Ok(());
     }

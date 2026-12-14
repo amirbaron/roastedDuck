@@ -31,7 +31,7 @@ pub fn compare(line: &str) -> Result<()> {
         let error = parsed
             .err()
             .ok_or_else(|| Error::internal("C++ rejected, Rust accepted"))?;
-        if error.into_json().to_bytes() != unhex(fields[3])? {
+        if !crate::error_json::matches(&error.into_json().to_bytes(), &unhex(fields[3])?) {
             return Err(Error::internal("native parser error bytes/metadata differ"));
         }
         return Ok(());
@@ -44,7 +44,7 @@ pub fn compare(line: &str) -> Result<()> {
         return Err(Error::internal("expected SELECT"));
     };
     let mut writer = BinarySerializer::new(SerializationOptions {
-        // The frozen C++ records are DuckDB 1.5.6's default: storage version v0.10.2.
+        // The records are written at storage version v0.10.2.
         compatibility: roastedduck_serde::StorageCompatibility::from_index(
             roastedduck_serde::StorageVersion::V0_10_2,
         ),

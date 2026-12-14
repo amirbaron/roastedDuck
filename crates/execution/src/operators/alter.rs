@@ -292,6 +292,8 @@ impl AlterEntryAction {
             }
             AlterAction::RemoveColumn { definition, column } => {
                 let storage = storage.ok_or_else(|| Error::internal("ALTER of a table without storage"))?;
+                // `DataTable::DataTable(parent, removed_column)` binds the indexes.
+                storage.indexes().mark_bound();
                 storage.verify_remove_column(*column)?;
                 self.check_dependents(transaction, entry)?;
                 self.replace_storage(transaction, entry, definition, &storage, || {
@@ -307,6 +309,8 @@ impl AlterEntryAction {
             } => {
                 let storage = storage.ok_or_else(|| Error::internal("ALTER of a table without storage"))?;
                 super::ddl::check_type_is_supported(target, &self.catalog)?;
+                // `DataTable::DataTable(parent, changed_idx, ...)` binds the indexes.
+                storage.indexes().mark_bound();
                 storage.verify_alter_type(*column)?;
                 self.check_dependents(transaction, entry)?;
                 let mut scanned: Vec<StorageIndex> = bound_columns
@@ -323,6 +327,8 @@ impl AlterEntryAction {
             }
             AlterAction::SetNotNull { definition, column } => {
                 let storage = storage.ok_or_else(|| Error::internal("ALTER of a table without storage"))?;
+                // `DataTable::DataTable(parent, constraint)` binds the indexes.
+                storage.indexes().mark_bound();
                 self.check_dependents(transaction, entry)?;
                 self.replace_storage(transaction, entry, definition, &storage, || {
                     let names: Vec<roastedduck_common::ByteString> = definition

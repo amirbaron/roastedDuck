@@ -200,7 +200,8 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         input_type: "BOOLEAN",
         global: true,
         aliases: &[],
-        default_value: Some("false"),
+        // DuckDB 2.0.1's default (1.5.6 made it a build option).
+        default_value: Some("true"),
     },
     SettingDefinition {
         name: "binary_as_string",

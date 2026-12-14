@@ -230,9 +230,8 @@ pub fn sequence_create_info(
             max_value: data.max_value,
             start_value: data.counter,
             cycle: data.cycle,
-            // `SequenceCatalogEntry::GetInfo`: the value `currval` returns once one was
-            // taken.
-            last_value: (data.usage_count > 0).then_some(data.last_value),
+            // `SequenceCatalogEntry::GetInfo`: the value `currval` returns, if known.
+            last_value: data.last_value,
         })),
     )
 }
@@ -572,6 +571,43 @@ pub fn write_checkpoint(
     if storage.is_read_only() {
         return Ok(());
     }
+    let mut persisted = Vec::new();
+    let written = write_checkpoint_data(
+        catalog,
+        storage,
+        transaction,
+        on_start,
+        (replace_in_memory, vacuum, lowest_active_start),
+        &mut persisted,
+    );
+    if let Err(error) = written {
+        // The tables keep their row groups, so their indexes keep their row ids.
+        for (table, data) in &persisted {
+            roastedduck_storage::checkpoint::table_writer::undo_index_remaps(table, &data.index_remaps);
+        }
+        return Err(error);
+    }
+    for (table, data) in persisted {
+        finish_table_checkpoint(&table, data, replace_in_memory)?;
+    }
+    Ok(())
+}
+
+/// The tables a checkpoint wrote, with what it wrote; the tables take it over once the
+/// checkpoint is complete.
+type PersistedTables = Vec<(Arc<DataTable>, roastedduck_storage::checkpoint::table_writer::TableDataPointer)>;
+
+/// [`write_checkpoint`] up to the new database header; `modes` is `replace_in_memory`,
+/// `vacuum` and `lowest_active_start`.
+fn write_checkpoint_data(
+    catalog: &Catalog,
+    storage: &StorageManager,
+    transaction: &Transaction,
+    on_start: &mut WalStart<'_>,
+    modes: (bool, bool, u64),
+    persisted: &mut PersistedTables,
+) -> Result<()> {
+    let (replace_in_memory, vacuum, lowest_active_start) = modes;
     let metadata = storage.metadata();
     let options = storage.serialization_options();
     let mut writer = MetadataWriter::new(metadata);
@@ -580,7 +616,6 @@ pub fn write_checkpoint(
     let mut blocks = BlockWriter::new(Arc::clone(storage.block_manager()));
     let table_settings = storage.table_write_settings(replace_in_memory && vacuum, lowest_active_start);
     let catalog_name = catalog.name();
-    let mut persisted = Vec::new();
 
     // `GetCatalogEntries`.
     let mut entries: Vec<(roastedduck_common::ByteString, Arc<CatalogEntry>)> = Vec::new();
@@ -738,6 +773,7 @@ pub fn write_checkpoint(
                         serialize_meta_block_pointer(s, data.table_pointer)
                     })?;
                     let total_rows = data.total_rows;
+                    let next_row_id = data.next_row_id;
                     serializer.write_property(102, "total_rows", &total_rows)?;
                     let index_infos = serialize_indexes(
                         storage_table,
@@ -768,9 +804,9 @@ pub fn write_checkpoint(
                         },
                     )?;
                     // From v2.0.0 on the row id the next append gets is stored: row ids
-                    // can have gaps. Here they never do.
+                    // can have gaps. Older versions are written without gaps.
                     if options.should_serialize(roastedduck_serde::StorageVersion::V2_0_0) {
-                        serializer.write_property(105, "next_row_id", &total_rows)?;
+                        serializer.write_property(105, "next_row_id", &next_row_id)?;
                     }
                 }
                 EntryKind::View(view) => {
@@ -816,9 +852,6 @@ pub fn write_checkpoint(
     abort.check(CheckpointAbort::BeforeTruncate)?;
     block_manager.truncate()?;
     abort.check(CheckpointAbort::BeforeWalFinish)?;
-    for (table, data) in persisted {
-        finish_table_checkpoint(&table, data, replace_in_memory)?;
-    }
     Ok(())
 }
 
@@ -1073,12 +1106,19 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                     d.on_list_end()?;
                     d.on_optional_property_end(true)?;
                 }
-                // `next_row_id` (v2.0.0): row ids are dense here, appends continue at the
-                // row count.
-                // TODO(M5): keep the row id gap of a table whose `next_row_id` exceeds
-                // its rows (`RowGroupCollection` row-id gaps).
-                let _next_row_id: u64 =
+                // `next_row_id` (v2.0.0): the row id the next append gets. Older storage
+                // versions have no row-id gaps, so it is the row count there.
+                let next_row_id: u64 =
                     d.read_property_with_explicit_default(105, "next_row_id", total_rows)?;
+                if next_row_id < total_rows {
+                    return Err(Error::new(
+                        roastedduck_common::ErrorKind::DataCorruption,
+                        format!(
+                            "corrupt database file - next row id {next_row_id} is lower than the total row count \
+                             {total_rows}"
+                        ),
+                    ));
+                }
                 let CreateInfoKind::Table(create) = &info.kind else {
                     return Err(Error::internal("expected a table"));
                 };
@@ -1091,7 +1131,7 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                     })
                     .collect();
                 let types: Vec<LogicalType> = columns.iter().map(|c| c.ty.clone()).collect();
-                let data = read_table_data(metadata, table_pointer, &types, total_rows)?;
+                let data = read_table_data(metadata, table_pointer, &types, total_rows, next_row_id)?;
                 let collection = load_row_groups(storage.io(), metadata, &types, data)?;
                 let table = DataTable::from_collection(
                     Arc::clone(storage.io()),
@@ -1284,7 +1324,9 @@ fn load_index(
     info: &CreateInfo,
     stored: UnboundIndexStorage,
 ) -> Result<()> {
-    let (mut entry, _) = build_index_entry(catalog, transaction, info, stored)?;
+    let (mut entry, storage) = build_index_entry(catalog, transaction, info, stored)?;
+    // `ReadIndex` adds an `UnboundIndex`, which DuckDB binds when a statement uses it.
+    storage.indexes().mark_stored(entry.name());
     entry.comment.clone_from(&info.comment);
     catalog.create_entry_committed(&info.schema, entry)
 }

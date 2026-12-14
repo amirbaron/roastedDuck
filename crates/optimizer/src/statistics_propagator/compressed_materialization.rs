@@ -812,11 +812,19 @@ impl StatisticsPropagator<'_> {
             return Ok(None);
         };
         let mut compress_stats = empty_stats_like(&cast_type, stats);
-        if cast_type.id() == LogicalTypeId::USmallInt {
-            let first_byte = |bytes: [u8; 8]| if max_string_length == 0 { 0 } else { bytes[0] };
-            let (min_numeric, max_numeric) = stats
-                .string()
-                .map_or((0, 0), |string| (first_byte(string.min), first_byte(string.max)));
+        // `CreateStringCompressStats`: the first bytes of the bounds bound the values.
+        let bounds = stats.string().and_then(|string| string.min().zip(string.max()));
+        if cast_type.id() == LogicalTypeId::USmallInt
+            && let Some((min, max)) = bounds
+        {
+            let first_byte = |bytes: &[u8]| {
+                if max_string_length == 0 {
+                    0
+                } else {
+                    bytes.first().copied().unwrap_or(0)
+                }
+            };
+            let (min_numeric, max_numeric) = (first_byte(min), first_byte(max));
             let mut min_value = Value::usmallint(u16::from(min_numeric));
             let mut max_value = Value::usmallint(u16::from(max_numeric) + 1);
             if max_numeric < u8::MAX {

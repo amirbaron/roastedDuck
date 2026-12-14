@@ -1,4 +1,5 @@
-//! Native parser statement codecs checked against frozen C++ 1.5.6.
+//! Native parser statement codecs checked against frozen C++ DuckDB 2.0.1 (`legacy_parser`
+//! extension; records written by `tools/cpp-records`, `statements`).
 use roastedduck_ast::{CopyInfo, ParseInfo, SqlStatementKind};
 use roastedduck_common::{Error, Result};
 use roastedduck_serde::{
@@ -22,7 +23,7 @@ fn unhex(text: &str) -> Result<Vec<u8>> {
         })
         .collect()
 }
-/// The frozen C++ records are DuckDB 1.5.6's default: storage version v0.10.2.
+/// The records are written at storage version v0.10.2.
 fn fixture_options() -> SerializationOptions {
     SerializationOptions {
         compatibility: roastedduck_serde::StorageCompatibility::from_index(
@@ -87,7 +88,7 @@ pub fn compare(line: &str) -> Result<()> {
         let error = result
             .err()
             .ok_or_else(|| Error::internal("C++ rejected, Rust accepted"))?;
-        if error.into_json().to_bytes() != unhex(fields[2])? {
+        if !crate::error_json::matches(&error.into_json().to_bytes(), &unhex(fields[2])?) {
             return Err(Error::internal(
                 "native statement exception bytes/metadata differ",
             ));

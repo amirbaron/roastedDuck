@@ -9,7 +9,8 @@ use std::path::Path;
 use crate::outcome::{FileResult, Status};
 
 /// Whether a Rust result counts as passing: it passed, or it was skipped for the same reason the
-/// C++ reference skipped it (e.g. both lack the same optional extension).
+/// C++ reference skipped it (e.g. both lack the same optional extension). The dashboard reports
+/// the passes on both engines, the Rust passes of files C++ skipped and the shared skips apart.
 pub fn is_passing(rust: &FileResult, cpp: Option<&FileResult>) -> bool {
     match rust.status {
         Status::Pass => true,
@@ -45,7 +46,7 @@ pub fn read_list(path: &Path) -> io::Result<BTreeSet<String>> {
 /// Writes a ratchet list, sorted, with a short header.
 pub fn write_list(path: &Path, files: &BTreeSet<String>) -> io::Result<()> {
     let mut text = String::from(
-        "# Test files that pass on the Rust engine (see tools/slt). CI fails if any of them stops passing.\n\
+        "# Test files that pass on the Rust engine (see tools/slt). `slt ratchet check` (scripts/conformance.sh) fails if any of them stops passing.\n\
          # Update with: slt ratchet update <rust-results.jsonl>\n",
     );
     for file in files {
@@ -100,6 +101,7 @@ mod tests {
             reason: reason.map(str::to_owned),
             failure: None,
             duration_ms: 0,
+            unset_options: Vec::new(),
         }
     }
 

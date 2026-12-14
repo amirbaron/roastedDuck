@@ -1,4 +1,6 @@
 //! Compare every native C++ SELECT case, including invalid UTF-8 inputs and errors.
+#[path = "support/error_json.rs"]
+mod error_json;
 #[path = "support/native_queries.rs"]
 mod codec;
 use std::io::{self, BufRead};

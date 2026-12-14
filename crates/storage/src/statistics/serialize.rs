@@ -4,11 +4,11 @@
 //! which DuckDB passes through the deserializer context.
 
 use roastedduck_common::{Error, Result};
-use roastedduck_serde::{Deserializer, Serializer};
-use roastedduck_types::{LogicalType, PhysicalType};
+use roastedduck_serde::{DeserializeObject, Deserializer, SerializeObject, Serializer, StorageVersion};
+use roastedduck_types::{Interval, LogicalType, LogicalTypeId, PhysicalType};
 
 use super::numeric::NumericValue;
-use super::string::MAX_STRING_MINMAX_SIZE;
+use super::string::{LEGACY_MAX_STRING_MINMAX_SIZE, MAX_STRING_MINMAX_SIZE, PackedStringStats};
 use super::{BaseStatistics, DistinctStatistics, GeometryStats, HyperLogLog, StatsData, StringStats};
 
 /// `SerializeNumericStatsValue`.
@@ -32,22 +32,13 @@ fn write_numeric_value(serializer: &mut dyn Serializer, value: Option<NumericVal
         NumericValue::U128(v) => serializer.write_u128(v),
         NumericValue::F32(v) => serializer.write_f32(v),
         NumericValue::F64(v) => serializer.write_f64(v),
+        NumericValue::Interval(v) => {
+            serializer.on_object_begin();
+            v.serialize_fields(serializer)?;
+            serializer.on_object_end();
+        }
     }
     serializer.on_property_end();
-    Ok(())
-}
-
-/// The value of an INTERVAL statistic (`DeserializeNumericStatsValue`): an `interval_t`.
-fn skip_interval_stats_value(deserializer: &mut dyn Deserializer) -> Result<()> {
-    let has_value: bool = deserializer.read_property(100, "has_value")?;
-    if has_value {
-        deserializer.read_object_property(101, "value", |d| {
-            let _: i32 = d.read_property_with_default(1, "months")?;
-            let _: i32 = d.read_property_with_default(2, "days")?;
-            let _: i64 = d.read_property_with_default(3, "micros")?;
-            Ok(())
-        })?;
-    }
     Ok(())
 }
 
@@ -72,6 +63,12 @@ fn read_numeric_value(deserializer: &mut dyn Deserializer, ty: &LogicalType) -> 
         PhysicalType::UInt128 => NumericValue::U128(deserializer.read_u128()?),
         PhysicalType::Float => NumericValue::F32(deserializer.read_f32()?),
         PhysicalType::Double => NumericValue::F64(deserializer.read_f64()?),
+        PhysicalType::Interval => {
+            deserializer.on_object_begin()?;
+            let interval = Interval::deserialize_fields(deserializer)?;
+            deserializer.on_object_end()?;
+            NumericValue::Interval(interval)
+        }
         other => {
             return Err(Error::internal(format!(
                 "Unsupported type for deserializing numeric statistics: {other:?}"
@@ -82,113 +79,93 @@ fn read_numeric_value(deserializer: &mut dyn Deserializer, ty: &LogicalType) -> 
     Ok(Some(value))
 }
 
-/// `StringStats::Serialize`.
+/// `StringStats::Serialize`: the packed form from storage version v2.0.0 on, the 8-byte
+/// bounds before.
 fn write_string_stats(serializer: &mut dyn Serializer, string: &StringStats) -> Result<()> {
-    serializer.on_property_begin(200, "min");
-    serializer.write_data(&string.min);
-    serializer.on_property_end();
-    serializer.on_property_begin(201, "max");
-    serializer.write_data(&string.max);
-    serializer.on_property_end();
-    serializer.write_property(202, "has_unicode", &string.has_unicode)?;
-    serializer.write_property(203, "has_max_string_length", &string.has_max_string_length)?;
-    serializer.write_property(204, "max_string_length", &string.max_string_length)
+    if !serializer.should_serialize(StorageVersion::V2_0_0) {
+        serializer.on_property_begin(200, "min");
+        serializer.write_data(&string.legacy_bound(true));
+        serializer.on_property_end();
+        serializer.on_property_begin(201, "max");
+        serializer.write_data(&string.legacy_bound(false));
+        serializer.on_property_end();
+        serializer.write_property(202, "has_unicode", &string.has_unicode)?;
+        serializer.write_property(203, "has_max_string_length", &string.has_max_string_length)?;
+        return serializer.write_property(204, "max_string_length", &string.max_string_length);
+    }
+    let (packed, min_max) = string.to_packed();
+    if string.has_max_string_length {
+        serializer.write_property(204, "max_string_length", &string.max_string_length)?;
+    }
+    if let Some(min_max) = min_max {
+        serializer.on_property_begin(205, "min_max");
+        serializer.write_data(&min_max);
+        serializer.on_property_end();
+    }
+    serializer.write_property(206, "packed_field", &packed.0)?;
+    // An unknown total is the invalid `optional_idx`, the property's default.
+    let total = string.total_string_length();
+    serializer.write_optional(207, "total_string_length", total.is_none(), &total.unwrap_or(u64::MAX))
 }
 
-/// `StringStats::Deserialize`: the legacy format (8-byte min and max), or the packed
-/// format of storage version v2.0.0, read into the legacy statistics.
-fn read_string_stats(deserializer: &mut dyn Deserializer, string: &mut StringStats) -> Result<()> {
-    let mut read_legacy = |id, tag| -> Result<Option<Vec<u8>>> {
+/// `StringStats::Deserialize`: the 8-byte bounds of storage versions before v2.0.0, or
+/// the packed form of v2.0.0.
+fn read_string_stats(deserializer: &mut dyn Deserializer) -> Result<StringStats> {
+    let mut read_legacy = |id, tag| -> Result<Option<[u8; LEGACY_MAX_STRING_MINMAX_SIZE]>> {
         if !deserializer.on_optional_property_begin(id, tag)? {
+            deserializer.on_optional_property_end(false)?;
             return Ok(None);
         }
-        let data = deserializer.read_data(MAX_STRING_MINMAX_SIZE)?;
+        let data = deserializer.read_data(LEGACY_MAX_STRING_MINMAX_SIZE)?;
         deserializer.on_optional_property_end(true)?;
-        Ok(Some(data))
+        let mut bound = [0; LEGACY_MAX_STRING_MINMAX_SIZE];
+        bound.copy_from_slice(&data);
+        Ok(Some(bound))
     };
     let min = read_legacy(200, "min")?;
     let max = read_legacy(201, "max")?;
     if let (Some(min), Some(max)) = (min, max) {
-        string.min.copy_from_slice(&min);
-        string.max.copy_from_slice(&max);
-        string.has_unicode = deserializer.read_property(202, "has_unicode")?;
-        string.has_max_string_length = deserializer.read_property(203, "has_max_string_length")?;
-        string.max_string_length = deserializer.read_property(204, "max_string_length")?;
-        return Ok(());
+        let has_unicode = deserializer.read_property(202, "has_unicode")?;
+        let has_max_string_length = deserializer.read_property(203, "has_max_string_length")?;
+        let max_string_length = deserializer.read_property(204, "max_string_length")?;
+        return Ok(StringStats::from_legacy(
+            &min,
+            &max,
+            has_unicode,
+            has_max_string_length,
+            max_string_length,
+        ));
     }
-    read_packed_string_stats(deserializer, string)
-}
-
-/// The flags and lengths packed into one field by the v2.0.0 string statistics
-/// (`StringStatsField`).
-mod packed_field {
-    pub const NO_UNICODE_FLAG: u32 = 1;
-    pub const MIN_EXACT_OR_EMPTY_FLAG: u32 = 1 << 1;
-    pub const MAX_EXACT_OR_EMPTY_FLAG: u32 = 1 << 2;
-    pub const LENGTH_MASK: u32 = 0xF;
-    pub const MIN_LENGTH_POSITION: u32 = 3;
-    pub const MAX_LENGTH_POSITION: u32 = 7;
-    /// `StringStatsData::CURRENT_MAX_STRING_MINMAX_SIZE`.
-    pub const MINMAX_SIZE: usize = 12;
-}
-
-/// The packed string statistics of storage version v2.0.0 (`StringStats::Deserialize`),
-/// converted to the legacy form (`LegacyConstructMinMax`): exact or truncated bounds keep
-/// their first 8 bytes; empty statistics have min 0xFF.. and max 0x00..; unknown ones
-/// min 0x00.. and max 0xFF...
-/// TODO(M5): the exact bounds (up to 12 bytes), the minimum and total string lengths.
-fn read_packed_string_stats(deserializer: &mut dyn Deserializer, string: &mut StringStats) -> Result<()> {
-    use packed_field::{
-        LENGTH_MASK, MAX_EXACT_OR_EMPTY_FLAG, MAX_LENGTH_POSITION, MIN_EXACT_OR_EMPTY_FLAG, MIN_LENGTH_POSITION,
-        MINMAX_SIZE, NO_UNICODE_FLAG,
-    };
     let max_string_length: u32 =
         deserializer.read_property_with_explicit_default(204, "max_string_length", u32::MAX)?;
-    string.has_max_string_length = max_string_length != u32::MAX;
-    string.max_string_length = if string.has_max_string_length {
-        max_string_length
-    } else {
-        0
-    };
     let min_max = if deserializer.on_optional_property_begin(205, "min_max")? {
-        let data = deserializer.read_data(2 * MINMAX_SIZE)?;
+        let data = deserializer.read_data(2 * MAX_STRING_MINMAX_SIZE)?;
         deserializer.on_optional_property_end(true)?;
         Some(data)
     } else {
+        deserializer.on_optional_property_end(false)?;
         None
     };
-    let packed: u32 = deserializer.read_property(206, "packed_field")?;
-    let _total_string_length: Option<u64> = deserializer.read_optional(207, "total_string_length")?;
-    string.has_unicode = packed & NO_UNICODE_FLAG == 0;
-    let bound = |exact_or_empty: bool, length_position: u32, offset: usize, is_min: bool| {
-        let mut result = [0u8; MAX_STRING_MINMAX_SIZE];
-        match &min_max {
-            Some(data) => {
-                let length = (((packed >> length_position) & LENGTH_MASK) as usize).min(MINMAX_SIZE);
-                let value = &data[offset..offset + length];
-                let length = length.min(MAX_STRING_MINMAX_SIZE);
-                result[..length].copy_from_slice(&value[..length]);
-            }
-            // EMPTY_STATS
-            None if exact_or_empty => result.fill(if is_min { 0xFF } else { 0x00 }),
-            // NO_STATS
-            None => result.fill(if is_min { 0x00 } else { 0xFF }),
+    let packed = PackedStringStats(deserializer.read_property(206, "packed_field")?);
+    let total: Option<u64> = deserializer.read_optional(207, "total_string_length")?;
+    let bounds = match &min_max {
+        Some(data) => {
+            let invalid = || Error::serialization("Invalid string stats - min length cannot be more than 12");
+            let min_length = packed.length(true).ok_or_else(invalid)?;
+            let max_length = packed.length(false).ok_or_else(invalid)?;
+            Some((
+                &data[..min_length],
+                &data[MAX_STRING_MINMAX_SIZE..MAX_STRING_MINMAX_SIZE + max_length],
+            ))
         }
-        result
+        None => None,
     };
-    string.min = bound(
-        packed & MIN_EXACT_OR_EMPTY_FLAG != 0,
-        MIN_LENGTH_POSITION,
-        0,
-        true,
-    );
-    string.max = bound(
-        packed & MAX_EXACT_OR_EMPTY_FLAG != 0,
-        MAX_LENGTH_POSITION,
-        MINMAX_SIZE,
-        false,
-    );
-    Ok(())
+    Ok(StringStats::from_packed(
+        packed,
+        bounds,
+        (max_string_length != u32::MAX).then_some(max_string_length),
+        total.filter(|&total| total != u64::MAX),
+    ))
 }
 
 /// The version that added GEOMETRY to the core (`Geometry::VERSION_ADDED`).
@@ -225,8 +202,7 @@ fn write_geometry_stats(serializer: &mut dyn Serializer, geometry: &GeometryStat
 /// GEOMETRY are read and ignored, leaving unknown geometry statistics.
 fn read_geometry_stats(deserializer: &mut dyn Deserializer, geometry: &mut GeometryStats) -> Result<()> {
     if deserializer.can_deserialize_property(200, "min")? {
-        let mut ignored = StringStats::empty();
-        read_string_stats(deserializer, &mut ignored)?;
+        read_string_stats(deserializer)?;
         *geometry = GeometryStats::unknown();
         return Ok(());
     }
@@ -262,9 +238,12 @@ impl BaseStatistics {
         serializer.write_property(102, "distinct_count", &self.distinct_count)?;
         serializer.write_object_property(103, "type_stats", |serializer| match &self.data {
             StatsData::Numeric(numeric) => {
-                // DuckDB writes the minimum under the tag "max" and vice versa.
-                serializer.write_object_property(200, "max", |s| write_numeric_value(s, numeric.min))?;
-                serializer.write_object_property(201, "min", |s| write_numeric_value(s, numeric.max))
+                // INTERVAL statistics are only written from storage version v2.0.0 on.
+                if self.ty.id() == LogicalTypeId::Interval && !serializer.should_serialize(StorageVersion::V2_0_0) {
+                    return Ok(());
+                }
+                serializer.write_object_property(200, "min", |s| write_numeric_value(s, numeric.min))?;
+                serializer.write_object_property(201, "max", |s| write_numeric_value(s, numeric.max))
             }
             StatsData::String(string) => write_string_stats(serializer, string),
             StatsData::Geometry(geometry) => write_geometry_stats(serializer, geometry),
@@ -296,12 +275,15 @@ impl BaseStatistics {
         deserializer.read_object_property(103, "type_stats", |deserializer| {
             match &mut stats.data {
                 StatsData::Numeric(numeric) => {
-                    numeric.min =
-                        deserializer.read_object_property(200, "max", |d| read_numeric_value(d, ty))?;
-                    numeric.max =
-                        deserializer.read_object_property(201, "min", |d| read_numeric_value(d, ty))?;
+                    // Files before v2.0.0 have no INTERVAL statistics: the range is unknown.
+                    if !deserializer.can_deserialize_property(200, "min")? {
+                        *numeric = super::NumericStats::unknown();
+                        return Ok(());
+                    }
+                    numeric.min = deserializer.read_object_property(200, "min", |d| read_numeric_value(d, ty))?;
+                    numeric.max = deserializer.read_object_property(201, "max", |d| read_numeric_value(d, ty))?;
                 }
-                StatsData::String(string) => read_string_stats(deserializer, string)?,
+                StatsData::String(string) => *string = read_string_stats(deserializer)?,
                 StatsData::Geometry(geometry) => read_geometry_stats(deserializer, geometry)?,
                 StatsData::List(child) | StatsData::Array(child) => {
                     let child_type = child.logical_type().clone();
@@ -323,19 +305,6 @@ impl BaseStatistics {
                     })?;
                 }
                 StatsData::Variant(variant) => super::variant::read_variant_stats(deserializer, variant)?,
-                StatsData::Base if ty.physical_type() == PhysicalType::Interval => {
-                    // INTERVAL statistics are numeric statistics from storage version
-                    // v2.0.0 on (`NumericStats::Deserialize`).
-                    // TODO(M5): keep them as numeric statistics of INTERVAL columns.
-                    for (id, tag) in [(200, "min"), (201, "max")] {
-                        if deserializer.on_optional_property_begin(id, tag)? {
-                            deserializer.on_object_begin()?;
-                            skip_interval_stats_value(deserializer)?;
-                            deserializer.on_object_end()?;
-                            deserializer.on_optional_property_end(true)?;
-                        }
-                    }
-                }
                 StatsData::Base => {}
             }
             Ok(())
@@ -530,4 +499,70 @@ fn skip_table_sample(d: &mut dyn Deserializer) -> Result<()> {
     }
     d.on_object_end()?;
     d.on_nullable_end()
+}
+
+#[cfg(test)]
+mod tests {
+    use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
+    use roastedduck_serde::{SerializationOptions, StorageCompatibility};
+    use roastedduck_types::{Interval, LogicalType, Value};
+
+    use super::super::{BaseStatistics, StringStatsType, StringStatsWriter};
+    use super::NumericValue;
+
+    /// The statistics written for storage version `version`, read back.
+    fn round_trip(stats: &BaseStatistics, version: &str) -> BaseStatistics {
+        let options = SerializationOptions {
+            compatibility: StorageCompatibility::from_version_name(version).unwrap(),
+            ..SerializationOptions::default()
+        };
+        let mut serializer = BinarySerializer::new(options);
+        serializer.begin();
+        stats.serialize_fields(&mut serializer).unwrap();
+        serializer.end();
+        let bytes = serializer.into_bytes();
+        let mut deserializer = BinaryDeserializer::new(&bytes);
+        deserializer.begin().unwrap();
+        let read = BaseStatistics::deserialize_fields(&mut deserializer, stats.logical_type()).unwrap();
+        deserializer.end().unwrap();
+        read
+    }
+
+    #[test]
+    fn v2_statistics_keep_string_lengths_and_interval_bounds() {
+        let mut strings = BaseStatistics::create_empty(LogicalType::VARCHAR);
+        let mut writer = StringStatsWriter::new(&LogicalType::VARCHAR);
+        for value in [&b"prefix_0"[..], b"prefix_4999 and more", b"\xc3\xbc"] {
+            writer.update(value).unwrap();
+        }
+        writer.set_has_null();
+        writer.merge_into(&mut strings);
+        let mut intervals = BaseStatistics::create_empty(LogicalType::INTERVAL);
+        intervals.set_has_no_null_fast();
+        let days = |days| Interval { months: 0, days, micros: 0 };
+        intervals.numeric_mut().unwrap().update([days(3), days(-2), days(40)]);
+
+        // v2.0.0 keeps all of it.
+        assert_eq!(round_trip(&strings, "v2.0.0"), strings);
+        assert_eq!(round_trip(&intervals, "v2.0.0"), intervals);
+        let string = strings.string().unwrap();
+        assert_eq!(string.min_string_length(), Some(2));
+        assert_eq!(string.total_string_length(), Some(30));
+        assert_eq!(string.max(), Some(&b"\xc3\xbc"[..]));
+        assert_eq!(string.max_type(), StringStatsType::ExactStats);
+        assert!(string.has_unicode);
+        assert_eq!(intervals.numeric_min(), Some(Value::interval(days(-2))));
+
+        // Before v2.0.0: 8-byte bounds without the lengths, and no INTERVAL statistics.
+        let legacy = round_trip(&strings, "v1.5.0");
+        let legacy_string = legacy.string().unwrap();
+        assert_eq!(legacy_string.min(), Some(&b"prefix_0"[..]));
+        assert_eq!(legacy_string.max(), Some(&b"\xc3\xbc"[..]));
+        assert_eq!(legacy_string.min_string_length(), None);
+        assert_eq!(legacy_string.total_string_length(), None);
+        assert!(legacy.can_have_null() && legacy.can_have_no_null());
+        let legacy = round_trip(&intervals, "v1.5.0");
+        assert_eq!(legacy.numeric().unwrap().min, None::<NumericValue>);
+        assert_eq!(legacy.numeric().unwrap().max, None);
+    }
 }

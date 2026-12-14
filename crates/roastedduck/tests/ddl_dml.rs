@@ -141,6 +141,58 @@ fn create_table_as_schemas_views_and_drop() {
     con.query("CHECKPOINT").unwrap();
 }
 
+/// A dotted `CREATE SCHEMA` resolves its leading part as a catalog, else as parent schemas, with
+/// DuckDB 2.0.1's messages (`duck_catalog.cpp`); a schema inside an existing one is a nested
+/// schema, refused until they exist.
+#[test]
+fn dotted_create_schema_names_resolve_like_duckdb() {
+    let mut con = connect();
+    for (sql, message) in [
+        (
+            "CREATE SCHEMA a.b",
+            "Catalog Error: \"a\" is not a catalog or schema",
+        ),
+        (
+            "CREATE SCHEMA IF NOT EXISTS a.b",
+            "Catalog Error: \"a\" is not a catalog or schema",
+        ),
+        (
+            "CREATE SCHEMA \"x\"\"y\".b",
+            "Catalog Error: \"x\"\"y\" is not a catalog or schema",
+        ),
+        (
+            "CREATE SCHEMA a.b.c",
+            "Catalog Error: \"a\" is not a catalog or schema",
+        ),
+        (
+            "CREATE SCHEMA memory.a.b",
+            "Catalog Error: \"a\" is not a catalog or schema",
+        ),
+    ] {
+        assert_eq!(error(&mut con, sql), message, "{sql}");
+    }
+    con.query("CREATE SCHEMA a").unwrap();
+    assert_eq!(
+        error(&mut con, "CREATE SCHEMA a.b.c"),
+        "Catalog Error: Schema with name b does not exist!"
+    );
+    assert_eq!(
+        error(&mut con, "CREATE SCHEMA a.b"),
+        "Not implemented Error: Nested schemas are not supported yet: \"a.b\""
+    );
+    // A leading attached database is the catalog.
+    con.query("CREATE SCHEMA memory.s2").unwrap();
+    con.query("ATTACH ':memory:' AS a").unwrap();
+    con.query("CREATE SCHEMA a.b").unwrap();
+    assert_eq!(
+        rows(
+            &mut con,
+            "SELECT database_name FROM duckdb_schemas() WHERE schema_name IN ('b', 's2') ORDER BY 1"
+        ),
+        vec![vec!["a"], vec!["memory"]]
+    );
+}
+
 #[test]
 fn rolled_back_ddl_and_dml_disappear() {
     let mut con = connect();
