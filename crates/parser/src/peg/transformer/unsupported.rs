@@ -1,7 +1,8 @@
-//! DuckDB 2.0 statements and clauses the grammar accepts but roastedDuck's parse tree or
-//! engine cannot represent yet: their transforms raise a `Not implemented` error naming the
-//! feature, so such SQL fails cleanly after parsing rather than as a syntax error. The
-//! features belong to later milestones of the 2.0 port (see `docs/v2.0-parser-port.md`).
+//! DuckDB 2.0 statements and clauses of later milestones of the 2.0 port. Those the parse
+//! tree has (NEAREST joins, triggers) are transformed into it and the binder raises the
+//! `Not implemented` error; those whose statement classes are not ported yet (external
+//! resources, extension repositories, `CONNECT`) raise it here, so such SQL fails cleanly
+//! after parsing rather than as a syntax error (see `docs/v2.0-parse-tree-port.md`).
 //!
 //! Also the 2.0.1 forms that map onto the existing parse tree: `JOIN BY (TYPE name)`
 //! (`TransformJoinByClause`) and `SHOW [ALL] EXTERNAL RESOURCES` / `SHOW EXTERNAL RESOURCE

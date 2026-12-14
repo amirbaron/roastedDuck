@@ -14,6 +14,7 @@ impl VisitorMut for Normalize {
     fn visit_expression(&mut self, expression: &mut ParsedExpression) {
         expression.alias.clear();
         expression.query_location = None;
+        expression.query_location_length = 0;
         match &mut expression.kind {
             ParsedExpressionKind::ColumnRef(column) => {
                 for name in &mut column.column_names {
@@ -21,7 +22,10 @@ impl VisitorMut for Normalize {
                 }
             }
             // A type written in the query (`x::BIGINT`) is equal wherever it is written.
-            ParsedExpressionKind::Cast(cast) => cast.cast_type.query_location = None,
+            ParsedExpressionKind::Cast(cast) => {
+                cast.cast_type.query_location = None;
+                cast.cast_type.query_location_length = 0;
+            }
             _ => {}
         }
         walk_expression(self, expression);
@@ -29,6 +33,7 @@ impl VisitorMut for Normalize {
 
     fn visit_table_ref(&mut self, table_ref: &mut TableRef) {
         table_ref.query_location = None;
+        table_ref.query_location_length = 0;
         walk_table_ref(self, table_ref);
     }
 }

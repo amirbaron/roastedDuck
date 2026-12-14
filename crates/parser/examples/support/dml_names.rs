@@ -77,8 +77,17 @@ pub fn compare(line: &str) -> Result<()> {
                 .as_mut()
                 .ok_or_else(|| Error::internal("missing UPDATE SET"))?
                 .columns = vec![name];
-            if renders_alike {
-                assert_eq!(insert.to_sql_bytes().as_bytes(), expected, "native INSERT SQL");
+            let sql = insert.to_sql_bytes();
+            if renders_alike && sql.as_bytes() != expected {
+                let hex: String = sql
+                    .as_bytes()
+                    .iter()
+                    .flat_map(|&byte| {
+                        [b"0123456789abcdef"[usize::from(byte >> 4)], b"0123456789abcdef"[usize::from(byte & 15)]]
+                    })
+                    .map(char::from)
+                    .collect();
+                return Err(Error::internal(format!("native INSERT SQL differs: SQL of {}: {hex}", fields[1])));
             }
             Ok(())
         }

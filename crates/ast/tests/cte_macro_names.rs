@@ -1,4 +1,5 @@
-//! C++ 1.5.6 CTE/macro/lambda name wires, including raw bytes.
+//! C++ 1.5.6 CTE/macro/lambda name wires, including raw bytes (renderings as DuckDB 2.0.1
+//! prints them: `RecursiveCTENode` writes `UNION ALL` with one space).
 #[path = "../examples/support/cte_macro_names.rs"]
 mod cte_macro_names;
 #[test]

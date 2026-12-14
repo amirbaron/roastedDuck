@@ -6,7 +6,6 @@
 //! column names and parameters compare case-insensitively, and a few classes compare
 //! only some of their members, exactly as in DuckDB.
 
-use std::cmp::Ordering;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use roastedduck_ast::visit::{VisitorMut, walk_expression, walk_table_ref};
@@ -14,7 +13,6 @@ use roastedduck_ast::{
     OrderByNode, OrderModifier, ParsedExpression, ParsedExpressionKind, QualifiedColumnName, SelectStatement,
     StarExpression, TableRef,
 };
-use roastedduck_types::{LogicalType, TypeInfo, TypeParameter, TypeParameterValue, UnboundTypeInfo, Value};
 
 /// Calls `callback` on each direct child of `expr`, in DuckDB's order; subqueries are
 /// not entered (only the child of `x IN (SELECT ...)` is visited).
@@ -298,26 +296,6 @@ fn stars_equal(a: &StarExpression, b: &StarExpression) -> bool {
     optional_equal(a.expr.as_deref(), b.expr.as_deref())
 }
 
-fn unbound_equal(a: &UnboundTypeInfo, b: &UnboundTypeInfo) -> bool {
-    a.catalog == b.catalog
-        && a.schema == b.schema
-        && a.name == b.name
-        && a.parameters.len() == b.parameters.len()
-        && a.parameters
-            .iter()
-            .zip(&b.parameters)
-            .all(|(a, b)| parameters_equal(a, b))
-}
-
-fn parameters_equal(a: &TypeParameter, b: &TypeParameter) -> bool {
-    match (&a.value, &b.value) {
-        (TypeParameterValue::Type(a), TypeParameterValue::Type(b)) => unbound_equal(a, b),
-        (TypeParameterValue::Constant(a), TypeParameterValue::Constant(b)) => values_equal(a, b),
-        _ => false,
-    }
-}
-
-/// `LogicalType::operator==`, where unbound types compare their type expressions.
 /// `FunctionArgument::Equals`: the names and the expressions.
 fn arguments_equal(a: &[roastedduck_ast::FunctionArgument], b: &[roastedduck_ast::FunctionArgument]) -> bool {
     a.len() == b.len()
@@ -331,21 +309,6 @@ fn type_expressions_equal(a: &roastedduck_ast::TypeExpression, b: &roastedduck_a
     a.qualified_name == b.qualified_name && list_equal(&a.children, &b.children)
 }
 
-#[allow(dead_code, reason = "the 1.5.6 comparison of LogicalType casts")]
-fn types_equal(a: &LogicalType, b: &LogicalType) -> bool {
-    match (a.info(), b.info()) {
-        (Some(TypeInfo::Unbound(a_info)), Some(TypeInfo::Unbound(b_info))) => {
-            a.id() == b.id() && unbound_equal(a_info, b_info)
-        }
-        _ => a == b,
-    }
-}
-
-/// `ConstantExpression::Equal`: same type and not distinct.
-fn values_equal(a: &Value, b: &Value) -> bool {
-    a.logical_type() == b.logical_type() && a.compare_not_distinct(b) == Some(Ordering::Equal)
-}
-
 /// `SelectStatement::Equals`, approximated by comparing the trees without query
 /// locations.
 fn statements_equal(a: &SelectStatement, b: &SelectStatement) -> bool {
@@ -353,10 +316,12 @@ fn statements_equal(a: &SelectStatement, b: &SelectStatement) -> bool {
     impl VisitorMut for ClearLocations {
         fn visit_expression(&mut self, expression: &mut ParsedExpression) {
             expression.query_location = None;
+            expression.query_location_length = 0;
             walk_expression(self, expression);
         }
         fn visit_table_ref(&mut self, table_ref: &mut TableRef) {
             table_ref.query_location = None;
+            table_ref.query_location_length = 0;
             walk_table_ref(self, table_ref);
         }
     }

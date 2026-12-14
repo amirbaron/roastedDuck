@@ -70,9 +70,10 @@ impl PegTransformer {
         let mut parameter_names: HashSet<String> = HashSet::new();
         for parameter in parameters {
             if !parameter_names.insert(parameter.name.to_ascii_lowercase()) {
-                return Err(Error::parser(format!(
-                    "Duplicate parameter '{}' in macro definition",
-                    parameter.name
+                // an Identifier formats quoted (`SQLQuotedIdentifier`)
+                return Err(Error::parser(byte_format!(
+                    "Duplicate parameter {} in macro definition",
+                    roastedduck_types::identifier::write_quoted_bytes(parameter.name.as_bytes(), b'"')
                 )));
             }
             let expression = parameter

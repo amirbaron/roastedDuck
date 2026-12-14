@@ -25,8 +25,9 @@ impl PegTransformer {
                     .pop()
                     .ok_or_else(|| Error::internal("COMMENT ON COLUMN without a name"))?;
                 if dotted_identifier.is_empty() {
-                    return Err(Error::parser(format!(
-                        "Invalid column reference: '{column_name}'"
+                    return Err(Error::parser(byte_format!(
+                        "Invalid column reference: {}",
+                        roastedduck_ast::keyword::sql_identifier_bytes(column_name.as_bytes())
                     )));
                 }
                 let qualified_name = QualifiedName::from_parts(dotted_identifier)?;

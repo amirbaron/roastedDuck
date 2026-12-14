@@ -682,8 +682,10 @@ pub(crate) fn type_expression_to_string(ty: &TypeExpression) -> ByteString {
         }
     }
     let mut result = qualification;
-    let builtin = roastedduck_types::builtin_type_id(name)
-        .is_some_and(|id| !matches!(id, LogicalTypeId::Unbound | LogicalTypeId::SqlNull));
+    // TUPLE is a 2.0 type roastedDuck's 1.5 type ids do not have yet
+    let builtin = name.eq_ignore_ascii_case(b"TUPLE")
+        || roastedduck_types::builtin_type_id(name)
+            .is_some_and(|id| !matches!(id, LogicalTypeId::Unbound | LogicalTypeId::SqlNull));
     if builtin {
         result.push_bytes(name);
     } else {
@@ -707,7 +709,7 @@ impl StarExpression {
         if self.relation_name.is_empty() {
             f.write_bytes("*")?;
         } else {
-            write!(f, "{}.*", self.relation_name)?;
+            write!(f, "{}.*", sql_identifier_bytes(&self.relation_name))?;
         }
         if !self.exclude_list.is_empty() {
             write!(
@@ -1014,7 +1016,7 @@ fn recursive_cte_to_sql(node: &QueryNode, cte: &RecursiveCteNode) -> ByteString 
     let mut result = node.cte_map.to_sql();
     let _ = write!(result, "({}) UNION ", cte.left);
     if cte.union_all {
-        result.push_bytes(" ALL ");
+        result.push_bytes("ALL ");
     }
     let _ = write!(result, "({})", cte.right);
     result
@@ -1307,7 +1309,7 @@ fn show_to_sql(show: &ShowRef) -> ByteString {
 }
 
 impl crate::InsertStatement {
-    /// DuckDB's `InsertStatement::ToString`.
+    /// DuckDB's `InsertStatement::ToString` (`InsertQueryNode::ToString` in 2.0.1).
     fn write_sql_bytes(&self, f: &mut ByteString) -> fmt::Result {
         use crate::OnConflictAction;
         let mut result = self.cte_map.to_sql();
@@ -1320,24 +1322,21 @@ impl crate::InsertStatement {
             result.push_bytes(" OR REPLACE");
         }
         result.push_bytes(" INTO ");
-        for qualifier in [&self.catalog, &self.schema] {
-            if !qualifier.is_empty() {
-                result.push_bytes(write_optionally_quoted(qualifier));
-                result.push(b'.');
-            }
-        }
-        result.push_bytes(write_optionally_quoted(&self.table));
+        result.push_bytes(
+            crate::QualifiedName::from_parts(self.catalog.clone(), self.schema.clone(), self.table.clone())
+                .to_sql(QualifiedNameToStringMode::Default),
+        );
         if let Some(table_ref) = &self.table_ref
             && !table_ref.alias.is_empty()
         {
-            let _ = write!(result, " AS {}", write_optionally_quoted(&table_ref.alias));
+            let _ = write!(result, " AS {}", sql_identifier_bytes(&table_ref.alias));
         }
         if self.column_order == crate::InsertColumnOrder::InsertByName {
             result.push_bytes(" BY NAME");
         }
         if !self.columns.is_empty() {
-            let columns = join_list(&self.columns, ", ", |column| write_optionally_quoted(column));
-            let _ = write!(result, " ({columns} )");
+            let columns = join_list(&self.columns, ", ", |column| sql_identifier_bytes(column));
+            let _ = write!(result, " ({columns})");
         }
         result.push(b' ');
         if let Some(values) = self.values_list() {
@@ -1348,10 +1347,10 @@ impl crate::InsertStatement {
             result.push_bytes("DEFAULT VALUES");
         }
         if !or_replace && let Some(info) = &self.on_conflict_info {
-            result.push_bytes(" ON CONFLICT ");
+            result.push_bytes(" ON CONFLICT");
             if !info.indexed_columns.is_empty() {
-                let columns = join_list(&info.indexed_columns, ", ", ByteString::to_ascii_lowercase);
-                let _ = write!(result, "({columns} )");
+                let columns = join_list(&info.indexed_columns, ", ", |column| sql_identifier_bytes(column));
+                let _ = write!(result, " ({columns})");
             }
             if let Some(condition) = &info.condition {
                 let _ = write!(result, " WHERE {condition}");
@@ -1363,14 +1362,8 @@ impl crate::InsertStatement {
                 OnConflictAction::Throw => "",
             });
             if let Some(set_info) = &info.set_info {
-                result.push_bytes(" SET ");
-                let assignments: Vec<ByteString> = set_info
-                    .columns
-                    .iter()
-                    .zip(&set_info.expressions)
-                    .map(|(column, expression)| format!("{} = {expression}", column.to_ascii_lowercase()))
-                    .collect();
-                result.push_bytes(ByteString::join(&assignments, ", "));
+                result.push(b' ');
+                result.push_bytes(update_set_to_sql(set_info));
                 if let Some(condition) = &set_info.condition {
                     let _ = write!(result, " WHERE {condition}");
                 }
@@ -1382,7 +1375,7 @@ impl crate::InsertStatement {
                 if expression.alias.is_empty() {
                     expression.to_sql_bytes()
                 } else {
-                    format!("{expression} AS {}", write_optionally_quoted(&expression.alias))
+                    format!("{expression} AS {}", sql_identifier_bytes(&expression.alias))
                 }
             });
             result.push_bytes(&columns);
