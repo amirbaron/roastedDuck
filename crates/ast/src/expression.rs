@@ -258,7 +258,9 @@ impl SerializeObject for CastExpression {
         if !serializer.should_serialize(StorageVersion::V2_0_0) {
             // Older versions store the target as a LogicalType: built-in types are
             // resolved, so that a named modifier (a VARCHAR collation) survives.
-            let ty = self.target_type().try_default_bind()?;
+            let ty = self
+                .target_type()
+                .try_default_bind_at(self.cast_type.query_location, self.cast_type.query_location_length)?;
             serializer.write_property(201, "cast_type", &ty)?;
         }
         serializer.write_property_with_default(202, "try_cast", &self.try_cast)?;

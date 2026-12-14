@@ -905,7 +905,13 @@ impl TypeExpression {
     /// `UnboundType::TryDefaultBind`: a built-in type, or the UNBOUND type of this
     /// expression.
     pub fn try_default_bind(&self) -> Result<LogicalType> {
-        self.to_unbound_info(None, 0)
+        self.try_default_bind_at(None, 0)
+    }
+
+    /// [`Self::try_default_bind`] of the type expression written at `query_location`, which
+    /// an UNBOUND result keeps (`LogicalType::UNBOUND(type_expr.Copy())`).
+    pub fn try_default_bind_at(&self, query_location: Option<u64>, query_location_length: u32) -> Result<LogicalType> {
+        self.to_unbound_info(query_location, query_location_length)
             .map_err(|_| {
                 Error::invalid_input(
                     "Cannot default bind unbound type with non-type, non-expression parameter",
