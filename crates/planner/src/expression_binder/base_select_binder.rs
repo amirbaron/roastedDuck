@@ -312,7 +312,8 @@ impl<'a> SelectBinder<'a> {
         }
         if aggregate_handling != AggregateHandling::ForceAggregates {
             return Ok(BindResult::error(roastedduck_common::byte_format!(
-                "column {column_name} must appear in the GROUP BY clause or be used in an aggregate function"
+                "column {} must appear in the GROUP BY clause or be used in an aggregate function",
+                roastedduck_types::identifier::write_quoted_bytes(column_name.as_ref(), b'"')
             )));
         }
         if depth > 0 {
@@ -690,9 +691,6 @@ impl ExpressionBinder for SelectBinder<'_> {
         let ParsedExpressionKind::Operator(operator) = &mut expr.kind else {
             return Err(Error::internal("expected GROUPING"));
         };
-        if operator.children.is_empty() {
-            return Err(Error::internal("GROUPING requires at least one child"));
-        }
         if self.node.groups.group_expressions.is_empty() {
             return Ok(BindResult::Unbound(
                 Error::binder("GROUPING statement cannot be used without groups")
@@ -700,20 +698,17 @@ impl ExpressionBinder for SelectBinder<'_> {
                     .into(),
             ));
         }
-        if operator.children.len() >= 64 {
-            return Ok(BindResult::Unbound(
-                Error::binder("GROUPING statement cannot have more than 64 groups")
-                    .with_position(location)
-                    .into(),
-            ));
-        }
         let mut indexes = Vec::with_capacity(operator.children.len());
+        if operator.children.is_empty() {
+            // 2.0.1: without arguments, GROUPING() covers every group column
+            indexes.extend(0..self.node.groups.group_expressions.len() as u64);
+        }
         for child in &mut operator.children {
             super::qualify_column_names(self.base.binder, child)?;
             let Some(index) = self.try_bind_group(child) else {
                 return Ok(BindResult::Unbound(
                     Error::binder(roastedduck_common::byte_format!(
-                        "GROUPING child \"{}\" must be a grouping column",
+                        "GROUPING child {} must be a grouping column",
                         child.name()
                     ))
                     .with_position(location)
@@ -721,6 +716,13 @@ impl ExpressionBinder for SelectBinder<'_> {
                 ));
             };
             indexes.push(index as u64);
+        }
+        if indexes.len() >= 64 {
+            return Ok(BindResult::Unbound(
+                Error::binder("GROUPING statement cannot have more than 64 groups")
+                    .with_position(location)
+                    .into(),
+            ));
         }
         let column = self.node.grouping_functions.len() as u64;
         self.node.grouping_functions.push(indexes);
@@ -739,6 +741,9 @@ impl ExpressionBinder for SelectBinder<'_> {
         functions: &AggregateFunctionSet,
         depth: u64,
     ) -> Result<BindResult> {
+        if let Some(count_star) = crate::binder::expression::bind_star::try_rewrite_qualified_count_star(expr) {
+            *expr = count_star;
+        }
         self.bind_select_aggregate(expr, functions, depth)
     }
 
@@ -766,6 +771,9 @@ impl ExpressionBinder for SelectBinder<'_> {
     fn bind_window(&mut self, expr: &mut ParsedExpression, depth: u64) -> Result<BindResult> {
         if matches!(self.role, SelectRole::Having { .. }) {
             return Err(unsupported(expr, "HAVING clause cannot contain window functions!").error);
+        }
+        if let Some(count_star) = crate::binder::expression::bind_star::try_rewrite_qualified_count_star(expr) {
+            *expr = count_star;
         }
         self.bind_select_window(expr, depth)
     }
@@ -1242,7 +1250,7 @@ impl SelectBinder<'_> {
             ));
         }
         if function.children.is_empty() {
-            return Ok(positioned("UNNEST() requires at lease one argument".into()));
+            return Ok(positioned("UNNEST() requires at least one argument".into()));
         }
         if self.inside_window {
             return Ok(positioned(self.unsupported_unnest_message().into()));

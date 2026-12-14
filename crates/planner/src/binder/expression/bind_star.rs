@@ -37,6 +37,46 @@ fn columns_string_value(expr: &ParsedExpression) -> ByteString {
     }
 }
 
+/// `IsQualifiedStar`: `tbl.*` without EXCLUDE, REPLACE or RENAME.
+fn is_qualified_star(expr: &ParsedExpression) -> bool {
+    matches!(&expr.kind, ParsedExpressionKind::Star(star)
+        if !star.columns
+            && !star.relation_name.is_empty()
+            && star.exclude_list.is_empty()
+            && star.replace_list.is_empty()
+            && star.rename_list.is_empty())
+}
+
+/// `Binder::IsQualifiedCountStar`: `COUNT(tbl.*)`, as an aggregate or a window function.
+pub fn is_qualified_count_star(expr: &ParsedExpression) -> bool {
+    let (function_name, distinct, children) = match &expr.kind {
+        ParsedExpressionKind::Function(function) => (&function.function_name, function.distinct, &function.children),
+        ParsedExpressionKind::Window(window) => (&window.function_name, window.distinct, &window.children),
+        _ => return false,
+    };
+    function_name.eq_ignore_ascii_case("count") && !distinct && children.len() == 1 && is_qualified_star(&children[0])
+}
+
+/// `Binder::TryRewriteQualifiedCountStar`: DuckDB 2.0 parses `COUNT(tbl.*)` with its star
+/// and counts every row of `tbl` except the rows an outer join NULL-extended. roastedDuck's
+/// bind context does not track NULL-extended bindings yet (milestone M4), so every row
+/// counts: `count()`, named after the original expression.
+pub fn try_rewrite_qualified_count_star(expr: &ParsedExpression) -> Option<ParsedExpression> {
+    if !is_qualified_count_star(expr) {
+        return None;
+    }
+    let mut result = expr.clone();
+    if result.alias.is_empty() {
+        result.alias = expr.to_sql_bytes();
+    }
+    match &mut result.kind {
+        ParsedExpressionKind::Function(function) => function.children.clear(),
+        ParsedExpressionKind::Window(window) => window.children.clear(),
+        _ => {}
+    }
+    Some(result)
+}
+
 /// Finds the star of `expr` (DuckDB's `FindStarExpression`); a `*` inside COLUMNS is
 /// replaced by the list of column names.
 pub fn find_star_expression(
@@ -113,7 +153,12 @@ pub fn find_star_expression(
         has_star = StarExpressionType::Star;
     }
     let found_here = has_star == StarExpressionType::Star;
+    // the star of COUNT(tbl.*) is rewritten when the aggregate is bound
+    let count_star = is_qualified_count_star(expr);
     for_each_child(expr, &mut |child| {
+        if count_star && is_qualified_star(child) {
+            return Ok(());
+        }
         let result = find_star_expression(scope, child, star, false, in_columns)?;
         if result != StarExpressionType::None {
             has_star = result;
@@ -580,6 +625,11 @@ fn replace_unpacked_star_expression(
             }
             let mut new_children = Vec::with_capacity(operator.children.len());
             for child in std::mem::take(&mut operator.children) {
+                if star_list.is_empty() && child.expression_type == ExpressionType::OperatorUnpack {
+                    return Err(Error::binder(
+                        "*COLUMNS() expanded to zero columns, which is not supported in this place",
+                    ));
+                }
                 add_unpacked_child(child, &mut new_children, star_list, star, regex)?;
             }
             operator.children = new_children;

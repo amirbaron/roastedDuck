@@ -82,7 +82,7 @@ pub fn compare(line: &str) -> Result<()> {
         return Err(Error::invalid_input("invalid statement oracle record"));
     }
     let query = unhex(fields[1])?;
-    let result = roastedduck_parser::parse_bytes(&query);
+    let result = roastedduck_parser::legacy::parse_bytes(&query);
     if fields[0] == "error" {
         let error = result
             .err()

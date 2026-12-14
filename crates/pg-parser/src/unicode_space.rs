@@ -137,6 +137,24 @@ pub fn strip_unicode_spaces(query: &str) -> Option<String> {
     Some(out)
 }
 
+/// DuckDB 2.0's `ReplaceUnicodeSpaces`: each Unicode space becomes as many ASCII spaces as
+/// it has bytes, so byte offsets into the query stay valid for error locations.
+pub fn replace_unicode_spaces_keep_offsets(query: &str) -> Option<String> {
+    let spaces = space_ranges(query.as_bytes());
+    if spaces.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(query.len());
+    let mut prev = 0;
+    for (start, len) in spaces {
+        out.push_str(&query[prev..start]);
+        out.extend(std::iter::repeat_n(' ', len));
+        prev = start + len;
+    }
+    out.push_str(&query[prev..]);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

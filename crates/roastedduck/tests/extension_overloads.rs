@@ -18,7 +18,8 @@ fn typed_placeholders_are_replaced_by_real_core_and_icu_implementations() -> Res
         connection
             .query("SELECT count(*) FROM duckdb_functions()")?
             .value(0, 0),
-        Value::bigint(2953)
+        // 2.0's autocomplete extension adds duckdb_format_sql (two overloads)
+        Value::bigint(2955)
     );
     Ok(())
 }

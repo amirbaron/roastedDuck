@@ -613,7 +613,9 @@ pub fn bind_table_function(
         .map_err(|error| error.caught().with_position(location))?;
         if let Some(replacement) = replacement {
             // The query replaces the call, keeping the reference's aliases.
-            let mut statements = roastedduck_parser::parse(&replacement.query)?;
+            // `ParseSubquery` parses with the client's parser options.
+            let mut statements =
+                roastedduck_parser::parse_with_options(&replacement.query, &client_parser_options(&context))?;
             let (Some(statement), true) = (statements.pop(), statements.is_empty()) else {
                 return Err(Error::parser(replacement.error));
             };
@@ -817,4 +819,27 @@ fn bind_table_macro_ref(
     )?;
     scope.binder.move_correlated_expressions(&mut binder);
     Ok(bound)
+}
+
+/// `ClientContext::GetParserOptions`: the parser options of the session's settings.
+fn client_parser_options(context: &crate::context::ClientContext) -> roastedduck_parser::ParserOptions {
+    let mut options = roastedduck_parser::ParserOptions {
+        max_expression_depth: context.config.max_expression_depth,
+        ..roastedduck_parser::ParserOptions::default()
+    };
+    if let Some(settings) = context.function_client.settings() {
+        let flag = |name: &str| settings.current_setting(name).ok().and_then(|value| value.as_bool());
+        if let Some(mode) = settings
+            .current_setting("preserve_identifier_case")
+            .ok()
+            .and_then(|value| value.to_varchar().ok())
+        {
+            options.preserve_identifier_case = !mode.eq_ignore_ascii_case("lowercase");
+            options.uppercase_identifiers = mode.eq_ignore_ascii_case("uppercase");
+        }
+        if let Some(integer_division) = flag("integer_division") {
+            options.integer_division = integer_division;
+        }
+    }
+    options
 }

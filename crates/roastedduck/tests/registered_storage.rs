@@ -190,11 +190,12 @@ fn import_reads_registered_schema_load_and_csv_files_with_native_names() -> Resu
     for (path, bytes) in [
         (
             b"s3://import/schema.sql".as_slice(),
-            b"CREATE TABLE \"import\xff\"(i INTEGER);".as_slice(),
+            // 2.0 rejects SQL that is not valid UTF-8 (`Parser::NormalizeSQLString`): non-ASCII UTF-8 names
+            b"CREATE TABLE \"import\xC3\xBF\"(i INTEGER);".as_slice(),
         ),
         (
             b"s3://import/load.sql".as_slice(),
-            b"COPY \"import\xff\" FROM 'old/data.csv' (FORMAT CSV, HEADER false);".as_slice(),
+            b"COPY \"import\xC3\xBF\" FROM 'old/data.csv' (FORMAT CSV, HEADER false);".as_slice(),
         ),
         (b"s3://import/data.csv".as_slice(), b"1\n2\n".as_slice()),
     ] {
@@ -208,7 +209,7 @@ fn import_reads_registered_schema_load_and_csv_files_with_native_names() -> Resu
     connection.query("IMPORT DATABASE 's3://import'")?;
     assert_eq!(
         connection
-            .query(b"SELECT sum(i) FROM \"import\xff\"")?
+            .query(b"SELECT sum(i) FROM \"import\xC3\xBF\"")?
             .value(0, 0),
         Value::hugeint(3)
     );

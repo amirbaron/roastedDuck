@@ -86,7 +86,7 @@ fn constraint_violations_report_duckdb_messages() {
     );
     assert_eq!(
         error(&mut con, "INSERT INTO t VALUES (2, -1)"),
-        "Constraint Error: CHECK constraint failed on table t with expression CHECK((k > 0))"
+        "Constraint Error: CHECK constraint failed on table \"t\" with expression CHECK((k > 0))"
     );
     assert_eq!(
         error(&mut con, "INSERT INTO t VALUES (NULL, 1)"),
@@ -94,7 +94,7 @@ fn constraint_violations_report_duckdb_messages() {
     );
     assert_eq!(
         error(&mut con, "UPDATE t SET k = 0"),
-        "Constraint Error: CHECK constraint failed on table t with expression CHECK((k > 0))"
+        "Constraint Error: CHECK constraint failed on table \"t\" with expression CHECK((k > 0))"
     );
     con.query("CREATE TABLE pk(id INT PRIMARY KEY)").unwrap();
     con.query("CREATE TABLE fk(id INT REFERENCES pk(id))").unwrap();
@@ -128,7 +128,7 @@ fn create_table_as_schemas_views_and_drop() {
     assert_eq!(rows(&mut con, "SELECT * FROM v"), vec![vec!["1"]]);
     assert_eq!(
         error(&mut con, "DROP VIEW t"),
-        "Catalog Error: Existing object t is of type Table, trying to drop type View"
+        "Catalog Error: Existing object \"t\" is of type Table, trying to drop type View"
     );
     con.query("DROP VIEW v").unwrap();
     con.query("DROP TABLE t").unwrap();
@@ -206,7 +206,7 @@ fn alter_table() {
     con.query("INSERT INTO t VALUES (1, 2, 'a')").unwrap();
     assert_eq!(
         error(&mut con, "ALTER TABLE t RENAME COLUMN i TO j"),
-        "Catalog Error: Column with name j already exists!"
+        "Catalog Error: Column with name \"j\" already exists!"
     );
     con.query("ALTER TABLE t RENAME COLUMN i TO ii").unwrap();
     con.query("ALTER TABLE t ADD COLUMN l INT DEFAULT 7").unwrap();

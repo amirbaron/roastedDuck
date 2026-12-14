@@ -4,8 +4,9 @@ use roastedduck::{Database, Error, ErrorKind, LogicalTypeId, QueryResult, Result
 #[test]
 fn byte_type_names_resolve_catalog_entries_without_unicode_roundtrip() -> Result<()> {
     let mut connection = Database::open_in_memory()?.connect()?;
-    connection.query(b"CREATE TYPE \"kind_\xFF\" AS ENUM ('yes','no')")?;
-    let kind = connection.type_from_name_bytes(b"\"kind_\xFF\"[]")?;
+    // 2.0 rejects SQL that is not valid UTF-8 (`Parser::NormalizeSQLString`): non-ASCII UTF-8 names
+    connection.query(b"CREATE TYPE \"kind_\xC3\xBF\" AS ENUM ('yes','no')")?;
+    let kind = connection.type_from_name_bytes(b"\"kind_\xC3\xBF\"[]")?;
     assert_eq!(kind.id(), LogicalTypeId::List);
     let child = kind.child_type().expect("list child");
     assert_eq!(child.id(), LogicalTypeId::Enum);

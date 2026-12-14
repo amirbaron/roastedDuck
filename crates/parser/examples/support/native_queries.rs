@@ -26,7 +26,7 @@ pub fn compare(line: &str) -> Result<()> {
         return Err(Error::invalid_input("invalid query oracle record"));
     }
     let bytes = unhex(fields[1])?;
-    let parsed = roastedduck_parser::parse_bytes(&bytes);
+    let parsed = roastedduck_parser::legacy::parse_bytes(&bytes);
     if fields[2] == "ERROR" {
         let error = parsed
             .err()

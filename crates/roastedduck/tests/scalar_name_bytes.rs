@@ -19,12 +19,13 @@ fn identity(name: &[u8]) -> ScalarFunctionSet {
 #[test]
 fn raw_scalar_name_executes_and_stays_in_overload_diagnostics() -> Result<()> {
     let mut connection = Database::open_in_memory()?.connect()?;
-    let name = b"scalar_\xFF";
+    // 2.0 rejects SQL that is not valid UTF-8 (`Parser::NormalizeSQLString`): non-ASCII UTF-8 names
+    let name = b"scalar_\xC3\xBF";
     connection.register_scalar_function_set(identity(name))?;
-    let result = connection.query(b"SELECT \"scalar_\xFF\"(41::BIGINT)")?;
+    let result = connection.query(b"SELECT \"scalar_\xC3\xBF\"(41::BIGINT)")?;
     assert_eq!(result.value(0, 0).as_i64(), Some(41));
     let error = connection
-        .query(b"SELECT \"scalar_\xFF\"([1,2])")
+        .query(b"SELECT \"scalar_\xC3\xBF\"([1,2])")
         .expect_err("no list overload");
     assert_eq!(error.kind(), ErrorKind::Binder);
     assert!(error.to_bytes().windows(name.len()).any(|part| part == name));
@@ -37,7 +38,7 @@ fn raw_scalar_name_executes_and_stays_in_overload_diagnostics() -> Result<()> {
     connection.remove_scalar_function(name)?;
     assert_eq!(
         connection
-            .query(b"SELECT \"scalar_\xFF\"(41::BIGINT)")
+            .query(b"SELECT \"scalar_\xC3\xBF\"(41::BIGINT)")
             .expect_err("removed")
             .kind(),
         ErrorKind::Catalog

@@ -875,6 +875,8 @@ pub struct AttachInfo {
     /// `parsed_options`: the options as written, before the binder evaluates them.
     pub parsed_options:
         roastedduck_common::CaseInsensitiveMap<crate::ParsedExpression, roastedduck_common::ByteString>,
+    /// `parsed_path`: the path expression as written, before the binder evaluates it.
+    pub parsed_path: Option<Box<crate::ParsedExpression>>,
 }
 
 impl SerializeObject for AttachInfo {
@@ -909,6 +911,7 @@ impl DeserializeObject for AttachInfo {
             options,
             on_conflict,
             parsed_options: roastedduck_common::CaseInsensitiveMap::default(),
+            parsed_path: None,
         })
     }
 }

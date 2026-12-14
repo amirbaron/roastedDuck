@@ -10,6 +10,10 @@ use roastedduck::{Database, Result};
 #[test]
 fn aggregate_sharing_matches_frozen_cpp_plans_and_values() -> Result<()> {
     let mut connection = Database::open_in_memory()?.connect()?;
+    // The frozen plans and column names are DuckDB 1.5.6's (`main.list_value(...)`): parse
+    // with the 1.5 parser, which 2.0 keeps as the legacy parser.
+    connection.query("LOAD legacy_parser")?;
+    connection.query("SET enable_legacy_parser = true")?;
     connection.query("CREATE TABLE src AS SELECT i%3 AS g,i AS v FROM range(20)r(i)")?;
     let mut plan_differences = Vec::new();
     for line in include_str!("data/aggregate_identity_1.5.6.tsv").lines() {

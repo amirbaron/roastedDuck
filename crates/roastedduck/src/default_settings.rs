@@ -1030,11 +1030,11 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
     },
     SettingDefinition {
         name: "preserve_identifier_case",
-        description: "Whether or not to preserve the identifier case, instead of always lowercasing all non-quoted identifiers",
-        input_type: "BOOLEAN",
-        global: true,
+        description: "How to fold non-quoted identifiers. 'preserve_case' keeps the case as written, 'lowercase' lowercases them, 'uppercase' uppercases them.",
+        input_type: "VARCHAR",
+        global: false,
         aliases: &[],
-        default_value: Some("true"),
+        default_value: Some("preserve_case"),
     },
     SettingDefinition {
         name: "preserve_insertion_order",

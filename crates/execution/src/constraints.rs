@@ -53,7 +53,7 @@ impl CheckVerifier {
                 ErrorKind::Constraint,
                 roastedduck_common::byte_format!(
                     "CHECK constraint failed on table {} with expression {}",
-                    self.table,
+                    roastedduck_types::identifier::write_quoted_bytes(self.table.as_ref(), b'"'),
                     check.text
                 ),
             ));

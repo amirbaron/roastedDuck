@@ -1021,7 +1021,7 @@ impl CsvReaderOptions {
             let ty = value.logical_type();
             if ty.id() != LogicalTypeId::List && ty.id() != LogicalTypeId::Varchar {
                 return Err(Error::binder(roastedduck_common::byte_format!(
-                    "CSV Reader function option {loption} requires a string or a list as input"
+                    "CSV Reader function option \"{loption}\" requires a string or a list as input"
                 )));
             }
             if ty.id() == LogicalTypeId::List {
@@ -1032,19 +1032,19 @@ impl CsvReaderOptions {
                     let outer = list_children(value);
                     if grandchild.id() != LogicalTypeId::Varchar || outer.len() != 1 {
                         return Err(Error::binder(roastedduck_common::byte_format!(
-                            "CSV Reader function option {loption} requires a non-empty list of possible null strings (varchar) as input"
+                            "CSV Reader function option \"{loption}\" requires a non-empty list of possible null strings (varchar) as input"
                         )));
                     }
                     children = list_children(&outer[outer.len() - 1]);
                 } else if list_child.id() != LogicalTypeId::Varchar {
                     return Err(Error::binder(roastedduck_common::byte_format!(
-                        "CSV Reader function option {loption} requires a non-empty list of possible null strings (varchar) as input"
+                        "CSV Reader function option \"{loption}\" requires a non-empty list of possible null strings (varchar) as input"
                     )));
                 }
                 for child in children {
                     if child.is_null() {
                         return Err(Error::binder(roastedduck_common::byte_format!(
-                            "CSV Reader function option {loption} does not accept NULL values as a valid nullstr option"
+                            "CSV Reader function option \"{loption}\" does not accept NULL values as a valid nullstr option"
                         )));
                     }
                     self.null_str.push(child.as_str().unwrap_or_default().to_owned());
@@ -1054,7 +1054,7 @@ impl CsvReaderOptions {
             }
             if self.null_str.len() > 1 && write_option {
                 return Err(Error::binder(roastedduck_common::byte_format!(
-                    "CSV Writer function option {loption} only accepts one nullstr value."
+                    "CSV Writer function option \"{loption}\" only accepts one nullstr value."
                 )));
             }
         } else if loption == b"compression" {
@@ -1331,12 +1331,12 @@ impl CsvReaderOptions {
                     ));
                 }
                 if value.is_null() {
-                    return Err(Error::binder(format!("read_csv {key} cannot be NULL")));
+                    return Err(Error::binder(format!("read_csv \"{key}\" cannot be NULL")));
                 }
                 for child in list_children(value) {
                     if child.is_null() {
                         return Err(Error::binder(format!(
-                            "read_csv {key} parameter cannot have a NULL value"
+                            "read_csv \"{key}\" parameter cannot have a NULL value"
                         )));
                     }
                     self.name_list.push(child.to_varchar_bytes()?);
@@ -1345,12 +1345,12 @@ impl CsvReaderOptions {
                 for name in &self.name_list {
                     if name.iter().all(u8::is_ascii_whitespace) {
                         return Err(Error::binder(format!(
-                            "read_csv {key} cannot have empty (or all whitespace) value"
+                            "read_csv \"{key}\" cannot have empty (or all whitespace) value"
                         )));
                     }
                     if !seen.insert(name.clone()) {
                         return Err(Error::binder(roastedduck_common::byte_format!(
-                            "read_csv {key} must have unique values. \"{name}\" is repeated."
+                            "read_csv \"{key}\" must have unique values. \"{name}\" is repeated."
                         )));
                     }
                 }
@@ -1359,7 +1359,7 @@ impl CsvReaderOptions {
                 let ty = value.logical_type().clone();
                 if ty.id() != LogicalTypeId::Struct && ty.id() != LogicalTypeId::List {
                     return Err(Error::binder(format!(
-                        "read_csv {key} requires a struct or list as input"
+                        "read_csv \"{key}\" requires a struct or list as input"
                     )));
                 }
                 if !self.sql_type_list.is_empty() {
@@ -1374,7 +1374,7 @@ impl CsvReaderOptions {
                     for (index, ((name, _), child)) in fields.iter().zip(children).enumerate() {
                         if child.logical_type().id() != LogicalTypeId::Varchar {
                             return Err(Error::binder(format!(
-                                "read_csv {key} requires a type specification as string"
+                                "read_csv \"{key}\" requires a type specification as string"
                             )));
                         }
                         names.push(child.as_str().unwrap_or_default().to_owned());
@@ -1384,7 +1384,7 @@ impl CsvReaderOptions {
                     let child = ty.child_type().cloned().unwrap_or_default();
                     if child.id() != LogicalTypeId::Varchar {
                         return Err(Error::binder(format!(
-                            "read_csv {key} requires a list of types (varchar) as input"
+                            "read_csv \"{key}\" requires a list of types (varchar) as input"
                         )));
                     }
                     for child in list_children(value) {
@@ -1395,7 +1395,7 @@ impl CsvReaderOptions {
                     let ty = parse_type(&name)?;
                     if ty.id() == LogicalTypeId::Unbound {
                         return Err(Error::binder(format!(
-                            "Unrecognized type \"{name}\" for read_csv {key} definition"
+                            "Unrecognized type \"{name}\" for read_csv \"{key}\" definition"
                         )));
                     }
                     self.sql_type_list.push(ty);
@@ -1490,12 +1490,12 @@ impl CsvReaderOptions {
 fn boolean_value(loption: &[u8], value: &Value) -> Result<bool> {
     if value.is_null() {
         return Err(Error::binder(roastedduck_common::byte_format!(
-            "read_csv {loption} cannot be NULL"
+            "read_csv \"{loption}\" cannot be NULL"
         )));
     }
     value.as_bool().ok_or_else(|| {
         Error::binder(roastedduck_common::byte_format!(
-            "read_csv {loption} expects a boolean"
+            "read_csv \"{loption}\" expects a boolean"
         ))
     })
 }

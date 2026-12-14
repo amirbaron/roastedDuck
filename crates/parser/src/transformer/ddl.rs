@@ -156,7 +156,7 @@ impl ColumnListBuilder {
                 roastedduck_common::ErrorKind::Catalog,
                 [
                     b"Column with name ".as_slice(),
-                    column.name.as_bytes(),
+                    roastedduck_types::identifier::write_quoted_bytes(column.name.as_bytes(), b'"').as_bytes(),
                     b" already exists!",
                 ]
                 .concat(),

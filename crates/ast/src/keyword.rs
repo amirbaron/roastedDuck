@@ -1,11 +1,10 @@
 //! SQL keywords and identifier quoting (DuckDB's `KeywordHelper`, `SQLIdentifier`,
 //! `SQLString`).
 //!
-//! The keyword table is generated from DuckDB's grammar keyword list
-//! (`third_party/libpg_query/include/parser/kwlist.hpp`): every
-//! `PG_KEYWORD("name", TOKEN, CATEGORY)` line becomes `("name", KeywordCategory::Category)`
-//! (`UNRESERVED_KEYWORD` → `Unreserved`, `COL_NAME_KEYWORD` → `ColName`,
-//! `TYPE_FUNC_NAME_KEYWORD` → `TypeFunc`, `RESERVED_KEYWORD` → `Reserved`).
+//! The keyword table is generated from DuckDB 2.0.1's keyword maps
+//! (`src/parser/peg/keyword_map.cpp`, the `DuckDBKeywordHelper` the PEG grammar's keyword
+//! rules match): every keyword with the first of its categories in `GetKeywordCategory`'s
+//! order (reserved, unreserved, type-function, column-name).
 
 /// The grammar category of a keyword (DuckDB's `KeywordCategory`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -39,6 +38,7 @@ const KEYWORDS: &[(&str, KeywordCategory)] = &[
     ("and", KeywordCategory::Reserved),
     ("anti", KeywordCategory::TypeFunc),
     ("any", KeywordCategory::Reserved),
+    ("approx", KeywordCategory::Unreserved),
     ("array", KeywordCategory::Reserved),
     ("as", KeywordCategory::Reserved),
     ("asc", KeywordCategory::Reserved),
@@ -92,6 +92,7 @@ const KEYWORDS: &[(&str, KeywordCategory)] = &[
     ("concurrently", KeywordCategory::TypeFunc),
     ("configuration", KeywordCategory::Unreserved),
     ("conflict", KeywordCategory::Unreserved),
+    ("connect", KeywordCategory::Unreserved),
     ("connection", KeywordCategory::Unreserved),
     ("constraint", KeywordCategory::Reserved),
     ("constraints", KeywordCategory::Unreserved),
@@ -128,10 +129,13 @@ const KEYWORDS: &[(&str, KeywordCategory)] = &[
     ("depends", KeywordCategory::Unreserved),
     ("desc", KeywordCategory::Reserved),
     ("describe", KeywordCategory::Reserved),
+    ("destroy", KeywordCategory::Unreserved),
     ("detach", KeywordCategory::Unreserved),
     ("dictionary", KeywordCategory::Unreserved),
     ("disable", KeywordCategory::Unreserved),
     ("discard", KeywordCategory::Unreserved),
+    ("disconnect", KeywordCategory::Unreserved),
+    ("distance", KeywordCategory::Unreserved),
     ("distinct", KeywordCategory::Reserved),
     ("do", KeywordCategory::Reserved),
     ("document", KeywordCategory::Unreserved),
@@ -148,6 +152,7 @@ const KEYWORDS: &[(&str, KeywordCategory)] = &[
     ("error", KeywordCategory::Unreserved),
     ("escape", KeywordCategory::Unreserved),
     ("event", KeywordCategory::Unreserved),
+    ("exact", KeywordCategory::Unreserved),
     ("except", KeywordCategory::Reserved),
     ("exclude", KeywordCategory::Unreserved),
     ("excluding", KeywordCategory::Unreserved),
@@ -275,6 +280,7 @@ const KEYWORDS: &[(&str, KeywordCategory)] = &[
     ("national", KeywordCategory::ColName),
     ("natural", KeywordCategory::TypeFunc),
     ("nchar", KeywordCategory::ColName),
+    ("nearest", KeywordCategory::Unreserved),
     ("new", KeywordCategory::Unreserved),
     ("next", KeywordCategory::Unreserved),
     ("no", KeywordCategory::Unreserved),
@@ -355,6 +361,7 @@ const KEYWORDS: &[(&str, KeywordCategory)] = &[
     ("references", KeywordCategory::Reserved),
     ("referencing", KeywordCategory::Unreserved),
     ("refresh", KeywordCategory::Unreserved),
+    ("register", KeywordCategory::Unreserved),
     ("reindex", KeywordCategory::Unreserved),
     ("relative", KeywordCategory::Unreserved),
     ("release", KeywordCategory::Unreserved),
@@ -363,6 +370,8 @@ const KEYWORDS: &[(&str, KeywordCategory)] = &[
     ("replace", KeywordCategory::Unreserved),
     ("replica", KeywordCategory::Unreserved),
     ("reset", KeywordCategory::Unreserved),
+    ("resource", KeywordCategory::Unreserved),
+    ("resources", KeywordCategory::Unreserved),
     ("respect", KeywordCategory::Unreserved),
     ("restart", KeywordCategory::Unreserved),
     ("restrict", KeywordCategory::Unreserved),
@@ -386,6 +395,7 @@ const KEYWORDS: &[(&str, KeywordCategory)] = &[
     ("second", KeywordCategory::Unreserved),
     ("seconds", KeywordCategory::Unreserved),
     ("secret", KeywordCategory::Unreserved),
+    ("secure", KeywordCategory::Unreserved),
     ("security", KeywordCategory::Unreserved),
     ("select", KeywordCategory::Reserved),
     ("semi", KeywordCategory::TypeFunc),
@@ -400,6 +410,7 @@ const KEYWORDS: &[(&str, KeywordCategory)] = &[
     ("share", KeywordCategory::Unreserved),
     ("show", KeywordCategory::Reserved),
     ("similar", KeywordCategory::TypeFunc),
+    ("similarity", KeywordCategory::Unreserved),
     ("simple", KeywordCategory::Unreserved),
     ("skip", KeywordCategory::Unreserved),
     ("smallint", KeywordCategory::ColName),
@@ -450,6 +461,7 @@ const KEYWORDS: &[(&str, KeywordCategory)] = &[
     ("truncate", KeywordCategory::Unreserved),
     ("trusted", KeywordCategory::Unreserved),
     ("try_cast", KeywordCategory::TypeFunc),
+    ("tuple", KeywordCategory::TypeFunc),
     ("type", KeywordCategory::Unreserved),
     ("types", KeywordCategory::Unreserved),
     ("unbounded", KeywordCategory::Unreserved),
@@ -557,6 +569,13 @@ pub fn write_quoted(text: &str, quote: char) -> String {
     result
 }
 
+/// `RequiresQuotesForPrinting`'s additions to `RequiresQuotes`: an empty name, and a name
+/// starting with an underscore and a digit (after a qualification dot that would begin a
+/// decimal literal).
+fn requires_quotes_for_printing(text: &[u8]) -> bool {
+    text.is_empty() || (text.len() > 1 && text[0] == b'_' && text[1].is_ascii_digit())
+}
+
 /// `text`, quoted with `quote` only when needed
 /// (DuckDB's `KeywordHelper::WriteOptionallyQuoted`).
 pub fn write_optionally_quoted_with(
@@ -565,7 +584,7 @@ pub fn write_optionally_quoted_with(
     allow_caps: bool,
     excluded: KeywordCategory,
 ) -> String {
-    if requires_quotes(text, allow_caps, excluded) {
+    if requires_quotes_for_printing(text.as_bytes()) || requires_quotes(text, allow_caps, excluded) {
         write_quoted(text, quote)
     } else {
         text.to_owned()
@@ -605,7 +624,7 @@ pub fn write_optionally_quoted_with_bytes(
     let category = KEYWORDS
         .binary_search_by(|(name, _)| name.as_bytes().cmp(&lower))
         .map_or(KeywordCategory::None, |index| KEYWORDS[index].1);
-    if plain && category == excluded {
+    if plain && category == excluded && !requires_quotes_for_printing(text) {
         return text.into();
     }
     let mut out = roastedduck_common::ByteString::new();

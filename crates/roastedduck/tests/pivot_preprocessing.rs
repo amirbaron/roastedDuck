@@ -28,13 +28,14 @@ fn dynamic_pivot_preprocessing_matches_text_and_byte_ingress() -> Result<()> {
 fn dynamic_pivot_preserves_native_identifiers() -> Result<()> {
     let database = Database::open_in_memory()?;
     let mut connection = database.connect()?;
-    connection.query(b"CREATE TABLE \"flights-\xff\"(\"city-\xe9\" VARCHAR,carrier VARCHAR);INSERT INTO \"flights-\xff\" VALUES ('x','A'),('x','B')")?;
-    let sql = b"PIVOT \"flights-\xff\" ON carrier USING count(*) GROUP BY \"city-\xe9\"";
+    // 2.0 rejects SQL that is not valid UTF-8 (`Parser::NormalizeSQLString`): non-ASCII UTF-8 names
+    connection.query(b"CREATE TABLE \"flights-\xC3\xBF\"(\"city-\xC3\xA9\" VARCHAR,carrier VARCHAR);INSERT INTO \"flights-\xC3\xBF\" VALUES ('x','A'),('x','B')")?;
+    let sql = b"PIVOT \"flights-\xC3\xBF\" ON carrier USING count(*) GROUP BY \"city-\xC3\xA9\"";
     let statements = connection.parse_statements_bytes(sql)?;
     assert_eq!(statements.len(), 2);
     let result = connection.query(sql)?;
     assert_eq!(result.row_count(), 1);
-    assert_eq!(result.names()[0].as_bytes(), b"city-\xe9");
+    assert_eq!(result.names()[0].as_bytes(), b"city-\xC3\xA9");
     assert_eq!(result.value(1, 0).as_i128(), Some(1));
     assert_eq!(result.value(2, 0).as_i128(), Some(1));
     Ok(())

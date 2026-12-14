@@ -13,7 +13,7 @@ roastedduck-ast.workspace = true
 roastedduck-planner.workspace = true
 roastedduck-catalog = { path = "../catalog" }
 roastedduck-function = { path = "../function" }
-roastedduck-pg-parser = { path = "../pg-parser" }
+roastedduck-functions = { path = "../functions" }
 roastedduck-parser.workspace = true
 
 [lints]

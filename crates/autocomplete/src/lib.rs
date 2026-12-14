@@ -2,36 +2,33 @@
 //! suggests how to continue a SQL text from the PEG grammar of DuckDB's SQL dialect and
 //! the live catalog, and `check_peg_parser` checks that a text matches that grammar.
 //!
-//! The grammar ([`matcher`]) is DuckDB's inlined grammar, read by a port of its PEG
-//! reader ([`peg_parser`]) and compiled into the same matchers; the tokenizer
-//! ([`tokenizer`]) and the ranking of suggestions ([`autocomplete`]) are ports as well,
-//! so suggestions, scores and positions are DuckDB's.
+//! As in DuckDB 2.0, the grammar, tokenizer and matcher are the parser's
+//! (`roastedduck_parser::peg`, `src/parser/peg/autocomplete_core.cpp`); this crate turns
+//! the grammar's suggestions into candidates from the live catalog and ranks them
+//! ([`autocomplete`]), so suggestions, scores and positions are DuckDB's. `sql_tokenize`
+//! and the `duckdb_format_sql` pretty-printer run on the parser's tokenizer too.
 
 mod autocomplete;
-mod keyword_helper;
-mod matcher;
-mod peg_parser;
-mod tokenizer;
-mod transformer;
+mod candidates;
 
 use std::any::Any;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::{
-    FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
+    BindInput, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet, TableFunction,
+    TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
 };
+use roastedduck_functions::scalar::executor::{Str, StrOut, unary};
+use roastedduck_parser::peg::sql_formatter::{FormatterConfig, KeywordCase, format_sql};
 use roastedduck_planner::ClientContext;
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
 use crate::autocomplete::{AutoCompleteParameters, AutoCompleteSuggestion, CompletionSources};
-use crate::matcher::{Grammar, MatchContext, MatchState};
-use crate::tokenizer::{MatcherToken, TokenizeState, TokenizerCallbacks, tokenize_input};
 
 /// The extension's name (`AutocompleteExtension::Name`).
 pub const EXTENSION_NAME: &str = "autocomplete";
 
-pub use transformer::parse_query;
 
 /// The names of the pragma functions of the database. DuckDB lists them from the
 /// catalog; the embedding database provides them.
@@ -163,118 +160,72 @@ fn sql_auto_complete_scan(
     Ok(end < data.suggestions.len())
 }
 
-/// The tokenizer of `check_peg_parser` (DuckDB's `ParserTokenizer`): keeps the tokens
-/// of every statement, including the trailing word.
-#[derive(Debug, Default)]
-struct ParserTokenizer {
-    statements: Vec<Vec<MatcherToken>>,
-}
-
-impl TokenizerCallbacks for ParserTokenizer {
-    fn on_statement_end(&mut self, tokens: &mut Vec<MatcherToken>, _pos: usize) {
-        self.statements.push(std::mem::take(tokens));
-    }
-
-    fn on_last_token(
-        &mut self,
-        tokens: &mut Vec<MatcherToken>,
-        _: TokenizeState,
-        last_word: String,
-        last_pos: usize,
-    ) {
-        if !last_word.is_empty() {
-            tokens.push(MatcherToken::new(last_word, last_pos));
-        }
-    }
-}
-
-/// `CheckPEGParserBind`: an error unless every statement of the text matches the
-/// grammar completely.
-fn check_peg_parser_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOutput> {
-    let output = TableFunctionBindOutput {
-        return_types: vec![LogicalType::BOOLEAN],
-        names: vec!["success".to_owned().into()],
-        bind_data: None,
-    };
-    let sql = sql_argument(input)?;
-    let stripped = roastedduck_pg_parser::strip_unicode_spaces(&sql);
-    let clean_sql = stripped.as_deref().unwrap_or(&sql);
-    let mut root_tokens = Vec::new();
-    let mut tokenizer = ParserTokenizer::default();
-    if !tokenize_input(clean_sql, &mut root_tokens, &mut tokenizer) {
-        return Ok(output);
-    }
-    tokenizer.statements.push(root_tokens);
-    let grammar = Grammar::get()?;
-    for tokens in tokenizer.statements.iter().filter(|tokens| !tokens.is_empty()) {
-        let mut ctx = MatchContext::new(tokens);
-        let mut state = MatchState::default();
-        let matched = grammar.match_root(&mut ctx, &mut state)?;
-        if !matched || state.token_index < tokens.len() {
-            let token_list: Vec<String> = tokens
-                .iter()
-                .enumerate()
-                .map(|(i, token)| {
-                    let pad = if i < 10 { " " } else { "" };
-                    format!("{pad}{i}:{}", token.text)
-                })
-                .collect();
-            let failed_at = tokens
-                .get(state.token_index)
-                .map_or("", |token| token.text.as_str());
-            return Err(Error::binder(format!(
-                "Failed to parse query \"{sql}\" - did not consume all tokens (got to token {} - {failed_at})\nTokens:\n{}",
-                state.token_index,
-                token_list.join("\n")
-            )));
-        }
-    }
-    Ok(output)
-}
-
-/// The bind data of `enable_peg_parser()` / `disable_peg_parser()`: the connection whose
-/// configuration the call changes.
+/// The tokens of a `sql_tokenize` call, computed at bind time (DuckDB's
+/// `SQLTokenizeFunctionData`): offset, token type and text.
 #[derive(Debug)]
-struct PegParserSwitchData {
-    client: Arc<roastedduck_function::FunctionClient>,
+struct SqlTokenizeFunctionData {
+    tokens: Vec<(usize, &'static str, String)>,
 }
 
-impl FunctionData for PegParserSwitchData {
+impl FunctionData for SqlTokenizeFunctionData {
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
 
-/// `enable_peg_parser()` (`allow_parser_override_extension = 'strict'`) or
-/// `disable_peg_parser()` (`'default'`): `EnablePEGParserBind` with
-/// `EnablePEGParserFunction` / `DisablePEGParserFunction`.
-fn peg_parser_switch(name: &'static str, setting: &'static str) -> TableFunction {
-    TableFunction::new(name, Vec::new())
-        .with_bind(|input| {
-            Ok(TableFunctionBindOutput {
-                return_types: vec![LogicalType::BOOLEAN],
-                names: vec!["success".to_owned().into()],
-                bind_data: Some(Arc::new(PegParserSwitchData {
-                    client: Arc::clone(&client_context(input)?.function_client),
-                })),
-            })
-        })
-        .with_scan(move |bind_data, _, _, chunk| {
-            let data = bind_data
-                .and_then(|data| data.as_any().downcast_ref::<PegParserSwitchData>())
-                .ok_or_else(|| Error::internal("peg parser switch without bind data"))?;
-            data.client
-                .push_client_request(roastedduck_function::ClientRequest::SetGlobalOption {
-                    name: "allow_parser_override_extension".to_owned(),
-                    value: Value::varchar(setting),
-                });
-            chunk.set_len(0);
-            Ok(false)
-        })
+/// `SQLTokenizeBind` (`GenerateTokens`): the tokens of the text, typed by the grammar.
+fn sql_tokenize_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOutput> {
+    let sql = sql_argument(input)?;
+    let tokens = roastedduck_parser::peg::sql_tokenize(&sql, &roastedduck_parser::ParserOptions::default())?;
+    Ok(TableFunctionBindOutput {
+        return_types: vec![LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR],
+        names: ["start", "token_type", "word"].map(Into::into).to_vec(),
+        bind_data: Some(Arc::new(SqlTokenizeFunctionData { tokens })),
+    })
+}
+
+/// `SQLTokenizeFunction`: returns the tokens, a vector at a time.
+fn sql_tokenize_scan(bind_data: Option<&dyn FunctionData>, position: &mut u64, chunk: &mut DataChunk) -> Result<bool> {
+    let data = bind_data
+        .and_then(|data| data.as_any().downcast_ref::<SqlTokenizeFunctionData>())
+        .ok_or_else(|| Error::internal("sql_tokenize without bind data"))?;
+    let start = usize::try_from(*position).unwrap_or(usize::MAX).min(data.tokens.len());
+    let end = (start + STANDARD_VECTOR_SIZE).min(data.tokens.len());
+    let types = [LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR];
+    let mut columns: Vec<Vector> = types
+        .into_iter()
+        .map(|ty| Vector::flat(ty, (end - start).max(1)))
+        .collect();
+    for (row, (offset, token_type, word)) in data.tokens[start..end].iter().enumerate() {
+        let values = [
+            Value::integer(i32::try_from(*offset).unwrap_or(i32::MAX)),
+            Value::varchar(*token_type),
+            Value::varchar(word.clone()),
+        ];
+        for (column, value) in columns.iter_mut().zip(&values) {
+            column.set_value(row, value)?;
+        }
+    }
+    *chunk = DataChunk::new(columns, end - start);
+    *position = end as u64;
+    Ok(end < data.tokens.len())
+}
+
+/// `CheckPEGParserBind`: an error unless the 2.0 grammar matches every token of the text
+/// (the matcher of the parser's PEG port, `roastedduck_parser::peg`).
+fn check_peg_parser_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOutput> {
+    let sql = sql_argument(input)?;
+    roastedduck_parser::peg::check_peg_parser(&sql, &roastedduck_parser::ParserOptions::default())?;
+    Ok(TableFunctionBindOutput {
+        return_types: vec![LogicalType::BOOLEAN],
+        names: vec!["success".to_owned().into()],
+        bind_data: None,
+    })
 }
 
 /// The table functions of the extension (`LoadInternal`): `sql_auto_complete`,
-/// `check_peg_parser`, `enable_peg_parser` and `disable_peg_parser`.
+/// `check_peg_parser` and `sql_tokenize` (DuckDB 2.0 dropped `enable_peg_parser` / `disable_peg_parser`: the
+/// PEG parser is the parser).
 pub fn autocomplete_table_functions(pragma_names: PragmaNames) -> Vec<TableFunctionSet> {
     let mut auto_complete = TableFunction::new("sql_auto_complete", vec![LogicalType::VARCHAR])
         .with_bind(move |input| sql_auto_complete_bind(input, &pragma_names))
@@ -294,12 +245,10 @@ pub fn autocomplete_table_functions(pragma_names: PragmaNames) -> Vec<TableFunct
             chunk.set_len(0);
             Ok(false)
         });
-    [
-        auto_complete,
-        check_peg_parser,
-        peg_parser_switch("enable_peg_parser", "strict"),
-        peg_parser_switch("disable_peg_parser", "default"),
-    ]
+    let sql_tokenize = TableFunction::new("sql_tokenize", vec![LogicalType::VARCHAR])
+        .with_bind(sql_tokenize_bind)
+        .with_scan(|bind_data, _, state, chunk| sql_tokenize_scan(bind_data, &mut state.position, chunk));
+    [auto_complete, check_peg_parser, sql_tokenize]
     .into_iter()
     .map(|function| {
         let mut set = TableFunctionSet::new(Arc::clone(&function.name));
@@ -307,4 +256,127 @@ pub fn autocomplete_table_functions(pragma_names: PragmaNames) -> Vec<TableFunct
         set
     })
     .collect()
+}
+
+/// The bind data of `duckdb_format_sql` (`FormatSQLBindData`).
+#[derive(Debug)]
+struct FormatSqlBindData {
+    config: FormatterConfig,
+}
+
+impl FunctionData for FormatSqlBindData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn equals(&self, other: &dyn FunctionData) -> bool {
+        other
+            .as_any()
+            .downcast_ref::<Self>()
+            .is_some_and(|other| other.config == self.config)
+    }
+}
+
+/// `std::stoull` of a config value: leading whitespace, an optional sign and digits;
+/// text without digits is an error, as the C++ exception is.
+fn parse_config_size(text: &str) -> Result<usize> {
+    let trimmed = text.trim_start();
+    let (negative, unsigned) = match trimmed.as_bytes().first() {
+        Some(b'-') => (true, &trimmed[1..]),
+        Some(b'+') => (false, &trimmed[1..]),
+        _ => (false, trimmed),
+    };
+    let digits = unsigned.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return Err(Error::invalid_input("stoull"));
+    }
+    let value: u64 = unsigned[..digits]
+        .parse()
+        .map_err(|_| Error::out_of_range("stoull"))?;
+    let value = if negative { value.wrapping_neg() } else { value };
+    Ok(usize::try_from(value).unwrap_or(usize::MAX))
+}
+
+/// `ParseFormatterConfig`: the `MAP(VARCHAR, VARCHAR)` config argument; the keys are
+/// `indent_size`, `inline_threshold` and `keyword_case`.
+fn parse_formatter_config(map: &Value) -> Result<FormatterConfig> {
+    let mut config = FormatterConfig::default();
+    if map.is_null() {
+        return Ok(config);
+    }
+    for pair in map.children().unwrap_or_default() {
+        let entry = pair.children().unwrap_or_default();
+        let (Some(key), Some(value)) = (entry.first(), entry.get(1)) else {
+            continue;
+        };
+        let key = key.to_varchar()?.to_ascii_lowercase();
+        let value = value.to_varchar()?;
+        match key.as_str() {
+            "indent_size" => config.indent_size = parse_config_size(&value)?,
+            "inline_threshold" => config.inline_threshold = parse_config_size(&value)?,
+            "keyword_case" => {
+                config.keyword_case = match value.to_ascii_lowercase().as_str() {
+                    "upper" => KeywordCase::Upper,
+                    "lower" => KeywordCase::Lower,
+                    "preserve" => KeywordCase::Preserve,
+                    _ => {
+                        return Err(Error::invalid_input(format!(
+                            "duckdb_format_sql: keyword_case must be 'upper', 'lower', or 'preserve'; got '{value}'"
+                        )));
+                    }
+                };
+            }
+            _ => {
+                return Err(Error::invalid_input(format!(
+                    "duckdb_format_sql: unknown config key '{key}'"
+                )));
+            }
+        }
+    }
+    Ok(config)
+}
+
+/// `FormatSQLBind`: the config argument must be a constant (`GetConstant(1)`).
+fn format_sql_bind(input: &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> {
+    let mut config = FormatterConfig::default();
+    if input.argument_types.len() >= 2 {
+        let Some(Some(map)) = input.constants.get(1) else {
+            return Err(Error::binder(
+                "The config argument in function duckdb_format_sql must be a constant expression",
+            ));
+        };
+        config = parse_formatter_config(map)?;
+    }
+    Ok(Some(Arc::new(FormatSqlBindData { config })))
+}
+
+/// `FormatSQLExecute`.
+fn format_sql_execute(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
+    let config = state
+        .bind_data
+        .as_deref()
+        .and_then(|data| data.as_any().downcast_ref::<FormatSqlBindData>())
+        .map_or_else(FormatterConfig::default, |data| data.config);
+    unary::<Str, StrOut>(args, result, |sql, out| {
+        out.extend_from_slice(format_sql(&String::from_utf8_lossy(sql), &config).as_bytes());
+        Ok(true)
+    })
+}
+
+/// The scalar functions of the extension (`LoadInternal`): `duckdb_format_sql(sql)` and
+/// `duckdb_format_sql(sql, config)`.
+pub fn autocomplete_scalar_functions() -> Vec<ScalarFunctionSet> {
+    let mut set = ScalarFunctionSet::new("duckdb_format_sql");
+    let config_type = LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR);
+    for arguments in [vec![LogicalType::VARCHAR], vec![LogicalType::VARCHAR, config_type]] {
+        let mut function = ScalarFunction::new(
+            "duckdb_format_sql",
+            arguments,
+            LogicalType::VARCHAR,
+            format_sql_execute,
+        );
+        function.bind = Some(Arc::new(|_, input| format_sql_bind(input)));
+        set.functions.push(function);
+    }
+    vec![set]
 }

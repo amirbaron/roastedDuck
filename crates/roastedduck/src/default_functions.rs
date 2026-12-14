@@ -500,6 +500,14 @@ pub(crate) const DEFAULT_MACROS: &[DefaultMacro] = &[
         named_parameters: &[],
         body: "CASE WHEN a=b THEN NULL ELSE a END",
     },
+    // DuckDB 2.0.1: `if` is a macro (the PEG parser no longer rewrites it to CASE).
+    DefaultMacro {
+        schema: "main",
+        name: "if",
+        parameters: &["a", "b", "c"],
+        named_parameters: &[],
+        body: "CASE WHEN a THEN b ELSE c END",
+    },
     DefaultMacro {
         schema: "main",
         name: "list_append",

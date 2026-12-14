@@ -23,7 +23,7 @@ fn parsed_name_wires_and_sql_match_cpp() -> Result<(), Box<dyn std::error::Error
     for line in include_str!("fixtures/native_names_1.5.6.tsv").lines() {
         let fields: Vec<_> = line.split('\t').collect();
         let bytes = decode(fields[1]);
-        let statements = roastedduck_parser::parse(std::str::from_utf8(&bytes)?)?;
+        let statements = roastedduck_parser::legacy::parse(std::str::from_utf8(&bytes)?)?;
         let [statement] = statements.as_slice() else {
             return Err("expected one statement".into());
         };
