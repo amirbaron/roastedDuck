@@ -1,0 +1,36 @@
+# name: conformance/regressions/json_inference_depth.test
+# description: read_json's schema inference reads values nested less than 128 levels deep
+#              (JSONCommon::MAX_RECURSION_DEPTH in JSONStructure::ExtractStructure); a deeper
+#              one is an error. json_structure walks a document of any depth. Expectations are
+#              C++ DuckDB 2.0.1's; run on both engines by scripts/regressions.sh.
+# group: [regressions]
+
+require json
+
+# One object column holding 126 and 127 nested objects: the innermost value is at level
+# 127 and 128 of the document.
+statement ok
+COPY (SELECT (repeat('{"a":', 126) || '1' || repeat('}', 126))::JSON AS j) TO '__TEST_DIR__/depth_126.json';
+
+statement ok
+COPY (SELECT (repeat('{"a":', 127) || '1' || repeat('}', 127))::JSON AS j) TO '__TEST_DIR__/depth_127.json';
+
+query I
+SELECT count(*) FROM read_json_auto('__TEST_DIR__/depth_126.json');
+----
+1
+
+statement error
+SELECT count(*) FROM read_json_auto('__TEST_DIR__/depth_127.json');
+----
+Invalid Input Error: JSON exceeds maximum recursion depth of 128
+
+statement error
+SELECT count(*) FROM read_json('__TEST_DIR__/depth_127.json', columns = {'j': 'JSON'});
+----
+Invalid Input Error: JSON exceeds maximum recursion depth of 128
+
+query I
+SELECT length(json_structure(repeat('[', 900) || '1' || repeat(']', 900))::VARCHAR);
+----
+1809

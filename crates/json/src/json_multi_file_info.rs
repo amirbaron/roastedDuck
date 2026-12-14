@@ -16,7 +16,7 @@ use roastedduck_types::{LogicalType, LogicalTypeId};
 
 use crate::json_enums::{JsonFormat, JsonRecordType, JsonScanType};
 use crate::json_functions::json_structure::{
-    CandidateRefiner, InferenceOptions, StructureNode, extract_structure, merge_nodes, structure_to_type,
+    CandidateRefiner, InferenceOptions, StructureNode, infer_structure, merge_nodes, structure_to_type,
 };
 use crate::json_functions::json_transform::DateFormatMap;
 use crate::json_reader::{JsonReader, ScanBatch};
@@ -194,7 +194,7 @@ fn sample_file(
         let doc = Doc::new(&batch.vals, reader.buffer());
         for &val in &batch.values[..next] {
             if let Some(val) = val {
-                extract_structure(&doc, val, node, true)?;
+                infer_structure(&doc, val, node)?;
             }
         }
         remaining -= next as u64;

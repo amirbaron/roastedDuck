@@ -338,17 +338,37 @@ impl Drop for StructureNode {
     }
 }
 
-/// `JSONStructure::ExtractStructure`: adds the structure of value `val` to `node`. It
-/// recurses once per level of the document, which only its values tell: each level grows
-/// the stack where it runs low ([`roastedduck_common::stack::grow`]), as do the other walks
-/// of a structure here.
+/// `JSONCommon::MAX_RECURSION_DEPTH`: schema inference reads values nested less deep.
+const MAX_RECURSION_DEPTH: usize = 128;
+
+/// Adds the structure of value `val` to `node`, for `json_structure`. It recurses once per
+/// level of the document, which only its values tell: each level grows the stack where it
+/// runs low ([`roastedduck_common::stack::grow`]), as do the other walks of a structure
+/// here.
 pub(crate) fn extract_structure(
     doc: &Doc<'_>,
     val: ValId,
     node: &mut StructureNode,
     ignore_errors: bool,
 ) -> Result<()> {
-    roastedduck_common::stack::grow(|| extract_structure_level(doc, val, node, ignore_errors))
+    extract_structure_at(doc, val, node, ignore_errors, None)
+}
+
+/// `JSONStructure::ExtractStructure` as schema inference runs it (`read_json`): a value
+/// nested [`MAX_RECURSION_DEPTH`] levels deep is an error.
+pub(crate) fn infer_structure(doc: &Doc<'_>, val: ValId, node: &mut StructureNode) -> Result<()> {
+    extract_structure_at(doc, val, node, true, Some(0))
+}
+
+/// One level of [`extract_structure`]; `depth` is the level of `val` when it is limited.
+fn extract_structure_at(
+    doc: &Doc<'_>,
+    val: ValId,
+    node: &mut StructureNode,
+    ignore_errors: bool,
+    depth: Option<usize>,
+) -> Result<()> {
+    roastedduck_common::stack::grow(|| extract_structure_level(doc, val, node, ignore_errors, depth))
 }
 
 fn extract_structure_level(
@@ -356,7 +376,14 @@ fn extract_structure_level(
     val: ValId,
     node: &mut StructureNode,
     ignore_errors: bool,
+    depth: Option<usize>,
 ) -> Result<()> {
+    if depth.is_some_and(|depth| depth >= MAX_RECURSION_DEPTH) {
+        return Err(Error::invalid_input(format!(
+            "JSON exceeds maximum recursion depth of {MAX_RECURSION_DEPTH}"
+        )));
+    }
+    let child_depth = depth.map(|depth| depth + 1);
     node.count += 1;
     let value_tag = doc.tag(val);
     if value_tag == tag::NULL {
@@ -367,7 +394,7 @@ fn extract_structure_level(
             let description = node.get_or_create_description(LogicalTypeId::List);
             let child = description.get_or_create_element();
             for element in doc.arr_iter(val) {
-                extract_structure(doc, element, child, ignore_errors)?;
+                extract_structure_at(doc, element, child, ignore_errors, child_depth)?;
             }
         }
         ValType::Obj => {
@@ -395,7 +422,7 @@ fn extract_structure_level(
                     ci_keys.insert(lower, key_text.clone());
                 }
                 let child = description.get_or_create_child(&key_text);
-                extract_structure(doc, value, child, ignore_errors)?;
+                extract_structure_at(doc, value, child, ignore_errors, child_depth)?;
             }
         }
         _ => {
