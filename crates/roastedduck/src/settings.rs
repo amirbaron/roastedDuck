@@ -439,26 +439,25 @@ fn check_supported_verification(option: &str, value: &Value) -> Result<()> {
             return Err(enum_value_error(&text, enum_name, values));
         }
     }
-    let refused = if let Some((_, off)) = UNSUPPORTED_VERIFICATIONS
-        .iter()
-        .find(|(name, _)| *name == option)
+    if let Some((_, off)) = UNSUPPORTED_VERIFICATIONS.iter().find(|(name, _)| *name == option)
+        && !value.to_varchar()?.eq_ignore_ascii_case(off)
     {
-        !value.to_varchar()?.eq_ignore_ascii_case(off)
-    } else if let Some((_, modes)) = UNSUPPORTED_VERIFICATION_MODES
+        return Err(Error::not_implemented(format!(
+            "{option} is not supported yet: roastedDuck does not perform this verification"
+        )));
+    }
+    if let Some((_, modes)) = UNSUPPORTED_VERIFICATION_MODES
         .iter()
         .find(|(name, _)| *name == option)
     {
         let text = value.to_varchar()?;
-        modes.iter().any(|mode| mode.eq_ignore_ascii_case(&text))
-    } else {
-        false
-    };
-    if !refused {
-        return Ok(());
+        if let Some(mode) = modes.iter().find(|mode| mode.eq_ignore_ascii_case(&text)) {
+            return Err(Error::not_implemented(format!(
+                "{option} = '{mode}' is not supported yet: roastedDuck does not perform this verification"
+            )));
+        }
     }
-    Err(Error::not_implemented(format!(
-        "{option} is not supported yet: roastedDuck does not perform this verification"
-    )))
+    Ok(())
 }
 
 /// `ExtensionRepositoryManager::ParseAccess` with `ExtensionRepositoryAccessLevel`: the
