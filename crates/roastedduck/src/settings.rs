@@ -1221,6 +1221,11 @@ impl Settings {
                     .and_then(|depth| u64::try_from(depth).ok())
                     .ok_or_else(|| Error::internal("max_expression_depth is not a UBIGINT"))?;
             }
+            // A generic option: NULL is stored as it is (and reads back NULL); the binder
+            // then lists as many schemas as by default.
+            "catalog_error_max_schemas" if value.is_null() => {
+                self.planner.catalog_error_max_schemas = PlannerConfig::default().catalog_error_max_schemas;
+            }
             "catalog_error_max_schemas" => {
                 let count = value.default_cast_as(&LogicalType::UBIGINT)?;
                 self.planner.catalog_error_max_schemas = count

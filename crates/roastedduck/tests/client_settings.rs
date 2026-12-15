@@ -284,6 +284,46 @@ fn progress_time_enables_tracking_and_reset_restores_default() -> Result<()> {
     Ok(())
 }
 
+/// A session value is read first (`Settings::Get`): a global `SET` or `RESET`, or a
+/// `RESET` without a scope of an option that resets globally, leaves it; a session
+/// `RESET` clears it, and the global value applies again (`PhysicalReset`).
+#[test]
+fn global_changes_leave_the_session_value() -> Result<()> {
+    let database = Database::open_in_memory()?;
+    let mut connection = database.connect()?;
+    let setting = |connection: &mut roastedduck::Connection, name: &str| -> Result<Value> {
+        Ok(connection
+            .query(format!("SELECT current_setting('{name}')"))?
+            .value(0, 0))
+    };
+    connection.query("SET SESSION default_order = 'DESC'")?;
+    connection.query("SET GLOBAL default_order = 'ASC'")?;
+    assert_eq!(setting(&mut connection, "default_order")?, Value::varchar("DESC"));
+    connection.query("RESET GLOBAL default_order")?;
+    connection.query("RESET default_order")?;
+    assert_eq!(setting(&mut connection, "default_order")?, Value::varchar("DESC"));
+    connection.query("RESET SESSION default_order")?;
+    assert_eq!(setting(&mut connection, "default_order")?, Value::varchar("ASCENDING"));
+    // Extension options: the session reset clears the session value.
+    connection.query("SET SESSION binary_as_string = true")?;
+    connection.query("SET GLOBAL binary_as_string = false")?;
+    assert_eq!(setting(&mut connection, "binary_as_string")?, Value::boolean(true));
+    connection.query("RESET binary_as_string")?;
+    let scope = connection
+        .query("SELECT value, scope FROM duckdb_settings() WHERE name = 'binary_as_string'")?;
+    assert_eq!(
+        (scope.value(0, 0), scope.value(1, 0)),
+        (Value::varchar("false"), Value::varchar("GLOBAL"))
+    );
+    // `catalog_error_max_schemas` accepts NULL and reads it back.
+    connection.query("SET catalog_error_max_schemas = NULL")?;
+    assert!(setting(&mut connection, "catalog_error_max_schemas")?.is_null());
+    // A format that does not exist leaves profiling off.
+    assert!(connection.query("SET enable_profiling = ''").is_err());
+    assert!(setting(&mut connection, "enable_profiling")?.is_null());
+    Ok(())
+}
+
 /// The checks DuckDB 2.0.1's callbacks make on the settings M6 added (`custom_settings.cpp`).
 #[test]
 fn new_settings_are_validated_as_in_duckdb() -> Result<()> {

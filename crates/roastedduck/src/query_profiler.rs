@@ -204,6 +204,18 @@ impl ProfilerConfig {
     /// `EnableProfilingSetting::SetLocal`.
     pub fn set_enable_profiling(&mut self, value: &Value) -> Result<()> {
         let parameter = value.to_varchar()?.to_lowercase();
+        // `CreateProfiler` validates the format before anything changes: an unknown
+        // format leaves profiling as it was.
+        let print_format = match parameter.as_str() {
+            "json" => ProfilerPrintFormat::Json,
+            "default" | "text" | "query_tree" => ProfilerPrintFormat::QueryTree,
+            "query_tree_optimizer" => ProfilerPrintFormat::QueryTreeOptimizer,
+            "no_output" => ProfilerPrintFormat::NoOutput,
+            "html" => ProfilerPrintFormat::Html,
+            "graphviz" => ProfilerPrintFormat::Graphviz,
+            "mermaid" => ProfilerPrintFormat::Mermaid,
+            _ => return Err(invalid_format_error(&parameter)),
+        };
         self.enable_profiler = true;
         self.emit_output = true;
         if parameter != "no_output" && !self.save_location.is_empty() {
@@ -217,20 +229,10 @@ impl ProfilerConfig {
                 )));
             }
         }
-        // `LookupProfilerPrintFormat`: the formats of the renderer registry.
-        self.print_format = match parameter.as_str() {
-            "json" => ProfilerPrintFormat::Json,
-            "default" | "text" | "query_tree" => ProfilerPrintFormat::QueryTree,
-            "query_tree_optimizer" => ProfilerPrintFormat::QueryTreeOptimizer,
-            "no_output" => {
-                self.emit_output = false;
-                ProfilerPrintFormat::NoOutput
-            }
-            "html" => ProfilerPrintFormat::Html,
-            "graphviz" => ProfilerPrintFormat::Graphviz,
-            "mermaid" => ProfilerPrintFormat::Mermaid,
-            _ => return Err(invalid_format_error(&parameter)),
-        };
+        if print_format == ProfilerPrintFormat::NoOutput {
+            self.emit_output = false;
+        }
+        self.print_format = print_format;
         Ok(())
     }
 

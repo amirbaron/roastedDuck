@@ -3876,11 +3876,12 @@ impl Connection {
         crate::postgres::pool::validate_setting(&self.function_client, name, &option.default_value, scope)?;
         self.apply_postgres_pool_limit(name, &option.default_value);
         self.apply_postgres_cache_setting(name);
+        // `PhysicalReset::ResetExtensionVariable`: one level is reset, the global value or
+        // the session's (`ClearSetting`), after which the global value applies again.
         if scope == SetScope::Global || (scope == SetScope::Automatic && option.global_by_default) {
             instance.set_extension_global(&option, None);
         } else {
-            self.extension_session
-                .insert(&option.name, option.default_value.clone());
+            self.extension_session.remove(&option.name);
         }
         Ok(())
     }
@@ -3977,7 +3978,7 @@ impl Connection {
             }
             return;
         }
-        self.local_overrides.remove(option);
+        // A session value of the option stays (see `keeps_session_value`).
         let mut globals = self
             .database
             .instance()
@@ -3989,6 +3990,19 @@ impl Connection {
         globals.version += 1;
         // This connection already applied the change.
         self.synced_globals = globals.clone();
+    }
+
+    /// Whether a `SET` or `RESET` of option `name` in `scope` changes the global value
+    /// while this connection keeps its own session value of the option: DuckDB reads the
+    /// session's value first (`Settings::Get`), so a global change does not replace it.
+    fn keeps_session_value(&self, name: &str, scope: SetScope) -> bool {
+        let global = match scope {
+            SetScope::Global => true,
+            SetScope::Session | SetScope::Local => false,
+            _ => crate::settings::is_global_option(name),
+        };
+        global
+            && crate::settings::canonical_option(name).is_some_and(|option| self.local_overrides.contains(option))
     }
 
     /// `ClientContext::BeginQueryInternal`'s logging: flush, a logger for this query's
@@ -5475,7 +5489,17 @@ impl Connection {
                 if name.eq_ignore_ascii_case("default_collation") {
                     self.settings.extension_collations = self.database.instance().extension_collations();
                 }
-                self.settings.set(name, value)?;
+                if self.keeps_session_value(name, *scope) {
+                    // A global value does not replace the session's own (`Settings::Get`
+                    // reads the session first): it is checked, and published below.
+                    let mut checked = (*self.settings).clone();
+                    checked.set(name, value)?;
+                    self.settings
+                        .pending_warnings
+                        .append(&mut checked.pending_warnings);
+                } else {
+                    self.settings.set(name, value)?;
+                }
                 let (option, set_value, set_scope) = (name, value.clone(), *scope);
                 self.record_setting(option, Some(&set_value), set_scope);
                 if let Some(warning) = crate::settings::deprecation_warning(name) {
@@ -5529,7 +5553,12 @@ impl Connection {
                 if name.eq_ignore_ascii_case("disabled_filesystems") {
                     self.database.instance().set_disabled_file_systems(&[])?;
                 }
-                self.settings.reset(name)?;
+                if self.keeps_session_value(name, *scope) {
+                    // `PhysicalReset`: a global reset leaves the session's own value.
+                    (*self.settings).clone().reset(name)?;
+                } else {
+                    self.settings.reset(name)?;
+                }
                 if name.eq_ignore_ascii_case("log_query_path") {
                     self.set_log_query_path(None)?;
                 }
