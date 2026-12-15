@@ -14,7 +14,7 @@ use roastedduck_row::{PartitionedTupleData, TupleDataCollection};
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
 use crate::aggregate_hashtable::{GroupedAggregateHashTable, initial_capacity};
-use crate::operator::{ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState};
+use crate::operator::{ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState, set_estimated_cardinality};
 use crate::operators::hash_aggregate::{
     abandon_table, external_radix_bits, finalize_capacity, partition_bytes, partition_rows, repartitioned,
     table_data,
@@ -275,9 +275,10 @@ impl PhysicalOperator for PhysicalUngroupedAggregate {
         })
     }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         result.insert("Aggregates".to_owned(), aggregate_names(&self.aggregates));
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }

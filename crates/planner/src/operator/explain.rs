@@ -182,7 +182,7 @@ impl LogicalOperator {
                     .table_filters
                     .filters
                     .iter()
-                    .filter_map(|(&column, filter)| get.names.get(column).map(|name| filter.to_sql(name)))
+                    .filter_map(|(&column, filter)| get.names.get(column).map(|name| filter.to_explain_string(name)))
                     .collect();
                 result.insert("Filters".to_owned(), ByteString::join(&filters, b"\n"));
                 if let Some(sample_options) = &get.sample_options {

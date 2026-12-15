@@ -137,7 +137,7 @@ impl ScanExplainInfo {
                     .filters
                     .iter()
                     .filter_map(|(&column, filter)| {
-                        self.column_names.get(column).map(|name| filter.to_sql(name))
+                        self.column_names.get(column).map(|name| filter.to_explain_string(name))
                     })
                     .collect::<Vec<_>>(),
                 b"\n",

@@ -140,6 +140,7 @@ impl RenderSource for PhysicalRenderNode<'_> {
                 if !plain && let Some(delim) = info.delim_joins.get(&operator_key(op)) {
                     // DuckDB's `PhysicalDelimJoin::ParamsToString`.
                     params.insert("Delim Index".to_owned(), delim.delim_index.to_string());
+                    crate::operator::set_estimated_cardinality(&mut params, estimate);
                     return RenderTreeNode::new(delim.name.to_owned(), params);
                 }
                 RenderTreeNode::new(op.explain_name(), params)

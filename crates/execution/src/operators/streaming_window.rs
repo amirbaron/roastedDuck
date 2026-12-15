@@ -14,7 +14,7 @@ use roastedduck_planner::{Expression, ExpressionType};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Value, Vector};
 
 use crate::aggregate_hashtable::GroupedAggregateHashTable;
-use crate::operator::{ErasedOperator, PhysicalOperator, PhysicalRef};
+use crate::operator::{ErasedOperator, PhysicalOperator, PhysicalRef, set_estimated_cardinality};
 use crate::window::WindowExpression;
 use crate::window::aggregate_states::WindowAggregateStates;
 use crate::window::collection::copy_into;
@@ -555,13 +555,14 @@ impl PhysicalOperator for PhysicalStreamingWindow {
         Some(self)
     }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         let projections: Vec<&[u8]> = self.select_list.iter().map(|w| w.alias.as_bytes()).collect();
         result.insert(
             "Projections".to_owned(),
             roastedduck_common::ByteString::join(&projections, b"\n"),
         );
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }

@@ -6,7 +6,7 @@ use roastedduck_common::{Error, Result};
 use roastedduck_function::random::RandomEngine;
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector};
 
-use crate::operator::{ErasedOperator, ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState};
+use crate::operator::{ErasedOperator, ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState, set_estimated_cardinality};
 use crate::sample::{ReservoirSample, ReservoirSamplePercentage};
 use crate::{
     ExecutionContext, Operator, OperatorResult, Sink, SinkFinalize, SinkResult, Source, SourceResult,
@@ -102,11 +102,12 @@ impl PhysicalOperator for PhysicalReservoirSample {
         Some(self)
     }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         let size = self.options.sample_size.to_varchar().unwrap_or_default();
         let unit = if self.options.is_percentage { "%" } else { " rows" };
         result.insert("Sample Size".to_owned(), format!("{size}{unit}"));
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }
@@ -221,12 +222,13 @@ impl PhysicalOperator for PhysicalStreamingSample {
         Some(self)
     }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         result.insert(
             "Sample Method".to_owned(),
             format!("{}: {:.6}%", self.method.name(), 100.0 * self.percentage),
         );
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }

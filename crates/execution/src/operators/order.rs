@@ -14,8 +14,7 @@ use roastedduck_types::{DataChunk, LogicalType};
 
 use crate::operator::{
     ErasedSink, ErasedSource, OperatorPartitionData, OperatorPartitionInfo, OrderPreservationType,
-    PhysicalOperator, PhysicalRef, SinkState,
-};
+    PhysicalOperator, PhysicalRef, SinkState, set_estimated_cardinality};
 use crate::{ExecutionContext, ExpressionExecutor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
 /// `ORDER BY` (DuckDB's `PhysicalOrder`): sinks its input into sorted runs, then emits
@@ -137,9 +136,10 @@ impl PhysicalOperator for PhysicalOrder {
         OrderPreservationType::FixedOrder
     }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         result.insert("__order_by__".to_owned(), order_names(&self.orders));
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }

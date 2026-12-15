@@ -22,8 +22,7 @@ use roastedduck_types::{
 };
 
 use crate::operator::{
-    ErasedSink, ErasedSource, OrderPreservationType, PhysicalOperator, PhysicalRef, SinkState, order_names,
-};
+    ErasedSink, ErasedSource, OrderPreservationType, PhysicalOperator, PhysicalRef, SinkState, order_names, set_estimated_cardinality};
 use crate::{ExecutionContext, ExpressionExecutor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
 /// `ORDER BY` with a constant `LIMIT` (and `OFFSET`) (DuckDB's `PhysicalTopN`).
@@ -160,13 +159,14 @@ impl PhysicalOperator for PhysicalTopN {
         OrderPreservationType::FixedOrder
     }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         result.insert("Top".to_owned(), self.limit.to_string());
         if self.offset > 0 {
             result.insert("Offset".to_owned(), self.offset.to_string());
         }
         result.insert("Order By".to_owned(), order_names(&self.orders));
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }

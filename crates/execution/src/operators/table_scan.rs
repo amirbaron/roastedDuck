@@ -192,7 +192,7 @@ impl PhysicalOperator for PhysicalTableScan {
                         self.explain
                             .column_names
                             .get(column)
-                            .map(|name| filter.to_sql(name))
+                            .map(|name| filter.to_explain_string(name))
                     })
                     .collect();
                 result.insert(

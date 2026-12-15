@@ -95,10 +95,11 @@ impl PhysicalOperator for PhysicalBlockwiseNLJoin {
         true
     }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         result.insert("Join Type".to_owned(), self.join_type.name().to_owned());
         result.insert("Condition".to_owned(), self.condition.name());
+        crate::operator::set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }

@@ -28,8 +28,7 @@ use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 use crate::operator::{
     ErasedSink, ErasedSource, OperatorPartitionData, OperatorPartitionInfo, OrderPreservationType,
-    PhysicalOperator, PhysicalRef, SinkState,
-};
+    PhysicalOperator, PhysicalRef, SinkState, set_estimated_cardinality};
 use crate::window::WindowExpression;
 use crate::window::collection::{WindowCollection, delta_flags};
 use crate::window::executor::{ExecutorGlobalState, ExecutorLocalState, WindowExecutor, WindowGroup};
@@ -229,13 +228,14 @@ impl PhysicalOperator for PhysicalWindow {
         }
     }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         let projections: Vec<&[u8]> = self.select_list.iter().map(|w| w.name.as_bytes()).collect();
         result.insert(
             "Projections".to_owned(),
             roastedduck_common::ByteString::join(&projections, b"\n"),
         );
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }
