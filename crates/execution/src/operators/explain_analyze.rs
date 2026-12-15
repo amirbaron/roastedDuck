@@ -14,7 +14,9 @@ use roastedduck_types::{DataChunk, LogicalType, Value};
 
 use crate::operator::{ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState};
 use crate::plan_generator::explain::{DelimExplain, operator_key};
-use crate::{ExecutionContext, QueryProfiler, Sink, SinkFinalize, SinkResult, Source, SourceResult};
+use crate::{
+    CardinalityEstimates, ExecutionContext, QueryProfiler, Sink, SinkFinalize, SinkResult, Source, SourceResult,
+};
 
 /// The root of an `EXPLAIN ANALYZE` plan (DuckDB's `PhysicalExplainAnalyze`).
 #[derive(Debug)]
@@ -50,7 +52,7 @@ impl PhysicalExplainAnalyze {
     /// The profile in the statement's format (`QueryProfiler::ToString(format)`): the text
     /// renderer's output is a `Summary` box over the operator tree; JSON is 2.0.1's result
     /// tree.
-    fn render_profile(&self, profiler: &QueryProfiler) -> Result<ByteString> {
+    fn render_profile(&self, profiler: &QueryProfiler, estimates: &CardinalityEstimates) -> Result<ByteString> {
         let settings = self.client.as_ref().and_then(|client| client.settings());
         // Without a format, the connection's profiling format applies
         // (`QueryProfiler::GetPrintFormat`).
@@ -60,13 +62,14 @@ impl PhysicalExplainAnalyze {
         if self.format == ExplainFormat::Json
             || (self.format == ExplainFormat::Default && profiler.json_by_default())
         {
-            return Ok(self.render_json(profiler, settings.as_deref())?.into());
+            return Ok(self.render_json(profiler, estimates, settings.as_deref())?.into());
         }
         // The profile's tree starts at the result collector above the EXPLAIN ANALYZE
         // (the text renderer leaves both out).
         let tree = RenderTree::create(&ProfileNode::Collector {
             root: self,
             profiler,
+            estimates,
             delim_joins: &self.delim_joins,
         });
         let config = roastedduck_function::text_renderer_config(settings.as_deref());
@@ -145,6 +148,7 @@ impl PhysicalExplainAnalyze {
     fn render_json(
         &self,
         profiler: &QueryProfiler,
+        estimates: &CardinalityEstimates,
         settings: Option<&dyn roastedduck_function::SettingsSource>,
     ) -> Result<String> {
         use roastedduck_serde::profile_result::{ProfileResult, ProfileValue, TrackedMetrics};
@@ -196,7 +200,7 @@ impl PhysicalExplainAnalyze {
                 collector.add_value(name, value);
             }
         }
-        collector.add_list("children", vec![operator_json(self, profiler, &tracked)?]);
+        collector.add_list("children", vec![operator_json(self, profiler, estimates, &tracked)?]);
         let legacy = settings
             .and_then(|settings| settings.current_setting("legacy_metrics_format").ok())
             .and_then(|value| value.as_bool())
@@ -368,6 +372,7 @@ impl Totals {
 fn operator_json(
     op: &dyn PhysicalOperator,
     profiler: &QueryProfiler,
+    estimates: &CardinalityEstimates,
     tracked: &roastedduck_serde::profile_result::TrackedMetrics,
 ) -> Result<roastedduck_serde::profile_result::ProfileResult> {
     use roastedduck_serde::profile_result::{ProfileResult, ProfileValue, sanitize_key};
@@ -400,13 +405,13 @@ fn operator_json(
             ProfileValue::UInt(scan.total_row_groups.unwrap_or(0)),
         );
     }
-    let mut params = op.params_to_string(0);
+    // The plan's estimate is part of the extra information, as in `OperatorToResultTree`.
+    let mut params = op.params_to_string(estimates.get_by_key(operator_key(op)));
     for (key, value) in profiler.extra_info(op) {
         params.insert(key, value);
     }
     let extra_info = params
         .iter()
-        .filter(|(key, _)| key.as_bytes() != RenderTreeNode::ESTIMATED_CARDINALITY.as_bytes())
         .map(|(key, value)| (sanitize_key(key), value.clone()))
         .collect();
     add("extra_info", ProfileValue::Map(extra_info));
@@ -414,7 +419,7 @@ fn operator_json(
     if !children.is_empty() {
         let children = children
             .iter()
-            .map(|child| operator_json(child.as_ref(), profiler, tracked))
+            .map(|child| operator_json(child.as_ref(), profiler, estimates, tracked))
             .collect::<Result<Vec<_>>>()?;
         result.add_list("children", children);
     }
@@ -439,12 +444,16 @@ enum ProfileNode<'a> {
     Collector {
         root: &'a PhysicalExplainAnalyze,
         profiler: &'a QueryProfiler,
+        /// The plan's estimated cardinality of its operators, which the formats other
+        /// than text show next to the rows.
+        estimates: &'a CardinalityEstimates,
         delim_joins: &'a HashMap<usize, DelimExplain>,
     },
     /// An operator; `plain` shows a delim join's join as itself.
     Operator {
         op: &'a dyn PhysicalOperator,
         profiler: &'a QueryProfiler,
+        estimates: &'a CardinalityEstimates,
         delim_joins: &'a HashMap<usize, DelimExplain>,
         plain: bool,
     },
@@ -456,11 +465,13 @@ impl<'a> ProfileNode<'a> {
     const fn operator(
         op: &'a dyn PhysicalOperator,
         profiler: &'a QueryProfiler,
+        estimates: &'a CardinalityEstimates,
         delim_joins: &'a HashMap<usize, DelimExplain>,
     ) -> Self {
         Self::Operator {
             op,
             profiler,
+            estimates,
             delim_joins,
             plain: false,
         }
@@ -484,6 +495,7 @@ impl RenderSource for ProfileNode<'_> {
             ProfileNode::Operator {
                 op,
                 profiler,
+                estimates,
                 delim_joins,
                 plain,
             } => {
@@ -499,7 +511,7 @@ impl RenderSource for ProfileNode<'_> {
                     // Its own result is produced after the profile is rendered.
                     profile.rows = 0;
                 }
-                let mut params = op.params_to_string(0);
+                let mut params = op.params_to_string(estimates.get_by_key(operator_key(op)));
                 for (key, value) in profiler.extra_info(op) {
                     params.insert(key, value);
                 }
@@ -534,21 +546,24 @@ impl RenderSource for ProfileNode<'_> {
             ProfileNode::Collector {
                 root,
                 profiler,
+                estimates,
                 delim_joins,
-            } => vec![ProfileNode::operator(root, profiler, delim_joins)],
+            } => vec![ProfileNode::operator(root, profiler, estimates, delim_joins)],
             ProfileNode::Operator {
                 op,
                 profiler,
+                estimates,
                 delim_joins,
                 plain,
             } => {
                 if !plain && let Some(delim) = delim_joins.get(&operator_key(op)) {
                     // DuckDB's `PhysicalDelimJoin::GetChildren`.
                     return vec![
-                        ProfileNode::operator(delim.input.as_ref(), profiler, delim_joins),
+                        ProfileNode::operator(delim.input.as_ref(), profiler, estimates, delim_joins),
                         ProfileNode::Operator {
                             op,
                             profiler,
+                            estimates,
                             delim_joins,
                             plain: true,
                         },
@@ -557,7 +572,7 @@ impl RenderSource for ProfileNode<'_> {
                 }
                 op.children()
                     .iter()
-                    .map(|child| ProfileNode::operator(child.as_ref(), profiler, delim_joins))
+                    .map(|child| ProfileNode::operator(child.as_ref(), profiler, estimates, delim_joins))
                     .collect()
             }
             ProfileNode::DelimDistinct { .. } => Vec::new(),
@@ -636,7 +651,7 @@ impl Source for PhysicalExplainAnalyze {
             .profiler
             .clone()
             .unwrap_or_else(|| Arc::new(QueryProfiler::new()));
-        let text = self.render_profile(&profiler)?;
+        let text = self.render_profile(&profiler, &ctx.client.estimates)?;
         let mut output = DataChunk::with_types(&self.types, 1);
         output
             .column_mut(0)

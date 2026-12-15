@@ -65,6 +65,24 @@ fn blocked_thread_time_is_the_time_spent_waiting() -> Result<()> {
     Ok(())
 }
 
+/// `EXPLAIN ANALYZE` in the formats other than text shows each operator's estimated
+/// cardinality next to its rows, as C++ 2.0.1 does (`"Estimated Cardinality": "200"`,
+/// `est=200`).
+#[test]
+fn explain_analyze_formats_show_the_estimates() -> Result<()> {
+    let mut connection = Database::open_in_memory()?.connect()?;
+    connection.query("CREATE TABLE t AS SELECT range AS i FROM range(1000)")?;
+    let plan = |connection: &mut Connection, format: &str| -> Result<String> {
+        connection
+            .query(format!("EXPLAIN (ANALYZE, FORMAT {format}) SELECT i FROM t WHERE i > 5"))?
+            .value(1, 0)
+            .to_varchar()
+    };
+    assert!(plan(&mut connection, "json")?.contains("\"Estimated Cardinality\": \"200\""));
+    assert!(plan(&mut connection, "compact")?.contains("TABLE_SCAN (est=200, rows=994"));
+    Ok(())
+}
+
 /// Optimizer timings are listed for the passes that ran, under their 2.0.1 names; a
 /// disabled pass, or one roastedDuck does not have, is left out.
 #[test]
