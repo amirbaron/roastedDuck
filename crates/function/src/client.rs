@@ -362,6 +362,47 @@ pub struct FunctionClient {
     /// lookups, constant folding).
     transaction_context: Mutex<Option<Weak<dyn Any + Send + Sync>>>,
     active_transaction: Mutex<Option<Weak<dyn Any + Send + Sync>>>,
+    /// The database's task scheduler (`TaskScheduler::GetScheduler(context)`).
+    scheduler: Mutex<Option<Arc<dyn FunctionScheduler>>>,
+}
+
+/// A task a function hands to the database's scheduler ([`TaskGroup::schedule`]).
+pub type ScheduledTask = Box<dyn FnOnce() -> Result<()> + Send>;
+
+/// The database's task scheduler as functions see it (DuckDB's
+/// `TaskScheduler::GetScheduler(context)`). A function that works in parallel runs tasks on
+/// it rather than starting threads of its own, so the `threads` setting and the scheduler's
+/// cap on its workers bound the function too.
+pub trait FunctionScheduler: Send + Sync + std::fmt::Debug {
+    /// How many threads can work on a function's tasks at once: the `threads` setting, at
+    /// most the scheduler's workers and the calling thread.
+    fn parallelism(&self) -> usize;
+
+    /// A group of tasks that the calling thread helps run and waits for (DuckDB's
+    /// `TaskExecutor(context)`).
+    fn task_group(&self) -> Box<dyn TaskGroup>;
+}
+
+/// Tasks scheduled together (DuckDB's `TaskExecutor`): the scheduler's workers run them, and
+/// so does the thread that waits for them. Dropping the group makes its queued tasks skip
+/// their work and waits until none is running.
+pub trait TaskGroup: Send {
+    /// Queues `task` (`ScheduleTask`).
+    fn schedule(&mut self, task: ScheduledTask);
+
+    /// The tasks scheduled and not finished yet.
+    fn unfinished(&self) -> usize;
+
+    /// Runs the group's queued tasks on the calling thread, and waits for the ones other
+    /// threads run, until `done()` holds or every task finished. Once a task fails, the
+    /// others skip their work, and its error is returned when none is running any more
+    /// (`WorkOnTasks`).
+    fn work_until(&self, done: &dyn Fn() -> bool) -> Result<()>;
+
+    /// Waits until every task finished (`WorkOnTasks`).
+    fn work_on_tasks(&self) -> Result<()> {
+        self.work_until(&|| false)
+    }
 }
 
 /// The connection's temporary catalog, for functions that keep tables of their own
@@ -400,6 +441,7 @@ impl Default for FunctionClient {
             temp_catalog: Mutex::default(),
             transaction_context: Mutex::default(),
             active_transaction: Mutex::default(),
+            scheduler: Mutex::default(),
         }
     }
 }
@@ -645,6 +687,16 @@ impl FunctionClient {
     /// Shares the database's object cache with this connection.
     pub fn set_object_cache(&self, cache: Arc<ObjectCache>) {
         *self.object_cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(cache);
+    }
+
+    /// Shares the database's task scheduler with this connection.
+    pub fn set_scheduler(&self, scheduler: Arc<dyn FunctionScheduler>) {
+        *self.scheduler.lock().unwrap_or_else(PoisonError::into_inner) = Some(scheduler);
+    }
+
+    /// The database's task scheduler, if the connection belongs to a database.
+    pub fn scheduler(&self) -> Option<Arc<dyn FunctionScheduler>> {
+        self.scheduler.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Shares the database's external file cache with this connection.

@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use roastedduck_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::cast::ValueCast;
 use roastedduck_function::{
-    FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
+    FunctionClient, FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
+    TableFunctionSet,
 };
 use roastedduck_planner::ClientContext;
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector, implicit_cast_cost};
@@ -35,8 +36,9 @@ struct DsdgenFunctionData {
     suffix: roastedduck_common::ByteString,
     overwrite: bool,
     keys: bool,
-    /// The number of threads of the connection (`TaskScheduler::NumberOfThreads`).
-    threads: usize,
+    /// The connection: its scheduler runs the generation tasks
+    /// (`TaskScheduler::GetScheduler(context)`), and its interrupts stop them.
+    client: Arc<FunctionClient>,
 }
 
 impl FunctionData for DsdgenFunctionData {
@@ -55,17 +57,6 @@ fn client_context<'a>(input: &TableFunctionBindInput<'a>) -> Result<&'a ClientCo
         .binder
         .and_then(|binder| binder.downcast_ref::<ClientContext>())
         .ok_or_else(|| Error::internal("tpcds function bound without a client context"))
-}
-
-/// The number of threads queries of `context` run on.
-fn thread_count(context: &ClientContext) -> usize {
-    context
-        .function_client
-        .settings()
-        .and_then(|settings| settings.current_setting("threads").ok())
-        .and_then(|threads| threads.as_i128())
-        .and_then(|threads| usize::try_from(threads).ok())
-        .unwrap_or(1)
 }
 
 /// `DsdgenBind`.
@@ -109,7 +100,7 @@ fn dsdgen_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOu
         suffix,
         overwrite,
         keys,
-        threads: thread_count(context),
+        client: Arc::clone(&context.function_client),
     };
     Ok(TableFunctionBindOutput {
         return_types: vec![LogicalType::BOOLEAN],
@@ -128,7 +119,7 @@ fn dsdgen_function(bind_data: Option<&dyn FunctionData>, chunk: &mut DataChunk) 
         return Ok(false);
     }
     dsdgen::create_tpcds_schema(&data.target, &data.suffix, data.keys, data.overwrite)?;
-    dsdgen::dsdgen(&data.target, data.sf, &data.suffix, data.threads)?;
+    dsdgen::dsdgen(&data.target, data.sf, &data.suffix, &data.client)?;
     Ok(false)
 }
 

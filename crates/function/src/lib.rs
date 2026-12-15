@@ -28,8 +28,9 @@ pub use aggregate::{
     OwnedStates, StatePtr, UnaryAggregate,
 };
 pub use client::{
-    ClientRequest, ExtensionOption, ExtensionOptionSet, FunctionClient, SettingInfo, SettingScope,
-    SettingsSource, TempCatalog, configure_text_renderer, text_renderer_config,
+    ClientRequest, ExtensionOption, ExtensionOptionSet, FunctionClient, FunctionScheduler, ScheduledTask,
+    SettingInfo, SettingScope, SettingsSource, TaskGroup, TempCatalog, configure_text_renderer,
+    text_renderer_config,
 };
 pub use copy::{CopyFunction, CopyOption, CopyOptionMode};
 pub use pragma::{PragmaFunction, PragmaFunctionSet, PragmaType};

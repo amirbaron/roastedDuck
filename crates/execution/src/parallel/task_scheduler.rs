@@ -173,6 +173,18 @@ impl TaskScheduler {
         self.requested_threads.load(Ordering::Relaxed)
     }
 
+    /// The background workers running.
+    #[cfg(test)]
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// How many threads can work on one query at once: the `threads` setting, at most the
+    /// workers the scheduler starts ([`max_workers`]) and the thread running the query.
+    pub fn parallelism(&self) -> usize {
+        self.number_of_threads().min(max_workers() + 1)
+    }
+
     /// `SET threads`: changes the number of threads; workers are relaunched by the next
     /// query (`TaskScheduler::SetThreads` with one external thread).
     pub fn set_threads(&self, threads: usize) {
@@ -411,6 +423,28 @@ impl ProducerToken {
     pub fn notify(&self) {
         drop(self.shared.lock());
         self.shared.done.notify_all();
+    }
+
+    /// A handle that does what [`ProducerToken::notify`] does, for the producer's tasks.
+    pub fn notifier(&self) -> ProducerNotifier {
+        ProducerNotifier(Arc::clone(&self.shared))
+    }
+}
+
+/// Wakes the threads waiting in [`ProducerToken::wait`] (see [`ProducerToken::notifier`]).
+#[derive(Clone)]
+pub(crate) struct ProducerNotifier(Arc<Shared>);
+
+impl fmt::Debug for ProducerNotifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProducerNotifier")
+    }
+}
+
+impl ProducerNotifier {
+    pub fn notify(&self) {
+        drop(self.0.lock());
+        self.0.done.notify_all();
     }
 }
 

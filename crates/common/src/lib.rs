@@ -23,6 +23,7 @@ pub mod profiling;
 mod query_context;
 pub mod stack;
 pub mod string_util;
+pub mod threads;
 pub mod tree_renderer;
 pub mod utf8;
 

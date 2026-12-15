@@ -2551,6 +2551,8 @@ impl Database {
         function_client.set_connection_counter(Arc::clone(&self.instance.connections));
         function_client.set_object_cache(Arc::clone(&self.instance.object_cache));
         function_client.set_external_file_cache(Arc::clone(&self.instance.external_file_cache));
+        function_client
+            .set_scheduler(Arc::clone(&self.instance.env) as Arc<dyn roastedduck_function::FunctionScheduler>);
         // `ClientContext::ClientContext`: a connection-scoped logger.
         let logger = Arc::new(crate::logging::ConnectionLogger::new(
             Arc::clone(&self.instance.log_manager),
