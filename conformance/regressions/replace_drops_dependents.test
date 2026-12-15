@@ -20,7 +20,7 @@ ATTACH '__TEST_DIR__/replace_drops_dependents.db' AS db;
 statement ok
 USE db;
 
-# The replaced table's unique index goes with it (re-review 3, u1).
+# The replaced table's unique index goes with it (re-review 3, u1 and r1/s/a01).
 statement ok
 CREATE TABLE t(i INT);
 
@@ -63,6 +63,37 @@ query II
 SELECT * FROM events;
 ----
 2	b
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'db';
+----
+0
+
+# The replaces of a transaction (re-review 3, r1/s/a07): the index created between them goes
+# with the second, and the type the first two used can be dropped after the commit.
+statement ok
+BEGIN;
+
+statement ok
+CREATE TYPE mood AS ENUM ('a', 'b');
+
+statement ok
+CREATE TABLE a07(m mood);
+
+statement ok
+CREATE OR REPLACE TABLE a07(m mood, k INT);
+
+statement ok
+CREATE INDEX a07_idx ON a07(k);
+
+statement ok
+CREATE OR REPLACE TABLE a07(z INT);
+
+statement ok
+COMMIT;
+
+statement ok
+DROP TYPE mood;
 
 query I
 SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'db';
@@ -232,6 +263,7 @@ ATTACH '__TEST_DIR__/replace_drops_dependents.db' AS db;
 query T
 SELECT table_name FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL;
 ----
+a07
 c
 events
 o
@@ -265,6 +297,7 @@ ATTACH '__TEST_DIR__/replace_drops_dependents.db' AS db;
 query T
 SELECT table_name FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL;
 ----
+a07
 c
 events
 o

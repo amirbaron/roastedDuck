@@ -3,6 +3,8 @@ SELECT sequence_name FROM duckdb_sequences() ORDER BY ALL;
 SELECT table_name FROM duckdb_tables() ORDER BY ALL;
 SELECT table_name, constraint_type FROM duckdb_constraints() ORDER BY ALL;
 SELECT * FROM events;
+SELECT * FROM a01;
+SELECT type_name FROM duckdb_types() WHERE NOT internal;
 SELECT * FROM u;
 SELECT * FROM w;
 DROP TABLE p;

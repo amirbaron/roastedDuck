@@ -71,6 +71,22 @@ CREATE INDEX ck ON c(k);
 statement ok
 CREATE OR REPLACE TABLE c(id INT, k INT);
 
+# A replace over an index, then rows (re-review 3, r1/s/a01).
+statement ok
+CREATE TABLE a01(i INT);
+
+statement ok
+INSERT INTO a01 VALUES (1);
+
+statement ok
+CREATE INDEX a01_idx ON a01(i);
+
+statement ok
+CREATE OR REPLACE TABLE a01(j INT);
+
+statement ok
+INSERT INTO a01 VALUES (2);
+
 statement ok
 CHECKPOINT db;
 
@@ -123,6 +139,31 @@ ALTER SEQUENCE rs OWNED BY r;
 
 statement ok
 DROP TABLE r;
+
+# The replaces of a transaction (re-review 3, r1/s/a07).
+statement ok
+BEGIN;
+
+statement ok
+CREATE TYPE mood AS ENUM ('a', 'b');
+
+statement ok
+CREATE TABLE a07(m mood);
+
+statement ok
+CREATE OR REPLACE TABLE a07(m mood, k INT);
+
+statement ok
+CREATE INDEX a07_idx ON a07(k);
+
+statement ok
+CREATE OR REPLACE TABLE a07(z INT);
+
+statement ok
+COMMIT;
+
+statement ok
+DROP TYPE mood;
 
 statement ok
 USE memory;

@@ -26,6 +26,8 @@ SELECT sequence_name FROM duckdb_sequences() WHERE database_name = 'db' ORDER BY
 query T
 SELECT table_name FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL;
 ----
+a01
+a07
 c
 c2
 events
@@ -42,6 +44,15 @@ p	NOT NULL
 p	PRIMARY KEY
 p2	NOT NULL
 p2	PRIMARY KEY
+
+query I
+SELECT * FROM db.a01;
+----
+2
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 'db' AND NOT internal;
+----
 
 query II
 SELECT * FROM db.events;

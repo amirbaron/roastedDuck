@@ -2,6 +2,8 @@ index_name,table_name
 wi,w
 sequence_name
 table_name
+a01
+a07
 c
 c2
 events
@@ -17,12 +19,17 @@ p2,NOT NULL
 p2,PRIMARY KEY
 id,kind
 2,b
+j
+2
+type_name
 k
 5
 5
 i,j
 2,b
 table_name
+a01
+a07
 c
 c2
 events
