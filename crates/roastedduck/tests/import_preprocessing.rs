@@ -110,6 +110,9 @@ fn an_implicit_import_bind_failure_rolls_back_created_objects() -> Result<()> {
 fn an_active_import_bind_failure_aborts_its_transaction_but_ordinary_errors_do_not() -> Result<()> {
     let fixture = Fixture::new("active", true);
     let mut connection = Database::open_in_memory()?.connect()?;
+    // DuckDB 2.0.1 invalidates on every error by default; under the syntactic policy an
+    // ordinary catalog error leaves the transaction usable, a failed import does not.
+    connection.query("SET default_transaction_invalidation_policy='SYNTACTIC_ERRORS_DO_NOT_INVALIDATE'")?;
     connection.query("CREATE TABLE stable(i INTEGER); INSERT INTO stable VALUES (1); BEGIN")?;
     assert_eq!(
         connection.query("FROM missing").unwrap_err().kind(),
@@ -167,6 +170,7 @@ fn policy_config_snapshots_retain_metadata_without_replaying_transaction_state()
         let mut connection = database.connect()?;
         connection
             .query("SET current_transaction_invalidation_policy='ALL_ERRORS_INVALIDATE_TRANSACTION'")?;
+        connection.query("SET default_transaction_invalidation_policy='SYNTACTIC_ERRORS_DO_NOT_INVALIDATE'")?;
         connection.configuration_snapshot()
     };
     let database = Database::open_from_snapshot("", &snapshot)?;
@@ -175,6 +179,8 @@ fn policy_config_snapshots_retain_metadata_without_replaying_transaction_state()
         connection.current_setting(name)?,
         Value::varchar("ALL_ERRORS_INVALIDATE_TRANSACTION")
     );
+    // BEGIN resolves the transaction's policy from the restored default (as in 2.0.1, a
+    // current policy set outside a transaction does not carry into the next one).
     connection.query("CREATE TABLE stable(i INTEGER); INSERT INTO stable VALUES (1); BEGIN")?;
     assert_eq!(
         connection.query("FROM missing").unwrap_err().kind(),

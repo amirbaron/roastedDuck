@@ -339,29 +339,28 @@ above: an install step that has nothing to install cannot fail for want of a
 repository. Evidence:
 `.context/artifacts/popular-extensions/qv-fable-1/d-regression-1/autoload/`.
 
-## Query verification pragmas: remaining debug verifiers
+## Statement verification and debug settings of DuckDB 2.0.1
 
-`PRAGMA enable_verification` runs DuckDB's regular SELECT verifiers: the original
-statement, its copied, deserialized, unoptimized and no-operator-caching variants,
-the statement re-parsed from its rendered text, the prepared form with constants
-replaced by parameters, and EXPLAIN. Results are compared as upstream compares
-them. The unchanged HTTPFS original
-`test/sql/settings/test_disabled_file_system_httpfs.test`, which depends on the
-verifier's extra cold bind, passes on both engines, and all 45 diagnostic/state
-records match.
+DuckDB 2.0.1 replaced 1.5.6's query verification: `PRAGMA enable_verification`,
+`disable_verification`, `enable_object_cache` and `disable_object_cache` only log a
+deprecation warning, `verify_external`, `verify_fetch_row` and `verify_serializer` are gone,
+and verification is chosen with debug settings. roastedDuck follows (M6, see
+[v2.0-m6-settings-explain.md](../docs/v2.0-m6-settings-explain.md)). What is not real yet:
 
-What remains different:
+- `debug_verify_statement`: `copy_statement`, `prepared_statement` and `explain_statement`
+  are real for every statement 2.0.1 verifies. `reparse_statement` renders SELECT and
+  INSERT statements only, `serialize_statement` serializes SELECT statements only; other
+  statements fail with `Not implemented` rather than running unverified. `explain_sql` and
+  `explain_sql_strict` need the plan-to-SQL exporter of `src/planner/sql_export/`, which is
+  not ported: a SELECT fails with `Not implemented`.
+- `debug_verify_serializer`, `debug_force_fetch_row`, `debug_verify_column_bindings`,
+  `debug_verify_stats`, `debug_verify_aggregate_state_export`,
+  `debug_verification_projection`, `debug_verify_progress` and `debug_order_verification`
+  are accepted when they leave the verification off and fail with `Not implemented`
+  otherwise. (`debug_verify_serializer` needs a logical-plan deserializer;
+  `debug_force_fetch_row` needs the storage's row-by-row scan path.)
+- `PRAGMA verify_parallelism` (which 2.0.1 keeps) is accepted and does not yet make
+  parallel scans hand out one vector per task.
 
-- `verify_external`, `verify_fetch_row`, `verify_serializer` and
-  `verify_parallelism` (and their `disable_` forms) are accepted and do nothing.
-  Upstream's external and fetch-row verifiers re-execute the query once more each;
-  the other two change how plans are serialized and parallelized in debug runs.
-- Under verification upstream executes a non-SELECT statement re-parsed from its
-  rendered text. roastedDuck executes the statement as parsed.
-
-Neither changes the result of a correct query. Both are debug facilities; they
-are listed so that a test relying on their side effects is not misread.
-
-Evidence: `.context/artifacts/popular-extensions/qv-fable-1/verify-{cpp,rust}-2/`
-(78 paired records), `qv-fable-1/diagnostics-rust-1/` against
-`httpfs-diagnostics-cpp-2/`, and `query-verification-conformance-3/`.
+None of these changes the result of a correct query; they are listed so that a test that
+relies on a verification is not misread.

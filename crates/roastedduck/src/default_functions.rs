@@ -944,6 +944,6 @@ pub(crate) const DEFAULT_TABLE_MACROS: &[DefaultMacro] = &[
         name: "duckdb_profiling_settings",
         parameters: &[],
         named_parameters: &[],
-        body: "SELECT * EXCLUDE(input_type, scope, aliases)\n  FROM duckdb_settings()\n  WHERE name IN (\n      'enable_profiling',\n      'profiling_coverage',\n      'profiling_output',\n      'profiling_mode',\n      'custom_profiling_settings'\n  );",
+        body: "SELECT * EXCLUDE(input_type, scope, aliases, typed_value)\n  FROM duckdb_settings(deprecated := false)\n  WHERE name IN (\n      'enable_profiling',\n      'profiling_coverage',\n      'profiling_output',\n      'profiling_mode',\n      'tracked_metrics'\n  );",
     },
 ];

@@ -3250,7 +3250,6 @@ pub(crate) fn builtin_pragma_functions() -> Vec<PragmaFunctionSet> {
         "platform",
         "database_size",
         "functions",
-        "all_profiling_output",
         "user_agent",
     ];
     let query_calls = [

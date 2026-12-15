@@ -3196,7 +3196,16 @@ impl Connection {
     }
 
     /// Native equivalent of `ParseStatements`, preserving query bytes through pragmas.
+    /// A parse error leaves the transaction alone (`ParseStatementsInternal`); the callers
+    /// that run the statements apply the invalidation policy.
     pub fn parse_statements_bytes(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
+        let statements = self.extract_statements_bytes(sql)?;
+        self.preprocess_statements(sql, statements)
+    }
+
+    /// [`Self::parse_statements_bytes`] for statements about to run (`Query`, `Prepare`):
+    /// a parse error goes through `ErrorResult`, which applies the invalidation policy.
+    pub(crate) fn parse_statements_to_run(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
         let statements = self
             .extract_statements_bytes(sql)
             .inspect_err(|error| self.apply_invalidation_policy(error))?;
@@ -3247,7 +3256,7 @@ impl Connection {
     /// `ClientContext::Query`).
     pub fn query(&mut self, sql: impl AsRef<[u8]>) -> Result<MaterializedResult> {
         self.sync_global_settings();
-        let statements = self.parse_statements_bytes(sql.as_ref())?;
+        let statements = self.parse_statements_to_run(sql.as_ref())?;
         self.execute_statements(statements)
     }
 
@@ -3260,7 +3269,7 @@ impl Connection {
         memory_type: QueryResultMemoryType,
     ) -> Result<MaterializedResult> {
         self.sync_global_settings();
-        let statements = self.parse_statements(sql)?;
+        let statements = self.parse_statements_to_run(sql.as_bytes())?;
         let mut result = MaterializedResult::default();
         for statement in statements {
             let query = statement.query.clone();
@@ -3628,7 +3637,6 @@ impl Connection {
                     mode,
                     metrics,
                 } => {
-                    let disabled = self.settings.optimizer_config().disabled;
                     let options = crate::query_profiler::ProfilingOptions {
                         format: format.as_deref(),
                         coverage: coverage.as_deref(),
@@ -3636,9 +3644,7 @@ impl Connection {
                         mode: mode.as_deref(),
                         metrics: metrics.as_ref(),
                     };
-                    self.settings
-                        .profiler
-                        .apply_enable_profiling(&options, &disabled)?;
+                    self.settings.profiler.apply_enable_profiling(&options)?;
                 }
                 ClientRequest::DisableProfiling => self.settings.profiler.apply_disable_profiling(),
                 ClientRequest::SetGlobalOption { name, value } => {

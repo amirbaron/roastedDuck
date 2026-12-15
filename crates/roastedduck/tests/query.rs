@@ -115,7 +115,17 @@ fn transactions_and_settings() {
     );
     con.query("ROLLBACK").unwrap();
     con.query("BEGIN").unwrap();
-    // A conversion error aborts the transaction; binder errors do not.
+    // Under DuckDB 2.0.1's default policy (all_errors_invalidate_transaction) a binder
+    // error aborts the transaction like a conversion error does.
+    assert!(con.query("SELECT x").is_err());
+    assert_eq!(
+        error(&mut con, "SELECT 1"),
+        "TransactionContext Error: Current transaction is aborted (please ROLLBACK)"
+    );
+    con.query("ROLLBACK").unwrap();
+    con.query("SET default_transaction_invalidation_policy = 'syntactic_errors_do_not_invalidate'")
+        .unwrap();
+    con.query("BEGIN").unwrap();
     assert!(con.query("SELECT x").is_err());
     assert_eq!(rows(&mut con, "SELECT 1"), vec![vec!["1"]]);
     assert!(con.query("SELECT 'a'::INT").is_err());
@@ -124,6 +134,7 @@ fn transactions_and_settings() {
         "TransactionContext Error: Current transaction is aborted (please ROLLBACK)"
     );
     con.query("ROLLBACK").unwrap();
+    con.query("RESET default_transaction_invalidation_policy").unwrap();
     assert_eq!(rows(&mut con, "SELECT 2"), vec![vec!["2"]]);
     assert_eq!(
         error(&mut con, "SET foo_bar = 1"),

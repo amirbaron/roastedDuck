@@ -120,6 +120,9 @@ fn type_lookup_preserves_stream_after_success_and_failure() -> Result<()> {
 #[test]
 fn type_lookup_sees_uncommitted_types_and_preserves_rollback() -> Result<()> {
     let mut connection = Database::open_in_memory()?.connect()?;
+    // Under DuckDB 2.0.1's default policy the failed lookup below would abort the
+    // transaction (`RunFunctionInTransaction`); the syntactic policy keeps it usable.
+    connection.query("SET default_transaction_invalidation_policy='SYNTACTIC_ERRORS_DO_NOT_INVALIDATE'")?;
     connection.query("CREATE TABLE t(i INTEGER)")?;
     connection.query("BEGIN")?;
     connection.query("INSERT INTO t VALUES (42)")?;

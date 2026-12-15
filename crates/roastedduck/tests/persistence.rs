@@ -360,7 +360,7 @@ fn prepared_checkpoint_flushes_wal_and_profiles_actual_storage_work() {
     con.query("CREATE TABLE t(i INTEGER)").unwrap();
     con.query("SET enable_profiling='no_output'; SET profiling_coverage='ALL'")
         .unwrap();
-    con.query("SET custom_profiling_settings='{\"CHECKPOINT_LATENCY\":\"true\"}'")
+    con.query("SET tracked_metrics = ['storage.checkpoint_latency']")
         .unwrap();
     let prepared = con.prepare("CHECKPOINT").unwrap();
     let values: CaseInsensitiveMap<Value> = CaseInsensitiveMap::new();
