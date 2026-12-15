@@ -229,10 +229,15 @@ psm::psm_stack_manipulation! {
 
             /// Runs `work` on a segment of at least `size` bytes: the one the thread kept if
             /// it is large enough, else a new one, which the thread keeps afterwards.
+            ///
+            /// Work that runs while the thread exits, after the kept segment's thread-local
+            /// is destroyed (a destructor of another thread-local), gets a segment of its
+            /// own, unmapped when the work returns: `SPARE` cannot be read or set any more.
             pub(super) fn run_on<R>(size: usize, work: impl FnOnce() -> R) -> R {
                 // The limit of the stack this runs on must be known before it switches.
                 let _ = remaining();
-                let segment = match SPARE.take() {
+                let spare = SPARE.try_with(Cell::take).ok().flatten();
+                let segment = match spare {
                     Some(spare) if spare.size() >= size => spare,
                     _ => Segment::new(size),
                 };
@@ -247,12 +252,64 @@ psm::psm_stack_manipulation! {
                 };
                 LIMIT.set(previous);
                 // A segment the work kept (it needed one more) gives way to the larger one.
-                let keep = match SPARE.take() {
-                    Some(other) if other.size() > segment.size() => other,
-                    _ => segment,
-                };
-                SPARE.set(Some(keep));
+                // Once `SPARE` is destroyed, the closure, and the segment with it, is dropped
+                // instead.
+                let _ = SPARE.try_with(move |spare| {
+                    let keep = match spare.take() {
+                        Some(other) if other.size() > segment.size() => other,
+                        _ => segment,
+                    };
+                    spare.set(Some(keep));
+                });
                 outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            }
+
+            #[cfg(test)]
+            mod tests {
+                use super::*;
+                use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+                /// Work that needs a segment while the thread exits, after the kept segment's
+                /// thread-local is destroyed, runs on a segment of its own (re-review 4,
+                /// backlog 6: reading the destroyed thread-local panicked, and a panic in a
+                /// thread-local's destructor aborts the process).
+                #[test]
+                fn a_destructor_run_after_the_kept_segment_is_gone_gets_a_segment() {
+                    const SIZE: usize = 8 * 1024 * 1024;
+                    static SPARE_GONE: AtomicBool = AtomicBool::new(false);
+                    static LEFT: AtomicUsize = AtomicUsize::new(0);
+                    struct GrowsOnDrop;
+                    impl Drop for GrowsOnDrop {
+                        fn drop(&mut self) {
+                            SPARE_GONE.store(SPARE.try_with(|_| ()).is_err(), Ordering::SeqCst);
+                            let left = run_on(SIZE, || remaining().unwrap_or(0));
+                            LEFT.store(left, Ordering::SeqCst);
+                        }
+                    }
+                    thread_local! {
+                        static GUARD: GrowsOnDrop = const { GrowsOnDrop };
+                    }
+                    std::thread::Builder::new()
+                        .stack_size(256 * 1024)
+                        .spawn(|| {
+                            // Thread-locals are destroyed in the reverse order of their first
+                            // use: `GUARD` after `SPARE`.
+                            GUARD.with(|_| {});
+                            run_on(SIZE, || {});
+                            assert!(SPARE.with(|spare| {
+                                let kept = spare.take();
+                                let some = kept.is_some();
+                                spare.set(kept);
+                                some
+                            }));
+                        })
+                        .unwrap()
+                        .join()
+                        .unwrap();
+                    assert!(SPARE_GONE.load(Ordering::SeqCst), "the kept segment outlived the guard");
+                    let left = LEFT.load(Ordering::SeqCst);
+                    assert!(left > SIZE - 64 * 1024 && left <= SIZE, "{left}");
+                }
             }
         }
     }

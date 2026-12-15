@@ -1,0 +1,137 @@
+# name: conformance/regressions/cross/drop_schema_cascade.read.test
+# description: Opens the files drop_schema_cascade.write.test wrote (with either engine): the WAL
+#              of the DROP SCHEMA ... CASCADEs replays, nothing of the dropped schemas is left,
+#              every commit in the WAL is there, and the replayed database checkpoints and
+#              reopens.
+#              Run by scripts/regressions.sh with REGRESSION_CROSS_DIR set.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+foreach version v2.0.0 v1.5.0
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/drop_schema_cascade_${version}.db' AS db;
+
+query II
+SELECT count(*), sum(id) FROM db.orders;
+----
+1002	509501
+
+query T
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'db' ORDER BY ALL;
+----
+main
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL;
+----
+orders
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'db';
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_sequences() WHERE database_name = 'db';
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE database_name = 'db' AND NOT internal;
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 'db' AND NOT internal;
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_functions() WHERE database_name = 'db' AND NOT internal;
+----
+0
+
+# The replayed database checkpoints and reopens.
+statement ok
+CHECKPOINT db;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/drop_schema_cascade_${version}.db' AS db;
+
+query II
+SELECT count(*), sum(id) FROM db.orders;
+----
+1002	509501
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'db';
+----
+1
+
+# The names are free again.
+statement ok
+CREATE SCHEMA db.staging;
+
+statement ok
+CREATE TABLE db.staging.load(k INT);
+
+statement ok
+CREATE INDEX load_k ON db.staging.load(k);
+
+statement ok
+DETACH db;
+
+endloop
+
+# The type with dependents (v2.0.0 only, see the write test).
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/drop_schema_cascade_types.db' AS db;
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL;
+----
+orders
+
+query I
+SELECT * FROM db.orders;
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'db';
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 'db' AND NOT internal;
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'db';
+----
+1
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/drop_schema_cascade_types.db' AS db;
+
+query I
+SELECT * FROM db.orders;
+----
+1
+
+statement ok
+DETACH db;
