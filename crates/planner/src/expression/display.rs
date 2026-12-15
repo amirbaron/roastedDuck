@@ -176,8 +176,13 @@ fn units(boundary: WindowBoundary, rows: WindowBoundary, range: WindowBoundary) 
 
 fn window_text(expression: &Expression, window: &super::BoundWindowExpression) -> ByteString {
     use WindowBoundary as B;
+    // DuckDB 2.0.1 binds the window functions as functions and names them by their
+    // (lower case) function name: `row_number()`, `dense_rank()`.
     let name = window.aggregate.as_ref().map_or_else(
-        || expression_type_to_string(expression.expression_type).to_owned(),
+        || match expression.expression_type {
+            ExpressionType::WindowRankDense => "dense_rank".to_owned(),
+            other => expression_type_to_string(other).to_ascii_lowercase(),
+        },
         |aggregate| aggregate.name.to_string(),
     );
     let mut result = bytes!(name, "(");

@@ -1664,7 +1664,7 @@ impl DatabaseInstance {
     }
 
     /// The compression settings checkpoints use.
-    fn compression_config(&self) -> roastedduck_storage::compression::CompressionConfig {
+    pub(crate) fn compression_config(&self) -> roastedduck_storage::compression::CompressionConfig {
         *self
             .compression
             .lock()
@@ -3637,6 +3637,18 @@ impl Connection {
                     mode,
                     metrics,
                 } => {
+                    // `BindEnableProfiling`'s `DBConfig::CheckLock` calls.
+                    self.settings.check_lock("enable_profiling")?;
+                    for (given, option) in [
+                        (coverage.is_some(), "profiling_coverage"),
+                        (save_location.is_some(), "profiling_output"),
+                        (mode.is_some(), "profiling_mode"),
+                        (metrics.as_ref().is_some_and(|metrics| !metrics.is_null()), "tracked_metrics"),
+                    ] {
+                        if given {
+                            self.settings.check_lock(option)?;
+                        }
+                    }
                     let options = crate::query_profiler::ProfilingOptions {
                         format: format.as_deref(),
                         coverage: coverage.as_deref(),
@@ -3646,7 +3658,10 @@ impl Connection {
                     };
                     self.settings.profiler.apply_enable_profiling(&options)?;
                 }
-                ClientRequest::DisableProfiling => self.settings.profiler.apply_disable_profiling(),
+                ClientRequest::DisableProfiling => {
+                    self.settings.check_lock("enable_profiling")?;
+                    self.settings.profiler.apply_disable_profiling();
+                }
                 ClientRequest::SetGlobalOption { name, value } => {
                     self.settings.set(&name, &value)?;
                     self.record_setting(&name, Some(&value), SetScope::Global);

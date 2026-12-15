@@ -518,6 +518,32 @@ pub(crate) fn check_value(option: &str, value: &Value) -> Result<()> {
                 roastedduck_buffer::system_available_memory,
             )?;
         }
+        // `DebugVerificationModeSetting`: the vector, serialization, function and
+        // compression verifications are not performed by roastedDuck, so switching one on
+        // is refused rather than ignored.
+        "debug_verification_mode" => {
+            if !value.is_null() {
+                check_enum_value(
+                    value,
+                    "DebugVerificationMode",
+                    &[
+                        "DEFAULT",
+                        "NONE",
+                        "VERIFY_VECTORS",
+                        "VERIFY_SERIALIZATION",
+                        "VERIFY_FUNCTIONS",
+                        "VERIFY_COMPRESSION",
+                    ],
+                )?;
+                let mode = value.to_varchar()?;
+                if !mode.eq_ignore_ascii_case("DEFAULT") && !mode.eq_ignore_ascii_case("NONE") {
+                    return Err(Error::not_implemented(format!(
+                        "debug_verification_mode = '{mode}' is not supported yet: roastedDuck does not perform \
+                         this verification"
+                    )));
+                }
+            }
+        }
         "disabled_compression_methods" => {
             use roastedduck_storage::compression::CompressionType as C;
             for entry in list_entries(value)? {
@@ -535,12 +561,6 @@ pub(crate) fn check_value(option: &str, value: &Value) -> Result<()> {
                     )));
                 }
             }
-        }
-        "http_logging_output" => {
-            return Err(Error::not_implemented(
-                "This setting is deprecated and can no longer be used. Check out the DuckDB docs on logging for \
-                 more information",
-            ));
         }
         _ => {}
     }
@@ -605,6 +625,14 @@ impl Settings {
     /// is running.
     pub(crate) fn check_running_set(name: impl AsRef<[u8]>, value: &Value) -> Result<()> {
         let name = name.as_ref();
+        // The callbacks check for NULL before anything else.
+        if value.is_null()
+            && let Some(message) = option_by_name(name)
+                .and_then(find_option)
+                .and_then(|definition| definition.null_error)
+        {
+            return Err(Error::invalid_input(message));
+        }
         let enabled = || {
             value
                 .default_cast_as(&LogicalType::BOOLEAN)
@@ -1396,6 +1424,20 @@ impl SettingsSnapshot {
             "profiling_renderer_settings" => profiler.renderer_settings_value(),
             "tracked_metrics" => profiler.tracked_metrics_value(),
             "standard_vector_size" => Value::ubigint(roastedduck_common::STANDARD_VECTOR_SIZE as u64),
+            // `DisabledCompressionMethodsSetting::GetSetting`: the methods in enum order,
+            // by their `CompressionTypeToString` names.
+            "disabled_compression_methods" => match self.extension_registry.upgrade() {
+                Some(instance) => Value::varchar(
+                    instance
+                        .compression_config()
+                        .disabled_methods()
+                        .iter()
+                        .map(|method| method.name())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+                None => Value::varchar(""),
+            },
             "secret_directory" => match (assigned, self.extension_registry.upgrade()) {
                 (Some(value), _) => value.default_cast_as(&ty)?,
                 (None, Some(instance)) => Value::varchar(instance.secrets.secret_directory()),

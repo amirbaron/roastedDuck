@@ -27,6 +27,10 @@ use crate::{CardinalityEstimates, ClientEnv, ExecutionContext, QueryClient, Quer
 
 /// Settings of one query run.
 #[derive(Clone, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent client flags, as in DuckDB's ClientConfig"
+)]
 pub struct QueryOptions {
     /// Records every operator's rows and time (`EXPLAIN ANALYZE`).
     pub profiler: Option<Arc<QueryProfiler>>,
