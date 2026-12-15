@@ -18,8 +18,13 @@
 //!   low, as `stacker::maybe_grow` does for rustc.
 //!
 //! Stack segments and thread stacks are reserved, not committed, so a generous size costs
-//! address space only. The stack left is read through `stacker`, which knows the segment in
-//! use.
+//! address space only. A thread keeps the last segment it ran work on for its next work, so
+//! work that needs a segment again and again (each chunk a client fetches from a deep
+//! statement, each task step it drives) maps one once instead of every time. `stacker` maps
+//! a new segment for every `grow` and keeps the stack limit of the segment in use private,
+//! so the segments are mapped here and switched to with `psm::on_stack` (the primitive
+//! `stacker` itself uses), and this module keeps the limit of the stack in use; `stacker`
+//! only tells the limit of a thread's own stack.
 
 use crate::{Error, Result};
 
@@ -47,7 +52,7 @@ pub const WORKER_STACK: usize = MIN_THREAD_STACK;
 /// The bytes of stack left below the caller's frame, if the platform tells.
 #[inline]
 pub fn remaining() -> Option<usize> {
-    stacker::remaining_stack()
+    segment::remaining()
 }
 
 /// Whether work that needs at most `needed` bytes of stack fits on the current thread.
@@ -88,7 +93,7 @@ pub fn grow_to<R>(needed: usize, work: impl FnOnce() -> R) -> R {
     if fits(needed) {
         return work();
     }
-    stacker::grow(stack_for(needed), work)
+    segment::run_on(stack_for(needed), work)
 }
 
 /// Runs `work`, one level of a recursion whose depth only shows while it runs, on the
@@ -97,7 +102,186 @@ pub fn grow_to<R>(needed: usize, work: impl FnOnce() -> R) -> R {
 /// the stack, however deep it goes; while the stack lasts, the check costs a comparison.
 #[inline]
 pub fn grow<R>(work: impl FnOnce() -> R) -> R {
-    stacker::maybe_grow(GROW_RED_ZONE, GROW_SEGMENT, work)
+    if remaining().is_some_and(|left| left >= GROW_RED_ZONE) {
+        work()
+    } else {
+        segment::run_on(GROW_SEGMENT, work)
+    }
+}
+
+/// How many levels of a recursion run between two checks of the stack in [`grow_every`].
+pub const GROW_INTERVAL: usize = 16;
+
+/// The most stack one level of a recursion that uses [`grow_every`] may take: the
+/// [`GROW_INTERVAL`] levels between two checks fit in what a check keeps.
+pub const GROW_EVERY_LEVEL: usize = GROW_RED_ZONE / GROW_INTERVAL;
+
+/// [`grow`] for a recursion of many small levels (each takes at most [`GROW_EVERY_LEVEL`]
+/// bytes of stack), such as the walks of a JSON value, which run once per value of every
+/// row: only the levels at a `depth` that is a multiple of [`GROW_INTERVAL`] check the
+/// stack, so a shallow value pays one check, at its root.
+#[inline]
+pub fn grow_every<R>(depth: usize, work: impl FnOnce() -> R) -> R {
+    if depth.is_multiple_of(GROW_INTERVAL) {
+        grow(work)
+    } else {
+        work()
+    }
+}
+
+#[cfg(unix)]
+psm::psm_stack_manipulation! {
+    yes {
+        /// Stack segments that a thread keeps for its next work.
+        ///
+        /// `stacker` maps a new segment for every `grow` and unmaps it after, and the stack
+        /// limit it reads is private to it: a segment of our own would leave its
+        /// `remaining_stack` measuring from the thread's stack. So the segments are mapped
+        /// here, switched to with `psm::on_stack` (stacker's own primitive), and the limit of
+        /// the stack in use is kept here; `stacker` only tells the limit of a thread's own
+        /// stack.
+        mod segment {
+            use std::cell::Cell;
+
+            /// A stack segment as `stacker` maps one: `size` bytes, reserved and committed as
+            /// used, between two guard pages.
+            pub(super) struct Segment {
+                mapping: *mut libc::c_void,
+                length: usize,
+                page: usize,
+            }
+
+            impl Segment {
+                fn new(size: usize) -> Self {
+                    // SAFETY: `sysconf` has no preconditions.
+                    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+                        .unwrap_or(16 * 1024);
+                    let length = (size.div_ceil(page).max(1) + 2) * page;
+                    // SAFETY: an anonymous private mapping of `length` bytes; the pages
+                    // between the first and the last are then made usable.
+                    unsafe {
+                        let mapping = libc::mmap(
+                            std::ptr::null_mut(),
+                            length,
+                            libc::PROT_NONE,
+                            libc::MAP_PRIVATE | libc::MAP_ANON,
+                            -1,
+                            0,
+                        );
+                        assert_ne!(
+                            mapping,
+                            libc::MAP_FAILED,
+                            "mmap failed to allocate stack: {}",
+                            std::io::Error::last_os_error()
+                        );
+                        let usable = mapping.cast::<u8>().add(page).cast();
+                        let result =
+                            libc::mprotect(usable, length - 2 * page, libc::PROT_READ | libc::PROT_WRITE);
+                        let failure = (result == -1).then(std::io::Error::last_os_error);
+                        if failure.is_some() {
+                            libc::munmap(mapping, length);
+                        }
+                        assert!(failure.is_none(), "mprotect failed: {failure:?}");
+                        Self { mapping, length, page }
+                    }
+                }
+
+                /// The lowest usable address.
+                fn base(&self) -> *mut u8 {
+                    // SAFETY: the first page is part of the mapping.
+                    unsafe { self.mapping.cast::<u8>().add(self.page) }
+                }
+
+                fn size(&self) -> usize {
+                    self.length - 2 * self.page
+                }
+            }
+
+            impl Drop for Segment {
+                fn drop(&mut self) {
+                    // SAFETY: the mapping is ours, and no work runs on it any more.
+                    unsafe {
+                        libc::munmap(self.mapping, self.length);
+                    }
+                }
+            }
+
+            thread_local! {
+                /// The lowest usable address of the stack the thread runs on: of the
+                /// segment it runs on, or of its own stack (`stacker`'s guess, read once);
+                /// 0 before that is known.
+                static LIMIT: Cell<usize> = const { Cell::new(0) };
+                /// The segment the thread ran work on last, mapped for the next.
+                static SPARE: Cell<Option<Segment>> = const { Cell::new(None) };
+            }
+
+            /// The bytes of stack left below the caller's frame, if the platform tells.
+            #[inline]
+            pub(super) fn remaining() -> Option<usize> {
+                let pointer = psm::stack_pointer() as usize;
+                let mut limit = LIMIT.get();
+                if limit == 0 {
+                    limit = pointer.checked_sub(stacker::remaining_stack()?)?;
+                    LIMIT.set(limit);
+                }
+                Some(pointer.saturating_sub(limit))
+            }
+
+            /// Runs `work` on a segment of at least `size` bytes: the one the thread kept if
+            /// it is large enough, else a new one, which the thread keeps afterwards.
+            pub(super) fn run_on<R>(size: usize, work: impl FnOnce() -> R) -> R {
+                // The limit of the stack this runs on must be known before it switches.
+                let _ = remaining();
+                let segment = match SPARE.take() {
+                    Some(spare) if spare.size() >= size => spare,
+                    _ => Segment::new(size),
+                };
+                let previous = LIMIT.replace(segment.base() as usize);
+                // SAFETY: the segment is mapped, usable from `base` for `size` bytes, and
+                // used by nothing else until the work returns; the work does not unwind
+                // across the switch (`catch_unwind`).
+                let outcome = unsafe {
+                    psm::on_stack(segment.base(), segment.size(), move || {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                    })
+                };
+                LIMIT.set(previous);
+                // A segment the work kept (it needed one more) gives way to the larger one.
+                let keep = match SPARE.take() {
+                    Some(other) if other.size() > segment.size() => other,
+                    _ => segment,
+                };
+                SPARE.set(Some(keep));
+                outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            }
+        }
+    }
+    no {
+        /// Without `psm::on_stack`, `stacker` maps a segment per use.
+        mod segment {
+            #[inline]
+            pub(super) fn remaining() -> Option<usize> {
+                stacker::remaining_stack()
+            }
+
+            pub(super) fn run_on<R>(size: usize, work: impl FnOnce() -> R) -> R {
+                stacker::grow(size, work)
+            }
+        }
+    }
+}
+
+/// Without `psm::on_stack` on this platform's `mmap`, `stacker` maps a segment per use.
+#[cfg(not(unix))]
+mod segment {
+    #[inline]
+    pub(super) fn remaining() -> Option<usize> {
+        stacker::remaining_stack()
+    }
+
+    pub(super) fn run_on<R>(size: usize, work: impl FnOnce() -> R) -> R {
+        stacker::grow(size, work)
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +369,31 @@ mod tests {
         assert_eq!(depth, 20_000);
     }
 
+    /// The same with a check every [`GROW_INTERVAL`] levels, of levels as large as they may be.
+    #[test]
+    fn a_recursion_that_grows_every_few_levels_never_runs_off_the_stack() {
+        #[inline(never)]
+        #[allow(clippy::large_stack_arrays, reason = "a level as large as grow_every allows")]
+        fn recurse(depth: usize, levels: usize) -> usize {
+            grow_every(depth, || {
+                let padding = [1u8; GROW_EVERY_LEVEL - 1024];
+                std::hint::black_box(&padding);
+                if depth == levels {
+                    0
+                } else {
+                    1 + recurse(depth + 1, levels)
+                }
+            })
+        }
+        let depth = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| recurse(0, 10_000))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(depth, 10_000);
+    }
+
     /// Work of a known size that does not fit continues on a segment of the same thread,
     /// where the stack left is that of the segment; work that fits stays where it is.
     #[test]
@@ -223,5 +432,46 @@ mod tests {
     #[should_panic(expected = "deep panic on a segment")]
     fn a_panic_on_a_segment_reaches_the_caller() {
         grow_to(usize::MAX / 2, || panic!("deep panic on a segment"));
+    }
+
+    /// Work that needs a segment again and again runs on the same one, a nested one is
+    /// mapped when that is in use, and the stack left is the thread's again after each, also
+    /// after a panic.
+    #[test]
+    fn segments_are_reused_and_the_stack_left_is_restored() {
+        let address = || {
+            let local = 0u8;
+            std::ptr::from_ref(std::hint::black_box(&local)).addr()
+        };
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let Some(here) = remaining() else {
+                    return;
+                };
+                let need = 8 * 1024 * 1024;
+                // Frames of the same segment lie within a few bytes of each other; two
+                // segments are mappings of 64 MiB or more.
+                let same = |a: usize, b: usize| a.abs_diff(b) < 1024 * 1024;
+                let first = grow_to(need, address);
+                let second = grow_to(need, address);
+                assert!(same(first, second), "the kept segment is used again");
+                assert!(!same(first, address()), "work that needs it runs on a segment");
+                let (outer, inner, left_inside) = grow_to(need, || {
+                    let outer = address();
+                    let inner = grow_to(2 * need + 64 * 1024 * 1024, address);
+                    (outer, inner, remaining())
+                });
+                assert!(same(outer, first));
+                assert!(!same(inner, outer), "a nested segment is another one");
+                assert!(left_inside.is_some_and(|left| left > need), "{left_inside:?}");
+                let caught = std::panic::catch_unwind(|| grow_to(need, || panic!("on a segment")));
+                assert!(caught.is_err());
+                let after = remaining().unwrap();
+                assert!(after <= here && here - after < 16 * 1024, "{here} {after}");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

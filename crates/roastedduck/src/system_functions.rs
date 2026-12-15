@@ -2043,12 +2043,15 @@ fn dependency_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 rows.push(row(object.oid, dependent.oid, kind)?);
             }
         }
+        // An ownership is a link whose subject is the owned entry and whose dependent is the
+        // owner (`AddOwnership`), so the owned entry is the object and the owner depends on
+        // it.
         if let Some(owner) = &dependent.owned_by
-            && let Some((_, object)) = entries
+            && let Some((_, owner)) = entries
                 .iter()
                 .find(|(schema, entry)| entry.is_described_by(schema, owner))
         {
-            rows.push(row(object.oid, dependent.oid, "a")?);
+            rows.push(row(dependent.oid, owner.oid, "a")?);
         }
     }
     Ok(rows)

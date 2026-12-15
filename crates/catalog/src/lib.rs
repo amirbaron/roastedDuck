@@ -14,7 +14,7 @@ mod entry;
 mod transaction;
 mod wal;
 
-pub use catalog::{AttachedInfo, Catalog, DEFAULT_SCHEMA, TEMP_CATALOG};
+pub use catalog::{AttachedInfo, Catalog, DEFAULT_SCHEMA, ReferencedDependencies, TEMP_CATALOG};
 pub use catalog_set::{CatalogName, CatalogSet, Lookup};
 pub use entry::{
     CatalogEntry, CatalogType, CollationEntry, EntryKind, IndexEntry, MacroEntry, OidAllocator, SchemaEntry,

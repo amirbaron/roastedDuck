@@ -1239,6 +1239,7 @@ test/sql/constraints/foreignkey/test_action.test
 test/sql/constraints/foreignkey/test_fk_alter.test
 test/sql/constraints/foreignkey/test_fk_chain.test
 test/sql/constraints/foreignkey/test_fk_concurrency_conflicts.test
+test/sql/constraints/foreignkey/test_fk_create_or_replace.test
 test/sql/constraints/foreignkey/test_fk_create_type.test
 test/sql/constraints/foreignkey/test_fk_cross_schema.test
 test/sql/constraints/foreignkey/test_fk_eager_constraint_checking.test
@@ -2192,6 +2193,7 @@ test/sql/function/operator/test_date_arithmetic.test
 test/sql/function/operator/test_division_overflow.test
 test/sql/function/operator/test_in_empty_table.test
 test/sql/function/string/format_bytes.test
+test/sql/function/string/format_large_precision.test
 test/sql/function/string/like_unicode.test
 test/sql/function/string/md5.test
 test/sql/function/string/nfc_normalize.test

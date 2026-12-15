@@ -14,6 +14,10 @@ pub const DEFAULT_SCHEMA: &str = "main";
 /// The name of a connection's catalog of temporary objects (`TEMP_CATALOG`).
 pub const TEMP_CATALOG: &str = "temp";
 
+/// A table that the foreign keys of a dropped (or replaced) table reference, by name, with
+/// the dependencies it stores once it loses the reference.
+pub type ReferencedDependencies = (ByteString, Vec<roastedduck_ast::LogicalDependency>);
+
 /// One attached database's catalog (DuckDB's `DuckCatalog`).
 #[derive(Debug)]
 pub struct Catalog {
@@ -785,6 +789,21 @@ impl Catalog {
         entry: CatalogEntry,
         on_conflict: OnCreateConflict,
     ) -> Result<bool> {
+        self.create_entry_replacing(transaction, schema, entry, on_conflict, &[])
+    }
+
+    /// [`Catalog::create_entry`]. `CREATE OR REPLACE` drops the entry it replaces as
+    /// `DROP` does ([`Catalog::drop_entry_internal`]); `referenced` are the dependencies
+    /// the tables a replaced table's foreign keys reference keep once they lose the
+    /// reference ([`Catalog::drop_entry_referencing`]).
+    pub fn create_entry_replacing(
+        &self,
+        transaction: &Transaction,
+        schema: impl AsRef<[u8]>,
+        entry: CatalogEntry,
+        on_conflict: OnCreateConflict,
+        referenced: &[ReferencedDependencies],
+    ) -> Result<bool> {
         let schema = schema.as_ref();
 
         let name = entry.name().to_owned();
@@ -793,7 +812,7 @@ impl Catalog {
             .iter()
             .map(|dependency| dependency.entry.clone())
             .collect();
-        let created = self.create_entry_in_schema(transaction, schema, entry, on_conflict)?;
+        let created = self.create_entry_in_schema(transaction, schema, entry, on_conflict, referenced)?;
         if created {
             // `AddEntryInternal` adds the schema to the entry's dependencies, which the
             // dependency manager records (`CreateDependencies`).
@@ -863,6 +882,7 @@ impl Catalog {
         schema: impl AsRef<[u8]>,
         entry: CatalogEntry,
         on_conflict: OnCreateConflict,
+        referenced: &[ReferencedDependencies],
     ) -> Result<bool> {
         let schema = schema.as_ref();
 
@@ -904,8 +924,9 @@ impl Catalog {
                     ty.display_name()
                 )));
             }
-            self.check_drop_dependencies(transaction, schema, &old, false)?;
-            set.drop_entry(transaction, &name, entry.internal)?;
+            // `DropEntryInternal`: what the replaced entry takes with it when dropped (a
+            // table's indexes, owned sequences) goes as with `DROP`, logged the same way.
+            self.drop_entry_internal(transaction, schema, &old, false, entry.internal, referenced)?;
         }
         if set.create(transaction, entry)? {
             return Ok(true);
@@ -1170,6 +1191,34 @@ impl Catalog {
         if_exists: bool,
         allow_internal: bool,
     ) -> Result<()> {
+        self.drop_entry_referencing(
+            transaction,
+            ty,
+            schema,
+            name,
+            cascade,
+            if_exists,
+            allow_internal,
+            &[],
+        )
+    }
+
+    /// [`Catalog::drop_entry_with_internal`]. A dropped table's foreign keys stop
+    /// referencing their tables, each of which then stores the dependencies `referenced`
+    /// lists for it by name (`DropForeignKeyConstraint` binds them again); a table not
+    /// listed keeps the dependencies it has.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drop_entry_referencing(
+        &self,
+        transaction: &Transaction,
+        ty: CatalogType,
+        schema: impl AsRef<[u8]>,
+        name: impl AsRef<[u8]>,
+        cascade: bool,
+        if_exists: bool,
+        allow_internal: bool,
+        referenced: &[ReferencedDependencies],
+    ) -> Result<()> {
         let name = name.as_ref();
         let schema = schema.as_ref();
 
@@ -1200,42 +1249,167 @@ impl Catalog {
                 ty.display_name()
             )));
         }
+        self.drop_entry_internal(
+            transaction,
+            schema,
+            &existing,
+            cascade,
+            allow_internal,
+            referenced,
+        )
+    }
+
+    /// `DuckSchemaEntry::DropEntryInternal`: drops `existing`, an entry of `schema`, for a
+    /// `DROP` and for the `CREATE OR REPLACE` that replaces it. A table that the foreign key
+    /// of another table references cannot be dropped; the tables its own foreign keys
+    /// reference lose the reference once it is dropped (with the dependencies `referenced`
+    /// gives them, see [`Catalog::drop_entry_referencing`]).
+    fn drop_entry_internal(
+        &self,
+        transaction: &Transaction,
+        schema: &[u8],
+        existing: &Arc<CatalogEntry>,
+        cascade: bool,
+        allow_internal: bool,
+        referenced: &[ReferencedDependencies],
+    ) -> Result<()> {
+        use roastedduck_ast::{AlterForeignKeyType, Constraint, ForeignKeyType};
+
+        let mut alters = Vec::new();
+        if let EntryKind::Table(table) = &existing.kind {
+            // `FindForeignKeyInformation` with `AFT_DELETE`.
+            for constraint in &table.constraints {
+                if let Constraint::ForeignKey(fk) = constraint
+                    && fk.fk_type == ForeignKeyType::FkTypePrimaryKeyTable
+                {
+                    return Err(Error::catalog(roastedduck_common::byte_format!(
+                        "Could not drop the table because this table is main key table of the table \"{}\"",
+                        fk.table
+                    )));
+                }
+            }
+            let schema_name = self
+                .schema(transaction, schema)
+                .map_or_else(|| schema.into(), |entry| entry.name().clone());
+            alters = crate::dependencies::foreign_key_alters(
+                self.name(),
+                &schema_name,
+                existing.name(),
+                &table.constraints,
+                AlterForeignKeyType::AftDelete,
+            );
+        }
+        self.drop_object(transaction, schema, existing, cascade, allow_internal, &[])?;
+        // The referenced tables lose the reference (`Alter` of each `AlterForeignKeyInfo`).
+        for alter in &alters {
+            let rebound = referenced
+                .iter()
+                .find(|(table, _)| table.eq_ignore_ascii_case(&alter.name))
+                .map(|(_, dependencies)| dependencies.clone());
+            self.alter_foreign_key(Some(transaction), alter, rebound)?;
+        }
+        Ok(())
+    }
+
+    /// `CatalogSet::DropEntry` through `DependencyManager::DropObject`: drops `existing`, an
+    /// entry of `schema`, with what goes with it.
+    ///
+    /// - The entries depending on it block the drop (`CheckDropDependencies`); with
+    ///   `cascade` they are dropped with it, each with what goes with it.
+    /// - The entries that depend on it without blocking (a table's indexes) and the entries
+    ///   it owns are always dropped with it.
+    ///
+    /// Its links go first (`CleanupDependencies`), then those entries, then the entry
+    /// itself, so the WAL drops them before it. `dropping` are the object ids of the
+    /// entries whose drop this one is part of: their links are gone, so they neither depend
+    /// on this entry nor own it.
+    fn drop_object(
+        &self,
+        transaction: &Transaction,
+        schema: &[u8],
+        existing: &Arc<CatalogEntry>,
+        cascade: bool,
+        allow_internal: bool,
+        dropping: &[u64],
+    ) -> Result<()> {
+        let schema_entry = self.schema_entry(transaction, schema)?;
+        let contents = schema_entry.as_schema().ok_or_else(missing_main)?;
+        let set = Self::set_for(contents, existing.catalog_type());
+        // `DropDependencies`.
         if existing.internal && !allow_internal {
             return Err(Error::catalog(roastedduck_common::byte_format!(
                 "Cannot drop entry \"{}\" because it is an internal system entry",
                 existing.name()
             )));
         }
-        self.check_drop_dependencies(transaction, schema, &existing, cascade)?;
-        if set.get(transaction, name).is_none() {
-            // Dropped along with a dependent that owned it.
-            return Ok(());
+        // `CheckDropDependencies`.
+        let mut to_drop: Vec<(ByteString, Arc<CatalogEntry>)> = self
+            .dependents(transaction, schema, existing)
+            .into_iter()
+            .filter(|(_, dependent)| !dropping.contains(&dependent.oid))
+            .collect();
+        if !to_drop.is_empty() && !cascade {
+            let mut message = roastedduck_common::byte_format!(
+                "Cannot drop entry \"{}\" because there are entries that depend on it.\n",
+                existing.name()
+            );
+            self.collect_dependents(transaction, &to_drop, existing, &mut message);
+            message.push_bytes("Use DROP...CASCADE to drop all dependents.");
+            return Err(Error::new_bytes(
+                roastedduck_common::ErrorKind::Dependency,
+                message,
+            ));
         }
-        if ty == CatalogType::Table {
-            // The table's indexes depend on it automatically and are dropped first
-            // (`DependencyManager::DropObject`), so the WAL drops them before the table.
-            for index in schema_entry.indexes.scan(transaction) {
+        if existing.catalog_type() == CatalogType::Table {
+            for index in contents.indexes.scan(transaction) {
                 if let EntryKind::Index(info) = &index.kind
-                    && info.info.table.eq_ignore_ascii_case(name)
+                    && info.info.table.eq_ignore_ascii_case(existing.name())
                 {
-                    schema_entry.indexes.drop_entry(transaction, index.name(), true)?;
+                    to_drop.push((schema_entry.name().clone(), index));
                 }
             }
         }
-        set.drop_entry(transaction, name, allow_internal)?;
-        // The entries it owns go with it (`DependencyManager::CheckDropDependencies`).
-        let schema_name = schema.to_owned();
-        for (owned_schema, owned) in self.owned_entries(transaction, &schema_name, &existing) {
-            self.drop_entry(
-                transaction,
-                owned.catalog_type(),
-                &owned_schema,
-                owned.name(),
-                cascade,
-                true,
-            )?;
+        for (owned_schema, owned) in self.owned_entries(transaction, schema, existing) {
+            if !dropping.contains(&owned.oid) {
+                to_drop.push((owned_schema, owned));
+            }
         }
+        // `CleanupDependencies`, then the entries that go with this one.
+        set.drop_links(transaction, existing.name())?;
+        let mut chain = dropping.to_vec();
+        chain.push(existing.oid);
+        for (dependent_schema, dependent) in to_drop {
+            self.drop_dependent(transaction, &dependent_schema, &dependent, cascade, &chain)?;
+        }
+        set.drop_entry_internal(transaction, existing.name(), allow_internal)?;
         Ok(())
+    }
+
+    /// Drops `entry` of `schema` as part of the drop of the entries `dropping`
+    /// ([`Catalog::drop_object`]), unless it was dropped along with an earlier one of them
+    /// (`DropEntry` finds nothing to drop).
+    fn drop_dependent(
+        &self,
+        transaction: &Transaction,
+        schema: &[u8],
+        entry: &CatalogEntry,
+        cascade: bool,
+        dropping: &[u64],
+    ) -> Result<()> {
+        let Some(contents) = self.schema(transaction, schema) else {
+            return Ok(());
+        };
+        let Some(contents) = contents.as_schema() else {
+            return Ok(());
+        };
+        let Some(current) = Self::set_for(contents, entry.catalog_type()).get(transaction, entry.name())
+        else {
+            return Ok(());
+        };
+        if current.oid != entry.oid {
+            return Ok(());
+        }
+        self.drop_object(transaction, schema, &current, cascade, false, dropping)
     }
 
     /// The table or sequence that owns `entry`, if it is visible to `transaction`.
@@ -1507,46 +1681,6 @@ impl Catalog {
         result
     }
 
-    /// `DependencyManager::CheckDropDependencies` / `DropObject`: without CASCADE the
-    /// dependents block the drop; with it they are dropped first.
-    fn check_drop_dependencies(
-        &self,
-        transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
-        entry: &CatalogEntry,
-        cascade: bool,
-    ) -> Result<()> {
-        let schema = schema.as_ref();
-
-        let dependents = self.dependents(transaction, schema, entry);
-        if dependents.is_empty() {
-            return Ok(());
-        }
-        if !cascade {
-            let mut message = roastedduck_common::byte_format!(
-                "Cannot drop entry \"{}\" because there are entries that depend on it.\n",
-                entry.name()
-            );
-            self.collect_dependents(transaction, &dependents, entry, &mut message);
-            message.push_bytes("Use DROP...CASCADE to drop all dependents.");
-            return Err(Error::new_bytes(
-                roastedduck_common::ErrorKind::Dependency,
-                message,
-            ));
-        }
-        for (dependent_schema, dependent) in dependents {
-            self.drop_entry(
-                transaction,
-                dependent.catalog_type(),
-                &dependent_schema,
-                dependent.name(),
-                true,
-                true,
-            )?;
-        }
-        Ok(())
-    }
-
     /// `DependencyManager::CollectDependents`.
     fn collect_dependents(
         &self,
@@ -1642,14 +1776,7 @@ impl Catalog {
         for entry in &dependents {
             for (dependent_schema, dependent) in self.dependents(transaction, schema.name(), entry) {
                 if !dependent_schema.eq_ignore_ascii_case(schema.name()) {
-                    self.drop_entry(
-                        transaction,
-                        dependent.catalog_type(),
-                        &dependent_schema,
-                        dependent.name(),
-                        true,
-                        true,
-                    )?;
+                    self.drop_dependent(transaction, &dependent_schema, &dependent, true, &[])?;
                 }
             }
         }

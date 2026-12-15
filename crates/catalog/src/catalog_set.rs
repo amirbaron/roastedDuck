@@ -756,7 +756,8 @@ impl CatalogSet {
         Ok(true)
     }
 
-    /// Drops the entry called `name`. Returns `false` if no visible entry exists.
+    /// Drops the entry called `name` with its links. Returns `false` if no visible entry
+    /// exists.
     pub fn drop_entry(
         self: &Arc<Self>,
         transaction: &Transaction,
@@ -765,13 +766,18 @@ impl CatalogSet {
     ) -> Result<bool> {
         let name = name.as_ref();
 
-        let name = key(name);
-        // `DropDependencies`: the dependency manager drops the links of the entry this
-        // transaction sees before the entry is dropped (`CleanupDependencies`).
+        self.drop_links(transaction, name)?;
+        self.drop_entry_internal(transaction, name, allow_internal)
+    }
+
+    /// `DependencyManager::CleanupDependencies`: drops the links of the entry called `name`
+    /// that this transaction sees, before the entry itself is dropped.
+    pub(crate) fn drop_links(&self, transaction: &Transaction, name: impl AsRef<[u8]>) -> Result<()> {
+        let name = key(name.as_ref());
         let visible = {
             let chains = self.lock();
             let Some(chain) = chains.get(&name) else {
-                return Ok(false);
+                return Ok(());
             };
             version_for(transaction, chain).0.entry.clone()
         };
@@ -780,6 +786,18 @@ impl CatalogSet {
         {
             self.links().cleanup(transaction, &self.entry_info(&entry))?;
         }
+        Ok(())
+    }
+
+    /// `CatalogSet::DropEntryInternal`: replaces the entry called `name` by a tombstone of
+    /// this transaction. Returns `false` if no visible entry exists.
+    pub(crate) fn drop_entry_internal(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        name: impl AsRef<[u8]>,
+        allow_internal: bool,
+    ) -> Result<bool> {
+        let name = key(name.as_ref());
         let version;
         let mut hook = StorageHook::None;
         let dropped;

@@ -8,6 +8,8 @@ rust-version.workspace = true
 
 [dependencies]
 roastedduck-byte-format = { path = "../byte-format" }
+libc = "0.2"
+psm = "0.1.32"
 stacker = "0.1.25"
 unicode-segmentation = "1"
 unicode-width = "0.2"

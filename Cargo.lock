@@ -2482,6 +2482,8 @@ dependencies = [
 name = "roastedduck-common"
 version = "2.0.1"
 dependencies = [
+ "libc",
+ "psm",
  "roastedduck-byte-format",
  "stacker",
  "unicode-segmentation",

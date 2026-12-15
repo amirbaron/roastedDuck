@@ -3364,10 +3364,18 @@ impl Connection {
             && outcome
                 .as_ref()
                 .is_err_and(|error| invalidates_transaction(error.kind()));
-        // The database the transaction wrote to, which its commit may checkpoint.
+        // The database the transaction wrote to, which its commit may checkpoint. Only a
+        // commit takes the undo properties (`DuckTransactionManager::CommitTransaction`): the
+        // auto-commit transaction this statement ends, or the explicit one its `COMMIT`
+        // ended. They walk the whole undo log, so a statement inside an explicit transaction
+        // must not take them.
         let committed = if self.transactions.has_current() {
-            let current = self.transactions.current();
-            CommittedChanges::of(&current)
+            if self.transactions.is_auto_commit() {
+                let current = self.transactions.current();
+                CommittedChanges::of(&current)
+            } else {
+                None
+            }
         } else {
             self.explicit_commit.take()
         };

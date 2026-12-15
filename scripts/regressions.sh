@@ -3,26 +3,56 @@
 # engines: C++ DuckDB 2.0.1 through the oracle shim and roastedDuck. Their expectations are
 # what C++ 2.0.1 gives, so every file must pass on both; the script fails otherwise.
 #
-# Usage: scripts/regressions.sh [test files...]   (default: every file in conformance/regressions)
+# The cross-engine regressions (conformance/regressions/cross/<case>.write.test) check that each
+# engine opens the files the other writes: every engine runs <case>.write.test, which writes
+# its databases into $REGRESSION_CROSS_DIR (a scratch directory per writer), then every engine
+# runs <case>.read.test on a copy of each writer's files. With DUCKDB_156_CLI (the official
+# DuckDB 1.5.6 CLI), it also opens each writer's <case>_v1.5.0.db with <case>.v156.sql and must
+# print <case>.v156.expected.
+#
+# Usage: scripts/regressions.sh [test files...]   (default: every file in conformance/regressions
+#        and every case in conformance/regressions/cross)
 # Env: REF (DuckDB 2.0.1 source root with its release build, as for scripts/conformance.sh),
-#      SHIM (oracle shim library; default: slt's), SLT (a built slt binary; default: build it),
-#      ENGINES (default "cpp rust"; "rust" runs roastedDuck alone and needs no C++ build, as CI
-#      does).
+#      SHIM (oracle shim library; default: $CARGO_TARGET_DIR/oracle-shim, else the repository's
+#      target/oracle-shim), SLT (a built slt binary; default: build it), ENGINES (default
+#      "cpp rust"; "rust" runs roastedDuck alone and needs no C++ build, as CI does),
+#      DUCKDB_156_CLI (optional, see above).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ENGINES="${ENGINES:-cpp rust}"
-FILES=("$@")
-if [[ ${#FILES[@]} -eq 0 ]]; then
+FILES=()
+CROSS=()
+if [[ $# -eq 0 ]]; then
   FILES=("$ROOT"/conformance/regressions/*.test)
+  CROSS=("$ROOT"/conformance/regressions/cross/*.write.test)
+else
+  for file in "$@"; do
+    if [[ "$file" == *.write.test ]]; then
+      CROSS+=("$(cd "$(dirname "$file")" && pwd)/$(basename "$file")")
+    else
+      FILES+=("$file")
+    fi
+  done
 fi
-TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+# The target directory, relative to the repository when CARGO_TARGET_DIR is relative.
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+if [[ "$TARGET_DIR" != /* ]]; then
+  TARGET_DIR="$ROOT/$TARGET_DIR"
+fi
 if [[ -z "${SLT:-}" ]]; then
   (cd "$ROOT" && cargo build --release -p slt >/dev/null)
   SLT="$TARGET_DIR/release/slt"
   "$ROOT/scripts/sign.sh" "$SLT"
 fi
 SHIM_ARGS=()
-if [[ -n "${SHIM:-}" ]]; then
+if [[ " $ENGINES " == *" cpp "* ]]; then
+  if [[ -z "${SHIM:-}" ]]; then
+    if [[ "$(uname)" == "Darwin" ]]; then
+      SHIM="$TARGET_DIR/oracle-shim/libslt_oracle.dylib"
+    else
+      SHIM="$TARGET_DIR/oracle-shim/libslt_oracle.so"
+    fi
+  fi
   SHIM_ARGS=(--shim "$SHIM")
 fi
 OUT="$(mktemp -d)"
@@ -40,24 +70,67 @@ else
   REF="${REF:-$OUT/root}"
   mkdir -p "$REF"
 fi
-failed=0
-for engine in $ENGINES; do
+
+# run <engine> <label> <files...>: runs the files on the engine and prints one line per file;
+# returns non-zero if one did not pass.
+run() {
+  local engine=$1 label=$2
+  shift 2
+  local out
+  out="$(mktemp "$OUT/run.XXXXXX")"
   "$SLT" run --engine "$engine" --root "$REF" ${SHIM_ARGS[@]+"${SHIM_ARGS[@]}"} --jobs 1 \
-    --timeout-secs 300 --out "$OUT/$engine.jsonl" "${FILES[@]}" >/dev/null
-  python3 - "$engine" "$OUT/$engine.jsonl" <<'PY' || failed=1
+    --timeout-secs 300 --out "$out" "$@" >/dev/null
+  python3 - "$label" "$out" <<'PY'
 import json, sys
-engine, path = sys.argv[1], sys.argv[2]
+label, path = sys.argv[1], sys.argv[2]
 bad = 0
 for line in open(path):
     if not line.strip():
         continue
     row = json.loads(line)
     status = row["status"]
-    print(f"{engine:4} {status:5} {row['file']}")
+    print(f"{label:4} {status:5} {row['file']}")
     if status != "pass":
         bad += 1
         print("     " + (row.get("failure") or {}).get("message", "").replace("\n", "\n     "))
 sys.exit(1 if bad else 0)
 PY
+}
+
+failed=0
+if [[ ${#FILES[@]} -gt 0 ]]; then
+  for engine in $ENGINES; do
+    run "$engine" "$engine" "${FILES[@]}" || failed=1
+  done
+fi
+for write in ${CROSS[@]+"${CROSS[@]}"}; do
+  case="${write%.write.test}"
+  for writer in $ENGINES; do
+    written="$OUT/cross-$writer"
+    rm -rf "$written"
+    mkdir -p "$written"
+    REGRESSION_CROSS_DIR="$written" run "$writer" "$writer" "$write" || { failed=1; continue; }
+    for reader in $ENGINES; do
+      copy="$OUT/cross-$writer-$reader"
+      rm -rf "$copy"
+      cp -R "$written" "$copy"
+      REGRESSION_CROSS_DIR="$copy" run "$reader" "$writer>$reader" "$case.read.test" || failed=1
+    done
+    if [[ -n "${DUCKDB_156_CLI:-}" && -f "$case.v156.sql" ]]; then
+      name="$(basename "$case")"
+      copy="$OUT/cross-$writer-v156"
+      rm -rf "$copy"
+      cp -R "$written" "$copy"
+      actual="$OUT/$name.$writer.v156.out"
+      (cd "$copy" && "$DUCKDB_156_CLI" -csv "${name}_v1.5.0.db" <"$case.v156.sql" >"$actual" 2>&1) || true
+      if diff -u "$case.v156.expected" "$actual" >"$OUT/v156.diff"; then
+        echo "$writer>1.5.6 pass  $case.v156.sql"
+      else
+        echo "$writer>1.5.6 fail  $case.v156.sql"
+        sed 's/^/     /' "$OUT/v156.diff"
+        failed=1
+      fi
+    fi
+  done
 done
 exit "$failed"

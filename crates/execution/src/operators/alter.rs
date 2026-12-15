@@ -239,6 +239,10 @@ impl AlterEntryAction {
                     .map(|dependencies| dependencies.stored.clone()),
                 self.info.as_deref().cloned(),
             ),
+            // `CatalogSet::AlterOwnership` only adds the dependency (`AddOwnership`), which is
+            // not logged: like the links, the ownership is neither in the WAL nor in a
+            // checkpoint. A logged `ALTER` would make the replay of the WAL own the entry
+            // again, and fail on the `DROP` that went with its owner.
             AlterAction::ChangeOwnership {
                 owner_schema,
                 owner_name,
@@ -247,7 +251,7 @@ impl AlterEntryAction {
                 &self.schema,
                 entry,
                 (owner_schema, owner_name),
-                self.info.as_deref().cloned(),
+                None,
             ),
             AlterAction::Rename(new_name) => {
                 // `CatalogSet::AlterEntry` finds a name conflict before the dependency

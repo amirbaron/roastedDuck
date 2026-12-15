@@ -899,6 +899,7 @@ impl Replayer {
                     schema: info.schema.clone(),
                     info,
                     io: Arc::clone(self.storage.io()),
+                    replaced: Vec::new(),
                 };
                 creator.create(&transaction)?;
             }
