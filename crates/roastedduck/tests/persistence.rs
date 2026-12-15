@@ -180,6 +180,79 @@ fn committed_changes_are_replayed_from_the_wal() {
     );
 }
 
+/// `DROP SCHEMA ... CASCADE` drops each entry as `DependencyManager::DropObject` does, so the
+/// WAL drops a table's indexes before the table and the replay accepts it (re-review 4, N1:
+/// the replay failed with "Index with name ... does not exist!", and the whole database was
+/// refused). An owned sequence that is also its owner's default goes after its owner: of the
+/// orders C++ writes, the one that replays.
+#[test]
+fn a_schema_cascade_replays_from_the_wal() {
+    let path = temp_path("wal-schema-cascade");
+    {
+        let (_database, mut con) = open_without_checkpoint(&path);
+        con.query("CREATE TABLE orders(id INTEGER)").unwrap();
+        con.query("INSERT INTO orders SELECT range FROM range(1000)")
+            .unwrap();
+        con.query("CHECKPOINT").unwrap();
+        for sql in [
+            "CREATE SCHEMA staging",
+            "CREATE TABLE staging.load(k INTEGER, v VARCHAR)",
+            "CREATE INDEX load_k ON staging.load(k)",
+            "CREATE UNIQUE INDEX load_v ON staging.load(v)",
+            "INSERT INTO staging.load VALUES (1, 'a')",
+            "CREATE TABLE staging.p(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE staging.c(id INTEGER REFERENCES staging.p(id), k INTEGER)",
+            "CREATE INDEX ck ON staging.c(k)",
+            "CREATE VIEW staging.v AS SELECT * FROM staging.load",
+            "CREATE MACRO staging.m(x) AS x + 1",
+            "CREATE MACRO staging.tm() AS TABLE SELECT 1 AS a",
+            "CREATE TYPE staging.mood AS ENUM ('a', 'b')",
+            "CREATE TABLE feelings(m staging.mood, k INTEGER)",
+            "CREATE INDEX feelings_k ON feelings(k)",
+            "CREATE SEQUENCE staging.owned",
+            "ALTER SEQUENCE staging.owned OWNED BY staging.load",
+            "CREATE SEQUENCE staging.serial",
+            "CREATE TABLE staging.s(i INTEGER DEFAULT nextval('staging.serial'))",
+            "ALTER SEQUENCE staging.serial OWNED BY staging.s",
+            "CREATE INDEX si ON staging.s(i)",
+            "INSERT INTO staging.s DEFAULT VALUES",
+            "DROP SCHEMA staging CASCADE",
+            "INSERT INTO orders VALUES (5000)",
+        ] {
+            con.query(sql).unwrap();
+        }
+    }
+    assert!(wal_size(&path) > 0);
+    {
+        let (_database, mut con) = open(&path);
+        assert_eq!(
+            rows(&mut con, "SELECT count(*), sum(id) FROM orders"),
+            vec![vec!["1001", "504500"]]
+        );
+        assert_eq!(
+            rows(
+                &mut con,
+                "SELECT schema_name FROM duckdb_schemas() WHERE database_name = current_database()"
+            ),
+            vec![vec!["main"]]
+        );
+        assert_eq!(
+            rows(&mut con, "SELECT table_name FROM duckdb_tables()"),
+            vec![vec!["orders"]]
+        );
+        for counted in ["duckdb_indexes()", "duckdb_sequences()"] {
+            assert_eq!(
+                rows(&mut con, &format!("SELECT count(*) FROM {counted}")),
+                vec![vec!["0"]]
+            );
+        }
+    }
+    // The replay checkpointed at close; the file reopens.
+    assert_eq!(wal_size(&path), 0);
+    let (_database, mut con) = open(&path);
+    assert_eq!(rows(&mut con, "SELECT count(*) FROM orders"), vec![vec!["1001"]]);
+}
+
 #[test]
 fn a_torn_wal_tail_is_ignored() {
     let path = temp_path("wal-torn");

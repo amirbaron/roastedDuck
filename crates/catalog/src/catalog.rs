@@ -1343,8 +1343,9 @@ impl Catalog {
             )));
         }
         // `CheckDropDependencies`.
-        let mut to_drop: Vec<(ByteString, Arc<CatalogEntry>)> = self
-            .dependents(transaction, schema, existing)
+        let targets = self.drop_targets(transaction, schema, existing);
+        let mut to_drop: Vec<(ByteString, Arc<CatalogEntry>)> = targets
+            .dependents
             .into_iter()
             .filter(|(_, dependent)| !dropping.contains(&dependent.oid))
             .collect();
@@ -1360,20 +1361,13 @@ impl Catalog {
                 message,
             ));
         }
-        if existing.catalog_type() == CatalogType::Table {
-            for index in contents.indexes.scan(transaction) {
-                if let EntryKind::Index(info) = &index.kind
-                    && info.info.table.eq_ignore_ascii_case(existing.name())
-                {
-                    to_drop.push((schema_entry.name().clone(), index));
-                }
-            }
-        }
-        for (owned_schema, owned) in self.owned_entries(transaction, schema, existing) {
-            if !dropping.contains(&owned.oid) {
-                to_drop.push((owned_schema, owned));
-            }
-        }
+        to_drop.extend(targets.indexes);
+        to_drop.extend(
+            targets
+                .owned
+                .into_iter()
+                .filter(|(_, owned)| !dropping.contains(&owned.oid)),
+        );
         // `CleanupDependencies`, then the entries that go with this one.
         set.drop_links(transaction, existing.name())?;
         let mut chain = dropping.to_vec();
@@ -1410,6 +1404,60 @@ impl Catalog {
             return Ok(());
         }
         self.drop_object(transaction, schema, &current, cascade, false, dropping)
+    }
+
+    /// What goes with `existing`, an entry of `schema`, when it is dropped
+    /// ([`Catalog::drop_object`]), from one scan of the catalog: the entries depending on it
+    /// ([`Catalog::dependents`]), a table's indexes, and the entries it owns
+    /// ([`Catalog::owned_entries`]), each in the order of its own scan. A cascade drops
+    /// entries one by one, and the sets keep the chains of the entries it already dropped,
+    /// so each scan visits every name the catalog had: one scan instead of three keeps a
+    /// cascade over many tables as fast as the drop of its entries one set at a time was.
+    fn drop_targets(&self, transaction: &Transaction, schema: &[u8], existing: &CatalogEntry) -> DropTargets {
+        let mut targets = DropTargets::default();
+        let table = existing.catalog_type() == CatalogType::Table;
+        for schema_entry in self.schemas.scan(transaction) {
+            let Some(contents) = schema_entry.as_schema() else {
+                continue;
+            };
+            let same_schema = schema_entry.name().eq_ignore_ascii_case(schema);
+            for set in [
+                &contents.tables,
+                &contents.functions,
+                &contents.table_functions,
+                &contents.sequences,
+                &contents.types,
+                &contents.indexes,
+            ] {
+                // Only tables and sequences are owned (`owned_entries`); only the indexes of
+                // the table's own schema are its indexes.
+                let owned_set = Arc::ptr_eq(set, &contents.tables) || Arc::ptr_eq(set, &contents.sequences);
+                let index_set = table && same_schema && Arc::ptr_eq(set, &contents.indexes);
+                for candidate in set.scan(transaction) {
+                    if depends_on(&candidate, schema_entry.name(), existing, schema) {
+                        targets
+                            .dependents
+                            .push((schema_entry.name().to_owned(), Arc::clone(&candidate)));
+                    }
+                    if index_set
+                        && matches!(&candidate.kind, EntryKind::Index(info) if info.info.table.eq_ignore_ascii_case(existing.name()))
+                    {
+                        targets
+                            .indexes
+                            .push((schema_entry.name().clone(), Arc::clone(&candidate)));
+                    }
+                    if owned_set
+                        && candidate
+                            .owned_by
+                            .as_ref()
+                            .is_some_and(|owner| existing.is_described_by(schema, owner))
+                    {
+                        targets.owned.push((schema_entry.name().to_owned(), candidate));
+                    }
+                }
+            }
+        }
+        targets
     }
 
     /// The table or sequence that owns `entry`, if it is visible to `transaction`.
@@ -1665,14 +1713,7 @@ impl Catalog {
                 &contents.indexes,
             ] {
                 for candidate in set.scan(transaction) {
-                    if candidate.dependencies.iter().any(|dependency| {
-                        crate::dependencies::blocks_drop(dependency)
-                            && entry.is_described_by(schema, &dependency.entry)
-                    }) || entry
-                        .owned_by
-                        .as_ref()
-                        .is_some_and(|owner| candidate.is_described_by(schema_entry.name(), owner))
-                    {
+                    if depends_on(&candidate, schema_entry.name(), entry, schema) {
                         result.push((schema_entry.name().to_owned(), candidate));
                     }
                 }
@@ -1771,25 +1812,60 @@ impl Catalog {
                 message,
             ));
         }
-        // With CASCADE the entries depending on the schema's entries go too, also those in
-        // other schemas (`DependencyManager::DropObject` drops each dependent with CASCADE).
-        for entry in &dependents {
-            for (dependent_schema, dependent) in self.dependents(transaction, schema.name(), entry) {
-                if !dependent_schema.eq_ignore_ascii_case(schema.name()) {
-                    self.drop_dependent(transaction, &dependent_schema, &dependent, true, &[])?;
-                }
-            }
-        }
-        for set in sets {
+        // `DependencyManager::DropObject` of the schema: each entry depending on it goes with
+        // `CatalogSet::DropEntry` and the schema's CASCADE, that is with the entry's own
+        // `DropObject` ([`Catalog::drop_object`]). What depends on the entry (also in other
+        // schemas), what it owns and a table's indexes go before it, so the WAL drops an index
+        // before its table: `ReplayDropTable` drops the indexes with the table, and a later
+        // `ReplayDropIndex` fails (re-review 4, N1).
+        //
+        // C++ visits the entries in the pointer-hash order of a set. Here the sequences go
+        // first, so that an owned sequence takes its owner along before itself: of C++'s
+        // orders, the one a replay accepts when the owner's default uses the sequence
+        // (re-review 4, backlog 1).
+        let chain = [schema.oid];
+        for set in [
+            &contents.sequences,
+            &contents.tables,
+            &contents.types,
+            &contents.functions,
+            &contents.table_functions,
+            &contents.indexes,
+        ] {
             for entry in set.scan(transaction) {
                 if !entry.internal {
-                    set.drop_entry(transaction, entry.name(), false)?;
+                    self.drop_dependent(transaction, schema.name(), &entry, cascade, &chain)?;
                 }
             }
         }
         self.schemas.drop_entry(transaction, name, false)?;
         Ok(())
     }
+}
+
+/// Whether `candidate`, an entry of `candidate_schema`, is a dependent of `entry` of `schema`
+/// (DuckDB's `ScanDependents` lists it): one of its dependencies that blocks a drop names the
+/// entry, or it owns the entry.
+fn depends_on(
+    candidate: &CatalogEntry,
+    candidate_schema: &[u8],
+    entry: &CatalogEntry,
+    schema: &[u8],
+) -> bool {
+    candidate.dependencies.iter().any(|dependency| {
+        crate::dependencies::blocks_drop(dependency) && entry.is_described_by(schema, &dependency.entry)
+    }) || entry
+        .owned_by
+        .as_ref()
+        .is_some_and(|owner| candidate.is_described_by(candidate_schema, owner))
+}
+
+/// What goes with a dropped entry ([`Catalog::drop_targets`]), each with its schema.
+#[derive(Default)]
+struct DropTargets {
+    dependents: Vec<(ByteString, Arc<CatalogEntry>)>,
+    indexes: Vec<(ByteString, Arc<CatalogEntry>)>,
+    owned: Vec<(ByteString, Arc<CatalogEntry>)>,
 }
 
 /// `EntryToString` of the dependency manager.
