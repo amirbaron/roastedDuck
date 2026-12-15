@@ -108,6 +108,10 @@ pub(crate) struct ProfilerConfig {
     pub emit_output: bool,
     /// `profiling_coverage`.
     pub coverage: ProfilingCoverage,
+    /// `profiling_renderer_settings`: the renderer options by lowercase name.
+    pub renderer_settings: BTreeMap<String, Value>,
+    /// `tracked_metrics`: the patterns of the metrics the profiler collects.
+    pub tracked_metrics: Vec<String>,
 }
 
 impl Default for ProfilerConfig {
@@ -121,8 +125,49 @@ impl Default for ProfilerConfig {
             metrics_type: MetricsInputType::Json,
             emit_output: true,
             coverage: ProfilingCoverage::Select,
+            renderer_settings: BTreeMap::new(),
+            tracked_metrics: vec!["*".to_owned()],
         }
     }
+}
+
+/// `TextTreeRenderer::Configure`: checks the options the text renderer reads (the others
+/// are left to the renderers they are meant for).
+pub(crate) fn check_text_renderer_settings(settings: &BTreeMap<String, Value>) -> Result<()> {
+    use roastedduck_function::cast::ValueCast;
+    for (name, value) in settings {
+        match name.as_str() {
+            "max_extra_lines" => {
+                value.default_cast_as(&LogicalType::UBIGINT)?;
+            }
+            "thousand_separator" | "decimal_separator" => {
+                let separator = value.to_varchar()?;
+                let invalid = if name == "thousand_separator" {
+                    separator.len() > 1
+                } else {
+                    separator.len() != 1
+                };
+                if invalid {
+                    return Err(Error::invalid_input(format!(
+                        "Renderer setting \"{name}\" must be a single character, got \"{separator}\""
+                    )));
+                }
+            }
+            "expand_all" => {
+                value.default_cast_as(&LogicalType::BOOLEAN)?;
+            }
+            "operator_casing" => {
+                let casing = value.to_varchar()?.to_lowercase();
+                if casing != "upper" && casing != "title" {
+                    return Err(Error::invalid_input(format!(
+                        "Renderer setting \"{name}\" must be either 'title' or 'upper', got \"{casing}\""
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// `FileSystem::ExtractExtension`: the text after the last `.` of the file name.
@@ -292,6 +337,109 @@ impl ProfilerConfig {
         })
     }
 
+    /// `ProfilingRendererSettingsSetting::SetLocal`: a map of renderer options, checked
+    /// by the renderer of the current format.
+    pub fn set_renderer_settings(&mut self, value: &Value) -> Result<()> {
+        if value.is_null() || value.logical_type().id() != LogicalTypeId::Map {
+            return Err(Error::invalid_input(format!(
+                "Invalid profiling_renderer_settings type \"{}\", expected a map of settings (e.g. \
+                 {{'maximum_render_width': 300}})",
+                value.logical_type()
+            )));
+        }
+        let mut settings = BTreeMap::new();
+        for entry in value.children().unwrap_or_default() {
+            let pair = entry.children().unwrap_or_default();
+            let (Some(key), Some(item)) = (pair.first(), pair.get(1)) else {
+                continue;
+            };
+            if item.is_null() {
+                return Err(Error::invalid_input(format!(
+                    "profiling_renderer_settings: the value of \"{}\" cannot be NULL",
+                    key.to_varchar()?
+                )));
+            }
+            settings.insert(key.to_varchar()?.to_lowercase(), item.clone());
+        }
+        if self.renders_text() {
+            check_text_renderer_settings(&settings)?;
+        }
+        self.renderer_settings = settings;
+        Ok(())
+    }
+
+    /// The text renderer's options (`profiling_renderer_settings`).
+    pub fn text_renderer(&self) -> roastedduck_common::tree_renderer::TextTreeRendererConfig {
+        let mut config = roastedduck_common::tree_renderer::TextTreeRendererConfig::default();
+        for (key, value) in &self.renderer_settings {
+            roastedduck_function::configure_text_renderer(&mut config, key, value);
+        }
+        config
+    }
+
+    /// Whether the current format is rendered by the text renderer.
+    fn renders_text(&self) -> bool {
+        matches!(
+            self.print_format,
+            ProfilerPrintFormat::QueryTree | ProfilerPrintFormat::QueryTreeOptimizer
+        )
+    }
+
+    /// `ProfilingRendererSettingsSetting::ResetLocal`.
+    pub fn reset_renderer_settings(&mut self) {
+        self.renderer_settings.clear();
+    }
+
+    /// `ProfilingRendererSettingsSetting::GetSetting`: the options sorted by name, their
+    /// values as VARCHAR.
+    pub fn renderer_settings_value(&self) -> Value {
+        use roastedduck_function::cast::ValueCast;
+        let entries = self
+            .renderer_settings
+            .iter()
+            .map(|(name, value)| {
+                let text = value
+                    .default_cast_as(&LogicalType::VARCHAR)
+                    .unwrap_or_else(|_| Value::null(LogicalType::VARCHAR));
+                (Value::varchar(name), text)
+            })
+            .collect();
+        Value::map(LogicalType::VARCHAR, LogicalType::VARCHAR, entries)
+    }
+
+    /// `TrackedMetricsSetting::SetLocal`.
+    pub fn set_tracked_metrics(&mut self, value: &Value) -> Result<()> {
+        if value.is_null() {
+            return Err(Error::invalid_input("tracked_metrics setting cannot be NULL"));
+        }
+        if *value.logical_type() != LogicalType::list(LogicalType::VARCHAR) {
+            return Err(Error::invalid_input(format!(
+                "Invalid tracked_metrics type \"{}\", expected LIST(VARCHAR)",
+                value.logical_type()
+            )));
+        }
+        self.tracked_metrics = value
+            .children()
+            .unwrap_or_default()
+            .iter()
+            .map(Value::to_varchar)
+            .collect::<Result<_>>()?;
+        Ok(())
+    }
+
+    /// `TrackedMetricsSetting::ResetLocal`.
+    pub fn reset_tracked_metrics(&mut self) {
+        self.tracked_metrics = Self::default().tracked_metrics;
+    }
+
+    /// `TrackedMetricsSetting::GetSetting`.
+    pub fn tracked_metrics_value(&self) -> Value {
+        Value::list(
+            LogicalType::VARCHAR,
+            self.tracked_metrics.iter().map(Value::varchar).collect(),
+        )
+    }
+
     /// `ProfilingCoverageSetting::SetLocal`.
     pub fn set_coverage(&mut self, value: &Value) -> Result<()> {
         let text = value.to_varchar()?;
@@ -422,36 +570,6 @@ impl ProfilerConfig {
         self.enable_profiler = true;
         self.metrics = metrics;
         Ok(())
-    }
-
-    /// `CustomProfilingSettingsSetting::ResetLocal`.
-    pub fn reset_custom_settings(&mut self) {
-        let defaults = Self::default();
-        self.enable_profiler = defaults.enable_profiler;
-        self.metrics = defaults.metrics;
-        self.metrics_type = MetricsInputType::Json;
-    }
-
-    /// `CustomProfilingSettingsSetting::GetSetting`: the metrics in the type they were
-    /// given in, sorted by name.
-    pub fn custom_settings_value(&self) -> Value {
-        let mut names: Vec<&str> = self.metrics.iter().map(|metric| metric.name()).collect();
-        names.sort_unstable();
-        match self.metrics_type {
-            MetricsInputType::Json => {
-                let entries: Vec<String> = names.iter().map(|name| format!("\"{name}\": \"true\"")).collect();
-                Value::varchar(format!("{{{}}}", entries.join(", ")))
-            }
-            MetricsInputType::Struct => Value::struct_value(
-                names
-                    .iter()
-                    .map(|name| ((*name).into(), Value::boolean(true)))
-                    .collect(),
-            ),
-            MetricsInputType::List => {
-                Value::list(LogicalType::VARCHAR, names.iter().map(Value::varchar).collect())
-            }
-        }
     }
 }
 
@@ -1527,7 +1645,7 @@ impl QueryProfiler {
                     ProfilerPrintFormat::Graphviz => RendererKind::Graphviz,
                     _ => RendererKind::Mermaid,
                 };
-                roastedduck_common::tree_renderer::render(kind, RenderTree::create(&root))
+                roastedduck_common::tree_renderer::render(kind, RenderTree::create(&root), &config.text_renderer())
             }
         }
     }
@@ -1604,12 +1722,11 @@ impl QueryProfiler {
                 print_phase_timings(&mut phases, &root.info, TOTAL_BOX_WIDTH);
                 out.push_bytes(phases);
             }
-            let mut renderer = roastedduck_common::tree_renderer::TextTreeRenderer::default();
-            if self.is_detailed_enabled(config) {
-                renderer.max_extra_lines = 1000;
-            }
             let mut bytes = out;
-            bytes.push_bytes(renderer.render(&RenderTree::create(&root))?);
+            bytes.push_bytes(
+                roastedduck_common::tree_renderer::render_text(&RenderTree::create(&root), &config.text_renderer())
+                    .to_bytes(),
+            );
             return Ok(bytes);
         }
         Ok(out)

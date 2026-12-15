@@ -72,12 +72,26 @@ optimizer_types! {
     JoinFilterPushdown => "join_filter_pushdown",
     Extension => "extension",
     MaterializedCte => "materialized_cte",
-    SumRewriter => "sum_rewriter",
+    AggregateFunctionRewriter => "aggregate_function_rewriter",
     LateMaterialization => "late_materialization",
     CteInlining => "cte_inlining",
     CommonSubplan => "common_subplan",
     JoinElimination => "join_elimination",
     WindowSelfJoin => "window_self_join",
+    ProjectionPullup => "projection_pullup",
+    OuterJoinSimplification => "outer_join_simplification",
+    RowNumberRewriter => "window_rewriter",
+    PartitionedExecution => "partitioned_execution",
+    PartialAggregatePushdown => "partial_aggregate_pushdown",
+    RemotePushdown => "remote_pushdown",
+    GroupingSets => "grouping_sets",
+    TypePushdown => "type_pushdown",
+    ScalarFnPushdown => "scalar_fn_pushdown",
+    DistinctAggregateRewrite => "distinct_aggregate_rewrite",
+    AggregateReuse => "aggregate_reuse",
+    ProjectionPlacement => "projection_placement",
+    RedundantOrderKeys => "redundant_order_keys",
+    SelfJoinAggregate => "self_join_aggregate",
 }
 
 impl OptimizerType {
@@ -358,7 +372,7 @@ impl Optimizer {
             Ok(crate::cte_inlining::inline_ctes(optimizer, plan))
         })?;
         // SUM(x + C) as SUM(x) + C * COUNT(x).
-        let plan = self.run(OptimizerType::SumRewriter, plan, |optimizer, mut plan| {
+        let plan = self.run(OptimizerType::AggregateFunctionRewriter, plan, |optimizer, mut plan| {
             crate::sum_rewriter::rewrite_sums(optimizer, &mut plan)?;
             Ok(plan)
         })?;

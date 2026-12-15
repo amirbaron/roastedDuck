@@ -12,217 +12,109 @@ use roastedduck_optimizer::{OptimizerConfig, OptimizerType};
 use roastedduck_planner::{DefaultNullOrder, PlannerConfig};
 use roastedduck_types::{LogicalType, Value};
 
-use crate::default_settings::{SETTINGS, SettingDefinition};
+use crate::default_settings::{ALIASES, SETTINGS, ScopeTarget, SettingDefinition};
 use crate::query_profiler::ProfilerConfig;
 
 /// Options whose `SetGlobal`/`ResetGlobal` always fail
-/// (`DeltaOnlyVariantEncodingEnabledSetting`).
+/// (`DebugDeltaOnlyVariantEncodingEnabledSetting`).
 fn check_user_adjustable(option: &str) -> Result<()> {
-    if option == "__delta_only_variant_encoding_enabled" {
+    if option == "debug_delta_only_variant_encoding_enabled" {
         return Err(Error::invalid_input("This setting is not adjustable by a user"));
     }
     Ok(())
 }
 
-/// DuckDB's built-in option names (`internal_options`), followed by the aliases.
-const OPTION_NAMES: &[&str] = &[
-    "__delta_only_variant_encoding_enabled",
-    "access_mode",
-    "allocator_background_threads",
-    "allocator_bulk_deallocation_flush_threshold",
-    "allocator_flush_threshold",
-    "allow_community_extensions",
-    "allow_extensions_metadata_mismatch",
-    "allow_parser_override_extension",
-    "allow_persistent_secrets",
-    "allow_unredacted_secrets",
-    "allow_unsigned_extensions",
-    "allowed_configs",
-    "allowed_directories",
-    "allowed_paths",
-    "arrow_large_buffer_size",
-    "arrow_lossless_conversion",
-    "arrow_output_list_view",
-    "arrow_output_version",
-    "asof_loop_join_threshold",
-    "auto_checkpoint_skip_wal_threshold",
-    "autoinstall_extension_repository",
-    "autoinstall_known_extensions",
-    "autoload_known_extensions",
-    "binary_as_string",
-    "block_allocator_memory",
-    "catalog_error_max_schemas",
-    "checkpoint_threshold",
-    "current_transaction_invalidation_policy",
-    "custom_extension_repository",
-    "custom_profiling_settings",
-    "custom_user_agent",
-    "debug_asof_iejoin",
-    "debug_checkpoint_abort",
-    "debug_checkpoint_scan_sleep_ms",
-    "debug_checkpoint_sleep_ms",
-    "debug_eviction_queue_sleep_micro_seconds",
-    "debug_force_external",
-    "debug_force_no_cross_product",
-    "debug_physical_table_scan_execution_strategy",
-    "debug_skip_checkpoint_on_commit",
-    "debug_verify_blocks",
-    "debug_verify_vector",
-    "debug_window_mode",
-    "default_block_size",
-    "default_collation",
-    "default_null_order",
-    "default_order",
-    "default_secret_storage",
-    "deprecated_using_key_syntax",
-    "disable_database_invalidation",
-    "disable_parquet_prefetching",
-    "disable_timestamptz_casts",
-    "disabled_compression_methods",
-    "disabled_filesystems",
-    "disabled_log_types",
-    "disabled_optimizers",
-    "duckdb_api",
-    "dynamic_or_filter_threshold",
-    "enable_caching_operators",
-    "enable_external_access",
-    "enable_external_file_cache",
-    "enable_fsst_vectors",
-    "enable_geoparquet_conversion",
-    "enable_http_logging",
-    "enable_http_metadata_cache",
-    "enable_logging",
-    "enable_macro_dependencies",
-    "enable_object_cache",
-    "enable_optimistic_write",
-    "enable_profiling",
-    "enable_progress_bar",
-    "enable_progress_bar_print",
-    "enable_view_dependencies",
-    "enabled_log_types",
-    "errors_as_json",
-    "experimental_metadata_reuse",
-    "explain_output",
-    "extension_directories",
-    "extension_directory",
-    "external_threads",
-    "file_search_path",
-    "force_bitpacking_mode",
-    "force_column_metadata_reuse",
-    "force_compression",
-    "force_mbedtls_unsafe",
-    "force_variant_shredding",
-    "geometry_minimum_shredding_size",
-    "home_directory",
-    "http_logging_output",
-    "http_proxy",
-    "http_proxy_password",
-    "http_proxy_username",
-    "ieee_floating_point_ops",
-    "ignore_unknown_crs",
-    "immediate_transaction_mode",
-    "index_scan_max_count",
-    "index_scan_percentage",
-    "integer_division",
-    "lambda_syntax",
-    "late_materialization_max_rows",
-    "lock_configuration",
-    "log_query_path",
-    "logging_level",
-    "logging_mode",
-    "logging_storage",
-    "max_expression_depth",
-    "max_memory",
-    "max_temp_directory_size",
-    "max_vacuum_tasks",
-    "merge_join_threshold",
-    "nested_loop_join_threshold",
-    "old_implicit_casting",
-    "order_by_non_integer_literal",
-    "ordered_aggregate_threshold",
-    "parquet_metadata_cache",
-    "partitioned_write_flush_threshold",
-    "partitioned_write_max_open_files",
-    "password",
-    "perfect_ht_threshold",
-    "pin_threads",
-    "pivot_filter_threshold",
-    "pivot_limit",
-    "prefer_range_joins",
-    "prefetch_all_parquet_files",
-    "preserve_identifier_case",
-    "preserve_insertion_order",
-    "produce_arrow_string_view",
-    "profile_output",
-    "profiling_coverage",
-    "profiling_mode",
-    "progress_bar_time",
-    "scalar_subquery_error_on_multiple_rows",
-    "scheduler_process_partial",
-    "schema",
-    "search_path",
-    "secret_directory",
-    "storage_block_prefetch",
-    "storage_compatibility_version",
-    "streaming_buffer_size",
-    "temp_directory",
-    "temp_file_encryption",
-    "threads",
-    "username",
-    "vacuum_rebuild_indexes",
-    "validate_external_file_cache",
-    "variant_minimum_shredding_size",
-    "wal_autocheckpoint_entries",
-    "warnings_as_errors",
-    "write_buffer_row_group_count",
-    "write_buffer_row_group_memory_limit",
-    "zstd_min_string_length",
-    // aliases
-    "memory_limit",
-    "null_order",
-    "profiling_output",
-    "user",
-    "wal_autocheckpoint",
-    "worker_threads",
-];
-
-/// The canonical name of an option (`null_order` is an alias of `default_null_order`).
-fn canonical_name(name: impl AsRef<[u8]>) -> Option<&'static str> {
+/// The option `name` names, resolving aliases, case-insensitively (DuckDB's
+/// `DBConfig::GetOptionByName`).
+pub(crate) fn find_option(name: impl AsRef<[u8]>) -> Option<&'static SettingDefinition> {
     let name = name.as_ref();
-    let lower = name.to_ascii_lowercase();
-    if PARQUET_OPTION_NAMES
-        .iter()
-        .any(|option| option.as_bytes() == lower)
-    {
-        return None;
-    }
-    let lower = if lower == b"null_order" {
-        b"default_null_order".to_vec()
-    } else {
-        lower
-    };
-    OPTION_NAMES
-        .iter()
-        .copied()
-        .find(|option| option.as_bytes() == lower)
-}
-
-/// The options of the parquet extension, in the order it adds them; DuckDB lists them
-/// with the other extensions' options.
-pub(crate) const PARQUET_OPTION_NAMES: [&str; 5] = [
-    "binary_as_string",
-    "disable_parquet_prefetching",
-    "prefetch_all_parquet_files",
-    "parquet_metadata_cache",
-    "enable_geoparquet_conversion",
-];
-
-/// The generated metadata includes loaded Parquet options, which are registered
-/// dynamically by the extension rather than being core configuration options.
-fn builtin_settings() -> impl Iterator<Item = &'static SettingDefinition> {
     SETTINGS
         .iter()
-        .filter(|definition| !PARQUET_OPTION_NAMES.contains(&definition.name))
+        .find(|definition| definition.name.as_bytes().eq_ignore_ascii_case(name))
+        .or_else(|| {
+            ALIASES
+                .iter()
+                .find(|(alias, _)| alias.as_bytes().eq_ignore_ascii_case(name))
+                .and_then(|(_, option)| SETTINGS.iter().find(|definition| definition.name == *option))
+        })
+}
+
+/// DuckDB's option names (`DBConfig::GetOptionNames`): the options, then the aliases.
+fn option_names() -> impl Iterator<Item = &'static str> {
+    SETTINGS
+        .iter()
+        .map(|definition| definition.name)
+        .chain(ALIASES.iter().map(|(alias, _)| *alias))
+}
+
+/// The canonical name of an option (aliases resolve to the option they name).
+fn canonical_name(name: impl AsRef<[u8]>) -> Option<&'static str> {
+    find_option(name).map(|definition| definition.name)
+}
+
+/// The options of the parquet extension, in the order `ParquetExtension::LoadInternal`
+/// adds them: name, description, type (`true` for BOOLEAN, else UBIGINT) and default.
+pub(crate) const PARQUET_OPTIONS: [(&str, &str, bool, Option<bool>); 8] = [
+    (
+        "binary_as_string",
+        "In Parquet files, interpret binary data as a string.",
+        true,
+        Some(false),
+    ),
+    (
+        "parquet_can_have_nan",
+        "In Parquet files without a nan_count, assume FLOAT/DOUBLE columns can hold NaN outside their min/max. \
+         The default for the can_have_nan option of Parquet scans.",
+        true,
+        Some(false),
+    ),
+    (
+        "disable_parquet_prefetching",
+        "Disable the prefetching mechanism in Parquet",
+        true,
+        Some(false),
+    ),
+    (
+        "prefetch_all_parquet_files",
+        "(deprecated) Parquet files are now always prefetched, this setting has no effect",
+        true,
+        Some(false),
+    ),
+    (
+        "parquet_prefetch_column_gap",
+        "Byte gap under which Parquet prefetch I/O ranges are coalesced (NULL lets the cost model adapt it)",
+        false,
+        None,
+    ),
+    (
+        "parquet_metadata_cache",
+        "Cache Parquet metadata - useful when reading the same files multiple times",
+        true,
+        Some(false),
+    ),
+    (
+        "parquet_use_page_index",
+        "Use the page index (ColumnIndex and OffsetIndex) of Parquet files to skip the pages that cannot contain \
+         rows matching the filters",
+        true,
+        Some(true),
+    ),
+    (
+        "enable_geoparquet_conversion",
+        "Attempt to decode/encode geometry data in/as GeoParquet files if the spatial extension is present.",
+        true,
+        Some(true),
+    ),
+];
+
+/// The names of [`PARQUET_OPTIONS`].
+pub(crate) fn parquet_option_names() -> impl Iterator<Item = &'static str> {
+    PARQUET_OPTIONS.iter().map(|(name, ..)| *name)
+}
+
+/// DuckDB's own options (the extensions' options are registered when they load).
+fn builtin_settings() -> impl Iterator<Item = &'static SettingDefinition> {
+    SETTINGS.iter()
 }
 
 /// DuckDB's `Catalog::UnrecognizedConfigurationError`; `enabled` reads the boolean
@@ -253,19 +145,12 @@ pub(crate) fn unrecognized_with(
             enabled("autoinstall_known_extensions"),
         ));
     }
-    let mut names: Vec<String> = OPTION_NAMES
-        .iter()
-        .filter(|name| !PARQUET_OPTION_NAMES.contains(name))
-        .map(|name| (*name).to_owned())
-        .collect();
+    let mut names: Vec<String> = option_names().map(str::to_owned).collect();
     // `GetExtensionSettings`: the extensions' options follow, in the iteration order of
     // their `case_insensitive_map_t` (ICU's are added before parquet's).
     let mut extension_settings = roastedduck_common::platform_order::UnorderedOrder::default();
-    for option in extension_options
-        .iter()
-        .map(String::as_str)
-        .chain(PARQUET_OPTION_NAMES)
-    {
+    let parquet: Vec<&str> = parquet_option_names().collect();
+    for option in extension_options.iter().map(String::as_str).chain(parquet) {
         extension_settings.insert(roastedduck_common::libcxx::ci_hash(option), option, |a, b| {
             a.eq_ignore_ascii_case(b)
         });
@@ -317,10 +202,6 @@ pub(crate) struct Settings {
     /// The collations extensions registered, with whether they are combinable (what
     /// `SET default_collation` may name besides the builtin ones).
     pub(crate) extension_collations: Vec<(roastedduck_common::ByteString, bool)>,
-    /// `PRAGMA disable_optimizer` (DuckDB's `ClientConfig::enable_optimizer`, negated).
-    pub optimizer_disabled: bool,
-    /// `PRAGMA enable_verification`: execute and compare the SELECT verifiers.
-    pub query_verification: bool,
     /// The profiling options (`enable_profiling`, `profiling_output`, `profiling_mode`,
     /// `profiling_coverage`, `custom_profiling_settings`).
     pub profiler: ProfilerConfig,
@@ -328,18 +209,7 @@ pub(crate) struct Settings {
 
 /// The canonical option `name` stands for, resolving aliases (`DBConfig::GetOptionByName`).
 fn option_by_name(name: impl AsRef<[u8]>) -> Option<&'static str> {
-    let name = name.as_ref();
-    builtin_settings()
-        .find(|definition| {
-            definition
-                .aliases
-                .iter()
-                .any(|alias| alias.as_bytes().eq_ignore_ascii_case(name))
-        })
-        .or_else(|| {
-            builtin_settings().find(|definition| definition.name.as_bytes().eq_ignore_ascii_case(name))
-        })
-        .map(|definition| definition.name)
+    canonical_name(name)
 }
 
 /// The canonical name of option `name` (resolving aliases), if it is one.
@@ -349,12 +219,19 @@ pub(crate) fn canonical_option(name: impl AsRef<[u8]>) -> Option<&'static str> {
 }
 
 /// Whether a `SET` of option `name` without a scope sets it for the whole database
-/// (DuckDB's `GetSettingScope`: the option's scope is global).
+/// (DuckDB's `PhysicalSet::GetSettingScope` for `SetScope::AUTOMATIC`): an option with
+/// a `SetLocal` callback is set for the session, one with a `SetGlobal` callback globally,
+/// and a generic option as its scope target says.
 pub(crate) fn is_global_option(name: impl AsRef<[u8]>) -> bool {
-    let name = name.as_ref();
-    option_by_name(name)
-        .and_then(|canonical| SETTINGS.iter().find(|definition| definition.name == canonical))
-        .is_some_and(|definition| definition.global)
+    find_option(name).is_some_and(|definition| {
+        if definition.set_local {
+            false
+        } else if definition.set_global {
+            true
+        } else {
+            matches!(definition.scope, ScopeTarget::GlobalOnly | ScopeTarget::GlobalDefault)
+        }
+    })
 }
 
 /// `StringUtil::StringToEnum`'s error for an unknown value of enum `enum_name`.
@@ -382,139 +259,21 @@ fn check_enum_value(value: &Value, enum_name: &str, values: &[&str]) -> Result<(
     }
 }
 
-/// The options whose values name a member of an enum (the `OnSet` callbacks of
-/// DuckDB's `autogenerated_settings.cpp`): option, enum and the enum's values.
-const ENUM_SETTINGS: [(&str, &str, &[&str]); 13] = [
-    (
-        "allow_parser_override_extension",
-        "AllowParserOverride",
-        &["DEFAULT", "FALLBACK", "STRICT"],
-    ),
-    (
-        "arrow_output_version",
-        "ArrowFormatVersion",
-        &["1.0", "1.1", "1.2", "1.3", "1.4", "1.5"],
-    ),
-    (
-        "debug_checkpoint_abort",
-        "CheckpointAbort",
-        &[
-            "NONE",
-            "BEFORE_TRUNCATE",
-            "BEFORE_HEADER",
-            "AFTER_FREE_LIST_WRITE",
-            "BEFORE_WAL_FINISH",
-            "BEFORE_MOVING_RECOVERY",
-            "BEFORE_DELETING_CHECKPOINT_WAL",
-            "BEFORE_HEADER_NON_FATAL",
-            "IN_MEMORY_CHECKPOINT",
-        ],
-    ),
-    (
-        "debug_physical_table_scan_execution_strategy",
-        "PhysicalTableScanExecutionStrategy",
-        &[
-            "DEFAULT",
-            "TASK_EXECUTOR",
-            "SYNCHRONOUS",
-            "TASK_EXECUTOR_BUT_FORCE_SYNC_CHECKS",
-        ],
-    ),
-    (
-        "debug_verify_vector",
-        "DebugVectorVerification",
-        &[
-            "NONE",
-            "DICTIONARY_EXPRESSION",
-            "DICTIONARY_OPERATOR",
-            "CONSTANT_OPERATOR",
-            "SEQUENCE_OPERATOR",
-            "NESTED_SHUFFLE",
-            "VARIANT_VECTOR",
-        ],
-    ),
-    (
-        "debug_window_mode",
-        "WindowAggregationMode",
-        &["WINDOW", "COMBINE", "SEPARATE"],
-    ),
-    (
-        "deprecated_using_key_syntax",
-        "DeprecatedUsingKeySyntax",
-        &["DEFAULT", "UNION_AS_UNION_ALL"],
-    ),
-    (
-        "explain_output",
-        "ExplainOutputType",
-        &["ALL", "OPTIMIZED_ONLY", "PHYSICAL_ONLY"],
-    ),
-    (
-        "force_bitpacking_mode",
-        "BitpackingMode",
-        &[
-            "INVALID",
-            "AUTO",
-            "CONSTANT",
-            "CONSTANT_DELTA",
-            "DELTA_FOR",
-            "FOR",
-        ],
-    ),
-    (
-        "lambda_syntax",
-        "LambdaSyntax",
-        &["DEFAULT", "ENABLE_SINGLE_ARROW", "DISABLE_SINGLE_ARROW"],
-    ),
-    ("pin_threads", "ThreadPinMode", &["OFF", "ON", "AUTO"]),
-    (
-        "storage_block_prefetch",
-        "StorageBlockPrefetch",
-        &["REMOTE_ONLY", "NEVER", "ALWAYS_PREFETCH", "DEBUG_FORCE_ALWAYS"],
-    ),
-    (
-        "validate_external_file_cache",
-        "CacheValidationMode",
-        &["VALIDATE_ALL", "VALIDATE_REMOTE", "NO_VALIDATION"],
-    ),
-];
-
-/// `internal_optimizer_types` (DuckDB's `OptimizerTypeFromString`).
-const OPTIMIZER_NAMES: [&str; 34] = [
-    "expression_rewriter",
-    "filter_pullup",
-    "filter_pushdown",
-    "empty_result_pullup",
-    "cte_filter_pusher",
-    "regex_range",
-    "in_clause",
-    "join_order",
-    "deliminator",
-    "unnest_rewriter",
-    "unused_columns",
-    "statistics_propagation",
-    "common_subexpressions",
-    "common_aggregate",
-    "column_lifetime",
-    "limit_pushdown",
-    "row_group_pruner",
-    "top_n",
-    "top_n_window_elimination",
-    "build_side_probe_side",
-    "compressed_materialization",
-    "duplicate_groups",
-    "reorder_filter",
-    "sampling_pushdown",
-    "join_filter_pushdown",
-    "extension",
-    "materialized_cte",
-    "sum_rewriter",
-    "late_materialization",
-    "cte_inlining",
-    "common_subplan",
-    "join_elimination",
-    "window_self_join",
-    "",
-];
+/// The generic options whose `OnSet` callback (generated in DuckDB's
+/// `autogenerated_settings.cpp`) only checks that the value names a member of the option's
+/// enum; the other enum options check their value in their own callbacks.
+fn checks_enum_value(definition: &SettingDefinition) -> bool {
+    definition.enum_type.is_some()
+        && !matches!(
+            definition.name,
+            "access_mode"
+                | "debug_order_verification"
+                | "default_null_order"
+                | "default_order"
+                | "force_compression"
+                | "preserve_identifier_case"
+        )
+}
 
 /// The comma-separated entries of a list option, lowercased and trimmed (empty ones
 /// skipped), as DuckDB's `StringUtil::Split` / `Lower` / `Trim` loops read them.
@@ -555,14 +314,129 @@ fn identifier_case_value(value: &Value) -> Result<Value> {
     )))
 }
 
+/// `ValidateExternalFileCacheBlockSize`.
+fn check_external_file_cache_block_size(option: &str, value: &Value) -> Result<()> {
+    if value.is_null() {
+        return Err(Error::invalid_input(format!("{option} setting cannot be NULL")));
+    }
+    let bytes = value
+        .default_cast_as(&LogicalType::UBIGINT)?
+        .as_u64()
+        .unwrap_or_default();
+    if bytes == 0 {
+        return Err(Error::invalid_input(format!(
+            "Invalid option for {option}: value must be positive"
+        )));
+    }
+    if !bytes.is_power_of_two() {
+        return Err(Error::invalid_input(format!(
+            "Invalid option for {option}: block size must be a power of two, got {bytes}"
+        )));
+    }
+    Ok(())
+}
+
+/// The checks of the options' `OnSet` / `SetGlobal` / `SetLocal` callbacks on a value
+/// already cast to the option's input type (DuckDB's `custom_settings.cpp` and
+/// `autogenerated_settings.cpp`).
 pub(crate) fn check_value(option: &str, value: &Value) -> Result<()> {
-    if let Some((_, enum_name, values)) = ENUM_SETTINGS.iter().find(|(name, _, _)| *name == option) {
+    if let Some(definition) = find_option(option)
+        && checks_enum_value(definition)
+        && let Some((enum_name, values)) = definition.enum_type
+    {
         if value.is_null() {
-            return Err(Error::invalid_input(format!("{option} setting cannot be NULL")));
+            return Err(Error::invalid_input(format!(
+                "{} setting cannot be NULL",
+                definition.name
+            )));
         }
         return check_enum_value(value, enum_name, values);
     }
+    let null_check = |message: &str| -> Result<()> {
+        if value.is_null() {
+            Err(Error::invalid_input(message.to_owned()))
+        } else {
+            Ok(())
+        }
+    };
     match option {
+        "allocator_background_threads"
+        | "allow_community_extensions"
+        | "allow_extension_repositories"
+        | "initial_column_segment_size"
+        | "tracked_metrics" => null_check(&format!("{option} setting cannot be NULL"))?,
+        "read_ahead_depth" => {
+            null_check("read_ahead_depth setting cannot be NULL")?;
+            let depth = value
+                .default_cast_as(&LogicalType::BIGINT)?
+                .as_i128()
+                .unwrap_or_default();
+            if depth < -1 {
+                return Err(Error::invalid_input(
+                    "read_ahead_depth must be -1 (automatic), 0 (disabled) or a positive number",
+                ));
+            }
+        }
+        "async_threads" => {
+            null_check("async_threads must be a positive integer")?;
+            let threads = value
+                .default_cast_as(&LogicalType::BIGINT)?
+                .as_i128()
+                .unwrap_or_default();
+            if threads < 0 {
+                return Err(Error::new(ErrorKind::Syntax, "Cannot have negative async_threads!"));
+            }
+        }
+        "http_client_pool_capacity" => {
+            null_check("http_client_pool_capacity must be a positive integer")?;
+            let capacity = value
+                .default_cast_as(&LogicalType::BIGINT)?
+                .as_i128()
+                .unwrap_or_default();
+            if capacity <= 0 {
+                return Err(Error::invalid_input(
+                    "http_client_pool_capacity must be a positive integer, RESET it to return to the automatic value",
+                ));
+            }
+        }
+        "standard_vector_size" => {
+            return Err(Error::invalid_input(
+                "standard_vector_size is a read-only setting determined at compile time",
+            ));
+        }
+        "index_scan_percentage" => {
+            null_check("index_scan_percentage setting cannot be NULL")?;
+            let percentage = value
+                .default_cast_as(&LogicalType::DOUBLE)?
+                .as_f64()
+                .unwrap_or_default();
+            if !(0.0..=1.0).contains(&percentage) {
+                return Err(Error::invalid_input("the index scan percentage must be within [0, 1]"));
+            }
+        }
+        "ordered_aggregate_threshold" => {
+            null_check("ordered_aggregate_threshold must be a positive integer")?;
+            let threshold = value
+                .default_cast_as(&LogicalType::UBIGINT)?
+                .as_u64()
+                .unwrap_or_default();
+            if threshold == 0 {
+                return Err(Error::parser(
+                    "Invalid option for PRAGMA ordered_aggregate_threshold, value must be positive",
+                ));
+            }
+        }
+        "external_file_cache_local_max_block_size"
+        | "external_file_cache_remote_max_block_size"
+        | "external_file_cache_remote_min_block_size" => {
+            check_external_file_cache_block_size(option, value)?;
+        }
+        "allocator_flush_threshold" => {
+            roastedduck_buffer::parse_memory_limit(&value.to_varchar()?)?;
+        }
+        "operator_memory_limit" if !value.is_null() => {
+            roastedduck_buffer::parse_memory_limit(&value.to_varchar()?)?;
+        }
         "external_threads" => {
             // PhysicalSet casts to the option's UBIGINT input type before
             // invoking ExternalThreadsSetting::OnSet or storing the value.
@@ -579,22 +453,8 @@ pub(crate) fn check_value(option: &str, value: &Value) -> Result<()> {
             }
         }
         "disabled_optimizers" => {
-            let names: Vec<String> = OPTIMIZER_NAMES
-                .iter()
-                .filter(|name| !name.is_empty())
-                .map(|&name| name.to_owned())
-                .collect();
             for entry in list_entries(value)? {
-                if !names.contains(&entry) {
-                    return Err(Error::parser(format!(
-                        "Optimizer type \"{entry}\" not recognized\n{}",
-                        roastedduck_common::string_util::candidates_error_message(
-                            &names,
-                            &entry,
-                            "Candidate optimizers"
-                        )
-                    )));
-                }
+                OptimizerType::from_name(&entry)?;
             }
         }
         "block_allocator_memory" => {
@@ -664,59 +524,26 @@ impl Settings {
         )))
     }
 
-    /// `PhysicalSet::GetSettingScope`: options that only exist globally cannot be set (or
-    /// reset) for a session.
+    /// `PhysicalSet::GetSettingScope` with an explicit scope: a generic option whose scope
+    /// target is global-only cannot be set for a session, a local-only one not globally.
     pub(crate) fn check_session_scope(
         name: impl AsRef<[u8]>,
         scope: roastedduck_ast::SetScope,
     ) -> Result<()> {
-        /// The options whose `Scope` is `SettingScopeTarget::GLOBAL_ONLY`.
-        const GLOBAL_ONLY: &[&str] = &[
-            "allow_community_extensions",
-            "allow_extensions_metadata_mismatch",
-            "allow_unredacted_secrets",
-            "allow_unsigned_extensions",
-            "autoinstall_extension_repository",
-            "autoinstall_known_extensions",
-            "autoload_known_extensions",
-            "current_transaction_invalidation_policy",
-            "custom_extension_repository",
-            "debug_eviction_queue_sleep_micro_seconds",
-            "default_block_size",
-            "disable_database_invalidation",
-            "duckdb_api",
-            "enable_external_access",
-            "enable_external_file_cache",
-            "enable_fsst_vectors",
-            "experimental_metadata_reuse",
-            "extension_directory",
-            "external_threads",
-            "force_bitpacking_mode",
-            "force_column_metadata_reuse",
-            "force_compression",
-            "geometry_minimum_shredding_size",
-            "http_proxy_password",
-            "http_proxy_username",
-            "lock_configuration",
-            "max_vacuum_tasks",
-            "pin_threads",
-            "scheduler_process_partial",
-            "storage_block_prefetch",
-            "temp_file_encryption",
-            "variant_minimum_shredding_size",
-            "warnings_as_errors",
-            "zstd_min_string_length",
-        ];
-        let name = name.as_ref();
-        if scope == roastedduck_ast::SetScope::Session
-            && let Some(option) = canonical_name(name)
-            && GLOBAL_ONLY.contains(&option)
-        {
-            return Err(Error::invalid_input(format!(
-                "Setting \"{option}\" cannot be set as a session variable - it can only be set globally"
-            )));
+        let Some(definition) = find_option(name) else {
+            return Ok(());
+        };
+        match (scope, definition.scope) {
+            (SetScope::Session, ScopeTarget::GlobalOnly) => Err(Error::invalid_input(format!(
+                "Setting \"{}\" cannot be set as a session variable - it can only be set globally",
+                definition.name
+            ))),
+            (SetScope::Global, ScopeTarget::LocalOnly) => Err(Error::invalid_input(format!(
+                "Setting \"{}\" cannot be set as a global variable - it can only be set per session",
+                definition.name
+            ))),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// The `OnSet` / `SetGlobal` checks of options that cannot change while the database
@@ -778,76 +605,34 @@ impl Settings {
         }
     }
 
-    /// `PhysicalSet` / `PhysicalReset` for options with only a session (`set_local`) or
-    /// only a global (`set_global`) callback: the other explicit scope is an error.
+    /// `PhysicalSet` / `PhysicalReset` for options with their own callbacks: an option
+    /// without a `SetGlobal` cannot be set globally, one without a `SetLocal` not for a
+    /// session. Generic options are stored in either scope.
     pub(crate) fn check_scope(name: impl AsRef<[u8]>, scope: SetScope, reset: bool) -> Result<()> {
-        /// The options DuckDB can only set per session.
-        const LOCAL_ONLY: [&str; 15] = [
-            "custom_profiling_settings",
-            "debug_force_external",
-            "enable_caching_operators",
-            "enable_http_logging",
-            "enable_profiling",
-            "enable_progress_bar",
-            "enable_progress_bar_print",
-            "http_logging_output",
-            "profile_output",
-            "profiling_coverage",
-            "profiling_mode",
-            "progress_bar_time",
-            "schema",
-            "search_path",
-            "streaming_buffer_size",
-        ];
-        /// The options DuckDB can only set globally.
-        const GLOBAL_ONLY: [&str; 32] = [
-            "__delta_only_variant_encoding_enabled",
-            "access_mode",
-            "allocator_bulk_deallocation_flush_threshold",
-            "allocator_flush_threshold",
-            "allow_persistent_secrets",
-            "allowed_configs",
-            "allowed_directories",
-            "allowed_paths",
-            "block_allocator_memory",
-            "checkpoint_threshold",
-            "custom_user_agent",
-            "default_secret_storage",
-            "disabled_compression_methods",
-            "disabled_filesystems",
-            "disabled_log_types",
-            "disabled_optimizers",
-            "enable_logging",
-            "enabled_log_types",
-            "extension_directories",
-            "force_mbedtls_unsafe",
-            "force_variant_shredding",
-            "http_proxy",
-            "logging_level",
-            "logging_mode",
-            "logging_storage",
-            "max_memory",
-            "max_temp_directory_size",
-            "secret_directory",
-            "storage_compatibility_version",
-            "temp_directory",
-            "threads",
-            "write_buffer_row_group_memory_limit",
-        ];
         let name = name.as_ref();
-        let Some(option) = option_by_name(name) else {
+        let Some(definition) = find_option(name) else {
             return Ok(());
         };
-        let verb = if reset { "reset" } else { "set" };
-        match scope {
-            SetScope::Global if LOCAL_ONLY.contains(&option) => Err(Error::catalog(
-                roastedduck_common::byte_format!("option \"{name}\" cannot be {verb} globally"),
-            )),
-            SetScope::Session | SetScope::Local if GLOBAL_ONLY.contains(&option) => Err(Error::catalog(
-                roastedduck_common::byte_format!("option \"{name}\" cannot be {verb} locally"),
-            )),
-            _ => Ok(()),
+        if definition.generic_default.is_some() {
+            return Ok(());
         }
+        let verb = if reset { "reset" } else { "set" };
+        let global = match scope {
+            SetScope::Global => true,
+            SetScope::Session | SetScope::Local => false,
+            _ => is_global_option(name),
+        };
+        if global && !definition.set_global {
+            return Err(Error::catalog(roastedduck_common::byte_format!(
+                "option \"{name}\" cannot be {verb} globally"
+            )));
+        }
+        if !global && !definition.set_local {
+            return Err(Error::catalog(roastedduck_common::byte_format!(
+                "option \"{name}\" cannot be {verb} locally"
+            )));
+        }
+        Ok(())
     }
 
     /// The `ResetGlobal` / `ResetLocal` checks of options that cannot be reset.
@@ -956,6 +741,47 @@ impl Settings {
         }
     }
 
+    /// `debug_verify_statement`: how statements are verified before they run.
+    pub(crate) fn statement_verification(&self) -> crate::database::verification::StatementVerification {
+        self.assigned
+            .iter()
+            .find(|(name, _)| *name == "debug_verify_statement")
+            .and_then(|(_, value)| value.to_varchar().ok())
+            .and_then(|text| crate::database::verification::StatementVerification::from_name(&text))
+            .unwrap_or(crate::database::verification::StatementVerification::None)
+    }
+
+    /// The value of boolean generic option `option` (its default if not set).
+    pub(crate) fn flag(&self, option: &str) -> bool {
+        self.assigned
+            .iter()
+            .find(|(name, _)| *name == option)
+            .map(|(_, value)| value)
+            .and_then(|value| value.default_cast_as(&LogicalType::BOOLEAN).ok())
+            .and_then(|value| value.as_bool())
+            .unwrap_or_else(|| {
+                find_option(option)
+                    .and_then(|definition| definition.generic_default)
+                    .is_some_and(|default| default == "true")
+            })
+    }
+
+    /// The value of integer option `option` (its default if not set).
+    pub(crate) fn integer(&self, option: &str) -> i64 {
+        self.assigned
+            .iter()
+            .find(|(name, _)| *name == option)
+            .map(|(_, value)| value)
+            .and_then(|value| value.default_cast_as(&LogicalType::BIGINT).ok())
+            .and_then(|value| value.as_i64())
+            .unwrap_or_else(|| {
+                find_option(option)
+                    .and_then(|definition| definition.generic_default)
+                    .and_then(|default| default.parse().ok())
+                    .unwrap_or_default()
+            })
+    }
+
     /// `errors_as_json`: errors of statements are reported as JSON objects.
     pub(crate) fn errors_as_json(&self) -> bool {
         self.enabled("errors_as_json")
@@ -991,15 +817,16 @@ impl Settings {
         self.enabled("enable_progress_bar")
     }
 
-    /// `streaming_buffer_size`: how many bytes a streaming result buffers before its query
-    /// waits for the caller to fetch (`ClientConfig::streaming_buffer_size`, 1 MB).
+    /// `max_streaming_buffer_size`: how many bytes a streaming result buffers before its
+    /// query waits for the caller to fetch (`ClientConfig::max_streaming_buffer_size`,
+    /// 10 MiB).
     pub(crate) fn streaming_buffer_size(&self) -> u64 {
         self.assigned
             .iter()
-            .find(|(name, _)| *name == "streaming_buffer_size")
+            .find(|(name, _)| *name == "max_streaming_buffer_size")
             .and_then(|(_, value)| value.to_varchar().ok())
             .and_then(|text| roastedduck_buffer::parse_memory_limit(&text).ok())
-            .unwrap_or(1_000_000)
+            .unwrap_or(10 * 1024 * 1024)
     }
 
     /// Whether boolean option `option` was set to true.
@@ -1018,17 +845,19 @@ impl Settings {
         canonical_option(name).ok_or_else(|| unrecognized(name, |option| self.enabled(option)))
     }
 
-    /// `SET name = value`.
+    /// `SET name = value`: the value is cast to the option's input type
+    /// (`PhysicalSet::SetVariable`), checked and stored.
     pub fn set(&mut self, name: impl AsRef<[u8]>, value: &Value) -> Result<()> {
         let name = name.as_ref();
         let option = canonical_name(name).ok_or_else(|| unrecognized(name, |option| self.enabled(option)))?;
         check_user_adjustable(option)?;
+        let cast = cast_input(option, value)?;
         let normalized;
         let value = if option == "preserve_identifier_case" {
-            normalized = identifier_case_value(value)?;
+            normalized = identifier_case_value(&cast)?;
             &normalized
         } else {
-            value
+            &cast
         };
         self.apply(option, value)?;
         match self.assigned.iter_mut().find(|(name, _)| *name == option) {
@@ -1050,13 +879,11 @@ impl Settings {
         }
         match canonical {
             "enable_profiling" => return self.profiler.set_enable_profiling(value),
-            "profile_output" => return self.profiler.set_save_location(value),
+            "profiling_output" => return self.profiler.set_save_location(value),
             "profiling_mode" => return self.profiler.set_mode(value),
             "profiling_coverage" => return self.profiler.set_coverage(value),
-            "custom_profiling_settings" => {
-                let disabled = self.optimizer_config().disabled;
-                return self.profiler.set_custom_settings(value, &disabled);
-            }
+            "profiling_renderer_settings" => return self.profiler.set_renderer_settings(value),
+            "tracked_metrics" => return self.profiler.set_tracked_metrics(value),
             _ => {}
         }
         match option {
@@ -1198,7 +1025,7 @@ impl Settings {
                 .unwrap_or(false)
         };
         OptimizerConfig {
-            enabled: !self.optimizer_disabled,
+            enabled: self.flag("enable_optimizer"),
             disabled: self
                 .other
                 .get("disabled_optimizers")
@@ -1298,10 +1125,11 @@ impl Settings {
         let defaults = PlannerConfig::default();
         match option_by_name(option).unwrap_or(option) {
             "enable_profiling" => self.profiler.reset_enable_profiling(),
-            "profile_output" => self.profiler.reset_save_location(),
+            "profiling_output" => self.profiler.reset_save_location(),
             "profiling_mode" => self.profiler.reset_mode(),
             "profiling_coverage" => self.profiler.reset_coverage(),
-            "custom_profiling_settings" => self.profiler.reset_custom_settings(),
+            "profiling_renderer_settings" => self.profiler.reset_renderer_settings(),
+            "tracked_metrics" => self.profiler.reset_tracked_metrics(),
             _ => {}
         }
         match option {
@@ -1356,6 +1184,8 @@ pub(crate) struct SettingsSnapshot {
     pub settings: Settings,
     /// The log manager's configuration, which the logging options read.
     pub logging: crate::logging::LogConfig,
+    /// The options the session set for itself (`duckdb_settings()` shows them `LOCAL`).
+    pub session_options: Vec<&'static str>,
     /// `search_path`, rendered like `CatalogSearchPath::SetPathsToString`.
     pub search_path: roastedduck_common::ByteString,
     /// The schema unqualified names resolve in (`schema`).
@@ -1366,12 +1196,14 @@ pub(crate) struct SettingsSnapshot {
     /// The memory set aside for blocks (`block_allocator_memory`).
     pub block_allocator_memory: u64,
     pub threads: u64,
+    /// The threads for asynchronous I/O (`DBConfig::GetSystemMaxAsyncThreads`).
+    pub async_threads: u64,
     /// The options extensions added, with their current value and whether the session
     /// set it (`LOCAL` scope) rather than reading the global value.
     pub extensions: Vec<(roastedduck_function::ExtensionOption, Value, bool)>,
 }
 
-/// The SQL type an option's value has (its `input_type`).
+/// The SQL type an option's value has (`DBConfig::ParseLogicalType` of its `input_type`).
 fn input_type(definition: &SettingDefinition) -> LogicalType {
     match definition.input_type {
         "BOOLEAN" => LogicalType::BOOLEAN,
@@ -1381,8 +1213,31 @@ fn input_type(definition: &SettingDefinition) -> LogicalType {
         "DOUBLE" => LogicalType::DOUBLE,
         "FLOAT" => LogicalType::FLOAT,
         "VARCHAR[]" => LogicalType::list(LogicalType::VARCHAR),
+        "MAP(VARCHAR, VARCHAR)" => LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR),
         _ => LogicalType::VARCHAR,
     }
+}
+
+/// `Value::CastAs` of a new value of option `option` to its input type
+/// (`PhysicalSet::SetVariable`, before any callback sees it).
+pub(crate) fn cast_input(option: &str, value: &Value) -> Result<Value> {
+    match find_option(option) {
+        Some(definition) => value.default_cast_as(&input_type(definition)),
+        None => Ok(value.clone()),
+    }
+}
+
+/// The deprecation warning a `SET` of a deprecated generic option logs
+/// (`SettingCallbackInfo::WarnDeprecated`; options with their own callbacks warn in them).
+pub(crate) fn deprecation_warning(option: &str) -> Option<String> {
+    find_option(option)
+        .filter(|definition| definition.deprecated && definition.generic_default.is_some())
+        .map(|definition| {
+            format!(
+                "The '{}' setting is deprecated and will be removed in a future release.",
+                definition.name
+            )
+        })
 }
 
 /// The size `block_allocator_memory` sets: a byte size, or a percentage of the memory
@@ -1437,15 +1292,7 @@ impl SettingsSnapshot {
     /// The current value of `definition` (`ConfigurationOption::get_setting`).
     fn value(&self, definition: &SettingDefinition) -> Result<Value> {
         let ty = input_type(definition);
-        let mut names = vec![definition.name];
-        names.extend(definition.aliases.iter().copied());
-        // Options that are aliases of another share its value.
-        if let Some(primary) = SETTINGS
-            .iter()
-            .find(|other| other.aliases.contains(&definition.name))
-        {
-            names.push(primary.name);
-        }
+        let names = [definition.name];
         let assigned = self.assigned(&names);
         if let Some(value) = crate::logging::setting_value(&self.logging, definition.name) {
             return Ok(value);
@@ -1460,11 +1307,45 @@ impl SettingsSnapshot {
                 crate::config::AccessMode::ReadWrite => "read_write",
             }),
             "enable_profiling" => profiler.enable_profiling_value(),
-            "profile_output" | "profiling_output" => Value::varchar(&profiler.save_location),
+            "profiling_output" => Value::varchar(&profiler.save_location),
             "profiling_mode" => profiler.mode_value(),
             "profiling_coverage" => profiler.coverage_value(),
-            "custom_profiling_settings" => profiler.custom_settings_value(),
-            "default_null_order" | "null_order" => {
+            "profiling_renderer_settings" => profiler.renderer_settings_value(),
+            "tracked_metrics" => profiler.tracked_metrics_value(),
+            "standard_vector_size" => Value::ubigint(roastedduck_common::STANDARD_VECTOR_SIZE as u64),
+            "secret_directory" => match (assigned, self.extension_registry.upgrade()) {
+                (Some(value), _) => value.default_cast_as(&ty)?,
+                (None, Some(instance)) => Value::varchar(instance.secrets.secret_directory()),
+                (None, None) => Value::null(ty),
+            },
+            "async_threads" => match assigned {
+                Some(value) => value.default_cast_as(&ty)?,
+                None => Value::bigint(i64::try_from(self.async_threads).unwrap_or(i64::MAX)),
+            },
+            "http_client_pool_capacity" => match assigned {
+                Some(value) => value.default_cast_as(&ty)?,
+                None => Value::bigint(i64::try_from(self.async_threads).unwrap_or(i64::MAX)),
+            },
+            "active_grammar_extensions" => match assigned {
+                Some(value) => value.default_cast_as(&ty)?,
+                None => Value::list(LogicalType::VARCHAR, Vec::new()),
+            },
+            // `MaxStreamingBufferSizeSetting::GetSetting`: the size, human readable.
+            "max_streaming_buffer_size" => Value::varchar(roastedduck_buffer::format_bytes(
+                self.settings.streaming_buffer_size(),
+            )),
+            "operator_memory_limit" => match assigned {
+                Some(value) if !value.is_null() => normalized_bytes(value)?,
+                _ => Value::null(LogicalType::VARCHAR),
+            },
+            // `DBConfig::GetWriteBufferMemoryLimit`: a fifth of the memory limit per thread.
+            "write_buffer_row_group_memory_limit" => match assigned {
+                Some(value) => normalized_bytes(value)?,
+                None => Value::varchar(roastedduck_buffer::format_bytes(
+                    self.memory_limit / 5 / (self.threads + 1),
+                )),
+            },
+            "default_null_order" => {
                 Value::varchar(match self.settings.planner.default_null_order {
                     DefaultNullOrder::NullsFirst => "NULLS_FIRST",
                     DefaultNullOrder::NullsLast => "NULLS_LAST",
@@ -1483,11 +1364,11 @@ impl SettingsSnapshot {
             }
             "search_path" => Value::try_varchar(&self.search_path)?,
             "schema" => Value::try_varchar(&self.schema)?,
-            "threads" | "worker_threads" => match assigned {
+            "threads" => match assigned {
                 Some(value) => value.default_cast_as(&ty)?,
                 None => Value::bigint(i64::try_from(self.threads).unwrap_or(i64::MAX)),
             },
-            "memory_limit" | "max_memory" => match assigned {
+            "max_memory" => match assigned {
                 Some(value) => normalized_bytes(value)?,
                 None => Value::varchar(roastedduck_buffer::format_bytes(self.memory_limit)),
             },
@@ -1514,7 +1395,7 @@ impl SettingsSnapshot {
 
 impl roastedduck_function::SettingsSource for SettingsSnapshot {
     fn current_setting(&self, name: &str) -> Result<Value> {
-        let definition = builtin_settings().find(|definition| definition.name.eq_ignore_ascii_case(name));
+        let definition = find_option(name);
         let extensions = if definition.is_none() {
             self.extension_values()
         } else {
@@ -1546,9 +1427,7 @@ impl roastedduck_function::SettingsSource for SettingsSnapshot {
     /// the scope `duckdb_settings()` shows.
     fn current_setting_scope(&self, name: &str) -> Option<(Value, roastedduck_function::SettingScope)> {
         use roastedduck_function::SettingScope;
-        if let Some(definition) =
-            builtin_settings().find(|definition| definition.name.eq_ignore_ascii_case(name))
-        {
+        if let Some(definition) = find_option(name) {
             let scope = if definition.global {
                 SettingScope::Global
             } else {
@@ -1569,44 +1448,49 @@ impl roastedduck_function::SettingsSource for SettingsSnapshot {
             })
     }
 
+    /// `DuckDBSettingsInit`: every option, each alias as a row of its own (with the
+    /// option's value and description and no aliases), then the extensions' options.
     fn settings(&self) -> Vec<roastedduck_function::SettingInfo> {
-        builtin_settings()
-            .map(|definition| roastedduck_function::SettingInfo {
+        let mut rows = Vec::new();
+        for definition in builtin_settings() {
+            let value = self.value(definition).unwrap_or_else(|_| Value::varchar(""));
+            let global = definition.global && !self.session_options.contains(&definition.name);
+            let info = roastedduck_function::SettingInfo {
                 name: definition.name.to_owned(),
-                value: self
-                    .value(definition)
-                    .and_then(|value| {
-                        if value.is_null() {
-                            Ok(None)
-                        } else {
-                            value.to_varchar().map(Some)
-                        }
-                    })
-                    .unwrap_or_else(|_| Some(String::new())),
+                value,
                 description: definition.description.to_owned(),
                 input_type: definition.input_type.to_owned(),
-                global: definition.global,
+                global,
                 aliases: definition
                     .aliases
                     .iter()
                     .map(|alias| (*alias).to_owned())
                     .collect(),
-            })
-            .chain(self.extension_values().into_iter().map(|(option, value, local)| {
-                roastedduck_function::SettingInfo {
-                    name: option.name,
-                    value: if value.is_null() {
-                        None
-                    } else {
-                        Some(value.to_varchar().unwrap_or_default())
-                    },
-                    description: option.description,
-                    input_type: option.input_type.to_string(),
-                    global: !local,
+                debug: definition.debug,
+                deprecated: definition.deprecated,
+            };
+            for alias in definition.aliases {
+                rows.push(roastedduck_function::SettingInfo {
+                    name: (*alias).to_owned(),
                     aliases: Vec::new(),
-                }
-            }))
-            .collect()
+                    ..info.clone()
+                });
+            }
+            rows.push(info);
+        }
+        rows.extend(self.extension_values().into_iter().map(|(option, value, local)| {
+            roastedduck_function::SettingInfo {
+                name: option.name,
+                value,
+                description: option.description,
+                input_type: option.input_type.to_string(),
+                global: !local,
+                aliases: Vec::new(),
+                debug: false,
+                deprecated: false,
+            }
+        }));
+        rows
     }
 }
 

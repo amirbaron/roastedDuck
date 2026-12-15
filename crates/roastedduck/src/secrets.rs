@@ -1229,6 +1229,11 @@ impl SecretManager {
         Ok(result.pop())
     }
 
+    /// The directory persistent secrets are stored in (`SecretDirectorySetting::GetSetting`).
+    pub fn secret_directory(&self) -> String {
+        self.lock().config.secret_path.clone()
+    }
+
     /// `SET secret_directory` / `allow_persistent_secrets` / `default_secret_storage`
     /// (and their `RESET`, with `value` `None`).
     pub fn set_option(&self, name: &str, value: Option<&Value>) -> Result<()> {

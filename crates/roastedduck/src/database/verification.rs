@@ -1,183 +1,269 @@
-//! The regular SELECT verifiers from DuckDB 1.5.6's `client_verify.cpp`.
-use std::collections::HashMap;
+//! DuckDB 2.0.1's statement verification (`ClientContext::StatementVerification` of
+//! `client_verify.cpp`), selected by the `debug_verify_statement` setting: the statement
+//! is replaced by its copy, its re-parsed text, its serialized and deserialized form, a
+//! prepared statement with its constants as parameters, or is explained first.
 use std::sync::atomic::Ordering;
 
 use roastedduck_ast::{
     OrderByNode, ParsedExpression, ParsedExpressionKind, QueryNode, QueryNodeKind, ResultModifier, SqlStatementKind,
     TableRef, TableRefKind,
 };
-use roastedduck_common::{ByteString, byte_format, byte_write};
-use roastedduck_function::cast::values_are_equal;
+use roastedduck_common::ByteString;
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
 use roastedduck_serde::{SerializationOptions, StorageCompatibility};
-use roastedduck_types::Vector;
 
-use super::active_query::RunMode;
-use super::{CastFunctionSet, Connection, Error, ErrorKind, MaterializedResult, Result, SqlStatement, Value};
+use super::{Connection, Error, ErrorKind, Result, SqlStatement};
 
-const PREPARED_NAME: &str = "__duckdb_verification_prepared_statement";
+/// `DebugStatementVerification`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatementVerification {
+    None,
+    CopyStatement,
+    ReparseStatement,
+    SerializeStatement,
+    PreparedStatement,
+    ExplainStatement,
+    ExplainSql,
+    ExplainSqlStrict,
+}
 
-#[derive(Clone, Copy)]
-struct SavedSettings {
-    optimizer_disabled: bool,
-    profiler_enabled: bool,
-    force_external: bool,
+impl StatementVerification {
+    /// `EnumUtil::FromString<DebugStatementVerification>` (case-insensitive).
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_uppercase().as_str() {
+            "NONE" => Self::None,
+            "COPY_STATEMENT" => Self::CopyStatement,
+            "REPARSE_STATEMENT" => Self::ReparseStatement,
+            "SERIALIZE_STATEMENT" => Self::SerializeStatement,
+            "PREPARED_STATEMENT" => Self::PreparedStatement,
+            "EXPLAIN_STATEMENT" => Self::ExplainStatement,
+            "EXPLAIN_SQL" => Self::ExplainSql,
+            "EXPLAIN_SQL_STRICT" => Self::ExplainSqlStrict,
+            _ => return None,
+        })
+    }
+}
+
+const PREPARED_NAME: &str = "__duckdb_verification_prepared_statement_";
+
+/// The SQL text of a statement (`SQLStatement::ToString`), for the kinds roastedDuck can
+/// render.
+fn statement_to_sql(statement: &SqlStatement) -> Option<ByteString> {
+    match &statement.kind {
+        SqlStatementKind::Select(select) => Some(select.to_sql_bytes()),
+        SqlStatementKind::Insert(insert) => Some(insert.to_sql_bytes()),
+        _ => None,
+    }
 }
 
 impl Connection {
-    pub(super) fn verify_statement(&mut self, statement: &SqlStatement) -> Result<()> {
-        if !self.settings.query_verification || self.verification_running {
+    /// `ClientContext::StatementVerification`: replaces `statement` as the
+    /// `debug_verify_statement` setting says. `allow_nested_statements` is false while a
+    /// statement expands into several, whose later parts bind only after the earlier ones
+    /// ran.
+    pub(super) fn verify_statement(
+        &mut self,
+        statement: &mut SqlStatement,
+        allow_nested_statements: bool,
+    ) -> Result<()> {
+        if self.verification_running {
             return Ok(());
         }
-        if !matches!(statement.kind, SqlStatementKind::Select(_)) {
+        let verification = self.settings.statement_verification();
+        if verification == StatementVerification::None {
             return Ok(());
         }
-        // Serializing and running the statement again recurse along it.
-        self.on_statement_stack(statement.depth, RunMode::MATERIALIZE, |connection, _| {
-            connection.verify_select_statement(statement)
-        })
-    }
-
-    fn verify_select_statement(&mut self, statement: &SqlStatement) -> Result<()> {
-        let SqlStatementKind::Select(select) = &statement.kind else {
-            return Ok(());
-        };
-        let serialized = BinarySerializer::serialize(
-            select,
-            SerializationOptions {
-                compatibility: StorageCompatibility::latest(),
-                ..SerializationOptions::default()
-            },
-        )?;
-        let select: roastedduck_ast::SelectStatement = BinaryDeserializer::deserialize(&serialized)?;
-        let mut deserialized = SqlStatement::new(SqlStatementKind::Select(select.clone()));
-        deserialized.named_param_map = select.named_param_map;
-        let saved = SavedSettings {
-            optimizer_disabled: self.settings.optimizer_disabled,
-            profiler_enabled: self.settings.profiler.enable_profiler,
-            force_external: self.settings.force_external(),
-        };
         self.verification_running = true;
-        self.settings.profiler.enable_profiler = false;
-        let outcome = self.verify_select(statement, deserialized, saved);
+        // Serializing, re-parsing and running nested statements recurse along it.
+        let outcome = self.on_statement_stack(
+            statement.depth,
+            super::active_query::RunMode::MATERIALIZE,
+            |connection, _| connection.verify_statement_as(verification, statement, allow_nested_statements),
+        );
         self.verification_running = false;
+        self.client.interrupt_flag().store(false, Ordering::Release);
         outcome
     }
 
-    fn verifier_run(
+    fn verify_statement_as(
         &mut self,
-        statement: SqlStatement,
-        unoptimized: bool,
-        no_cache: bool,
-    ) -> Result<MaterializedResult> {
-        self.settings.optimizer_disabled = unoptimized;
-        self.settings
-            .set("enable_caching_operators", &Value::boolean(!no_cache))?;
-        self.settings
-            .set("debug_force_external", &Value::boolean(false))?;
-        self.client.interrupt_flag().store(false, Ordering::Release);
-        let query = statement.query.clone();
-        let result = self.execute_statement(query, statement);
-        self.client.interrupt_flag().store(false, Ordering::Release);
-        result
+        verification: StatementVerification,
+        statement: &mut SqlStatement,
+        allow_nested_statements: bool,
+    ) -> Result<()> {
+        match verification {
+            StatementVerification::None => Ok(()),
+            StatementVerification::CopyStatement => {
+                // `SQLStatement::Copy`: a deep copy of the parse tree.
+                let copy = statement.clone();
+                replace_statement(statement, copy);
+                Ok(())
+            }
+            StatementVerification::ReparseStatement => self.reparse_statement(statement),
+            StatementVerification::SerializeStatement => serialize_statement(statement),
+            StatementVerification::PreparedStatement => {
+                if !allow_nested_statements || !matches!(statement.kind, SqlStatementKind::Select(_)) {
+                    return Ok(());
+                }
+                if !statement.named_param_map.is_empty() {
+                    return Ok(());
+                }
+                self.prepared_statement(statement)
+            }
+            StatementVerification::ExplainStatement
+            | StatementVerification::ExplainSql
+            | StatementVerification::ExplainSqlStrict => {
+                let export_sql = verification != StatementVerification::ExplainStatement;
+                if !allow_nested_statements
+                    || (export_sql && !matches!(statement.kind, SqlStatementKind::Select(_)))
+                    || matches!(statement.kind, SqlStatementKind::Explain(_))
+                    || !statement.named_param_map.is_empty()
+                {
+                    return Ok(());
+                }
+                if export_sql {
+                    // The SQL export of the optimized plan (`LogicalExplain::CreateSQLResult`)
+                    // is not ported: refuse rather than run the statement unverified.
+                    return Err(Error::not_implemented(format!(
+                        "debug_verify_statement = '{}': EXPLAIN (SQL) is not supported yet",
+                        if verification == StatementVerification::ExplainSql {
+                            "explain_sql"
+                        } else {
+                            "explain_sql_strict"
+                        }
+                    )));
+                }
+                self.explain_statement(statement)
+            }
+        }
     }
 
-    fn verify_select(
-        &mut self,
-        statement: &SqlStatement,
-        deserialized: SqlStatement,
-        saved: SavedSettings,
-    ) -> Result<()> {
-        let original = self.verifier_run(statement.clone(), false, false);
-        let mut others = Vec::new();
-        for (name, candidate, unoptimized, no_cache) in [
-            ("Copied", statement.clone(), false, false),
-            ("Deserialized", deserialized, false, false),
-            ("Unoptimized", statement.clone(), true, false),
-            ("No operator caching", statement.clone(), false, true),
-        ] {
-            others.push((name, self.verifier_run(candidate, unoptimized, no_cache)));
+    /// `REPARSE_STATEMENT`: the statement is parsed again from its text, identifiers kept
+    /// as they were folded when it was first parsed.
+    fn reparse_statement(&self, statement: &mut SqlStatement) -> Result<()> {
+        let Some(text) = statement_to_sql(statement) else {
+            return Err(Error::not_implemented(format!(
+                "debug_verify_statement = 'reparse_statement': {} statements cannot be rendered as SQL yet",
+                statement.statement_type().name()
+            )));
+        };
+        let options = roastedduck_parser::ParserOptions {
+            preserve_identifier_case: true,
+            uppercase_identifiers: false,
+            ..self.settings.parser_options()
+        };
+        let mut parsed = roastedduck_parser::parse_bytes_with_options(&text, &options)?;
+        if parsed.len() != 1 {
+            return Err(Error::internal("Re-parsing a statement did not produce one statement"));
         }
-        if original.is_ok() {
-            let SqlStatementKind::Select(select) = &statement.kind else {
-                unreachable!()
-            };
-            let rendered = select.to_sql_bytes();
-            let mut parsed = roastedduck_parser::parse_bytes(&rendered).map_err(|error| {
-                Error::internal(byte_format!(
-                    "Parsed statement verification failed. Query:\n{rendered}\n\nError: {error}"
-                ))
-            })?;
-            if parsed.len() != 1 {
-                return Err(Error::internal("Parsed verifier did not produce one statement"));
-            }
-            others.push(("Parsed", self.verifier_run(parsed.remove(0), false, false)));
+        let mut reparsed = parsed.remove(0);
+        // These properties do not round-trip through the text.
+        if let (SqlStatementKind::Update(new), SqlStatementKind::Update(old)) = (&mut reparsed.kind, &statement.kind) {
+            new.prioritize_table_when_binding = old.prioritize_table_when_binding;
         }
-        let any_failed = original.is_err() || others.iter().any(|(_, result)| result.is_err());
-        if !any_failed && statement.named_param_map.is_empty() {
-            match self.verify_prepared(statement.clone()) {
-                Ok(result) => others.push(("Prepared", Ok(result))),
-                Err(error) if error.kind() == ErrorKind::Internal => return Err(error),
-                Err(_) => {} // Unsupported prepared forms are excluded by upstream too.
-            }
-        } else if self.transactions.is_invalidated()
-            || self.database.instance.validity.invalidated().is_some()
+        if let (SqlStatementKind::Transaction(new), SqlStatementKind::Transaction(old)) =
+            (&mut reparsed.kind, &statement.kind)
         {
-            return original.map(|_| ());
+            new.invalidation_policy = old.invalidation_policy;
+            new.auto_rollback = old.auto_rollback;
         }
-        self.settings.optimizer_disabled = saved.optimizer_disabled;
-        self.settings
-            .set("debug_force_external", &Value::boolean(saved.force_external))?;
-        if original.is_ok() {
-            let explain = SqlStatement::new(SqlStatementKind::Explain(roastedduck_ast::ExplainStatement {
-                statement: Box::new(statement.clone()),
-                explain_type: roastedduck_ast::ExplainType::ExplainStandard,
-                explain_format: roastedduck_ast::ExplainFormat::Default,
-            }));
-            if let Err(error) = self.verifier_run(explain, false, false) {
-                return Err(Error::new_bytes(
-                    error.kind(),
-                    byte_format!("Query succeeded but EXPLAIN failed with: {}", error.raw_message()),
-                ));
-            }
-        }
-        if saved.profiler_enabled {
-            self.settings.profiler.enable_profiler = true;
-        }
-        for (name, other) in others {
-            compare(name, &original, &other)?;
-        }
+        replace_statement(statement, reparsed);
         Ok(())
     }
 
-    fn verify_prepared(&mut self, mut statement: SqlStatement) -> Result<MaterializedResult> {
+    /// `PREPARED_STATEMENT`: `SELECT 'hello', 42` runs as `PREPARE p AS SELECT $1, $2`
+    /// followed by `EXECUTE p('hello', 42)`.
+    fn prepared_statement(&mut self, statement: &mut SqlStatement) -> Result<()> {
+        let mut prepared = statement.clone();
         let mut constants = Constants::default();
-        if let SqlStatementKind::Select(select) = &mut statement.kind {
+        if let SqlStatementKind::Select(select) = &mut prepared.kind {
             constants.query_node(&mut select.node);
             for (name, _) in &constants.values {
-                statement.named_param_map.insert(name.clone(), 0);
+                prepared.named_param_map.insert(name.clone(), 0);
                 select.named_param_map.insert(name.clone(), 0);
             }
         }
+        let name: ByteString =
+            format!("{PREPARED_NAME}{}", roastedduck_parser::build::random_uuid()).into();
         let prepare = SqlStatement::new(SqlStatementKind::Prepare(roastedduck_ast::PrepareStatement {
-            name: PREPARED_NAME.into(),
-            statement: Box::new(statement),
+            name: name.clone(),
+            statement: Box::new(prepared),
         }));
+        if let Err(error) = self.execute_statement(b"", prepare) {
+            // Upstream is lenient here: only an internal error fails the verification.
+            if error.kind() == ErrorKind::Internal {
+                return Err(Error::new_bytes(
+                    ErrorKind::Internal,
+                    roastedduck_common::byte_format!("Failed prepare during verify: {}", error.raw_message()),
+                ));
+            }
+            return Ok(());
+        }
         let mut named_values = roastedduck_common::CaseInsensitiveMap::default();
         for (name, value) in constants.values {
             named_values.insert(name, value);
         }
         let execute = SqlStatement::new(SqlStatementKind::Execute(roastedduck_ast::ExecuteStatement {
-            name: PREPARED_NAME.into(),
+            name,
             named_values,
         }));
-        let result = self
-            .execute_statement(b"", prepare)
-            .and_then(|_| self.execute_statement(b"", execute));
-        // Deallocate even when preparation/execution failed, as upstream does.
-        let _ = self.query(format!("DEALLOCATE {PREPARED_NAME}"));
-        self.client.interrupt_flag().store(false, Ordering::Release);
-        result
+        replace_statement(statement, execute);
+        Ok(())
+    }
+
+    /// `EXPLAIN_STATEMENT`: the statement is explained first (with the profiler off); an
+    /// error explaining it is the statement's error.
+    fn explain_statement(&mut self, statement: &SqlStatement) -> Result<()> {
+        let explain = SqlStatement::new(SqlStatementKind::Explain(roastedduck_ast::ExplainStatement {
+            statement: Box::new(statement.clone()),
+            explain_type: roastedduck_ast::ExplainType::ExplainStandard,
+            explain_format: roastedduck_ast::ExplainFormat::Default,
+        }));
+        let profiler = self.settings.profiler.enable_profiler;
+        self.settings.profiler.enable_profiler = false;
+        let result = self.execute_statement(b"", explain);
+        self.settings.profiler.enable_profiler = profiler;
+        result.map(|_| ())
+    }
+}
+
+/// `ReplaceStatement`: the replacement keeps the text of the statement the user issued, so
+/// that errors and logs report the original query.
+fn replace_statement(statement: &mut SqlStatement, mut replacement: SqlStatement) {
+    replacement.query = std::mem::take(&mut statement.query);
+    replacement.location = statement.location;
+    replacement.length = statement.length;
+    replacement.depth = statement.depth;
+    *statement = replacement;
+}
+
+/// `SERIALIZE_STATEMENT`: a binary serialization round trip at the latest storage
+/// version, for the statements DuckDB serializes.
+fn serialize_statement(statement: &mut SqlStatement) -> Result<()> {
+    match &statement.kind {
+        SqlStatementKind::Select(select) => {
+            let serialized = BinarySerializer::serialize(
+                select,
+                SerializationOptions {
+                    compatibility: StorageCompatibility::latest(),
+                    ..SerializationOptions::default()
+                },
+            )?;
+            let select: roastedduck_ast::SelectStatement = BinaryDeserializer::deserialize(&serialized)?;
+            let mut deserialized = SqlStatement::new(SqlStatementKind::Select(select.clone()));
+            deserialized.named_param_map = select.named_param_map;
+            replace_statement(statement, deserialized);
+            Ok(())
+        }
+        // DuckDB 2.0 serializes these as DML query nodes, which roastedDuck's statements
+        // do not convert to yet.
+        SqlStatementKind::Insert(_) | SqlStatementKind::Update(_) | SqlStatementKind::Delete(_) => {
+            Err(Error::not_implemented(format!(
+                "debug_verify_statement = 'serialize_statement': {} statements cannot be serialized yet",
+                statement.statement_type().name()
+            )))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -342,7 +428,11 @@ impl Constants {
                     self.expression(replacement);
                 }
             }
-            ParsedExpressionKind::Subquery(subquery) => self.optional(&mut subquery.child),
+            // `ConvertConstants` of 2.0.1 also converts the subquery's constants.
+            ParsedExpressionKind::Subquery(subquery) => {
+                self.query_node(&mut subquery.subquery.node);
+                self.optional(&mut subquery.child);
+            }
             ParsedExpressionKind::Window(window) => {
                 self.all(&mut window.partitions);
                 self.orders(&mut window.orders);
@@ -362,129 +452,4 @@ impl Constants {
             | ParsedExpressionKind::Bound(_) => {}
         }
     }
-}
-
-fn hash(value: &Value) -> Result<u64> {
-    let vector = Vector::constant(value)?;
-    let mut out = [0];
-    roastedduck_row::hash::hash_selected(&vector, &[0], &mut out)?;
-    Ok(out[0])
-}
-
-fn compare(
-    name: &str,
-    original: &Result<MaterializedResult>,
-    other: &Result<MaterializedResult>,
-) -> Result<()> {
-    let mismatch = match (original, other) {
-        (Err(_), Err(_)) => return Ok(()),
-        (Ok(left), Ok(right)) => compare_rows(left, right)?,
-        _ => Some(ByteString::new()),
-    };
-    let Some(detail) = mismatch else {
-        return Ok(());
-    };
-    let mut message = byte_format!(
-        "{name} statement differs from original result!\nOriginal Result:\n{}{name}:\n{}",
-        render(original)?,
-        render(other)?
-    );
-    if !detail.is_empty() {
-        let _ = byte_write!(&mut message, "\n\n---------------------------------\n{detail}");
-    }
-    Err(Error::new_bytes(ErrorKind::Invalid, message))
-}
-
-fn compare_rows(left: &MaterializedResult, right: &MaterializedResult) -> Result<Option<ByteString>> {
-    if left.column_count() != right.column_count() {
-        return Ok(Some(byte_format!(
-            "Column count mismatch ({} vs {})",
-            left.row_count(),
-            right.row_count()
-        )));
-    }
-    if left.row_count() != right.row_count() {
-        return Ok(Some(byte_format!(
-            "Row count mismatch ({} vs {})",
-            left.row_count(),
-            right.row_count()
-        )));
-    }
-    let casts = CastFunctionSet::default();
-    let mut mismatch = None;
-    'ordered: for row in 0..left.row_count() {
-        for column in 0..left.column_count() {
-            let a = left.value(column, row);
-            let b = right.value(column, row);
-            if !values_are_equal(&casts, &a, &b)? {
-                mismatch = Some(byte_format!(
-                    "{} <> {} (row: {row}, col: {column})\n",
-                    a.to_varchar_bytes()?,
-                    b.to_varchar_bytes()?
-                ));
-                break 'ordered;
-            }
-        }
-    }
-    if mismatch.is_none() {
-        return Ok(None);
-    }
-    // Upstream falls back to an unordered multiset comparison per column.
-    for column in 0..left.column_count() {
-        let mut values: HashMap<u64, Vec<Value>> = HashMap::new();
-        for row in 0..left.row_count() {
-            let value = left.value(column, row);
-            values.entry(hash(&value)?).or_default().push(value);
-        }
-        for row in 0..right.row_count() {
-            let value = right.value(column, row);
-            let Some(bucket) = values.get_mut(&hash(&value)?) else {
-                return Ok(mismatch);
-            };
-            let mut found = None;
-            for (index, candidate) in bucket.iter().enumerate() {
-                if values_are_equal(&casts, candidate, &value)? {
-                    found = Some(index);
-                    break;
-                }
-            }
-            let Some(index) = found else {
-                return Ok(mismatch);
-            };
-            bucket.swap_remove(index);
-        }
-    }
-    Ok(None)
-}
-
-fn render(result: &Result<MaterializedResult>) -> Result<ByteString> {
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => return Ok(byte_format!("{error}\n")),
-    };
-    let mut text = ByteString::new();
-    for name in result.names() {
-        let _ = byte_write!(&mut text, "{name}\t");
-    }
-    text.push_bytes("\n");
-    for ty in result.types() {
-        let _ = byte_write!(&mut text, "{ty}\t");
-    }
-    let _ = byte_write!(&mut text, "\n[ Rows: {}]\n", result.row_count());
-    for row in 0..result.row_count() {
-        for column in 0..result.column_count() {
-            if column != 0 {
-                text.push_bytes("\t");
-            }
-            let value = result.value(column, row);
-            if value.is_null() {
-                text.push_bytes("NULL");
-            } else {
-                text.push_bytes(value.to_varchar_bytes()?.replace_byte(0, b"\\0"));
-            }
-        }
-        text.push_bytes("\n");
-    }
-    text.push_bytes("\n");
-    Ok(text)
 }

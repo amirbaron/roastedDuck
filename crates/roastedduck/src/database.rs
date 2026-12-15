@@ -25,7 +25,7 @@ mod appender;
 mod prepared_statement;
 mod registration;
 mod statement_preprocessor;
-mod verification;
+pub(crate) mod verification;
 
 pub use active_query::{
     ClientHandle, PendingExecutionResult, PendingQuery, QueryId, QueryProgress, QueryResult,
@@ -986,16 +986,17 @@ impl DatabaseInstance {
     /// `ParquetExtension::LoadInternal`: real boolean extension settings, with
     /// session defaults for SET and global initial/default values.
     fn load_parquet_config(&self) -> Result<()> {
-        for name in crate::settings::PARQUET_OPTION_NAMES {
-            let definition = crate::default_settings::SETTINGS
-                .iter()
-                .find(|definition| definition.name == name)
-                .ok_or_else(|| Error::internal(format!("Missing Parquet setting metadata: {name}")))?;
+        for (name, description, boolean, default) in crate::settings::PARQUET_OPTIONS {
+            let (input_type, default_value) = if boolean {
+                (LogicalType::BOOLEAN, Value::boolean(default.unwrap_or(false)))
+            } else {
+                (LogicalType::UBIGINT, Value::null(LogicalType::UBIGINT))
+            };
             self.add_extension_option(roastedduck_function::ExtensionOption {
                 name: name.to_owned(),
-                description: definition.description.to_owned(),
-                input_type: LogicalType::BOOLEAN,
-                default_value: Value::boolean(name == "enable_geoparquet_conversion"),
+                description: description.to_owned(),
+                input_type,
+                default_value,
                 set_function: None,
                 global_by_default: false,
             });
@@ -1300,7 +1301,9 @@ impl DatabaseInstance {
                     None => VariantShreddingConfig::default().minimum_size,
                 };
                 Box::new(move |config| config.minimum_size = rows)
-            } else if name.eq_ignore_ascii_case("force_variant_shredding") {
+            } else if name.eq_ignore_ascii_case("debug_force_variant_shredding")
+                || name.eq_ignore_ascii_case("force_variant_shredding")
+            {
                 let forced = value.map(parse_force_variant_shredding).transpose()?;
                 Box::new(move |config| config.forced_type = forced)
             } else {
@@ -1390,7 +1393,9 @@ impl DatabaseInstance {
         value: Option<&roastedduck_types::Value>,
     ) -> Result<()> {
         use roastedduck_storage::compression::{CompressionConfig, CompressionType};
-        if name.eq_ignore_ascii_case("force_bitpacking_mode") {
+        if name.eq_ignore_ascii_case("debug_force_bitpacking_mode")
+            || name.eq_ignore_ascii_case("force_bitpacking_mode")
+        {
             let mode = match value {
                 Some(value) => {
                     let text = value.to_varchar()?;
@@ -2573,6 +2578,7 @@ impl Database {
             Arc::new(roastedduck_buffer::InMemoryBlockManager::default()),
         )))?;
         let mut connection = Connection {
+            query_deadline: None,
             synced_globals: GlobalSettings::default(),
             local_overrides: std::collections::HashSet::new(),
             temp_catalog,
@@ -2783,6 +2789,9 @@ impl Database {
 #[derive(Debug)]
 pub struct Connection {
     verification_running: bool,
+    /// When the running query runs out of time (`max_execution_time`, DuckDB's
+    /// `ClientContext::query_deadline`).
+    query_deadline: Option<std::time::Instant>,
     database: Database,
     /// The global options as last applied to `settings`.
     synced_globals: GlobalSettings,
@@ -3185,8 +3194,34 @@ impl Connection {
 
     /// Native equivalent of `ParseStatements`, preserving query bytes through pragmas.
     pub fn parse_statements_bytes(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
-        let statements = self.extract_statements_bytes(sql)?;
+        let statements = self
+            .extract_statements_bytes(sql)
+            .inspect_err(|error| self.apply_invalidation_policy(error))?;
         self.preprocess_statements(sql, statements)
+    }
+
+    /// `ClientContext::ApplyInvalidationPolicy`: an error the connection reports before a
+    /// statement runs (parsing) invalidates the explicit transaction as the policy says.
+    fn apply_invalidation_policy(&mut self, error: &Error) {
+        self.transactions
+            .apply_invalidation_policy(invalidates_transaction(error.kind()));
+    }
+
+    /// The policy a transaction gets (`TransactionContext::SetInvalidationPolicy`): the
+    /// standard policy is the `default_transaction_invalidation_policy` setting.
+    fn resolve_invalidation_policy(
+        &self,
+        policy: roastedduck_ast::TransactionInvalidationPolicy,
+    ) -> roastedduck_ast::TransactionInvalidationPolicy {
+        if policy != roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy {
+            return policy;
+        }
+        self.settings
+            .assigned()
+            .find(|(name, _)| *name == "default_transaction_invalidation_policy")
+            .and_then(|(_, value)| value.to_varchar().ok())
+            .and_then(|text| roastedduck_ast::TransactionInvalidationPolicy::from_name(&text))
+            .unwrap_or(roastedduck_ast::TransactionInvalidationPolicy::AllErrorsInvalidateTransaction)
     }
 
     /// Preprocess owned statements through DuckDB's transaction-aware expansion.
@@ -3264,7 +3299,8 @@ impl Connection {
     ) -> Result<MaterializedResult> {
         let query = query.as_ref();
         self.initial_cleanup();
-        self.verify_statement(&statement)?;
+        let mut statement = statement;
+        self.verify_statement(&mut statement, true)?;
         let statement_type = statement.statement_type();
         self.begin_query(query, &statement)?;
         let outcome = self.in_query_scope(|connection| {
@@ -3288,6 +3324,14 @@ impl Connection {
         self.function_client.set_query(query);
         self.function_client
             .set_settings(Arc::new(self.settings_snapshot()));
+        // `BeginQueryInternal`: `max_execution_time` milliseconds from now, if set.
+        let max_execution_time = self.settings.integer("max_execution_time");
+        self.query_deadline = u64::try_from(max_execution_time)
+            .ok()
+            .filter(|milliseconds| *milliseconds > 0)
+            .and_then(|milliseconds| {
+                std::time::Instant::now().checked_add(std::time::Duration::from_millis(milliseconds))
+            });
         // `PendingStatementOrPreparedStatement` starts the profiler first.
         let is_explain_analyze = matches!(
             &statement.kind,
@@ -3755,6 +3799,16 @@ impl Connection {
             instance.set_extension_global(&option, Some(value.clone()));
         }
         self.extension_session.insert("pg_pool_max_connections", value);
+    }
+
+    /// `DUCKDB_LOG_WARNING(context, message)`.
+    pub(crate) fn log_warning(&self, message: &str) -> Result<()> {
+        use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
+        if self.logger.should_log(LogScope::Connection, "", LogLevel::Warning) {
+            self.logger
+                .write_log(LogScope::Connection, "", LogLevel::Warning, message)?;
+        }
+        Ok(())
     }
 
     /// Records a `SET` / `RESET` (`value` `None`) of option `name` with `scope`: a global
@@ -4650,6 +4704,12 @@ impl Connection {
             max_swap: buffer_manager.max_swap(),
             block_allocator_memory: buffer_manager.pool().allocator().physical_memory_size() as u64,
             threads: self.database.instance().env.threads() as u64,
+            // `DBConfig::GetSystemMaxAsyncThreads`: four per core, at most 256.
+            async_threads: std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .saturating_mul(4)
+                .min(256) as u64,
+            session_options: self.local_overrides.iter().copied().collect(),
             extensions: self
                 .database
                 .instance()
@@ -4973,9 +5033,10 @@ impl Connection {
             LogicalKind::Transaction { info } => {
                 match info.transaction_type {
                     TransactionType::BeginTransaction => {
+                        let policy = self.resolve_invalidation_policy(info.invalidation_policy);
                         self.transactions.begin_with_options(
                             info.modifier == roastedduck_ast::TransactionModifierType::TransactionReadOnly,
-                            info.invalidation_policy,
+                            policy,
                             info.auto_rollback,
                         )?;
                         // `immediate_transaction_mode` starts the transaction in every valid
@@ -5234,6 +5295,9 @@ impl Connection {
             LogicalKind::Set { name, value, scope } => {
                 let native_name = name;
                 let name = self.settings.resolve_option(native_name)?;
+                // `PhysicalSet::SetVariable`: the value is cast to the option's type before
+                // any callback sees it.
+                let value = &crate::settings::cast_input(name, value)?;
                 if is_secret_setting(name) {
                     self.database.instance().secrets.set_option(name, Some(value))?;
                 }
@@ -5256,9 +5320,14 @@ impl Connection {
                             crate::settings::enum_value_error(
                                 &text,
                                 "TransactionInvalidationPolicy",
-                                &["STANDARD_POLICY", "ALL_ERRORS_INVALIDATE_TRANSACTION"],
+                                &[
+                                    "STANDARD_POLICY",
+                                    "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE",
+                                    "ALL_ERRORS_INVALIDATE_TRANSACTION",
+                                ],
                             )
                         })?;
+                    let policy = self.resolve_invalidation_policy(policy);
                     self.transactions.set_invalidation_policy(policy);
                 }
                 self.database.instance().set_buffer_setting(name, Some(value))?;
@@ -5271,6 +5340,13 @@ impl Connection {
                 self.settings.set(name, value)?;
                 let (option, set_value, set_scope) = (name, value.clone(), *scope);
                 self.record_setting(option, Some(&set_value), set_scope);
+                if let Some(warning) = crate::settings::deprecation_warning(name) {
+                    self.log_warning(&warning)?;
+                }
+                if name == "logging_storage" {
+                    // `LoggingStorage::SetGlobal`.
+                    self.log_warning("the logging_storage setting is deprecated: use logging_sink instead")?;
+                }
                 if is_checkpoint_threshold(name) {
                     self.database.instance().set_checkpoint_threshold(value)?;
                 }
@@ -5298,9 +5374,9 @@ impl Connection {
                 let native_name = name;
                 let name = self.settings.resolve_option(native_name)?;
                 if name.eq_ignore_ascii_case("current_transaction_invalidation_policy") {
-                    self.transactions.set_invalidation_policy(
-                        roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy,
-                    );
+                    let policy = self
+                        .resolve_invalidation_policy(roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy);
+                    self.transactions.set_invalidation_policy(policy);
                 }
                 if is_secret_setting(name) {
                     self.database.instance().secrets.set_option(name, None)?;
@@ -5439,16 +5515,40 @@ impl Connection {
                     self.settings.set(setting, &Value::boolean(enabled))?;
                     return Ok(StatementRun::Done(nothing()));
                 }
+                // `PragmaEnableOptimizer` / `PragmaDisableOptimizer`: `SET SESSION
+                // enable_optimizer = ...`.
                 if lower == "enable_optimizer" || lower == "disable_optimizer" {
-                    self.settings.optimizer_disabled = lower == "disable_optimizer";
+                    let value = Value::boolean(lower == "enable_optimizer");
+                    self.settings.check_lock("enable_optimizer")?;
+                    self.settings.set("enable_optimizer", &value)?;
+                    self.record_setting("enable_optimizer", Some(&value), SetScope::Session);
+                    return Ok(StatementRun::Done(nothing()));
                 }
-                if lower == "enable_verification" || lower == "disable_verification" {
-                    self.settings.query_verification = lower == "enable_verification";
+                // `WarnDeprecatedPragma`: pragmas that no longer do anything.
+                if matches!(
+                    lower.as_bytes(),
+                    b"enable_verification"
+                        | b"disable_verification"
+                        | b"enable_object_cache"
+                        | b"disable_object_cache"
+                ) {
+                    self.log_warning(&format!(
+                        "The '{}' pragma no longer has any effect; it is deprecated and will be removed in a \
+                         future release.",
+                        String::from_utf8_lossy(&lower)
+                    ))?;
                     return Ok(StatementRun::Done(nothing()));
                 }
                 match lower.as_bytes() {
-                    b"enable_profiling" | b"enable_profile" => self.settings.profiler.enable(),
-                    b"disable_profiling" | b"disable_profile" => self.settings.profiler.disable(),
+                    // `PragmaEnableProfilingStatement`: `SET enable_profiling = <format>`.
+                    b"enable_profiling" | b"enable_profile" => {
+                        self.settings.check_lock("enable_profiling")?;
+                        self.settings.profiler.enable();
+                    }
+                    b"disable_profiling" | b"disable_profile" => {
+                        self.settings.check_lock("enable_profiling")?;
+                        self.settings.profiler.disable();
+                    }
                     _ => {}
                 }
                 if lower == "disable_checkpoint_on_shutdown" || lower == "enable_checkpoint_on_shutdown" {
@@ -5538,7 +5638,12 @@ impl Connection {
         use roastedduck_common::profiling::MetricType;
         let transaction = self.transactions.current();
         let client = self.client_context(transaction);
-        let optimizer_config = self.settings.optimizer_config();
+        let mut optimizer_config = self.settings.optimizer_config();
+        // `Planner::Optimize`: `debug_disable_optimizer` disables the optimizer except for
+        // EXPLAIN, whose output would change otherwise.
+        if self.settings.flag("debug_disable_optimizer") && !matches!(plan.kind, LogicalKind::Explain { .. }) {
+            optimizer_config.enabled = false;
+        }
         let optimizer_client = optimizer_config.enabled.then(|| Arc::clone(&client));
         let preserve_insertion_order = optimizer_config.preserve_insertion_order;
         let plan_client = Arc::clone(&client);
@@ -5633,6 +5738,7 @@ impl Connection {
             streaming_result: streaming,
             force_external: self.settings.force_external(),
             stack,
+            deadline: self.query_deadline,
         };
         let execution = match QueryExecution::new(root, env, &options) {
             Ok(execution) => execution,
@@ -5920,14 +6026,8 @@ fn needs_vacuum_lock(plan: &LogicalOperator) -> bool {
 
 /// Pragmas without a result that only tune testing or profiling behaviour.
 const NO_OP_PRAGMAS: &[&str] = &[
-    "verify_external",
-    "disable_verify_external",
-    "verify_serializer",
-    "disable_verify_serializer",
     "verify_parallelism",
     "disable_verify_parallelism",
-    "verify_fetch_row",
-    "disable_verify_fetch_row",
     "enable_profiling",
     "enable_profile",
     "disable_profiling",

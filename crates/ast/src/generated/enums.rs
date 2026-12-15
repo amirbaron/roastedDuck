@@ -4706,17 +4706,23 @@ impl Deserialize for TableReferenceType {
 #[repr(u8)]
 pub enum TransactionInvalidationPolicy {
     StandardPolicy = 0,
-    AllErrorsInvalidateTransaction = 1,
+    SyntacticErrorsDoNotInvalidate = 1,
+    AllErrorsInvalidateTransaction = 2,
 }
 
 impl TransactionInvalidationPolicy {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 2] = [Self::StandardPolicy, Self::AllErrorsInvalidateTransaction];
+    pub const ALL: [Self; 3] = [
+        Self::StandardPolicy,
+        Self::SyntacticErrorsDoNotInvalidate,
+        Self::AllErrorsInvalidateTransaction,
+    ];
 
     /// The name `EnumUtil::ToChars` prints.
     pub const fn name(self) -> &'static str {
         match self {
             Self::StandardPolicy => "STANDARD_POLICY",
+            Self::SyntacticErrorsDoNotInvalidate => "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE",
             Self::AllErrorsInvalidateTransaction => "ALL_ERRORS_INVALIDATE_TRANSACTION",
         }
     }
@@ -4725,6 +4731,10 @@ impl TransactionInvalidationPolicy {
     pub fn from_name(name: &str) -> Option<Self> {
         const NAMES: &[(&str, TransactionInvalidationPolicy)] = &[
             ("STANDARD_POLICY", TransactionInvalidationPolicy::StandardPolicy),
+            (
+                "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE",
+                TransactionInvalidationPolicy::SyntacticErrorsDoNotInvalidate,
+            ),
             (
                 "ALL_ERRORS_INVALIDATE_TRANSACTION",
                 TransactionInvalidationPolicy::AllErrorsInvalidateTransaction,
@@ -4740,7 +4750,8 @@ impl TransactionInvalidationPolicy {
     pub const fn from_repr(value: u8) -> Option<Self> {
         match value {
             0 => Some(Self::StandardPolicy),
-            1 => Some(Self::AllErrorsInvalidateTransaction),
+            1 => Some(Self::SyntacticErrorsDoNotInvalidate),
+            2 => Some(Self::AllErrorsInvalidateTransaction),
             _ => None,
         }
     }

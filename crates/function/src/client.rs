@@ -15,13 +15,17 @@ use crate::random::RandomEngine;
 #[derive(Clone, Debug)]
 pub struct SettingInfo {
     pub name: String,
-    /// The current value cast to VARCHAR, preserving SQL NULL.
-    pub value: Option<String>,
+    /// The current value, typed (`duckdb_settings()` shows it as VARCHAR and as VARIANT).
+    pub value: Value,
     pub description: String,
     pub input_type: String,
     /// `GLOBAL` (else `LOCAL`) scope.
     pub global: bool,
     pub aliases: Vec<String>,
+    /// A debug option (`duckdb_settings(debug := true)` lists it).
+    pub debug: bool,
+    /// A deprecated option (`duckdb_settings(deprecated := true)` lists it).
+    pub deprecated: bool,
 }
 
 /// Checks a new value of an extension option and may normalise it (DuckDB's
@@ -71,6 +75,67 @@ pub trait SettingsSource: Send + Sync + std::fmt::Debug {
     fn current_setting_scope(&self, name: &str) -> Option<(Value, SettingScope)>;
     /// Every option with its current value.
     fn settings(&self) -> Vec<SettingInfo>;
+}
+
+/// Applies one `profiling_renderer_settings` entry to the text renderer's options
+/// (DuckDB's `TextTreeRenderer::Configure`); options of other renderers are ignored.
+pub fn configure_text_renderer(
+    config: &mut roastedduck_common::tree_renderer::TextTreeRendererConfig,
+    key: &str,
+    value: &Value,
+) {
+    use crate::cast::ValueCast;
+    let Ok(text) = value.to_varchar() else {
+        return;
+    };
+    match key.to_lowercase().as_str() {
+        "max_extra_lines" => {
+            if let Some(lines) = value
+                .default_cast_as(&LogicalType::UBIGINT)
+                .ok()
+                .and_then(|value| value.as_u64())
+            {
+                config.max_extra_lines = usize::try_from(lines).unwrap_or(usize::MAX);
+            }
+        }
+        "thousand_separator" => config.thousand_separator = text.bytes().next(),
+        "decimal_separator" => {
+            if let Some(separator) = text.bytes().next() {
+                config.decimal_separator = separator;
+            }
+        }
+        "expand_all" => {
+            if let Some(expand) = value
+                .default_cast_as(&LogicalType::BOOLEAN)
+                .ok()
+                .and_then(|value| value.as_bool())
+            {
+                config.expand_all = expand;
+            }
+        }
+        "operator_casing" => config.upper_case_operators = text.eq_ignore_ascii_case("upper"),
+        _ => {}
+    }
+}
+
+/// The text renderer's options from the `profiling_renderer_settings` setting.
+pub fn text_renderer_config(
+    settings: Option<&dyn SettingsSource>,
+) -> roastedduck_common::tree_renderer::TextTreeRendererConfig {
+    let mut config = roastedduck_common::tree_renderer::TextTreeRendererConfig::default();
+    let Some(map) = settings.and_then(|settings| settings.current_setting("profiling_renderer_settings").ok())
+    else {
+        return config;
+    };
+    for entry in map.children().unwrap_or_default() {
+        let pair = entry.children().unwrap_or_default();
+        if let (Some(key), Some(value)) = (pair.first(), pair.get(1))
+            && let Ok(key) = key.to_varchar()
+        {
+            configure_text_renderer(&mut config, &key, value);
+        }
+    }
+    config
 }
 
 /// Objects a database keeps for its lifetime, by key (DuckDB's `ObjectCache`), such as

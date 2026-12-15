@@ -62,7 +62,9 @@ impl PhysicalExplainAnalyze {
             profiler,
             delim_joins: &self.delim_joins,
         });
-        let plan = render(renderer_kind(self.format), tree)?;
+        let settings = self.client.as_ref().and_then(|client| client.settings());
+        let config = roastedduck_function::text_renderer_config(settings.as_deref());
+        let plan = render(renderer_kind(self.format), tree, &config)?;
         if !matches!(self.format, ExplainFormat::Default | ExplainFormat::Text) {
             return Ok(plan);
         }

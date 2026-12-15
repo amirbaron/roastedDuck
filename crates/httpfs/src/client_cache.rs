@@ -171,11 +171,6 @@ impl Client {
         });
         if enabled
             && let Some(client) = roastedduck_function::file_system::opener()
-            && client
-                .settings()
-                .and_then(|s| s.current_setting("enable_http_logging").ok())
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true)
             && let Some(logger) = client.logger()
             && logger.should_log(LogScope::Connection, "HTTPFSInfo", LogLevel::Info)
         {

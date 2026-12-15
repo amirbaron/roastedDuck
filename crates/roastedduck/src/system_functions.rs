@@ -68,30 +68,38 @@ fn rows_function(
                     bind_data: Some(Arc::new(Rows { types, rows })),
                 })
             })
-            .with_scan(|bind_data, _, state, chunk| {
-                let data = bind_data
-                    .and_then(|data| data.as_any().downcast_ref::<Rows>())
-                    .ok_or_else(|| Error::internal("catalog function without rows"))?;
-                let start = usize::try_from(state.position)
-                    .unwrap_or(usize::MAX)
-                    .min(data.rows.len());
-                let end = (start + STANDARD_VECTOR_SIZE).min(data.rows.len());
-                let mut columns: Vec<Vector> = data
-                    .types
-                    .iter()
-                    .map(|ty| Vector::flat(ty.clone(), (end - start).max(1)))
-                    .collect();
-                for (row_index, row) in data.rows[start..end].iter().enumerate() {
-                    for (column, value) in columns.iter_mut().zip(row) {
-                        column.set_value(row_index, value)?;
-                    }
-                }
-                *chunk = DataChunk::new(columns, end - start);
-                state.position = end as u64;
-                Ok(end < data.rows.len())
-            }),
+            .with_scan(rows_scan),
     );
     set
+}
+
+/// The scan of a function whose rows are computed at bind time ([`Rows`]).
+fn rows_scan(
+    bind_data: Option<&dyn roastedduck_function::FunctionData>,
+    _: &[u64],
+    state: &mut roastedduck_function::TableScanState,
+    chunk: &mut DataChunk,
+) -> Result<bool> {
+    let data = bind_data
+        .and_then(|data| data.as_any().downcast_ref::<Rows>())
+        .ok_or_else(|| Error::internal("catalog function without rows"))?;
+    let start = usize::try_from(state.position)
+        .unwrap_or(usize::MAX)
+        .min(data.rows.len());
+    let end = (start + STANDARD_VECTOR_SIZE).min(data.rows.len());
+    let mut columns: Vec<Vector> = data
+        .types
+        .iter()
+        .map(|ty| Vector::flat(ty.clone(), (end - start).max(1)))
+        .collect();
+    for (row_index, row) in data.rows[start..end].iter().enumerate() {
+        for (column, value) in columns.iter_mut().zip(row) {
+            column.set_value(row_index, value)?;
+        }
+    }
+    *chunk = DataChunk::new(columns, end - start);
+    state.position = end as u64;
+    Ok(end < data.rows.len())
 }
 
 fn varchar() -> LogicalType {
@@ -953,7 +961,7 @@ pub(crate) fn catalog_table_functions() -> Vec<TableFunctionSet> {
         rows_function("duckdb_constraints", CONSTRAINT_COLUMNS, constraint_rows),
         rows_function("duckdb_functions", FUNCTION_COLUMNS, function_rows),
         rows_function("duckdb_keywords", KEYWORD_COLUMNS, keyword_rows),
-        rows_function("duckdb_settings", SETTING_COLUMNS, setting_rows),
+        settings_function(),
         rows_function("duckdb_optimizers", OPTIMIZER_COLUMNS, optimizer_rows),
         rows_function(
             "duckdb_approx_database_count",
@@ -1814,39 +1822,99 @@ fn varchar_list() -> LogicalType {
     LogicalType::list(LogicalType::VARCHAR)
 }
 
-const SETTING_COLUMNS: Columns = &[
-    ("name", varchar),
-    ("value", varchar),
-    ("description", varchar),
-    ("input_type", varchar),
-    ("scope", varchar),
-    ("aliases", varchar_list),
-];
-
-/// `duckdb_settings()` (`DuckDBSettingsFunction`): every option with its current value.
-fn setting_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
-    let mut settings = context
-        .function_client
-        .settings()
-        .map(|settings| settings.settings())
-        .unwrap_or_default();
-    settings.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-    settings
-        .into_iter()
-        .map(|setting| {
-            Ok(vec![
-                text(setting.name)?,
-                setting.value.map_or_else(|| Ok(null_text()), text)?,
-                text(setting.description)?,
-                text(setting.input_type)?,
-                text(if setting.global { "GLOBAL" } else { "LOCAL" })?,
-                Value::list(
-                    LogicalType::VARCHAR,
-                    setting.aliases.into_iter().map(text).collect::<Result<_>>()?,
-                ),
-            ])
+/// `duckdb_settings(debug := ..., deprecated := ..., include_all := ...)`
+/// (`DuckDBSettingsFunction`): every option with its current value, by default those that
+/// are neither debug nor deprecated options.
+fn settings_function() -> TableFunctionSet {
+    use roastedduck_function::cast::ValueCast;
+    let mut function = TableFunction::new("duckdb_settings", Vec::new())
+        .with_bind(|input| {
+            let context = client_context(input)?;
+            let flag = |name: &str| -> Result<Option<bool>> {
+                match input
+                    .named_parameters
+                    .iter()
+                    .find(|(key, _)| key.as_bytes().eq_ignore_ascii_case(name.as_bytes()))
+                {
+                    Some((_, value)) if value.is_null() => Err(Error::invalid_input(format!(
+                        "Cannot use NULL as argument for {name}"
+                    ))),
+                    Some((_, value)) => Ok(Some(value.as_bool().unwrap_or(false))),
+                    None => Ok(None),
+                }
+            };
+            let debug = flag("debug")?;
+            let deprecated = flag("deprecated")?;
+            let include_all = flag("include_all")?.unwrap_or(false);
+            if include_all && (debug.is_some() || deprecated.is_some()) {
+                return Err(Error::invalid_input(
+                    "Cannot combine include_all := true with the debug or deprecated filters",
+                ));
+            }
+            let (debug, deprecated) = (debug.unwrap_or(false), deprecated.unwrap_or(false));
+            let mut settings: Vec<_> = context
+                .function_client
+                .settings()
+                .map(|settings| settings.settings())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|setting| include_all || (setting.debug == debug && setting.deprecated == deprecated))
+                .collect();
+            // `DuckDBSettingValue::operator<`: identifiers compare case-insensitively.
+            settings.sort_by(|left, right| {
+                left.name
+                    .to_ascii_uppercase()
+                    .cmp(&right.name.to_ascii_uppercase())
+                    .then_with(|| left.name.cmp(&right.name))
+            });
+            let types = vec![
+                LogicalType::VARCHAR,
+                LogicalType::VARCHAR,
+                LogicalType::VARCHAR,
+                LogicalType::VARCHAR,
+                LogicalType::VARCHAR,
+                varchar_list(),
+                LogicalType::variant(),
+            ];
+            let rows = settings
+                .into_iter()
+                .map(|setting| {
+                    let value = if setting.value.is_null() {
+                        null_text()
+                    } else {
+                        setting.value.default_cast_as(&LogicalType::VARCHAR)?
+                    };
+                    Ok(vec![
+                        text(setting.name)?,
+                        value,
+                        text(setting.description)?,
+                        text(setting.input_type)?,
+                        text(if setting.global { "GLOBAL" } else { "LOCAL" })?,
+                        Value::list(
+                            LogicalType::VARCHAR,
+                            setting.aliases.into_iter().map(text).collect::<Result<_>>()?,
+                        ),
+                        setting.value.default_cast_as(&LogicalType::variant())?,
+                    ])
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(TableFunctionBindOutput {
+                return_types: types.clone(),
+                names: ["name", "value", "description", "input_type", "scope", "aliases", "typed_value"]
+                    .map(ByteString::from)
+                    .to_vec(),
+                bind_data: Some(Arc::new(Rows { types, rows })),
+            })
         })
-        .collect::<Result<_>>()
+        .with_scan(rows_scan);
+    function.named_parameters = vec![
+        ("debug".to_owned(), LogicalType::BOOLEAN),
+        ("deprecated".to_owned(), LogicalType::BOOLEAN),
+        ("include_all".to_owned(), LogicalType::BOOLEAN),
+    ];
+    let mut set = TableFunctionSet::new("duckdb_settings");
+    set.add(function);
+    set
 }
 
 const KEYWORD_COLUMNS: Columns = &[("keyword_name", varchar), ("keyword_category", varchar)];
@@ -1863,44 +1931,9 @@ const OPTIMIZER_COLUMNS: Columns = &[("name", varchar)];
 
 /// `duckdb_optimizers()`: the optimizer names (`ListAllOptimizers`).
 fn optimizer_rows(_: &ClientContext) -> Result<Vec<Vec<Value>>> {
-    const OPTIMIZERS: &[&str] = &[
-        "expression_rewriter",
-        "filter_pullup",
-        "filter_pushdown",
-        "empty_result_pullup",
-        "cte_filter_pusher",
-        "regex_range",
-        "in_clause",
-        "join_order",
-        "deliminator",
-        "unnest_rewriter",
-        "unused_columns",
-        "statistics_propagation",
-        "common_subexpressions",
-        "common_aggregate",
-        "column_lifetime",
-        "limit_pushdown",
-        "row_group_pruner",
-        "top_n",
-        "top_n_window_elimination",
-        "build_side_probe_side",
-        "compressed_materialization",
-        "duplicate_groups",
-        "reorder_filter",
-        "sampling_pushdown",
-        "join_filter_pushdown",
-        "extension",
-        "materialized_cte",
-        "sum_rewriter",
-        "late_materialization",
-        "cte_inlining",
-        "common_subplan",
-        "join_elimination",
-        "window_self_join",
-    ];
-    OPTIMIZERS
+    roastedduck_optimizer::OptimizerType::ALL
         .iter()
-        .map(|name| Ok(vec![text(*name)?]))
+        .map(|optimizer| Ok(vec![text(optimizer.name())?]))
         .collect::<Result<_>>()
 }
 
@@ -3173,12 +3206,6 @@ pub(crate) fn builtin_pragma_functions() -> Vec<PragmaFunctionSet> {
         "disable_profiling",
         "enable_verification",
         "disable_verification",
-        "verify_external",
-        "disable_verify_external",
-        "verify_fetch_row",
-        "disable_verify_fetch_row",
-        "verify_serializer",
-        "disable_verify_serializer",
         "verify_parallelism",
         "disable_verify_parallelism",
         "enable_object_cache",

@@ -796,9 +796,9 @@ pub(crate) fn is_logging_setting(name: &str) -> bool {
     matches!(
         name.to_lowercase().as_str(),
         "enable_logging"
-            | "enable_http_logging"
             | "logging_level"
             | "logging_mode"
+            | "logging_sink"
             | "logging_storage"
             | "enabled_log_types"
             | "disabled_log_types"
@@ -824,18 +824,6 @@ fn split_types(value: &Value) -> Result<Vec<String>> {
 pub(crate) fn apply_setting(manager: &LogManager, name: &str, value: Option<&Value>) -> Result<()> {
     use roastedduck_function::cast::ValueCast;
     match (name.to_lowercase().as_str(), value) {
-        ("enable_http_logging", Some(value)) => {
-            let enabled = value
-                .default_cast_as(&LogicalType::BOOLEAN)?
-                .as_bool()
-                .unwrap_or(false);
-            manager.set_enabled(enabled);
-            if enabled {
-                manager.set_level(LogLevel::Debug);
-                manager.set_enabled_log_types(vec!["HTTP".to_owned()]);
-                manager.set_storage("stdout")?;
-            }
-        }
         ("enable_logging", Some(value)) => {
             let enabled = value
                 .default_cast_as(&LogicalType::BOOLEAN)?
@@ -848,8 +836,8 @@ pub(crate) fn apply_setting(manager: &LogManager, name: &str, value: Option<&Val
         ("logging_level", None) => manager.set_level(LogLevel::Info),
         ("logging_mode", Some(value)) => manager.set_mode(LogMode::parse(&value.to_varchar()?)?),
         ("logging_mode", None) => manager.set_mode(LogMode::LevelOnly),
-        ("logging_storage", Some(value)) => manager.set_storage(&value.to_varchar()?)?,
-        ("logging_storage", None) => manager.set_storage(MEMORY_STORAGE)?,
+        ("logging_sink" | "logging_storage", Some(value)) => manager.set_storage(&value.to_varchar()?)?,
+        ("logging_sink" | "logging_storage", None) => manager.set_storage(MEMORY_STORAGE)?,
         ("enabled_log_types", Some(value)) => manager.set_enabled_log_types(split_types(value)?),
         ("enabled_log_types", None) => manager.set_enabled_log_types(Vec::new()),
         ("disabled_log_types", Some(value)) => manager.set_disabled_log_types(split_types(value)?),
@@ -886,7 +874,7 @@ pub(crate) fn setting_value(config: &LogConfig, name: &str) -> Option<Value> {
         "enable_logging" => Value::integer(i32::from(config.enabled)),
         "logging_level" => Value::varchar(config.level.name()),
         "logging_mode" => Value::varchar(config.mode.name()),
-        "logging_storage" => Value::varchar(&config.storage),
+        "logging_sink" | "logging_storage" => Value::varchar(&config.storage),
         "enabled_log_types" => Value::varchar(config.enabled_log_types.join(",")),
         "disabled_log_types" => Value::varchar(config.disabled_log_types.join(",")),
         _ => return None,

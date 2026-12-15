@@ -46,6 +46,10 @@ pub struct QueryOptions {
     /// The stack the plan's measure asks for: every task of the query, on whichever thread
     /// runs it, has at least that much (`task_scheduler::on_task_stack`).
     pub stack: usize,
+    /// When the query runs out of time (`max_execution_time`, DuckDB's
+    /// `ClientContext::query_deadline`): its tasks then fail with
+    /// `INTERRUPT Error: Query exceeded maximum execution time`.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl Default for QueryOptions {
@@ -58,6 +62,7 @@ impl Default for QueryOptions {
             streaming_result: false,
             stack: 0,
             force_external: false,
+            deadline: None,
         }
     }
 }
@@ -136,6 +141,7 @@ impl QueryExecution {
             force_external: options.force_external,
             logger: opener.as_ref().and_then(|opener| opener.logger()),
             estimates: options.estimates.clone(),
+            deadline: options.deadline,
         });
         let shared = Arc::new(ExecutorShared {
             env,

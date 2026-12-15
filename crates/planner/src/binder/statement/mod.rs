@@ -242,7 +242,10 @@ fn bind_explain(scope: &mut BindScope<'_>, explain: &mut ExplainStatement) -> Re
         return Err(Error::not_implemented("EXPLAIN (SQL) is not supported yet"));
     }
     let bound = bind_statement(scope, &mut explain.statement)?;
-    let logical_plan_unopt = bound.plan.to_explain_string(explain.explain_format)?;
+    let config = roastedduck_function::text_renderer_config(
+        scope.binder.context.function_client.settings().as_deref(),
+    );
+    let logical_plan_unopt = bound.plan.to_explain_string(explain.explain_format, &config)?;
     let plan = LogicalOperator::new(LogicalKind::Explain {
         explain_type: explain.explain_type,
         explain_format: explain.explain_format,

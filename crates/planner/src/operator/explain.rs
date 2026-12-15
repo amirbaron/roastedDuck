@@ -214,8 +214,12 @@ impl LogicalOperator {
     }
 
     /// The plan rendered for `EXPLAIN` (DuckDB's `LogicalOperator::ToString(format)`).
-    pub fn to_explain_string(&self, format: ExplainFormat) -> Result<ByteString> {
-        render(renderer_kind(format), RenderTree::create(&self))
+    pub fn to_explain_string(
+        &self,
+        format: ExplainFormat,
+        config: &roastedduck_common::tree_renderer::TextTreeRendererConfig,
+    ) -> Result<ByteString> {
+        render(renderer_kind(format), RenderTree::create(&self), config)
     }
 }
 

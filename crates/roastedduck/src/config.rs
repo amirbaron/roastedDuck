@@ -141,33 +141,20 @@ impl Config {
         // config.cpp's DUCKDB_LOCAL custom options have no SetGlobal callback.
         // This is distinct from a generic setting whose default scope is LOCAL:
         // DBConfig can still set those generic defaults before a connection exists.
-        if let Some(option) = option
-            && matches!(
-                option,
-                "custom_profiling_settings"
-                    | "debug_force_external"
-                    | "enable_caching_operators"
-                    | "enable_http_logging"
-                    | "enable_profiling"
-                    | "enable_progress_bar"
-                    | "enable_progress_bar_print"
-                    | "http_logging_output"
-                    | "profile_output"
-                    | "profiling_coverage"
-                    | "profiling_mode"
-                    | "progress_bar_time"
-                    | "schema"
-                    | "search_path"
-                    | "streaming_buffer_size"
-            )
+        if let Some(definition) = crate::settings::find_option(name)
+            && definition.generic_default.is_none()
+            && definition.set_local
+            && !definition.set_global
         {
             return Err(Error::invalid_input(format!(
-                "Could not set option \"{option}\" as a global option"
+                "Could not set option \"{}\" as a global option",
+                definition.name
             )));
         }
         match option {
             Some("access_mode") => self.access_mode = AccessMode::parse(&value)?,
             Some(option) => {
+                let value = crate::settings::cast_input(option, &value)?;
                 crate::settings::check_value(option, &value)?;
                 self.options
                     .retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
@@ -261,20 +248,16 @@ fn check_startup_assignment(option: &str) -> Result<()> {
 /// order, described like their option), then the options of the known extensions
 /// (described by the extension's name).
 pub fn config_flags() -> Vec<(&'static str, &'static str)> {
-    let is_alias = |name: &str| SETTINGS.iter().any(|setting| setting.aliases.contains(&name));
     let mut flags: Vec<(&'static str, &'static str)> = SETTINGS
         .iter()
-        .filter(|setting| {
-            !is_alias(setting.name) && find_extension(setting.name, EXTENSION_SETTINGS).is_none()
-        })
         .map(|setting| (setting.name, setting.description))
         .collect();
-    let mut aliases: Vec<(&'static str, &'static str)> = SETTINGS
-        .iter()
-        .flat_map(|setting| setting.aliases.iter().map(|&alias| (alias, setting.description)))
-        .collect();
-    aliases.sort_unstable_by_key(|&(alias, _)| alias);
-    flags.extend(aliases);
+    flags.extend(crate::default_settings::ALIASES.iter().filter_map(|&(alias, option)| {
+        SETTINGS
+            .iter()
+            .find(|setting| setting.name == option)
+            .map(|setting| (alias, setting.description))
+    }));
     flags.extend(EXTENSION_SETTINGS.iter().copied());
     flags
 }
