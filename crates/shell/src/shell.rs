@@ -787,7 +787,7 @@ impl Shell {
     }
 
     fn execute_sql_statements(&mut self, sql: &[u8]) -> Result<SuccessState> {
-        let statements = self.conn()?.parse_statements_bytes(sql)?;
+        let statements = self.conn()?.parse_statements_to_run(sql)?;
         for statement in statements {
             // The statement's text, without leading whitespace.
             let start = usize::try_from(statement.location).unwrap_or(0);
@@ -827,7 +827,7 @@ impl Shell {
         query: impl AsRef<[u8]>,
         pager: PagerMode,
     ) -> Result<SuccessState> {
-        let mut statements = match self.conn()?.parse_statements_bytes(query.as_ref()) {
+        let mut statements = match self.conn()?.parse_statements_to_run(query.as_ref()) {
             Ok(statements) => statements,
             Err(error) => {
                 self.print_database_error(error.to_bytes());

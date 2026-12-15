@@ -3255,9 +3255,10 @@ impl Connection {
         self.preprocess_statements(sql, statements)
     }
 
-    /// [`Self::parse_statements_bytes`] for statements about to run (`Query`, `Prepare`):
-    /// a parse error goes through `ErrorResult`, which applies the invalidation policy.
-    pub(crate) fn parse_statements_to_run(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
+    /// [`Self::parse_statements_bytes`] for statements about to run (`Query`, `Prepare`,
+    /// the shell's `IterateStatements`, the C API's `ExtractStatements`): a parse error goes
+    /// through `ErrorResult`, which applies the invalidation policy.
+    pub fn parse_statements_to_run(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
         let statements = self
             .extract_statements_bytes(sql)
             .inspect_err(|error| self.apply_invalidation_policy(error))?;

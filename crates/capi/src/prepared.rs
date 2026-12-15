@@ -127,7 +127,7 @@ pub unsafe extern "C" fn duckdb_extract_statements(
     }
     // SAFETY: `query` is a NUL-terminated string.
     let query = unsafe { crate::helper::opt_bytes(query) }.unwrap_or_default();
-    let (statements, error) = match catch(|| context.lock().parse_statements_bytes(query)) {
+    let (statements, error) = match catch(|| context.lock().parse_statements_to_run(query)) {
         Ok(statements) => (statements, None),
         Err(error) => (Vec::new(), Some(to_cstring(error.to_bytes()))),
     };
