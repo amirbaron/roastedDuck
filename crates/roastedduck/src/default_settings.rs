@@ -15,6 +15,7 @@ pub(crate) enum ScopeTarget {
 }
 
 /// One configuration option (DuckDB's `ConfigurationOption`).
+#[allow(clippy::struct_excessive_bools, reason = "mirrors ConfigurationOption's flags")]
 pub(crate) struct SettingDefinition {
     pub name: &'static str,
     pub description: &'static str,

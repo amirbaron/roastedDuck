@@ -43,7 +43,7 @@ fn parse_explain_format(value: &Value) -> Result<ExplainFormat> {
         return Err(Error::invalid_input("Expected a string as argument to FORMAT"));
     }
     let text = value.as_str().unwrap_or_default();
-    ExplainFormat::from_print_format(&text)
+    ExplainFormat::from_print_format(text)
 }
 
 /// A `PragmaStatement` with the given name and constant string parameters.

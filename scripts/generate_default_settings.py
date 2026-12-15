@@ -157,6 +157,7 @@ def main():
     emit("}")
     emit("")
     emit("/// One configuration option (DuckDB's `ConfigurationOption`).")
+    emit("#[allow(clippy::struct_excessive_bools, reason = \"mirrors ConfigurationOption's flags\")]")
     emit("pub(crate) struct SettingDefinition {")
     emit("    pub name: &'static str,")
     emit("    pub description: &'static str,")

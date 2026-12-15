@@ -278,14 +278,12 @@ pub fn render(kind: RendererKind, mut tree: RenderTree, config: &TextTreeRendere
     }
     tree.sanitize_key_names();
     Ok(match kind {
-        RendererKind::Text => unreachable!(),
         RendererKind::Json => return render_json(&tree),
-        RendererKind::Html => unreachable!(),
         RendererKind::Graphviz => formats::render_graphviz(&tree),
         RendererKind::Yaml => formats::render_yaml(&tree),
         RendererKind::Mermaid => formats::render_mermaid(&tree),
-        RendererKind::Compact => unreachable!(),
         RendererKind::NoOutput => ByteString::new(),
+        RendererKind::Text | RendererKind::Html | RendererKind::Compact => unreachable!("rendered from the raw tree"),
     })
 }
 

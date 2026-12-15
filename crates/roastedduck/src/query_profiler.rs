@@ -1532,7 +1532,7 @@ impl QueryProfiler {
         }
         match format {
             ProfilerPrintFormat::QueryTree | ProfilerPrintFormat::QueryTreeOptimizer => {
-                self.query_tree(config)
+                Ok(self.query_tree(config))
             }
             ProfilerPrintFormat::Json => Ok(self.to_json(config).into()),
             ProfilerPrintFormat::NoOutput => Ok(ByteString::new()),
@@ -1591,10 +1591,10 @@ impl QueryProfiler {
 
     /// `QueryProfiler::RenderQueryTree`: the registered states' information, a `Summary`
     /// box and the operator tree.
-    fn query_tree(&self, config: &ProfilerConfig) -> Result<ByteString> {
+    fn query_tree(&self, config: &ProfilerConfig) -> ByteString {
         let mut out = ByteString::new();
         if self.query_name.is_empty() && self.root.is_none() {
-            return Ok(out);
+            return out;
         }
         out.push_bytes(self.http_stats.render());
         out.push_bytes(roastedduck_serde::profile_result::summary_box(
@@ -1608,7 +1608,7 @@ impl QueryProfiler {
                     .to_bytes(),
             );
         }
-        Ok(out)
+        out
     }
 }
 
@@ -1722,15 +1722,17 @@ fn gathered_metrics(
         }
     }
     // `query.total_intermediate_size_bytes`: the operators' result sizes, summed.
-    fn result_sizes(node: &ProfilingNode) -> u64 {
-        node.info.get(MetricType::ResultSetSize).as_u64() + node.children.iter().map(result_sizes).sum::<u64>()
-    }
     let key = "query.total_intermediate_size_bytes";
     if tracked.is_tracked(key) {
         let total = root.children.iter().map(result_sizes).sum();
         gathered.insert(key.to_owned(), ProfileValue::UInt(total));
     }
     gathered
+}
+
+/// The result sizes of a node's subtree, summed.
+fn result_sizes(node: &ProfilingNode) -> u64 {
+    node.info.get(MetricType::ResultSetSize).as_u64() + node.children.iter().map(result_sizes).sum::<u64>()
 }
 
 /// The metrics of an operator (`OperatorMetrics::GetMetrics`), by their names without the

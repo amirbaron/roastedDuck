@@ -232,8 +232,8 @@ fn render_char_equals(line: &Line, column: usize, expected: &str) -> bool {
         }
         let bytes = span.text.as_bytes();
         let mut char_index = 0;
-        for i in 0..bytes.len() {
-            if is_character(bytes[i]) {
+        for (i, &byte) in bytes.iter().enumerate() {
+            if is_character(byte) {
                 if char_index == column - column_offset {
                     let end = character_end(bytes, i);
                     return &bytes[i..end] == expected.as_bytes();
@@ -258,8 +258,8 @@ fn set_layout_char(line: &mut Line, column: usize, replacement: &str) {
         let mut char_index = 0;
         let mut byte_start = 0;
         let mut byte_end = bytes.len();
-        for i in 0..bytes.len() {
-            if is_character(bytes[i]) {
+        for (i, &byte) in bytes.iter().enumerate() {
+            if is_character(byte) {
                 if char_index == column - column_offset {
                     byte_start = i;
                 } else if char_index == column - column_offset + 1 {
@@ -569,7 +569,7 @@ fn format_count(count: u64, thousand_separator: Option<u8>) -> ByteString {
         return digits.into();
     };
     let mut formatted = ByteString::new();
-    let mut until_separator = if digits.len() % 3 == 0 { 3 } else { digits.len() % 3 };
+    let mut until_separator = if digits.len().is_multiple_of(3) { 3 } else { digits.len() % 3 };
     for &digit in digits.as_bytes() {
         if until_separator == 0 {
             formatted.push(separator);
@@ -811,6 +811,7 @@ const TIER2_FRACTION: f64 = 0.66;
 const MERGE_MIN_NODES: usize = 30;
 
 /// `ExplainBoxRenderer`.
+#[allow(clippy::struct_excessive_bools, reason = "mirrors ExplainBoxRenderer's flags")]
 struct BoxRenderer {
     thousand_separator: Option<u8>,
     total_time: f64,
@@ -937,10 +938,8 @@ impl BoxRenderer {
         let fraction = rows as f64 / self.max_edge_rows as f64;
         if fraction >= TIER2_FRACTION {
             2
-        } else if fraction >= TIER1_FRACTION {
-            1
         } else {
-            0
+            usize::from(fraction >= TIER1_FRACTION)
         }
     }
 
@@ -1421,7 +1420,7 @@ impl BoxRenderer {
         let mut row_lines = Vec::new();
         let mut spines = Vec::new();
         let row_width = self.layout_row(children, &mut row_lines, &mut spines);
-        let mut parent_spine = (spines[0] + spines[spines.len() - 1]) / 2;
+        let mut parent_spine = usize::midpoint(spines[0], spines[spines.len() - 1]);
         let mut parent_offset = 0;
         let mut row_offset = 0;
         if parent_spine > parent.spine {

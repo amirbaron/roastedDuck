@@ -893,7 +893,7 @@ impl DatabaseInstance {
                 self.add_extension_option(legacy_parser_option());
             }
             if extension == StaticExtension::Parquet {
-                self.load_parquet_config()?;
+                self.load_parquet_config();
                 // `ParquetExtension::Load` registers the ZSTD file system.
                 self.object_cache.put(
                     roastedduck_function::file_system::ZSTD_FILE_SYSTEM_KEY.to_owned(),
@@ -985,7 +985,7 @@ impl DatabaseInstance {
 
     /// `ParquetExtension::LoadInternal`: real boolean extension settings, with
     /// session defaults for SET and global initial/default values.
-    fn load_parquet_config(&self) -> Result<()> {
+    fn load_parquet_config(&self) {
         for (name, description, boolean, default) in crate::settings::PARQUET_OPTIONS {
             let (input_type, default_value) = if boolean {
                 (LogicalType::BOOLEAN, Value::boolean(default.unwrap_or(false)))
@@ -1001,7 +1001,6 @@ impl DatabaseInstance {
                 global_by_default: false,
             });
         }
-        Ok(())
     }
 
     /// The configuration parts of `IcuExtension::Load`: the casts and the `TimeZone` and
