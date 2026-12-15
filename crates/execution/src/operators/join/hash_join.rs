@@ -581,7 +581,8 @@ impl Sink for PhysicalHashJoin {
             TableFinalize::INITIALIZE => {
                 let table = global.hash_table.read().unwrap_or_else(PoisonError::into_inner);
                 let chunks = table.data_collection().chunk_count();
-                let tasks = if table.count() < PARALLEL_CONSTRUCT_THRESHOLD {
+                // `verify_parallelism` finalizes in parallel whatever the size.
+                let tasks = if table.count() < PARALLEL_CONSTRUCT_THRESHOLD && !ctx.verify_parallelism() {
                     1
                 } else {
                     threads.min(chunks).max(1)

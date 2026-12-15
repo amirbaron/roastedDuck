@@ -52,6 +52,9 @@ pub struct QueryClient {
     /// `debug_force_external`: operators that can work out of core start out of core
     /// (`ClientConfig::force_external`).
     pub force_external: bool,
+    /// `PRAGMA verify_parallelism`: parallel work is split as finely as it can be
+    /// (`ClientConfig::verify_parallelism`).
+    pub verify_parallelism: bool,
     /// The connection's loggers (`Logger::Get(context)`).
     pub logger: Option<Arc<dyn roastedduck_function::logging::ClientLogger>>,
     /// The estimated cardinality of the plan's operators.
@@ -152,6 +155,11 @@ impl ExecutionContext {
     /// `ClientConfig::force_external` (`debug_force_external`).
     pub fn force_external(&self) -> bool {
         self.client.force_external
+    }
+
+    /// `ClientConfig::verify_parallelism` (`PRAGMA verify_parallelism`).
+    pub fn verify_parallelism(&self) -> bool {
+        self.client.verify_parallelism
     }
 
     /// The logger of `PhysicalOperator` entries about `op`, if the query writes them

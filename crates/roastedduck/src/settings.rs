@@ -205,8 +205,11 @@ pub(crate) struct Settings {
     /// Warnings options logged while they were set, for the connection to log.
     pub(crate) pending_warnings: Vec<String>,
     /// The profiling options (`enable_profiling`, `profiling_output`, `profiling_mode`,
-    /// `profiling_coverage`, `custom_profiling_settings`).
+    /// `profiling_coverage`, `tracked_metrics`, ...).
     pub profiler: ProfilerConfig,
+    /// `PRAGMA verify_parallelism` (`ClientConfig::verify_parallelism`): parallel scans,
+    /// sorts and hash joins split their work as finely as they can.
+    pub verify_parallelism: bool,
 }
 
 /// The canonical option `name` stands for, resolving aliases (`DBConfig::GetOptionByName`).

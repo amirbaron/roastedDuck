@@ -43,6 +43,8 @@ pub struct QueryOptions {
     pub streaming_result: bool,
     /// The `debug_force_external` setting (`ClientConfig::force_external`).
     pub force_external: bool,
+    /// `PRAGMA verify_parallelism` (`ClientConfig::verify_parallelism`).
+    pub verify_parallelism: bool,
     /// The stack the plan's measure asks for: every task of the query, on whichever thread
     /// runs it, has at least that much (`task_scheduler::on_task_stack`).
     pub stack: usize,
@@ -62,6 +64,7 @@ impl Default for QueryOptions {
             streaming_result: false,
             stack: 0,
             force_external: false,
+            verify_parallelism: false,
             deadline: None,
         }
     }
@@ -139,6 +142,7 @@ impl QueryExecution {
         let opener = roastedduck_function::file_system::opener();
         let client = Arc::new(QueryClient {
             force_external: options.force_external,
+            verify_parallelism: options.verify_parallelism,
             logger: opener.as_ref().and_then(|opener| opener.logger()),
             estimates: options.estimates.clone(),
             deadline: options.deadline,

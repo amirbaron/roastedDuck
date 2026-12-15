@@ -5528,7 +5528,15 @@ impl Connection {
                     _ => None,
                 };
                 if let Some((setting, enabled)) = progress_setting {
+                    // They stand for `SET <setting> = ...`, which the lock applies to.
+                    self.settings.check_lock(setting)?;
                     self.settings.set(setting, &Value::boolean(enabled))?;
+                    return Ok(StatementRun::Done(nothing()));
+                }
+                // `PragmaEnableForceParallelism` / `PragmaDisableForceParallelism`.
+                if lower == "verify_parallelism" || lower == "disable_verify_parallelism" {
+                    self.settings.check_lock("verify_parallelism")?;
+                    self.settings.verify_parallelism = lower == "verify_parallelism";
                     return Ok(StatementRun::Done(nothing()));
                 }
                 // `PragmaEnableOptimizer` / `PragmaDisableOptimizer`: `SET SESSION
@@ -5753,6 +5761,7 @@ impl Connection {
             estimates,
             streaming_result: streaming,
             force_external: self.settings.force_external(),
+            verify_parallelism: self.settings.verify_parallelism,
             stack,
             deadline: self.query_deadline,
         };
@@ -6042,8 +6051,6 @@ fn needs_vacuum_lock(plan: &LogicalOperator) -> bool {
 
 /// Pragmas without a result that only tune testing or profiling behaviour.
 const NO_OP_PRAGMAS: &[&str] = &[
-    "verify_parallelism",
-    "disable_verify_parallelism",
     "enable_profiling",
     "enable_profile",
     "disable_profiling",

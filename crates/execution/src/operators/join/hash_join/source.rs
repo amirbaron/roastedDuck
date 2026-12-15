@@ -68,6 +68,8 @@ pub struct HashJoinGlobalSourceState {
     /// Signalled when a stage's progress changes, waking threads without work.
     changed: Condvar,
     threads: usize,
+    /// `verify_parallelism`: one chunk per build task and per probe thread.
+    verify_parallelism: bool,
 }
 
 /// The work a thread claimed.
@@ -256,7 +258,8 @@ impl PhysicalHashJoin {
             match progress.stage {
                 Stage::Build if progress.build_next != progress.build_count => {
                     let from = progress.build_next;
-                    progress.build_next = (from + CHUNKS_PER_TASK).min(progress.build_count);
+                    let chunks = if global.verify_parallelism { 1 } else { CHUNKS_PER_TASK };
+                    progress.build_next = (from + chunks).min(progress.build_count);
                     local.task = Some(Task::Build(from..progress.build_next));
                     return Ok(true);
                 }
@@ -440,6 +443,7 @@ impl Source for PhysicalHashJoin {
             }),
             changed: Condvar::new(),
             threads: ctx.env.threads().max(1),
+            verify_parallelism: ctx.verify_parallelism(),
         })
     }
 
@@ -512,6 +516,7 @@ impl Source for PhysicalHashJoin {
         } else {
             return 1;
         };
-        (count / (STANDARD_VECTOR_SIZE * PARALLEL_SCAN_CHUNK_COUNT)).max(1)
+        let chunks = if global.verify_parallelism { 1 } else { PARALLEL_SCAN_CHUNK_COUNT };
+        (count / (STANDARD_VECTOR_SIZE * chunks)).max(1)
     }
 }

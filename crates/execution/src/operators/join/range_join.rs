@@ -220,6 +220,7 @@ impl SortedTable {
             threads,
             connections: 1,
             force_external: ctx.force_external(),
+            verify_parallelism: ctx.verify_parallelism(),
             ..SortConfig::default()
         };
         let sink = sort.global_sink_state(config);

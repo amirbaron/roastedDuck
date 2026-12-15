@@ -526,6 +526,7 @@ impl WindowMergeSortTree {
             threads: 1,
             connections: 1,
             force_external,
+            verify_parallelism: ctx.verify_parallelism(),
             ..SortConfig::default()
         };
         let global = sort.global_sink_state(config);

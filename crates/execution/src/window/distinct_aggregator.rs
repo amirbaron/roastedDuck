@@ -54,6 +54,7 @@ impl DistinctSink {
             threads: 1,
             connections: 1,
             force_external: ctx.force_external(),
+            verify_parallelism: ctx.verify_parallelism(),
             ..SortConfig::default()
         });
         let local = sort.local_sink_state();

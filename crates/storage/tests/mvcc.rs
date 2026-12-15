@@ -388,6 +388,31 @@ fn large_appends_span_row_groups_and_scan_in_parallel() {
     assert_eq!(sums.iter().sum::<i64>(), expected);
     let stats = table.column_statistics(0).unwrap();
     assert_eq!(stats.numeric_max(), Some(Value::integer(total - 1)));
+
+    // `verify_parallelism`: every morsel is one vector, and the morsels cover every row
+    // exactly once.
+    let parallel = table.initialize_parallel_scan(&t2, None);
+    parallel.set_verify_parallelism(true);
+    let mut state = TableScanState::default();
+    state.initialize(vec![StorageIndex::new(0)], None);
+    let (mut morsels, mut rows, mut sum) = (0usize, 0usize, 0i64);
+    let mut chunk = DataChunk::default();
+    while table.next_parallel_scan(&t2, &parallel, &mut state).unwrap() {
+        morsels += 1;
+        let mut morsel_rows = 0;
+        while table.scan_morsel(&t2, &mut chunk, &mut state).unwrap() {
+            morsel_rows += chunk.len();
+            for row in 0..chunk.len() {
+                sum += i64::from(chunk.column(0).get_value(row).as_i32().unwrap());
+            }
+        }
+        assert!(morsel_rows <= 2048, "a verify_parallelism morsel is one vector");
+        rows += morsel_rows;
+    }
+    assert_eq!(rows, total as usize);
+    assert_eq!(sum, expected);
+    assert_eq!(morsels, (total as usize).div_ceil(2048));
+    assert!(table.max_threads_verifying(true) > table.max_threads());
     manager.commit(&t2).unwrap();
 }
 

@@ -359,8 +359,10 @@ and verification is chosen with debug settings. roastedDuck follows (M6, see
   are accepted when they leave the verification off and fail with `Not implemented`
   otherwise. (`debug_verify_serializer` needs a logical-plan deserializer;
   `debug_force_fetch_row` needs the storage's row-by-row scan path.)
-- `PRAGMA verify_parallelism` (which 2.0.1 keeps) is accepted and does not yet make
-  parallel scans hand out one vector per task.
+- `PRAGMA verify_parallelism` (which 2.0.1 keeps) is real: table scans hand out one vector
+  per task, sorts merge in one-vector partitions, and the hash join finalizes in parallel
+  with one chunk per build task and probe thread. Parallel CSV, Parquet and JSON readers do
+  not split finer under it (they do not in C++ either).
 
 None of these changes the result of a correct query; they are listed so that a test that
 relies on a verification is not misread.

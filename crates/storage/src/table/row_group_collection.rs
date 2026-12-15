@@ -556,6 +556,7 @@ impl RowGroupCollection {
             .map(|(options, transaction)| order_row_groups(&row_groups.tree.nodes(), options, transaction));
         inner.row_groups = Some(row_groups);
         inner.next_row_group = 0;
+        inner.vector_index = 0;
         inner.batch_index = 0;
         inner.processed_rows = 0;
     }
@@ -570,7 +571,7 @@ impl RowGroupCollection {
         filters: &mut ScanFilterInfo,
     ) -> Result<bool> {
         loop {
-            let (position, node, max_row, row_groups) = {
+            let (position, node, max_row, row_groups, vector_index) = {
                 let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 let Some(row_groups) = inner.row_groups.clone() else {
                     return Ok(false);
@@ -587,12 +588,27 @@ impl RowGroupCollection {
                     scan_state.batch_index = inner.batch_index;
                     return Ok(false);
                 }
-                inner.next_row_group += 1;
-                inner.processed_rows += node.node.count();
+                let count = node.node.count();
+                let (vector_index, max_row) = if inner.verify_parallelism {
+                    // One vector per assignment.
+                    let vector_index = inner.vector_index;
+                    let end = (VECTOR_SIZE * (vector_index as u64 + 1)).min(count);
+                    inner.vector_index += 1;
+                    if inner.vector_index as u64 * VECTOR_SIZE >= count {
+                        inner.next_row_group += 1;
+                        inner.vector_index = 0;
+                    }
+                    inner.processed_rows += end - VECTOR_SIZE * vector_index as u64;
+                    (vector_index, node.row_start + end)
+                } else {
+                    inner.next_row_group += 1;
+                    inner.processed_rows += count;
+                    (0, node.row_end())
+                };
                 inner.batch_index += 1;
                 scan_state.batch_index = inner.batch_index;
-                let max_row = node.row_end().min(inner.max_row);
-                (position, node, max_row, row_groups)
+                let max_row = max_row.min(inner.max_row);
+                (position, node, max_row, row_groups, vector_index)
             };
             scan_state.max_row = max_row;
             if scan_state.column_scans.is_empty() {
@@ -602,7 +618,7 @@ impl RowGroupCollection {
             scan_state.row_groups = Some(row_groups);
             if node
                 .node
-                .initialize_scan(scan_state, column_ids, filters, node.row_start, 0)?
+                .initialize_scan(scan_state, column_ids, filters, node.row_start, vector_index)?
             {
                 scan_state.row_group = Some((position, node));
                 return Ok(true);
