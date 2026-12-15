@@ -56,6 +56,9 @@ pub struct QueryProfiler {
     memory: Option<BufferManager>,
     peak_memory: AtomicU64,
     peak_temp_dir_size: AtomicU64,
+    /// The nanoseconds the query's threads waited for one of its tasks to become
+    /// available (`Executor::blocked_thread_time`, `SYSTEM.BLOCKED_THREAD_TIME`).
+    blocked_nanos: AtomicU64,
 }
 
 impl Default for QueryProfiler {
@@ -82,7 +85,20 @@ impl QueryProfiler {
             memory: None,
             peak_memory: AtomicU64::new(0),
             peak_temp_dir_size: AtomicU64::new(0),
+            blocked_nanos: AtomicU64::new(0),
         }
+    }
+
+    /// Adds time a thread of the query waited for one of its tasks
+    /// (`Executor::WaitForTask`'s `blocked_thread_time += ...`).
+    pub fn add_blocked_time(&self, waited: Duration) {
+        let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+        self.blocked_nanos.fetch_add(nanos, Ordering::Relaxed);
+    }
+
+    /// The time the query's threads waited for one of its tasks.
+    pub fn blocked_time(&self) -> Duration {
+        Duration::from_nanos(self.blocked_nanos.load(Ordering::Relaxed))
     }
 
     /// The profiler of a query that samples the memory use of `buffer_manager`.

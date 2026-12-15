@@ -711,6 +711,14 @@ impl BufferManager {
             alloc_size as u64,
             reservation,
         );
+        // `ClientBufferManager::TrackMemoryAllocation`: the block's memory usage counts
+        // toward the running query's `system.total_memory_allocated`.
+        if tag.counts_toward_query() {
+            roastedduck_common::profiling::add_to_counter(
+                roastedduck_common::profiling::MetricType::TotalMemoryAllocated,
+                alloc_size as u64,
+            );
+        }
         Ok(Arc::new(BlockHandle::new(block_id, None, memory)))
     }
 
@@ -731,6 +739,12 @@ impl BufferManager {
             size as u64,
             reservation,
         );
+        if tag.counts_toward_query() {
+            roastedduck_common::profiling::add_to_counter(
+                roastedduck_common::profiling::MetricType::TotalMemoryAllocated,
+                size as u64,
+            );
+        }
         Ok(Arc::new(BlockHandle::new(block_id, None, memory)))
     }
 

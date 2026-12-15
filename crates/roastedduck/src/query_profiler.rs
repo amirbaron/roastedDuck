@@ -1074,6 +1074,14 @@ impl QueryProfiler {
                 *entry = MetricValue::UBigint(entry.as_u64().max(value));
             }
         }
+        // `Executor::Flush`'s `SetBlockedTime`: the time the query's threads waited for one
+        // of its tasks.
+        if root.info.collects(MetricType::BlockedThreadTime) {
+            self.global_info.insert(
+                MetricType::BlockedThreadTime,
+                MetricValue::Double(profiler.blocked_time().as_secs_f64()),
+            );
+        }
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             if let Some(key) = node.operator {
@@ -1138,18 +1146,6 @@ impl QueryProfiler {
         Ok(())
     }
 
-    /// `QueryProfiler::SetBlockedTime`: our tasks never block, so threads spent no time
-    /// blocked.
-    fn set_blocked_time(&mut self) {
-        let Some(root) = &self.root else {
-            return;
-        };
-        if root.info.collects(MetricType::BlockedThreadTime) {
-            self.global_info
-                .insert(MetricType::BlockedThreadTime, MetricValue::Double(0.0));
-        }
-    }
-
     /// `QueryProfiler::FinalizeMetricsInternal`: the query-wide metrics of the root.
     fn finalize_metrics(&mut self, config: &ProfilerConfig) -> Result<()> {
         if self.metrics_finalized || !self.is_enabled(config) || self.root.is_none() {
@@ -1159,7 +1155,6 @@ impl QueryProfiler {
             u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
         });
         self.query_metrics.update(MetricType::Latency, latency);
-        self.set_blocked_time();
         let Some(root) = &mut self.root else {
             return Ok(());
         };
@@ -1177,6 +1172,12 @@ impl QueryProfiler {
                 root.info.metrics.insert(*phase, MetricValue::Double(*timing));
             }
         }
+        // An optimizer pass that did not run (disabled, or one roastedDuck does not have)
+        // has no timing: it is left out, as DuckDB lists the passes it timed.
+        let phase_timings = &self.phase_timings;
+        root.info
+            .metrics
+            .retain(|metric, _| !metric.is_optimizer() || phase_timings.contains_key(metric));
         let child_info = root
             .children
             .first()

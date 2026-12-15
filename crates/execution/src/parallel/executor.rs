@@ -244,15 +244,18 @@ impl QueryExecution {
     /// (`Executor::WaitForTask`).
     pub fn wait_for_blocked_task(&self) {
         let shared = &self.shared;
+        let begin = shared.profiler.as_ref().map(|_| std::time::Instant::now());
         {
             let blocked = lock(&shared.blocked);
             if blocked.tasks.is_empty() || shared.result_collector_is_blocked(&blocked) {
+                shared.add_blocked_time(begin);
                 return;
             }
         }
         shared
             .producer
             .wait_timeout(|| shared.is_complete() || shared.is_cancelled(), WAIT_TIME);
+        shared.add_blocked_time(begin);
     }
 
     /// Whether every pipeline completed or a task failed (`Executor::ExecutionIsFinished`).
@@ -264,6 +267,7 @@ impl QueryExecution {
     /// has a chunk to read, or the query completed or failed.
     pub fn wait_for_task(&self) {
         let shared = &self.shared;
+        let begin = shared.profiler.as_ref().map(|_| std::time::Instant::now());
         let generation = shared.wake_generation.load(Ordering::Acquire);
         shared.producer.wait(|| {
             shared.is_complete()
@@ -274,6 +278,7 @@ impl QueryExecution {
                 // producer can wake us again until the client consumes a chunk.
                 || !lock(&shared.blocked).tasks.is_empty()
         });
+        shared.add_blocked_time(begin);
     }
 
     /// Runs the query to completion and returns the root's finalized sink state.
@@ -551,6 +556,14 @@ impl ExecutorShared {
     /// The query's first error, if one was pushed (taken, so it is reported once).
     fn take_error(&self) -> Option<Error> {
         lock(&self.error).take()
+    }
+
+    /// Records that the query thread waited since `begin` (set when the query is
+    /// profiled) for one of the query's tasks (`Executor::WaitForTask`).
+    fn add_blocked_time(&self, begin: Option<std::time::Instant>) {
+        if let (Some(profiler), Some(begin)) = (&self.profiler, begin) {
+            profiler.add_blocked_time(begin.elapsed());
+        }
     }
 
     /// Creates the event graph and schedules the events without dependencies
