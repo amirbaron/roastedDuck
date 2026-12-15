@@ -177,11 +177,11 @@ psm::psm_stack_manipulation! {
                         let usable = mapping.cast::<u8>().add(page).cast();
                         let result =
                             libc::mprotect(usable, length - 2 * page, libc::PROT_READ | libc::PROT_WRITE);
-                        if result == -1 {
-                            let error = std::io::Error::last_os_error();
+                        let failure = (result == -1).then(std::io::Error::last_os_error);
+                        if failure.is_some() {
                             libc::munmap(mapping, length);
-                            panic!("mprotect failed: {error}");
                         }
+                        assert!(failure.is_none(), "mprotect failed: {failure:?}");
                         Self { mapping, length, page }
                     }
                 }
@@ -373,11 +373,16 @@ mod tests {
     #[test]
     fn a_recursion_that_grows_every_few_levels_never_runs_off_the_stack() {
         #[inline(never)]
+        #[allow(clippy::large_stack_arrays, reason = "a level as large as grow_every allows")]
         fn recurse(depth: usize, levels: usize) -> usize {
             grow_every(depth, || {
                 let padding = [1u8; GROW_EVERY_LEVEL - 1024];
                 std::hint::black_box(&padding);
-                if depth == levels { 0 } else { 1 + recurse(depth + 1, levels) }
+                if depth == levels {
+                    0
+                } else {
+                    1 + recurse(depth + 1, levels)
+                }
             })
         }
         let depth = std::thread::Builder::new()
@@ -436,7 +441,7 @@ mod tests {
     fn segments_are_reused_and_the_stack_left_is_restored() {
         let address = || {
             let local = 0u8;
-            std::hint::black_box(&local) as *const u8 as usize
+            std::ptr::from_ref(std::hint::black_box(&local)).addr()
         };
         std::thread::Builder::new()
             .stack_size(256 * 1024)

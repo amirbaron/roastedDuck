@@ -1484,21 +1484,21 @@ impl PlanGenerator {
                     let io = Arc::clone(catalog.io()?);
                     // The table a `CREATE OR REPLACE` drops stops referencing the tables of
                     // its foreign keys, as with `DROP TABLE`.
-                    let replaced = if info.info.on_conflict == roastedduck_ast::OnCreateConflict::ReplaceOnConflict
-                    {
-                        let roastedduck_ast::CreateInfoKind::Table(table) = &info.info.kind else {
-                            return Err(Error::internal("expected a table"));
+                    let replaced =
+                        if info.info.on_conflict == roastedduck_ast::OnCreateConflict::ReplaceOnConflict {
+                            let roastedduck_ast::CreateInfoKind::Table(table) = &info.info.kind else {
+                                return Err(Error::internal("expected a table"));
+                            };
+                            crate::operators::replaced_table_references(
+                                &context.client,
+                                &catalog,
+                                &context.transaction,
+                                &info.schema,
+                                &table.table,
+                            )?
+                        } else {
+                            Vec::new()
                         };
-                        crate::operators::replaced_table_references(
-                            &context.client,
-                            &catalog,
-                            &context.transaction,
-                            &info.schema,
-                            &table.table,
-                        )?
-                    } else {
-                        Vec::new()
-                    };
                     let creator = Arc::new(CatalogTableCreator {
                         catalog,
                         schema: info.schema,

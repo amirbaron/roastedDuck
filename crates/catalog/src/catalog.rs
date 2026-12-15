@@ -1191,7 +1191,16 @@ impl Catalog {
         if_exists: bool,
         allow_internal: bool,
     ) -> Result<()> {
-        self.drop_entry_referencing(transaction, ty, schema, name, cascade, if_exists, allow_internal, &[])
+        self.drop_entry_referencing(
+            transaction,
+            ty,
+            schema,
+            name,
+            cascade,
+            if_exists,
+            allow_internal,
+            &[],
+        )
     }
 
     /// [`Catalog::drop_entry_with_internal`]. A dropped table's foreign keys stop
@@ -1240,7 +1249,14 @@ impl Catalog {
                 ty.display_name()
             )));
         }
-        self.drop_entry_internal(transaction, schema, &existing, cascade, allow_internal, referenced)
+        self.drop_entry_internal(
+            transaction,
+            schema,
+            &existing,
+            cascade,
+            allow_internal,
+            referenced,
+        )
     }
 
     /// `DuckSchemaEntry::DropEntryInternal`: drops `existing`, an entry of `schema`, for a

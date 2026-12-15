@@ -12,8 +12,8 @@ use roastedduck_ast::{
     TableColumnType,
 };
 use roastedduck_catalog::{
-    Catalog, CatalogEntry, CatalogType, EntryKind, IndexEntry, ReferencedDependencies, SequenceEntry, TableEntry,
-    ViewEntry,
+    Catalog, CatalogEntry, CatalogType, EntryKind, IndexEntry, ReferencedDependencies, SequenceEntry,
+    TableEntry, ViewEntry,
 };
 use roastedduck_common::{Error, Result};
 use roastedduck_planner::{ClientContext, Expression, ExpressionKind};
