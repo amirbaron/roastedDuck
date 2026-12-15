@@ -120,6 +120,19 @@ impl Shared {
     }
 }
 
+/// The most background workers a scheduler starts, whatever `threads` asks for.
+///
+/// DuckDB starts `threads - 1` workers and stops at the first thread the system refuses
+/// (`TaskSchedulerPool::RelaunchThreads`). roastedDuck's workers reserve a deep stack
+/// ([`roastedduck_common::stack::WORKER_STACK`]), and starting about ten thousand of them
+/// made the macOS kernel panic (a pthread spinlock timeout after `SET threads = 100000`,
+/// 2026-12-15). More workers than this cannot run at once anyway; `threads` still reports
+/// the requested value, so the difference is not visible to SQL.
+fn max_workers() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    cores.saturating_mul(8).clamp(256, 1024)
+}
+
 /// A background worker and the flag that keeps it running.
 struct WorkerThread {
     marker: Arc<AtomicBool>,
@@ -166,10 +179,11 @@ impl TaskScheduler {
         self.requested_threads.store(threads.max(1), Ordering::Relaxed);
     }
 
-    /// Starts or stops background workers so that `threads - 1` are running
-    /// (`RelaunchThreads`). Stopped workers finish the task they are running first.
+    /// Starts or stops background workers so that `threads - 1` are running, at most
+    /// [`max_workers`] (`RelaunchThreads`). Stopped workers finish the task they are
+    /// running first.
     fn relaunch_threads(&self) {
-        let wanted = self.number_of_threads() - 1;
+        let wanted = (self.number_of_threads() - 1).min(max_workers());
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         if workers.len() == wanted {
             return;
@@ -477,6 +491,18 @@ mod tests {
         drop(scheduler.create_producer(0));
         assert_eq!(scheduler.workers.lock().unwrap().len(), 0);
         assert_eq!(scheduler.number_of_threads(), 1);
+    }
+
+    #[test]
+    fn huge_thread_counts_start_at_most_max_workers() {
+        let scheduler = TaskScheduler::new(1);
+        scheduler.set_threads(100_000);
+        drop(scheduler.create_producer(0));
+        assert_eq!(scheduler.workers.lock().unwrap().len(), max_workers());
+        assert_eq!(scheduler.number_of_threads(), 100_000);
+        scheduler.set_threads(2);
+        drop(scheduler.create_producer(0));
+        assert_eq!(scheduler.workers.lock().unwrap().len(), 1);
     }
 
     #[test]
