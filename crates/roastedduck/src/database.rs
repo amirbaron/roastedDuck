@@ -3336,6 +3336,7 @@ impl Connection {
             .and_then(|milliseconds| {
                 std::time::Instant::now().checked_add(std::time::Duration::from_millis(milliseconds))
             });
+        self.function_client.set_query_deadline(self.query_deadline);
         // `PendingStatementOrPreparedStatement` starts the profiler first.
         let is_explain_analyze = matches!(
             &statement.kind,
@@ -3401,6 +3402,9 @@ impl Connection {
         invalidate_transaction: bool,
     ) -> Result<MaterializedResult> {
         let query = query.as_ref();
+        // `EndQueryInternal`: the query's deadline ends with it.
+        self.query_deadline = None;
+        self.function_client.set_query_deadline(None);
         let metrics = self.profiler.active_metrics().cloned();
         let metrics_guard = roastedduck_common::profiling::activate(metrics.as_ref());
         let _opener_guard =

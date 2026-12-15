@@ -325,6 +325,8 @@ impl HttpStats {
 #[derive(Debug)]
 pub struct FunctionClient {
     interrupt_flag: Mutex<Option<Arc<AtomicBool>>>,
+    /// When the running query runs out of time (`max_execution_time`).
+    query_deadline: Mutex<Option<std::time::Instant>>,
     random: Mutex<RandomEngine>,
     /// The id of the current transaction and its start time in microseconds since the
     /// epoch (DuckDB's `MetaTransaction::start_timestamp`).
@@ -380,6 +382,7 @@ impl Default for FunctionClient {
     fn default() -> Self {
         Self {
             interrupt_flag: Mutex::default(),
+            query_deadline: Mutex::default(),
             random: Mutex::default(),
             transaction: Mutex::default(),
             query: Mutex::default(),
@@ -405,6 +408,37 @@ impl FunctionClient {
     /// Query cancellation shared with extension I/O.
     pub fn set_interrupt_flag(&self, flag: Arc<AtomicBool>) {
         *self.interrupt_flag.lock().unwrap_or_else(PoisonError::into_inner) = Some(flag);
+    }
+
+    /// Sets when the running query runs out of time (`ClientContext::query_deadline`).
+    pub fn set_query_deadline(&self, deadline: Option<std::time::Instant>) {
+        *self.query_deadline.lock().unwrap_or_else(PoisonError::into_inner) = deadline;
+    }
+
+    /// `ClientContext::InterruptCheck`: fails once the query was interrupted or ran past
+    /// its deadline.
+    pub fn interrupt_check(&self) -> Result<()> {
+        if self
+            .interrupt_flag()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(roastedduck_common::Error::new(
+                roastedduck_common::ErrorKind::Interrupt,
+                "Interrupted!",
+            ));
+        }
+        if self
+            .query_deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(roastedduck_common::Error::new(
+                roastedduck_common::ErrorKind::Interrupt,
+                "Query exceeded maximum execution time",
+            ));
+        }
+        Ok(())
     }
 
     pub fn interrupt_flag(&self) -> Option<Arc<AtomicBool>> {
