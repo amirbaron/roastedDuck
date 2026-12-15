@@ -125,11 +125,14 @@ pub enum CheckpointAbort {
     BeforeDeletingCheckpointWal,
     BeforeHeaderNonFatal,
     InMemoryCheckpoint,
+    /// A commit crashes after writing its WAL entries, before the `WAL_FLUSH` that commits
+    /// them (`DEBUG_ABORT_BEFORE_WAL_FLUSH`, see `WriteAheadLog::set_abort_before_flush`).
+    BeforeWalFlush,
 }
 
 impl CheckpointAbort {
     /// Every value with its `EnumUtil` name.
-    pub const ALL: [(Self, &'static str); 9] = [
+    pub const ALL: [(Self, &'static str); 10] = [
         (Self::NoAbort, "NONE"),
         (Self::BeforeTruncate, "BEFORE_TRUNCATE"),
         (Self::BeforeHeader, "BEFORE_HEADER"),
@@ -142,6 +145,7 @@ impl CheckpointAbort {
         ),
         (Self::BeforeHeaderNonFatal, "BEFORE_HEADER_NON_FATAL"),
         (Self::InMemoryCheckpoint, "IN_MEMORY_CHECKPOINT"),
+        (Self::BeforeWalFlush, "BEFORE_WAL_FLUSH"),
     ];
 
     /// `EnumUtil::FromString<CheckpointAbort>` (case-insensitive).
@@ -181,6 +185,7 @@ impl CheckpointAbort {
                 ErrorKind::Io,
                 "In-memory checkpoint aborted because of PRAGMA debug_checkpoint_abort flag",
             ),
+            Self::BeforeWalFlush => fatal("Simulated crash before WAL_FLUSH write"),
             Self::NoAbort => Error::internal("no checkpoint abort"),
         }
     }
@@ -338,6 +343,7 @@ impl StorageManager {
             size,
             requires_truncate,
         ));
+        wal.set_abort_before_flush(self.checkpoint_config().abort == CheckpointAbort::BeforeWalFlush);
         self.wal
             .set(Arc::clone(&wal))
             .map_err(|_| roastedduck_common::Error::internal("the WAL is set up once"))?;
@@ -370,12 +376,15 @@ impl StorageManager {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sets the settings checkpoints follow.
+    /// Sets the settings checkpoints follow (and commits, for `before_wal_flush`).
     pub fn set_checkpoint_config(&self, config: CheckpointConfig) {
         *self
             .checkpoint_config
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = config;
+        if let Some(wal) = self.wal.get() {
+            wal.set_abort_before_flush(config.abort == CheckpointAbort::BeforeWalFlush);
+        }
     }
 
     /// How a checkpoint writes the data of tables: `full_checkpoint` when no transaction

@@ -429,6 +429,16 @@ fn check_supported_verification(option: &str, value: &Value) -> Result<()> {
     if value.is_null() {
         return Ok(());
     }
+    // `DebugOrderVerificationSetting::OnSet` parses the upper-cased value first: a value
+    // that is no member of the enum gets the enum's error.
+    if option == "debug_order_verification"
+        && let Some((enum_name, values)) = find_option(option).and_then(|definition| definition.enum_type)
+    {
+        let text = value.to_varchar()?.to_uppercase();
+        if !values.contains(&text.as_str()) {
+            return Err(enum_value_error(&text, enum_name, values));
+        }
+    }
     let refused = if let Some((_, off)) = UNSUPPORTED_VERIFICATIONS
         .iter()
         .find(|(name, _)| *name == option)
@@ -449,6 +459,22 @@ fn check_supported_verification(option: &str, value: &Value) -> Result<()> {
     Err(Error::not_implemented(format!(
         "{option} is not supported yet: roastedDuck does not perform this verification"
     )))
+}
+
+/// `ExtensionRepositoryManager::ParseAccess` with `ExtensionRepositoryAccessLevel`: the
+/// level of a value of `allow_extension_repositories`, from `hosts` (3, the default) down
+/// to `forbidden` (0).
+fn extension_repository_access(value: &str) -> Result<u8> {
+    match value.to_lowercase().as_str() {
+        "hosts" => Ok(3),
+        "allowed" => Ok(2),
+        "hosts_only" => Ok(1),
+        "forbidden" => Ok(0),
+        _ => Err(Error::invalid_input(format!(
+            "Invalid value '{value}' for allow_extension_repositories: expected 'hosts', 'allowed', \
+             'hosts_only' or 'forbidden'"
+        ))),
+    }
 }
 
 /// The checks of the options' `OnSet` / `SetGlobal` / `SetLocal` callbacks on a value
@@ -484,11 +510,45 @@ pub(crate) fn check_value(option: &str, value: &Value) -> Result<()> {
         }
     };
     match option {
-        "allocator_background_threads"
-        | "allow_community_extensions"
-        | "allow_extension_repositories"
-        | "initial_column_segment_size"
-        | "tracked_metrics" => null_check(&format!("{option} setting cannot be NULL"))?,
+        "allocator_background_threads" | "allow_community_extensions" | "tracked_metrics" => {
+            null_check(&format!("{option} setting cannot be NULL"))?;
+        }
+        // `AllowExtensionRepositoriesSetting::OnSet`: `ExtensionRepositoryManager::ParseAccess`.
+        "allow_extension_repositories" => {
+            null_check("allow_extension_repositories setting cannot be NULL")?;
+            extension_repository_access(&value.to_varchar()?)?;
+        }
+        // `CurrentDialectSetting::SetLocal`: no dialect extension is installed (the grammar
+        // extensions are M7's), so only NULL, which clears the dialect, is accepted.
+        "current_dialect" if !value.is_null() => {
+            return Err(Error::invalid_input(format!(
+                "Dialect \"{}\" is not installed",
+                value.to_varchar()?
+            )));
+        }
+        // `InitialColumnSegmentSizeSetting::OnSet`.
+        "initial_column_segment_size" => {
+            null_check("initial_column_segment_size setting cannot be NULL")?;
+            let size = value
+                .default_cast_as(&LogicalType::UBIGINT)?
+                .as_u64()
+                .unwrap_or_default();
+            if size < roastedduck_buffer::DEFAULT_BLOCK_HEADER_STORAGE_SIZE as u64 {
+                return Err(Error::invalid_input(
+                    "The initial column segment size must be at least 8 bytes (default block header storage size)",
+                ));
+            }
+            if !size.is_power_of_two() {
+                return Err(Error::invalid_input(
+                    "The initial column segment size must be a power of two",
+                ));
+            }
+        }
+        // `DBConfig::ParseMemoryLimitOrMaximum` of `MaxStreamingBufferSizeSetting::SetLocal`
+        // and `AllocatorBulkDeallocationFlushThresholdSetting::SetGlobal`.
+        "max_streaming_buffer_size" | "allocator_bulk_deallocation_flush_threshold" if !value.is_null() => {
+            roastedduck_buffer::parse_memory_limit(&value.to_varchar()?)?;
+        }
         "progress_bar_time" => {
             let wait = value
                 .default_cast_as(&LogicalType::INTEGER)?
@@ -817,6 +877,10 @@ impl Settings {
                 "This setting is deprecated and can no longer be used. Check out the DuckDB docs on logging for \
                  more information",
             )),
+            // `StandardVectorSizeSetting::ResetGlobal`.
+            "standard_vector_size" => Err(Error::invalid_input(
+                "standard_vector_size is a read-only setting determined at compile time",
+            )),
             _ => Ok(()),
         }
     }
@@ -918,6 +982,27 @@ impl Settings {
     /// `max_execution_time`, in milliseconds (0: no limit).
     pub(crate) fn max_execution_time(&self) -> i64 {
         self.hot.max_execution_time
+    }
+
+    /// `AllowExtensionRepositoriesSetting::OnSet`: while the database runs, the setting only
+    /// moves down, `hosts` -> `allowed` -> `hosts_only` -> `forbidden`. At start-up the
+    /// current value is the default, `hosts`, so every value is accepted.
+    fn check_extension_repository_access(&self, value: &str) -> Result<()> {
+        let new_access = extension_repository_access(value)?;
+        let current = self
+            .assigned
+            .iter()
+            .find(|(name, _)| *name == "allow_extension_repositories")
+            .and_then(|(_, value)| value.to_varchar().ok())
+            .unwrap_or_else(|| "hosts".to_owned());
+        let current_access = extension_repository_access(&current).unwrap_or(3);
+        if new_access > current_access {
+            return Err(Error::invalid_input(
+                "allow_extension_repositories can only be tightened while the database is running: 'hosts' -> \
+                 'allowed' -> 'hosts_only' -> 'forbidden'",
+            ));
+        }
+        Ok(())
     }
 
     /// Resolves [`HotSettings`] after option `option` was set or reset.
@@ -1069,6 +1154,9 @@ impl Settings {
     fn apply(&mut self, option: &'static str, value: &Value) -> Result<()> {
         let canonical = option_by_name(option).unwrap_or(option);
         check_value(canonical, value)?;
+        if canonical == "allow_extension_repositories" {
+            self.check_extension_repository_access(&value.to_varchar()?)?;
+        }
         if canonical == "allowed_configs" {
             self.set_allowed_configs(value)?;
         }
@@ -1323,6 +1411,10 @@ impl Settings {
         let name = name.as_ref();
         let option = canonical_name(name).ok_or_else(|| unrecognized(name, |option| self.enabled(option)))?;
         check_user_adjustable(option)?;
+        if option == "allow_extension_repositories" {
+            // The reset runs `OnSet` with the default, `hosts`.
+            self.check_extension_repository_access("hosts")?;
+        }
         self.assigned.retain(|(name, _)| *name != option);
         self.refresh_hot(option);
         if option == "progress_bar_time" {
@@ -1642,6 +1734,15 @@ impl SettingsSnapshot {
             // `MaxStreamingBufferSizeSetting::GetSetting`: the size, human readable.
             "max_streaming_buffer_size" => Value::varchar(roastedduck_buffer::format_bytes(
                 self.settings.streaming_buffer_size(),
+            )),
+            // `AllocatorBulkDeallocationFlushThresholdSetting::GetSetting`: the threshold,
+            // human readable (512 MiB by default).
+            "allocator_bulk_deallocation_flush_threshold" => Value::varchar(roastedduck_buffer::format_bytes(
+                assigned
+                    .filter(|value| !value.is_null())
+                    .and_then(|value| value.to_varchar().ok())
+                    .and_then(|text| roastedduck_buffer::parse_memory_limit(&text).ok())
+                    .unwrap_or(512 * 1024 * 1024),
             )),
             "operator_memory_limit" => match assigned
                 .filter(|value| !value.is_null())

@@ -1137,6 +1137,28 @@ impl DatabaseInstance {
         self.config.access_mode
     }
 
+    /// The current value of global boolean option `name` (`DBConfig::options`): as last
+    /// set globally, else as configured at start-up, else `false`.
+    pub(crate) fn global_flag(&self, name: &str) -> bool {
+        let flag = |value: &Value| {
+            value
+                .default_cast_as(&LogicalType::BOOLEAN)
+                .ok()
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+        };
+        let globals = self.global_settings.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, value)) = globals.values.iter().find(|(option, _)| *option == name) {
+            return value.as_ref().is_some_and(flag);
+        }
+        drop(globals);
+        self.config
+            .options
+            .iter()
+            .find(|(option, _)| option.eq_ignore_ascii_case(name))
+            .is_some_and(|(_, value)| flag(value))
+    }
+
     /// Every extension option with its global value.
     pub(crate) fn extension_option_values(&self) -> Vec<(roastedduck_function::ExtensionOption, Value)> {
         let globals = self
@@ -3562,6 +3584,18 @@ impl Connection {
         {
             result = Err(error);
         }
+        // `ApplyInvalidationPolicy`: a fatal error invalidates the database
+        // (`Exception::InvalidatesDatabase`), which must be restarted before it is used
+        // again; a database already invalidated keeps its first reason.
+        if let Err(error) = &result
+            && error.kind() == ErrorKind::Fatal
+            && self.database.instance().validity.invalidated().is_none()
+        {
+            self.database
+                .instance()
+                .validity
+                .invalidate(error.raw_message_bytes());
+        }
         result.map_err(|error| self.process_error(error, query))
     }
 
@@ -3896,6 +3930,19 @@ impl Connection {
 
     /// Records a `SET` / `RESET` (`value` `None`) of option `name` with `scope`: a global
     /// one is shared with the other connections, a local one overrides the global value.
+    /// `ExtensionRepositoryDirectorySetting::OnSet` while the database runs: the directory
+    /// decides which signing keys are trusted, so it is fixed at start-up unless unsigned
+    /// extensions are allowed anyway.
+    fn check_extension_repository_directory(&self, option: &str) -> Result<()> {
+        if option == "extension_repository_directory" && !self.settings.flag("allow_unsigned_extensions") {
+            return Err(Error::invalid_input(
+                "extension_repository_directory can only be set at startup while signature checking is enabled \
+                 (allow_unsigned_extensions=false)",
+            ));
+        }
+        Ok(())
+    }
+
     fn record_setting(&mut self, name: impl AsRef<[u8]>, value: Option<&Value>, scope: SetScope) {
         let name = name.as_ref();
         let Some(option) = crate::settings::canonical_option(name) else {
@@ -5385,6 +5432,7 @@ impl Connection {
             LogicalKind::Set { name, value, scope } => {
                 let native_name = name;
                 let name = self.settings.resolve_option(native_name)?;
+                self.check_extension_repository_directory(name)?;
                 // `PhysicalSet::SetVariable`: the value is cast to the option's type before
                 // any callback sees it.
                 let value = &crate::settings::cast_input(name, value)?;
@@ -5466,6 +5514,7 @@ impl Connection {
             LogicalKind::Reset { name, scope } => {
                 let native_name = name;
                 let name = self.settings.resolve_option(native_name)?;
+                self.check_extension_repository_directory(name)?;
                 if name.eq_ignore_ascii_case("current_transaction_invalidation_policy") {
                     let policy = self
                         .resolve_invalidation_policy(roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy);

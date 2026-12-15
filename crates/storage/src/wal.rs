@@ -409,6 +409,9 @@ struct WalState {
     /// `RECOVERY_MODE NO_WAL_WRITES`: commits are not logged, only their size counted so
     /// that checkpoints still happen (`AddWALSize`).
     no_writes: bool,
+    /// `debug_checkpoint_abort = 'before_wal_flush'`: the next commit writes its entries
+    /// without the `WAL_FLUSH` that commits them, and fails as if the process crashed.
+    abort_before_flush: bool,
 }
 
 /// The WAL of a database file.
@@ -462,6 +465,15 @@ impl WriteAheadLog {
             encryption: self.block_manager.encryption().cloned(),
             ..WalBatch::new(self.options.clone())
         }
+    }
+
+    /// Whether commits crash before their `WAL_FLUSH` (`debug_checkpoint_abort =
+    /// 'before_wal_flush'`).
+    pub fn set_abort_before_flush(&self, abort: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .abort_before_flush = abort;
     }
 
     /// Takes the WAL lock (`GetWALLock`): commits hold it while they write and publish
@@ -666,6 +678,18 @@ impl WalGuard<'_> {
             self.state.size += batch.buffer.len() as u64;
             self.state.last_commit_size = batch.buffer.len() as u64;
             return Ok(());
+        }
+        if self.state.abort_before_flush {
+            // `SingleFileStorageCommitState::FlushCommit` under `DEBUG_ABORT_BEFORE_WAL_FLUSH`:
+            // the entries reach the disk without the `WAL_FLUSH` that commits them, are kept
+            // for recovery to discard, and nothing more is written.
+            const MESSAGE: &str = "Simulated crash before WAL_FLUSH write";
+            self.file()?;
+            self.write_header()?;
+            self.append(&batch.buffer)?;
+            self.sync()?;
+            self.state.failed = Some(MESSAGE.into());
+            return Err(roastedduck_common::Error::new(roastedduck_common::ErrorKind::Fatal, MESSAGE));
         }
         batch.entry(WalType::WalFlush, |_| Ok(()))?;
         // A NO_WAL_WRITES checkpoint can enter with an estimated logical size.

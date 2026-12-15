@@ -283,3 +283,70 @@ fn progress_time_enables_tracking_and_reset_restores_default() -> Result<()> {
     );
     Ok(())
 }
+
+/// The checks DuckDB 2.0.1's callbacks make on the settings M6 added (`custom_settings.cpp`).
+#[test]
+fn new_settings_are_validated_as_in_duckdb() -> Result<()> {
+    let database = Database::open_in_memory()?;
+    let mut connection = database.connect()?;
+    let error =
+        |connection: &mut roastedduck::Connection, sql: &str| connection.query(sql).unwrap_err().to_string();
+    assert_eq!(
+        error(&mut connection, "SET allow_extension_repositories = 'abc'"),
+        "Invalid Input Error: Invalid value 'abc' for allow_extension_repositories: expected 'hosts', 'allowed', \
+         'hosts_only' or 'forbidden'"
+    );
+    connection.query("SET allow_extension_repositories = 'hosts_only'")?;
+    let loosen = "Invalid Input Error: allow_extension_repositories can only be tightened while the database is \
+                  running: 'hosts' -> 'allowed' -> 'hosts_only' -> 'forbidden'";
+    assert_eq!(error(&mut connection, "SET allow_extension_repositories = 'allowed'"), loosen);
+    assert_eq!(error(&mut connection, "RESET allow_extension_repositories"), loosen);
+    connection.query("SET allow_extension_repositories = 'FORBIDDEN'")?;
+    assert_eq!(
+        error(&mut connection, "SET current_dialect = 'duckdb'"),
+        "Invalid Input Error: Dialect \"duckdb\" is not installed"
+    );
+    assert_eq!(
+        error(&mut connection, "SET extension_repository_directory = '/tmp/repository'"),
+        "Invalid Input Error: extension_repository_directory can only be set at startup while signature checking \
+         is enabled (allow_unsigned_extensions=false)"
+    );
+    assert_eq!(
+        error(&mut connection, "SET initial_column_segment_size = 7"),
+        "Invalid Input Error: The initial column segment size must be at least 8 bytes (default block header \
+         storage size)"
+    );
+    assert_eq!(
+        error(&mut connection, "SET initial_column_segment_size = 24"),
+        "Invalid Input Error: The initial column segment size must be a power of two"
+    );
+    for option in ["max_streaming_buffer_size", "allocator_bulk_deallocation_flush_threshold"] {
+        assert_eq!(
+            error(&mut connection, &format!("SET {option} = 'abc'")),
+            "Parser Error: Memory must have a number (e.g. 1GB)"
+        );
+        connection.query(format!("SET {option} = '1GB'"))?;
+        assert_eq!(
+            connection
+                .query(format!("SELECT current_setting('{option}')"))?
+                .value(0, 0),
+            Value::varchar("953.6 MiB")
+        );
+    }
+    assert_eq!(
+        error(&mut connection, "RESET standard_vector_size"),
+        "Invalid Input Error: standard_vector_size is a read-only setting determined at compile time"
+    );
+    assert_eq!(
+        error(&mut connection, "SET logging_sink = 'abc'"),
+        "Invalid Input Error: Log sink 'abc' is not yet registered"
+    );
+    connection.query("SET debug_checkpoint_abort = 'before_wal_flush'")?;
+    connection.query("RESET debug_checkpoint_abort")?;
+    assert!(
+        error(&mut connection, "SET debug_order_verification = 'abc'").starts_with(
+            "Not implemented Error: Enum value: unrecognized value \"ABC\" for enum \"DebugOrderVerification\""
+        )
+    );
+    Ok(())
+}
