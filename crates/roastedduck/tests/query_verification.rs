@@ -131,6 +131,34 @@ fn unported_verifications_are_refused_on_every_path() -> Result<()> {
     Ok(())
 }
 
+/// `reparse_statement` renders `SET` and `RESET` too (`SetVariableStatement::ToString`), so
+/// the session can change settings, and leave the mode, while it verifies.
+#[test]
+fn set_and_reset_are_reparsed() -> Result<()> {
+    let database = Database::open_in_memory()?;
+    let mut connection = database.connect()?;
+    connection.query("SET debug_verify_statement = 'reparse_statement'")?;
+    connection.query("SET threads = 2")?;
+    connection.query("SET SESSION default_order = 'DESC'")?;
+    connection.query("RESET SESSION default_order")?;
+    connection.query("SET VARIABLE answer = 42")?;
+    assert_eq!(
+        connection.query("SELECT getvariable('answer')")?.value(0, 0),
+        Value::integer(42)
+    );
+    connection.query("RESET threads")?;
+    connection.query("SET debug_verify_statement = 'none'")?;
+    assert_eq!(
+        connection
+            .query("SELECT current_setting('debug_verify_statement')")?
+            .value(0, 0),
+        Value::varchar("none")
+    );
+    connection.query("SET debug_verify_statement = 'reparse_statement'")?;
+    connection.query("RESET debug_verify_statement")?;
+    Ok(())
+}
+
 #[test]
 fn verification_is_session_local_and_survives_session_restore() -> Result<()> {
     let database = Database::open_in_memory()?;
