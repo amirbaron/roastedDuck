@@ -1227,8 +1227,12 @@ impl DatabaseInstance {
                 Ok(())
             }
             "memory_limit" | "max_memory" => {
+                // A percentage is of the system's memory (`MaxMemorySetting::SetGlobal`).
                 let limit = match value {
-                    Some(value) => roastedduck_buffer::parse_memory_limit(&value.to_varchar()?)?,
+                    Some(value) => roastedduck_buffer::parse_memory_limit_or_percentage(
+                        &value.to_varchar()?,
+                        roastedduck_buffer::system_available_memory,
+                    )?,
                     None => roastedduck_buffer::default_memory_limit(),
                 };
                 buffer_manager.set_memory_limit(limit)

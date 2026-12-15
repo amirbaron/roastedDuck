@@ -42,6 +42,31 @@ pub struct BufferManagerConfig {
 }
 
 /// The default memory limit: 80% of process-available memory (`DBConfig::SetDefaultMaxMemory`).
+/// The memory available to the process (`DBConfig::GetSystemAvailableMemory`), 8 GiB
+/// when unknown.
+pub fn system_available_memory() -> u64 {
+    os::available_memory().unwrap_or(8 << 30)
+}
+
+/// `ParseMemoryLimitOrPercentage`: a byte size, or a percentage of `base` (computed only
+/// for a percentage).
+pub fn parse_memory_limit_or_percentage(input: &str, base: impl FnOnce() -> u64) -> roastedduck_common::Result<u64> {
+    let Some(number) = input.strip_suffix('%') else {
+        return crate::parse_memory_limit(input);
+    };
+    // `TryDoubleCast` (strict): leading and trailing spaces are allowed.
+    let percentage = number.trim().parse::<f64>().ok().filter(|value| !number.trim().is_empty() && value.is_finite());
+    let Some(percentage) = percentage.filter(|percentage| (0.0..=100.0).contains(percentage)) else {
+        return Err(roastedduck_common::Error::invalid_input(format!(
+            "Unable to parse valid percentage (input: {input})"
+        )));
+    };
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "LossyNumericCast")]
+    let result = percentage * base() as f64 / 100.0;
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "LossyNumericCast")]
+    Ok(if result >= u64::MAX as f64 { u64::MAX } else { result as u64 })
+}
+
 pub fn default_memory_limit() -> u64 {
     // DuckDB falls back to 8 GiB when the physical memory is unknown.
     os::available_memory().map_or(8 << 30, |memory| (u128::from(memory) * 8 / 10) as u64)

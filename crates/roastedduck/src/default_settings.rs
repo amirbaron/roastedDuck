@@ -36,6 +36,8 @@ pub(crate) struct SettingDefinition {
     pub set_local: bool,
     pub debug: bool,
     pub deprecated: bool,
+    /// The error a NULL value raises in the option's callback, if it checks.
+    pub null_error: Option<&'static str>,
     /// The enum an `ENUM<...>` option names a member of, with the enum's values.
     pub enum_type: Option<(&'static str, &'static [&'static str])>,
 }
@@ -55,6 +57,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: Some(("AccessMode", &["UNDEFINED", "AUTOMATIC", "READ_ONLY", "READ_WRITE"])),
     },
     SettingDefinition {
@@ -70,6 +73,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -85,6 +89,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("allocator_background_threads setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -100,6 +105,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -115,6 +121,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -130,6 +137,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("allow_community_extensions setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -145,6 +153,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("allow_extension_repositories setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -160,6 +169,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -175,6 +185,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("allow_parser_override_extension setting cannot be NULL"),
         enum_type: Some(("AllowParserOverride", &["DEFAULT", "FALLBACK", "STRICT"])),
     },
     SettingDefinition {
@@ -190,6 +201,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("allow_persistent_secrets setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -205,6 +217,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("allow_unredacted_secrets setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -220,6 +233,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("allow_unsigned_extensions setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -235,6 +249,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("allowed_configs setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -250,6 +265,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("allowed_directories setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -265,6 +281,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("allowed_paths setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -280,6 +297,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -295,6 +313,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -310,6 +329,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -325,6 +345,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -340,6 +361,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("arrow_output_version setting cannot be NULL"),
         enum_type: Some(("ArrowFormatVersion", &["1.0", "1.1", "1.2", "1.3", "1.4", "1.5"])),
     },
     SettingDefinition {
@@ -355,6 +377,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -370,6 +393,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("async_threads must be a positive integer"),
         enum_type: None,
     },
     SettingDefinition {
@@ -385,6 +409,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -400,6 +425,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -415,6 +441,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -430,6 +457,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -445,6 +473,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -460,6 +489,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -475,6 +505,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -490,6 +521,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("checkpoint_on_detach setting cannot be NULL"),
         enum_type: Some(("CheckpointOnDetach", &["DEFAULT", "ENABLED", "DISABLED"])),
     },
     SettingDefinition {
@@ -505,6 +537,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -520,6 +553,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -535,6 +569,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -550,6 +585,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -565,6 +601,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -580,6 +617,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -595,6 +633,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -610,6 +649,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: Some("debug_checkpoint_abort setting cannot be NULL"),
         enum_type: Some(("CheckpointAbort", &["NONE", "BEFORE_TRUNCATE", "BEFORE_HEADER", "AFTER_FREE_LIST_WRITE", "BEFORE_WAL_FINISH", "BEFORE_MOVING_RECOVERY", "BEFORE_DELETING_CHECKPOINT_WAL", "BEFORE_HEADER_NON_FATAL", "IN_MEMORY_CHECKPOINT", "BEFORE_WAL_FLUSH"])),
     },
     SettingDefinition {
@@ -625,6 +665,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -640,6 +681,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -655,6 +697,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -670,6 +713,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -685,6 +729,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -700,6 +745,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -715,6 +761,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -730,6 +777,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: Some("debug_force_bitpacking_mode setting cannot be NULL"),
         enum_type: Some(("BitpackingMode", &["INVALID", "AUTO", "CONSTANT", "CONSTANT_DELTA", "DELTA_FOR", "FOR"])),
     },
     SettingDefinition {
@@ -745,6 +793,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -760,6 +809,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -775,6 +825,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -790,6 +841,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -805,6 +857,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -820,6 +873,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -835,6 +889,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -850,6 +905,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -865,6 +921,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -880,6 +937,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -895,6 +953,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: Some(("DebugOrderVerification", &["NONE", "CREATE_SORT_KEY", "VARIANT"])),
     },
     SettingDefinition {
@@ -910,6 +969,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: Some("debug_physical_table_scan_execution_strategy setting cannot be NULL"),
         enum_type: Some(("PhysicalTableScanExecutionStrategy", &["DEFAULT", "TASK_EXECUTOR", "SYNCHRONOUS", "TASK_EXECUTOR_BUT_FORCE_SYNC_CHECKS"])),
     },
     SettingDefinition {
@@ -925,6 +985,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -940,6 +1001,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -955,6 +1017,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -970,6 +1033,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -985,6 +1049,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1000,6 +1065,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1015,6 +1081,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: Some("debug_verify_progress setting cannot be NULL"),
         enum_type: Some(("DebugProgressVerification", &["NONE", "LOG", "ERROR"])),
     },
     SettingDefinition {
@@ -1030,6 +1097,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1045,6 +1113,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1060,6 +1129,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: Some("debug_verify_statement setting cannot be NULL"),
         enum_type: Some(("DebugStatementVerification", &["NONE", "COPY_STATEMENT", "REPARSE_STATEMENT", "SERIALIZE_STATEMENT", "PREPARED_STATEMENT", "EXPLAIN_STATEMENT", "EXPLAIN_SQL", "EXPLAIN_SQL_STRICT"])),
     },
     SettingDefinition {
@@ -1075,6 +1145,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1090,6 +1161,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: Some("debug_verify_vector setting cannot be NULL"),
         enum_type: Some(("DebugVectorVerification", &["NONE", "DICTIONARY_EXPRESSION", "DICTIONARY_OPERATOR", "CONSTANT_OPERATOR", "SEQUENCE_OPERATOR", "NESTED_SHUFFLE", "VARIANT_VECTOR", "SHREDDED_VECTOR"])),
     },
     SettingDefinition {
@@ -1105,6 +1177,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: true,
         deprecated: false,
+        null_error: Some("debug_window_mode setting cannot be NULL"),
         enum_type: Some(("WindowAggregationMode", &["WINDOW", "COMBINE", "SEPARATE"])),
     },
     SettingDefinition {
@@ -1120,6 +1193,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("default_block_size setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -1135,6 +1209,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1150,6 +1225,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: Some(("DefaultOrderByNullType", &["INVALID", "NULLS_FIRST", "NULLS_LAST", "NULLS_FIRST_ON_ASC_LAST_ON_DESC", "NULLS_LAST_ON_ASC_FIRST_ON_DESC"])),
     },
     SettingDefinition {
@@ -1165,6 +1241,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: Some(("OrderType", &["INVALID", "ORDER_DEFAULT", "DEFAULT", "ASCENDING", "ASC", "DESCENDING", "DESC"])),
     },
     SettingDefinition {
@@ -1180,6 +1257,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1195,6 +1273,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("default_transaction_invalidation_policy setting cannot be NULL"),
         enum_type: Some(("TransactionInvalidationPolicy", &["STANDARD_POLICY", "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE", "ALL_ERRORS_INVALIDATE_TRANSACTION"])),
     },
     SettingDefinition {
@@ -1210,6 +1289,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1225,6 +1305,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("dialect_compatibility_mode setting cannot be NULL"),
         enum_type: Some(("DialectCompatibilityMode", &["NONE", "SPARK"])),
     },
     SettingDefinition {
@@ -1240,6 +1321,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1255,6 +1337,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1270,6 +1353,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1285,6 +1369,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1300,6 +1385,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1315,6 +1401,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1330,6 +1417,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1345,6 +1433,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1360,6 +1449,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("enable_external_access setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -1375,6 +1465,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("enable_external_file_cache setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -1390,6 +1481,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1405,6 +1497,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1420,6 +1513,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("enable_logging setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -1435,6 +1529,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1450,6 +1545,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1465,6 +1561,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1480,6 +1577,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1495,6 +1593,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1510,6 +1609,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: Some("enable_progress_bar setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -1525,6 +1625,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: Some("enable_progress_bar_print setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -1540,6 +1641,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1555,6 +1657,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1570,6 +1673,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1585,6 +1689,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1600,6 +1705,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1615,6 +1721,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("explain_output setting cannot be NULL"),
         enum_type: Some(("ExplainOutputType", &["ALL", "OPTIMIZED_ONLY", "PHYSICAL_ONLY"])),
     },
     SettingDefinition {
@@ -1630,6 +1737,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("extension_directories setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -1645,6 +1753,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1660,6 +1769,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1675,6 +1785,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("external_file_cache_local_max_block_size setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -1690,6 +1801,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("external_file_cache_remote_max_block_size setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -1705,6 +1817,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("external_file_cache_remote_min_block_size setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -1720,6 +1833,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("external_file_cache_request_sizing setting cannot be NULL"),
         enum_type: Some(("ExternalFileCacheRequestSizing", &["AUTO", "GRID", "EXACT"])),
     },
     SettingDefinition {
@@ -1735,6 +1849,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1750,6 +1865,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("external_threads must be a positive integer"),
         enum_type: None,
     },
     SettingDefinition {
@@ -1765,6 +1881,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1780,6 +1897,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1795,6 +1913,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: Some(("CompressionType", &["AUTO", "UNCOMPRESSED", "CONSTANT", "RLE", "DICTIONARY", "PFOR", "BITPACKING", "FSST", "CHIMP", "PATAS", "ALP", "ALPRD", "ZSTD", "ROARING", "EMPTY", "DICT_FSST", "ENUM_SIZE"])),
     },
     SettingDefinition {
@@ -1810,6 +1929,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("fsync_mode setting cannot be NULL"),
         enum_type: Some(("FileSyncMode", &["STANDARD", "NONE", "FULL"])),
     },
     SettingDefinition {
@@ -1825,6 +1945,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1840,6 +1961,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1855,6 +1977,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("http_client_pool_capacity must be a positive integer"),
         enum_type: None,
     },
     SettingDefinition {
@@ -1870,6 +1993,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1885,6 +2009,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1900,6 +2025,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1915,6 +2041,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1930,6 +2057,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1945,6 +2073,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1960,6 +2089,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1975,6 +2105,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -1990,6 +2121,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2005,6 +2137,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("index_scan_percentage setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -2020,6 +2153,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("initial_column_segment_size setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -2035,6 +2169,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2050,6 +2185,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: Some("lambda_syntax setting cannot be NULL"),
         enum_type: Some(("LambdaSyntax", &["DEFAULT", "ENABLE_SINGLE_ARROW", "DISABLE_SINGLE_ARROW"])),
     },
     SettingDefinition {
@@ -2065,6 +2201,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2080,6 +2217,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2095,6 +2233,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2110,6 +2249,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2125,6 +2265,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2140,6 +2281,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2155,6 +2297,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2170,6 +2313,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2185,6 +2329,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2200,6 +2345,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2215,6 +2361,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2230,6 +2377,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2245,6 +2393,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2260,6 +2409,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("max_temp_directory_size setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -2275,6 +2425,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2290,6 +2441,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2305,6 +2457,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2320,6 +2473,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2335,6 +2489,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2350,6 +2505,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2365,6 +2521,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("ordered_aggregate_threshold must be a positive integer"),
         enum_type: None,
     },
     SettingDefinition {
@@ -2380,6 +2537,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2395,6 +2553,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2410,6 +2569,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2425,6 +2585,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("perfect_ht_threshold must be an integer"),
         enum_type: None,
     },
     SettingDefinition {
@@ -2440,6 +2601,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("pin_threads setting cannot be NULL"),
         enum_type: Some(("ThreadPinMode", &["OFF", "ON", "AUTO"])),
     },
     SettingDefinition {
@@ -2455,6 +2617,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2470,6 +2633,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2485,6 +2649,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2500,6 +2665,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("preserve_identifier_case setting cannot be NULL"),
         enum_type: Some(("IdentifierCaseMode", &["PRESERVE_CASE", "LOWERCASE", "UPPERCASE"])),
     },
     SettingDefinition {
@@ -2515,6 +2681,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2530,6 +2697,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2545,6 +2713,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2560,6 +2729,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: true,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2575,6 +2745,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2590,6 +2761,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2605,6 +2777,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: Some("progress_bar_time setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -2620,6 +2793,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("read_ahead_depth setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -2635,6 +2809,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2650,6 +2825,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: Some("regex_match_operator_semantics setting cannot be NULL"),
         enum_type: Some(("RegexMatchOperatorSemantics", &["PARTIAL", "FULL"])),
     },
     SettingDefinition {
@@ -2665,6 +2841,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2680,6 +2857,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2695,6 +2873,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2710,6 +2889,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2725,6 +2905,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2740,6 +2921,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("show_behavior setting cannot be NULL"),
         enum_type: Some(("ShowBehaviorType", &["AUTO", "SETTING", "TABLE"])),
     },
     SettingDefinition {
@@ -2755,6 +2937,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2770,6 +2953,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("storage_block_prefetch setting cannot be NULL"),
         enum_type: Some(("StorageBlockPrefetch", &["REMOTE_ONLY", "NEVER", "ALWAYS_PREFETCH", "DEBUG_FORCE_ALWAYS"])),
     },
     SettingDefinition {
@@ -2785,6 +2969,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2800,6 +2985,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: Some("table_function_identifier_conversion setting cannot be NULL"),
         enum_type: Some(("TableFunctionIdentifierConversion", &["DEFAULT", "ENABLE_IMPLICIT_STRING", "DISABLE_IMPLICIT_STRING"])),
     },
     SettingDefinition {
@@ -2815,6 +3001,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2830,6 +3017,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2845,6 +3033,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("threads must be a positive integer"),
         enum_type: None,
     },
     SettingDefinition {
@@ -2860,6 +3049,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: true,
         debug: false,
         deprecated: false,
+        null_error: Some("tracked_metrics setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -2875,6 +3065,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2890,6 +3081,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: true,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2905,6 +3097,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("validate_external_file_cache setting cannot be NULL"),
         enum_type: Some(("CacheValidationMode", &["VALIDATE_ALL", "VALIDATE_REMOTE", "NO_VALIDATION"])),
     },
     SettingDefinition {
@@ -2920,6 +3113,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2935,6 +3129,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2950,6 +3145,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: Some("warnings_as_errors setting cannot be NULL"),
         enum_type: None,
     },
     SettingDefinition {
@@ -2965,6 +3161,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2980,6 +3177,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
     SettingDefinition {
@@ -2995,6 +3193,7 @@ pub(crate) const SETTINGS: &[SettingDefinition] = &[
         set_local: false,
         debug: false,
         deprecated: false,
+        null_error: None,
         enum_type: None,
     },
 ];
