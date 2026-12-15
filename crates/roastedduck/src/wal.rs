@@ -213,7 +213,13 @@ fn checked_create_info(info: Option<Box<CreateInfo>>, expected: AstCatalogType) 
 fn entry_type(d: &mut dyn Deserializer) -> Result<WalType> {
     d.on_object_begin()?;
     let value: u8 = d.read_property(100, "wal_type")?;
-    WalType::from_u8(value).ok_or_else(|| Error::internal("Invalid WAL entry type!"))
+    // `ReplayEntry`'s default case (`wal_replay.cpp:795`).
+    WalType::from_u8(value).ok_or_else(|| {
+        Error::new_bytes(
+            ErrorKind::DataCorruption,
+            roastedduck_common::byte_format!("Invalid WAL entry type {value} - corrupt WAL?"),
+        )
+    })
 }
 
 /// What the first pass needs of an entry.
@@ -276,7 +282,10 @@ fn scan_log(
             match reader.read_entry(|d| scan_entry(d, whole))? {
                 ScannedEntry::Checkpoint(meta_block) => {
                     if state.checkpoint.is_some() {
-                        return Err(io_error("WAL cannot contain more than one checkpoint marker"));
+                        return Err(Error::new(
+                            ErrorKind::DataCorruption,
+                            "WAL cannot contain more than one checkpoint marker",
+                        ));
                     }
                     state.checkpoint = Some((meta_block, state.current_position, reader.offset()));
                     state.checkpoint_truncate_offset = state.last_flush_end;
@@ -358,7 +367,10 @@ fn replay_log(
             )));
         }
         if scan.current_position != checkpoint_end {
-            return Err(io_error("WAL checkpoint marker must be at the end of the WAL"));
+            return Err(Error::new(
+                ErrorKind::DataCorruption,
+                "WAL checkpoint marker must be at the end of the WAL",
+            ));
         }
         // `IsCheckpointClean`: the header points at the checkpoint the marker announced.
         let checkpoint_succeeded = storage.meta_block().block_pointer == meta_block.block_pointer;
