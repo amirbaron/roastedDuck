@@ -5,7 +5,8 @@
 #
 # Usage: scripts/regressions.sh [test files...]   (default: every file in conformance/regressions)
 # Env: REF (DuckDB 2.0.1 source root with its release build, as for scripts/conformance.sh),
-#      SHIM (oracle shim library; default: slt's), SLT (a built slt binary; default: build it),
+#      SHIM (oracle shim library; default: $CARGO_TARGET_DIR/oracle-shim, else the repository's
+#      target/oracle-shim), SLT (a built slt binary; default: build it),
 #      ENGINES (default "cpp rust"; "rust" runs roastedDuck alone and needs no C++ build, as CI
 #      does).
 set -euo pipefail
@@ -15,14 +16,25 @@ FILES=("$@")
 if [[ ${#FILES[@]} -eq 0 ]]; then
   FILES=("$ROOT"/conformance/regressions/*.test)
 fi
-TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+# The target directory, relative to the repository when CARGO_TARGET_DIR is relative.
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+if [[ "$TARGET_DIR" != /* ]]; then
+  TARGET_DIR="$ROOT/$TARGET_DIR"
+fi
 if [[ -z "${SLT:-}" ]]; then
   (cd "$ROOT" && cargo build --release -p slt >/dev/null)
   SLT="$TARGET_DIR/release/slt"
   "$ROOT/scripts/sign.sh" "$SLT"
 fi
 SHIM_ARGS=()
-if [[ -n "${SHIM:-}" ]]; then
+if [[ " $ENGINES " == *" cpp "* ]]; then
+  if [[ -z "${SHIM:-}" ]]; then
+    if [[ "$(uname)" == "Darwin" ]]; then
+      SHIM="$TARGET_DIR/oracle-shim/libslt_oracle.dylib"
+    else
+      SHIM="$TARGET_DIR/oracle-shim/libslt_oracle.so"
+    fi
+  fi
   SHIM_ARGS=(--shim "$SHIM")
 fi
 OUT="$(mktemp -d)"
