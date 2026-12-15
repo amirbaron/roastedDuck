@@ -1,13 +1,11 @@
 # roastedduck conformance dashboard
 
-Rust passing: **5002 / 7027 files**. "Passing" means the Rust run passed, or both engines skipped the file for the same reason; only a pass on both engines matches the C++ verdict:
+Rust passing: **5018 / 7027 files**. "Passing" means the Rust run passed, or both engines skipped the file for the same reason; only a pass on both engines matches the C++ verdict:
 
-- 4911 pass on both engines;
-- 40 pass on Rust where C++ skipped the file;
+- 4926 pass on both engines;
+- 41 pass on Rust where C++ skipped the file;
 - 0 pass on Rust where C++ failed or has no verdict;
 - 51 are skipped by both engines for the same reason.
-
-6345 files ran on Rust without runner settings the C++ run had: allow_extension_repositories=allowed.
 
 | group | files | C++ pass | C++ skip | C++ fail | Rust passing | both pass | Rust pass, C++ skip | both skip | Rust fail | Rust crash/timeout | Rust skip (C++ pass) | Rust % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -24,27 +22,27 @@ Rust passing: **5002 / 7027 files**. "Passing" means the Rust run passed, or bot
 | test/fuzzer/sqlsmith | 31 | 31 | 0 | 0 | 25 | 25 | 0 | 0 | 6 | 0 | 0 | 80.6% |
 | test/geoparquet | 8 | 8 | 0 | 0 | 7 | 7 | 0 | 0 | 1 | 0 | 0 | 87.5% |
 | test/issues/fuzz | 12 | 12 | 0 | 0 | 12 | 12 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| test/issues/general | 133 | 132 | 1 | 0 | 107 | 106 | 0 | 1 | 26 | 0 | 0 | 80.5% |
+| test/issues/general | 133 | 132 | 1 | 0 | 108 | 107 | 0 | 1 | 25 | 0 | 0 | 81.2% |
 | test/issues/internal | 4 | 4 | 0 | 0 | 3 | 3 | 0 | 0 | 1 | 0 | 0 | 75.0% |
 | test/issues/monetdb | 12 | 12 | 0 | 0 | 12 | 12 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| test/issues/rigger | 96 | 96 | 0 | 0 | 92 | 92 | 0 | 0 | 4 | 0 | 0 | 95.8% |
+| test/issues/rigger | 96 | 96 | 0 | 0 | 93 | 93 | 0 | 0 | 3 | 0 | 0 | 96.9% |
 | test/ldbc | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/logging | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0.0% |
-| test/optimizer | 119 | 119 | 0 | 0 | 62 | 62 | 0 | 0 | 57 | 0 | 0 | 52.1% |
+| test/optimizer | 119 | 119 | 0 | 0 | 61 | 61 | 0 | 0 | 58 | 0 | 0 | 51.3% |
 | test/optimizer/column_lifetime_analyzer | 3 | 3 | 0 | 0 | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/optimizer/expression_rewriter | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/optimizer/filter_pushdown | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| test/optimizer/joins | 47 | 47 | 0 | 0 | 37 | 37 | 0 | 0 | 10 | 0 | 0 | 78.7% |
+| test/optimizer/joins | 47 | 47 | 0 | 0 | 39 | 39 | 0 | 0 | 8 | 0 | 0 | 83.0% |
 | test/optimizer/misc | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| test/optimizer/pushdown | 47 | 47 | 0 | 0 | 24 | 24 | 0 | 0 | 23 | 0 | 0 | 51.1% |
+| test/optimizer/pushdown | 47 | 47 | 0 | 0 | 28 | 28 | 0 | 0 | 19 | 0 | 0 | 59.6% |
 | test/optimizer/reported_bugs | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| test/optimizer/statistics | 51 | 51 | 0 | 0 | 18 | 18 | 0 | 0 | 33 | 0 | 0 | 35.3% |
+| test/optimizer/statistics | 51 | 51 | 0 | 0 | 17 | 17 | 0 | 0 | 34 | 0 | 0 | 33.3% |
 | test/optimizer/topn | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/optimizer/unused_columns | 3 | 3 | 0 | 0 | 2 | 2 | 0 | 0 | 1 | 0 | 0 | 66.7% |
 | test/parquet | 54 | 53 | 1 | 0 | 24 | 23 | 1 | 0 | 30 | 0 | 0 | 44.4% |
 | test/parquet/corrupt | 17 | 17 | 0 | 0 | 4 | 4 | 0 | 0 | 13 | 0 | 0 | 23.5% |
 | test/parquet/delta_encoding | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| test/parquet/variant | 46 | 46 | 0 | 0 | 21 | 21 | 0 | 0 | 25 | 0 | 0 | 45.7% |
+| test/parquet/variant | 46 | 46 | 0 | 0 | 20 | 20 | 0 | 0 | 26 | 0 | 0 | 43.5% |
 | test/planner | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sakila | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/aggregate | 247 | 246 | 1 | 0 | 153 | 152 | 0 | 1 | 94 | 0 | 0 | 61.9% |
@@ -54,7 +52,7 @@ Rust passing: **5002 / 7027 files**. "Passing" means the Rust run passed, or bot
 | test/sql/attach | 116 | 106 | 10 | 0 | 92 | 83 | 5 | 4 | 24 | 0 | 0 | 79.3% |
 | test/sql/binder | 44 | 44 | 0 | 0 | 39 | 39 | 0 | 0 | 5 | 0 | 0 | 88.6% |
 | test/sql/cast | 53 | 53 | 0 | 0 | 25 | 25 | 0 | 0 | 28 | 0 | 0 | 47.2% |
-| test/sql/catalog | 189 | 188 | 1 | 0 | 126 | 125 | 0 | 1 | 63 | 0 | 0 | 66.7% |
+| test/sql/catalog | 189 | 188 | 1 | 0 | 124 | 123 | 0 | 1 | 65 | 0 | 0 | 65.6% |
 | test/sql/collate | 42 | 42 | 0 | 0 | 26 | 26 | 0 | 0 | 16 | 0 | 0 | 61.9% |
 | test/sql/conjunction | 3 | 3 | 0 | 0 | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/connect | 7 | 2 | 5 | 0 | 5 | 0 | 0 | 5 | 2 | 0 | 0 | 71.4% |
@@ -62,37 +60,37 @@ Rust passing: **5002 / 7027 files**. "Passing" means the Rust run passed, or bot
 | test/sql/copy | 749 | 725 | 24 | 0 | 540 | 521 | 16 | 3 | 205 | 3 | 1 | 72.1% |
 | test/sql/copy_database | 13 | 13 | 0 | 0 | 9 | 9 | 0 | 0 | 4 | 0 | 0 | 69.2% |
 | test/sql/create | 18 | 18 | 0 | 0 | 15 | 15 | 0 | 0 | 3 | 0 | 0 | 83.3% |
-| test/sql/cte | 107 | 107 | 0 | 0 | 72 | 72 | 0 | 0 | 34 | 1 | 0 | 67.3% |
+| test/sql/cte | 107 | 107 | 0 | 0 | 74 | 74 | 0 | 0 | 32 | 1 | 0 | 69.2% |
 | test/sql/delete | 25 | 25 | 0 | 0 | 24 | 24 | 0 | 0 | 1 | 0 | 0 | 96.0% |
 | test/sql/detailed_profiler | 3 | 3 | 0 | 0 | 1 | 1 | 0 | 0 | 2 | 0 | 0 | 33.3% |
 | test/sql/error | 23 | 23 | 0 | 0 | 13 | 13 | 0 | 0 | 10 | 0 | 0 | 56.5% |
-| test/sql/execution | 5 | 5 | 0 | 0 | 3 | 3 | 0 | 0 | 2 | 0 | 0 | 60.0% |
+| test/sql/execution | 5 | 5 | 0 | 0 | 1 | 1 | 0 | 0 | 4 | 0 | 0 | 20.0% |
 | test/sql/explain | 10 | 10 | 0 | 0 | 8 | 8 | 0 | 0 | 2 | 0 | 0 | 80.0% |
-| test/sql/export | 27 | 27 | 0 | 0 | 23 | 23 | 0 | 0 | 4 | 0 | 0 | 85.2% |
+| test/sql/export | 27 | 27 | 0 | 0 | 22 | 22 | 0 | 0 | 5 | 0 | 0 | 81.5% |
 | test/sql/extensions | 18 | 14 | 4 | 0 | 7 | 4 | 0 | 3 | 11 | 0 | 0 | 38.9% |
-| test/sql/filter | 24 | 24 | 0 | 0 | 16 | 16 | 0 | 0 | 7 | 1 | 0 | 66.7% |
-| test/sql/function | 505 | 503 | 2 | 0 | 328 | 326 | 0 | 2 | 176 | 1 | 0 | 65.0% |
+| test/sql/filter | 24 | 24 | 0 | 0 | 17 | 17 | 0 | 0 | 6 | 1 | 0 | 70.8% |
+| test/sql/function | 505 | 503 | 2 | 0 | 329 | 327 | 0 | 2 | 175 | 1 | 0 | 65.1% |
 | test/sql/generated_columns | 40 | 40 | 0 | 0 | 37 | 37 | 0 | 0 | 3 | 0 | 0 | 92.5% |
 | test/sql/index | 169 | 169 | 0 | 0 | 157 | 157 | 0 | 0 | 12 | 0 | 0 | 92.9% |
 | test/sql/insert | 19 | 19 | 0 | 0 | 18 | 18 | 0 | 0 | 1 | 0 | 0 | 94.7% |
-| test/sql/join | 204 | 204 | 0 | 0 | 145 | 145 | 0 | 0 | 59 | 0 | 0 | 71.1% |
+| test/sql/join | 204 | 204 | 0 | 0 | 150 | 150 | 0 | 0 | 54 | 0 | 0 | 73.5% |
 | test/sql/json | 157 | 156 | 1 | 0 | 83 | 82 | 1 | 0 | 71 | 3 | 0 | 52.9% |
 | test/sql/keywords | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/limit | 12 | 12 | 0 | 0 | 12 | 12 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| test/sql/logging | 26 | 24 | 2 | 0 | 9 | 9 | 0 | 0 | 17 | 0 | 0 | 34.6% |
+| test/sql/logging | 26 | 24 | 2 | 0 | 8 | 8 | 0 | 0 | 18 | 0 | 0 | 30.8% |
 | test/sql/merge | 29 | 29 | 0 | 0 | 24 | 24 | 0 | 0 | 5 | 0 | 0 | 82.8% |
 | test/sql/multi_file | 4 | 4 | 0 | 0 | 1 | 1 | 0 | 0 | 3 | 0 | 0 | 25.0% |
-| test/sql/optimizer | 154 | 154 | 0 | 0 | 53 | 53 | 0 | 0 | 101 | 0 | 0 | 34.4% |
+| test/sql/optimizer | 154 | 154 | 0 | 0 | 59 | 59 | 0 | 0 | 95 | 0 | 0 | 38.3% |
 | test/sql/order | 40 | 40 | 0 | 0 | 36 | 36 | 0 | 0 | 4 | 0 | 0 | 90.0% |
 | test/sql/ordinality | 3 | 3 | 0 | 0 | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/outofcore | 11 | 11 | 0 | 0 | 5 | 5 | 0 | 0 | 6 | 0 | 0 | 45.5% |
 | test/sql/overflow | 7 | 7 | 0 | 0 | 7 | 7 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| test/sql/parallelism | 78 | 77 | 1 | 0 | 70 | 69 | 0 | 1 | 8 | 0 | 0 | 89.7% |
+| test/sql/parallelism | 78 | 77 | 1 | 0 | 72 | 71 | 0 | 1 | 6 | 0 | 0 | 92.3% |
 | test/sql/parser | 71 | 71 | 0 | 0 | 61 | 61 | 0 | 0 | 10 | 0 | 0 | 85.9% |
 | test/sql/peg_parser | 88 | 88 | 0 | 0 | 86 | 86 | 0 | 0 | 2 | 0 | 0 | 97.7% |
 | test/sql/pg_catalog | 18 | 18 | 0 | 0 | 16 | 16 | 0 | 0 | 2 | 0 | 0 | 88.9% |
 | test/sql/pivot | 43 | 43 | 0 | 0 | 35 | 35 | 0 | 0 | 8 | 0 | 0 | 81.4% |
-| test/sql/pragma | 64 | 63 | 1 | 0 | 48 | 47 | 0 | 1 | 16 | 0 | 0 | 75.0% |
+| test/sql/pragma | 64 | 63 | 1 | 0 | 49 | 48 | 0 | 1 | 15 | 0 | 0 | 76.6% |
 | test/sql/prepared | 46 | 45 | 1 | 0 | 40 | 39 | 0 | 1 | 6 | 0 | 0 | 87.0% |
 | test/sql/profiling | 3 | 3 | 0 | 0 | 1 | 1 | 0 | 0 | 2 | 0 | 0 | 33.3% |
 | test/sql/progress | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0.0% |
@@ -102,20 +100,20 @@ Rust passing: **5002 / 7027 files**. "Passing" means the Rust run passed, or bot
 | test/sql/sample | 29 | 28 | 1 | 0 | 24 | 23 | 0 | 1 | 5 | 0 | 0 | 82.8% |
 | test/sql/secrets | 19 | 17 | 2 | 0 | 8 | 6 | 1 | 1 | 11 | 0 | 0 | 42.1% |
 | test/sql/select | 9 | 9 | 0 | 0 | 8 | 8 | 0 | 0 | 1 | 0 | 0 | 88.9% |
-| test/sql/serialization | 3 | 3 | 0 | 0 | 1 | 1 | 0 | 0 | 2 | 0 | 0 | 33.3% |
+| test/sql/serialization | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0.0% |
 | test/sql/setops | 30 | 30 | 0 | 0 | 26 | 26 | 0 | 0 | 4 | 0 | 0 | 86.7% |
-| test/sql/settings | 57 | 56 | 1 | 0 | 44 | 43 | 1 | 0 | 13 | 0 | 0 | 77.2% |
+| test/sql/settings | 57 | 56 | 1 | 0 | 47 | 46 | 1 | 0 | 10 | 0 | 0 | 82.5% |
 | test/sql/show_select | 14 | 14 | 0 | 0 | 10 | 10 | 0 | 0 | 4 | 0 | 0 | 71.4% |
-| test/sql/sql_export | 98 | 98 | 0 | 0 | 19 | 19 | 0 | 0 | 79 | 0 | 0 | 19.4% |
-| test/sql/storage | 845 | 822 | 23 | 0 | 661 | 641 | 12 | 8 | 182 | 1 | 1 | 78.2% |
+| test/sql/sql_export | 98 | 98 | 0 | 0 | 18 | 18 | 0 | 0 | 80 | 0 | 0 | 18.4% |
+| test/sql/storage | 845 | 822 | 23 | 0 | 655 | 634 | 13 | 8 | 188 | 1 | 1 | 77.5% |
 | test/sql/storage_version | 3 | 3 | 0 | 0 | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| test/sql/subquery | 125 | 125 | 0 | 0 | 89 | 89 | 0 | 0 | 36 | 0 | 0 | 71.2% |
-| test/sql/table_function | 69 | 67 | 2 | 0 | 43 | 41 | 1 | 1 | 26 | 0 | 0 | 62.3% |
+| test/sql/subquery | 125 | 125 | 0 | 0 | 90 | 90 | 0 | 0 | 35 | 0 | 0 | 72.0% |
+| test/sql/table_function | 69 | 67 | 2 | 0 | 45 | 43 | 1 | 1 | 24 | 0 | 0 | 65.2% |
 | test/sql/timezone | 24 | 24 | 0 | 0 | 7 | 7 | 0 | 0 | 17 | 0 | 0 | 29.2% |
 | test/sql/topn | 24 | 24 | 0 | 0 | 22 | 22 | 0 | 0 | 2 | 0 | 0 | 91.7% |
 | test/sql/tpcds | 13 | 13 | 0 | 0 | 4 | 4 | 0 | 0 | 9 | 0 | 0 | 30.8% |
 | test/sql/tpch | 26 | 26 | 0 | 0 | 9 | 9 | 0 | 0 | 17 | 0 | 0 | 34.6% |
-| test/sql/transactions | 84 | 84 | 0 | 0 | 75 | 75 | 0 | 0 | 9 | 0 | 0 | 89.3% |
+| test/sql/transactions | 84 | 84 | 0 | 0 | 76 | 76 | 0 | 0 | 8 | 0 | 0 | 90.5% |
 | test/sql/trigger | 30 | 28 | 2 | 0 | 1 | 0 | 0 | 1 | 29 | 0 | 0 | 3.3% |
 | test/sql/types | 572 | 571 | 1 | 0 | 400 | 399 | 0 | 1 | 171 | 1 | 0 | 69.9% |
 | test/sql/unnest | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
@@ -129,4 +127,4 @@ Rust passing: **5002 / 7027 files**. "Passing" means the Rust run passed, or bot
 | test/sqlite | 4 | 4 | 0 | 0 | 4 | 4 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sqlite/tags | 4 | 0 | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 | 0 | 100.0% |
 | test/sqlserver | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| **total** | 7027 | 6919 | 105 | 3 | 5002 | 4911 | 40 | 51 | 2012 | 11 | 2 | 71.2% |
+| **total** | 7027 | 6919 | 105 | 3 | 5018 | 4926 | 41 | 51 | 1996 | 11 | 2 | 71.4% |

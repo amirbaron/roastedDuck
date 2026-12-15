@@ -355,10 +355,11 @@ and verification is chosen with debug settings. roastedDuck follows (M6, see
   not ported: a SELECT fails with `Not implemented`.
 - `debug_verify_serializer`, `debug_force_fetch_row`, `debug_verify_column_bindings`,
   `debug_verify_stats`, `debug_verify_aggregate_state_export`,
-  `debug_verification_projection`, `debug_verify_progress` and `debug_order_verification`
-  are accepted when they leave the verification off and fail with `Not implemented`
-  otherwise. (`debug_verify_serializer` needs a logical-plan deserializer;
-  `debug_force_fetch_row` needs the storage's row-by-row scan path.)
+  `debug_verification_projection`, `debug_verify_progress`, `debug_order_verification`
+  and `debug_verification_mode` (its `VERIFY_*` modes) are accepted when they leave the
+  verification off and fail with `Not implemented` otherwise. (`debug_verify_serializer`
+  needs a logical-plan deserializer; `debug_force_fetch_row` needs the storage's
+  row-by-row scan path.)
 - `PRAGMA verify_parallelism` (which 2.0.1 keeps) is real: table scans hand out one vector
   per task, sorts merge in one-vector partitions, and the hash join finalizes in parallel
   with one chunk per build task and probe thread. Parallel CSV, Parquet and JSON readers do
@@ -366,3 +367,10 @@ and verification is chosen with debug settings. roastedDuck follows (M6, see
 
 None of these changes the result of a correct query; they are listed so that a test that
 relies on a verification is not misread.
+
+Settings of 2.0.1 whose behavior is not ported keep their value and change nothing yet;
+[v2.0-m6-settings-explain.md](../docs/v2.0-m6-settings-explain.md) lists them with the
+milestone that owns each. The ones that change results: `error_on_division_by_zero = true`
+(C++ raises `Division by zero` for integer division), `regex_match_operator_semantics =
+'full'` (C++ binds `~` to `regexp_full_match`), `delim_join_as_cte = true`, the default
+(C++ plans delim joins as materialized CTEs; roastedDuck always plans as with `false`).
