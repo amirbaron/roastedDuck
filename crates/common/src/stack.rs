@@ -100,6 +100,26 @@ pub fn grow<R>(work: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(GROW_RED_ZONE, GROW_SEGMENT, work)
 }
 
+/// How many levels of a recursion run between two checks of the stack in [`grow_every`].
+pub const GROW_INTERVAL: usize = 16;
+
+/// The most stack one level of a recursion that uses [`grow_every`] may take: the
+/// [`GROW_INTERVAL`] levels between two checks fit in what a check keeps.
+pub const GROW_EVERY_LEVEL: usize = GROW_RED_ZONE / GROW_INTERVAL;
+
+/// [`grow`] for a recursion of many small levels (each takes at most [`GROW_EVERY_LEVEL`]
+/// bytes of stack), such as the walks of a JSON value, which run once per value of every
+/// row: only the levels at a `depth` that is a multiple of [`GROW_INTERVAL`] check the
+/// stack, so a shallow value pays one check, at its root.
+#[inline]
+pub fn grow_every<R>(depth: usize, work: impl FnOnce() -> R) -> R {
+    if depth.is_multiple_of(GROW_INTERVAL) {
+        grow(work)
+    } else {
+        work()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +203,26 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(depth, 20_000);
+    }
+
+    /// The same with a check every [`GROW_INTERVAL`] levels, of levels as large as they may be.
+    #[test]
+    fn a_recursion_that_grows_every_few_levels_never_runs_off_the_stack() {
+        #[inline(never)]
+        fn recurse(depth: usize, levels: usize) -> usize {
+            grow_every(depth, || {
+                let padding = [1u8; GROW_EVERY_LEVEL - 1024];
+                std::hint::black_box(&padding);
+                if depth == levels { 0 } else { 1 + recurse(depth + 1, levels) }
+            })
+        }
+        let depth = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| recurse(0, 10_000))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(depth, 10_000);
     }
 
     /// Work of a known size that does not fit continues on a segment of the same thread,
