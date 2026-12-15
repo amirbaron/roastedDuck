@@ -18,9 +18,12 @@ fn typed_placeholders_are_replaced_by_real_core_and_icu_implementations() -> Res
         connection
             .query("SELECT count(*) FROM duckdb_functions()")?
             .value(0, 0),
-        // 2.0's autocomplete extension adds duckdb_format_sql (two overloads); 2.0.1 drops
+        // roastedDuck's own count, pinned so that a change of the function catalog is seen:
+        // it is not C++'s. C++ 2.0.1's library reports 3,338: it also loads demo_capi, and
+        // has the 2.0.1 functions roastedDuck has not ported yet (M4). Since the 2.0 port,
+        // the autocomplete extension added duckdb_format_sql (two overloads); 2.0.1 dropped
         // the verify_external / verify_serializer / verify_fetch_row pragmas (with their
-        // disable_ forms) and all_profiling_output, and adds duckdb_available_metrics
+        // disable_ forms) and all_profiling_output, and added duckdb_available_metrics.
         Value::bigint(2949)
     );
     Ok(())
@@ -61,16 +64,19 @@ fn an_icu_placeholder_loads_and_delegates_before_executing_its_kernel() -> Resul
     Ok(())
 }
 
+/// Every fresh database gives its main database the same oid: roastedDuck's own value,
+/// pinned so that a change of the catalog's builtin entries is seen. It is not C++'s: the
+/// oid follows two catalog oids per builtin function entry, and C++ 2.0.1's library, with
+/// more functions (see above), reports 20,746.
 #[test]
-fn independently_initialized_main_identities_match_the_frozen_cpp_observation() -> Result<()> {
+fn independently_initialized_main_identities_are_the_same() -> Result<()> {
     for _ in 0..3 {
         let mut connection = Database::open_in_memory()?.connect()?;
         assert_eq!(
             connection
                 .query("SELECT database_oid FROM duckdb_databases() WHERE database_name='memory'")?
                 .value(0, 0),
-            // Two catalog oids per builtin function entry: 2.0.1's pragma and table
-            // function changes (see above) take 12 off.
+            // 2.0.1's pragma and table function changes (see above) took 12 off.
             Value::bigint(20612)
         );
     }
