@@ -273,6 +273,7 @@ pub(crate) fn create_tpch_schema(target: &DbgenTarget, suffix: &[u8]) -> Result<
             schema: target.schema.clone(),
             info,
             io: Arc::clone(target.catalog.io()?),
+            replaced: Vec::new(),
         };
         creator.create(&target.transaction)?;
     }

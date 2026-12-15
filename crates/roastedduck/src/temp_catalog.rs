@@ -83,6 +83,7 @@ impl roastedduck_function::TempCatalog for StatementTempCatalog {
             schema: DEFAULT_SCHEMA.to_owned().into(),
             info,
             io: Arc::clone(self.catalog.io()?),
+            replaced: Vec::new(),
         };
         creator.create(&self.transaction)?;
         Ok(())

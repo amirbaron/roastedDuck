@@ -165,6 +165,7 @@ fn create_tpcds_table(
         schema: target.schema.clone(),
         info,
         io: Arc::clone(target.catalog.io()?),
+        replaced: Vec::new(),
     };
     creator.create(&target.transaction)?;
     Ok(())

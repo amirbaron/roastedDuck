@@ -1,0 +1,77 @@
+# name: conformance/regressions/cross/replace_drops_dependents.read.test
+# description: Opens the files replace_drops_dependents.write.test wrote (with either engine): the
+#              WAL replays, no replaced table's index or owned sequence is left, and the tables the
+#              replaced tables' foreign keys referenced can be dropped.
+#              Run by scripts/regressions.sh with REGRESSION_CROSS_DIR set.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+foreach version v2.0.0 v1.5.0
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/replace_drops_dependents_${version}.db' AS db;
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 'db' ORDER BY ALL;
+----
+wi	w
+
+query T
+SELECT sequence_name FROM duckdb_sequences() WHERE database_name = 'db' ORDER BY ALL;
+----
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL;
+----
+c
+c2
+events
+o
+p
+p2
+u
+w
+
+query TT
+SELECT table_name, constraint_type FROM duckdb_constraints() WHERE database_name = 'db' ORDER BY ALL;
+----
+p	NOT NULL
+p	PRIMARY KEY
+p2	NOT NULL
+p2	PRIMARY KEY
+
+query II
+SELECT * FROM db.events;
+----
+2	b
+
+query I
+SELECT * FROM db.u;
+----
+5
+5
+
+query IT
+SELECT * FROM db.w WHERE j = 'b';
+----
+2	b
+
+statement ok
+INSERT INTO db.u VALUES (5);
+
+statement ok
+DROP TABLE db.p;
+
+statement ok
+DROP TABLE db.p2;
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+DETACH db;
+
+endloop

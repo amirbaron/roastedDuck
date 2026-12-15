@@ -60,7 +60,7 @@ pub use ddl::{
     BackendAlterAction, BackendCreateAction, BackendDropAction, CatalogTableCreator, CreateEntryAction,
     CreateIndexAction, CreateSchemaAction, CreateSequenceAction, CreateViewAction, DdlAction, DropAction,
     IndexBindIntent, NoAction, PhysicalDdl, bind_table_indexes, bind_table_indexes_with_intent,
-    dropped_table_references,
+    dropped_table_references, replaced_table_references,
 };
 pub use delete::PhysicalDelete;
 pub use delim::{DelimData, DelimGlobal, DelimShared, PhysicalDelimJoin, PhysicalDelimScan};

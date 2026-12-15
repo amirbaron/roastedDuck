@@ -1,0 +1,284 @@
+# name: conformance/regressions/replace_drops_dependents.test
+# description: CREATE OR REPLACE drops the entry it replaces as DROP does
+#              (DuckSchemaEntry::AddEntryInternal -> DropEntryInternal -> CatalogSet::DropEntry ->
+#              DependencyManager::DropObject): a table's indexes and the entries it owns go with
+#              it, the tables its foreign keys reference lose the reference, and a table that a
+#              foreign key references cannot be replaced. Before, the replaced table's indexes
+#              survived, naming the new table, and the checkpoint was a file C++ 2.0.1 and 1.5.6
+#              refuse to open (re-review 3, B1); owned sequences survived (backlog 1). OWNED BY is
+#              not logged, as in C++: a logged ownership made the WAL of a DROP of the owner
+#              impossible to replay. conformance/regressions/cross/ has C++ reopen the files
+#              roastedDuck writes.
+#              Expectations are C++ DuckDB 2.0.1's; run on both engines by scripts/regressions.sh.
+# group: [regressions]
+
+require skip_reload
+
+statement ok
+ATTACH '__TEST_DIR__/replace_drops_dependents.db' AS db;
+
+statement ok
+USE db;
+
+# The replaced table's unique index goes with it (re-review 3, u1).
+statement ok
+CREATE TABLE t(i INT);
+
+statement ok
+CREATE UNIQUE INDEX u ON t(i);
+
+statement ok
+INSERT INTO t VALUES (1);
+
+statement ok
+CREATE OR REPLACE TABLE t(s VARCHAR, i INT);
+
+statement ok
+INSERT INTO t VALUES ('a', 1), ('b', 1);
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'db';
+----
+0
+
+statement error
+DROP INDEX u;
+----
+Index with name u does not exist
+
+# CREATE OR REPLACE TABLE ... AS over an indexed table (re-review 3, u4).
+statement ok
+CREATE TABLE events(id INT, kind VARCHAR);
+
+statement ok
+CREATE INDEX events_kind ON events(kind);
+
+statement ok
+INSERT INTO events VALUES (1, 'a'), (2, 'b');
+
+statement ok
+CREATE OR REPLACE TABLE events AS SELECT * FROM events WHERE id > 1;
+
+query II
+SELECT * FROM events;
+----
+2	b
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'db';
+----
+0
+
+# An owned sequence goes with the table that replaces its owner (re-review 3, u3; backlog 1),
+# and one owned by a replaced sequence goes with it.
+statement ok
+CREATE TABLE o(i INT);
+
+statement ok
+CREATE SEQUENCE s;
+
+statement ok
+ALTER SEQUENCE s OWNED BY o;
+
+statement ok
+CREATE OR REPLACE TABLE o AS SELECT 1 AS i;
+
+statement ok
+CREATE SEQUENCE s1;
+
+statement ok
+CREATE SEQUENCE s2;
+
+statement ok
+ALTER SEQUENCE s2 OWNED BY s1;
+
+statement ok
+CREATE OR REPLACE SEQUENCE s1;
+
+query T
+SELECT sequence_name FROM duckdb_sequences() WHERE database_name = 'db' ORDER BY ALL;
+----
+s1
+
+# An owned sequence cannot be replaced while its owner exists.
+statement ok
+CREATE SEQUENCE s3;
+
+statement ok
+ALTER SEQUENCE s3 OWNED BY o;
+
+statement error
+CREATE OR REPLACE SEQUENCE s3;
+----
+Cannot drop entry "s3" because there are entries that depend on it
+
+# Foreign keys: replacing the referenced table fails as DROP does (backlog 7); replacing the
+# referencing table frees the referenced one.
+statement ok
+CREATE TABLE p(id INT PRIMARY KEY);
+
+statement ok
+CREATE TABLE c(id INT REFERENCES p(id), k INT);
+
+statement ok
+CREATE INDEX ck ON c(k);
+
+statement error
+CREATE OR REPLACE TABLE p(id INT PRIMARY KEY);
+----
+Could not drop the table because this table is main key table of the table "c"
+
+statement ok
+CREATE OR REPLACE TABLE c AS SELECT 7 AS id;
+
+query TT
+SELECT table_name, constraint_type FROM duckdb_constraints() WHERE database_name = 'db' ORDER BY ALL;
+----
+p	NOT NULL
+p	PRIMARY KEY
+
+statement ok
+DROP TABLE p;
+
+# A replace that is rolled back keeps the index and the owned sequence.
+statement ok
+CREATE TABLE r(i INT);
+
+statement ok
+CREATE UNIQUE INDEX ri ON r(i);
+
+statement ok
+CREATE SEQUENCE rs;
+
+statement ok
+ALTER SEQUENCE rs OWNED BY r;
+
+statement ok
+INSERT INTO r VALUES (1);
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE TABLE r(k INT);
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'db';
+----
+0
+
+statement ok
+ROLLBACK;
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 'db';
+----
+ri
+
+statement error
+INSERT INTO r VALUES (1);
+----
+Duplicate key "i: 1" violates unique constraint
+
+query T
+SELECT sequence_name FROM duckdb_sequences() WHERE database_name = 'db' ORDER BY ALL;
+----
+rs
+s1
+s3
+
+# Dropping the owner drops what it owns; the WAL of that drop replays (it failed with
+# "Sequence with name rs does not exist!" when OWNED BY was logged).
+statement ok
+CHECKPOINT db;
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+
+# The test configuration checkpoints at every commit (checkpoint_threshold 0b).
+statement ok
+SET checkpoint_threshold = '10GB';
+
+statement ok
+DROP TABLE r;
+
+statement ok
+CREATE OR REPLACE TABLE o(j INT);
+
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT 2 AS i;
+
+statement ok
+CREATE INDEX ti ON t(i);
+
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT 3 AS i;
+
+statement ok
+USE memory;
+
+statement ok
+DETACH db;
+
+statement ok
+PRAGMA enable_checkpoint_on_shutdown;
+
+statement ok
+SET checkpoint_threshold = '0b';
+
+statement ok
+ATTACH '__TEST_DIR__/replace_drops_dependents.db' AS db;
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL;
+----
+c
+events
+o
+t
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'db';
+----
+0
+
+query T
+SELECT sequence_name FROM duckdb_sequences() WHERE database_name = 'db' ORDER BY ALL;
+----
+s1
+
+query I
+SELECT * FROM db.t;
+----
+3
+
+# The checkpoint and its reload.
+statement ok
+CHECKPOINT db;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '__TEST_DIR__/replace_drops_dependents.db' AS db;
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL;
+----
+c
+events
+o
+t
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'db';
+----
+0
+
+query II
+SELECT * FROM db.events;
+----
+2	b
+
+statement ok
+INSERT INTO db.t VALUES (3);

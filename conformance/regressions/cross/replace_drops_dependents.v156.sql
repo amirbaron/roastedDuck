@@ -1,0 +1,10 @@
+SELECT index_name, table_name FROM duckdb_indexes() ORDER BY ALL;
+SELECT sequence_name FROM duckdb_sequences() ORDER BY ALL;
+SELECT table_name FROM duckdb_tables() ORDER BY ALL;
+SELECT table_name, constraint_type FROM duckdb_constraints() ORDER BY ALL;
+SELECT * FROM events;
+SELECT * FROM u;
+SELECT * FROM w;
+DROP TABLE p;
+DROP TABLE p2;
+SELECT table_name FROM duckdb_tables() ORDER BY ALL;

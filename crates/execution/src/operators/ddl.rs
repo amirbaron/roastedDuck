@@ -12,7 +12,8 @@ use roastedduck_ast::{
     TableColumnType,
 };
 use roastedduck_catalog::{
-    Catalog, CatalogEntry, CatalogType, EntryKind, IndexEntry, SequenceEntry, TableEntry, ViewEntry,
+    Catalog, CatalogEntry, CatalogType, EntryKind, IndexEntry, ReferencedDependencies, SequenceEntry, TableEntry,
+    ViewEntry,
 };
 use roastedduck_common::{Error, Result};
 use roastedduck_planner::{ClientContext, Expression, ExpressionKind};
@@ -331,6 +332,9 @@ pub struct CatalogTableCreator {
     pub schema: roastedduck_common::ByteString,
     pub info: CreateInfo,
     pub io: Arc<TableIoManager>,
+    /// For `CREATE OR REPLACE TABLE`, what the tables the replaced table's foreign keys
+    /// reference keep once it is dropped ([`replaced_table_references`]).
+    pub replaced: Vec<ReferencedDependencies>,
 }
 
 impl TableCreator for CatalogTableCreator {
@@ -435,9 +439,13 @@ impl TableCreator for CatalogTableCreator {
         catalog_entry.logical_dependencies = stored;
         catalog_entry.dependencies = manager;
         catalog_entry.temporary = self.info.temporary;
-        let created =
-            self.catalog
-                .create_entry(transaction, &self.schema, catalog_entry, self.info.on_conflict)?;
+        let created = self.catalog.create_entry_replacing(
+            transaction,
+            &self.schema,
+            catalog_entry,
+            self.info.on_conflict,
+            &self.replaced,
+        )?;
         if !created {
             return Ok(None);
         }
@@ -486,10 +494,7 @@ pub struct DropAction {
     pub info: DropInfo,
     /// For a dropped table, the dependencies the tables its foreign keys reference store
     /// once they lose the reference ([`dropped_table_references`]), by table name.
-    pub referenced_dependencies: Vec<(
-        roastedduck_common::ByteString,
-        Vec<roastedduck_ast::LogicalDependency>,
-    )>,
+    pub referenced_dependencies: Vec<ReferencedDependencies>,
 }
 
 /// The dependencies the tables the foreign keys of the table `info` drops reference store
@@ -500,22 +505,29 @@ pub fn dropped_table_references(
     catalog: &Catalog,
     transaction: &Transaction,
     info: &DropInfo,
-) -> Result<
-    Vec<(
-        roastedduck_common::ByteString,
-        Vec<roastedduck_ast::LogicalDependency>,
-    )>,
-> {
+) -> Result<Vec<ReferencedDependencies>> {
     if info.catalog_type != AstCatalogType::TableEntry {
         return Ok(Vec::new());
     }
-    let Some(existing) = catalog.get_entry(transaction, CatalogType::Table, &info.schema, &info.name) else {
+    replaced_table_references(client, catalog, transaction, &info.schema, &info.name)
+}
+
+/// [`dropped_table_references`] of the table `name` of `schema`, if there is one: the
+/// table `DROP TABLE` or `CREATE OR REPLACE TABLE` drops.
+pub fn replaced_table_references(
+    client: &Arc<ClientContext>,
+    catalog: &Catalog,
+    transaction: &Transaction,
+    schema: &[u8],
+    name: &[u8],
+) -> Result<Vec<ReferencedDependencies>> {
+    let Some(existing) = catalog.get_entry(transaction, CatalogType::Table, schema, name) else {
         return Ok(Vec::new());
     };
     let EntryKind::Table(table) = &existing.kind else {
         return Ok(Vec::new());
     };
-    let Some(schema) = catalog.schema(transaction, &info.schema) else {
+    let Some(schema) = catalog.schema(transaction, schema) else {
         return Ok(Vec::new());
     };
     let mut result = Vec::new();
@@ -574,51 +586,18 @@ impl DdlAction for DropAction {
             // EXISTS` the binder failed (`bind_drop_schema`).
             return Ok(());
         }
-        if ty == CatalogType::Table
-            && let Some(existing) =
-                self.catalog
-                    .get_entry(transaction, CatalogType::Table, &info.schema, &info.name)
-            && let EntryKind::Table(table) = &existing.kind
-        {
-            // `FindForeignKeyInformation` with `AFT_DELETE`.
-            for constraint in &table.constraints {
-                let Constraint::ForeignKey(fk) = constraint else {
-                    continue;
-                };
-                if fk.fk_type == ForeignKeyType::FkTypePrimaryKeyTable {
-                    return Err(Error::catalog(roastedduck_common::byte_format!(
-                        "Could not drop the table because this table is main key table of the table \"{}\"",
-                        fk.table
-                    )));
-                }
-            }
-            let schema = self
-                .catalog
-                .schema(transaction, &info.schema)
-                .map_or_else(|| info.schema.clone(), |schema| schema.name().clone());
-            let alters = roastedduck_catalog::dependencies::foreign_key_alters(
-                self.catalog.name(),
-                &schema,
-                existing.name(),
-                &table.constraints,
-                roastedduck_ast::AlterForeignKeyType::AftDelete,
-            );
-            self.catalog
-                .drop_entry(transaction, ty, &info.schema, &info.name, info.cascade, if_exists)?;
-            // The referenced tables lose the reference (`DropForeignKeyConstraint`).
-            for alter in &alters {
-                let rebound = self
-                    .referenced_dependencies
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(&alter.name))
-                    .map(|(_, dependencies)| dependencies.clone());
-                self.catalog
-                    .alter_foreign_key(Some(transaction), alter, rebound)?;
-            }
-            return Ok(());
-        }
-        self.catalog
-            .drop_entry(transaction, ty, &info.schema, &info.name, info.cascade, if_exists)
+        // A table's foreign keys stop referencing their tables there
+        // (`DropEntryInternal`), as when `CREATE OR REPLACE TABLE` replaces it.
+        self.catalog.drop_entry_referencing(
+            transaction,
+            ty,
+            &info.schema,
+            &info.name,
+            info.cascade,
+            if_exists,
+            false,
+            &self.referenced_dependencies,
+        )
     }
 }
 
