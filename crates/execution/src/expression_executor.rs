@@ -166,7 +166,50 @@ fn position_capacity(sel: Option<&[u32]>, count: usize) -> usize {
     (0..count).map(|i| row(sel, i) as usize + 1).max().unwrap_or(0)
 }
 
+thread_local! {
+    /// Whether the expressions this thread evaluates turn their flat results into
+    /// dictionary vectors: the running query's `debug_verify_vector` is
+    /// `dictionary_expression` (DuckDB's `ExpressionExecutor::debug_vector_verification`,
+    /// read from the client context the executor is made for).
+    static DICTIONARY_EXPRESSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores the thread's vector verification when a task ends.
+pub(crate) struct VectorVerificationGuard(bool);
+
+impl Drop for VectorVerificationGuard {
+    fn drop(&mut self) {
+        DICTIONARY_EXPRESSION.with(|active| active.set(self.0));
+    }
+}
+
+/// Makes the expressions the thread evaluates verify vectors as `mode` asks, until the
+/// guard is dropped.
+pub(crate) fn activate_vector_verification(
+    mode: crate::operators::DebugVectorVerification,
+) -> VectorVerificationGuard {
+    let active = mode == crate::operators::DebugVectorVerification::DictionaryExpression;
+    VectorVerificationGuard(DICTIONARY_EXPRESSION.with(|current| current.replace(active)))
+}
+
+/// `ExpressionExecutor::Execute`: evaluates `expression`, then verifies its result
+/// (`ExpressionExecutor::Verify`): under `debug_verify_vector = 'dictionary_expression'`,
+/// a flat result becomes a dictionary vector, so that its consumers must handle one.
 fn execute(
+    expression: &Expression,
+    state: &mut ExpressionState,
+    input: &DataChunk,
+    sel: Option<&[u32]>,
+    count: usize,
+) -> Result<Vector> {
+    let mut result = execute_expression(expression, state, input, sel, count)?;
+    if DICTIONARY_EXPRESSION.with(std::cell::Cell::get) {
+        result.debug_transform_to_dictionary(count);
+    }
+    Ok(result)
+}
+
+fn execute_expression(
     expression: &Expression,
     state: &mut ExpressionState,
     input: &DataChunk,

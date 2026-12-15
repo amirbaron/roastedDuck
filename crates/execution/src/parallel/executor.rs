@@ -56,6 +56,9 @@ pub struct QueryOptions {
     /// `ClientContext::query_deadline`): its tasks then fail with
     /// `INTERRUPT Error: Query exceeded maximum execution time`.
     pub deadline: Option<std::time::Instant>,
+    /// `debug_verify_vector`: with `dictionary_expression`, the query's expressions turn
+    /// their flat results into dictionary vectors (`ExpressionExecutor::Verify`).
+    pub debug_verify_vector: crate::operators::DebugVectorVerification,
 }
 
 impl Default for QueryOptions {
@@ -70,6 +73,7 @@ impl Default for QueryOptions {
             force_external: false,
             verify_parallelism: false,
             deadline: None,
+            debug_verify_vector: crate::operators::DebugVectorVerification::None,
         }
     }
 }
@@ -150,6 +154,7 @@ impl QueryExecution {
             logger: opener.as_ref().and_then(|opener| opener.logger()),
             estimates: options.estimates.clone(),
             deadline: options.deadline,
+            debug_verify_vector: options.debug_verify_vector,
         });
         let shared = Arc::new(ExecutorShared {
             env,
@@ -1152,6 +1157,9 @@ impl Task for ExecutorTask {
             .opener
             .clone()
             .map(roastedduck_function::file_system::activate_opener);
+        // The thread's expression executors verify vectors as the query's setting asks.
+        let _verification =
+            crate::expression_executor::activate_vector_verification(self.executor.client.debug_verify_vector);
         match catch_unwind(AssertUnwindSafe(|| self.execute_task(mode))) {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {

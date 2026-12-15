@@ -61,6 +61,9 @@ pub struct QueryClient {
     pub estimates: crate::CardinalityEstimates,
     /// When the query runs out of time (`max_execution_time`).
     pub deadline: Option<std::time::Instant>,
+    /// `debug_verify_vector`: with `dictionary_expression`, the query's expression
+    /// executors turn their flat results into dictionary vectors.
+    pub debug_verify_vector: crate::operators::DebugVectorVerification,
 }
 
 /// `ClientContext::QUERY_DEADLINE_ERROR`.

@@ -5730,6 +5730,7 @@ impl Connection {
             preserve_insertion_order,
             index_scan: self.settings.index_scan_thresholds(),
             client: plan_client,
+            debug_verify_vector: self.settings.debug_verify_vector(),
         };
         self.profiler
             .start_phase(&self.settings.profiler, MetricType::PhysicalPlannerCreatePlan);
@@ -5740,7 +5741,14 @@ impl Connection {
             root: physical,
             estimates,
         } = physical?;
-        let explain_analyze = physical.name() == "EXPLAIN_ANALYZE";
+        // Under `debug_verify_vector`'s operator modes the plan's root verifies the output
+        // of the statement's own root.
+        let statement_root = if physical.name() == "VERIFY_VECTOR" {
+            &physical.children()[0]
+        } else {
+            &physical
+        };
+        let explain_analyze = statement_root.name() == "EXPLAIN_ANALYZE";
         let env = Arc::clone(&self.database.instance().env);
         let streaming = mode.streams();
         let root: PhysicalRef = if streaming {
@@ -5781,6 +5789,7 @@ impl Connection {
             verify_parallelism: self.settings.verify_parallelism,
             stack,
             deadline: self.query_deadline,
+            debug_verify_vector: self.settings.debug_verify_vector(),
         };
         let execution = match QueryExecution::new(root, env, &options) {
             Ok(execution) => execution,
