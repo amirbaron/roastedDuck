@@ -2860,6 +2860,7 @@ test/sql/limit/test_parallel_limit_strings.test_slow
 test/sql/limit/test_preserve_insertion_order.test
 test/sql/logging/file_system_logging_attach.test
 test/sql/logging/file_system_logging_attach_deadlock.test
+test/sql/logging/logging.test
 test/sql/logging/logging_buffer_size.test
 test/sql/logging/logging_context_ids.test
 test/sql/logging/logging_file_bind_replace.test
@@ -3336,6 +3337,7 @@ test/sql/prepared/prepare_nested_unresolved_parameter.test
 test/sql/prepared/prepare_offset_first.test
 test/sql/prepared/prepare_summarize.test
 test/sql/prepared/prepare_window_functions.test
+test/sql/prepared/prepared_named_param.test
 test/sql/prepared/prepared_null_binding.test
 test/sql/prepared/prepared_rebind_macro_view.test
 test/sql/prepared/prepared_select.test
@@ -4167,6 +4169,7 @@ test/sql/storage/wal/wal_test_null_updates.test
 test/sql/storage/wal/wal_test_string_null_updates.test
 test/sql/storage/wal/wal_test_updates.test
 test/sql/storage/wal/wal_timestamp_storage.test
+test/sql/storage/wal/wal_torn_uncommitted_row_group.test
 test/sql/storage/wal/wal_uhugeint_storage.test
 test/sql/storage/wal/wal_unaligned_row_groups.test_slow
 test/sql/storage/wal/wal_uuid_storage.test
