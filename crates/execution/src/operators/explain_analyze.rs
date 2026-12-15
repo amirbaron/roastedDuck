@@ -2,7 +2,7 @@
 //! runs the plan, discarding its rows, then returns the plan annotated with the rows
 //! and time of every operator.
 
-use roastedduck_common::{ByteString, byte_format, byte_write};
+use roastedduck_common::{ByteString, byte_format};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -47,62 +47,378 @@ impl PhysicalExplainAnalyze {
         }
     }
 
-    /// The profile as DuckDB's text output (`QueryProfiler::QueryTreeToStream`).
+    /// The profile in the statement's format (`QueryProfiler::ToString(format)`): the text
+    /// renderer's output is a `Summary` box over the operator tree; JSON is 2.0.1's result
+    /// tree.
     fn render_profile(&self, profiler: &QueryProfiler) -> Result<ByteString> {
-        const TOTAL_BOX_WIDTH: usize = 50;
+        let settings = self.client.as_ref().and_then(|client| client.settings());
         // Without a format, the connection's profiling format applies
         // (`QueryProfiler::GetPrintFormat`).
+        if self.format == ExplainFormat::NoOutput {
+            return Ok(ByteString::new());
+        }
         if self.format == ExplainFormat::Json
             || (self.format == ExplainFormat::Default && profiler.json_by_default())
         {
-            return self.render_json(profiler);
+            return Ok(self.render_json(profiler, settings.as_deref())?.into());
         }
-        let tree = RenderTree::create(&ProfileNode::Query {
+        // The profile's tree starts at the result collector above the EXPLAIN ANALYZE
+        // (the text renderer leaves both out).
+        let tree = RenderTree::create(&ProfileNode::Collector {
             root: self,
             profiler,
             delim_joins: &self.delim_joins,
         });
-        let settings = self.client.as_ref().and_then(|client| client.settings());
         let config = roastedduck_function::text_renderer_config(settings.as_deref());
+        if self.format == ExplainFormat::Html {
+            // `HTMLTreeRenderer::RenderProfiler`: the plan with the query's figures.
+            let mut totals = Totals::default();
+            totals.add(self, profiler);
+            let metric = |metric| {
+                profiler
+                    .query_metrics()
+                    .map_or(0, |metrics| metrics.value(metric))
+            };
+            let sql = strip_explain_prefix(&String::from_utf8_lossy(&self.query));
+            let formatted = roastedduck_parser::peg::sql_formatter::format_sql(
+                &sql,
+                &roastedduck_parser::peg::sql_formatter::FormatterConfig::default(),
+            );
+            let query = roastedduck_common::tree_renderer::HtmlQueryMetrics {
+                real_time: profiler.elapsed().as_secs_f64(),
+                cpu_time: totals.time,
+                bytes_read: metric(roastedduck_common::profiling::MetricType::TotalBytesRead),
+                bytes_written: metric(roastedduck_common::profiling::MetricType::TotalBytesWritten),
+                sql_html: highlight_sql(&formatted),
+                timings: Vec::new(),
+            };
+            return Ok(roastedduck_common::tree_renderer::render_html_with(&tree, Some(&query)));
+        }
         let plan = render(renderer_kind(self.format), tree, &config)?;
-        if !matches!(self.format, ExplainFormat::Default | ExplainFormat::Text) {
+        let metric = |metric| {
+            profiler
+                .query_metrics()
+                .map_or(0, |metrics| metrics.value(metric))
+        };
+        let bytes_read = metric(roastedduck_common::profiling::MetricType::TotalBytesRead);
+        let bytes_written = metric(roastedduck_common::profiling::MetricType::TotalBytesWritten);
+        if self.format == ExplainFormat::Compact {
+            // `CompactTreeRenderer::RenderProfiler`.
+            let mut stats = vec![format!("time={:.4}s", profiler.elapsed().as_secs_f64())];
+            if bytes_read > 0 {
+                stats.push(format!(
+                    "read={}",
+                    roastedduck_serde::profile_result::bytes_to_decimal_string(bytes_read)
+                ));
+            }
+            if bytes_written > 0 {
+                stats.push(format!(
+                    "written={}",
+                    roastedduck_serde::profile_result::bytes_to_decimal_string(bytes_written)
+                ));
+            }
+            let mut out = ByteString::from(format!("QUERY ({})\n", stats.join(", ")));
+            out.push_bytes(&plan);
+            return Ok(out);
+        }
+        if !matches!(
+            self.format,
+            ExplainFormat::Default | ExplainFormat::Text | ExplainFormat::QueryTree | ExplainFormat::QueryTreeOptimizer
+        ) {
             return Ok(plan);
         }
         let mut out = ByteString::new();
-        out.push_bytes("┌─────────────────────────────────────┐\n");
-        out.push_bytes("│┌───────────────────────────────────┐│\n");
-        out.push_bytes("││    Query Profiling Information    ││\n");
-        out.push_bytes("│└───────────────────────────────────┘│\n");
-        out.push_bytes("└─────────────────────────────────────┘\n");
-        out.push_bytes(self.query.replace_byte(b'\n', b" "));
-        out.push(b'\n');
-        out.push_bytes("┌────────────────────────────────────────────────┐\n");
-        out.push_bytes("│┌──────────────────────────────────────────────┐│\n");
-        let total_time = format!("Total Time: {}", render_timing(profiler.elapsed().as_secs_f64()));
-        let _ = byte_write!(out, "││{}││\n", draw_padded(&total_time, TOTAL_BOX_WIDTH - 4));
-        out.push_bytes("│└──────────────────────────────────────────────┘│\n");
-        out.push_bytes("└────────────────────────────────────────────────┘\n");
         if let Some(client) = &self.client {
             out.push_bytes(client.http_stats().render());
         }
+        out.push_bytes(roastedduck_serde::profile_result::summary_box(
+            profiler.elapsed().as_secs_f64(),
+            bytes_read,
+            bytes_written,
+        ));
         out.push_bytes(&plan);
         Ok(out)
     }
+
+    /// The profile as DuckDB 2.0.1's JSON (`QueryProfiler::ToJSON`): the query metrics this
+    /// run measured and the operator tree, as `tracked_metrics` selects them.
+    fn render_json(
+        &self,
+        profiler: &QueryProfiler,
+        settings: Option<&dyn roastedduck_function::SettingsSource>,
+    ) -> Result<String> {
+        use roastedduck_serde::profile_result::{ProfileResult, ProfileValue, TrackedMetrics};
+        let patterns: Vec<String> = settings
+            .and_then(|settings| settings.current_setting("tracked_metrics").ok())
+            .and_then(|value| {
+                value
+                    .children()
+                    .map(|items| items.iter().filter_map(|item| item.to_varchar().ok()).collect())
+            })
+            .unwrap_or_else(|| vec!["*".to_owned()]);
+        let tracked = TrackedMetrics::new(&patterns);
+        let mut result = ProfileResult::object();
+        let mut add = |key: &str, value: ProfileValue| {
+            if tracked.is_tracked(key) {
+                result.add_metric(key, value);
+            }
+        };
+        add("query.sql", ProfileValue::Text(self.query.clone()));
+        add("query.total_time", ProfileValue::Double(profiler.elapsed().as_secs_f64()));
+        let mut totals = Totals::default();
+        totals.add(self, profiler);
+        add("query.cpu_time", ProfileValue::Double(totals.time));
+        add("query.total_intermediate_rows", ProfileValue::UInt(totals.rows));
+        add(
+            "query.total_intermediate_size_bytes",
+            ProfileValue::UInt(totals.result_set_size),
+        );
+        add("query.total_rows_scanned", ProfileValue::UInt(totals.rows_scanned));
+        add(
+            "system.peak_buffer_memory",
+            ProfileValue::UInt(profiler.peak_memory()),
+        );
+        add(
+            "system.peak_temp_dir_size",
+            ProfileValue::UInt(profiler.peak_temp_dir_size()),
+        );
+        // The operator tree starts at the result collector above the EXPLAIN ANALYZE.
+        let mut collector = ProfileResult::object();
+        for (name, value) in [
+            ("type", ProfileValue::Text("RESULT_COLLECTOR".into())),
+            ("name", ProfileValue::Text("RESULT_COLLECTOR".into())),
+            ("timing", ProfileValue::Double(0.0)),
+            ("intermediate_rows", ProfileValue::UInt(0)),
+            ("intermediate_size_bytes", ProfileValue::UInt(0)),
+            ("extra_info", ProfileValue::Map(Vec::new())),
+        ] {
+            if tracked.is_tracked(&format!("operator.{name}")) {
+                collector.add_value(name, value);
+            }
+        }
+        collector.add_list("children", vec![operator_json(self, profiler, &tracked)?]);
+        let legacy = settings
+            .and_then(|settings| settings.current_setting("legacy_metrics_format").ok())
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if legacy {
+            let mut gathered = std::collections::BTreeMap::new();
+            collect_gathered(&result, "", &mut gathered);
+            return Ok(roastedduck_serde::profile_result::legacy_result_tree(&gathered, Some(&collector)).to_json());
+        }
+        if tracked.any_operator_metric_tracked() {
+            result.add_list("operator", vec![collector]);
+        }
+        Ok(result.to_json())
+    }
 }
 
-impl PhysicalExplainAnalyze {
-    /// The profile as DuckDB's JSON profiling output (`QueryProfiler::ToJSON`).
-    fn render_json(&self, profiler: &QueryProfiler) -> Result<ByteString> {
-        let mut out = ByteString::from("{\n");
-        let cumulative = cumulative_cardinality(self, profiler);
-        let _ = byte_write!(out, "    \"latency\": {},\n", profiler.elapsed().as_secs_f64());
-        let _ = byte_write!(out, "    \"query_name\": \"{}\",\n", json_escape(&self.query)?);
-        let _ = byte_write!(out, "    \"cumulative_cardinality\": {cumulative},\n");
-        out.push_bytes("    \"children\": [\n");
-        render_json_operator(self, profiler, 2, &mut out)?;
-        out.push_bytes("\n    ]\n}");
-        Ok(out)
+/// The dotted metric names of a result tree's values.
+fn collect_gathered(
+    result: &roastedduck_serde::profile_result::ProfileResult,
+    prefix: &str,
+    out: &mut std::collections::BTreeMap<String, roastedduck_serde::profile_result::ProfileValue>,
+) {
+    use roastedduck_serde::profile_result::ProfileResult;
+    if let ProfileResult::Object(children) = result {
+        for (key, child) in children {
+            let name = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            match child {
+                ProfileResult::Value(value) => {
+                    out.insert(name, value.clone());
+                }
+                ProfileResult::Object(_) => collect_gathered(child, &name, out),
+                ProfileResult::List(_) => {}
+            }
+        }
     }
+}
+
+/// `StripExplainPrefix`: the query without its leading `EXPLAIN [ANALYZE] [(...)]`.
+fn strip_explain_prefix(sql: &str) -> String {
+    let rest = sql.trim_start_matches([' ', '\t', '\n', '\r']);
+    if !rest.to_uppercase().starts_with("EXPLAIN") {
+        return sql.to_owned();
+    }
+    let bytes = rest.as_bytes();
+    let is_space = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
+    let mut pos = 7;
+    while pos < bytes.len() && is_space(bytes[pos]) {
+        pos += 1;
+    }
+    if rest[pos..].to_uppercase().starts_with("ANALYZE") {
+        pos += 7;
+        while pos < bytes.len() && is_space(bytes[pos]) {
+            pos += 1;
+        }
+    }
+    if pos < bytes.len() && bytes[pos] == b'(' {
+        let mut depth = 0_usize;
+        while pos < bytes.len() {
+            let byte = bytes[pos];
+            pos += 1;
+            if byte == b'(' {
+                depth += 1;
+            } else if byte == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        while pos < bytes.len() && is_space(bytes[pos]) {
+            pos += 1;
+        }
+    }
+    let stripped = &rest[pos..];
+    if stripped.is_empty() { sql.to_owned() } else { stripped.to_owned() }
+}
+
+/// `AppendEscapedHTML`.
+fn escape_html(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+}
+
+/// `HighlightSQL`: the SQL as HTML with keyword, constant and comment spans.
+fn highlight_sql(sql: &str) -> String {
+    use roastedduck_parser::SimplifiedTokenType as T;
+    let mut out = String::new();
+    if sql.is_empty() {
+        return out;
+    }
+    let tokens = roastedduck_parser::tokenize(sql);
+    let mut pos = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        let start = token.start;
+        if start > sql.len() {
+            break;
+        }
+        let end = tokens
+            .get(index + 1)
+            .map_or(sql.len(), |next| next.start)
+            .min(sql.len());
+        if start > pos {
+            escape_html(&mut out, &sql[pos..start]);
+        }
+        if end <= start {
+            pos = start;
+            continue;
+        }
+        let class = match token.kind {
+            T::Keyword => Some("sql-kw"),
+            T::NumericConstant => Some("sql-num"),
+            T::StringConstant => Some("sql-str"),
+            T::Comment => Some("sql-comment"),
+            _ => None,
+        };
+        match class {
+            Some(class) => {
+                out.push_str("<span class=\"");
+                out.push_str(class);
+                out.push_str("\">");
+                escape_html(&mut out, &sql[start..end]);
+                out.push_str("</span>");
+            }
+            None => escape_html(&mut out, &sql[start..end]),
+        }
+        pos = end;
+    }
+    if pos < sql.len() {
+        escape_html(&mut out, &sql[pos..]);
+    }
+    out
+}
+
+/// The query-wide sums over the operators (`MergeOperatorMeasurements`).
+#[derive(Default)]
+struct Totals {
+    time: f64,
+    rows: u64,
+    result_set_size: u64,
+    rows_scanned: u64,
+}
+
+impl Totals {
+    fn add(&mut self, op: &dyn PhysicalOperator, profiler: &QueryProfiler) {
+        let profile = profiler.profile(op);
+        self.time += profile.time.as_secs_f64();
+        self.rows += operator_rows(op, profiler);
+        self.result_set_size += profile.result_set_size;
+        if let Some(scan) = profiler.scan_by_key(operator_key(op)) {
+            self.rows_scanned += scan.rows_scanned.unwrap_or(0);
+        }
+        for child in op.children() {
+            self.add(child.as_ref(), profiler);
+        }
+    }
+}
+
+/// An operator of the JSON profile (`OperatorToResultTree`).
+fn operator_json(
+    op: &dyn PhysicalOperator,
+    profiler: &QueryProfiler,
+    tracked: &roastedduck_serde::profile_result::TrackedMetrics,
+) -> Result<roastedduck_serde::profile_result::ProfileResult> {
+    use roastedduck_serde::profile_result::{ProfileResult, ProfileValue, sanitize_key};
+    let profile = profiler.profile(op);
+    let profiler_name = op.profiler_name();
+    let is_scan = profiler_name == "TABLE_SCAN";
+    let scan = profiler.scan_by_key(operator_key(op)).unwrap_or_default();
+    let mut result = ProfileResult::object();
+    let mut add = |name: &str, value: ProfileValue| {
+        if tracked.is_tracked(&format!("operator.{name}")) {
+            result.add_value(name, value);
+        }
+    };
+    add("type", ProfileValue::Text(profiler_name.clone().into()));
+    add("name", ProfileValue::Text(op.explain_name().into()));
+    add("timing", ProfileValue::Double(profile.time.as_secs_f64()));
+    add("intermediate_rows", ProfileValue::UInt(operator_rows(op, profiler)));
+    add(
+        "intermediate_size_bytes",
+        ProfileValue::UInt(profile.result_set_size),
+    );
+    if is_scan {
+        add("rows_scanned", ProfileValue::UInt(scan.rows_scanned.unwrap_or(0)));
+        add(
+            "row_groups_scanned",
+            ProfileValue::UInt(scan.row_groups_scanned.unwrap_or(0)),
+        );
+        add(
+            "total_row_groups_to_scan",
+            ProfileValue::UInt(scan.total_row_groups.unwrap_or(0)),
+        );
+    }
+    let mut params = op.params_to_string(0);
+    for (key, value) in profiler.extra_info(op) {
+        params.insert(key, value);
+    }
+    let extra_info = params
+        .iter()
+        .filter(|(key, _)| key.as_bytes() != RenderTreeNode::ESTIMATED_CARDINALITY.as_bytes())
+        .map(|(key, value)| (sanitize_key(key), value.clone()))
+        .collect();
+    add("extra_info", ProfileValue::Map(extra_info));
+    let children = op.children();
+    if !children.is_empty() {
+        let children = children
+            .iter()
+            .map(|child| operator_json(child.as_ref(), profiler, tracked))
+            .collect::<Result<Vec<_>>>()?;
+        result.add_list("children", children);
+    }
+    Ok(result)
 }
 
 /// The rows an operator produced (none for `EXPLAIN_ANALYZE` itself, whose result is
@@ -115,130 +431,12 @@ fn operator_rows(op: &dyn PhysicalOperator, profiler: &QueryProfiler) -> u64 {
     }
 }
 
-/// The rows produced by `op` and every operator below it.
-fn cumulative_cardinality(op: &dyn PhysicalOperator, profiler: &QueryProfiler) -> u64 {
-    operator_rows(op, profiler)
-        + op.children()
-            .iter()
-            .map(|child| cumulative_cardinality(child.as_ref(), profiler))
-            .sum::<u64>()
-}
-
-/// Escapes text for a JSON string.
-fn json_escape(text: impl AsRef<[u8]>) -> Result<ByteString> {
-    // Profiling stores strings as Values before yyjson writes its C-string view.
-    let value = Value::try_varchar(text.as_ref())?;
-    let bytes = value.as_bytes().unwrap_or_default();
-    let bytes = bytes.split(|byte| *byte == 0).next().unwrap_or_default();
-    let quoted = roastedduck_common::string_util::json_quote_bytes(bytes);
-    Ok(quoted[1..quoted.len() - 1].into())
-}
-
-/// One operator of the JSON profile, indented by `level` steps of four spaces.
-fn render_json_operator(
-    op: &dyn PhysicalOperator,
-    profiler: &QueryProfiler,
-    level: usize,
-    out: &mut ByteString,
-) -> Result<()> {
-    let indent = "    ".repeat(level);
-    let inner = "    ".repeat(level + 1);
-    let profile = profiler.profile(op);
-    let _ = byte_write!(out, "{indent}{{\n");
-    let _ = byte_write!(
-        out,
-        "{inner}\"operator_type\": \"{}\",\n",
-        json_escape(op.profiler_name())?
-    );
-    let _ = byte_write!(
-        out,
-        "{inner}\"operator_timing\": {},\n",
-        profile.time.as_secs_f64()
-    );
-    let _ = byte_write!(
-        out,
-        "{inner}\"operator_name\": \"{}\",\n",
-        json_escape(op.explain_name())?
-    );
-    let mut params = op.params_to_string(0);
-    for (key, value) in profiler.extra_info(op) {
-        params.insert(key, value);
-    }
-    let entries: Vec<ByteString> = params
-        .iter()
-        .filter(|(key, _)| !key.starts_with(b"__"))
-        .map(|(key, value)| {
-            Ok(byte_format!(
-                "{inner}    \"{}\": \"{}\"",
-                json_escape(key)?,
-                json_escape(value)?
-            ))
-        })
-        .collect::<Result<_>>()?;
-    if entries.is_empty() {
-        let _ = byte_write!(out, "{inner}\"extra_info\": {{}},\n");
-    } else {
-        let _ = byte_write!(
-            out,
-            "{inner}\"extra_info\": {{\n{}\n{inner}}},\n",
-            ByteString::join(&entries, b",\n")
-        );
-    }
-    let _ = byte_write!(
-        out,
-        "{inner}\"operator_cardinality\": {},\n",
-        operator_rows(op, profiler)
-    );
-    let _ = byte_write!(
-        out,
-        "{inner}\"cumulative_cardinality\": {},\n",
-        cumulative_cardinality(op, profiler)
-    );
-    let children = op.children();
-    if children.is_empty() {
-        let _ = byte_write!(out, "{inner}\"children\": []\n");
-    } else {
-        let _ = byte_write!(out, "{inner}\"children\": [\n");
-        for (index, child) in children.iter().enumerate() {
-            if index > 0 {
-                out.push_bytes(",\n");
-            }
-            render_json_operator(child.as_ref(), profiler, level + 2, out)?;
-        }
-        let _ = byte_write!(out, "\n{inner}]\n");
-    }
-    let _ = byte_write!(out, "{indent}}}");
-    Ok(())
-}
-
-/// A timing in seconds as DuckDB prints it (`RenderTiming`).
-fn render_timing(seconds: f64) -> String {
-    if seconds >= 1.0 {
-        format!("{seconds:.2}s")
-    } else if seconds >= 0.1 {
-        format!("{seconds:.3}s")
-    } else {
-        format!("{seconds:.4}s")
-    }
-}
-
-/// `text` centered in `width` columns (DuckDB's `QueryProfiler::DrawPadded`).
-fn draw_padded(text: &str, width: usize) -> String {
-    let length = text.chars().count();
-    if length > width {
-        return text.chars().take(width).collect();
-    }
-    let spaces = width - length;
-    let half = spaces / 2;
-    let extra = spaces % 2;
-    format!("{}{text}{}", " ".repeat(half + extra), " ".repeat(half))
-}
-
-/// A node of the profiled plan (DuckDB's `ProfilingNode`): the query root, then the
-/// physical operators.
+/// A node of the profiled plan (DuckDB's `ProfilingNode`): the physical operators, from
+/// the `EXPLAIN_ANALYZE` root (which the text renderer leaves out).
 #[derive(Clone, Copy)]
 enum ProfileNode<'a> {
-    Query {
+    /// The result collector the plan runs under.
+    Collector {
         root: &'a PhysicalExplainAnalyze,
         profiler: &'a QueryProfiler,
         delim_joins: &'a HashMap<usize, DelimExplain>,
@@ -278,7 +476,11 @@ fn add_profile(params: &mut RenderParams, rows: u64, seconds: f64) {
 impl RenderSource for ProfileNode<'_> {
     fn render_node(&self) -> RenderTreeNode {
         match *self {
-            ProfileNode::Query { .. } => RenderTreeNode::new("QUERY".to_owned(), RenderParams::new()),
+            ProfileNode::Collector { .. } => {
+                let mut params = RenderParams::new();
+                add_profile(&mut params, 0, 0.0);
+                RenderTreeNode::new("RESULT_COLLECTOR".to_owned(), params)
+            }
             ProfileNode::Operator {
                 op,
                 profiler,
@@ -301,6 +503,15 @@ impl RenderSource for ProfileNode<'_> {
                 for (key, value) in profiler.extra_info(op) {
                     params.insert(key, value);
                 }
+                // `CreateNode(ProfilingNode)`: the row groups a scan read.
+                if let Some(scan) = profiler.scan_by_key(operator_key(op))
+                    && let Some(total) = scan.total_row_groups.filter(|total| *total > 0)
+                {
+                    params.insert(
+                        "Row Groups Scanned".to_owned(),
+                        format!("{} / {total}", scan.row_groups_scanned.unwrap_or(0)),
+                    );
+                }
                 add_profile(&mut params, profile.rows, profile.time.as_secs_f64());
                 RenderTreeNode::new(op.profiler_name(), params)
             }
@@ -320,7 +531,7 @@ impl RenderSource for ProfileNode<'_> {
 
     fn render_children(&self) -> Vec<Self> {
         match *self {
-            ProfileNode::Query {
+            ProfileNode::Collector {
                 root,
                 profiler,
                 delim_joins,

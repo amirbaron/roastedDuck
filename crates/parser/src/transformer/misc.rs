@@ -43,26 +43,7 @@ fn parse_explain_format(value: &Value) -> Result<ExplainFormat> {
         return Err(Error::invalid_input("Expected a string as argument to FORMAT"));
     }
     let text = value.as_str().unwrap_or_default();
-    let mut mapping: CiHashMap<ExplainFormat> = CiHashMap::new();
-    for (name, format) in [
-        ("default", ExplainFormat::Default),
-        ("text", ExplainFormat::Text),
-        ("json", ExplainFormat::Json),
-        ("html", ExplainFormat::Html),
-        ("graphviz", ExplainFormat::Graphviz),
-        ("yaml", ExplainFormat::Yaml),
-        ("mermaid", ExplainFormat::Mermaid),
-    ] {
-        mapping.insert(name.to_owned(), format);
-    }
-    if let Some(format) = mapping.get(text) {
-        return Ok(*format);
-    }
-    let options: Vec<&str> = mapping.iter().map(|(name, _)| name).collect();
-    Err(Error::invalid_input(roastedduck_common::byte_format!(
-        "\"{text}\" is not a valid FORMAT argument, valid options are: {}",
-        options.join(", ")
-    )))
+    ExplainFormat::from_print_format(&text)
 }
 
 /// A `PragmaStatement` with the given name and constant string parameters.

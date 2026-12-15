@@ -1,7 +1,6 @@
 //! The transform functions of DuckDB's `transform_explain.cpp`: `EXPLAIN [ANALYZE]
 //! [(options)] statement`.
 
-use crate::hash_order::CiHashMap;
 
 use super::prelude::*;
 
@@ -25,26 +24,7 @@ fn parse_explain_format(value: &Value) -> Result<ExplainFormat> {
         return Err(Error::invalid_input("Expected a string as argument to FORMAT"));
     }
     let format_value = value.to_varchar()?;
-    let mut format_mapping = CiHashMap::new();
-    for (name, format) in [
-        ("default", ExplainFormat::Default),
-        ("text", ExplainFormat::Text),
-        ("json", ExplainFormat::Json),
-        ("html", ExplainFormat::Html),
-        ("graphviz", ExplainFormat::Graphviz),
-        ("yaml", ExplainFormat::Yaml),
-        ("mermaid", ExplainFormat::Mermaid),
-    ] {
-        format_mapping.insert(name.to_owned(), format);
-    }
-    if let Some(format) = format_mapping.get(&format_value) {
-        return Ok(*format);
-    }
-    let options_list: Vec<&str> = format_mapping.iter().map(|(name, _)| name).collect();
-    Err(Error::invalid_input(format!(
-        "\"{format_value}\" is not a valid FORMAT argument, valid options are: {}",
-        options_list.join(", ")
-    )))
+    ExplainFormat::from_print_format(&format_value)
 }
 
 impl PegTransformer {

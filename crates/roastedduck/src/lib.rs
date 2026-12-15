@@ -10,6 +10,7 @@
 //! ```
 
 mod attached;
+mod available_metrics;
 mod avro;
 mod aws;
 #[cfg(test)]

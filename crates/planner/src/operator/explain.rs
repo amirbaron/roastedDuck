@@ -19,7 +19,12 @@ pub fn renderer_kind(format: ExplainFormat) -> RendererKind {
         ExplainFormat::Graphviz => RendererKind::Graphviz,
         ExplainFormat::Yaml => RendererKind::Yaml,
         ExplainFormat::Mermaid => RendererKind::Mermaid,
-        ExplainFormat::Default | ExplainFormat::Text => RendererKind::Text,
+        ExplainFormat::Compact => RendererKind::Compact,
+        ExplainFormat::NoOutput => RendererKind::NoOutput,
+        ExplainFormat::Default
+        | ExplainFormat::Text
+        | ExplainFormat::QueryTree
+        | ExplainFormat::QueryTreeOptimizer => RendererKind::Text,
     }
 }
 

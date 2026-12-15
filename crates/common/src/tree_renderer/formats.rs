@@ -185,166 +185,233 @@ pub(super) fn render_mermaid(tree: &RenderTree) -> ByteString {
     out
 }
 
-const HTML_STYLE: &str = r"
-    <style>
-        body {
-            font-family: Arial, sans-serif;
-        }
+/// DuckDB 2.0.1's single-page plan viewer (`html_template.html`); the plan's JSON replaces
+/// `__PLAN_JSON__`.
+const HTML_TEMPLATE: &str = include_str!("../../data/html_template.html");
 
-        .tf-tree .tf-nc {
-            padding: 0px;
-            border: 1px solid #E5E5E5;
-        }
+/// The query-wide figures of a profile shown by the HTML viewer (`HTMLTreeRenderer`'s
+/// `RenderProfiler`).
+#[derive(Clone, Debug, Default)]
+pub struct HtmlQueryMetrics {
+    pub real_time: f64,
+    pub cpu_time: f64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    /// The query's SQL, formatted and highlighted as HTML.
+    pub sql_html: String,
+    /// The phase timings, by metric name.
+    pub timings: Vec<(String, f64)>,
+}
 
-        .tf-nc {
-            border-radius: 0.5rem;
-            padding: 0px;
-            min-width: 150px;
-            width: auto;
-            background-color: #FAFAFA;
-            text-align: center;
-            position: relative;
-        }
-
-        .collapse_button {
-            position:relative;
-            color: black;
-            z-index: 2;
-            width: 2em;
-            background-color: white;
-            height: 2em;
-            border-radius: 50%;
-            top: 2.25em;
-        }
-
-        .collapse_button:hover {
-            background-color: #f0f0f0; /* Light gray */
-        }
-
-        .collapse_button:active {
-            background-color: #e0e0e0; /* Slightly darker gray */
-        }
-
-        .hidden {
-            display: none !important;
-        }
-
-        .title {
-            font-weight: bold;
-            padding-bottom: 5px;
-            color: #fff100;
-            box-sizing: border-box;
-            background-color: black;
-            border-top-left-radius: 0.5rem;
-            border-top-right-radius: 0.5rem;
-            padding: 10px;
-        }
-
-        .content {
-            border-top: 1px solid #000;
-            text-align: center;
-            border-bottom-left-radius: 0.5rem;
-            border-bottom-right-radius: 0.5rem;
-            padding: 10px;
-        }
-
-        .sub-title {
-            color: black;
-            font-weight: bold;
-            padding-top: 5px;
-        }
-
-        .sub-title:not(:first-child) {
-            border-top: 1px solid #ADADAD;
-        }
-
-        .value {
-            margin-left: 10px;
-            margin-top: 5px;
-            color: #3B3B3B;
-            margin-bottom: 5px;
-        }
-
-        .tf-tree {
-            width: 100%;
-            height: 100%;
-            overflow: visible;
-        }
-    </style>
-    ";
-
-const HTML_SCRIPT: &str = r"
-<script>
-function toggleDisplay(button) {
-    const parentLi = button.closest('li');
-    const nestedUl = parentLi.querySelector('ul');
-    if (nestedUl) {
-        const currentDisplay = getComputedStyle(nestedUl).getPropertyValue('display');
-        if (currentDisplay === 'none') {
-            nestedUl.classList.toggle('hidden');
-            button.textContent = '-';
-        } else {
-            nestedUl.classList.toggle('hidden');
-            button.textContent = '+';
-        }
+/// `ClassifyKind`: the color group of an operator in the viewer.
+fn classify_kind(name: &[u8], is_leaf: bool, node: &RenderTreeNode) -> &'static str {
+    let has = |needle: &[u8]| name.windows(needle.len()).any(|window| window == needle);
+    if has(b"CTE") {
+        "cte"
+    } else if has(b"SCAN") || has(b"GET") {
+        "scan"
+    } else if has(b"JOIN") || name == b"CROSS_PRODUCT" {
+        "join"
+    } else if has(b"WINDOW") {
+        "window"
+    } else if has(b"AGGREGATE") || has(b"GROUP_BY") || has(b"DISTINCT") {
+        "aggregate"
+    } else if has(b"ORDER_BY") || has(b"TOP_N") {
+        "order"
+    } else if has(b"PROJECTION") {
+        "projection"
+    } else if has(b"UNION") {
+        "union"
+    } else if has(b"FILTER") {
+        "filter"
+    } else if is_leaf
+        && node
+            .extra_text
+            .iter()
+            .any(|(key, _)| key.as_bytes() == b"Table" || key.as_bytes() == b"Function")
+    {
+        "scan"
+    } else {
+        "generic"
     }
 }
-</script>
-";
 
-/// The boxes of a node's key-value lines (DuckDB's `CreateGridItemContent`).
-fn html_item_content(node: &RenderTreeNode) -> ByteString {
-    let mut items = Vec::new();
+/// A JSON string as yyjson writes it (no escaping of `/` or non-ASCII).
+fn json_str(out: &mut String, text: &[u8]) {
+    out.push('"');
+    for ch in String::from_utf8_lossy(text).chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// `strtoll` of the leading digits.
+fn leading_integer(text: &[u8]) -> i64 {
+    let text = String::from_utf8_lossy(text);
+    let trimmed = text.trim_start();
+    let end = trimmed
+        .char_indices()
+        .take_while(|(i, c)| c.is_ascii_digit() || (*i == 0 && (*c == '-' || *c == '+')))
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    trimmed[..end].parse().unwrap_or(0)
+}
+
+/// `strtod` of the leading number.
+fn leading_double(text: &[u8]) -> f64 {
+    let text = String::from_utf8_lossy(text);
+    let trimmed = text.trim_start();
+    let mut end = 0;
+    for (i, c) in trimmed.char_indices() {
+        if c.is_ascii_digit() || c == '.' || c == 'e' || c == 'E' || ((c == '-' || c == '+') && i == 0) {
+            end = i + 1;
+        } else {
+            break;
+        }
+    }
+    let mut candidate = &trimmed[..end];
+    while !candidate.is_empty() {
+        if let Ok(value) = candidate.parse() {
+            return value;
+        }
+        candidate = &candidate[..candidate.len() - 1];
+    }
+    0.0
+}
+
+/// `BuildNodeJSON`: a node and its children as the viewer's JSON.
+fn html_node_json(tree: &RenderTree, x: usize, y: usize, out: &mut String, total_time: &mut f64, has_timing: &mut bool) {
+    let Some(node) = tree.node(x, y) else {
+        out.push_str("null");
+        return;
+    };
+    out.push_str("{\"name\":");
+    json_str(out, &node.name);
+    out.push_str(",\"kind\":");
+    json_str(
+        out,
+        classify_kind(&node.name, node.child_positions.is_empty(), node).as_bytes(),
+    );
+    let mut details = Vec::new();
     for (key, value) in node.extra_text.iter() {
+        let key_bytes = key.as_bytes();
+        if key_bytes == RenderTreeNode::CARDINALITY.as_bytes() {
+            if !value.is_empty() {
+                let _ = std::fmt::Write::write_fmt(out, format_args!(",\"cardinality\":{}", leading_integer(value)));
+            }
+            continue;
+        }
+        if key_bytes == RenderTreeNode::ESTIMATED_CARDINALITY.as_bytes() {
+            if !value.is_empty() {
+                let _ = std::fmt::Write::write_fmt(
+                    out,
+                    format_args!(",\"estimated_cardinality\":{}", leading_integer(value)),
+                );
+            }
+            continue;
+        }
+        if key_bytes == RenderTreeNode::TIMING.as_bytes() {
+            let seconds = leading_double(value);
+            out.push_str(",\"timing\":");
+            crate::json_number::write_f64(out, seconds);
+            *total_time += seconds;
+            *has_timing = true;
+            continue;
+        }
         if value.is_empty() {
             continue;
         }
-        items.push(byte_format!(
-            "                <div class=\"sub-title\">{key}</div>"
-        ));
-        for split in split_newlines(value) {
-            items.push(byte_format!("                <div class=\"value\">{split}</div>"));
+        details.push((key, value));
+    }
+    out.push_str(",\"details\":[");
+    for (index, (key, value)) in details.into_iter().enumerate() {
+        if index > 0 {
+            out.push(',');
         }
-    }
-    let mut result = ByteString::new();
-    if !items.is_empty() {
-        result = byte_format!(
-            "\n            <div class=\"content\">\n{}\n            </div>\n    ",
-            ByteString::join(&items, b"\n")
-        );
-    }
-    if !node.child_positions.is_empty() {
-        result.push_bytes("<button class=\"collapse_button\", onclick=\"toggleDisplay(this)\">-</button>");
-    }
-    result
-}
-
-/// DuckDB's `CreateTreeRecursive`.
-fn html_tree(tree: &RenderTree, x: usize, y: usize, out: &mut ByteString) {
-    out.push_bytes("<li>");
-    if let Some(node) = tree.node(x, y) {
-        let _ = byte_write!(
-            out,
-            "\n        <div class=\"tf-nc\">\n            <div class=\"title\">{}</div>{}\n        </div>\n    ",
-            node.name,
-            html_item_content(node)
-        );
-        if !node.child_positions.is_empty() {
-            out.push_bytes("<ul class=\"list-inline\">");
-            for &(child_x, child_y) in &node.child_positions {
-                html_tree(tree, child_x, child_y, out);
+        // `PrettifyKey`: leftover internal keys read as titles.
+        let key_bytes = key.as_bytes();
+        let pretty: ByteString = if key_bytes.starts_with(b"__") {
+            let cleaned = String::from_utf8_lossy(key_bytes).replace("__", "").replace('_', " ");
+            super::title(cleaned.as_bytes())
+        } else {
+            key.clone()
+        };
+        out.push_str("{\"key\":");
+        json_str(out, &pretty);
+        out.push_str(",\"values\":[");
+        for (line_index, line) in value.as_bytes().split(|&byte| byte == b'\n').enumerate() {
+            if line_index > 0 {
+                out.push(',');
             }
-            out.push_bytes("</ul>");
+            json_str(out, line);
         }
+        out.push_str("]}");
     }
-    out.push_bytes("</li>");
+    out.push_str("],\"children\":[");
+    for (index, &(child_x, child_y)) in node.child_positions.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        html_node_json(tree, child_x, child_y, out, total_time, has_timing);
+    }
+    out.push_str("]}");
 }
 
-/// `RenderTree` as an HTML page (DuckDB's `HTMLTreeRenderer::ToStreamInternal`).
-pub(super) fn render_html(tree: &RenderTree) -> ByteString {
-    let mut body = ByteString::new();
-    html_tree(tree, 0, 0, &mut body);
-    byte_format!(
-        "\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"UTF-8\">\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n    <link rel=\"stylesheet\" href=\"https://unpkg.com/treeflex/dist/css/treeflex.css\">\n    <title>DuckDB Query Plan</title>\n    {HTML_STYLE}\n</head>\n    \n<body>\n    <div class=\"tf-tree\">\n        <ul>{body}</ul>\n    </div>\n{HTML_SCRIPT}\n</body>\n</html>\n    "
-    )
+/// `HTMLTreeRenderer::ToStreamInternal`: the plan (and a profile's query figures) as JSON
+/// in the viewer page.
+pub fn render_html_with(tree: &RenderTree, query: Option<&HtmlQueryMetrics>) -> ByteString {
+    let mut root = String::new();
+    let mut total_time = 0.0;
+    let mut has_timing = false;
+    html_node_json(tree, 0, 0, &mut root, &mut total_time, &mut has_timing);
+    let mut json = String::from("{\"analyze\":");
+    json.push_str(if has_timing { "true" } else { "false" });
+    json.push_str(",\"total_time\":");
+    crate::json_number::write_f64(&mut json, total_time);
+    if let Some(query) = query {
+        json.push_str(",\"query\":{\"real_time\":");
+        crate::json_number::write_f64(&mut json, query.real_time);
+        json.push_str(",\"cpu_time\":");
+        crate::json_number::write_f64(&mut json, query.cpu_time);
+        let _ = std::fmt::Write::write_fmt(
+            &mut json,
+            format_args!(
+                ",\"bytes_read\":{},\"bytes_written\":{},\"sql\":",
+                query.bytes_read, query.bytes_written
+            ),
+        );
+        json_str(&mut json, query.sql_html.as_bytes());
+        json.push_str(",\"timings\":[");
+        for (index, (key, seconds)) in query.timings.iter().enumerate() {
+            if index > 0 {
+                json.push(',');
+            }
+            json.push_str("{\"key\":");
+            json_str(&mut json, key.as_bytes());
+            json.push_str(",\"seconds\":");
+            crate::json_number::write_f64(&mut json, *seconds);
+            json.push('}');
+        }
+        json.push_str("]}");
+    }
+    json.push_str(",\"root\":");
+    json.push_str(&root);
+    json.push('}');
+    // The JSON must not break out of the <script> element it is embedded in.
+    let json = json.replace('<', "\\u003c").replace('>', "\\u003e");
+    HTML_TEMPLATE.replace("__PLAN_JSON__", &json).into()
 }
+

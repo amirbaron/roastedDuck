@@ -12,6 +12,7 @@ pub mod collections;
 mod error;
 pub mod glob;
 pub mod hash;
+pub mod json_number;
 mod index;
 pub mod libcxx;
 pub mod libcxx_sort;

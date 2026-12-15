@@ -202,6 +202,8 @@ pub(crate) struct Settings {
     /// The collations extensions registered, with whether they are combinable (what
     /// `SET default_collation` may name besides the builtin ones).
     pub(crate) extension_collations: Vec<(roastedduck_common::ByteString, bool)>,
+    /// Warnings options logged while they were set, for the connection to log.
+    pub(crate) pending_warnings: Vec<String>,
     /// The profiling options (`enable_profiling`, `profiling_output`, `profiling_mode`,
     /// `profiling_coverage`, `custom_profiling_settings`).
     pub profiler: ProfilerConfig,
@@ -880,10 +882,20 @@ impl Settings {
         match canonical {
             "enable_profiling" => return self.profiler.set_enable_profiling(value),
             "profiling_output" => return self.profiler.set_save_location(value),
-            "profiling_mode" => return self.profiler.set_mode(value),
+            "profiling_mode" => {
+                let warning = self.profiler.set_mode(value)?;
+                self.pending_warnings.push(warning.to_owned());
+                return Ok(());
+            }
             "profiling_coverage" => return self.profiler.set_coverage(value),
             "profiling_renderer_settings" => return self.profiler.set_renderer_settings(value),
             "tracked_metrics" => return self.profiler.set_tracked_metrics(value),
+            "legacy_metrics_format" => {
+                self.profiler.legacy_metrics_format = value
+                    .default_cast_as(&LogicalType::BOOLEAN)?
+                    .as_bool()
+                    .unwrap_or(false);
+            }
             _ => {}
         }
         match option {
@@ -1130,6 +1142,7 @@ impl Settings {
             "profiling_coverage" => self.profiler.reset_coverage(),
             "profiling_renderer_settings" => self.profiler.reset_renderer_settings(),
             "tracked_metrics" => self.profiler.reset_tracked_metrics(),
+            "legacy_metrics_format" => self.profiler.legacy_metrics_format = false,
             _ => {}
         }
         match option {

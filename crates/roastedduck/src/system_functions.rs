@@ -963,6 +963,7 @@ pub(crate) fn catalog_table_functions() -> Vec<TableFunctionSet> {
         rows_function("duckdb_keywords", KEYWORD_COLUMNS, keyword_rows),
         settings_function(),
         rows_function("duckdb_optimizers", OPTIMIZER_COLUMNS, optimizer_rows),
+        rows_function("duckdb_available_metrics", METRIC_COLUMNS, metric_rows),
         rows_function(
             "duckdb_approx_database_count",
             DATABASE_COUNT_COLUMNS,
@@ -1925,6 +1926,23 @@ fn keyword_rows(_: &ClientContext) -> Result<Vec<Vec<Value>>> {
         .iter()
         .map(|(name, category)| Ok(vec![text(name.as_str())?, text(*category)?]))
         .collect::<Result<_>>()
+}
+
+const METRIC_COLUMNS: Columns = &[
+    ("metric_name", varchar),
+    ("metric_type", varchar),
+    ("description", varchar),
+    ("unit", varchar),
+];
+
+/// `duckdb_available_metrics()` (`DuckDBMetricsFunction`): the profiler's metrics.
+fn metric_rows(_: &ClientContext) -> Result<Vec<Vec<Value>>> {
+    crate::available_metrics::AVAILABLE_METRICS
+        .iter()
+        .map(|(name, metric_type, description, unit)| {
+            Ok(vec![text(*name)?, text(*metric_type)?, text(*description)?, text(*unit)?])
+        })
+        .collect()
 }
 
 const OPTIMIZER_COLUMNS: Columns = &[("name", varchar)];

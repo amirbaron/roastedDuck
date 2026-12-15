@@ -22,6 +22,7 @@ mod enums;
 mod generated;
 mod impls;
 pub mod json;
+pub mod profile_result;
 mod options;
 mod pointee;
 mod serializer;

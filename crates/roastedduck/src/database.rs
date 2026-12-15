@@ -5343,6 +5343,9 @@ impl Connection {
                 if let Some(warning) = crate::settings::deprecation_warning(name) {
                     self.log_warning(&warning)?;
                 }
+                for warning in std::mem::take(&mut self.settings.pending_warnings) {
+                    self.log_warning(&warning)?;
+                }
                 if name == "logging_storage" {
                     // `LoggingStorage::SetGlobal`.
                     self.log_warning("the logging_storage setting is deprecated: use logging_sink instead")?;

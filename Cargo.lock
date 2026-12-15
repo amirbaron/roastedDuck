@@ -2533,8 +2533,10 @@ dependencies = [
  "roastedduck-function",
  "roastedduck-functions",
  "roastedduck-optimizer",
+ "roastedduck-parser",
  "roastedduck-planner",
  "roastedduck-row",
+ "roastedduck-serde",
  "roastedduck-storage",
  "roastedduck-types",
 ]

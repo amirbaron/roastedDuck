@@ -1127,11 +1127,16 @@ pub enum ExplainFormat {
     Graphviz = 4,
     Yaml = 5,
     Mermaid = 6,
+    // DuckDB 2.0.1 names the formats of its renderer registry (`ProfilerPrintFormat`).
+    QueryTree = 7,
+    QueryTreeOptimizer = 8,
+    NoOutput = 9,
+    Compact = 10,
 }
 
 impl ExplainFormat {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
         Self::Default,
         Self::Text,
         Self::Json,
@@ -1139,6 +1144,10 @@ impl ExplainFormat {
         Self::Graphviz,
         Self::Yaml,
         Self::Mermaid,
+        Self::QueryTree,
+        Self::QueryTreeOptimizer,
+        Self::NoOutput,
+        Self::Compact,
     ];
 
     /// The name `EnumUtil::ToChars` prints.
@@ -1151,7 +1160,44 @@ impl ExplainFormat {
             Self::Graphviz => "GRAPHVIZ",
             Self::Yaml => "YAML",
             Self::Mermaid => "MERMAID",
+            Self::QueryTree => "QUERY_TREE",
+            Self::QueryTreeOptimizer => "QUERY_TREE_OPTIMIZER",
+            Self::NoOutput => "NO_OUTPUT",
+            Self::Compact => "COMPACT",
         }
+    }
+
+    /// The formats of DuckDB 2.0.1's renderer registry (`PRINT_FORMATS`), by the name
+    /// `EXPLAIN (FORMAT ...)` and `enable_profiling` take, in registry order.
+    pub const PRINT_FORMATS: [(&'static str, Self); 11] = [
+        ("default", Self::Default),
+        ("text", Self::Text),
+        ("query_tree", Self::QueryTree),
+        ("query_tree_optimizer", Self::QueryTreeOptimizer),
+        ("no_output", Self::NoOutput),
+        ("json", Self::Json),
+        ("html", Self::Html),
+        ("graphviz", Self::Graphviz),
+        ("yaml", Self::Yaml),
+        ("mermaid", Self::Mermaid),
+        ("compact", Self::Compact),
+    ];
+
+    /// `LookupProfilerPrintFormat`: the format called `name` (case-insensitive), or the
+    /// error listing the valid names.
+    pub fn from_print_format(name: &str) -> Result<Self> {
+        let lower = name.to_lowercase();
+        Self::PRINT_FORMATS
+            .iter()
+            .find(|(candidate, _)| *candidate == lower)
+            .map(|(_, format)| *format)
+            .ok_or_else(|| {
+                let names: Vec<&str> = Self::PRINT_FORMATS.iter().map(|(name, _)| *name).collect();
+                roastedduck_common::Error::invalid_input(format!(
+                    "\"{name}\" is not a valid FORMAT argument, valid options are: {}",
+                    names.join(", ")
+                ))
+            })
     }
 
     /// Parses any name `EnumUtil::FromString` accepts (ASCII case-insensitive).
@@ -1164,6 +1210,10 @@ impl ExplainFormat {
             ("GRAPHVIZ", ExplainFormat::Graphviz),
             ("YAML", ExplainFormat::Yaml),
             ("MERMAID", ExplainFormat::Mermaid),
+            ("QUERY_TREE", ExplainFormat::QueryTree),
+            ("QUERY_TREE_OPTIMIZER", ExplainFormat::QueryTreeOptimizer),
+            ("NO_OUTPUT", ExplainFormat::NoOutput),
+            ("COMPACT", ExplainFormat::Compact),
         ];
         NAMES
             .iter()
@@ -1181,6 +1231,10 @@ impl ExplainFormat {
             4 => Some(Self::Graphviz),
             5 => Some(Self::Yaml),
             6 => Some(Self::Mermaid),
+            7 => Some(Self::QueryTree),
+            8 => Some(Self::QueryTreeOptimizer),
+            9 => Some(Self::NoOutput),
+            10 => Some(Self::Compact),
             _ => None,
         }
     }

@@ -6,6 +6,7 @@
 //! renderer and the JSON renderer reproduce DuckDB's output byte for byte.
 
 mod formats;
+pub use formats::{HtmlQueryMetrics, render_html_with};
 pub mod text;
 pub(crate) mod unicode;
 
@@ -256,27 +257,108 @@ pub enum RendererKind {
     Graphviz,
     Yaml,
     Mermaid,
+    /// One line per operator (DuckDB 2.0.1's `CompactTreeRenderer`).
+    Compact,
+    /// Nothing (the `no_output` format has no renderer).
+    NoOutput,
 }
 
 /// Renders a tree in the given format (DuckDB's `TreeRenderer::CreateRenderer` +
 /// `ToStream`); `config` holds the text renderer's options.
 pub fn render(kind: RendererKind, mut tree: RenderTree, config: &TextTreeRendererConfig) -> Result<ByteString> {
+    // The text and compact renderers read the raw key names (`UsesRawKeyNames`).
     if kind == RendererKind::Text {
         return Ok(render_text(&tree, config).to_bytes());
+    }
+    if kind == RendererKind::Compact {
+        return Ok(render_compact(&tree));
+    }
+    if kind == RendererKind::Html {
+        return Ok(render_html_with(&tree, None));
     }
     tree.sanitize_key_names();
     Ok(match kind {
         RendererKind::Text => unreachable!(),
         RendererKind::Json => return render_json(&tree),
-        RendererKind::Html => formats::render_html(&tree),
+        RendererKind::Html => unreachable!(),
         RendererKind::Graphviz => formats::render_graphviz(&tree),
         RendererKind::Yaml => formats::render_yaml(&tree),
         RendererKind::Mermaid => formats::render_mermaid(&tree),
+        RendererKind::Compact => unreachable!(),
+        RendererKind::NoOutput => ByteString::new(),
     })
 }
 
 // StringUtil::Split(string, string) omits empty pieces, and preserves the input
 // as one piece when every piece is empty.
+/// `CompactTreeRenderer::ToStreamInternal`: an operator per line, indented by depth, its
+/// counts and timing in parentheses and its other properties on one line.
+pub fn render_compact(tree: &RenderTree) -> ByteString {
+    fn render_node(tree: &RenderTree, out: &mut ByteString, depth: usize, x: usize, y: usize) {
+        let Some(node) = tree.node(x, y) else {
+            return;
+        };
+        let mut stats: Vec<ByteString> = Vec::new();
+        let mut properties: Vec<ByteString> = Vec::new();
+        for (key, value) in node.extra_text.iter() {
+            if value.is_empty() {
+                continue;
+            }
+            let key = key.as_bytes();
+            let mut entry = |label: &str| {
+                let mut stat = ByteString::from(label);
+                stat.push_bytes(value);
+                stats.push(stat);
+            };
+            if key == RenderTreeNode::CARDINALITY.as_bytes() {
+                entry("rows=");
+            } else if key == RenderTreeNode::ESTIMATED_CARDINALITY.as_bytes() {
+                entry("est=");
+            } else if key == RenderTreeNode::TIMING.as_bytes() {
+                entry("time=");
+            } else {
+                let display_key = if key.starts_with(b"__") {
+                    let cleaned: Vec<u8> = String::from_utf8_lossy(key)
+                        .replace("__", "")
+                        .replace('_', " ")
+                        .into_bytes();
+                    title(&cleaned)
+                } else {
+                    key.into()
+                };
+                // `CompactValue`: the value's non-empty trimmed lines, joined.
+                let parts: Vec<&[u8]> = split_newlines(value)
+                    .into_iter()
+                    .map(<[u8]>::trim_ascii)
+                    .filter(|part| !part.is_empty())
+                    .collect();
+                let mut property = display_key;
+                property.push_bytes(": ");
+                property.push_bytes(ByteString::join(&parts, b", "));
+                properties.push(property);
+            }
+        }
+        out.push_bytes(" ".repeat(depth * 2));
+        out.push_bytes(&node.name);
+        if !stats.is_empty() {
+            out.push_bytes(" (");
+            out.push_bytes(ByteString::join(&stats, b", "));
+            out.push(b')');
+        }
+        if !properties.is_empty() {
+            out.push(b' ');
+            out.push_bytes(ByteString::join(&properties, b"; "));
+        }
+        out.push(b'\n');
+        for &(child_x, child_y) in &node.child_positions {
+            render_node(tree, out, depth + 1, child_x, child_y);
+        }
+    }
+    let mut out = ByteString::new();
+    render_node(tree, &mut out, 0, 0, 0);
+    out
+}
+
 fn split_newlines(text: &[u8]) -> Vec<&[u8]> {
     let parts: Vec<_> = text
         .split(|byte| *byte == b'\n')
