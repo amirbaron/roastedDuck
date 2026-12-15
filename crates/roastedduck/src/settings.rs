@@ -210,6 +210,63 @@ pub(crate) struct Settings {
     /// `PRAGMA verify_parallelism` (`ClientConfig::verify_parallelism`): parallel scans,
     /// sorts and hash joins split their work as finely as they can.
     pub verify_parallelism: bool,
+    /// The options every statement reads, resolved when they are set or reset.
+    hot: HotSettings,
+}
+
+/// The options read for every statement (DuckDB's typed `ClientConfig` fields), resolved
+/// when they are set so that no statement looks them up by name.
+#[derive(Clone, Copy, Debug)]
+struct HotSettings {
+    max_execution_time: i64,
+    statement_verification: crate::database::verification::StatementVerification,
+    debug_verify_vector: roastedduck_execution::operators::DebugVectorVerification,
+}
+
+impl Default for HotSettings {
+    fn default() -> Self {
+        Self {
+            max_execution_time: 0,
+            statement_verification: crate::database::verification::StatementVerification::None,
+            debug_verify_vector: roastedduck_execution::operators::DebugVectorVerification::None,
+        }
+    }
+}
+
+/// A connection's [`Settings`], shared with the snapshots that functions read until the
+/// connection changes them: a change copies them first if a snapshot still holds them
+/// (copy-on-write), so taking a snapshot never copies the settings.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedSettings(std::sync::Arc<Settings>);
+
+impl SharedSettings {
+    pub(crate) fn new(settings: Settings) -> Self {
+        Self(std::sync::Arc::new(settings))
+    }
+
+    /// The shared settings, for a snapshot.
+    pub(crate) fn share(&self) -> std::sync::Arc<Settings> {
+        std::sync::Arc::clone(&self.0)
+    }
+
+    /// Whether `settings` is what this connection holds now (no change since it was shared).
+    pub(crate) fn is(&self, settings: &std::sync::Arc<Settings>) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, settings)
+    }
+}
+
+impl std::ops::Deref for SharedSettings {
+    type Target = Settings;
+
+    fn deref(&self) -> &Settings {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedSettings {
+    fn deref_mut(&mut self) -> &mut Settings {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
 }
 
 /// The canonical option `name` stands for, resolving aliases (`DBConfig::GetOptionByName`).
@@ -850,22 +907,42 @@ impl Settings {
 
     /// `debug_verify_statement`: how statements are verified before they run.
     pub(crate) fn statement_verification(&self) -> crate::database::verification::StatementVerification {
-        self.assigned
-            .iter()
-            .find(|(name, _)| *name == "debug_verify_statement")
-            .and_then(|(_, value)| value.to_varchar().ok())
-            .and_then(|text| crate::database::verification::StatementVerification::from_name(&text))
-            .unwrap_or(crate::database::verification::StatementVerification::None)
+        self.hot.statement_verification
     }
 
     /// `debug_verify_vector` (`DebugVerifyVectorSetting`).
     pub(crate) fn debug_verify_vector(&self) -> roastedduck_execution::operators::DebugVectorVerification {
-        self.assigned
-            .iter()
-            .find(|(name, _)| *name == "debug_verify_vector")
-            .and_then(|(_, value)| value.to_varchar().ok())
-            .and_then(|text| roastedduck_execution::operators::DebugVectorVerification::from_name(&text))
-            .unwrap_or_default()
+        self.hot.debug_verify_vector
+    }
+
+    /// `max_execution_time`, in milliseconds (0: no limit).
+    pub(crate) fn max_execution_time(&self) -> i64 {
+        self.hot.max_execution_time
+    }
+
+    /// Resolves [`HotSettings`] after option `option` was set or reset.
+    fn refresh_hot(&mut self, option: &str) {
+        let text = |settings: &Self| {
+            settings
+                .assigned
+                .iter()
+                .find(|(name, _)| *name == option)
+                .and_then(|(_, value)| value.to_varchar().ok())
+        };
+        match option {
+            "max_execution_time" => self.hot.max_execution_time = self.integer(option),
+            "debug_verify_statement" => {
+                self.hot.statement_verification = text(self)
+                    .and_then(|text| crate::database::verification::StatementVerification::from_name(&text))
+                    .unwrap_or(crate::database::verification::StatementVerification::None);
+            }
+            "debug_verify_vector" => {
+                self.hot.debug_verify_vector = text(self)
+                    .and_then(|text| roastedduck_execution::operators::DebugVectorVerification::from_name(&text))
+                    .unwrap_or_default();
+            }
+            _ => {}
+        }
     }
 
     /// The value of boolean generic option `option` (its default if not set).
@@ -981,6 +1058,7 @@ impl Settings {
             Some((_, assigned)) => *assigned = value.clone(),
             None => self.assigned.push((option, value.clone())),
         }
+        self.refresh_hot(option);
         if option == "progress_bar_time" {
             self.set("enable_progress_bar", &Value::boolean(true))?;
         }
@@ -1246,6 +1324,7 @@ impl Settings {
         let option = canonical_name(name).ok_or_else(|| unrecognized(name, |option| self.enabled(option)))?;
         check_user_adjustable(option)?;
         self.assigned.retain(|(name, _)| *name != option);
+        self.refresh_hot(option);
         if option == "progress_bar_time" {
             self.set("enable_progress_bar", &Value::boolean(false))?;
         }
@@ -1304,31 +1383,98 @@ impl Settings {
 /// database's limits.
 #[derive(Debug)]
 pub(crate) struct SettingsSnapshot {
-    /// Providers loaded during binding can add options after this snapshot was
-    /// captured. A weak reference exposes those new defaults without retaining
-    /// the database or replacing any captured session/global values.
-    pub extension_registry: std::sync::Weak<crate::database::DatabaseInstance>,
-    pub access_mode: crate::config::AccessMode,
-    pub settings: Settings,
-    /// The log manager's configuration, which the logging options read.
-    pub logging: crate::logging::LogConfig,
+    /// The database. What it configures for every connection (memory, temporary files,
+    /// threads, logging, the extension options and their global values, including those
+    /// of providers loaded during binding) is read when asked, as DuckDB reads its
+    /// `DBConfig`; the weak reference does not keep the database open.
+    pub instance: std::sync::Weak<crate::database::DatabaseInstance>,
+    /// The connection's settings, shared until it changes them.
+    pub settings: std::sync::Arc<Settings>,
     /// The options the session set for itself (`duckdb_settings()` shows them `LOCAL`).
     pub session_options: Vec<&'static str>,
     /// `search_path`, rendered like `CatalogSearchPath::SetPathsToString`.
     pub search_path: roastedduck_common::ByteString,
     /// The schema unqualified names resolve in (`schema`).
     pub schema: roastedduck_common::ByteString,
-    pub memory_limit: u64,
-    pub temp_directory: roastedduck_common::ByteString,
-    pub max_swap: Option<u64>,
+    /// The session values of extension options (`LOCAL` scope), by option name.
+    pub extension_session: Vec<(String, Value)>,
+}
+
+impl SettingsSnapshot {
+    /// `access_mode`, fixed when the database opened.
+    fn access_mode(&self) -> crate::config::AccessMode {
+        self.instance
+            .upgrade()
+            .map_or_else(crate::config::AccessMode::default, |instance| instance.access_mode())
+    }
+
+    /// The value of logging option `name`, from the log manager's configuration.
+    fn logging_value(&self, name: &str) -> Option<Value> {
+        if !matches!(
+            name,
+            "enable_logging"
+                | "logging_level"
+                | "logging_mode"
+                | "logging_sink"
+                | "logging_storage"
+                | "enabled_log_types"
+                | "disabled_log_types"
+        ) {
+            return None;
+        }
+        let config = self.instance.upgrade()?.log_manager.config();
+        crate::logging::setting_value(&config, name)
+    }
+
+    /// The buffer manager's memory limit (`max_memory`).
+    fn memory_limit(&self) -> u64 {
+        self.instance
+            .upgrade()
+            .map_or(0, |instance| instance.env.buffer_manager.max_memory())
+    }
+
+    /// The temporary directory (`temp_directory`).
+    fn temp_directory(&self) -> roastedduck_common::ByteString {
+        self.instance
+            .upgrade()
+            .map(|instance| instance.env.buffer_manager.temporary_directory())
+            .unwrap_or_default()
+    }
+
+    /// The limit of the temporary directory (`max_temp_directory_size`).
+    fn max_swap(&self) -> Option<u64> {
+        self.instance
+            .upgrade()
+            .and_then(|instance| instance.env.buffer_manager.max_swap())
+    }
+
     /// The memory set aside for blocks (`block_allocator_memory`).
-    pub block_allocator_memory: u64,
-    pub threads: u64,
-    /// The threads for asynchronous I/O (`DBConfig::GetSystemMaxAsyncThreads`).
-    pub async_threads: u64,
-    /// The options extensions added, with their current value and whether the session
-    /// set it (`LOCAL` scope) rather than reading the global value.
-    pub extensions: Vec<(roastedduck_function::ExtensionOption, Value, bool)>,
+    fn block_allocator_memory(&self) -> u64 {
+        self.instance.upgrade().map_or(0, |instance| {
+            instance
+                .env
+                .buffer_manager
+                .pool()
+                .allocator()
+                .physical_memory_size() as u64
+        })
+    }
+
+    /// `threads`.
+    fn threads(&self) -> u64 {
+        self.instance
+            .upgrade()
+            .map_or(1, |instance| instance.env.threads() as u64)
+    }
+
+    /// The threads for asynchronous I/O (`DBConfig::GetSystemMaxAsyncThreads`): four per
+    /// core, at most 256.
+    fn async_threads() -> u64 {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .saturating_mul(4)
+            .min(256) as u64
+    }
 }
 
 /// The SQL type an option's value has (`DBConfig::ParseLogicalType` of its `input_type`).
@@ -1410,19 +1556,26 @@ fn normalized_bytes(value: &Value) -> Result<Value> {
 }
 
 impl SettingsSnapshot {
+    /// The options extensions added, with their current value and whether the session set
+    /// it (`LOCAL` scope) rather than reading the global value.
     fn extension_values(&self) -> Vec<(roastedduck_function::ExtensionOption, Value, bool)> {
-        let mut extensions = self.extensions.clone();
-        if let Some(instance) = self.extension_registry.upgrade() {
-            for (option, value) in instance.extension_option_values() {
-                if !extensions
+        let Some(instance) = self.instance.upgrade() else {
+            return Vec::new();
+        };
+        instance
+            .extension_option_values()
+            .into_iter()
+            .map(|(option, global)| {
+                match self
+                    .extension_session
                     .iter()
-                    .any(|(existing, _, _)| existing.name.eq_ignore_ascii_case(&option.name))
+                    .find(|(name, _)| name.eq_ignore_ascii_case(&option.name))
                 {
-                    extensions.push((option, value, false));
+                    Some((_, value)) => (option, value.clone(), true),
+                    None => (option, global, false),
                 }
-            }
-        }
-        extensions
+            })
+            .collect()
     }
 
     /// The value assigned to `name` (or an alias of it) by `SET`, if any.
@@ -1439,14 +1592,14 @@ impl SettingsSnapshot {
         let ty = input_type(definition);
         let names = [definition.name];
         let assigned = self.assigned(&names);
-        if let Some(value) = crate::logging::setting_value(&self.logging, definition.name) {
+        if let Some(value) = self.logging_value(definition.name) {
             return Ok(value);
         }
         let profiler = &self.settings.profiler;
         let value = match definition.name {
             // This setting changes the filesystem registry; its getter is write-only.
             "disabled_filesystems" => Value::varchar(""),
-            "access_mode" => Value::varchar(match self.access_mode {
+            "access_mode" => Value::varchar(match self.access_mode() {
                 crate::config::AccessMode::Automatic => "automatic",
                 crate::config::AccessMode::ReadOnly => "read_only",
                 crate::config::AccessMode::ReadWrite => "read_write",
@@ -1460,7 +1613,7 @@ impl SettingsSnapshot {
             "standard_vector_size" => Value::ubigint(roastedduck_common::STANDARD_VECTOR_SIZE as u64),
             // `DisabledCompressionMethodsSetting::GetSetting`: the methods in enum order,
             // by their `CompressionTypeToString` names.
-            "disabled_compression_methods" => match self.extension_registry.upgrade() {
+            "disabled_compression_methods" => match self.instance.upgrade() {
                 Some(instance) => Value::varchar(
                     instance
                         .compression_config()
@@ -1472,7 +1625,7 @@ impl SettingsSnapshot {
                 ),
                 None => Value::varchar(""),
             },
-            "secret_directory" => match (assigned, self.extension_registry.upgrade()) {
+            "secret_directory" => match (assigned, self.instance.upgrade()) {
                 (Some(value), _) => value.default_cast_as(&ty)?,
                 (None, Some(instance)) => Value::varchar(instance.secrets.secret_directory()),
                 (None, None) => Value::null(ty),
@@ -1480,7 +1633,7 @@ impl SettingsSnapshot {
             // The automatic HTTP client pool is as large as the asynchronous I/O concurrency.
             "async_threads" | "http_client_pool_capacity" => match assigned {
                 Some(value) => value.default_cast_as(&ty)?,
-                None => Value::bigint(i64::try_from(self.async_threads).unwrap_or(i64::MAX)),
+                None => Value::bigint(i64::try_from(Self::async_threads()).unwrap_or(i64::MAX)),
             },
             "active_grammar_extensions" => match assigned {
                 Some(value) => value.default_cast_as(&ty)?,
@@ -1503,7 +1656,7 @@ impl SettingsSnapshot {
             "write_buffer_row_group_memory_limit" => match assigned {
                 Some(value) => normalized_bytes(value)?,
                 None => Value::varchar(roastedduck_buffer::format_bytes(
-                    self.memory_limit / 5 / (self.threads + 1),
+                    self.memory_limit() / 5 / (self.threads() + 1),
                 )),
             },
             "default_null_order" => {
@@ -1527,23 +1680,23 @@ impl SettingsSnapshot {
             "schema" => Value::try_varchar(&self.schema)?,
             "threads" => match assigned {
                 Some(value) => value.default_cast_as(&ty)?,
-                None => Value::bigint(i64::try_from(self.threads).unwrap_or(i64::MAX)),
+                None => Value::bigint(i64::try_from(self.threads()).unwrap_or(i64::MAX)),
             },
             "max_memory" => match assigned {
                 Some(value) => normalized_bytes(value)?,
-                None => Value::varchar(roastedduck_buffer::format_bytes(self.memory_limit)),
+                None => Value::varchar(roastedduck_buffer::format_bytes(self.memory_limit())),
             },
             "block_allocator_memory" => {
-                Value::varchar(roastedduck_buffer::format_bytes(self.block_allocator_memory))
+                Value::varchar(roastedduck_buffer::format_bytes(self.block_allocator_memory()))
             }
-            "max_temp_directory_size" => match (assigned, self.max_swap) {
+            "max_temp_directory_size" => match (assigned, self.max_swap()) {
                 (Some(value), _) => normalized_bytes(value)?,
                 (None, Some(limit)) => Value::varchar(roastedduck_buffer::format_bytes(limit)),
                 (None, None) => Value::varchar("90% of available disk space"),
             },
             // The getter exposes the buffer manager's path; a NULL assignment
             // disables temporary storage and therefore reads back as an empty path.
-            "temp_directory" => Value::try_varchar(&self.temp_directory)?,
+            "temp_directory" => Value::try_varchar(&self.temp_directory())?,
             _ => match (assigned, definition.default_value) {
                 (Some(value), _) => value.default_cast_as(&ty)?,
                 (None, Some(default)) => Value::varchar(default).default_cast_as(&ty)?,

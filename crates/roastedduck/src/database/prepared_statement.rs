@@ -80,7 +80,7 @@ impl Connection {
         }
         let owns_transaction = !self.transactions.has_current();
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let context = self.client_context(transaction);
         let outcome = self.in_query_scope(|_| {
@@ -139,7 +139,7 @@ impl Connection {
         }
         let owns_transaction = !self.transactions.has_current();
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let planner = Planner::new(self.client_context(transaction));
         let outcome = self.in_query_scope(|_| {
@@ -171,7 +171,7 @@ impl Connection {
         }
         let owns_transaction = !self.transactions.has_current();
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let context = self.client_context(transaction);
         let outcome = self
@@ -199,7 +199,7 @@ impl Connection {
         }
         let owns_transaction = !self.transactions.has_current();
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let context = self.client_context(transaction);
         let outcome =
@@ -250,7 +250,7 @@ impl Connection {
         }
         let owns_transaction = !self.transactions.has_current();
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let planner = Planner::new(self.client_context(transaction));
         let names = self.in_query_scope(|_| planner.table_names(statement, qualified));
@@ -271,7 +271,7 @@ impl Connection {
         let query = statement.query.clone();
         self.function_client.set_query(&query);
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let depth = statement.depth;
         let prepared = self.in_query_scope(|connection| -> Result<PreparedStatementData> {
             // Binding recurses along the statement (`Connection::on_statement_stack`).
