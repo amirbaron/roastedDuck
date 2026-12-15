@@ -154,27 +154,32 @@ impl<E: Engine> Runner<'_, E> {
         shuffle(&mut indexes);
 
         let database = self.database()?;
-        let outcomes: Vec<TestResult> = thread::scope(|scope| {
-            let handles: Vec<_> = indexes
-                .iter()
-                .map(|&index| {
-                    let mut running_loops = ctx.running_loops.clone();
-                    running_loops.push(LoopDefinition {
-                        index,
-                        ..definition.clone()
-                    });
-                    scope.spawn(move || self.run_concurrent_iteration(database, commands, running_loops))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err(Failure::new("concurrent loop thread panicked")))
-                })
-                .collect()
-        });
+        // One thread per iteration, as C++'s runner starts them, but at most
+        // `max_threads()` at once: a loop's bounds come from the test file.
+        let mut outcomes: Vec<TestResult> = Vec::with_capacity(indexes.len());
+        for wave in indexes.chunks(roastedduck_common::threads::max_threads()) {
+            outcomes.extend(thread::scope(|scope| {
+                let handles: Vec<_> = wave
+                    .iter()
+                    .map(|&index| {
+                        let mut running_loops = ctx.running_loops.clone();
+                        running_loops.push(LoopDefinition {
+                            index,
+                            ..definition.clone()
+                        });
+                        scope.spawn(move || self.run_concurrent_iteration(database, commands, running_loops))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err(Failure::new("concurrent loop thread panicked")))
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
         outcomes.into_iter().collect()
     }
 

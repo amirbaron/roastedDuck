@@ -203,7 +203,7 @@ pub fn run_all(duckdb: &Path, statements: &[(u64, &str)], jobs: usize) -> Vec<Or
     let next = Mutex::new(0usize);
     let results = Mutex::new(Vec::with_capacity(statements.len()));
     std::thread::scope(|scope| {
-        for _ in 0..jobs.max(1) {
+        for _ in 0..jobs.clamp(1, roastedduck_common::threads::max_threads()) {
             scope.spawn(|| {
                 loop {
                     let index = {

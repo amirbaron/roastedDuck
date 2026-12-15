@@ -115,7 +115,9 @@ fn resolve_mode(request: &Request, fetch_credentials: bool) -> Result<Resolution
     } else {
         request.chain.split(';').collect::<Vec<_>>()
     };
+    // No worker threads; the blocking pool (DNS lookups, profile files) is bounded too.
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(4)
         .enable_all()
         .build()
         .map_err(|_| ResolveError::Runtime("Unable to start AWS credential runtime".into()))?;

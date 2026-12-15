@@ -3119,6 +3119,7 @@ dependencies = [
  "regex",
  "roastedduck",
  "roastedduck-capi",
+ "roastedduck-common",
  "serde",
  "serde_json",
  "uuid",

@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 roastedduck_capi = { package = "roastedduck-capi", path = "../../crates/capi" }
 roastedduck.workspace = true
+roastedduck-common.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
 libc = "0.2"

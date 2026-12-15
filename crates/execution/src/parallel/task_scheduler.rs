@@ -127,10 +127,12 @@ impl Shared {
 /// ([`roastedduck_common::stack::WORKER_STACK`]), and starting about ten thousand of them
 /// made the macOS kernel panic (a pthread spinlock timeout after `SET threads = 100000`,
 /// 2026-12-15). More workers than this cannot run at once anyway; `threads` still reports
-/// the requested value, so the difference is not visible to SQL.
+/// the requested value, so the difference is not visible to SQL. The workers of all the
+/// process's schedulers also come from one budget
+/// ([`roastedduck_common::threads::SCHEDULER_WORKERS`]), so a process that opens many
+/// databases does not multiply them.
 fn max_workers() -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    cores.saturating_mul(8).clamp(256, 1024)
+    roastedduck_common::threads::max_threads()
 }
 
 /// A background worker and the flag that keeps it running.
@@ -211,6 +213,10 @@ impl TaskScheduler {
             }
         }
         while workers.len() < wanted {
+            // Without a thread of the process-wide budget the query threads run the tasks.
+            let Some(permit) = roastedduck_common::threads::SCHEDULER_WORKERS.try_acquire() else {
+                break;
+            };
             let marker = Arc::new(AtomicBool::new(true));
             let shared = Arc::clone(&self.shared);
             let thread_marker = Arc::clone(&marker);
@@ -220,7 +226,11 @@ impl TaskScheduler {
             let spawned = std::thread::Builder::new()
                 .name("roastedduck-worker".to_owned())
                 .stack_size(roastedduck_common::stack::WORKER_STACK)
-                .spawn(move || execute_forever(&shared, &thread_marker));
+                .spawn(move || {
+                    // Given back when the worker ends.
+                    let _permit = permit;
+                    execute_forever(&shared, &thread_marker);
+                });
             match spawned {
                 Ok(handle) => workers.push(WorkerThread { marker, handle }),
                 // Without more threads the query threads still run every task.

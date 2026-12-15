@@ -4,8 +4,8 @@
 //! 64 MiB stack reservations, and the macOS kernel panicked. So no setting, input or data
 //! size decides alone how many threads run: parallel work runs as tasks on the scheduler,
 //! whose workers come from the process-wide [`SCHEDULER_WORKERS`] budget, and the few
-//! helpers that start threads of their own (I/O transfers) take them from [`IO_THREADS`]
-//! and do the work on the calling thread when the budget is spent.
+//! helpers that start threads of their own (I/O transfers, pool reapers) take them from
+//! [`HELPER_THREADS`] and do without when the budget is spent.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -21,18 +21,22 @@ pub fn max_threads() -> usize {
 #[derive(Debug)]
 pub struct ThreadBudget {
     used: AtomicUsize,
+    /// How many threads the budget allows.
+    limit: fn() -> usize,
 }
 
 impl ThreadBudget {
-    pub const fn new() -> Self {
+    /// A budget of `limit()` threads.
+    pub const fn new(limit: fn() -> usize) -> Self {
         Self {
             used: AtomicUsize::new(0),
+            limit,
         }
     }
 
-    /// A permit for one more thread, or `None` once [`max_threads`] are running.
+    /// A permit for one more thread, or `None` once `limit()` threads hold one.
     pub fn try_acquire(&'static self) -> Option<ThreadPermit> {
-        let limit = max_threads();
+        let limit = (self.limit)();
         self.used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 (used < limit).then_some(used + 1)
@@ -44,12 +48,6 @@ impl ThreadBudget {
     /// The threads running with a permit of this budget.
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Acquire)
-    }
-}
-
-impl Default for ThreadBudget {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -65,15 +63,21 @@ impl Drop for ThreadPermit {
     }
 }
 
-/// The workers of every database's task scheduler in the process. Each scheduler also
-/// starts at most `threads - 1` of them, so a process that opens many databases holds at
-/// most [`max_threads`] workers in all; a query whose scheduler got none runs its tasks on
-/// the thread that runs it.
-pub static SCHEDULER_WORKERS: ThreadBudget = ThreadBudget::new();
+/// The workers of every database's task scheduler in the process: twice [`max_threads`].
+/// A scheduler starts at most `threads - 1` workers and at most [`max_threads`], so one
+/// database never takes the whole budget, and a process that opens many databases holds at
+/// most twice that many workers in all. A query whose scheduler got fewer workers than
+/// `threads` asks for runs the rest of its tasks on the thread that runs it.
+pub static SCHEDULER_WORKERS: ThreadBudget = ThreadBudget::new(scheduler_workers);
 
-/// The threads I/O helpers start next to the calling thread (S3 part uploads, parallel
-/// Azure reads). Without a permit the helper does the transfer on the calling thread.
-pub static IO_THREADS: ThreadBudget = ThreadBudget::new();
+fn scheduler_workers() -> usize {
+    max_threads() * 2
+}
+
+/// The threads helpers start beside the scheduler: S3 part uploads, parallel Azure reads,
+/// PostgreSQL pool reapers; [`max_threads`] of them. Without a permit a transfer runs on
+/// the calling thread, and a pool expires its connections when they are acquired.
+pub static HELPER_THREADS: ThreadBudget = ThreadBudget::new(max_threads);
 
 /// The threads of this process, if the platform tells.
 #[cfg(target_os = "macos")]
@@ -121,7 +125,7 @@ mod tests {
 
     #[test]
     fn a_budget_hands_out_at_most_max_threads_permits() {
-        static BUDGET: ThreadBudget = ThreadBudget::new();
+        static BUDGET: ThreadBudget = ThreadBudget::new(max_threads);
         let permits: Vec<_> = std::iter::from_fn(|| BUDGET.try_acquire()).take(5_000).collect();
         assert_eq!(permits.len(), max_threads());
         assert!(BUDGET.try_acquire().is_none());

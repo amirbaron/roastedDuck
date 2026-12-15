@@ -229,7 +229,7 @@ pub fn check_wal(
         ..WalReport::default()
     });
     std::thread::scope(|scope| {
-        for worker in 0..jobs.max(1) {
+        for worker in 0..jobs.clamp(1, roastedduck_common::threads::max_threads()) {
             let (next, report, tasks) = (&next, &report, &tasks);
             scope.spawn(move || {
                 let db = work_dir.join(format!("walcheck-{worker}.db"));

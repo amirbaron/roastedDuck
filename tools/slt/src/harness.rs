@@ -93,7 +93,8 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-/// Runs every file on `options.jobs` parallel workers. `on_result` sees results as they finish.
+/// Runs every file on `options.jobs` parallel workers, at most
+/// [`roastedduck_common::threads::max_threads`]. `on_result` sees results as they finish.
 pub fn run_files(
     options: &RunOptions,
     files: &[String],
@@ -103,7 +104,7 @@ pub fn run_files(
     let results = Mutex::new(Vec::with_capacity(files.len()));
     let scratch = std::env::temp_dir().join(format!("slt-{}", std::process::id()));
     thread::scope(|scope| {
-        for _ in 0..options.jobs.max(1) {
+        for _ in 0..options.jobs.clamp(1, roastedduck_common::threads::max_threads()) {
             scope.spawn(|| {
                 loop {
                     // Take the next file in its own statement so the queue lock is released
