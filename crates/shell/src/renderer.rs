@@ -1083,24 +1083,16 @@ impl ShellRenderer for ModeExplainRenderer {
         &mut self.settings
     }
 
+    /// DuckDB 2.0.1 prints the plan as it is, ending in a newline. (The interactive
+    /// console's `.last` / `.web` hint after `EXPLAIN ANALYZE` is not ported.)
     fn render_row(&mut self, out: &mut dyn PrintStream, _metadata: &ResultMetadata, row: &RowData) {
-        let [kind, plan] = row.data.as_slice() else {
+        let [_kind, plan] = row.data.as_slice() else {
             return;
         };
-        let title = match kind.as_bytes() {
-            b"logical_plan" => Some("││ Unoptimized Logical Plan  ││\n"),
-            b"logical_opt" => Some("││  Optimized Logical Plan   ││\n"),
-            b"physical_plan" => Some("││       Physical Plan       ││\n"),
-            _ => None,
-        };
-        if let Some(title) = title {
-            out.print("\n┌─────────────────────────────┐\n");
-            out.print("│┌───────────────────────────┐│\n");
-            out.print(title);
-            out.print("│└───────────────────────────┘│\n");
-            out.print("└─────────────────────────────┘\n");
-        }
         out.print_bytes(plan);
+        if plan.as_bytes().last().is_some_and(|&byte| byte != b'\n') {
+            out.print("\n");
+        }
     }
 
     fn require_materialized_result(&self) -> bool {

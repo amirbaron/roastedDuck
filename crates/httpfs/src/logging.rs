@@ -124,11 +124,8 @@ impl HttpLogger {
     pub(super) fn current() -> Option<Self> {
         let client = roastedduck_function::file_system::opener()?;
         Some(Self {
-            http_enabled: client
-                .settings()
-                .and_then(|settings| settings.current_setting("enable_http_logging").ok())
-                .and_then(|value| value.as_bool())
-                .unwrap_or(true),
+            // DuckDB 2.0 has no `enable_http_logging`: the log types alone decide.
+            http_enabled: true,
             client: client.logger()?,
             azure_redaction: None,
         })

@@ -19,7 +19,12 @@ pub fn renderer_kind(format: ExplainFormat) -> RendererKind {
         ExplainFormat::Graphviz => RendererKind::Graphviz,
         ExplainFormat::Yaml => RendererKind::Yaml,
         ExplainFormat::Mermaid => RendererKind::Mermaid,
-        ExplainFormat::Default | ExplainFormat::Text => RendererKind::Text,
+        ExplainFormat::Compact => RendererKind::Compact,
+        ExplainFormat::NoOutput => RendererKind::NoOutput,
+        ExplainFormat::Default
+        | ExplainFormat::Text
+        | ExplainFormat::QueryTree
+        | ExplainFormat::QueryTreeOptimizer => RendererKind::Text,
     }
 }
 
@@ -182,7 +187,7 @@ impl LogicalOperator {
                     .table_filters
                     .filters
                     .iter()
-                    .filter_map(|(&column, filter)| get.names.get(column).map(|name| filter.to_sql(name)))
+                    .filter_map(|(&column, filter)| get.names.get(column).map(|name| filter.to_explain_string(name)))
                     .collect();
                 result.insert("Filters".to_owned(), ByteString::join(&filters, b"\n"));
                 if let Some(sample_options) = &get.sample_options {
@@ -214,8 +219,12 @@ impl LogicalOperator {
     }
 
     /// The plan rendered for `EXPLAIN` (DuckDB's `LogicalOperator::ToString(format)`).
-    pub fn to_explain_string(&self, format: ExplainFormat) -> Result<ByteString> {
-        render(renderer_kind(format), RenderTree::create(&self))
+    pub fn to_explain_string(
+        &self,
+        format: ExplainFormat,
+        config: &roastedduck_common::tree_renderer::TextTreeRendererConfig,
+    ) -> Result<ByteString> {
+        render(renderer_kind(format), RenderTree::create(&self), config)
     }
 }
 

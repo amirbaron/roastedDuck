@@ -124,8 +124,8 @@ pub fn register_shell_logger(db: &Database, out: &Output) -> Result<()> {
         out: out.clone(),
         printed_logs: Mutex::default(),
     });
-    db.register_log_storage("shell_log_storage", storage);
-    db.set_log_storage("shell_log_storage")?;
+    db.register_log_storage("shell_log_sink", storage);
+    db.set_log_storage("shell_log_sink")?;
     db.set_enable_logging(true);
     db.set_log_level(LogLevel::Warning);
     Ok(())

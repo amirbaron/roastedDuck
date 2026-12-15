@@ -23,8 +23,7 @@ use roastedduck_types::{
 use crate::aggregate_hashtable::AggregateObject;
 use crate::operator::{
     ErasedSink, ErasedSource, OrderPreservationType, PhysicalOperator, PhysicalRef, SinkState,
-    aggregate_names,
-};
+    aggregate_names, set_estimated_cardinality};
 use crate::{ExecutionContext, ExpressionExecutor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
 /// The aggregate states of every possible group (DuckDB's `PerfectAggregateHashTable`).
@@ -502,7 +501,7 @@ impl PhysicalOperator for PhysicalPerfectHashAggregate {
     }
 
     /// DuckDB's `PhysicalPerfectHashAggregate::ParamsToString` (no cardinality).
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         let groups: Vec<roastedduck_common::ByteString> = self.groups.iter().map(Expression::name).collect();
         result.insert(
@@ -510,6 +509,7 @@ impl PhysicalOperator for PhysicalPerfectHashAggregate {
             roastedduck_common::ByteString::join(&groups, b"\n"),
         );
         result.insert("Aggregates".to_owned(), aggregate_names(&self.aggregates));
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }

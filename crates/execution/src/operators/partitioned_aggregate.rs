@@ -16,8 +16,7 @@ use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 use crate::column_data_collection::ColumnDataCollection;
 use crate::operator::{
     ErasedSink, ErasedSource, OperatorPartitionInfo, PartitionInfo, PhysicalOperator, PhysicalRef, SinkState,
-    aggregate_names,
-};
+    aggregate_names, set_estimated_cardinality};
 use crate::operators::ungrouped_aggregate::{AggregateStates, UngroupedAggregateExecuteState};
 use crate::{ExecutionContext, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
@@ -75,7 +74,7 @@ impl PhysicalOperator for PhysicalPartitionedAggregate {
         OperatorPartitionInfo::partition_columns(self.partitions.clone())
     }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         let groups: Vec<roastedduck_common::ByteString> = self.groups.iter().map(Expression::name).collect();
         result.insert(
@@ -83,6 +82,7 @@ impl PhysicalOperator for PhysicalPartitionedAggregate {
             roastedduck_common::ByteString::join(&groups, b"\n"),
         );
         result.insert("Aggregates".to_owned(), aggregate_names(&self.aggregates));
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use roastedduck_common::tree_renderer::RenderParams;
 use roastedduck_common::{Error, Result};
 use roastedduck_planner::{BoundLimitNode, Expression};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Value};
@@ -67,6 +68,29 @@ fn count_value(input: &DataChunk, expression: &Expression, null: u64) -> Result<
         )));
     }
     Ok(count)
+}
+
+/// `PhysicalLimit::ParamsToString` and its streaming and percentage forms: constant limits
+/// and offsets, then the estimate.
+fn limit_params(limit: &BoundLimitNode, offset: &BoundLimitNode, estimated_cardinality: u64) -> RenderParams {
+    let mut result = RenderParams::new();
+    match limit {
+        BoundLimitNode::ConstantValue(value) => {
+            result.insert("Limit".to_owned(), value.to_string());
+        }
+        // `StringUtil::ToString(double)` is `%f`.
+        BoundLimitNode::ConstantPercentage(percentage) => {
+            result.insert("Limit".to_owned(), format!("{percentage:.6}%"));
+        }
+        _ => {}
+    }
+    if let BoundLimitNode::ConstantValue(offset) = offset
+        && *offset > 0
+    {
+        result.insert("Offset".to_owned(), offset.to_string());
+    }
+    crate::operator::set_estimated_cardinality(&mut result, estimated_cardinality);
+    result
 }
 
 /// The initial limit or offset: known when constant or unset (`SetInitialLimits`).
@@ -138,6 +162,9 @@ impl PhysicalStreamingLimit {
 impl PhysicalOperator for PhysicalStreamingLimit {
     fn name(&self) -> &'static str {
         "STREAMING_LIMIT"
+    }
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
+        limit_params(&self.limit, &self.offset, estimated_cardinality)
     }
     fn types(&self) -> &[LogicalType] {
         &self.types
@@ -241,6 +268,9 @@ impl PhysicalLimit {
 impl PhysicalOperator for PhysicalLimit {
     fn name(&self) -> &'static str {
         "LIMIT"
+    }
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
+        limit_params(&self.limit, &self.offset, estimated_cardinality)
     }
     fn types(&self) -> &[LogicalType] {
         &self.types
@@ -435,6 +465,9 @@ impl PhysicalLimitPercent {
 impl PhysicalOperator for PhysicalLimitPercent {
     fn name(&self) -> &'static str {
         "LIMIT_PERCENT"
+    }
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
+        limit_params(&self.limit, &self.offset, estimated_cardinality)
     }
     fn types(&self) -> &[LogicalType] {
         &self.types

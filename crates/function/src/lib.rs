@@ -29,7 +29,7 @@ pub use aggregate::{
 };
 pub use client::{
     ClientRequest, ExtensionOption, ExtensionOptionSet, FunctionClient, SettingInfo, SettingScope,
-    SettingsSource, TempCatalog,
+    SettingsSource, TempCatalog, configure_text_renderer, text_renderer_config,
 };
 pub use copy::{CopyFunction, CopyOption, CopyOptionMode};
 pub use pragma::{PragmaFunction, PragmaFunctionSet, PragmaType};

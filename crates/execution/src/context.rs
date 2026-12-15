@@ -52,11 +52,19 @@ pub struct QueryClient {
     /// `debug_force_external`: operators that can work out of core start out of core
     /// (`ClientConfig::force_external`).
     pub force_external: bool,
+    /// `PRAGMA verify_parallelism`: parallel work is split as finely as it can be
+    /// (`ClientConfig::verify_parallelism`).
+    pub verify_parallelism: bool,
     /// The connection's loggers (`Logger::Get(context)`).
     pub logger: Option<Arc<dyn roastedduck_function::logging::ClientLogger>>,
     /// The estimated cardinality of the plan's operators.
     pub estimates: crate::CardinalityEstimates,
+    /// When the query runs out of time (`max_execution_time`).
+    pub deadline: Option<std::time::Instant>,
 }
+
+/// `ClientContext::QUERY_DEADLINE_ERROR`.
+pub const QUERY_DEADLINE_ERROR: &str = "Query exceeded maximum execution time";
 
 /// Per-thread execution context handed to every operator call (DuckDB's
 /// `ExecutionContext` with its `ThreadContext`).
@@ -128,10 +136,18 @@ impl ExecutionContext {
                 .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
-    /// Fails with DuckDB's `InterruptException` once the query was interrupted.
+    /// Fails with DuckDB's `InterruptException` once the query was interrupted or ran past
+    /// its deadline (`ClientContext::InterruptCheck`).
     pub fn check_interrupted(&self) -> Result<()> {
         if self.is_interrupted() {
             return Err(Error::new(ErrorKind::Interrupt, "Interrupted!"));
+        }
+        if self
+            .client
+            .deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(Error::new(ErrorKind::Interrupt, QUERY_DEADLINE_ERROR));
         }
         Ok(())
     }
@@ -139,6 +155,11 @@ impl ExecutionContext {
     /// `ClientConfig::force_external` (`debug_force_external`).
     pub fn force_external(&self) -> bool {
         self.client.force_external
+    }
+
+    /// `ClientConfig::verify_parallelism` (`PRAGMA verify_parallelism`).
+    pub fn verify_parallelism(&self) -> bool {
+        self.client.verify_parallelism
     }
 
     /// The logger of `PhysicalOperator` entries about `op`, if the query writes them

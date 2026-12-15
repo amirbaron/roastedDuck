@@ -499,8 +499,18 @@ impl DataTable {
     /// How many threads can usefully scan the table: one per row group
     /// (`DataTable::MaxThreads`).
     pub fn max_threads(&self) -> usize {
+        self.max_threads_verifying(false)
+    }
+
+    /// [`Self::max_threads`]; with `verify_parallelism` a thread per vector.
+    pub fn max_threads_verifying(&self, verify_parallelism: bool) -> usize {
         let vector_size = roastedduck_common::STANDARD_VECTOR_SIZE as u64;
-        let parallel_scan_tuple_count = (self.row_groups.row_group_size() / vector_size).max(1) * vector_size;
+        let parallel_scan_vector_count = if verify_parallelism {
+            1
+        } else {
+            (self.row_groups.row_group_size() / vector_size).max(1)
+        };
+        let parallel_scan_tuple_count = parallel_scan_vector_count * vector_size;
         usize::try_from(self.total_rows() / parallel_scan_tuple_count + 1).unwrap_or(usize::MAX)
     }
 

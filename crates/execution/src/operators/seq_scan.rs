@@ -137,7 +137,7 @@ impl ScanExplainInfo {
                     .filters
                     .iter()
                     .filter_map(|(&column, filter)| {
-                        self.column_names.get(column).map(|name| filter.to_sql(name))
+                        self.column_names.get(column).map(|name| filter.to_explain_string(name))
                     })
                     .collect::<Vec<_>>(),
                 b"\n",
@@ -347,6 +347,8 @@ pub struct SeqScanGlobal {
     total_row_groups: u64,
     /// The rows of the table when the scan started (`DuckTableScanState::total_rows`).
     total_rows: u64,
+    /// `verify_parallelism`: one vector per morsel.
+    verify_parallelism: bool,
     /// An index scan holds the database's vacuum lock shared while it fetches the row
     /// ids it found: with `vacuum_rebuild_indexes`, a vacuum moves row ids and rebuilds
     /// the indexes (`IndexScanGlobalState::vacuum_lock`).
@@ -371,7 +373,8 @@ impl Source for PhysicalSeqScan {
     type Global = SeqScanGlobal;
     type Local = SeqScanLocal;
 
-    fn global_source_state(&self, _: &ExecutionContext, _: Option<&SinkState>) -> Result<Self::Global> {
+    fn global_source_state(&self, ctx: &ExecutionContext, _: Option<&SinkState>) -> Result<Self::Global> {
+        let verify_parallelism = ctx.verify_parallelism();
         let filters = self.scan_filters();
         let total_row_groups = self.table.row_group_count_with_local_storage(&self.transaction) as u64;
         let total_rows = self.table.total_rows();
@@ -381,25 +384,31 @@ impl Source for PhysicalSeqScan {
         if let Some(row_ids) = self.index_scan_row_ids(filters.as_ref())? {
             self.is_index_scan.store(true, Ordering::Relaxed);
             // Fetch the indexed rows, then scan only the transaction-local rows.
+            let parallel = self.table.initialize_local_parallel_scan(&self.transaction);
+            parallel.set_verify_parallelism(verify_parallelism);
             return Ok(SeqScanGlobal {
-                parallel: self.table.initialize_local_parallel_scan(&self.transaction),
+                parallel,
                 index_rows: Some(row_ids),
                 next_index_row: AtomicUsize::new(0),
                 filters,
                 total_row_groups,
                 total_rows,
+                verify_parallelism,
                 _vacuum_lock: vacuum_lock,
             });
         }
+        let parallel = self
+            .table
+            .initialize_parallel_scan(&self.transaction, self.row_group_order.as_ref());
+        parallel.set_verify_parallelism(verify_parallelism);
         Ok(SeqScanGlobal {
-            parallel: self
-                .table
-                .initialize_parallel_scan(&self.transaction, self.row_group_order.as_ref()),
+            parallel,
             index_rows: None,
             next_index_row: AtomicUsize::new(0),
             filters,
             total_row_groups,
             total_rows,
+            verify_parallelism,
             _vacuum_lock: None,
         })
     }
@@ -506,8 +515,8 @@ impl Source for PhysicalSeqScan {
         }
     }
 
-    fn max_threads(&self, _: &Self::Global) -> usize {
-        self.table.max_threads()
+    fn max_threads(&self, global: &Self::Global) -> usize {
+        self.table.max_threads_verifying(global.verify_parallelism)
     }
 
     /// `TableScanProgress`: the indexed rows fetched (`DuckIndexScanState`), or the rows of

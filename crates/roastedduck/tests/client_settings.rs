@@ -132,23 +132,25 @@ fn configured_extension_options_load_early_and_disabled_defaults_allow_explicit_
 
 #[test]
 fn startup_config_rejects_custom_local_settings_but_accepts_generic_defaults() -> Result<()> {
+    // DuckDB 2.0.1's DUCKDB_LOCAL custom options: no DBConfig global setter.
     for (name, value) in [
-        ("custom_profiling_settings", "{}"),
-        ("debug_force_external", "true"),
-        ("enable_caching_operators", "true"),
-        ("enable_http_logging", "false"),
+        ("active_grammar_extensions", "[]"),
+        ("current_dialect", "duckdb"),
         ("enable_profiling", "json"),
         ("enable_progress_bar", "true"),
         ("enable_progress_bar_print", "false"),
-        ("http_logging_output", ""),
+        ("max_streaming_buffer_size", "1MB"),
+        ("operator_memory_limit", "1GB"),
         ("profile_output", ""),
         ("profiling_coverage", "ALL"),
         ("profiling_mode", "standard"),
+        ("profiling_output", ""),
+        ("profiling_renderer_settings", "{}"),
         ("progress_bar_time", "1"),
         ("schema", "main"),
         ("search_path", "main"),
         ("streaming_buffer_size", "1MB"),
-        ("profiling_output", ""),
+        ("tracked_metrics", "*"),
         ("SCHEMA", "main"),
     ] {
         let error = Config::default()
@@ -160,6 +162,17 @@ fn startup_config_rejects_custom_local_settings_but_accepts_generic_defaults() -
             "{name}: {error}"
         );
     }
+    // Settings DuckDB 2.0.1 removed are unrecognized: the database refuses to open.
+    for name in ["custom_profiling_settings", "enable_http_logging", "http_logging_output"] {
+        let mut config = Config::default();
+        config.set_option_by_name(name, Value::varchar(""))?;
+        assert!(Database::open("", &config).is_err(), "{name}");
+    }
+    // Generic settings whose default scope is local still take a database-wide default.
+    let mut config = Config::default();
+    config.set_option_by_name("debug_force_external", Value::boolean(true))?;
+    config.set_option_by_name("enable_caching_operators", Value::boolean(true))?;
+    Database::open("", &config)?;
     let mut config = Config::default();
     config.set_option_by_name("default_order", Value::varchar("desc"))?;
     config.set_option_by_name("arrow_large_buffer_size", Value::boolean(true))?;

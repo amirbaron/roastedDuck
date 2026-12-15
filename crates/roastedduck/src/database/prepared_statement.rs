@@ -219,7 +219,7 @@ impl Connection {
     pub fn prepare(&mut self, query: impl AsRef<[u8]>) -> Result<PreparedStatement> {
         let query = query.as_ref();
         self.initial_cleanup();
-        let mut statements = self.parse_statements_bytes(query)?;
+        let mut statements = self.parse_statements_to_run(query)?;
         if statements.len() > 1 {
             return Err(Error::invalid_input(
                 "Cannot prepare multiple statements at once!",

@@ -151,12 +151,14 @@ impl TransactionContext {
             StatementEnd::Client => (true, false),
             StatementEnd::Query { allow_invalidation } => (allow_invalidation, true),
         };
-        if !success
-            && allow_invalidation
-            && (invalidates
-                || self.invalidation_policy
-                    == roastedduck_ast::TransactionInvalidationPolicy::AllErrorsInvalidateTransaction)
-        {
+        // `ClientContext::ErrorInvalidatesTransaction`: only under
+        // `SYNTACTIC_ERRORS_DO_NOT_INVALIDATE` does the kind of error decide.
+        let policy_invalidates = match self.invalidation_policy {
+            roastedduck_ast::TransactionInvalidationPolicy::SyntacticErrorsDoNotInvalidate => invalidates,
+            roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy
+            | roastedduck_ast::TransactionInvalidationPolicy::AllErrorsInvalidateTransaction => true,
+        };
+        if !success && allow_invalidation && policy_invalidates {
             if self.auto_rollback && allow_rollback {
                 self.rollback()?;
             } else {
@@ -164,6 +166,20 @@ impl TransactionContext {
             }
         }
         Ok(())
+    }
+
+    /// `ClientContext::ApplyInvalidationPolicy` for an error outside a statement's run
+    /// (a parser error): the explicit transaction is invalidated if the policy says so;
+    /// `invalidates` is whether the error's kind invalidates transactions.
+    pub fn apply_invalidation_policy(&mut self, invalidates: bool) {
+        let policy_invalidates = match self.invalidation_policy {
+            roastedduck_ast::TransactionInvalidationPolicy::SyntacticErrorsDoNotInvalidate => invalidates,
+            roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy
+            | roastedduck_ast::TransactionInvalidationPolicy::AllErrorsInvalidateTransaction => true,
+        };
+        if policy_invalidates && !self.auto_commit {
+            self.invalidated = true;
+        }
     }
 
     /// Aborts the explicit transaction (an error under DuckDB's

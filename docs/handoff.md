@@ -132,10 +132,10 @@ deserialized, unoptimized, no-operator-caching, re-parsed, prepared and EXPLAIN,
 with upstream's comparison and mismatch text. The prepared verifier replaces
 constants exactly where `ParsedExpressionIterator` enumerates them. A template
 type bound to an unresolved parameter raises the parameter-not-resolved error
-instead of crashing prepared `switch()` calls. Still not implemented:
-`verify_external`, `verify_fetch_row`, `verify_serializer` and
-`verify_parallelism` remain accepted no-ops, and non-SELECT statements are not
-re-parsed from their rendered text. See `conformance/divergences.md`.
+instead of crashing prepared `switch()` calls. (Superseded by M6: DuckDB 2.0.1 dropped
+this verification for `debug_verify_statement`; `verify_external`, `verify_fetch_row`
+and `verify_serializer` are gone and `verify_parallelism` is real. See
+`docs/v2.0-m6-settings-explain.md` and `conformance/divergences.md`.)
 
 HTTP file info follows `HTTPFileHandle::LoadFileInfo` (commit 1d3417cb): the
 `bytes=0-1` probe only follows a HEAD that is not 200 (never 404/301), and a 200

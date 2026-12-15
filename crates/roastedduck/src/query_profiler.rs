@@ -9,7 +9,6 @@
 //! in the configured format, to the configured file or the terminal.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,7 +20,6 @@ use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 use roastedduck_execution::{PhysicalOperator, PhysicalRef, operator_key};
 use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
 use roastedduck_optimizer::OptimizerType;
-use roastedduck_serde::json::{JsonValue, parse_json, write_json};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 // ------------------------------------------------------------------------------------
@@ -75,15 +73,6 @@ pub(crate) enum ProfilingCoverage {
     All,
 }
 
-/// The type the metrics were last given in (DuckDB's `profiler_settings_type`), which
-/// `custom_profiling_settings` reads back as.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MetricsInputType {
-    Json,
-    List,
-    Struct,
-}
-
 /// The profiling options of a connection (the profiler fields of DuckDB's
 /// `ClientConfig`).
 #[derive(Clone, Debug)]
@@ -94,8 +83,6 @@ enum MetricsInputType {
 pub(crate) struct ProfilerConfig {
     /// `enable_profiler`.
     pub enable_profiler: bool,
-    /// `enable_detailed_profiling`.
-    pub enable_detailed_profiling: bool,
     /// `profiler_print_format`.
     pub print_format: ProfilerPrintFormat,
     /// `profiler_save_location`: the file profiles are written to, or empty for the
@@ -103,26 +90,94 @@ pub(crate) struct ProfilerConfig {
     pub save_location: String,
     /// `profiler_settings`: the enabled metrics.
     pub metrics: BTreeSet<MetricType>,
-    metrics_type: MetricsInputType,
     /// `emit_profiler_output`.
     pub emit_output: bool,
     /// `profiling_coverage`.
     pub coverage: ProfilingCoverage,
+    /// `profiling_renderer_settings`: the renderer options by lowercase name.
+    pub renderer_settings: BTreeMap<String, Value>,
+    /// `tracked_metrics`: the patterns of the metrics the profiler collects.
+    pub tracked_metrics: Vec<String>,
+    /// `legacy_metrics_format`: JSON profiles in the 1.x layout.
+    pub legacy_metrics_format: bool,
 }
 
 impl Default for ProfilerConfig {
     fn default() -> Self {
         Self {
             enable_profiler: false,
-            enable_detailed_profiling: false,
             print_format: ProfilerPrintFormat::QueryTree,
             save_location: String::new(),
-            metrics: MetricGroup::Default.metrics().into_iter().collect(),
-            metrics_type: MetricsInputType::Json,
+            metrics: MetricType::ALL.iter().copied().collect(),
             emit_output: true,
             coverage: ProfilingCoverage::Select,
+            renderer_settings: BTreeMap::new(),
+            tracked_metrics: vec!["*".to_owned()],
+            legacy_metrics_format: false,
         }
     }
+}
+
+/// `TextTreeRenderer::Configure`: checks the options the text renderer reads (the others
+/// are left to the renderers they are meant for).
+pub(crate) fn check_text_renderer_settings(settings: &BTreeMap<String, Value>) -> Result<()> {
+    use roastedduck_function::cast::ValueCast;
+    for (name, value) in settings {
+        match name.as_str() {
+            "max_extra_lines" => {
+                value.default_cast_as(&LogicalType::UBIGINT)?;
+            }
+            "thousand_separator" | "decimal_separator" => {
+                let separator = value.to_varchar()?;
+                let invalid = if name == "thousand_separator" {
+                    separator.len() > 1
+                } else {
+                    separator.len() != 1
+                };
+                if invalid {
+                    return Err(Error::invalid_input(format!(
+                        "Renderer setting \"{name}\" must be a single character, got \"{separator}\""
+                    )));
+                }
+            }
+            "expand_all" => {
+                value.default_cast_as(&LogicalType::BOOLEAN)?;
+            }
+            "operator_casing" => {
+                let casing = value.to_varchar()?.to_lowercase();
+                if casing != "upper" && casing != "title" {
+                    return Err(Error::invalid_input(format!(
+                        "Renderer setting \"{name}\" must be either 'title' or 'upper', got \"{casing}\""
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The names of the profiler print formats (`PRINT_FORMATS`), in registry order.
+const PRINT_FORMAT_NAMES: [&str; 11] = [
+    "default",
+    "text",
+    "query_tree",
+    "query_tree_optimizer",
+    "no_output",
+    "json",
+    "html",
+    "graphviz",
+    "yaml",
+    "mermaid",
+    "compact",
+];
+
+/// `LookupProfilerPrintFormat`'s error for an unknown format name.
+pub(crate) fn invalid_format_error(name: &str) -> Error {
+    Error::invalid_input(format!(
+        "\"{name}\" is not a valid FORMAT argument, valid options are: {}",
+        PRINT_FORMAT_NAMES.join(", ")
+    ))
 }
 
 /// `FileSystem::ExtractExtension`: the text after the last `.` of the file name.
@@ -132,23 +187,6 @@ fn extract_extension(path: &str) -> &str {
         Some((_, extension)) => extension,
         None => "",
     }
-}
-
-/// The optimizer metrics and phase timings (what `query_tree_optimizer` and `detailed`
-/// add to the enabled metrics).
-fn optimizer_and_phase_metrics() -> impl Iterator<Item = MetricType> {
-    MetricGroup::Optimizer
-        .metrics()
-        .into_iter()
-        .chain(MetricGroup::PhaseTiming.metrics())
-}
-
-/// Whether the pass of optimizer metric `metric` is not disabled (`IsEnabledOptimizer`).
-fn is_enabled_optimizer(metric: MetricType, disabled: &BTreeSet<OptimizerType>) -> bool {
-    metric
-        .optimizer_name()
-        .and_then(|name| OptimizerType::from_name(&name).ok())
-        .is_some_and(|optimizer| !disabled.contains(&optimizer))
 }
 
 impl ProfilerConfig {
@@ -179,25 +217,19 @@ impl ProfilerConfig {
                 )));
             }
         }
+        // `LookupProfilerPrintFormat`: the formats of the renderer registry.
         self.print_format = match parameter.as_str() {
             "json" => ProfilerPrintFormat::Json,
-            "query_tree" => ProfilerPrintFormat::QueryTree,
-            "query_tree_optimizer" => {
-                self.metrics.extend(optimizer_and_phase_metrics());
-                ProfilerPrintFormat::QueryTreeOptimizer
-            }
+            "default" | "text" | "query_tree" => ProfilerPrintFormat::QueryTree,
+            "query_tree_optimizer" => ProfilerPrintFormat::QueryTreeOptimizer,
             "no_output" => {
                 self.emit_output = false;
                 ProfilerPrintFormat::NoOutput
             }
             "html" => ProfilerPrintFormat::Html,
             "graphviz" => ProfilerPrintFormat::Graphviz,
-            _ => {
-                return Err(Error::parser(format!(
-                    "Unrecognized print format {parameter}, supported formats: [json, query_tree, \
-                     query_tree_optimizer, no_output, html, graphviz]"
-                )));
-            }
+            "mermaid" => ProfilerPrintFormat::Mermaid,
+            _ => return Err(invalid_format_error(&parameter)),
         };
         Ok(())
     }
@@ -245,39 +277,24 @@ impl ProfilerConfig {
         self.save_location.clear();
     }
 
-    /// `ProfilingModeSetting::SetLocal`.
-    pub fn set_mode(&mut self, value: &Value) -> Result<()> {
+    /// `ProfilingModeSetting::SetLocal`: deprecated in 2.0.1, every mode enables
+    /// profiling (detailed information is always gathered). Returns the deprecation
+    /// warning to log.
+    pub fn set_mode(&mut self, value: &Value) -> Result<&'static str> {
         let parameter = value.to_varchar()?.to_lowercase();
-        match parameter.as_str() {
-            "standard" => {
-                self.enable_profiler = true;
-                self.enable_detailed_profiling = false;
-            }
-            "detailed" => {
-                self.enable_profiler = true;
-                self.enable_detailed_profiling = true;
-                self.metrics.extend(optimizer_and_phase_metrics());
-            }
-            "all" => {
-                self.enable_profiler = true;
-                self.metrics.extend(MetricType::ALL.iter().copied());
-            }
-            _ => {
-                return Err(Error::parser(format!(
-                    "Unrecognized profiling mode \"{parameter}\", supported formats: [standard, detailed]"
-                )));
-            }
+        if !matches!(parameter.as_str(), "standard" | "detailed" | "all") {
+            return Err(Error::parser(format!(
+                "Unrecognized profiling mode \"{parameter}\", supported formats: [standard, detailed, all]"
+            )));
         }
-        Ok(())
+        self.enable_profiler = true;
+        Ok("the profiling_mode setting is deprecated: detailed profiling information is always collected - use \
+            \"PRAGMA enable_profiling\" to enable profiling instead")
     }
 
     /// `ProfilingModeSetting::ResetLocal`.
     pub fn reset_mode(&mut self) {
-        let defaults = Self::default();
-        self.enable_profiler = defaults.enable_profiler;
-        self.enable_detailed_profiling = defaults.enable_detailed_profiling;
-        self.emit_output = defaults.emit_output;
-        self.metrics = defaults.metrics;
+        self.enable_profiler = Self::default().enable_profiler;
     }
 
     /// `ProfilingModeSetting::GetSetting`.
@@ -285,11 +302,110 @@ impl ProfilerConfig {
         if !self.enable_profiler {
             return Value::null(LogicalType::VARCHAR);
         }
-        Value::varchar(if self.enable_detailed_profiling {
-            "detailed"
-        } else {
-            "standard"
-        })
+        Value::varchar("standard")
+    }
+
+    /// `ProfilingRendererSettingsSetting::SetLocal`: a map of renderer options, checked
+    /// by the renderer of the current format.
+    pub fn set_renderer_settings(&mut self, value: &Value) -> Result<()> {
+        if value.is_null() || value.logical_type().id() != LogicalTypeId::Map {
+            return Err(Error::invalid_input(format!(
+                "Invalid profiling_renderer_settings type \"{}\", expected a map of settings (e.g. \
+                 {{'maximum_render_width': 300}})",
+                value.logical_type()
+            )));
+        }
+        let mut settings = BTreeMap::new();
+        for entry in value.children().unwrap_or_default() {
+            let pair = entry.children().unwrap_or_default();
+            let (Some(key), Some(item)) = (pair.first(), pair.get(1)) else {
+                continue;
+            };
+            if item.is_null() {
+                return Err(Error::invalid_input(format!(
+                    "profiling_renderer_settings: the value of \"{}\" cannot be NULL",
+                    key.to_varchar()?
+                )));
+            }
+            settings.insert(key.to_varchar()?.to_lowercase(), item.clone());
+        }
+        if self.renders_text() {
+            check_text_renderer_settings(&settings)?;
+        }
+        self.renderer_settings = settings;
+        Ok(())
+    }
+
+    /// The text renderer's options (`profiling_renderer_settings`).
+    pub fn text_renderer(&self) -> roastedduck_common::tree_renderer::TextTreeRendererConfig {
+        let mut config = roastedduck_common::tree_renderer::TextTreeRendererConfig::default();
+        for (key, value) in &self.renderer_settings {
+            roastedduck_function::configure_text_renderer(&mut config, key, value);
+        }
+        config
+    }
+
+    /// Whether the current format is rendered by the text renderer.
+    fn renders_text(&self) -> bool {
+        matches!(
+            self.print_format,
+            ProfilerPrintFormat::QueryTree | ProfilerPrintFormat::QueryTreeOptimizer
+        )
+    }
+
+    /// `ProfilingRendererSettingsSetting::ResetLocal`.
+    pub fn reset_renderer_settings(&mut self) {
+        self.renderer_settings.clear();
+    }
+
+    /// `ProfilingRendererSettingsSetting::GetSetting`: the options sorted by name, their
+    /// values as VARCHAR.
+    pub fn renderer_settings_value(&self) -> Value {
+        use roastedduck_function::cast::ValueCast;
+        let entries = self
+            .renderer_settings
+            .iter()
+            .map(|(name, value)| {
+                let text = value
+                    .default_cast_as(&LogicalType::VARCHAR)
+                    .unwrap_or_else(|_| Value::null(LogicalType::VARCHAR));
+                (Value::varchar(name), text)
+            })
+            .collect();
+        Value::map(LogicalType::VARCHAR, LogicalType::VARCHAR, entries)
+    }
+
+    /// `TrackedMetricsSetting::SetLocal`.
+    pub fn set_tracked_metrics(&mut self, value: &Value) -> Result<()> {
+        if value.is_null() {
+            return Err(Error::invalid_input("tracked_metrics setting cannot be NULL"));
+        }
+        if *value.logical_type() != LogicalType::list(LogicalType::VARCHAR) {
+            return Err(Error::invalid_input(format!(
+                "Invalid tracked_metrics type \"{}\", expected LIST(VARCHAR)",
+                value.logical_type()
+            )));
+        }
+        self.tracked_metrics = value
+            .children()
+            .unwrap_or_default()
+            .iter()
+            .map(Value::to_varchar)
+            .collect::<Result<_>>()?;
+        Ok(())
+    }
+
+    /// `TrackedMetricsSetting::ResetLocal`.
+    pub fn reset_tracked_metrics(&mut self) {
+        self.tracked_metrics = Self::default().tracked_metrics;
+    }
+
+    /// `TrackedMetricsSetting::GetSetting`.
+    pub fn tracked_metrics_value(&self) -> Value {
+        Value::list(
+            LogicalType::VARCHAR,
+            self.tracked_metrics.iter().map(Value::varchar).collect(),
+        )
     }
 
     /// `ProfilingCoverageSetting::SetLocal`.
@@ -322,171 +438,6 @@ impl ProfilerConfig {
         })
     }
 
-    /// `CustomProfilingSettingsSetting::SetLocal`: the metrics come as a JSON object
-    /// (entries with the value `"true"`), a list of names or a struct of booleans; names
-    /// may be metrics or metric groups. Metrics of disabled optimizers are left out.
-    pub fn set_custom_settings(&mut self, value: &Value, disabled: &BTreeSet<OptimizerType>) -> Result<()> {
-        let ty = value.logical_type();
-        let (names, input_type) = if ty.id() == LogicalTypeId::List
-            && ty
-                .child_type()
-                .is_some_and(|child| child.id() == LogicalTypeId::Varchar)
-        {
-            let names = value
-                .children()
-                .unwrap_or_default()
-                .iter()
-                .map(Value::to_varchar_bytes)
-                .collect::<Result<Vec<_>>>()?;
-            (names, MetricsInputType::List)
-        } else if ty.id() == LogicalTypeId::Struct {
-            let fields = ty.struct_children().unwrap_or_default();
-            let mut names = Vec::new();
-            for ((name, _), child) in fields.iter().zip(value.children().unwrap_or_default()) {
-                let enabled = if child.logical_type().id() == LogicalTypeId::Boolean {
-                    child.as_bool() == Some(true)
-                } else {
-                    !child.is_null() && child.to_varchar()?.eq_ignore_ascii_case("true")
-                };
-                if enabled {
-                    names.push(name.clone());
-                }
-            }
-            (names, MetricsInputType::Struct)
-        } else if ty.id() == LogicalTypeId::Varchar {
-            (
-                parse_metrics_json(&value.to_varchar()?)?
-                    .into_iter()
-                    .map(ByteString::from)
-                    .collect(),
-                MetricsInputType::Json,
-            )
-        } else {
-            return Err(Error::parser(format!(
-                "Invalid custom profiler settings type \"{ty}\", expected LIST(VARCHAR) or JSON"
-            )));
-        };
-        let mut metrics = BTreeSet::new();
-        let mut invalid = Vec::new();
-        let mut insert_if_enabled = |metric: MetricType| {
-            if !metric.is_optimizer() || is_enabled_optimizer(metric, disabled) {
-                metrics.insert(metric);
-            }
-        };
-        for name in names {
-            let upper = name.as_bytes().to_ascii_uppercase();
-            if let Some(metric) = MetricType::ALL
-                .iter()
-                .copied()
-                .find(|metric| metric.name().as_bytes() == upper)
-            {
-                insert_if_enabled(metric);
-            } else if let Some(group) = [
-                ("ALL", MetricGroup::All),
-                ("CORE", MetricGroup::Core),
-                ("DEFAULT", MetricGroup::Default),
-                ("EXECUTION", MetricGroup::Execution),
-                ("FILE", MetricGroup::File),
-                ("OPERATOR", MetricGroup::Operator),
-                ("OPTIMIZER", MetricGroup::Optimizer),
-                ("PHASE_TIMING", MetricGroup::PhaseTiming),
-            ]
-            .into_iter()
-            .find_map(|(label, group)| (label.as_bytes() == upper).then_some(group))
-            {
-                for metric in group.metrics() {
-                    insert_if_enabled(metric);
-                }
-            } else {
-                invalid.push(name);
-            }
-        }
-        if !invalid.is_empty() {
-            return Err(Error::new_bytes(
-                ErrorKind::Io,
-                roastedduck_common::byte_format!(
-                    "Invalid custom profiler settings: \"{}\"",
-                    ByteString::join(&invalid, b", ")
-                ),
-            ));
-        }
-        // `AddOptimizerMetrics`.
-        if metrics.contains(&MetricType::AllOptimizers) {
-            for metric in MetricGroup::Optimizer.metrics() {
-                if is_enabled_optimizer(metric, disabled) {
-                    metrics.insert(metric);
-                }
-            }
-        }
-        self.metrics_type = input_type;
-        self.enable_profiler = true;
-        self.metrics = metrics;
-        Ok(())
-    }
-
-    /// `CustomProfilingSettingsSetting::ResetLocal`.
-    pub fn reset_custom_settings(&mut self) {
-        let defaults = Self::default();
-        self.enable_profiler = defaults.enable_profiler;
-        self.metrics = defaults.metrics;
-        self.metrics_type = MetricsInputType::Json;
-    }
-
-    /// `CustomProfilingSettingsSetting::GetSetting`: the metrics in the type they were
-    /// given in, sorted by name.
-    pub fn custom_settings_value(&self) -> Value {
-        let mut names: Vec<&str> = self.metrics.iter().map(|metric| metric.name()).collect();
-        names.sort_unstable();
-        match self.metrics_type {
-            MetricsInputType::Json => {
-                let entries: Vec<String> = names.iter().map(|name| format!("\"{name}\": \"true\"")).collect();
-                Value::varchar(format!("{{{}}}", entries.join(", ")))
-            }
-            MetricsInputType::Struct => Value::struct_value(
-                names
-                    .iter()
-                    .map(|name| ((*name).into(), Value::boolean(true)))
-                    .collect(),
-            ),
-            MetricsInputType::List => {
-                Value::list(LogicalType::VARCHAR, names.iter().map(Value::varchar).collect())
-            }
-        }
-    }
-}
-
-/// The names of the entries of a JSON object whose value is `"true"`
-/// (`StringUtil::ParseJSONMap(...)->Flatten()` in `ExtractFromJSON`).
-fn parse_metrics_json(text: &str) -> Result<Vec<String>> {
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    let parse_error = || {
-        Error::new(
-            ErrorKind::Io,
-            format!(
-                "Could not parse the custom profiler settings file due to incorrect JSON: \"{text}\".  Make sure all \
-                 the keys and values start with a quote. (error: Failed to parse JSON string: {text})"
-            ),
-        )
-    };
-    let Ok(JsonValue::Object(entries)) = parse_json(text) else {
-        return Err(parse_error());
-    };
-    let mut names: Vec<String> = Vec::new();
-    for (name, value) in entries {
-        let flattened = match value {
-            JsonValue::Str(text) => text,
-            JsonValue::Bool(true) => "true".to_owned(),
-            _ => continue,
-        };
-        // A repeated key keeps its last value (`ComplexJSON::AddObjectEntry`).
-        names.retain(|existing| *existing != name);
-        if flattened.eq_ignore_ascii_case("true") {
-            names.push(name);
-        }
-    }
-    Ok(names)
 }
 
 // ------------------------------------------------------------------------------------
@@ -663,40 +614,6 @@ impl ProfilingInfo {
             .unwrap_or_else(|| default_metric(metric))
     }
 
-    /// `ProfilingInfo::WriteMetricsToJSON`.
-    fn write_json(&self, out: &mut Vec<(String, JsonValue)>) {
-        for &metric in &self.settings {
-            let key = metric.name().to_lowercase();
-            let value = match self.get(metric) {
-                MetricValue::Map(entries) => JsonValue::Object(
-                    entries
-                        .into_iter()
-                        .map(|(key, value)| {
-                            // These private map entries are checked VARCHAR Values. JSON needs text here.
-
-                            let lines: Vec<&str> = value.split('\n').collect();
-                            let value = if lines.len() > 1 {
-                                JsonValue::Array(
-                                    lines
-                                        .into_iter()
-                                        .map(|line| JsonValue::Str(line.to_owned()))
-                                        .collect(),
-                                )
-                            } else {
-                                JsonValue::Str(value)
-                            };
-                            (key, value)
-                        })
-                        .collect(),
-                ),
-                MetricValue::Text(text) => JsonValue::Str(text),
-                MetricValue::Double(value) => JsonValue::Real(value),
-                MetricValue::UBigint(value) if is_timing(metric) => JsonValue::Real(value as f64),
-                MetricValue::UBigint(value) => JsonValue::UInt(value),
-            };
-            out.push((key, value));
-        }
-    }
 }
 
 /// A node of the profile (DuckDB's `ProfilingNode`): the query root, then an operator
@@ -710,49 +627,7 @@ struct ProfilingNode {
     children: Vec<ProfilingNode>,
 }
 
-/// `JSONSanitize`: keys like `__estimated_cardinality__` read `Estimated Cardinality`.
-fn sanitize_key(key: &str) -> String {
-    if !key.starts_with("__") {
-        return key.to_owned();
-    }
-    let key = key.replace("__", "").replace('_', " ");
-    // `StringUtil::Title`.
-    let mut result = String::with_capacity(key.len());
-    let mut capitalize = true;
-    for c in key.chars() {
-        if c.is_ascii_alphabetic() {
-            if capitalize {
-                result.push(c.to_ascii_uppercase());
-            } else {
-                result.push(c.to_ascii_lowercase());
-            }
-            capitalize = false;
-        } else {
-            result.push(c);
-            capitalize = true;
-        }
-    }
-    result
-}
-
 impl ProfilingNode {
-    /// `ToJSONRecursive`.
-    fn to_json(&self) -> JsonValue {
-        let mut entries = Vec::new();
-        let mut info = self.info.clone();
-        if let Some(MetricValue::Map(extra)) = info.metrics.get_mut(&MetricType::ExtraInfo) {
-            for (key, _) in extra.iter_mut() {
-                *key = sanitize_key(key);
-            }
-        }
-        info.write_json(&mut entries);
-        entries.push((
-            "children".to_owned(),
-            JsonValue::Array(self.children.iter().map(Self::to_json).collect()),
-        ));
-        JsonValue::Object(entries)
-    }
-
     /// `QueryProfiler::Finalize`: a UNION produces the rows of its children.
     fn finalize_unions(&mut self) {
         for index in 0..self.children.len() {
@@ -812,38 +687,40 @@ impl ProfilingTree {
     }
 }
 
-/// Renders the profile as a tree (DuckDB's `RenderTree::CreateRenderTree(ProfilingNode)`).
+/// Renders the profile as a tree (DuckDB 2.0.1's `CreateNode(ProfilingNode)`): the
+/// operator type as the name, its extra info, the row groups it scanned, its rows and its
+/// time.
 impl RenderSource for &ProfilingNode {
     fn render_node(&self) -> RenderTreeNode {
         let info = &self.info;
         let mut extra_text = RenderParams::new();
-        if info.shows(MetricType::ExtraInfo)
-            && let MetricValue::Map(entries) = info.get(MetricType::ExtraInfo)
-        {
+        if let MetricValue::Map(entries) = info.get(MetricType::ExtraInfo) {
             for (key, value) in entries {
                 extra_text.insert(key.as_bytes(), value.as_bytes());
             }
         }
-        let name = if self.depth > 0 {
-            match info.get(MetricType::OperatorType) {
-                MetricValue::Text(name) => name,
-                _ => String::new(),
-            }
-        } else {
-            "QUERY".to_owned()
+        let name = match info.get(MetricType::OperatorType) {
+            MetricValue::Text(name) if self.depth > 0 => name,
+            _ => "QUERY".to_owned(),
         };
-        if info.shows(MetricType::OperatorCardinality) {
+        let total_row_groups = info.get(MetricType::OperatorTotalRowGroupsToScan).as_u64();
+        if total_row_groups > 0 {
             extra_text.insert(
-                RenderTreeNode::CARDINALITY.to_owned(),
-                info.get(MetricType::OperatorCardinality).as_u64().to_string(),
+                "Row Groups Scanned".to_owned(),
+                format!(
+                    "{} / {total_row_groups}",
+                    info.get(MetricType::OperatorRowGroupsScanned).as_u64()
+                ),
             );
         }
-        if info.shows(MetricType::OperatorTiming) {
-            extra_text.insert(
-                RenderTreeNode::TIMING.to_owned(),
-                format!("{:.2}s", info.get(MetricType::OperatorTiming).as_f64()),
-            );
-        }
+        extra_text.insert(
+            RenderTreeNode::CARDINALITY.to_owned(),
+            info.get(MetricType::OperatorCardinality).as_u64().to_string(),
+        );
+        extra_text.insert(
+            RenderTreeNode::TIMING.to_owned(),
+            format!("{:.2}s", info.get(MetricType::OperatorTiming).as_f64()),
+        );
         RenderTreeNode::new(name, extra_text)
     }
 
@@ -940,11 +817,6 @@ impl QueryProfiler {
         self.is_explain_analyze || config.enable_profiler
     }
 
-    /// `QueryProfiler::IsDetailedEnabled`.
-    fn is_detailed_enabled(&self, config: &ProfilerConfig) -> bool {
-        !self.is_explain_analyze && config.enable_detailed_profiling
-    }
-
     /// `QueryProfiler::GetPrintFormat` of the default explain format.
     fn print_format(config: &ProfilerConfig) -> ProfilerPrintFormat {
         if config.print_format == ProfilerPrintFormat::NoOutput {
@@ -952,12 +824,6 @@ impl QueryProfiler {
         } else {
             config.print_format
         }
-    }
-
-    /// `QueryProfiler::PrintOptimizerOutput`.
-    fn print_optimizer_output(&self, config: &ProfilerConfig) -> bool {
-        Self::print_format(config) == ProfilerPrintFormat::QueryTreeOptimizer
-            || self.is_detailed_enabled(config)
     }
 
     /// The profile of the latest query, if it was profiled (`QueryProfiler::GetRoot`).
@@ -1511,9 +1377,9 @@ impl QueryProfiler {
         }
         match format {
             ProfilerPrintFormat::QueryTree | ProfilerPrintFormat::QueryTreeOptimizer => {
-                self.query_tree(config)
+                Ok(self.query_tree(config))
             }
-            ProfilerPrintFormat::Json => Ok(self.to_json().into()),
+            ProfilerPrintFormat::Json => Ok(self.to_json(config).into()),
             ProfilerPrintFormat::NoOutput => Ok(ByteString::new()),
             format => {
                 let Some(root) = &self.root else {
@@ -1527,7 +1393,7 @@ impl QueryProfiler {
                     ProfilerPrintFormat::Graphviz => RendererKind::Graphviz,
                     _ => RendererKind::Mermaid,
                 };
-                roastedduck_common::tree_renderer::render(kind, RenderTree::create(&root))
+                roastedduck_common::tree_renderer::render(kind, RenderTree::create(&root), &config.text_renderer())
             }
         }
     }
@@ -1537,188 +1403,230 @@ impl QueryProfiler {
         self.information(config, Self::print_format(config))
     }
 
-    /// `QueryProfiler::ToJSON`.
-    fn to_json(&self) -> String {
+    /// `QueryProfiler::ToJSON`: DuckDB 2.0.1's result tree (`ToResultTree`), or its
+    /// legacy layout under `legacy_metrics_format`.
+    fn to_json(&self, config: &ProfilerConfig) -> String {
+        use roastedduck_serde::profile_result::{ProfileResult, ProfileValue};
         let Some(root) = &self.root else {
-            let result = if self.query_name.is_empty() {
-                "empty"
-            } else {
-                "error"
-            };
-            return write_json(
-                &JsonValue::Object(vec![("result".to_owned(), JsonValue::Str(result.to_owned()))]),
-                true,
-            );
+            let mut result = ProfileResult::object();
+            let text = if self.query_name.is_empty() { "empty" } else { "error" };
+            result.add_value("result", ProfileValue::Text(text.into()));
+            return result.to_json();
         };
-        let mut entries = Vec::new();
-        root.info.write_json(&mut entries);
-        let children = root.children.first().map(ProfilingNode::to_json);
-        entries.push((
-            "children".to_owned(),
-            JsonValue::Array(children.into_iter().collect()),
-        ));
-        write_json(&JsonValue::Object(entries), true)
-    }
-
-    /// `QueryProfiler::QueryTreeToStream`.
-    fn query_tree(&self, config: &ProfilerConfig) -> Result<ByteString> {
-        const TOTAL_BOX_WIDTH: usize = 50;
-        let mut out = ByteString::new();
-        let show_query_name = self
-            .root
-            .as_ref()
-            .is_some_and(|root| root.info.shows(MetricType::QueryName));
-        out.push_bytes("┌─────────────────────────────────────┐\n");
-        out.push_bytes("│┌───────────────────────────────────┐│\n");
-        out.push_bytes("││    Query Profiling Information    ││\n");
-        out.push_bytes("│└───────────────────────────────────┘│\n");
-        out.push_bytes("└─────────────────────────────────────┘\n");
-        if show_query_name {
-            out.push_bytes(ByteString::from(
-                self.query_name
-                    .iter()
-                    .map(|byte| if *byte == b'\n' { b' ' } else { *byte })
-                    .collect::<Vec<_>>(),
-            ));
-        }
-        out.push(b'\n');
-        if self.query_name.is_empty() && self.root.is_none() {
-            return Ok(out);
-        }
-        out.push_bytes("┌────────────────────────────────────────────────┐\n");
-        out.push_bytes("│┌──────────────────────────────────────────────┐│\n");
-        let total_time = format!(
-            "Total Time: {}",
-            render_timing(self.query_metrics.seconds(MetricType::Latency))
-        );
-        out.push_bytes(roastedduck_common::byte_format!(
-            "││{}││\n",
-            draw_padded(&total_time, TOTAL_BOX_WIDTH - 4)
-        ));
-        out.push_bytes("│└──────────────────────────────────────────────┘│\n");
-        out.push_bytes("└────────────────────────────────────────────────┘\n");
-        out.push_bytes(self.http_stats.render());
-        if let Some(root) = &self.root {
-            if self.print_optimizer_output(config) {
-                let mut phases = String::new();
-                print_phase_timings(&mut phases, &root.info, TOTAL_BOX_WIDTH);
-                out.push_bytes(phases);
-            }
-            let mut renderer = roastedduck_common::tree_renderer::TextTreeRenderer::default();
-            if self.is_detailed_enabled(config) {
-                renderer.max_extra_lines = 1000;
-            }
-            let mut bytes = out;
-            bytes.push_bytes(renderer.render(&RenderTree::create(&root))?);
-            return Ok(bytes);
-        }
-        Ok(out)
-    }
-}
-
-/// `RenderTiming`.
-fn render_timing(seconds: f64) -> String {
-    if seconds >= 1.0 {
-        format!("{seconds:.2}s")
-    } else if seconds >= 0.1 {
-        format!("{seconds:.3}s")
-    } else {
-        format!("{seconds:.4}s")
-    }
-}
-
-/// `QueryProfiler::DrawPadded`.
-fn draw_padded(text: &str, width: usize) -> String {
-    let length = text.chars().count();
-    if length > width {
-        return text.chars().take(width).collect();
-    }
-    let spaces = width - length;
-    let half = spaces / 2;
-    format!("{}{text}{}", " ".repeat(half + spaces % 2), " ".repeat(half))
-}
-
-/// `RenderTitleCase`: `PHYSICAL_PLANNER` reads `Physical Planner`.
-fn render_title_case(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut capitalize = true;
-    for c in text.to_lowercase().chars() {
-        if c == '_' {
-            result.push(' ');
-            capitalize = true;
-        } else if capitalize {
-            result.push(c.to_ascii_uppercase());
-            capitalize = false;
+        let tracked = roastedduck_serde::profile_result::TrackedMetrics::new(&config.tracked_metrics);
+        let gathered = gathered_metrics(root, &tracked);
+        // The root node holds the query's metrics; as an operator it is the result
+        // collector, which 2.0.1's operator tree starts with.
+        let collector = collector_node(root);
+        let result = if config.legacy_metrics_format {
+            let operator = operator_result(&collector, &tracked);
+            roastedduck_serde::profile_result::legacy_result_tree(&gathered, Some(&operator))
         } else {
-            result.push(c);
+            let mut result = ProfileResult::object();
+            for (key, value) in &gathered {
+                result.add_metric(key, value.clone());
+            }
+            if tracked.any_operator_metric_tracked() {
+                result.add_list("operator", vec![operator_result(&collector, &tracked)]);
+            }
+            result
+        };
+        result.to_json()
+    }
+
+    /// `QueryProfiler::RenderQueryTree`: the registered states' information, a `Summary`
+    /// box and the operator tree.
+    fn query_tree(&self, config: &ProfilerConfig) -> ByteString {
+        let mut out = ByteString::new();
+        if self.query_name.is_empty() && self.root.is_none() {
+            return out;
         }
+        out.push_bytes(self.http_stats.render());
+        out.push_bytes(roastedduck_serde::profile_result::summary_box(
+            self.query_metrics.seconds(MetricType::Latency),
+            self.query_metrics.value(MetricType::TotalBytesRead),
+            self.query_metrics.value(MetricType::TotalBytesWritten),
+        ));
+        if let Some(operator) = self.root.as_ref().and_then(|root| root.children.first()) {
+            out.push_bytes(
+                roastedduck_common::tree_renderer::render_text(&RenderTree::create(&operator), &config.text_renderer())
+                    .to_bytes(),
+            );
+        }
+        out
+    }
+}
+
+/// The root of the profile as the operator it is (the result collector, or the operator a
+/// statement the connection ran itself), with its own timing, rows and result size.
+fn collector_node(root: &ProfilingNode) -> ProfilingNode {
+    let mut info = ProfilingInfo::default();
+    let name = match root.info.metrics.get(&MetricType::OperatorType) {
+        Some(MetricValue::Text(name)) if !name.is_empty() && name != "INVALID" => name.clone(),
+        _ => "RESULT_COLLECTOR".to_owned(),
+    };
+    info.metrics
+        .insert(MetricType::OperatorType, MetricValue::Text(name.clone()));
+    info.metrics.insert(MetricType::OperatorName, MetricValue::Text(name));
+    for metric in [
+        MetricType::OperatorTiming,
+        MetricType::OperatorCardinality,
+        MetricType::ResultSetSize,
+    ] {
+        info.metrics.insert(metric, root.info.get(metric));
+    }
+    info.metrics
+        .insert(MetricType::ExtraInfo, MetricValue::Map(Vec::new()));
+    ProfilingNode {
+        info,
+        depth: 0,
+        operator: root.operator,
+        children: root.children.clone(),
+    }
+}
+
+/// The DuckDB 2.0.1 name of a query-wide metric (`metrics.json`, `namespace.metric`).
+fn metric_key(metric: MetricType) -> Option<String> {
+    use MetricType as M;
+    let key = match metric {
+        M::QueryName => "query.sql",
+        M::Latency => "query.total_time",
+        M::CpuTime => "query.cpu_time",
+        M::CumulativeCardinality => "query.total_intermediate_rows",
+        M::CumulativeRowsScanned => "query.total_rows_scanned",
+        M::CumulativeRowGroupsScanned => "query.total_row_groups_scanned",
+        M::CumulativeTotalRowGroupsToScan => "query.total_row_groups_to_scan",
+        M::BlockedThreadTime => "system.blocked_thread_time",
+        M::SystemPeakBufferMemory => "system.peak_buffer_memory",
+        M::SystemPeakTempDirSize => "system.peak_temp_dir_size",
+        M::TotalMemoryAllocated => "system.total_memory_allocated",
+        M::TotalBytesRead => "io.total_bytes_read",
+        M::TotalBytesWritten => "io.total_bytes_written",
+        M::AttachLoadStorageLatency => "storage.attach_load_storage_latency",
+        M::AttachReplayWalLatency => "storage.attach_replay_wal_latency",
+        M::CheckpointLatency => "storage.checkpoint_latency",
+        M::CommitLocalStorageLatency => "storage.commit_local_storage_latency",
+        M::WaitingToAttachLatency => "storage.waiting_to_attach_latency",
+        M::WalReplayEntryCount => "storage.wal_replay_entry_count",
+        M::WriteToWalLatency => "storage.write_to_wal_latency",
+        M::CumulativeVacuumTime => "storage.total_vacuum_time",
+        M::AllOptimizers => "optimizer.total_time",
+        M::Planner => "planner.total_time",
+        M::PlannerBinding => "planner.binding_time",
+        M::PhysicalPlanner => "physical_planner.total_time",
+        M::PhysicalPlannerColumnBinding => "physical_planner.column_binding",
+        M::PhysicalPlannerCreatePlan => "physical_planner.create_plan",
+        M::PhysicalPlannerResolveTypes => "physical_planner.resolve_types",
+        // 2.0.1 renamed the sum rewriter.
+        M::OptimizerSumRewriter => "optimizer.aggregate_function_rewriter",
+        metric if metric.is_optimizer() => {
+            let name = metric.name().strip_prefix("OPTIMIZER_")?;
+            return Some(format!("optimizer.{}", name.to_lowercase()));
+        }
+        _ => return None,
+    };
+    Some(key.to_owned())
+}
+
+/// A metric's value in the result tree; timings are seconds.
+fn profile_value(metric: MetricType, value: MetricValue) -> roastedduck_serde::profile_result::ProfileValue {
+    use roastedduck_serde::profile_result::ProfileValue;
+    match value {
+        MetricValue::Double(value) => ProfileValue::Double(value),
+        #[allow(clippy::cast_precision_loss, reason = "timings are kept as seconds")]
+        MetricValue::UBigint(value) if is_timing(metric) => ProfileValue::Double(value as f64),
+        MetricValue::UBigint(value) => ProfileValue::UInt(value),
+        MetricValue::Text(text) => ProfileValue::Text(text.into()),
+        MetricValue::Map(entries) => ProfileValue::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        roastedduck_serde::profile_result::sanitize_key(key.as_bytes()),
+                        value.into(),
+                    )
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// The query-wide metrics the patterns track (`FinalizeMetricsInternal` into the
+/// `GatheredMetrics`), by their 2.0.1 names.
+fn gathered_metrics(
+    root: &ProfilingNode,
+    tracked: &roastedduck_serde::profile_result::TrackedMetrics,
+) -> BTreeMap<String, roastedduck_serde::profile_result::ProfileValue> {
+    use roastedduck_serde::profile_result::ProfileValue;
+    let mut gathered = BTreeMap::new();
+    for (&metric, value) in &root.info.metrics {
+        if let Some(key) = metric_key(metric)
+            && tracked.is_tracked(&key)
+        {
+            gathered.insert(key, profile_value(metric, value.clone()));
+        }
+    }
+    // `query.total_intermediate_size_bytes`: the operators' result sizes, summed.
+    let key = "query.total_intermediate_size_bytes";
+    if tracked.is_tracked(key) {
+        let total = root.children.iter().map(result_sizes).sum();
+        gathered.insert(key.to_owned(), ProfileValue::UInt(total));
+    }
+    gathered
+}
+
+/// The result sizes of a node's subtree, summed.
+fn result_sizes(node: &ProfilingNode) -> u64 {
+    node.info.get(MetricType::ResultSetSize).as_u64() + node.children.iter().map(result_sizes).sum::<u64>()
+}
+
+/// The metrics of an operator (`OperatorMetrics::GetMetrics`), by their names without the
+/// `operator.` prefix; the scan metrics only for table scans.
+fn operator_metrics(
+    node: &ProfilingNode,
+    tracked: &roastedduck_serde::profile_result::TrackedMetrics,
+) -> Vec<(&'static str, roastedduck_serde::profile_result::ProfileValue)> {
+    let info = &node.info;
+    let is_scan = info.get(MetricType::OperatorType) == MetricValue::Text("TABLE_SCAN".to_owned());
+    let mut result = Vec::new();
+    for (name, metric, scan_only) in [
+        ("type", MetricType::OperatorType, false),
+        ("name", MetricType::OperatorName, false),
+        ("timing", MetricType::OperatorTiming, false),
+        ("intermediate_rows", MetricType::OperatorCardinality, false),
+        ("intermediate_size_bytes", MetricType::ResultSetSize, false),
+        ("rows_scanned", MetricType::OperatorRowsScanned, true),
+        ("row_groups_scanned", MetricType::OperatorRowGroupsScanned, true),
+        ("total_row_groups_to_scan", MetricType::OperatorTotalRowGroupsToScan, true),
+        ("extra_info", MetricType::ExtraInfo, false),
+    ] {
+        if (scan_only && !is_scan) || !tracked.is_tracked(&format!("operator.{name}")) {
+            continue;
+        }
+        result.push((name, profile_value(metric, info.get(metric))));
     }
     result
 }
 
-/// `RenderPhaseTimings`.
-fn render_phase_timings(
-    out: &mut String,
-    head: &(String, f64),
-    timings: &BTreeMap<String, f64>,
-    width: usize,
-) {
-    out.push_str("┌────────────────────────────────────────────────┐\n");
-    let _ = writeln!(
-        out,
-        "│{}│",
-        draw_padded(
-            &format!("{}: {}", render_title_case(&head.0), render_timing(head.1)),
-            width - 2
-        )
-    );
-    out.push_str("│┌──────────────────────────────────────────────┐│\n");
-    for (name, timing) in timings {
-        let _ = writeln!(
-            out,
-            "││{}││",
-            draw_padded(
-                &format!("{}: {}", render_title_case(name), render_timing(*timing)),
-                width - 4
-            )
-        );
+/// `OperatorToResultTree`.
+fn operator_result(
+    node: &ProfilingNode,
+    tracked: &roastedduck_serde::profile_result::TrackedMetrics,
+) -> roastedduck_serde::profile_result::ProfileResult {
+    use roastedduck_serde::profile_result::ProfileResult;
+    let mut result = ProfileResult::object();
+    for (name, value) in operator_metrics(node, tracked) {
+        result.add_value(name, value);
     }
-    out.push_str("│└──────────────────────────────────────────────┘│\n");
-    out.push_str("└────────────────────────────────────────────────┘\n");
-}
-
-/// `PrintPhaseTimingsToStream`: the optimizer, physical planner and planner timings.
-fn print_phase_timings(out: &mut String, info: &ProfilingInfo, width: usize) {
-    let mut optimizer = BTreeMap::new();
-    let mut planner = BTreeMap::new();
-    let mut physical_planner = BTreeMap::new();
-    let mut optimizer_head = (String::new(), 0.0);
-    let mut planner_head = (String::new(), 0.0);
-    let mut physical_planner_head = (String::new(), 0.0);
-    for (&metric, value) in &info.metrics {
-        let name = metric.name();
-        if metric.is_optimizer() {
-            optimizer.insert(name["OPTIMIZER_".len()..].to_owned(), value.as_f64());
-        } else if metric.is_phase_timing() {
-            match metric {
-                MetricType::CumulativeOptimizerTiming => continue,
-                MetricType::AllOptimizers => optimizer_head = ("Optimizer".to_owned(), value.as_f64()),
-                MetricType::PhysicalPlanner => {
-                    physical_planner_head = ("Physical Planner".to_owned(), value.as_f64());
-                }
-                MetricType::Planner => planner_head = ("Planner".to_owned(), value.as_f64()),
-                _ => {}
-            }
-            if let Some(rest) = name.strip_prefix("PHYSICAL_PLANNER_") {
-                physical_planner.insert(rest.to_owned(), value.as_f64());
-            } else if let Some(rest) = name.strip_prefix("PLANNER_") {
-                planner.insert(rest.to_owned(), value.as_f64());
-            }
-        }
+    if !node.children.is_empty() {
+        let children = node
+            .children
+            .iter()
+            .map(|child| operator_result(child, tracked))
+            .collect();
+        result.add_list("children", children);
     }
-    render_phase_timings(out, &optimizer_head, &optimizer, width);
-    render_phase_timings(out, &physical_planner_head, &physical_planner, width);
-    render_phase_timings(out, &planner_head, &planner, width);
+    result
 }
 
 // ------------------------------------------------------------------------------------
@@ -1728,11 +1636,7 @@ fn print_phase_timings(out: &mut String, info: &ProfilingInfo, width: usize) {
 impl ProfilerConfig {
     /// `EnableProfiling`: enables profiling with the options of an
     /// `enable_profiling(...)` call.
-    pub fn apply_enable_profiling(
-        &mut self,
-        options: &ProfilingOptions<'_>,
-        disabled: &BTreeSet<OptimizerType>,
-    ) -> Result<()> {
+    pub fn apply_enable_profiling(&mut self, options: &ProfilingOptions<'_>) -> Result<()> {
         self.enable_profiler = true;
         self.emit_output = true;
         if let (Some(format), Some(save_location)) = (options.format, options.save_location) {
@@ -1757,8 +1661,13 @@ impl ProfilerConfig {
         if let Some(mode) = options.mode {
             self.set_mode(&Value::varchar(mode))?;
         }
-        if let Some(metrics) = options.metrics {
-            self.set_custom_settings(metrics, disabled)?;
+        // A single pattern is a one-element list of patterns.
+        if let Some(metrics) = options.metrics.filter(|metrics| !metrics.is_null()) {
+            if metrics.logical_type().id() == LogicalTypeId::Varchar {
+                self.set_tracked_metrics(&Value::list(LogicalType::VARCHAR, vec![metrics.clone()]))?;
+            } else {
+                self.set_tracked_metrics(metrics)?;
+            }
         }
         Ok(())
     }
@@ -1794,17 +1703,6 @@ impl roastedduck_function::FunctionData for ProfilingCallData {
     }
 }
 
-/// Whether `value` can be the metrics: a list of names, a struct or a JSON string.
-fn is_metrics_value(value: &Value) -> bool {
-    let ty = value.logical_type();
-    (ty.id() == LogicalTypeId::List
-        && ty
-            .child_type()
-            .is_some_and(|child| child.id() == LogicalTypeId::Varchar))
-        || ty.id() == LogicalTypeId::Struct
-        || ty.id() == LogicalTypeId::Varchar
-}
-
 /// The binding connection's function state.
 fn function_client(
     input: &roastedduck_function::TableFunctionBindInput<'_>,
@@ -1816,41 +1714,55 @@ fn function_client(
         .ok_or_else(|| Error::internal("profiling function without a client context"))
 }
 
-/// `BindEnableProfiling`.
+/// The candidates of the `enable_profiling` overloads, as a failed overload resolution
+/// lists them.
+const ENABLE_PROFILING_CANDIDATES: &str = "\tenable_profiling(metrics VARCHAR := NULL, **\"options\" ANY)\n\
+                                           \tenable_profiling(metrics VARCHAR[], **\"options\" ANY)\n";
+
+/// `BindEnableProfiling`, with the overload resolution between DuckDB 2.0.1's
+/// `enable_profiling(metrics VARCHAR := NULL, **options)` and
+/// `enable_profiling(metrics VARCHAR[], **options)`: the metrics come by position or by
+/// name, as one pattern or a list of names.
 fn bind_enable_profiling(
     input: &roastedduck_function::TableFunctionBindInput<'_>,
 ) -> Result<roastedduck_function::TableFunctionBindOutput> {
-    if input.inputs.len() > 1 {
-        return Err(Error::invalid_input("EnableProfiling: expected 0 or 1 parameter"));
-    }
-    let metrics_error =
-        || Error::invalid_input("EnableProfiling: metrics must be a list of strings or a JSON string");
-    let (mut format, mut coverage, mut save_location, mut mode, mut metrics) = (None, None, None, None, None);
+    let (mut format, mut coverage, mut save_location, mut mode, mut named_metrics) =
+        (None, None, None, None, None);
     for (name, value) in input.named_parameters {
         match name.to_ascii_lowercase().as_bytes() {
             b"format" => format = Some(value.to_varchar()?.to_lowercase()),
             b"coverage" => coverage = Some(value.to_varchar()?.to_lowercase()),
             b"save_location" => save_location = Some(value.to_varchar()?),
             b"mode" => mode = Some(value.to_varchar()?.to_lowercase()),
-            _ => {
-                if !is_metrics_value(value) {
-                    return Err(metrics_error());
-                }
-                metrics = Some(value.clone());
+            _ => named_metrics = Some(value.clone()),
+        }
+    }
+    let matches = |value: &Value| {
+        let ty = value.logical_type();
+        value.is_null()
+            || ty.id() == LogicalTypeId::Varchar
+            || *ty == LogicalType::list(LogicalType::VARCHAR)
+            || *ty == LogicalType::list(LogicalType::SQLNULL)
+    };
+    let metrics = match (input.inputs, &named_metrics) {
+        ([], None) => None,
+        ([value], None) | ([], Some(value)) if matches(value) => Some(value.clone()),
+        _ => {
+            let mut arguments: Vec<String> = input
+                .inputs
+                .iter()
+                .map(|value| value.logical_type().to_string())
+                .collect();
+            if let Some(value) = &named_metrics {
+                arguments.push(format!("\"metrics\" := {}", value.logical_type()));
             }
+            return Err(Error::binder(format!(
+                "No function matches the given name and argument types 'enable_profiling({})'. You might need to \
+                 add explicit type casts.\n\tCandidate functions:\n{ENABLE_PROFILING_CANDIDATES}",
+                arguments.join(", ")
+            )));
         }
-    }
-    if let Some(value) = input.inputs.first() {
-        if metrics.is_some() {
-            return Err(Error::invalid_input(
-                "EnableProfiling: cannot specify both metrics and positional parameters",
-            ));
-        }
-        if !is_metrics_value(value) {
-            return Err(metrics_error());
-        }
-        metrics = Some(value.clone());
-    }
+    };
     Ok(roastedduck_function::TableFunctionBindOutput {
         return_types: vec![LogicalType::BOOLEAN],
         names: vec!["Success".to_owned().into()],
@@ -1898,7 +1810,7 @@ pub(crate) fn profiling_functions() -> Vec<roastedduck_function::TableFunctionSe
         ("mode".to_owned(), LogicalType::VARCHAR),
         ("metrics".to_owned(), LogicalType::ANY),
     ];
-    enable.varargs = Some(LogicalType::list(LogicalType::VARCHAR));
+    enable.varargs = Some(LogicalType::ANY);
     let mut enable_set = TableFunctionSet::new("enable_profiling");
     enable_set.add(enable);
     let disable = TableFunction::new("disable_profiling", Vec::new())
@@ -1923,40 +1835,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn custom_settings_accept_metrics_and_groups() {
+    fn enable_profiling_metrics_become_tracked_metrics() {
         let mut config = ProfilerConfig::default();
+        let pattern = Value::varchar("query.*");
         config
-            .set_custom_settings(
-                &Value::varchar(r#"{"CPU_TIME": "false", "EXTRA_INFO": "true", "operator": "true"}"#),
-                &BTreeSet::new(),
-            )
+            .apply_enable_profiling(&ProfilingOptions {
+                metrics: Some(&pattern),
+                ..ProfilingOptions::default()
+            })
             .unwrap();
-        assert!(config.metrics.contains(&MetricType::ExtraInfo));
-        assert!(config.metrics.contains(&MetricType::OperatorRowGroupsScanned));
-        assert!(!config.metrics.contains(&MetricType::CpuTime));
-        let error = config
-            .set_custom_settings(&Value::varchar("BONJOUR"), &BTreeSet::new())
-            .unwrap_err();
-        assert!(error.to_string().starts_with(
-            "IO Error: Could not parse the custom profiler settings file due to incorrect JSON: \"BONJOUR\""
-        ));
-        assert_eq!(
-            ProfilerConfig::default()
-                .custom_settings_value()
-                .to_varchar()
-                .unwrap()
-                .matches("\"true\"")
-                .count(),
-            26
+        assert!(config.enable_profiler);
+        assert_eq!(config.tracked_metrics, vec!["query.*".to_owned()]);
+        let names = Value::list(
+            LogicalType::VARCHAR,
+            vec![Value::varchar("query.sql"), Value::varchar("operator.extra_info")],
         );
+        config
+            .apply_enable_profiling(&ProfilingOptions {
+                metrics: Some(&names),
+                ..ProfilingOptions::default()
+            })
+            .unwrap();
+        assert_eq!(config.tracked_metrics, vec!["query.sql".to_owned(), "operator.extra_info".to_owned()]);
+        // A NULL pattern leaves the tracked metrics alone.
+        let null = Value::null(LogicalType::VARCHAR);
+        config
+            .apply_enable_profiling(&ProfilingOptions {
+                metrics: Some(&null),
+                ..ProfilingOptions::default()
+            })
+            .unwrap();
+        assert_eq!(config.tracked_metrics.len(), 2);
+        config.reset_tracked_metrics();
+        assert_eq!(config.tracked_metrics, vec!["*".to_owned()]);
     }
 
     #[test]
-    fn timings_render_like_duckdb() {
-        assert_eq!(render_timing(0.012_34), "0.0123s");
-        assert_eq!(render_title_case("PHYSICAL_PLANNER"), "Physical Planner");
-        assert_eq!(sanitize_key("__estimated_cardinality__"), "Estimated Cardinality");
+    fn save_location_extensions() {
         assert_eq!(extract_extension("dir.x/file.json"), "json");
         assert_eq!(extract_extension("dir.x/file"), "");
     }
+
 }

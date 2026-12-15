@@ -235,7 +235,7 @@ fn run_action(
             storage_config,
         } => {
             let warning = "The logging settings have been changed so you may lose warnings printed in the CLI.\nTo \
-                           continue printing warnings to the console, set storage='shell_log_storage'.\nFor more \
+                           continue printing warnings to the console, set storage='shell_log_sink'.\nFor more \
                            info see https://duckdb.org/docs/stable/operations_manual/logging/overview.";
             if data
                 .logger

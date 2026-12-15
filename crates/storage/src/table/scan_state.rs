@@ -367,6 +367,15 @@ pub struct ParallelCollectionScanState {
 }
 
 impl ParallelCollectionScanState {
+    /// Hands out one vector of a row group at a time instead of whole row groups
+    /// (`ClientConfig::verify_parallelism` in `NextParallelScan`).
+    pub fn set_verify_parallelism(&self, verify: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .verify_parallelism = verify;
+    }
+
     /// The rows of the row groups handed out so far (`processed_rows`), which a table
     /// scan reports its progress with.
     pub fn processed_rows(&self) -> u64 {
@@ -385,6 +394,9 @@ pub(crate) struct ParallelScanPosition {
     pub order: Option<Vec<usize>>,
     /// The next row group to hand out: its position, or its index in `order`.
     pub next_row_group: usize,
+    /// Under `verify_parallelism`: the next vector of the current row group to hand out.
+    pub vector_index: usize,
+    pub verify_parallelism: bool,
     pub max_row: u64,
     pub batch_index: u64,
     pub processed_rows: u64,
@@ -395,6 +407,15 @@ pub(crate) struct ParallelScanPosition {
 pub struct ParallelTableScanState {
     pub scan_state: ParallelCollectionScanState,
     pub local_state: ParallelCollectionScanState,
+}
+
+impl ParallelTableScanState {
+    /// [`ParallelCollectionScanState::set_verify_parallelism`] for the table's rows and
+    /// the transaction's local rows.
+    pub fn set_verify_parallelism(&self, verify: bool) {
+        self.scan_state.set_verify_parallelism(verify);
+        self.local_state.set_verify_parallelism(verify);
+    }
 }
 
 impl roastedduck_serde::DeserializeObject for StorageIndex {

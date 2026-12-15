@@ -27,6 +27,10 @@ use crate::{CardinalityEstimates, ClientEnv, ExecutionContext, QueryClient, Quer
 
 /// Settings of one query run.
 #[derive(Clone, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent client flags, as in DuckDB's ClientConfig"
+)]
 pub struct QueryOptions {
     /// Records every operator's rows and time (`EXPLAIN ANALYZE`).
     pub profiler: Option<Arc<QueryProfiler>>,
@@ -43,9 +47,15 @@ pub struct QueryOptions {
     pub streaming_result: bool,
     /// The `debug_force_external` setting (`ClientConfig::force_external`).
     pub force_external: bool,
+    /// `PRAGMA verify_parallelism` (`ClientConfig::verify_parallelism`).
+    pub verify_parallelism: bool,
     /// The stack the plan's measure asks for: every task of the query, on whichever thread
     /// runs it, has at least that much (`task_scheduler::on_task_stack`).
     pub stack: usize,
+    /// When the query runs out of time (`max_execution_time`, DuckDB's
+    /// `ClientContext::query_deadline`): its tasks then fail with
+    /// `INTERRUPT Error: Query exceeded maximum execution time`.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl Default for QueryOptions {
@@ -58,6 +68,8 @@ impl Default for QueryOptions {
             streaming_result: false,
             stack: 0,
             force_external: false,
+            verify_parallelism: false,
+            deadline: None,
         }
     }
 }
@@ -134,8 +146,10 @@ impl QueryExecution {
         let opener = roastedduck_function::file_system::opener();
         let client = Arc::new(QueryClient {
             force_external: options.force_external,
+            verify_parallelism: options.verify_parallelism,
             logger: opener.as_ref().and_then(|opener| opener.logger()),
             estimates: options.estimates.clone(),
+            deadline: options.deadline,
         });
         let shared = Arc::new(ExecutorShared {
             env,

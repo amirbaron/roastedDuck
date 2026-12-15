@@ -8,6 +8,8 @@ rust-version.workspace = true
 
 [dependencies]
 roastedduck-common.workspace = true
+roastedduck-serde.workspace = true
+roastedduck-parser.workspace = true
 roastedduck-types.workspace = true
 roastedduck-ast.workspace = true
 roastedduck-function = { path = "../function" }

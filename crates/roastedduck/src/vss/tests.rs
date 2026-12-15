@@ -22,7 +22,7 @@ fn graph_scan_returns_projected_rows_and_real_index_metadata() -> Result<()> {
     assert_eq!(result.value(1, 0), Value::integer(1));
     assert_eq!(result.value(1, 1), Value::integer(2));
     let plan = connection.query(format!("EXPLAIN {sql}"))?;
-    assert!(plan.value(1, 0).to_varchar()?.contains("HNSW_INDEX_SCAN"));
+    assert!(plan.value(1, 0).to_varchar()?.contains("Hnsw Index Scan"));
     let info = connection.query(
         "SELECT index_name,metric,dimensions,count,capacity >= count,approx_memory_usage > 0 \
          FROM pragma_hnsw_index_info() WHERE index_name='vectors_hnsw'",
@@ -79,7 +79,7 @@ fn min_by_uses_candidates_and_retains_k_during_local_fallback() -> Result<()> {
             .query(format!("EXPLAIN {sql}"))?
             .value(1, 0)
             .to_varchar()?
-            .contains("HNSW_INDEX_SCAN")
+            .contains("Hnsw Index Scan")
     );
     connection.query("BEGIN")?;
     connection.query("INSERT INTO vectors VALUES (4,[2,0],'local')")?;
@@ -195,7 +195,7 @@ fn lateral_join_traverses_index_and_reports_local_fallback() -> Result<()> {
             .query(format!("EXPLAIN {sql}"))?
             .value(1, 0)
             .to_varchar()?
-            .contains("HNSW_INDEX_JOIN")
+            .contains("Hnsw Index Join")
     );
     assert!(
         connection

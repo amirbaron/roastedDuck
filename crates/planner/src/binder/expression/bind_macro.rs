@@ -441,6 +441,8 @@ pub fn bind_macro<B: ExpressionBinder + ?Sized>(
         let ParsedExpressionKind::Function(function) = &mut expr.kind else {
             return Err(Error::internal("expected a function call"));
         };
+        // Expanding nested macros can take a long time: the query may be interrupted.
+        binder.binder().context.function_client.interrupt_check()?;
         let mut function = std::mem::replace(function, Box::new(empty_function()));
         unfold_macro_expression(binder.binder(), &mut function, name, macros, expr, depth)?;
         binder.bind_expression(expr, depth, false)

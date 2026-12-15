@@ -140,6 +140,7 @@ impl RenderSource for PhysicalRenderNode<'_> {
                 if !plain && let Some(delim) = info.delim_joins.get(&operator_key(op)) {
                     // DuckDB's `PhysicalDelimJoin::ParamsToString`.
                     params.insert("Delim Index".to_owned(), delim.delim_index.to_string());
+                    crate::operator::set_estimated_cardinality(&mut params, estimate);
                     return RenderTreeNode::new(delim.name.to_owned(), params);
                 }
                 RenderTreeNode::new(op.explain_name(), params)
@@ -196,7 +197,14 @@ fn render_physical_plan(
         delim_joins,
     };
     let tree = RenderTree::create(&PhysicalRenderNode::operator(root, info));
-    render(renderer_kind(format), tree)
+    render(renderer_kind(format), tree, &client_renderer_config())
+}
+
+/// The text renderer's options of the client running the statement.
+pub(crate) fn client_renderer_config() -> roastedduck_common::tree_renderer::TextTreeRendererConfig {
+    let client = roastedduck_function::file_system::opener();
+    let settings = client.as_ref().and_then(|client| client.settings());
+    roastedduck_function::text_renderer_config(settings.as_deref())
 }
 
 impl PlanGenerator {
@@ -230,7 +238,7 @@ impl PlanGenerator {
         child: LogicalOperator,
         types: Vec<LogicalType>,
     ) -> Result<PhysicalRef> {
-        let logical_plan_opt = child.to_explain_string(explain_format)?;
+        let logical_plan_opt = child.to_explain_string(explain_format, &client_renderer_config())?;
         let mut child = child;
         if let roastedduck_planner::LogicalKind::Execute { .. } = &child.kind
             && let Some(prepared) = child.children.pop()

@@ -230,6 +230,7 @@ impl Sink for PhysicalAsOfJoin {
             threads: ctx.env.threads(),
             connections: 1,
             force_external: ctx.force_external(),
+            verify_parallelism: ctx.verify_parallelism(),
             ..SortConfig::default()
         };
         let strategies = [self.sort_strategy(ctx, 0)?, self.sort_strategy(ctx, 1)?];

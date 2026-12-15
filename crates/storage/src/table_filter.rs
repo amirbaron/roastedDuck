@@ -432,6 +432,71 @@ impl TableFilter {
         }
     }
 
+    /// The filter as DuckDB 2.0.1 explains it over `column_name`
+    /// (`ExpressionFilter::ExpressionToFriendlyString`): 2.0.1 keeps every table filter as
+    /// an expression, rendered as the expression's text (`(i > 5)`, `((i > 5) AND (i <
+    /// 10))`), with its internal functions named (`optional: ...`, `Dynamic Filter (i)`).
+    pub fn to_explain_string(&self, column_name: impl AsRef<[u8]>) -> ByteString {
+        use roastedduck_common::byte_format as format;
+        let column_name = column_name.as_ref();
+        let join = |children: &[Self], separator: &str| {
+            let parts: Vec<ByteString> = children
+                .iter()
+                .map(|child| child.to_explain_string(column_name))
+                .collect();
+            format!("({})", ByteString::join(&parts, separator))
+        };
+        match self {
+            Self::ConstantComparison { op, constant } => format!(
+                "({column_name} {} {})",
+                comparison_name(*op),
+                constant.to_sql_string()
+            ),
+            Self::IsNull => format!("({column_name} IS NULL)"),
+            Self::IsNotNull => format!("({column_name} IS NOT NULL)"),
+            Self::Or(children) => join(children, " OR "),
+            Self::And(children) => join(children, " AND "),
+            Self::StructExtract {
+                child_index,
+                child_name,
+                child_filter,
+            } => {
+                if child_name.is_empty() {
+                    child_filter.to_explain_string(format!("struct_extract_at({column_name}, {})", child_index + 1))
+                } else {
+                    child_filter.to_explain_string(format!("{column_name}.{child_name}"))
+                }
+            }
+            // `FormatOptionalFilterString`.
+            Self::Optional(child) => child.as_ref().map_or_else(
+                || "optional".into(),
+                |child| format!("optional: {}", child.to_explain_string(column_name)),
+            ),
+            Self::SelectivityOptional(filter) => {
+                format!("optional: {}", filter.child.to_explain_string(column_name))
+            }
+            Self::In(values) => {
+                let list = ByteString::join(
+                    &values
+                        .iter()
+                        .map(roastedduck_types::Value::to_sql_string)
+                        .collect::<Vec<_>>(),
+                    ", ",
+                );
+                format!("({column_name} IN ({list}))")
+            }
+            // `DynamicFilterScalarFun::ToString`.
+            Self::Dynamic(data) => {
+                if data.get().is_some() {
+                    format!("Dynamic Filter ({column_name})")
+                } else {
+                    "Dynamic Filter".into()
+                }
+            }
+            Self::Expression(expression) => expression.to_sql(column_name),
+        }
+    }
+
     /// The filter as SQL text over `column_name` (`TableFilter::ToString`).
     pub fn to_sql(&self, column_name: impl AsRef<[u8]>) -> ByteString {
         use roastedduck_common::byte_format as format;

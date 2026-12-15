@@ -18,8 +18,10 @@ fn typed_placeholders_are_replaced_by_real_core_and_icu_implementations() -> Res
         connection
             .query("SELECT count(*) FROM duckdb_functions()")?
             .value(0, 0),
-        // 2.0's autocomplete extension adds duckdb_format_sql (two overloads)
-        Value::bigint(2955)
+        // 2.0's autocomplete extension adds duckdb_format_sql (two overloads); 2.0.1 drops
+        // the verify_external / verify_serializer / verify_fetch_row pragmas (with their
+        // disable_ forms) and all_profiling_output, and adds duckdb_available_metrics
+        Value::bigint(2949)
     );
     Ok(())
 }
@@ -67,7 +69,9 @@ fn independently_initialized_main_identities_match_the_frozen_cpp_observation() 
             connection
                 .query("SELECT database_oid FROM duckdb_databases() WHERE database_name='memory'")?
                 .value(0, 0),
-            Value::bigint(20624)
+            // Two catalog oids per builtin function entry: 2.0.1's pragma and table
+            // function changes (see above) take 12 off.
+            Value::bigint(20612)
         );
     }
     Ok(())

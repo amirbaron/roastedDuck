@@ -49,6 +49,9 @@ pub(crate) fn calendar_type_for(name: &str) -> &'static str {
 /// `SetICUTimeZone`: the value must name a time zone, and is replaced by its normalised
 /// spelling.
 fn set_icu_time_zone(parameter: &mut Value) -> Result<()> {
+    if parameter.is_null() {
+        return Err(Error::invalid_input("TimeZone setting cannot be NULL"));
+    }
     let mut tz_str = parameter.to_varchar()?;
     icu_helpers::get_time_zone(&mut tz_str)?;
     *parameter = Value::varchar(tz_str);
@@ -58,6 +61,9 @@ fn set_icu_time_zone(parameter: &mut Value) -> Result<()> {
 /// `SetICUCalendar`: the value must name a calendar (case-insensitively, then replaced by
 /// ICU's spelling).
 fn set_icu_calendar(parameter: &mut Value) -> Result<()> {
+    if parameter.is_null() {
+        return Err(Error::invalid_input("Calendar setting cannot be NULL"));
+    }
     let name = parameter.to_varchar()?;
     if name == calendar_type_for(&name) {
         return Ok(());

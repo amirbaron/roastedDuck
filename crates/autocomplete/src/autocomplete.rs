@@ -387,8 +387,16 @@ fn suggest_setting_name(context: &ClientContext) -> Vec<AutoCompleteCandidate> {
         .settings()
         .map(|settings| settings.settings())
         .unwrap_or_default();
-    let names: Vec<String> = settings.iter().map(|setting| setting.name.clone()).collect();
-    let aliases = settings.into_iter().flat_map(|setting| setting.aliases);
+    // `duckdb_settings()` lists every alias as a row of its own.
+    let aliases: Vec<String> = settings
+        .iter()
+        .flat_map(|setting| setting.aliases.iter().cloned())
+        .collect();
+    let names: Vec<String> = settings
+        .into_iter()
+        .map(|setting| setting.name)
+        .filter(|name| !aliases.contains(name))
+        .collect();
     named_candidates(names.into_iter().chain(aliases), SuggestionState::SettingName)
 }
 

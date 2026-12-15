@@ -7,11 +7,12 @@
 )]
 use roastedduck::{Database, Result};
 
-/// Queries whose physical plan differs from C++ DuckDB 2.0.1's, all of them so far: 2.0.1 keeps
-/// constant aggregate arguments (quantiles, separators, bounds) as projected inputs instead of
-/// bind data, so equal aggregates with constants are no longer shared, and its plans show the
-/// aggregates' estimated cardinality (M6, plan shapes). The test fails when the differing records
-/// are not exactly the known ones, so a plan that starts to match shows up here.
+/// Queries whose physical plan differs from C++ DuckDB 2.0.1's: 2.0.1 keeps constant aggregate
+/// arguments (quantiles, separators, bounds) as projected inputs instead of bind data, so equal
+/// aggregates with constants are no longer shared. (Since M6 the aggregates show their estimated
+/// cardinality as 2.0.1's do, which made the plans without constants match.) The test fails when
+/// the differing records are not exactly the known ones, so a plan that starts to match shows up
+/// here.
 const KNOWN_PLAN_DIFFERENCES: &[&str] = &[
     "int_alias",
     "double_alias",
@@ -24,14 +25,8 @@ const KNOWN_PLAN_DIFFERENCES: &[&str] = &[
     "distinct_diff",
     "grouped_alias",
     "window_alias",
-    "variance_alias",
-    "kahan_alias",
     "export_states",
-    "ordered_first_alias",
-    "ordered_list_alias",
     "ordered_string_alias",
-    "min_max_negative",
-    "ordered_filter_negative",
     "avg_decimal_alias",
     "string_alias",
     "string_separator_diff",
@@ -41,9 +36,6 @@ const KNOWN_PLAN_DIFFERENCES: &[&str] = &[
     "approx_quantile_diff",
     "reservoir_duplicate",
     "reservoir_size_diff",
-    "arg_min_alias",
-    "arg_max_alias",
-    "arg_min_null_policy_diff",
     "quantile_numeric_equivalent",
     "quantile_desc_diff",
     "quantile_list_order_diff",
