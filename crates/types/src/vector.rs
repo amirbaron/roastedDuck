@@ -1034,6 +1034,83 @@ impl Vector {
         copy
     }
 
+    /// Turns a flat vector of `count` rows into a dictionary vector of the same values
+    /// (DuckDB's `Vector::DebugTransformToDictionary`, for `debug_verify_vector`). Its
+    /// dictionary holds the rows in reverse order with a NULL before each
+    /// (`[1, 2, 3]` becomes `[NULL, 3, NULL, 2, NULL, 1]` selected by `[5, 3, 1]`), so code
+    /// that reads a vector's slots as rows, or assumes a flat vector, sees wrong values.
+    /// Other vectors are left as they are.
+    pub fn debug_transform_to_dictionary(&mut self, count: usize) {
+        if count == 0 || !matches!(self.repr, Repr::Flat(_)) {
+            return;
+        }
+        let verify_count = count * 2;
+        let inverted: Vec<u32> = (0..count)
+            .flat_map(|i| {
+                let row = (count - i - 1) as u32;
+                [row, row]
+            })
+            .collect();
+        let mut dictionary = self.slice(&SelectionVector::new(inverted)).flattened(verify_count);
+        for i in 0..count {
+            dictionary.set_null(i * 2);
+        }
+        let original: Vec<u32> = (0..count).map(|i| (verify_count - 1 - i * 2) as u32).collect();
+        *self = dictionary.slice(&SelectionVector::new(original));
+    }
+
+    /// Reverses the order in which the lists of a flat LIST vector of `count` rows keep
+    /// their elements in the child vector, recursing into STRUCT fields and list elements
+    /// (DuckDB's `Vector::DebugShuffleNestedVector`): `[[1, 2], [3, 4]]` keeps its values
+    /// with the child `[3, 4, 1, 2]`, so code that assumes contiguous list offsets fails.
+    pub fn debug_shuffle_nested(&mut self, count: usize) {
+        if !matches!(self.repr, Repr::Flat(_)) {
+            return;
+        }
+        match self.ty.physical_type() {
+            PhysicalType::Struct => {
+                if let Some(children) = self.struct_children_mut() {
+                    for child in children {
+                        child.debug_shuffle_nested(count);
+                    }
+                }
+            }
+            PhysicalType::List => {
+                let valid: Vec<bool> = (0..count).map(|row| self.validity().is_valid(row)).collect();
+                let entries = &mut self.values_mut::<ListEntry>()[..count];
+                let child_count: usize = entries
+                    .iter()
+                    .zip(&valid)
+                    .filter(|&(_, &valid)| valid)
+                    .map(|(entry, _)| entry.length as usize)
+                    .sum();
+                if child_count == 0 {
+                    return;
+                }
+                // Each list moves to the back of the lists before it.
+                let mut child_sel = vec![0u32; child_count];
+                let mut position = child_count;
+                for (entry, _) in entries.iter_mut().zip(&valid).filter(|&(_, &valid)| valid) {
+                    let length = entry.length as usize;
+                    position -= length;
+                    for k in 0..length {
+                        child_sel[position + k] = (entry.offset as usize + k) as u32;
+                    }
+                    entry.offset = position as u64;
+                }
+                let Some((child, _)) = self.list_child() else {
+                    return;
+                };
+                let mut child = child
+                    .slice(&SelectionVector::new(child_sel))
+                    .flattened(child_count);
+                child.debug_shuffle_nested(child_count);
+                self.set_list_child(child, child_count);
+            }
+            _ => {}
+        }
+    }
+
     /// A flat vector whose row `i` is slot `sel[i]` of this flat or constant vector's
     /// storage. Strings share heaps, lists share their child, nested children are gathered.
     fn gather(&self, sel: &SelectionVector) -> Self {

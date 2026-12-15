@@ -242,9 +242,9 @@ impl Engine for RustEngine {
         &self.build_directory
     }
 
-    /// `GetTestConfig()` expressed as settings. Gap: `roastedduck::Config` has no fields yet for the
-    /// non-setting options `checkpoint_on_shutdown`, `abort_on_wal_failure` and
-    /// `debug_initialize`.
+    /// `GetTestConfig()` expressed as settings (`abort_on_wal_failure` is the
+    /// `debug_abort_on_wal_failure` setting in 2.0.1). Gap: `roastedduck::Config` has no fields
+    /// yet for the non-setting options `checkpoint_on_shutdown` and `debug_initialize`.
     ///
     /// `SLT_THREADS=<n>` runs every database with `threads = n` (to check that results do
     /// not depend on the number of threads).
@@ -256,6 +256,7 @@ impl Engine for RustEngine {
         .with_option("checkpoint_threshold", Value::varchar("0b"))
         .with_option("allow_unsigned_extensions", Value::boolean(true))
         .with_option("default_block_size", Value::ubigint(DEFAULT_BLOCK_SIZE))
+        .with_option("debug_abort_on_wal_failure", Value::boolean(true))
         .with_option("debug_verify_vector", Value::varchar("NONE"));
         if let Ok(threads) = std::env::var("SLT_THREADS") {
             let threads: u64 = threads

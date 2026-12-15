@@ -114,6 +114,12 @@ struct ScanState {
     /// The WAL belongs to the previous checkpoint iteration: a checkpoint must have
     /// completed (`expected_checkpoint_id`).
     expected_checkpoint: Option<u64>,
+    /// The end of the last `WAL_FLUSH` (`last_wal_flush_end`): the replay stops there, as
+    /// the entries after it belong to a commit that never completed.
+    last_flush_end: u64,
+    /// The blocks the `ROW_GROUP_DATA` entries of the completed commits refer to
+    /// (`row_group_blocks`, cut to `last_wal_flush_row_group_blocks`).
+    row_group_blocks: Vec<roastedduck_buffer::BlockId>,
 }
 
 /// Checks the header against the database file (`ReplayVersion`); returns the WAL's
@@ -250,9 +256,15 @@ fn read_row_group_data(d: &mut dyn Deserializer) -> Result<PersistentCollectionD
 }
 
 /// The first pass (`ReplayLog` with `deserialize_only`).
-fn scan_log(reader: &mut WalReader, storage: &StorageManager, file: WalFile) -> Result<ScanState> {
+fn scan_log(
+    reader: &mut WalReader,
+    storage: &StorageManager,
+    file: WalFile,
+    abort_on_failure: bool,
+) -> Result<ScanState> {
     let mut state = ScanState::default();
-    let mut last_flush_end = 0;
+    // The blocks of the `ROW_GROUP_DATA` entries since the last `WAL_FLUSH`.
+    let mut pending_blocks = Vec::new();
     // DuckDB's loop also counts the version entry `check_header` reads.
     let mut replay_entry_count = 1;
     let outcome = (|| -> Result<()> {
@@ -267,20 +279,12 @@ fn scan_log(reader: &mut WalReader, storage: &StorageManager, file: WalFile) -> 
                         return Err(io_error("WAL cannot contain more than one checkpoint marker"));
                     }
                     state.checkpoint = Some((meta_block, state.current_position, reader.offset()));
-                    state.checkpoint_truncate_offset = last_flush_end;
+                    state.checkpoint_truncate_offset = state.last_flush_end;
                 }
-                ScannedEntry::RowGroupData(data) => {
-                    // The blocks are in use once the WAL is replayed; mark them now, so
-                    // that nothing the replay writes reuses them (`ReplayRowGroupData` in
-                    // `deserialize_only` mode).
-                    let block_manager = storage.block_manager();
-                    for block in data.block_ids() {
-                        block_manager.mark_block_as_used(block);
-                        block_manager.mark_block_as_checkpointed(block);
-                    }
-                }
+                ScannedEntry::RowGroupData(data) => pending_blocks.extend(data.block_ids()),
                 ScannedEntry::Flush => {
-                    last_flush_end = reader.offset();
+                    state.last_flush_end = reader.offset();
+                    state.row_group_blocks.append(&mut pending_blocks);
                     if reader.finished() {
                         roastedduck_common::profiling::add_to_counter(
                             roastedduck_common::profiling::MetricType::WalReplayEntryCount,
@@ -295,8 +299,9 @@ fn scan_log(reader: &mut WalReader, storage: &StorageManager, file: WalFile) -> 
     })();
     match outcome {
         Ok(()) => Ok(state),
-        // A torn tail: everything before it is replayed.
-        Err(error) if error.kind() == ErrorKind::Serialization => Ok(state),
+        // A torn tail: everything before it is replayed, unless `debug_abort_on_wal_failure`
+        // says to fail.
+        Err(error) if error.kind() == ErrorKind::Serialization && !abort_on_failure => Ok(state),
         Err(error) => Err(error),
     }
 }
@@ -338,7 +343,10 @@ fn replay_log(
             ),
         )
     };
-    let scan = scan_log(&mut reader, storage, file).map_err(prefix)?;
+    // `debug_abort_on_wal_failure` (`DBConfigOptions::abort_on_wal_failure`): a torn WAL
+    // fails the replay instead of being cut off.
+    let abort_on_failure = database.instance().global_flag("debug_abort_on_wal_failure");
+    let scan = scan_log(&mut reader, storage, file, abort_on_failure).map_err(prefix)?;
     let mut truncate_failed_checkpoint = false;
     // The checkpoint WAL a read-only database replays after this one.
     let mut checkpoint_wal = None;
@@ -450,6 +458,18 @@ fn replay_log(
         }
         reader = open_wal(storage, &path)?;
     }
+    // The blocks the replayed `ROW_GROUP_DATA` entries refer to are in use, marked before
+    // the replay so that nothing it writes reuses them; those of the commit that never
+    // completed stay free.
+    let block_manager = storage.block_manager();
+    for &block in &scan.row_group_blocks {
+        block_manager.mark_block_as_used(block);
+        block_manager.mark_block_as_checkpointed(block);
+    }
+    if scan.last_flush_end == 0 {
+        // No commit completed: the WAL is cut off entirely.
+        return Ok(Some((0, true)));
+    }
     reader.reset()?;
     let mut connection = database.connect()?;
     connection.set_replaying_wal();
@@ -471,8 +491,10 @@ fn replay_log(
                     pending.table.indexes().publish_replayed(pending.index);
                 }
                 successful_offset = reader.offset();
-                if reader.finished() {
-                    all_succeeded = true;
+                // The entries after the last `WAL_FLUSH` never committed: they are not
+                // replayed, and the WAL is cut off after the last commit.
+                if reader.finished() || successful_offset >= scan.last_flush_end {
+                    all_succeeded = reader.finished();
                     return Ok(());
                 }
                 connection.query("BEGIN TRANSACTION")?;
@@ -481,8 +503,9 @@ fn replay_log(
     })();
     if let Err(error) = outcome {
         let _ = connection.query("ROLLBACK");
-        // A serialization error is a torn tail (`abort_on_wal_failure` is off).
-        if error.kind() != ErrorKind::Serialization {
+        // A serialization error is a torn tail, which is cut off unless
+        // `abort_on_wal_failure` is on.
+        if abort_on_failure || error.kind() != ErrorKind::Serialization {
             return Err(prefix(error));
         }
     }

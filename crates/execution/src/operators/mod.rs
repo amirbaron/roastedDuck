@@ -45,6 +45,7 @@ mod union;
 mod unnest;
 mod update;
 mod vacuum;
+mod verify_vector;
 mod window;
 
 pub use alter::AlterEntryAction;
@@ -109,6 +110,7 @@ pub use union::PhysicalUnion;
 pub use unnest::{PhysicalUnnest, UnnestState};
 pub use update::{PhysicalUpdate, UpdateGlobal};
 pub use vacuum::{PhysicalVacuum, VacuumStatistics};
+pub use verify_vector::{DebugVectorVerification, PhysicalVerifyVector, VerifyVectorState};
 pub use window::{
     PhysicalWindow, WindowGlobalSinkState, WindowGlobalSourceState, WindowLocalSinkState,
     WindowLocalSourceState,

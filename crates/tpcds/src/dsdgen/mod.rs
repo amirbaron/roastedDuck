@@ -46,8 +46,7 @@ mod w_web_sales;
 mod w_web_site;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_ast::{
     ColumnDefinition, ColumnList, CompressionType, Constraint, CreateInfo, CreateInfoKind, CreateTableInfo,
@@ -56,6 +55,7 @@ use roastedduck_ast::{
 use roastedduck_catalog::{Catalog, CatalogType, EntryKind, Transaction};
 use roastedduck_common::{CaseInsensitiveMap, Error, LogicalIndex, Result};
 use roastedduck_execution::operators::{CatalogTableCreator, TableCreator};
+use roastedduck_function::FunctionClient;
 use roastedduck_storage::{DataTable, LocalAppendState, TableConstraints};
 use roastedduck_types::{DataChunk, Value};
 
@@ -191,8 +191,6 @@ pub(crate) fn create_tpcds_schema(
 #[derive(Debug)]
 struct TableWriter {
     state: Mutex<WriterState>,
-    /// Signalled when a part was appended or the generation stopped.
-    turn: Condvar,
 }
 
 #[derive(Debug)]
@@ -255,7 +253,6 @@ impl TableWriter {
                     next_part: 0,
                     pending: BTreeMap::new(),
                 }),
-                turn: Condvar::new(),
             });
         }
         Ok(writers)
@@ -270,14 +267,9 @@ impl TableWriter {
         self.lock().append(chunk)
     }
 
-    /// Waits until part `part` may be generated: at most `window` parts ahead of the
-    /// appends. `false` once the generation stopped.
-    fn wait_for_turn(&self, part: usize, window: usize, stop: &AtomicBool) -> bool {
-        let mut state = self.lock();
-        while part >= state.next_part + window && !stop.load(Ordering::Acquire) {
-            state = self.turn.wait(state).unwrap_or_else(PoisonError::into_inner);
-        }
-        !stop.load(Ordering::Acquire)
+    /// The next part to append: the parts before it are appended.
+    fn next_part(&self) -> usize {
+        self.lock().next_part
     }
 
     /// Hands over the chunks of part `part`, appended once the parts before it are.
@@ -293,19 +285,12 @@ impl TableWriter {
                 state.append(chunk)?;
             }
             state.next_part += 1;
-            self.turn.notify_all();
             let next = state.next_part;
             match state.pending.remove(&next) {
                 Some(next_chunks) => chunks = next_chunks,
                 None => return Ok(()),
             }
         }
-    }
-
-    /// Wakes the generation tasks waiting for their turn.
-    fn stop(&self) {
-        let _state = self.lock();
-        self.turn.notify_all();
     }
 
     /// `Flush`: publishes the appended rows to the transaction.
@@ -569,62 +554,52 @@ fn run_job(job: Job, scale: f64, writers: &[TableWriter]) -> Result<()> {
     Ok(())
 }
 
-/// Runs `jobs` on `threads` threads. The parts of a table are appended in order, at most
-/// `threads` of them generated ahead of the appends.
-fn run_jobs(jobs: &[Job], scale: f64, writers: &[TableWriter], threads: usize) -> Result<()> {
-    let threads = threads.clamp(1, jobs.len().max(1));
-    let next_job = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let error = Mutex::new(None);
-    let worker = || {
-        loop {
-            let i = next_job.fetch_add(1, Ordering::Relaxed);
-            if i >= jobs.len() || stop.load(Ordering::Acquire) {
-                break;
-            }
-            let job = jobs[i];
-            if !writers[job.table].wait_for_turn(job.part, threads, &stop) {
-                break;
-            }
-            if let Err(err) = run_job(job, scale, writers) {
-                stop.store(true, Ordering::Release);
-                for writer in writers {
-                    writer.stop();
-                }
-                error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_or_insert(err);
-                break;
-            }
+/// Runs `jobs` as tasks on the scheduler of `client` (DuckDB's `ParallelTPCDSAppendTask`s
+/// on a `TaskExecutor`), at most as many at once as threads can work on them, in order.
+/// The parts of a table are appended in order, at most that many of them generated ahead
+/// of the appends. No thread is started: the scheduler's workers and the calling thread
+/// run the tasks.
+fn run_jobs(jobs: &[Job], scale: f64, writers: &Arc<Vec<TableWriter>>, client: &FunctionClient) -> Result<()> {
+    let scheduler = client
+        .scheduler()
+        .filter(|scheduler| scheduler.parallelism() > 1 && jobs.len() > 1);
+    let Some(scheduler) = scheduler else {
+        for &job in jobs {
+            client.interrupt_check()?;
+            run_job(job, scale, writers)?;
         }
+        return Ok(());
     };
-    if threads == 1 {
-        worker();
-    } else {
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(worker);
-            }
-        });
-    }
-    match error.into_inner().unwrap_or_else(PoisonError::into_inner) {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    let parallelism = scheduler.parallelism().min(jobs.len());
+    let tasks = {
+        let mut tasks = scheduler.task_group();
+        for &job in jobs {
+            client.interrupt_check()?;
+            let writer = &writers[job.table];
+            tasks.work_until(&|| {
+                tasks.unfinished() < parallelism && job.part < writer.next_part() + parallelism
+            })?;
+            let writers = Arc::clone(writers);
+            tasks.schedule(Box::new(move || run_job(job, scale, &writers)));
+        }
+        tasks
+    };
+    tasks.work_on_tasks()
 }
 
 /// `DSDGenWrapper::DSDGen`: generates the data of scale factor `scale` into the tables
-/// (named with `suffix`) of `target`, on `threads` threads. DuckDB generates the tables
-/// one after the other; their rows and the order of the rows are the same.
-pub(crate) fn dsdgen(target: &DsdgenTarget, scale: f64, suffix: &[u8], threads: usize) -> Result<()> {
+/// (named with `suffix`) of `target`, on the scheduler of `client`. DuckDB generates the
+/// tables one after the other; their rows and the order of the rows are the same.
+pub(crate) fn dsdgen(target: &DsdgenTarget, scale: f64, suffix: &[u8], client: &FunctionClient) -> Result<()> {
     if scale <= 0.0 {
         // Schema only.
         return Ok(());
     }
     let ctx = Context::new(scale)?;
-    let writers = TableWriter::all(target, suffix)?;
-    let generated = run_jobs(&jobs(&ctx), scale, &writers, threads);
+    let writers = Arc::new(TableWriter::all(target, suffix)?);
+    let generated = run_jobs(&jobs(&ctx), scale, &writers, client);
+    // Every task finished, and with it its reference to the writers.
+    let writers = Arc::try_unwrap(writers).map_err(|_| Error::internal("dsdgen tasks outlived the generation"))?;
     for writer in writers {
         writer.finish();
     }

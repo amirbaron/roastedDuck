@@ -52,7 +52,26 @@ fn statement_to_sql(statement: &SqlStatement) -> Option<ByteString> {
     match &statement.kind {
         SqlStatementKind::Select(select) => Some(select.to_sql_bytes()),
         SqlStatementKind::Insert(insert) => Some(insert.to_sql_bytes()),
+        SqlStatementKind::Set(set) => Some(set_to_sql(set)),
         _ => None,
+    }
+}
+
+/// `SetVariableStatement::ToString` (`SET scope name TO value;`) and
+/// `ResetVariableStatement::ToString` (`RESET scope name;`).
+fn set_to_sql(set: &roastedduck_ast::SetStatement) -> ByteString {
+    use roastedduck_ast::SetScope;
+    let scope = match set.scope {
+        SetScope::Automatic => "",
+        SetScope::Local => "LOCAL",
+        SetScope::Session => "SESSION",
+        SetScope::Global => "GLOBAL",
+        SetScope::Variable => "VARIABLE",
+    };
+    let name = roastedduck_ast::keyword::write_optionally_quoted_bytes(&set.name);
+    match &set.value {
+        Some(value) => roastedduck_common::byte_format!("SET {scope} {name} TO {};", value.to_sql_bytes()),
+        None => roastedduck_common::byte_format!("RESET {scope} {name};"),
     }
 }
 

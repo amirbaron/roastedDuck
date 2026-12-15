@@ -461,6 +461,11 @@ impl Pool {
         if !enabled {
             return Ok(());
         }
+        // One reaper per pool, from the process-wide budget of helper threads: past it the
+        // connections still expire when they are acquired or returned.
+        let Some(permit) = roastedduck_common::threads::HELPER_THREADS.try_acquire() else {
+            return Ok(());
+        };
         let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.metrics.reaper_running = true;
         state.generation += 1;
@@ -469,7 +474,10 @@ impl Pool {
         let shared = self.shared.clone();
         match std::thread::Builder::new()
             .name("postgres-pool-reaper".into())
-            .spawn(move || reap(&shared, generation))
+            .spawn(move || {
+                let _permit = permit;
+                reap(&shared, generation);
+            })
         {
             Ok(thread) => {
                 *handle = Some(thread);

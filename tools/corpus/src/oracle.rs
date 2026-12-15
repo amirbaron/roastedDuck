@@ -117,7 +117,7 @@ pub fn serialize_sql(
     let next = Mutex::new(0usize);
     let results = Mutex::new((Vec::new(), Vec::new()));
     thread::scope(|scope| {
-        for _ in 0..jobs.max(1) {
+        for _ in 0..jobs.clamp(1, roastedduck_common::threads::max_threads()) {
             scope.spawn(|| {
                 loop {
                     let index = {

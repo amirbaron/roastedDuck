@@ -904,7 +904,18 @@ impl DatabaseManager {
         buffer_manager: &roastedduck_buffer::BufferManager,
         instance_validity: &Arc<ValidChecker>,
     ) -> Result<Option<Arc<AttachedDatabase>>> {
+        // `storage.waiting_to_attach_latency`: the time a file attach waits until no other
+        // attach or detach is under way (DuckDB's ATTACH-delay step around
+        // `InsertDatabasePath`).
+        let mut waiting = (!path.is_empty() && path != b":memory:").then(|| {
+            roastedduck_common::profiling::start_timer(
+                roastedduck_common::profiling::MetricType::WaitingToAttachLatency,
+            )
+        });
         let _guard = self.attach_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(timer) = &mut waiting {
+            timer.end();
+        }
         let path = if path == b":memory:" {
             ByteString::new()
         } else {

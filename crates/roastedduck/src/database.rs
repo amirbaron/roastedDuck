@@ -544,6 +544,48 @@ struct GlobalSettings {
     values: Vec<(&'static str, Option<Value>)>,
 }
 
+/// A connection's [`Connection::settings_snapshot`], with the inputs it was built from.
+#[derive(Debug)]
+struct CachedSnapshot {
+    /// The connection's settings as they were: a change since gave them a new allocation.
+    settings: Arc<Settings>,
+    global_version: u64,
+    synced_version: u64,
+    local_overrides: std::collections::HashSet<&'static str>,
+    search_path: Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+    search_path_set: Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+    extension_session: Vec<(String, Value)>,
+    snapshot: Arc<crate::settings::SettingsSnapshot>,
+}
+
+impl CachedSnapshot {
+    /// Whether `connection` would build the same snapshot now.
+    fn is_current(&self, connection: &Connection, global_version: u64) -> bool {
+        connection.settings.is(&self.settings)
+            && self.global_version == global_version
+            && self.synced_version == connection.synced_globals.version
+            && self.local_overrides == connection.local_overrides
+            && self.search_path == connection.search_path
+            && self.search_path_set == connection.search_path_set
+            && self.extension_session.len() == connection.extension_session.len()
+            && self
+                .extension_session
+                .iter()
+                .zip(connection.extension_session.iter())
+                .all(|((name, value), (current_name, current_value))| {
+                    name == current_name && value == current_value
+                })
+    }
+}
+
+/// The session values of extension options, in order.
+fn extension_session_values(session: &CaseInsensitiveMap<Value>) -> Vec<(String, Value)> {
+    session
+        .iter()
+        .map(|(name, value)| (name.to_owned(), value.clone()))
+        .collect()
+}
+
 /// The default of `checkpoint_threshold` (16 MiB).
 const DEFAULT_CHECKPOINT_WAL_SIZE: u64 = 16 * 1024 * 1024;
 
@@ -1088,6 +1130,33 @@ impl DatabaseInstance {
             .iter()
             .find(|option| option.name.as_bytes().eq_ignore_ascii_case(name))
             .cloned()
+    }
+
+    /// `access_mode`, fixed when the database opened.
+    pub(crate) fn access_mode(&self) -> crate::config::AccessMode {
+        self.config.access_mode
+    }
+
+    /// The current value of global boolean option `name` (`DBConfig::options`): as last
+    /// set globally, else as configured at start-up, else `false`.
+    pub(crate) fn global_flag(&self, name: &str) -> bool {
+        let flag = |value: &Value| {
+            value
+                .default_cast_as(&LogicalType::BOOLEAN)
+                .ok()
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+        };
+        let globals = self.global_settings.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, value)) = globals.values.iter().find(|(option, _)| *option == name) {
+            return value.as_ref().is_some_and(flag);
+        }
+        drop(globals);
+        self.config
+            .options
+            .iter()
+            .find(|(option, _)| option.eq_ignore_ascii_case(name))
+            .is_some_and(|(_, value)| flag(value))
     }
 
     /// Every extension option with its global value.
@@ -2551,6 +2620,8 @@ impl Database {
         function_client.set_connection_counter(Arc::clone(&self.instance.connections));
         function_client.set_object_cache(Arc::clone(&self.instance.object_cache));
         function_client.set_external_file_cache(Arc::clone(&self.instance.external_file_cache));
+        function_client
+            .set_scheduler(Arc::clone(&self.instance.env) as Arc<dyn roastedduck_function::FunctionScheduler>);
         // `ClientContext::ClientContext`: a connection-scoped logger.
         let logger = Arc::new(crate::logging::ConnectionLogger::new(
             Arc::clone(&self.instance.log_manager),
@@ -2588,7 +2659,8 @@ impl Database {
             logger,
             database: self.clone(),
             transactions,
-            settings,
+            settings: crate::settings::SharedSettings::new(settings),
+            snapshot_cache: Mutex::default(),
             search_path: Vec::new(),
             search_path_set: Vec::new(),
             transaction_attaches: Vec::new(),
@@ -2805,7 +2877,9 @@ pub struct Connection {
     /// `temp` catalog).
     temp_catalog: Arc<Catalog>,
     transactions: TransactionContext,
-    settings: Settings,
+    settings: crate::settings::SharedSettings,
+    /// The latest [`Connection::settings_snapshot`], reused while its inputs are unchanged.
+    snapshot_cache: Mutex<Option<CachedSnapshot>>,
     /// The `(catalog, schema)` entries set by `USE` / `SET search_path` (DuckDB's
     /// `ClientData::catalog_search_path`).
     search_path: Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
@@ -2900,7 +2974,7 @@ impl Connection {
     pub fn cast_value(&self, value: &Value, target: &roastedduck_types::LogicalType) -> Result<Value> {
         use roastedduck_function::cast::ValueCast;
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let mut params = roastedduck_function::cast::CastParameters::new();
         value.cast_with(&self.casts(), target, &mut params)
     }
@@ -2915,7 +2989,7 @@ impl Connection {
         count: usize,
     ) -> Result<roastedduck_types::Vector> {
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let mut params = roastedduck_function::cast::CastParameters::new();
         // A nested value is cast level by level (a client renders results of any type): on
         // the stack its type takes, as in a plan.
@@ -3016,7 +3090,7 @@ impl Connection {
 
     pub fn session_snapshot(&self) -> ClientSessionSnapshot {
         ClientSessionSnapshot {
-            settings: self.settings.clone(),
+            settings: (*self.settings).clone(),
             local_overrides: self.local_overrides.clone(),
             search_path: self.search_path_set.clone(),
             extension_session: self.extension_session.clone(),
@@ -3032,7 +3106,7 @@ impl Connection {
     pub fn restore_session(&mut self, snapshot: ClientSessionSnapshot) -> Result<()> {
         self.cleanup_active_query();
         let inherited = self.settings.clone();
-        self.settings = snapshot.settings;
+        self.settings = crate::settings::SharedSettings::new(snapshot.settings);
         self.local_overrides = snapshot.local_overrides;
         self.extension_session = snapshot.extension_session;
         self.settings.extension_collations = self.database.instance.extension_collations();
@@ -3077,7 +3151,7 @@ impl Connection {
             })
             .transpose()?;
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         Ok(())
     }
 
@@ -3110,7 +3184,7 @@ impl Connection {
     pub fn client_properties(&self) -> roastedduck_arrow::ClientProperties {
         let settings = self.settings_snapshot();
         let setting =
-            |name: &str| roastedduck_function::SettingsSource::current_setting(&settings, name).ok();
+            |name: &str| roastedduck_function::SettingsSource::current_setting(&*settings, name).ok();
         let enabled = |name: &str| setting(name).and_then(|value| value.as_bool()).unwrap_or(false);
         let mut properties = roastedduck_arrow::ClientProperties::default();
         if let Some(time_zone) = setting("TimeZone").and_then(|value| value.to_varchar().ok()) {
@@ -3203,9 +3277,10 @@ impl Connection {
         self.preprocess_statements(sql, statements)
     }
 
-    /// [`Self::parse_statements_bytes`] for statements about to run (`Query`, `Prepare`):
-    /// a parse error goes through `ErrorResult`, which applies the invalidation policy.
-    pub(crate) fn parse_statements_to_run(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
+    /// [`Self::parse_statements_bytes`] for statements about to run (`Query`, `Prepare`,
+    /// the shell's `IterateStatements`, the C API's `ExtractStatements`): a parse error goes
+    /// through `ErrorResult`, which applies the invalidation policy.
+    pub fn parse_statements_to_run(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
         let statements = self
             .extract_statements_bytes(sql)
             .inspect_err(|error| self.apply_invalidation_policy(error))?;
@@ -3335,9 +3410,9 @@ impl Connection {
         self.sync_global_settings();
         self.function_client.set_query(query);
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         // `BeginQueryInternal`: `max_execution_time` milliseconds from now, if set.
-        let max_execution_time = self.settings.integer("max_execution_time");
+        let max_execution_time = self.settings.max_execution_time();
         self.query_deadline = u64::try_from(max_execution_time)
             .ok()
             .filter(|milliseconds| *milliseconds > 0)
@@ -3476,7 +3551,7 @@ impl Connection {
         // Between statements, the connection's functions (and C API clients reading its
         // options) see the settings the statement left.
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         // `EndQueryInternal`: the profile is written before the logger is refreshed.
         drop(metrics_guard);
         let profiled = self.profiler.end_query(
@@ -3508,6 +3583,18 @@ impl Connection {
             && result.is_ok()
         {
             result = Err(error);
+        }
+        // `ApplyInvalidationPolicy`: a fatal error invalidates the database
+        // (`Exception::InvalidatesDatabase`), which must be restarted before it is used
+        // again; a database already invalidated keeps its first reason.
+        if let Err(error) = &result
+            && error.kind() == ErrorKind::Fatal
+            && self.database.instance().validity.invalidated().is_none()
+        {
+            self.database
+                .instance()
+                .validity
+                .invalidate(error.raw_message_bytes());
         }
         result.map_err(|error| self.process_error(error, query))
     }
@@ -3678,16 +3765,18 @@ impl Connection {
     /// (DuckDB reads them from the shared `DBConfig`); options this connection set itself
     /// keep their value.
     fn sync_global_settings(&mut self) {
-        let current = self
-            .database
-            .instance()
-            .global_settings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if current.version == self.synced_globals.version {
-            return;
-        }
+        let current = {
+            let globals = self
+                .database
+                .instance()
+                .global_settings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if globals.version == self.synced_globals.version {
+                return;
+            }
+            globals.clone()
+        };
         for (name, value) in &current.values {
             let unchanged = self
                 .synced_globals
@@ -3787,11 +3876,12 @@ impl Connection {
         crate::postgres::pool::validate_setting(&self.function_client, name, &option.default_value, scope)?;
         self.apply_postgres_pool_limit(name, &option.default_value);
         self.apply_postgres_cache_setting(name);
+        // `PhysicalReset::ResetExtensionVariable`: one level is reset, the global value or
+        // the session's (`ClearSetting`), after which the global value applies again.
         if scope == SetScope::Global || (scope == SetScope::Automatic && option.global_by_default) {
             instance.set_extension_global(&option, None);
         } else {
-            self.extension_session
-                .insert(&option.name, option.default_value.clone());
+            self.extension_session.remove(&option.name);
         }
         Ok(())
     }
@@ -3841,6 +3931,19 @@ impl Connection {
 
     /// Records a `SET` / `RESET` (`value` `None`) of option `name` with `scope`: a global
     /// one is shared with the other connections, a local one overrides the global value.
+    /// `ExtensionRepositoryDirectorySetting::OnSet` while the database runs: the directory
+    /// decides which signing keys are trusted, so it is fixed at start-up unless unsigned
+    /// extensions are allowed anyway.
+    fn check_extension_repository_directory(&self, option: &str) -> Result<()> {
+        if option == "extension_repository_directory" && !self.settings.flag("allow_unsigned_extensions") {
+            return Err(Error::invalid_input(
+                "extension_repository_directory can only be set at startup while signature checking is enabled \
+                 (allow_unsigned_extensions=false)",
+            ));
+        }
+        Ok(())
+    }
+
     fn record_setting(&mut self, name: impl AsRef<[u8]>, value: Option<&Value>, scope: SetScope) {
         let name = name.as_ref();
         let Some(option) = crate::settings::canonical_option(name) else {
@@ -3875,7 +3978,7 @@ impl Connection {
             }
             return;
         }
-        self.local_overrides.remove(option);
+        // A session value of the option stays (see `keeps_session_value`).
         let mut globals = self
             .database
             .instance()
@@ -3887,6 +3990,19 @@ impl Connection {
         globals.version += 1;
         // This connection already applied the change.
         self.synced_globals = globals.clone();
+    }
+
+    /// Whether a `SET` or `RESET` of option `name` in `scope` changes the global value
+    /// while this connection keeps its own session value of the option: DuckDB reads the
+    /// session's value first (`Settings::Get`), so a global change does not replace it.
+    fn keeps_session_value(&self, name: &str, scope: SetScope) -> bool {
+        let global = match scope {
+            SetScope::Global => true,
+            SetScope::Session | SetScope::Local => false,
+            _ => crate::settings::is_global_option(name),
+        };
+        global
+            && crate::settings::canonical_option(name).is_some_and(|option| self.local_overrides.contains(option))
     }
 
     /// `ClientContext::BeginQueryInternal`'s logging: flush, a logger for this query's
@@ -4222,7 +4338,7 @@ impl Connection {
     /// Load a native extension without closing an active client result.
     pub fn load_extension(&mut self, name: impl AsRef<[u8]>) -> Result<()> {
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let info = roastedduck_ast::LoadInfo {
             filename: name.as_ref().into(),
             load_type: roastedduck_ast::LoadType::Load,
@@ -4457,7 +4573,7 @@ impl Connection {
         // PRAGMA expansion binds before ordinary statement startup, so it must
         // publish the current settings before catalog lookup can autoload.
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let planner = Planner::new(self.client_context(transaction));
         planner.bind_pragma(&mut pragma)
@@ -4661,11 +4777,44 @@ impl Connection {
         Ok(())
     }
 
-    /// The configuration functions see while the next statement runs.
-    fn settings_snapshot(&self) -> crate::settings::SettingsSnapshot {
+    /// The configuration functions see while the next statement runs. It is built again
+    /// only when one of its inputs changed: the connection's settings (which it shares
+    /// until they change), its session options, search path and extension session values,
+    /// or a global option the connection has not applied yet. What the database configures
+    /// for every connection is read when asked ([`crate::settings::SettingsSnapshot`]).
+    fn settings_snapshot(&self) -> Arc<crate::settings::SettingsSnapshot> {
+        let global_version = self
+            .database
+            .instance
+            .global_settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .version;
+        let mut cache = self.snapshot_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.as_ref()
+            && cached.is_current(self, global_version)
+        {
+            return Arc::clone(&cached.snapshot);
+        }
+        let snapshot = Arc::new(self.build_settings_snapshot());
+        *cache = Some(CachedSnapshot {
+            settings: self.settings.share(),
+            global_version,
+            synced_version: self.synced_globals.version,
+            local_overrides: self.local_overrides.clone(),
+            search_path: self.search_path.clone(),
+            search_path_set: self.search_path_set.clone(),
+            extension_session: extension_session_values(&self.extension_session),
+            snapshot: Arc::clone(&snapshot),
+        });
+        snapshot
+    }
+
+    /// [`Connection::settings_snapshot`], built.
+    fn build_settings_snapshot(&self) -> crate::settings::SettingsSnapshot {
         // Read-only client APIs also observe global changes without first running
         // a statement that synchronizes the connection's planner settings.
-        let mut settings = self.settings.clone();
+        let mut settings = self.settings.share();
         let globals = self
             .database
             .instance
@@ -4673,6 +4822,7 @@ impl Connection {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if globals.version != self.synced_globals.version {
+            let settings = Arc::make_mut(&mut settings);
             for (name, value) in &globals.values {
                 if !self.local_overrides.contains(name) {
                     match value {
@@ -4719,40 +4869,13 @@ impl Connection {
             || roastedduck_catalog::DEFAULT_SCHEMA.into(),
             |(_, schema)| schema.clone(),
         );
-        let buffer_manager = &self.database.instance().env.buffer_manager;
         crate::settings::SettingsSnapshot {
-            extension_registry: Arc::downgrade(&self.database.instance),
-            access_mode: self.database.instance().config.access_mode,
-            logging: self.database.instance().log_manager.config(),
+            instance: Arc::downgrade(&self.database.instance),
             settings,
             search_path,
             schema,
-            memory_limit: buffer_manager.max_memory(),
-            temp_directory: buffer_manager.temporary_directory(),
-            max_swap: buffer_manager.max_swap(),
-            block_allocator_memory: buffer_manager.pool().allocator().physical_memory_size() as u64,
-            threads: self.database.instance().env.threads() as u64,
-            // `DBConfig::GetSystemMaxAsyncThreads`: four per core, at most 256.
-            async_threads: std::thread::available_parallelism()
-                .map_or(1, std::num::NonZeroUsize::get)
-                .saturating_mul(4)
-                .min(256) as u64,
             session_options: self.local_overrides.iter().copied().collect(),
-            extensions: self
-                .database
-                .instance()
-                .extension_option_values()
-                .into_iter()
-                .map(
-                    |(option, global)| match self.extension_session.get(&option.name) {
-                        Some(value) => {
-                            let value = value.clone();
-                            (option, value, true)
-                        }
-                        None => (option, global, false),
-                    },
-                )
-                .collect(),
+            extension_session: extension_session_values(&self.extension_session),
         }
     }
 
@@ -5070,7 +5193,7 @@ impl Connection {
                         // `immediate_transaction_mode` starts the transaction in every valid
                         // database right away.
                         if roastedduck_function::SettingsSource::current_setting(
-                            &self.settings_snapshot(),
+                            &*self.settings_snapshot(),
                             "immediate_transaction_mode",
                         )
                         .ok()
@@ -5323,6 +5446,7 @@ impl Connection {
             LogicalKind::Set { name, value, scope } => {
                 let native_name = name;
                 let name = self.settings.resolve_option(native_name)?;
+                self.check_extension_repository_directory(name)?;
                 // `PhysicalSet::SetVariable`: the value is cast to the option's type before
                 // any callback sees it.
                 let value = &crate::settings::cast_input(name, value)?;
@@ -5365,7 +5489,17 @@ impl Connection {
                 if name.eq_ignore_ascii_case("default_collation") {
                     self.settings.extension_collations = self.database.instance().extension_collations();
                 }
-                self.settings.set(name, value)?;
+                if self.keeps_session_value(name, *scope) {
+                    // A global value does not replace the session's own (`Settings::Get`
+                    // reads the session first): it is checked, and published below.
+                    let mut checked = (*self.settings).clone();
+                    checked.set(name, value)?;
+                    self.settings
+                        .pending_warnings
+                        .append(&mut checked.pending_warnings);
+                } else {
+                    self.settings.set(name, value)?;
+                }
                 let (option, set_value, set_scope) = (name, value.clone(), *scope);
                 self.record_setting(option, Some(&set_value), set_scope);
                 if let Some(warning) = crate::settings::deprecation_warning(name) {
@@ -5404,6 +5538,7 @@ impl Connection {
             LogicalKind::Reset { name, scope } => {
                 let native_name = name;
                 let name = self.settings.resolve_option(native_name)?;
+                self.check_extension_repository_directory(name)?;
                 if name.eq_ignore_ascii_case("current_transaction_invalidation_policy") {
                     let policy = self
                         .resolve_invalidation_policy(roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy);
@@ -5418,7 +5553,12 @@ impl Connection {
                 if name.eq_ignore_ascii_case("disabled_filesystems") {
                     self.database.instance().set_disabled_file_systems(&[])?;
                 }
-                self.settings.reset(name)?;
+                if self.keeps_session_value(name, *scope) {
+                    // `PhysicalReset`: a global reset leaves the session's own value.
+                    (*self.settings).clone().reset(name)?;
+                } else {
+                    self.settings.reset(name)?;
+                }
                 if name.eq_ignore_ascii_case("log_query_path") {
                     self.set_log_query_path(None)?;
                 }
@@ -5728,6 +5868,7 @@ impl Connection {
             preserve_insertion_order,
             index_scan: self.settings.index_scan_thresholds(),
             client: plan_client,
+            debug_verify_vector: self.settings.debug_verify_vector(),
         };
         self.profiler
             .start_phase(&self.settings.profiler, MetricType::PhysicalPlannerCreatePlan);
@@ -5738,7 +5879,14 @@ impl Connection {
             root: physical,
             estimates,
         } = physical?;
-        let explain_analyze = physical.name() == "EXPLAIN_ANALYZE";
+        // Under `debug_verify_vector`'s operator modes the plan's root verifies the output
+        // of the statement's own root.
+        let statement_root = if physical.name() == "VERIFY_VECTOR" {
+            &physical.children()[0]
+        } else {
+            &physical
+        };
+        let explain_analyze = statement_root.name() == "EXPLAIN_ANALYZE";
         let env = Arc::clone(&self.database.instance().env);
         let streaming = mode.streams();
         let root: PhysicalRef = if streaming {
@@ -5779,6 +5927,7 @@ impl Connection {
             verify_parallelism: self.settings.verify_parallelism,
             stack,
             deadline: self.query_deadline,
+            debug_verify_vector: self.settings.debug_verify_vector(),
         };
         let execution = match QueryExecution::new(root, env, &options) {
             Ok(execution) => execution,

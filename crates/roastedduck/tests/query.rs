@@ -87,7 +87,7 @@ fn prepared_statements() {
     con.query("PREPARE q AS SELECT $2::INT").unwrap();
     assert_eq!(
         error(&mut con, "EXECUTE q(0)"),
-        "Invalid Input Error: Values were not provided for the following prepared statement parameters: 2"
+        "Invalid Input Error: Values were not provided for the following parameters: 2"
     );
     con.query("DEALLOCATE p").unwrap();
     assert_eq!(
@@ -149,6 +149,49 @@ fn transactions_and_settings() {
         "Parser Error: Max expression depth limit of 7 exceeded. Use \"SET max_expression_depth TO x\" to increase \
          the maximum expression depth."
     );
+}
+
+/// The invalidation policy applies outside `Query` too, as in DuckDB 2.0.1: a parse error of
+/// statements about to run (the shell's `IterateStatements`, the C API's
+/// `ExtractStatements`), a `Prepare` of several statements, and a prepared statement run
+/// without a value for each parameter.
+#[test]
+fn failures_before_a_statement_runs_invalidate_the_transaction() {
+    let aborted = "TransactionContext Error: Current transaction is aborted (please ROLLBACK)";
+    let values: roastedduck_common::CaseInsensitiveMap<Value> = roastedduck_common::CaseInsensitiveMap::new();
+    for policy in ["standard_policy", "syntactic_errors_do_not_invalidate"] {
+        let mut con = connect();
+        con.query("CREATE TABLE t(i INTEGER)").unwrap();
+        con.query(format!("SET default_transaction_invalidation_policy = '{policy}'"))
+            .unwrap();
+        // A parse error is syntactic: only the standard policy invalidates.
+        con.query("BEGIN").unwrap();
+        assert!(con.parse_statements_to_run(b"inser into t values (1)").is_err());
+        if policy == "standard_policy" {
+            assert_eq!(error(&mut con, "SELECT 1"), aborted);
+        } else {
+            assert_eq!(rows(&mut con, "SELECT 1"), vec![vec!["1"]]);
+        }
+        con.query("ROLLBACK").unwrap();
+        // The other two are input errors: every policy invalidates.
+        con.query("BEGIN").unwrap();
+        assert_eq!(
+            con.prepare("SELECT 1; SELECT 2").unwrap_err().to_string(),
+            "Invalid Input Error: Cannot prepare multiple statements at once!"
+        );
+        assert_eq!(error(&mut con, "SELECT 1"), aborted, "{policy}");
+        con.query("ROLLBACK").unwrap();
+        let prepared = con.prepare("SELECT $c + $a + $b").unwrap();
+        con.query("BEGIN").unwrap();
+        assert_eq!(
+            con.execute_prepared(&prepared, &values, false)
+                .unwrap_err()
+                .to_string(),
+            "Invalid Input Error: Values were not provided for the following parameters: c, a, b"
+        );
+        assert_eq!(error(&mut con, "SELECT 1"), aborted, "{policy}");
+        con.query("ROLLBACK").unwrap();
+    }
 }
 
 #[test]

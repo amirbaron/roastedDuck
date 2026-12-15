@@ -127,10 +127,12 @@ impl Shared {
 /// ([`roastedduck_common::stack::WORKER_STACK`]), and starting about ten thousand of them
 /// made the macOS kernel panic (a pthread spinlock timeout after `SET threads = 100000`,
 /// 2026-12-15). More workers than this cannot run at once anyway; `threads` still reports
-/// the requested value, so the difference is not visible to SQL.
+/// the requested value, so the difference is not visible to SQL. The workers of all the
+/// process's schedulers also come from one budget
+/// ([`roastedduck_common::threads::SCHEDULER_WORKERS`]), so a process that opens many
+/// databases does not multiply them.
 fn max_workers() -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    cores.saturating_mul(8).clamp(256, 1024)
+    roastedduck_common::threads::max_threads()
 }
 
 /// A background worker and the flag that keeps it running.
@@ -173,6 +175,18 @@ impl TaskScheduler {
         self.requested_threads.load(Ordering::Relaxed)
     }
 
+    /// The background workers running.
+    #[cfg(test)]
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// How many threads can work on one query at once: the `threads` setting, at most the
+    /// workers the scheduler starts ([`max_workers`]) and the thread running the query.
+    pub fn parallelism(&self) -> usize {
+        self.number_of_threads().min(max_workers() + 1)
+    }
+
     /// `SET threads`: changes the number of threads; workers are relaunched by the next
     /// query (`TaskScheduler::SetThreads` with one external thread).
     pub fn set_threads(&self, threads: usize) {
@@ -199,6 +213,10 @@ impl TaskScheduler {
             }
         }
         while workers.len() < wanted {
+            // Without a thread of the process-wide budget the query threads run the tasks.
+            let Some(permit) = roastedduck_common::threads::SCHEDULER_WORKERS.try_acquire() else {
+                break;
+            };
             let marker = Arc::new(AtomicBool::new(true));
             let shared = Arc::clone(&self.shared);
             let thread_marker = Arc::clone(&marker);
@@ -208,7 +226,11 @@ impl TaskScheduler {
             let spawned = std::thread::Builder::new()
                 .name("roastedduck-worker".to_owned())
                 .stack_size(roastedduck_common::stack::WORKER_STACK)
-                .spawn(move || execute_forever(&shared, &thread_marker));
+                .spawn(move || {
+                    // Given back when the worker ends.
+                    let _permit = permit;
+                    execute_forever(&shared, &thread_marker);
+                });
             match spawned {
                 Ok(handle) => workers.push(WorkerThread { marker, handle }),
                 // Without more threads the query threads still run every task.
@@ -411,6 +433,28 @@ impl ProducerToken {
     pub fn notify(&self) {
         drop(self.shared.lock());
         self.shared.done.notify_all();
+    }
+
+    /// A handle that does what [`ProducerToken::notify`] does, for the producer's tasks.
+    pub fn notifier(&self) -> ProducerNotifier {
+        ProducerNotifier(Arc::clone(&self.shared))
+    }
+}
+
+/// Wakes the threads waiting in [`ProducerToken::wait`] (see [`ProducerToken::notifier`]).
+#[derive(Clone)]
+pub(crate) struct ProducerNotifier(Arc<Shared>);
+
+impl fmt::Debug for ProducerNotifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProducerNotifier")
+    }
+}
+
+impl ProducerNotifier {
+    pub fn notify(&self) {
+        drop(self.0.lock());
+        self.0.done.notify_all();
     }
 }
 

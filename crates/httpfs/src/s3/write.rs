@@ -385,34 +385,44 @@ impl S3WriteFile {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .active += 1;
+        let upload = move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                context.put(&query, buffer.bytes())
+            }))
+            .unwrap_or_else(|_| Err(Error::internal("S3 upload worker panicked")));
+            drop(buffer); // Release the accounted allocation before waking a writer.
+            let mut status = uploads.status.lock().unwrap_or_else(PoisonError::into_inner);
+            match result {
+                Ok(etag) => {
+                    status.etags.insert(part, etag);
+                }
+                Err(error) => {
+                    if status.error.is_none() {
+                        status.error = Some(error);
+                    }
+                }
+            }
+            status.active -= 1;
+            status.generation = status.generation.wrapping_add(1);
+            uploads.changed.notify_all();
+        };
+        // `s3_uploader_thread_limit` bounds the uploads of one file; the process-wide budget
+        // bounds them all. Without a thread of it the part is uploaded here.
+        let Some(permit) = roastedduck_common::threads::HELPER_THREADS.try_acquire() else {
+            upload();
+            return Ok(());
+        };
         let spawned = std::thread::Builder::new()
             .name("roastedduck-s3-upload".into())
             .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    context.put(&query, buffer.bytes())
-                }))
-                .unwrap_or_else(|_| Err(Error::internal("S3 upload worker panicked")));
-                drop(buffer); // Release the accounted allocation before waking a writer.
-                let mut status = uploads.status.lock().unwrap_or_else(PoisonError::into_inner);
-                match result {
-                    Ok(etag) => {
-                        status.etags.insert(part, etag);
-                    }
-                    Err(error) => {
-                        if status.error.is_none() {
-                            status.error = Some(error);
-                        }
-                    }
-                }
-                status.active -= 1;
-                status.generation = status.generation.wrapping_add(1);
-                uploads.changed.notify_all();
+                let _permit = permit;
+                upload();
             });
         if let Ok(worker) = spawned {
-            self.workers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(worker);
+            let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+            // Finished uploads reported their result; their handles are let go.
+            workers.retain(|worker| !worker.is_finished());
+            workers.push(worker);
         } else if let Err(error) = spawned {
             let mut status = self.uploads.status.lock().unwrap_or_else(PoisonError::into_inner);
             status.active -= 1;

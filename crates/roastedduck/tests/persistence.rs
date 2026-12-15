@@ -971,3 +971,36 @@ fn entries_whose_dependencies_were_dropped_concurrently_do_not_commit() {
         [["1000", "own_i"]]
     );
 }
+
+/// `debug_checkpoint_abort = 'before_wal_flush'` crashes a commit after its WAL entries and
+/// before the `WAL_FLUSH` that commits them; the replay stops at the last `WAL_FLUSH`, so
+/// the rows of the crashed commit (here row groups written optimistically) do not survive
+/// (`wal_torn_uncommitted_row_group.test`).
+#[test]
+fn a_commit_without_its_wal_flush_is_not_replayed() {
+    let path = temp_path("wal-torn-commit");
+    {
+        let (_database, mut con) = open_without_checkpoint(&path);
+        con.query("SET wal_autocheckpoint = '1TB'").unwrap();
+        con.query("CREATE TABLE t (id INT)").unwrap();
+        con.query("INSERT INTO t VALUES (1)").unwrap();
+        con.query("CHECKPOINT").unwrap();
+        con.query("INSERT INTO t SELECT * FROM range(2, 130002)").unwrap();
+        con.query("SET debug_checkpoint_abort = 'before_wal_flush'").unwrap();
+        let error = con
+            .query("INSERT INTO t SELECT * FROM range(200000, 330000)")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "FATAL Error: Simulated crash before WAL_FLUSH write");
+        // The database must be restarted.
+        assert!(
+            con.query("SELECT 1")
+                .unwrap_err()
+                .to_string()
+                .contains("database has been invalidated because of a previous fatal error")
+        );
+    }
+    let (_database, mut con) = open_without_checkpoint(&path);
+    assert_eq!(rows(&mut con, "SELECT count(*) FROM t"), [["130001"]]);
+    con.query("INSERT INTO t VALUES (2)").unwrap();
+    assert_eq!(rows(&mut con, "SELECT count(*) FROM t"), [["130002"]]);
+}

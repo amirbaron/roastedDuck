@@ -64,6 +64,109 @@ fn pending_queries_are_verified_too() -> Result<()> {
     Ok(())
 }
 
+/// `debug_verify_vector` re-encodes vectors as DuckDB 2.0.1 does (`ExpressionExecutor::Verify`
+/// and `PhysicalVerifyVector`): the rows stay the same in every mode.
+#[test]
+fn vector_verification_changes_the_vectors_not_the_rows() -> Result<()> {
+    let database = Database::open_in_memory()?;
+    let mut connection = database.connect()?;
+    let query = "SELECT i, i % 3 AS m, i // 7 AS run, [i, i + 1, NULL] AS l, {'a': i, 'b': [i]} AS s, \
+                 CASE WHEN i % 2 = 0 THEN NULL ELSE i::VARCHAR END AS v FROM range(3000) t(i) ORDER BY i";
+    let rows = |result: &roastedduck::MaterializedResult| -> Vec<Vec<Value>> {
+        (0..result.row_count())
+            .map(|row| (0..6).map(|column| result.value(column, row)).collect())
+            .collect()
+    };
+    let expected = rows(&connection.query(query)?);
+    for mode in [
+        "dictionary_expression",
+        "dictionary_operator",
+        "constant_operator",
+        "sequence_operator",
+        "nested_shuffle",
+    ] {
+        connection.query(format!("SET debug_verify_vector = '{mode}'"))?;
+        assert_eq!(rows(&connection.query(query)?), expected, "{mode}");
+    }
+    // Every flat expression result is a dictionary vector.
+    connection.query("SET debug_verify_vector = 'dictionary_expression'")?;
+    assert_eq!(
+        connection
+            .query("SELECT vector_type(i + 1) FROM range(3) t(i)")?
+            .value(0, 0),
+        Value::varchar("DICTIONARY_VECTOR")
+    );
+    connection.query("RESET debug_verify_vector")?;
+    assert_eq!(
+        connection
+            .query("SELECT vector_type(i + 1) FROM range(3) t(i)")?
+            .value(0, 0),
+        Value::varchar("FLAT_VECTOR")
+    );
+    Ok(())
+}
+
+/// The verifications roastedDuck does not perform are refused, by `SET` in any scope and
+/// at start-up, instead of running unverified.
+#[test]
+fn unported_verifications_are_refused_on_every_path() -> Result<()> {
+    for (name, value) in [
+        ("debug_verify_blocks", "true"),
+        ("debug_verify_vector", "variant_vector"),
+        ("debug_verify_vector", "shredded_vector"),
+    ] {
+        let database = Database::open_in_memory()?;
+        let mut connection = database.connect()?;
+        for scope in ["", "GLOBAL ", "SESSION "] {
+            let error = connection
+                .query(format!("SET {scope}{name} = '{value}'"))
+                .expect_err("an unported verification must be refused");
+            assert_eq!(error.kind(), ErrorKind::NotImplemented, "SET {scope}{name}");
+            if name == "debug_verify_vector" {
+                // The refused mode is named, as the option's other modes are performed.
+                assert!(error.raw_message().contains(&format!("{name} = '{value}'")));
+            }
+        }
+        let config = roastedduck::Config::default().with_option(name, Value::varchar(value));
+        let error = Database::open(":memory:", &config).expect_err("refused at start-up");
+        assert_eq!(error.kind(), ErrorKind::NotImplemented, "open with {name}");
+    }
+    // Their default values are accepted.
+    let database = Database::open_in_memory()?;
+    let mut connection = database.connect()?;
+    connection.query("SET debug_verify_blocks = false")?;
+    connection.query("SET debug_verify_vector = 'none'")?;
+    Ok(())
+}
+
+/// `reparse_statement` renders `SET` and `RESET` too (`SetVariableStatement::ToString`), so
+/// the session can change settings, and leave the mode, while it verifies.
+#[test]
+fn set_and_reset_are_reparsed() -> Result<()> {
+    let database = Database::open_in_memory()?;
+    let mut connection = database.connect()?;
+    connection.query("SET debug_verify_statement = 'reparse_statement'")?;
+    connection.query("SET threads = 2")?;
+    connection.query("SET SESSION default_order = 'DESC'")?;
+    connection.query("RESET SESSION default_order")?;
+    connection.query("SET VARIABLE answer = 42")?;
+    assert_eq!(
+        connection.query("SELECT getvariable('answer')")?.value(0, 0),
+        Value::integer(42)
+    );
+    connection.query("RESET threads")?;
+    connection.query("SET debug_verify_statement = 'none'")?;
+    assert_eq!(
+        connection
+            .query("SELECT current_setting('debug_verify_statement')")?
+            .value(0, 0),
+        Value::varchar("none")
+    );
+    connection.query("SET debug_verify_statement = 'reparse_statement'")?;
+    connection.query("RESET debug_verify_statement")?;
+    Ok(())
+}
+
 #[test]
 fn verification_is_session_local_and_survives_session_restore() -> Result<()> {
     let database = Database::open_in_memory()?;

@@ -777,7 +777,7 @@ impl ManagerState {
                     .find(|(registered, _)| registered.eq_ignore_ascii_case(&lower))
                     .map(|(_, storage)| Arc::clone(storage))
                     .ok_or_else(|| {
-                        Error::invalid_input(format!("Log storage '{name}' is not yet registered"))
+                        Error::invalid_input(format!("Log sink '{name}' is not yet registered"))
                     })?,
             ),
         };

@@ -100,7 +100,19 @@ pub fn create_physical_plan_with(mut op: LogicalOperator, context: &PlanContext)
         context: Some(context.clone()),
         ..PlanGenerator::default()
     };
-    let root = generator.plan(op)?;
+    let mut root = generator.plan(op)?;
+    if context.debug_verify_vector.verifies_operators() {
+        let estimate = generator.estimates.get(&explain::operator_key(root.as_ref())).copied();
+        root = Arc::new(crate::operators::PhysicalVerifyVector::new(
+            root,
+            context.debug_verify_vector,
+        ));
+        if let Some(estimate) = estimate {
+            generator
+                .estimates
+                .insert(explain::operator_key(root.as_ref()), estimate);
+        }
+    }
     Ok(PhysicalPlan {
         root,
         estimates: CardinalityEstimates(Arc::new(std::mem::take(&mut generator.estimates))),
@@ -156,6 +168,9 @@ pub struct PlanContext {
     pub index_scan: (u64, f64),
     /// The client, for the collations planning pushes (`ExpressionBinder::PushCollation`).
     pub client: Arc<roastedduck_planner::ClientContext>,
+    /// `debug_verify_vector`: its operator modes put a [`PhysicalVerifyVector`] on top of
+    /// the plan.
+    pub debug_verify_vector: crate::operators::DebugVectorVerification,
 }
 
 impl PlanContext {

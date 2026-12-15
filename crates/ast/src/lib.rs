@@ -25,6 +25,7 @@ mod create_sql;
 mod deep_clone;
 mod dependency;
 mod display;
+mod explain_format;
 mod expression;
 mod generated;
 pub mod json;
@@ -44,6 +45,7 @@ pub use display::{
     expression_type_to_operator, expression_type_to_string, lambda_parameters, logical_type_to_string,
     value_to_sql_string,
 };
+pub use explain_format::ExplainFormat;
 pub use expression::{
     BoundExpression, CastExpression, FunctionExpression, OperatorExpression, StarExpression, WindowExpression,
 };

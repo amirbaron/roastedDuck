@@ -15,8 +15,7 @@ mod speed_seed;
 mod text;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_ast::{
     ColumnDefinition, ColumnList, CompressionType, Constraint, CreateInfo, CreateInfoKind, CreateTableInfo,
@@ -25,6 +24,7 @@ use roastedduck_ast::{
 use roastedduck_catalog::{Catalog, CatalogType, EntryKind, Transaction};
 use roastedduck_common::{CaseInsensitiveMap, Error, LogicalIndex, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_execution::operators::{CatalogTableCreator, TableCreator};
+use roastedduck_function::{FunctionClient, FunctionScheduler};
 use roastedduck_storage::{DataTable, LocalAppendState, TableConstraints};
 use roastedduck_types::{DataChunk, LogicalType, StringHeap, StringT, Value, Vector};
 
@@ -789,20 +789,20 @@ fn skip(table: Table, children: usize, step: i64, ctx: &mut DbgenContext) {
     }
 }
 
-/// The parts of the tables threads generate per scale factor (`CHILDREN_PER_SCALE_FACTOR`).
+/// The parts of the tables tasks generate per scale factor (`CHILDREN_PER_SCALE_FACTOR`).
 const CHILDREN_PER_SCALE_FACTOR: f64 = 20.0;
 
 /// `DBGenWrapper::LoadTPCHData`: generates the data of scale factor `flt_scale` into the
 /// tables (named with `suffix`) of `target`: all of it, or part `current_step` of
-/// `children` parts. Without explicit parts, `threads` threads generate parts of the
-/// tables and the parts are appended in order.
+/// `children` parts. Without explicit parts, tasks on the scheduler of `client` generate
+/// parts of the tables and the parts are appended in order.
 pub(crate) fn load_tpch_data(
     target: &DbgenTarget,
     flt_scale: f64,
     suffix: &[u8],
     children: usize,
     current_step: Option<usize>,
-    threads: usize,
+    client: &FunctionClient,
 ) -> Result<()> {
     if flt_scale == 0.0 {
         return Ok(());
@@ -844,7 +844,10 @@ pub(crate) fn load_tpch_data(
 
     let mut appends = TableAppends::new(target, suffix)?;
     let explicit_partial_generation = children > 1 && current_step.is_some();
-    if explicit_partial_generation || threads <= 1 {
+    let scheduler = client
+        .scheduler()
+        .filter(|scheduler| scheduler.parallelism() > 1);
+    let Some(scheduler) = scheduler.filter(|_| !explicit_partial_generation) else {
         // The parallelism of explicit parts is managed outside of dbgen: only generate
         // the part asked for.
         let mut appender = DataAppender::new(base_context);
@@ -853,113 +856,154 @@ pub(crate) fn load_tpch_data(
             .and_then(|()| appender.flush(&mut appends));
         appends.finish();
         return generated;
-    }
+    };
     // Twenty parts per scale factor by default.
     let child_count = if flt_scale < 1.0 {
         1
     } else {
         ((CHILDREN_PER_SCALE_FACTOR * flt_scale) as usize).min(MAX_CHILDREN)
     };
-    let generated = generate_parallel(&base_context, child_count, threads, &mut appends);
+    let generated = generate_in_order(
+        &*scheduler,
+        child_count,
+        scheduler.parallelism(),
+        &|| client.interrupt_check(),
+        move |step| {
+            let mut appender = DataAppender::new(base_context.clone());
+            let mut chunks = CollectedChunks::default();
+            appender.append_data(child_count, Some(step), &mut chunks)?;
+            appender.flush(&mut chunks)?;
+            Ok(chunks)
+        },
+        |part: CollectedChunks| {
+            part.chunks
+                .into_iter()
+                .try_for_each(|(table, chunk)| appends.push(table, chunk))
+        },
+    );
     appends.finish();
     generated
 }
 
-/// The progress of a parallel generation, shared by its threads.
-#[derive(Debug, Default)]
-struct ParallelState {
-    /// The number of parts appended (or `usize::MAX` once the generation stopped).
-    appended: Mutex<usize>,
-    progressed: Condvar,
-}
-
-impl ParallelState {
-    /// Waits until part `step` may be generated: at most `window` parts ahead of the
-    /// appends. `false` once the generation stopped.
-    fn wait_for_turn(&self, step: usize, window: usize) -> bool {
-        let mut appended = self.appended.lock().unwrap_or_else(PoisonError::into_inner);
-        while *appended != usize::MAX && step >= *appended + window {
-            appended = self
-                .progressed
-                .wait(appended)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        *appended != usize::MAX
-    }
-
-    fn set_appended(&self, count: usize) {
-        *self.appended.lock().unwrap_or_else(PoisonError::into_inner) = count;
-        self.progressed.notify_all();
-    }
-}
-
-/// Generates the `child_count` parts of the tables on `threads` threads and appends
-/// them in order (DuckDB's batches of `ParallelTPCHAppendTask`s, whose appenders are
-/// flushed in step order).
-fn generate_parallel(
-    base_context: &DbgenContext,
-    child_count: usize,
-    threads: usize,
-    appends: &mut TableAppends,
+/// Generates `count` parts as tasks on `scheduler` and consumes them in order on the
+/// calling thread (DuckDB's `ParallelTPCHAppendTask`s on a `TaskExecutor`, whose appenders
+/// are flushed in step order). The generation starts no thread: the scheduler's workers run
+/// the tasks, one fewer than `parallelism` at once so that the calling thread is free to
+/// consume, and the calling thread runs those the workers leave queued. Parts generated
+/// ahead of the consumed ones wait in memory, at most `2 × parallelism` of them.
+fn generate_in_order<T: Send + 'static>(
+    scheduler: &dyn FunctionScheduler,
+    count: usize,
+    parallelism: usize,
+    interrupt_check: &dyn Fn() -> Result<()>,
+    generate: impl Fn(usize) -> Result<T> + Send + Sync + 'static,
+    mut consume: impl FnMut(T) -> Result<()>,
 ) -> Result<()> {
-    let threads = threads.min(child_count);
-    // Parts generated ahead of the appends wait in memory; this bounds them.
-    let window = threads * 2;
-    let next_step = AtomicUsize::new(0);
-    let state = ParallelState::default();
-    let (sender, receiver) = mpsc::channel::<(usize, Result<CollectedChunks>)>();
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            let sender = sender.clone();
-            let (next_step, state) = (&next_step, &state);
-            scope.spawn(move || {
-                loop {
-                    let step = next_step.fetch_add(1, Ordering::Relaxed);
-                    if step >= child_count || !state.wait_for_turn(step, window) {
-                        break;
-                    }
-                    let mut appender = DataAppender::new(base_context.clone());
-                    let mut chunks = CollectedChunks::default();
-                    let generated = appender
-                        .append_data(child_count, Some(step), &mut chunks)
-                        .and_then(|()| appender.flush(&mut chunks))
-                        .map(|()| chunks);
-                    if sender.send((step, generated)).is_err() {
-                        break;
-                    }
-                }
-            });
+    let window = parallelism.clamp(1, count.max(1)) * 2;
+    let parallelism = parallelism.saturating_sub(1).clamp(1, count.max(1));
+    let generate = Arc::new(generate);
+    // The parts generated and not consumed yet, by step.
+    let finished: Arc<Mutex<BTreeMap<usize, T>>> = Arc::default();
+    let mut tasks = scheduler.task_group();
+    let mut next_step = 0;
+    let mut consumed = 0;
+    while consumed < count {
+        interrupt_check()?;
+        while next_step < count && tasks.unfinished() < parallelism && next_step < consumed + window {
+            let (generate, finished, step) = (Arc::clone(&generate), Arc::clone(&finished), next_step);
+            tasks.schedule(Box::new(move || {
+                let part = generate(step)?;
+                finished
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(step, part);
+                Ok(())
+            }));
+            next_step += 1;
         }
-        drop(sender);
-        let appended = append_in_order(&receiver, child_count, &state, appends);
-        // Stop the threads still waiting for their turn.
-        state.set_appended(usize::MAX);
-        drop(receiver);
-        appended
-    })
-}
-
-/// Appends the parts the threads send, in step order.
-fn append_in_order(
-    receiver: &mpsc::Receiver<(usize, Result<CollectedChunks>)>,
-    child_count: usize,
-    state: &ParallelState,
-    appends: &mut TableAppends,
-) -> Result<()> {
-    let mut pending = BTreeMap::new();
-    let mut next = 0;
-    while next < child_count {
-        let Ok((step, generated)) = receiver.recv() else {
-            return Err(Error::internal("dbgen threads stopped early"));
-        };
-        pending.insert(step, generated?);
-        while let Some(part) = pending.remove(&next) {
-            for (table, chunk) in part.chunks {
-                appends.push(table, chunk)?;
-            }
-            next += 1;
-            state.set_appended(next);
+        tasks.work_until(&|| {
+            finished
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&consumed)
+        })?;
+        loop {
+            let part = finished
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&consumed);
+            let Some(part) = part else {
+                break;
+            };
+            consume(part)?;
+            consumed += 1;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::HashSet;
+
+    use roastedduck_execution::ClientEnv;
+
+    use super::*;
+
+    /// Parts come back in order, from at most `parallelism` threads, the calling thread
+    /// included: the generation starts no thread of its own.
+    #[test]
+    fn parts_are_generated_by_scheduler_tasks_and_consumed_in_order() {
+        let env = ClientEnv::standalone().unwrap();
+        env.scheduler.set_threads(4);
+        let threads = Arc::new(Mutex::new(HashSet::new()));
+        let seen = Arc::clone(&threads);
+        let mut order = Vec::new();
+        generate_in_order(
+            &*env,
+            200,
+            env.parallelism(),
+            &|| Ok(()),
+            move |step| {
+                seen.lock().unwrap().insert(std::thread::current().id());
+                // Later parts finish first, so some wait for their turn.
+                std::thread::sleep(std::time::Duration::from_micros(((200 - step) % 7) as u64 * 50));
+                Ok(step)
+            },
+            |step| {
+                order.push(step);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(order, (0..200).collect::<Vec<_>>());
+        assert!(threads.lock().unwrap().len() <= 4, "{:?}", threads.lock().unwrap());
+    }
+
+    #[test]
+    fn a_failed_part_stops_the_generation() {
+        let env = ClientEnv::standalone().unwrap();
+        env.scheduler.set_threads(2);
+        let mut consumed = 0;
+        let error = generate_in_order(
+            &*env,
+            50,
+            env.parallelism(),
+            &|| Ok(()),
+            |step| {
+                if step == 10 {
+                    return Err(Error::internal("part 10"));
+                }
+                Ok(step)
+            },
+            |_| {
+                consumed += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_message(), "part 10");
+        assert_eq!(consumed, 10);
+    }
 }

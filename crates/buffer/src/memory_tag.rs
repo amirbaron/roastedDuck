@@ -72,4 +72,21 @@ impl MemoryTag {
     pub const fn index(self) -> usize {
         self as usize
     }
+
+    /// Whether an allocation of this tag counts toward the running query's
+    /// `system.total_memory_allocated`. DuckDB counts what the query's operators allocate
+    /// through its client (`ClientBufferManager::TrackMemoryAllocation`); the storage
+    /// layer allocates its segments, metadata, overflow strings, index nodes and cached
+    /// file data from the database's buffer manager, which counts nothing.
+    pub const fn counts_toward_query(self) -> bool {
+        !matches!(
+            self,
+            Self::BaseTable
+                | Self::InMemoryTable
+                | Self::Metadata
+                | Self::OverflowStrings
+                | Self::ArtIndex
+                | Self::ExternalFileCache
+        )
+    }
 }

@@ -301,6 +301,10 @@ impl MetricType {
     /// The optimizer metric of the pass called `name` in `disabled_optimizers`
     /// (`MetricsUtils::GetOptimizerMetricByType`).
     pub fn optimizer_metric(name: &str) -> Option<Self> {
+        // 2.0.1 renamed 1.5.6's sum rewriter.
+        if name.eq_ignore_ascii_case("aggregate_function_rewriter") {
+            return Some(Self::OptimizerSumRewriter);
+        }
         Self::from_name(&format!("OPTIMIZER_{}", name.to_ascii_uppercase()))
     }
 

@@ -537,22 +537,23 @@ fn bind_prepare(scope: &mut BindScope<'_>, prepare: &mut PrepareStatement) -> Re
 
 /// `PreparedStatement::VerifyParameters`: the supplied values name exactly the
 /// statement's parameters (`MissingValuesException` / `ExcessValuesException`).
-pub fn verify_parameters<V, E, K: AsRef<[u8]>, L: AsRef<[u8]>>(
+/// `expected` maps each parameter to its position in the statement.
+pub fn verify_parameters<V, K: AsRef<[u8]>, L: AsRef<[u8]>>(
     provided: &roastedduck_common::CaseInsensitiveMap<V, K>,
-    expected: &roastedduck_common::CaseInsensitiveMap<E, L>,
+    expected: &roastedduck_common::CaseInsensitiveMap<u64, L>,
 ) -> Result<()> {
-    let missing: Vec<_> = expected
+    // The missing parameters in the order the statement declares them.
+    let mut missing: Vec<_> = expected
         .iter_keys()
         .filter(|(name, _)| !provided.contains_key(name.as_ref()))
-        .map(|(name, _)| roastedduck_common::ByteString::from(name.as_ref()))
+        .map(|(name, &position)| (position, roastedduck_common::ByteString::from(name.as_ref())))
         .collect();
     if expected.len() >= provided.len() {
         if !missing.is_empty() {
-            let mut names = missing;
-            names.sort_unstable();
-            names.dedup();
+            missing.sort_by_key(|(position, _)| *position);
+            let names: Vec<_> = missing.into_iter().map(|(_, name)| name).collect();
             return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                "Values were not provided for the following prepared statement parameters: {}",
+                "Values were not provided for the following parameters: {}",
                 roastedduck_common::ByteString::join(&names, b", ")
             )));
         }

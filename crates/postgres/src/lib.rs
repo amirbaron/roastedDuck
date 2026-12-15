@@ -101,17 +101,29 @@ impl Drop for RuntimeOwner {
     }
 }
 
-/// An owned I/O runtime, shared by a database's PostgreSQL connections.
+/// The I/O runtime of PostgreSQL connections.
 #[derive(Clone, Debug)]
 pub struct Driver(Arc<RuntimeOwner>);
 impl Driver {
+    /// The process's runtime: two workers and at most eight blocking threads (DNS lookups),
+    /// shared by every database, pool and scan, so that the number of scans in a query or
+    /// of attached databases does not multiply threads. A session aborts its connection
+    /// task when it is dropped.
     pub fn new() -> Result<Self> {
+        static SHARED: std::sync::Mutex<Option<Driver>> = std::sync::Mutex::new(None);
+        let mut shared = SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(driver) = shared.as_ref() {
+            return Ok(driver.clone());
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(8)
             .enable_all()
             .build()
             .map_err(error)?;
-        Ok(Self(Arc::new(RuntimeOwner(Some(runtime)))))
+        let driver = Self(Arc::new(RuntimeOwner(Some(runtime))));
+        *shared = Some(driver.clone());
+        Ok(driver)
     }
     fn wait<F: Future + Send>(&self, future: F) -> Result<F::Output>
     where

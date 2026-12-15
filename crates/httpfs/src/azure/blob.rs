@@ -93,8 +93,14 @@ impl BlobFile {
         }
         // ConcurrentTransfer always runs one worker on the caller, including
         // when concurrency is zero or negative in the pinned SDK.
-        let concurrency = usize::try_from(self.transfer_concurrency.max(1)).map_err(io_error)?;
+        let requested = usize::try_from(self.transfer_concurrency.max(1)).map_err(io_error)?;
         let chunks = remaining.len().div_ceil(self.transfer_chunk_size);
+        // The workers beside the caller come from the process-wide budget of I/O threads,
+        // so `azure_read_transfer_concurrency` alone does not decide how many start.
+        let mut permits: Vec<_> = std::iter::from_fn(|| roastedduck_common::threads::HELPER_THREADS.try_acquire())
+            .take(requested.min(chunks).saturating_sub(1))
+            .collect();
+        let concurrency = permits.len() + 1;
         let per_worker = chunks
             .div_ceil(concurrency)
             .saturating_mul(self.transfer_chunk_size);
@@ -126,9 +132,11 @@ impl BlobFile {
                 let start = offset + first as u64 + (index * per_worker) as u64;
                 let opener = opener.clone();
                 let download = &download;
+                let permit = permits.pop();
                 workers.push(
                     std::thread::Builder::new()
                         .spawn_scoped(scope, move || -> Result<()> {
+                            let _permit = permit;
                             let _guard = opener.map(roastedduck_function::file_system::activate_opener);
                             download(start, part)
                         })

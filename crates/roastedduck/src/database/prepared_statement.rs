@@ -80,7 +80,7 @@ impl Connection {
         }
         let owns_transaction = !self.transactions.has_current();
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let context = self.client_context(transaction);
         let outcome = self.in_query_scope(|_| {
@@ -139,7 +139,7 @@ impl Connection {
         }
         let owns_transaction = !self.transactions.has_current();
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let planner = Planner::new(self.client_context(transaction));
         let outcome = self.in_query_scope(|_| {
@@ -171,7 +171,7 @@ impl Connection {
         }
         let owns_transaction = !self.transactions.has_current();
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let context = self.client_context(transaction);
         let outcome = self
@@ -199,7 +199,7 @@ impl Connection {
         }
         let owns_transaction = !self.transactions.has_current();
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let context = self.client_context(transaction);
         let outcome =
@@ -220,14 +220,17 @@ impl Connection {
         let query = query.as_ref();
         self.initial_cleanup();
         let mut statements = self.parse_statements_to_run(query)?;
-        if statements.len() > 1 {
-            return Err(Error::invalid_input(
+        // These errors go through `ErrorResult` too, which applies the invalidation policy.
+        let statement = match statements.len() {
+            0 => Err(Error::invalid_input("No statement to prepare!")),
+            1 => statements
+                .pop()
+                .ok_or_else(|| Error::internal("a statement to prepare went missing")),
+            _ => Err(Error::invalid_input(
                 "Cannot prepare multiple statements at once!",
-            ));
+            )),
         }
-        let statement = statements
-            .pop()
-            .ok_or_else(|| Error::invalid_input("No statement to prepare!"))?;
+        .inspect_err(|error| self.apply_invalidation_policy(error))?;
         self.prepare_statement(statement)
             .map_err(|error| self.process_error(error, query))
     }
@@ -250,7 +253,7 @@ impl Connection {
         }
         let owns_transaction = !self.transactions.has_current();
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let planner = Planner::new(self.client_context(transaction));
         let names = self.in_query_scope(|_| planner.table_names(statement, qualified));
@@ -271,7 +274,7 @@ impl Connection {
         let query = statement.query.clone();
         self.function_client.set_query(&query);
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let depth = statement.depth;
         let prepared = self.in_query_scope(|connection| -> Result<PreparedStatementData> {
             // Binding recurses along the statement (`Connection::on_statement_stack`).
@@ -345,7 +348,15 @@ impl Connection {
         values: &CaseInsensitiveMap<Value, K>,
         allow_stream: bool,
     ) -> Result<PendingQuery> {
-        roastedduck_planner::verify_parameters(values, &prepared.data.unbound_statement.named_param_map)?;
+        // DuckDB verifies the values while it starts the query, so a missing or excess
+        // value applies the invalidation policy as any failed statement does.
+        if let Err(error) =
+            roastedduck_planner::verify_parameters(values, &prepared.data.unbound_statement.named_param_map)
+        {
+            self.initial_cleanup();
+            self.apply_invalidation_policy(&error);
+            return Err(error);
+        }
         self.initial_cleanup();
         let query = prepared.query.clone();
         self.begin_query(&query, &prepared.data.unbound_statement)?;
