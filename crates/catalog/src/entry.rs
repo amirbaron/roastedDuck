@@ -349,42 +349,99 @@ impl SequenceEntry {
         *self.lock()
     }
 
-    /// `SequenceCatalogEntry::NextValue` of the sequence called `name`.
-    pub fn next_value(&self, name: impl AsRef<[u8]>) -> roastedduck_common::Result<i64> {
-        let name = name.as_ref();
+    /// DuckDB 2.0.1's `SequenceCatalogEntry::NextValue` of the sequence called `name`.
+    /// `exhausted_counter` is whether an exhausted sequence may park its counter on an int64
+    /// outside its range (`GetExhaustedCounter`: not for persistent sequences of a file
+    /// stored before v2.0.0, which derive the last value from the counter).
+    pub fn next_value(
+        &self,
+        name: impl AsRef<[u8]>,
+        exhausted_counter: bool,
+    ) -> roastedduck_common::Result<i64> {
         let mut data = self.lock();
+        Self::next_value_locked(&mut data, name.as_ref(), exhausted_counter)
+    }
+
+    fn next_value_locked(
+        data: &mut SequenceData,
+        name: &[u8],
+        exhausted_counter: bool,
+    ) -> roastedduck_common::Result<i64> {
         let result = data.counter;
-        let (next, overflow) = data.counter.overflowing_add(data.increment);
-        data.counter = next;
+        let (mut next_counter, overflow) = data.counter.overflowing_add(data.increment);
         if data.cycle {
             if overflow {
-                data.counter = if data.increment < 0 {
+                next_counter = if data.increment < 0 {
                     data.max_value
                 } else {
                     data.min_value
                 };
-            } else if data.counter < data.min_value {
-                data.counter = data.max_value;
-            } else if data.counter > data.max_value {
-                data.counter = data.min_value;
+            } else if next_counter < data.min_value {
+                next_counter = data.max_value;
+            } else if next_counter > data.max_value {
+                next_counter = data.min_value;
             }
         } else {
-            if result < data.min_value || (overflow && data.increment < 0) {
+            // An exhausted sequence keeps a counter outside of its range.
+            let mut exhausted = result < data.min_value || result > data.max_value;
+            if !exhausted && overflow {
+                // The next value does not fit in an int64, so the counter moves to an
+                // int64 outside of the range.
+                match exhausted_counter
+                    .then(|| {
+                        [i64::MAX, i64::MIN]
+                            .into_iter()
+                            .find(|&counter| counter < data.min_value || counter > data.max_value)
+                    })
+                    .flatten()
+                {
+                    Some(counter) => next_counter = counter,
+                    None => exhausted = true,
+                }
+            }
+            if exhausted && data.increment < 0 {
                 return Err(sequence_error(roastedduck_common::byte_format!(
                     "nextval: reached minimum value of sequence \"{name}\" ({})",
                     data.min_value
                 )));
             }
-            if result > data.max_value || overflow {
+            if exhausted {
                 return Err(sequence_error(roastedduck_common::byte_format!(
                     "nextval: reached maximum value of sequence \"{name}\" ({})",
                     data.max_value
                 )));
             }
         }
+        data.counter = next_counter;
         data.last_value = Some(result);
         data.usage_count += 1;
         Ok(result)
+    }
+
+    /// DuckDB 2.0.1's `SequenceCatalogEntry::SetValue` (`setval`): the counter moves to
+    /// `value`; with `is_called` the call then behaves like `nextval` returning `value`.
+    pub fn set_value(
+        &self,
+        name: impl AsRef<[u8]>,
+        value: i64,
+        is_called: bool,
+        exhausted_counter: bool,
+    ) -> roastedduck_common::Result<i64> {
+        let name = name.as_ref();
+        let mut data = self.lock();
+        if value < data.min_value || value > data.max_value {
+            return Err(sequence_error(roastedduck_common::byte_format!(
+                "setval: value {value} is out of bounds for sequence \"{name}\" ({}..{})",
+                data.min_value,
+                data.max_value
+            )));
+        }
+        data.counter = value;
+        if !is_called {
+            data.usage_count += 1;
+            return Ok(value);
+        }
+        Self::next_value_locked(&mut data, name, exhausted_counter)
     }
 
     /// Restores the state logged in the WAL, unless the sequence is further along

@@ -120,6 +120,7 @@ pub(super) const BUILTIN_FUNCTIONS: &[(FunctionKind, &str)] = &[
     (FunctionKind::Scalar, "regexp_split_to_array"),
     (FunctionKind::Scalar, "remap_struct"),
     (FunctionKind::Scalar, "row"),
+    (FunctionKind::Scalar, "setval"),
     (FunctionKind::Scalar, "sha1"),
     (FunctionKind::Scalar, "sha256"),
     (FunctionKind::Scalar, "split"),
