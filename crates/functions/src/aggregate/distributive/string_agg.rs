@@ -137,10 +137,10 @@ impl Aggregate for StringAgg {
     }
 }
 
-/// DuckDB's `StringAggBind`: the separator must be a constant and is removed from the
-/// arguments.
+/// DuckDB 2.0.1's `StringAggBind`: the separator must be a constant; it stays an argument
+/// of the call (the update only reads the leading input argument).
 fn bind_string_agg(
-    function: &mut AggregateFunction,
+    _: &mut AggregateFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
     if input.argument_types.len() == 1 {
@@ -153,9 +153,10 @@ fn bind_string_agg(
     {
         return Err(crate::parameter_not_resolved());
     }
+    // `BindFunctionInput::GetConstant`.
     let Some(separator) = &input.constants[1] else {
         return Err(Error::binder(
-            "Separator argument to StringAgg must be a constant",
+            "The \"arg\" argument in function \"string_agg\" must be a constant expression",
         ));
     };
     let separator = if separator.is_null() {
@@ -163,7 +164,6 @@ fn bind_string_agg(
     } else {
         Some(separator.to_varchar()?)
     };
-    function.erase_argument(1);
     Ok(Some(Arc::new(Separator(separator, true))))
 }
 

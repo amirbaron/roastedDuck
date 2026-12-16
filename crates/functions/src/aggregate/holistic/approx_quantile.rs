@@ -40,6 +40,41 @@ trait Coding: NativeType + Copy + Send + Sync {
     fn encode(self) -> f64;
     /// The value for a digest result, clamped to the type's range.
     fn decode(value: f64) -> Self;
+    /// 2.0.1's type-specific clamping after `decode` (`ApproxQuantileCoding::Decode` with
+    /// the result type): TIME within a day, TIMESTAMP within the infinities, DECIMAL within
+    /// its width.
+    fn adjust(self, _kind: DecodeKind) -> Self {
+        self
+    }
+}
+
+/// How a digest result is clamped to the result type (see [`Coding::adjust`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeKind {
+    Plain,
+    Time,
+    Timestamp,
+    /// A DECIMAL of this width: the unscaled range is narrower than the physical one.
+    Decimal(u8),
+}
+
+impl DecodeKind {
+    fn of(ty: &LogicalType) -> Self {
+        match ty.id() {
+            LogicalTypeId::Time => Self::Time,
+            LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz => Self::Timestamp,
+            LogicalTypeId::Decimal => Self::Decimal(ty.decimal_properties().map_or(18, |(width, _)| width)),
+            _ => Self::Plain,
+        }
+    }
+
+    /// The unscaled DECIMAL limit `10^width - 1`, if a DECIMAL.
+    fn decimal_limit(self) -> Option<i128> {
+        match self {
+            Self::Decimal(width) => Some(10i128.pow(u32::from(width)) - 1),
+            _ => None,
+        }
+    }
 }
 
 macro_rules! numeric_coding {
@@ -60,7 +95,65 @@ macro_rules! numeric_coding {
         }
     )*};
 }
-numeric_coding!(i8, i16, i32, i64, i128, f32, f64);
+numeric_coding!(f32, f64);
+
+macro_rules! integer_coding {
+    ($($ty:ty),*) => {$(
+        impl Coding for $ty {
+            #[allow(clippy::cast_precision_loss, reason = "Cast::Operation<T, double>")]
+            fn encode(self) -> f64 {
+                self as f64
+            }
+
+            fn decode(value: f64) -> Self {
+                match TryCastTo::<$ty>::try_cast_to(value) {
+                    Some(result) => result,
+                    None if value < 0.0 => <$ty>::MIN,
+                    None => <$ty>::MAX,
+                }
+            }
+
+            #[allow(clippy::cast_possible_truncation, reason = "the limit fits the physical type")]
+            fn adjust(self, kind: DecodeKind) -> Self {
+                match kind.decimal_limit() {
+                    Some(limit) => i128::from(self).clamp(-limit, limit) as $ty,
+                    None => self,
+                }
+            }
+        }
+    )*};
+}
+integer_coding!(i8, i16, i32, i128);
+
+impl Coding for i64 {
+    #[allow(clippy::cast_precision_loss, reason = "Cast::Operation<int64_t, double>")]
+    fn encode(self) -> f64 {
+        self as f64
+    }
+
+    fn decode(value: f64) -> Self {
+        match TryCastTo::<i64>::try_cast_to(value) {
+            Some(result) => result,
+            None if value < 0.0 => i64::MIN,
+            None => i64::MAX,
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation, reason = "the limit fits BIGINT")]
+    fn adjust(self, kind: DecodeKind) -> Self {
+        match kind {
+            // `Decode<dtime_t>`: within a day.
+            DecodeKind::Time => self.clamp(0, roastedduck_types::Interval::MICROS_PER_DAY),
+            // `Decode<timestamp_t>`: nothing beyond the infinities.
+            DecodeKind::Timestamp => self.max(-i64::MAX),
+            DecodeKind::Decimal(_) => {
+                let limit = kind.decimal_limit().unwrap_or(i128::MAX);
+                i128::from(self).clamp(-limit, limit) as i64
+            }
+            DecodeKind::Plain => self,
+        }
+    }
+}
 
 impl Coding for TimeTz {
     #[allow(clippy::cast_precision_loss, reason = "Cast::Operation<uint64_t, double>")]
@@ -68,17 +161,20 @@ impl Coding for TimeTz {
         self.sort_key() as f64
     }
 
+    // 2.0.1: the offset bits of an interpolated sort key are meaningless - the
+    // normalized time at +00.
     fn decode(value: f64) -> Self {
         const OFFSET_BITS: u32 = 24;
-        const OFFSET_MASK: u64 = (1 << OFFSET_BITS) - 1;
+        const MICROS_PER_DAY: i64 = roastedduck_types::Interval::MICROS_PER_DAY;
         match TryCastTo::<u64>::try_cast_to(value) {
             Some(sort_key) => {
-                let offset = sort_key & OFFSET_MASK;
-                let micros = (sort_key >> OFFSET_BITS).wrapping_sub(offset * 1_000_000);
-                TimeTz((micros << OFFSET_BITS) | offset)
+                let mut micros = (sort_key >> OFFSET_BITS) as i64;
+                micros -= i64::from(TimeTz::MAX_OFFSET) * 1_000_000;
+                micros = (micros % MICROS_PER_DAY + MICROS_PER_DAY) % MICROS_PER_DAY;
+                TimeTz::new(roastedduck_types::Time(micros), 0)
             }
             None if value < 0.0 => TimeTz::new(roastedduck_types::Time(0), TimeTz::MAX_OFFSET),
-            None => TimeTz::new(roastedduck_types::Time(86_400_000_000), TimeTz::MIN_OFFSET),
+            None => TimeTz::new(roastedduck_types::Time(MICROS_PER_DAY), TimeTz::MIN_OFFSET),
         }
     }
 }
@@ -92,6 +188,7 @@ struct State {
 
 struct ApproxQuantile<T> {
     list: bool,
+    kind: DecodeKind,
     _marker: std::marker::PhantomData<T>,
 }
 
@@ -266,12 +363,12 @@ impl<T: Coding + 'static> Aggregate for ApproxQuantile<T> {
         digest.process();
         if !self.list {
             let value = digest.quantile(f64::from(quantiles[0]));
-            result.values_mut::<T>()[row] = T::decode(value);
+            result.values_mut::<T>()[row] = T::decode(value).adjust(self.kind);
             return Ok(());
         }
         let values: Vec<T> = quantiles
             .iter()
-            .map(|&quantile| T::decode(digest.quantile(f64::from(quantile))))
+            .map(|&quantile| T::decode(digest.quantile(f64::from(quantile))).adjust(self.kind))
             .collect();
         append_list(
             result,
@@ -297,6 +394,9 @@ fn check_quantile(value: &Value) -> Result<f32> {
         .and_then(|value| value.as_f64())
         .ok_or_else(|| Error::binder("APPROXIMATE QUANTILE can only take parameters in range [0, 1]"))?
         as f32;
+    if quantile.is_nan() {
+        return Err(Error::binder("APPROXIMATE QUANTILE parameter cannot be NaN"));
+    }
     if !(0.0..=1.0).contains(&quantile) {
         return Err(Error::binder(
             "APPROXIMATE QUANTILE can only take parameters in range [0, 1]",
@@ -315,6 +415,7 @@ fn typed_ops(
         ($t:ty) => {
             Arc::new(Typed(ApproxQuantile::<$t> {
                 list,
+                kind: DecodeKind::of(ty),
                 _marker: std::marker::PhantomData,
             })) as Arc<dyn roastedduck_function::AggregateOps>
         };
@@ -334,22 +435,14 @@ fn typed_ops(
     })
 }
 
-/// DuckDB's `BindApproxQuantile` (and the DECIMAL variants, which run on the unscaled
-/// values and keep the DECIMAL type).
+/// DuckDB 2.0.1's `BindApproxQuantile`: the quantile parameter is folded into the bind data
+/// and stays an argument of the call (the update only reads the leading input). The DECIMAL
+/// stubs (`BindApproxQuantileDecimal`/`BindApproxQuantileDecimalList`) then switch to the
+/// implementation over the DECIMAL's physical type, which keeps the DECIMAL type as input
+/// and result (`GetApproximateQuantileDecimalAggregateFunction`).
 fn bind(function: &mut AggregateFunction, input: &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> {
-    if input.argument_types[1].id() == LogicalTypeId::Unknown {
-        return Err(crate::parameter_not_resolved());
-    }
-    let Some(quantile) = &input.constants[1] else {
-        return Err(Error::binder(
-            "APPROXIMATE QUANTILE can only take constant quantile parameters",
-        ));
-    };
-    if quantile.is_null() {
-        return Err(Error::binder(
-            "APPROXIMATE QUANTILE parameter list cannot be NULL",
-        ));
-    }
+    // `input.GetNonNullConstant(1)`.
+    let quantile = crate::constant_argument(input, 1, "pos", "approx_quantile", false)?;
     let quantiles = match quantile.logical_type().id() {
         LogicalTypeId::List | LogicalTypeId::Array => quantile
             .children()
@@ -357,27 +450,21 @@ fn bind(function: &mut AggregateFunction, input: &BindInput<'_>) -> Result<Optio
             .iter()
             .map(check_quantile)
             .collect::<Result<Vec<_>>>()?,
-        _ => vec![check_quantile(quantile)?],
+        _ => vec![check_quantile(&quantile)?],
     };
-    let list = function.return_type.id() == LogicalTypeId::List;
     let ty = input.argument_types[0].clone();
-    // `EraseArgument`; a DECIMAL call then gets a new function (without the original
-    // arguments or a catalog entry).
-    function.erase_argument(1);
     if ty.id() == LogicalTypeId::Decimal {
-        function.original_arguments.clear();
+        // `ReplaceApproxQuantileDecimal`: a new function without a catalog entry that keeps
+        // the declared quantile argument.
+        let list = function.return_type.id() == LogicalTypeId::List;
         function.clear_catalog_entry();
         function.ops = typed_ops(ty.physical_type(), &ty, list)?;
-        if list {
-            function.return_type = LogicalType::list(ty.clone());
-            function.arguments[0] = ty;
+        function.return_type = if list {
+            LogicalType::list(ty.clone())
         } else {
-            // `GetApproximateQuantileDecimalAggregateFunction`: the integer function of
-            // the physical type, so the input is cast to that integer type.
-            let integer = super::integer_type_of(ty.physical_type())?;
-            function.return_type = integer.clone();
-            function.arguments[0] = integer;
-        }
+            ty.clone()
+        };
+        function.arguments[0] = ty;
     }
     Ok(Some(Arc::new(Quantiles(quantiles))))
 }
@@ -415,6 +502,7 @@ fn overload(ty: &LogicalType, list: bool) -> Result<AggregateFunction> {
         return_type,
         Typed(ApproxQuantile::<f64> {
             list,
+            kind: DecodeKind::Plain,
             _marker: std::marker::PhantomData,
         }),
     )
@@ -437,9 +525,12 @@ pub fn approx_quantile_functions() -> Result<AggregateFunctionSet> {
         LogicalType::DOUBLE,
         LogicalType::DATE,
         LogicalType::TIME,
+        LogicalType::TIME_NS,
         LogicalType::TIME_TZ,
         LogicalType::TIMESTAMP,
+        LogicalType::TIMESTAMP_NS,
         LogicalType::TIMESTAMP_TZ,
+        // TIMESTAMP_TZ_NS: a 2.0.1 type of M4 part 2.
     ] {
         set.add(overload(&ty, false)?);
     }

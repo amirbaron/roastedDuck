@@ -165,25 +165,24 @@ fn bind_aggregate_state_internal(
     };
     // An ordered aggregate state: the value is the buffer (LIST of the buffered struct);
     // reconstruct the sorted wrapper around the aggregate.
-    let buffer_types = list_struct_fields(&state_type)
+    let buffer = list_struct_fields(&state_type)
         .ok_or_else(|| Error::internal("ordered aggregate state is not a LIST of STRUCTs"))?;
-    let orders = crate::aggregate::sorted::parse_state_orders(order_value, buffer_types.len())?;
-    bind_ordered(&name, inner, &buffer_types, &orders)
+    let orders = crate::aggregate::sorted::parse_state_orders(order_value, buffer.len())?;
+    bind_ordered(&name, inner, &buffer, &orders)
 }
 
-/// The field types of a `LIST(STRUCT(...))` type.
-fn list_struct_fields(ty: &LogicalType) -> Option<Vec<LogicalType>> {
+/// The fields of a `LIST(STRUCT(...))` type.
+fn list_struct_fields(ty: &LogicalType) -> Option<Vec<(roastedduck_common::ByteString, LogicalType)>> {
     let child = ty.child_type().filter(|_| ty.id() == LogicalTypeId::List)?;
     if child.id() != LogicalTypeId::Struct {
         return None;
     }
-    Some(
-        child
-            .struct_children()?
-            .iter()
-            .map(|(_, ty)| ty.clone())
-            .collect(),
-    )
+    Some(child.struct_children()?.to_vec())
+}
+
+/// The types of struct fields.
+fn field_types(fields: &[(roastedduck_common::ByteString, LogicalType)]) -> Vec<LogicalType> {
+    fields.iter().map(|(_, ty)| ty.clone()).collect()
 }
 
 /// The re-bind of an ordered aggregate state (the end of `BindAggregateStateInternal`):
@@ -191,9 +190,10 @@ fn list_struct_fields(ty: &LogicalType) -> Option<Vec<LogicalType>> {
 fn bind_ordered(
     name: &str,
     inner: ExportAggregateBindData,
-    buffer_types: &[LogicalType],
+    buffer: &[(roastedduck_common::ByteString, LogicalType)],
     orders: &[(usize, crate::aggregate::sorted::OrderModifiers)],
 ) -> Result<ExportAggregateBindData> {
+    let buffer_types = field_types(buffer);
     let argument_count = inner.aggregate.arguments.len();
     if argument_count == 0 {
         return Err(Error::binder(format!(
@@ -209,14 +209,14 @@ fn bind_ordered(
     let binding = crate::aggregate::sorted::bind_sorted_aggregate_state(
         inner.aggregate,
         inner.bind_data,
-        buffer_types,
+        &buffer_types,
         orders,
         argument_count,
     )?;
     Ok(ExportAggregateBindData {
         aggregate: binding.function,
         bind_data: Some(binding.bind_data),
-        state_type: LogicalType::list(crate::aggregate::sorted::buffer_struct_type(buffer_types)),
+        state_type: LogicalType::list(LogicalType::struct_type(buffer.to_vec())),
     })
 }
 
@@ -495,13 +495,13 @@ fn bind_to_aggregate_state(function: &mut ScalarFunction, input: &BindInput<'_>)
         // An ordered aggregate state: the value is the buffer (a LIST of STRUCTs), the
         // fifth argument the ORDER BY.
         let state_type = &input.argument_types[0];
-        let Some(mut buffer_types) = list_struct_fields(state_type) else {
+        let Some(mut buffer) = list_struct_fields(state_type) else {
             return Err(Error::binder(
                 "to_aggregate_state: an ordered aggregate state value must be a LIST of STRUCTs (the buffer of \
                  values), e.g. [{'v0': ...}, ...]",
             ));
         };
-        let column_count = buffer_types.len();
+        let column_count = buffer.len();
         // The leading buffered columns are the aggregate's arguments: cast them to the
         // argument types.
         if aggregate.arguments.is_empty() {
@@ -518,10 +518,10 @@ fn bind_to_aggregate_state(function: &mut ScalarFunction, input: &BindInput<'_>)
         }
         for (index, argument) in aggregate.arguments.iter().enumerate() {
             if argument.is_complete() {
-                buffer_types[index] = argument.clone();
+                buffer[index].1 = argument.clone();
             }
         }
-        let buffer_struct = crate::aggregate::sorted::buffer_struct_type(&buffer_types);
+        let buffer_struct = LogicalType::struct_type(buffer.clone());
         if !buffer_struct.is_complete() {
             return Err(Error::binder(
                 "to_aggregate_state: the ordered state buffer must have a complete type",
@@ -556,7 +556,7 @@ fn bind_to_aggregate_state(function: &mut ScalarFunction, input: &BindInput<'_>)
         return Ok(Some(Arc::new(bind_ordered(
             &function_name,
             inner,
-            &buffer_types,
+            &buffer,
             &orders,
         )?)));
     }
