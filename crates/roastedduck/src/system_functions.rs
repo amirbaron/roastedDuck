@@ -174,7 +174,7 @@ fn visible_catalogs(context: &ClientContext) -> Vec<&Arc<Catalog>> {
 /// followed by the schemas nested in it (`Catalog::ScanSchemas`). The key names the schema
 /// to the catalog; the entry's name is the schema's own (the `schema_name` columns).
 /// A schema of [`schemas`]: its catalog, its schema key and its entry.
-type SchemaRow<'a> = (&'a Arc<Catalog>, ByteString, Arc<CatalogEntry>);
+type SchemaRow<'a> = (&'a Arc<Catalog>, roastedduck_ast::SchemaKey, Arc<CatalogEntry>);
 
 fn schemas(context: &ClientContext) -> Result<Vec<SchemaRow<'_>>> {
     let mut result = Vec::new();
@@ -263,8 +263,9 @@ fn schema_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     for (catalog, schema_key, schema) in schemas(context)? {
         let catalog_name = catalog.name();
         // A nested schema names its parent (`GetParentSchema`).
-        let parent = roastedduck_ast::schema_key::schema_key_parent(&schema_key)
-            .and_then(|parent| catalog.schema(&context.transaction, parent));
+        let parent = schema_key
+            .parent()
+            .and_then(|parent| catalog.schema(&context.transaction, &parent));
         rows.push((
             catalog_name.to_ascii_lowercase().into(),
             schema.name().to_ascii_lowercase(),
@@ -293,7 +294,7 @@ fn schema_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
 /// The `CreateInfo` of a table entry (`TableCatalogEntry::GetInfo`).
 fn table_create_info(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &roastedduck_ast::SchemaKey,
     entry: &CatalogEntry,
     table: &TableEntry,
 ) -> CreateInfo {
@@ -334,13 +335,13 @@ fn table_create_info(
 
 fn base_info(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &roastedduck_ast::SchemaKey,
     temporary: bool,
     kind: CreateInfoKind,
 ) -> CreateInfo {
     CreateInfo {
         catalog: catalog.as_ref().into(),
-        schema: schema.as_ref().into(),
+        schema: schema.clone(),
         temporary,
         internal: false,
         on_conflict: OnCreateConflict::ErrorOnConflict,
@@ -984,7 +985,7 @@ pub(crate) fn register_json_macros(system: &Catalog) -> Result<()> {
     };
     let mut entry = system.new_entry(roastedduck_json::JSON_TYPE_NAME, EntryKind::Type(json_type));
     entry.internal = true;
-    system.create_entry_committed("main", entry)?;
+    system.create_entry_committed(&roastedduck_ast::SchemaKey::main(), entry)?;
     for json_macro in roastedduck_json::JSON_MACROS {
         let default = crate::default_functions::DefaultMacro {
             schema: "main",
@@ -996,7 +997,7 @@ pub(crate) fn register_json_macros(system: &Catalog) -> Result<()> {
         let entry = roastedduck_catalog::MacroEntry::new(vec![default_macro_function(&default, false)?]);
         let mut entry = system.new_entry(json_macro.name, EntryKind::Macro(entry));
         entry.internal = true;
-        system.create_entry_committed("main", entry)?;
+        system.create_entry_committed(&roastedduck_ast::SchemaKey::main(), entry)?;
     }
     Ok(())
 }
@@ -1180,9 +1181,15 @@ fn table_sample_function() -> TableFunctionSet {
                     &table,
                     false,
                 )?
-                .ok_or_else(|| Error::catalog(format!("Table with name {table} does not exist!")))?;
+                .ok_or_else(|| {
+                    Error::catalog(roastedduck_common::byte_format!(
+                        "Table with name {table} does not exist!"
+                    ))
+                })?;
             let EntryKind::Table(entry) = &found.entry.kind else {
-                return Err(Error::catalog(format!("{table} is not an table")));
+                return Err(Error::catalog(roastedduck_common::byte_format!(
+                    "{table} is not an table"
+                )));
             };
             let types: Vec<LogicalType> = entry
                 .columns
@@ -1329,9 +1336,9 @@ fn make_type_function() -> ScalarFunctionSet {
         let unbound = LogicalType::with_info(
             LogicalTypeId::Unbound,
             TypeInfo::Unbound(UnboundTypeInfo {
-                catalog: catalog.into(),
-                schema: schema.into(),
-                name: name.into(),
+                catalog,
+                schema,
+                name,
                 parameters,
                 query_location: None,
                 query_location_length: 0,
@@ -1409,9 +1416,7 @@ pub(crate) fn context_scalar_functions() -> Vec<ScalarFunctionSet> {
             roastedduck_planner::ClientContext::default_catalog,
         ),
         // `CatalogSearchEntry::GetSchemaName`: a nested schema by its path.
-        context_function("current_schema", |context| {
-            roastedduck_ast::schema_key::schema_key_display(context.default_schema())
-        }),
+        context_function("current_schema", |context| context.default_schema().display()),
         in_search_path_function(),
         getvariable_function(),
         make_type_function(),
@@ -1502,7 +1507,11 @@ fn table_info_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Value>
             &table,
             false,
         )?
-        .ok_or_else(|| Error::catalog(format!("Table with name {table} does not exist!")))?;
+        .ok_or_else(|| {
+            Error::catalog(roastedduck_common::byte_format!(
+                "Table with name {table} does not exist!"
+            ))
+        })?;
     let mut rows = Vec::new();
     match &found.entry.kind {
         EntryKind::Table(entry) => {
@@ -1580,7 +1589,11 @@ fn show_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Value>>> {
             &table,
             false,
         )?
-        .ok_or_else(|| Error::catalog(format!("Table with name {table} does not exist!")))?;
+        .ok_or_else(|| {
+            Error::catalog(roastedduck_common::byte_format!(
+                "Table with name {table} does not exist!"
+            ))
+        })?;
     let mut rows = Vec::new();
     match &found.entry.kind {
         EntryKind::Table(entry) => {
@@ -2184,7 +2197,7 @@ fn dependency_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
 fn collation_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     let mut names: Vec<ByteString> = Vec::new();
     if let Some(system) = context.catalog("system")
-        && let Some(schema) = system.schema(&context.transaction, roastedduck_catalog::DEFAULT_SCHEMA)
+        && let Some(schema) = system.schema(&context.transaction, &roastedduck_ast::SchemaKey::main())
         && let Some(schema) = schema.as_schema()
     {
         names.extend(
@@ -3083,10 +3096,16 @@ fn storage_info_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Valu
             &table,
             false,
         )?
-        .ok_or_else(|| Error::catalog(format!("Table with name {table} does not exist!")))?;
+        .ok_or_else(|| {
+            Error::catalog(roastedduck_common::byte_format!(
+                "Table with name {table} does not exist!"
+            ))
+        })?;
     let EntryKind::Table(entry) = &found.entry.kind else {
         // `Catalog::GetEntry<TableCatalogEntry>`.
-        return Err(Error::catalog(format!("{table} is not an table")));
+        return Err(Error::catalog(roastedduck_common::byte_format!(
+            "{table} is not an table"
+        )));
     };
     let Some(storage) = &entry.storage else {
         return Ok(Vec::new());
@@ -3226,7 +3245,7 @@ pub(crate) fn pragma_table_functions() -> Vec<TableFunctionSet> {
 
 /// The search path entries of the calling connection.
 #[derive(Debug)]
-struct SearchPath(Vec<(ByteString, ByteString)>);
+struct SearchPath(Vec<(ByteString, roastedduck_ast::SchemaKey)>);
 
 impl FunctionData for SearchPath {
     fn as_any(&self) -> &dyn Any {
@@ -3253,19 +3272,17 @@ fn in_search_path_function() -> ScalarFunctionSet {
             for row in 0..count {
                 let database = databases.get_value(row);
                 let schema = schemas.get_value(row);
-                let value =
-                    if database.is_null() || schema.is_null() {
-                        Value::null(LogicalType::BOOLEAN)
-                    } else {
-                        let database = database.to_varchar_bytes()?;
-                        let schema = schema.to_varchar_bytes()?;
-                        // `SchemaInSearchPath` compares `GetSchemaName()`: a nested schema by its
-                        // path, written as a qualified name.
-                        Value::boolean(path.0.iter().any(|(c, s)| {
-                            c.eq_ignore_ascii_case(&database)
-                                && roastedduck_ast::schema_key::schema_key_display(s).eq_ignore_ascii_case(&schema)
-                        }))
-                    };
+                let value = if database.is_null() || schema.is_null() {
+                    Value::null(LogicalType::BOOLEAN)
+                } else {
+                    let database = database.to_varchar_bytes()?;
+                    let schema = schema.to_varchar_bytes()?;
+                    // `SchemaInSearchPath` compares `GetSchemaName()`: a nested schema by its
+                    // path, written as a qualified name.
+                    Value::boolean(path.0.iter().any(|(c, s)| {
+                        c.eq_ignore_ascii_case(&database) && s.display().eq_ignore_ascii_case(&schema)
+                    }))
+                };
                 output.set_value(row, &value)?;
             }
             *result = output;

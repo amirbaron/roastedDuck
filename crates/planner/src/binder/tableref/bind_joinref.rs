@@ -24,9 +24,7 @@ fn column_ref(column_name: &[u8], alias: &BindingAlias) -> ParsedExpression {
         if !alias.catalog.is_empty() {
             names.push(alias.catalog.clone());
         }
-        if !alias.schema.is_empty() {
-            names.push(alias.schema.clone());
-        }
+        names.extend(alias.schema.path());
         names.push(alias.alias.clone());
     }
     names.push(column_name.into());

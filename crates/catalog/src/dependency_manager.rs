@@ -565,7 +565,7 @@ mod tests {
     fn info(ty: AstCatalogType, schema: &str, name: &str) -> CatalogEntryInfo {
         CatalogEntryInfo {
             catalog_type: ty,
-            schema: schema.into(),
+            schema: roastedduck_ast::SchemaKey::new(schema),
             name: name.into(),
             table: ByteString::new(),
         }

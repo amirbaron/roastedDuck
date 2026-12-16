@@ -40,10 +40,10 @@ mod sql_statement;
 mod tableref;
 pub mod visit;
 
-pub use dependency::{CatalogEntryInfo, DependencySet, LogicalDependency};
 pub use create_sql::{
     columns_to_sql, index_expressions_to_sql, qualifier_to_string, sequence_to_sql, trigger_entry_sql,
 };
+pub use dependency::{CatalogEntryInfo, DependencySet, LogicalDependency};
 pub use display::{
     expression_type_to_operator, expression_type_to_string, lambda_parameters, logical_type_to_string,
     value_to_sql_string,
@@ -73,6 +73,7 @@ pub use parsed_data::{
 pub use qualified_name::{QualifiedName, QualifiedNameToStringMode};
 pub use query_node::{CommonTableExpressionInfo, SetOperationNode};
 pub use result_modifier::LimitModifier;
+pub use schema_key::SchemaKey;
 pub use sql_statement::{
     CallStatement, CopyDatabaseStatement, CopyDatabaseType, DeleteStatement, ExecuteStatement,
     ExplainStatement, ExportStatement, InsertStatement, MergeIntoStatement, PrepareStatement, SetStatement,

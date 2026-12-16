@@ -47,10 +47,10 @@ const DEFAULT_SCHEMA: &str = "main";
 const TEMP_CATALOG: &str = "temp";
 
 /// A `CreateInfo` with the base-class defaults (`CreateInfo(type, schema)`).
-fn create_info(schema: impl Into<ByteString>, kind: CreateInfoKind) -> CreateInfo {
+fn create_info(schema: impl AsRef<[u8]>, kind: CreateInfoKind) -> CreateInfo {
     CreateInfo {
         catalog: String::new().into(),
-        schema: schema.into(),
+        schema: roastedduck_ast::SchemaKey::new(schema),
         temporary: false,
         internal: false,
         on_conflict: OnCreateConflict::ErrorOnConflict,
@@ -297,7 +297,7 @@ fn constant_expression_value(expr: &ParsedExpression) -> Result<Value> {
 fn alter_info(data: &AlterEntryData, kind: AlterInfoKind) -> AlterInfo {
     AlterInfo {
         catalog: data.catalog.clone(),
-        schema: data.schema.clone(),
+        schema: roastedduck_ast::SchemaKey::new(&data.schema),
         name: data.name.clone(),
         if_not_found: data.if_not_found,
         allow_internal: false,
@@ -547,7 +547,7 @@ impl<'a> Transformer<'a> {
         table.columns = columns.list;
         let mut info = create_info("", CreateInfoKind::Table(Box::new(table)));
         info.catalog = qname.catalog;
-        info.schema = qname.schema;
+        info.schema = roastedduck_ast::SchemaKey::new(qname.schema);
         info.on_conflict = transform_on_conflict(stmt.onconflict);
         info.temporary = temporary;
         Ok(SqlStatementKind::Create(Box::new(info)))
@@ -609,7 +609,7 @@ impl<'a> Transformer<'a> {
         };
         let mut info = create_info("", CreateInfoKind::Table(Box::new(table)));
         info.catalog = qname.catalog;
-        info.schema = qname.schema;
+        info.schema = roastedduck_ast::SchemaKey::new(qname.schema);
         info.on_conflict = transform_on_conflict(stmt.onconflict);
         info.temporary = relation.relpersistence == RelPersistence::Temp;
         Ok(SqlStatementKind::Create(Box::new(info)))
@@ -622,7 +622,7 @@ impl<'a> Transformer<'a> {
             CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()),
         );
         info.catalog = stmt.catalogname.clone().unwrap_or_default();
-        info.schema = stmt.schemaname.clone().unwrap_or_default();
+        info.schema = roastedduck_ast::SchemaKey::new(stmt.schemaname.clone().unwrap_or_default());
         info.on_conflict = transform_on_conflict(stmt.onconflict);
         if !stmt.schema_elts.is_empty() {
             return Err(Error::not_implemented("Schema element not supported yet!"));
@@ -666,7 +666,7 @@ impl<'a> Transformer<'a> {
         };
         let mut info = create_info("", CreateInfoKind::View(Box::new(view_info)));
         info.catalog = catalog;
-        info.schema = qname.schema;
+        info.schema = roastedduck_ast::SchemaKey::new(qname.schema);
         info.temporary = temporary;
         info.on_conflict = on_conflict;
         Ok(SqlStatementKind::Create(Box::new(info)))
@@ -801,7 +801,7 @@ impl<'a> Transformer<'a> {
         }
         let mut info = create_info("", CreateInfoKind::Sequence(Box::new(sequence)));
         info.catalog = qname.catalog;
-        info.schema = qname.schema;
+        info.schema = roastedduck_ast::SchemaKey::new(qname.schema);
         info.temporary = temporary;
         info.on_conflict = transform_on_conflict(stmt.onconflict);
         Ok(SqlStatementKind::Create(Box::new(info)))
@@ -897,7 +897,7 @@ impl<'a> Transformer<'a> {
         };
         let mut info = create_info("", CreateInfoKind::Index(Box::new(index)));
         info.on_conflict = on_conflict;
-        info.schema = relation.schemaname.clone().unwrap_or_default();
+        info.schema = roastedduck_ast::SchemaKey::new(relation.schemaname.clone().unwrap_or_default());
         info.catalog = relation.catalogname.clone().unwrap_or_default();
         Ok(SqlStatementKind::Create(Box::new(info)))
     }
@@ -994,7 +994,7 @@ impl<'a> Transformer<'a> {
         };
         let mut info = create_info("", kind);
         info.catalog = qname.catalog;
-        info.schema = qname.schema;
+        info.schema = roastedduck_ast::SchemaKey::new(qname.schema);
         info.temporary = temporary;
         info.on_conflict = transform_on_conflict(stmt.onconflict);
         Ok(SqlStatementKind::Create(Box::new(info)))
@@ -1028,7 +1028,7 @@ impl<'a> Transformer<'a> {
             }),
         );
         info.catalog = qname.catalog;
-        info.schema = qname.schema;
+        info.schema = roastedduck_ast::SchemaKey::new(qname.schema);
         info.temporary = type_name.relpersistence == RelPersistence::Temp;
         info.on_conflict = transform_on_conflict(stmt.onconflict);
         Ok(SqlStatementKind::Create(Box::new(info)))
@@ -1149,7 +1149,7 @@ impl<'a> Transformer<'a> {
         let mut info = DropInfo {
             catalog_type,
             catalog: String::new().into(),
-            schema: String::new().into(),
+            schema: roastedduck_ast::SchemaKey::default(),
             name: String::new().into(),
             if_not_found: OnEntryNotFound::ThrowException,
             cascade: false,
@@ -1174,11 +1174,11 @@ impl<'a> Transformer<'a> {
             match names.as_slice() {
                 [catalog, schema, name] => {
                     info.catalog = catalog.into();
-                    info.schema = schema.into();
+                    info.schema = roastedduck_ast::SchemaKey::new(schema);
                     info.name = name.into();
                 }
                 [schema, name] => {
-                    info.schema = schema.into();
+                    info.schema = roastedduck_ast::SchemaKey::new(schema);
                     info.name = name.into();
                 }
                 [name] => info.name = name.into(),
@@ -1212,7 +1212,7 @@ impl<'a> Transformer<'a> {
         let info = DropInfo {
             catalog_type: CatalogType::SecretEntry,
             catalog: String::new().into(),
-            schema: String::new().into(),
+            schema: roastedduck_ast::SchemaKey::default(),
             name: stmt.secret_name.clone().unwrap_or_default(),
             if_not_found: if stmt.missing_ok {
                 OnEntryNotFound::ReturnNull
@@ -1527,7 +1527,7 @@ impl<'a> Transformer<'a> {
                 &data,
                 AlterInfoKind::ChangeOwnership(ChangeOwnershipInfo {
                     entry_catalog_type: CatalogType::SequenceEntry,
-                    owner_schema,
+                    owner_schema: roastedduck_ast::SchemaKey::new(owner_schema),
                     owner_name,
                 }),
             ));
@@ -1702,7 +1702,7 @@ fn transform_and_materialize_alter(
     );
     let table = build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef::new(
         data.catalog.clone(),
-        data.schema.clone(),
+        &roastedduck_ast::SchemaKey::new(&data.schema),
         data.name.clone(),
     ))));
     let update = UpdateStatement {

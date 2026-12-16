@@ -65,7 +65,11 @@ impl Connection {
         let transaction = self.transactions.current();
         let context = self.client_context(transaction);
         let found = (|| {
-            let Some(lookup) = context.get_entry(database, schema, CatalogType::Table, table, true)? else {
+            // The schema is one name (`Identifier`), whatever bytes it holds.
+            let schema_key = roastedduck_ast::SchemaKey::new(schema);
+            let Some(lookup) =
+                context.get_named_entry(database, &schema_key, CatalogType::Table, table, true)?
+            else {
                 return Ok(None);
             };
             let EntryKind::Table(entry) = &lookup.entry.kind else {

@@ -1,10 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use roastedduck_ast::OnCreateConflict;
-use roastedduck_ast::schema_key::{
-    SCHEMA_KEY_SEPARATOR, child_schema_key, is_nested_schema_key, schema_key_display, schema_key_name,
-    schema_key_parent,
-};
+use roastedduck_ast::{OnCreateConflict, SchemaKey};
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_function::{AggregateFunctionSet, ScalarFunctionSet, TableFunctionSet};
 use roastedduck_types::Value;
@@ -44,7 +40,7 @@ pub struct Catalog {
     attach_info: OnceLock<AttachedInfo>,
     /// The table the catalog's name refers to, as (schema, name) (`DEFAULT_TABLE`;
     /// DuckDB's `Catalog::default_table`).
-    default_table: std::sync::Mutex<Option<(ByteString, ByteString)>>,
+    default_table: std::sync::Mutex<Option<(SchemaKey, ByteString)>>,
     default_entries: Arc<std::sync::Mutex<Vec<(ByteString, ByteString, DefaultEntryKind)>>>,
     /// The storage of a database file (unset in memory), for `pragma_metadata_info`.
     storage: OnceLock<std::sync::Weak<roastedduck_storage::storage_manager::StorageManager>>,
@@ -121,7 +117,7 @@ impl Catalog {
         let provisional_oid = if registered { 0 } else { name.next_oid() };
         let catalog = Self {
             backend: OnceLock::new(),
-            schemas: Arc::new(CatalogSet::new(&name, "")),
+            schemas: Arc::new(CatalogSet::new(&name, SchemaKey::default())),
             name,
             io: OnceLock::new(),
             wal: OnceLock::new(),
@@ -139,7 +135,7 @@ impl Catalog {
         if native_schema {
             let mut main = catalog.new_entry(
                 DEFAULT_SCHEMA,
-                EntryKind::Schema(SchemaEntry::new(&catalog.name, DEFAULT_SCHEMA)),
+                EntryKind::Schema(SchemaEntry::new(&catalog.name, &SchemaKey::main())),
             );
             main.internal = true;
             catalog.schemas.create_committed_chain(main)?;
@@ -183,10 +179,14 @@ impl Catalog {
         client: &Arc<roastedduck_function::FunctionClient>,
         transaction: &Transaction,
         kind: CatalogType,
-        schema: &[u8],
+        schema: &SchemaKey,
     ) -> Result<Vec<Arc<CatalogEntry>>> {
         if let Some(backend) = self.backend.get() {
-            return backend.scan(client, transaction, kind, schema);
+            // A provider's schemas do not nest: a path names none of them.
+            if schema.is_nested() {
+                return Ok(Vec::new());
+            }
+            return backend.scan(client, transaction, kind, &schema.leaf());
         }
         if kind == CatalogType::Schema {
             return Ok(self.schemas.scan(transaction));
@@ -206,12 +206,12 @@ impl Catalog {
         &self,
         client: &Arc<roastedduck_function::FunctionClient>,
         transaction: &Transaction,
-    ) -> Result<Vec<(ByteString, Arc<CatalogEntry>)>> {
+    ) -> Result<Vec<(SchemaKey, Arc<CatalogEntry>)>> {
         if let Some(backend) = self.backend.get() {
             return Ok(backend
                 .scan(client, transaction, CatalogType::Schema, b"")?
                 .into_iter()
-                .map(|schema| (schema.name().clone(), schema))
+                .map(|schema| (SchemaKey::new(schema.name()), schema))
                 .collect());
         }
         Ok(self.schema_tree(transaction))
@@ -223,11 +223,15 @@ impl Catalog {
         client: &Arc<roastedduck_function::FunctionClient>,
         transaction: &Transaction,
         kind: CatalogType,
-        schema: &[u8],
+        schema: &SchemaKey,
         name: &[u8],
     ) -> Result<Option<Arc<CatalogEntry>>> {
         if let Some(backend) = self.backend.get() {
-            backend.lookup(client, transaction, kind, schema, name)
+            // A provider's schemas do not nest: a path names none of them.
+            if schema.is_nested() {
+                return Ok(None);
+            }
+            backend.lookup(client, transaction, kind, &schema.leaf(), name)
         } else {
             Ok(self.get_entry(transaction, kind, schema, name))
         }
@@ -237,12 +241,15 @@ impl Catalog {
         &self,
         client: &Arc<roastedduck_function::FunctionClient>,
         transaction: &Transaction,
-        name: &[u8],
+        key: &SchemaKey,
     ) -> Result<Option<Arc<CatalogEntry>>> {
         if let Some(backend) = self.backend.get() {
-            backend.lookup(client, transaction, CatalogType::Schema, b"", name)
+            if key.is_nested() {
+                return Ok(None);
+            }
+            backend.lookup(client, transaction, CatalogType::Schema, b"", &key.leaf())
         } else {
-            Ok(self.schema(transaction, name))
+            Ok(self.schema(transaction, key))
         }
     }
 
@@ -271,7 +278,7 @@ impl Catalog {
         self.schemas.register_default(
             schema_name.clone(),
             Arc::new(move || {
-                let schema = SchemaEntry::new(&catalog_name, &schema_name);
+                let schema = SchemaEntry::new(&catalog_name, &SchemaKey::new(&schema_name));
                 if let Some(defaults) = defaults.upgrade() {
                     for (owner, name, kind) in defaults
                         .lock()
@@ -355,22 +362,21 @@ impl Catalog {
 
     /// Makes the catalog's name refer to `schema.name` (`Catalog::SetDefaultTable`); an
     /// empty schema is `main`.
-    pub fn set_default_table(&self, schema: impl AsRef<[u8]>, name: impl AsRef<[u8]>) {
+    pub fn set_default_table(&self, schema: &SchemaKey, name: impl AsRef<[u8]>) {
         let name = name.as_ref();
-        let schema = schema.as_ref();
         let schema = if schema.is_empty() {
-            DEFAULT_SCHEMA.as_bytes()
+            SchemaKey::main()
         } else {
-            schema
+            schema.clone()
         };
         *self
             .default_table
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((schema.into(), name.into()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((schema, name.into()));
     }
 
     /// The (schema, name) of the default table, if any (`Catalog::HasDefaultTable`).
-    pub fn default_table(&self) -> Option<(ByteString, ByteString)> {
+    pub fn default_table(&self) -> Option<(SchemaKey, ByteString)> {
         self.default_table
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -439,15 +445,13 @@ impl Catalog {
         &self.schemas
     }
 
-    /// The schema whose schema key is `name` (its name, or its path for a nested schema),
-    /// if visible to `transaction` (`Catalog::GetSchema` with a schema path,
-    /// `LookupSchemaPath`).
-    pub fn schema(&self, transaction: &Transaction, name: impl AsRef<[u8]>) -> Option<Arc<CatalogEntry>> {
-        let name = name.as_ref();
-        if !is_nested_schema_key(name) {
-            return self.schemas.get(transaction, name);
+    /// The schema `key` names, if visible to `transaction` (`Catalog::GetSchema` with a
+    /// schema path, `LookupSchemaPath`).
+    pub fn schema(&self, transaction: &Transaction, key: &SchemaKey) -> Option<Arc<CatalogEntry>> {
+        if !key.is_nested() {
+            return self.schemas.get(transaction, key.leaf());
         }
-        let mut components = name.split(|&byte| byte == SCHEMA_KEY_SEPARATOR);
+        let mut components = key.path().into_iter();
         let mut schema = self.schemas.get(transaction, components.next()?)?;
         for component in components {
             let child = schema.as_schema()?.schemas.get(transaction, component)?;
@@ -456,16 +460,16 @@ impl Catalog {
         Some(schema)
     }
 
-    /// The schemas along the path of the schema key `key`, outermost first, or the index of
-    /// the first component no visible schema has (`LookupSchemaPath`). The entries' names
-    /// spell the path as created.
+    /// The schemas along the path of `key`, outermost first, or the index of the first
+    /// component no visible schema has (`LookupSchemaPath`). The entries' names spell the
+    /// path as created.
     pub fn schema_path_entries(
         &self,
         transaction: &Transaction,
-        key: &[u8],
+        key: &SchemaKey,
     ) -> std::result::Result<Vec<Arc<CatalogEntry>>, usize> {
         let mut entries: Vec<Arc<CatalogEntry>> = Vec::new();
-        for (index, component) in roastedduck_ast::schema_key::schema_key_path(key).iter().enumerate() {
+        for (index, component) in key.path().iter().enumerate() {
             let found = match entries.last() {
                 None => self.schemas.get(transaction, component),
                 Some(parent) => parent
@@ -483,10 +487,10 @@ impl Catalog {
     /// `Catalog::ResolveSchema`: the schema a string argument names (a `schema` parameter of a
     /// function): a dotted path names a nested schema when that schema exists, else the
     /// argument is one schema name (`SchemaPathCandidates`). An argument with an empty part
-    /// that names no schema is an error; a missing schema is one too. Returns the schema
+    /// that names no schema is an error; a missing schema is one too. Returns the schema's
     /// key, spelled as the schemas were created.
-    pub fn resolve_schema_argument(&self, transaction: &Transaction, argument: &[u8]) -> Result<ByteString> {
-        let literal = ByteString::from(argument);
+    pub fn resolve_schema_argument(&self, transaction: &Transaction, argument: &[u8]) -> Result<SchemaKey> {
+        let literal = SchemaKey::new(argument);
         let mut candidates = Vec::with_capacity(2);
         let mut parse_error = None;
         match roastedduck_ast::QualifiedName::parse_components(argument) {
@@ -502,8 +506,9 @@ impl Catalog {
                     ));
                     candidates.push(literal);
                 } else {
-                    let is_literal = path.len() == 1 && path[0] == literal;
-                    candidates.push(roastedduck_ast::schema_key::schema_key(&path));
+                    let key = SchemaKey::from_path(&path);
+                    let is_literal = key == literal;
+                    candidates.push(key);
                     if !is_literal {
                         candidates.push(literal);
                     }
@@ -526,58 +531,58 @@ impl Catalog {
             let missing = self
                 .schema_path_entries(transaction, key)
                 .err()
-                .and_then(|index| roastedduck_ast::schema_key::schema_key_path(key).into_iter().nth(index))
-                .unwrap_or_else(|| key.clone());
+                .and_then(|index| key.path().into_iter().nth(index))
+                .unwrap_or_else(|| key.leaf());
             missing_entry(CatalogType::Schema, missing)
         })
     }
 
-    /// The schema key `key` spelled as its schemas were created, if they exist.
-    pub fn canonical_schema_key(&self, transaction: &Transaction, key: &[u8]) -> Option<ByteString> {
+    /// `key` spelled as its schemas were created, if they exist.
+    pub fn canonical_schema_key(&self, transaction: &Transaction, key: &SchemaKey) -> Option<SchemaKey> {
         let entries = self.schema_path_entries(transaction, key).ok()?;
         let names: Vec<ByteString> = entries.iter().map(|entry| entry.name().clone()).collect();
-        Some(roastedduck_ast::schema_key::schema_key(&names))
+        Some(SchemaKey::from_path(&names))
     }
 
-    /// The set holding the schema with key `key`: the catalog's schemas for a top-level
-    /// one, its parent's for a nested one (`SchemaCatalogEntry::set`). `None` when the
-    /// parent is not visible to `transaction`.
-    pub fn schema_set(&self, transaction: &Transaction, key: &[u8]) -> Option<Arc<CatalogSet>> {
-        match schema_key_parent(key) {
+    /// The set holding the schema `key` names: the catalog's schemas for a top-level one,
+    /// its parent's for a nested one (`SchemaCatalogEntry::set`). `None` when the parent is
+    /// not visible to `transaction`.
+    pub fn schema_set(&self, transaction: &Transaction, key: &SchemaKey) -> Option<Arc<CatalogSet>> {
+        match key.parent() {
             None => Some(Arc::clone(&self.schemas)),
             Some(parent) => {
-                let parent = self.schema(transaction, parent)?;
+                let parent = self.schema(transaction, &parent)?;
                 Some(Arc::clone(&parent.as_schema()?.schemas))
             }
         }
     }
 
-    /// Every schema visible to `transaction` with its schema key, each followed by the
-    /// schemas nested in it, depth first (`DuckCatalog::ScanSchemas` with
-    /// `ScanSchemaTree`).
-    pub fn schema_tree(&self, transaction: &Transaction) -> Vec<(ByteString, Arc<CatalogEntry>)> {
+    /// Every schema visible to `transaction` with its key, each followed by the schemas
+    /// nested in it, depth first (`DuckCatalog::ScanSchemas` with `ScanSchemaTree`).
+    pub fn schema_tree(&self, transaction: &Transaction) -> Vec<(SchemaKey, Arc<CatalogEntry>)> {
         let mut result = Vec::new();
         for schema in self.schemas.scan(transaction) {
-            let key = schema.name().clone();
-            Self::visit_schema_tree(transaction, &key, schema, &mut result);
+            let key = SchemaKey::new(schema.name());
+            Self::visit_schema_tree(transaction, key, schema, &mut result);
         }
         result
     }
 
     fn visit_schema_tree(
         transaction: &Transaction,
-        key: &[u8],
+        key: SchemaKey,
         schema: Arc<CatalogEntry>,
-        result: &mut Vec<(ByteString, Arc<CatalogEntry>)>,
+        result: &mut Vec<(SchemaKey, Arc<CatalogEntry>)>,
     ) {
         let children = schema
             .as_schema()
             .map(|contents| contents.schemas.scan(transaction))
             .unwrap_or_default();
-        result.push((ByteString::from(key), schema));
+        let parent = key.clone();
+        result.push((key, schema));
         for child in children {
-            let child_key = child_schema_key(key, child.name());
-            Self::visit_schema_tree(transaction, &child_key, child, result);
+            let child_key = parent.child(child.name());
+            Self::visit_schema_tree(transaction, child_key, child, result);
         }
     }
 
@@ -622,15 +627,16 @@ impl Catalog {
     /// (DuckDB's `DefaultSchemaGenerator` and `DefaultViewGenerator`).
     pub fn register_view_in(
         &self,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         name: impl AsRef<[u8]>,
         view: crate::ViewEntry,
     ) -> Result<()> {
         let name = name.as_ref();
-        let schema = schema.as_ref();
-
         if self.schema(&Transaction::system(), schema).is_none() {
-            let mut entry = self.new_entry(schema, EntryKind::Schema(SchemaEntry::new(&self.name, schema)));
+            let mut entry = self.new_entry(
+                schema.leaf(),
+                EntryKind::Schema(SchemaEntry::new(&self.name, schema)),
+            );
             entry.internal = true;
             self.schemas.create_committed(entry)?;
         }
@@ -645,7 +651,7 @@ impl Catalog {
     /// varargs and return type replaces the existing one in place, the others are appended.
     pub fn register_scalar_functions_merged(&self, set: ScalarFunctionSet) -> Result<()> {
         let schema = self
-            .schema(&Transaction::system(), DEFAULT_SCHEMA)
+            .schema(&Transaction::system(), &SchemaKey::main())
             .ok_or_else(missing_main)?;
         let schema = schema.as_schema().ok_or_else(missing_main)?;
         let existing = schema.functions.get_committed(set.name.as_bytes());
@@ -660,7 +666,7 @@ impl Catalog {
         let mut merged = current.clone();
         merged.merge_function_set(set, true);
         let mut kind = EntryKind::ScalarFunction(merged);
-        kind.set_function_catalog(self.name(), DEFAULT_SCHEMA);
+        kind.set_function_catalog(self.name(), &SchemaKey::main());
         let mut entry = self.new_entry(existing.name(), kind);
         entry.oid = existing.oid;
         entry.internal = true;
@@ -672,7 +678,7 @@ impl Catalog {
     /// (`MergeFunctionSet` without override: an existing overload is an error).
     pub fn register_table_functions_merged(&self, set: TableFunctionSet) -> Result<()> {
         let schema = self
-            .schema(&Transaction::system(), DEFAULT_SCHEMA)
+            .schema(&Transaction::system(), &SchemaKey::main())
             .ok_or_else(missing_main)?;
         let schema = schema.as_schema().ok_or_else(missing_main)?;
         let existing = schema.table_functions.get_committed(set.name.as_bytes());
@@ -694,7 +700,7 @@ impl Catalog {
             ));
         }
         let mut kind = EntryKind::TableFunction(merged);
-        kind.set_function_catalog(self.name(), DEFAULT_SCHEMA);
+        kind.set_function_catalog(self.name(), &SchemaKey::main());
         let mut entry = self.new_entry(existing.name(), kind);
         entry.oid = existing.oid;
         entry.internal = true;
@@ -712,7 +718,7 @@ impl Catalog {
         let name = name.as_ref();
 
         let schema = self
-            .schema(&Transaction::system(), DEFAULT_SCHEMA)
+            .schema(&Transaction::system(), &SchemaKey::main())
             .ok_or_else(missing_main)?;
         let schema = schema.as_schema().ok_or_else(missing_main)?;
         let existing = schema.functions.get_committed(name).ok_or_else(|| {
@@ -728,7 +734,7 @@ impl Catalog {
         let mut altered = current.clone();
         alter(&mut altered)?;
         let mut kind = EntryKind::ScalarFunction(altered);
-        kind.set_function_catalog(self.name(), DEFAULT_SCHEMA);
+        kind.set_function_catalog(self.name(), &SchemaKey::main());
         let mut entry = self.new_entry(existing.name(), kind);
         entry.oid = existing.oid;
         entry.internal = true;
@@ -753,7 +759,7 @@ impl Catalog {
         let name = name.as_ref();
 
         let schema = self
-            .schema(&Transaction::system(), DEFAULT_SCHEMA)
+            .schema(&Transaction::system(), &SchemaKey::main())
             .ok_or_else(missing_main)?;
         let schema = schema.as_schema().ok_or_else(missing_main)?;
         let function = collation.function.clone();
@@ -766,7 +772,7 @@ impl Catalog {
         set.add(function);
         let name = set.name.clone();
         let mut kind = EntryKind::ScalarFunction(set);
-        kind.set_function_catalog(self.name(), DEFAULT_SCHEMA);
+        kind.set_function_catalog(self.name(), &SchemaKey::main());
         let mut entry = self.new_entry(name.clone(), kind);
         entry.internal = true;
         if schema.functions.get_committed(name.as_bytes()).is_none() {
@@ -778,10 +784,10 @@ impl Catalog {
     /// Adds an internal entry to the set of `main` its kind belongs to.
     fn register_builtin(&self, name: ByteString, mut kind: EntryKind) -> Result<()> {
         let schema = self
-            .schema(&Transaction::system(), DEFAULT_SCHEMA)
+            .schema(&Transaction::system(), &SchemaKey::main())
             .ok_or_else(missing_main)?;
         let schema = schema.as_schema().ok_or_else(missing_main)?;
-        kind.set_function_catalog(self.name(), DEFAULT_SCHEMA);
+        kind.set_function_catalog(self.name(), &SchemaKey::main());
         let mut entry = self.new_entry(name, kind);
         entry.internal = true;
         let set = match entry.catalog_type() {
@@ -800,15 +806,13 @@ impl Catalog {
         &self,
         transaction: &Transaction,
         ty: CatalogType,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         name: impl AsRef<[u8]>,
     ) -> Option<Arc<CatalogEntry>> {
         let name = name.as_ref();
-        let schema = schema.as_ref();
-
         if ty == CatalogType::Schema {
             // A schema of the schema `schema` (empty: of the catalog).
-            return self.schema(transaction, child_schema_key(schema, name));
+            return self.schema(transaction, &schema.child(name));
         }
         let schema_entry = self.schema(transaction, schema)?;
         let schema_entry = schema_entry.as_schema()?;
@@ -849,19 +853,15 @@ impl Catalog {
         }
     }
 
-    fn schema_entry(&self, transaction: &Transaction, schema: impl AsRef<[u8]>) -> Result<Arc<CatalogEntry>> {
-        let schema = schema.as_ref();
-
+    fn schema_entry(&self, transaction: &Transaction, schema: &SchemaKey) -> Result<Arc<CatalogEntry>> {
         self.schema(transaction, schema)
-            .ok_or_else(|| missing_entry(CatalogType::Schema, schema))
+            .ok_or_else(|| missing_entry(CatalogType::Schema, schema.display()))
     }
 
     /// Creates a schema read from a checkpoint, visible to every transaction; an existing
-    /// schema is kept (`IGNORE_ON_CONFLICT`). `name` is the schema key: a nested schema
-    /// goes into its parent, which a checkpoint stores before it.
-    pub fn create_schema_committed(&self, name: impl AsRef<[u8]>) -> Result<()> {
-        let name = name.as_ref();
-
+    /// schema is kept (`IGNORE_ON_CONFLICT`). A nested schema goes into its parent, which
+    /// a checkpoint stores before it.
+    pub fn create_schema_committed(&self, name: &SchemaKey) -> Result<()> {
         let system = Transaction::system();
         if self.schema(&system, name).is_some() {
             return Ok(());
@@ -869,18 +869,15 @@ impl Catalog {
         let set = self.schema_set(&system, name).ok_or_else(|| {
             Error::catalog(roastedduck_common::byte_format!(
                 "Schema with name {} does not exist!",
-                schema_key_display(schema_key_parent(name).unwrap_or_default())
+                name.parent().unwrap_or_default().display()
             ))
         })?;
-        let mut entry = self.new_entry(
-            schema_key_name(name),
-            EntryKind::Schema(SchemaEntry::new(&self.name, name)),
-        );
+        let mut entry = self.new_entry(name.leaf(), EntryKind::Schema(SchemaEntry::new(&self.name, name)));
         // Every catalog generates these schemas on demand, as internal ones; older files
         // stored them (`DefaultSchemaGenerator`).
         entry.internal = ["information_schema", "pg_catalog"]
             .iter()
-            .any(|schema| schema.as_bytes().eq_ignore_ascii_case(name));
+            .any(|schema| name.is_named(schema));
         set.create_committed(entry)
     }
 
@@ -888,9 +885,7 @@ impl Catalog {
     /// What it depends on must exist: the dependency manager cannot link a missing entry
     /// (`CreateDependency` while `CheckpointReader` creates the entry), so a database whose
     /// stored dependency is missing does not load.
-    pub fn create_entry_committed(&self, schema: impl AsRef<[u8]>, entry: CatalogEntry) -> Result<()> {
-        let schema = schema.as_ref();
-
+    pub fn create_entry_committed(&self, schema: &SchemaKey, entry: CatalogEntry) -> Result<()> {
         let system = Transaction::system();
         let schema_entry = self.schema_entry(&system, schema)?;
         if !entry.internal {
@@ -918,9 +913,7 @@ impl Catalog {
         info: &roastedduck_ast::CatalogEntryInfo,
     ) -> bool {
         if info.catalog_type == roastedduck_ast::CatalogType::SchemaEntry {
-            return self
-                .schema(transaction, child_schema_key(&info.schema, &info.name))
-                .is_some();
+            return self.schema(transaction, &info.schema.child(&info.name)).is_some();
         }
         CatalogType::from_ast(info.catalog_type).is_some_and(|ty| {
             self.get_entry(transaction, ty, &info.schema, &info.name)
@@ -928,17 +921,15 @@ impl Catalog {
         })
     }
 
-    /// `CREATE SCHEMA` (DuckDB's `DuckCatalog::CreateSchema`). `name` is the schema key of
-    /// the new schema: a nested schema is created in its parent
-    /// (`DuckSchemaEntry::CreateSchema`), on which it depends.
+    /// `CREATE SCHEMA` (DuckDB's `DuckCatalog::CreateSchema`) of the schema `name`: a
+    /// nested schema is created in its parent (`DuckSchemaEntry::CreateSchema`), on which it
+    /// depends.
     pub fn create_schema(
         &self,
         transaction: &Transaction,
-        name: impl AsRef<[u8]>,
+        name: &SchemaKey,
         on_conflict: OnCreateConflict,
     ) -> Result<()> {
-        let name = name.as_ref();
-
         if self.create_schema_internal(transaction, name)? {
             return Ok(());
         }
@@ -955,37 +946,35 @@ impl Catalog {
                 }
                 Ok(())
             }
-            _ => Err(entry_already_exists(CatalogType::Schema, schema_key_name(name))),
+            _ => Err(entry_already_exists(CatalogType::Schema, name.leaf())),
         }
     }
 
-    /// `DuckCatalog::CreateSchemaInternal`: creates the schema `name` (a schema key) in the
-    /// catalog or in its parent; `false` when a schema of that name exists there. The
-    /// parent path is looked up first (`LookupSchemaPath`): a missing top-level schema is
-    /// "not a catalog or schema", a missing schema below it does not exist.
-    fn create_schema_internal(&self, transaction: &Transaction, name: &[u8]) -> Result<bool> {
-        let set = match schema_key_parent(name) {
+    /// `DuckCatalog::CreateSchemaInternal`: creates the schema `name` in the catalog or in
+    /// its parent; `false` when a schema of that name exists there. The parent path is
+    /// looked up first (`LookupSchemaPath`): a missing top-level schema is "not a catalog or
+    /// schema", a missing schema below it does not exist.
+    fn create_schema_internal(&self, transaction: &Transaction, name: &SchemaKey) -> Result<bool> {
+        let set = match name.parent() {
             None => Arc::clone(&self.schemas),
             Some(parent) => {
-                let mut prefix = ByteString::new();
                 let mut schema: Option<Arc<CatalogEntry>> = None;
-                for component in parent.split(|&byte| byte == SCHEMA_KEY_SEPARATOR) {
+                for component in parent.path() {
                     let found = match &schema {
-                        None => self.schemas.get(transaction, component),
+                        None => self.schemas.get(transaction, &component),
                         Some(schema) => schema
                             .as_schema()
-                            .and_then(|contents| contents.schemas.get(transaction, component)),
+                            .and_then(|contents| contents.schemas.get(transaction, &component)),
                     };
                     let Some(found) = found else {
                         if schema.is_none() {
                             return Err(Error::catalog(roastedduck_common::byte_format!(
                                 "{} is not a catalog or schema",
-                                roastedduck_types::identifier::write_quoted_bytes(component, b'"')
+                                roastedduck_types::identifier::write_quoted_bytes(&component, b'"')
                             )));
                         }
                         return Err(missing_entry(CatalogType::Schema, component));
                     };
-                    prefix = child_schema_key(&prefix, component);
                     schema = Some(found);
                 }
                 let parent = schema.ok_or_else(|| Error::internal("empty schema path"))?;
@@ -993,10 +982,7 @@ impl Catalog {
                 Arc::clone(&contents.schemas)
             }
         };
-        let entry = self.new_entry(
-            schema_key_name(name),
-            EntryKind::Schema(SchemaEntry::new(&self.name, name)),
-        );
+        let entry = self.new_entry(name.leaf(), EntryKind::Schema(SchemaEntry::new(&self.name, name)));
         set.create(transaction, entry)
     }
 
@@ -1005,7 +991,7 @@ impl Catalog {
     pub fn create_entry(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         entry: CatalogEntry,
         on_conflict: OnCreateConflict,
     ) -> Result<bool> {
@@ -1019,13 +1005,11 @@ impl Catalog {
     pub fn create_entry_replacing(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         entry: CatalogEntry,
         on_conflict: OnCreateConflict,
         referenced: &[ReferencedDependencies],
     ) -> Result<bool> {
-        let schema = schema.as_ref();
-
         let name = entry.name().to_owned();
         let dependencies: Vec<roastedduck_ast::CatalogEntryInfo> = entry
             .dependencies
@@ -1062,8 +1046,7 @@ impl Catalog {
 
         for subject in dependencies {
             let set = if subject.catalog_type == roastedduck_ast::CatalogType::SchemaEntry {
-                let Some(set) = self.schema_set(transaction, &child_schema_key(&subject.schema, &subject.name))
-                else {
+                let Some(set) = self.schema_set(transaction, &subject.schema.child(&subject.name)) else {
                     continue;
                 };
                 set
@@ -1098,13 +1081,11 @@ impl Catalog {
     fn create_entry_in_schema(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         entry: CatalogEntry,
         on_conflict: OnCreateConflict,
         referenced: &[ReferencedDependencies],
     ) -> Result<bool> {
-        let schema = schema.as_ref();
-
         let schema_entry = self.schema_entry(transaction, schema)?;
         let schema_entry = schema_entry.as_schema().ok_or_else(missing_main)?;
         let set = Self::set_for(schema_entry, entry.catalog_type());
@@ -1160,14 +1141,12 @@ impl Catalog {
     pub fn replace_entry(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         ty: CatalogType,
         name: impl AsRef<[u8]>,
         entry: CatalogEntry,
     ) -> Result<()> {
         let name = name.as_ref();
-        let schema = schema.as_ref();
-
         let schema_entry = self.schema_entry(transaction, schema)?;
         let schema_entry = schema_entry.as_schema().ok_or_else(missing_main)?;
         let set = Self::set_for(schema_entry, ty);
@@ -1184,7 +1163,7 @@ impl Catalog {
     pub fn alter_entry(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         ty: CatalogType,
         name: impl AsRef<[u8]>,
         entry: CatalogEntry,
@@ -1192,8 +1171,6 @@ impl Catalog {
         info: Option<roastedduck_ast::AlterInfo>,
     ) -> Result<()> {
         let name = name.as_ref();
-        let schema = schema.as_ref();
-
         let schema_entry = self.schema_entry(transaction, schema)?;
         let schema_entry = schema_entry.as_schema().ok_or_else(missing_main)?;
         let set = Self::set_for(schema_entry, ty);
@@ -1254,7 +1231,7 @@ impl Catalog {
                         fk_type: ForeignKeyType::FkTypePrimaryKeyTable,
                         // `fk_info.schema = info.GetQualifiedName().Schema()`: the innermost
                         // schema.
-                        schema: ByteString::from(schema_key_name(&info.schema)),
+                        schema: info.schema.leaf(),
                         table: fk.fk_table.clone(),
                         pk_keys: fk.pk_keys.clone(),
                         fk_keys: fk.fk_keys.clone(),
@@ -1306,7 +1283,7 @@ impl Catalog {
     pub fn rename_entry(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         ty: CatalogType,
         name: impl AsRef<[u8]>,
         entry: CatalogEntry,
@@ -1314,8 +1291,6 @@ impl Catalog {
         info: Option<roastedduck_ast::AlterInfo>,
     ) -> Result<()> {
         let name = name.as_ref();
-        let schema = schema.as_ref();
-
         let schema_entry = self.schema_entry(transaction, schema)?;
         let schema_entry = schema_entry.as_schema().ok_or_else(missing_main)?;
         let set = Self::set_for(schema_entry, ty);
@@ -1364,10 +1339,9 @@ impl Catalog {
     pub fn table_indexes(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         table: impl AsRef<[u8]>,
     ) -> Vec<Arc<CatalogEntry>> {
-        let schema = schema.as_ref();
         let table = table.as_ref();
 
         let Some(schema_entry) = self.schema(transaction, schema) else {
@@ -1391,7 +1365,7 @@ impl Catalog {
         &self,
         transaction: &Transaction,
         ty: CatalogType,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         name: impl AsRef<[u8]>,
         cascade: bool,
         if_exists: bool,
@@ -1406,7 +1380,7 @@ impl Catalog {
         &self,
         transaction: &Transaction,
         ty: CatalogType,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         name: impl AsRef<[u8]>,
         cascade: bool,
         if_exists: bool,
@@ -1433,7 +1407,7 @@ impl Catalog {
         &self,
         transaction: &Transaction,
         ty: CatalogType,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         name: impl AsRef<[u8]>,
         cascade: bool,
         if_exists: bool,
@@ -1441,10 +1415,9 @@ impl Catalog {
         referenced: &[ReferencedDependencies],
     ) -> Result<()> {
         let name = name.as_ref();
-        let schema = schema.as_ref();
-
         if ty == CatalogType::Schema {
-            return self.drop_schema(transaction, name, cascade, if_exists);
+            // A schema of the schema `schema` (empty: of the catalog).
+            return self.drop_schema(transaction, &schema.child(name), cascade, if_exists);
         }
         if if_exists && self.schema(transaction, schema).is_none() {
             return Ok(());
@@ -1488,7 +1461,7 @@ impl Catalog {
     fn drop_entry_internal(
         &self,
         transaction: &Transaction,
-        schema: &[u8],
+        schema: &SchemaKey,
         existing: &Arc<CatalogEntry>,
         cascade: bool,
         allow_internal: bool,
@@ -1510,8 +1483,8 @@ impl Catalog {
                 }
             }
             let schema_name = self
-                .schema(transaction, schema)
-                .map_or_else(|| schema.into(), |entry| entry.name().clone());
+                .canonical_schema_key(transaction, schema)
+                .unwrap_or_else(|| schema.clone());
             alters = crate::dependencies::foreign_key_alters(
                 self.name(),
                 &schema_name,
@@ -1547,7 +1520,7 @@ impl Catalog {
     fn drop_object(
         &self,
         transaction: &Transaction,
-        schema: &[u8],
+        schema: &SchemaKey,
         existing: &Arc<CatalogEntry>,
         cascade: bool,
         allow_internal: bool,
@@ -1567,7 +1540,7 @@ impl Catalog {
         }
         // `CheckDropDependencies`.
         let targets = self.drop_targets(transaction, schema, existing);
-        let mut to_drop: Vec<(ByteString, Arc<CatalogEntry>)> = targets
+        let mut to_drop: Vec<(SchemaKey, Arc<CatalogEntry>)> = targets
             .dependents
             .into_iter()
             .filter(|(_, dependent)| !dropping.contains(&dependent.oid))
@@ -1609,7 +1582,7 @@ impl Catalog {
     fn drop_dependent(
         &self,
         transaction: &Transaction,
-        schema: &[u8],
+        schema: &SchemaKey,
         entry: &CatalogEntry,
         cascade: bool,
         dropping: &[u64],
@@ -1639,7 +1612,12 @@ impl Catalog {
     /// entries one by one, and the sets keep the chains of the entries it already dropped,
     /// so each scan visits every name the catalog had: one scan instead of three keeps a
     /// cascade over many tables as fast as the drop of its entries one set at a time was.
-    fn drop_targets(&self, transaction: &Transaction, schema: &[u8], existing: &CatalogEntry) -> DropTargets {
+    fn drop_targets(
+        &self,
+        transaction: &Transaction,
+        schema: &SchemaKey,
+        existing: &CatalogEntry,
+    ) -> DropTargets {
         let mut targets = DropTargets::default();
         let table = existing.catalog_type() == CatalogType::Table;
         for (schema_key, schema_entry) in self.schema_tree(transaction) {
@@ -1714,7 +1692,7 @@ impl Catalog {
         [&contents.tables, &contents.sequences]
             .into_iter()
             .filter_map(|set| set.get(transaction, &owner.name))
-            .find(|candidate| candidate.is_described_by(schema_entry.name(), owner))
+            .find(|candidate| candidate.is_described_by(&owner.schema, owner))
     }
 
     /// The tables and sequences of this catalog that `entry` of `schema` owns, with
@@ -1722,11 +1700,9 @@ impl Catalog {
     fn owned_entries(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         entry: &CatalogEntry,
-    ) -> Vec<(ByteString, Arc<CatalogEntry>)> {
-        let schema = schema.as_ref();
-
+    ) -> Vec<(SchemaKey, Arc<CatalogEntry>)> {
         let mut result = Vec::new();
         for (schema_key, schema_entry) in self.schema_tree(transaction) {
             let Some(contents) = schema_entry.as_schema() else {
@@ -1753,18 +1729,16 @@ impl Catalog {
     pub fn change_ownership(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         entry: &CatalogEntry,
-        (owner_schema, owner_name): (impl AsRef<[u8]>, impl AsRef<[u8]>),
+        (owner_schema, owner_name): (&SchemaKey, impl AsRef<[u8]>),
         info: Option<roastedduck_ast::AlterInfo>,
     ) -> Result<()> {
-        let schema = schema.as_ref();
-        let owner_schema = owner_schema.as_ref();
         let owner_name = owner_name.as_ref();
-
         let missing = || {
             Error::catalog(roastedduck_common::byte_format!(
-                "CatalogElement \"{owner_schema}.{owner_name}\" does not exist!"
+                "CatalogElement \"{}.{owner_name}\" does not exist!",
+                owner_schema.dotted()
             ))
         };
         // `GetEntryInternal`: the entry is about to get a new version.
@@ -1782,7 +1756,9 @@ impl Catalog {
             .get(transaction, owner_name)
             .or_else(|| contents.sequences.get(transaction, owner_name))
             .ok_or_else(missing)?;
-        let owner_schema = owner_schema_entry.name().to_owned();
+        let owner_schema = self
+            .canonical_schema_key(transaction, owner_schema)
+            .unwrap_or_else(|| owner_schema.clone());
         let dependency_error =
             |message: ByteString| Error::new_bytes(roastedduck_common::ErrorKind::Dependency, message);
         if let Some(other) = self.owner(transaction, &owner) {
@@ -1846,13 +1822,11 @@ impl Catalog {
     pub fn set_comment(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         entry: &CatalogEntry,
         comment: Value,
         info: Option<roastedduck_ast::AlterInfo>,
     ) -> Result<()> {
-        let schema = schema.as_ref();
-
         let mut copy = entry
             .try_copy_with_oid(self.name.next_oid())
             .ok_or_else(|| Error::internal("COMMENT ON an entry that cannot be copied"))?;
@@ -1873,13 +1847,12 @@ impl Catalog {
     pub fn set_column_comment(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         entry: &CatalogEntry,
         (column, comment): (impl AsRef<[u8]>, Value),
         stored_dependencies: Option<Vec<roastedduck_ast::LogicalDependency>>,
         info: Option<roastedduck_ast::AlterInfo>,
     ) -> Result<()> {
-        let schema = schema.as_ref();
         let column = column.as_ref();
 
         let mut copy = entry
@@ -1940,11 +1913,9 @@ impl Catalog {
     pub fn dependents(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         entry: &CatalogEntry,
-    ) -> Vec<(ByteString, Arc<CatalogEntry>)> {
-        let schema = schema.as_ref();
-
+    ) -> Vec<(SchemaKey, Arc<CatalogEntry>)> {
         let mut result = Vec::new();
         for (schema_key, schema_entry) in self.schema_tree(transaction) {
             let Some(contents) = schema_entry.as_schema() else {
@@ -1977,7 +1948,7 @@ impl Catalog {
     fn collect_dependents(
         &self,
         transaction: &Transaction,
-        dependents: &[(ByteString, Arc<CatalogEntry>)],
+        dependents: &[(SchemaKey, Arc<CatalogEntry>)],
         subject: &CatalogEntry,
         message: &mut ByteString,
     ) {
@@ -2002,12 +1973,10 @@ impl Catalog {
     fn drop_schema(
         &self,
         transaction: &Transaction,
-        name: impl AsRef<[u8]>,
+        name: &SchemaKey,
         cascade: bool,
         if_exists: bool,
     ) -> Result<()> {
-        let name = name.as_ref();
-
         let Some(schema) = self.schema(transaction, name) else {
             if if_exists {
                 return Ok(());
@@ -2016,13 +1985,13 @@ impl Catalog {
             let missing = self
                 .schema_path_entries(transaction, name)
                 .err()
-                .and_then(|index| roastedduck_ast::schema_key::schema_key_path(name).into_iter().nth(index))
-                .unwrap_or_else(|| ByteString::from(schema_key_name(name)));
+                .and_then(|index| name.path().into_iter().nth(index))
+                .unwrap_or_else(|| name.leaf());
             return Err(missing_entry(CatalogType::Schema, missing));
         };
         let set = self
             .schema_set(transaction, name)
-            .ok_or_else(|| missing_entry(CatalogType::Schema, schema_key_name(name)))?;
+            .ok_or_else(|| missing_entry(CatalogType::Schema, name.leaf()))?;
         if schema.internal {
             return Err(Error::catalog(roastedduck_common::byte_format!(
                 "Cannot drop entry \"{}\" because it is an internal system entry",
@@ -2083,7 +2052,7 @@ impl Catalog {
         }
         // The nested schemas go first, each with what it holds.
         for child in &children {
-            self.drop_schema(transaction, child_schema_key(name, child.name()), cascade, true)?;
+            self.drop_schema(transaction, &name.child(child.name()), cascade, true)?;
         }
         // `DependencyManager::DropObject` of the schema: each entry depending on it goes with
         // `CatalogSet::DropEntry` and the schema's CASCADE, that is with the entry's own
@@ -2121,9 +2090,9 @@ impl Catalog {
 /// entry, or it owns the entry.
 fn depends_on(
     candidate: &CatalogEntry,
-    candidate_schema: &[u8],
+    candidate_schema: &SchemaKey,
     entry: &CatalogEntry,
-    schema: &[u8],
+    schema: &SchemaKey,
 ) -> bool {
     candidate.dependencies.iter().any(|dependency| {
         crate::dependencies::blocks_drop(dependency) && entry.is_described_by(schema, &dependency.entry)
@@ -2136,11 +2105,11 @@ fn depends_on(
 /// What goes with a dropped entry ([`Catalog::drop_targets`]), each with its schema.
 #[derive(Default)]
 struct DropTargets {
-    dependents: Vec<(ByteString, Arc<CatalogEntry>)>,
-    indexes: Vec<(ByteString, Arc<CatalogEntry>)>,
+    dependents: Vec<(SchemaKey, Arc<CatalogEntry>)>,
+    indexes: Vec<(SchemaKey, Arc<CatalogEntry>)>,
     /// The triggers of a dropped table.
-    triggers: Vec<(ByteString, Arc<CatalogEntry>)>,
-    owned: Vec<(ByteString, Arc<CatalogEntry>)>,
+    triggers: Vec<(SchemaKey, Arc<CatalogEntry>)>,
+    owned: Vec<(SchemaKey, Arc<CatalogEntry>)>,
 }
 
 /// `EntryToString` of the dependency manager.
@@ -2173,12 +2142,9 @@ fn entry_to_string(entry: &CatalogEntry) -> ByteString {
 
 /// Whether `name` is one of the builtin types every `main` schema holds (DuckDB's
 /// `DefaultTypeGenerator::CreateDefaultEntry`).
-fn is_builtin_type(schema: impl AsRef<[u8]>, name: impl AsRef<[u8]>) -> bool {
+fn is_builtin_type(schema: &SchemaKey, name: impl AsRef<[u8]>) -> bool {
     let name = name.as_ref();
-    let schema = schema.as_ref();
-
-    schema.eq_ignore_ascii_case(DEFAULT_SCHEMA.as_bytes())
-        && roastedduck_types::builtin_type_id(name).is_some()
+    schema.is_named(DEFAULT_SCHEMA) && roastedduck_types::builtin_type_id(name).is_some()
 }
 
 /// DuckDB's error for dropping or replacing an internal entry.
@@ -2248,7 +2214,9 @@ mod tests {
         catalog
             .register_builtin_collation("builtin_test", collation(true))
             .unwrap();
-        let schema = catalog.schema(&Transaction::system(), "main").unwrap();
+        let schema = catalog
+            .schema(&Transaction::system(), &SchemaKey::main())
+            .unwrap();
         let schema = schema.as_schema().unwrap();
         assert!(schema.collations.get_committed("builtin_test").is_some());
         assert!(schema.functions.get_committed("test_transform").is_none());
@@ -2284,13 +2252,13 @@ mod tests {
             entry.dependencies = vec![roastedduck_ast::LogicalDependency::on_entry(
                 "db",
                 roastedduck_ast::CatalogType::TypeEntry,
-                "main",
+                SchemaKey::main(),
                 "mood",
             )];
             entry
         };
         let error = catalog
-            .create_entry_committed("main", with_dependency("t2"))
+            .create_entry_committed(&SchemaKey::main(), with_dependency("t2"))
             .unwrap_err();
         assert_eq!(error.kind(), roastedduck_common::ErrorKind::Internal);
         assert_eq!(error.raw_message(), "Couldn't locate entry: 'main.mood(Type)'");
@@ -2300,9 +2268,9 @@ mod tests {
                 user_type: LogicalType::INTEGER,
             }),
         );
-        catalog.create_entry_committed("main", mood).unwrap();
+        catalog.create_entry_committed(&SchemaKey::main(), mood).unwrap();
         catalog
-            .create_entry_committed("main", with_dependency("t2"))
+            .create_entry_committed(&SchemaKey::main(), with_dependency("t2"))
             .unwrap();
     }
 
@@ -2312,7 +2280,9 @@ mod tests {
         let catalog = Catalog::unregistered("attached", Arc::clone(&allocator)).unwrap();
         let provisional = catalog.oid();
         assert_eq!(provisional, 20_000);
-        let schema = catalog.schema(&Transaction::system(), "main").unwrap();
+        let schema = catalog
+            .schema(&Transaction::system(), &SchemaKey::main())
+            .unwrap();
         assert!(schema.oid > provisional);
         assert_eq!(catalog.oid(), provisional);
         let initialized = catalog.new_entry("loaded", EntryKind::Schema(SchemaEntry::default()));
@@ -2343,7 +2313,9 @@ mod tests {
             marker.oid, 20_002,
             "registration must consume no object IDs beyond main's chain root"
         );
-        let schema = catalog.schema(&Transaction::system(), "pg_catalog").unwrap();
+        let schema = catalog
+            .schema(&Transaction::system(), &SchemaKey::new("pg_catalog"))
+            .unwrap();
         assert_eq!(schema.oid, marker.oid + 1);
         let functions = &schema.as_schema().unwrap().functions;
         assert!(functions.get_committed_existing("lazy_macro").is_none());
@@ -2375,7 +2347,12 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         catalog
-                            .get_entry(&Transaction::system(), CatalogType::Macro, "main", "lazy_macro")
+                            .get_entry(
+                                &Transaction::system(),
+                                CatalogType::Macro,
+                                &SchemaKey::main(),
+                                "lazy_macro",
+                            )
                             .unwrap()
                     })
                 })
@@ -2404,7 +2381,7 @@ mod tests {
         );
         let manager = TransactionManager::default();
         let transaction = manager.begin();
-        let schema = catalog.schema(&transaction, "main").unwrap();
+        let schema = catalog.schema(&transaction, &SchemaKey::main()).unwrap();
         let functions = &schema.as_schema().unwrap().functions;
         assert!(functions.get_committed_existing("lazy_macro").is_none());
         let attempted = catalog.new_entry("lazy_macro", EntryKind::Macro(crate::MacroEntry::new(vec![])));
@@ -2422,7 +2399,9 @@ mod tests {
     fn transaction_chain_and_successful_drop_nodes_have_instance_owned_ids() {
         let catalog = Catalog::new("system").unwrap();
         let manager = TransactionManager::default();
-        let schema = catalog.schema(&Transaction::system(), "main").unwrap();
+        let schema = catalog
+            .schema(&Transaction::system(), &SchemaKey::main())
+            .unwrap();
         let functions = &schema.as_schema().unwrap().functions;
         let transaction = manager.begin();
         let mut entry = catalog.new_entry("user_macro", EntryKind::Macro(crate::MacroEntry::new(vec![])));
@@ -2457,7 +2436,9 @@ mod tests {
     fn rename_nodes_keep_snapshot_visibility_and_rollback_identity() {
         let catalog = Catalog::new("system").unwrap();
         let manager = TransactionManager::default();
-        let schema = catalog.schema(&Transaction::system(), "main").unwrap();
+        let schema = catalog
+            .schema(&Transaction::system(), &SchemaKey::main())
+            .unwrap();
         let set = &schema.as_schema().unwrap().functions;
         let create = manager.begin();
         let mut entry = catalog.new_entry("old", EntryKind::Macro(crate::MacroEntry::new(vec![])));
@@ -2518,11 +2499,13 @@ mod tests {
         let ids = [
             attached.oid(),
             attached
-                .schema(&Transaction::system(), DEFAULT_SCHEMA)
+                .schema(&Transaction::system(), &SchemaKey::main())
                 .unwrap()
                 .oid,
             temp.oid(),
-            temp.schema(&Transaction::system(), DEFAULT_SCHEMA).unwrap().oid,
+            temp.schema(&Transaction::system(), &SchemaKey::main())
+                .unwrap()
+                .oid,
             left.new_entry("b", EntryKind::Schema(SchemaEntry::default())).oid,
         ];
         assert_eq!(ids, [20_003, 20_004, 20_006, 20_007, 20_009]);
@@ -2542,7 +2525,7 @@ mod tests {
             .get_entry(
                 &Transaction::system(),
                 CatalogType::Type,
-                DEFAULT_SCHEMA,
+                &SchemaKey::main(),
                 "INTEGER",
             )
             .unwrap();
@@ -2550,7 +2533,7 @@ mod tests {
             .get_entry(
                 &Transaction::system(),
                 CatalogType::Type,
-                DEFAULT_SCHEMA,
+                &SchemaKey::main(),
                 "INTEGER",
             )
             .unwrap();
@@ -2581,7 +2564,12 @@ mod tests {
         );
         entry.internal = true;
         catalog
-            .create_entry(&transaction, "main", entry, OnCreateConflict::ErrorOnConflict)
+            .create_entry(
+                &transaction,
+                &SchemaKey::main(),
+                entry,
+                OnCreateConflict::ErrorOnConflict,
+            )
             .unwrap();
         manager.commit(&transaction).unwrap();
 
@@ -2590,7 +2578,7 @@ mod tests {
             .drop_entry(
                 &transaction,
                 CatalogType::ScalarFunction,
-                "main",
+                &SchemaKey::main(),
                 "python_udf",
                 false,
                 false,
@@ -2601,7 +2589,7 @@ mod tests {
             .drop_entry_with_internal(
                 &transaction,
                 CatalogType::ScalarFunction,
-                "main",
+                &SchemaKey::main(),
                 "python_udf",
                 false,
                 false,
@@ -2610,7 +2598,12 @@ mod tests {
             .unwrap();
         assert!(
             catalog
-                .get_entry(&transaction, CatalogType::ScalarFunction, "main", "python_udf")
+                .get_entry(
+                    &transaction,
+                    CatalogType::ScalarFunction,
+                    &SchemaKey::main(),
+                    "python_udf"
+                )
                 .is_none()
         );
         manager.rollback(&transaction);
@@ -2618,14 +2611,19 @@ mod tests {
         let transaction = manager.begin();
         assert!(
             catalog
-                .get_entry(&transaction, CatalogType::ScalarFunction, "main", "python_udf")
+                .get_entry(
+                    &transaction,
+                    CatalogType::ScalarFunction,
+                    &SchemaKey::main(),
+                    "python_udf"
+                )
                 .is_some()
         );
         catalog
             .drop_entry_with_internal(
                 &transaction,
                 CatalogType::ScalarFunction,
-                "main",
+                &SchemaKey::main(),
                 "python_udf",
                 false,
                 false,
@@ -2636,7 +2634,12 @@ mod tests {
         let transaction = manager.begin();
         assert!(
             catalog
-                .get_entry(&transaction, CatalogType::ScalarFunction, "main", "python_udf")
+                .get_entry(
+                    &transaction,
+                    CatalogType::ScalarFunction,
+                    &SchemaKey::main(),
+                    "python_udf"
+                )
                 .is_none()
         );
         assert!(
@@ -2644,7 +2647,7 @@ mod tests {
                 .drop_entry_with_internal(
                     &transaction,
                     CatalogType::Type,
-                    "main",
+                    &SchemaKey::main(),
                     "INTEGER",
                     false,
                     false,
@@ -2662,7 +2665,7 @@ mod tests {
         let error = catalog
             .create_entry(
                 &transaction,
-                "main",
+                &SchemaKey::main(),
                 type_entry("INTEGER"),
                 OnCreateConflict::ErrorOnConflict,
             )
@@ -2674,7 +2677,7 @@ mod tests {
         let created = catalog
             .create_entry(
                 &transaction,
-                "main",
+                &SchemaKey::main(),
                 type_entry("integer"),
                 OnCreateConflict::IgnoreOnConflict,
             )
@@ -2684,7 +2687,7 @@ mod tests {
             catalog
                 .create_entry(
                     &transaction,
-                    "main",
+                    &SchemaKey::main(),
                     type_entry("mood"),
                     OnCreateConflict::ErrorOnConflict
                 )
@@ -2692,15 +2695,22 @@ mod tests {
         );
         assert!(
             catalog
-                .get_entry(&transaction, CatalogType::Type, "main", "MOOD")
+                .get_entry(&transaction, CatalogType::Type, &SchemaKey::main(), "MOOD")
                 .is_some()
         );
         catalog
-            .drop_entry(&transaction, CatalogType::Type, "main", "mood", false, false)
+            .drop_entry(
+                &transaction,
+                CatalogType::Type,
+                &SchemaKey::main(),
+                "mood",
+                false,
+                false,
+            )
             .unwrap();
         assert!(
             catalog
-                .get_entry(&transaction, CatalogType::Type, "main", "mood")
+                .get_entry(&transaction, CatalogType::Type, &SchemaKey::main(), "mood")
                 .is_none()
         );
     }

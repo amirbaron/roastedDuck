@@ -197,7 +197,8 @@ impl TableIoManager {
 #[derive(Debug)]
 pub struct DataTableInfo {
     io: Arc<TableIoManager>,
-    schema: RwLock<roastedduck_common::ByteString>,
+    /// The key of the table's schema (its whole path in a nested schema).
+    schema: RwLock<roastedduck_ast::SchemaKey>,
     table: RwLock<roastedduck_common::ByteString>,
     /// The indexes, shared by every version of the table.
     indexes: TableIndexList,
@@ -216,12 +217,12 @@ pub struct DataTableInfo {
 impl DataTableInfo {
     pub fn new(
         io: Arc<TableIoManager>,
-        schema: impl Into<roastedduck_common::ByteString>,
+        schema: roastedduck_ast::SchemaKey,
         table: impl Into<roastedduck_common::ByteString>,
     ) -> Self {
         Self {
             io,
-            schema: RwLock::new(schema.into()),
+            schema: RwLock::new(schema),
             table: RwLock::new(table.into()),
             indexes: TableIndexList::default(),
             stored_index_versions: Mutex::default(),
@@ -306,7 +307,8 @@ impl DataTableInfo {
         &self.io
     }
 
-    pub fn schema_name(&self) -> roastedduck_common::ByteString {
+    /// The key of the table's schema.
+    pub fn schema_name(&self) -> roastedduck_ast::SchemaKey {
         self.schema.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
@@ -423,7 +425,7 @@ impl DataTable {
     /// An empty table.
     pub fn new(
         io: Arc<TableIoManager>,
-        schema: impl Into<roastedduck_common::ByteString>,
+        schema: roastedduck_ast::SchemaKey,
         table: impl Into<roastedduck_common::ByteString>,
         columns: Vec<ColumnDefinition>,
     ) -> Arc<Self> {
@@ -441,7 +443,7 @@ impl DataTable {
     /// A table over existing row groups (read from a checkpoint).
     pub fn from_collection(
         io: Arc<TableIoManager>,
-        schema: impl Into<roastedduck_common::ByteString>,
+        schema: roastedduck_ast::SchemaKey,
         table: impl Into<roastedduck_common::ByteString>,
         columns: Vec<ColumnDefinition>,
         row_groups: RowGroupCollection,

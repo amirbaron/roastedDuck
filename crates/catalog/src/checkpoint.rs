@@ -12,9 +12,8 @@ use roastedduck_ast::{
     CatalogType as AstCatalogType, ColumnDefinition, ColumnList, Constraint, CreateInfo, CreateInfoKind,
     CreateMacroInfo, CreateSequenceInfo, CreateTableInfo, CreateTypeInfo, CreateViewInfo, ForeignKeyType,
     IndexConstraintType as AstIndexConstraintType, LogicalDependency, LogicalDependencyList,
-    OnCreateConflict, ParsedExpressionKind, TableColumnType,
+    OnCreateConflict, ParsedExpressionKind, SchemaKey, TableColumnType,
 };
-use roastedduck_ast::schema_key::{is_nested_schema_key, schema_key_name, schema_key_parent, schema_key_path};
 use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use roastedduck_serde::binary::BinarySerializer;
 use roastedduck_serde::{Deserializer, Serializer};
@@ -64,15 +63,14 @@ pub fn has_pending_index_replays(catalog: &Catalog) -> bool {
 
 pub(crate) fn base_info(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &SchemaKey,
     temporary: bool,
     kind: CreateInfoKind,
 ) -> CreateInfo {
     let catalog = catalog.as_ref();
-    let schema = schema.as_ref();
     CreateInfo {
         catalog: catalog.into(),
-        schema: schema.into(),
+        schema: schema.clone(),
         temporary,
         internal: false,
         on_conflict: OnCreateConflict::ErrorOnConflict,
@@ -86,9 +84,8 @@ pub(crate) fn base_info(
 }
 
 /// The `CreateInfo` of schema `schema` (`SchemaCatalogEntry::GetInfo`).
-pub fn schema_create_info(catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>) -> CreateInfo {
+pub fn schema_create_info(catalog: impl AsRef<[u8]>, schema: &SchemaKey) -> CreateInfo {
     let catalog = catalog.as_ref();
-    let schema = schema.as_ref();
     base_info(
         catalog,
         schema,
@@ -100,13 +97,12 @@ pub fn schema_create_info(catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>) -
 /// [`base_info`] carrying the dependencies `entry` records.
 fn entry_info(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &SchemaKey,
     entry: &CatalogEntry,
     temporary: bool,
     kind: CreateInfoKind,
 ) -> CreateInfo {
     let catalog = catalog.as_ref();
-    let schema = schema.as_ref();
     let mut info = base_info(catalog, schema, temporary, kind);
     // A copy of the entry's set iterates as it does.
     info.dependencies.set.clone_from(&entry.logical_dependencies);
@@ -117,12 +113,11 @@ fn entry_info(
 /// `TableCatalogEntry::GetInfo`.
 pub fn table_create_info(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &SchemaKey,
     entry: &CatalogEntry,
     table: &TableEntry,
 ) -> CreateInfo {
     let catalog = catalog.as_ref();
-    let schema = schema.as_ref();
     entry_info(
         catalog,
         schema,
@@ -136,7 +131,7 @@ pub fn table_create_info(
 /// dependencies and comment.
 pub(crate) fn trigger_create_info(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &SchemaKey,
     entry: &CatalogEntry,
     trigger: &roastedduck_ast::CreateTriggerInfo,
 ) -> CreateInfo {
@@ -181,12 +176,11 @@ pub fn table_definition(name: impl AsRef<[u8]>, table: &TableEntry) -> CreateTab
 /// `ViewCatalogEntry::GetInfo`.
 pub(crate) fn view_create_info(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &SchemaKey,
     entry: &CatalogEntry,
     view: &ViewEntry,
 ) -> CreateInfo {
     let catalog = catalog.as_ref();
-    let schema = schema.as_ref();
     let mut info = entry_info(
         catalog,
         schema,
@@ -230,12 +224,11 @@ pub(crate) fn index_create_info(
 /// `SequenceCatalogEntry::GetInfo`: the counter is stored as the start value.
 pub fn sequence_create_info(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &SchemaKey,
     entry: &CatalogEntry,
     sequence: &SequenceEntry,
 ) -> CreateInfo {
     let catalog = catalog.as_ref();
-    let schema = schema.as_ref();
     let data = sequence.data();
     entry_info(
         catalog,
@@ -259,12 +252,11 @@ pub fn sequence_create_info(
 /// `TypeCatalogEntry::GetInfo`.
 pub(crate) fn type_create_info(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &SchemaKey,
     entry: &CatalogEntry,
     ty: &TypeEntry,
 ) -> CreateInfo {
     let catalog = catalog.as_ref();
-    let schema = schema.as_ref();
     entry_info(
         catalog,
         schema,
@@ -281,11 +273,10 @@ pub(crate) fn type_create_info(
 /// `MacroCatalogEntry::GetInfo` (the entry's temporary flag is not part of it).
 pub(crate) fn macro_create_info(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &SchemaKey,
     entry: &CatalogEntry,
 ) -> Option<CreateInfo> {
     let catalog = catalog.as_ref();
-    let schema = schema.as_ref();
     let (macros, table) = match &entry.kind {
         EntryKind::Macro(function) => (function, false),
         EntryKind::TableMacro(function) => (function, true),
@@ -524,18 +515,18 @@ pub fn export_create_infos(
     Ok(reorder_by_dependencies(result))
 }
 
-/// The name of the entry `info` creates.
-fn create_info_name(info: &CreateInfo) -> &[u8] {
+/// The name of the entry `info` creates (a schema's own name, the leaf of its path).
+fn create_info_name(info: &CreateInfo) -> roastedduck_common::ByteString {
     match &info.kind {
-        CreateInfoKind::Schema(_) => &info.schema,
-        CreateInfoKind::Table(table) => &table.table,
-        CreateInfoKind::View(view) => &view.view_name,
-        CreateInfoKind::Sequence(sequence) => &sequence.name,
-        CreateInfoKind::Type(ty) => &ty.name,
-        CreateInfoKind::Macro(function) | CreateInfoKind::TableMacro(function) => &function.name,
-        CreateInfoKind::Index(index) => &index.name,
-        CreateInfoKind::Trigger(trigger) => &trigger.trigger_name,
-        CreateInfoKind::Secret(_) => b"",
+        CreateInfoKind::Schema(_) => info.schema.leaf(),
+        CreateInfoKind::Table(table) => table.table.clone(),
+        CreateInfoKind::View(view) => view.view_name.clone(),
+        CreateInfoKind::Sequence(sequence) => sequence.name.clone(),
+        CreateInfoKind::Type(ty) => ty.name.clone(),
+        CreateInfoKind::Macro(function) | CreateInfoKind::TableMacro(function) => function.name.clone(),
+        CreateInfoKind::Index(index) => index.name.clone(),
+        CreateInfoKind::Trigger(trigger) => trigger.trigger_name.clone(),
+        CreateInfoKind::Secret(_) => roastedduck_common::ByteString::new(),
     }
 }
 
@@ -561,9 +552,7 @@ fn mangled_name(
 /// entries the dependency manager records it depends on (its schema, the entries its
 /// dependencies name and the entries it owns), which are visited in the order of their
 /// mangled names; the rest keep their order (`GetCatalogEntries`).
-fn reorder_entries(
-    entries: Vec<(roastedduck_common::ByteString, Arc<CatalogEntry>)>,
-) -> Vec<(roastedduck_common::ByteString, Arc<CatalogEntry>)> {
+fn reorder_entries(entries: Vec<(SchemaKey, Arc<CatalogEntry>)>) -> Vec<(SchemaKey, Arc<CatalogEntry>)> {
     fn visit(index: usize, subjects: &[Vec<usize>], visited: &mut [bool], order: &mut Vec<usize>) {
         if visited[index] {
             return;
@@ -575,18 +564,18 @@ fn reorder_entries(
         order.push(index);
     }
     // A schema is paired with its own schema key, any other entry with its schema's.
-    let schema_name = |key: &[u8]| {
+    let schema_name = |key: &SchemaKey| {
         mangled_name(
             CatalogType::Schema,
-            &schema_key_path(schema_key_parent(key).unwrap_or_default()),
-            schema_key_name(key),
+            &key.parent().unwrap_or_default().path(),
+            &key.leaf(),
         )
     };
-    let entry_name = |(schema, entry): &(roastedduck_common::ByteString, Arc<CatalogEntry>)| {
+    let entry_name = |(schema, entry): &(SchemaKey, Arc<CatalogEntry>)| {
         if entry.catalog_type() == CatalogType::Schema {
             schema_name(schema)
         } else {
-            mangled_name(entry.catalog_type(), &schema_key_path(schema), entry.name())
+            mangled_name(entry.catalog_type(), &schema.path(), entry.name())
         }
     };
     let names: Vec<Vec<u8>> = entries.iter().map(entry_name).collect();
@@ -598,9 +587,9 @@ fn reorder_entries(
             let mut keys = Vec::new();
             if entry.catalog_type() != CatalogType::Schema {
                 keys.push(schema_name(schema));
-            } else if let Some(parent) = schema_key_parent(schema) {
+            } else if let Some(parent) = schema.parent() {
                 // A nested schema depends on its parent (`DuckSchemaEntry::CreateSchema`).
-                keys.push(schema_name(parent));
+                keys.push(schema_name(&parent));
             }
             for dependency in &entry.dependencies {
                 if let Some(ty) = CatalogType::from_ast(dependency.entry.catalog_type) {
@@ -620,7 +609,7 @@ fn reorder_entries(
                 {
                     keys.push(mangled_name(
                         owned.catalog_type(),
-                        &schema_key_path(owned_schema),
+                        &owned_schema.path(),
                         owned.name(),
                     ));
                 }
@@ -749,7 +738,7 @@ fn write_checkpoint_data(
 
     // `GetCatalogEntries` over `ScanSchemas`: each schema followed by the schemas nested in
     // it, each paired with its schema key.
-    let mut entries: Vec<(roastedduck_common::ByteString, Arc<CatalogEntry>)> = Vec::new();
+    let mut entries: Vec<(SchemaKey, Arc<CatalogEntry>)> = Vec::new();
     for (schema_name, schema) in catalog.schema_tree(transaction) {
         let Some(schema_entry) = schema.as_schema() else {
             continue;
@@ -818,7 +807,7 @@ fn write_checkpoint_data(
                 return Err(Error::internal(roastedduck_common::byte_format!(
                     "Checkpoint of index \"{}\" without its table \"{}.{}\"",
                     index.name(),
-                    schema_name,
+                    schema_name.dotted(),
                     info.info.table
                 )));
             }
@@ -864,7 +853,7 @@ fn write_checkpoint_data(
                         serializer.write_property(99, "catalog_type", &AstCatalogType::SchemaEntry)?;
                         // `SchemaCatalogEntry::GetInfo`: the schema name and comment, no
                         // catalog; a nested schema by its whole path in its catalog.
-                        let info_catalog: &[u8] = if is_nested_schema_key(schema) { &catalog_name } else { b"" };
+                        let info_catalog: &[u8] = if schema.is_nested() { &catalog_name } else { b"" };
                         let mut info = base_info(
                             info_catalog,
                             schema,
@@ -1221,11 +1210,7 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
     let transaction = Transaction::system();
     // The stored index data per table, taken by the index entries that follow
     // (`DataTableInfo::ExtractIndexStorageInfo`).
-    let mut index_storage: Vec<(
-        roastedduck_common::ByteString,
-        roastedduck_common::ByteString,
-        Vec<ArtStorageInfo>,
-    )> = Vec::new();
+    let mut index_storage: Vec<(SchemaKey, roastedduck_common::ByteString, Vec<ArtStorageInfo>)> = Vec::new();
     let mut reader = MetadataReader::new(metadata, meta_block, true)?;
     let mut deserializer =
         StreamDeserializer::new(&mut reader).with_storage_version(storage.block_manager().storage_version());
@@ -1518,11 +1503,7 @@ fn read_block_pointer_list(
 /// (`DataTableInfo::ExtractIndexStorageInfo`); an index without one gets an empty
 /// description.
 fn extract_index_storage(
-    index_storage: &mut [(
-        roastedduck_common::ByteString,
-        roastedduck_common::ByteString,
-        Vec<ArtStorageInfo>,
-    )],
+    index_storage: &mut [(SchemaKey, roastedduck_common::ByteString, Vec<ArtStorageInfo>)],
     info: &CreateInfo,
 ) -> ArtStorageInfo {
     let CreateInfoKind::Index(index) = &info.kind else {
@@ -1768,12 +1749,12 @@ mod tests {
             "idx1",
             EntryKind::Index(crate::IndexEntry {
                 info,
-                schema: "main".into(),
+                schema: SchemaKey::main(),
                 storage: None,
                 sql: "CREATE INDEX idx1 ON tbl (i)".into(),
             }),
         );
-        catalog.create_entry_committed("main", index).unwrap();
+        catalog.create_entry_committed(&SchemaKey::main(), index).unwrap();
         let size_before = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
         let mut started = false;
         let mut on_start = |_: MetaBlockPointer, lock: &mut dyn FnMut()| {

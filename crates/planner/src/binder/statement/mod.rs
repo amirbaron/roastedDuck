@@ -463,7 +463,7 @@ pub fn bind_pragma_info(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> R
     let lookup = |if_exists| {
         context.get_entry(
             "",
-            roastedduck_catalog::DEFAULT_SCHEMA,
+            &roastedduck_ast::SchemaKey::main(),
             roastedduck_catalog::CatalogType::PragmaFunction,
             &pragma.name,
             if_exists,
@@ -474,7 +474,7 @@ pub fn bind_pragma_info(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> R
     } else {
         let table_function = context.get_entry(
             "",
-            roastedduck_catalog::DEFAULT_SCHEMA,
+            &roastedduck_ast::SchemaKey::main(),
             roastedduck_catalog::CatalogType::TableFunction,
             &pragma.name,
             true,

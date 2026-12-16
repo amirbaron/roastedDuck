@@ -78,10 +78,7 @@ impl PegTransformer {
                 "Creating partial indexes is not supported currently",
             ));
         }
-        let mut info = create_info(
-            table.schema_name().clone(),
-            CreateInfoKind::Index(Box::new(index_info)),
-        );
+        let mut info = create_info(table.schema_name(), CreateInfoKind::Index(Box::new(index_info)));
         info.catalog = table.catalog_name().clone();
         info.on_conflict = on_create_conflict(if_not_exists);
         Ok(info)

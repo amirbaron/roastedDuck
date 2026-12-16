@@ -14,7 +14,7 @@ impl PegTransformer {
         let if_not_exists = list.has(1)?;
         let qualified_name: QualifiedName = self.transform_child(list, 2)?;
         let (catalog, schema) = if qualified_name.schema.is_empty() {
-            (ByteString::new(), qualified_name.catalog)
+            (ByteString::new(), SchemaKey::new(qualified_name.catalog))
         } else {
             (qualified_name.catalog, qualified_name.schema)
         };
@@ -48,7 +48,7 @@ impl PegTransformer {
         } else {
             CreateInfoKind::Macro(macro_info)
         };
-        let mut info = create_info(&schema, kind);
+        let mut info = create_info(schema, kind);
         info.catalog = catalog;
         info.on_conflict = on_create_conflict(if_not_exists);
         self.pivot_entry_check("macro")?;

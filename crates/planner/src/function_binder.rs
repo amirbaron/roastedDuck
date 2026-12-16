@@ -879,7 +879,7 @@ impl<'a> FunctionBinder<'a> {
                 };
                 let lookup = self.context.get_entry(
                     "system",
-                    "main",
+                    &roastedduck_ast::SchemaKey::main(),
                     roastedduck_catalog::CatalogType::AggregateFunction,
                     name,
                     true,
@@ -1253,7 +1253,7 @@ impl roastedduck_function::AggregateResolver for ClientContext {
         let lookup = self
             .get_entry(
                 "system",
-                "main",
+                &roastedduck_ast::SchemaKey::main(),
                 roastedduck_catalog::CatalogType::AggregateFunction,
                 name,
                 false,

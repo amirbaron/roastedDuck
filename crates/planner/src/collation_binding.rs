@@ -96,7 +96,13 @@ impl ResolvedCollation {
 /// Wraps `source` in the single overload of the system function `name`.
 fn wrap(context: &ClientContext, name: &str, source: Expression) -> Result<Expression> {
     let entry = context
-        .get_entry("system", "main", CatalogType::ScalarFunction, name, true)?
+        .get_entry(
+            "system",
+            &roastedduck_ast::SchemaKey::main(),
+            CatalogType::ScalarFunction,
+            name,
+            true,
+        )?
         .ok_or_else(|| Error::internal(format!("collation function {name} is missing")))?;
     let EntryKind::ScalarFunction(functions) = &entry.entry.kind else {
         return Err(Error::internal(format!("{name} is not a scalar function")));
@@ -127,7 +133,13 @@ fn push_varchar_collation(
     // `Catalog::GetEntry<CollateCatalogEntry>`: a missing collation fails with the
     // catalog's missing-entry error.
     let entries = resolve_collations(&collation, |argument| {
-        let entry = context.get_entry("system", "main", CatalogType::Collation, argument, false)?;
+        let entry = context.get_entry(
+            "system",
+            &roastedduck_ast::SchemaKey::main(),
+            CatalogType::Collation,
+            argument,
+            false,
+        )?;
         Ok(entry.and_then(|entry| match &entry.entry.kind {
             EntryKind::Collation(collation) => Some(collation.clone()),
             _ => None,

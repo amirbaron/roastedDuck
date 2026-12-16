@@ -76,7 +76,7 @@ pub fn star() -> ParsedExpression {
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub fn function_full(
     catalog: impl Into<roastedduck_common::ByteString>,
-    schema: impl Into<roastedduck_common::ByteString>,
+    schema: roastedduck_ast::SchemaKey,
     name: impl AsRef<[u8]>,
     children: Vec<ParsedExpression>,
     filter: Option<Box<ParsedExpression>>,
@@ -89,7 +89,7 @@ pub fn function_full(
     ParsedExpression::new(
         ExpressionType::Function,
         ParsedExpressionKind::Function(Box::new(FunctionExpression {
-            qualified_name: QualifiedName::from_parts(catalog, schema, name),
+            qualified_name: QualifiedName::from_parts(catalog, &schema, name),
             arguments: children.into_iter().map(FunctionArgument::from_child).collect(),
             filter,
             order_bys,
@@ -105,7 +105,7 @@ pub fn function_full(
 pub fn function(name: impl AsRef<[u8]>, children: Vec<ParsedExpression>) -> ParsedExpression {
     function_full(
         String::new(),
-        String::new(),
+        roastedduck_ast::SchemaKey::default(),
         name,
         children,
         None,

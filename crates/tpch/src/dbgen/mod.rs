@@ -218,7 +218,7 @@ const GENERATED_TABLES: [Table; 6] = [
 #[derive(Debug, Clone)]
 pub(crate) struct DbgenTarget {
     pub(crate) catalog: Arc<Catalog>,
-    pub(crate) schema: roastedduck_common::ByteString,
+    pub(crate) schema: roastedduck_ast::SchemaKey,
     pub(crate) transaction: Arc<Transaction>,
 }
 

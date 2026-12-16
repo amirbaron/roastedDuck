@@ -65,7 +65,7 @@ impl PegTransformer {
         let list = parse_result.list()?;
         let name: QualifiedName = self.transform_child(list, 0)?;
         let modifiers: Vec<ParsedExpression> = self.transform_optional(list, 1)?.unwrap_or_default();
-        Ok(type_expression(name.catalog, name.schema, name.name, modifiers))
+        Ok(type_expression(name.catalog, &name.schema, name.name, modifiers))
     }
 
     /// `TransformCastOrTryCast`: whether `TRY_CAST`.

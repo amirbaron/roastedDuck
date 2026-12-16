@@ -10,7 +10,7 @@ use super::prelude::*;
 /// `TypeExpression(catalog, schema, name, children)`.
 pub(super) fn type_expression(
     catalog: impl Into<ByteString>,
-    schema: impl Into<ByteString>,
+    schema: &SchemaKey,
     name: impl Into<ByteString>,
     children: Vec<ParsedExpression>,
 ) -> ParsedExpression {
@@ -25,7 +25,7 @@ pub(super) fn type_expression(
 
 /// `TypeExpression(name, children)`.
 pub(super) fn simple_type_expression(name: &str, children: Vec<ParsedExpression>) -> ParsedExpression {
-    type_expression("", "", name, children)
+    type_expression("", &SchemaKey::default(), name, children)
 }
 
 /// `LogicalType::UNBOUND(type_expression)`: the type expression as the parse tree's

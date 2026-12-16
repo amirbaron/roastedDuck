@@ -345,7 +345,7 @@ pub(crate) fn check_struct_columns(ty: &LogicalType) -> Result<()> {
 #[derive(Debug)]
 pub struct CatalogTableCreator {
     pub catalog: Arc<Catalog>,
-    pub schema: roastedduck_common::ByteString,
+    pub schema: roastedduck_ast::SchemaKey,
     pub info: CreateInfo,
     pub io: Arc<TableIoManager>,
     /// For `CREATE OR REPLACE TABLE`, what the tables the replaced table's foreign keys
@@ -534,16 +534,13 @@ pub fn replaced_table_references(
     client: &Arc<ClientContext>,
     catalog: &Catalog,
     transaction: &Transaction,
-    schema: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
     name: &[u8],
 ) -> Result<Vec<ReferencedDependencies>> {
     let Some(existing) = catalog.get_entry(transaction, CatalogType::Table, schema, name) else {
         return Ok(Vec::new());
     };
     let EntryKind::Table(table) = &existing.kind else {
-        return Ok(Vec::new());
-    };
-    let Some(schema) = catalog.schema(transaction, schema) else {
         return Ok(Vec::new());
     };
     let mut result = Vec::new();
@@ -554,8 +551,7 @@ pub fn replaced_table_references(
         if fk.fk_type != ForeignKeyType::FkTypeForeignKeyTable {
             continue;
         }
-        let Some(parent) = catalog.get_entry(transaction, CatalogType::Table, schema.name(), &fk.table)
-        else {
+        let Some(parent) = catalog.get_entry(transaction, CatalogType::Table, schema, &fk.table) else {
             continue;
         };
         let EntryKind::Table(parent_table) = &parent.kind else {
@@ -564,7 +560,7 @@ pub fn replaced_table_references(
         let dependencies = roastedduck_planner::rebind_table_dependencies(
             client,
             &catalog.name(),
-            schema.name(),
+            schema,
             parent.name(),
             parent_table,
             parent.temporary,
@@ -621,12 +617,6 @@ impl DdlAction for DropAction {
                 )));
             }
         };
-        if ty == CatalogType::Schema && !info.schema.is_empty() {
-            // `DROP SCHEMA IF EXISTS parent.schema`: a schema below another one, which
-            // roastedDuck does not have yet (M3), so there is nothing to drop; without `IF
-            // EXISTS` the binder failed (`bind_drop_schema`).
-            return Ok(());
-        }
         // A table's foreign keys stop referencing their tables there
         // (`DropEntryInternal`), as when `CREATE OR REPLACE TABLE` replaces it.
         self.catalog.drop_entry_referencing(

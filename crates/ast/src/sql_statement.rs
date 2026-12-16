@@ -218,7 +218,7 @@ pub struct InsertStatement {
     /// The target columns, if listed.
     pub columns: Vec<roastedduck_common::ByteString>,
     pub catalog: roastedduck_common::ByteString,
-    pub schema: roastedduck_common::ByteString,
+    pub schema: crate::SchemaKey,
     pub table: roastedduck_common::ByteString,
     /// The target table as a table reference (for aliases).
     pub table_ref: Option<Box<TableRef>>,

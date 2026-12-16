@@ -587,7 +587,7 @@ pub(crate) fn bind_scalar_function(
     let entry = context
         .get_entry(
             "system",
-            "main",
+            &roastedduck_ast::SchemaKey::main(),
             roastedduck_catalog::CatalogType::ScalarFunction,
             name,
             true,
@@ -611,7 +611,7 @@ pub(crate) fn bind_aggregate_function(
     let entry = context
         .get_entry(
             "system",
-            "main",
+            &roastedduck_ast::SchemaKey::main(),
             roastedduck_catalog::CatalogType::AggregateFunction,
             name,
             true,

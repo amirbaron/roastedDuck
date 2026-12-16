@@ -13,7 +13,7 @@ impl PegTransformer {
         Ok(SqlStatement::new(SqlStatementKind::Drop(Box::new(DropInfo {
             catalog_type: CatalogType::PreparedStatement,
             catalog: String::new().into(),
-            schema: String::new().into(),
+            schema: roastedduck_ast::SchemaKey::default(),
             name: name.into(),
             if_not_found: OnEntryNotFound::ThrowException,
             cascade: false,

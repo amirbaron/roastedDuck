@@ -32,7 +32,7 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
         query_location: None,
         kind: TableRefKind::BaseTable(Box::new(BaseTableRef::new(
             info.catalog.clone(),
-            info.schema.clone(),
+            &info.schema,
             index.table.clone(),
         ))),
         query_location_length: 0,
@@ -106,10 +106,12 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
     for expression in &mut expressions {
         to_physical_references(expression, get.table_index, &column_ids, table)?;
     }
-    let schema = table.storage.as_ref().map_or_else(
-        || roastedduck_common::ByteString::from(roastedduck_catalog::DEFAULT_SCHEMA),
-        |storage| storage.info().schema_name(),
-    );
+    let schema = table
+        .storage
+        .as_ref()
+        .map_or_else(roastedduck_ast::SchemaKey::main, |storage| {
+            storage.info().schema_name()
+        });
     let names = table.columns.iter().map(|column| column.name.clone()).collect();
     // The index lives in the catalog of its table (`old.items` may name a catalog).
     let table_catalog = match &table_ref.kind {
@@ -117,7 +119,7 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
             .context
             .get_entry(
                 base.catalog_name().clone(),
-                base.schema_name().clone(),
+                &base.schema_name(),
                 roastedduck_catalog::CatalogType::Table,
                 base.table_name().clone(),
                 true,

@@ -16,7 +16,7 @@ use roastedduck_types::{DataChunk, LogicalType, Vector};
 #[derive(Debug)]
 struct SequenceBindData {
     name: roastedduck_common::ByteString,
-    schema: roastedduck_common::ByteString,
+    schema: roastedduck_ast::SchemaKey,
     sequence: SequenceEntry,
     /// The catalog of the sequence; taking a value writes to its database.
     catalog: Option<Arc<roastedduck_catalog::Catalog>>,
@@ -43,16 +43,24 @@ impl FunctionData for SequenceBindData {
     }
 }
 
+/// A name a string argument gives: the catalog, the schema and the entry name.
+pub(crate) type ParsedName = (
+    roastedduck_common::ByteString,
+    roastedduck_ast::SchemaKey,
+    roastedduck_common::ByteString,
+);
+
 /// `QualifiedName::Parse`: the dot-separated parts of `input` (`ParseComponents`: only whole
-/// parts can be double-quoted), as the catalog, the schema key and the name
-/// (`QualifiedName::FromPath`: a deeper path names a nested schema).
-pub(crate) fn parse_qualified_name(input: &str) -> Result<(String, String, String)> {
+/// parts can be double-quoted), as the catalog, the schema and the name
+/// (`QualifiedName::FromPath`: a deeper path names a nested schema). Each part is one name,
+/// whatever bytes it holds.
+pub(crate) fn parse_qualified_name(input: &str) -> Result<ParsedName> {
     let components = roastedduck_ast::QualifiedName::parse_components(input.as_bytes()).map_err(Error::parser)?;
     Ok(qualified_parts(components))
 }
 
 /// `QualifiedName::TryParse`: [`parse_qualified_name`], refusing empty parts.
-fn try_parse_qualified_name(input: &str) -> Result<(String, String, String)> {
+fn try_parse_qualified_name(input: &str) -> Result<ParsedName> {
     let components = roastedduck_ast::QualifiedName::parse_components(input.as_bytes()).map_err(Error::parser)?;
     if components.is_empty() || components.iter().any(|component| component.is_empty()) {
         return Err(Error::parser(format!(
@@ -62,17 +70,12 @@ fn try_parse_qualified_name(input: &str) -> Result<(String, String, String)> {
     Ok(qualified_parts(components))
 }
 
-fn qualified_parts(components: Vec<roastedduck_common::ByteString>) -> (String, String, String) {
-    let text = |part: roastedduck_common::ByteString| String::from_utf8_lossy(part.as_bytes()).into_owned();
-    if components.is_empty() {
-        return (String::new(), String::new(), String::new());
-    }
-    let (catalog, schema, name) = roastedduck_ast::QualifiedName::from_path(components).into_parts_or(
+fn qualified_parts(components: Vec<roastedduck_common::ByteString>) -> ParsedName {
+    roastedduck_ast::QualifiedName::from_path(components).into_parts_or(
         roastedduck_common::ByteString::new(),
+        roastedduck_ast::SchemaKey::default(),
         roastedduck_common::ByteString::new(),
-        roastedduck_common::ByteString::new(),
-    );
-    (text(catalog), text(schema), text(name))
+    )
 }
 
 /// `NextValBind`: the sequence named by the constant argument.
@@ -208,18 +211,24 @@ mod tests {
 
     #[test]
     fn qualified_names_split_on_unquoted_dots() {
+        let name = |catalog: &str, schema: &[&str], name: &str| {
+            (
+                roastedduck_common::ByteString::from(catalog),
+                roastedduck_ast::SchemaKey::from_path(schema),
+                roastedduck_common::ByteString::from(name),
+            )
+        };
         assert_eq!(
             parse_qualified_name("a.\"b.c\".d").unwrap(),
-            ("a".to_owned(), "b.c".to_owned(), "d".to_owned())
+            name("a", &["b.c"], "d")
         );
-        assert_eq!(
-            parse_qualified_name("s.seq").unwrap(),
-            (String::new(), "s".to_owned(), "seq".to_owned())
-        );
+        assert_eq!(parse_qualified_name("s.seq").unwrap(), name("", &["s"], "seq"));
         assert_eq!(
             parse_qualified_name("a.b.c.d").unwrap(),
-            ("a".to_owned(), "b\0c".to_owned(), "d".to_owned())
+            name("a", &["b", "c"], "d")
         );
+        // A NUL is part of a name: it never separates schemas.
+        assert_eq!(parse_qualified_name("a\0b.t").unwrap(), name("", &["a\0b"], "t"));
         assert!(try_parse_qualified_name("a..d").is_err());
     }
 }

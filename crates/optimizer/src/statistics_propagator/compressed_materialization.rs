@@ -691,7 +691,7 @@ impl StatisticsPropagator<'_> {
             .context()
             .get_entry(
                 "system",
-                "main",
+                &roastedduck_ast::SchemaKey::main(),
                 roastedduck_catalog::CatalogType::ScalarFunction,
                 name,
                 true,

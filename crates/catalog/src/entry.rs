@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use roastedduck_ast::{MacroFunction, ParsedExpression, SelectStatement};
+use roastedduck_ast::{MacroFunction, ParsedExpression, SchemaKey, SelectStatement};
 use roastedduck_function::{AggregateFunctionSet, ScalarFunctionSet, TableFunctionSet};
 use roastedduck_types::LogicalType;
 
@@ -118,9 +118,8 @@ pub struct SchemaEntry {
 
 impl SchemaEntry {
     /// The empty schema of catalog `catalog` whose schema key is `schema`.
-    pub fn new(catalog: &crate::CatalogName, schema: impl AsRef<[u8]>) -> Self {
-        let schema = schema.as_ref();
-        let set = || Arc::new(CatalogSet::new(catalog, schema));
+    pub fn new(catalog: &crate::CatalogName, schema: &SchemaKey) -> Self {
+        let set = || Arc::new(CatalogSet::new(catalog, schema.clone()));
         Self {
             schemas: set(),
             tables: set(),
@@ -288,8 +287,8 @@ impl TableEntry {
 pub struct IndexEntry {
     /// The `CREATE INDEX` definition; `column_ids` are physical column indexes.
     pub info: roastedduck_ast::CreateIndexInfo,
-    /// The schema of the indexed table.
-    pub schema: roastedduck_common::ByteString,
+    /// The key of the indexed table's schema.
+    pub schema: SchemaKey,
     /// The indexed table's storage info (`IndexDataTableInfo`).
     pub storage: Option<Arc<roastedduck_storage::DataTableInfo>>,
     /// The `CREATE INDEX` statement as written (`IndexCatalogEntry::sql`).
@@ -537,9 +536,11 @@ impl EntryKind {
     /// Stamps the functions of a function entry with the entry's catalog and schema, as
     /// the constructors of DuckDB's function catalog entries do (`catalog_name` and
     /// `schema_name`, which serialized plans name the functions by).
-    pub fn set_function_catalog(&mut self, catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>) {
+    pub fn set_function_catalog(&mut self, catalog: impl AsRef<[u8]>, schema: &SchemaKey) {
+        // A function names its schema by the schema's own name (a serialized plan's
+        // `schema_name`).
         let (catalog, schema): (Arc<[u8]>, Arc<[u8]>) =
-            (Arc::from(catalog.as_ref()), Arc::from(schema.as_ref()));
+            (Arc::from(catalog.as_ref()), Arc::from(schema.leaf().as_bytes()));
         match self {
             Self::ScalarFunction(set) => {
                 for function in &mut set.functions {
@@ -750,10 +751,10 @@ impl CatalogEntry {
     ///
     /// A trigger is named with its table (`GetLookupProperties`): it is only unique within
     /// it.
-    pub fn info(&self, schema: impl AsRef<[u8]>) -> roastedduck_ast::CatalogEntryInfo {
+    pub fn info(&self, schema: &SchemaKey) -> roastedduck_ast::CatalogEntryInfo {
         roastedduck_ast::CatalogEntryInfo {
             catalog_type: self.dependency_type(),
-            schema: schema.as_ref().into(),
+            schema: schema.clone(),
             name: self.name.clone(),
             table: self.trigger_table().cloned().unwrap_or_default(),
         }
@@ -771,13 +772,9 @@ impl CatalogEntry {
     }
 
     /// Whether `info` names this entry of `schema`.
-    pub fn is_described_by(
-        &self,
-        schema: impl AsRef<[u8]>,
-        info: &roastedduck_ast::CatalogEntryInfo,
-    ) -> bool {
+    pub fn is_described_by(&self, schema: &SchemaKey, info: &roastedduck_ast::CatalogEntryInfo) -> bool {
         info.catalog_type == self.dependency_type()
-            && info.schema.eq_ignore_ascii_case(schema.as_ref())
+            && info.schema.eq_ignore_ascii_case(schema)
             && info.name.eq_ignore_ascii_case(&self.name)
             && info
                 .table

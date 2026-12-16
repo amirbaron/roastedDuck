@@ -81,8 +81,8 @@ impl PhysicalExport {
             result.push_bytes("COPY ");
             // The table by its schema path (`QualifiedName::ToString` without the catalog and
             // the default schema).
-            if table.schema_name != "main" && !table.schema_name.is_empty() {
-                for schema in roastedduck_ast::schema_key::schema_key_path(&table.schema_name) {
+            if table.schema_name != roastedduck_ast::SchemaKey::main() && !table.schema_name.is_empty() {
+                for schema in table.schema_name.path() {
                     result.push_bytes(write_optionally_quoted(&schema));
                     result.push(b'.');
                 }

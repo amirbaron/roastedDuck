@@ -205,7 +205,7 @@ pub(crate) fn bind_extension_overload(
         .get_entry(
             &Transaction::system(),
             roastedduck_catalog::CatalogType::ScalarFunction,
-            "main",
+            &roastedduck_ast::SchemaKey::main(),
             &function.name,
         )
         .ok_or_else(|| Error::internal("Extension scalar entry disappeared during loading"))?;
@@ -552,8 +552,8 @@ struct CachedSnapshot {
     global_version: u64,
     synced_version: u64,
     local_overrides: std::collections::HashSet<&'static str>,
-    search_path: Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
-    search_path_set: Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+    search_path: Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
+    search_path_set: Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
     extension_session: Vec<(String, Value)>,
     snapshot: Arc<crate::settings::SettingsSnapshot>,
 }
@@ -1063,7 +1063,7 @@ impl DatabaseInstance {
     pub(crate) fn extension_collations(&self) -> Vec<(roastedduck_common::ByteString, bool)> {
         let Some(schema) = self.system_catalog.schema(
             &roastedduck_catalog::Transaction::system(),
-            roastedduck_catalog::DEFAULT_SCHEMA,
+            &roastedduck_ast::SchemaKey::main(),
         ) else {
             return Vec::new();
         };
@@ -2493,7 +2493,7 @@ impl Database {
             }
             .measured();
             attached.catalog.create_entry_committed(
-                roastedduck_catalog::DEFAULT_SCHEMA,
+                &roastedduck_ast::SchemaKey::main(),
                 attached
                     .catalog
                     .new_entry(view_name, roastedduck_catalog::EntryKind::View(view)),
@@ -2882,10 +2882,10 @@ pub struct Connection {
     snapshot_cache: Mutex<Option<CachedSnapshot>>,
     /// The `(catalog, schema)` entries set by `USE` / `SET search_path` (DuckDB's
     /// `ClientData::catalog_search_path`).
-    search_path: Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+    search_path: Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
     /// The entries as `CatalogSearchPath::GetSetPaths` keeps them for display: the
     /// catalog as given (or taken from the previous default), empty if none.
-    search_path_set: Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+    search_path_set: Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
     prepared_statements: CaseInsensitiveMap<Arc<PreparedStatementData>, roastedduck_common::ByteString>,
     /// Connection state functions use (DuckDB keeps it in the `ClientContext`).
     function_client: Arc<roastedduck_function::FunctionClient>,
@@ -2933,7 +2933,7 @@ pub struct Connection {
 pub struct ClientSessionSnapshot {
     settings: Settings,
     local_overrides: std::collections::HashSet<&'static str>,
-    search_path: Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+    search_path: Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
     extension_session: CaseInsensitiveMap<Value>,
     query_log_path: Option<String>,
 }
@@ -3013,13 +3013,14 @@ impl Connection {
     }
 
     /// The default database and schema of the connection
-    /// (`DatabaseManager::GetDefaultDatabase` and the default of its catalog search path).
+    /// (`DatabaseManager::GetDefaultDatabase` and the schema of the default entry of its
+    /// catalog search path, `CatalogSearchEntry::GetSchema`: a nested schema's own name).
     pub fn current_database_and_schema(
         &self,
     ) -> (roastedduck_common::ByteString, roastedduck_common::ByteString) {
         let schema = self.search_path.first().map_or_else(
             || roastedduck_catalog::DEFAULT_SCHEMA.into(),
-            |(_, schema)| schema.clone(),
+            |(_, schema)| schema.leaf(),
         );
         (self.default_catalog(), schema)
     }
@@ -4544,7 +4545,7 @@ impl Connection {
             let client = self.client_context(transaction);
             let found = client.get_entry(
                 base.catalog_name().clone(),
-                base.schema_name().clone(),
+                &base.schema_name(),
                 roastedduck_catalog::CatalogType::Table,
                 base.table_name().clone(),
                 true,
@@ -4696,7 +4697,7 @@ impl Connection {
 
     fn apply_search_path(
         &mut self,
-        entries: Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+        entries: Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
         set_schema: bool,
         set_name: &str,
     ) -> Result<()> {
@@ -4747,23 +4748,25 @@ impl Connection {
                     || name.eq_ignore_ascii_case(b"system")
             };
             let (catalog, schema) = if !catalog.is_empty() && !is_database(&catalog) {
+                let mut path = vec![catalog];
+                path.extend(schema.path());
                 (
                     roastedduck_common::ByteString::new(),
-                    roastedduck_ast::schema_key::child_schema_key(&catalog, &schema),
+                    roastedduck_ast::SchemaKey::from_path(&path),
                 )
             } else {
                 (catalog, schema)
             };
-            if roastedduck_ast::schema_key::is_nested_schema_key(&schema) {
+            if schema.is_nested() {
                 // Without a catalog, the path starts in the catalog of the search path entry
                 // naming its first schema (`GetDefaultCatalog`), else the default database.
                 let lookup_catalog = if catalog.is_empty() {
-                    let root = roastedduck_ast::schema_key::schema_key_root(&schema);
+                    let root = schema.root();
                     self.search_path
                         .iter()
                         .find(|(path_catalog, path_schema)| {
                             !path_catalog.eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG)
-                                && path_schema.eq_ignore_ascii_case(root)
+                                && path_schema.is_named(&root)
                         })
                         .map_or_else(|| self.default_catalog(), |(path_catalog, _)| path_catalog.clone())
                 } else {
@@ -4786,26 +4789,23 @@ impl Connection {
             }
             if catalog.is_empty() {
                 // The `temp` and `system` catalogs alone mean their `main` schema.
-                if schema.eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG)
-                    || schema.eq_ignore_ascii_case("system")
-                {
-                    resolved.push((
-                        schema.to_ascii_lowercase(),
-                        roastedduck_catalog::DEFAULT_SCHEMA.into(),
-                    ));
-                    set_paths.push((schema.clone(), roastedduck_catalog::DEFAULT_SCHEMA.into()));
+                let name = schema.leaf();
+                if schema.is_named(roastedduck_catalog::TEMP_CATALOG) || schema.is_named("system") {
+                    resolved.push((name.to_ascii_lowercase(), roastedduck_ast::SchemaKey::main()));
+                    set_paths.push((name, roastedduck_ast::SchemaKey::main()));
                     continue;
                 }
                 // A database name alone means its default schema.
-                if let Some(database) = instance.databases.get(&schema)
+                if let Some(database) = instance.databases.get(&name)
                     && let Some(main) = database.catalog.lookup_schema(
                         &self.function_client,
                         &transaction,
-                        database.catalog.default_schema(),
+                        &roastedduck_ast::SchemaKey::new(database.catalog.default_schema()),
                     )?
                 {
-                    resolved.push(((&*database.name()).into(), main.name().to_owned()));
-                    set_paths.push((schema.clone(), main.name().to_owned()));
+                    let main = roastedduck_ast::SchemaKey::new(main.name());
+                    resolved.push(((&*database.name()).into(), main.clone()));
+                    set_paths.push((name, main));
                     continue;
                 }
                 // `GetDefaultCatalog(schema)`: the catalog of the search path entry naming the
@@ -4824,14 +4824,17 @@ impl Connection {
                         .catalog
                         .lookup_schema(&self.function_client, &transaction, &schema)?
                 {
-                    resolved.push(((&*database.name()).into(), found.name().to_owned()));
+                    resolved.push((
+                        (&*database.name()).into(),
+                        roastedduck_ast::SchemaKey::new(found.name()),
+                    ));
                 } else {
                     // `Catalog::GetSchema` without a catalog also finds the system schemas.
                     let found = instance
                         .system_catalog
                         .schema(&transaction, &schema)
                         .ok_or_else(not_found)?;
-                    resolved.push(("system".into(), found.name().to_owned()));
+                    resolved.push(("system".into(), roastedduck_ast::SchemaKey::new(found.name())));
                 }
                 let resolved_catalog = resolved.last().map(|(catalog, _)| catalog.clone()).unwrap_or_default();
                 set_paths.push((set_catalog_for(index, &resolved_catalog), schema));
@@ -4842,7 +4845,10 @@ impl Connection {
                 .catalog
                 .lookup_schema(&self.function_client, &transaction, &schema)?
                 .ok_or_else(not_found)?;
-            resolved.push(((&*database.name()).into(), found.name().to_owned()));
+            resolved.push((
+                (&*database.name()).into(),
+                roastedduck_ast::SchemaKey::new(found.name()),
+            ));
             set_paths.push((catalog, schema));
         }
         if set_schema
@@ -4943,7 +4949,7 @@ impl Connection {
                 if !catalog.is_empty() {
                     parts.push(quoted(catalog));
                 }
-                for component in roastedduck_ast::schema_key::schema_key_path(schema) {
+                for component in schema.path() {
                     parts.push(quoted(&component));
                 }
                 roastedduck_common::ByteString::join(&parts, b".")
@@ -4953,7 +4959,7 @@ impl Connection {
         // `CatalogSearchEntry::GetSchemaName`: a nested schema by its path.
         let schema = self.search_path.first().map_or_else(
             || roastedduck_catalog::DEFAULT_SCHEMA.into(),
-            |(_, schema)| roastedduck_ast::schema_key::schema_key_display(schema),
+            |(_, schema)| schema.display(),
         );
         crate::settings::SettingsSnapshot {
             instance: Arc::downgrade(&self.database.instance),
@@ -5854,13 +5860,10 @@ impl Connection {
             _ => {}
         }
         // `PhysicalDrop`: dropping the current schema, or a schema it is nested in, resets the
-        // schema to `main`. The dropped schema is named by its schema key.
+        // schema to `main`.
         let dropped_schema = match &plan.kind {
-            LogicalKind::Drop(info)
-                if info.catalog_type == roastedduck_ast::CatalogType::SchemaEntry
-                    && info.schema.is_empty() =>
-            {
-                Some((info.catalog.clone(), info.name.clone()))
+            LogicalKind::Drop(info) if info.catalog_type == roastedduck_ast::CatalogType::SchemaEntry => {
+                Some((info.catalog.clone(), info.schema.child(&info.name)))
             }
             _ => None,
         };
@@ -5873,10 +5876,8 @@ impl Connection {
                 .search_path
                 .first()
                 .cloned()
-                .unwrap_or_else(|| (self.default_catalog(), roastedduck_catalog::DEFAULT_SCHEMA.into()));
-            if catalog.eq_ignore_ascii_case(&current_catalog)
-                && roastedduck_ast::schema_key::schema_key_within(&current_schema, &schema)
-            {
+                .unwrap_or_else(|| (self.default_catalog(), roastedduck_ast::SchemaKey::main()));
+            if catalog.eq_ignore_ascii_case(&current_catalog) && current_schema.is_within(&schema) {
                 self.set_search_path(
                     "schema",
                     &roastedduck_types::Value::varchar(roastedduck_catalog::DEFAULT_SCHEMA),
@@ -6091,23 +6092,26 @@ fn is_search_path_setting(name: impl AsRef<[u8]>) -> bool {
 /// with double-quoted identifiers; a deeper entry keeps its schema path as a schema key.
 fn parse_search_path(
     input: &[u8],
-) -> Result<Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>> {
+) -> Result<Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>> {
     let mut entries = Vec::new();
     let mut parts: Vec<roastedduck_common::ByteString> = Vec::new();
     let mut current = roastedduck_common::ByteString::new();
     let mut chars = input.iter().copied().peekable();
     let finish_entry = |parts: &mut Vec<roastedduck_common::ByteString>,
                         current: &mut roastedduck_common::ByteString,
-                        entries: &mut Vec<(
-        roastedduck_common::ByteString,
-        roastedduck_common::ByteString,
-    )>|
+                        entries: &mut Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>|
      -> Result<()> {
         parts.push(std::mem::take(current));
         let entry = match parts.len() {
-            1 => (roastedduck_common::ByteString::new(), parts[0].clone()),
+            1 => (
+                roastedduck_common::ByteString::new(),
+                roastedduck_ast::SchemaKey::new(&parts[0]),
+            ),
             // `FromSchemaPath`: the first part is the catalog, the rest the schema path.
-            _ => (parts[0].clone(), roastedduck_ast::schema_key::schema_key(&parts[1..])),
+            _ => (
+                parts[0].clone(),
+                roastedduck_ast::SchemaKey::from_path(&parts[1..]),
+            ),
         };
         parts.clear();
         if !entry.1.is_empty() {
@@ -6144,7 +6148,10 @@ fn parse_search_path(
 
 /// `CatalogSearchEntry::ToString`: the catalog and each schema of the path, quoted when
 /// they hold a `.`, `,` or `"`.
-fn search_entry_display(catalog: &[u8], schema: &[u8]) -> roastedduck_common::ByteString {
+fn search_entry_display(
+    catalog: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
+) -> roastedduck_common::ByteString {
     let quoted = |name: &[u8]| {
         if name.iter().any(|&byte| matches!(byte, b'.' | b',' | b'"')) {
             roastedduck_types::identifier::write_quoted_bytes(name, b'"')
@@ -6156,7 +6163,7 @@ fn search_entry_display(catalog: &[u8], schema: &[u8]) -> roastedduck_common::By
     if !catalog.is_empty() {
         parts.push(quoted(catalog));
     }
-    for component in roastedduck_ast::schema_key::schema_key_path(schema) {
+    for component in schema.path() {
         parts.push(quoted(&component));
     }
     roastedduck_common::ByteString::join(&parts, ".")

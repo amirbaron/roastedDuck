@@ -9,7 +9,7 @@ fn drop_info(catalog_type: CatalogType) -> DropInfo {
     DropInfo {
         catalog_type,
         catalog: String::new().into(),
-        schema: String::new().into(),
+        schema: SchemaKey::default(),
         name: String::new().into(),
         if_not_found: OnEntryNotFound::ThrowException,
         cascade: false,
@@ -117,12 +117,12 @@ impl PegTransformer {
                 path: path.iter().map(|part| part.as_str().into()).collect(),
             };
             info.catalog = path[0].as_str().into();
-            info.schema = path[path.len() - 2].as_str().into();
+            info.schema = SchemaKey::new(&path[path.len() - 2]);
             info.name = path[path.len() - 1].as_str().into();
         } else {
             let schema = QualifiedName::from_path(path)?;
             if schema.catalog.is_empty() {
-                info.catalog = schema.schema;
+                info.catalog = schema.schema.leaf();
             } else {
                 info.catalog = schema.catalog;
                 info.schema = schema.schema;
@@ -143,7 +143,7 @@ impl PegTransformer {
         if let Some(catalog) = self.transform_optional(list, 0)? {
             result.catalog = catalog;
         }
-        result.schema = list.identifier(1)?.into();
+        result.schema = SchemaKey::new(list.identifier(1)?);
         Ok(result)
     }
 
@@ -167,7 +167,7 @@ impl PegTransformer {
         let sequence: QualifiedName = self.transform(single_entry(list.child(2)?)?)?;
         let mut info = drop_info(CatalogType::SequenceEntry);
         if sequence.schema.is_empty() {
-            info.schema = sequence.catalog;
+            info.schema = SchemaKey::new(sequence.catalog);
         } else {
             info.catalog = sequence.catalog;
             info.schema = sequence.schema;
@@ -189,7 +189,7 @@ impl PegTransformer {
         let ty: QualifiedName = self.transform(single_entry(list.child(2)?)?)?;
         let mut info = drop_info(CatalogType::TypeEntry);
         if ty.schema.is_empty() {
-            info.schema = ty.catalog;
+            info.schema = SchemaKey::new(ty.catalog);
         } else {
             info.catalog = ty.catalog;
             info.schema = ty.schema;

@@ -273,7 +273,7 @@ impl SerializeObject for LogicalOperator {
                 let info = DropInfo {
                     catalog_type: CatalogType::PreparedStatement,
                     catalog: roastedduck_common::ByteString::new(),
-                    schema: roastedduck_common::ByteString::new(),
+                    schema: roastedduck_ast::SchemaKey::default(),
                     name: name.clone(),
                     if_not_found: OnEntryNotFound::ThrowException,
                     cascade: false,
@@ -554,23 +554,31 @@ fn serialize_copy_to_file(copy: &LogicalCopyToFile, serializer: &mut dyn Seriali
 /// `TableScanSerialize`: the scanned table.
 fn serialize_table_scan_bind_data(
     serializer: &mut dyn Serializer,
-    catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
-    table: impl AsRef<[u8]>,
+    catalog: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
+    table: &[u8],
     is_create_index: bool,
 ) -> Result<()> {
+    // The catalog, schema and table are the innermost qualification only; property 106
+    // carries the whole (possibly nested) schema path.
     serializer.on_property_begin(100, "catalog");
-    serializer.write_string_bytes(catalog.as_ref());
+    serializer.write_string_bytes(catalog);
     serializer.on_property_end();
     serializer.on_property_begin(101, "schema");
-    serializer.write_string_bytes(schema.as_ref());
+    serializer.write_string_bytes(&schema.leaf());
     serializer.on_property_end();
     serializer.on_property_begin(102, "table");
-    serializer.write_string_bytes(table.as_ref());
+    serializer.write_string_bytes(table);
     serializer.on_property_end();
     serializer.write_property(103, "is_index_scan", &false)?;
     serializer.write_property(104, "is_create_index", &is_create_index)?;
-    serializer.write_property_with_default(105, "result_ids", &Vec::<i64>::new())
+    serializer.write_property_with_default(105, "result_ids", &Vec::<i64>::new())?;
+    serializer.write_property_with_explicit_default(
+        106,
+        "qualified_name",
+        &roastedduck_ast::QualifiedName::from_parts(catalog, schema, table),
+        &roastedduck_ast::QualifiedName::default(),
+    )
 }
 
 /// A `named_parameter_map_t` (an unordered map) in its iteration order.
@@ -617,7 +625,7 @@ impl roastedduck_serde::Serialize for IndexMap<'_> {
 /// `TableCatalogEntry::GetInfo` of the modified table.
 fn table_info(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &roastedduck_ast::SchemaKey,
     entry: &CatalogEntry,
 ) -> Result<CreateInfo> {
     match &entry.kind {

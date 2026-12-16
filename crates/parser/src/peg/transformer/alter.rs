@@ -39,7 +39,7 @@ const DEFAULT_SCHEMA: &str = "main";
 #[derive(Clone, Debug)]
 struct AlterEntryData {
     catalog: ByteString,
-    schema: ByteString,
+    schema: SchemaKey,
     name: ByteString,
     if_not_found: OnEntryNotFound,
 }
@@ -73,7 +73,7 @@ impl AlterEntryData {
 fn unnamed_alter_info(kind: AlterInfoKind) -> AlterInfo {
     AlterInfo {
         catalog: String::new().into(),
-        schema: String::new().into(),
+        schema: SchemaKey::default(),
         name: String::new().into(),
         if_not_found: OnEntryNotFound::ThrowException,
         allow_internal: false,
@@ -106,7 +106,7 @@ fn add_update_to_multi_statement(
 ) {
     let table_ref = crate::build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef::new(
         table_data.catalog.clone(),
-        table_data.schema.clone(),
+        &table_data.schema,
         table_data.name.clone(),
     ))));
     let update_statement = UpdateStatement {
@@ -228,7 +228,7 @@ impl PegTransformer {
         let new_name = list.identifier(6)?.to_owned();
         let data = AlterEntryData {
             catalog: catalog_name.into(),
-            schema: String::new().into(),
+            schema: SchemaKey::default(),
             name: String::new().into(),
             if_not_found: not_found,
         };
@@ -253,7 +253,7 @@ impl PegTransformer {
         };
         let data = AlterEntryData {
             catalog: base_table.catalog_name().clone(),
-            schema: base_table.schema_name().clone(),
+            schema: base_table.schema_name(),
             name: base_table.table_name().clone(),
             if_not_found: on_entry_not_found(if_exists),
         };
@@ -294,8 +294,8 @@ impl PegTransformer {
             _ => return Err(Error::not_implemented("Altering schemas is not yet supported")),
         };
         Ok(AlterInfo {
-            catalog: qualified_name.schema,
-            schema: qualified_name.name,
+            catalog: qualified_name.schema.leaf(),
+            schema: SchemaKey::new(qualified_name.name),
             name: ByteString::new(),
             if_not_found: on_entry_not_found(if_exists),
             allow_internal: false,
@@ -310,7 +310,7 @@ impl PegTransformer {
         let sequence_name: QualifiedName = self.transform_child(list, 2)?;
         let mut alter_info: AlterInfo = self.transform_child(list, 3)?;
         if sequence_name.schema.is_empty() {
-            alter_info.schema = sequence_name.catalog;
+            alter_info.schema = SchemaKey::new(sequence_name.catalog);
         } else {
             alter_info.catalog = sequence_name.catalog;
             alter_info.schema = sequence_name.schema;
@@ -364,7 +364,7 @@ impl PegTransformer {
                     return Err(Error::internal("Expected a qualified name for OWNED BY"));
                 };
                 let schema = if owned_by.schema.is_empty() {
-                    ByteString::from(DEFAULT_SCHEMA)
+                    SchemaKey::new(DEFAULT_SCHEMA)
                 } else {
                     owned_by.schema
                 };

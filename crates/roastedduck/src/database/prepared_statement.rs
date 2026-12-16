@@ -83,11 +83,12 @@ impl Connection {
             .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let context = self.client_context(transaction);
+        let schema = roastedduck_ast::SchemaKey::new(schema);
         let outcome = self.in_query_scope(|_| {
             context
-                .get_entry(
+                .get_named_entry(
                     catalog,
-                    schema,
+                    &schema,
                     roastedduck_catalog::CatalogType::Table,
                     name,
                     true,

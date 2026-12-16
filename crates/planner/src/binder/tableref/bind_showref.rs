@@ -231,12 +231,12 @@ fn pragma_show_tables(filter: &str) -> String {
 fn find_schema(
     scope: &BindScope<'_>,
     catalog: &[u8],
-    schema: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
 ) -> Result<Option<(ByteString, Arc<roastedduck_catalog::CatalogEntry>)>> {
     let Some(found) = scope.context.catalog(catalog) else {
         return Ok(None);
     };
-    let entry = if roastedduck_ast::schema_key::is_nested_schema_key(schema) {
+    let entry = if schema.is_nested() {
         found.schema(&scope.context.transaction, schema)
     } else {
         found.lookup_schema(&scope.context.function_client, &scope.context.transaction, schema)?
@@ -252,7 +252,7 @@ fn bind_show_table(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundSta
         b"\"schemas\"" => {
             // The current schema by its object ids, as nested schemas share names.
             let catalog = scope.context.default_catalog();
-            let schema = ByteString::from(scope.context.default_schema());
+            let schema = scope.context.default_schema();
             let current = match find_schema(scope, &catalog, &schema)? {
                 Some((_, entry)) => {
                     let database_oid = scope.context.catalog(&catalog).map_or(0, |catalog| catalog.oid());
@@ -290,7 +290,9 @@ fn bind_show_table(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundSta
                 show.qualified_name.path[..show.qualified_name.path.len().saturating_sub(1)].to_vec();
             let mut catalog = ByteString::new();
             if schema_path.len() == 1 {
-                let (bound_catalog, bound_schema) = scope.context.bind_schema_or_catalog(b"", &schema_path[0])?;
+                let (bound_catalog, bound_schema) = scope
+                    .context
+                    .bind_schema_or_catalog(b"", &roastedduck_ast::SchemaKey::new(&schema_path[0]))?;
                 catalog = bound_catalog;
                 if bound_schema.is_empty() {
                     schema_path.clear();
@@ -303,7 +305,7 @@ fn bind_show_table(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundSta
                 if catalog.is_empty() {
                     catalog = scope.context.catalog_of_schema(&schema_path[0]);
                 }
-                let key = roastedduck_ast::schema_key::schema_key(&schema_path);
+                let key = roastedduck_ast::SchemaKey::from_path(&schema_path);
                 let Some((catalog_name, entry)) = find_schema(scope, &catalog, &key)? else {
                     let mut name = show.qualified_name.parent();
                     if name.path.len() == 1 {

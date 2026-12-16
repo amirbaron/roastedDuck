@@ -18,8 +18,8 @@ use roastedduck_common::ByteString;
 pub struct UnboundTypeInfo {
     /// The catalog qualifier, or empty.
     pub catalog: ByteString,
-    /// The schema qualifier, or empty.
-    pub schema: ByteString,
+    /// The schema qualifier (the whole path of a nested schema), or empty.
+    pub schema: crate::SchemaKey,
     /// The type name as written (normalized for builtin types).
     pub name: ByteString,
     /// The type modifiers in parentheses.
@@ -127,7 +127,7 @@ impl UnboundTypeInfo {
             &OptionalIdx(None),
         )?;
         serializer.write_property_with_default(200, "catalog", &self.catalog)?;
-        serializer.write_property_with_default(201, "schema", &self.schema)?;
+        serializer.write_property_with_default(201, "schema", &self.schema.leaf())?;
         serializer.write_property_with_default(202, "type_name", &self.name)?;
         serializer.write_optional_with(203, "children", self.parameters.is_empty(), |serializer| {
             serializer.on_list_begin(self.parameters.len());
@@ -239,7 +239,7 @@ impl SerializeObject for UnboundTypeInfo {
         }
         serializer.write_property_with_default(200, "name", &self.name)?;
         serializer.write_property_with_default(201, "catalog", &self.catalog)?;
-        serializer.write_property_with_default(202, "schema", &self.schema)?;
+        serializer.write_property_with_default(202, "schema", &self.schema.leaf())?;
         serializer.write_property_with_default(203, "user_type_modifiers", &modifiers)
     }
 }
@@ -305,8 +305,8 @@ impl UnboundTypeInfo {
         if !self.catalog.is_empty() {
             let _ = byte_write!(output, "{}.", sql_identifier_bytes(&self.catalog));
         }
-        if !self.schema.is_empty() {
-            let _ = byte_write!(output, "{}.", sql_identifier_bytes(&self.schema));
+        for component in self.schema.path() {
+            let _ = byte_write!(output, "{}.", sql_identifier_bytes(&component));
         }
         let render = |parameter: &TypeParameter| match &parameter.value {
             TypeParameterValue::Type(ty) => ty.to_sql_bytes(),
@@ -388,7 +388,7 @@ mod tests {
             LogicalTypeId::Unbound,
             TypeInfo::Unbound(UnboundTypeInfo {
                 catalog: ByteString::new(),
-                schema: "s".into(),
+                schema: crate::SchemaKey::new("s"),
                 name: "mytype".into(),
                 parameters: vec![TypeParameter {
                     name: ByteString::new(),

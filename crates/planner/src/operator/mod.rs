@@ -128,7 +128,7 @@ pub struct LogicalGet {
     /// The scanned table of a base table scan (DuckDB's `LogicalGet::GetTable`).
     pub table: Option<Arc<roastedduck_catalog::CatalogEntry>>,
     /// The catalog and schema of the scanned table, for `EXPLAIN`.
-    pub table_schema: Option<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+    pub table_schema: Option<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
     /// Filters pushed into the scan, keyed by the filtered column's index in
     /// `returned_types` (DuckDB's `LogicalGet::table_filters`).
     pub table_filters: roastedduck_storage::TableFilterSet,
@@ -610,7 +610,7 @@ pub struct LogicalVacuum {
 #[derive(Clone, Debug)]
 pub struct BoundCreateTableInfo {
     pub catalog: roastedduck_common::ByteString,
-    pub schema: roastedduck_common::ByteString,
+    pub schema: roastedduck_ast::SchemaKey,
     /// The `CREATE TABLE` info (`CreateInfoKind::Table`).
     pub info: roastedduck_ast::CreateInfo,
 }
@@ -619,7 +619,7 @@ pub struct BoundCreateTableInfo {
 #[derive(Clone, Debug)]
 pub struct BoundForeignKeyInfo {
     pub fk_type: roastedduck_ast::ForeignKeyType,
-    /// The other table of the constraint.
+    /// The schema name of the other table (`ForeignKeyInfo::schema`).
     pub schema: roastedduck_common::ByteString,
     pub table: roastedduck_common::ByteString,
     /// Key columns (physical indexes) of the referenced table.
@@ -675,7 +675,7 @@ pub struct CreateSecretInput {
 #[derive(Clone, Debug)]
 pub struct LogicalAlter {
     pub catalog: roastedduck_common::ByteString,
-    pub schema: roastedduck_common::ByteString,
+    pub schema: roastedduck_ast::SchemaKey,
     /// The altered entry; `None` with `IF EXISTS` when it does not exist.
     pub entry: Option<Arc<roastedduck_catalog::CatalogEntry>>,
     pub action: AlterAction,
@@ -716,7 +716,7 @@ pub enum AlterAction {
     },
     /// `ALTER SEQUENCE ... OWNED BY schema.name`.
     ChangeOwnership {
-        owner_schema: roastedduck_common::ByteString,
+        owner_schema: roastedduck_ast::SchemaKey,
         owner_name: roastedduck_common::ByteString,
     },
     /// A new definition over the same data (rename column, defaults, drop NOT NULL).
@@ -795,7 +795,7 @@ pub struct LogicalInsert {
     pub table: Arc<roastedduck_catalog::CatalogEntry>,
     /// The catalog and schema of `table`.
     pub catalog: roastedduck_common::ByteString,
-    pub schema: roastedduck_common::ByteString,
+    pub schema: roastedduck_ast::SchemaKey,
     pub table_index: u64,
     /// For each physical column, the input column holding its value, or `None` to use the
     /// default; empty when the input holds every column in order.
@@ -813,7 +813,7 @@ pub struct LogicalDelete {
     pub table: Arc<roastedduck_catalog::CatalogEntry>,
     /// The catalog and schema of `table`.
     pub catalog: roastedduck_common::ByteString,
-    pub schema: roastedduck_common::ByteString,
+    pub schema: roastedduck_ast::SchemaKey,
     pub table_index: u64,
     pub bound_constraints: Vec<BoundConstraint>,
     pub return_chunk: bool,
@@ -826,7 +826,7 @@ pub struct LogicalUpdate {
     pub table: Arc<roastedduck_catalog::CatalogEntry>,
     /// The catalog and schema of `table`.
     pub catalog: roastedduck_common::ByteString,
-    pub schema: roastedduck_common::ByteString,
+    pub schema: roastedduck_ast::SchemaKey,
     pub table_index: u64,
     /// The updated physical columns.
     pub columns: Vec<usize>,
@@ -865,7 +865,7 @@ pub struct LogicalMergeInto {
     pub table: Arc<roastedduck_catalog::CatalogEntry>,
     /// The catalog and schema of `table`.
     pub catalog: roastedduck_common::ByteString,
-    pub schema: roastedduck_common::ByteString,
+    pub schema: roastedduck_ast::SchemaKey,
     pub table_index: u64,
     /// The default of each physical column.
     pub bound_defaults: Vec<Expression>,

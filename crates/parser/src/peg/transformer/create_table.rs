@@ -10,10 +10,10 @@ use super::prelude::*;
 const INVALID_INDEX: u64 = u64::MAX;
 
 /// A `CreateInfo` with the defaults of DuckDB's `CreateInfo(type, schema)`.
-pub(super) fn create_info(schema: impl AsRef<[u8]>, kind: CreateInfoKind) -> CreateInfo {
+pub(super) fn create_info(schema: SchemaKey, kind: CreateInfoKind) -> CreateInfo {
     CreateInfo {
         catalog: String::new().into(),
-        schema: schema.as_ref().into(),
+        schema,
         temporary: false,
         internal: false,
         on_conflict: OnCreateConflict::ErrorOnConflict,
@@ -185,7 +185,7 @@ impl PegTransformer {
         }
         // ON COMMIT is only checked for ON COMMIT DELETE ROWS, which is unsupported.
         let _on_commit: Option<bool> = self.transform_optional(list, 4)?;
-        let mut info = create_info(&table_name.schema, CreateInfoKind::Table(Box::new(table)));
+        let mut info = create_info(table_name.schema.clone(), CreateInfoKind::Table(Box::new(table)));
         info.catalog = table_name.catalog;
         info.on_conflict = on_create_conflict(if_not_exists);
         Ok(info)

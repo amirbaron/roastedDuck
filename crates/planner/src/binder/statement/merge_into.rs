@@ -788,7 +788,7 @@ pub fn generate_merge_into(stmt: &mut InsertStatement, entry: &CatalogEntry) -> 
             query_location: None,
             kind: TableRefKind::BaseTable(Box::new(BaseTableRef::new(
                 stmt.catalog.clone(),
-                stmt.schema.clone(),
+                &stmt.schema,
                 stmt.table.clone(),
             ))),
             query_location_length: 0,

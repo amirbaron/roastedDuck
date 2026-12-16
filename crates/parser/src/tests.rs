@@ -121,7 +121,7 @@ fn create_table_with_constraints() {
         "CREATE TABLE s.t (a INT PRIMARY KEY, b VARCHAR DEFAULT 'x', c INT GENERATED ALWAYS AS (a + 1), \
          CHECK (a > 0), FOREIGN KEY (b) REFERENCES u (x))",
     );
-    assert_eq!(info.schema, "s");
+    assert_eq!(info.schema, roastedduck_ast::SchemaKey::new("s"));
     assert!(!info.sql.as_bytes().first().is_some_and(u8::is_ascii_whitespace));
     let CreateInfoKind::Table(table) = &info.kind else {
         panic!("not a table");
@@ -305,7 +305,7 @@ fn drop_and_casts() {
     assert_eq!(
         (
             drop.catalog.as_bytes(),
-            drop.schema.as_bytes(),
+            drop.schema.leaf().as_bytes(),
             drop.name.as_bytes()
         ),
         (b"c".as_slice(), b"s".as_slice(), b"v".as_slice())

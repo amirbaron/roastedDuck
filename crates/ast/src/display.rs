@@ -595,8 +595,8 @@ fn unbound_type_to_string(info: &UnboundTypeInfo) -> ByteString {
     if !info.catalog.is_empty() {
         let _ = write!(result, "{}.", write_optionally_quoted(&info.catalog));
     }
-    if !info.schema.is_empty() {
-        let _ = write!(result, "{}.", write_optionally_quoted(&info.schema));
+    for component in info.schema.path() {
+        let _ = write!(result, "{}.", write_optionally_quoted(&component));
     }
     let param = |value: &TypeParameterValue| match value {
         TypeParameterValue::Type(ty) => unbound_type_to_string(ty),
@@ -883,7 +883,7 @@ impl QueryNode {
                     select_statement: insert.select_statement.clone(),
                     columns: insert.columns.clone(),
                     catalog: insert.qualified_name.catalog().clone(),
-                    schema: insert.qualified_name.schema().clone(),
+                    schema: insert.qualified_name.schema_key(),
                     table: insert.qualified_name.name().clone(),
                     table_ref: insert.table_ref.clone(),
                     returning_list: insert.returning_list.clone(),
@@ -1337,7 +1337,7 @@ impl crate::InsertStatement {
         }
         result.push_bytes(" INTO ");
         result.push_bytes(
-            crate::QualifiedName::from_parts(self.catalog.clone(), self.schema.clone(), self.table.clone())
+            crate::QualifiedName::from_parts(self.catalog.clone(), &self.schema, self.table.clone())
                 .to_sql(QualifiedNameToStringMode::Default),
         );
         if let Some(table_ref) = &self.table_ref

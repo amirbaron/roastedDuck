@@ -179,7 +179,7 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
 /// The types resolve in the altered table's schema first.
 fn bind_alter_types(
     scope: &BindScope<'_>,
-    (catalog, schema): (&[u8], &[u8]),
+    (catalog, schema): (&[u8], &roastedduck_ast::SchemaKey),
     info: &mut AlterInfo,
 ) -> Result<()> {
     let AlterInfoKind::AlterTable(alter) = &mut info.kind else {
@@ -219,7 +219,7 @@ fn bind_alter_types(
 /// the defaults (`AlterBindMode::SKIP_BINDING`).
 fn alter_dependencies(
     scope: &mut BindScope<'_>,
-    (catalog, schema): (&[u8], &[u8]),
+    (catalog, schema): (&[u8], &roastedduck_ast::SchemaKey),
     entry: &roastedduck_catalog::CatalogEntry,
     action: &AlterAction,
 ) -> Result<Option<AlterDependencies>> {
@@ -298,7 +298,7 @@ fn foreign_key_columns(fk: &roastedduck_ast::ForeignKeyConstraint) -> Vec<ByteSt
 /// `DuckTableEntry::AlterEntry` for `ALTER TABLE`.
 fn bind_alter_table(
     scope: &mut BindScope<'_>,
-    table_schema: (&[u8], &[u8]),
+    table_schema: (&[u8], &roastedduck_ast::SchemaKey),
     table_name: &[u8],
     table: &TableEntry,
     alter: &AlterTableInfo,
@@ -450,7 +450,7 @@ fn bind_alter_table(
 /// (`ChangeColumnType` with the `remap_struct` expression); `None` changes nothing.
 fn field_change(
     scope: &mut BindScope<'_>,
-    table_schema: (&[u8], &[u8]),
+    table_schema: (&[u8], &roastedduck_ast::SchemaKey),
     table: &TableEntry,
     table_name: &[u8],
     change: Option<super::alter_struct::FieldChange>,
@@ -599,7 +599,7 @@ fn rename_column(table: &TableEntry, table_name: &[u8], old: &[u8], new: &[u8]) 
 /// `DuckTableEntry::AddColumn`.
 fn add_column(
     scope: &mut BindScope<'_>,
-    (catalog, schema): (&[u8], &[u8]),
+    (catalog, schema): (&[u8], &roastedduck_ast::SchemaKey),
     table: &TableEntry,
     column: &roastedduck_ast::ColumnDefinition,
     if_not_exists: bool,
@@ -769,7 +769,7 @@ fn remove_column(
 /// `DuckTableEntry::ChangeColumnType`.
 fn alter_column_type(
     scope: &mut BindScope<'_>,
-    (catalog, schema): (&[u8], &[u8]),
+    (catalog, schema): (&[u8], &roastedduck_ast::SchemaKey),
     table: &TableEntry,
     table_name: &[u8],
     column_name: &[u8],

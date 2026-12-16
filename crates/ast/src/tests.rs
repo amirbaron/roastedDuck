@@ -106,7 +106,11 @@ fn retaining_external_scans_preserves_unbound_expressions_and_sampling() {
     let QueryNodeKind::Select(node) = &mut original.node.kind else {
         panic!("Expected SELECT");
     };
-    node.from_table.kind = TableRefKind::BaseTable(Box::new(crate::BaseTableRef::new("", "", "external")));
+    node.from_table.kind = TableRefKind::BaseTable(Box::new(crate::BaseTableRef::new(
+        "",
+        &crate::SchemaKey::default(),
+        "external",
+    )));
     node.from_table.query_location = Some(9);
     node.from_table.sample.clone_from(&sample);
     let expressions = node.select_list.clone();
@@ -243,7 +247,7 @@ fn macros_from_old_versions_list_default_parameters() {
 fn alters_name_their_entry_with_a_qualified_name_from_v2_0_0() {
     let alter = AlterInfo {
         catalog: "w".into(),
-        schema: "main".into(),
+        schema: crate::SchemaKey::new("main"),
         name: "t".into(),
         if_not_found: OnEntryNotFound::ThrowException,
         allow_internal: false,
@@ -266,7 +270,7 @@ fn alters_name_their_entry_with_a_qualified_name_from_v2_0_0() {
     let read: AlterInfo = from_json(&v2.replace(r#"["w","main","t"]"#, r#"["s","u"]"#));
     assert_eq!(
         (read.catalog, read.schema, read.name),
-        ("".into(), "s".into(), "u".into())
+        ("".into(), crate::SchemaKey::new("s"), "u".into())
     );
 }
 
@@ -275,7 +279,7 @@ fn dependencies_keep_their_flags_from_v2_0_0() {
     let dependency = LogicalDependency {
         entry: CatalogEntryInfo {
             catalog_type: CatalogType::TableEntry,
-            schema: "main".into(),
+            schema: crate::SchemaKey::new("main"),
             name: "t".into(),
             table: roastedduck_common::ByteString::new(),
         },

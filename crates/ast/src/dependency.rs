@@ -12,8 +12,7 @@
 //! replays those operations so that the lists come out in DuckDB's order; a list itself
 //! ([`crate::LogicalDependencyList`]) keeps that iteration order.
 
-use crate::schema_key::{schema_key, schema_key_name, schema_key_path};
-use crate::{CatalogType, LogicalDependencyList};
+use crate::{CatalogType, LogicalDependencyList, SchemaKey};
 use roastedduck_common::ByteString;
 use roastedduck_common::hash::{hash_bytes, murmur_hash64};
 use roastedduck_common::libcxx::UnorderedOrder;
@@ -26,10 +25,10 @@ use roastedduck_serde::{
 pub struct CatalogEntryInfo {
     /// `type` (property 100).
     pub catalog_type: CatalogType,
-    /// The schema key ([`crate::schema_key`]) of the schemas containing the entry
-    /// (`schema_path`, property 103; its innermost schema is `schema`, property 101, before
-    /// v2.0.0): the parents of a schema, so empty for a top-level schema.
-    pub schema: ByteString,
+    /// The key of the schemas containing the entry (`schema_path`, property 103; its
+    /// innermost schema is `schema`, property 101, before v2.0.0): the parents of a schema,
+    /// so empty for a top-level schema.
+    pub schema: SchemaKey,
     /// `name` (property 102).
     pub name: ByteString,
     /// `table` (property 104, from v2.0.0): the table an entry that is only unique within
@@ -64,13 +63,13 @@ impl DeserializeObject for CatalogEntryInfo {
         let schema_path: Vec<ByteString> = deserializer.read_property_with_default(103, "schema_path")?;
         let table: ByteString = deserializer.read_property_with_default(104, "table")?;
         let schema = if !schema_path.is_empty() {
-            schema_key(&schema_path)
+            SchemaKey::from_path(&schema_path)
         } else if catalog_type == CatalogType::SchemaEntry {
             // A schema's `schema` was its own name (`LegacySchema()`); a legacy schema is
             // top-level.
-            ByteString::new()
+            SchemaKey::default()
         } else {
-            schema
+            SchemaKey::new(schema)
         };
         Ok(Self {
             catalog_type,
@@ -87,7 +86,7 @@ impl CatalogEntryInfo {
     /// DuckDB's `schema_path`: the schemas that contain the entry, outermost first (the
     /// parents of a schema, so none for a top-level schema).
     pub fn schema_path(&self) -> Vec<ByteString> {
-        schema_key_path(&self.schema)
+        self.schema.path()
     }
 
     /// `LegacySchema()`, the one schema name written before v2.0.0: a schema's own name,
@@ -96,7 +95,7 @@ impl CatalogEntryInfo {
         if self.catalog_type == CatalogType::SchemaEntry {
             self.name.clone()
         } else {
-            ByteString::from(schema_key_name(&self.schema))
+            self.schema.leaf()
         }
     }
 
@@ -144,13 +143,13 @@ impl LogicalDependency {
     pub fn on_entry(
         catalog: impl Into<ByteString>,
         catalog_type: CatalogType,
-        schema: impl Into<ByteString>,
+        schema: SchemaKey,
         name: impl Into<ByteString>,
     ) -> Self {
         Self {
             entry: CatalogEntryInfo {
                 catalog_type,
-                schema: schema.into(),
+                schema,
                 name: name.into(),
                 table: ByteString::new(),
             },

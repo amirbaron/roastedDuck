@@ -57,7 +57,7 @@ pub fn compare(line: &str) -> Result<()> {
                 return Err(Error::internal("not an INSERT"));
             };
             insert.catalog = name.clone();
-            insert.schema = name.clone();
+            insert.schema = roastedduck_ast::SchemaKey::new(&name);
             insert.table = name.clone();
             insert.columns = vec![name.clone()];
             if let Some(reference) = &mut insert.table_ref {
@@ -98,7 +98,7 @@ pub fn compare(line: &str) -> Result<()> {
                 return Err(Error::internal("not COPY info"));
             };
             assert_eq!(info.catalog().clone(), name);
-            assert_eq!(info.schema().clone(), name);
+            assert_eq!(info.schema(), roastedduck_ast::SchemaKey::new(&name));
             assert_eq!(info.table().clone(), name);
             assert_eq!(info.select_list, vec![name.clone()]);
             Ok(info.table().clone().clone())

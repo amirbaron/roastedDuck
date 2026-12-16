@@ -441,7 +441,7 @@ pub struct ExportedTableData {
     /// `table_name` (property 1).
     pub table_name: roastedduck_common::ByteString,
     /// `schema_name` (property 2).
-    pub schema_name: roastedduck_common::ByteString,
+    pub schema_name: crate::SchemaKey,
     /// `database_name` (property 3).
     pub database_name: roastedduck_common::ByteString,
     /// `file_path` (property 4).
@@ -453,7 +453,7 @@ pub struct ExportedTableData {
 impl SerializeObject for ExportedTableData {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_property_with_default(1, "table_name", &(self.table_name))?;
-        serializer.write_property_with_default(2, "schema_name", &(self.schema_name))?;
+        serializer.write_property_with_default(2, "schema_name", &(self.schema_name.leaf()))?;
         serializer.write_property_with_default(3, "database_name", &(self.database_name))?;
         serializer.write_property_with_default(4, "file_path", &self.file_path)?;
         serializer.write_property_with_default(5, "not_null_columns", &self.not_null_columns)?;
@@ -462,7 +462,7 @@ impl SerializeObject for ExportedTableData {
             "qualified_name",
             &(crate::QualifiedName::from_parts(
                 self.database_name.clone(),
-                self.schema_name.clone(),
+                &self.schema_name,
                 self.table_name.clone(),
             )),
             &QualifiedName::default(),
@@ -475,8 +475,7 @@ impl DeserializeObject for ExportedTableData {
     fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
         let table_name: roastedduck_common::ByteString =
             deserializer.read_property_with_default(1, "table_name")?;
-        let schema_name: roastedduck_common::ByteString =
-            deserializer.read_property_with_default(2, "schema_name")?;
+        let schema_name: crate::SchemaKey = deserializer.read_property_with_default(2, "schema_name")?;
         let database_name: roastedduck_common::ByteString =
             deserializer.read_property_with_default(3, "database_name")?;
         let file_path: roastedduck_common::ByteString =

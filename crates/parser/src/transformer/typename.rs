@@ -85,7 +85,7 @@ impl<'a> Transformer<'a> {
         }
         Ok(UnboundTypeInfo {
             catalog: catalog.to_owned().into(),
-            schema: schema.to_owned().into(),
+            schema: roastedduck_ast::SchemaKey::new(schema),
             name,
             parameters,
             query_location: u64::try_from(type_name.location).ok(),
@@ -122,7 +122,7 @@ impl<'a> Transformer<'a> {
                 };
                 result = UnboundTypeInfo {
                     catalog: String::new().into(),
-                    schema: String::new().into(),
+                    schema: roastedduck_ast::SchemaKey::default(),
                     name: name.to_owned().into(),
                     parameters,
                     query_location: None,

@@ -186,7 +186,7 @@ fn every_type_round_trips_with_nulls() {
         .collect();
     let table = DataTable::new(
         io_with(BufferManagerConfig::default()),
-        "main",
+        roastedduck_ast::SchemaKey::new("main"),
         "all_types",
         columns,
     );
@@ -231,7 +231,7 @@ fn tables_spill_under_a_small_memory_limit() {
     });
     let table = DataTable::new(
         Arc::clone(&io),
-        "main",
+        roastedduck_ast::SchemaKey::new("main"),
         "big",
         vec![
             ColumnDefinition::new("i", LogicalType::BIGINT),

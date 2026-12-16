@@ -156,7 +156,7 @@ fn table() -> Arc<DataTable> {
     ));
     DataTable::new(
         io,
-        "main",
+        roastedduck_ast::SchemaKey::new("main"),
         "t",
         vec![ColumnDefinition::new("i", LogicalType::INTEGER)],
     )
@@ -354,7 +354,7 @@ fn vacuum_relocates_secondary_candidates_together_with_art() {
     io.set_vacuum_rebuild_index_threshold(10_000, &vacuum_lock);
     let table = DataTable::new(
         io,
-        "main",
+        roastedduck_ast::SchemaKey::new("main"),
         "vacuumed",
         vec![ColumnDefinition::new("i", LogicalType::INTEGER)],
     );

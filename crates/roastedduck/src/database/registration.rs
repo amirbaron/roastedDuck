@@ -10,7 +10,7 @@
 use std::sync::{Arc, PoisonError};
 
 use roastedduck_ast::OnCreateConflict;
-use roastedduck_catalog::{Catalog, CatalogType, DEFAULT_SCHEMA, EntryKind, Transaction, TypeEntry};
+use roastedduck_catalog::{Catalog, CatalogType, EntryKind, Transaction, TypeEntry};
 use roastedduck_common::{Error, Result};
 use roastedduck_function::cast::BoundCastInfo;
 use roastedduck_function::{AggregateFunctionSet, CopyFunction, ScalarFunctionSet, TableFunctionSet};
@@ -33,7 +33,7 @@ impl Connection {
             system.drop_entry_with_internal(
                 transaction,
                 CatalogType::ScalarFunction,
-                DEFAULT_SCHEMA,
+                &roastedduck_ast::SchemaKey::main(),
                 name,
                 false,
                 false,
@@ -47,19 +47,22 @@ impl Connection {
     pub fn register_scalar_function_set(&mut self, mut set: ScalarFunctionSet) -> Result<()> {
         self.create_in_system_catalog(|transaction, system| {
             let name = set.name.clone();
-            if let Some(existing) =
-                system.get_entry(transaction, CatalogType::ScalarFunction, DEFAULT_SCHEMA, &name)
-                && let EntryKind::ScalarFunction(current) = &existing.kind
+            if let Some(existing) = system.get_entry(
+                transaction,
+                CatalogType::ScalarFunction,
+                &roastedduck_ast::SchemaKey::main(),
+                &name,
+            ) && let EntryKind::ScalarFunction(current) = &existing.kind
                 && set.merge_function_set(current.clone(), false)
             {
                 let mut kind = EntryKind::ScalarFunction(set);
-                kind.set_function_catalog(system.name(), DEFAULT_SCHEMA);
+                kind.set_function_catalog(system.name(), &roastedduck_ast::SchemaKey::main());
                 let mut entry = system.new_entry(&name, kind);
                 entry.internal = true;
                 return system
                     .create_entry(
                         transaction,
-                        DEFAULT_SCHEMA,
+                        &roastedduck_ast::SchemaKey::main(),
                         entry,
                         OnCreateConflict::ReplaceOnConflict,
                     )
@@ -88,9 +91,12 @@ impl Connection {
     pub fn create_scalar_function_set(&mut self, set: ScalarFunctionSet) -> Result<()> {
         self.create_in_system_catalog(|transaction, system| {
             let name = set.name.clone();
-            let Some(existing) =
-                system.get_entry(transaction, CatalogType::ScalarFunction, DEFAULT_SCHEMA, &name)
-            else {
+            let Some(existing) = system.get_entry(
+                transaction,
+                CatalogType::ScalarFunction,
+                &roastedduck_ast::SchemaKey::main(),
+                &name,
+            ) else {
                 return create_function(transaction, system, &name, EntryKind::ScalarFunction(set));
             };
             let EntryKind::ScalarFunction(current) = &existing.kind else {
@@ -100,13 +106,13 @@ impl Connection {
             let mut merged = current.clone();
             merged.merge_function_set(set, true);
             let mut kind = EntryKind::ScalarFunction(merged);
-            kind.set_function_catalog(system.name(), DEFAULT_SCHEMA);
+            kind.set_function_catalog(system.name(), &roastedduck_ast::SchemaKey::main());
             let mut entry = system.new_entry(existing.name(), kind);
             entry.oid = existing.oid;
             entry.internal = existing.internal;
             system.replace_entry(
                 transaction,
-                DEFAULT_SCHEMA,
+                &roastedduck_ast::SchemaKey::main(),
                 CatalogType::ScalarFunction,
                 &name,
                 entry,
@@ -120,7 +126,12 @@ impl Connection {
         self.create_in_system_catalog(|transaction, system| {
             let name = set.name.to_string();
             if system
-                .get_entry(transaction, CatalogType::AggregateFunction, DEFAULT_SCHEMA, &name)
+                .get_entry(
+                    transaction,
+                    CatalogType::AggregateFunction,
+                    &roastedduck_ast::SchemaKey::main(),
+                    &name,
+                )
                 .is_some()
             {
                 // `CreateInfo::GetAlterInfo`.
@@ -139,7 +150,12 @@ impl Connection {
         self.create_in_system_catalog(|transaction, system| {
             let name = set.name.to_string();
             if system
-                .get_entry(transaction, CatalogType::TableFunction, DEFAULT_SCHEMA, &name)
+                .get_entry(
+                    transaction,
+                    CatalogType::TableFunction,
+                    &roastedduck_ast::SchemaKey::main(),
+                    &name,
+                )
                 .is_some()
             {
                 return Ok(());
@@ -154,13 +170,13 @@ impl Connection {
         self.create_in_system_catalog(|transaction, system| {
             let name = set.name.clone();
             let mut kind = EntryKind::TableFunction(set);
-            kind.set_function_catalog(system.name(), DEFAULT_SCHEMA);
+            kind.set_function_catalog(system.name(), &roastedduck_ast::SchemaKey::main());
             let mut entry = system.new_entry(name.as_ref(), kind);
             entry.internal = true;
             system
                 .create_entry(
                     transaction,
-                    DEFAULT_SCHEMA,
+                    &roastedduck_ast::SchemaKey::main(),
                     entry,
                     OnCreateConflict::ReplaceOnConflict,
                 )
@@ -174,7 +190,12 @@ impl Connection {
         self.create_in_system_catalog(|transaction, system| {
             let name = function.name.to_string();
             if system
-                .get_entry(transaction, CatalogType::CopyFunction, DEFAULT_SCHEMA, &name)
+                .get_entry(
+                    transaction,
+                    CatalogType::CopyFunction,
+                    &roastedduck_ast::SchemaKey::main(),
+                    &name,
+                )
                 .is_some()
             {
                 return Ok(());
@@ -200,7 +221,7 @@ impl Connection {
             system
                 .create_entry(
                     transaction,
-                    DEFAULT_SCHEMA,
+                    &roastedduck_ast::SchemaKey::main(),
                     entry,
                     OnCreateConflict::ErrorOnConflict,
                 )
@@ -233,13 +254,13 @@ fn create_function(
     name: impl AsRef<[u8]>,
     mut kind: EntryKind,
 ) -> Result<()> {
-    kind.set_function_catalog(system.name(), DEFAULT_SCHEMA);
+    kind.set_function_catalog(system.name(), &roastedduck_ast::SchemaKey::main());
     let mut entry = system.new_entry(name.as_ref(), kind);
     entry.internal = true;
     system
         .create_entry(
             transaction,
-            DEFAULT_SCHEMA,
+            &roastedduck_ast::SchemaKey::main(),
             entry,
             OnCreateConflict::ErrorOnConflict,
         )

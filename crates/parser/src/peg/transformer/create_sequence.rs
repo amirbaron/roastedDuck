@@ -228,7 +228,10 @@ impl PegTransformer {
                 info.max_value
             )));
         }
-        let mut result = create_info(&qualified_name.schema, CreateInfoKind::Sequence(Box::new(info)));
+        let mut result = create_info(
+            qualified_name.schema.clone(),
+            CreateInfoKind::Sequence(Box::new(info)),
+        );
         result.catalog = qualified_name.catalog;
         result.on_conflict = on_create_conflict(if_not_exists);
         Ok(result)

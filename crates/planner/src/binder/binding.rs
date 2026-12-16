@@ -1,11 +1,10 @@
 //! Tables in scope (DuckDB's `Binding`, `TableBinding`, `DummyBinding`, `EntryBinding`,
 //! `CTEBinding` and `BindingAlias`).
 
-use roastedduck_ast::schema_key::schema_key_path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use roastedduck_ast::QueryNode;
 use roastedduck_ast::keyword::write_optionally_quoted_bytes;
+use roastedduck_ast::{QueryNode, SchemaKey};
 use roastedduck_catalog::CatalogEntry;
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, ErrorKind, Result, byte_format};
 use roastedduck_types::LogicalType;
@@ -22,7 +21,8 @@ pub const DUMMY_NAME: &str = "0_macro_parameters";
 #[derive(Clone, Debug, Default)]
 pub struct BindingAlias {
     pub catalog: ByteString,
-    pub schema: ByteString,
+    /// The key of the schema qualification (a nested schema's whole path).
+    pub schema: SchemaKey,
     pub alias: ByteString,
 }
 
@@ -34,10 +34,10 @@ impl BindingAlias {
         }
     }
 
-    pub fn qualified(catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>, alias: impl AsRef<[u8]>) -> Self {
+    pub fn qualified(catalog: impl AsRef<[u8]>, schema: SchemaKey, alias: impl AsRef<[u8]>) -> Self {
         Self {
             catalog: catalog.as_ref().into(),
-            schema: schema.as_ref().into(),
+            schema,
             alias: alias.as_ref().into(),
         }
     }
@@ -49,7 +49,7 @@ impl BindingAlias {
     /// Whether this alias is what `other` refers to (`BindingAlias::Matches`): `tbl` matches
     /// `catalog.schema.tbl`, and `schema2.tbl` matches `catalog.schema1.schema2.tbl`, but
     /// `schema1.tbl` does not (the reference's schema qualification must end this
-    /// binding's schema path; `schema` is a schema key).
+    /// binding's schema path).
     pub fn matches(&self, other: &Self) -> bool {
         if !self.alias.eq_ignore_ascii_case(&other.alias) {
             return false;
@@ -57,8 +57,8 @@ impl BindingAlias {
         if !other.catalog.is_empty() && !self.catalog.eq_ignore_ascii_case(&other.catalog) {
             return false;
         }
-        let path = schema_key_path(&self.schema);
-        let other_path = schema_key_path(&other.schema);
+        let path = self.schema.path();
+        let other_path = other.schema.path();
         other_path.len() <= path.len()
             && other_path
                 .iter()
@@ -74,7 +74,7 @@ impl BindingAlias {
         if !self.catalog.is_empty() {
             parts.push(self.catalog.clone());
         }
-        parts.extend(schema_key_path(&self.schema));
+        parts.extend(self.schema.path());
         parts.push(self.alias.clone());
         parts
     }
@@ -167,7 +167,7 @@ pub struct Binding {
     name_map: CaseInsensitiveMap<u64, roastedduck_common::ByteString>,
     /// The catalog and schema of the binding's catalog entry (DuckDB reads them from
     /// `GetStandardEntry()->ParentCatalog()` / `ParentSchema()`), whatever its alias.
-    pub entry_parent: Option<(ByteString, ByteString)>,
+    pub entry_parent: Option<(ByteString, SchemaKey)>,
 }
 
 impl Binding {
@@ -372,8 +372,8 @@ impl Binding {
 
     /// Records the catalog and schema the binding's catalog entry belongs to.
     #[must_use]
-    pub fn with_entry_parent(mut self, catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>) -> Self {
-        self.entry_parent = Some((catalog.as_ref().into(), schema.as_ref().into()));
+    pub fn with_entry_parent(mut self, catalog: impl AsRef<[u8]>, schema: &SchemaKey) -> Self {
+        self.entry_parent = Some((catalog.as_ref().into(), schema.clone()));
         self
     }
 

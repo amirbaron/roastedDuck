@@ -6,9 +6,8 @@ use std::sync::Arc;
 use roastedduck_ast::{
     CatalogEntryInfo, CatalogType as AstCatalogType, ColumnDefinition, CompressionType, Constraint,
     CreateInfo, CreateInfoKind, DependencySet, DropInfo, ForeignKeyConstraint, ForeignKeyType,
-    LogicalDependency, LogicalDependencyList, NotNullConstraint, OnEntryNotFound, TableColumnType,
+    LogicalDependency, LogicalDependencyList, NotNullConstraint, OnEntryNotFound, SchemaKey, TableColumnType,
 };
-use roastedduck_ast::schema_key::{is_nested_schema_key, schema_key_name};
 use roastedduck_catalog::{CatalogType, EntryKind, TableEntry};
 use roastedduck_common::{ByteString, CaseInsensitiveSet, Error, LogicalIndex, PhysicalIndex, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
@@ -41,11 +40,12 @@ pub fn bind_create(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<B
             if catalog.eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG)
                 && !info
                     .schema
-                    .eq_ignore_ascii_case(roastedduck_catalog::DEFAULT_SCHEMA)
+                    .eq_ignore_ascii_case(&roastedduck_ast::SchemaKey::main())
             {
+                // `CheckCatalogEntryInvariants`: the schema's own name.
                 return Err(Error::invalid_input(roastedduck_common::byte_format!(
                     "Cannot create non-temporary entry \"{}\" in temporary catalog",
-                    info.schema
+                    info.schema.leaf()
                 )));
             }
             // The info keeps the catalog as written; an empty one is the default catalog.
@@ -250,12 +250,12 @@ fn bind_schema_path(scope: &BindScope<'_>, info: &mut CreateInfo) -> Result<()> 
         // Otherwise the schema would land in (and be persisted to) the default catalog.
         return Err(Error::binder("Temporary schemas are not supported"));
     }
-    if info.catalog.is_empty() && !is_nested_schema_key(&info.schema) {
+    if info.catalog.is_empty() && !info.schema.is_nested() {
         // `CREATE SCHEMA s`: a lone name is the schema, in the default catalog.
         return Ok(());
     }
     let (catalog, schema) = scope.context.resolve_qualification(&info.catalog, &info.schema);
-    if is_nested_schema_key(&schema)
+    if schema.is_nested()
         && let Some(found) = scope.context.catalog(&catalog)
         && let Some(version) = found.storage_version()
         && version < roastedduck_serde::StorageVersion::V2_0_0
@@ -297,7 +297,7 @@ pub fn bind_create_schema(scope: &BindScope<'_>, info: &mut CreateInfo) -> Resul
     match (catalog.is_empty(), schema.is_empty()) {
         (true, true) => {
             catalog = scope.context.default_catalog();
-            schema = scope.context.default_schema().into();
+            schema = scope.context.default_schema();
         }
         (false, true) => schema = scope.context.default_schema_for(&catalog),
         (true, false) => catalog = scope.context.default_catalog_for(&schema),
@@ -325,16 +325,15 @@ pub fn bind_create_schema(scope: &BindScope<'_>, info: &mut CreateInfo) -> Resul
     if found.name().eq_ignore_ascii_case(b"system") {
         return Err(Error::binder("Cannot create entry in system catalog"));
     }
-    let schema = if is_nested_schema_key(&schema) {
+    let schema = if schema.is_nested() {
         // `Catalog::GetSchema` with a schema path: the first missing schema is the error.
         match found.schema_path_entries(&scope.context.transaction, &schema) {
             Ok(entries) => {
                 let names: Vec<ByteString> = entries.iter().map(|entry| entry.name().clone()).collect();
-                roastedduck_ast::schema_key::schema_key(&names)
+                SchemaKey::from_path(&names)
             }
             Err(missing) => {
-                let missing = roastedduck_ast::schema_key::schema_key_path(&schema)
-                    .swap_remove(missing);
+                let missing = schema.path().swap_remove(missing);
                 return Err(Error::catalog(roastedduck_common::byte_format!(
                     "Schema with name {missing} does not exist!"
                 )));
@@ -348,10 +347,11 @@ pub fn bind_create_schema(scope: &BindScope<'_>, info: &mut CreateInfo) -> Resul
         )?
         else {
             return Err(Error::catalog(roastedduck_common::byte_format!(
-                "Schema with name {schema} does not exist!"
+                "Schema with name {} does not exist!",
+                schema.leaf()
             )));
         };
-        schema_entry.name().clone()
+        SchemaKey::new(schema_entry.name())
     };
     info.catalog = found.name().as_ref().into();
     info.schema = schema;
@@ -448,13 +448,12 @@ pub(crate) fn lookup_dependency(lookup: crate::context::EntryLookup, flags: u8) 
 
 /// The dependency of an entry created in the schema with key `schema` of `catalog` on that
 /// schema (`AddDependency(schema)`); `catalog` and `schema` are the bound, canonical names.
-pub(crate) fn schema_dependency(catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>) -> LogicalDependency {
-    let schema = schema.as_ref();
+pub(crate) fn schema_dependency(catalog: impl AsRef<[u8]>, schema: &SchemaKey) -> LogicalDependency {
     LogicalDependency::on_entry(
         catalog.as_ref(),
         roastedduck_ast::CatalogType::SchemaEntry,
-        roastedduck_ast::schema_key::schema_key_parent(schema).unwrap_or_default(),
-        roastedduck_ast::schema_key::schema_key_name(schema),
+        schema.parent().unwrap_or_default(),
+        schema.leaf(),
     )
 }
 
@@ -613,12 +612,11 @@ fn verify_compression_types(
 fn bind_table_definition(
     scope: &mut BindScope<'_>,
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &SchemaKey,
     table: &mut roastedduck_ast::CreateTableInfo,
     bind_defaults: bool,
 ) -> Result<()> {
     let catalog = catalog.as_ref();
-    let schema = schema.as_ref();
     for column in &mut table.columns.columns {
         if column.logical_type.id() != roastedduck_types::LogicalTypeId::Any {
             column.logical_type =
@@ -660,7 +658,7 @@ fn bind_table_definition(
     }
     // Validate the default values (`BindDefaultValues`); names resolve in the table's
     // catalog and schema.
-    let path = (ByteString::from(catalog), ByteString::from(schema));
+    let path = (ByteString::from(catalog), schema.clone());
     for column in &table.columns.columns {
         if column.category != TableColumnType::Generated {
             bind_default_value_in(
@@ -685,7 +683,7 @@ fn bind_table_definition(
 pub fn rebound_table_dependencies(
     scope: &mut BindScope<'_>,
     catalog: &[u8],
-    schema: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
     name: &[u8],
     table: &TableEntry,
     temporary: bool,
@@ -717,7 +715,7 @@ pub fn rebound_table_dependencies(
                 set.add(LogicalDependency::on_entry(
                     catalog,
                     AstCatalogType::TableEntry,
-                    schema,
+                    schema.clone(),
                     parent.name().clone(),
                 ));
             }
@@ -734,7 +732,7 @@ pub fn rebound_table_dependencies(
 pub fn rebind_table_dependencies(
     context: &Arc<crate::context::ClientContext>,
     catalog: &[u8],
-    schema: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
     name: &[u8],
     table: &TableEntry,
     temporary: bool,
@@ -1230,12 +1228,11 @@ fn bind_create_table_constraints(
     scope: &BindScope<'_>,
     table_name: impl AsRef<[u8]>,
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &SchemaKey,
     columns: &mut [ColumnDefinition],
     constraints: &mut [Constraint],
 ) -> Result<()> {
     let catalog = catalog.as_ref();
-    let schema = schema.as_ref();
     let table_name = table_name.as_ref();
     let own_constraints = constraints.to_vec();
     for constraint in constraints.iter_mut() {
@@ -1255,16 +1252,16 @@ fn bind_create_table_constraints(
         // out are the new table's (`bind_create_table.cpp:566-603`).
         let reference = if !fk.referenced_table.path.is_empty() {
             fk.referenced_table.clone()
-        } else if fk.schema.is_empty() || fk.schema.eq_ignore_ascii_case(schema_key_name(schema)) {
+        } else if fk.schema.is_empty() || fk.schema.eq_ignore_ascii_case(&schema.leaf()) {
             roastedduck_ast::QualifiedName::new(fk.table.clone())
         } else {
-            roastedduck_ast::QualifiedName::from_parts("", fk.schema.clone(), fk.table.clone())
+            roastedduck_ast::QualifiedName::from_parts("", &SchemaKey::new(&fk.schema), fk.table.clone())
         };
         let qualification = &reference.path[..reference.path.len().saturating_sub(1)];
         let (reference_catalog, reference_path): (ByteString, &[ByteString]) = match qualification {
             [] => (ByteString::new(), &[]),
             [only] => {
-                let (resolved, _) = scope.context.bind_schema_or_catalog(b"", only)?;
+                let (resolved, _) = scope.context.bind_schema_or_catalog(b"", &SchemaKey::new(only))?;
                 if resolved.is_empty() {
                     (ByteString::new(), qualification)
                 } else {
@@ -1280,9 +1277,9 @@ fn bind_create_table_constraints(
             reference_catalog
         };
         let fk_schema = if reference_path.is_empty() {
-            ByteString::from(schema)
+            schema.clone()
         } else {
-            roastedduck_ast::schema_key::schema_key(reference_path)
+            SchemaKey::from_path(reference_path)
         };
         // The self-reference.
         if fk_catalog.eq_ignore_ascii_case(catalog)
@@ -1290,10 +1287,8 @@ fn bind_create_table_constraints(
             && fk.table.eq_ignore_ascii_case(table_name)
         {
             fk.fk_type = ForeignKeyType::FkTypeSelfReferenceTable;
-            fk.referenced_table = roastedduck_ast::QualifiedName::from_qualification(
-                roastedduck_ast::schema_key::schema_key_path(schema),
-                fk.table.clone(),
-            );
+            fk.referenced_table =
+                roastedduck_ast::QualifiedName::from_qualification(schema.path(), fk.table.clone());
             find_matching_primary_key_columns(columns, &own_constraints, fk)?;
             fk.pk_keys = find_foreign_key_indexes(columns, &fk.pk_columns)?;
             check_foreign_key_types(columns, columns, fk)?;
@@ -1306,16 +1301,14 @@ fn bind_create_table_constraints(
         let EntryKind::Table(pk_table) = &found.entry.kind else {
             return Err(Error::binder("cannot reference a VIEW with a FOREIGN KEY"));
         };
-        fk.schema = ByteString::from(schema_key_name(&found.schema));
+        fk.schema = found.schema.leaf();
         if !found.schema.eq_ignore_ascii_case(schema) || !found.catalog.eq_ignore_ascii_case(catalog) {
             return Err(Error::binder(
                 "Creating foreign keys across different schemas or catalogs is not supported",
             ));
         }
-        fk.referenced_table = roastedduck_ast::QualifiedName::from_qualification(
-            roastedduck_ast::schema_key::schema_key_path(schema),
-            fk.table.clone(),
-        );
+        fk.referenced_table =
+            roastedduck_ast::QualifiedName::from_qualification(schema.path(), fk.table.clone());
         let pk_columns = entry_column_definitions(pk_table);
         find_matching_primary_key_columns(&pk_columns, &pk_table.constraints, fk)?;
         fk.pk_keys = find_foreign_key_indexes(&pk_columns, &fk.pk_columns)?;
@@ -1424,15 +1417,16 @@ pub fn bind_drop(scope: &mut BindScope<'_>, drop: &mut DropInfo) -> Result<Bound
 /// names an attached database rather than a schema (`BindSchemaOrCatalog`, ambiguous when it
 /// names both); of several, the first is when it names a database. Otherwise the path starts
 /// in the catalog holding its first schema (the default catalog for an unqualified name),
-/// and the parts before the dropped schema are its parents. `drop.name` becomes the schema
-/// key of the dropped schema; the drop reports the first schema of the path that is missing.
+/// and the parts before the dropped schema are its parents. `drop.schema` becomes the key of
+/// the parent (empty for a top-level schema) and `drop.name` the dropped schema's own name;
+/// the drop reports the first schema of the path that is missing.
 fn bind_drop_schema(scope: &BindScope<'_>, drop: &mut DropInfo) -> Result<()> {
     // The whole path: a deep one is kept in `qualified_name`, a flat one in its parts.
     let mut path: Vec<ByteString> = if drop.qualified_name.path.is_empty() {
-        [&drop.catalog, &drop.schema, &drop.name]
-            .into_iter()
+        std::iter::once(drop.catalog.clone())
+            .chain(drop.schema.path())
+            .chain(std::iter::once(drop.name.clone()))
             .filter(|part| !part.is_empty())
-            .cloned()
             .collect()
     } else {
         std::mem::take(&mut drop.qualified_name.path)
@@ -1446,7 +1440,11 @@ fn bind_drop_schema(scope: &BindScope<'_>, drop: &mut DropInfo) -> Result<()> {
     // when it names a database.
     let leading_is_catalog = match path.len() {
         1 => false,
-        2 => !scope.context.bind_schema_or_catalog(b"", &path[0])?.0.is_empty(),
+        2 => !scope
+            .context
+            .bind_schema_or_catalog(b"", &SchemaKey::new(&path[0]))?
+            .0
+            .is_empty(),
         _ => scope.context.is_database(&path[0]),
     };
     drop.catalog = if leading_is_catalog {
@@ -1456,8 +1454,11 @@ fn bind_drop_schema(scope: &BindScope<'_>, drop: &mut DropInfo) -> Result<()> {
     } else {
         scope.context.default_catalog()
     };
-    drop.schema.clear();
-    drop.name = roastedduck_ast::schema_key::schema_key(&path);
+    // The dropped schema by its own name in its parent (the empty key: the catalog).
+    drop.name = path
+        .pop()
+        .ok_or_else(|| Error::internal("DROP SCHEMA without a name"))?;
+    drop.schema = SchemaKey::from_path(&path);
     Ok(())
 }
 

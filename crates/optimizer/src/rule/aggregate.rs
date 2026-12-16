@@ -116,7 +116,13 @@ pub fn apply_ordered_aggregate(
     let mut children = std::mem::take(&mut aggregate.children);
     children.push(sort_key);
     let entry = client
-        .get_entry("system", "main", CatalogType::AggregateFunction, arg_name, false)?
+        .get_entry(
+            "system",
+            &roastedduck_ast::SchemaKey::main(),
+            CatalogType::AggregateFunction,
+            arg_name,
+            false,
+        )?
         .ok_or_else(|| Error::internal(format!("aggregate function {arg_name} not found")))?;
     let EntryKind::AggregateFunction(functions) = &entry.entry.kind else {
         return Err(Error::internal(format!(

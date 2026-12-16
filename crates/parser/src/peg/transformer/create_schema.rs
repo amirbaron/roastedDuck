@@ -16,7 +16,7 @@ impl PegTransformer {
         let if_not_exists = list.has(1)?;
         let mut path = self.qualified_name_path(list.child(2)?)?;
         let mut info = create_info(
-            DEFAULT_SCHEMA,
+            SchemaKey::new(DEFAULT_SCHEMA),
             CreateInfoKind::Schema(CreateSchemaInfo::default()),
         );
         info.on_conflict = on_create_conflict(if_not_exists);
@@ -24,7 +24,7 @@ impl PegTransformer {
             info.catalog = path.remove(0).into();
         }
         let schema: Vec<ByteString> = path.into_iter().map(ByteString::from).collect();
-        info.schema = roastedduck_ast::schema_key::schema_key(&schema);
+        info.schema = roastedduck_ast::SchemaKey::from_path(&schema);
         Ok(info)
     }
 

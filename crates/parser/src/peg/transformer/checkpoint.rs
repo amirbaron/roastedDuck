@@ -22,7 +22,7 @@ impl PegTransformer {
             )));
         }
         let function = ParsedExpression::function_with_arguments(
-            ast::QualifiedName::from_parts("system", "main", checkpoint_name),
+            ast::QualifiedName::from_parts("system", &ast::SchemaKey::new("main"), checkpoint_name),
             arguments,
         );
         Ok(SqlStatement::new(SqlStatementKind::Call(CallStatement {

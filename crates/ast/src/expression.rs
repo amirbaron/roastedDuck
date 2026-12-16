@@ -367,7 +367,7 @@ impl FunctionExpression {
 
     /// The schema qualification as a schema key (the whole schema path of a function of a
     /// nested schema), or empty.
-    pub fn schema(&self) -> ByteString {
+    pub fn schema(&self) -> crate::SchemaKey {
         self.qualified_name.schema_key()
     }
 

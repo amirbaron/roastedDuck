@@ -92,7 +92,7 @@ pub fn bind_logical_type_in_schema(
     context: &ClientContext,
     ty: &LogicalType,
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &roastedduck_ast::SchemaKey,
 ) -> Result<LogicalType> {
     bind_logical_type(&context.with_type_search_path(catalog, schema), ty)
 }
@@ -241,7 +241,7 @@ impl TypeBinder<'_> {
     /// path, and report a missing unqualified type from `system.main`.
     fn lookup_type(&self, info: &UnboundTypeInfo) -> Result<crate::context::EntryLookup> {
         let (catalog, schema) = self.context.bind_schema_or_catalog(&info.catalog, &info.schema)?;
-        let lookup = |catalog: &[u8], schema: &[u8], if_exists| {
+        let lookup = |catalog: &[u8], schema: &roastedduck_ast::SchemaKey, if_exists| {
             self.context
                 .get_entry(catalog, schema, CatalogType::Type, &info.name, if_exists)
         };
@@ -257,13 +257,13 @@ impl TypeBinder<'_> {
             // A qualified name missing from its requested scope reports that scope.
             lookup(&catalog, &schema, false)?;
         }
-        if let Some(entry) = lookup(&catalog, b"", true)?.filter(valid) {
+        if let Some(entry) = lookup(&catalog, &roastedduck_ast::SchemaKey::default(), true)?.filter(valid) {
             return Ok(entry);
         }
-        if let Some(entry) = lookup(b"", b"", true)?.filter(valid) {
+        if let Some(entry) = lookup(b"", &roastedduck_ast::SchemaKey::default(), true)?.filter(valid) {
             return Ok(entry);
         }
-        lookup(b"system", roastedduck_catalog::DEFAULT_SCHEMA.as_bytes(), false)?
+        lookup(b"system", &roastedduck_ast::SchemaKey::main(), false)?
             .ok_or_else(|| Error::internal("type lookup returned nothing"))
     }
 }
