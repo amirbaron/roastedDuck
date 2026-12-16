@@ -3,6 +3,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use roastedduck_ast::SchemaKey;
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 
 use crate::dependency_manager::{DependencyManager, Link};
@@ -129,12 +130,15 @@ pub struct CatalogSet {
     chains: Mutex<BTreeMap<ByteString, EntryChain>>,
     /// The catalog the set belongs to.
     catalog: CatalogName,
-    /// The schema the set belongs to (empty for the set of schemas).
-    schema: ByteString,
+    /// The key of the schema the set belongs to (empty for the set of schemas).
+    schema: SchemaKey,
     /// `DefaultTypeGenerator` belongs only to a schema's type set.
     default_types: bool,
     all_default_types: AtomicBool,
     defaults: Mutex<Vec<DeferredEntry>>,
+    /// Whether `defaults` holds entries a scan has not created yet (DuckDB's
+    /// `DefaultGenerator::created_all_entries`, cleared again by a new default).
+    pending_defaults: AtomicBool,
 }
 
 struct DeferredEntry {
@@ -153,11 +157,11 @@ impl std::fmt::Debug for DeferredEntry {
 
 /// The schema with key `schema` as the subject of a dependency (`CatalogEntryInfo` of a
 /// `SchemaCatalogEntry`): its name, in the schema containing it.
-pub fn schema_info(schema: &[u8]) -> roastedduck_ast::CatalogEntryInfo {
+pub fn schema_info(schema: &SchemaKey) -> roastedduck_ast::CatalogEntryInfo {
     roastedduck_ast::CatalogEntryInfo {
         catalog_type: roastedduck_ast::CatalogType::SchemaEntry,
-        schema: ByteString::from(roastedduck_ast::schema_key::schema_key_parent(schema).unwrap_or_default()),
-        name: ByteString::from(roastedduck_ast::schema_key::schema_key_name(schema)),
+        schema: schema.parent().unwrap_or_default(),
+        name: schema.leaf(),
         table: ByteString::new(),
     }
 }
@@ -230,24 +234,23 @@ fn conflicts(transaction: &Transaction, timestamp: u64) -> bool {
 
 impl CatalogSet {
     /// An empty set of schema `schema` of catalog `catalog`.
-    pub fn new(catalog: &CatalogName, schema: impl Into<ByteString>) -> Self {
+    pub fn new(catalog: &CatalogName, schema: SchemaKey) -> Self {
         Self {
             chains: Mutex::default(),
             catalog: catalog.clone(),
-            schema: schema.into(),
+            schema,
             default_types: false,
             all_default_types: AtomicBool::new(false),
             defaults: Mutex::default(),
+            pending_defaults: AtomicBool::new(false),
         }
     }
 
     /// A type set with DuckDB's lazy builtin generator in `main`.
-    pub fn with_default_types(catalog: &CatalogName, schema: impl AsRef<[u8]>) -> Self {
-        let schema = schema.as_ref();
-
+    pub fn with_default_types(catalog: &CatalogName, schema: &SchemaKey) -> Self {
         Self {
-            default_types: schema == crate::DEFAULT_SCHEMA.as_bytes(),
-            ..Self::new(catalog, schema)
+            default_types: schema.is_named(crate::DEFAULT_SCHEMA),
+            ..Self::new(catalog, schema.clone())
         }
     }
 
@@ -256,8 +259,8 @@ impl CatalogSet {
         self.catalog.get()
     }
 
-    /// The schema the set belongs to (empty for the set of schemas).
-    pub fn schema_name(&self) -> &ByteString {
+    /// The key of the schema the set belongs to (empty for the set of schemas).
+    pub fn schema_name(&self) -> &SchemaKey {
         &self.schema
     }
 
@@ -274,6 +277,7 @@ impl CatalogSet {
                 name: name.into(),
                 create,
             });
+        self.pending_defaults.store(true, Ordering::Release);
     }
 
     fn create_default(&self, name: &[u8]) {
@@ -295,7 +299,12 @@ impl CatalogSet {
         }
     }
 
+    /// Creates the defaults no scan created yet (`CreateDefaultEntries`); a default created
+    /// stays, so later scans skip this.
     fn create_defaults(&self) {
+        if !self.pending_defaults.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let names: Vec<_> = self
             .defaults
             .lock()
@@ -964,13 +973,29 @@ impl CatalogSet {
 
     /// Every entry visible to `transaction`, in name order.
     pub fn scan(&self, transaction: &Transaction) -> Vec<Arc<CatalogEntry>> {
+        let mut entries = Vec::new();
+        self.for_each(transaction, |entry| entries.push(Arc::clone(entry)));
+        entries
+    }
+
+    /// Calls `f` with every entry visible to `transaction`, in name order: [`CatalogSet::scan`]
+    /// without collecting the entries. `f` runs with the set locked, so it must not use the
+    /// set.
+    pub fn for_each(&self, transaction: &Transaction, mut f: impl FnMut(&Arc<CatalogEntry>)) {
         self.create_defaults();
         let mut chains = self.lock();
         self.create_default_types(&mut chains);
-        chains
-            .values()
-            .filter_map(|chain| version_for(transaction, chain).0.entry.clone())
-            .collect()
+        for chain in chains.values() {
+            if let Some(entry) = &version_for(transaction, chain).0.entry {
+                f(entry);
+            }
+        }
+    }
+
+    /// Whether the set never held an entry, or holds none any more: then no transaction
+    /// sees one, and a scan finds nothing.
+    pub fn is_empty(&self) -> bool {
+        !self.pending_defaults.load(Ordering::Acquire) && !self.default_types && self.lock().is_empty()
     }
 
     /// `CatalogSet::SimilarEntry`: materializes defaults and compares map keys,
@@ -1096,7 +1121,7 @@ mod tests {
     #[test]
     fn default_types_preserve_first_spelling_and_survive_rollback() {
         let manager = TransactionManager::default();
-        let set = CatalogSet::with_default_types(&CatalogName::new("memory"), "main");
+        let set = CatalogSet::with_default_types(&CatalogName::new("memory"), &SchemaKey::main());
         let transaction = manager.begin();
         let integer = set.get(&transaction, "INTEGER").unwrap();
         assert_eq!(integer.name(), "INTEGER");
@@ -1125,7 +1150,10 @@ mod tests {
 
     #[test]
     fn default_types_are_created_once_under_concurrent_lookup() {
-        let set = Arc::new(CatalogSet::with_default_types(&CatalogName::new("temp"), "main"));
+        let set = Arc::new(CatalogSet::with_default_types(
+            &CatalogName::new("temp"),
+            &SchemaKey::main(),
+        ));
         let entries = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..8)
                 .map(|_| {
@@ -1139,7 +1167,7 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert!(entries.iter().all(|entry| Arc::ptr_eq(&entries[0], entry)));
-        let other = CatalogSet::with_default_types(&CatalogName::new("memory"), "other");
+        let other = CatalogSet::with_default_types(&CatalogName::new("memory"), &SchemaKey::new("other"));
         assert!(other.get(&Transaction::system(), "INTEGER").is_none());
         assert!(other.scan(&Transaction::system()).is_empty());
     }

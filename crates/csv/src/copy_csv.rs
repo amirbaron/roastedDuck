@@ -103,7 +103,7 @@ fn bind_strftime(context: &ClientContext, format: &Value) -> Result<Option<Bound
     }
     let Some(entry) = context.get_entry(
         "system",
-        "main",
+        &roastedduck_ast::SchemaKey::main(),
         roastedduck_catalog::CatalogType::ScalarFunction,
         "strftime",
         true,

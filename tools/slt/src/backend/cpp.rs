@@ -14,7 +14,7 @@ use libloading::Library;
 use super::{ColumnClass, Engine, ExtensionLoad, QueryResult, RequireSetting, UserVariable};
 
 /// The ABI version this runner speaks (`SLT_ORACLE_ABI_VERSION`).
-const ABI_VERSION: i32 = 2;
+const ABI_VERSION: i32 = 3;
 
 macro_rules! opaque {
     ($($name:ident),*) => {$(
@@ -84,6 +84,7 @@ shim_api! {
     session_restore: fn(*mut RawConn, *const RawSession, ErrorOut) -> bool;
     session_free: fn(*mut RawSession);
     query: fn(*mut RawConn, *const c_char, usize, f64, *mut bool) -> *mut RawResult;
+    query_closing_early: fn(*mut RawConn, *const c_char, usize, u64) -> *mut RawResult;
     result_free: fn(*mut RawResult);
     result_error: fn(*const RawResult) -> *const c_char;
     result_column_count: fn(*const RawResult) -> u64;
@@ -539,6 +540,17 @@ impl Engine for CppEngine {
         // The shim reports query errors inside the result; NULL only means it ran out of memory.
         let raw = NonNull::new(raw).unwrap_or_else(|| std::process::abort());
         (CppResult::new(raw, Arc::clone(&self.api)), timed_out)
+    }
+
+    fn query_closing_early(&self, connection: &mut CppConnection, sql: &str, chunks: u64) -> CppResult {
+        let sql = crate::text::encode_lossless(sql);
+        // SAFETY: exclusive access to a live connection; the SQL is only read during the call.
+        let raw = unsafe {
+            (self.api.query_closing_early)(connection.raw.as_ptr(), sql.as_ptr().cast(), sql.len(), chunks)
+        };
+        // The shim reports query errors inside the result; NULL only means it ran out of memory.
+        let raw = NonNull::new(raw).unwrap_or_else(|| std::process::abort());
+        CppResult::new(raw, Arc::clone(&self.api))
     }
 
     fn render(

@@ -20,7 +20,7 @@ use crate::expression_executor::ExpressionExecutor;
 #[derive(Debug)]
 pub struct AlterEntryAction {
     pub catalog: Arc<Catalog>,
-    pub schema: roastedduck_common::ByteString,
+    pub schema: roastedduck_ast::SchemaKey,
     pub entry: Option<Arc<CatalogEntry>>,
     pub action: AlterAction,
     pub dependents_allowed: bool,

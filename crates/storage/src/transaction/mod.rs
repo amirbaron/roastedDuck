@@ -333,7 +333,7 @@ impl Transaction {
     pub fn push_sequence_usage(
         &self,
         key: usize,
-        schema: impl AsRef<[u8]>,
+        schema: &roastedduck_ast::SchemaKey,
         name: impl AsRef<[u8]>,
         usage_count: u64,
         counter: i64,
@@ -343,7 +343,7 @@ impl Transaction {
         self.undo().push_sequence_value(
             key,
             SequenceValue {
-                schema: schema.as_ref().into(),
+                schema: schema.clone(),
                 name: name.into(),
                 usage_count,
                 counter,

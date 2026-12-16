@@ -335,7 +335,7 @@ impl crate::BaseTableRef {
     /// A reference to `catalog.schema.table` (empty parts are absent).
     pub fn new(
         catalog: impl Into<roastedduck_common::ByteString>,
-        schema: impl Into<roastedduck_common::ByteString>,
+        schema: &crate::SchemaKey,
         table: impl Into<roastedduck_common::ByteString>,
     ) -> Self {
         Self {
@@ -352,7 +352,7 @@ impl crate::BaseTableRef {
 
     /// `GetSchemaName()`: the schema qualification as a schema key (the whole schema path
     /// of a name deeper than `catalog.schema.table`), or empty.
-    pub fn schema_name(&self) -> roastedduck_common::ByteString {
+    pub fn schema_name(&self) -> crate::SchemaKey {
         self.qualified_name.schema_key()
     }
 
@@ -370,7 +370,7 @@ impl crate::BaseTableRef {
     pub fn set_qualification(
         &mut self,
         catalog: impl Into<roastedduck_common::ByteString>,
-        schema: impl Into<roastedduck_common::ByteString>,
+        schema: &crate::SchemaKey,
     ) {
         self.qualified_name =
             crate::QualifiedName::from_parts(catalog, schema, self.qualified_name.name().clone());
@@ -384,7 +384,7 @@ impl crate::ShowRef {
     }
 
     /// The schema qualification as a schema key, or empty.
-    pub fn schema_name(&self) -> roastedduck_common::ByteString {
+    pub fn schema_name(&self) -> crate::SchemaKey {
         self.qualified_name.schema_key()
     }
 
@@ -401,7 +401,7 @@ impl crate::CopyInfo {
     }
 
     /// Its schema as a schema key, or empty.
-    pub fn schema(&self) -> roastedduck_common::ByteString {
+    pub fn schema(&self) -> crate::SchemaKey {
         self.qualified_name.schema_key()
     }
 

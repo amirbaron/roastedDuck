@@ -122,7 +122,7 @@ pub fn bind_insert(scope: &mut BindScope<'_>, stmt: &mut InsertStatement) -> Res
     // The table's triggers (`TryExpandTriggers`, `TryExpandRowTriggers`).
     let name = roastedduck_ast::QualifiedName::from_parts(
         found.catalog.clone(),
-        found.schema.clone(),
+        &found.schema,
         found.entry.name().clone(),
     );
     let mut triggered = super::trigger_expansion::TriggeredStatement::insert(stmt, name);
@@ -573,15 +573,17 @@ pub fn bind_update(scope: &mut BindScope<'_>, stmt: &mut UpdateStatement) -> Res
             if table.backend.is_some() {
                 scope.context.default_schema_for(&catalog)
             } else {
-                roastedduck_common::ByteString::from("main")
+                roastedduck_ast::SchemaKey::main()
             }
         } else {
             schema
         };
         let mut context = (*scope.binder.context).clone();
         context.search_path = vec![(catalog.clone(), schema.clone())];
-        if !schema.eq_ignore_ascii_case("main") {
-            context.search_path.push((catalog, "main".into()));
+        if !schema.is_named("main") {
+            context
+                .search_path
+                .push((catalog, roastedduck_ast::SchemaKey::main()));
         }
         Some(std::mem::replace(&mut scope.binder.context, Arc::new(context)))
     } else {

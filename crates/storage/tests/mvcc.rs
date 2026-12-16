@@ -25,7 +25,7 @@ fn io() -> Arc<TableIoManager> {
 fn table() -> Arc<DataTable> {
     DataTable::new(
         io(),
-        "main",
+        roastedduck_ast::SchemaKey::main(),
         "t",
         vec![
             ColumnDefinition::new("i", LogicalType::INTEGER),
@@ -743,7 +743,12 @@ fn failed_struct_update_does_not_leave_unregistered_field_version() {
         ("a".into(), LogicalType::INTEGER),
         ("b".into(), LogicalType::INTEGER),
     ]);
-    let table = DataTable::new(io(), "main", "nested", vec![ColumnDefinition::new("s", ty)]);
+    let table = DataTable::new(
+        io(),
+        roastedduck_ast::SchemaKey::main(),
+        "nested",
+        vec![ColumnDefinition::new("s", ty)],
+    );
     let value = |a, b| {
         Value::struct_value(vec![
             ("a".into(), Value::integer(a)),

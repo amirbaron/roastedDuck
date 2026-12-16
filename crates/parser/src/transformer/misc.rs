@@ -150,7 +150,7 @@ impl<'a> Transformer<'a> {
         Ok(SqlStatementKind::Drop(Box::new(DropInfo {
             catalog_type: CatalogType::PreparedStatement,
             catalog: String::new().into(),
-            schema: String::new().into(),
+            schema: roastedduck_ast::SchemaKey::default(),
             name: name.clone(),
             if_not_found: OnEntryNotFound::ThrowException,
             cascade: false,
@@ -401,7 +401,11 @@ impl<'a> Transformer<'a> {
         let mut function = build::function(name, children);
         if let ParsedExpressionKind::Function(function) = &mut function.kind {
             let name = function.function_name().clone();
-            function.qualified_name = roastedduck_ast::QualifiedName::from_parts("system", "main", name);
+            function.qualified_name = roastedduck_ast::QualifiedName::from_parts(
+                "system",
+                &roastedduck_ast::SchemaKey::new("main"),
+                name,
+            );
         }
         Ok(SqlStatementKind::Call(CallStatement {
             function: Box::new(function),

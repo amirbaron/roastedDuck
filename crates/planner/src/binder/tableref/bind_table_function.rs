@@ -473,18 +473,24 @@ pub fn bind_table_function(
             "table function reference without a function call",
         ));
     };
-    if !function.schema().is_empty()
+    let schema = function.schema();
+    if !schema.is_empty()
+        && !schema.is_nested()
         && function.catalog().is_empty()
-        && scope.context.catalog(function.schema()).is_some()
+        && scope.context.catalog(schema.leaf()).is_some()
     {
-        let (schema, name) = (function.schema().clone(), function.function_name().clone());
-        function.qualified_name = roastedduck_ast::QualifiedName::from_parts(schema, "", name);
+        let name = function.function_name().clone();
+        function.qualified_name = roastedduck_ast::QualifiedName::from_parts(
+            schema.leaf(),
+            &roastedduck_ast::SchemaKey::default(),
+            name,
+        );
     }
     let context = scope.context.clone();
     let entry = context
         .get_entry(
             function.catalog(),
-            function.schema(),
+            &function.schema(),
             CatalogType::TableFunction,
             function.function_name().clone(),
             false,

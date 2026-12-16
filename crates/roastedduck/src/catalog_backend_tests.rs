@@ -102,7 +102,12 @@ fn remote_table_keeps_identity_without_native_storage_or_capabilities() -> Resul
     let attached = database.instance().databases.get("remote").unwrap();
     let catalog = &attached.catalog;
     let native = catalog
-        .get_entry(&Transaction::system(), CatalogType::Table, "public", "template")
+        .get_entry(
+            &Transaction::system(),
+            CatalogType::Table,
+            &roastedduck_ast::SchemaKey::new("public"),
+            "template",
+        )
         .unwrap();
     let EntryKind::Table(table) = &native.kind else {
         panic!("table fixture");
@@ -113,7 +118,9 @@ fn remote_table_keeps_identity_without_native_storage_or_capabilities() -> Resul
     let entry = Arc::new(catalog.new_entry("items", EntryKind::Table(table)));
     let fail_listing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     catalog.set_backend(Arc::new(Metadata {
-        schema: catalog.schema(&Transaction::system(), "public").unwrap(),
+        schema: catalog
+            .schema(&Transaction::system(), &roastedduck_ast::SchemaKey::new("public"))
+            .unwrap(),
         table: entry.clone(),
         fail_listing: fail_listing.clone(),
     }))?;
@@ -158,7 +165,7 @@ fn remote_table_keeps_identity_without_native_storage_or_capabilities() -> Resul
                 &Arc::default(),
                 &Transaction::system(),
                 CatalogType::Table,
-                b"public",
+                &roastedduck_ast::SchemaKey::new("public"),
                 b"items"
             )?
             .unwrap()

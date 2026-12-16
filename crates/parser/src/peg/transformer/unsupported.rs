@@ -81,7 +81,7 @@ impl PegTransformer {
         let trigger_action = super::select::dml_query_node(body.kind)
             .ok_or_else(|| Error::parser("Trigger body must be an INSERT, UPDATE, or DELETE statement"))?;
         let mut info = super::create_table::create_info(
-            "",
+            SchemaKey::default(),
             CreateInfoKind::Trigger(Box::new(CreateTriggerInfo {
                 trigger_name: trigger_name.into(),
                 base_table,
@@ -146,7 +146,7 @@ impl PegTransformer {
         Ok(DropInfo {
             catalog_type: CatalogType::TriggerEntry,
             catalog: ByteString::new(),
-            schema: ByteString::new(),
+            schema: roastedduck_ast::SchemaKey::default(),
             name: trigger_name.into(),
             if_not_found: if if_exists {
                 OnEntryNotFound::ReturnNull

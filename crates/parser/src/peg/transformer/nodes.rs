@@ -6,21 +6,21 @@
 use std::collections::BTreeSet;
 
 use roastedduck_ast::{
-    ColumnDefinition, ColumnList, CompressionType, Constraint, ConstraintType, JoinRefType, JoinType, ParsedExpression,
-    PivotColumn, QueryNode, SelectStatement, SetScope, TableRef, WindowBoundary, WindowExcludeMode,
+    ColumnDefinition, ColumnList, CompressionType, Constraint, ConstraintType, JoinRefType, JoinType,
+    ParsedExpression, PivotColumn, QueryNode, SchemaKey, SelectStatement, SetScope, TableRef, WindowBoundary,
+    WindowExcludeMode,
 };
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
 use roastedduck_types::{LogicalType, Value};
 
 /// A possibly qualified name, `[catalog.][schema.]name` (DuckDB's `QualifiedName`);
-/// missing parts are empty (`INVALID_CATALOG` / `INVALID_SCHEMA`). `schema` is a schema key
-/// ([`roastedduck_ast::schema_key`]): a path deeper than `catalog.schema.name` keeps every
-/// component between the first and the name there, for the binder to resolve
-/// (`Binder::ResolveCatalog`).
+/// missing parts are empty (`INVALID_CATALOG` / `INVALID_SCHEMA`). A path deeper than
+/// `catalog.schema.name` keeps every component between the first and the name in the
+/// schema key, for the binder to resolve (`Binder::ResolveCatalog`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct QualifiedName {
     pub catalog: ByteString,
-    pub schema: ByteString,
+    pub schema: SchemaKey,
     pub name: ByteString,
 }
 
@@ -36,7 +36,7 @@ impl QualifiedName {
             let schema: Vec<ByteString> = path.into_iter().map(ByteString::from).collect();
             return Ok(Self {
                 catalog: catalog.into(),
-                schema: roastedduck_ast::schema_key::schema_key(&schema),
+                schema: SchemaKey::from_path(&schema),
                 name: name.into(),
             });
         }
@@ -45,12 +45,7 @@ impl QualifiedName {
 
     /// The non-empty parts as a path (`QualifiedName::Path()`).
     pub fn path(&self) -> Vec<ByteString> {
-        roastedduck_ast::QualifiedName::from_parts(
-            self.catalog.clone(),
-            self.schema.clone(),
-            self.name.clone(),
-        )
-        .path
+        roastedduck_ast::QualifiedName::from_parts(self.catalog.clone(), &self.schema, self.name.clone()).path
     }
 
     /// `StringToQualifiedName`: `[name]`, `[schema, name]` or `[catalog, schema, name]`.
@@ -64,9 +59,9 @@ impl QualifiedName {
         };
         match parts.len() {
             0 => {}
-            1 => result.schema = parts.remove(0).into(),
+            1 => result.schema = SchemaKey::new(parts.remove(0)),
             2 => {
-                result.schema = parts.remove(1).into();
+                result.schema = SchemaKey::new(parts.remove(1));
                 result.catalog = parts.remove(0).into();
             }
             _ => {

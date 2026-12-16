@@ -26,7 +26,7 @@ fn io() -> Arc<TableIoManager> {
 fn table(io: &Arc<TableIoManager>, name: &str) -> Arc<DataTable> {
     DataTable::new(
         Arc::clone(io),
-        "main",
+        roastedduck_ast::SchemaKey::main(),
         name,
         vec![
             ColumnDefinition::new("i", LogicalType::INTEGER),
@@ -469,7 +469,7 @@ fn invalid_key_type() {
     let io = io();
     let t = DataTable::new(
         io,
-        "main",
+        roastedduck_ast::SchemaKey::main(),
         "t",
         vec![ColumnDefinition::new(
             "l",

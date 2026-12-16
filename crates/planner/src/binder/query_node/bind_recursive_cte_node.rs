@@ -65,7 +65,7 @@ pub fn bind_recursive_cte(scope: &mut BindScope<'_>, node: &mut QueryNode) -> Re
 
     let mut right_binder = scope.binder.child()?;
     let cte_alias = BindingAlias::new(&ctename);
-    let recurring_alias = BindingAlias::qualified("", "recurring", &ctename);
+    let recurring_alias = BindingAlias::qualified("", roastedduck_ast::SchemaKey::new("recurring"), &ctename);
     right_binder.bind_context.add_cte_binding(recursive_binding(
         cte_alias.clone(),
         setop_index,

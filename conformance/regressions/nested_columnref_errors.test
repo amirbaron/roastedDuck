@@ -1,0 +1,95 @@
+# name: conformance/regressions/nested_columnref_errors.test
+# description: Column references qualified by nested schema paths fail as DuckDB 2.0.1's
+#              ColumnQualifier does (M3 part 1 review, B4): the table is read as far to the right
+#              as possible, as catalog.schema path.table before schema path.table, and the error
+#              is the most specific one (a matching table without the column, else a table of
+#              that name, else the first); candidates carry as many schemas as the reference
+#              (GetCandidateAlias). The corpus test nested_table_columnref.test checks these
+#              only by regex. Expectations are C++ DuckDB 2.0.1's; run on both engines by
+#              scripts/regressions.sh.
+# group: [regressions]
+
+statement ok
+CREATE SCHEMA s1;
+
+statement ok
+CREATE SCHEMA s1.s2;
+
+statement ok
+CREATE SCHEMA s1.s3;
+
+statement ok
+CREATE TABLE s1.s2.tbl(i INTEGER, s STRUCT(a INTEGER, b INTEGER));
+
+statement ok
+INSERT INTO s1.s2.tbl VALUES (1, {'a': 10, 'b': 20});
+
+statement ok
+CREATE TABLE s1.s2.dup(a INTEGER);
+
+statement ok
+CREATE TABLE s1.s3.dup(b INTEGER);
+
+statement error
+SELECT s1.tbl.i FROM s1.s2.tbl
+----
+Binder Error: Referenced table "s1.tbl" not found!
+Candidate tables: "memory.tbl"
+
+statement error
+SELECT nope.s2.tbl.i FROM s1.s2.tbl
+----
+Binder Error: Referenced table "nope.s2.tbl" not found!
+Candidate tables: "memory.s2.tbl"
+
+statement error
+SELECT s1.dup.a FROM s1.s2.dup, s1.s3.dup
+----
+Binder Error: Referenced table "s1.dup" not found!
+Candidate tables: "memory.dup", "memory.dup"
+
+statement error
+SELECT s1.s2.tbl.i FROM s1.s2.tbl AS t
+----
+Binder Error: Referenced table "s1.s2.tbl" not found!
+Candidate tables: "t"
+
+statement error
+SELECT s1.s2.tbl.zz FROM s1.s2.tbl
+----
+Binder Error: Table "tbl" does not have a column named "zz"
+
+statement error
+SELECT s1.s2.zz.i FROM s1.s2.tbl
+----
+Binder Error: Referenced table "s1.s2.zz" not found!
+Candidate tables: "memory.s2.tbl"
+
+statement error
+SELECT memory.s1.s2.zz.i FROM s1.s2.tbl
+----
+Binder Error: Referenced table "memory.s1.s2.zz" not found!
+Candidate tables: "memory.s1.s2.tbl"
+
+statement error
+SELECT x.s1.s2.tbl.i FROM s1.s2.tbl
+----
+Binder Error: Referenced table "x.s1.s2.tbl" not found!
+Candidate tables: "memory.s1.s2.tbl"
+
+# The leading names qualify the table; the names after the column are struct fields.
+query III
+SELECT s1.s2.tbl.i, memory.s1.s2.tbl.s.a, tbl.s.b FROM s1.s2.tbl
+----
+1	10	20
+
+# A type of a missing nested schema points at its reference.
+statement error
+SELECT 'happy'::s1.nope.mood
+----
+LINE 1: SELECT 'happy'::s1.nope.mood
+
+statement error
+SELECT cast(1 AS memory.main.bla.text)
+----
+LINE 1: SELECT cast(1 AS memory.main.bla.text)

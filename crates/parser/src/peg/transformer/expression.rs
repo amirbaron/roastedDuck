@@ -246,7 +246,7 @@ impl PegTransformer {
         }
         Ok(build::function_full(
             function.catalog,
-            function.schema,
+            &function.schema,
             &lowercase_name,
             children,
             filter_expr.map(Box::new),
@@ -339,7 +339,7 @@ impl PegTransformer {
         expr.0.expression_type = window_type;
         let window = window_mut(&mut expr)?;
         window.qualified_name =
-            ast::QualifiedName::from_parts(function.catalog.clone(), function.schema.clone(), lowercase_name);
+            ast::QualifiedName::from_parts(function.catalog.clone(), &function.schema, lowercase_name);
         let wrong_arguments = || {
             Error::parser(byte_format!(
                 "Incorrect number of parameters for function {}",
@@ -420,7 +420,7 @@ impl PegTransformer {
         let list = parse_result.list()?;
         Ok(QualifiedName {
             catalog: String::new().into(),
-            schema: self.transform_child(list, 0)?,
+            schema: SchemaKey::new(self.transform_child::<ByteString>(list, 0)?),
             name: list.identifier(1)?.to_owned().into(),
         })
     }
@@ -548,7 +548,7 @@ impl PegTransformer {
         }
         let aggregate = build::function_full(
             String::new(),
-            String::new(),
+            &SchemaKey::default(),
             "array_agg",
             vec![array_agg_child],
             None,

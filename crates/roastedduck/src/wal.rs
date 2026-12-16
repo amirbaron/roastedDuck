@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use roastedduck_ast::{
     AlterInfo, AlterInfoKind, AlterTableInfo, CatalogType as AstCatalogType, CreateInfo, DropInfo,
-    OnEntryNotFound, QualifiedName, SqlStatement, SqlStatementKind,
+    OnEntryNotFound, QualifiedName, SchemaKey, SqlStatement, SqlStatementKind,
 };
 use roastedduck_catalog::checkpoint::{read_create_info_property, replay_create_index};
 use roastedduck_catalog::{Catalog, CatalogType, EntryKind, Transaction};
@@ -163,23 +163,23 @@ fn check_header(
     Ok(header.version)
 }
 
-/// The schema key and name of the catalog entry a WAL entry names by its `qualified_name`:
-/// the schema path, which has no catalog, and the name (`ReplayEntryName`).
-fn wal_entry_name(qualified_name: QualifiedName) -> (ByteString, ByteString) {
+/// The schema and name of the catalog entry a WAL entry names by its `qualified_name`: the
+/// schema path, which has no catalog, and the name (`ReplayEntryName`).
+fn wal_entry_name(qualified_name: QualifiedName) -> (SchemaKey, ByteString) {
     let mut path = qualified_name.path;
     let name = path.pop().unwrap_or_default();
-    (roastedduck_ast::schema_key::schema_key(&path), name)
+    (SchemaKey::from_path(&path), name)
 }
 
-/// The schema key of the schema a `CREATE SCHEMA` or `DROP SCHEMA` entry names: the
-/// legacy `schema` property before v2.0.0, else the schema's path, parents first
-/// (`ReplayCreateSchema`, `ReplayDropSchema`).
-fn wal_schema_name(schema: ByteString, qualified_name: QualifiedName) -> ByteString {
+/// The schema a `CREATE SCHEMA` or `DROP SCHEMA` entry names: the legacy `schema` property
+/// before v2.0.0, else the schema's path, parents first (`ReplayCreateSchema`,
+/// `ReplayDropSchema`).
+fn wal_schema_name(schema: ByteString, qualified_name: QualifiedName) -> SchemaKey {
     let mut path = qualified_name.path;
     if path.is_empty() {
         path.push(schema);
     }
-    roastedduck_ast::schema_key::schema_key(&path)
+    SchemaKey::from_path(&path)
 }
 
 /// The `CreateInfo` of a `CREATE` entry, which must be there and create an entry of type
@@ -695,7 +695,7 @@ enum WalEntry {
     CreateTable(CreateInfo),
     CreateView(CreateInfo),
     CreateSequence(CreateInfo),
-    CreateSchema(ByteString),
+    CreateSchema(SchemaKey),
     CreateIndex(CreateInfo, UnboundIndexStorage),
     /// Macros, table macros and types.
     CreateEntry(CreateInfo),
@@ -703,13 +703,13 @@ enum WalEntry {
     CreateTrigger(CreateInfo),
     /// `DROP_TRIGGER`: trigger `name` of table `table` of the schema with key `schema`.
     DropTrigger {
-        schema: ByteString,
+        schema: SchemaKey,
         table: ByteString,
         name: ByteString,
     },
     Drop {
         catalog_type: AstCatalogType,
-        schema: ByteString,
+        schema: SchemaKey,
         name: ByteString,
     },
     Alter(
@@ -717,14 +717,14 @@ enum WalEntry {
         Option<roastedduck_storage::index::art::ArtStorageInfo>,
     ),
     SequenceValue {
-        schema: ByteString,
+        schema: SchemaKey,
         name: ByteString,
         usage_count: u64,
         counter: i64,
         last_value: Option<i64>,
     },
     UseTable {
-        schema: ByteString,
+        schema: SchemaKey,
         name: ByteString,
     },
     Insert(DataChunk),
@@ -853,10 +853,12 @@ fn parse_entry(
         }
         WalType::DropSchema => {
             let entry = WalDropSchema::deserialize_fields(d)?;
+            // The schema by its parent and its own name, as `DropInfo` names it.
+            let schema = wal_schema_name(entry.schema, entry.qualified_name);
             WalEntry::Drop {
                 catalog_type: AstCatalogType::SchemaEntry,
-                schema: ByteString::new(),
-                name: wal_schema_name(entry.schema, entry.qualified_name),
+                name: schema.leaf(),
+                schema: schema.parent().unwrap_or_default(),
             }
         }
         WalType::AlterInfo => {
@@ -918,7 +920,7 @@ struct Replayer {
 struct PendingIndex {
     table: Arc<roastedduck_storage::DataTableInfo>,
     index: roastedduck_storage::index::IndexSlot,
-    schema: roastedduck_common::ByteString,
+    schema: SchemaKey,
     table_name: roastedduck_common::ByteString,
 }
 
@@ -1151,7 +1153,7 @@ impl Replayer {
         connection: &Connection,
         transaction: &Arc<Transaction>,
         catalog_type: AstCatalogType,
-        schema: ByteString,
+        schema: SchemaKey,
         name: ByteString,
     ) -> Result<()> {
         let info = DropInfo {
@@ -1289,12 +1291,26 @@ mod tests {
     #[test]
     fn nested_schema_paths_replay_as_schema_keys() {
         let (schema, entry) = wal_entry_name(name(&["s", "t"]));
-        assert_eq!((schema.as_bytes(), entry.as_bytes()), (&b"s"[..], &b"t"[..]));
+        assert_eq!((schema, entry.as_bytes()), (SchemaKey::new("s"), &b"t"[..]));
         let (schema, entry) = wal_entry_name(name(&["a", "b", "t"]));
-        assert_eq!((schema.as_bytes(), entry.as_bytes()), (&b"a\0b"[..], &b"t"[..]));
-        assert_eq!(wal_schema_name("b".into(), name(&[])), "b");
-        assert_eq!(wal_schema_name(ByteString::new(), name(&["b"])), "b");
-        assert_eq!(wal_schema_name(ByteString::new(), name(&["a", "b"])), "a\0b");
+        assert_eq!(
+            (schema, entry.as_bytes()),
+            (SchemaKey::from_path(&["a", "b"]), &b"t"[..])
+        );
+        assert_eq!(wal_schema_name("b".into(), name(&[])), SchemaKey::new("b"));
+        assert_eq!(
+            wal_schema_name(ByteString::new(), name(&["b"])),
+            SchemaKey::new("b")
+        );
+        assert_eq!(
+            wal_schema_name(ByteString::new(), name(&["a", "b"])),
+            SchemaKey::from_path(&["a", "b"])
+        );
+        // A name holding a NUL is one schema.
+        assert_eq!(
+            wal_schema_name(ByteString::new(), name(&["a\0b"])),
+            SchemaKey::new("a\0b")
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ use roastedduck_planner::expression::BoundParameterData;
 use roastedduck_planner::{Planner, PreparedStatementData, StatementReturnType};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
-use super::active_query::{PendingQuery, QueryResult, RunMode, StatementRun};
+use super::active_query::{PendingQuery, QueryResult, RunMode, StatementRun, Streaming};
 use crate::Connection;
 use crate::transaction::TransactionContext;
 
@@ -83,11 +83,12 @@ impl Connection {
             .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let context = self.client_context(transaction);
+        let schema = roastedduck_ast::SchemaKey::new(schema);
         let outcome = self.in_query_scope(|_| {
             context
-                .get_entry(
+                .get_named_entry(
                     catalog,
-                    schema,
+                    &schema,
                     roastedduck_catalog::CatalogType::Table,
                     name,
                     true,
@@ -341,12 +342,12 @@ impl Connection {
 
     /// Starts the prepared statement with `values` for its parameters, by identifier,
     /// without running its plan (DuckDB's `PreparedStatement::PendingQuery`); the result
-    /// streams if `allow_stream` and the statement allows it.
+    /// streams if the statement does as `stream` asks ([`Streaming`]).
     pub fn pending_prepared<K: AsRef<[u8]>>(
         &mut self,
         prepared: &PreparedStatement,
         values: &CaseInsensitiveMap<Value, K>,
-        allow_stream: bool,
+        stream: Streaming,
     ) -> Result<PendingQuery> {
         // DuckDB verifies the values while it starts the query, so a missing or excess
         // value applies the invalidation policy as any failed statement does.
@@ -366,7 +367,7 @@ impl Connection {
                 &prepared.data,
                 values,
                 RunMode::Pending {
-                    stream: allow_stream,
+                    stream,
                     memory_type: QueryResultMemoryType::InMemory,
                 },
             )
@@ -379,9 +380,9 @@ impl Connection {
         &mut self,
         prepared: &PreparedStatement,
         values: &CaseInsensitiveMap<Value, K>,
-        allow_stream: bool,
+        stream: Streaming,
     ) -> Result<QueryResult> {
-        let pending = self.pending_prepared(prepared, values, allow_stream)?;
+        let pending = self.pending_prepared(prepared, values, stream)?;
         self.execute_pending(&pending)
     }
 

@@ -30,7 +30,7 @@ pub(crate) fn execute_compact(context: &ClientContext, parameters: &[Value]) -> 
     }
     let name = parameters[0].to_varchar()?;
     let (catalog, schema, index_name) = crate::sequence::parse_qualified_name(&name)?;
-    let (catalog, schema) = context.bind_schema_or_catalog(catalog, schema)?;
+    let (catalog, schema) = context.bind_schema_or_catalog(&catalog, &schema)?;
     let found = context
         .get_entry(&catalog, &schema, CatalogType::Index, &index_name, false)?
         .ok_or_else(|| Error::internal("VSS index lookup returned no entry"))?;

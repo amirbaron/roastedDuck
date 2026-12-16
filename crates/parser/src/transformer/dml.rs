@@ -199,7 +199,7 @@ impl<'a> Transformer<'a> {
             select_statement,
             columns,
             catalog: qname.catalog,
-            schema: qname.schema,
+            schema: roastedduck_ast::SchemaKey::new(qname.schema),
             table: qname.name,
             table_ref,
             returning_list,

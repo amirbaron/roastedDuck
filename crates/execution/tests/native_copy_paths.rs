@@ -130,7 +130,7 @@ fn physical_export_writes_native_sql_files() {
         catalog: "memory".into(),
         tables: vec![ExportedTable {
             database_name: "".into(),
-            schema_name: "main".into(),
+            schema_name: roastedduck_ast::SchemaKey::main(),
             table_name: b"t\xff".into(),
             file_path: raw_path,
             not_null_columns: Vec::new(),

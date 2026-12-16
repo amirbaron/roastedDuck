@@ -262,7 +262,10 @@ impl PgCatalog {
             CatalogName::with_oid_allocator(ByteString::from(native.name().as_ref()), native.oid_allocator());
         let mut entry = native.new_entry(
             name.as_str(),
-            EntryKind::Schema(SchemaEntry::new(&catalog_name, &name)),
+            EntryKind::Schema(SchemaEntry::new(
+                &catalog_name,
+                &roastedduck_ast::SchemaKey::new(&name),
+            )),
         );
         entry.internal = name == "information_schema" || name.starts_with("pg_");
         Ok(Some(Arc::new(entry)))
@@ -478,7 +481,8 @@ impl CatalogBackend for PgCatalog {
         let AlterInfoKind::AlterTable(alter) = &info.kind else {
             return Err(Error::binder("Only altering tables is supported for now"));
         };
-        let entry = self.lookup(client, transaction, CatalogType::Table, &info.schema, &info.name)?;
+        let schema = info.schema.leaf();
+        let entry = self.lookup(client, transaction, CatalogType::Table, &schema, &info.name)?;
         let column_name = |name: &ByteString| -> Result<String> {
             let actual = entry
                 .as_ref()
@@ -492,7 +496,7 @@ impl CatalogBackend for PgCatalog {
         let name = entry.as_ref().map_or(&info.name, |e| e.name());
         let prefix = format!(
             "ALTER TABLE {}.{}",
-            identifier(utf8(&info.schema)?),
+            identifier(utf8(&schema)?),
             identifier(utf8(name)?)
         );
         let sql = match alter {
@@ -540,7 +544,7 @@ impl CatalogBackend for PgCatalog {
         self.mark_write(transaction)?;
         self.transaction(client, transaction)?.execute(&sql, true)?;
         self.clear_cache();
-        self.refresh_signature(client, transaction, utf8(&info.schema)?)?;
+        self.refresh_signature(client, transaction, utf8(&schema)?)?;
         Ok(())
     }
     fn drop_entry(
@@ -565,14 +569,14 @@ impl CatalogBackend for PgCatalog {
         };
         self.mark_write(transaction)?;
         let schema = if info.schema.is_empty() {
-            &self.default_schema
+            self.default_schema.clone()
         } else {
-            &info.schema
+            info.schema.leaf()
         };
         let object = if info.catalog_type == C::SchemaEntry {
             identifier(utf8(&info.name)?)
         } else {
-            format!("{}.{}", identifier(utf8(schema)?), identifier(utf8(&info.name)?))
+            format!("{}.{}", identifier(utf8(&schema)?), identifier(utf8(&info.name)?))
         };
         let exists = if info.if_not_found == roastedduck_ast::OnEntryNotFound::ReturnNull {
             "IF EXISTS "
@@ -589,12 +593,12 @@ impl CatalogBackend for PgCatalog {
             if kind == CatalogType::Schema {
                 ""
             } else {
-                utf8(schema)?
+                utf8(&schema)?
             },
             utf8(&info.name)?,
         );
         if matches!(kind, CatalogType::Table | CatalogType::View) {
-            self.refresh_signature(client, transaction, utf8(schema)?)?;
+            self.refresh_signature(client, transaction, utf8(&schema)?)?;
         }
         Ok(())
     }
@@ -614,8 +618,10 @@ impl CatalogBackend for PgCatalog {
             _ => None,
         };
         info.catalog.clear();
+        // A Postgres schema is one name.
+        let schema_name = info.schema.leaf();
         let (kind, name) = match &mut info.kind {
-            K::Schema(_) => (CatalogType::Schema, info.schema.clone()),
+            K::Schema(_) => (CatalogType::Schema, schema_name.clone()),
             K::Table(table) => {
                 table.query = None;
                 for column in &mut table.columns.columns {
@@ -636,7 +642,7 @@ impl CatalogBackend for PgCatalog {
         let schema = if kind == CatalogType::Schema {
             b"".as_slice()
         } else {
-            info.schema.as_bytes()
+            schema_name.as_bytes()
         };
         let existing = self.lookup(client, transaction, kind, schema, &name)?;
         if existing.is_some() && info.on_conflict == C::IgnoreOnConflict {
@@ -654,7 +660,7 @@ impl CatalogBackend for PgCatalog {
             let object = if kind == CatalogType::Schema {
                 identifier(utf8(&name)?)
             } else {
-                format!("{}.{}", identifier(utf8(&info.schema)?), identifier(utf8(&name)?))
+                format!("{}.{}", identifier(utf8(&schema_name)?), identifier(utf8(&name)?))
             };
             pg.execute(&format!("DROP {keyword} {object}"), true)?;
         }
@@ -677,7 +683,7 @@ impl CatalogBackend for PgCatalog {
                 .join(",");
             format!(
                 "CREATE TYPE {}.{} AS ({fields})",
-                identifier(utf8(&info.schema)?),
+                identifier(utf8(&schema_name)?),
                 identifier(utf8(&name)?)
             )
         } else {
@@ -692,23 +698,23 @@ impl CatalogBackend for PgCatalog {
             if kind == CatalogType::Schema {
                 ""
             } else {
-                utf8(&info.schema)?
+                utf8(&schema_name)?
             },
             utf8(&name)?,
         );
         let schema = if kind == CatalogType::Schema {
             b"".as_slice()
         } else {
-            info.schema.as_bytes()
+            schema_name.as_bytes()
         };
         if matches!(kind, CatalogType::Table | CatalogType::View) {
-            self.refresh_signature(client, transaction, utf8(&info.schema)?)?;
+            self.refresh_signature(client, transaction, utf8(&schema_name)?)?;
         }
         if let Some(created) = created_columns {
             let entry = self.table(
                 client,
                 transaction,
-                utf8(&info.schema)?,
+                utf8(&schema_name)?,
                 utf8(&name)?,
                 type_options(client),
                 Some(&created),
@@ -717,7 +723,7 @@ impl CatalogBackend for PgCatalog {
                 self.remember_entry(
                     (
                         CatalogType::Table,
-                        utf8(&info.schema)?.to_owned(),
+                        utf8(&schema_name)?.to_owned(),
                         utf8(entry.name())?.to_owned(),
                         type_flags(client),
                     ),
@@ -735,12 +741,12 @@ impl CatalogBackend for PgCatalog {
                     user_type: ty.logical_type.clone().with_alias(name.clone()),
                 }),
             );
-            entry.internal = info.schema.starts_with(b"pg_") || info.schema == "information_schema";
+            entry.internal = schema_name.starts_with(b"pg_") || schema_name == "information_schema";
             let entry = Arc::new(entry);
             self.remember_entry(
                 (
                     CatalogType::Type,
-                    utf8(&info.schema)?.to_owned(),
+                    utf8(&schema_name)?.to_owned(),
                     utf8(&name)?.to_owned(),
                     type_flags(client),
                 ),

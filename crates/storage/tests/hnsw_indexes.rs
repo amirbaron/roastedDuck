@@ -44,7 +44,7 @@ fn table() -> Arc<DataTable> {
     ));
     DataTable::new(
         io,
-        "main",
+        roastedduck_ast::SchemaKey::main(),
         "vectors",
         vec![ColumnDefinition::new(
             "vec",

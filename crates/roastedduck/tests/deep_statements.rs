@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use roastedduck::{Connection, Database};
+use roastedduck::{Connection, Database, Streaming};
 
 const SMALL_STACK: usize = 512 * 1024;
 const DEPTH_ERROR: &str = "Max expression depth limit of 1000 exceeded";
@@ -315,7 +315,7 @@ fn deep_prepared_statements() {
         let prepared = connection.prepare(case(600)).unwrap();
         let parameters = roastedduck_common::CaseInsensitiveMap::<roastedduck::Value>::new();
         let result = connection
-            .execute_prepared(&prepared, &parameters, false)
+            .execute_prepared(&prepared, &parameters, Streaming::Off)
             .unwrap();
         drop(result);
         connection
@@ -333,7 +333,9 @@ fn deep_pending_queries() {
     fn streamed_rows(connection: &mut Connection, sql: &str) -> u64 {
         let statement = connection.parse_statements(sql).unwrap().remove(0);
         let query = statement.query.clone();
-        let pending = connection.pending_query(&query, statement, true).unwrap();
+        let pending = connection
+            .pending_query(&query, statement, Streaming::ToTheEnd)
+            .unwrap();
         let roastedduck::QueryResult::Stream(stream) = connection.execute_pending(&pending).unwrap() else {
             panic!("{sql}: the result is not streamed");
         };
@@ -364,7 +366,9 @@ fn deep_pending_queries() {
             // A stream closed before its end drops the plan on its stack too.
             let statement = connection.parse_statements(&nested(40)).unwrap().remove(0);
             let query = statement.query.clone();
-            let pending = connection.pending_query(&query, statement, true).unwrap();
+            let pending = connection
+                .pending_query(&query, statement, Streaming::ToTheEnd)
+                .unwrap();
             let roastedduck::QueryResult::Stream(stream) = connection.execute_pending(&pending).unwrap()
             else {
                 panic!("not streamed");

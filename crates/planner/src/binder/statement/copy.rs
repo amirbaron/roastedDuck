@@ -166,9 +166,13 @@ pub(super) fn copy_function(
     format: &[u8],
     if_exists: bool,
 ) -> Result<Option<CopyFunction>> {
-    let found = scope
-        .context
-        .get_entry("system", "main", CatalogType::CopyFunction, format, if_exists)?;
+    let found = scope.context.get_entry(
+        "system",
+        &roastedduck_ast::SchemaKey::main(),
+        CatalogType::CopyFunction,
+        format,
+        if_exists,
+    )?;
     Ok(found.and_then(|found| match &found.entry.kind {
         EntryKind::CopyFunction(function) => Some((**function).clone()),
         _ => None,
@@ -783,7 +787,7 @@ fn bind_copy_from(
         )));
     };
     // The table to copy into, and the columns the file fills.
-    let found = super::table::find_table(scope, info.catalog(), info.schema(), info.table())?;
+    let found = super::table::find_table(scope, info.catalog(), &info.schema(), info.table())?;
     let EntryKind::Table(table) = &found.entry.kind else {
         return Err(Error::internal("COPY FROM target is not a table"));
     };

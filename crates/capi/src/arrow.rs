@@ -544,12 +544,12 @@ pub unsafe extern "C" fn duckdb_execute_prepared_arrow(
     };
     let (outcome, properties) = {
         let mut connection = wrapper.context.lock();
-        let outcome = catch(
-            || match connection.execute_prepared(statement, &wrapper.values, false)? {
+        let outcome = catch(|| {
+            match connection.execute_prepared(statement, &wrapper.values, roastedduck::Streaming::Off)? {
                 QueryResult::Materialized(result) => Ok(result),
                 QueryResult::Stream(stream) => connection.materialize(&stream),
-            },
-        );
+            }
+        });
         let properties = if outcome.is_ok() {
             connection.client_properties()
         } else {

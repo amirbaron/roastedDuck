@@ -647,7 +647,8 @@ impl<'a, E: Engine> Runner<'a, E> {
     ) -> TestResult<Flow> {
         let params = &token.params;
         match token.kind {
-            TokenKind::Statement => self.handle_statement(parser, state, params, conditions)?,
+            TokenKind::Statement => self.handle_statement(parser, state, params, conditions, false)?,
+            TokenKind::Stream => self.handle_statement(parser, state, params, conditions, true)?,
             TokenKind::Query => self.handle_query(parser, params, conditions)?,
             TokenKind::HashThreshold => {
                 if params.len() != 1 {
@@ -771,15 +772,30 @@ impl<'a, E: Engine> Runner<'a, E> {
         Ok(Flow::Next)
     }
 
+    /// `statement ok|error|maybe|debug [connection]`, or with `stream`, roastedDuck's
+    /// `stream ok|error <chunks> [connection]`.
     fn handle_statement(
         &mut self,
         parser: &mut Parser,
         state: &mut FileState,
         params: &[String],
         conditions: Vec<parser::Condition>,
+        stream: bool,
     ) -> TestResult {
         let Some(kind) = params.first() else {
             return Err(parser.fail("statement requires at least one parameter (statement ok/error)"));
+        };
+        let (close_after, connection) = if stream {
+            if !matches!(kind.as_str(), "ok" | "error") {
+                return Err(parser.fail("stream argument should be 'ok' or 'error'"));
+            }
+            let chunks = params
+                .get(1)
+                .and_then(|chunks| chunks.parse::<u64>().ok())
+                .ok_or_else(|| parser.fail("stream requires the number of chunks to fetch (stream ok 1)"))?;
+            (Some(chunks), params.get(2).cloned())
+        } else {
+            (None, params.get(1).cloned())
         };
         let original_output_result_mode = self.modes.result;
         let expected = match kind.as_str() {
@@ -806,13 +822,14 @@ impl<'a, E: Engine> Runner<'a, E> {
         let expected_error = parser.extract_expected_error(expected, self.original_sqlite_test)?;
         let command = Command {
             line: Some(line),
-            connection: params.get(1).cloned(),
+            connection,
             sql: self.replace_keywords(&statement_text),
             conditions,
             query_timeout: self.query_timeout,
             kind: CommandKind::Statement(StatementCommand {
                 expected,
                 expected_error,
+                close_after,
             }),
         };
         self.execute_command(command)?;

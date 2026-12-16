@@ -466,7 +466,7 @@ fn sum_no_overflow(
         .context()
         .get_entry(
             "system",
-            "main",
+            &roastedduck_ast::SchemaKey::main(),
             roastedduck_catalog::CatalogType::AggregateFunction,
             "sum_no_overflow",
             true,

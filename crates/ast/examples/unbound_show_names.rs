@@ -43,9 +43,15 @@ fn wire<T: Serialize>(value: &T, latest: bool) -> Result<Vec<u8>> {
 fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteString)> {
     if mode.starts_with("show-") {
         let qualified_name = match mode {
-            "show-table" => roastedduck_ast::QualifiedName::from_parts("c", "s", name),
-            "show-catalog" => roastedduck_ast::QualifiedName::from_parts(name, "s", "t"),
-            "show-schema" => roastedduck_ast::QualifiedName::from_parts("c", name, "t"),
+            "show-table" => {
+                roastedduck_ast::QualifiedName::from_parts("c", &roastedduck_ast::SchemaKey::new("s"), name)
+            }
+            "show-catalog" => {
+                roastedduck_ast::QualifiedName::from_parts(name, &roastedduck_ast::SchemaKey::new("s"), "t")
+            }
+            "show-schema" => {
+                roastedduck_ast::QualifiedName::from_parts("c", &roastedduck_ast::SchemaKey::new(&name), "t")
+            }
             _ => return Err(Error::invalid_input("unknown SHOW mode")),
         };
         let show = ShowRef {
@@ -65,7 +71,7 @@ fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteS
     }
     let mut info = UnboundTypeInfo {
         catalog: ByteString::new(),
-        schema: ByteString::new(),
+        schema: roastedduck_ast::SchemaKey::default(),
         name: "custom".into(),
         parameters: Vec::new(),
         query_location: None,
@@ -74,7 +80,7 @@ fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteS
     match mode {
         "name" => info.name = name,
         "catalog" => info.catalog = name,
-        "schema" => info.schema = name,
+        "schema" => info.schema = roastedduck_ast::SchemaKey::new(&name),
         "enum" | "bind-enum" => {
             info.name = "ENUM".into();
             info.parameters.push(TypeParameter {
@@ -91,7 +97,7 @@ fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteS
                 value: TypeParameterValue::Type(UnboundTypeInfo {
                     name: "INTEGER".into(),
                     catalog: ByteString::new(),
-                    schema: ByteString::new(),
+                    schema: roastedduck_ast::SchemaKey::default(),
                     parameters: Vec::new(),
                     query_location: None,
                     query_location_length: 0,
@@ -105,7 +111,7 @@ fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteS
                     value: TypeParameterValue::Type(UnboundTypeInfo {
                         name: "VARCHAR".into(),
                         catalog: ByteString::new(),
-                        schema: ByteString::new(),
+                        schema: roastedduck_ast::SchemaKey::default(),
                         parameters: Vec::new(),
                         query_location: None,
                         query_location_length: 0,

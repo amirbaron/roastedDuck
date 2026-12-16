@@ -27,7 +27,7 @@ pub fn table_of(entry: &CatalogEntry) -> Result<&TableEntry> {
 /// A table looked up for INSERT/UPDATE/DELETE, with the schema it was found in.
 pub struct FoundTable {
     pub catalog: roastedduck_common::ByteString,
-    pub schema: roastedduck_common::ByteString,
+    pub schema: roastedduck_ast::SchemaKey,
     pub entry: Arc<CatalogEntry>,
 }
 
@@ -35,11 +35,10 @@ pub struct FoundTable {
 pub fn find_table(
     scope: &BindScope<'_>,
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &roastedduck_ast::SchemaKey,
     name: impl AsRef<[u8]>,
 ) -> Result<FoundTable> {
     let name = name.as_ref();
-    let schema = schema.as_ref();
     let catalog = catalog.as_ref();
 
     let (catalog, schema) = bind_schema_or_catalog(scope, catalog, schema)?;
@@ -64,9 +63,8 @@ pub fn find_table(
 pub fn bind_schema_or_catalog(
     scope: &BindScope<'_>,
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
-) -> Result<(roastedduck_common::ByteString, roastedduck_common::ByteString)> {
-    let schema = schema.as_ref();
+    schema: &roastedduck_ast::SchemaKey,
+) -> Result<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)> {
     let catalog = catalog.as_ref();
 
     scope.context.bind_schema_or_catalog(catalog, schema)
@@ -260,7 +258,7 @@ pub fn bind_default_values(scope: &mut BindScope<'_>, table: &TableEntry) -> Res
 pub fn table_catalog_schema(
     scope: &BindScope<'_>,
     table: &TableEntry,
-) -> Option<(roastedduck_common::ByteString, roastedduck_common::ByteString)> {
+) -> Option<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)> {
     let storage = table.storage.as_ref()?;
     let catalog = scope
         .context
@@ -288,7 +286,7 @@ pub fn bind_default_value_in(
     scope: &mut BindScope<'_>,
     default: Option<&ParsedExpression>,
     ty: &LogicalType,
-    path: Option<&(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+    path: Option<&(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
 ) -> Result<Expression> {
     let Some(default) = default else {
         return Ok(Expression::constant(Value::null(ty.clone())));

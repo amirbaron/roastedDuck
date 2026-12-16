@@ -561,7 +561,7 @@ pub unsafe extern "C" fn duckdb_bind_null(
 unsafe fn execute_prepared(
     prepared_statement: DuckdbPreparedStatement,
     out_result: *mut DuckdbResult,
-    allow_stream: bool,
+    stream: roastedduck::Streaming,
 ) -> DuckdbState {
     // SAFETY: `prepared_statement` is NULL or a live handle.
     let Some(wrapper) = (unsafe { prepared_ref(prepared_statement) }) else {
@@ -572,7 +572,7 @@ unsafe fn execute_prepared(
     };
     let (outcome, properties) = {
         let mut connection = wrapper.context.lock();
-        let outcome = catch(|| connection.execute_prepared(statement, &wrapper.values, allow_stream));
+        let outcome = catch(|| connection.execute_prepared(statement, &wrapper.values, stream));
         (outcome, connection.client_properties())
     };
     // SAFETY: `out_result` is NULL or writable.
@@ -587,19 +587,25 @@ pub unsafe extern "C" fn duckdb_execute_prepared(
     out_result: *mut DuckdbResult,
 ) -> DuckdbState {
     // SAFETY: forwarded API contract.
-    unsafe { execute_prepared(prepared_statement, out_result, false) }
+    unsafe { execute_prepared(prepared_statement, out_result, roastedduck::Streaming::Off) }
 }
 
 /// `duckdb_state duckdb_execute_prepared_streaming(duckdb_prepared_statement prepared_statement,
 /// duckdb_result *out_result)` (capi/prepared-c.cpp): a query's rows are produced as they
-/// are fetched.
+/// are fetched. Without an `out_result` the stream would be dropped unread, which rolls back
+/// what the statement wrote: then only a query that writes nothing streams.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn duckdb_execute_prepared_streaming(
     prepared_statement: DuckdbPreparedStatement,
     out_result: *mut DuckdbResult,
 ) -> DuckdbState {
+    let stream = if out_result.is_null() {
+        roastedduck::Streaming::ReadOnly
+    } else {
+        roastedduck::Streaming::ToTheEnd
+    };
     // SAFETY: forwarded API contract.
-    unsafe { execute_prepared(prepared_statement, out_result, true) }
+    unsafe { execute_prepared(prepared_statement, out_result, stream) }
 }
 
 /// `duckdb_statement_type duckdb_prepared_statement_type(duckdb_prepared_statement statement)`

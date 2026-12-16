@@ -3,7 +3,7 @@
 //! manager enforces, as DuckDB's catalog derives them when it creates, loads and alters
 //! entries.
 
-use roastedduck_ast::{CatalogType as AstCatalogType, DependencySet, LogicalDependency};
+use roastedduck_ast::{CatalogType as AstCatalogType, DependencySet, LogicalDependency, SchemaKey};
 
 /// The dependencies a deserialized `CreateInfo` holds in memory
 /// (`LogicalDependencyList::Deserialize`): each one is moved into `catalog`, the catalog it
@@ -81,7 +81,7 @@ pub fn manager_dependencies(
 /// constraint order: `AFT_ADD` when the table is created, `AFT_DELETE` when it is dropped.
 pub fn foreign_key_alters(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &SchemaKey,
     table: impl AsRef<[u8]>,
     constraints: &[roastedduck_ast::Constraint],
     alter_type: roastedduck_ast::AlterForeignKeyType,
@@ -95,7 +95,7 @@ pub fn foreign_key_alters(
         })
         .map(|fk| roastedduck_ast::AlterInfo {
             catalog: catalog.as_ref().into(),
-            schema: schema.as_ref().into(),
+            schema: schema.clone(),
             name: fk.table.clone(),
             if_not_found: roastedduck_ast::OnEntryNotFound::ThrowException,
             allow_internal: false,
@@ -125,14 +125,15 @@ mod tests {
     use roastedduck_ast::CatalogType as T;
 
     fn dependency(catalog: &str, catalog_type: T, schema: &str, name: &str) -> LogicalDependency {
-        LogicalDependency::on_entry(catalog, catalog_type, schema, name)
+        LogicalDependency::on_entry(catalog, catalog_type, SchemaKey::new(schema), name)
     }
 
     fn names(dependencies: &[LogicalDependency]) -> Vec<String> {
         dependencies
             .iter()
             .map(|dependency| {
-                let schema = String::from_utf8_lossy(dependency.entry.schema.as_bytes());
+                let schema =
+                    String::from_utf8_lossy(dependency.entry.schema.dotted().as_bytes()).into_owned();
                 format!(
                     "{schema}.{}",
                     String::from_utf8_lossy(dependency.entry.name.as_bytes())

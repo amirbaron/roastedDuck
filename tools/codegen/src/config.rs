@@ -740,14 +740,21 @@ pub const CLASSES: &[ClassConfig] = &[
         class: "ExportedTableData",
         fields: &[
             name_field("table_name", "self.table_name"),
-            name_field("schema_name", "self.schema_name"),
+            // A schema key; the property is the innermost schema's name.
+            FieldConfig {
+                member: "schema_name",
+                field: true,
+                serialize_with: Some("self.schema_name.leaf()"),
+                field_type: Some("crate::SchemaKey"),
+                ..FieldConfig::DEFAULT
+            },
             name_field("database_name", "self.database_name"),
             byte_string("file_path"),
             FieldConfig {
                 member: "qualified_name",
                 local: true,
                 serialize_with: Some(
-                    "crate::QualifiedName::from_parts(self.database_name.clone(), self.schema_name.clone(), self.table_name.clone())",
+                    "crate::QualifiedName::from_parts(self.database_name.clone(), &self.schema_name, self.table_name.clone())",
                 ),
                 ..FieldConfig::DEFAULT
             },
@@ -1229,7 +1236,7 @@ pub const CLASSES: &[ClassConfig] = &[
                 member: "schema",
                 field: true,
                 serialize_with: Some("self.legacy_schema()"),
-                field_type: Some("roastedduck_common::ByteString"),
+                field_type: Some("crate::SchemaKey"),
                 ..FieldConfig::DEFAULT
             },
             byte_string("sql"),
@@ -1376,7 +1383,16 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "ChangeOwnershipInfo",
-        fields: &[byte_string("owner_schema"), byte_string("owner_name")],
+        fields: &[
+            // A schema key; the property is the innermost schema's name.
+            FieldConfig {
+                member: "owner_schema",
+                serialize_with: Some("self.owner_schema.leaf()"),
+                field_type: Some("crate::SchemaKey"),
+                ..FieldConfig::DEFAULT
+            },
+            byte_string("owner_name"),
+        ],
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1551,7 +1567,7 @@ pub const CLASSES: &[ClassConfig] = &[
                 member: "schema",
                 field: true,
                 serialize_with: Some("self.legacy_schema()"),
-                field_type: Some("roastedduck_common::ByteString"),
+                field_type: Some("crate::SchemaKey"),
                 ..FieldConfig::DEFAULT
             },
             FieldConfig {
@@ -1632,12 +1648,19 @@ pub const CLASSES: &[ClassConfig] = &[
         fields: &[
             rename("type", "catalog_type"),
             name_field("catalog", "self.catalog"),
-            name_field("schema", "self.schema"),
+            // `qualified_name.Schema()`: the innermost schema's name.
+            FieldConfig {
+                member: "schema",
+                field: true,
+                serialize_with: Some("self.schema.leaf()"),
+                field_type: Some("crate::SchemaKey"),
+                ..FieldConfig::DEFAULT
+            },
             name_field("name", "self.name"),
             FieldConfig {
                 member: "qualified_name",
                 serialize_with: Some(
-                    "self.qualified_name.clone().or_parts(self.catalog.clone(), self.schema.clone(), self.name.clone())",
+                    "self.qualified_name.clone().or_key_parts(self.catalog.clone(), &self.schema, self.name.clone())",
                 ),
                 serialize_condition: Some("self.qualified_name.path.len() > 3"),
                 ..FieldConfig::DEFAULT

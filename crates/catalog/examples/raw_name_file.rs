@@ -5,7 +5,7 @@ use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_storage::storage_manager::{StorageManager, StorageOptions};
 use roastedduck_storage::table::StorageIndex;
 use roastedduck_storage::{TableConstraints, TableScanState};
-use roastedduck_types::{DataChunk, Value, Vector};
+use roastedduck_types::{DataChunk, SchemaKey, Value, Vector};
 use std::sync::Arc;
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::new();
@@ -57,7 +57,7 @@ fn run() -> Result<()> {
     roastedduck_catalog::checkpoint::load_checkpoint(&catalog, &storage)?;
     let transaction = Transaction::system();
     let entry = catalog
-        .get_entry(&transaction, CatalogType::Table, &schema, &table)
+        .get_entry(&transaction, CatalogType::Table, &SchemaKey::new(&schema), &table)
         .ok_or_else(|| Error::internal("missing fixture table"))?;
     assert_eq!(entry.name(), &table);
     let EntryKind::Table(definition) = &entry.kind else {
@@ -69,7 +69,12 @@ fn run() -> Result<()> {
     }
     if args[2] == "type" {
         let ty = catalog
-            .get_entry(&transaction, CatalogType::Type, "main", &name)
+            .get_entry(
+                &transaction,
+                CatalogType::Type,
+                &roastedduck_ast::SchemaKey::main(),
+                &name,
+            )
             .ok_or_else(|| Error::internal("missing fixture enum"))?;
         assert_eq!(ty.name(), &name);
         // C++ query metadata reports no alias for these stored enum columns.
@@ -93,7 +98,7 @@ fn run() -> Result<()> {
         .storage
         .as_ref()
         .ok_or_else(|| Error::internal("missing table storage"))?;
-    assert_eq!(data.info().schema_name(), schema);
+    assert_eq!(data.info().schema_name(), SchemaKey::new(&schema));
     assert_eq!(data.name(), table);
     let mut scan = TableScanState::default();
     data.initialize_scan(&transaction, &mut scan, vec![StorageIndex::from(0usize)], None)?;

@@ -1,11 +1,8 @@
-//! Connection and catalog information functions (DuckDB's
-//! `core_functions/scalar/generic/system_functions.cpp` and
-//! `function/scalar/system`): `current_query`, `current_schema`, `current_schemas`,
-//! `current_database`, `in_search_path`, `txid_current`, `current_connection_id`,
-//! `current_transaction_id` and `current_query_id`.
-//!
-//! The search path is DuckDB's default one (`temp.main`, `<database>.main`,
-//! `system.main`, `system.pg_catalog`); `SET search_path` is not supported yet.
+//! Connection information functions (DuckDB's
+//! `core_functions/scalar/generic/system_functions.cpp` and `function/scalar/system`):
+//! `current_query`, `txid_current`, `current_connection_id`, `current_transaction_id` and
+//! `current_query_id`. The functions of the catalog search path (`current_database`,
+//! `current_schema`, `current_schemas`, `in_search_path`) are the database crate's.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -40,17 +37,6 @@ fn client(state: &FunctionState) -> Result<Arc<FunctionClient>> {
         .ok_or_else(|| roastedduck_common::Error::internal("system function without its connection"))
 }
 
-/// The `(database, schema)` entries of the default search path (DuckDB's
-/// `CatalogSearchPath::Get`).
-fn search_path(database: &[u8]) -> Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)> {
-    vec![
-        ("temp".into(), "main".into()),
-        (database.into(), "main".into()),
-        ("system".into(), "main".into()),
-        ("system".into(), "pg_catalog".into()),
-    ]
-}
-
 /// A function of the connection without arguments whose result is a constant.
 fn connection_function(
     name: &str,
@@ -75,122 +61,9 @@ fn connection_function(
     set
 }
 
-/// `current_schemas(include_implicit)`: the schemas of the search path.
-/// The schemas of the connection's set search path (`CatalogSearchPath::GetSetPaths`),
-/// parsed from the `search_path` setting (`CatalogSearchEntry::ParseList`: `"`-quoted
-/// parts, `.` between catalog and schema, `,` between entries).
-fn set_path_schemas(client: &FunctionClient) -> Vec<String> {
-    let Some(text) = client
-        .settings()
-        .and_then(|settings| settings.current_setting("search_path").ok())
-        .and_then(|value| value.as_str().map(str::to_owned))
-    else {
-        return Vec::new();
-    };
-    // Each entry is `[catalog.]schema` or `catalog.parents...schema`; `GetSchemaName` is the
-    // schema's name, or the path of a nested one written as a qualified name.
-    let mut schemas = Vec::new();
-    let mut parts: Vec<String> = Vec::new();
-    let mut part = String::new();
-    let mut quoted = false;
-    let mut chars = text.chars().peekable();
-    let finish = |parts: &mut Vec<String>, schemas: &mut Vec<String>| {
-        if parts.len() > 2 {
-            let path: Vec<roastedduck_common::ByteString> = parts[1..]
-                .iter()
-                .map(|part| roastedduck_types::identifier::sql_identifier_bytes(part.as_bytes()))
-                .collect();
-            let name = roastedduck_common::ByteString::join(&path, ".");
-            schemas.push(String::from_utf8_lossy(name.as_bytes()).into_owned());
-        } else if let Some(last) = parts.pop() {
-            schemas.push(last);
-        }
-        parts.clear();
-    };
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                part.push('"');
-                chars.next();
-            }
-            '"' => quoted = !quoted,
-            '.' if !quoted => parts.push(std::mem::take(&mut part)),
-            ',' if !quoted => {
-                parts.push(std::mem::take(&mut part));
-                finish(&mut parts, &mut schemas);
-            }
-            _ => part.push(c),
-        }
-    }
-    if !part.is_empty() {
-        parts.push(part);
-        finish(&mut parts, &mut schemas);
-    }
-    schemas
-}
-
-fn current_schemas_functions() -> ScalarFunctionSet {
-    let mut function = ScalarFunction::new(
-        "current_schemas",
-        vec![LogicalType::BOOLEAN],
-        LogicalType::list(LogicalType::VARCHAR),
-        |args, state, result| {
-            let client = client(state)?;
-            let include_implicit = args.column(0).get_value(0);
-            let value = match include_implicit.as_bool() {
-                None => Value::null(LogicalType::list(LogicalType::VARCHAR)),
-                Some(false) => Value::list(
-                    LogicalType::VARCHAR,
-                    set_path_schemas(&client)
-                        .into_iter()
-                        .map(Value::varchar)
-                        .collect(),
-                ),
-                Some(true) => {
-                    // `CatalogSearchPath::Get`: temp.main, the set paths, the default
-                    // schema and system.main / system.pg_catalog.
-                    let mut paths = search_path(&client.database());
-                    let set = set_path_schemas(&client);
-                    let tail = paths.split_off(1);
-                    paths.extend(
-                        set.into_iter()
-                            .map(|schema| (roastedduck_common::ByteString::new(), schema.into())),
-                    );
-                    paths.extend(tail);
-                    Value::list(
-                        LogicalType::VARCHAR,
-                        paths
-                            .into_iter()
-                            .map(|(_, schema)| Value::try_varchar(&schema))
-                            .collect::<Result<_>>()?,
-                    )
-                }
-            };
-            *result = Vector::constant(&value)?;
-            Ok(())
-        },
-    )
-    .with_bind(|function, input| {
-        if input.argument_types[0] != LogicalType::BOOLEAN {
-            return Err(roastedduck_common::Error::binder(
-                "current_schemas requires a boolean input",
-            ));
-        }
-        if input.constants[0].is_none() {
-            return Err(roastedduck_common::Error::not_implemented(
-                "current_schemas requires a constant input",
-            ));
-        }
-        bind_client(function, input)
-    });
-    function.stability = Stability::ConsistentWithinQuery;
-    let mut set = ScalarFunctionSet::new("current_schemas");
-    set.add(function);
-    set
-}
-
-/// The system information functions. `current_database`, `current_schema` and
-/// `in_search_path` need the catalog and are registered by the database crate.
+/// The system information functions. `current_database`, `current_schema`,
+/// `current_schemas` and `in_search_path` need the catalog and are registered by the
+/// database crate.
 pub fn system_functions() -> Vec<ScalarFunctionSet> {
     vec![
         connection_function(
@@ -199,7 +72,6 @@ pub fn system_functions() -> Vec<ScalarFunctionSet> {
             Stability::Volatile,
             |client| Value::try_varchar(&client.query()),
         ),
-        current_schemas_functions(),
         connection_function(
             "txid_current",
             LogicalType::UBIGINT,

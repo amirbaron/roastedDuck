@@ -219,10 +219,7 @@ impl WalBatch {
     /// schema key expanded) and its name.
     pub fn use_table(&mut self, table: &Arc<DataTableInfo>) -> Result<()> {
         let entry = WalUseTable {
-            qualified_name: QualifiedName::from_qualification(
-                roastedduck_ast::schema_key::schema_key_path(&table.schema_name()),
-                table.table_name(),
-            ),
+            qualified_name: QualifiedName::from_qualification(table.schema_name().path(), table.table_name()),
         };
         self.entry(WalType::UseTable, |s| entry.serialize_fields(s))?;
         self.current_table = Some(Arc::clone(table));
@@ -271,7 +268,7 @@ impl WalBatch {
     /// `SEQUENCE_VALUE` (`WriteSequenceValue`).
     pub fn sequence_value(
         &mut self,
-        schema: impl AsRef<[u8]>,
+        schema: &roastedduck_ast::SchemaKey,
         name: impl AsRef<[u8]>,
         usage_count: u64,
         counter: i64,
@@ -279,10 +276,7 @@ impl WalBatch {
     ) -> Result<()> {
         // The sequence's schema path (its schema key expanded) and its name.
         let entry = WalSequenceValue {
-            qualified_name: QualifiedName::from_qualification(
-                roastedduck_ast::schema_key::schema_key_path(schema.as_ref()),
-                name.as_ref(),
-            ),
+            qualified_name: QualifiedName::from_qualification(schema.path(), name.as_ref()),
             usage_count,
             counter,
             last_value,

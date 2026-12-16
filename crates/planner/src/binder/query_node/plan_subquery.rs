@@ -31,7 +31,13 @@ pub(crate) fn builtin_aggregate(
     children: Vec<Expression>,
 ) -> Result<Expression> {
     let entry = context
-        .get_entry("system", "main", CatalogType::AggregateFunction, name, true)?
+        .get_entry(
+            "system",
+            &roastedduck_ast::SchemaKey::main(),
+            CatalogType::AggregateFunction,
+            name,
+            true,
+        )?
         .ok_or_else(|| Error::not_implemented(format!("aggregate function {name}")))?;
     let EntryKind::AggregateFunction(functions) = &entry.entry.kind else {
         return Err(Error::internal(format!("{name} is not an aggregate function")));
@@ -47,7 +53,13 @@ pub(crate) fn builtin_aggregate(
 /// A built-in scalar function the planner adds itself (`error`, `row`).
 fn builtin_scalar(context: &ClientContext, name: &str, children: Vec<Expression>) -> Result<Expression> {
     let entry = context
-        .get_entry("system", "main", CatalogType::ScalarFunction, name, true)?
+        .get_entry(
+            "system",
+            &roastedduck_ast::SchemaKey::main(),
+            CatalogType::ScalarFunction,
+            name,
+            true,
+        )?
         .ok_or_else(|| Error::not_implemented(format!("scalar function {name}")))?;
     let EntryKind::ScalarFunction(functions) = &entry.entry.kind else {
         return Err(Error::internal(format!("{name} is not a scalar function")));

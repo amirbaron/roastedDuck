@@ -66,7 +66,7 @@ fn dbgen_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOut
     let context = client_context(input)?;
     // The current catalog and schema.
     let mut catalog = context.default_catalog();
-    let mut schema = roastedduck_common::ByteString::from(context.default_schema());
+    let mut schema = context.default_schema();
     let mut schema_argument = None;
     let mut sf = 0.0;
     let mut suffix = roastedduck_common::ByteString::new();

@@ -1,0 +1,103 @@
+# name: conformance/regressions/dml_cte_ctas_pivot.test
+# description: The query of CREATE TABLE AS and of CREATE TYPE AS ENUM is bound at the
+#              statement's top level (DuckDB's Bind(*query) on the statement's binder), so it may
+#              have data-modifying CTEs (M3 part 1 review, B5). A PIVOT without IN list creates
+#              its enum from the source with the statement's CTEs (ExtractCTEsRecursive), so the
+#              CTE's INSERT runs for the enum and again for the PIVOT, as in DuckDB. Inside a
+#              subquery or a view they stay refused. Expectations are C++ DuckDB 2.0.1's; run on
+#              both engines by scripts/regressions.sh.
+# group: [regressions]
+
+statement ok
+CREATE TABLE src(k VARCHAR, v INTEGER);
+
+statement ok
+INSERT INTO src VALUES ('a', 1), ('b', 2), ('a', 3);
+
+statement ok
+CREATE TABLE x AS WITH w AS (INSERT INTO src VALUES ('c', 4) RETURNING *) SELECT * FROM w;
+
+query TI
+SELECT * FROM x
+----
+c	4
+
+statement ok
+CREATE TABLE x2 AS WITH w AS (DELETE FROM src WHERE k = 'c' RETURNING k) SELECT count(*) AS n FROM w;
+
+query I
+SELECT * FROM x2
+----
+1
+
+statement ok
+CREATE OR REPLACE TABLE x3 AS WITH w AS (UPDATE src SET v = v + 10 WHERE k = 'b' RETURNING v) SELECT * FROM w;
+
+query I
+SELECT * FROM x3
+----
+12
+
+statement ok
+CREATE TABLE x4 AS WITH w AS (INSERT INTO src VALUES ('d', 5)) SELECT 42 AS answer;
+
+query I
+SELECT * FROM x4
+----
+42
+
+query I
+SELECT count(*) FROM src
+----
+4
+
+query I
+WITH y AS (INSERT INTO src VALUES ('e', 6) RETURNING *) PIVOT y ON k USING sum(v);
+----
+6
+
+query I
+SELECT count(*) FROM src WHERE k = 'e'
+----
+2
+
+query II
+WITH y AS (INSERT INTO src VALUES ('f', 7) RETURNING *) PIVOT y ON k IN ('f', 'a') USING sum(v);
+----
+7	NULL
+
+query TTI
+WITH y AS (INSERT INTO src VALUES ('g', 8) RETURNING *) UNPIVOT y ON v INTO NAME n VALUE val;
+----
+g	v	8
+
+statement ok
+CREATE TYPE mood AS ENUM (WITH w AS (INSERT INTO src VALUES ('h', 9) RETURNING k) SELECT k FROM w);
+
+query T
+SELECT enum_range(NULL::mood)
+----
+[h]
+
+statement error
+SELECT * FROM (WITH w AS (INSERT INTO src VALUES ('j', 11) RETURNING k) SELECT k FROM w);
+----
+Binder Error: WITH clause containing a data-modifying statement must be at the top level
+
+statement error
+CREATE TABLE x5 AS SELECT * FROM (WITH w AS (INSERT INTO src VALUES ('j', 11) RETURNING k) SELECT k FROM w);
+----
+Binder Error: WITH clause containing a data-modifying statement must be at the top level
+
+query TI
+SELECT * FROM src ORDER BY ALL
+----
+a	1
+a	3
+b	12
+d	5
+e	6
+e	6
+f	7
+g	8
+h	9

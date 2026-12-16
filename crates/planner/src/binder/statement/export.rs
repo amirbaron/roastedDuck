@@ -45,7 +45,7 @@ fn create_file_name(id_suffix: &str, schema: &[u8], table: &[u8], extension: &st
 /// The `SELECT <physical columns> FROM table` of an exported table.
 fn export_select(
     catalog: &[u8],
-    schema: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
     table: &[u8],
     columns: &[roastedduck_common::ByteString],
 ) -> QueryNode {
@@ -132,12 +132,7 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
         let file_path = loop {
             let suffix = if id == 0 { String::new() } else { format!("_{id}") };
             // Named by the table's own schema (`table.schema.name`).
-            let name = create_file_name(
-                &suffix,
-                roastedduck_ast::schema_key::schema_key_name(schema),
-                entry.name(),
-                &function.extension,
-            );
+            let name = create_file_name(&suffix, &schema.leaf(), entry.name(), &function.extension);
             let separator = if info.file_path.ends_with(b"/") { "" } else { "/" };
             let full_path = roastedduck_common::byte_format!("{}{separator}{name}", info.file_path);
             if taken_names.insert(full_path.clone()) {
@@ -170,7 +165,7 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
         let mut copy_info = CopyInfo {
             qualified_name: roastedduck_ast::QualifiedName::from_parts(
                 requested_catalog.clone(),
-                schema.clone(),
+                schema,
                 entry.name().to_owned(),
             ),
             select_list: Vec::new(),

@@ -2,8 +2,8 @@
 //! qualification as one path, `[catalog, schema..., name]`, so that nested schemas fit.
 //! Components are `Identifier`s: compared case-insensitively, written as strings.
 //!
-//! The catalog, binder and DDL infos name a schema by its schema key
-//! ([`crate::schema_key`]); [`QualifiedName::from_parts`] expands a key into the path and
+//! The catalog, binder and DDL infos name a schema by its [`SchemaKey`];
+//! [`QualifiedName::from_parts`] expands a key into the path and
 //! [`QualifiedName::schema_key`] joins it back.
 
 use std::hash::{Hash, Hasher};
@@ -12,7 +12,7 @@ use roastedduck_common::ByteString;
 use roastedduck_serde::{DeserializeObject, Deserializer, Result, SerializeObject, Serializer};
 
 use crate::keyword::sql_identifier_bytes;
-use crate::schema_key::{schema_key, schema_key_path};
+use crate::schema_key::SchemaKey;
 
 /// The default schema, hidden by [`QualifiedNameToStringMode::HideDefaultSchema`].
 const DEFAULT_SCHEMA: &[u8] = b"main";
@@ -48,25 +48,22 @@ impl QualifiedName {
     }
 
     /// `QualifiedName(catalog, schema, name)`: the catalog and schema when given (a
-    /// catalog without a schema keeps an empty schema placeholder). `schema` is a schema
-    /// key: a nested schema stands for its whole path (`FromCatalogSchema`).
+    /// catalog without a schema keeps an empty schema placeholder). A nested schema
+    /// stands for its whole path (`FromCatalogSchema`).
     pub fn from_parts(
         catalog: impl Into<ByteString>,
-        schema: impl Into<ByteString>,
+        schema: &SchemaKey,
         name: impl Into<ByteString>,
     ) -> Self {
-        let (catalog, schema, name) = (catalog.into(), schema.into(), name.into());
+        let (catalog, name) = (catalog.into(), name.into());
         let mut path = Vec::with_capacity(3);
         if !catalog.is_empty() {
             path.push(catalog);
             if schema.is_empty() {
-                path.push(schema);
-            } else {
-                path.extend(schema_key_path(&schema));
+                path.push(ByteString::new());
             }
-        } else if !schema.is_empty() {
-            path.extend(schema_key_path(&schema));
         }
+        path.extend(schema.path());
         path.push(name);
         Self { path }
     }
@@ -90,7 +87,7 @@ impl QualifiedName {
     ) -> Self {
         let catalog = catalog.into();
         if schema_path.is_empty() {
-            return Self::from_parts(catalog, ByteString::new(), name);
+            return Self::from_parts(catalog, &SchemaKey::default(), name);
         }
         if !catalog.is_empty() {
             schema_path.insert(0, catalog);
@@ -101,8 +98,15 @@ impl QualifiedName {
     /// This path if it is not empty, else `QualifiedName(catalog, schema, name)`: the
     /// deserialization of a `qualified_name` property next to the older
     /// catalog/schema/name properties (`SetQualifiedName` and `finalize_deserialization`).
+    /// `schema` is the legacy `schema` property: one schema name.
     #[must_use]
     pub fn or_parts(self, catalog: ByteString, schema: ByteString, name: ByteString) -> Self {
+        self.or_key_parts(catalog, &SchemaKey::new(schema), name)
+    }
+
+    /// [`QualifiedName::or_parts`] with the schema given by its key.
+    #[must_use]
+    pub fn or_key_parts(self, catalog: ByteString, schema: &SchemaKey, name: ByteString) -> Self {
         if self.path.is_empty() {
             Self::from_parts(catalog, schema, name)
         } else {
@@ -114,23 +118,22 @@ impl QualifiedName {
     pub fn into_parts_or(
         self,
         catalog: ByteString,
-        schema: ByteString,
+        schema: SchemaKey,
         name: ByteString,
-    ) -> (ByteString, ByteString, ByteString) {
+    ) -> (ByteString, SchemaKey, ByteString) {
         if self.path.is_empty() {
             return (catalog, schema, name);
         }
         (self.catalog().clone(), self.schema_key(), self.name().clone())
     }
 
-    /// The schema key ([`crate::schema_key`]) of the components between the catalog and
-    /// the name: `Schema()` for a path of up to three components, the whole schema path of
-    /// a longer one.
-    pub fn schema_key(&self) -> ByteString {
+    /// The key of the schema between the catalog and the name: `Schema()` for a path of
+    /// up to three components, the whole schema path of a longer one.
+    pub fn schema_key(&self) -> SchemaKey {
         if self.path.len() <= 3 {
-            return self.schema().clone();
+            return SchemaKey::new(self.schema());
         }
-        schema_key(&self.path[1..self.path.len() - 1])
+        SchemaKey::from_path(&self.path[1..self.path.len() - 1])
     }
 
     /// `Catalog()`: the first component of a fully qualified path, else empty.
@@ -204,7 +207,7 @@ impl QualifiedName {
             return result;
         }
         if self.path.len() < 2 {
-            return Self::from_parts(catalog, ByteString::new(), self.name().clone());
+            return Self::from_parts(catalog, &SchemaKey::default(), self.name().clone());
         }
         let start = usize::from(self.path.len() >= 3);
         let mut qualification = vec![catalog];

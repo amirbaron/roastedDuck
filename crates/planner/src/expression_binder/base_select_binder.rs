@@ -887,7 +887,7 @@ fn bind_range_expression(
     let entry = context
         .get_entry(
             "",
-            "main",
+            &roastedduck_ast::SchemaKey::main(),
             roastedduck_catalog::CatalogType::ScalarFunction,
             name,
             false,
@@ -924,7 +924,7 @@ impl SelectBinder<'_> {
             context
                 .get_entry(
                     window.qualified_name.catalog(),
-                    window.qualified_name.schema_key(),
+                    &window.qualified_name.schema_key(),
                     roastedduck_catalog::CatalogType::ScalarFunction,
                     window.function_name().clone(),
                     true,
@@ -1091,7 +1091,7 @@ impl SelectBinder<'_> {
                     let error = context
                         .get_entry(
                             window.qualified_name.catalog(),
-                            window.qualified_name.schema_key(),
+                            &window.qualified_name.schema_key(),
                             roastedduck_catalog::CatalogType::AggregateFunction,
                             window.function_name().clone(),
                             false,

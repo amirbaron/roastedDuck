@@ -148,6 +148,13 @@ enum ExtraInfoStep {
 }
 
 impl ExtraInfo {
+    /// Whether `key` is set or holds its place.
+    fn holds(&self, key: &str) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, ExtraInfoStep::Entry { key: entry, .. } if entry.as_ref() == key))
+    }
+
     fn get(&self, key: &str) -> Option<&[u8]> {
         self.steps.iter().find_map(|step| match step {
             ExtraInfoStep::Entry {
@@ -310,6 +317,12 @@ impl Error {
     #[must_use]
     pub fn with_subtype(self, subtype: &'static str) -> Self {
         self.with_extra_info("error_subtype", subtype)
+    }
+
+    /// Whether extra info `key` is set or has its place held for a value attached later
+    /// ([`Error::with_extra_info_slot`]).
+    pub fn holds_extra_info(&self, key: &str) -> bool {
+        self.extra_info.holds(key)
     }
 
     /// The `error_subtype` extra info, if any.

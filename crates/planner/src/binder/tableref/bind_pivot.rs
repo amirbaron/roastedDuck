@@ -214,7 +214,7 @@ fn is_aggregate_call(scope: &BindScope<'_>, expression: &ParsedExpression) -> Re
     };
     let entry = scope.context.get_entry(
         function.catalog(),
-        function.schema(),
+        &function.schema(),
         CatalogType::AggregateFunction,
         function.function_name().clone(),
         false,
@@ -740,7 +740,13 @@ fn expand_pivot_enum(scope: &BindScope<'_>, column: &mut roastedduck_ast::PivotC
     }
     let lookup = scope
         .context
-        .get_entry("", "", CatalogType::Type, &column.pivot_enum, false)?
+        .get_entry(
+            "",
+            &roastedduck_ast::SchemaKey::default(),
+            CatalogType::Type,
+            &column.pivot_enum,
+            false,
+        )?
         .ok_or_else(|| {
             Error::catalog(roastedduck_common::byte_format!(
                 "Type with name {} does not exist!",

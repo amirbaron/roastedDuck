@@ -30,7 +30,7 @@ impl TableCreator for Creator {
     fn create(&self, _: &Transaction) -> Result<Option<Arc<DataTable>>> {
         let table = DataTable::new(
             Arc::clone(&self.io),
-            "main",
+            roastedduck_ast::SchemaKey::main(),
             "t",
             vec![
                 ColumnDefinition::new("i", LogicalType::INTEGER),
@@ -219,7 +219,7 @@ fn index_scans_return_the_same_rows_as_table_scans() {
     ));
     let table = DataTable::new(
         io,
-        "main",
+        roastedduck_ast::SchemaKey::main(),
         "t",
         vec![
             ColumnDefinition::new("i", LogicalType::INTEGER),

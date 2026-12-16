@@ -53,7 +53,7 @@ pub(crate) fn stem_function() -> ScalarFunctionSet {
 
 struct QualifiedName {
     catalog: ByteString,
-    schema: ByteString,
+    schema: roastedduck_ast::SchemaKey,
     name: ByteString,
 }
 
@@ -63,26 +63,26 @@ impl QualifiedName {
             return Err(Error::internal("Calling StringValue::Get on a NULL value"));
         }
         let (catalog, schema, name) = crate::sequence::parse_qualified_name(&value.to_varchar()?)?;
-        let catalog = ByteString::from(catalog);
         let schema = if schema.is_empty() {
             // An omitted catalog uses the current search path, rather than main.
             if catalog.is_empty() {
-                context.default_schema().into()
+                context.default_schema()
             } else {
                 context.default_schema_for(&catalog)
             }
         } else {
-            schema.into()
+            schema
         };
         Ok(Self {
             catalog,
             schema,
-            name: name.into(),
+            name,
         })
     }
 
+    /// Named by the table's own schema (`QualifiedName::Schema()`).
     fn fts_schema(&self) -> ByteString {
-        byte_format!("fts_{}_{}", self.schema, self.name)
+        byte_format!("fts_{}_{}", self.schema.leaf(), self.name)
     }
 
     fn qualified(&self, name: &[u8]) -> ByteString {
@@ -133,13 +133,19 @@ pub(crate) fn pragma_query(
     // Preserve its qualified-name quirk (duplicate create rebuilds; drop errors).
     let lookup_schema = qname.qualified(&fts_schema);
     let exists = context
-        .get_entry(&qname.catalog, b"", CatalogType::Schema, &lookup_schema, true)?
+        .get_entry(
+            &qname.catalog,
+            &roastedduck_ast::SchemaKey::default(),
+            CatalogType::Schema,
+            &lookup_schema,
+            true,
+        )?
         .is_some();
     if name.eq_ignore_ascii_case(b"drop_fts_index") {
         if !exists {
             return Err(Error::catalog(byte_format!(
                 "a FTS index does not exist on table '{}.{}'. Create one with 'PRAGMA create_fts_index()'.",
-                qname.schema,
+                qname.schema.leaf(),
                 qname.name
             )));
         }
@@ -173,7 +179,7 @@ pub(crate) fn pragma_query(
     if exists && !boolean(b"overwrite", false) {
         return Err(Error::catalog(byte_format!(
             "a FTS index already exists on table '{}.{}'. Supply 'overwrite=1' to overwrite, or drop the existing index with 'PRAGMA drop_fts_index()' before creating a new one.",
-            qname.schema,
+            qname.schema.leaf(),
             qname.name
         )));
     }
@@ -193,7 +199,7 @@ pub(crate) fn pragma_query(
         if table.column(&column).is_none() {
             return Err(Error::catalog(byte_format!(
                 "Table '{}.{}' does not have a column named '{column}'!",
-                qname.schema,
+                qname.schema.leaf(),
                 qname.name
             )));
         }
@@ -241,7 +247,7 @@ pub(crate) fn pragma_query(
         (b"%fts_schema%", qname.qualified(&fts_schema)),
         (
             b"%input_table%",
-            qname.qualified(&byte_format!("{}.{}", qname.schema, qname.name)),
+            qname.qualified(&byte_format!("{}.{}", qname.schema.leaf(), qname.name)),
         ),
         (b"%input_id%", id),
         (b"%stemmer%", stemmer),

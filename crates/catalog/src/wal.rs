@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
-use roastedduck_ast::schema_key::{child_schema_key, schema_key_path};
-use roastedduck_ast::{AlterInfo, AlterInfoKind, AlterTableInfo, Constraint, CreateInfo, ParseInfo, QualifiedName};
+use roastedduck_ast::{
+    AlterInfo, AlterInfoKind, AlterTableInfo, Constraint, CreateInfo, ParseInfo, QualifiedName, SchemaKey,
+};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
 use roastedduck_serde::{SerializeObject, Serializer};
 use roastedduck_storage::checkpoint::pointers::serialize_index_storage_info;
@@ -96,11 +97,10 @@ fn write_index_storage(
 pub(crate) fn write_create(
     batch: &mut WalBatch,
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &SchemaKey,
     entry: &CatalogEntry,
 ) -> Result<()> {
     let catalog = catalog.as_ref();
-    let schema = schema.as_ref();
     if entry.temporary || entry.internal {
         return Ok(());
     }
@@ -110,7 +110,7 @@ pub(crate) fn write_create(
         EntryKind::Schema(_) => {
             let wal_entry = WalCreateSchema {
                 schema: entry.name().to_owned(),
-                qualified_name: QualifiedName::from_path(schema_key_path(&child_schema_key(schema, entry.name()))),
+                qualified_name: QualifiedName::from_path(schema.child(entry.name()).path()),
             };
             batch.entry(WalType::CreateSchema, |s| wal_entry.serialize_fields(s))
         }
@@ -172,20 +172,19 @@ pub(crate) fn write_create(
 
 /// Logs the drop of `entry` from the schema with key `schema` (for a schema: the schema
 /// containing it).
-pub(crate) fn write_drop(batch: &mut WalBatch, schema: impl AsRef<[u8]>, entry: &CatalogEntry) -> Result<()> {
-    let schema = schema.as_ref();
+pub(crate) fn write_drop(batch: &mut WalBatch, schema: &SchemaKey, entry: &CatalogEntry) -> Result<()> {
     if entry.temporary || entry.internal {
         return Ok(());
     }
     if matches!(entry.kind, EntryKind::Schema(_)) {
         let wal_entry = WalDropSchema {
             schema: entry.name().to_owned(),
-            qualified_name: QualifiedName::from_path(schema_key_path(&child_schema_key(schema, entry.name()))),
+            qualified_name: QualifiedName::from_path(schema.child(entry.name()).path()),
         };
         return batch.entry(WalType::DropSchema, |s| wal_entry.serialize_fields(s));
     }
     // `WriteDropTable` and the like: the entry's schema path and its name.
-    let qualified_name = QualifiedName::from_qualification(schema_key_path(schema), entry.name().to_owned());
+    let qualified_name = QualifiedName::from_qualification(schema.path(), entry.name().to_owned());
     match &entry.kind {
         EntryKind::Table(_) => {
             let wal_entry = WalDropTable { qualified_name };

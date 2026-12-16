@@ -288,7 +288,7 @@ impl<'a> Transformer<'a> {
                 }
                 let mut path = roastedduck_ast::QualifiedName::from_parts(
                     roastedduck_common::ByteString::new(),
-                    qualified_name.schema,
+                    &roastedduck_ast::SchemaKey::new(qualified_name.schema),
                     qualified_name.name,
                 )
                 .path;

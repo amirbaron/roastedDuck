@@ -141,7 +141,7 @@ pub struct AlterInfo {
     /// `catalog` (property 201).
     pub catalog: roastedduck_common::ByteString,
     /// `schema` (property 202).
-    pub schema: roastedduck_common::ByteString,
+    pub schema: crate::SchemaKey,
     /// `name` (property 203).
     pub name: roastedduck_common::ByteString,
     /// `if_not_found` (property 204).
@@ -231,8 +231,7 @@ impl DeserializeObject for AlterInfo {
         let alter_type: AlterType = deserializer.read_property(200, "type")?;
         let catalog: roastedduck_common::ByteString =
             deserializer.read_property_with_default(201, "catalog")?;
-        let schema: roastedduck_common::ByteString =
-            deserializer.read_property_with_default(202, "schema")?;
+        let schema: crate::SchemaKey = deserializer.read_property_with_default(202, "schema")?;
         let name: roastedduck_common::ByteString = deserializer.read_property_with_default(203, "name")?;
         let if_not_found: OnEntryNotFound = deserializer.read_property(204, "if_not_found")?;
         let allow_internal: bool = deserializer.read_property_with_default(205, "allow_internal")?;
@@ -916,7 +915,7 @@ pub struct ChangeOwnershipInfo {
     /// `entry_catalog_type` (property 300).
     pub entry_catalog_type: CatalogType,
     /// `owner_schema` (property 301).
-    pub owner_schema: roastedduck_common::ByteString,
+    pub owner_schema: crate::SchemaKey,
     /// `owner_name` (property 302).
     pub owner_name: roastedduck_common::ByteString,
 }
@@ -924,7 +923,7 @@ pub struct ChangeOwnershipInfo {
 impl SerializeObject for ChangeOwnershipInfo {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_property(300, "entry_catalog_type", &self.entry_catalog_type)?;
-        serializer.write_property_with_default(301, "owner_schema", &self.owner_schema)?;
+        serializer.write_property_with_default(301, "owner_schema", &(self.owner_schema.leaf()))?;
         serializer.write_property_with_default(302, "owner_name", &self.owner_name)?;
         Ok(())
     }
@@ -933,8 +932,7 @@ impl SerializeObject for ChangeOwnershipInfo {
 impl DeserializeObject for ChangeOwnershipInfo {
     fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
         let entry_catalog_type: CatalogType = deserializer.read_property(300, "entry_catalog_type")?;
-        let owner_schema: roastedduck_common::ByteString =
-            deserializer.read_property_with_default(301, "owner_schema")?;
+        let owner_schema: crate::SchemaKey = deserializer.read_property_with_default(301, "owner_schema")?;
         let owner_name: roastedduck_common::ByteString =
             deserializer.read_property_with_default(302, "owner_name")?;
         Ok(Self {
@@ -1461,7 +1459,7 @@ pub struct DropInfo {
     /// `catalog` (property 201).
     pub catalog: roastedduck_common::ByteString,
     /// `schema` (property 202).
-    pub schema: roastedduck_common::ByteString,
+    pub schema: crate::SchemaKey,
     /// `name` (property 203).
     pub name: roastedduck_common::ByteString,
     /// `if_not_found` (property 204).
@@ -1480,7 +1478,7 @@ impl SerializeObject for DropInfo {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_property(200, "type", &self.catalog_type)?;
         serializer.write_property_with_default(201, "catalog", &(self.catalog))?;
-        serializer.write_property_with_default(202, "schema", &(self.schema))?;
+        serializer.write_property_with_default(202, "schema", &(self.schema.leaf()))?;
         serializer.write_property_with_default(203, "name", &(self.name))?;
         serializer.write_property(204, "if_not_found", &self.if_not_found)?;
         serializer.write_property_with_default(205, "cascade", &self.cascade)?;
@@ -1490,9 +1488,9 @@ impl SerializeObject for DropInfo {
             serializer.write_property(
                 208,
                 "qualified_name",
-                &(self.qualified_name.clone().or_parts(
+                &(self.qualified_name.clone().or_key_parts(
                     self.catalog.clone(),
-                    self.schema.clone(),
+                    &self.schema,
                     self.name.clone(),
                 )),
             )?;
@@ -1506,8 +1504,7 @@ impl DeserializeObject for DropInfo {
         let catalog_type: CatalogType = deserializer.read_property(200, "type")?;
         let catalog: roastedduck_common::ByteString =
             deserializer.read_property_with_default(201, "catalog")?;
-        let schema: roastedduck_common::ByteString =
-            deserializer.read_property_with_default(202, "schema")?;
+        let schema: crate::SchemaKey = deserializer.read_property_with_default(202, "schema")?;
         let name: roastedduck_common::ByteString = deserializer.read_property_with_default(203, "name")?;
         let if_not_found: OnEntryNotFound = deserializer.read_property(204, "if_not_found")?;
         let cascade: bool = deserializer.read_property_with_default(205, "cascade")?;

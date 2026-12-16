@@ -303,7 +303,7 @@ fn bind_dml_node(scope: &mut BindScope<'_>, node: &QueryNode) -> Result<BoundSta
             let insert = *insert;
             let (catalog, schema, table) = insert.qualified_name.clone().into_parts_or(
                 roastedduck_common::ByteString::new(),
-                roastedduck_common::ByteString::new(),
+                roastedduck_ast::SchemaKey::default(),
                 roastedduck_common::ByteString::new(),
             );
             let mut statement = roastedduck_ast::InsertStatement {

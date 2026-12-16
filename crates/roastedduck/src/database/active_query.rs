@@ -22,6 +22,45 @@ use roastedduck_types::{DataChunk, LogicalType};
 
 use crate::{Connection, MaterializedResult};
 
+/// Whether a client takes a pending statement's result as a stream (the choice DuckDB
+/// 2.0.1's readers make for their client with `StreamsByDefault`).
+///
+/// Closing a stream before its end abandons the statement, which is then rolled back, so a
+/// statement that writes streams only for a client that reads its result to the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Streaming {
+    /// The result is materialized before it is handed out.
+    Off,
+    /// A query's result streams; the client reads it to its end (`reads_to_the_end`): the
+    /// C API's streaming pending results.
+    ToTheEnd,
+    /// Only a query that writes nothing streams; the client may stop reading: the shell, a
+    /// streaming execution whose result is not kept, the Python client.
+    ReadOnly,
+}
+
+impl Streaming {
+    /// `StreamsByDefault`: whether the statement as written (`written_type`; an `EXECUTE` is
+    /// not a SELECT), which returns `return_type` and `writes` or not, streams. Only a SELECT
+    /// that returns rows does: a data-modifying CTE body without `RETURNING` makes its
+    /// statement return changed rows.
+    pub(crate) fn streams(
+        self,
+        written_type: StatementType,
+        return_type: StatementReturnType,
+        writes: bool,
+    ) -> bool {
+        if written_type != StatementType::SelectStatement || return_type != StatementReturnType::QueryResult {
+            return false;
+        }
+        match self {
+            Self::Off => false,
+            Self::ToTheEnd => true,
+            Self::ReadOnly => !writes,
+        }
+    }
+}
+
 /// How the plan of a statement is run (DuckDB's `QueryResultOutputType`, and whether the
 /// caller drives the execution).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,10 +69,10 @@ pub(crate) enum RunMode {
     /// (`Connection::Query`).
     Materialize(QueryResultMemoryType),
     /// Initialize the executor and return; the caller runs the tasks (`PendingQuery`).
-    /// With `stream`, the result is handed out while the query runs; otherwise it is
-    /// materialized as `memory_type` says.
+    /// If the statement streams as `stream` asks, the result is handed out while the query
+    /// runs; otherwise it is materialized as `memory_type` says.
     Pending {
-        stream: bool,
+        stream: Streaming,
         memory_type: QueryResultMemoryType,
     },
 }
@@ -49,9 +88,9 @@ impl RunMode {
         }
     }
 
-    /// Whether the result streams.
+    /// Whether the result streams, once the statement decided ([`Streaming::streams`]).
     pub(crate) fn streams(self) -> bool {
-        matches!(self, Self::Pending { stream: true, .. })
+        matches!(self, Self::Pending { stream, .. } if stream != Streaming::Off)
     }
 }
 
@@ -74,13 +113,14 @@ impl StatementRun {
         }
     }
 
-    /// Records what the statement returns.
+    /// Records what the statement returns and whether it writes.
     #[must_use]
-    pub(crate) fn with_return_type(self, return_type: StatementReturnType) -> Self {
+    pub(crate) fn with_statement(self, return_type: StatementReturnType, writes: bool) -> Self {
         match self {
             Self::Done(result) => Self::Done(result.with_return_type(return_type)),
             Self::Executing(mut run) => {
                 run.return_type = return_type;
+                run.writes = writes;
                 Self::Executing(run)
             }
         }
@@ -103,6 +143,9 @@ pub(crate) struct PlanExecution {
     names: Vec<roastedduck_common::ByteString>,
     types: Vec<LogicalType>,
     return_type: StatementReturnType,
+    /// Whether the statement writes to a database (`!StatementProperties::IsReadOnly`):
+    /// abandoning it before its end then aborts the transaction.
+    writes: bool,
     /// Records what every operator did (EXPLAIN ANALYZE, profiling).
     profiler: Option<Arc<QueryProfiler>>,
     /// Whether the root is a streaming collector.
@@ -155,6 +198,7 @@ impl PlanExecution {
             names,
             types,
             return_type: StatementReturnType::QueryResult,
+            writes: false,
             profiler,
             streaming,
             buffered: None,
@@ -523,8 +567,10 @@ impl Connection {
         self.client.interrupted.store(false, Ordering::Release);
     }
 
-    /// Ends the active query, if one is running: its results are closed (DuckDB's
-    /// `CleanupInternal`).
+    /// Abandons the active query, if one is running: its results are closed and nothing it
+    /// ran is committed (DuckDB's `AbortInternal`). A statement that may write is
+    /// unfinished: the auto-commit transaction is rolled back and an explicit one
+    /// aborted, since no savepoint isolates a statement.
     pub(crate) fn cleanup_active_query(&mut self) {
         let Some(active) = self.active_query.take() else {
             return;
@@ -532,24 +578,25 @@ impl Connection {
         if let ActiveState::Running(run) = active.state {
             // The executor is cancelled before the query ends, unsuccessfully, in its
             // transaction (`CleanupInternal` without a result).
+            let may_write = run.writes;
             drop(run);
             let closed = Err(Error::invalid_input("query result was closed"));
-            let _ = self.end_query_internal(&active.query, closed, false);
+            let _ = self.end_query_internal(&active.query, closed, may_write);
         }
         self.client.set_progress(QueryProgress::NONE);
     }
 
     /// Starts `statement` of `query` without running its plan (DuckDB's
-    /// `ClientContext::PendingQuery`); the result streams if `allow_stream` and the
-    /// statement allows it.
+    /// `ClientContext::PendingQuery`); the result streams if the statement does as `stream`
+    /// asks ([`Streaming`]).
     pub fn pending_query(
         &mut self,
         query: impl AsRef<[u8]>,
         statement: SqlStatement,
-        allow_stream: bool,
+        stream: Streaming,
     ) -> Result<PendingQuery> {
         let query = query.as_ref();
-        self.pending_query_with(query, statement, allow_stream, QueryResultMemoryType::InMemory)
+        self.pending_query_with(query, statement, stream, QueryResultMemoryType::InMemory)
     }
 
     /// [`Connection::pending_query`] whose result, if materialized, keeps its rows as
@@ -558,7 +605,7 @@ impl Connection {
         &mut self,
         query: impl AsRef<[u8]>,
         statement: SqlStatement,
-        allow_stream: bool,
+        stream: Streaming,
         memory_type: QueryResultMemoryType,
     ) -> Result<PendingQuery> {
         let query = query.as_ref();
@@ -569,13 +616,7 @@ impl Connection {
         self.begin_query(query, &statement)?;
         let started = self.in_query_scope(|connection| {
             connection.begin_query_logging(query);
-            connection.start_statement(
-                statement,
-                RunMode::Pending {
-                    stream: allow_stream,
-                    memory_type,
-                },
-            )
+            connection.start_statement(statement, RunMode::Pending { stream, memory_type })
         });
         self.activate(query, statement_type, started)
     }

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use roastedduck_ast::{CreateInfo, CreateInfoKind, OnCreateConflict};
+use roastedduck_ast::{CreateInfo, CreateInfoKind, OnCreateConflict, SchemaKey};
 use roastedduck_common::{ByteString, Error, Result};
 
 use super::{Catalog, entry_already_exists, missing_entry};
@@ -13,7 +13,12 @@ use crate::{CatalogEntry, CatalogSet, CatalogType, EntryKind, SchemaEntry, Trans
 
 impl Catalog {
     /// The table `table` of the schema with key `schema`, if `transaction` sees one.
-    fn trigger_table(&self, transaction: &Transaction, schema: &[u8], table: &[u8]) -> Option<Arc<CatalogEntry>> {
+    fn trigger_table(
+        &self,
+        transaction: &Transaction,
+        schema: &SchemaKey,
+        table: &[u8],
+    ) -> Option<Arc<CatalogEntry>> {
         let schema_entry = self.schema(transaction, schema)?;
         let contents = schema_entry.as_schema()?;
         contents
@@ -24,14 +29,14 @@ impl Catalog {
 
     /// The set of the triggers of `table` (a table entry of the schema with key `schema`),
     /// created with its first trigger.
-    fn table_trigger_set(&self, schema: &[u8], table: &CatalogEntry) -> Option<Arc<CatalogSet>> {
+    fn table_trigger_set(&self, schema: &SchemaKey, table: &CatalogEntry) -> Option<Arc<CatalogSet>> {
         let EntryKind::Table(definition) = &table.kind else {
             return None;
         };
         Some(Arc::clone(
             definition
                 .triggers
-                .get_or_create(|| CatalogSet::new(&self.name, schema)),
+                .get_or_create(|| CatalogSet::new(&self.name, schema.clone())),
         ))
     }
 
@@ -40,7 +45,7 @@ impl Catalog {
     pub(crate) fn entry_set(
         &self,
         transaction: &Transaction,
-        schema: &[u8],
+        schema: &SchemaKey,
         contents: &SchemaEntry,
         entry: &CatalogEntry,
     ) -> Option<Arc<CatalogSet>> {
@@ -58,10 +63,10 @@ impl Catalog {
     pub fn table_triggers(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         table: impl AsRef<[u8]>,
     ) -> Vec<Arc<CatalogEntry>> {
-        let Some(table) = self.trigger_table(transaction, schema.as_ref(), table.as_ref()) else {
+        let Some(table) = self.trigger_table(transaction, schema, table.as_ref()) else {
             return Vec::new();
         };
         Self::triggers_of(transaction, &table)
@@ -102,10 +107,9 @@ impl Catalog {
     pub fn create_trigger(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         info: &CreateInfo,
     ) -> Result<bool> {
-        let schema = schema.as_ref();
         let CreateInfoKind::Trigger(trigger) = &info.kind else {
             return Err(Error::internal("expected a trigger"));
         };
@@ -139,8 +143,7 @@ impl Catalog {
 
     /// Adds a trigger read from a checkpoint, visible to every transaction
     /// (`CheckpointReader::ReadTrigger`); its table is stored before it.
-    pub fn create_trigger_committed(&self, schema: impl AsRef<[u8]>, info: &CreateInfo) -> Result<()> {
-        let schema = schema.as_ref();
+    pub fn create_trigger_committed(&self, schema: &SchemaKey, info: &CreateInfo) -> Result<()> {
         let CreateInfoKind::Trigger(trigger) = &info.kind else {
             return Err(Error::internal("expected a trigger"));
         };
@@ -166,11 +169,10 @@ impl Catalog {
     pub fn drop_trigger(
         &self,
         transaction: &Transaction,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         table: impl AsRef<[u8]>,
         name: impl AsRef<[u8]>,
     ) -> Result<bool> {
-        let schema = schema.as_ref();
         let table = table.as_ref();
         let Some(table) = self.trigger_table(transaction, schema, table) else {
             return Err(missing_entry(CatalogType::Table, table));
@@ -182,17 +184,6 @@ impl Catalog {
             return Ok(false);
         };
         set.drop_entry(transaction, name, false)
-    }
-
-    /// The trigger entries of the schema with key `schema` (each in its table's set), for
-    /// the dependency checks that scan the catalog.
-    pub(crate) fn schema_triggers(transaction: &Transaction, contents: &SchemaEntry) -> Vec<Arc<CatalogEntry>> {
-        contents
-            .tables
-            .scan(transaction)
-            .iter()
-            .flat_map(|table| Self::triggers_of(transaction, table))
-            .collect()
     }
 
     /// Renames column `old` to `new` in the `UPDATE OF` lists of the triggers of table

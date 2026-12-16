@@ -12,7 +12,7 @@ impl PegTransformer {
         let function_children: Vec<ParsedExpression> = self.transform_child(list, 2)?;
         let function = build::function_full(
             table_function_name.catalog,
-            table_function_name.schema,
+            &table_function_name.schema,
             &table_function_name.name,
             function_children,
             None,

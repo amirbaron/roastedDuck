@@ -1,5 +1,5 @@
 //! Type-name lookup must preserve a live result and the caller's transaction.
-use roastedduck::{Database, Error, ErrorKind, LogicalTypeId, QueryResult, Result};
+use roastedduck::{Database, Error, ErrorKind, LogicalTypeId, QueryResult, Result, Streaming};
 
 #[test]
 fn byte_type_names_resolve_catalog_entries_without_unicode_roundtrip() -> Result<()> {
@@ -46,7 +46,7 @@ fn callback_type_context_survives_streaming_and_is_released_at_end() -> Result<(
     connection.create_scalar_function_set(functions)?;
     let sql = "SELECT callback_type_lookup(i) FROM range(10001)t(i)";
     let statement = connection.extract_statements(sql)?.remove(0);
-    let pending = connection.pending_query(sql, statement, true)?;
+    let pending = connection.pending_query(sql, statement, Streaming::ToTheEnd)?;
     let QueryResult::Stream(stream) = connection.execute_pending(&pending)? else {
         return Err(Error::internal("Expected stream"));
     };
@@ -85,7 +85,7 @@ fn type_lookup_preserves_stream_after_success_and_failure() -> Result<()> {
     let statement = roastedduck_parser::parse(sql)?
         .pop()
         .ok_or_else(|| Error::internal("Missing SELECT"))?;
-    let pending = connection.pending_query(sql, statement, true)?;
+    let pending = connection.pending_query(sql, statement, Streaming::ToTheEnd)?;
     let QueryResult::Stream(stream) = connection.execute_pending(&pending)? else {
         return Err(Error::internal("Expected a streaming result"));
     };

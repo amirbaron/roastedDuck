@@ -22,7 +22,9 @@ fn set_table_name(showref: &mut ShowRef, name: impl Into<ByteString>) {
 /// `make_uniq<BaseTableRef>()` with a table name.
 fn base_table_ref(table_name: String) -> TableRef {
     build::table_ref(TableRefKind::BaseTable(Box::new(BaseTableRef::new(
-        "", "", table_name,
+        "",
+        &roastedduck_ast::SchemaKey::default(),
+        table_name,
     ))))
 }
 

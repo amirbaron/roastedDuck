@@ -1,7 +1,7 @@
 //! Statement verification as DuckDB 2.0.1 does it (`debug_verify_statement`): the statement
 //! is replaced by its verified form and runs once, also through the pending-query entry;
 //! 1.5.6's verification pragmas no longer have any effect.
-use roastedduck::{Database, ErrorKind, Result, Value};
+use roastedduck::{Database, ErrorKind, Result, Streaming, Value};
 
 #[test]
 fn verification_pragmas_no_longer_have_any_effect() -> Result<()> {
@@ -56,7 +56,7 @@ fn pending_queries_are_verified_too() -> Result<()> {
     let sql = "SELECT nextval('s') AS x";
     let statement = roastedduck_parser::parse(sql)?.remove(0);
     let error = connection
-        .pending_query(sql, statement, false)
+        .pending_query(sql, statement, Streaming::Off)
         .expect_err("an unsupported verification must not run the statement");
     assert_eq!(error.kind(), ErrorKind::NotImplemented);
     connection.query("RESET SESSION debug_verify_statement")?;

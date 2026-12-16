@@ -213,7 +213,7 @@ pub fn table_constraints(
 fn find_storage(
     transaction: &Transaction,
     catalogs: &[Arc<Catalog>],
-    schema: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
     name: &[u8],
 ) -> Option<Arc<DataTable>> {
     catalogs.iter().find_map(|catalog| {

@@ -392,11 +392,14 @@ impl State {
         let result = if parameters.is_some() || !last.named_param_map.is_empty() {
             let parameters = parameters.unwrap_or_default();
             let prepared = connection.prepare_statement(last)?;
-            let pending = connection.pending_prepared(&prepared, &parameters, true)?;
+            // `execute` may never fetch: a statement that writes runs to completion
+            // (`StreamsByDefault` for a reader that may stop reading).
+            let pending =
+                connection.pending_prepared(&prepared, &parameters, roastedduck::Streaming::ReadOnly)?;
             crate::pending::complete(&mut connection, &pending)?
         } else {
             let query = last.query.clone();
-            let pending = connection.pending_query(query, last, true)?;
+            let pending = connection.pending_query(query, last, roastedduck::Streaming::ReadOnly)?;
             crate::pending::complete(&mut connection, &pending)?
         };
         let properties = connection.client_properties();
@@ -813,7 +816,8 @@ impl PyConnection {
                 py.detach(|| {
                     let state = lock(state);
                     let mut connection = state.connection()?;
-                    let pending = connection.pending_prepared(&prepared, &values, false)?;
+                    let pending =
+                        connection.pending_prepared(&prepared, &values, roastedduck::Streaming::Off)?;
                     let result = crate::pending::complete(&mut connection, &pending)?;
                     Ok::<_, Error>(ResultCursor::new(result, connection.client_properties()))
                 })

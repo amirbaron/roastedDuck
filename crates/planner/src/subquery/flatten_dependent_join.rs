@@ -176,7 +176,13 @@ fn create_delim_join_conditions(
 fn first_aggregate(binder: &Binder, child: Expression) -> Result<Expression> {
     let context = &binder.context;
     let entry = context
-        .get_entry("system", "main", CatalogType::AggregateFunction, "first", true)?
+        .get_entry(
+            "system",
+            &roastedduck_ast::SchemaKey::main(),
+            CatalogType::AggregateFunction,
+            "first",
+            true,
+        )?
         .ok_or_else(|| Error::not_implemented("aggregate function first"))?;
     let EntryKind::AggregateFunction(functions) = &entry.entry.kind else {
         return Err(Error::internal("first is not an aggregate function"));

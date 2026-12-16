@@ -266,17 +266,21 @@ impl Deserializer for JsonDeserializer<'_> {
         self.read_real("double")
     }
 
+    /// A string ends at its first NUL, as DuckDB reads it (`ReadString` builds the
+    /// `std::string` from yyjson's C string).
     fn read_string_bytes(&mut self) -> Result<Vec<u8>> {
         let value = self.next_value()?;
-        match value {
-            JsonValue::Str(s) => Ok(s.as_bytes().to_vec()),
-            JsonValue::ByteStr(s) => Ok(s.as_bytes().to_vec()),
-            _ => Err(self.type_error(value, "string")),
-        }
+        let bytes = match value {
+            JsonValue::Str(s) => s.as_bytes(),
+            JsonValue::ByteStr(s) => s.as_bytes(),
+            _ => return Err(self.type_error(value, "string")),
+        };
+        Ok(until_nul(bytes).to_vec())
     }
 
     fn read_string(&mut self) -> Result<String> {
-        self.read_str().map(str::to_owned)
+        self.read_str()
+            .map(|s| String::from_utf8_lossy(until_nul(s.as_bytes())).into_owned())
     }
 
     fn read_data(&mut self, len: usize) -> Result<Vec<u8>> {
@@ -290,4 +294,12 @@ impl Deserializer for JsonDeserializer<'_> {
         }
         Ok(bytes)
     }
+}
+
+/// The bytes of a C string: those before the first NUL.
+fn until_nul(bytes: &[u8]) -> &[u8] {
+    bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .map_or(bytes, |end| &bytes[..end])
 }

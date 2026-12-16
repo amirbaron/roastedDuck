@@ -44,10 +44,10 @@ fn success(plan: LogicalOperator) -> BoundStatement {
 pub fn bind_statement(scope: &mut BindScope<'_>, statement: &mut SqlStatement) -> Result<BoundStatement> {
     match &mut statement.kind {
         SqlStatementKind::Select(select) => {
-            scope.with_properties(|properties| {
-                properties.allow_stream_result = true;
-                properties.return_type = StatementReturnType::QueryResult;
-            });
+            // A data-modifying CTE body binds as its statement and sets the return type
+            // after this (`Bind(SelectStatement &)`): without `RETURNING`, the statement
+            // returns changed rows.
+            scope.with_properties(|properties| properties.return_type = StatementReturnType::QueryResult);
             bind_node(scope, &mut select.node)
         }
         SqlStatementKind::Explain(explain) => bind_explain(scope, explain),
@@ -387,10 +387,7 @@ fn bind_detach(scope: &BindScope<'_>, info: &roastedduck_ast::DetachInfo) -> Bou
 
 /// `LOAD` / `INSTALL` (DuckDB's `Binder::Bind(LoadStatement &)`).
 fn bind_load(scope: &BindScope<'_>, info: &roastedduck_ast::LoadInfo) -> BoundStatement {
-    scope.with_properties(|properties| {
-        properties.allow_stream_result = false;
-        properties.return_type = StatementReturnType::Nothing;
-    });
+    scope.with_properties(|properties| properties.return_type = StatementReturnType::Nothing);
     success(LogicalOperator::new(LogicalKind::Load(Box::new(info.clone()))))
 }
 
@@ -466,7 +463,7 @@ pub fn bind_pragma_info(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> R
     let lookup = |if_exists| {
         context.get_entry(
             "",
-            roastedduck_catalog::DEFAULT_SCHEMA,
+            &roastedduck_ast::SchemaKey::main(),
             roastedduck_catalog::CatalogType::PragmaFunction,
             &pragma.name,
             if_exists,
@@ -477,7 +474,7 @@ pub fn bind_pragma_info(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> R
     } else {
         let table_function = context.get_entry(
             "",
-            roastedduck_catalog::DEFAULT_SCHEMA,
+            &roastedduck_ast::SchemaKey::main(),
             roastedduck_catalog::CatalogType::TableFunction,
             &pragma.name,
             true,

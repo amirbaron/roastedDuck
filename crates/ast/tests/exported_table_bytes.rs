@@ -32,7 +32,7 @@ fn native_export_metadata_round_trips_exact_cpp_property_bytes() -> roastedduck_
             (&mut reader as &mut dyn Deserializer).read_property(100, "payload")?;
         reader.end()?;
         assert_eq!(value.table_name, name);
-        assert_eq!(value.schema_name, name);
+        assert_eq!(value.schema_name, roastedduck_ast::SchemaKey::new(&name));
         assert_eq!(value.database_name, name);
         assert_eq!(value.file_path, name);
         assert_eq!(value.not_null_columns, vec![name.clone(), ByteString::new()]);

@@ -59,7 +59,7 @@ pub trait CatalogUndo: Send + Sync + fmt::Debug {
 /// The state of a sequence after a transaction used it (DuckDB's `SequenceValue`).
 #[derive(Debug)]
 pub(crate) struct SequenceValue {
-    pub schema: roastedduck_common::ByteString,
+    pub schema: roastedduck_ast::SchemaKey,
     pub name: roastedduck_common::ByteString,
     pub usage_count: u64,
     pub counter: i64,

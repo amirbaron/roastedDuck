@@ -76,7 +76,7 @@ impl<'a> Transformer<'a> {
             at_clause,
             qualified_name: roastedduck_ast::QualifiedName::from_parts(
                 root.catalogname.clone().unwrap_or_default(),
-                root.schemaname.clone().unwrap_or_default(),
+                &roastedduck_ast::SchemaKey::new(root.schemaname.clone().unwrap_or_default()),
                 root.relname.clone().unwrap_or_default(),
             ),
         })));

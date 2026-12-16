@@ -88,7 +88,7 @@ pub(super) fn to_recursive_cte(
 /// recursive node as the CTE `view`.
 fn wrap_recursive_view(
     catalog: &[u8],
-    schema: &[u8],
+    schema: &SchemaKey,
     view_name: &[u8],
     aliases: &[ByteString],
     inner_node: QueryNode,
@@ -117,7 +117,7 @@ fn wrap_recursive_view(
 /// `PEGTransformerFactory::ConvertToRecursiveView`: the query of a recursive view.
 fn convert_to_recursive_view(
     catalog: &[u8],
-    schema: &[u8],
+    schema: &SchemaKey,
     view_name: &[u8],
     aliases: &[ByteString],
     node: QueryNode,
@@ -185,7 +185,10 @@ impl PegTransformer {
                 ViewSecurityType::RegularView
             },
         };
-        let mut info = create_info(&qualified_name.schema, CreateInfoKind::View(Box::new(view_info)));
+        let mut info = create_info(
+            qualified_name.schema.clone(),
+            CreateInfoKind::View(Box::new(view_info)),
+        );
         info.catalog = qualified_name.catalog;
         info.on_conflict = on_create_conflict(if_not_exists);
         Ok(info)

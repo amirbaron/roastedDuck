@@ -544,7 +544,7 @@ mod tests {
     fn unbound(name: &str, parameters: Vec<TypeParameter>) -> UnboundTypeInfo {
         UnboundTypeInfo {
             catalog: ByteString::new(),
-            schema: ByteString::new(),
+            schema: crate::SchemaKey::default(),
             name: name.into(),
             parameters,
             query_location: None,

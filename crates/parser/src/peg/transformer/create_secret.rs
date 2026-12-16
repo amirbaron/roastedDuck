@@ -85,7 +85,10 @@ impl PegTransformer {
             }
             info.name = format!("__default_{}", value.to_varchar()?.to_ascii_lowercase()).into();
         }
-        let mut result = create_info(DEFAULT_SCHEMA, CreateInfoKind::Secret(Box::new(info)));
+        let mut result = create_info(
+            SchemaKey::new(DEFAULT_SCHEMA),
+            CreateInfoKind::Secret(Box::new(info)),
+        );
         result.on_conflict = on_create_conflict(if_not_exists);
         Ok(result)
     }

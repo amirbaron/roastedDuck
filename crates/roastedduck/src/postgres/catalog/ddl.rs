@@ -60,7 +60,7 @@ impl PgCatalog {
             name,
             EntryKind::Index(IndexEntry {
                 info,
-                schema: schema.into(),
+                schema: roastedduck_ast::SchemaKey::new(schema),
                 storage: None,
                 sql: ByteString::new(),
             }),
@@ -81,20 +81,16 @@ impl PgCatalog {
                 "Postgres index creation without an index definition",
             ));
         };
+        // A Postgres schema is one name.
+        let schema = info.schema.leaf();
         if info.on_conflict == roastedduck_ast::OnCreateConflict::IgnoreOnConflict
             && let Some(existing) =
-                self.lookup(client, transaction, CatalogType::Index, &info.schema, &index.name)?
+                self.lookup(client, transaction, CatalogType::Index, &schema, &index.name)?
         {
             return Ok(existing);
         }
         let table = self
-            .lookup(
-                client,
-                transaction,
-                CatalogType::Table,
-                &info.schema,
-                &index.table,
-            )?
+            .lookup(client, transaction, CatalogType::Table, &schema, &index.table)?
             .ok_or_else(|| Error::catalog("Postgres index table does not exist"))?;
         let mut index = index.as_ref().clone();
         for expression in &mut index.parsed_expressions {
@@ -119,7 +115,7 @@ impl PgCatalog {
                 ""
             },
             identifier(utf8(&index.name)?),
-            identifier(utf8(&info.schema)?),
+            identifier(utf8(&schema)?),
             identifier(utf8(table.name())?)
         );
         self.mark_write(transaction)?;
@@ -135,7 +131,7 @@ impl PgCatalog {
         );
         entry.internal = table.internal;
         let entry = Arc::new(entry);
-        let schema = utf8(&info.schema)?.to_owned();
+        let schema = utf8(&schema)?.to_owned();
         self.remember_entry(
             (CatalogType::Index, schema, utf8(entry.name())?.to_owned(), 0),
             entry.clone(),
@@ -148,7 +144,7 @@ impl PgCatalog {
 /// renderer would omit quotes. Expressions keep the pinned upstream rendering.
 pub(super) fn create_sql(info: &CreateInfo) -> Result<Option<String>> {
     use roastedduck_ast::{Constraint, ForeignKeyType, TableColumnType};
-    let schema = identifier(utf8(&info.schema)?);
+    let schema = identifier(utf8(&info.schema.leaf())?);
     Ok(Some(match &info.kind {
         CreateInfoKind::Schema(_) => format!("CREATE SCHEMA {schema}"),
         CreateInfoKind::View(view) => {

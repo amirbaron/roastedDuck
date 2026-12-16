@@ -637,7 +637,7 @@ impl ParsedExpression {
                     .unwrap_or_default();
                 let child = Self::from_value(member)?.with_alias(name.clone());
                 let function = Self::function_with_arguments(
-                    QualifiedName::from_parts("system", "main", "union_value"),
+                    QualifiedName::from_parts("system", &crate::SchemaKey::new("main"), "union_value"),
                     vec![FunctionArgument::named(name, child)],
                 );
                 cast_to(ty, function)
@@ -683,7 +683,7 @@ fn cast_to(ty: &LogicalType, child: ParsedExpression) -> Result<ParsedExpression
 /// A call of the system function `name`.
 fn value_function(name: &str, arguments: Vec<ParsedExpression>) -> ParsedExpression {
     ParsedExpression::function_with_arguments(
-        QualifiedName::from_parts("system", "main", name),
+        QualifiedName::from_parts("system", &crate::SchemaKey::new("main"), name),
         arguments.into_iter().map(FunctionArgument::new).collect(),
     )
 }
@@ -709,7 +709,7 @@ fn struct_expression(value: &Value) -> Result<ParsedExpression> {
         arguments.push(FunctionArgument::named(name.clone(), expression));
     }
     Ok(ParsedExpression::function_with_arguments(
-        QualifiedName::from_parts("system", "main", "struct_pack"),
+        QualifiedName::from_parts("system", &crate::SchemaKey::new("main"), "struct_pack"),
         arguments,
     ))
 }
@@ -747,7 +747,7 @@ impl TypeExpression {
     }
 
     /// The type's schema qualification as a schema key, or empty.
-    pub fn schema(&self) -> ByteString {
+    pub fn schema(&self) -> crate::SchemaKey {
         self.qualified_name.schema_key()
     }
 
@@ -962,11 +962,7 @@ pub fn type_expression_from_unbound(info: &UnboundTypeInfo) -> Result<TypeExpres
         .collect::<Result<Vec<_>>>()?;
     Ok(TypeExpression {
         children,
-        qualified_name: QualifiedName::from_parts(
-            info.catalog.clone(),
-            info.schema.clone(),
-            info.name.clone(),
-        ),
+        qualified_name: QualifiedName::from_parts(info.catalog.clone(), &info.schema, info.name.clone()),
     })
 }
 

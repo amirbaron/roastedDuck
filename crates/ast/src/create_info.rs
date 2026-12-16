@@ -5,11 +5,10 @@
 //! entry's `qualified_name` written from its `catalog`, `schema` and name, and the
 //! qualification read back from it (`SetQualification` and `finalize_deserialization`).
 //! The members stay 1.5.6's `catalog`/`schema` (and the subclass's name), which binder and
-//! catalog use; `schema` is a schema key ([`crate::schema_key`]), so an entry of a nested
-//! schema keeps its whole schema path there.
+//! catalog use; `schema` is a [`crate::SchemaKey`], so an entry of a nested schema keeps
+//! its whole schema path there.
 
-use crate::schema_key::{is_nested_schema_key, schema_key_name};
-use crate::{CreateInfo, CreateInfoKind, QualifiedName};
+use crate::{CreateInfo, CreateInfoKind, QualifiedName, SchemaKey};
 use roastedduck_common::ByteString;
 
 impl CreateInfo {
@@ -40,25 +39,29 @@ impl CreateInfo {
     /// Whether the entry's `qualified_name` is longer than `catalog.schema.name`, which
     /// is written at every storage version (the serialize condition of `qualified_name`).
     pub(crate) fn has_nested_name(&self) -> bool {
-        is_nested_schema_key(&self.schema)
+        self.schema.is_nested()
     }
 
     /// `qualified_name.Schema()`: the innermost schema, the one `schema` property written
     /// before v2.0.0.
     pub(crate) fn legacy_schema(&self) -> ByteString {
-        ByteString::from(schema_key_name(&self.schema))
+        self.schema.leaf()
     }
 }
 
 /// The path of the C++ `QualifiedName(catalog, schema, name)`: the non-empty prefix of
 /// `catalog.schema` followed by the name, with a schema key expanded into its path.
-pub(crate) fn qualified_path(catalog: &ByteString, schema: &ByteString, name: &[u8]) -> Vec<ByteString> {
-    QualifiedName::from_parts(catalog.clone(), schema.clone(), ByteString::from(name)).path
+pub(crate) fn qualified_path(catalog: &ByteString, schema: &SchemaKey, name: &[u8]) -> Vec<ByteString> {
+    QualifiedName::from_parts(catalog.clone(), schema, ByteString::from(name)).path
 }
 
 /// `QualifiedName::Catalog()`, the schema key and `Name()` of a non-empty path.
-pub(crate) fn split_qualified_path(path: &[ByteString]) -> (ByteString, ByteString, ByteString) {
-    QualifiedName::from_path(path.to_vec()).into_parts_or(ByteString::new(), ByteString::new(), ByteString::new())
+pub(crate) fn split_qualified_path(path: &[ByteString]) -> (ByteString, SchemaKey, ByteString) {
+    QualifiedName::from_path(path.to_vec()).into_parts_or(
+        ByteString::new(),
+        SchemaKey::default(),
+        ByteString::new(),
+    )
 }
 
 /// `SetQualification(catalog, schema)` and the `finalize_deserialization` of
@@ -67,9 +70,9 @@ pub(crate) fn split_qualified_path(path: &[ByteString]) -> (ByteString, ByteStri
 #[allow(clippy::needless_pass_by_value, reason = "the generated finalize_deserialization passes the read values")]
 pub(crate) fn qualification(
     catalog: ByteString,
-    schema: ByteString,
+    schema: SchemaKey,
     qualified_name: QualifiedName,
-) -> (ByteString, ByteString) {
+) -> (ByteString, SchemaKey) {
     if qualified_name.path.is_empty() {
         return (catalog, schema);
     }

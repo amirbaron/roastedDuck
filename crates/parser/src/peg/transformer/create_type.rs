@@ -17,7 +17,10 @@ impl PegTransformer {
         let qualified_name: QualifiedName = self.transform_child(list, 2)?;
         let mut create_type_info: CreateTypeInfo = self.transform_child(list, 4)?;
         create_type_info.name = qualified_name.name;
-        let mut info = create_info(DEFAULT_SCHEMA, CreateInfoKind::Type(create_type_info));
+        let mut info = create_info(
+            SchemaKey::new(DEFAULT_SCHEMA),
+            CreateInfoKind::Type(create_type_info),
+        );
         info.catalog = qualified_name.catalog;
         info.schema = qualified_name.schema;
         info.on_conflict = on_create_conflict(if_not_exists);

@@ -136,7 +136,7 @@ pub(super) fn try_expand_triggers(
     scope: &mut BindScope<'_>,
     statement: &mut TriggeredStatement,
     table: &Arc<CatalogEntry>,
-    (catalog, schema): (&[u8], &[u8]),
+    (catalog, schema): (&[u8], &roastedduck_ast::SchemaKey),
     event: TriggerEventType,
 ) -> Result<Option<BoundStatement>> {
     let (expanded, creation) = scope.binder.with_triggers(|state| {
@@ -397,7 +397,7 @@ fn expand_triggers(
     scope: &mut BindScope<'_>,
     statement: &mut TriggeredStatement,
     table: &Arc<CatalogEntry>,
-    (catalog, schema): (&[u8], &[u8]),
+    (catalog, schema): (&[u8], &roastedduck_ast::SchemaKey),
     before: &[Arc<CatalogEntry>],
     after: &[Arc<CatalogEntry>],
 ) -> Result<BoundStatement> {
@@ -458,7 +458,7 @@ fn bind_chain_returning(
     statement: &TriggeredStatement,
     table: &Arc<CatalogEntry>,
     definition: &TableEntry,
-    (catalog, schema): (&[u8], &[u8]),
+    (catalog, schema): (&[u8], &roastedduck_ast::SchemaKey),
     returning: Vec<ParsedExpression>,
     chain: BoundStatement,
 ) -> Result<BoundStatement> {
@@ -482,7 +482,11 @@ fn bind_chain_returning(
         .map(|column| column.logical_type.clone())
         .collect();
     let alias = if statement.alias.is_empty() {
-        BindingAlias::qualified(catalog, roastedduck_ast::schema_key::schema_key_name(schema), table.name())
+        BindingAlias::qualified(
+            catalog,
+            roastedduck_ast::SchemaKey::new(schema.leaf()),
+            table.name(),
+        )
     } else {
         BindingAlias::new(&statement.alias)
     };
@@ -538,7 +542,7 @@ pub(super) fn check_row_triggers(
     scope: &mut BindScope<'_>,
     statement: &TriggeredStatement,
     table: &Arc<CatalogEntry>,
-    (catalog, schema): (&[u8], &[u8]),
+    (catalog, schema): (&[u8], &roastedduck_ast::SchemaKey),
     event: TriggerEventType,
 ) -> Result<()> {
     if scope

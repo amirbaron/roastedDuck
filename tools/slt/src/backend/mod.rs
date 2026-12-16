@@ -150,6 +150,13 @@ pub trait Engine: Sync {
         timeout_seconds: f64,
     ) -> (Self::Result, bool);
 
+    /// roastedDuck's `stream` record: prepares `sql` and runs it as the C API's streaming
+    /// pending results do (`duckdb_pending_prepared_streaming`, `duckdb_execute_pending`): a query
+    /// that streams by default (`StreamsByDefault`) streams, any other statement runs to
+    /// completion. Fetches up to `chunks` chunks and closes the result before its end, as
+    /// `duckdb_destroy_result` does. The result carries the error, if any, and no rows.
+    fn query_closing_early(&self, connection: &mut Self::Connection, sql: &str, chunks: u64) -> Self::Result;
+
     /// Converts every value of `result` to its sqllogictest string form
     /// (`TestResultHelper::DuckDBConvertResult`), row-major, casting with `context`.
     fn render(

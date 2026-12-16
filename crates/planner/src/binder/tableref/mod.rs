@@ -365,12 +365,12 @@ fn extract_base_name(path: &[u8]) -> ByteString {
 
 /// `ReplacementScan::GetFullPath`: the catalog, schema and table names joined by dots.
 fn replacement_full_path(base: &BaseTableRef) -> ByteString {
-    let mut full_path = base.catalog_name().clone().clone();
-    if !base.schema_name().clone().is_empty() {
+    let mut full_path = base.catalog_name().clone();
+    for schema in base.schema_name().path() {
         if !full_path.is_empty() {
             full_path.push(b'.');
         }
-        full_path.push_bytes(base.schema_name().clone());
+        full_path.push_bytes(schema);
     }
     if !full_path.is_empty() {
         full_path.push(b'.');
@@ -469,7 +469,8 @@ fn client_replacement_scan(
     let input = crate::context::ReplacementScanInput {
         context,
         catalog_name: &base.catalog_name().clone(),
-        schema_name: &base.schema_name().clone(),
+        // `QualifiedName::Schema()`: the innermost schema.
+        schema_name: &base.schema_name().leaf(),
         table_name: &base.table_name().clone(),
     };
     for scan in &context.replacement_scans {
@@ -540,7 +541,7 @@ fn bind_base_table(
     location: Option<u64>,
     external_replacement: &mut Option<TableRef>,
 ) -> Result<BoundStatement> {
-    let cte_alias = BindingAlias::qualified("", base.schema_name().clone(), base.table_name().clone());
+    let cte_alias = BindingAlias::qualified("", base.schema_name(), base.table_name().clone());
     let lookup = {
         let (holder, defining) = scope.split();
         reference_cte(holder, defining, &cte_alias)?
@@ -562,7 +563,7 @@ fn bind_base_table(
             chunk_types: types.clone(),
             bound_columns: names.clone(),
             correlated_columns: 0,
-            is_recurring: base.schema_name().clone() == "recurring",
+            is_recurring: base.schema_name().clone() == roastedduck_ast::SchemaKey::new("recurring"),
         });
         return Ok(BoundStatement::new(plan, names, types));
     }
@@ -577,17 +578,23 @@ fn bind_base_table(
         scope.context.evaluator.evaluate_scalar(&bound)?;
         return Err(Error::binder("Catalog type does not support time travel"));
     }
-    if !base.schema_name().clone().is_empty()
-        && base.catalog_name().clone().is_empty()
-        && scope.context.catalog(base.schema_name().clone()).is_some()
+    let schema = base.schema_name();
+    if !schema.is_empty()
+        && !schema.is_nested()
+        && base.catalog_name().is_empty()
+        && scope.context.catalog(schema.leaf()).is_some()
     {
-        let (schema, table) = (base.schema_name().clone(), base.table_name().clone());
-        base.qualified_name = roastedduck_ast::QualifiedName::from_parts(schema, "", table);
+        let table = base.table_name().clone();
+        base.qualified_name = roastedduck_ast::QualifiedName::from_parts(
+            schema.leaf(),
+            &roastedduck_ast::SchemaKey::default(),
+            table,
+        );
     }
     let context = scope.context.clone();
     let found = context.get_entry(
         base.catalog_name().clone(),
-        base.schema_name().clone(),
+        &base.schema_name(),
         CatalogType::Table,
         base.table_name().clone(),
         true,
@@ -631,7 +638,7 @@ fn bind_base_table(
         let error = context
             .get_entry(
                 base.catalog_name().clone(),
-                base.schema_name().clone(),
+                &base.schema_name(),
                 CatalogType::Table,
                 base.table_name().clone(),
                 false,
@@ -658,7 +665,7 @@ fn bind_base_table(
             let names =
                 alias_column_names(base.table_name().clone(), &column_names, &base.column_name_alias)?;
             let binding_alias = if alias.is_empty() {
-                BindingAlias::qualified(&found.catalog, &found.schema, found.entry.name())
+                BindingAlias::qualified(&found.catalog, found.schema.clone(), found.entry.name())
             } else {
                 BindingAlias::new(alias)
             };
@@ -672,29 +679,26 @@ fn bind_base_table(
                 scan.function.get_virtual_columns = Some(Arc::new(move |_| virtual_columns.clone()));
             }
             let shared_column_ids = crate::operator::SharedColumnIds::default();
-            scope.bind_context.add_binding(
-                Binding::new(
-                    BindingKind::Table {
-                        bound_column_ids: Arc::clone(&shared_column_ids),
-                        entry: Some(Arc::clone(&found.entry)),
-                        virtual_columns: backend_scan.as_ref().map_or_else(
-                            || {
-                                vec![(
-                                    crate::operator::COLUMN_IDENTIFIER_ROW_ID,
-                                    "rowid".into(),
-                                    LogicalType::BIGINT,
-                                )]
-                            },
-                            |scan| scan.virtual_columns.clone(),
-                        ),
-                    },
-                    binding_alias,
-                    types.clone(),
-                    names.clone(),
-                    table_index,
-                )?
-                .with_entry_parent(&found.catalog, &found.schema),
-            );
+            scope.bind_context.add_binding(Binding::new(
+                BindingKind::Table {
+                    bound_column_ids: Arc::clone(&shared_column_ids),
+                    entry: Some(Arc::clone(&found.entry)),
+                    virtual_columns: backend_scan.as_ref().map_or_else(
+                        || {
+                            vec![(
+                                crate::operator::COLUMN_IDENTIFIER_ROW_ID,
+                                "rowid".into(),
+                                LogicalType::BIGINT,
+                            )]
+                        },
+                        |scan| scan.virtual_columns.clone(),
+                    ),
+                },
+                binding_alias,
+                types.clone(),
+                names.clone(),
+                table_index,
+            )?);
             let get = LogicalGet {
                 table_index,
                 function: backend_scan.as_ref().map_or_else(
@@ -768,22 +772,19 @@ fn bind_base_table(
             let index = bound.plan.root_index()?;
             let names = alias_column_names(alias, &bound.names, &subquery.column_name_alias)?;
             let view_alias = if alias.is_empty() {
-                BindingAlias::qualified(&found.catalog, &found.schema, found.entry.name())
+                BindingAlias::qualified(&found.catalog, found.schema.clone(), found.entry.name())
             } else {
                 BindingAlias::new(alias)
             };
-            scope.bind_context.add_binding(
-                Binding::new(
-                    BindingKind::Entry {
-                        entry: Arc::clone(&found.entry),
-                    },
-                    view_alias,
-                    bound.types.clone(),
-                    names,
-                    index,
-                )?
-                .with_entry_parent(&found.catalog, &found.schema),
-            );
+            scope.bind_context.add_binding(Binding::new(
+                BindingKind::Entry {
+                    entry: Arc::clone(&found.entry),
+                },
+                view_alias,
+                bound.types.clone(),
+                names,
+                index,
+            )?);
             Ok(bound)
         }),
         _ => Err(Error::internal("Catalog entry type")),

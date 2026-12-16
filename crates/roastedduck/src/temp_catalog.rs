@@ -8,7 +8,7 @@ use roastedduck_ast::{
     ColumnDefinition, ColumnList, CompressionType, CreateInfo, CreateInfoKind, CreateTableInfo,
     LogicalDependencyList, OnCreateConflict, TableColumnType,
 };
-use roastedduck_catalog::{Catalog, CatalogType, DEFAULT_SCHEMA, EntryKind, Transaction, TypeEntry};
+use roastedduck_catalog::{Catalog, CatalogType, EntryKind, Transaction, TypeEntry};
 use roastedduck_common::{CaseInsensitiveMap, Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_execution::operators::{CatalogTableCreator, TableCreator};
 use roastedduck_function::cast::ValueCast;
@@ -25,7 +25,12 @@ impl roastedduck_function::TempCatalog for StatementTempCatalog {
     fn table_exists(&self, name: &str) -> Result<bool> {
         Ok(self
             .catalog
-            .get_entry(&self.transaction, CatalogType::Table, DEFAULT_SCHEMA, name)
+            .get_entry(
+                &self.transaction,
+                CatalogType::Table,
+                &roastedduck_ast::SchemaKey::main(),
+                name,
+            )
             .is_some_and(|entry| matches!(entry.kind, EntryKind::Table(_))))
     }
 
@@ -36,7 +41,7 @@ impl roastedduck_function::TempCatalog for StatementTempCatalog {
         entry.temporary = true;
         self.catalog.create_entry(
             &self.transaction,
-            DEFAULT_SCHEMA,
+            &roastedduck_ast::SchemaKey::main(),
             entry,
             OnCreateConflict::IgnoreOnConflict,
         )?;
@@ -58,7 +63,7 @@ impl roastedduck_function::TempCatalog for StatementTempCatalog {
             .collect();
         let info = CreateInfo {
             catalog: (&*self.catalog.name()).into(),
-            schema: DEFAULT_SCHEMA.to_owned().into(),
+            schema: roastedduck_ast::SchemaKey::main(),
             temporary: true,
             internal: false,
             on_conflict: OnCreateConflict::IgnoreOnConflict,
@@ -79,7 +84,7 @@ impl roastedduck_function::TempCatalog for StatementTempCatalog {
         };
         let creator = CatalogTableCreator {
             catalog: Arc::clone(&self.catalog),
-            schema: DEFAULT_SCHEMA.to_owned().into(),
+            schema: roastedduck_ast::SchemaKey::main(),
             info,
             io: Arc::clone(self.catalog.io()?),
             replaced: Vec::new(),
@@ -91,7 +96,12 @@ impl roastedduck_function::TempCatalog for StatementTempCatalog {
     fn append(&self, name: &str, rows: &[Vec<Value>]) -> Result<()> {
         let entry = self
             .catalog
-            .get_entry(&self.transaction, CatalogType::Table, DEFAULT_SCHEMA, name)
+            .get_entry(
+                &self.transaction,
+                CatalogType::Table,
+                &roastedduck_ast::SchemaKey::main(),
+                name,
+            )
             .ok_or_else(|| Error::catalog(format!("Table with name {name} does not exist!")))?;
         let EntryKind::Table(table) = &entry.kind else {
             return Err(Error::internal(format!("{name} is not a table")));

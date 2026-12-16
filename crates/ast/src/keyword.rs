@@ -20,7 +20,7 @@ pub enum KeywordCategory {
 /// Every keyword of the grammar with its category, sorted by name. Generated (see the
 /// module documentation).
 #[rustfmt::skip]
-const KEYWORDS: &[(&str, KeywordCategory)] = &[
+pub(crate) const KEYWORDS: &[(&str, KeywordCategory)] = &[
     ("abort", KeywordCategory::Unreserved),
     ("absolute", KeywordCategory::Unreserved),
     ("access", KeywordCategory::Unreserved),

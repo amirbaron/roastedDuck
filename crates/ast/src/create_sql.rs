@@ -23,14 +23,14 @@ const DEFAULT_SCHEMA: &str = "main";
 /// `ParseInfo::QualifierToString`.
 pub fn qualifier_to_string(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &crate::SchemaKey,
     name: impl AsRef<[u8]>,
 ) -> ByteString {
-    let (catalog, schema, name) = (catalog.as_ref(), schema.as_ref(), name.as_ref());
+    let (catalog, name) = (catalog.as_ref(), name.as_ref());
     let mut result = ByteString::new();
-    // `schema` is a schema key: a nested schema is written as its path.
+    // A nested schema is written as its path.
     let push_schema = |result: &mut ByteString| {
-        for component in crate::schema_key::schema_key_path(schema) {
+        for component in schema.path() {
             result.push_bytes(write_optionally_quoted(&component));
             result.push(b'.');
         }
@@ -39,7 +39,7 @@ pub fn qualifier_to_string(
         result.push_bytes(write_optionally_quoted(catalog));
         result.push(b'.');
         push_schema(&mut result);
-    } else if !schema.is_empty() && schema != DEFAULT_SCHEMA.as_bytes() {
+    } else if !schema.is_empty() && *schema != crate::SchemaKey::new(DEFAULT_SCHEMA) {
         push_schema(&mut result);
     }
     result.push_bytes(write_optionally_quoted(name));
@@ -73,7 +73,11 @@ impl Constraint {
                 let columns: Vec<ByteString> = fk.fk_columns.iter().map(write_optionally_quoted).collect();
                 let mut base = format!("FOREIGN KEY ({}) REFERENCES ", ByteString::join(&columns, ", "));
                 let table_name = if fk.referenced_table.path.is_empty() {
-                    crate::QualifiedName::from_parts(ByteString::new(), fk.schema.clone(), fk.table.clone())
+                    crate::QualifiedName::from_parts(
+                        ByteString::new(),
+                        &crate::SchemaKey::new(&fk.schema),
+                        fk.table.clone(),
+                    )
                 } else {
                     fk.referenced_table.clone()
                 };
@@ -250,10 +254,7 @@ impl CreateInfo {
             CreateInfoKind::Sequence(sequence) => Some(self.sequence_info_to_sql(sequence)),
             CreateInfoKind::Schema(_) => {
                 // A nested schema by its path (`GetQualifiedName().Parent()`).
-                let path: Vec<ByteString> = crate::schema_key::schema_key_path(&self.schema)
-                    .iter()
-                    .map(write_optionally_quoted)
-                    .collect();
+                let path: Vec<ByteString> = self.schema.path().iter().map(write_optionally_quoted).collect();
                 Some(format!(
                     "{}{};",
                     self.create_prefix("SCHEMA"),

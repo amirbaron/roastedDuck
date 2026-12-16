@@ -6,8 +6,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use roastedduck_ast::schema_key::{child_schema_key, is_nested_schema_key, schema_key_dotted, schema_key_root};
-use roastedduck_ast::{OrderByNullType, OrderType};
+use roastedduck_ast::{OrderByNullType, OrderType, SchemaKey};
 use roastedduck_catalog::{Catalog, CatalogEntry, CatalogType, DEFAULT_SCHEMA, TEMP_CATALOG, Transaction};
 use roastedduck_common::string_util::similarity_rating;
 use roastedduck_common::{ByteString, Error, Result};
@@ -18,7 +17,7 @@ use roastedduck_types::{LogicalType, Value};
 use crate::expression::Expression;
 use crate::prepared::PreparedStatementData;
 
-type QualifiedEntryName = (ByteString, ByteString, ByteString);
+type QualifiedEntryName = (ByteString, SchemaKey, ByteString);
 
 /// Evaluates foldable expressions at bind time (DuckDB's `ExpressionExecutor::EvaluateScalar`,
 /// which lives in the execution layer above the planner).
@@ -175,17 +174,17 @@ pub struct ClientContext {
     /// The attached catalogs, the default one first; the `system` catalog holds built-ins.
     pub catalogs: Vec<Arc<Catalog>>,
     /// Resolved `(catalog, schema)` entries of `search_path` / `USE`.
-    pub search_path: Vec<(ByteString, ByteString)>,
+    pub search_path: Vec<(ByteString, SchemaKey)>,
     /// The set paths before resolving an implicit catalog. Qualification compares
     /// these raw names, including the empty catalog of the default database.
-    pub raw_search_path: Vec<(ByteString, ByteString)>,
+    pub raw_search_path: Vec<(ByteString, SchemaKey)>,
     /// `DatabaseManager::HasDefaultDatabase`; bootstrap type binding uses `system`.
     pub has_default_database: bool,
     /// The entries searched before `search_path` while a view is bound (DuckDB's
     /// `CatalogEntryRetriever::SetSearchPath` with `Binder::GetSearchPath`): the view's
     /// schema, then its catalog with an empty schema, which non-table lookups resolve to
     /// the catalog's default schema in place (`default_schema_precedence`).
-    pub view_search_path: Vec<(ByteString, ByteString)>,
+    pub view_search_path: Vec<(ByteString, SchemaKey)>,
     /// Views give their catalog's default schema precedence; `SetSearchPath` for
     /// binding declared types does not (`CatalogSearchEntry::default_schema_precedence`).
     pub view_default_schema_precedence: bool,
@@ -212,7 +211,8 @@ pub struct ClientContext {
 #[derive(Clone, Debug)]
 pub struct EntryLookup {
     pub catalog: ByteString,
-    pub schema: ByteString,
+    /// The key of the schema the entry was found in.
+    pub schema: SchemaKey,
     pub entry: Arc<CatalogEntry>,
 }
 
@@ -257,10 +257,10 @@ impl ClientContext {
             .find(|catalog| catalog.name().eq_ignore_ascii_case(name))
     }
 
-    /// Whether catalog `catalog` has a schema called `schema`.
-    pub fn has_schema(&self, catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>) -> bool {
+    /// Whether catalog `catalog` has the schema `schema`.
+    pub fn has_schema(&self, catalog: impl AsRef<[u8]>, schema: &SchemaKey) -> bool {
         self.catalog(catalog)
-            .is_some_and(|found| found.schema(&self.transaction, schema.as_ref()).is_some())
+            .is_some_and(|found| found.schema(&self.transaction, schema).is_some())
     }
 
     /// The name of the default catalog (`DatabaseManager::GetDefaultDatabase`): the
@@ -280,12 +280,12 @@ impl ClientContext {
     pub fn bind_schema_or_catalog(
         &self,
         catalog: impl AsRef<[u8]>,
-        schema: impl AsRef<[u8]>,
-    ) -> Result<(ByteString, ByteString)> {
+        schema: &SchemaKey,
+    ) -> Result<(ByteString, SchemaKey)> {
         let catalog = catalog.as_ref();
-        let schema = schema.as_ref();
-        if !catalog.is_empty() || schema.is_empty() || self.catalog(schema).is_none() {
-            return Ok((ByteString::from(catalog), ByteString::from(schema)));
+        let name = schema.leaf();
+        if !catalog.is_empty() || schema.is_empty() || schema.is_nested() || self.catalog(&name).is_none() {
+            return Ok((ByteString::from(catalog), schema.clone()));
         }
         let mut catalog_names: Vec<ByteString> = self
             .search_path
@@ -302,13 +302,13 @@ impl ClientContext {
                 .is_some_and(|found| found.schema(&self.transaction, schema).is_some())
             {
                 return Err(Error::binder(roastedduck_common::byte_format!(
-                    "Ambiguous reference to catalog or schema \"{schema}\" - use a fully qualified path like '{}.{}'",
+                    "Ambiguous reference to catalog or schema \"{name}\" - use a fully qualified path like '{}.{}'",
                     roastedduck_types::identifier::sql_identifier_bytes(&catalog_name),
-                    roastedduck_types::identifier::sql_identifier_bytes(schema)
+                    roastedduck_types::identifier::sql_identifier_bytes(&name)
                 )));
             }
         }
-        Ok((ByteString::from(schema), ByteString::new()))
+        Ok((name, SchemaKey::default()))
     }
 
     /// Whether `name` names a database in `Binder::ResolveCatalog`'s sense: an attached one,
@@ -327,14 +327,16 @@ impl ClientContext {
     /// schema path, and a nested path without a catalog resolves to the catalog holding its
     /// outermost schema (the search path's, else the default database). Other names are
     /// returned as they are, for the search path to resolve.
-    pub fn resolve_qualification(&self, catalog: &[u8], schema: &[u8]) -> (ByteString, ByteString) {
+    pub fn resolve_qualification(&self, catalog: &[u8], schema: &SchemaKey) -> (ByteString, SchemaKey) {
         let (catalog, schema) = if !catalog.is_empty() && !self.is_database(catalog) {
-            (ByteString::new(), child_schema_key(catalog, schema))
+            let mut path = vec![ByteString::from(catalog)];
+            path.extend(schema.path());
+            (ByteString::new(), SchemaKey::from_path(&path))
         } else {
-            (ByteString::from(catalog), ByteString::from(schema))
+            (ByteString::from(catalog), schema.clone())
         };
-        if catalog.is_empty() && is_nested_schema_key(&schema) {
-            return (self.catalog_of_schema(schema_key_root(&schema)), schema);
+        if catalog.is_empty() && schema.is_nested() {
+            return (self.catalog_of_schema(&schema.root()), schema);
         }
         (catalog, schema)
     }
@@ -347,7 +349,7 @@ impl ClientContext {
             if catalog.eq_ignore_ascii_case(TEMP_CATALOG.as_bytes()) {
                 continue;
             }
-            if self.has_schema(&catalog, schema) {
+            if self.has_schema(&catalog, &SchemaKey::new(schema)) {
                 return catalog;
             }
         }
@@ -355,25 +357,23 @@ impl ClientContext {
     }
 
     /// The default schema (`CatalogSearchPath::GetDefault`).
-    pub fn default_schema(&self) -> &[u8] {
+    pub fn default_schema(&self) -> SchemaKey {
         self.search_path
             .first()
-            .map_or(DEFAULT_SCHEMA.as_bytes(), |(_, schema)| schema.as_bytes())
+            .map_or_else(SchemaKey::main, |(_, schema)| schema.clone())
     }
 
     /// The default schema of `catalog` (`CatalogSearchPath::GetDefaultSchema`): that of
     /// the first search path entry in it, else `main`.
-    pub fn default_schema_for(&self, catalog: impl AsRef<[u8]>) -> ByteString {
+    pub fn default_schema_for(&self, catalog: impl AsRef<[u8]>) -> SchemaKey {
         let catalog = catalog.as_ref();
         self.search_path
             .iter()
             .find(|(path_catalog, _)| path_catalog.eq_ignore_ascii_case(catalog))
             .map_or_else(
                 || {
-                    self.catalog(catalog).map_or_else(
-                        || ByteString::from(DEFAULT_SCHEMA),
-                        |c| ByteString::from(c.default_schema()),
-                    )
+                    self.catalog(catalog)
+                        .map_or_else(SchemaKey::main, |c| SchemaKey::new(c.default_schema()))
                 },
                 |(_, schema)| schema.clone(),
             )
@@ -381,8 +381,7 @@ impl ClientContext {
 
     /// The catalog an entry of `schema` goes to by default
     /// (`CatalogSearchPath::GetDefaultCatalog`).
-    pub fn default_catalog_for(&self, schema: impl AsRef<[u8]>) -> ByteString {
-        let schema = schema.as_ref();
+    pub fn default_catalog_for(&self, schema: &SchemaKey) -> ByteString {
         if is_default_schema(schema) {
             return ByteString::from("system");
         }
@@ -395,17 +394,17 @@ impl ClientContext {
     /// Every `(catalog, schema)` searched for unqualified names, in order
     /// (`CatalogSearchPath::Get`): the set entries, the default database's `main`, then
     /// `system.main`.
-    pub fn full_search_path(&self) -> Vec<(ByteString, ByteString)> {
+    pub fn full_search_path(&self) -> Vec<(ByteString, SchemaKey)> {
         // `CatalogSearchPath::SetPaths`: `temp.main` comes first.
         let mut paths = Vec::with_capacity(self.search_path.len() + 4);
         if self.catalog(TEMP_CATALOG).is_some() {
-            paths.push((ByteString::from(TEMP_CATALOG), ByteString::from(DEFAULT_SCHEMA)));
+            paths.push((ByteString::from(TEMP_CATALOG), SchemaKey::main()));
         }
         paths.extend(self.search_path.iter().cloned());
-        paths.push((self.default_catalog(), ByteString::from(DEFAULT_SCHEMA)));
-        paths.push((ByteString::from("system"), ByteString::from(DEFAULT_SCHEMA)));
-        paths.push((ByteString::from("system"), ByteString::from("pg_catalog")));
-        let mut unique: Vec<(ByteString, ByteString)> = Vec::with_capacity(paths.len());
+        paths.push((self.default_catalog(), SchemaKey::main()));
+        paths.push((ByteString::from("system"), SchemaKey::main()));
+        paths.push((ByteString::from("system"), SchemaKey::new("pg_catalog")));
+        let mut unique: Vec<(ByteString, SchemaKey)> = Vec::with_capacity(paths.len());
         for path in paths {
             if !unique
                 .iter()
@@ -421,9 +420,8 @@ impl ClientContext {
     /// first (`Binder::GetSearchPath(catalog, schema, true)` set on the view binder's
     /// entry retriever). The system and temporary catalogs keep the client's path.
     #[must_use]
-    pub fn with_view_search_path(&self, catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>) -> Self {
+    pub fn with_view_search_path(&self, catalog: impl AsRef<[u8]>, schema: &SchemaKey) -> Self {
         let catalog = catalog.as_ref();
-        let schema = schema.as_ref();
         let mut context = self.clone();
         if catalog.is_empty()
             || catalog.eq_ignore_ascii_case(b"system")
@@ -432,13 +430,13 @@ impl ClientContext {
             return context;
         }
         let schema = if schema.is_empty() {
-            DEFAULT_SCHEMA.as_bytes()
+            SchemaKey::main()
         } else {
-            schema
+            schema.clone()
         };
         context.view_search_path = vec![
-            (ByteString::from(catalog), ByteString::from(schema)),
-            (ByteString::from(catalog), ByteString::new()),
+            (ByteString::from(catalog), schema),
+            (ByteString::from(catalog), SchemaKey::default()),
         ];
         context.view_default_schema_precedence = true;
         context
@@ -447,9 +445,8 @@ impl ClientContext {
     /// `Binder::SetSearchPath` for a table's declared types: its schema is searched
     /// first, but its catalog-only entry does not precede the client's set paths.
     #[must_use]
-    pub fn with_type_search_path(&self, catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>) -> Self {
+    pub fn with_type_search_path(&self, catalog: impl AsRef<[u8]>, schema: &SchemaKey) -> Self {
         let catalog = catalog.as_ref();
-        let schema = schema.as_ref();
         if catalog.is_empty()
             || catalog.eq_ignore_ascii_case(b"system")
             || catalog.eq_ignore_ascii_case(TEMP_CATALOG.as_bytes())
@@ -464,20 +461,20 @@ impl ClientContext {
     /// The entries of the lookup search path (`CatalogSearchPath::paths`): `temp.main`,
     /// the view's entries, the set entries, the default database's `main`, `system.main`
     /// and `system.pg_catalog`. Entries with an empty schema name a catalog only.
-    fn lookup_paths(&self) -> Vec<(ByteString, ByteString)> {
+    fn lookup_paths(&self) -> Vec<(ByteString, SchemaKey)> {
         if self.view_search_path.is_empty() {
             return self.full_search_path();
         }
         let mut paths = Vec::with_capacity(self.view_search_path.len() + self.search_path.len() + 4);
         if self.catalog(TEMP_CATALOG).is_some() {
-            paths.push((ByteString::from(TEMP_CATALOG), ByteString::from(DEFAULT_SCHEMA)));
+            paths.push((ByteString::from(TEMP_CATALOG), SchemaKey::main()));
         }
         paths.extend(self.view_search_path.iter().cloned());
         paths.extend(self.search_path.iter().cloned());
-        paths.push((self.default_catalog(), ByteString::from(DEFAULT_SCHEMA)));
-        paths.push((ByteString::from("system"), ByteString::from(DEFAULT_SCHEMA)));
-        paths.push((ByteString::from("system"), ByteString::from("pg_catalog")));
-        let mut unique: Vec<(ByteString, ByteString)> = Vec::with_capacity(paths.len());
+        paths.push((self.default_catalog(), SchemaKey::main()));
+        paths.push((ByteString::from("system"), SchemaKey::main()));
+        paths.push((ByteString::from("system"), SchemaKey::new("pg_catalog")));
+        let mut unique: Vec<(ByteString, SchemaKey)> = Vec::with_capacity(paths.len());
         for path in paths {
             if !unique
                 .iter()
@@ -494,14 +491,13 @@ impl ClientContext {
     fn search_path(
         &self,
         catalog: impl AsRef<[u8]>,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         ty: CatalogType,
-    ) -> Vec<(ByteString, ByteString)> {
+    ) -> Vec<(ByteString, SchemaKey)> {
         let catalog = catalog.as_ref();
-        let schema = schema.as_ref();
         let paths = self.lookup_paths();
-        let unique = |entries: Vec<(ByteString, ByteString)>| {
-            let mut result: Vec<(ByteString, ByteString)> = Vec::with_capacity(entries.len());
+        let unique = |entries: Vec<(ByteString, SchemaKey)>| {
+            let mut result: Vec<(ByteString, SchemaKey)> = Vec::with_capacity(entries.len());
             for entry in entries {
                 if !result
                     .iter()
@@ -524,30 +520,29 @@ impl ClientContext {
                         } else if ty == CatalogType::Table || !self.view_default_schema_precedence {
                             None
                         } else {
-                            Some((path_catalog, ByteString::from(DEFAULT_SCHEMA)))
+                            Some((path_catalog, SchemaKey::main()))
                         }
                     })
                     .collect(),
             ),
-            (true, false) if is_default_schema(schema) => vec![(
-                ByteString::from("system"),
-                ByteString::from(schema).to_ascii_lowercase(),
-            )],
+            (true, false) if is_default_schema(schema) => {
+                vec![(ByteString::from("system"), schema.to_ascii_lowercase())]
+            }
             (true, false) => {
                 // `GetCatalogsForSchema`: catalog-only entries match every schema.
-                let mut entries: Vec<(ByteString, ByteString)> = paths
+                let mut entries: Vec<(ByteString, SchemaKey)> = paths
                     .into_iter()
                     .filter(|(_, path_schema)| {
                         path_schema.is_empty() || path_schema.eq_ignore_ascii_case(schema)
                     })
-                    .map(|(path_catalog, _)| (path_catalog, ByteString::from(schema)))
+                    .map(|(path_catalog, _)| (path_catalog, schema.clone()))
                     .collect();
                 if entries.is_empty() {
                     let default = self
                         .view_search_path
                         .first()
                         .map_or_else(|| self.default_catalog(), |(c, _)| c.clone());
-                    entries.push((default, ByteString::from(schema)));
+                    entries.push((default, schema.clone()));
                 }
                 unique(entries)
             }
@@ -556,7 +551,7 @@ impl ClientContext {
             }
             (false, true) => {
                 // `GetSchemasForCatalog`, else the catalog's default schema.
-                let mut entries: Vec<(ByteString, ByteString)> = paths
+                let mut entries: Vec<(ByteString, SchemaKey)> = paths
                     .into_iter()
                     .filter(|(path_catalog, path_schema)| {
                         !path_schema.is_empty() && path_catalog.eq_ignore_ascii_case(catalog)
@@ -568,7 +563,7 @@ impl ClientContext {
                 }
                 unique(entries)
             }
-            (false, false) => vec![(ByteString::from(catalog), ByteString::from(schema))],
+            (false, false) => vec![(ByteString::from(catalog), schema.clone())],
         }
     }
 
@@ -615,12 +610,11 @@ impl ClientContext {
     fn lookup_in(
         &self,
         catalog: impl AsRef<[u8]>,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         ty: CatalogType,
         name: impl AsRef<[u8]>,
     ) -> Result<Option<Arc<CatalogEntry>>> {
         let catalog = catalog.as_ref();
-        let schema = schema.as_ref();
         let name = name.as_ref();
         let Some(catalog) = self.catalog(catalog) else {
             return Ok(None);
@@ -629,25 +623,38 @@ impl ClientContext {
     }
 
     /// Looks up an entry like DuckDB's `CatalogEntryRetriever::GetEntry`: through the search
-    /// path for unqualified names. `Ok(None)` if not found and `if_exists`; otherwise a
+    /// path for unqualified names. The name is one the parser split
+    /// ([`Self::resolve_qualification`]). `Ok(None)` if not found and `if_exists`; otherwise a
     /// missing entry is a Catalog Error with "Did you mean" suggestions.
     pub fn get_entry(
         &self,
         catalog: impl AsRef<[u8]>,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
+        ty: CatalogType,
+        name: impl AsRef<[u8]>,
+        if_exists: bool,
+    ) -> Result<Option<EntryLookup>> {
+        let (catalog, schema) = self.resolve_qualification(catalog.as_ref(), schema);
+        self.get_named_entry(&catalog, &schema, ty, name, if_exists)
+    }
+
+    /// [`Self::get_entry`] of a catalog, schema and name given as such (`Catalog::GetEntry`
+    /// of a client API): a catalog that names no database is not read as a schema.
+    pub fn get_named_entry(
+        &self,
+        catalog: &[u8],
+        schema: &SchemaKey,
         ty: CatalogType,
         name: impl AsRef<[u8]>,
         if_exists: bool,
     ) -> Result<Option<EntryLookup>> {
         let name = name.as_ref();
-        let (catalog, schema) = self.resolve_qualification(catalog.as_ref(), schema.as_ref());
-        let (catalog, schema) = (catalog.as_bytes(), schema.as_bytes());
         let mut path = self.search_path(catalog, schema, ty);
         // A schema without a parent is a top-level schema of each catalog of the search path
         // (the search path's schemas are not its parents).
         if ty == CatalogType::Schema && schema.is_empty() {
             for (_, schema_name) in &mut path {
-                schema_name.clear();
+                *schema_name = SchemaKey::default();
             }
             path.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
         }
@@ -708,7 +715,7 @@ impl ClientContext {
         // Metadata providers may need I/O to distinguish a missing schema from
         // a missing table. Preserve errors from that lookup as well. A nested schema path is
         // unambiguous, so it is reported for every entry type.
-        if (ty == CatalogType::Table || is_nested_schema_key(schema)) && !schema.is_empty() {
+        if (ty == CatalogType::Table || schema.is_nested()) && !schema.is_empty() {
             let mut schema_exists = false;
             for (catalog_name, schema_name) in &path {
                 if let Some(catalog) = self.catalog(catalog_name)
@@ -721,11 +728,15 @@ impl ClientContext {
                 }
             }
             if !schema_exists {
-                let schema = schema_key_dotted(schema);
+                // `CatalogException(lookup_info.GetErrorContext(), ...)`: the lookup's position
+                // is attached by the caller.
+                let schema = schema.dotted();
                 return Err(Error::catalog(roastedduck_common::byte_format!(
                     "{} with name \"{schema}.{name}\" does not exist because schema \"{schema}\" does not exist.",
                     ty.display_name()
-                )));
+                ))
+                .with_extra_info_slot("position")
+                .with_extra_info_round_trip());
             }
         }
         Err(self.missing_entry_error(&path, ty, name)?)
@@ -776,13 +787,13 @@ impl ClientContext {
     /// (DuckDB's `SimilarEntriesInSchemas`).
     fn similar_entries(
         &self,
-        schemas: &[(ByteString, ByteString)],
+        schemas: &[(ByteString, SchemaKey)],
         ty: CatalogType,
         name: impl AsRef<[u8]>,
     ) -> Result<(f64, Vec<QualifiedEntryName>)> {
         let name = name.as_ref();
         let mut best = 0.0;
-        let mut results: Vec<(ByteString, ByteString, ByteString)> = Vec::new();
+        let mut results: Vec<(ByteString, SchemaKey, ByteString)> = Vec::new();
         for (catalog_name, schema_name) in schemas {
             let Some(catalog) = self.catalog(catalog_name) else {
                 continue;
@@ -855,32 +866,34 @@ impl ClientContext {
     fn minimally_qualified(
         &self,
         catalog: impl AsRef<[u8]>,
-        schema: impl AsRef<[u8]>,
+        schema: &SchemaKey,
         name: impl AsRef<[u8]>,
     ) -> ByteString {
         let catalog = catalog.as_ref();
-        let schema = schema.as_ref();
         let name = name.as_ref();
         // `FindMinimalQualification` compares the unresolved search-path catalog,
         // not the database it will resolve to during an actual lookup.
-        let mut paths = vec![(ByteString::from(TEMP_CATALOG), ByteString::from(DEFAULT_SCHEMA))];
+        let mut paths = vec![(ByteString::from(TEMP_CATALOG), SchemaKey::main())];
         paths.extend(self.view_search_path.iter().cloned());
         paths.extend(self.raw_search_path.iter().cloned());
-        paths.push((ByteString::new(), ByteString::from(DEFAULT_SCHEMA)));
-        paths.push((ByteString::from("system"), ByteString::from(DEFAULT_SCHEMA)));
-        paths.push((ByteString::from("system"), ByteString::from("pg_catalog")));
-        if is_nested_schema_key(schema) {
+        paths.push((ByteString::new(), SchemaKey::main()));
+        paths.push((ByteString::from("system"), SchemaKey::main()));
+        paths.push((ByteString::from("system"), SchemaKey::new("pg_catalog")));
+        if schema.is_nested() {
             // A nested schema is qualified by its whole path, and by its catalog too unless
             // the search path holds that very schema (`FindMinimalQualification` never
-            // qualifies a nested schema by its catalog alone).
-            let dotted = schema_key_dotted(schema);
+            // qualifies a nested schema by its catalog alone), each part written as an SQL
+            // identifier (`QualifiedName::ToString`).
+            let path = schema.display();
+            let name = roastedduck_types::identifier::sql_identifier_bytes(name);
             let on_path = paths.iter().any(|(c, s)| {
                 s.eq_ignore_ascii_case(schema) && (c.is_empty() || c.eq_ignore_ascii_case(catalog))
             });
             return if on_path {
-                roastedduck_common::byte_format!("{dotted}.{name}")
+                roastedduck_common::byte_format!("{path}.{name}")
             } else {
-                roastedduck_common::byte_format!("{catalog}.{dotted}.{name}")
+                let catalog = roastedduck_types::identifier::sql_identifier_bytes(catalog);
+                roastedduck_common::byte_format!("{catalog}.{path}.{name}")
             };
         }
         let mut schema_catalogs: Vec<ByteString> = if is_default_schema(schema) {
@@ -900,20 +913,21 @@ impl ClientContext {
                     .map_or_else(|| self.default_catalog(), |(c, _)| c.clone()),
             );
         }
+        let schema_name = schema.leaf();
         if schema_catalogs.iter().any(|c| c.eq_ignore_ascii_case(catalog)) {
-            roastedduck_common::byte_format!("{schema}.{name}")
+            roastedduck_common::byte_format!("{schema_name}.{name}")
         } else {
-            let catalog_schemas: Vec<&[u8]> = paths
+            let catalog_schemas: Vec<&SchemaKey> = paths
                 .iter()
                 .filter(|(c, s)| c.eq_ignore_ascii_case(catalog) && !s.is_empty())
-                .map(|(_, s)| s.as_bytes())
+                .map(|(_, s)| s)
                 .collect();
-            if (catalog_schemas.is_empty() && schema.eq_ignore_ascii_case(DEFAULT_SCHEMA.as_bytes()))
+            if (catalog_schemas.is_empty() && schema.is_named(DEFAULT_SCHEMA))
                 || catalog_schemas.iter().any(|s| s.eq_ignore_ascii_case(schema))
             {
                 roastedduck_common::byte_format!("{catalog}.{name}")
             } else {
-                roastedduck_common::byte_format!("{catalog}.{schema}.{name}")
+                roastedduck_common::byte_format!("{catalog}.{schema_name}.{name}")
             }
         }
     }
@@ -990,7 +1004,7 @@ impl ClientContext {
     /// DuckDB's `Catalog::CreateMissingEntryException`.
     fn missing_entry_error(
         &self,
-        searched: &[(ByteString, ByteString)],
+        searched: &[(ByteString, SchemaKey)],
         ty: CatalogType,
         name: impl AsRef<[u8]>,
     ) -> Result<Error> {
@@ -1006,7 +1020,7 @@ impl ClientContext {
                 }
             }
         }
-        let unseen_schemas: Vec<(ByteString, ByteString)> = unseen_schemas
+        let unseen_schemas: Vec<(ByteString, SchemaKey)> = unseen_schemas
             .into_iter()
             .filter(|key| !searched.contains(key))
             .collect();
@@ -1056,9 +1070,8 @@ impl ClientContext {
 
 /// Whether `schema` is one of the schemas of the system catalog every database shows
 /// (DuckDB's `DefaultSchemaGenerator::IsDefaultSchema`).
-pub fn is_default_schema(schema: impl AsRef<[u8]>) -> bool {
-    let schema = schema.as_ref();
-    schema.eq_ignore_ascii_case(b"information_schema") || schema.eq_ignore_ascii_case(b"pg_catalog")
+pub fn is_default_schema(schema: &SchemaKey) -> bool {
+    schema.is_named("information_schema") || schema.is_named("pg_catalog")
 }
 
 /// Attaches `location` to a missing-entry error of a catalog lookup; errors about a
@@ -1080,17 +1093,23 @@ fn default_table_ambiguity(
 ) -> Error {
     let name = name.as_ref();
     let entry_type = found.entry.catalog_type().display_name();
+    // `SchemaCatalogEntry::GetQualifiedName(entry).ToString()`: the catalog, the schema's
+    // path and the name.
+    let qualified = |lookup: &EntryLookup| {
+        roastedduck_ast::QualifiedName::from_parts(
+            lookup.catalog.clone(),
+            &lookup.schema,
+            lookup.entry.name().clone(),
+        )
+        .to_sql(roastedduck_ast::QualifiedNameToStringMode::Default)
+    };
     Error::catalog(roastedduck_common::byte_format!(
         "Ambiguity detected for '{name}': this could either refer to the '{entry_type}' '{name}', or the attached \
          catalog '{name}' which has a default table. To avoid this error, either detach the catalog and reattach \
-         under a different name, or use a fully qualified name for the '{entry_type}': '{}.{}.{}' or for the \
-         Catalog Default Table: '{}.{}.{}'.",
-        found.catalog,
-        found.schema,
-        found.entry.name(),
-        default_table.catalog,
-        default_table.schema,
-        default_table.entry.name()
+         under a different name, or use a fully qualified name for the '{entry_type}': '{}' or for the Catalog \
+         Default Table: '{}'.",
+        qualified(found),
+        qualified(default_table)
     ))
 }
 

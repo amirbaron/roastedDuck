@@ -33,7 +33,10 @@ impl<E: Engine> Runner<'_, E> {
         ctx.sql = self.loop_replacement(&command.sql, &ctx.running_loops)?;
         match &command.kind {
             CommandKind::Statement(statement) => {
-                let result = self.run_sql(command, ctx)?;
+                let result = match statement.close_after {
+                    Some(chunks) => self.run_sql_closing_early(command, ctx, chunks)?,
+                    None => self.run_sql(command, ctx)?,
+                };
                 self.check_statement_result(statement, ctx, &result)
                     .map_err(|message| Failure::new(message).or_at(command.line))
             }
@@ -86,6 +89,22 @@ impl<E: Engine> Runner<'_, E> {
             return Err(Failure::new(timeout_message(command.query_timeout)).or_at(command.line));
         }
         Ok(result)
+    }
+
+    /// roastedDuck's `stream` record: runs the SQL as a streaming result closed after `chunks`
+    /// chunks.
+    fn run_sql_closing_early(
+        &mut self,
+        command: &Command,
+        ctx: &ExecuteContext,
+        chunks: u64,
+    ) -> TestResult<E::Result> {
+        let engine = self.engine;
+        let connection = match &command.connection {
+            None => self.main_connection_mut()?,
+            Some(name) => self.named_connection(name)?,
+        };
+        Ok(engine.query_closing_early(connection, &ctx.sql, chunks))
     }
 
     /// The loop's definition at execution time: `foreach` tokens are expanded now
@@ -245,7 +264,10 @@ impl<E: Engine> Runner<'_, E> {
         };
         let check = match &command.kind {
             CommandKind::Statement(statement) => {
-                let result = query(connection, &ctx.sql)?;
+                let result = match statement.close_after {
+                    Some(chunks) => self.engine.query_closing_early(connection, &ctx.sql, chunks),
+                    None => query(connection, &ctx.sql)?,
+                };
                 self.check_statement_result(statement, ctx, &result)
             }
             CommandKind::Query(query_command) => {

@@ -95,7 +95,7 @@ fn generate_create_enum_stmt(entry: CreatePivotEntry) -> Result<SqlStatement> {
     };
     let info = CreateInfo {
         catalog: String::new().into(),
-        schema: String::new().into(),
+        schema: roastedduck_ast::SchemaKey::default(),
         temporary: true,
         internal: false,
         on_conflict: OnCreateConflict::ReplaceOnConflict,
@@ -186,7 +186,7 @@ impl PegTransformer {
             if col.pivot_expressions.len() > 1 {
                 let row_function = build::function_full(
                     String::new(),
-                    "main".to_owned(),
+                    &SchemaKey::main(),
                     "row",
                     std::mem::take(&mut col.pivot_expressions),
                     None,

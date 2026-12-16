@@ -70,8 +70,12 @@ fn outcome(mode: &str, name: ByteString) -> Result<(Vec<u8>, ByteString)> {
     let expr = if mode.starts_with("window-") {
         let qualified_name = match mode {
             "window-name" => roastedduck_ast::QualifiedName::new(name),
-            "window-catalog" => roastedduck_ast::QualifiedName::from_parts(name, "", "fn"),
-            "window-schema" => roastedduck_ast::QualifiedName::from_parts("", name, "fn"),
+            "window-catalog" => {
+                roastedduck_ast::QualifiedName::from_parts(name, &roastedduck_ast::SchemaKey::default(), "fn")
+            }
+            "window-schema" => {
+                roastedduck_ast::QualifiedName::from_parts("", &roastedduck_ast::SchemaKey::new(&name), "fn")
+            }
             _ => return Err(Error::invalid_input("unknown window mode")),
         };
         let window = WindowExpression {
@@ -120,10 +124,18 @@ fn outcome(mode: &str, name: ByteString) -> Result<(Vec<u8>, ByteString)> {
         match mode {
             "function-name" => function.qualified_name = roastedduck_ast::QualifiedName::new(name),
             "function-catalog" => {
-                function.qualified_name = roastedduck_ast::QualifiedName::from_parts(name, "", "fn");
+                function.qualified_name = roastedduck_ast::QualifiedName::from_parts(
+                    name,
+                    &roastedduck_ast::SchemaKey::default(),
+                    "fn",
+                );
             }
             "function-schema" => {
-                function.qualified_name = roastedduck_ast::QualifiedName::from_parts("", name, "fn");
+                function.qualified_name = roastedduck_ast::QualifiedName::from_parts(
+                    "",
+                    &roastedduck_ast::SchemaKey::new(&name),
+                    "fn",
+                );
             }
             "postfix" => {
                 let mut name = name;

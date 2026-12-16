@@ -1,6 +1,8 @@
 //! Drive native pending tasks while honoring Python's main-thread signal protocol.
 use pyo3::Python;
-use roastedduck::{Connection, MaterializedResult, PendingExecutionResult, PendingQuery, QueryResult};
+use roastedduck::{
+    Connection, MaterializedResult, PendingExecutionResult, PendingQuery, QueryResult, Streaming,
+};
 use roastedduck_common::{Error, ErrorKind, Result};
 
 fn check_signals(py: Python<'_>) -> pyo3::PyResult<()> {
@@ -17,7 +19,7 @@ pub(super) trait PythonExecution {
         &mut self,
         prepared: &roastedduck::PreparedStatement,
         values: &roastedduck_common::CaseInsensitiveMap<roastedduck_types::Value, K>,
-        allow_stream: bool,
+        stream: Streaming,
     ) -> Result<QueryResult>;
 }
 impl PythonExecution for Connection {
@@ -26,7 +28,7 @@ impl PythonExecution for Connection {
         query: impl AsRef<[u8]>,
         statement: roastedduck_ast::SqlStatement,
     ) -> Result<MaterializedResult> {
-        let pending = self.pending_query(query, statement, false)?;
+        let pending = self.pending_query(query, statement, Streaming::Off)?;
         match complete(self, &pending)? {
             QueryResult::Materialized(result) => Ok(result),
             QueryResult::Stream(_) => Err(Error::internal(
@@ -38,9 +40,9 @@ impl PythonExecution for Connection {
         &mut self,
         prepared: &roastedduck::PreparedStatement,
         values: &roastedduck_common::CaseInsensitiveMap<roastedduck_types::Value, K>,
-        allow_stream: bool,
+        stream: Streaming,
     ) -> Result<QueryResult> {
-        let pending = self.pending_prepared(prepared, values, allow_stream)?;
+        let pending = self.pending_prepared(prepared, values, stream)?;
         complete(self, &pending)
     }
 }

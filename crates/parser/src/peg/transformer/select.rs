@@ -54,7 +54,7 @@ fn new_join(ref_type: JoinRefType, join_type: JoinType, right: TableRef) -> Join
 }
 
 /// `BaseTableRef(TableDescription(catalog, schema, table))`.
-fn base_table(catalog: &str, schema: &str, table: &str) -> BaseTable {
+fn base_table(catalog: &str, schema: &SchemaKey, table: &str) -> BaseTable {
     BaseTable(build::table_ref(TableRefKind::BaseTable(Box::new(
         BaseTableRef::new(catalog, schema, table),
     ))))
@@ -658,7 +658,11 @@ impl PegTransformer {
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<BaseTable> {
-        Ok(base_table("", "", parse_result.list()?.identifier(0)?))
+        Ok(base_table(
+            "",
+            &SchemaKey::default(),
+            parse_result.list()?.identifier(0)?,
+        ))
     }
 
     /// `TransformSchemaReservedTable`: `schema.table`.
@@ -668,7 +672,7 @@ impl PegTransformer {
     ) -> Result<BaseTable> {
         let list = parse_result.list()?;
         let schema: String = self.transform_child(list, 0)?;
-        Ok(base_table("", &schema, list.identifier(1)?))
+        Ok(base_table("", &SchemaKey::new(schema), list.identifier(1)?))
     }
 
     /// `TransformCatalogReservedSchemaTable`: `catalog.schema.table`.
@@ -679,7 +683,7 @@ impl PegTransformer {
         let path = self.transform_catalog_qualified_path(parse_result.list()?)?;
         if path.len() > 3 {
             // a table in a nested schema (bound in a later milestone)
-            let mut table = BaseTableRef::new("", "", "");
+            let mut table = BaseTableRef::new("", &SchemaKey::default(), "");
             table.qualified_name =
                 ast::QualifiedName::from_path(path.into_iter().map(ByteString::from).collect());
             return Ok(BaseTable(build::table_ref(TableRefKind::BaseTable(Box::new(
@@ -689,7 +693,7 @@ impl PegTransformer {
         let name = QualifiedName::from_path(path)?;
         Ok(base_table(
             &String::from_utf8_lossy(name.catalog.as_bytes()),
-            &String::from_utf8_lossy(name.schema.as_bytes()),
+            &name.schema,
             &String::from_utf8_lossy(name.name.as_bytes()),
         ))
     }
@@ -744,7 +748,7 @@ impl PegTransformer {
         let list = parse_result.list()?;
         Ok(QualifiedName {
             catalog: self.transform_child(list, 0)?,
-            schema: self.transform_child(list, 1)?,
+            schema: SchemaKey::new(self.transform_child::<ByteString>(list, 1)?),
             name: self.transform_child(list, 2)?,
         })
     }
@@ -757,7 +761,7 @@ impl PegTransformer {
         let list = parse_result.list()?;
         Ok(QualifiedName {
             catalog: String::new().into(),
-            schema: self.transform_child(list, 0)?,
+            schema: SchemaKey::new(self.transform_child::<ByteString>(list, 0)?),
             name: self.transform_child(list, 1)?,
         })
     }
@@ -2203,7 +2207,7 @@ pub(super) fn table_function_ref(
 ) -> TableRef {
     let call = build::function_full(
         function.catalog.clone(),
-        function.schema.clone(),
+        &function.schema,
         &function.name,
         arguments,
         None,
@@ -2230,7 +2234,7 @@ pub(super) fn dml_query_node(kind: SqlStatementKind) -> Option<QueryNode> {
     let (cte_map, kind) = match kind {
         SqlStatementKind::Insert(insert) => {
             let insert = *insert;
-            let qualified_name = ast::QualifiedName::from_parts(insert.catalog, insert.schema, insert.table);
+            let qualified_name = ast::QualifiedName::from_parts(insert.catalog, &insert.schema, insert.table);
             let node = InsertQueryNode {
                 select_statement: insert.select_statement,
                 columns: insert.columns,

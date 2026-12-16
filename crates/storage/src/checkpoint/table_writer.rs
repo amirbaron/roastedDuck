@@ -1062,8 +1062,11 @@ pub(crate) fn write_row_groups_to_disk(
     let types = collection.types();
     let compression_types: Vec<CompressionType> =
         table.columns().iter().map(|column| column.compression).collect();
-    let table_name =
-        roastedduck_common::byte_format!("{}.{}", table.info().schema_name(), table.info().table_name());
+    let table_name = roastedduck_common::byte_format!(
+        "{}.{}",
+        table.info().schema_name().leaf(),
+        table.info().table_name()
+    );
     let storage_version = blocks.compression_info().storage_version;
     let mut columns: Vec<Vec<PersistentColumnData>> = row_groups
         .iter()
@@ -1582,8 +1585,11 @@ pub fn write_table_data(
     // `RowGroupWriter::compression_types`: the declared compression of each column.
     let compression_types: Vec<CompressionType> =
         table.columns().iter().map(|column| column.compression).collect();
-    let table_name =
-        roastedduck_common::byte_format!("{}.{}", table.info().schema_name(), table.info().table_name());
+    let table_name = roastedduck_common::byte_format!(
+        "{}.{}",
+        table.info().schema_name().leaf(),
+        table.info().table_name()
+    );
     let context = TableWriteContext {
         collection,
         metadata,
@@ -1873,8 +1879,11 @@ pub fn checkpoint_in_memory_table(
     let io = collection.io();
     let compression_types: Vec<CompressionType> =
         table.columns().iter().map(|column| column.compression).collect();
-    let table_name =
-        roastedduck_common::byte_format!("{}.{}", table.info().schema_name(), table.info().table_name());
+    let table_name = roastedduck_common::byte_format!(
+        "{}.{}",
+        table.info().schema_name().leaf(),
+        table.info().table_name()
+    );
     let mut blocks = BlockWriter::in_memory(Arc::clone(io), config);
     let checkpointed =
         checkpoint_row_groups(table, settings, !vacuum_only, None, |row_group, row_start, _| {

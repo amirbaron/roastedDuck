@@ -16,6 +16,10 @@ pub enum TokenKind {
     SkipIf,
     OnlyIf,
     Statement,
+    /// roastedDuck's own `stream ok|error <chunks> [connection]`: a statement run as a streaming
+    /// result that the client closes after `chunks` chunks (DuckDB's runner reads every result to
+    /// its end). Used by `conformance/regressions` only.
+    Stream,
     Query,
     HashThreshold,
     Halt,
@@ -47,6 +51,7 @@ impl TokenKind {
             "skipif" => Self::SkipIf,
             "onlyif" => Self::OnlyIf,
             "statement" => Self::Statement,
+            "stream" => Self::Stream,
             "query" => Self::Query,
             "hash-threshold" => Self::HashThreshold,
             "halt" => Self::Halt,
@@ -78,13 +83,13 @@ impl TokenKind {
     pub fn is_single_line(self) -> bool {
         !matches!(
             self,
-            Self::SkipIf | Self::OnlyIf | Self::Invalid | Self::Statement | Self::Query
+            Self::SkipIf | Self::OnlyIf | Self::Invalid | Self::Statement | Self::Stream | Self::Query
         )
     }
 
     /// Records that execute SQL (`IsTestCommand`); tags must precede the first of them.
     pub fn is_test_command(self) -> bool {
-        matches!(self, Self::Statement | Self::Query)
+        matches!(self, Self::Statement | Self::Stream | Self::Query)
     }
 }
 

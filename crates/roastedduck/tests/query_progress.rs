@@ -1,5 +1,5 @@
 //! Public pending progress follows the frozen C API materialized/streaming controls.
-use roastedduck::{Connection, Database, Error, PendingExecutionResult, QueryResult, Result};
+use roastedduck::{Connection, Database, Error, PendingExecutionResult, QueryResult, Result, Streaming};
 
 fn connection() -> Result<Connection> {
     let mut connection = Database::open_in_memory()?.connect()?;
@@ -30,7 +30,7 @@ fn scalar(connection: &mut Connection, result: QueryResult) -> Result<i64> {
 
 #[test]
 fn unsupported_source_does_not_publish_restarted_progress_as_known() -> Result<()> {
-    for allow_stream in [false, true] {
+    for allow_stream in [Streaming::Off, Streaming::ToTheEnd] {
         let mut connection = connection()?;
         let sql = "SELECT 42::BIGINT AS answer";
         let statement = connection.parse_statements(sql)?.remove(0);
@@ -62,7 +62,7 @@ fn unsupported_source_does_not_publish_restarted_progress_as_known() -> Result<(
 
 #[test]
 fn zero_percent_publishes_known_rows_and_finished_pipelines_have_zero_counters() -> Result<()> {
-    for allow_stream in [false, true] {
+    for allow_stream in [Streaming::Off, Streaming::ToTheEnd] {
         let mut connection = connection()?;
         let sql = "SELECT sum(i % 97)::BIGINT FROM range(1000000)t(i)";
         let statement = connection.parse_statements(sql)?.remove(0);
@@ -103,7 +103,7 @@ fn partial_stream_close_retains_measurement_until_prepare_resets_it() -> Result<
     let mut connection = connection()?;
     let sql = "SELECT count(*)::BIGINT FROM range(0)";
     let statement = connection.parse_statements(sql)?.remove(0);
-    let pending = connection.pending_query(sql, statement, true)?;
+    let pending = connection.pending_query(sql, statement, Streaming::ToTheEnd)?;
     let client = connection.client_handle();
     for _ in 0..100 {
         if matches!(

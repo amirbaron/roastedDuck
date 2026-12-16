@@ -357,7 +357,7 @@ pub(crate) struct AttachOptions {
     /// (`AttachOptions::options`), shown by `duckdb_databases()`.
     pub kept: Vec<(roastedduck_common::ByteString, Value)>,
     /// `DEFAULT_TABLE`: the (schema, name) the database's name refers to.
-    pub default_table: Option<(String, String)>,
+    pub default_table: Option<(roastedduck_ast::SchemaKey, roastedduck_common::ByteString)>,
     /// `RECOVERY_MODE NO_WAL_WRITES`: commits are not written to the WAL.
     pub no_wal_writes: bool,
     /// `TYPE`: the storage type, lowercase (`AttachOptions::db_type`); `None` for DuckDB

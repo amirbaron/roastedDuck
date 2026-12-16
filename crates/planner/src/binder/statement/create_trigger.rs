@@ -39,12 +39,16 @@ pub(crate) fn row_scope_name(event: TriggerEventType) -> &'static str {
 
 /// `MakeTriggerValidationCTE`: a transition table checked at `CREATE TRIGGER` reads the
 /// trigger's table itself.
-fn validation_cte(catalog: &[u8], schema: &[u8], table: &[u8]) -> CommonTableExpressionInfo {
+fn validation_cte(
+    catalog: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
+    table: &[u8],
+) -> CommonTableExpressionInfo {
     let mut select = crate::binder::query_node::build::select_node();
     select.select_list.push(crate::binder::query_node::build::star());
     *select.from_table = crate::binder::query_node::build::base_table(QualifiedName::from_parts(
         ByteString::from(catalog),
-        ByteString::from(schema),
+        schema,
         ByteString::from(table),
     ));
     CommonTableExpressionInfo {
@@ -331,7 +335,7 @@ pub(super) fn bind_drop_trigger(scope: &mut BindScope<'_>, drop: &mut DropInfo) 
         return Err(Error::binder("DROP TRIGGER requires an ON clause specifying the table"));
     };
     let name = &base.qualified_name;
-    let found = super::table::find_table(scope, name.catalog(), name.schema_key(), name.name())?;
+    let found = super::table::find_table(scope, name.catalog(), &name.schema_key(), name.name())?;
     drop.catalog = found.catalog;
     drop.schema = found.schema;
     // The trigger's table, by the name it has in the catalog.
@@ -339,7 +343,7 @@ pub(super) fn bind_drop_trigger(scope: &mut BindScope<'_>, drop: &mut DropInfo) 
         && let ExtraDropInfo::Trigger(extra) = extra
     {
         extra.base_table = Some(Box::new(crate::binder::query_node::build::base_table(
-            QualifiedName::from_parts(drop.catalog.clone(), drop.schema.clone(), found.entry.name().clone()),
+            QualifiedName::from_parts(drop.catalog.clone(), &drop.schema, found.entry.name().clone()),
         )));
     }
     if drop.if_not_found != OnEntryNotFound::ReturnNull {

@@ -56,7 +56,7 @@ pub(crate) fn register_macros(system: &Catalog) -> Result<()> {
         );
         entry.internal = true;
         entry.temporary = true;
-        system.create_entry_committed("main", entry)?;
+        system.create_entry_committed(&roastedduck_ast::SchemaKey::main(), entry)?;
     }
     Ok(())
 }

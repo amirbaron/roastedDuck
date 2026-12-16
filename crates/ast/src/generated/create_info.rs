@@ -17,7 +17,7 @@ pub struct CreateInfo {
     /// `catalog` (property 101).
     pub catalog: roastedduck_common::ByteString,
     /// `schema` (property 102).
-    pub schema: roastedduck_common::ByteString,
+    pub schema: crate::SchemaKey,
     /// `temporary` (property 103).
     pub temporary: bool,
     /// `internal` (property 104).
@@ -149,8 +149,7 @@ impl DeserializeObject for CreateInfo {
         let catalog_type: CatalogType = deserializer.read_property(100, "type")?;
         let catalog: roastedduck_common::ByteString =
             deserializer.read_property_with_default(101, "catalog")?;
-        let schema: roastedduck_common::ByteString =
-            deserializer.read_property_with_default(102, "schema")?;
+        let schema: crate::SchemaKey = deserializer.read_property_with_default(102, "schema")?;
         let temporary: bool = deserializer.read_property_with_default(103, "temporary")?;
         let internal: bool = deserializer.read_property_with_default(104, "internal")?;
         let on_conflict: OnCreateConflict = deserializer.read_property(105, "on_conflict")?;
