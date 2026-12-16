@@ -5,6 +5,7 @@
 //! [`ExpressionKind`]. The `expression_type` refines the class: a
 //! [`ExpressionKind::Comparison`] is `COMPARE_EQUAL`, `COMPARE_LESSTHAN`, ...
 
+mod barrier;
 mod can_throw;
 mod display;
 mod equality;
@@ -24,6 +25,7 @@ use roastedduck_types::{LogicalType, Value};
 use crate::ColumnBinding;
 use crate::binder::{Binder, BoundStatement};
 
+pub use barrier::BARRIER_FUNCTION_NAME;
 pub use can_throw::can_throw;
 pub use display::expression_list_to_string;
 

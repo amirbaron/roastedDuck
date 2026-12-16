@@ -123,15 +123,30 @@ fn push_filter_into_cte(optimizer: &Optimizer, plan: &mut LogicalOperator, info:
                 .map(|(old, new)| ReplacementBinding::new(old, new))
                 .collect(),
         };
+        // 2.0.1: volatile and barred conjuncts stay with their reference, and so do the
+        // ones that can throw when another conjunct does: dropping a conjunct must not
+        // expose errors it short-circuited before.
+        let all_conjuncts_repeatable = filter
+            .expressions
+            .iter()
+            .all(|expression| !expression.is_volatile() && !expression.contains_barrier());
         let mut inner = None;
         for expression in &filter.expressions {
+            if expression.is_volatile()
+                || expression.contains_barrier()
+                || (!all_conjuncts_repeatable && crate::expression_util::can_throw(expression))
+            {
+                continue;
+            }
             let mut copy = expression.clone();
             replacer.visit_expression(&mut copy);
             inner = Some(combine(ExpressionType::ConjunctionAnd, inner, copy));
         }
-        if let Some(inner) = inner {
-            outer = Some(combine(ExpressionType::ConjunctionOr, outer, inner));
-        }
+        // A reference without a filter that can move takes every row of the CTE.
+        let Some(inner) = inner else {
+            return Ok(());
+        };
+        outer = Some(combine(ExpressionType::ConjunctionOr, outer, inner));
     }
     let Some(outer) = outer else {
         return Ok(());

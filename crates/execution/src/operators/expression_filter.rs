@@ -50,6 +50,14 @@ impl ExpressionFilter for ExecutableExpressionFilter {
         self.filter.check_statistics(stats)
     }
 
+    fn can_throw(&self) -> bool {
+        self.filter.can_throw()
+    }
+
+    fn contains_barrier(&self) -> bool {
+        self.filter.contains_barrier()
+    }
+
     fn to_sql(&self, column_name: &[u8]) -> roastedduck_common::ByteString {
         self.filter.to_sql(column_name)
     }

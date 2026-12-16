@@ -33,6 +33,9 @@ pub struct AdaptiveFilter {
     previous_mean: f64,
     observe: bool,
     warmup: bool,
+    /// A filter that can raise an error or holds a barrier keeps the order the optimizer
+    /// put it in: it must not run on rows another filter removes.
+    disable_permutations: bool,
     generator: Option<RandomEngine>,
 }
 
@@ -40,7 +43,13 @@ impl AdaptiveFilter {
     /// An order of `filters` by their estimated cost.
     pub fn new<'a>(filters: impl ExactSizeIterator<Item = &'a TableFilter>) -> Self {
         let count = filters.len();
-        let costs: Vec<u64> = filters.map(TableFilter::cost).collect();
+        let mut disable_permutations = false;
+        let costs: Vec<u64> = filters
+            .map(|filter| {
+                disable_permutations |= filter.can_throw() || filter.contains_barrier();
+                filter.cost()
+            })
+            .collect();
         let mut permutation: Vec<usize> = (0..count).collect();
         permutation.sort_by_key(|&index| costs[index]);
         Self {
@@ -53,6 +62,7 @@ impl AdaptiveFilter {
             previous_mean: 0.0,
             observe: false,
             warmup: true,
+            disable_permutations,
             generator: None,
         }
     }
@@ -60,7 +70,7 @@ impl AdaptiveFilter {
     /// Starts measuring the filtering of a vector (`BeginFilter`); `None` when there is
     /// nothing to reorder.
     pub fn begin_filter(&self) -> Option<Instant> {
-        (self.permutation.len() > 1).then(Instant::now)
+        (self.permutation.len() > 1 && !self.disable_permutations).then(Instant::now)
     }
 
     /// Records the time since [`AdaptiveFilter::begin_filter`] and maybe reorders the
@@ -124,12 +134,17 @@ impl AdaptiveFilter {
 impl TableFilter {
     /// The estimated cost of evaluating the filter (`ExpressionHeuristics::Cost`): cheap
     /// comparisons first, optional and dynamic filters first of all (they stop filtering
-    /// when they do not pay off), unknown filters (IN lists, expressions) last.
+    /// when they do not pay off), unknown filters (IN lists, expressions) last, and a
+    /// filter with a barrier after every other one, so that it never runs on rows another
+    /// filter removes.
     pub fn cost(&self) -> u64 {
         use roastedduck_types::PhysicalType;
+        if self.contains_barrier() {
+            return u64::MAX;
+        }
         match self {
             Self::Dynamic(_) | Self::Optional(_) | Self::SelectivityOptional(_) => 0,
-            Self::And(children) | Self::Or(children) => 5 + children.iter().map(Self::cost).sum::<u64>(),
+            Self::And(children) | Self::Or(children) => children.iter().map(Self::cost).fold(5, u64::saturating_add),
             Self::ConstantComparison { constant, .. } => match constant.logical_type().physical_type() {
                 PhysicalType::Varchar => 5,
                 PhysicalType::Float | PhysicalType::Double => 2,

@@ -39,6 +39,18 @@ pub trait ExpressionFilter: Send + Sync + fmt::Debug {
         false
     }
 
+    /// Whether evaluating the expression can raise an error (`Expression::CanThrow`): the
+    /// scan then keeps the filter order the optimizer chose.
+    fn can_throw(&self) -> bool {
+        false
+    }
+
+    /// Whether the expression holds `__internal_barrier` (`ExpressionBarrier::Contains`):
+    /// the scan evaluates it after every other filter.
+    fn contains_barrier(&self) -> bool {
+        false
+    }
+
     /// The filter as SQL text over `column_name`.
     fn to_sql(&self, column_name: &[u8]) -> ByteString;
 
@@ -356,6 +368,28 @@ impl TableFilter {
     /// pass the filter (`ColumnSegment::FilterSelection`).
     /// Whether the filter is a fixed function of the value that never passes NULLs, so a
     /// codec may evaluate it on stored values alone (comparisons, IN lists and their ANDs).
+    /// Whether evaluating the filter can raise an error: an expression filter that can.
+    pub fn can_throw(&self) -> bool {
+        self.any_expression(&|filter| filter.can_throw())
+    }
+
+    /// Whether the filter holds an expression with `__internal_barrier`.
+    pub fn contains_barrier(&self) -> bool {
+        self.any_expression(&|filter| filter.contains_barrier())
+    }
+
+    /// Whether `predicate` holds for an expression filter in this filter.
+    fn any_expression(&self, predicate: &dyn Fn(&dyn ExpressionFilter) -> bool) -> bool {
+        match self {
+            Self::Expression(filter) => predicate(filter.as_ref()),
+            Self::Or(children) | Self::And(children) => children.iter().any(|child| child.any_expression(predicate)),
+            Self::StructExtract { child_filter, .. } => child_filter.any_expression(predicate),
+            Self::Optional(child) => child.as_ref().is_some_and(|child| child.any_expression(predicate)),
+            Self::SelectivityOptional(filter) => filter.child.any_expression(predicate),
+            Self::ConstantComparison { .. } | Self::IsNull | Self::IsNotNull | Self::In(_) | Self::Dynamic(_) => false,
+        }
+    }
+
     pub fn is_static_value_filter(&self) -> bool {
         match self {
             Self::ConstantComparison { .. } | Self::In(_) => true,

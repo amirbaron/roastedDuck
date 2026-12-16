@@ -8,6 +8,7 @@ mod get;
 pub use get::supports_filter_pushdown;
 mod join;
 mod projection;
+mod secure_view;
 mod set_operation;
 mod window;
 
@@ -27,18 +28,41 @@ use crate::optimizer::Optimizer;
 pub struct Filter {
     pub bindings: BTreeSet<u64>,
     pub filter: Expression,
+    /// Whether the filter holds `__internal_barrier` (`has_barrier`): it only passes
+    /// operators that keep every row (see [`barrier_can_pass_through`]).
+    pub has_barrier: bool,
 }
 
 impl Filter {
     pub fn new(filter: Expression) -> Self {
         let bindings = table_indexes(&filter).into_iter().collect();
-        Self { bindings, filter }
+        let has_barrier = filter.contains_barrier();
+        Self {
+            bindings,
+            filter,
+            has_barrier,
+        }
     }
 
-    /// Recomputes the referenced tables (DuckDB's `ExtractBindings`).
+    /// Recomputes the referenced tables and the barrier (DuckDB's `ExtractBindings`).
     pub fn extract_bindings(&mut self) {
         self.bindings = table_indexes(&self.filter).into_iter().collect();
+        self.has_barrier = self.filter.contains_barrier();
     }
+}
+
+/// Whether a filter with a barrier may be pushed below an operator of `ty` (DuckDB 2.0.1's
+/// `FilterPushdown::BarrierCanPassThrough`): only through operators that never remove a row
+/// before it is evaluated.
+fn barrier_can_pass_through(ty: LogicalOperatorType) -> bool {
+    matches!(
+        ty,
+        LogicalOperatorType::LogicalFilter
+            | LogicalOperatorType::LogicalProjection
+            | LogicalOperatorType::LogicalOrderBy
+            | LogicalOperatorType::LogicalGet
+            | LogicalOperatorType::LogicalSecureView
+    )
 }
 
 /// The table indexes of the columns an operator produces (DuckDB's
@@ -118,6 +142,14 @@ impl<'a> FilterPushdown<'a> {
 
     /// Pushes the collected filters into `op` (DuckDB's `FilterPushdown::Rewrite`).
     pub fn rewrite(&mut self, op: LogicalOperator) -> Result<LogicalOperator> {
+        if !barrier_can_pass_through(op.operator_type()) {
+            // `op` can remove rows: the barred filters are evaluated on top of it.
+            let barrier_expressions = self.extract_barrier_filters();
+            if !barrier_expressions.is_empty() {
+                let result = self.rewrite(op)?;
+                return Ok(Self::add_logical_filter(result, barrier_expressions));
+            }
+        }
         match op.operator_type() {
             LogicalOperatorType::LogicalAggregateAndGroupBy => self.pushdown_aggregate(op),
             LogicalOperatorType::LogicalFilter => self.pushdown_filter(op),
@@ -148,15 +180,20 @@ impl<'a> FilterPushdown<'a> {
             }
             LogicalOperatorType::LogicalGet => self.pushdown_get(op),
             LogicalOperatorType::LogicalLimit => self.pushdown_limit(op),
-            // 2.0.1 pushes filters into a secure view behind `__internal_barrier`, relying on
-            // its pushdown never moving a fallible filter past a filter that removes rows;
-            // roastedDuck's pushdown (1.5.6's) does move them, so nothing enters the view:
-            // the filters stay above the boundary.
-            LogicalOperatorType::LogicalSecureView => self.finish_pushdown(op),
+            LogicalOperatorType::LogicalSecureView => self.pushdown_secure_view(op),
             LogicalOperatorType::LogicalWindow => self.pushdown_window(op),
             LogicalOperatorType::LogicalUnnest => self.pushdown_unnest(op),
             _ => self.finish_pushdown(op),
         }
+    }
+
+    /// Takes the filters with a barrier out of the pushdown (DuckDB 2.0.1's
+    /// `ExtractBarrierFilters`).
+    fn extract_barrier_filters(&mut self) -> Vec<Expression> {
+        let (barriers, others): (Vec<Filter>, Vec<Filter>) =
+            std::mem::take(&mut self.filters).into_iter().partition(|filter| filter.has_barrier);
+        self.filters = others;
+        barriers.into_iter().map(|filter| filter.filter).collect()
     }
 
     /// Rewrites the single child of an operator with this pushdown's filters.
@@ -201,11 +238,14 @@ impl<'a> FilterPushdown<'a> {
     }
 
     /// A filter on top of `op`, unless there are no expressions (DuckDB's
-    /// `AddLogicalFilter`).
-    fn add_logical_filter(op: LogicalOperator, expressions: Vec<Expression>) -> LogicalOperator {
+    /// `AddLogicalFilter`). Barred expressions come last, so that they never run on rows
+    /// one of the others removes.
+    fn add_logical_filter(op: LogicalOperator, mut expressions: Vec<Expression>) -> LogicalOperator {
         if expressions.is_empty() {
             return op;
         }
+        // A stable partition: `sort_by_key` keeps the order within each group.
+        expressions.sort_by_key(Expression::contains_barrier);
         let estimated_cardinality = op.estimated_cardinality;
         let mut filter = LogicalOperator::new(LogicalKind::Filter {
             projection_map: Vec::new(),

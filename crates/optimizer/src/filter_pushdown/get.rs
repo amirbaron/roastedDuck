@@ -7,7 +7,7 @@ use roastedduck_common::Result;
 use roastedduck_planner::operator::{COLUMN_IDENTIFIER_ROW_ID, LogicalGet};
 use roastedduck_planner::{Expression, ExpressionKind, LogicalKind, LogicalOperator};
 
-use super::{FilterPushdown, empty_result};
+use super::{Filter, FilterPushdown, empty_result};
 use crate::expression_util::can_throw;
 use crate::filter_combiner::{FilterPushdownResult, FilterResult, try_pushdown_generic_expression};
 
@@ -153,16 +153,24 @@ impl FilterPushdown<'_> {
         for filter in &mut self.filters {
             normalize_column_ref_aliases(&mut filter.filter, get);
         }
+        // The filters with a barrier are held back: they may only enter the scan if every
+        // other filter does, since a filter that remains on top of the scan runs after them.
+        let (mut barrier_filters, others): (Vec<Filter>, Vec<Filter>) =
+            std::mem::take(&mut self.filters).into_iter().partition(|filter| filter.has_barrier);
+        self.filters = others;
         if get.function.file_filter_pushdown.is_some() {
             self.pushdown_file_filters(get)?;
             if self.filters.is_empty() {
-                return Ok(op);
+                self.filters.append(&mut barrier_filters);
+                return Ok(self.push_final_filters(op));
             }
         }
         let LogicalKind::Get(get) = &mut op.kind else {
+            self.filters.append(&mut barrier_filters);
             return self.finish_pushdown(op);
         };
         if !get.table_filters.is_empty() || !supports_filter_pushdown(get) {
+            self.filters.append(&mut barrier_filters);
             return self.finish_pushdown(op);
         }
         if self.push_filters()? == FilterResult::Unsatisfiable {
@@ -212,6 +220,35 @@ impl FilterPushdown<'_> {
                 index += 1;
             }
         }
+        if let LogicalKind::Get(get) = &mut op.kind {
+            self.pushdown_barrier_filters(get, &mut barrier_filters);
+        }
+        self.filters.append(&mut barrier_filters);
         self.finish_pushdown(op)
+    }
+
+    /// Pushes the filters with a barrier into a scan of a table once every other filter is
+    /// in it (DuckDB 2.0.1's `PushdownBarrierFilters`): the scan evaluates them last
+    /// ([`roastedduck_storage::TableFilter::cost`]) and keeps that order. Only scans of
+    /// tables, whose filter order roastedDuck controls, and filters on one column (a filter
+    /// on several is only pushed partially and also prunes by statistics).
+    fn pushdown_barrier_filters(&self, get: &mut LogicalGet, barrier_filters: &mut Vec<Filter>) {
+        if barrier_filters.is_empty() || !self.filters.is_empty() || !get.is_native_table() {
+            return;
+        }
+        barrier_filters.retain(|filter| {
+            let expression = &filter.filter;
+            if expression.is_volatile() {
+                return true;
+            }
+            let bindings = crate::expression_util::column_bindings(expression);
+            let Some(first) = bindings.first() else {
+                return true;
+            };
+            if bindings.iter().any(|binding| binding != first) {
+                return true;
+            }
+            try_pushdown_generic_expression(get, expression) != FilterPushdownResult::PushedDownFully
+        });
     }
 }

@@ -49,6 +49,18 @@ impl LogicalOperator {
             LogicalKind::Update(update) if !update.return_chunk => 1,
             LogicalKind::MergeInto(merge) if !merge.return_chunk => 1,
             LogicalKind::EmptyResult { .. } => 0,
+            // DuckDB 2.0.1's `LogicalSecureView::EstimateCardinality`: an estimate frozen
+            // before filters were pushed into the view, else the child's, never remembered
+            // when the view's statistics must not cross it (it changes as filters enter).
+            LogicalKind::SecureView(view) => {
+                if let Some(estimate) = self.estimated_cardinality {
+                    return estimate;
+                }
+                if !view.propagate_statistics {
+                    return self.children.first_mut().map_or(0, Self::estimate_cardinality);
+                }
+                self.estimate_from_children()
+            }
             LogicalKind::ExpressionGet { expressions, .. } => expressions.len() as u64,
             LogicalKind::Explain { .. } => 3,
             LogicalKind::Get(get) => {
