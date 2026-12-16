@@ -363,7 +363,7 @@ fn repository_name_of(repository: Option<&Repository>) -> ByteString {
 /// `ExtensionInstallDocumentationLink`.
 fn documentation_link(name: &[u8]) -> ByteString {
     byte_format!(
-        "https://duckdb.org/docs/stable/extensions/troubleshooting?version={VERSION_DIRECTORY}&platform={}&extension={name}",
+        "https://duckdb.org/docs/current/extensions/troubleshooting?version={VERSION_DIRECTORY}&platform={}&extension={name}",
         platform()
     )
 }

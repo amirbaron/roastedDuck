@@ -510,7 +510,7 @@ impl ColumnCast {
             }
             let (local_name, local_type, target) = (&self.local_name, &self.local_type, &self.target);
             Error::conversion(byte_format!(
-                "Error while reading file \"{file_name}\": failed to cast column \"{local_name}\" from type {local_type} to {target}: : {}\n\nIn file \"{file_name}\" the column \"{local_name}\" has type {local_type}, but we are trying to read it as type {target}.\nThis can happen when reading multiple duckdb files. The schema information is taken from the first duckdb file by default. Possible solutions:\n* Enable the union_by_name=True option to combine the schema of all duckdb files (https://duckdb.org/docs/stable/data/multiple_files/combining_schemas)\n* Use a COPY statement to automatically derive types from an existing table.",
+                "Error while reading file \"{file_name}\": failed to cast column \"{local_name}\" from type {local_type} to {target}: : {}\n\nIn file \"{file_name}\" the column \"{local_name}\" has type {local_type}, but we are trying to read it as type {target}.\nThis can happen when reading multiple duckdb files. The schema information is taken from the first duckdb file by default. Possible solutions:\n* Enable the union_by_name=True option to combine the schema of all duckdb files (https://duckdb.org/docs/current/data/multiple_files/combining_schemas)\n* Use a COPY statement to automatically derive types from an existing table.",
                 error.raw_message_bytes()
             ))
         })

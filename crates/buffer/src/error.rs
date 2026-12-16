@@ -2,7 +2,7 @@
 
 use roastedduck_common::{Error, ErrorKind};
 
-const TUNING_LINK: &str = "https://duckdb.org/docs/stable/guides/performance/how_to_tune_workloads";
+const TUNING_LINK: &str = "https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads";
 
 /// An `Out of Memory Error` with DuckDB's standard advice appended
 /// (`OutOfMemoryException::ExtendOutOfMemoryError`).
@@ -40,7 +40,7 @@ mod tests {
              * Reducing the number of threads (SET threads=X)\n\
              * Disabling insertion-order preservation (SET preserve_insertion_order=false)\n\
              * Increasing the memory limit (SET memory_limit='...GB')\n\n\
-             See also https://duckdb.org/docs/stable/guides/performance/how_to_tune_workloads"
+             See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads"
         );
         // Extending twice is a no-op.
         let again = out_of_memory(error.raw_message().into_owned());
