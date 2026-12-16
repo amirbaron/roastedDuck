@@ -529,6 +529,8 @@ test/optimizer/constant_or_null_value_arg.test
 test/optimizer/constant_order_normalization.test
 test/optimizer/csv_pushdown.test
 test/optimizer/cte_inlining.test
+test/optimizer/deliminator.test
+test/optimizer/deliminator_nullability.test
 test/optimizer/distributivity_rule.test
 test/optimizer/eager_aggregate_execution.test
 test/optimizer/eager_aggregate_execution_parquet.test
@@ -548,6 +550,7 @@ test/optimizer/issue_25819.test
 test/optimizer/issue_topn_window_elimination_cte_mixed_partition_types.test
 test/optimizer/join_dependent_filter.test
 test/optimizer/join_reorder_optimizer.test
+test/optimizer/joins/always_true_scan_filter_estimate.test
 test/optimizer/joins/asof_join_adds_rows.test
 test/optimizer/joins/better_ce_estimates_for_bad_join_conditions.test
 test/optimizer/joins/cross_join_and_unnest_dont_work.test
@@ -677,6 +680,7 @@ test/optimizer/topn_window_elimination_late_materialization_scan.test
 test/optimizer/topn_window_elimination_nearest_setop.test
 test/optimizer/topn_window_elimination_parquet.test_slow
 test/optimizer/union_exclude.test
+test/optimizer/unnest_rewriter.test_slow
 test/optimizer/unnest_rewriter_issue_14542.test
 test/optimizer/unused_columns/deliver_child_columns.test
 test/optimizer/unused_columns/distinct_on_projection_pushdown.test
@@ -1079,8 +1083,17 @@ test/sql/attach/attach_wal_alter.test
 test/sql/attach/attach_wal_alter_sequence.test
 test/sql/attach/detach_keyword.test
 test/sql/attach/detach_manager_default_database.test
+test/sql/attach/external_resource_attach_failure.test
+test/sql/attach/external_resource_discovery.test
 test/sql/attach/external_resource_lifecycle.test
 test/sql/attach/external_resource_logging.test
+test/sql/attach/external_resource_null_handle.test
+test/sql/attach/external_resource_option_collision.test
+test/sql/attach/external_resource_show_subquery.test
+test/sql/attach/external_resource_show_types.test
+test/sql/attach/external_resource_show_with_type.test
+test/sql/attach/external_resource_statements.test
+test/sql/attach/external_resource_type_dotted.test
 test/sql/attach/in_memory_attach.test
 test/sql/attach/reattach_schema.test
 test/sql/attach/remote_file_concurrently.test
@@ -3189,6 +3202,7 @@ test/sql/parser/dollar_quotes_internal_issue2224.test
 test/sql/parser/drop_qualified_names.test
 test/sql/parser/empty_quoted_identifier.test
 test/sql/parser/expression_depth_limit.test
+test/sql/parser/external_resource_roundtrip.test
 test/sql/parser/fetch_first.test
 test/sql/parser/from_first.test
 test/sql/parser/function_chaining.test
@@ -4313,6 +4327,7 @@ test/sql/subquery/exists/test_correlated_exists.test
 test/sql/subquery/exists/test_correlated_exists_with_derived_table.test
 test/sql/subquery/exists/test_exists_union_by_name.test
 test/sql/subquery/exists/test_issue_22267.test
+test/sql/subquery/exists/test_issue_23979.test
 test/sql/subquery/exists/test_issue_26401.test
 test/sql/subquery/exists/test_issue_9308.test
 test/sql/subquery/exists/test_scalar_exists.test
@@ -4320,6 +4335,7 @@ test/sql/subquery/exists/test_uncorrelated_exists_subquery.test
 test/sql/subquery/lateral/lateral_arrays.test
 test/sql/subquery/lateral/lateral_binding_views.test
 test/sql/subquery/lateral/lateral_cte_list_correlation.test
+test/sql/subquery/lateral/lateral_domain_join_filter_semantics.test
 test/sql/subquery/lateral/lateral_empty_grouping_sets.test
 test/sql/subquery/lateral/lateral_fuzzer_1463.test
 test/sql/subquery/lateral/lateral_fuzzer_5984_23.test
@@ -4392,6 +4408,8 @@ test/sql/subquery/table/test_table_subquery.test
 test/sql/subquery/table/test_unnamed_subquery.test
 test/sql/subquery/test_neumann.test
 test/sql/subquery/test_offset.test
+test/sql/table_function/create_external_resource.test
+test/sql/table_function/create_external_resource_timeout.test_slow
 test/sql/table_function/database_oid.test
 test/sql/table_function/duckdb_available_metrics.test
 test/sql/table_function/duckdb_columns.test
@@ -4414,6 +4432,13 @@ test/sql/table_function/duckdb_settings_extension.test
 test/sql/table_function/duckdb_tables.test
 test/sql/table_function/duckdb_types.test
 test/sql/table_function/duckdb_views.test
+test/sql/table_function/external_resource_callback_recursion.test
+test/sql/table_function/external_resource_discovery.test
+test/sql/table_function/external_resource_discovery_error.test
+test/sql/table_function/external_resource_logging.test
+test/sql/table_function/external_resource_types.test
+test/sql/table_function/external_resources_type_pruning.test
+test/sql/table_function/external_resources_where_pruning.test
 test/sql/table_function/glob_prepared.test
 test/sql/table_function/icu_range_timestamptz.test
 test/sql/table_function/information_schema_fkey_constraint_names.test
@@ -4430,6 +4455,7 @@ test/sql/table_function/range_non_foldable.test
 test/sql/table_function/range_timestamp.test
 test/sql/table_function/range_timestamp_lateral_empty.test
 test/sql/table_function/read_text_and_blob.test
+test/sql/table_function/register_external_resource.test
 test/sql/table_function/sqlite_master.test
 test/sql/table_function/sqlite_master_connections.test
 test/sql/table_function/sqlite_master_quotes.test

@@ -34,6 +34,7 @@ impl LogicalOperator {
             | LogicalKind::Alter(_)
             | LogicalKind::Drop(_)
             | LogicalKind::Attach(_)
+            | LogicalKind::ExternalResource(_)
             | LogicalKind::Detach(_)
             | LogicalKind::Load(_)
             | LogicalKind::UpdateExtensions(_)

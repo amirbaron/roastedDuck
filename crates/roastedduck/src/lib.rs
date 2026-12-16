@@ -25,6 +25,7 @@ mod extension_http;
 mod excel;
 mod extensions;
 pub mod external_extensions;
+mod external_resources;
 mod fts;
 mod function_lists;
 mod function_registration;

@@ -395,6 +395,47 @@ pub struct LogicalDependentJoin {
     pub propagate_null_values: bool,
 }
 
+/// The bound payload of `CREATE / REGISTER / DESTROY EXTERNAL RESOURCE` (DuckDB 2.0.1's
+/// `BoundExternalResource`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundExternalResource {
+    pub operation: roastedduck_ast::ExternalResourceOperation,
+    /// The resource type (provider); set for CREATE and REGISTER.
+    pub type_name: String,
+    /// The local name: the `AS <name>` alias (CREATE/REGISTER) or the target (DESTROY).
+    pub name: roastedduck_common::ByteString,
+    /// The create params, in the iteration order of DuckDB's `unordered_map<string, Value>`.
+    pub params: roastedduck_common::OrderedMap<roastedduck_common::ByteString, Value>,
+    /// The handle; set for REGISTER.
+    pub handle: Value,
+}
+
+impl roastedduck_serde::SerializeObject for BoundExternalResource {
+    /// `BoundExternalResource::Serialize`.
+    fn serialize_fields(&self, serializer: &mut dyn roastedduck_serde::Serializer) -> Result<()> {
+        serializer.write_property(100, "operation", &self.operation)?;
+        serializer.write_property_with_default(101, "type", &self.type_name)?;
+        serializer.write_property_with_default(102, "name", &self.name)?;
+        serializer.write_property_with_default(103, "params", &self.params)?;
+        serializer.write_property(104, "handle", &self.handle)
+    }
+}
+
+impl roastedduck_serde::DeserializeObject for BoundExternalResource {
+    /// `BoundExternalResource::Deserialize`.
+    fn deserialize_fields(deserializer: &mut dyn roastedduck_serde::Deserializer) -> Result<Self> {
+        Ok(Self {
+            operation: deserializer.read_property(100, "operation")?,
+            type_name: deserializer.read_property_with_default(101, "type")?,
+            name: deserializer.read_property_with_default(102, "name")?,
+            params: deserializer.read_property_with_default(103, "params")?,
+            handle: deserializer.read_property(104, "handle")?,
+        })
+    }
+}
+
+roastedduck_serde::impl_object_serde!(BoundExternalResource);
+
 /// Operator-specific data of a logical operator.
 #[derive(Clone, Debug)]
 pub enum LogicalKind {
@@ -546,6 +587,9 @@ pub enum LogicalKind {
     },
     /// `ATTACH`, options evaluated.
     Attach(Box<roastedduck_ast::AttachInfo>),
+    /// `CREATE / REGISTER / DESTROY EXTERNAL RESOURCE` (DuckDB 2.0.1's
+    /// `LogicalExternalResource`).
+    ExternalResource(Box<BoundExternalResource>),
     /// `DETACH`.
     Detach(roastedduck_ast::DetachInfo),
     /// `LOAD` / `INSTALL` (DuckDB's `LogicalSimple` of a `LoadInfo`).
@@ -1192,6 +1236,7 @@ impl LogicalOperator {
             LogicalKind::Set { .. } => T::LogicalSet,
             LogicalKind::Reset { .. } => T::LogicalReset,
             LogicalKind::Attach(_) => T::LogicalAttach,
+            LogicalKind::ExternalResource(_) => T::LogicalExternalResource,
             LogicalKind::Detach(_) => T::LogicalDetach,
             LogicalKind::Load(_) => T::LogicalLoad,
             LogicalKind::UpdateExtensions(_) => T::LogicalUpdateExtensions,
@@ -1360,6 +1405,7 @@ impl LogicalOperator {
             | LogicalKind::Set { .. }
             | LogicalKind::Reset { .. }
             | LogicalKind::Attach(_)
+            | LogicalKind::ExternalResource(_)
             | LogicalKind::Detach(_)
             | LogicalKind::Load(_)
             | LogicalKind::UpdateExtensions(_)
@@ -1577,6 +1623,7 @@ impl LogicalOperator {
             | LogicalKind::Set { .. }
             | LogicalKind::Reset { .. }
             | LogicalKind::Attach(_)
+            | LogicalKind::ExternalResource(_)
             | LogicalKind::Detach(_)
             | LogicalKind::Load(_)
             | LogicalKind::UpdateExtensions(_)

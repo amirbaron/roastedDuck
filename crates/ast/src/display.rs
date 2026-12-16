@@ -1603,3 +1603,50 @@ fn merge_to_sql(node: &QueryNode, merge: &crate::MergeQueryNode) -> ByteString {
     result.push_bytes(returning_to_sql(&merge.returning_list));
     result
 }
+
+impl crate::ExternalResourceStatement {
+    /// The statement as SQL (DuckDB 2.0.1's `ExternalResourceStatement::ToString`): the type as a
+    /// string literal, the name and the option keys quoted where needed.
+    pub fn to_sql_bytes(&self) -> ByteString {
+        let mut result = ByteString::new();
+        match self.operation {
+            crate::ExternalResourceOperation::Create => {
+                result.push_bytes("CREATE EXTERNAL RESOURCE ");
+                result.push_bytes(crate::keyword::sql_string(&self.type_name));
+                if !self.name.is_empty() {
+                    result.push_bytes(" AS ");
+                    result.push_bytes(sql_identifier(&self.name));
+                }
+                if !self.options.is_empty() {
+                    result.push_bytes(" (");
+                    for (index, (key, value)) in self.options.iter().enumerate() {
+                        if index > 0 {
+                            result.push_bytes(", ");
+                        }
+                        result.push_bytes(sql_identifier(key));
+                        result.push(b' ');
+                        result.push_bytes(value.to_sql_bytes());
+                    }
+                    result.push(b')');
+                }
+            }
+            crate::ExternalResourceOperation::Register => {
+                result.push_bytes("REGISTER EXTERNAL RESOURCE ");
+                result.push_bytes(crate::keyword::sql_string(&self.type_name));
+                if !self.name.is_empty() {
+                    result.push_bytes(" AS ");
+                    result.push_bytes(sql_identifier(&self.name));
+                }
+                result.push_bytes(" FROM ");
+                if let Some(handle) = &self.handle {
+                    result.push_bytes(handle.to_sql_bytes());
+                }
+            }
+            crate::ExternalResourceOperation::Destroy => {
+                result.push_bytes("DESTROY EXTERNAL RESOURCE ");
+                result.push_bytes(sql_identifier(&self.name));
+            }
+        }
+        result
+    }
+}

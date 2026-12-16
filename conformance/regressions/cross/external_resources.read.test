@@ -1,0 +1,75 @@
+# name: conformance/regressions/cross/external_resources.read.test
+# description: Opens the file external_resources.write.test wrote (with either engine): the WAL
+#              replays the callbacks' macros and every sequence step the callbacks took on their
+#              internal connections; nothing of the resources themselves was stored, so a new
+#              instance knows no types and no resources until they are registered again.
+#              Run by scripts/regressions.sh with REGRESSION_CROSS_DIR set.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/external_resources.db' AS db;
+
+query I
+SELECT count(*) FROM duckdb_external_resource_types();
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_external_resources();
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_databases() WHERE database_name = 'borrowed';
+----
+0
+
+# Two creates, one destroy and the status-only register: three steps.
+query I
+SELECT nextval('db.provisioned');
+----
+4
+
+query I
+SELECT sum(i) FROM db.notes;
+----
+3
+
+query T
+SELECT function_name FROM duckdb_functions() WHERE database_name = 'db' AND function_type = 'table_macro' ORDER BY ALL;
+----
+c_create
+c_destroy
+c_status
+
+# The resources are registered again from their handles, and work as before.
+statement ok
+USE db;
+
+statement ok
+CALL register_external_resource_type('x@local', kind := 'catalog', create_function := 'c_create',
+    status_function := 'c_status', destroy_function := 'c_destroy');
+
+statement ok
+REGISTER EXTERNAL RESOURCE 'x@local' AS two FROM MAP {'id': 'r2'};
+
+statement ok
+DESTROY EXTERNAL RESOURCE two;
+
+query I
+SELECT nextval('db.provisioned');
+----
+6
+
+statement ok
+USE memory;
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+DETACH db;

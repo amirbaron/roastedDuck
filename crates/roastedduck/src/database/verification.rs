@@ -53,6 +53,7 @@ fn statement_to_sql(statement: &SqlStatement) -> Option<ByteString> {
         SqlStatementKind::Select(select) => Some(select.to_sql_bytes()),
         SqlStatementKind::Insert(insert) => Some(insert.to_sql_bytes()),
         SqlStatementKind::Set(set) => Some(set_to_sql(set)),
+        SqlStatementKind::ExternalResource(statement) => Some(statement.to_sql_bytes()),
         _ => None,
     }
 }
@@ -100,7 +101,9 @@ impl Connection {
             |connection, _| connection.verify_statement_as(verification, statement, allow_nested_statements),
         );
         self.verification_running = false;
-        self.client.interrupt_flag().store(false, Ordering::Release);
+        if !self.shares_interrupt {
+            self.client.interrupt_flag().store(false, Ordering::Release);
+        }
         outcome
     }
 

@@ -257,6 +257,8 @@ impl SerializeObject for LogicalOperator {
                 properties::LogicalReset { name, scope: *scope }.serialize_fields(serializer)
             }
             LogicalKind::Attach(info) => serialize_simple(&ParseInfo::Attach(info.clone()), serializer),
+            // `LogicalExternalResource::Serialize`.
+            LogicalKind::ExternalResource(data) => serializer.write_property(200, "data", data.as_ref()),
             LogicalKind::Detach(info) => serialize_simple(&ParseInfo::Detach(info.clone()), serializer),
             LogicalKind::Load(info) => serialize_simple(&ParseInfo::Load(info.clone()), serializer),
             LogicalKind::UpdateExtensions(info) => {

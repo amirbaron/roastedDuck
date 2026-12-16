@@ -125,6 +125,10 @@ pub(crate) struct DatabaseInstance {
     /// The replacement scans clients added (DuckDB's `DBConfig::replacement_scans` after
     /// the built-in ones).
     replacement_scans: std::sync::RwLock<Vec<roastedduck_planner::ReplacementScan>>,
+    /// The external resource types (DuckDB 2.0.1's `ExternalResourceTypeRegistry`).
+    pub(crate) external_resource_types: crate::external_resources::ExternalResourceTypeRegistry,
+    /// The registered external resources (DuckDB 2.0.1's `ExternalResourcesManager`).
+    pub(crate) external_resources: crate::external_resources::ExternalResourcesManager,
 }
 
 /// What the database's own functions reach through the client context (DuckDB's
@@ -2068,6 +2072,9 @@ impl Database {
         for set in crate::read_file::read_file_functions() {
             system_catalog.register_table_functions(set)?;
         }
+        for set in crate::external_resources::table_functions() {
+            system_catalog.register_table_functions(set)?;
+        }
         for set in crate::system_functions::builtin_pragma_functions() {
             system_catalog.register_pragma_functions(set)?;
         }
@@ -2143,6 +2150,8 @@ impl Database {
             index_types: Arc::default(),
             external_extensions: Arc::default(),
             replacement_scans: std::sync::RwLock::default(),
+            external_resource_types: crate::external_resources::ExternalResourceTypeRegistry::default(),
+            external_resources: crate::external_resources::ExternalResourcesManager::default(),
         };
         for (option, value) in extensions {
             instance.add_extension_option(option.clone());
@@ -2654,6 +2663,8 @@ impl Database {
         )))?;
         let mut connection = Connection {
             query_deadline: None,
+            base_deadline: None,
+            shares_interrupt: false,
             synced_globals: GlobalSettings::default(),
             local_overrides: std::collections::HashSet::new(),
             temp_catalog,
@@ -2684,6 +2695,30 @@ impl Database {
             .function_client
             .set_interrupt_flag(connection.client.interrupt_flag());
         connection.sync_global_settings();
+        Ok(connection)
+    }
+
+    /// An internal connection (DuckDB 2.0.1's `Connection::CreateInternal`): with a `caller`,
+    /// one level deeper than it, interrupted with it and bound by its query's deadline
+    /// (`CreateInternal(ClientContext &caller)`).
+    pub(crate) fn connect_internal(
+        &self,
+        caller: Option<&roastedduck_function::FunctionClient>,
+    ) -> Result<Connection> {
+        let mut connection = self.connect()?;
+        if let Some(caller) = caller {
+            connection
+                .function_client
+                .set_internal_depth(caller.internal_depth() + 1);
+            connection.base_deadline = caller.query_deadline();
+            if let Some(flag) = caller.interrupt_flag() {
+                connection.client = Arc::new(ClientHandle::sharing(flag));
+                connection
+                    .function_client
+                    .set_interrupt_flag(connection.client.interrupt_flag());
+                connection.shares_interrupt = true;
+            }
+        }
         Ok(connection)
     }
 
@@ -2853,6 +2888,20 @@ impl Database {
         &self.instance
     }
 
+    /// A weak reference to the instance, which does not keep it open.
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<DatabaseInstance> {
+        Arc::downgrade(&self.instance)
+    }
+
+    /// `ExtensionHelper::AutoLoadExtension` of a bundled extension: loads it, unless it is
+    /// not compiled in.
+    pub(crate) fn autoload_extension(&self, name: &str) -> Result<()> {
+        if let Some(extension) = StaticExtension::from_name(name) {
+            self.instance.load_static_extension(extension)?;
+        }
+        Ok(())
+    }
+
     /// The database of an instance still open.
     pub(crate) fn from_instance(instance: &std::sync::Weak<DatabaseInstance>) -> Option<Self> {
         instance.upgrade().map(|instance| Self { instance })
@@ -2868,6 +2917,11 @@ pub struct Connection {
     /// When the running query runs out of time (`max_execution_time`, DuckDB's
     /// `ClientContext::query_deadline`).
     query_deadline: Option<std::time::Instant>,
+    /// For an internal connection, the deadline of the query it runs for: its queries end
+    /// there too (DuckDB 2.0.1's `QueryDeadlinePassed` through `base_context`).
+    base_deadline: Option<std::time::Instant>,
+    /// Whether the interrupt flag is the client's this internal connection runs for.
+    shares_interrupt: bool,
     database: Database,
     /// The global options as last applied to `settings`.
     synced_globals: GlobalSettings,
@@ -3421,6 +3475,11 @@ impl Connection {
             .and_then(|milliseconds| {
                 std::time::Instant::now().checked_add(std::time::Duration::from_millis(milliseconds))
             });
+        // An internal connection is also out of time when the query it runs for is.
+        self.query_deadline = match (self.query_deadline, self.base_deadline) {
+            (Some(own), Some(base)) => Some(own.min(base)),
+            (own, base) => own.or(base),
+        };
         self.function_client.set_query_deadline(self.query_deadline);
         // `PendingStatementOrPreparedStatement` starts the profiler first.
         let is_explain_analyze = matches!(
@@ -4642,10 +4701,256 @@ impl Connection {
         }
         let instance = self.database.instance();
         for attached in attaches {
+            let was_current = instance
+                .databases
+                .get(attached.name())
+                .is_some_and(|current| Arc::ptr_eq(&current, &attached));
             instance
                 .databases
                 .detach_if_current(&attached, instance.checkpoint_on_shutdown());
+            // The rollback of an attach tears down the resource it owned, best-effort, once
+            // the rollback is done (`AddPendingTeardown`, `DrainPendingTeardowns`).
+            if was_current && let Some(deleter) = attached.extract_deleter() {
+                deleter.try_delete();
+            }
         }
+    }
+
+    /// `PhysicalAttach::GetDataInternal`. `ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE`
+    /// provisions a resource the attachment owns: DETACH tears it down. `ATTACH TO EXTERNAL
+    /// RESOURCE <name>` borrows a registered one: DETACH leaves it for DESTROY.
+    fn run_attach(&mut self, info: &roastedduck_ast::AttachInfo) -> Result<()> {
+        let Some(external) = info.external_resource.as_deref() else {
+            self.attach_database(info)?;
+            return Ok(());
+        };
+        let mut info = info.clone();
+        let instance = &self.database.instance;
+        let (launched, owner, borrowed) = if external.reference_name.is_empty() {
+            // The scoped resource is anonymous; its log entries are labelled with the
+            // database it backs.
+            let resource_name = String::from_utf8_lossy(info.name.as_bytes()).into_owned();
+            let params: Vec<(roastedduck_common::ByteString, Value)> = external
+                .params
+                .iter()
+                .map(|(key, value)| (key.as_str().into(), value.clone()))
+                .collect();
+            let launched = crate::external_resources::provision(
+                &self.database,
+                &self.function_client,
+                &external.provider,
+                &params,
+                &resource_name,
+                &Value::null(LogicalType::SQLNULL),
+            )?;
+            (
+                launched,
+                Some((external.provider.clone(), resource_name)),
+                String::new(),
+            )
+        } else {
+            let Some(resource) = instance.external_resources.lookup(&external.reference_name) else {
+                return Err(Error::invalid_input(format!(
+                    "no external resource named \"{}\" is registered",
+                    external.reference_name
+                )));
+            };
+            // The current endpoint, resolved from the registered handle; no deleter.
+            let launched = crate::external_resources::provision(
+                &self.database,
+                &self.function_client,
+                &resource.type_name,
+                &[],
+                &resource.name,
+                &resource.handle,
+            )?;
+            (launched, None, resource.name)
+        };
+        let deleter = owner.map(|(resource_type, resource_name)| {
+            crate::external_resources::ResourceDeleter::new(
+                &self.database,
+                launched.deleter_function.clone(),
+                launched.deleter_payload.clone(),
+                resource_type,
+                resource_name,
+            )
+        });
+        // Applying the resource, its options and the attach itself can all fail with the
+        // resource provisioned and nothing owning it: one guard covers them all.
+        let attached = crate::external_resources::apply_launched_resource(&launched, &mut info)
+            .and_then(|()| self.attach_database(&info));
+        match attached {
+            Ok(Some(attached)) => {
+                attached.set_external_resource(crate::attached::AttachmentResource { deleter, borrowed });
+                Ok(())
+            }
+            // IF NOT EXISTS found the name taken.
+            Ok(None) => Ok(()),
+            Err(error) => {
+                // A resource this statement provisioned is reaped; a borrowed one never is.
+                if let Some(deleter) = deleter {
+                    deleter.try_delete();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The attach of `PhysicalAttach` (`DatabaseManager::AttachDatabase`): `None` when IF NOT
+    /// EXISTS found the name taken.
+    fn attach_database(
+        &mut self,
+        info: &roastedduck_ast::AttachInfo,
+    ) -> Result<Option<Arc<AttachedDatabase>>> {
+        // `FinalizeAttach`: a replaced attachment's resource is torn down best-effort once the
+        // replacement is in effect.
+        let replaced = (info.on_conflict == roastedduck_ast::OnCreateConflict::ReplaceOnConflict)
+            .then(|| self.database.instance.databases.get(&info.name))
+            .flatten();
+        let attached = self.attach_database_inner(info)?;
+        if let (Some(replaced), Some(attached)) = (&replaced, &attached)
+            && !Arc::ptr_eq(replaced, attached)
+            && let Some(deleter) = replaced.extract_deleter()
+        {
+            deleter.try_delete();
+        }
+        Ok(attached)
+    }
+
+    fn attach_database_inner(
+        &mut self,
+        info: &roastedduck_ast::AttachInfo,
+    ) -> Result<Option<Arc<AttachedDatabase>>> {
+        let options = AttachOptions::from_info(info, crate::AccessMode::Automatic)?;
+        // `PhysicalAttach::GetDataInternal`: a `type:` prefix names the type when
+        // the TYPE option does not; `DatabaseManager::GetDatabaseType` treats
+        // `duckdb` as no type, checks the file's magic bytes without one (data
+        // files are attached as views on them) and loads the extension of any
+        // other type, whose storage roastedduck does not have.
+        let mut path = info.path.as_bytes();
+        let mut db_type = options.db_type.clone();
+        if db_type.is_none()
+            && let Some(prefix) = crate::attached::extension_prefix(path)
+        {
+            db_type = Some(prefix.to_ascii_lowercase().into());
+            path = &path[prefix.len() + 1..];
+        }
+        let duckdb_type = db_type.as_deref() == Some(b"duckdb".as_slice());
+        if let Some(db_type) = db_type.filter(|db_type| db_type != "duckdb") {
+            self.load_storage_extension(&db_type)?;
+            if db_type.eq_ignore_ascii_case(b"postgres") || db_type.eq_ignore_ascii_case(b"postgres_scanner")
+            {
+                if self.current_setting("enable_external_access")?.as_bool() == Some(false) {
+                    return Err(Error::new(
+                        ErrorKind::Permission,
+                        "Attaching Postgres databases is disabled through configuration",
+                    ));
+                }
+                let mut config = crate::postgres::AttachConfig::parse(info)?;
+                config.pool = crate::postgres::pool::from_client(&self.function_client)?;
+                let instance = &self.database.instance;
+                let name = if config.secret.is_empty() {
+                    "__default_postgres"
+                } else {
+                    &config.secret
+                };
+                let mut secret =
+                    instance
+                        .secrets
+                        .get_secret_by_name(name, None, &self.transactions.current())?;
+                if secret.is_none() {
+                    secret = instance.secrets.get_secret_by_name(
+                        name,
+                        Some("local_file"),
+                        &self.transactions.current(),
+                    )?;
+                }
+                if secret.is_none() && !config.secret.is_empty() {
+                    return Err(Error::binder(format!(
+                        "Secret with name \"{}\" not found",
+                        config.secret
+                    )));
+                }
+                config.secret_entry = secret.map(|s| s.secret);
+                let attached = instance.databases.attach_postgres(
+                    info,
+                    path,
+                    &options,
+                    config,
+                    instance,
+                    &self.function_client,
+                )?;
+                if let Some(attached) = &attached
+                    && !self.transactions.is_auto_commit()
+                {
+                    self.transaction_attaches.push(Arc::clone(attached));
+                }
+                return Ok(attached);
+            }
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "Unrecognized storage type \"{db_type}\""
+            )));
+        }
+        let attached = if !duckdb_type && crate::attached::is_open_file(path)? {
+            self.database
+                .attach_open_file(&info.name, path, &options, info.on_conflict)?
+        } else {
+            self.database
+                .attach(&info.name, path, &options, info.on_conflict)?
+        };
+        if let Some(attached) = &attached
+            && !self.transactions.is_auto_commit()
+        {
+            self.transaction_attaches.push(Arc::clone(attached));
+        }
+        Ok(attached)
+    }
+
+    /// `PhysicalExternalResource::GetDataInternal`: CREATE / REGISTER record a resource under
+    /// its name; DESTROY tears it down, forgets it and then detaches the attachments that
+    /// borrowed it (`DetachResourceBorrowers`), best-effort: DETACH refuses a connection's
+    /// default database, and DESTROY goes through anyway.
+    fn run_external_resource(
+        &mut self,
+        data: &roastedduck_planner::operator::BoundExternalResource,
+    ) -> Result<()> {
+        use roastedduck_ast::ExternalResourceOperation;
+        match data.operation {
+            ExternalResourceOperation::Create | ExternalResourceOperation::Register => {
+                crate::external_resources::register_statement(&self.database, &self.function_client, data)
+            }
+            ExternalResourceOperation::Destroy => {
+                let name =
+                    crate::external_resources::destroy_statement(&self.database, data.name.as_bytes())?;
+                let borrowers: Vec<_> = self
+                    .database
+                    .instance
+                    .databases
+                    .all()
+                    .into_iter()
+                    .filter(|database| database.borrowed_resource_name() == name)
+                    .map(|database| database.name())
+                    .collect();
+                for borrower in borrowers {
+                    let _ = self.detach(&roastedduck_ast::DetachInfo {
+                        name: borrower.as_ref().into(),
+                        if_not_found: roastedduck_ast::OnEntryNotFound::ReturnNull,
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// `QualifyTableCallback` in this connection's search path, in a transaction of its own.
+    pub(crate) fn qualify_table_callback(&mut self, name: &str) -> Result<Option<String>> {
+        self.query("BEGIN TRANSACTION")?;
+        let transaction = self.transactions.current();
+        let context = self.client_context(transaction);
+        let qualified = crate::external_resources::qualify_table_callback(&context, name);
+        drop(context);
+        self.query("COMMIT")?;
+        qualified
     }
 
     /// `DETACH name` (`DatabaseManager::DetachDatabase`).
@@ -4671,11 +4976,21 @@ impl Connection {
             )));
         }
         let instance = self.database.instance();
+        // `ExtractDeleter`: the resource the attachment owns is torn down last, as it runs SQL;
+        // the detach itself is complete either way.
+        let detached = instance.databases.get(&info.name);
         match instance
             .databases
             .detach(&info.name, instance.checkpoint_on_shutdown())
         {
-            Some(result) => result,
+            Some(result) => {
+                let deleter = detached.and_then(|database| database.extract_deleter());
+                result?;
+                match deleter {
+                    Some(deleter) => deleter.delete(),
+                    None => Ok(()),
+                }
+            }
             None if info.if_not_found == roastedduck_ast::OnEntryNotFound::ReturnNull => Ok(()),
             None => Err(Error::binder(roastedduck_common::byte_format!(
                 "Failed to detach database with name \"{}\": database not found",
@@ -5276,6 +5591,7 @@ impl Connection {
         let operator_type = match &plan.kind {
             LogicalKind::Transaction { .. } => Some("TRANSACTION"),
             LogicalKind::Attach(_) => Some("ATTACH"),
+            LogicalKind::ExternalResource(_) => Some("EXTERNAL_RESOURCE"),
             LogicalKind::Detach(_) => Some("DETACH"),
             LogicalKind::Load(_) => Some("LOAD"),
             LogicalKind::UpdateExtensions(_) => Some("UPDATE_EXTENSIONS"),
@@ -5361,89 +5677,11 @@ impl Connection {
                 return Ok(StatementRun::Done(nothing()));
             }
             LogicalKind::Attach(info) => {
-                let options = AttachOptions::from_info(info, crate::AccessMode::Automatic)?;
-                // `PhysicalAttach::GetDataInternal`: a `type:` prefix names the type when
-                // the TYPE option does not; `DatabaseManager::GetDatabaseType` treats
-                // `duckdb` as no type, checks the file's magic bytes without one (data
-                // files are attached as views on them) and loads the extension of any
-                // other type, whose storage roastedduck does not have.
-                let mut path = info.path.as_bytes();
-                let mut db_type = options.db_type.clone();
-                if db_type.is_none()
-                    && let Some(prefix) = crate::attached::extension_prefix(path)
-                {
-                    db_type = Some(prefix.to_ascii_lowercase().into());
-                    path = &path[prefix.len() + 1..];
-                }
-                let duckdb_type = db_type.as_deref() == Some(b"duckdb".as_slice());
-                if let Some(db_type) = db_type.filter(|db_type| db_type != "duckdb") {
-                    self.load_storage_extension(&db_type)?;
-                    if db_type.eq_ignore_ascii_case(b"postgres")
-                        || db_type.eq_ignore_ascii_case(b"postgres_scanner")
-                    {
-                        if self.current_setting("enable_external_access")?.as_bool() == Some(false) {
-                            return Err(Error::new(
-                                ErrorKind::Permission,
-                                "Attaching Postgres databases is disabled through configuration",
-                            ));
-                        }
-                        let mut config = crate::postgres::AttachConfig::parse(info)?;
-                        config.pool = crate::postgres::pool::from_client(&self.function_client)?;
-                        let instance = &self.database.instance;
-                        let name = if config.secret.is_empty() {
-                            "__default_postgres"
-                        } else {
-                            &config.secret
-                        };
-                        let mut secret =
-                            instance
-                                .secrets
-                                .get_secret_by_name(name, None, &self.transactions.current())?;
-                        if secret.is_none() {
-                            secret = instance.secrets.get_secret_by_name(
-                                name,
-                                Some("local_file"),
-                                &self.transactions.current(),
-                            )?;
-                        }
-                        if secret.is_none() && !config.secret.is_empty() {
-                            return Err(Error::binder(format!(
-                                "Secret with name \"{}\" not found",
-                                config.secret
-                            )));
-                        }
-                        config.secret_entry = secret.map(|s| s.secret);
-                        let attached = instance.databases.attach_postgres(
-                            info,
-                            path,
-                            &options,
-                            config,
-                            instance,
-                            &self.function_client,
-                        )?;
-                        if let Some(attached) = attached
-                            && !self.transactions.is_auto_commit()
-                        {
-                            self.transaction_attaches.push(attached);
-                        }
-                        return Ok(StatementRun::Done(nothing()));
-                    }
-                    return Err(Error::binder(roastedduck_common::byte_format!(
-                        "Unrecognized storage type \"{db_type}\""
-                    )));
-                }
-                let attached = if !duckdb_type && crate::attached::is_open_file(path)? {
-                    self.database
-                        .attach_open_file(&info.name, path, &options, info.on_conflict)?
-                } else {
-                    self.database
-                        .attach(&info.name, path, &options, info.on_conflict)?
-                };
-                if let Some(attached) = attached
-                    && !self.transactions.is_auto_commit()
-                {
-                    self.transaction_attaches.push(attached);
-                }
+                self.run_attach(info)?;
+                return Ok(StatementRun::Done(nothing()));
+            }
+            LogicalKind::ExternalResource(data) => {
+                self.run_external_resource(data)?;
                 return Ok(StatementRun::Done(nothing()));
             }
             LogicalKind::Detach(info) => {

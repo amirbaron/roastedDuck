@@ -21,6 +21,7 @@ mod create_macro;
 mod create_trigger;
 mod trigger_expansion;
 mod export;
+mod external_resource;
 pub(super) mod merge_into;
 pub(super) mod modify;
 mod table;
@@ -82,6 +83,9 @@ pub fn bind_statement(scope: &mut BindScope<'_>, statement: &mut SqlStatement) -
         SqlStatementKind::Call(call) => bind_call(scope, call),
         SqlStatementKind::Alter(info) => alter::bind_alter(scope, info),
         SqlStatementKind::Attach(info) => bind_attach(scope, info),
+        SqlStatementKind::ExternalResource(statement) => {
+            external_resource::bind_external_resource(scope, statement)
+        }
         SqlStatementKind::Detach(info) => Ok(bind_detach(scope, info)),
         SqlStatementKind::Load(info) => Ok(bind_load(scope, info)),
         SqlStatementKind::UpdateExtensions(info) => Ok(BoundStatement::new(
@@ -370,6 +374,10 @@ fn bind_attach(scope: &mut BindScope<'_>, info: &mut roastedduck_ast::AttachInfo
             )));
         }
         bound_info.options.insert(name.to_ascii_lowercase(), value);
+    }
+    // The external resource clause (`ATTACH TO [NEW TEMPORARY] EXTERNAL RESOURCE ...`).
+    if let Some(external_resource) = bound_info.external_resource.as_deref_mut() {
+        external_resource::bind_attach_external_resource(scope, external_resource)?;
     }
     Ok(success(LogicalOperator::new(LogicalKind::Attach(Box::new(
         bound_info,

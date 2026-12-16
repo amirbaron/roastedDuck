@@ -520,6 +520,9 @@ impl BufferingStorage {
         self.buffer_contexts.clear();
         self.entries.clear();
         self.contexts.clear();
+        // `ResetLogBuffers`: a context is written again with the next entry that uses it, or
+        // a truncated storage would keep entries whose context it no longer has.
+        self.registered.clear();
     }
 
     /// `Truncate`.
@@ -722,6 +725,19 @@ fn default_log_types() -> Vec<LogTypeInfo> {
             "Metrics",
             LogLevel::Info,
             vec![("metric", LogicalType::VARCHAR), ("value", LogicalType::VARCHAR)],
+        ),
+        // `ExternalResourceLogType` (DuckDB 2.0.1): one external resource callback.
+        structured(
+            crate::external_resources::LOG_TYPE,
+            LogLevel::Info,
+            vec![
+                ("resource_type", LogicalType::VARCHAR),
+                ("resource_name", LogicalType::VARCHAR),
+                ("operation", LogicalType::VARCHAR),
+                ("outcome", LogicalType::VARCHAR),
+                ("error", LogicalType::VARCHAR),
+                ("extra_info", headers()),
+            ],
         ),
     ]
 }
