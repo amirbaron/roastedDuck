@@ -555,12 +555,13 @@ fn structure(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -
 pub(crate) fn structure_function() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("json_structure");
     for input in input_types() {
-        set.add(ScalarFunction::new(
-            "json_structure",
-            vec![input],
-            json_type(),
-            structure,
-        ));
+        // Only a VARCHAR input can be malformed JSON (`SetFallible` before the JSON overload).
+        let fallible = !crate::json_functions::is_json_type(&input);
+        let mut function = ScalarFunction::new("json_structure", vec![input], json_type(), structure);
+        if fallible {
+            function.set_fallible();
+        }
+        set.add(function);
     }
     set
 }

@@ -185,7 +185,7 @@ pub fn array_length_functions() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("array_length");
     set.add(unbound("array_length", vec![any_list()]).with_bind(bind_length));
     set.add(unbound("array_length", vec![any_list(), LogicalType::BIGINT]).with_bind(bind_length_dimension));
-    set
+    set.fallible()
 }
 
 /// `strlen`: the size in bytes.

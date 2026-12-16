@@ -331,5 +331,5 @@ pub fn time_bucket_functions() -> ScalarFunctionSet {
         LogicalType::TIMESTAMP,
         time_bucket_origin_rows
     );
-    set
+    set.fallible()
 }

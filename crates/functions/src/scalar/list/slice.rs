@@ -378,7 +378,7 @@ pub fn list_slice_functions() -> ScalarFunctionSet {
         function.null_handling = NullHandling::Special;
         set.add(function);
     }
-    set
+    set.fallible()
 }
 
 /// DuckDB's `ListFlattenFunction`: concatenates the non-NULL inner lists.

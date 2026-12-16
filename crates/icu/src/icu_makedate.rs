@@ -259,7 +259,7 @@ pub(crate) fn make_timestamptz_functions() -> ScalarFunctionSet {
         LogicalType::TIMESTAMP_TZ,
         from_micros,
     ));
-    set
+    set.fallible()
 }
 
 /// The name of a cast's source type, for errors.

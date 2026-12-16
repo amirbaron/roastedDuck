@@ -206,5 +206,8 @@ fn range_set(name: &str, inclusive: bool) -> ScalarFunctionSet {
 
 /// The scalar `range` (exclusive end) and `generate_series` (inclusive end).
 pub fn range_functions() -> Vec<ScalarFunctionSet> {
-    vec![range_set("range", false), range_set("generate_series", true)]
+    vec![
+        range_set("range", false).fallible(),
+        range_set("generate_series", true).fallible(),
+    ]
 }

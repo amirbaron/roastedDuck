@@ -88,5 +88,5 @@ pub(crate) fn current_functions() -> Vec<ScalarFunctionSet> {
 
     let mut today = ScalarFunctionSet::new("today");
     today.add(current_function("today", LogicalType::DATE, current_date));
-    vec![current_time_set, current_date_set, today]
+    vec![current_time_set.fallible(), current_date_set, today]
 }

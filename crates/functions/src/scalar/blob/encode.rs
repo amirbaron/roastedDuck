@@ -152,7 +152,7 @@ pub fn decode_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 #[cfg(test)]

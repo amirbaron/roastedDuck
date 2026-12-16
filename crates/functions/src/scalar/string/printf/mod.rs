@@ -141,10 +141,10 @@ fn printf_set(name: &'static str, run: fn(&[u8], &[Arg<'_>]) -> Result<Vec<u8>>)
 
 /// `printf(format, ...)`.
 pub fn printf_functions() -> ScalarFunctionSet {
-    printf_set("printf", parse::sprintf)
+    printf_set("printf", parse::sprintf).fallible()
 }
 
 /// `format(format, ...)`.
 pub fn format_functions() -> ScalarFunctionSet {
-    printf_set("format", parse::format)
+    printf_set("format", parse::format).fallible()
 }

@@ -530,7 +530,7 @@ pub(crate) fn strftime_functions() -> ScalarFunctionSet {
         )
         .with_bind(icu_datefunc::bind),
     );
-    set
+    set.fallible()
 }
 
 /// A placeholder to keep `Value` imported for the constant folding helpers.

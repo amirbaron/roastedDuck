@@ -284,6 +284,8 @@ fn overloads<T: BitInput + 'static>(set: &mut AggregateFunctionSet, ty: &Logical
     )
     .with_bind(bind_bitstring_agg)
     .with_serialize(serialize_bounds)
+    // Out-of-range inputs and invalid or missing bounds throw.
+    .fallible()
     // `BitstringPropagateStats`: the argument's statistics give the bounds.
     .with_statistics(|_, arguments| {
         let (min, max) = arguments.first()?.clone()?;

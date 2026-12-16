@@ -206,6 +206,9 @@ pub(super) fn function(
             }
         })
     });
+    // The Python callable can raise, and its results can fail to convert: like a C API
+    // function it is fallible, so the optimizer never moves it past a filter.
+    function.set_fallible();
     if arrow {
         function.bind = Some(std::sync::Arc::new(|_, input| {
             let mut properties = ClientProperties::default();

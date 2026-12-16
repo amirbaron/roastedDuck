@@ -575,10 +575,10 @@ pub fn lambda_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> {
     reduce_set.add(with_initial);
     vec![
         (
-            transform,
+            transform.fallible(),
             &["array_transform", "list_apply", "array_apply", "apply"],
         ),
-        (filter, &["array_filter", "filter"]),
-        (reduce_set, &["array_reduce", "reduce"]),
+        (filter.fallible(), &["array_filter", "filter"]),
+        (reduce_set.fallible(), &["array_reduce", "reduce"]),
     ]
 }

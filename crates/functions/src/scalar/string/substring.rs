@@ -1,7 +1,9 @@
 //! `substring`/`substr` and `substring_grapheme` (DuckDB's `substring.cpp`).
 
+use std::sync::Arc;
+
 use roastedduck_common::{Error, Result};
-use roastedduck_function::{ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{BindInput, FunctionData, FunctionErrors, ScalarFunction, ScalarFunctionSet};
 use roastedduck_types::{DataChunk, LogicalType, StringT, Vector, VectorKind};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -252,37 +254,80 @@ fn substring_references(args: &DataChunk, op: Substring, result: &mut Vector) ->
     Ok(true)
 }
 
+/// Whether a substring offset and length are in the range the kernel supports, so that it
+/// cannot throw (DuckDB's `SubstringInSupportedRange`).
+pub(crate) fn substring_in_supported_range(offset: i64, length: i64) -> bool {
+    (SUPPORTED_LOWER_BOUND..=SUPPORTED_UPPER_BOUND).contains(&offset)
+        && (SUPPORTED_LOWER_BOUND..=SUPPORTED_UPPER_BOUND).contains(&length)
+}
+
+/// DuckDB's `SubstringBind`: a call with a constant offset and length in the supported
+/// range cannot throw.
+fn bind_substring(
+    function: &mut ScalarFunction,
+    input: &BindInput<'_>,
+) -> Result<Option<Arc<dyn FunctionData>>> {
+    let constant = |index: usize| -> Result<Option<i64>> {
+        match input.constants.get(index).and_then(Option::as_ref) {
+            Some(value) if !value.is_null() => crate::values::as_bigint(value).map(Some),
+            _ => Ok(None),
+        }
+    };
+    let Some(offset) = constant(1)? else {
+        return Ok(None);
+    };
+    let length = if input.argument_types.len() == 3 {
+        let Some(length) = constant(2)? else {
+            return Ok(None);
+        };
+        length
+    } else {
+        i64::from(u32::MAX)
+    };
+    if substring_in_supported_range(offset, length) {
+        function.errors = FunctionErrors::CannotError;
+    }
+    Ok(None)
+}
+
 fn substring_set(name: &str, op: Substring) -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new(name);
-    set.add(ScalarFunction::new(
-        name,
-        vec![LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BIGINT],
-        LogicalType::VARCHAR,
-        move |args, _, result| {
-            if substring_references(args, op, result)? {
-                return Ok(());
-            }
-            ternary::<Str, i64, i64, StrOut>(args, result, |input, offset, length, out| {
-                out.extend_from_slice(op(input, offset, length)?);
-                Ok(true)
-            })
-        },
-    ));
-    set.add(ScalarFunction::new(
-        name,
-        vec![LogicalType::VARCHAR, LogicalType::BIGINT],
-        LogicalType::VARCHAR,
-        move |args, _, result| {
-            if substring_references(args, op, result)? {
-                return Ok(());
-            }
-            binary::<Str, i64, StrOut>(args, result, |input, offset, out| {
-                out.extend_from_slice(op(input, offset, i64::from(u32::MAX))?);
-                Ok(true)
-            })
-        },
-    ));
-    set
+    set.add(
+        ScalarFunction::new(
+            name,
+            vec![LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BIGINT],
+            LogicalType::VARCHAR,
+            move |args, _, result| {
+                if substring_references(args, op, result)? {
+                    return Ok(());
+                }
+                ternary::<Str, i64, i64, StrOut>(args, result, |input, offset, length, out| {
+                    out.extend_from_slice(op(input, offset, length)?);
+                    Ok(true)
+                })
+            },
+        )
+        .with_bind(bind_substring),
+    );
+    set.add(
+        ScalarFunction::new(
+            name,
+            vec![LogicalType::VARCHAR, LogicalType::BIGINT],
+            LogicalType::VARCHAR,
+            move |args, _, result| {
+                if substring_references(args, op, result)? {
+                    return Ok(());
+                }
+                binary::<Str, i64, StrOut>(args, result, |input, offset, out| {
+                    out.extend_from_slice(op(input, offset, i64::from(u32::MAX))?);
+                    Ok(true)
+                })
+            },
+        )
+        .with_bind(bind_substring),
+    );
+    // Throws if the offset or the length is out of the supported range.
+    set.fallible()
 }
 
 /// The `substring` set (alias `substr`).

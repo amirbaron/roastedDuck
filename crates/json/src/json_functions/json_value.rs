@@ -29,5 +29,11 @@ fn value_many(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) 
 
 /// `JSONFunctions::GetValueFunction`.
 pub(crate) fn value_function() -> ScalarFunctionSet {
-    read_overloads("json_value", &LogicalType::VARCHAR, value, value_many, true)
+    crate::json_functions::fallible_unless_json_at_index(read_overloads(
+        "json_value",
+        &LogicalType::VARCHAR,
+        value,
+        value_many,
+        true,
+    ))
 }

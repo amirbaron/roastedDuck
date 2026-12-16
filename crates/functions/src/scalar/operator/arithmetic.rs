@@ -6,7 +6,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::{BindInput, FunctionData, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{BindInput, FunctionData, FunctionErrors, ScalarFunction, ScalarFunctionSet};
 use roastedduck_types::kernels::try_binary;
 use roastedduck_types::{
     DataChunk, Date, Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, Time, TimeTz, Timestamp,
@@ -236,6 +236,11 @@ fn bind_decimal_add_subtract(
             _ => kernel!(i128),
         };
         set_kernel(function, kernel);
+        if !data.check_overflow {
+            // The result type holds every result: the operation cannot overflow
+            // (`DecimalAddSubtractResolveTypes`).
+            function.errors = FunctionErrors::CannotError;
+        }
         Ok(Some(Arc::new(data)))
     }
 }
@@ -298,6 +303,10 @@ fn bind_decimal_multiply(
     };
     function.return_type = result_type;
     set_kernel(function, kernel);
+    if !check_overflow {
+        // The result type holds every product of the input types.
+        function.errors = FunctionErrors::CannotError;
+    }
     Ok(Some(Arc::new(DecimalArithmetic { check_overflow })))
 }
 
@@ -568,6 +577,13 @@ pub fn add_functions() -> ScalarFunctionSet {
         set.add(function);
     }
     set.add(bignum_binary("+", false));
+    // Every binary `+` can throw (`AddFunction::GetFunction` calls `SetFallible`); the
+    // unary `+` (`NopFunction`) and list concatenation cannot.
+    for function in &mut set.functions {
+        if function.arguments.len() == 2 && function.varargs.is_none() {
+            function.set_fallible();
+        }
+    }
     set
 }
 
@@ -682,6 +698,19 @@ pub fn subtract_functions() -> ScalarFunctionSet {
         },
     ));
     set.add(unary_minus(&T::INTERVAL));
+    // `SubtractFunction::GetFunction` marks every overload fallible but the BIGNUM ones
+    // and the negation of a DECIMAL.
+    for function in &mut set.functions {
+        let decimal_negate =
+            function.arguments.len() == 1 && function.arguments[0].id() == LogicalTypeId::Decimal;
+        let bignum = function
+            .arguments
+            .iter()
+            .any(|ty| ty.id() == LogicalTypeId::Bignum);
+        if !decimal_negate && !bignum {
+            function.set_fallible();
+        }
+    }
     set
 }
 
@@ -720,7 +749,7 @@ pub fn multiply_functions() -> ScalarFunctionSet {
         T::INTERVAL,
         temporal::interval_multiply_bigint,
     ));
-    set
+    set.fallible()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -815,6 +844,12 @@ fn bind_float_division(
             };
             set_kernel(function, kernel);
         }
+        if !remainder {
+            // A division by zero yields inf, NaN or NULL instead of raising an error
+            // (DuckDB's `ieee_ops || null_on_zero`; roastedDuck has no
+            // `error_on_division_by_zero` and always returns NULL without IEEE semantics).
+            function.errors = FunctionErrors::CannotError;
+        }
         Ok(None)
     }
 }
@@ -872,7 +907,7 @@ pub fn divide_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 /// The `//` set (DuckDB's `OperatorIntegerDivideFun`).
@@ -892,7 +927,7 @@ pub fn integer_divide_functions() -> ScalarFunctionSet {
             move |args, result| kernel(args, result),
         ));
     }
-    set
+    set.fallible()
 }
 
 /// DuckDB's `BindDecimalModulo`: DECIMAL modulo, through DOUBLE when it could overflow.
@@ -930,7 +965,7 @@ pub fn modulo_functions() -> ScalarFunctionSet {
             modulo
         });
     }
-    set
+    set.fallible()
 }
 
 #[cfg(test)]

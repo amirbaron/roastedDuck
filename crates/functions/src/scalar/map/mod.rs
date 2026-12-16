@@ -158,7 +158,7 @@ pub fn map_functions() -> ScalarFunctionSet {
     );
     function.null_handling = NullHandling::Special;
     set.add(function);
-    set
+    set.fallible()
 }
 
 /// `cardinality(map)`: the number of entries.
@@ -279,6 +279,10 @@ pub fn map_unpack_functions() -> Vec<ScalarFunctionSet> {
             },
         );
         function.null_handling = NullHandling::Special;
+        if field.is_some() {
+            // `map_keys` and `map_values` can throw (`SetFallible`); `map_entries` cannot.
+            function.set_fallible();
+        }
         let mut set = ScalarFunctionSet::new(name);
         set.add(function);
         sets.push(set);
@@ -447,7 +451,7 @@ pub fn map_from_entries_functions() -> ScalarFunctionSet {
     );
     let mut set = ScalarFunctionSet::new("map_from_entries");
     set.add(function);
-    set
+    set.fallible()
 }
 
 /// DuckDB's `MapConcatBind`.

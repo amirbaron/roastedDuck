@@ -369,10 +369,10 @@ pub fn like_functions() -> Vec<ScalarFunctionSet> {
         )),
         single(binary_like("~~*", ilike, false).with_ascii_kernel(like_kernel(ilike_ascii, false))),
         single(binary_like("!~~*", ilike, true).with_ascii_kernel(like_kernel(ilike_ascii, true))),
-        escape_like("like_escape", like, false),
-        escape_like("not_like_escape", like, true),
-        escape_like("ilike_escape", ilike, false),
-        escape_like("not_ilike_escape", ilike, true),
+        escape_like("like_escape", like, false).fallible(),
+        escape_like("not_like_escape", like, true).fallible(),
+        escape_like("ilike_escape", ilike, false).fallible(),
+        escape_like("not_ilike_escape", ilike, true).fallible(),
     ];
     for function in sets.iter_mut().flat_map(|set| set.functions.iter_mut()) {
         function.collation_handling = CollationHandling::PushCombinableCollations;

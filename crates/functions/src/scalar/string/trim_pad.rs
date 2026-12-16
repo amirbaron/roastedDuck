@@ -77,10 +77,10 @@ fn left_right_set(
 /// `left`, `right`, `left_grapheme` and `right_grapheme`.
 pub fn left_right_functions() -> Vec<ScalarFunctionSet> {
     vec![
-        left_right_set("left", left, UNICODE),
-        left_right_set("left_grapheme", left, GRAPHEME),
-        left_right_set("right", right, UNICODE),
-        left_right_set("right_grapheme", right, GRAPHEME),
+        left_right_set("left", left, UNICODE).fallible(),
+        left_right_set("left_grapheme", left, GRAPHEME).fallible(),
+        left_right_set("right", right, UNICODE).fallible(),
+        left_right_set("right_grapheme", right, GRAPHEME).fallible(),
     ]
 }
 
@@ -159,7 +159,10 @@ fn pad_set(name: &str, left: bool) -> ScalarFunctionSet {
 
 /// `lpad` and `rpad`.
 pub fn pad_functions() -> Vec<ScalarFunctionSet> {
-    vec![pad_set("lpad", true), pad_set("rpad", false)]
+    vec![
+        pad_set("lpad", true).fallible(),
+        pad_set("rpad", false).fallible(),
+    ]
 }
 
 /// Whether a code point is in Unicode category Zs (space separator).
@@ -292,5 +295,5 @@ pub fn translate_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }

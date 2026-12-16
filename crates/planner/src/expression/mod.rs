@@ -26,7 +26,7 @@ use crate::ColumnBinding;
 use crate::binder::{Binder, BoundStatement};
 
 pub use barrier::BARRIER_FUNCTION_NAME;
-pub use can_throw::can_throw;
+pub use can_throw::{bound_cast_can_throw, can_throw, cast_can_throw, cast_is_invertible};
 pub use display::expression_list_to_string;
 
 /// A bound, typed expression (DuckDB's `Expression`).

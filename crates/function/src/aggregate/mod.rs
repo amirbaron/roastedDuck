@@ -396,6 +396,9 @@ pub struct AggregateFunction {
     pub null_handling: NullHandling,
     pub order_dependence: OrderDependence,
     pub distinct_dependence: DistinctDependence,
+    /// Whether the aggregate can raise a runtime error (DuckDB's `errors`, set by
+    /// `SetFallible`); `list_aggregate` of a fallible aggregate is fallible.
+    pub errors: crate::FunctionErrors,
     /// Called once per call site after overload resolution.
     pub bind: Option<AggregateBind>,
     /// How collations of the arguments are applied before `bind`.
@@ -455,6 +458,7 @@ impl AggregateFunction {
             null_handling: NullHandling::Default,
             order_dependence: OrderDependence::default(),
             distinct_dependence: DistinctDependence::default(),
+            errors: crate::FunctionErrors::CannotError,
             bind: None,
             collation: AggregateCollation::None,
             has_state_destructor: false,
@@ -489,6 +493,18 @@ impl AggregateFunction {
             self.original_arguments.clone_from(&self.arguments);
         }
         self.arguments.remove(index);
+    }
+
+    /// Marks the aggregate as able to raise a runtime error (DuckDB's `SetFallible`).
+    #[must_use]
+    pub fn fallible(mut self) -> Self {
+        self.errors = crate::FunctionErrors::CanThrowRuntimeError;
+        self
+    }
+
+    /// Whether the aggregate can raise a runtime error.
+    pub fn can_throw(&self) -> bool {
+        self.errors == crate::FunctionErrors::CanThrowRuntimeError
     }
 
     fn with_state_destructor_of_ops(mut self) -> Self {
@@ -625,6 +641,15 @@ impl AggregateFunctionSet {
         let mut set = Self::new(name);
         set.add(function);
         set
+    }
+
+    /// Marks every overload as able to raise a runtime error (DuckDB's `SetFallible`).
+    #[must_use]
+    pub fn fallible(mut self) -> Self {
+        for function in &mut self.functions {
+            function.errors = crate::FunctionErrors::CanThrowRuntimeError;
+        }
+        self
     }
 
     pub fn add(&mut self, function: AggregateFunction) {

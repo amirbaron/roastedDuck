@@ -89,6 +89,8 @@ fn bind_aggregate_state(
     } else {
         state_type.clone()
     };
+    // These run the finalize or combine of the aggregate, which can throw.
+    function.set_fallible();
     let state_size = aggregate.ops.state_layout().size();
     Ok(Some(Arc::new(ExportAggregateBindData {
         aggregate,

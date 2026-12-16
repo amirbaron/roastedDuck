@@ -232,5 +232,5 @@ pub fn date_trunc_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }

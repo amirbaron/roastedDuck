@@ -1079,7 +1079,9 @@ fn mad_function(ty: &LogicalType) -> Result<AggregateFunction> {
         output,
         roastedduck_function::aggregate::Unbound,
     )
-    .order_independent();
+    .order_independent()
+    // `GetMedianAbsoluteDeviationAggregateFunction` marks it fallible.
+    .fallible();
     function.ops = ops;
     Ok(function.with_bind(|_, _| Ok(Some(Arc::new(QuantileBindData::median())))))
 }

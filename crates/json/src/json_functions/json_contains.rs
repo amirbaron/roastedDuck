@@ -97,5 +97,12 @@ pub(crate) fn contains_function() -> ScalarFunctionSet {
             contains_rows,
         ));
     }
+    // Only `json_contains(JSON, JSON)` reads valid JSON on both sides (`SetFallible` before
+    // that overload).
+    for function in &mut set.functions {
+        if !function.arguments.iter().all(crate::json_functions::is_json_type) {
+            function.set_fallible();
+        }
+    }
     set
 }

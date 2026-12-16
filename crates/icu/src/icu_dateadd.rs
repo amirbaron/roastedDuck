@@ -444,5 +444,5 @@ pub(crate) fn date_add_functions() -> Vec<ScalarFunctionSet> {
         ScalarFunction::new("age", vec![tstz()], LogicalType::INTERVAL, age_unary)
             .with_bind(bind_interval_months),
     );
-    vec![plus, minus, age_set]
+    vec![plus.fallible(), minus.fallible(), age_set.fallible()]
 }

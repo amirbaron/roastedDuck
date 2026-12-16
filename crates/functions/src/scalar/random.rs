@@ -185,7 +185,7 @@ pub fn setseed_functions() -> ScalarFunctionSet {
     function.stability = Stability::Volatile;
     let mut set = ScalarFunctionSet::new("setseed");
     set.add(function);
-    set
+    set.fallible()
 }
 
 /// `uuid_extract_version(uuid)`: the version digit of the text form, as DuckDB computes
@@ -236,7 +236,7 @@ pub fn uuid_extract_timestamp_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 #[cfg(test)]

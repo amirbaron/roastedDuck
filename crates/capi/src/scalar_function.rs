@@ -126,6 +126,9 @@ impl CScalarFunction {
         function.varargs.clone_from(&self.varargs);
         function.null_handling = self.null_handling;
         function.stability = self.stability;
+        // A client's function can always raise an error (`duckdb_scalar_function_set_error`),
+        // so it is fallible (`scalar_function-c.cpp`'s `SetFallible`).
+        function.set_fallible();
         function
     }
 

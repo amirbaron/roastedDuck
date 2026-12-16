@@ -49,5 +49,5 @@ pub(crate) fn exists_function() -> ScalarFunctionSet {
             .with_bind(read_many_bind),
         );
     }
-    set
+    set.fallible()
 }

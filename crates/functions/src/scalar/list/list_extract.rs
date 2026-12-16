@@ -85,16 +85,40 @@ fn extract_overloads(name: &str) -> [ScalarFunction; 2] {
             vec![LogicalType::VARCHAR, LogicalType::BIGINT],
             LogicalType::VARCHAR,
             |args, _, result| list_extract(args, result),
-        ),
+        )
+        .with_bind(bind_string_extract),
     ]
+}
+
+/// DuckDB's `StringExtractBind`: extracting from a string throws when the index is outside
+/// the range `substring` supports; a constant index within it cannot throw.
+fn bind_string_extract(
+    function: &mut ScalarFunction,
+    input: &roastedduck_function::BindInput<'_>,
+) -> roastedduck_common::Result<Option<std::sync::Arc<dyn roastedduck_function::FunctionData>>> {
+    let Some(index) = input.constants.get(1).and_then(Option::as_ref) else {
+        function.set_fallible();
+        return Ok(None);
+    };
+    // A constant that is no integer at all fails where the binder casts it.
+    let in_range = roastedduck_function::cast::ValueCast::try_cast(index, &LogicalType::BIGINT)
+        .ok()
+        .and_then(|index| index.as_i64())
+        .is_some_and(|index| crate::scalar::string::substring::substring_in_supported_range(index, 1));
+    if !in_range {
+        function.set_fallible();
+    }
+    Ok(None)
 }
 
 /// The `list_extract` set (alias `list_element`).
 pub fn list_extract_functions() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("list_extract");
-    for function in extract_overloads("list_extract") {
-        set.add(function);
-    }
+    let [mut list, string] = extract_overloads("list_extract");
+    // `list_extract` marks its list overload fallible; `array_extract` does not.
+    list.set_fallible();
+    set.add(list);
+    set.add(string);
     set
 }
 

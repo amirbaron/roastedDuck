@@ -231,7 +231,7 @@ pub(crate) fn date_trunc_functions() -> Vec<ScalarFunctionSet> {
                 )
                 .with_bind(icu_datefunc::bind),
             );
-            set
+            set.fallible()
         })
         .collect()
 }

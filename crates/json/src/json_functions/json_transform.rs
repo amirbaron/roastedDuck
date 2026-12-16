@@ -1329,12 +1329,12 @@ fn transform_set(name: &str, strict: bool) -> ScalarFunctionSet {
 
 /// `JSONFunctions::GetTransformFunction`.
 pub(crate) fn transform_function() -> ScalarFunctionSet {
-    transform_set("json_transform", false)
+    transform_set("json_transform", false).fallible()
 }
 
 /// `JSONFunctions::GetTransformStrictFunction`.
 pub(crate) fn transform_strict_function() -> ScalarFunctionSet {
-    transform_set("json_transform_strict", true)
+    transform_set("json_transform_strict", true).fallible()
 }
 
 /// `JSONToAnyCast`: JSON to any type, strict, with errors through the cast parameters.

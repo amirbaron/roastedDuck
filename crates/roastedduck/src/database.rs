@@ -4135,6 +4135,15 @@ impl Connection {
         self.settings.planner.replaying_wal = true;
     }
 
+    /// Runs `f` with the planner's view of this connection in its current transaction (for
+    /// unit tests that inspect the catalog).
+    #[cfg(test)]
+    pub(crate) fn with_client_context<T>(&mut self, f: impl FnOnce(&ClientContext) -> T) -> T {
+        let transaction = self.transactions.current();
+        let context = self.client_context(transaction);
+        f(&context)
+    }
+
     /// The planner's view of this connection, in `transaction`.
     pub(crate) fn client_context(&self, transaction: Arc<Transaction>) -> Arc<ClientContext> {
         self.function_client

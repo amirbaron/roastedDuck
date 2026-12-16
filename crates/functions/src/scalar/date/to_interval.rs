@@ -159,4 +159,8 @@ pub fn to_interval_functions() -> Vec<ScalarFunctionSet> {
         }),
         micros_set::<i64>("to_microseconds", LogicalType::BIGINT, Ok),
     ]
+    .into_iter()
+    // Every conversion can overflow the interval (`SetFallible`).
+    .map(ScalarFunctionSet::fallible)
+    .collect()
 }

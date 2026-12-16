@@ -150,5 +150,5 @@ pub fn repeat_functions() -> ScalarFunctionSet {
         list,
         |args, _, result| repeat_list(args, result),
     ));
-    set
+    set.fallible()
 }

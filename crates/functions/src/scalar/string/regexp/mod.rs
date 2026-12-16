@@ -210,12 +210,44 @@ fn replace(
     }
 }
 
-fn bind_replace(_: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
+/// RE2's `CheckRewriteString`: whether `rewrite` only uses `\\` and `\N` with `N` at most the
+/// pattern's capture group count.
+fn valid_rewrite_string(rewrite: &[u8], regex: &Regex) -> bool {
+    let mut max_token = 0;
+    let mut bytes = rewrite.iter();
+    while let Some(&byte) = bytes.next() {
+        if byte != b'\\' {
+            continue;
+        }
+        match bytes.next() {
+            Some(b'\\') => {}
+            Some(&digit) if digit.is_ascii_digit() => max_token = max_token.max(usize::from(digit - b'0')),
+            _ => return false,
+        }
+    }
+    max_token < regex.captures_len()
+}
+
+fn bind_replace(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
     let mut global_replace = false;
     let options = options_from(input, 3, Some(&mut global_replace))?;
-    let constant = constant_pattern(input.constants.get(1))
+    let pattern = constant_pattern(input.constants.get(1));
+    let constant = pattern
+        .as_ref()
         .map(|pattern| compile(pattern.as_bytes(), options, false))
         .transpose()?;
+    // A valid pattern without byte escapes and a valid replacement cannot throw
+    // (`RegexReplaceBind`).
+    if let (Some(pattern), Some(regex), Some(Some(replacement))) =
+        (&pattern, &constant, input.constants.get(2))
+        && !pattern.contains("\\C")
+        && !replacement.is_null()
+        && replacement
+            .as_bytes()
+            .is_some_and(|replacement| valid_rewrite_string(replacement, regex))
+    {
+        function.errors = roastedduck_function::FunctionErrors::CannotError;
+    }
     Ok(Some(Arc::new(RegexpBindData {
         options,
         constant,
@@ -261,7 +293,7 @@ fn replace_set() -> ScalarFunctionSet {
                 .with_bind(bind_replace),
         );
     }
-    set
+    set.fallible()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -403,6 +435,11 @@ fn bind_extract(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
             }
             group = Some(index as usize);
         }
+    }
+    // A valid UTF-8 pattern without byte escapes cannot return a partial character
+    // (`RegexExtractBind`).
+    if constant.is_some() && pattern.as_ref().is_some_and(|pattern| !pattern.contains("\\C")) {
+        function.errors = roastedduck_function::FunctionErrors::CannotError;
     }
     Ok(Some(Arc::new(RegexpBindData {
         options,
@@ -914,13 +951,16 @@ fn split_regex_set() -> ScalarFunctionSet {
 /// Every regular expression function set with its aliases.
 pub fn regexp_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> {
     vec![
-        (matches_set("regexp_full_match", true), &[]),
-        (matches_set("regexp_matches", false), &[]),
+        (matches_set("regexp_full_match", true).fallible(), &[]),
+        (matches_set("regexp_matches", false).fallible(), &[]),
         (replace_set(), &[]),
-        (extract_set(), &[]),
-        (extract_all_set(), &[]),
+        (extract_set().fallible(), &[]),
+        (extract_all_set().fallible(), &[]),
         (escape_set(), &[]),
         (split_set(), &["str_split", "string_to_array", "split"]),
-        (split_regex_set(), &["str_split_regex", "regexp_split_to_array"]),
+        (
+            split_regex_set().fallible(),
+            &["str_split_regex", "regexp_split_to_array"],
+        ),
     ]
 }

@@ -287,8 +287,8 @@ pub fn similarity_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
             distance_set("damerau_levenshtein", |a, b| Ok(damerau_levenshtein(a, b) as i64)),
             &[],
         ),
-        (distance_set("hamming", hamming), &["mismatches"]),
-        (jaccard_set, &[]),
+        (distance_set("hamming", hamming).fallible(), &["mismatches"]),
+        (jaccard_set.fallible(), &[]),
         (jaro_set("jaro_similarity", jaro), &[]),
         (jaro_set("jaro_winkler_similarity", jaro_winkler), &[]),
     ]

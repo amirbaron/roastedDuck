@@ -432,6 +432,10 @@ impl<'a> FilterCombiner<'a> {
         if !is_greater_than(comparison_type) && !is_less_than(comparison_type) {
             return Ok(FilterResult::Unsupported);
         }
+        // Derived bounds must not duplicate volatile or throwing expressions.
+        if transitive.is_volatile() || crate::expression_util::can_throw(transitive) {
+            return Ok(FilterResult::Unsupported);
+        }
         let left_node = self.get_node(&comparison.left);
         let right_node = self.get_node(&comparison.right);
         if left_node == right_node {

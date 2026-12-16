@@ -625,6 +625,7 @@ pub(crate) fn object_function() -> ScalarFunctionSet {
         },
         true,
     )
+    .fallible()
 }
 
 /// `JSONFunctions::GetArrayFunction`.

@@ -105,7 +105,7 @@ pub fn bitstring_functions() -> ScalarFunctionSet {
             },
         ));
     }
-    set
+    set.fallible()
 }
 
 /// `get_bit(BIT, INTEGER) -> INTEGER`.
@@ -122,7 +122,7 @@ pub fn get_bit_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 /// `set_bit(BIT, INTEGER, INTEGER) -> BIT`.
@@ -145,7 +145,7 @@ pub fn set_bit_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 /// `bit_position(BIT, BIT) -> INTEGER`.

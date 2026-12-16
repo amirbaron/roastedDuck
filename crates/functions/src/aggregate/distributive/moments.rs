@@ -164,10 +164,10 @@ pub fn skewness_functions() -> AggregateFunctionSet {
 
 /// `kurtosis(DOUBLE) -> DOUBLE`.
 pub fn kurtosis_functions() -> AggregateFunctionSet {
-    double_aggregate::<Kurtosis<true>>("kurtosis")
+    double_aggregate::<Kurtosis<true>>("kurtosis").fallible()
 }
 
 /// `kurtosis_pop(DOUBLE) -> DOUBLE`.
 pub fn kurtosis_pop_functions() -> AggregateFunctionSet {
-    double_aggregate::<Kurtosis<false>>("kurtosis_pop")
+    double_aggregate::<Kurtosis<false>>("kurtosis_pop").fallible()
 }

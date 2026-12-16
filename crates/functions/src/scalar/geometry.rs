@@ -19,18 +19,21 @@ fn single(function: ScalarFunction) -> ScalarFunctionSet {
 
 /// `st_geomfromwkb(blob)`: any-endian (E)WKB to GEOMETRY (`Geometry::FromBinary`, strict).
 pub fn st_geomfromwkb_functions() -> ScalarFunctionSet {
-    single(ScalarFunction::new(
-        "st_geomfromwkb",
-        vec![LogicalType::BLOB],
-        LogicalType::GEOMETRY,
-        |args, _, result| {
-            unary::<Str, StrOut>(args, result, |wkb, out| {
-                let converted = geometry::from_binary(wkb, true)?.unwrap_or_default();
-                out.extend_from_slice(&converted);
-                Ok(true)
-            })
-        },
-    ))
+    single(
+        ScalarFunction::new(
+            "st_geomfromwkb",
+            vec![LogicalType::BLOB],
+            LogicalType::GEOMETRY,
+            |args, _, result| {
+                unary::<Str, StrOut>(args, result, |wkb, out| {
+                    let converted = geometry::from_binary(wkb, true)?.unwrap_or_default();
+                    out.extend_from_slice(&converted);
+                    Ok(true)
+                })
+            },
+        )
+        .fallible(),
+    )
 }
 
 /// `st_aswkb(geometry)`: the stored WKB, shared with the input (`ToWKBFunction` adds a

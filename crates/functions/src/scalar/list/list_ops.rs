@@ -135,7 +135,10 @@ pub fn list_select_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str
         list,
         |args, _, result| list_select(args, result, false),
     ));
-    vec![(select, &["array_select"]), (where_set, &["array_where"])]
+    vec![
+        (select.fallible(), &["array_select"]),
+        (where_set.fallible(), &["array_where"]),
+    ]
 }
 
 /// DuckDB's `ListResizeFunction`: truncates or pads (with the default or NULL).
@@ -270,7 +273,7 @@ pub fn list_resize_functions() -> ScalarFunctionSet {
         function.null_handling = NullHandling::Special;
         set.add(function);
     }
-    set
+    set.fallible()
 }
 
 /// DuckDB's `ListZipBind`.

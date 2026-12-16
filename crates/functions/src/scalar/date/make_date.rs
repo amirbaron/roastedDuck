@@ -99,7 +99,7 @@ pub fn make_date_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 /// `make_time(hour, minute, seconds)`.
@@ -116,7 +116,7 @@ pub fn make_time_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 /// `make_timestamp(year, month, day, hour, minute, seconds)` and
@@ -190,7 +190,7 @@ pub fn make_timestamp_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 /// `make_timestamp_ns(nanos)`.
@@ -207,7 +207,7 @@ pub fn make_timestamp_ns_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 /// `to_timestamp(seconds)`: a TIMESTAMP WITH TIME ZONE.
@@ -229,7 +229,7 @@ pub fn to_timestamp_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 /// `normalized_interval(interval)` and `timetz_byte_comparable(timetz)`.
