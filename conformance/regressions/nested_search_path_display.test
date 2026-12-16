@@ -1,0 +1,101 @@
+# name: conformance/regressions/nested_search_path_display.test
+# description: current_schemas() and the search_path setting show nested search path entries
+#              as they were set (M3 part 1 review, B3): a nested schema by its path
+#              (CatalogSearchEntry::GetSchemaName), and an entry without a catalog keeps none
+#              unless the new default catalog resolves it elsewhere (CatalogSearchPath::Set,
+#              judged against the first entry as it was set). Expectations are C++ DuckDB
+#              2.0.1's; run on both engines by scripts/regressions.sh.
+# group: [regressions]
+
+statement ok
+CREATE SCHEMA a;
+
+statement ok
+CREATE SCHEMA a.b;
+
+statement ok
+CREATE SCHEMA a.b.c;
+
+statement ok
+CREATE SCHEMA "x.y";
+
+statement ok
+CREATE SCHEMA a."Q r";
+
+query IIII
+SELECT current_schemas(false), current_schemas(true), current_setting('search_path'), current_schema()
+----
+[]	[main, main, main, pg_catalog]	(empty)	main
+
+statement ok
+SET search_path = 'a.b,main'
+
+query IIII
+SELECT current_schemas(false), current_schemas(true), current_setting('search_path'), current_schema()
+----
+[a.b, main]	[main, a.b, main, main, main, pg_catalog]	a.b,main	a.b
+
+statement ok
+SET search_path = 'a.b.c'
+
+query III
+SELECT current_schemas(false), current_setting('search_path'), current_schema()
+----
+[a.b.c]	a.b.c	a.b.c
+
+statement ok
+SET search_path = 'memory.a.b,main'
+
+query III
+SELECT current_schemas(false), current_setting('search_path'), current_schema()
+----
+[a.b, main]	memory.a.b,main	a.b
+
+statement ok
+SET search_path = 'main,a.b'
+
+query III
+SELECT current_schemas(false), current_setting('search_path'), current_schema()
+----
+[main, a.b]	memory.main,memory.a.b	main
+
+statement ok
+SET search_path = '"x.y",a."Q r"'
+
+query III
+SELECT current_schemas(false), current_setting('search_path'), current_schema()
+----
+[x.y, 'a."Q r"']	memory."x.y",memory.a.Q r	x.y
+
+statement ok
+USE a.b.c
+
+query III
+SELECT current_schemas(false), current_setting('search_path'), current_schema()
+----
+[a.b.c]	memory.a.b.c	a.b.c
+
+statement ok
+ATTACH ':memory:' AS other
+
+statement ok
+CREATE SCHEMA other.s
+
+statement ok
+CREATE SCHEMA other.s.t
+
+statement ok
+SET search_path = 'other.s.t,a.b'
+
+query III
+SELECT current_schemas(false), current_setting('search_path'), current_schema()
+----
+[s.t, a.b]	other.s.t,memory.a.b	s.t
+
+statement ok
+RESET search_path
+
+query III
+SELECT current_schemas(false), current_setting('search_path'), current_schema()
+----
+[]	(empty)	main

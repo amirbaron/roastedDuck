@@ -1408,7 +1408,82 @@ fn getvariable_function() -> ScalarFunctionSet {
     set
 }
 
-/// `current_database()`, `current_schema()`, `in_search_path()` and `getvariable()`.
+/// The values of `current_schemas(include_implicit)`, computed when it is bound
+/// (`CurrentSchemasBindData`).
+#[derive(Debug)]
+struct CurrentSchemas(Value);
+
+impl FunctionData for CurrentSchemas {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// `current_schemas(include_implicit)` (`CurrentSchemasBind`): the schema of each entry of the
+/// search path as it was set (`CatalogSearchPath::GetSetPaths`), or of the whole search path
+/// (`Get`: `temp.main`, the set entries, the default schema, `system.main` and
+/// `system.pg_catalog`), each by `CatalogSearchEntry::GetSchemaName` (a nested schema by its
+/// path).
+fn current_schemas_function() -> ScalarFunctionSet {
+    let mut function = ScalarFunction::new(
+        "current_schemas",
+        vec![LogicalType::BOOLEAN],
+        LogicalType::list(LogicalType::VARCHAR),
+        |_: &DataChunk, state: &mut FunctionState, result: &mut Vector| {
+            let value = state
+                .bind_data
+                .as_ref()
+                .and_then(|data| data.as_any().downcast_ref::<CurrentSchemas>())
+                .map(|schemas| schemas.0.clone())
+                .ok_or_else(|| Error::internal("current_schemas without bind data"))?;
+            *result = Vector::constant(&value)?;
+            Ok(())
+        },
+    )
+    .with_bind(|_, input| {
+        if input.argument_types[0] != LogicalType::BOOLEAN {
+            return Err(Error::binder("current_schemas requires a boolean input"));
+        }
+        let Some(include_implicit) = &input.constants[0] else {
+            return Err(Error::not_implemented(
+                "current_schemas requires a constant input",
+            ));
+        };
+        let context = input
+            .binder
+            .and_then(|binder| binder.downcast_ref::<ClientContext>())
+            .ok_or_else(|| Error::internal("current_schemas bound without a client context"))?;
+        let value = match include_implicit.as_bool() {
+            None => Value::null(LogicalType::list(LogicalType::VARCHAR)),
+            Some(include_implicit) => {
+                let set = context.raw_search_path.iter().map(|(_, schema)| schema.display());
+                let names: Vec<ByteString> = if include_implicit {
+                    std::iter::once(ByteString::from("main"))
+                        .chain(set)
+                        .chain(["main", "main", "pg_catalog"].map(ByteString::from))
+                        .collect()
+                } else {
+                    set.collect()
+                };
+                Value::list(
+                    LogicalType::VARCHAR,
+                    names
+                        .iter()
+                        .map(|name| Value::try_varchar(name))
+                        .collect::<Result<_>>()?,
+                )
+            }
+        };
+        Ok(Some(Arc::new(CurrentSchemas(value)) as Arc<dyn FunctionData>))
+    });
+    function.stability = Stability::ConsistentWithinQuery;
+    let mut set = ScalarFunctionSet::new("current_schemas");
+    set.add(function);
+    set
+}
+
+/// `current_database()`, `current_schema()`, `current_schemas()`, `in_search_path()`,
+/// `getvariable()` and `make_type()`.
 pub(crate) fn context_scalar_functions() -> Vec<ScalarFunctionSet> {
     vec![
         context_function(
@@ -1417,6 +1492,7 @@ pub(crate) fn context_scalar_functions() -> Vec<ScalarFunctionSet> {
         ),
         // `CatalogSearchEntry::GetSchemaName`: a nested schema by its path.
         context_function("current_schema", |context| context.default_schema().display()),
+        current_schemas_function(),
         in_search_path_function(),
         getvariable_function(),
         make_type_function(),

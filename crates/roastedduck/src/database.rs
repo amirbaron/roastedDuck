@@ -4713,15 +4713,15 @@ impl Connection {
             .unwrap_or_default();
         // An entry without a catalog keeps the catalog it was resolved in unless the new
         // default catalog resolves it the same way (`CatalogSearchPath::Set`): the default
-        // database for the first entry or when the first has no catalog, else the first
-        // entry's catalog.
-        let first_catalog = entries.first().map(|(catalog, _)| catalog.clone()).unwrap_or_default();
+        // database for the first entry or when the first has no catalog, else the catalog the
+        // first entry was set with (`new_paths[0]`, already replaced by its resolved form).
         let current_default = self.default_catalog();
-        let set_catalog_for = |index: usize, resolved_catalog: &[u8]| -> roastedduck_common::ByteString {
-            let default_catalog: &[u8] = if index == 0 || first_catalog.is_empty() {
-                &current_default
-            } else {
-                &first_catalog
+        let set_catalog_for = |first: Option<&roastedduck_common::ByteString>,
+                               resolved_catalog: &[u8]|
+         -> roastedduck_common::ByteString {
+            let default_catalog: &[u8] = match first {
+                Some(first) if !first.is_empty() => first,
+                _ => &current_default,
             };
             if !resolved_catalog.eq_ignore_ascii_case(b"system")
                 && (!previous_default.is_empty() || !resolved_catalog.eq_ignore_ascii_case(default_catalog))
@@ -4731,7 +4731,7 @@ impl Connection {
                 previous_default.clone()
             }
         };
-        for (index, (catalog, schema)) in entries.into_iter().enumerate() {
+        for (catalog, schema) in entries {
             // `CatalogSearchEntry::ToString`.
             let display = search_entry_display(&catalog, &schema);
             let not_found = || {
@@ -4779,7 +4779,7 @@ impl Connection {
                     .ok_or_else(not_found)?;
                 let database_name: roastedduck_common::ByteString = (&*database.name()).into();
                 let set_catalog = if catalog.is_empty() {
-                    set_catalog_for(index, &database_name)
+                    set_catalog_for(set_paths.first().map(|(catalog, _)| catalog), &database_name)
                 } else {
                     catalog
                 };
@@ -4836,8 +4836,13 @@ impl Connection {
                         .ok_or_else(not_found)?;
                     resolved.push(("system".into(), roastedduck_ast::SchemaKey::new(found.name())));
                 }
-                let resolved_catalog = resolved.last().map(|(catalog, _)| catalog.clone()).unwrap_or_default();
-                set_paths.push((set_catalog_for(index, &resolved_catalog), schema));
+                let resolved_catalog = resolved
+                    .last()
+                    .map(|(catalog, _)| catalog.clone())
+                    .unwrap_or_default();
+                let set_catalog =
+                    set_catalog_for(set_paths.first().map(|(catalog, _)| catalog), &resolved_catalog);
+                set_paths.push((set_catalog, schema));
                 continue;
             }
             let database = instance.databases.get(&catalog).ok_or_else(not_found)?;
