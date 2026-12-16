@@ -472,8 +472,14 @@ pub fn default_qualify_column_name<Q: ColumnQualifier + ?Sized>(
     }
 }
 
-/// `a.b.c...`: catalog/schema/table/column/struct field resolution (DuckDB's
-/// `QualifyColumnNameWithManyDots`).
+/// `a.b.c...` (DuckDB's `QualifyColumnNameWithManyDots`): the table is read as far to the
+/// right as it can be, so that the leading names qualify it rather than name struct fields,
+/// and at each position as `catalog.schema path.table` before `schema path.table`
+/// (`table_qualifications`). The names after the column are struct fields. If no table has
+/// the column, the first name may be a column, else the whole reference a table
+/// (`CreateStructPack`). The error is the most specific one met: a table with that
+/// qualification without the column, else a table of that name with another qualification,
+/// else the first.
 fn qualify_many_dots<Q: ColumnQualifier + ?Sized>(
     qualifier: &Q,
     names: &[roastedduck_common::ByteString],
@@ -481,87 +487,42 @@ fn qualify_many_dots<Q: ColumnQualifier + ?Sized>(
 ) -> Result<std::result::Result<ParsedExpression, BindError>> {
     let binder = qualifier.binder_ref();
     let context = &binder.bind_context;
-    let attempt = |alias: BindingAlias, column: &[u8]| matching_binding(binder, &alias, column);
-    let mut fully_qualified_error = None;
-    let mut resolved: Option<(ParsedExpression, usize)> = None;
-    // A table qualified by a nested schema path (`GetTableQualifications`), the table as far
-    // right as possible: `catalog.s1...sn.table.column` or `s1...sn.table.column`.
-    for table_index in (3..names.len().saturating_sub(1)).rev() {
-        if resolved.is_some() {
-            break;
-        }
+    let mut best_error = None;
+    let mut best_priority = 0;
+    for table_index in (0..names.len() - 1).rev() {
         let column = &names[table_index + 1];
-        let candidates = [
-            BindingAlias::qualified(
-                &names[0],
-                SchemaKey::from_path(&names[1..table_index]),
-                &names[table_index],
-            ),
-            BindingAlias::qualified(
-                "",
-                SchemaKey::from_path(&names[..table_index]),
-                &names[table_index],
-            ),
-        ];
-        for alias in candidates {
-            if let Ok(found) = attempt(alias, column)? {
-                resolved = Some((context.create_column_reference(&found, column), table_index + 2));
-                break;
+        for alias in table_qualifications(names, table_index) {
+            let error = match matching_binding(binder, &alias, column)? {
+                Ok(found) => {
+                    let mut result = context.create_column_reference(&found, column);
+                    for field in &names[table_index + 2..] {
+                        result = create_struct_extract(result, field)?;
+                    }
+                    return Ok(Ok(result));
+                }
+                Err(error) => error,
+            };
+            // `TableBindingExists` (an ambiguous qualification exists too), then
+            // `TableNameExists`.
+            let priority = if context.binding(&alias).map_or(true, |binding| binding.is_some()) {
+                2
+            } else if context
+                .bindings()
+                .iter()
+                .any(|binding| binding.alias.alias.eq_ignore_ascii_case(&alias.alias))
+            {
+                1
+            } else {
+                0
+            };
+            if priority > best_priority || best_error.is_none() {
+                best_error = Some(error);
+                best_priority = priority;
             }
         }
     }
-    if resolved.is_none() && names.len() > 3 {
-        match attempt(
-            BindingAlias::qualified(&names[0], SchemaKey::new(&names[1]), &names[2]),
-            &names[3],
-        )? {
-            Ok(alias) => resolved = Some((context.create_column_reference(&alias, &names[3]), 4)),
-            Err(error) => fully_qualified_error = Some(error),
-        }
-        // `s1.s2.table.column`: the same position read as a nested schema path.
-        if resolved.is_none()
-            && let Ok(alias) = attempt(
-                BindingAlias::qualified("", SchemaKey::from_path(&names[..2]), &names[2]),
-                &names[3],
-            )?
-        {
-            resolved = Some((context.create_column_reference(&alias, &names[3]), 4));
-        }
-    }
-    let mut catalog_table_error = None;
-    let mut schema_table_error = None;
-    let mut table_column_error = None;
-    if resolved.is_none() {
-        match attempt(
-            BindingAlias::qualified(&names[0], SchemaKey::default(), &names[1]),
-            &names[2],
-        )? {
-            Ok(alias) => resolved = Some((context.create_column_reference(&alias, &names[2]), 3)),
-            Err(error) => catalog_table_error = Some(error),
-        }
-    }
-    if resolved.is_none() {
-        match attempt(
-            BindingAlias::qualified("", SchemaKey::new(&names[0]), &names[1]),
-            &names[2],
-        )? {
-            Ok(alias) => resolved = Some((context.create_column_reference(&alias, &names[2]), 3)),
-            Err(error) => schema_table_error = Some(error),
-        }
-    }
-    if resolved.is_none() {
-        match attempt(BindingAlias::new(&names[0]), &names[1])? {
-            Ok(alias) => resolved = Some((context.create_column_reference(&alias, &names[1]), 2)),
-            Err(error) => table_column_error = Some(error),
-        }
-    }
-    if resolved.is_none()
-        && let Ok(qualified) = qualify_single(qualifier, &names[0], location)?
-    {
-        resolved = Some((qualified, 1));
-    }
-    if let Some((mut result, start)) = resolved {
-        for field in &names[start..] {
+    if let Ok(mut result) = qualify_single(qualifier, &names[0], location)? {
+        for field in &names[1..] {
             result = create_struct_extract(result, field)?;
         }
         return Ok(Ok(result));
@@ -569,39 +530,7 @@ fn qualify_many_dots<Q: ColumnQualifier + ?Sized>(
     if let Some(pack) = create_struct_pack(binder, names)? {
         return Ok(Ok(pack));
     }
-    // Pick the error matching what the first parts most likely are.
-    let (mut catalog_pos, mut schema_pos, mut table_pos) = (None, None, None);
-    for binding in context.bindings() {
-        let (catalog, schema) = binding.entry_parent.as_ref().map_or(
-            (&binding.alias.catalog, &binding.alias.schema),
-            |(catalog, schema)| (catalog, schema),
-        );
-        for (i, name) in names.iter().take(3).enumerate() {
-            if catalog == name {
-                catalog_pos = Some(i);
-            }
-            if schema.is_named(name) {
-                schema_pos = Some(i);
-            }
-            if &binding.alias.alias == name {
-                table_pos = Some(i);
-            }
-        }
-    }
-    let many = names.len() > 3;
-    // One arm per branch of DuckDB's ordered if-chain, kept in its order.
-    #[allow(clippy::match_same_arms)]
-    let error = match (table_pos, catalog_pos, schema_pos) {
-        (Some(1), Some(_), _) => catalog_table_error,
-        (Some(1), None, _) => schema_table_error,
-        (Some(position), _, _) if position >= 2 && many => fully_qualified_error,
-        (None, Some(_), Some(_)) if many => fully_qualified_error,
-        (None, Some(_), _) => catalog_table_error,
-        (None, None, Some(0)) => schema_table_error,
-        (None, None, Some(1)) if many => fully_qualified_error,
-        _ => table_column_error,
-    };
-    let error = error.unwrap_or_else(|| Error::binder("could not qualify column reference"));
+    let error = best_error.unwrap_or_else(|| Error::internal("column reference without a table position"));
     Ok(Err(BindError::from(error)))
 }
 

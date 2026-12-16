@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use roastedduck_ast::keyword::sql_identifier_bytes;
 use roastedduck_ast::{
     ColumnRefExpression, ExpressionType, OperatorExpression, ParsedExpression, ParsedExpressionKind,
     PositionalReferenceExpression, QualifiedColumnName, SchemaKey, StarExpression,
@@ -48,26 +49,42 @@ pub struct BindContext {
     cte_bindings: Vec<Binding>,
 }
 
-/// `alias`, or `schema.alias`, or the full name: the shortest name telling `alias` apart
-/// from `other` (DuckDB's `MinimumUniqueAlias`).
+/// The shortest name telling `alias` apart from `other` (DuckDB's `MinimumUniqueAlias`): the
+/// alias, else the alias qualified by as many schemas of its path as it takes, innermost
+/// first, else the full name; each part written as an SQL identifier.
 fn minimum_unique_alias(alias: &BindingAlias, other: &BindingAlias) -> ByteString {
+    let mut qualification = sql_identifier_bytes(&alias.alias);
     if !alias.alias.eq_ignore_ascii_case(&other.alias) {
-        return alias.alias.clone();
+        return qualification;
     }
-    if !alias.schema.eq_ignore_ascii_case(&other.schema) {
-        return byte_format!("{}.{}", alias.schema.dotted(), alias.alias);
+    let path = alias.schema.path();
+    let other_path = other.schema.path();
+    for (i, schema) in path.iter().rev().enumerate() {
+        qualification = byte_format!("{}.{qualification}", sql_identifier_bytes(schema));
+        let other_matches = other_path
+            .len()
+            .checked_sub(1 + i)
+            .is_some_and(|index| other_path[index].eq_ignore_ascii_case(schema));
+        if !other_matches {
+            return qualification;
+        }
     }
     alias.to_bytes()
 }
 
+/// How a candidate table is named next to the reference `main` (DuckDB's
+/// `GetCandidateAlias`): with its catalog if both have one, with as many of its innermost
+/// schemas as `main` names, then its alias.
 fn candidate_alias(main: &BindingAlias, new: &BindingAlias) -> ByteString {
     let mut candidate = ByteString::new();
     if !main.catalog.is_empty() && !new.catalog.is_empty() {
         candidate.push_bytes(&new.catalog);
         candidate.push(b'.');
     }
-    if !main.schema.is_empty() && !new.schema.is_empty() {
-        candidate.push_bytes(new.schema.dotted());
+    let main_path = main.schema.path();
+    let new_path = new.schema.path();
+    for schema in &new_path[new_path.len() - main_path.len().min(new_path.len())..] {
+        candidate.push_bytes(schema);
         candidate.push(b'.');
     }
     candidate.push_bytes(&new.alias);

@@ -165,9 +165,6 @@ pub struct Binding {
     pub types: Vec<LogicalType>,
     pub names: Vec<roastedduck_common::ByteString>,
     name_map: CaseInsensitiveMap<u64, roastedduck_common::ByteString>,
-    /// The catalog and schema of the binding's catalog entry (DuckDB reads them from
-    /// `GetStandardEntry()->ParentCatalog()` / `ParentSchema()`), whatever its alias.
-    pub entry_parent: Option<(ByteString, SchemaKey)>,
 }
 
 impl Binding {
@@ -186,7 +183,6 @@ impl Binding {
             types,
             names,
             name_map: CaseInsensitiveMap::default(),
-            entry_parent: None,
         };
         binding.initialize()?;
         if let BindingKind::Table { virtual_columns, .. } = &binding.kind {
@@ -368,13 +364,6 @@ impl Binding {
         })?;
         argument.alias = alias.into();
         Ok(argument)
-    }
-
-    /// Records the catalog and schema the binding's catalog entry belongs to.
-    #[must_use]
-    pub fn with_entry_parent(mut self, catalog: impl AsRef<[u8]>, schema: &SchemaKey) -> Self {
-        self.entry_parent = Some((catalog.as_ref().into(), schema.clone()));
-        self
     }
 
     /// The catalog entry behind a table or view binding.

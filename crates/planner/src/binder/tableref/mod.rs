@@ -679,29 +679,26 @@ fn bind_base_table(
                 scan.function.get_virtual_columns = Some(Arc::new(move |_| virtual_columns.clone()));
             }
             let shared_column_ids = crate::operator::SharedColumnIds::default();
-            scope.bind_context.add_binding(
-                Binding::new(
-                    BindingKind::Table {
-                        bound_column_ids: Arc::clone(&shared_column_ids),
-                        entry: Some(Arc::clone(&found.entry)),
-                        virtual_columns: backend_scan.as_ref().map_or_else(
-                            || {
-                                vec![(
-                                    crate::operator::COLUMN_IDENTIFIER_ROW_ID,
-                                    "rowid".into(),
-                                    LogicalType::BIGINT,
-                                )]
-                            },
-                            |scan| scan.virtual_columns.clone(),
-                        ),
-                    },
-                    binding_alias,
-                    types.clone(),
-                    names.clone(),
-                    table_index,
-                )?
-                .with_entry_parent(&found.catalog, &found.schema),
-            );
+            scope.bind_context.add_binding(Binding::new(
+                BindingKind::Table {
+                    bound_column_ids: Arc::clone(&shared_column_ids),
+                    entry: Some(Arc::clone(&found.entry)),
+                    virtual_columns: backend_scan.as_ref().map_or_else(
+                        || {
+                            vec![(
+                                crate::operator::COLUMN_IDENTIFIER_ROW_ID,
+                                "rowid".into(),
+                                LogicalType::BIGINT,
+                            )]
+                        },
+                        |scan| scan.virtual_columns.clone(),
+                    ),
+                },
+                binding_alias,
+                types.clone(),
+                names.clone(),
+                table_index,
+            )?);
             let get = LogicalGet {
                 table_index,
                 function: backend_scan.as_ref().map_or_else(
@@ -779,18 +776,15 @@ fn bind_base_table(
             } else {
                 BindingAlias::new(alias)
             };
-            scope.bind_context.add_binding(
-                Binding::new(
-                    BindingKind::Entry {
-                        entry: Arc::clone(&found.entry),
-                    },
-                    view_alias,
-                    bound.types.clone(),
-                    names,
-                    index,
-                )?
-                .with_entry_parent(&found.catalog, &found.schema),
-            );
+            scope.bind_context.add_binding(Binding::new(
+                BindingKind::Entry {
+                    entry: Arc::clone(&found.entry),
+                },
+                view_alias,
+                bound.types.clone(),
+                names,
+                index,
+            )?);
             Ok(bound)
         }),
         _ => Err(Error::internal("Catalog entry type")),
