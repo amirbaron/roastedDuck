@@ -17,16 +17,18 @@ use roastedduck_types::{LogicalType, Value};
 use super::create_identity_projection;
 use super::row_number;
 use crate::ColumnBinding;
+use crate::ExpressionType;
 use crate::binder::Binder;
 use crate::binder::query_node::RecursiveDependentJoinPlanner;
 use crate::binding_rewrite::{BindingReplacementGraph, ColumnBindingReplacer};
 use crate::expression::{Expression, ExpressionKind};
 use crate::operator::{JoinCondition, LogicalAggregate, LogicalKind, LogicalOperator};
-use crate::ExpressionType;
 
 /// DuckDB's `GenerateInternalColumnNames`.
 fn generate_internal_column_names(count: usize, prefix: &str) -> Vec<ByteString> {
-    (0..count).map(|i| ByteString::from(format!("{prefix}{i}"))).collect()
+    (0..count)
+        .map(|i| ByteString::from(format!("{prefix}{i}")))
+        .collect()
 }
 
 /// DuckDB's `PairDependentJoinSide`.
@@ -80,20 +82,38 @@ fn collect_pair_dependent_bindings(
 ) {
     if let ExpressionKind::ColumnRef(column) = &expression.kind {
         if column.depth == 0 {
-            add_current_join_binding(column.binding, left_tables, right_tables, left_references, right_references);
+            add_current_join_binding(
+                column.binding,
+                left_tables,
+                right_tables,
+                left_references,
+                right_references,
+            );
         }
         return;
     }
     if let ExpressionKind::Subquery(subquery) = &expression.kind {
         for column in &subquery.binder.correlated_columns {
             if column.depth == 1 {
-                add_current_join_binding(column.binding, left_tables, right_tables, left_references, right_references);
+                add_current_join_binding(
+                    column.binding,
+                    left_tables,
+                    right_tables,
+                    left_references,
+                    right_references,
+                );
             }
         }
     }
     roastedduck_common::stack::grow(|| {
         for child in expression.children() {
-            collect_pair_dependent_bindings(child, left_tables, right_tables, left_references, right_references);
+            collect_pair_dependent_bindings(
+                child,
+                left_tables,
+                right_tables,
+                left_references,
+                right_references,
+            );
         }
     });
 }
@@ -128,7 +148,9 @@ fn prepare_pair_dependent_join_side(
         .filter(|&i| domain_bindings.contains(&bindings[i]))
         .collect();
     if domain_positions.is_empty() {
-        return Err(Error::internal("Pair-dependent FULL OUTER join side has no domain bindings"));
+        return Err(Error::internal(
+            "Pair-dependent FULL OUTER join side has no domain bindings",
+        ));
     }
     if preserve_row_identity {
         domain_positions.push(bindings.len() - 1);
@@ -195,7 +217,11 @@ fn create_pair_dependent_side_ref(binder: &Binder, side: &PairDependentJoinSide)
     let bindings = plan.column_bindings();
     PairDependentSideRef {
         payload_bindings: bindings[..side.payload_count].to_vec(),
-        domain_bindings: side.domain_positions.iter().map(|&position| bindings[position]).collect(),
+        domain_bindings: side
+            .domain_positions
+            .iter()
+            .map(|&position| bindings[position])
+            .collect(),
         plan,
     }
 }
@@ -226,7 +252,11 @@ fn marker_condition(marker_binding: ColumnBinding) -> Expression {
     )
 }
 
-fn materialized_cte(name: ByteString, side: &mut PairDependentJoinSide, query: LogicalOperator) -> Result<LogicalOperator> {
+fn materialized_cte(
+    name: ByteString,
+    side: &mut PairDependentJoinSide,
+    query: LogicalOperator,
+) -> Result<LogicalOperator> {
     let source = side
         .source
         .take()
@@ -261,10 +291,20 @@ pub(crate) fn plan_pair_dependent_full_outer_join(
         &mut right_references,
     );
     let preserve_row_identity = condition.is_volatile();
-    let mut left_side =
-        prepare_pair_dependent_join_side(binder, left, &left_references, "__duckdb_full_l_", preserve_row_identity)?;
-    let mut right_side =
-        prepare_pair_dependent_join_side(binder, right, &right_references, "__duckdb_full_r_", preserve_row_identity)?;
+    let mut left_side = prepare_pair_dependent_join_side(
+        binder,
+        left,
+        &left_references,
+        "__duckdb_full_l_",
+        preserve_row_identity,
+    )?;
+    let mut right_side = prepare_pair_dependent_join_side(
+        binder,
+        right,
+        &right_references,
+        "__duckdb_full_r_",
+        preserve_row_identity,
+    )?;
     let left_domain = create_pair_dependent_domain(binder, &left_side);
     let right_domain = create_pair_dependent_domain(binder, &right_side);
 
@@ -325,19 +365,37 @@ pub(crate) fn plan_pair_dependent_full_outer_join(
 
     let mut output_expressions = Vec::new();
     for (i, binding) in left_ref.payload_bindings.iter().enumerate() {
-        output_expressions.push(Expression::column_ref("", left_side.types[i].clone(), *binding, 0));
+        output_expressions.push(Expression::column_ref(
+            "",
+            left_side.types[i].clone(),
+            *binding,
+            0,
+        ));
     }
     for (i, binding) in right_ref.payload_bindings.iter().enumerate() {
-        output_expressions.push(Expression::column_ref("", right_side.types[i].clone(), *binding, 0));
+        output_expressions.push(Expression::column_ref(
+            "",
+            right_side.types[i].clone(),
+            *binding,
+            0,
+        ));
     }
     let output = LogicalOperator::projection(binder.generate_table_index(), output_expressions, final_join);
     let output_bindings = output.column_bindings();
     let mut replacements = BindingReplacementGraph::default();
-    for (binding, output) in left_side.bindings.iter().zip(&output_bindings).take(left_side.payload_count) {
+    for (binding, output) in left_side
+        .bindings
+        .iter()
+        .zip(&output_bindings)
+        .take(left_side.payload_count)
+    {
         replacements.add(*binding, *output)?;
     }
     for i in 0..right_side.payload_count {
-        replacements.add(right_side.bindings[i], output_bindings[left_side.payload_count + i])?;
+        replacements.add(
+            right_side.bindings[i],
+            output_bindings[left_side.payload_count + i],
+        )?;
     }
     let right_name = ByteString::from(format!("__duckdb_pair_right_{}", right_side.cte_index));
     let plan = materialized_cte(right_name, &mut right_side, output)?;

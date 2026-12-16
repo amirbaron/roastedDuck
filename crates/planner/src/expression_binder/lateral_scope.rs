@@ -118,13 +118,18 @@ impl LateralScopeInserter<'_> {
             }
             _ => {}
         }
-        roastedduck_common::stack::grow(|| expression.for_each_child_mut(|child| self.visit_expression(child)));
+        roastedduck_common::stack::grow(|| {
+            expression.for_each_child_mut(|child| self.visit_expression(child));
+        });
     }
 }
 
 /// DuckDB 2.0.1's `LateralBinder::InsertLateralScope`: the correlated columns of the new
 /// lateral scope over `op`.
-pub(crate) fn insert_lateral_scope(op: &mut LogicalOperator, lateral_bindings: &HashSet<u64>) -> CorrelatedColumns {
+pub(crate) fn insert_lateral_scope(
+    op: &mut LogicalOperator,
+    lateral_bindings: &HashSet<u64>,
+) -> CorrelatedColumns {
     let mut inserter = LateralScopeInserter {
         lateral_bindings,
         local_bindings: HashSet::new(),

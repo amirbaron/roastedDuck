@@ -7,9 +7,9 @@ use roastedduck_common::{Error, Result};
 use roastedduck_types::LogicalType;
 
 use crate::ColumnBinding;
+use crate::ExpressionType;
 use crate::expression::{BoundCaseCheck, BoundCaseExpression, Expression, ExpressionKind};
 use crate::operator::{LogicalKind, LogicalOperator};
-use crate::ExpressionType;
 
 /// The columns that stand in for an aggregate of a group the decorrelated plan did not
 /// produce (DuckDB's `CorrelatedAggregateReplacement`): NULL `marker` means the group was
@@ -105,7 +105,9 @@ impl Rewriter<'_> {
             // reference to it is local whatever the original binder depth.
             return self.register(original, current);
         }
-        roastedduck_common::stack::grow(|| expression.try_for_each_child_mut(|child| self.visit_expression(child)))
+        roastedduck_common::stack::grow(|| {
+            expression.try_for_each_child_mut(|child| self.visit_expression(child))
+        })
     }
 }
 
@@ -135,10 +137,18 @@ fn rewrite_aggregate_expression(
         let check = Expression::operator(
             ExpressionType::OperatorIsNull,
             LogicalType::BOOLEAN,
-            vec![Expression::column_ref("", LogicalType::BIGINT, replacement.marker, 0)],
+            vec![Expression::column_ref(
+                "",
+                LogicalType::BIGINT,
+                replacement.marker,
+                0,
+            )],
         );
         let result_if_true = Expression::column_ref("", return_type.clone(), replacement.empty_result, 0);
-        let result_if_false = std::mem::replace(expression, Expression::constant(roastedduck_types::Value::null(LogicalType::SQLNULL)));
+        let result_if_false = std::mem::replace(
+            expression,
+            Expression::constant(roastedduck_types::Value::null(LogicalType::SQLNULL)),
+        );
         *expression = Expression::new(
             ExpressionType::CaseExpr,
             return_type,

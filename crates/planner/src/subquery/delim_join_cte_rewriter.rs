@@ -7,7 +7,10 @@ use crate::binder::Binder;
 use crate::operator::LogicalOperator;
 
 /// DuckDB's `DelimJoinCTERewriter::Rewrite`. Not ported yet: plans keep their delim joins.
-#[allow(clippy::unnecessary_wraps, reason = "the port's signature; the rewriter can fail")]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the port's signature; the rewriter can fail"
+)]
 pub(crate) fn rewrite(_binder: &Binder, _plan: &mut LogicalOperator) -> Result<()> {
     Ok(())
 }

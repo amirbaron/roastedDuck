@@ -29,14 +29,17 @@ fn plan_pair_dependent_lateral_join(
     let mut right = LogicalOperator::filter(condition, right);
     let mut correlated_columns = insert_lateral_scope(&mut right, left_bindings);
     if correlated_columns.is_empty() {
-        return Err(Error::internal("Pair-dependent join condition did not produce lateral correlations"));
+        return Err(Error::internal(
+            "Pair-dependent join condition did not produce lateral correlations",
+        ));
     }
     plan_lateral_join_with(binder, left, right, &mut correlated_columns, join_type, None)
 }
 
 /// DuckDB's `HasPairDependentSubquery`.
 fn has_pair_dependent_subquery(expression: &Expression, left: &HashSet<u64>, right: &HashSet<u64>) -> bool {
-    if matches!(expression.kind, ExpressionKind::Subquery(_)) && JoinSide::current(expression, left, right) == JoinSide::Both
+    if matches!(expression.kind, ExpressionKind::Subquery(_))
+        && JoinSide::current(expression, left, right) == JoinSide::Both
     {
         return true;
     }
@@ -64,7 +67,10 @@ const fn supports_pair_dependent_rewrite(join_type: JoinType) -> bool {
 
 /// DuckDB's `CanRewritePairDependentJoinCondition`.
 fn can_rewrite_pair_dependent_join_condition(op: &LogicalOperator) -> bool {
-    let LogicalKind::AnyJoin { condition, join_type, .. } = &op.kind else {
+    let LogicalKind::AnyJoin {
+        condition, join_type, ..
+    } = &op.kind
+    else {
         return false;
     };
     if op.children.len() != 2 || !supports_pair_dependent_rewrite(*join_type) {
@@ -84,14 +90,20 @@ fn restore_join_output(
     replacements: &mut BindingReplacementGraph,
 ) -> Result<LogicalOperator> {
     plan.resolve_operator_types()?;
-    let output = ColumnBindingLayout::with_context(plan.column_bindings(), "normalized pair-dependent join output");
+    let output =
+        ColumnBindingLayout::with_context(plan.column_bindings(), "normalized pair-dependent join output");
     if output.has_same_layout(expected_bindings) {
         return Ok(plan);
     }
     let mut expressions = Vec::with_capacity(expected_bindings.len());
     for binding in expected_bindings {
         let position = output.position(*binding)?;
-        expressions.push(Expression::column_ref("", plan.types[position].clone(), *binding, 0));
+        expressions.push(Expression::column_ref(
+            "",
+            plan.types[position].clone(),
+            *binding,
+            0,
+        ));
     }
     let projection = LogicalOperator::projection(binder.generate_table_index(), expressions, plan);
     let projection_bindings = projection.column_bindings();
@@ -131,14 +143,27 @@ pub(crate) fn try_rewrite_pair_dependent_join_condition(
         &mut **condition,
         Expression::constant(roastedduck_types::Value::boolean(true)),
     );
-    let right = op.children.pop().ok_or_else(|| Error::internal("join without inputs"))?;
-    let left = op.children.pop().ok_or_else(|| Error::internal("join without inputs"))?;
+    let right = op
+        .children
+        .pop()
+        .ok_or_else(|| Error::internal("join without inputs"))?;
+    let left = op
+        .children
+        .pop()
+        .ok_or_else(|| Error::internal("join without inputs"))?;
     *op = match join_type {
         JoinType::Left | JoinType::Semi | JoinType::Anti => {
             plan_pair_dependent_lateral_join(binder, left, right, condition, &left_bindings, join_type)?
         }
         JoinType::Right => {
-            let plan = plan_pair_dependent_lateral_join(binder, right, left, condition, &right_bindings, JoinType::Left)?;
+            let plan = plan_pair_dependent_lateral_join(
+                binder,
+                right,
+                left,
+                condition,
+                &right_bindings,
+                JoinType::Left,
+            )?;
             restore_join_output(binder, plan, &expected_bindings, replacements)?
         }
         JoinType::RightSemi | JoinType::RightAnti => {
@@ -150,8 +175,14 @@ pub(crate) fn try_rewrite_pair_dependent_join_condition(
             plan_pair_dependent_lateral_join(binder, right, left, condition, &right_bindings, normalized)?
         }
         JoinType::Outer => {
-            let (plan, output_replacements) =
-                plan_pair_dependent_full_outer_join(binder, condition, left, right, &left_bindings, &right_bindings)?;
+            let (plan, output_replacements) = plan_pair_dependent_full_outer_join(
+                binder,
+                condition,
+                left,
+                right,
+                &left_bindings,
+                &right_bindings,
+            )?;
             *replacements = output_replacements;
             plan
         }

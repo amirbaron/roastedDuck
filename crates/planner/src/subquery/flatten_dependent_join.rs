@@ -21,11 +21,14 @@ use crate::binder::query_node::builtin_aggregate;
 use crate::binder::tableref::{JoinSide, extract_join_conditions_from};
 use crate::binder::{Binder, CorrelatedColumns};
 use crate::binding_rewrite::{
-    BindingReplacementGraph, ColumnBindingLayout, ColumnBindingReplacer, ColumnBindingRewrite, projection_map_mut,
+    BindingReplacementGraph, ColumnBindingLayout, ColumnBindingReplacer, ColumnBindingRewrite,
+    projection_map_mut,
 };
 use crate::column_binding::generate_column_bindings;
 use crate::expression::{BoundColumnRefExpression, BoundOrderByNode, Expression, ExpressionKind, can_throw};
-use crate::operator::{BoundLimitNode, JoinCondition, LogicalAggregate, LogicalComparisonJoin, LogicalKind, LogicalOperator};
+use crate::operator::{
+    BoundLimitNode, JoinCondition, LogicalAggregate, LogicalComparisonJoin, LogicalKind, LogicalOperator,
+};
 use crate::{ColumnBinding, ExpressionType, LogicalOperatorType};
 
 /// `row_number() OVER (PARTITION BY partitions ORDER BY orders ROWS UNBOUNDED PRECEDING)`
@@ -117,7 +120,11 @@ fn delim_get(table_index: u64, types: &[LogicalType]) -> LogicalOperator {
     })
 }
 
-fn comparison_join(join_type: JoinType, conditions: Vec<JoinCondition>, children: Vec<LogicalOperator>) -> LogicalOperator {
+fn comparison_join(
+    join_type: JoinType,
+    conditions: Vec<JoinCondition>,
+    children: Vec<LogicalOperator>,
+) -> LogicalOperator {
     let mut join = LogicalComparisonJoin::new(join_type, LogicalOperatorType::LogicalComparisonJoin);
     join.conditions = conditions;
     LogicalOperator::new(LogicalKind::ComparisonJoin(Box::new(join))).with_children(children)
@@ -138,7 +145,11 @@ fn has_cte_accessor(op: &LogicalOperator, table_index: u64) -> bool {
     {
         return true;
     }
-    roastedduck_common::stack::grow(|| op.children.iter().any(|child| has_cte_accessor(child, table_index)))
+    roastedduck_common::stack::grow(|| {
+        op.children
+            .iter()
+            .any(|child| has_cte_accessor(child, table_index))
+    })
 }
 
 /// Removes the bindings of dummy scans in `op` from `bindings` (DuckDB's
@@ -172,7 +183,10 @@ fn create_row_number_window(
 }
 
 /// DuckDB's `LogicalProjection::CreateIdentity`.
-pub(crate) fn create_identity_projection(table_index: u64, mut child: LogicalOperator) -> Result<LogicalOperator> {
+pub(crate) fn create_identity_projection(
+    table_index: u64,
+    mut child: LogicalOperator,
+) -> Result<LogicalOperator> {
     child.resolve_operator_types()?;
     let bindings = child.column_bindings();
     let expressions = bindings
@@ -341,7 +355,10 @@ fn promote_any_join_projection_maps(plan: &mut LogicalOperator) {
 /// comparison join's other predicates as 1.5.6 did ([`crate::create_join`]): above an INNER
 /// join as a filter, else the whole condition stays an ANY join.
 fn try_specialize_any_join(op: &mut LogicalOperator) -> Result<()> {
-    let LogicalKind::AnyJoin { condition, join_type, .. } = &op.kind else {
+    let LogicalKind::AnyJoin {
+        condition, join_type, ..
+    } = &op.kind
+    else {
         return Ok(());
     };
     if condition.is_volatile() {
@@ -365,7 +382,8 @@ fn try_specialize_any_join(op: &mut LogicalOperator) -> Result<()> {
                 let ExpressionKind::Comparison(comparison) = expression.kind else {
                     unreachable!("matched above")
                 };
-                let (mut left, mut right, mut comparison_type) = (comparison.left, comparison.right, comparison_type);
+                let (mut left, mut right, mut comparison_type) =
+                    (comparison.left, comparison.right, comparison_type);
                 if left_side == JoinSide::Right {
                     std::mem::swap(&mut left, &mut right);
                     comparison_type = crate::binder::tableref::flip_comparison(comparison_type)?;
@@ -398,9 +416,22 @@ fn try_specialize_any_join(op: &mut LogicalOperator) -> Result<()> {
         std::mem::take(right_projection_map),
     );
     let estimated_cardinality = op.estimated_cardinality;
-    let right = op.children.pop().ok_or_else(|| Error::internal("join without inputs"))?;
-    let left = op.children.pop().ok_or_else(|| Error::internal("join without inputs"))?;
-    let mut specialized = crate::create_join(join_type, JoinRefType::Regular, left, right, conditions, arbitrary)?;
+    let right = op
+        .children
+        .pop()
+        .ok_or_else(|| Error::internal("join without inputs"))?;
+    let left = op
+        .children
+        .pop()
+        .ok_or_else(|| Error::internal("join without inputs"))?;
+    let mut specialized = crate::create_join(
+        join_type,
+        JoinRefType::Regular,
+        left,
+        right,
+        conditions,
+        arbitrary,
+    )?;
     {
         // LogicalJoin::MoveJoinState
         let target = if matches!(specialized.kind, LogicalKind::Filter { .. }) {
@@ -492,7 +523,9 @@ impl<'a> FlattenDependentJoins<'a> {
     /// DuckDB's `GetCurrentBindings`.
     fn current_bindings(&self, state: &[ColumnBinding]) -> Result<HashMap<ColumnBinding, ColumnBinding>> {
         if state.len() != self.correlated_columns.len() {
-            return Err(Error::internal("correlation state does not match the correlated columns"));
+            return Err(Error::internal(
+                "correlation state does not match the correlated columns",
+            ));
         }
         let mut map = HashMap::with_capacity(state.len());
         for (column, binding) in self.correlated_columns.iter().zip(state) {
@@ -505,7 +538,11 @@ impl<'a> FlattenDependentJoins<'a> {
     }
 
     /// DuckDB's `RewriteCorrelatedBindings`.
-    fn rewrite_correlated_bindings(&mut self, op: &mut LogicalOperator, state: &[ColumnBinding]) -> Result<()> {
+    fn rewrite_correlated_bindings(
+        &mut self,
+        op: &mut LogicalOperator,
+        state: &[ColumnBinding],
+    ) -> Result<()> {
         if !self.correlated_aliases.is_empty() {
             // Only references to correlated columns are rewritten.
             let current = self.current_bindings(state)?;
@@ -551,8 +588,9 @@ impl<'a> FlattenDependentJoins<'a> {
             result.volatile_expression |= expression.is_volatile();
             if !result.correlated {
                 result.correlated |= expression.any(&|e| {
-                    e.as_column_ref()
-                        .is_some_and(|column| column.depth > 0 && self.correlated_aliases.contains_key(&column.binding))
+                    e.as_column_ref().is_some_and(|column| {
+                        column.depth > 0 && self.correlated_aliases.contains_key(&column.binding)
+                    })
                 });
             }
         });
@@ -642,7 +680,11 @@ impl<'a> FlattenDependentJoins<'a> {
     }
 
     /// DuckDB's `PatchAccessingOperators`.
-    fn patch_accessing_operators(subtree_root: &mut LogicalOperator, table_index: u64, correlated: &CorrelatedColumns) {
+    fn patch_accessing_operators(
+        subtree_root: &mut LogicalOperator,
+        table_index: u64,
+        correlated: &CorrelatedColumns,
+    ) {
         if let LogicalKind::CteRef {
             cte_index,
             chunk_types,
@@ -687,7 +729,9 @@ impl<'a> FlattenDependentJoins<'a> {
         perform_delim: bool,
     ) -> Result<()> {
         if state.len() != correlated.len() {
-            return Err(Error::internal("correlation state does not match the delim join's columns"));
+            return Err(Error::internal(
+                "correlation state does not match the delim join's columns",
+            ));
         }
         let key_count = if perform_delim { correlated.len() } else { 1 };
         for i in 0..key_count {
@@ -700,8 +744,18 @@ impl<'a> FlattenDependentJoins<'a> {
                 .get(delim_index)
                 .ok_or_else(|| Error::internal("delim index out of range"))?;
             conditions.push(not_distinct(
-                Expression::column_ref(column.name.clone(), column.logical_type.clone(), column.binding, 0),
-                Expression::column_ref(column.name.clone(), column.logical_type.clone(), state[delim_index], 0),
+                Expression::column_ref(
+                    column.name.clone(),
+                    column.logical_type.clone(),
+                    column.binding,
+                    0,
+                ),
+                Expression::column_ref(
+                    column.name.clone(),
+                    column.logical_type.clone(),
+                    state[delim_index],
+                    0,
+                ),
             ));
         }
         Ok(())
@@ -797,7 +851,8 @@ impl<'a> FlattenDependentJoins<'a> {
         // Phase 1: prepare the left side in this pass's context.
         let outer_state = self.prepare_dependent_join_left(plan, propagate_null_values, state)?;
         // Phase 2: push the active state through the right side in a child pass.
-        let mut child_flatten = FlattenDependentJoins::new(self.binder, &correlated, perform_delim, any_join, Some(self));
+        let mut child_flatten =
+            FlattenDependentJoins::new(self.binder, &correlated, perform_delim, any_join, Some(self));
         child_flatten.add_replacement_aliases(&outer_state.replacement_graph);
 
         let mut detached_cte = None;
@@ -821,7 +876,8 @@ impl<'a> FlattenDependentJoins<'a> {
         }
 
         let old_right_bindings = plan.children[1].column_bindings();
-        let right_state = child_flatten.push_down_correlated_node_root(&mut plan.children[1], op_propagate_null_values)?;
+        let right_state =
+            child_flatten.push_down_correlated_node_root(&mut plan.children[1], op_propagate_null_values)?;
         self.merge_correlated_aliases(&child_flatten);
         drop(child_flatten);
         ColumnBindingRewrite::apply_to_child(
@@ -863,7 +919,8 @@ impl<'a> FlattenDependentJoins<'a> {
                         std::mem::take(&mut result.bindings),
                     )?;
                 } else {
-                    result = self.attach_domain_to_independent_subtree(&mut plan.children[0], propagate_null_values)?;
+                    result = self
+                        .attach_domain_to_independent_subtree(&mut plan.children[0], propagate_null_values)?;
                 }
                 ColumnBindingRewrite::apply_to_child(
                     plan,
@@ -882,12 +939,15 @@ impl<'a> FlattenDependentJoins<'a> {
                     &independent_state.replacement_graph,
                     Some(self.binder),
                 )?;
-                result.replacement_graph.merge(&independent_state.replacement_graph)?;
+                result
+                    .replacement_graph
+                    .merge(&independent_state.replacement_graph)?;
             }
             self.rewrite_correlated_bindings(plan, &result.bindings.clone())?;
         } else {
             let old_left_bindings = plan.children[0].column_bindings();
-            result = self.decorrelate_subtree(&mut plan.children[0], true, std::mem::take(&mut result.bindings))?;
+            result =
+                self.decorrelate_subtree(&mut plan.children[0], true, std::mem::take(&mut result.bindings))?;
             ColumnBindingRewrite::apply_to_child(
                 plan,
                 0,
@@ -925,7 +985,8 @@ impl<'a> FlattenDependentJoins<'a> {
         child_index: usize,
     ) -> Result<UnnestingState> {
         let old_child_bindings = plan.children[child_index].column_bindings();
-        let result = self.push_down_correlated_node(&mut plan.children[child_index], propagate_null_values, state)?;
+        let result =
+            self.push_down_correlated_node(&mut plan.children[child_index], propagate_null_values, state)?;
         ColumnBindingRewrite::apply_to_child(
             plan,
             child_index,
@@ -1004,9 +1065,12 @@ impl<'a> FlattenDependentJoins<'a> {
             match &mut join.kind {
                 LogicalKind::ComparisonJoin(join) => join.conditions.push(not_distinct(left, right)),
                 LogicalKind::AnyJoin { condition, .. } => {
-                    let comparison = Expression::comparison(ExpressionType::CompareNotDistinctFrom, left, right);
-                    let previous = std::mem::replace(&mut **condition, Expression::constant(Value::boolean(true)));
-                    **condition = Expression::conjunction(ExpressionType::ConjunctionAnd, vec![comparison, previous]);
+                    let comparison =
+                        Expression::comparison(ExpressionType::CompareNotDistinctFrom, left, right);
+                    let previous =
+                        std::mem::replace(&mut **condition, Expression::constant(Value::boolean(true)));
+                    **condition =
+                        Expression::conjunction(ExpressionType::ConjunctionAnd, vec![comparison, previous]);
                 }
                 _ => return Err(Error::internal("correlated join conditions on a non-join")),
             }
@@ -1031,13 +1095,22 @@ impl<'a> FlattenDependentJoins<'a> {
     }
 
     /// DuckDB's `AttachDelimToIndependentJoinLeft`.
-    fn attach_delim_to_independent_join_left(&mut self, plan: &mut LogicalOperator) -> Result<UnnestingState> {
+    fn attach_delim_to_independent_join_left(
+        &mut self,
+        plan: &mut LogicalOperator,
+    ) -> Result<UnnestingState> {
         let left_map = child_projection_map(plan, 0)?.clone();
         let original_left_output = ColumnBindingLayout::new(plan.children[0].column_bindings());
         let mut projected_left_bindings = original_left_output.project_bindings(&left_map)?;
         let old_left_bindings = plan.children[0].column_bindings();
         let mut result = self.decorrelate_independent_subtree(&mut plan.children[0], true)?;
-        ColumnBindingRewrite::apply_to_child(plan, 0, old_left_bindings, &result.replacement_graph, Some(self.binder))?;
+        ColumnBindingRewrite::apply_to_child(
+            plan,
+            0,
+            old_left_bindings,
+            &result.replacement_graph,
+            Some(self.binder),
+        )?;
         for binding in &mut projected_left_bindings {
             *binding = result.replacement_graph.resolve(*binding);
         }
@@ -1111,7 +1184,9 @@ impl<'a> FlattenDependentJoins<'a> {
             .iter()
             .map(|column| Expression::column_ref("", column.logical_type.clone(), column.binding, 0))
             .collect();
-        outer_state.replacement_graph.merge(&right_state.replacement_graph)?;
+        outer_state
+            .replacement_graph
+            .merge(&right_state.replacement_graph)?;
         let DependentJoinOutput {
             mut left_payload,
             mut right_payload,
@@ -1171,7 +1246,9 @@ impl<'a> FlattenDependentJoins<'a> {
                 }
             } else {
                 if matches!(join_type, JoinType::Semi | JoinType::Anti | JoinType::Mark) {
-                    return Err(Error::internal("Dependent-join state is not emitted by the left-only join output"));
+                    return Err(Error::internal(
+                        "Dependent-join state is not emitted by the left-only join output",
+                    ));
                 }
                 if !right_selected.contains(binding) {
                     right_selected.push(*binding);
@@ -1221,7 +1298,9 @@ impl<'a> FlattenDependentJoins<'a> {
             if any_join {
                 let comparison_type = condition.expression_type;
                 let ExpressionKind::Comparison(comparison) = condition.kind else {
-                    return Err(Error::internal("the condition of an ANY dependent join must be a comparison"));
+                    return Err(Error::internal(
+                        "the condition of an ANY dependent join must be a comparison",
+                    ));
                 };
                 conditions.push(JoinCondition {
                     left: comparison.left,
@@ -1286,8 +1365,11 @@ impl<'a> FlattenDependentJoins<'a> {
     ) -> Result<UnnestingState> {
         let (correlated_index, independent_index) = if correlated_left { (0, 1) } else { (1, 0) };
         let old_correlated_bindings = plan.children[correlated_index].column_bindings();
-        let mut result =
-            self.push_down_correlated_node(&mut plan.children[correlated_index], propagate_null_values, state)?;
+        let mut result = self.push_down_correlated_node(
+            &mut plan.children[correlated_index],
+            propagate_null_values,
+            state,
+        )?;
         ColumnBindingRewrite::apply_to_child(
             plan,
             correlated_index,
@@ -1298,10 +1380,15 @@ impl<'a> FlattenDependentJoins<'a> {
         self.rewrite_correlated_bindings(plan, &result.bindings)?;
         if is_join_with_projection_map(plan) {
             let output = ColumnBindingLayout::new(plan.children[correlated_index].column_bindings());
-            append_state_to_projection_map(child_projection_map(plan, correlated_index)?, &output, &result.bindings)?;
+            append_state_to_projection_map(
+                child_projection_map(plan, correlated_index)?,
+                &output,
+                &result.bindings,
+            )?;
         }
         let old_independent_bindings = plan.children[independent_index].column_bindings();
-        let independent_state = self.decorrelate_independent_subtree(&mut plan.children[independent_index], true)?;
+        let independent_state =
+            self.decorrelate_independent_subtree(&mut plan.children[independent_index], true)?;
         ColumnBindingRewrite::apply_to_child(
             plan,
             independent_index,
@@ -1309,7 +1396,9 @@ impl<'a> FlattenDependentJoins<'a> {
             &independent_state.replacement_graph,
             Some(self.binder),
         )?;
-        result.replacement_graph.merge(&independent_state.replacement_graph)?;
+        result
+            .replacement_graph
+            .merge(&independent_state.replacement_graph)?;
         Ok(result)
     }
 
@@ -1328,23 +1417,38 @@ impl<'a> FlattenDependentJoins<'a> {
     }
 
     /// DuckDB's `AppendCorrelatedColumns`.
-    fn append_correlated_columns(&self, expressions: &mut Vec<Expression>, state: &[ColumnBinding], include_names: bool) {
+    fn append_correlated_columns(
+        &self,
+        expressions: &mut Vec<Expression>,
+        state: &[ColumnBinding],
+        include_names: bool,
+    ) {
         for (column, binding) in self.correlated_columns.iter().zip(state) {
             let name = if include_names {
                 column.name.clone()
             } else {
                 roastedduck_common::ByteString::new()
             };
-            expressions.push(Expression::column_ref(name, column.logical_type.clone(), *binding, 0));
+            expressions.push(Expression::column_ref(
+                name,
+                column.logical_type.clone(),
+                *binding,
+                0,
+            ));
         }
     }
 
     /// DuckDB's `AddDelimColumnsToGroup`.
-    fn add_delim_columns_to_group(&self, aggregate: &mut LogicalAggregate, state: &[ColumnBinding]) -> Result<()> {
+    fn add_delim_columns_to_group(
+        &self,
+        aggregate: &mut LogicalAggregate,
+        state: &[ColumnBinding],
+    ) -> Result<()> {
         for i in 0..self.delim_key_count() {
             let key = self.delim_key_index(i);
             let column = self.column(key)?;
-            let group = Expression::column_ref(column.name.clone(), column.logical_type.clone(), state[key], 0);
+            let group =
+                Expression::column_ref(column.name.clone(), column.logical_type.clone(), state[key], 0);
             let new_group_index = aggregate.groups.len() as u64;
             aggregate.groups.push(group);
             for set in &mut aggregate.grouping_sets {
@@ -1355,9 +1459,14 @@ impl<'a> FlattenDependentJoins<'a> {
     }
 
     /// DuckDB's `AddCorrelatedFirstAggregates`.
-    fn add_correlated_first_aggregates(&self, expressions: &mut Vec<Expression>, state: &[ColumnBinding]) -> Result<()> {
+    fn add_correlated_first_aggregates(
+        &self,
+        expressions: &mut Vec<Expression>,
+        state: &[ColumnBinding],
+    ) -> Result<()> {
         for (column, binding) in self.correlated_columns.iter().zip(state) {
-            let reference = Expression::column_ref(column.name.clone(), column.logical_type.clone(), *binding, 0);
+            let reference =
+                Expression::column_ref(column.name.clone(), column.logical_type.clone(), *binding, 0);
             expressions.push(builtin_aggregate(&self.binder.context, "first", vec![reference])?);
         }
         Ok(())
@@ -1371,9 +1480,11 @@ impl<'a> FlattenDependentJoins<'a> {
         state: Vec<ColumnBinding>,
     ) -> Result<UnnestingState> {
         if propagate_null_values {
-            let child_bindings: HashSet<ColumnBinding> = plan.children[0].column_bindings().into_iter().collect();
-            let column_becomes_null =
-                |column: &BoundColumnRefExpression| column.depth == 0 && child_bindings.contains(&column.binding);
+            let child_bindings: HashSet<ColumnBinding> =
+                plan.children[0].column_bindings().into_iter().collect();
+            let column_becomes_null = |column: &BoundColumnRefExpression| {
+                column.depth == 0 && child_bindings.contains(&column.binding)
+            };
             for expression in &plan.expressions {
                 if expression.is_volatile()
                     || !expression_becomes_null(expression, &column_becomes_null)
@@ -1413,7 +1524,10 @@ impl<'a> FlattenDependentJoins<'a> {
         let mut result = self.push_down_child(plan, false, state, true, 0)?;
         let new_group_count = self.delim_key_count();
         let LogicalOperator {
-            kind, expressions, children, ..
+            kind,
+            expressions,
+            children,
+            ..
         } = plan;
         let LogicalKind::Aggregate(aggregate) = kind else {
             return Err(Error::internal("expected an aggregate"));
@@ -1441,7 +1555,8 @@ impl<'a> FlattenDependentJoins<'a> {
                 .count()
         };
         if empty_set_count == 0 {
-            result.bindings = self.create_contiguous_state(ColumnBinding::new(delim_table_index, delim_column_offset));
+            result.bindings =
+                self.create_contiguous_state(ColumnBinding::new(delim_table_index, delim_column_offset));
             return Ok(result);
         }
         // Dropping missing keys is only equivalent when the single recovered row would be
@@ -1451,7 +1566,11 @@ impl<'a> FlattenDependentJoins<'a> {
             && propagate_null_values
             && empty_set_count == 1
             && aggregate.grouping_functions.is_empty();
-        let join_type = if drop_missing_keys { JoinType::Inner } else { JoinType::Left };
+        let join_type = if drop_missing_keys {
+            JoinType::Inner
+        } else {
+            JoinType::Left
+        };
         let left_index = self.binder.generate_table_index();
         let mut conditions = Vec::with_capacity(new_group_count);
         for i in 0..new_group_count {
@@ -1476,7 +1595,9 @@ impl<'a> FlattenDependentJoins<'a> {
         let mut special_handling_types = Vec::new();
         for (i, expression) in expressions.iter().enumerate() {
             let ExpressionKind::Aggregate(bound) = &expression.kind else {
-                return Err(Error::internal("aggregate operator with a non-aggregate expression"));
+                return Err(Error::internal(
+                    "aggregate operator with a non-aggregate expression",
+                ));
             };
             if bound.function.null_handling == roastedduck_function::NullHandling::Special {
                 special_handling_bindings.push(ColumnBinding::new(aggregate.aggregate_index, i as u64));
@@ -1516,13 +1637,14 @@ impl<'a> FlattenDependentJoins<'a> {
                     bindings: empty_input_bindings.clone(),
                 });
                 empty_aggregate_index = self.binder.generate_table_index();
-                let mut empty_aggregate = LogicalOperator::new(LogicalKind::Aggregate(Box::new(LogicalAggregate {
-                    group_index: self.binder.generate_table_index(),
-                    aggregate_index: empty_aggregate_index,
-                    groupings_index: u64::MAX,
-                    ..LogicalAggregate::default()
-                })))
-                .with_expressions(std::mem::take(&mut empty_aggregates));
+                let mut empty_aggregate =
+                    LogicalOperator::new(LogicalKind::Aggregate(Box::new(LogicalAggregate {
+                        group_index: self.binder.generate_table_index(),
+                        aggregate_index: empty_aggregate_index,
+                        groupings_index: u64::MAX,
+                        ..LogicalAggregate::default()
+                    })))
+                    .with_expressions(std::mem::take(&mut empty_aggregates));
                 let mut replacer = ColumnBindingReplacer::default();
                 replacer.add_replacements(&child_bindings, &empty_input_bindings)?;
                 replacer.visit_operator_bindings(&mut empty_aggregate, None);
@@ -1553,7 +1675,11 @@ impl<'a> FlattenDependentJoins<'a> {
                     empty_expressions.push(Expression::constant(Value::bigint(grouping_value)));
                 }
                 let projection_index = self.binder.generate_table_index();
-                empty_results = Some(LogicalOperator::projection(projection_index, empty_expressions, empty_child));
+                empty_results = Some(LogicalOperator::projection(
+                    projection_index,
+                    empty_expressions,
+                    empty_child,
+                ));
                 for i in 0..special_count + grouping_count {
                     empty_result_bindings.push(ColumnBinding::new(projection_index, i as u64));
                 }
@@ -1606,7 +1732,12 @@ impl<'a> FlattenDependentJoins<'a> {
             })]);
             let condition = not_distinct(
                 Expression::column_ref("", LogicalType::BIGINT, marker_binding, 0),
-                Expression::column_ref("", LogicalType::BIGINT, ColumnBinding::new(multiplier_index, 0), 0),
+                Expression::column_ref(
+                    "",
+                    LogicalType::BIGINT,
+                    ColumnBinding::new(multiplier_index, 0),
+                    0,
+                ),
             );
             let join = take(plan);
             *plan = comparison_join(JoinType::Left, vec![condition], vec![join, multiplier]);
@@ -1628,13 +1759,19 @@ impl<'a> FlattenDependentJoins<'a> {
         if !self.requires_domain(&plan.children[0]) {
             return self.push_down_single_correlated_child(plan, propagate_null_values, state, false);
         }
-        let right_state = self.push_down_correlated_node(&mut plan.children[1], propagate_null_values, state)?;
-        let mut left_state =
-            self.push_down_correlated_node(&mut plan.children[0], propagate_null_values, right_state.bindings.clone())?;
+        let right_state =
+            self.push_down_correlated_node(&mut plan.children[1], propagate_null_values, state)?;
+        let mut left_state = self.push_down_correlated_node(
+            &mut plan.children[0],
+            propagate_null_values,
+            right_state.bindings.clone(),
+        )?;
         let children = std::mem::take(&mut plan.children);
         let mut join = comparison_join(JoinType::Inner, Vec::new(), children);
         self.add_correlated_join_conditions(&mut join, &left_state.bindings, &right_state.bindings)?;
-        left_state.replacement_graph.merge(&right_state.replacement_graph)?;
+        left_state
+            .replacement_graph
+            .merge(&right_state.replacement_graph)?;
         *plan = join;
         Ok(left_state)
     }
@@ -1648,11 +1785,13 @@ impl<'a> FlattenDependentJoins<'a> {
     ) -> Result<UnnestingState> {
         let left_map = child_projection_map(plan, 0)?.clone();
         let right_map = child_projection_map(plan, 1)?.clone();
-        let mut left_payload = ColumnBindingLayout::new(plan.children[0].column_bindings()).project_bindings(&left_map)?;
+        let mut left_payload =
+            ColumnBindingLayout::new(plan.children[0].column_bindings()).project_bindings(&left_map)?;
         let mut right_payload =
             ColumnBindingLayout::new(plan.children[1].column_bindings()).project_bindings(&right_map)?;
         let mut left_state = self.push_down_child(plan, propagate_null_values, state, false, 0)?;
-        let right_state = self.push_down_child(plan, propagate_null_values, left_state.bindings.clone(), false, 1)?;
+        let right_state =
+            self.push_down_child(plan, propagate_null_values, left_state.bindings.clone(), false, 1)?;
         self.add_correlated_join_conditions(plan, &left_state.bindings, &right_state.bindings)?;
         self.rewrite_correlated_bindings(plan, &right_state.bindings)?;
         for binding in &mut left_payload {
@@ -1678,7 +1817,12 @@ impl<'a> FlattenDependentJoins<'a> {
         let mut expressions = Vec::with_capacity(payload_bindings.len() + self.correlated_columns.len());
         for binding in &payload_bindings {
             let position = join_output.position(*binding)?;
-            expressions.push(Expression::column_ref("", join_types[position].clone(), *binding, 0));
+            expressions.push(Expression::column_ref(
+                "",
+                join_types[position].clone(),
+                *binding,
+                0,
+            ));
         }
         for (i, column) in self.correlated_columns.iter().enumerate() {
             expressions.push(Expression::operator(
@@ -1693,13 +1837,19 @@ impl<'a> FlattenDependentJoins<'a> {
         let projection_index = self.binder.generate_table_index();
         let projection = LogicalOperator::projection(projection_index, expressions, take(plan));
         let projection_bindings = projection.column_bindings();
-        left_state.replacement_graph.merge(&right_state.replacement_graph)?;
+        left_state
+            .replacement_graph
+            .merge(&right_state.replacement_graph)?;
         for (i, binding) in payload_bindings.iter().enumerate() {
-            left_state.replacement_graph.add(*binding, projection_bindings[i])?;
+            left_state
+                .replacement_graph
+                .add(*binding, projection_bindings[i])?;
         }
         *plan = projection;
-        left_state.bindings =
-            self.create_contiguous_state(ColumnBinding::new(projection_index, payload_bindings.len() as u64));
+        left_state.bindings = self.create_contiguous_state(ColumnBinding::new(
+            projection_index,
+            payload_bindings.len() as u64,
+        ));
         Ok(left_state)
     }
 
@@ -1717,9 +1867,11 @@ impl<'a> FlattenDependentJoins<'a> {
         // An ASOF join picks at most one match per left row from its whole right input: if
         // the right input varies per domain, the left input must carry the domain too.
         let selects_over_right = plan.operator_type() == LogicalOperatorType::LogicalAsofJoin;
-        let can_push_left_only = !right_requires_domain && matches!(join_type, JoinType::Inner | JoinType::Left);
-        let can_push_right_only =
-            !left_requires_domain && !selects_over_right && matches!(join_type, JoinType::Inner | JoinType::Right);
+        let can_push_left_only =
+            !right_requires_domain && matches!(join_type, JoinType::Inner | JoinType::Left);
+        let can_push_right_only = !left_requires_domain
+            && !selects_over_right
+            && matches!(join_type, JoinType::Inner | JoinType::Right);
         if can_push_left_only {
             return self.push_down_single_correlated_child(plan, propagate_null_values, state, true);
         }
@@ -1741,7 +1893,9 @@ impl<'a> FlattenDependentJoins<'a> {
                 )?;
                 let mut left_state = self.attach_delim_to_independent_join_left(plan)?;
                 self.rewrite_correlated_bindings(plan, &left_state.bindings)?;
-                left_state.replacement_graph.merge(&right_state.replacement_graph)?;
+                left_state
+                    .replacement_graph
+                    .merge(&right_state.replacement_graph)?;
                 return Ok(left_state);
             }
             if left_requires_domain && !right_requires_domain {
@@ -1754,30 +1908,51 @@ impl<'a> FlattenDependentJoins<'a> {
                 let left_state = self.attach_delim_to_independent_join_left(plan)?;
                 self.add_correlated_join_conditions(plan, &left_state.bindings, &right_state.bindings)?;
                 self.rewrite_correlated_bindings(plan, &left_state.bindings)?;
-                right_state.replacement_graph.merge(&left_state.replacement_graph)?;
+                right_state
+                    .replacement_graph
+                    .merge(&left_state.replacement_graph)?;
                 right_state.bindings = left_state.bindings;
                 return Ok(right_state);
             }
             // Both sides: decorrelate both and join on the state columns, returning the
             // state of the output side.
             let right_state = self.push_down_child(plan, propagate_null_values, state, false, 1)?;
-            let mut left_state = self.push_down_child(plan, propagate_null_values, right_state.bindings.clone(), false, 0)?;
+            let mut left_state = self.push_down_child(
+                plan,
+                propagate_null_values,
+                right_state.bindings.clone(),
+                false,
+                0,
+            )?;
             let output = ColumnBindingLayout::new(plan.children[0].column_bindings());
             append_state_to_projection_map(child_projection_map(plan, 0)?, &output, &left_state.bindings)?;
             self.add_correlated_join_conditions(plan, &left_state.bindings, &right_state.bindings)?;
             self.rewrite_correlated_bindings(plan, &left_state.bindings)?;
-            left_state.replacement_graph.merge(&right_state.replacement_graph)?;
+            left_state
+                .replacement_graph
+                .merge(&right_state.replacement_graph)?;
             return Ok(left_state);
         }
         if join_type == JoinType::Mark {
             if right_requires_domain {
                 let right_state = self.push_down_child(plan, propagate_null_values, state, false, 1)?;
-                let mut left_state =
-                    self.push_down_child(plan, propagate_null_values, right_state.bindings.clone(), false, 0)?;
+                let mut left_state = self.push_down_child(
+                    plan,
+                    propagate_null_values,
+                    right_state.bindings.clone(),
+                    false,
+                    0,
+                )?;
                 let output = ColumnBindingLayout::new(plan.children[0].column_bindings());
-                append_state_to_projection_map(child_projection_map(plan, 0)?, &output, &left_state.bindings)?;
+                append_state_to_projection_map(
+                    child_projection_map(plan, 0)?,
+                    &output,
+                    &left_state.bindings,
+                )?;
                 let LogicalKind::ComparisonJoin(join) = &mut plan.kind else {
-                    return Err(Error::internal("a correlated MARK join must be a comparison join"));
+                    return Err(Error::internal(
+                        "a correlated MARK join must be a comparison join",
+                    ));
                 };
                 let conditions = std::mem::take(&mut join.conditions);
                 self.add_correlated_join_conditions(plan, &left_state.bindings, &right_state.bindings)?;
@@ -1791,7 +1966,9 @@ impl<'a> FlattenDependentJoins<'a> {
                 join.mark_types = mark_types;
                 join.conditions.extend(conditions);
                 self.rewrite_correlated_bindings(plan, &left_state.bindings)?;
-                left_state.replacement_graph.merge(&right_state.replacement_graph)?;
+                left_state
+                    .replacement_graph
+                    .merge(&right_state.replacement_graph)?;
                 return Ok(left_state);
             }
             let mut left_state = self.push_down_child(plan, propagate_null_values, state, false, 0)?;
@@ -1806,7 +1983,9 @@ impl<'a> FlattenDependentJoins<'a> {
                 &independent_state.replacement_graph,
                 Some(self.binder),
             )?;
-            left_state.replacement_graph.merge(&independent_state.replacement_graph)?;
+            left_state
+                .replacement_graph
+                .merge(&independent_state.replacement_graph)?;
             self.rewrite_correlated_bindings(plan, &left_state.bindings)?;
             return Ok(left_state);
         }
@@ -1814,13 +1993,18 @@ impl<'a> FlattenDependentJoins<'a> {
             return self.push_down_full_outer_join(plan, propagate_null_values, state);
         }
         if !matches!(join_type, JoinType::Inner | JoinType::Left | JoinType::Right) {
-            return Err(Error::not_implemented("Unsupported join type for flattening correlated subquery"));
+            return Err(Error::not_implemented(
+                "Unsupported join type for flattening correlated subquery",
+            ));
         }
         let mut left_state = self.push_down_child(plan, propagate_null_values, state, false, 0)?;
-        let right_state = self.push_down_child(plan, propagate_null_values, left_state.bindings.clone(), false, 1)?;
+        let right_state =
+            self.push_down_child(plan, propagate_null_values, left_state.bindings.clone(), false, 1)?;
         self.add_correlated_join_conditions(plan, &left_state.bindings, &right_state.bindings)?;
         self.rewrite_correlated_bindings(plan, &right_state.bindings)?;
-        left_state.replacement_graph.merge(&right_state.replacement_graph)?;
+        left_state
+            .replacement_graph
+            .merge(&right_state.replacement_graph)?;
         if join_type == JoinType::Left {
             let output = ColumnBindingLayout::new(plan.children[0].column_bindings());
             append_state_to_projection_map(child_projection_map(plan, 0)?, &output, &left_state.bindings)?;
@@ -1844,16 +2028,22 @@ impl<'a> FlattenDependentJoins<'a> {
         };
         match limit {
             BoundLimitNode::ConstantPercentage(_) | BoundLimitNode::ExpressionPercentage(_) => {
-                return Err(Error::parser("Limit percent operator not supported in correlated subquery"));
+                return Err(Error::parser(
+                    "Limit percent operator not supported in correlated subquery",
+                ));
             }
             BoundLimitNode::ExpressionValue(_) => {
-                return Err(Error::parser("Non-constant limit not supported in correlated subquery"));
+                return Err(Error::parser(
+                    "Non-constant limit not supported in correlated subquery",
+                ));
             }
             _ => {}
         }
         match offset {
             BoundLimitNode::ExpressionValue(_) => {
-                return Err(Error::parser("Non-constant offset not supported in correlated subquery"));
+                return Err(Error::parser(
+                    "Non-constant offset not supported in correlated subquery",
+                ));
             }
             BoundLimitNode::ConstantPercentage(_) | BoundLimitNode::ExpressionPercentage(_) => {
                 return Err(Error::internal("Percentage offset in FlattenDependentJoin"));
@@ -1870,7 +2060,11 @@ impl<'a> FlattenDependentJoins<'a> {
         }
         let result = self.push_down_correlated_node(&mut plan.children[0], propagate_null_values, state)?;
         if let Some(order) = &mut order_by {
-            ColumnBindingRewrite::apply_to_operator_bindings(order, &result.replacement_graph, Some(self.binder))?;
+            ColumnBindingRewrite::apply_to_operator_bindings(
+                order,
+                &result.replacement_graph,
+                Some(self.binder),
+            )?;
         }
         let child = take(&mut plan.children[0]);
         let child_column_count = child.column_bindings().len();
@@ -1949,7 +2143,11 @@ impl<'a> FlattenDependentJoins<'a> {
     }
 
     /// DuckDB's `PushDownSetOperation`.
-    fn push_down_set_operation(&mut self, plan: &mut LogicalOperator, state: Vec<ColumnBinding>) -> Result<UnnestingState> {
+    fn push_down_set_operation(
+        &mut self,
+        plan: &mut LogicalOperator,
+        state: Vec<ColumnBinding>,
+    ) -> Result<UnnestingState> {
         let mut result = UnnestingState::new(state);
         for child_index in 0..plan.children.len() {
             // A dropped all-NULL branch row changes the cardinality beside the other branches.
@@ -2020,7 +2218,12 @@ impl<'a> FlattenDependentJoins<'a> {
         };
         for row in expressions.iter_mut() {
             for (column, binding) in self.correlated_columns.iter().zip(&result.bindings) {
-                row.push(Expression::column_ref("", column.logical_type.clone(), *binding, 0));
+                row.push(Expression::column_ref(
+                    "",
+                    column.logical_type.clone(),
+                    *binding,
+                    0,
+                ));
             }
         }
         for column in &self.correlated_columns {
@@ -2062,7 +2265,11 @@ impl<'a> FlattenDependentJoins<'a> {
     }
 
     /// DuckDB's `PushDownGet` (a table function with an input subquery).
-    fn push_down_get(&mut self, plan: &mut LogicalOperator, state: Vec<ColumnBinding>) -> Result<UnnestingState> {
+    fn push_down_get(
+        &mut self,
+        plan: &mut LogicalOperator,
+        state: Vec<ColumnBinding>,
+    ) -> Result<UnnestingState> {
         if plan.children.len() != 1 {
             return Err(Error::internal(
                 "Flatten dependent joins - logical get encountered without children",
@@ -2070,7 +2277,13 @@ impl<'a> FlattenDependentJoins<'a> {
         }
         let old_child_bindings = plan.children[0].column_bindings();
         let result = self.push_down_correlated_node(&mut plan.children[0], true, state)?;
-        ColumnBindingRewrite::apply_to_child(plan, 0, old_child_bindings, &result.replacement_graph, Some(self.binder))?;
+        ColumnBindingRewrite::apply_to_child(
+            plan,
+            0,
+            old_child_bindings,
+            &result.replacement_graph,
+            Some(self.binder),
+        )?;
         let child_bindings = plan.children[0].column_bindings();
         let LogicalKind::Get(get) = &mut plan.kind else {
             return Err(Error::internal("expected a get"));
@@ -2117,7 +2330,13 @@ impl<'a> FlattenDependentJoins<'a> {
         let old_left_bindings = plan.children[0].column_bindings();
         // The CTE definition is scanned in contexts this chain does not see.
         let mut result = self.push_down_correlated_node(&mut plan.children[0], false, state)?;
-        ColumnBindingRewrite::apply_to_child(plan, 0, old_left_bindings, &result.replacement_graph, Some(self.binder))?;
+        ColumnBindingRewrite::apply_to_child(
+            plan,
+            0,
+            old_left_bindings,
+            &result.replacement_graph,
+            Some(self.binder),
+        )?;
         let correlated = self.correlated_columns.clone();
         let (table_index, column_count) = match &mut plan.kind {
             LogicalKind::RecursiveCte {
@@ -2137,7 +2356,8 @@ impl<'a> FlattenDependentJoins<'a> {
             }
             _ => return Err(Error::internal("expected a CTE")),
         };
-        self.binder.register_recursive_cte(table_index, correlated.clone());
+        self.binder
+            .register_recursive_cte(table_index, correlated.clone());
         Self::patch_accessing_operators(&mut plan.children[1], table_index, &correlated);
         self.invalidate_access_cache();
         // The CTE outputs a contiguous block of bindings.
@@ -2153,17 +2373,28 @@ impl<'a> FlattenDependentJoins<'a> {
         }
         let old_right_bindings = plan.children[1].column_bindings();
         let right_state = self.push_down_correlated_node(&mut plan.children[1], false, cte_state.clone())?;
-        ColumnBindingRewrite::apply_to_child(plan, 1, old_right_bindings, &right_state.replacement_graph, Some(self.binder))?;
+        ColumnBindingRewrite::apply_to_child(
+            plan,
+            1,
+            old_right_bindings,
+            &right_state.replacement_graph,
+            Some(self.binder),
+        )?;
         self.rewrite_correlated_bindings(plan, &right_state.bindings)?;
         result.replacement_graph.merge(&right_state.replacement_graph)?;
         let recursive = matches!(plan.kind, LogicalKind::RecursiveCte { .. });
         match &mut plan.kind {
-            LogicalKind::RecursiveCte { column_count, .. } | LogicalKind::MaterializedCte { column_count, .. } => {
+            LogicalKind::RecursiveCte { column_count, .. }
+            | LogicalKind::MaterializedCte { column_count, .. } => {
                 *column_count += self.correlated_columns.len() as u64;
             }
             _ => {}
         }
-        result.bindings = if recursive { cte_state } else { right_state.bindings };
+        result.bindings = if recursive {
+            cte_state
+        } else {
+            right_state.bindings
+        };
         Ok(result)
     }
 
@@ -2196,7 +2427,12 @@ impl<'a> FlattenDependentJoins<'a> {
             };
             let ty = self.column(i)?.logical_type.clone();
             conditions.push(not_distinct(
-                Expression::column_ref("", ty.clone(), ColumnBinding::new(reference_index, *position as u64), 0),
+                Expression::column_ref(
+                    "",
+                    ty.clone(),
+                    ColumnBinding::new(reference_index, *position as u64),
+                    0,
+                ),
                 Expression::column_ref("", ty, delim_state[i], 0),
             ));
         }
@@ -2205,7 +2441,11 @@ impl<'a> FlattenDependentJoins<'a> {
             *plan = comparison_join(JoinType::Inner, conditions, vec![reference, delim_scan]);
             return Ok(UnnestingState::new(delim_state));
         }
-        Ok(UnnestingState::new(self.create_delim_cross_product(plan, delim_scan, delim_state)))
+        Ok(UnnestingState::new(self.create_delim_cross_product(
+            plan,
+            delim_scan,
+            delim_state,
+        )))
     }
 
     /// DuckDB's three-argument `PushDownCorrelatedNode`. Recursion follows the plan, whose
@@ -2248,29 +2488,41 @@ impl<'a> FlattenDependentJoins<'a> {
                 }
                 self.push_down_child(plan, propagate_null_values, state, true, 0)
             }
-            T::LogicalUnnest | T::LogicalOrderBy => self.push_down_child(plan, propagate_null_values, state, true, 0),
+            T::LogicalUnnest | T::LogicalOrderBy => {
+                self.push_down_child(plan, propagate_null_values, state, true, 0)
+            }
             T::LogicalProjection => self.push_down_projection(plan, propagate_null_values, state),
             T::LogicalAggregateAndGroupBy => self.push_down_aggregate(plan, propagate_null_values, state),
             // A dropped all-NULL row multiplies with the other side's rows.
             T::LogicalCrossProduct => self.push_down_cross_product(plan, false, state),
             T::LogicalDependentJoin => self.decorrelate_subtree(plan, false, state),
-            T::LogicalAnyJoin | T::LogicalAsofJoin | T::LogicalComparisonJoin => self.push_down_join(plan, false, state),
+            T::LogicalAnyJoin | T::LogicalAsofJoin | T::LogicalComparisonJoin => {
+                self.push_down_join(plan, false, state)
+            }
             T::LogicalLimit => self.push_down_limit(plan, propagate_null_values, state),
             T::LogicalWindow => self.push_down_window(plan, propagate_null_values, state),
-            T::LogicalExcept | T::LogicalIntersect | T::LogicalUnion => self.push_down_set_operation(plan, state),
+            T::LogicalExcept | T::LogicalIntersect | T::LogicalUnion => {
+                self.push_down_set_operation(plan, state)
+            }
             T::LogicalDistinct => self.push_down_distinct(plan, propagate_null_values, state),
             // Emits its rows once per input row.
             T::LogicalExpressionGet => self.push_down_expression_get(plan, false, state),
             // The modified row count is a side effect.
             T::LogicalInsert | T::LogicalUpdate | T::LogicalDelete => self.push_down_dml(plan, false, state),
-            T::LogicalPivot => Err(Error::binder("PIVOT is not supported in correlated subqueries yet")),
+            T::LogicalPivot => Err(Error::binder(
+                "PIVOT is not supported in correlated subqueries yet",
+            )),
             T::LogicalGet => self.push_down_get(plan, state),
-            T::LogicalMaterializedCte | T::LogicalRecursiveCte => self.push_down_cte(plan, propagate_null_values, state),
+            T::LogicalMaterializedCte | T::LogicalRecursiveCte => {
+                self.push_down_cte(plan, propagate_null_values, state)
+            }
             T::LogicalCteRef => self.push_down_cte_ref(plan),
             T::LogicalDelimJoin => Err(Error::binder(
                 "Nested lateral joins or lateral joins in correlated subqueries are not (yet) supported",
             )),
-            T::LogicalSample => Err(Error::binder("Sampling in correlated subqueries is not (yet) supported")),
+            T::LogicalSample => Err(Error::binder(
+                "Sampling in correlated subqueries is not (yet) supported",
+            )),
             T::LogicalPositionalJoin => Err(Error::binder(
                 "Positional join in correlated subqueries is not (yet) supported",
             )),

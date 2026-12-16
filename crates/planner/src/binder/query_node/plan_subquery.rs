@@ -20,8 +20,8 @@ use crate::expression::{
 };
 use crate::function_binder::{FunctionBinder, add_cast_to_type};
 use crate::operator::{
-    BoundLimitNode, JoinCondition, LogicalAggregate, LogicalComparisonJoin, LogicalDependentJoin, LogicalKind,
-    LogicalOperator,
+    BoundLimitNode, JoinCondition, LogicalAggregate, LogicalComparisonJoin, LogicalDependentJoin,
+    LogicalKind, LogicalOperator,
 };
 use crate::{ColumnBinding, ExpressionType, LogicalOperatorType};
 
@@ -77,7 +77,12 @@ fn builtin_scalar(context: &ClientContext, name: &str, children: Vec<Expression>
 }
 
 /// An aggregate operator without groups over `child`.
-fn aggregate(binder: &Binder, aggregate_index: u64, expressions: Vec<Expression>, child: LogicalOperator) -> LogicalOperator {
+fn aggregate(
+    binder: &Binder,
+    aggregate_index: u64,
+    expressions: Vec<Expression>,
+    child: LogicalOperator,
+) -> LogicalOperator {
     LogicalOperator::new(LogicalKind::Aggregate(Box::new(LogicalAggregate {
         group_index: binder.generate_table_index(),
         aggregate_index,
@@ -104,7 +109,10 @@ fn is_null(child: Expression) -> Expression {
 }
 
 /// Replaces `root` by `f(root)`.
-fn replace_root(root: &mut LogicalOperator, f: impl FnOnce(LogicalOperator) -> Result<LogicalOperator>) -> Result<()> {
+fn replace_root(
+    root: &mut LogicalOperator,
+    f: impl FnOnce(LogicalOperator) -> Result<LogicalOperator>,
+) -> Result<()> {
     let placeholder = LogicalOperator::new(LogicalKind::DummyScan { table_index: 0 });
     let previous = std::mem::replace(root, placeholder);
     *root = f(previous)?;
@@ -116,7 +124,9 @@ fn replace_root(root: &mut LogicalOperator, f: impl FnOnce(LogicalOperator) -> R
 fn plan_returns_exactly_one_row(op: &LogicalOperator) -> bool {
     match &op.kind {
         LogicalKind::Aggregate(aggregate) => {
-            aggregate.groups.is_empty() && aggregate.grouping_sets.is_empty() && aggregate.grouping_functions.is_empty()
+            aggregate.groups.is_empty()
+                && aggregate.grouping_sets.is_empty()
+                && aggregate.grouping_functions.is_empty()
         }
         LogicalKind::DummyScan { .. } => true,
         LogicalKind::Limit { limit, offset } => {
@@ -128,7 +138,9 @@ fn plan_returns_exactly_one_row(op: &LogicalOperator) -> bool {
             }
             op.children.len() == 1 && plan_returns_exactly_one_row(&op.children[0])
         }
-        LogicalKind::Projection { .. } => op.children.len() == 1 && plan_returns_exactly_one_row(&op.children[0]),
+        LogicalKind::Projection { .. } => {
+            op.children.len() == 1 && plan_returns_exactly_one_row(&op.children[0])
+        }
         _ => false,
     }
 }
@@ -180,11 +192,21 @@ fn plan_extremum_rewrite(
     let count_star = builtin_aggregate(&context, "count_star", Vec::new())?;
     let count_child = builtin_aggregate(&context, "count", vec![column.copy()])?;
     let aggregate_index = binder.generate_table_index();
-    let input = std::mem::replace(plan, LogicalOperator::new(LogicalKind::DummyScan { table_index: 0 }));
-    *plan = aggregate(binder, aggregate_index, vec![extremum, count_star, count_child], input);
+    let input = std::mem::replace(
+        plan,
+        LogicalOperator::new(LogicalKind::DummyScan { table_index: 0 }),
+    );
+    *plan = aggregate(
+        binder,
+        aggregate_index,
+        vec![extremum, count_star, count_child],
+        input,
+    );
 
-    let count_star_ref = Expression::column_ref("", LogicalType::BIGINT, ColumnBinding::new(aggregate_index, 1), 0);
-    let count_child_ref = Expression::column_ref("", LogicalType::BIGINT, ColumnBinding::new(aggregate_index, 2), 0);
+    let count_star_ref =
+        Expression::column_ref("", LogicalType::BIGINT, ColumnBinding::new(aggregate_index, 1), 0);
+    let count_child_ref =
+        Expression::column_ref("", LogicalType::BIGINT, ColumnBinding::new(aggregate_index, 2), 0);
     // The aggregate by the type it produces, not the subquery column's.
     let extremum_ref = Expression::column_ref("", extremum_type, ColumnBinding::new(aggregate_index, 0), 0);
     let x = subquery.children[0].clone();
@@ -194,7 +216,11 @@ fn plan_extremum_rewrite(
     let mut current = false_value();
     // 4. WHEN count_star > count_child THEN NULL
     current = case(
-        Expression::comparison(ExpressionType::CompareGreaterthan, count_star_ref.copy(), count_child_ref),
+        Expression::comparison(
+            ExpressionType::CompareGreaterthan,
+            count_star_ref.copy(),
+            count_child_ref,
+        ),
         null_value(),
         current,
     );
@@ -274,7 +300,12 @@ fn plan_uncorrelated_subquery(
             let projection_index = binder.generate_table_index();
             let plan = LogicalOperator::projection(projection_index, vec![comparison], plan);
             replace_root(root, |root| Ok(LogicalOperator::cross_product(root, plan)))?;
-            Ok(Expression::column_ref(name, LogicalType::BOOLEAN, ColumnBinding::new(projection_index, 0), 0))
+            Ok(Expression::column_ref(
+                name,
+                LogicalType::BOOLEAN,
+                ColumnBinding::new(projection_index, 0),
+                0,
+            ))
         }
         SubqueryType::Scalar => {
             let bindings = plan.column_bindings();
@@ -289,7 +320,8 @@ fn plan_uncorrelated_subquery(
             // The first row of the subquery (and an error if there are several).
             let table_index = first_binding.table_index;
             let error_on_multiple_rows = context.config.scalar_subquery_error_on_multiple_rows;
-            let first_child = Expression::column_ref("", return_type.clone(), ColumnBinding::new(table_index, 0), 0);
+            let first_child =
+                Expression::column_ref("", return_type.clone(), ColumnBinding::new(table_index, 0), 0);
             let mut expressions = vec![builtin_aggregate(&context, "first", vec![first_child])?];
             if error_on_multiple_rows {
                 expressions.push(builtin_aggregate(&context, "count_star", Vec::new())?);
@@ -300,8 +332,10 @@ fn plan_uncorrelated_subquery(
             let mut plan = aggregate(binder, aggregate_index, expressions, plan);
             if let Some(count_type) = count_type {
                 let projection_index = binder.generate_table_index();
-                let first_ref = Expression::column_ref("", first_type.clone(), ColumnBinding::new(aggregate_index, 0), 0);
-                let count_ref = Expression::column_ref("", count_type, ColumnBinding::new(aggregate_index, 1), 0);
+                let first_ref =
+                    Expression::column_ref("", first_type.clone(), ColumnBinding::new(aggregate_index, 0), 0);
+                let count_ref =
+                    Expression::column_ref("", count_type, ColumnBinding::new(aggregate_index, 1), 0);
                 let count_check = Expression::comparison(
                     ExpressionType::CompareGreaterthan,
                     count_ref,
@@ -314,11 +348,20 @@ fn plan_uncorrelated_subquery(
                 );
                 let mut error = builtin_scalar(&context, "error", vec![Expression::constant(message)])?;
                 error.return_type = first_type;
-                plan = LogicalOperator::projection(projection_index, vec![case(count_check, error, first_ref)], plan);
+                plan = LogicalOperator::projection(
+                    projection_index,
+                    vec![case(count_check, error, first_ref)],
+                    plan,
+                );
                 aggregate_index = projection_index;
             }
             replace_root(root, |root| Ok(LogicalOperator::cross_product(root, plan)))?;
-            Ok(Expression::column_ref(name, return_type, ColumnBinding::new(aggregate_index, 0), 0))
+            Ok(Expression::column_ref(
+                name,
+                return_type,
+                ColumnBinding::new(aggregate_index, 0),
+                0,
+            ))
         }
         _ => {
             if is_extremum_rewrite_valid(subquery) {
@@ -329,14 +372,18 @@ fn plan_uncorrelated_subquery(
             // ANY: a MARK join, giving TRUE, FALSE or NULL.
             let plan_columns = plan.column_bindings();
             let mark_index = binder.generate_table_index();
-            let mut join = LogicalComparisonJoin::new(JoinType::Mark, LogicalOperatorType::LogicalComparisonJoin);
+            let mut join =
+                LogicalComparisonJoin::new(JoinType::Mark, LogicalOperatorType::LogicalComparisonJoin);
             join.mark_index = mark_index;
             let children = std::mem::take(&mut subquery.children);
             if children.len() == 1 && subquery.child_types.len() > 1 {
                 // `(a, b) < ANY(...)`: compare structs built from the subquery columns.
                 let mut struct_children = Vec::with_capacity(subquery.child_types.len());
-                for (i, (child_type, compare_type)) in
-                    subquery.child_types.iter().zip(&subquery.child_targets).enumerate()
+                for (i, (child_type, compare_type)) in subquery
+                    .child_types
+                    .iter()
+                    .zip(&subquery.child_targets)
+                    .enumerate()
                 {
                     let column = Expression::column_ref("", child_type.clone(), plan_columns[i], 0);
                     struct_children.push(add_cast_to_type(&context, column, compare_type, false)?);
@@ -367,9 +414,15 @@ fn plan_uncorrelated_subquery(
                 }
             }
             replace_root(root, |root| {
-                Ok(LogicalOperator::new(LogicalKind::ComparisonJoin(Box::new(join))).with_children(vec![root, plan]))
+                Ok(LogicalOperator::new(LogicalKind::ComparisonJoin(Box::new(join)))
+                    .with_children(vec![root, plan]))
             })?;
-            Ok(Expression::column_ref(name, return_type, ColumnBinding::new(mark_index, 0), 0))
+            Ok(Expression::column_ref(
+                name,
+                return_type,
+                ColumnBinding::new(mark_index, 0),
+                0,
+            ))
         }
     }
 }
@@ -427,7 +480,8 @@ fn is_volatile_ignoring_error(expression: &Expression) -> bool {
 fn has_volatile_expressions_ignoring_error(op: &LogicalOperator) -> bool {
     let mut is_volatile = false;
     op.for_each_expression(|expression| is_volatile = is_volatile || is_volatile_ignoring_error(expression));
-    is_volatile || roastedduck_common::stack::grow(|| op.children.iter().any(has_volatile_expressions_ignoring_error))
+    is_volatile
+        || roastedduck_common::stack::grow(|| op.children.iter().any(has_volatile_expressions_ignoring_error))
 }
 
 /// DuckDB 2.0.1's `PerformDuplicateElimination`: when a correlated column cannot be
@@ -477,11 +531,12 @@ fn plan_correlated_subquery(
     // Deterministic ANY subqueries keep duplicate elimination. Volatile ones need row
     // identity like other correlated subqueries: sharing one result between equal outer
     // values changes their evaluation cardinality.
-    let perform_delim = if subquery_type == SubqueryType::Any && !has_volatile_expressions_ignoring_error(&plan) {
-        true
-    } else {
-        perform_duplicate_elimination(binder, &mut subquery.binder.correlated_columns, Some(&plan))
-    };
+    let perform_delim =
+        if subquery_type == SubqueryType::Any && !has_volatile_expressions_ignoring_error(&plan) {
+            true
+        } else {
+            perform_duplicate_elimination(binder, &mut subquery.binder.correlated_columns, Some(&plan))
+        };
     let correlated_columns = subquery.binder.correlated_columns.clone();
     match subquery_type {
         SubqueryType::Scalar => {
@@ -491,28 +546,42 @@ fn plan_correlated_subquery(
                 .last()
                 .ok_or_else(|| Error::internal("scalar subquery without columns"))?;
             replace_root(root, |root| {
-                let join = create_duplicate_eliminated_join(&correlated_columns, JoinType::Single, perform_delim);
-                Ok(LogicalOperator::new(LogicalKind::DependentJoin(Box::new(join))).with_children(vec![root, plan]))
+                let join =
+                    create_duplicate_eliminated_join(&correlated_columns, JoinType::Single, perform_delim);
+                Ok(LogicalOperator::new(LogicalKind::DependentJoin(Box::new(join)))
+                    .with_children(vec![root, plan]))
             })?;
             Ok(Expression::column_ref(name, return_type, plan_column, 0))
         }
         SubqueryType::Exists => {
             let mark_index = binder.generate_table_index();
             replace_root(root, |root| {
-                let mut join = create_duplicate_eliminated_join(&correlated_columns, JoinType::Mark, perform_delim);
+                let mut join =
+                    create_duplicate_eliminated_join(&correlated_columns, JoinType::Mark, perform_delim);
                 join.join.mark_index = mark_index;
                 join.any_join = true;
-                Ok(LogicalOperator::new(LogicalKind::DependentJoin(Box::new(join))).with_children(vec![root, plan]))
+                Ok(LogicalOperator::new(LogicalKind::DependentJoin(Box::new(join)))
+                    .with_children(vec![root, plan]))
             })?;
-            Ok(Expression::column_ref(name, return_type, ColumnBinding::new(mark_index, 0), 0))
+            Ok(Expression::column_ref(
+                name,
+                return_type,
+                ColumnBinding::new(mark_index, 0),
+                0,
+            ))
         }
         _ => {
             if is_extremum_rewrite_valid(subquery) {
                 // Planned like a scalar subquery: one aggregated row per right side.
                 let result = plan_extremum_rewrite(binder, subquery, &mut plan)?;
                 replace_root(root, |root| {
-                    let join = create_duplicate_eliminated_join(&correlated_columns, JoinType::Single, perform_delim);
-                    Ok(LogicalOperator::new(LogicalKind::DependentJoin(Box::new(join))).with_children(vec![root, plan]))
+                    let join = create_duplicate_eliminated_join(
+                        &correlated_columns,
+                        JoinType::Single,
+                        perform_delim,
+                    );
+                    Ok(LogicalOperator::new(LogicalKind::DependentJoin(Box::new(join)))
+                        .with_children(vec![root, plan]))
                 })?;
                 return Ok(result);
             }
@@ -541,13 +610,20 @@ fn plan_correlated_subquery(
             let right = push_collation(&context, right, &compare_type)?;
             let condition = Expression::comparison(subquery.comparison_type, left, right);
             replace_root(root, |root| {
-                let mut join = create_duplicate_eliminated_join(&correlated_columns, JoinType::Mark, perform_delim);
+                let mut join =
+                    create_duplicate_eliminated_join(&correlated_columns, JoinType::Mark, perform_delim);
                 join.join.mark_index = mark_index;
                 join.any_join = true;
                 join.condition = Some(condition);
-                Ok(LogicalOperator::new(LogicalKind::DependentJoin(Box::new(join))).with_children(vec![root, plan]))
+                Ok(LogicalOperator::new(LogicalKind::DependentJoin(Box::new(join)))
+                    .with_children(vec![root, plan]))
             })?;
-            Ok(Expression::column_ref(name, return_type, ColumnBinding::new(mark_index, 0), 0))
+            Ok(Expression::column_ref(
+                name,
+                return_type,
+                ColumnBinding::new(mark_index, 0),
+                0,
+            ))
         }
     }
 }
@@ -555,11 +631,19 @@ fn plan_correlated_subquery(
 /// Plans one subquery below `root` (DuckDB's `Binder::PlanSubquery`). Flattening a
 /// correlated subquery recurses along its plan, whose depth binding decided: the stack grows
 /// here when it runs low ([`roastedduck_common::stack::grow`]).
-pub(crate) fn plan_subquery(binder: &mut Binder, expression: Expression, root: &mut LogicalOperator) -> Result<Expression> {
+pub(crate) fn plan_subquery(
+    binder: &mut Binder,
+    expression: Expression,
+    root: &mut LogicalOperator,
+) -> Result<Expression> {
     roastedduck_common::stack::grow(|| plan_subquery_here(binder, expression, root))
 }
 
-fn plan_subquery_here(binder: &mut Binder, expression: Expression, root: &mut LogicalOperator) -> Result<Expression> {
+fn plan_subquery_here(
+    binder: &mut Binder,
+    expression: Expression,
+    root: &mut LogicalOperator,
+) -> Result<Expression> {
     let name = expression.name();
     let return_type = expression.return_type.clone();
     let ExpressionKind::Subquery(mut subquery) = expression.kind else {
@@ -600,7 +684,11 @@ pub(crate) fn plan_subqueries_with(
 }
 
 /// [`plan_subqueries_with`] with the scope's binder.
-pub fn plan_subqueries(scope: &mut BindScope<'_>, expression: &mut Expression, root: &mut LogicalOperator) -> Result<()> {
+pub fn plan_subqueries(
+    scope: &mut BindScope<'_>,
+    expression: &mut Expression,
+    root: &mut LogicalOperator,
+) -> Result<()> {
     plan_subqueries_with(scope.binder, expression, root)
 }
 
@@ -618,8 +706,10 @@ pub(crate) fn plan_lateral_join_with(
     if let Some(condition) = &condition
         && condition.has_subquery()
     {
-        return Err(Error::binder("Subqueries are not supported in LATERAL join conditions")
-            .with_position(condition.query_location));
+        return Err(
+            Error::binder("Subqueries are not supported in LATERAL join conditions")
+                .with_position(condition.query_location),
+        );
     }
     let perform_delim = perform_duplicate_elimination(binder, correlated, Some(&right));
     let mut join = create_duplicate_eliminated_join(correlated, join_type, perform_delim);
@@ -681,7 +771,9 @@ impl RecursiveDependentJoinPlanner<'_> {
         if !expression.has_subquery() {
             return Ok(());
         }
-        roastedduck_common::stack::grow(|| expression.try_for_each_child_mut(|child| self.visit_expression(child, root)))
+        roastedduck_common::stack::grow(|| {
+            expression.try_for_each_child_mut(|child| self.visit_expression(child, root))
+        })
     }
 
     /// DuckDB's `PlanJoinSubqueries`: each subquery of a join condition is planned on the
@@ -696,7 +788,8 @@ impl RecursiveDependentJoinPlanner<'_> {
             return Ok(());
         }
         roastedduck_common::stack::grow(|| {
-            expression.try_for_each_child_mut(|child| self.plan_join_subqueries(children, child, uncorrelated_side))
+            expression
+                .try_for_each_child_mut(|child| self.plan_join_subqueries(children, child, uncorrelated_side))
         })?;
         if !matches!(expression.kind, ExpressionKind::Subquery(_)) {
             return Ok(());
@@ -757,7 +850,9 @@ impl RecursiveDependentJoinPlanner<'_> {
                 continue;
             }
             let LogicalOperator {
-                expressions, children, ..
+                expressions,
+                children,
+                ..
             } = child;
             let input = children
                 .first_mut()
@@ -796,7 +891,8 @@ impl RecursiveDependentJoinPlanner<'_> {
                 ..
             } = &op.kind
             {
-                self.binder.register_recursive_cte(*table_index, correlated_columns.clone());
+                self.binder
+                    .register_recursive_cte(*table_index, correlated_columns.clone());
             }
             if has_join_condition_expressions(op) {
                 self.plan_join_expressions(op)?;
@@ -806,7 +902,9 @@ impl RecursiveDependentJoinPlanner<'_> {
                         &mut op.children[i],
                         LogicalOperator::new(LogicalKind::DummyScan { table_index: 0 }),
                     );
-                    let planned = op.try_for_each_expression_mut(|expression| self.visit_expression(expression, &mut root));
+                    let planned = op.try_for_each_expression_mut(|expression| {
+                        self.visit_expression(expression, &mut root)
+                    });
                     op.children[i] = root;
                     planned?;
                 }
@@ -833,7 +931,11 @@ impl RecursiveDependentJoinPlanner<'_> {
             })?;
         }
         let mut pair_replacements = BindingReplacementGraph::default();
-        if crate::subquery::try_rewrite_pair_dependent_join_condition(self.binder, op, &mut pair_replacements)? {
+        if crate::subquery::try_rewrite_pair_dependent_join_condition(
+            self.binder,
+            op,
+            &mut pair_replacements,
+        )? {
             replacements.merge(&pair_replacements)?;
             let recursive = self.plan_operator(op)?;
             replacements.merge(&recursive)?;

@@ -12,10 +12,10 @@ use std::collections::{HashMap, HashSet};
 use roastedduck_common::{Error, Result};
 use roastedduck_types::LogicalType;
 
+use crate::ColumnBinding;
 use crate::binder::{Binder, CorrelatedColumns};
 use crate::expression::{Expression, ExpressionKind};
 use crate::operator::{LogicalKind, LogicalOperator};
-use crate::ColumnBinding;
 
 fn binding_string(binding: ColumnBinding) -> String {
     format!("#[{}.{}]", binding.table_index, binding.column_index)
@@ -232,7 +232,8 @@ impl BindingReplacementGraph {
         let boundary_bindings: HashSet<ColumnBinding> = boundary.iter().copied().collect();
         let mut result = Self::default();
         for replacement in &self.replacement_bindings {
-            let Some(mut resolved) = try_resolve_to_output(replacement.new_binding, &boundary_bindings, self)?
+            let Some(mut resolved) =
+                try_resolve_to_output(replacement.new_binding, &boundary_bindings, self)?
             else {
                 continue;
             };
@@ -304,13 +305,20 @@ impl ColumnBindingReplacer {
     }
 
     /// Adds replacements by position (DuckDB's `AddReplacements`).
-    pub fn add_replacements(&mut self, old_bindings: &[ColumnBinding], new_bindings: &[ColumnBinding]) -> Result<()> {
+    pub fn add_replacements(
+        &mut self,
+        old_bindings: &[ColumnBinding],
+        new_bindings: &[ColumnBinding],
+    ) -> Result<()> {
         if old_bindings.len() != new_bindings.len() {
-            return Err(Error::internal("Column binding replacement lists must have the same size"));
+            return Err(Error::internal(
+                "Column binding replacement lists must have the same size",
+            ));
         }
         for (old, new) in old_bindings.iter().zip(new_bindings) {
             if old != new {
-                self.replacement_bindings.push(ReplacementBinding::new(*old, *new));
+                self.replacement_bindings
+                    .push(ReplacementBinding::new(*old, *new));
             }
         }
         Ok(())
@@ -384,7 +392,9 @@ impl ColumnBindingReplacer {
     pub fn visit_operator_bindings(&self, op: &mut LogicalOperator, binder: Option<&Binder>) {
         if self.correlated {
             match &mut op.kind {
-                LogicalKind::DependentJoin(join) => self.replace_correlated_columns(&mut join.correlated_columns),
+                LogicalKind::DependentJoin(join) => {
+                    self.replace_correlated_columns(&mut join.correlated_columns);
+                }
                 LogicalKind::RecursiveCte {
                     table_index,
                     correlated_columns,
@@ -603,7 +613,9 @@ impl ColumnBindingRewrite {
             && old_child_bindings.is_empty()
             && !op.children[child_index].column_bindings().is_empty()
         {
-            return Err(Error::internal("Child rewrite cannot preserve an empty implicit projection"));
+            return Err(Error::internal(
+                "Child rewrite cannot preserve an empty implicit projection",
+            ));
         }
         Self::apply_to_child(op, child_index, old_child_bindings, &replacements, binder)
     }
@@ -630,7 +642,9 @@ impl ColumnBindingRewrite {
             if new_bindings.contains(&replacement.old_binding) {
                 continue;
             }
-            if let Some(resolved) = try_resolve_to_output(replacement.old_binding, &new_bindings, replacements)? {
+            if let Some(resolved) =
+                try_resolve_to_output(replacement.old_binding, &new_bindings, replacements)?
+            {
                 replacer.replacement_bindings.push(resolved);
             }
         }
