@@ -23,9 +23,11 @@ impl LateralScopeInserter<'_> {
         for binding in op.column_bindings() {
             self.local_bindings.insert(binding.table_index);
         }
-        for child in &op.children {
-            self.collect_local_bindings(child);
-        }
+        roastedduck_common::stack::grow(|| {
+            for child in &op.children {
+                self.collect_local_bindings(child);
+            }
+        });
     }
 
     fn needs_rebase(&self, binding: ColumnBinding, depth: u64, current_scope_depth: u64) -> bool {
@@ -86,10 +88,12 @@ impl LateralScopeInserter<'_> {
     }
 
     fn visit_children_and_expressions(&mut self, op: &mut LogicalOperator) {
-        for child in &mut op.children {
-            self.visit_operator(child);
-        }
-        op.for_each_expression_mut(|expression| self.visit_expression(expression));
+        roastedduck_common::stack::grow(|| {
+            for child in &mut op.children {
+                self.visit_operator(child);
+            }
+            op.for_each_expression_mut(|expression| self.visit_expression(expression));
+        });
     }
 
     fn visit_expression(&mut self, expression: &mut Expression) {
@@ -114,13 +118,13 @@ impl LateralScopeInserter<'_> {
             }
             _ => {}
         }
-        expression.for_each_child_mut(|child| self.visit_expression(child));
+        roastedduck_common::stack::grow(|| expression.for_each_child_mut(|child| self.visit_expression(child)));
     }
 }
 
 /// DuckDB 2.0.1's `LateralBinder::InsertLateralScope`: the correlated columns of the new
 /// lateral scope over `op`.
-pub fn insert_lateral_scope(op: &mut LogicalOperator, lateral_bindings: &HashSet<u64>) -> CorrelatedColumns {
+pub(crate) fn insert_lateral_scope(op: &mut LogicalOperator, lateral_bindings: &HashSet<u64>) -> CorrelatedColumns {
     let mut inserter = LateralScopeInserter {
         lateral_bindings,
         local_bindings: HashSet::new(),

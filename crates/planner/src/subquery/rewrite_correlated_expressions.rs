@@ -65,7 +65,7 @@ impl Rewriter<'_> {
             // Update the bindings of the dependent join's correlated columns; its children
             // are not converted yet.
             let mut registrations = Vec::new();
-            for column in join.correlated_columns.iter_mut() {
+            for column in &mut join.correlated_columns {
                 if let Some(&base) = self.correlated_aliases.get(&column.binding) {
                     let current = self.current(base)?;
                     registrations.push((column.binding, current));
@@ -76,9 +76,12 @@ impl Rewriter<'_> {
                 self.register(source, target)?;
             }
         } else {
-            for child in &mut op.children {
-                self.visit_operator(child)?;
-            }
+            roastedduck_common::stack::grow(|| {
+                for child in &mut op.children {
+                    self.visit_operator(child)?;
+                }
+                Ok::<_, Error>(())
+            })?;
         }
         op.try_for_each_expression_mut(|expression| self.visit_expression(expression))
     }
@@ -102,7 +105,7 @@ impl Rewriter<'_> {
             // reference to it is local whatever the original binder depth.
             return self.register(original, current);
         }
-        expression.try_for_each_child_mut(|child| self.visit_expression(child))
+        roastedduck_common::stack::grow(|| expression.try_for_each_child_mut(|child| self.visit_expression(child)))
     }
 }
 
@@ -112,9 +115,11 @@ pub(crate) fn rewrite_correlated_aggregates(
     op: &mut LogicalOperator,
     replacement_map: &HashMap<ColumnBinding, CorrelatedAggregateReplacement>,
 ) {
-    for child in &mut op.children {
-        rewrite_correlated_aggregates(child, replacement_map);
-    }
+    roastedduck_common::stack::grow(|| {
+        for child in &mut op.children {
+            rewrite_correlated_aggregates(child, replacement_map);
+        }
+    });
     op.for_each_expression_mut(|expression| rewrite_aggregate_expression(expression, replacement_map));
 }
 
@@ -147,5 +152,7 @@ fn rewrite_aggregate_expression(
         );
         return;
     }
-    expression.for_each_child_mut(|child| rewrite_aggregate_expression(child, replacement_map));
+    roastedduck_common::stack::grow(|| {
+        expression.for_each_child_mut(|child| rewrite_aggregate_expression(child, replacement_map));
+    });
 }

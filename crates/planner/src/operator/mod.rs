@@ -642,9 +642,11 @@ impl LogicalSecureView {
         if let LogicalKind::SecureView(view) = &mut plan.kind {
             view.propagate_statistics = plan.children.first().is_some_and(Self::emits_all_rows);
         }
-        for child in &mut plan.children {
-            Self::analyze_statistics(child);
-        }
+        roastedduck_common::stack::grow(|| {
+            for child in &mut plan.children {
+                Self::analyze_statistics(child);
+            }
+        });
     }
 }
 
@@ -1094,7 +1096,7 @@ impl LogicalOperator {
     pub fn has_volatile_expressions(&self) -> bool {
         let mut is_volatile = false;
         self.for_each_expression(|expression| is_volatile = is_volatile || expression.is_volatile());
-        is_volatile || self.children.iter().any(Self::has_volatile_expressions)
+        is_volatile || roastedduck_common::stack::grow(|| self.children.iter().any(Self::has_volatile_expressions))
     }
 
     /// Whether an operator of type `ty` is in the plan.

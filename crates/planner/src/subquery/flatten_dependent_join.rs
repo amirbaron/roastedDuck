@@ -18,7 +18,7 @@ use super::rewrite_correlated_expressions::{
     CorrelatedAggregateReplacement, rewrite_correlated_aggregates, rewrite_correlated_expressions,
 };
 use crate::binder::query_node::builtin_aggregate;
-use crate::binder::tableref::extract_join_conditions_from;
+use crate::binder::tableref::{JoinSide, extract_join_conditions_from};
 use crate::binder::{Binder, CorrelatedColumns};
 use crate::binding_rewrite::{
     BindingReplacementGraph, ColumnBindingLayout, ColumnBindingReplacer, ColumnBindingRewrite, projection_map_mut,
@@ -138,7 +138,7 @@ fn has_cte_accessor(op: &LogicalOperator, table_index: u64) -> bool {
     {
         return true;
     }
-    op.children.iter().any(|child| has_cte_accessor(child, table_index))
+    roastedduck_common::stack::grow(|| op.children.iter().any(|child| has_cte_accessor(child, table_index)))
 }
 
 /// Removes the bindings of dummy scans in `op` from `bindings` (DuckDB's
@@ -149,9 +149,11 @@ fn remove_dummy_scan_bindings(op: &LogicalOperator, bindings: &mut Vec<ColumnBin
     {
         bindings.retain(|binding| *binding != dummy);
     }
-    for child in &op.children {
-        remove_dummy_scan_bindings(child, bindings);
-    }
+    roastedduck_common::stack::grow(|| {
+        for child in &op.children {
+            remove_dummy_scan_bindings(child, bindings);
+        }
+    });
 }
 
 /// `row_number() OVER (PARTITION BY partitions ORDER BY orders)` as window `table_index`
@@ -237,10 +239,12 @@ pub(crate) fn expression_becomes_null(
     if !expression.propagates_null_values() {
         return false;
     }
-    expression
-        .children()
-        .into_iter()
-        .any(|child| expression_becomes_null(child, column_becomes_null))
+    roastedduck_common::stack::grow(|| {
+        expression
+            .children()
+            .into_iter()
+            .any(|child| expression_becomes_null(child, column_becomes_null))
+    })
 }
 
 /// Whether a child of `expression` can raise an error before a NULL input reaches it
@@ -250,29 +254,34 @@ fn expression_can_throw_on_null_input(
     expression: &Expression,
     column_becomes_null: &dyn Fn(&BoundColumnRefExpression) -> bool,
 ) -> bool {
-    expression.children().into_iter().any(|child| {
-        if !can_throw(child) {
-            return false;
-        }
-        // CanThrow is conservative for foldable children such as implicit constant casts.
-        if child.is_consistent()
-            && child.is_foldable()
-            && binder.context.evaluator.evaluate_scalar(child).is_ok()
-        {
-            return false;
-        }
-        // Independent children are evaluated before the parent can propagate NULL.
-        !expression_becomes_null(child, column_becomes_null)
-            || expression_can_throw_on_null_input(binder, child, column_becomes_null)
+    roastedduck_common::stack::grow(|| {
+        expression.children().into_iter().any(|child| {
+            if !can_throw(child) {
+                return false;
+            }
+            // CanThrow is conservative for foldable children such as implicit constant casts.
+            if child.is_consistent()
+                && child.is_foldable()
+                && binder.context.evaluator.evaluate_scalar(child).is_ok()
+            {
+                return false;
+            }
+            // Independent children are evaluated before the parent can propagate NULL.
+            !expression_becomes_null(child, column_becomes_null)
+                || expression_can_throw_on_null_input(binder, child, column_becomes_null)
+        })
     })
 }
 
 /// Converts ANY joins whose condition allows it into comparison joins, bottom-up (DuckDB's
 /// `FinalizeAnyJoins`).
 fn finalize_any_joins(plan: &mut LogicalOperator) -> Result<()> {
-    for child in &mut plan.children {
-        finalize_any_joins(child)?;
-    }
+    roastedduck_common::stack::grow(|| {
+        for child in &mut plan.children {
+            finalize_any_joins(child)?;
+        }
+        Ok::<_, roastedduck_common::Error>(())
+    })?;
     try_specialize_any_join(plan)?;
     promote_any_join_projection_maps(plan);
     Ok(())
@@ -347,16 +356,17 @@ fn try_specialize_any_join(op: &mut LogicalOperator) -> Result<()> {
     let mut arbitrary = Vec::new();
     for expression in expressions {
         if let ExpressionKind::Comparison(comparison) = &expression.kind {
-            let left_side = crate::binder::tableref::JoinSide::current(&comparison.left, &left_tables, &right_tables);
-            let right_side = crate::binder::tableref::JoinSide::current(&comparison.right, &left_tables, &right_tables);
-            use crate::binder::tableref::JoinSide as S;
-            if (left_side == S::Left && right_side == S::Right) || (left_side == S::Right && right_side == S::Left) {
+            let left_side = JoinSide::current(&comparison.left, &left_tables, &right_tables);
+            let right_side = JoinSide::current(&comparison.right, &left_tables, &right_tables);
+            if (left_side == JoinSide::Left && right_side == JoinSide::Right)
+                || (left_side == JoinSide::Right && right_side == JoinSide::Left)
+            {
                 let comparison_type = expression.expression_type;
                 let ExpressionKind::Comparison(comparison) = expression.kind else {
                     unreachable!("matched above")
                 };
                 let (mut left, mut right, mut comparison_type) = (comparison.left, comparison.right, comparison_type);
-                if left_side == S::Right {
+                if left_side == JoinSide::Right {
                     std::mem::swap(&mut left, &mut right);
                     comparison_type = crate::binder::tableref::flip_comparison(comparison_type)?;
                 }
@@ -546,9 +556,11 @@ impl<'a> FlattenDependentJoins<'a> {
                 });
             }
         });
-        for child in &op.children {
-            result.merge(self.subtree_access(child));
-        }
+        roastedduck_common::stack::grow(|| {
+            for child in &op.children {
+                result.merge(self.subtree_access(child));
+            }
+        });
         self.access_cache.borrow_mut().insert(op.node_id(), result);
         result
     }
@@ -660,9 +672,11 @@ impl<'a> FlattenDependentJoins<'a> {
                 }
             }
         }
-        for child in &mut subtree_root.children {
-            Self::patch_accessing_operators(child, table_index, correlated);
-        }
+        roastedduck_common::stack::grow(|| {
+            for child in &mut subtree_root.children {
+                Self::patch_accessing_operators(child, table_index, correlated);
+            }
+        });
     }
 
     /// DuckDB's `CreateDelimJoinConditions`.
@@ -1887,7 +1901,7 @@ impl<'a> FlattenDependentJoins<'a> {
         if let BoundLimitNode::ConstantValue(limit_value) = limit {
             let mut limit_value = limit_value;
             if let BoundLimitNode::ConstantValue(offset_value) = offset {
-                limit_value = limit_value.checked_add(offset_value).unwrap_or(u64::MAX);
+                limit_value = limit_value.saturating_add(offset_value);
             }
             limit_value = limit_value.min(i64::MAX as u64);
             condition = Some(Expression::comparison(

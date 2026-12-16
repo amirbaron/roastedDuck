@@ -2,7 +2,7 @@
 //! references both sides (DuckDB 2.0.1's
 //! `planner/subquery/pair_dependent_full_outer_join.cpp`).
 //!
-//! It uses the D_R x D_S construction of "Unnesting Arbitrary Subqueries": each side is
+//! It uses the `D_R x D_S` construction of "Unnesting Arbitrary Subqueries": each side is
 //! projected to the bindings the predicate references and deduplicated, the predicate is
 //! evaluated once per pair of the domains' product, and the matching pairs join both sides
 //! back. Volatile predicates add row identity, so that every physical pair is its own
@@ -91,9 +91,11 @@ fn collect_pair_dependent_bindings(
             }
         }
     }
-    for child in expression.children() {
-        collect_pair_dependent_bindings(child, left_tables, right_tables, left_references, right_references);
-    }
+    roastedduck_common::stack::grow(|| {
+        for child in expression.children() {
+            collect_pair_dependent_bindings(child, left_tables, right_tables, left_references, right_references);
+        }
+    });
 }
 
 /// DuckDB's `AddRowIdentity`.
@@ -331,8 +333,8 @@ pub(crate) fn plan_pair_dependent_full_outer_join(
     let output = LogicalOperator::projection(binder.generate_table_index(), output_expressions, final_join);
     let output_bindings = output.column_bindings();
     let mut replacements = BindingReplacementGraph::default();
-    for i in 0..left_side.payload_count {
-        replacements.add(left_side.bindings[i], output_bindings[i])?;
+    for (binding, output) in left_side.bindings.iter().zip(&output_bindings).take(left_side.payload_count) {
+        replacements.add(*binding, *output)?;
     }
     for i in 0..right_side.payload_count {
         replacements.add(right_side.bindings[i], output_bindings[left_side.payload_count + i])?;

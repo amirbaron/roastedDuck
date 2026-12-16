@@ -40,10 +40,12 @@ fn has_pair_dependent_subquery(expression: &Expression, left: &HashSet<u64>, rig
     {
         return true;
     }
-    expression
-        .children()
-        .into_iter()
-        .any(|child| has_pair_dependent_subquery(child, left, right))
+    roastedduck_common::stack::grow(|| {
+        expression
+            .children()
+            .into_iter()
+            .any(|child| has_pair_dependent_subquery(child, left, right))
+    })
 }
 
 /// DuckDB's `SupportsPairDependentRewrite`.

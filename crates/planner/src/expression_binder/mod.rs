@@ -44,7 +44,7 @@ pub use dml_binders::{
 };
 pub use group_binder::GroupBinder;
 pub use lateral_binder::{LateralBinder, reduce_expression_depth};
-pub use lateral_scope::insert_lateral_scope;
+pub(crate) use lateral_scope::insert_lateral_scope;
 pub use order_binder::OrderBinder;
 pub use qualify::{
     ColumnQualifier, QualifyContext, bind_and_qualify_function, create_struct_extract, for_each_child,

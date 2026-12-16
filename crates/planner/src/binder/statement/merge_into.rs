@@ -248,7 +248,8 @@ fn bind_merge_action(
 /// The join operator below the filters/projections that binding the join produced.
 /// Whether the subtree of `op` holds the operator with node id `target`.
 fn contains_operator(op: &LogicalOperator, target: u64) -> bool {
-    op.node_id() == target || op.children.iter().any(|child| contains_operator(child, target))
+    op.node_id() == target
+        || roastedduck_common::stack::grow(|| op.children.iter().any(|child| contains_operator(child, target)))
 }
 
 /// The join between the source and the target (DuckDB 2.0.1's `FindMergeJoin`):
@@ -264,9 +265,11 @@ fn find_merge_join(op: &mut LogicalOperator, source: u64, target: u64) -> Option
             }
         }
     }
-    op.children
-        .iter_mut()
-        .find_map(|child| find_merge_join(child, source, target))
+    roastedduck_common::stack::grow(move || {
+        op.children
+            .iter_mut()
+            .find_map(|child| find_merge_join(child, source, target))
+    })
 }
 
 /// [`find_merge_join`], or the error of a join that was not found.

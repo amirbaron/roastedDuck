@@ -129,11 +129,13 @@ impl JoinSide {
             }
             return side;
         }
-        let mut side = Self::None;
-        for child in expression.children() {
-            side = Self::current(child, left, right).combine(side);
-        }
-        side
+        roastedduck_common::stack::grow(|| {
+            let mut side = Self::None;
+            for child in expression.children() {
+                side = Self::current(child, left, right).combine(side);
+            }
+            side
+        })
     }
 }
 

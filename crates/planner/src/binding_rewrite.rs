@@ -370,9 +370,11 @@ impl ColumnBindingReplacer {
         if self.stop_operator == Some(op.node_id()) {
             return;
         }
-        for child in &mut op.children {
-            self.visit_operator(child, binder);
-        }
+        roastedduck_common::stack::grow(|| {
+            for child in &mut op.children {
+                self.visit_operator(child, binder);
+            }
+        });
         self.visit_operator_bindings(op, binder);
     }
 
@@ -438,7 +440,9 @@ impl ColumnBindingReplacer {
             }
             _ => {}
         }
-        expression.for_each_child_mut(|child| self.visit_expression(child, binder));
+        roastedduck_common::stack::grow(|| {
+            expression.for_each_child_mut(|child| self.visit_expression(child, binder));
+        });
     }
 }
 

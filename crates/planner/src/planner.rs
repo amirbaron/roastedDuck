@@ -44,9 +44,11 @@ pub struct Planner {
 /// equal values would fire once (`PerformDuplicateElimination`'s `perform_delim = false`).
 fn rewrite_triggers_to_dependent(binder: &Binder, op: &mut LogicalOperator) {
     use crate::operator::{LogicalDependentJoin, LogicalKind};
-    for child in &mut op.children {
-        rewrite_triggers_to_dependent(binder, child);
-    }
+    roastedduck_common::stack::grow(|| {
+        for child in &mut op.children {
+            rewrite_triggers_to_dependent(binder, child);
+        }
+    });
     for child in &mut op.children {
         let LogicalKind::Trigger(trigger) = &mut child.kind else {
             continue;

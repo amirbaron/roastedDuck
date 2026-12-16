@@ -420,14 +420,14 @@ fn is_volatile_ignoring_error(expression: &Expression) -> bool {
         | ExpressionKind::Comparison(_) => {}
         _ => return expression.is_volatile(),
     }
-    expression.children().into_iter().any(is_volatile_ignoring_error)
+    roastedduck_common::stack::grow(|| expression.children().into_iter().any(is_volatile_ignoring_error))
 }
 
 /// DuckDB 2.0.1's `HasVolatileExpressionsIgnoringError`.
 fn has_volatile_expressions_ignoring_error(op: &LogicalOperator) -> bool {
     let mut is_volatile = false;
     op.for_each_expression(|expression| is_volatile = is_volatile || is_volatile_ignoring_error(expression));
-    is_volatile || op.children.iter().any(has_volatile_expressions_ignoring_error)
+    is_volatile || roastedduck_common::stack::grow(|| op.children.iter().any(has_volatile_expressions_ignoring_error))
 }
 
 /// DuckDB 2.0.1's `PerformDuplicateElimination`: when a correlated column cannot be
@@ -588,7 +588,9 @@ pub(crate) fn plan_subqueries_with(
     if !expression.has_subquery() {
         return Ok(());
     }
-    expression.try_for_each_child_mut(|child| plan_subqueries_with(binder, child, root))?;
+    roastedduck_common::stack::grow(|| {
+        expression.try_for_each_child_mut(|child| plan_subqueries_with(binder, child, root))
+    })?;
     if matches!(expression.kind, ExpressionKind::Subquery(_)) {
         let placeholder = Expression::constant(Value::null(LogicalType::SQLNULL));
         let subquery = std::mem::replace(expression, placeholder);
@@ -679,7 +681,7 @@ impl RecursiveDependentJoinPlanner<'_> {
         if !expression.has_subquery() {
             return Ok(());
         }
-        expression.try_for_each_child_mut(|child| self.visit_expression(child, root))
+        roastedduck_common::stack::grow(|| expression.try_for_each_child_mut(|child| self.visit_expression(child, root)))
     }
 
     /// DuckDB's `PlanJoinSubqueries`: each subquery of a join condition is planned on the
@@ -693,7 +695,9 @@ impl RecursiveDependentJoinPlanner<'_> {
         if !expression.has_subquery() {
             return Ok(());
         }
-        expression.try_for_each_child_mut(|child| self.plan_join_subqueries(children, child, uncorrelated_side))?;
+        roastedduck_common::stack::grow(|| {
+            expression.try_for_each_child_mut(|child| self.plan_join_subqueries(children, child, uncorrelated_side))
+        })?;
         if !matches!(expression.kind, ExpressionKind::Subquery(_)) {
             return Ok(());
         }

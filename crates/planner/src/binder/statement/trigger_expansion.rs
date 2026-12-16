@@ -548,9 +548,11 @@ fn bound_body_targets_table(op: &LogicalOperator, table: &CatalogEntry) -> bool 
     if target.is_some_and(|target| target.oid == table.oid) {
         return true;
     }
-    op.children
-        .iter()
-        .any(|child| bound_body_targets_table(child, table))
+    roastedduck_common::stack::grow(|| {
+        op.children
+            .iter()
+            .any(|child| bound_body_targets_table(child, table))
+    })
 }
 
 /// `Binder::TryExpandRowTriggers`: binds `statement` on `table` with its `AFTER ... FOR EACH
