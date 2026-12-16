@@ -1,21 +1,33 @@
-//! `EXPORT_STATE` (DuckDB's `ExportAggregateFunction` in `aggregate_export.cpp`): an
-//! aggregate whose result is its raw state, as an `AGGREGATE_STATE` value that
-//! `finalize` and `combine` read back.
+//! `EXPORT_STATE` (DuckDB 2.0.1's `ExportAggregateFunction` in
+//! `function/scalar/system/aggregate_export.cpp`): an aggregate whose result is its state,
+//! as a value of the state's logical type (`get_state_type`) under the alias
+//! `AGGREGATE_STATE`, with the function name and signature in the type's extension info
+//! so that `finalize`, `combine`, `combine_aggr` and `to_aggregate_state` can bind the
+//! aggregate again.
 
 use std::alloc::Layout;
 use std::any::TypeId;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use roastedduck_common::{Error, Result};
-use roastedduck_types::{LogicalType, StringT, Vector};
+use roastedduck_common::{Error, OrderedMap, Result};
+use roastedduck_types::{ExtensionTypeInfo, LogicalType, Value, Vector};
 
-use super::{AggregateCallbackIdentity, AggregateFunction, AggregateInput, AggregateOps, StatePtr};
-use crate::NullHandling;
+use super::{
+    AggregateCallbackIdentity, AggregateFunction, AggregateInput, AggregateOps, StateLayout, StatePtr,
+    StateTypeInput,
+};
+use crate::{FunctionData, NullHandling};
+
+/// The alias of 2.0.1's aggregate state types (`LogicalType::IsAggregateState`).
+pub const AGGREGATE_STATE_ALIAS: &str = "AGGREGATE_STATE";
 
 /// The operations of an exported aggregate: those of the aggregate, except that
-/// finalizing copies the state's bytes (`ExportAggregateFinalize`).
+/// finalizing writes the states as values of the state type (`ExportAggregateFinalize`).
 struct ExportOps {
     inner: Arc<dyn AggregateOps>,
+    /// The state's logical type, without the alias.
+    state_type: LogicalType,
 }
 
 impl AggregateOps for ExportOps {
@@ -97,65 +109,227 @@ impl AggregateOps for ExportOps {
     unsafe fn finalize(
         &self,
         states: &[StatePtr],
-        _input: AggregateInput<'_>,
+        input: AggregateInput<'_>,
         result: &mut Vector,
         offset: usize,
     ) -> Result<()> {
-        let size = self.inner.state_layout().size();
-        for (i, state) in states.iter().enumerate() {
-            // SAFETY: each state is `size` initialised bytes (the trait contract); the
-            // exported aggregates' states hold no pointers (see `export_aggregate`).
-            let bytes = unsafe { std::slice::from_raw_parts(state.as_ptr().cast_const(), size) };
-            let value = result.add_string(bytes);
-            result.values_mut::<StringT>()[offset + i] = value;
+        // `ExportAggregateFinalize`: `AggregateStateSerialization::SerializeStates`.
+        // SAFETY: forwarded under the caller's contract.
+        unsafe {
+            self.inner
+                .export_states(states, input, &self.state_type, result, offset)
         }
-        Ok(())
     }
 
     unsafe fn destroy(&self, states: &[StatePtr]) {
         // SAFETY: forwarded under the caller's contract.
         unsafe { self.inner.destroy(states) }
     }
+
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        self.inner.state_type(input)
+    }
+
+    unsafe fn export_states(
+        &self,
+        states: &[StatePtr],
+        input: AggregateInput<'_>,
+        ty: &LogicalType,
+        result: &mut Vector,
+        offset: usize,
+    ) -> Result<()> {
+        // SAFETY: forwarded under the caller's contract.
+        unsafe { self.inner.export_states(states, input, ty, result, offset) }
+    }
+
+    unsafe fn import_states(
+        &self,
+        values: &Vector,
+        states: &[StatePtr],
+        input: AggregateInput<'_>,
+        ty: &LogicalType,
+    ) -> Result<()> {
+        // SAFETY: forwarded under the caller's contract.
+        unsafe { self.inner.import_states(values, states, input, ty) }
+    }
 }
 
-/// `ExportAggregateFunction::Bind`: the aggregate `function`, bound for its arguments,
-/// returning its state instead of its result.
-pub fn export_aggregate(function: &AggregateFunction) -> Result<AggregateFunction> {
+/// The libc++ iteration order of the `unordered_map<string, Value>` of an
+/// `ExtensionTypeInfo` whose keys were inserted in `keys` order (C++ serializes the
+/// properties in this order).
+fn property_order(keys: &[&str]) -> Vec<usize> {
+    let mut table = roastedduck_common::libcxx::UnorderedOrder::<usize>::default();
+    for (index, key) in keys.iter().enumerate() {
+        let hash = roastedduck_common::libcxx::string_hash(key.as_bytes());
+        table.insert(hash, index, |a, b| keys[*a] == keys[*b]);
+    }
+    table.order().into_iter().map(|slot| table.keys()[slot]).collect()
+}
+
+/// `EncodeStateParameters`: the function name and signature (with any constant
+/// parameters) of a state type's extension info.
+fn encode_state_parameters(
+    function_name: &str,
+    arguments: &[LogicalType],
+    constant_parameters: &BTreeMap<usize, Value>,
+) -> Result<(Value, Value)> {
+    let parameters = if constant_parameters.is_empty() {
+        // All parameters are plain types: a list of types.
+        Value::list(
+            LogicalType::simple(roastedduck_types::LogicalTypeId::Type),
+            arguments.iter().cloned().map(Value::type_value).collect(),
+        )
+    } else {
+        // Some parameters were bound to a constant: a list of (type, value) pairs.
+        let entry_type = LogicalType::struct_type(vec![
+            ("type".into(), LogicalType::simple(roastedduck_types::LogicalTypeId::Type)),
+            ("value".into(), LogicalType::variant()),
+        ]);
+        let mut entries = Vec::with_capacity(arguments.len());
+        for (index, argument) in arguments.iter().enumerate() {
+            let value = match constant_parameters.get(&index) {
+                Some(constant) => roastedduck_types::variant::encode_value(constant)?
+                    .unwrap_or_else(|| Value::null(LogicalType::variant())),
+                None => Value::null(LogicalType::variant()),
+            };
+            entries.push(Value::from_children(
+                entry_type.clone(),
+                vec![Value::type_value(argument.clone()), value],
+            ));
+        }
+        Value::list(entry_type, entries)
+    };
+    Ok((Value::varchar(function_name), parameters))
+}
+
+/// The STRUCT type of one ORDER BY entry of an ordered aggregate state
+/// (`OrderByEntryType`).
+pub fn order_by_entry_type() -> LogicalType {
+    LogicalType::struct_type(vec![
+        ("column".into(), LogicalType::UINTEGER),
+        ("order".into(), LogicalType::VARCHAR),
+    ])
+}
+
+/// Builds the extension info of a state type from its properties, in libc++ order.
+fn extension_info(properties: Vec<(&'static str, Value)>) -> ExtensionTypeInfo {
+    let keys: Vec<&str> = properties.iter().map(|(key, _)| *key).collect();
+    let mut map = OrderedMap::default();
+    for index in property_order(&keys) {
+        let (key, value) = &properties[index];
+        map.insert((*key).to_owned(), value.clone());
+    }
+    ExtensionTypeInfo {
+        modifiers: Vec::new(),
+        properties: map,
+    }
+}
+
+/// `CreateAggregateStateType`: the `AGGREGATE_STATE` type of a bound aggregate, the
+/// state layout aliased with the function name and signature in its extension info.
+pub fn aggregate_state_type(function_name: &str, arguments: &[LogicalType], layout: &StateLayout) -> Result<LogicalType> {
+    let (name, parameters) = encode_state_parameters(function_name, arguments, &layout.constant_parameters)?;
+    let info = extension_info(vec![("function_name", name), ("parameters", parameters)]);
+    Ok(layout
+        .ty
+        .clone()
+        .with_alias(AGGREGATE_STATE_ALIAS)
+        .with_extension_info(info))
+}
+
+/// `CreateSortedAggregateStateType`: the `AGGREGATE_STATE` type of an ordered aggregate,
+/// the buffer of values (`LIST(buffer_struct)`) with the inner signature and the ORDER BY
+/// keys (`(column, "ASC NULLS LAST")` pairs) in its extension info.
+pub fn sorted_aggregate_state_type(
+    function_name: &str,
+    arguments: &[LogicalType],
+    inner_layout: &StateLayout,
+    buffer_struct: &LogicalType,
+    orders: &[(u32, String)],
+) -> Result<LogicalType> {
+    let (name, parameters) = encode_state_parameters(function_name, arguments, &inner_layout.constant_parameters)?;
+    let entry_type = order_by_entry_type();
+    let order_values = orders
+        .iter()
+        .map(|(column, order)| {
+            Value::from_children(
+                entry_type.clone(),
+                vec![Value::uinteger(*column), Value::varchar(order)],
+            )
+        })
+        .collect();
+    let info = extension_info(vec![
+        ("function_name", name),
+        ("parameters", parameters),
+        ("order_bys", Value::list(entry_type, order_values)),
+    ]);
+    Ok(LogicalType::list(buffer_struct.clone())
+        .with_alias(AGGREGATE_STATE_ALIAS)
+        .with_extension_info(info))
+}
+
+/// `ExportAggregateFunction::Bind` for an aggregate without ORDER BY: the aggregate
+/// `function` (bound, with `bind_data`), returning its state instead of its result.
+pub fn export_aggregate(
+    function: &AggregateFunction,
+    bind_data: Option<&Arc<dyn FunctionData>>,
+) -> Result<AggregateFunction> {
+    let layout = exportable_layout(function, bind_data)?;
+    let state_type = aggregate_state_type(&function.name, &function.arguments, &layout)?;
+    Ok(set_state_export(function, &layout.ty, state_type))
+}
+
+/// The checks of `ExportAggregateFunction::Bind` and the aggregate's state layout.
+pub fn exportable_layout(
+    function: &AggregateFunction,
+    bind_data: Option<&Arc<dyn FunctionData>>,
+) -> Result<StateLayout> {
     if !function.ops.can_aggregate() {
         return Err(Error::binder(format!(
             "Cannot use EXPORT_STATE for non-combinable function {}",
             function.name
         )));
     }
-    if function.bind.is_some() {
-        return Err(Error::binder(
-            "Cannot use EXPORT_STATE on aggregate functions with custom binders",
-        ));
-    }
-    // States that own memory cannot leave the aggregate as bytes; DuckDB keeps such
-    // states in the aggregate's arena, which its custom binders already rule out.
-    if function.has_state_destructor || function.ops.needs_destructor() {
-        return Err(Error::binder(
-            "Cannot use EXPORT_STATE on aggregate functions with custom destructors",
-        ));
-    }
-    let return_type = LogicalType::aggregate_state(
-        function.name.to_string(),
-        function.return_type.clone(),
-        function.arguments.clone(),
-    );
-    let mut export = AggregateFunction::new(
-        format!("aggregate_state_export_{}", function.name),
-        function.arguments.clone(),
-        return_type,
-        ExportOps {
-            inner: Arc::clone(&function.ops),
-        },
-    );
+    let input = StateTypeInput {
+        return_type: &function.return_type,
+        arguments: &function.arguments,
+        bind_data: bind_data.map(|data| &**data),
+    };
+    function.ops.state_type(&input).ok_or_else(|| {
+        Error::not_implemented(format!(
+            "Aggregate function {} does not have a state type callback defined - cannot export state",
+            function.name
+        ))
+    })
+}
+
+/// `ExportAggregateFunction::SetStateExport`: the function finalizes into its state
+/// (exported as values of `layout_type`), returns `state_type`, has no statistics and
+/// special NULL handling (an empty input still exports a state).
+pub fn set_state_export(function: &AggregateFunction, layout_type: &LogicalType, state_type: LogicalType) -> AggregateFunction {
+    let mut export = function.clone();
+    export.ops = Arc::new(ExportOps {
+        inner: Arc::clone(&function.ops),
+        state_type: layout_type.clone(),
+    });
+    export.return_type = state_type;
+    export.statistics = None;
     export.null_handling = NullHandling::Special;
-    // `ExportStateAggregateSerialize`.
-    export.serialize = Some(Arc::new(|_, _, _| {
-        Err(Error::not_implemented("FIXME: export state serialize"))
-    }));
-    Ok(export)
+    export
+}
+
+#[cfg(test)]
+mod tests {
+    use super::property_order;
+
+    /// The order C++ 2.0.1 writes the properties of a state type in (read from a
+    /// checkpointed database file written by the C++ CLI).
+    #[test]
+    fn state_type_properties_follow_libcxx_order() {
+        assert_eq!(property_order(&["function_name", "parameters"]), vec![1, 0]);
+        assert_eq!(
+            property_order(&["function_name", "parameters", "order_bys"]),
+            vec![1, 2, 0]
+        );
+    }
 }

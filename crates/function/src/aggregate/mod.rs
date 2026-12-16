@@ -16,6 +16,7 @@
 mod binary;
 mod export;
 mod owned;
+pub mod state_export;
 mod typed;
 mod unary;
 
@@ -31,7 +32,10 @@ use roastedduck_types::{LogicalType, ValidityMask, Value, Vector};
 use crate::{BindInput, FunctionData, NullHandling};
 
 pub use binary::{Binary, BinaryAggregate};
-pub use export::export_aggregate;
+pub use export::{
+    AGGREGATE_STATE_ALIAS, aggregate_state_type, export_aggregate, sorted_aggregate_state_type,
+};
+pub use state_export::{ExportableState, StateLayout, StateScalar, StateTypeInput};
 pub use owned::AggregateState;
 pub use typed::{Aggregate, States, Typed};
 pub use unary::{Unary, UnaryAggregate};
@@ -232,6 +236,81 @@ pub trait AggregateOps: Send + Sync + 'static {
     fn window(&self) -> Option<&dyn WindowAggregate> {
         None
     }
+
+    /// DuckDB 2.0.1's `get_state_type` callback: the logical shape of an exported state
+    /// for the bound types, or `None` when the aggregate cannot export its state
+    /// (`EXPORT_STATE`, `finalize`, `combine`, `combine_aggr`, `to_aggregate_state`).
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        let _ = input;
+        None
+    }
+
+    /// Writes `states` as values of the state type `ty` into rows `offset..` of `result`
+    /// (`AggregateStateSerialization::SerializeStates`, or the aggregate's
+    /// `export_aggregate_state` callback).
+    ///
+    /// # Safety
+    /// See the trait-level contract.
+    unsafe fn export_states(
+        &self,
+        states: &[StatePtr],
+        input: AggregateInput<'_>,
+        ty: &LogicalType,
+        result: &mut Vector,
+        offset: usize,
+    ) -> Result<()> {
+        let _ = (states, input, ty, result, offset);
+        Err(state_export::no_state_export())
+    }
+
+    /// Loads row `i` of `values` (of the state type `ty`) into the initialised state
+    /// `states[i]`; NULL rows keep the empty state
+    /// (`AggregateStateSerialization::DeserializeStates`, or `import_aggregate_state`).
+    ///
+    /// # Safety
+    /// See the trait-level contract.
+    unsafe fn import_states(
+        &self,
+        values: &Vector,
+        states: &[StatePtr],
+        input: AggregateInput<'_>,
+        ty: &LogicalType,
+    ) -> Result<()> {
+        let _ = (values, states, input, ty);
+        Err(state_export::no_state_export())
+    }
+}
+
+/// Writes one exported state per row into `result` (the generic part of the wrappers'
+/// [`AggregateOps::export_states`]).
+pub(crate) fn write_exported(
+    result: &mut Vector,
+    offset: usize,
+    count: usize,
+    mut export: impl FnMut(usize) -> Result<Value>,
+) -> Result<()> {
+    for i in 0..count {
+        let value = export(i)?;
+        result.set_value(offset + i, &value)?;
+    }
+    Ok(())
+}
+
+/// Reads one state value per row of `values` (the generic part of the wrappers'
+/// [`AggregateOps::import_states`]); NULL rows are skipped.
+pub(crate) fn read_imported(
+    values: &Vector,
+    count: usize,
+    mut import: impl FnMut(usize, &Value) -> Result<()>,
+) -> Result<()> {
+    for row in 0..count {
+        let value = values.get_value(row);
+        if value.is_null() {
+            continue;
+        }
+        import(row, &value)?;
+    }
+    Ok(())
 }
 
 /// One subframe `[start, end)` of the rows of a window partition (DuckDB's `FrameBounds`).

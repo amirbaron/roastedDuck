@@ -6,9 +6,13 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use roastedduck_common::Result;
-use roastedduck_types::{NativeType, Sel, Vector, VectorKind};
+use roastedduck_types::{LogicalType, NativeType, Sel, Value, Vector, VectorKind};
 
-use super::{AggregateInput, AggregateOps, StatePtr, set_nulls, state_mut};
+use super::state_export::no_state_export;
+use super::{
+    AggregateInput, AggregateOps, StateLayout, StatePtr, StateTypeInput, read_imported, set_nulls,
+    state_mut, write_exported,
+};
 
 /// A single-argument aggregate written in safe Rust. NULL inputs are skipped.
 pub trait UnaryAggregate: Send + Sync + 'static {
@@ -46,6 +50,87 @@ pub trait UnaryAggregate: Send + Sync + 'static {
     fn finalize_with(state: &Self::State, _input: AggregateInput<'_>) -> Result<Option<Self::Output>> {
         Self::finalize(state)
     }
+
+    /// DuckDB 2.0.1's state type (`get_state_type`); `None` when the state cannot be
+    /// exported. See [`crate::aggregate::state_export`].
+    fn state_type(_input: &StateTypeInput<'_>) -> Option<LogicalType> {
+        None
+    }
+
+    /// The state as a value of the state type `ty`.
+    fn export_state(_state: &Self::State, _ty: &LogicalType) -> Result<Value> {
+        Err(no_state_export())
+    }
+
+    /// Loads a non-NULL value of the state type `ty` into an initialised state.
+    fn import_state(_state: &mut Self::State, _value: &Value, _ty: &LogicalType) -> Result<()> {
+        Err(no_state_export())
+    }
+}
+
+/// Implements the state export methods of an [`crate::aggregate::Aggregate`] whose state
+/// is a primitive value (DuckDB's `HasPrimitiveLogicalType` states, exported as their
+/// `PrimitiveToLogicalType`).
+#[macro_export]
+macro_rules! typed_primitive_state {
+    ($state:ty) => {
+        fn state_type(
+            &self,
+            _: &$crate::aggregate::StateTypeInput<'_>,
+        ) -> Option<$crate::aggregate::StateLayout> {
+            Some($crate::aggregate::StateLayout::new(
+                <$state as $crate::aggregate::StateScalar>::primitive_type(),
+            ))
+        }
+
+        fn export_state(
+            &self,
+            state: &$state,
+            _: $crate::aggregate::AggregateInput<'_>,
+            ty: &roastedduck_types::LogicalType,
+        ) -> roastedduck_common::Result<roastedduck_types::Value> {
+            Ok($crate::aggregate::StateScalar::to_value(*state, ty))
+        }
+
+        fn import_state(
+            &self,
+            state: &mut $state,
+            _: $crate::aggregate::AggregateInput<'_>,
+            value: &roastedduck_types::Value,
+            _: &roastedduck_types::LogicalType,
+        ) -> roastedduck_common::Result<()> {
+            *state = <$state as $crate::aggregate::StateScalar>::from_value(value)?;
+            Ok(())
+        }
+    };
+}
+
+/// Implements the state export methods of [`UnaryAggregate`] or [`BinaryAggregate`]
+/// through the state's [`crate::aggregate::ExportableState`].
+#[macro_export]
+macro_rules! exportable_state {
+    () => {
+        fn state_type(
+            input: &$crate::aggregate::StateTypeInput<'_>,
+        ) -> Option<roastedduck_types::LogicalType> {
+            Some(<Self::State as $crate::aggregate::ExportableState>::state_type(input))
+        }
+
+        fn export_state(
+            state: &Self::State,
+            ty: &roastedduck_types::LogicalType,
+        ) -> roastedduck_common::Result<roastedduck_types::Value> {
+            $crate::aggregate::ExportableState::export(state, ty)
+        }
+
+        fn import_state(
+            state: &mut Self::State,
+            value: &roastedduck_types::Value,
+            ty: &roastedduck_types::LogicalType,
+        ) -> roastedduck_common::Result<()> {
+            $crate::aggregate::ExportableState::import(state, value, ty)
+        }
+    };
 }
 
 /// Adapts a [`UnaryAggregate`] to [`AggregateOps`].
@@ -283,6 +368,39 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
             // SAFETY: per the trait contract the state is initialised and not used again.
             unsafe { std::ptr::drop_in_place(state.as_ptr().cast::<A::State>()) };
         }
+    }
+
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        A::state_type(input).map(StateLayout::new)
+    }
+
+    unsafe fn export_states(
+        &self,
+        states: &[StatePtr],
+        _: AggregateInput<'_>,
+        ty: &LogicalType,
+        result: &mut Vector,
+        offset: usize,
+    ) -> Result<()> {
+        write_exported(result, offset, states.len(), |i| {
+            // SAFETY: per the trait contract each state is initialised and exclusive.
+            let state = unsafe { state_mut::<A::State>(states[i]) };
+            A::export_state(state, ty)
+        })
+    }
+
+    unsafe fn import_states(
+        &self,
+        values: &Vector,
+        states: &[StatePtr],
+        _: AggregateInput<'_>,
+        ty: &LogicalType,
+    ) -> Result<()> {
+        read_imported(values, states.len(), |row, value| {
+            // SAFETY: per the trait contract each state is initialised and exclusive.
+            let state = unsafe { state_mut::<A::State>(states[row]) };
+            A::import_state(state, value, ty)
+        })
     }
 }
 

@@ -5,9 +5,12 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::{Unary, UnaryAggregate};
+use roastedduck_function::aggregate::state_export::fields;
+use roastedduck_function::aggregate::{
+    ExportableState, StateScalar, StateTypeInput, Unary, UnaryAggregate,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
+use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, Value};
 
 /// `Overflow in HUGEINT addition: a + b` (DuckDB's `Hugeint::Add`).
 pub(crate) fn hugeint_add(left: i128, right: i128) -> Result<i128> {
@@ -56,6 +59,29 @@ pub(crate) struct SumState<T> {
     pub(crate) value: T,
 }
 
+/// 2.0.1 `SumState::STATE_TYPE = OptionalStateType<T>`: the physical sum (HUGEINT, BIGINT
+/// or DOUBLE), NULL before the first value.
+impl<T: StateScalar + Default> ExportableState for SumState<T> {
+    fn state_type(_: &StateTypeInput<'_>) -> LogicalType {
+        T::primitive_type()
+    }
+
+    fn export(&self, ty: &LogicalType) -> Result<Value> {
+        Ok(if self.is_set {
+            let value = self.value;
+            value.to_value(ty)
+        } else {
+            Value::null(ty.clone())
+        })
+    }
+
+    fn import(&mut self, value: &Value, _: &LogicalType) -> Result<()> {
+        self.is_set = true;
+        self.value = T::from_value(value)?;
+        Ok(())
+    }
+}
+
 /// Sums small integers (BOOLEAN, SMALLINT and narrow DECIMALs) into 64 bits
 /// (DuckDB's `IntegerSumOperation`).
 struct IntegerSum<I>(PhantomData<fn() -> I>);
@@ -93,6 +119,8 @@ impl<I: NativeType + Into<i64>> UnaryAggregate for IntegerSum<I> {
     fn finalize(state: &SumState<i64>) -> Result<Option<i128>> {
         Ok(state.is_set.then_some(i128::from(state.value)))
     }
+
+    roastedduck_function::exportable_state!();
 }
 
 /// Sums INTEGER/BIGINT values into a 128-bit integer without overflow checks
@@ -132,6 +160,8 @@ impl<I: NativeType + Into<i128>> UnaryAggregate for SumToHugeint<I> {
     fn finalize(state: &SumState<i128>) -> Result<Option<i128>> {
         Ok(state.is_set.then_some(state.value))
     }
+
+    roastedduck_function::exportable_state!();
 }
 
 /// Sums HUGEINT values with overflow checks (DuckDB's `HugeintSumOperation`).
@@ -165,6 +195,8 @@ impl UnaryAggregate for HugeintSum {
     fn finalize(state: &SumState<i128>) -> Result<Option<i128>> {
         Ok(state.is_set.then_some(state.value))
     }
+
+    roastedduck_function::exportable_state!();
 }
 
 /// Sums DOUBLE values in input order (DuckDB's `NumericSumOperation`).
@@ -197,6 +229,8 @@ impl UnaryAggregate for DoubleSum {
     fn finalize(state: &SumState<f64>) -> Result<Option<f64>> {
         Ok(state.is_set.then_some(state.value))
     }
+
+    roastedduck_function::exportable_state!();
 }
 
 /// One step of Kahan summation (DuckDB's `KahanAddInternal`).
@@ -214,6 +248,41 @@ struct KahanState {
     is_set: bool,
     value: f64,
     error: f64,
+}
+
+/// 2.0.1 `KahanSumState::STATE_TYPE = OptionalStateType<StructStateType<double, double>>`
+/// with the fields `value` and `err`.
+impl ExportableState for KahanState {
+    fn state_type(_: &StateTypeInput<'_>) -> LogicalType {
+        kahan_state_type()
+    }
+
+    fn export(&self, ty: &LogicalType) -> Result<Value> {
+        Ok(if self.is_set {
+            fields::make(ty, vec![Value::double(self.value), Value::double(self.error)])
+        } else {
+            Value::null(ty.clone())
+        })
+    }
+
+    fn import(&mut self, value: &Value, _: &LogicalType) -> Result<()> {
+        self.is_set = true;
+        if let Some(field) = fields::get(value, 0) {
+            self.value = fields::f64_of(field)?;
+        }
+        if let Some(field) = fields::get(value, 1) {
+            self.error = fields::f64_of(field)?;
+        }
+        Ok(())
+    }
+}
+
+/// `STRUCT(value DOUBLE, err DOUBLE)`.
+pub(crate) fn kahan_state_type() -> LogicalType {
+    LogicalType::struct_type(vec![
+        ("value".into(), LogicalType::DOUBLE),
+        ("err".into(), LogicalType::DOUBLE),
+    ])
 }
 
 /// `kahan_sum`/`fsum` (DuckDB's `KahanSumOperation`).
@@ -247,6 +316,8 @@ impl UnaryAggregate for KahanSum {
     fn finalize(state: &KahanState) -> Result<Option<f64>> {
         Ok(state.is_set.then_some(state.value))
     }
+
+    roastedduck_function::exportable_state!();
 }
 
 /// The `sum` aggregate of a physical input type (DuckDB's `GetSumAggregate`), with

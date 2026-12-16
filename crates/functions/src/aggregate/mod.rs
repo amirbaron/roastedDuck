@@ -106,5 +106,6 @@ pub fn aggregate_functions() -> Result<Vec<AggregateFunctionSet>> {
         quantile::mad_functions()?,
     ]);
     sets.extend(regression::regression_functions());
+    sets.push(crate::scalar::aggregate_export::combine_aggr_functions());
     Ok(sets)
 }

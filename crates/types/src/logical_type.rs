@@ -325,6 +325,71 @@ impl LogicalType {
         Self::from_parts(self.id, Some(info))
     }
 
+    /// This type with extension metadata (`LogicalType::WithExtensionInfo`).
+    #[must_use]
+    pub fn with_extension_info(self, extension: crate::ExtensionTypeInfo) -> Self {
+        let mut info = self.info.map_or_else(
+            || ExtraTypeInfo {
+                alias: ByteString::new(),
+                extension_info: None,
+                kind: TypeInfo::Generic,
+            },
+            Info::into_inner,
+        );
+        info.extension_info = Some(Box::new(extension));
+        Self::from_parts(self.id, Some(info))
+    }
+
+    /// The extension metadata, if any (`LogicalType::GetExtensionInfo`).
+    pub fn extension_info(&self) -> Option<&crate::ExtensionTypeInfo> {
+        self.extra_info()
+            .and_then(|info| info.extension_info.as_deref())
+    }
+
+    /// Whether this is a DuckDB 2.0.1 aggregate state type: any type aliased
+    /// `AGGREGATE_STATE` (`LogicalType::IsAggregateState`).
+    pub fn is_aggregate_state(&self) -> bool {
+        self.alias().is_some_and(|alias| alias.as_bytes() == b"AGGREGATE_STATE")
+    }
+
+    /// Whether the type contains no incomplete type: no INVALID, UNKNOWN, ANY or
+    /// template, and every nested or DECIMAL type has its parameters
+    /// (`LogicalType::IsComplete`).
+    pub fn is_complete(&self) -> bool {
+        use LogicalTypeId as L;
+        match self.id {
+            L::Invalid | L::Unknown | L::Any | L::Template => false,
+            L::List | L::Map | L::Array => self.child_type().is_some_and(Self::is_complete),
+            L::Struct => self
+                .struct_children()
+                .is_some_and(|children| children.iter().all(|(_, child)| child.is_complete())),
+            L::Union => self.struct_children().is_some_and(|children| {
+                !children.is_empty() && children.iter().all(|(_, child)| child.is_complete())
+            }),
+            L::Decimal => self
+                .decimal_properties()
+                .is_some_and(|(width, scale)| (1..=Self::MAX_DECIMAL_WIDTH).contains(&width) && scale <= width),
+            L::Enum => self.info().is_some(),
+            _ => true,
+        }
+    }
+
+    /// The type without its alias and extension metadata (the state layout of an
+    /// aggregate state type).
+    #[must_use]
+    pub fn without_alias(&self) -> Self {
+        match self.info.as_ref().map(Info::get) {
+            Some(info) if !info.alias.is_empty() || info.extension_info.is_some() => {
+                if matches!(info.kind, TypeInfo::Generic) {
+                    Self::simple(self.id)
+                } else {
+                    Self::with_info(self.id, info.kind.clone())
+                }
+            }
+            _ => self.clone(),
+        }
+    }
+
     /// The type id.
     pub const fn id(&self) -> LogicalTypeId {
         self.id

@@ -7,9 +7,13 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use roastedduck_common::Result;
-use roastedduck_types::Vector;
+use roastedduck_types::{LogicalType, Value, Vector};
 
-use super::{AggregateInput, AggregateOps, StatePtr, state_mut};
+use super::state_export::no_state_export;
+use super::{
+    AggregateInput, AggregateOps, StateLayout, StatePtr, StateTypeInput, read_imported, state_mut,
+    write_exported,
+};
 
 /// The states an update writes to: input row `i` belongs to the state returned by
 /// [`States::get`]`(i)`. Several rows may share a state; only one state is borrowed at a
@@ -127,6 +131,28 @@ pub trait Aggregate: Send + Sync + 'static {
         row: usize,
     ) -> Result<()>;
 
+    /// DuckDB 2.0.1's state layout (`get_state_type`); `None` when the state cannot be
+    /// exported. See [`crate::aggregate::state_export`].
+    fn state_type(&self, _input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        None
+    }
+
+    /// The state as a value of the state type `ty`.
+    fn export_state(&self, _state: &Self::State, _input: AggregateInput<'_>, _ty: &LogicalType) -> Result<Value> {
+        Err(no_state_export())
+    }
+
+    /// Loads a non-NULL value of the state type `ty` into an initialised state.
+    fn import_state(
+        &self,
+        _state: &mut Self::State,
+        _input: AggregateInput<'_>,
+        _value: &Value,
+        _ty: &LogicalType,
+    ) -> Result<()> {
+        Err(no_state_export())
+    }
+
     /// Writes the results of `count` distinct states into rows `offset..offset + count` of
     /// `result`; override to process a batch at once (e.g. one sort for all states).
     fn finalize_all(
@@ -239,5 +265,38 @@ impl<A: Aggregate> AggregateOps for Typed<A> {
             // SAFETY: per the trait contract the state is initialised and not used again.
             unsafe { std::ptr::drop_in_place(state.as_ptr().cast::<A::State>()) };
         }
+    }
+
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        self.0.state_type(input)
+    }
+
+    unsafe fn export_states(
+        &self,
+        states: &[StatePtr],
+        input: AggregateInput<'_>,
+        ty: &LogicalType,
+        result: &mut Vector,
+        offset: usize,
+    ) -> Result<()> {
+        write_exported(result, offset, states.len(), |i| {
+            // SAFETY: per the trait contract each state is initialised and exclusive.
+            let state = unsafe { state_mut::<A::State>(states[i]) };
+            self.0.export_state(state, input, ty)
+        })
+    }
+
+    unsafe fn import_states(
+        &self,
+        values: &Vector,
+        states: &[StatePtr],
+        input: AggregateInput<'_>,
+        ty: &LogicalType,
+    ) -> Result<()> {
+        read_imported(values, states.len(), |row, value| {
+            // SAFETY: per the trait contract each state is initialised and exclusive.
+            let state = unsafe { state_mut::<A::State>(states[row]) };
+            self.0.import_state(state, input, value, ty)
+        })
     }
 }

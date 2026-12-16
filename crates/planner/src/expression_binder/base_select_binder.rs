@@ -527,6 +527,15 @@ impl<'a> SelectBinder<'a> {
                 "In a DISTINCT aggregate, ORDER BY expressions must appear in the argument list",
             ));
         }
+        // 2.0.1: EXPORT_STATE exports the state of the underlying (non-distinct) aggregate,
+        // which does not carry the set of values seen so far.
+        if function.distinct && function.export_state {
+            return Err(Error::binder(
+                "EXPORT_STATE is not supported for DISTINCT aggregates: the exported state does not retain the \
+                 set of distinct values, so combining states would produce incorrect results",
+            )
+            .with_position(location));
+        }
         let aggr_type = if function.distinct {
             AggregateType::Distinct
         } else {
@@ -537,9 +546,9 @@ impl<'a> SelectBinder<'a> {
         if function.export_state
             && let ExpressionKind::Aggregate(bound) = &mut aggregate.kind
         {
-            // `ExportAggregateFunction::Bind`.
-            bound.function = roastedduck_function::aggregate::export_aggregate(&bound.function)?;
-            bound.bind_info = None;
+            // `ExportAggregateFunction::Bind`; the aggregate keeps its bind data.
+            bound.function =
+                roastedduck_function::aggregate::export_aggregate(&bound.function, bound.bind_info.as_ref())?;
             aggregate.return_type = bound.function.return_type.clone();
         }
         let index = if let Some(index) = self

@@ -190,6 +190,20 @@ pub trait AggregateResolver {
         name: &str,
         arguments: &[(LogicalType, Option<Value>)],
     ) -> Result<BoundAggregateFunction>;
+
+    /// DuckDB 2.0.1's `BindExportedAggregate` (`aggregate_export.cpp`): binds the system
+    /// aggregate `name` for an exported state's signature, with NULL constants of the
+    /// argument types except for the `constant_parameters`, and checks that the bound
+    /// signature, result type and state type match.
+    fn bind_exported_aggregate(
+        &self,
+        name: &str,
+        arguments: &[LogicalType],
+        constant_parameters: &std::collections::BTreeMap<usize, Value>,
+    ) -> Result<BoundAggregateFunction>;
+
+    /// A type named as in SQL text (`TransformStringToLogicalType`).
+    fn parse_type(&self, text: &str) -> Result<LogicalType>;
 }
 
 impl fmt::Debug for dyn AggregateResolver + '_ {
