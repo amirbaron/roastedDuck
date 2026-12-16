@@ -186,17 +186,6 @@ impl Catalog {
         set.drop_entry(transaction, name, false)
     }
 
-    /// The trigger entries of the schema with key `schema` (each in its table's set), for
-    /// the dependency checks that scan the catalog.
-    pub(crate) fn schema_triggers(transaction: &Transaction, contents: &SchemaEntry) -> Vec<Arc<CatalogEntry>> {
-        contents
-            .tables
-            .scan(transaction)
-            .iter()
-            .flat_map(|table| Self::triggers_of(transaction, table))
-            .collect()
-    }
-
     /// Renames column `old` to `new` in the `UPDATE OF` lists of the triggers of table
     /// `table` (`DuckTableEntry::RenameColumn`), which every version of the table shares.
     /// The table's `ALTER` is what the WAL logs, so the new trigger versions are not

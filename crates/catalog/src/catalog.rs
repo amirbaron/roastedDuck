@@ -576,6 +576,7 @@ impl Catalog {
     ) {
         let children = schema
             .as_schema()
+            .filter(|contents| !contents.schemas.is_empty())
             .map(|contents| contents.schemas.scan(transaction))
             .unwrap_or_default();
         let parent = key.clone();
@@ -583,6 +584,31 @@ impl Catalog {
         for child in children {
             let child_key = parent.child(child.name());
             Self::visit_schema_tree(transaction, child_key, child, result);
+        }
+    }
+
+    /// Calls `f` with the key and contents of every schema visible to `transaction`, each
+    /// followed by the schemas nested in it, depth first: the walk of
+    /// [`Catalog::schema_tree`] without collecting it, for the scans of a `DROP`. A schema's
+    /// key is the one its sets carry.
+    fn for_each_schema(&self, transaction: &Transaction, f: &mut dyn FnMut(&SchemaKey, &SchemaEntry)) {
+        Self::visit_schemas(transaction, &self.schemas, f);
+    }
+
+    fn visit_schemas(
+        transaction: &Transaction,
+        schemas: &CatalogSet,
+        f: &mut dyn FnMut(&SchemaKey, &SchemaEntry),
+    ) {
+        // The schemas are collected first: `f` reads the sets of each.
+        for schema in schemas.scan(transaction) {
+            let Some(contents) = schema.as_schema() else {
+                continue;
+            };
+            f(contents.tables.schema_name(), contents);
+            if !contents.schemas.is_empty() {
+                Self::visit_schemas(transaction, &contents.schemas, f);
+            }
         }
     }
 
@@ -1620,11 +1646,9 @@ impl Catalog {
     ) -> DropTargets {
         let mut targets = DropTargets::default();
         let table = existing.catalog_type() == CatalogType::Table;
-        for (schema_key, schema_entry) in self.schema_tree(transaction) {
-            let Some(contents) = schema_entry.as_schema() else {
-                continue;
-            };
+        self.for_each_schema(transaction, &mut |schema_key, contents| {
             let same_schema = schema_key.eq_ignore_ascii_case(schema);
+            let mut with_triggers = Vec::new();
             for set in [
                 &contents.tables,
                 &contents.functions,
@@ -1635,28 +1659,20 @@ impl Catalog {
             ] {
                 // Only tables and sequences are owned (`owned_entries`); only the indexes of
                 // the table's own schema are its indexes.
-                let owned_set = Arc::ptr_eq(set, &contents.tables) || Arc::ptr_eq(set, &contents.sequences);
+                let tables = Arc::ptr_eq(set, &contents.tables);
+                let owned_set = tables || Arc::ptr_eq(set, &contents.sequences);
                 let index_set = table && same_schema && Arc::ptr_eq(set, &contents.indexes);
-                for candidate in set.scan(transaction) {
-                    if depends_on(&candidate, &schema_key, existing, schema) {
-                        targets
-                            .dependents
-                            .push((schema_key.clone(), Arc::clone(&candidate)));
+                set.for_each(transaction, |candidate| {
+                    if depends_on(candidate, schema_key, existing, schema) {
+                        targets.dependents.push((schema_key.clone(), Arc::clone(candidate)));
                     }
-                    // A table's triggers go with it: they depend on it without blocking
-                    // its drop (`BindCreateTriggerInfo`), and the dependency manager
-                    // cascades to them (`CascadeDrop`).
-                    if table && same_schema && Arc::ptr_eq(set, &contents.tables) && candidate.oid == existing.oid {
-                        for trigger in Self::triggers_of(transaction, &candidate) {
-                            targets.triggers.push((schema_key.clone(), trigger));
-                        }
+                    if tables && has_triggers(candidate) {
+                        with_triggers.push(Arc::clone(candidate));
                     }
                     if index_set
                         && matches!(&candidate.kind, EntryKind::Index(info) if info.info.table.eq_ignore_ascii_case(existing.name()))
                     {
-                        targets
-                            .indexes
-                            .push((schema_key.clone(), Arc::clone(&candidate)));
+                        targets.indexes.push((schema_key.clone(), Arc::clone(candidate)));
                     }
                     if owned_set
                         && candidate
@@ -1664,23 +1680,32 @@ impl Catalog {
                             .as_ref()
                             .is_some_and(|owner| existing.is_described_by(schema, owner))
                     {
-                        targets.owned.push((schema_key.clone(), candidate));
+                        targets.owned.push((schema_key.clone(), Arc::clone(candidate)));
+                    }
+                });
+            }
+            // A table's triggers go with it: they depend on it without blocking its drop
+            // (`BindCreateTriggerInfo`), and the dependency manager cascades to them
+            // (`CascadeDrop`). The triggers of the other tables whose bodies read the entry
+            // depend on it. Only the tables that ever had a trigger have triggers to read.
+            for candidate in &with_triggers {
+                if table && same_schema && candidate.oid == existing.oid {
+                    for trigger in Self::triggers_of(transaction, candidate) {
+                        targets.triggers.push((schema_key.clone(), trigger));
                     }
                 }
             }
-            // The triggers whose bodies read the entry (of any table but its own: those
-            // went with it above).
-            for trigger in Self::schema_triggers(transaction, contents) {
-                let own = table
-                    && same_schema
-                    && trigger
-                        .trigger_table()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(existing.name()));
-                if !own && depends_on(&trigger, &schema_key, existing, schema) {
-                    targets.dependents.push((schema_key.clone(), trigger));
+            for candidate in &with_triggers {
+                if table && same_schema && candidate.name().eq_ignore_ascii_case(existing.name()) {
+                    continue;
+                }
+                for trigger in Self::triggers_of(transaction, candidate) {
+                    if depends_on(&trigger, schema_key, existing, schema) {
+                        targets.dependents.push((schema_key.clone(), trigger));
+                    }
                 }
             }
-        }
+        });
         targets
     }
 
@@ -1704,22 +1729,19 @@ impl Catalog {
         entry: &CatalogEntry,
     ) -> Vec<(SchemaKey, Arc<CatalogEntry>)> {
         let mut result = Vec::new();
-        for (schema_key, schema_entry) in self.schema_tree(transaction) {
-            let Some(contents) = schema_entry.as_schema() else {
-                continue;
-            };
+        self.for_each_schema(transaction, &mut |schema_key, contents| {
             for set in [&contents.tables, &contents.sequences] {
-                for candidate in set.scan(transaction) {
+                set.for_each(transaction, |candidate| {
                     if candidate
                         .owned_by
                         .as_ref()
                         .is_some_and(|owner| entry.is_described_by(schema, owner))
                     {
-                        result.push((schema_key.clone(), candidate));
+                        result.push((schema_key.clone(), Arc::clone(candidate)));
                     }
-                }
+                });
             }
-        }
+        });
         result
     }
 
@@ -1917,10 +1939,8 @@ impl Catalog {
         entry: &CatalogEntry,
     ) -> Vec<(SchemaKey, Arc<CatalogEntry>)> {
         let mut result = Vec::new();
-        for (schema_key, schema_entry) in self.schema_tree(transaction) {
-            let Some(contents) = schema_entry.as_schema() else {
-                continue;
-            };
+        self.for_each_schema(transaction, &mut |schema_key, contents| {
+            let mut with_triggers = Vec::new();
             for set in [
                 &contents.tables,
                 &contents.functions,
@@ -1929,18 +1949,24 @@ impl Catalog {
                 &contents.types,
                 &contents.indexes,
             ] {
-                for candidate in set.scan(transaction) {
-                    if depends_on(&candidate, &schema_key, entry, schema) {
-                        result.push((schema_key.clone(), candidate));
+                let tables = Arc::ptr_eq(set, &contents.tables);
+                set.for_each(transaction, |candidate| {
+                    if depends_on(candidate, schema_key, entry, schema) {
+                        result.push((schema_key.clone(), Arc::clone(candidate)));
+                    }
+                    if tables && has_triggers(candidate) {
+                        with_triggers.push(Arc::clone(candidate));
+                    }
+                });
+            }
+            for table in &with_triggers {
+                for trigger in Self::triggers_of(transaction, table) {
+                    if depends_on(&trigger, schema_key, entry, schema) {
+                        result.push((schema_key.clone(), trigger));
                     }
                 }
             }
-            for trigger in Self::schema_triggers(transaction, contents) {
-                if depends_on(&trigger, &schema_key, entry, schema) {
-                    result.push((schema_key.clone(), trigger));
-                }
-            }
-        }
+        });
         result
     }
 
@@ -2100,6 +2126,11 @@ fn depends_on(
         .owned_by
         .as_ref()
         .is_some_and(|owner| candidate.is_described_by(candidate_schema, owner))
+}
+
+/// Whether `entry` is a table that ever had a trigger (only those have a trigger set).
+fn has_triggers(entry: &CatalogEntry) -> bool {
+    matches!(&entry.kind, EntryKind::Table(table) if table.triggers.set().is_some())
 }
 
 /// What goes with a dropped entry ([`Catalog::drop_targets`]), each with its schema.

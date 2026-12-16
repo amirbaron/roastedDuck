@@ -136,6 +136,9 @@ pub struct CatalogSet {
     default_types: bool,
     all_default_types: AtomicBool,
     defaults: Mutex<Vec<DeferredEntry>>,
+    /// Whether `defaults` holds entries a scan has not created yet (DuckDB's
+    /// `DefaultGenerator::created_all_entries`, cleared again by a new default).
+    pending_defaults: AtomicBool,
 }
 
 struct DeferredEntry {
@@ -239,6 +242,7 @@ impl CatalogSet {
             default_types: false,
             all_default_types: AtomicBool::new(false),
             defaults: Mutex::default(),
+            pending_defaults: AtomicBool::new(false),
         }
     }
 
@@ -273,6 +277,7 @@ impl CatalogSet {
                 name: name.into(),
                 create,
             });
+        self.pending_defaults.store(true, Ordering::Release);
     }
 
     fn create_default(&self, name: &[u8]) {
@@ -294,7 +299,12 @@ impl CatalogSet {
         }
     }
 
+    /// Creates the defaults no scan created yet (`CreateDefaultEntries`); a default created
+    /// stays, so later scans skip this.
     fn create_defaults(&self) {
+        if !self.pending_defaults.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let names: Vec<_> = self
             .defaults
             .lock()
@@ -963,13 +973,29 @@ impl CatalogSet {
 
     /// Every entry visible to `transaction`, in name order.
     pub fn scan(&self, transaction: &Transaction) -> Vec<Arc<CatalogEntry>> {
+        let mut entries = Vec::new();
+        self.for_each(transaction, |entry| entries.push(Arc::clone(entry)));
+        entries
+    }
+
+    /// Calls `f` with every entry visible to `transaction`, in name order: [`CatalogSet::scan`]
+    /// without collecting the entries. `f` runs with the set locked, so it must not use the
+    /// set.
+    pub fn for_each(&self, transaction: &Transaction, mut f: impl FnMut(&Arc<CatalogEntry>)) {
         self.create_defaults();
         let mut chains = self.lock();
         self.create_default_types(&mut chains);
-        chains
-            .values()
-            .filter_map(|chain| version_for(transaction, chain).0.entry.clone())
-            .collect()
+        for chain in chains.values() {
+            if let Some(entry) = &version_for(transaction, chain).0.entry {
+                f(entry);
+            }
+        }
+    }
+
+    /// Whether the set never held an entry, or holds none any more: then no transaction
+    /// sees one, and a scan finds nothing.
+    pub fn is_empty(&self) -> bool {
+        !self.pending_defaults.load(Ordering::Acquire) && !self.default_types && self.lock().is_empty()
     }
 
     /// `CatalogSet::SimilarEntry`: materializes defaults and compares map keys,
