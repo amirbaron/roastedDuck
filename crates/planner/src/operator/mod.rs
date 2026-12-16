@@ -588,6 +588,20 @@ pub enum LogicalKind {
     /// `VACUUM` / `ANALYZE` of a table's columns, scanned by the child (DuckDB's
     /// `LogicalVacuum` with its `column_id_map`).
     Vacuum(Box<LogicalVacuum>),
+    /// A `FOR EACH ROW` trigger a statement fires (DuckDB 2.0.1's `LogicalTrigger`): child 0
+    /// the affected rows, child 1 the body, whose `NEW`/`OLD` references are correlated with
+    /// them. Rewritten into a dependent join before decorrelation.
+    Trigger(Box<LogicalTrigger>),
+}
+
+/// The trigger a [`LogicalKind::Trigger`] fires.
+#[derive(Clone, Debug)]
+pub struct LogicalTrigger {
+    pub trigger_name: roastedduck_common::ByteString,
+    pub timing: roastedduck_ast::TriggerTiming,
+    pub event_type: roastedduck_ast::TriggerEventType,
+    /// The `NEW`/`OLD` references of the body that correlate with child 0.
+    pub correlated_columns: CorrelatedColumns,
 }
 
 /// A bound `VACUUM`/`ANALYZE` of a table.
@@ -1096,6 +1110,7 @@ impl LogicalOperator {
             LogicalKind::CopyToFile(_) => T::LogicalCopyToFile,
             LogicalKind::Export(_) => T::LogicalExport,
             LogicalKind::Vacuum(_) => T::LogicalVacuum,
+            LogicalKind::Trigger(_) => T::LogicalTrigger,
         }
     }
 
@@ -1152,7 +1167,8 @@ impl LogicalOperator {
             LogicalKind::Limit { .. }
             | LogicalKind::TopN { .. }
             | LogicalKind::Distinct { .. }
-            | LogicalKind::Sample { .. } => self.child_bindings(0),
+            | LogicalKind::Sample { .. }
+            | LogicalKind::Trigger(_) => self.child_bindings(0),
             LogicalKind::Pivot {
                 pivot_index,
                 bound_pivot,
@@ -1381,6 +1397,7 @@ impl LogicalOperator {
             | LogicalKind::Distinct { .. }
             | LogicalKind::Sample { .. }
             | LogicalKind::SetOperation { .. }
+            | LogicalKind::Trigger(_)
             | LogicalKind::RecursiveCte { .. } => self.child_types(0),
             LogicalKind::MaterializedCte { .. } => self.child_types(1),
             LogicalKind::Pivot { bound_pivot, .. } => bound_pivot.types.clone(),

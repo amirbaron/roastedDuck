@@ -74,6 +74,11 @@ const fn operator_is_non_reorderable(op_type: LogicalOperatorType) -> bool {
             | LogicalOperatorType::LogicalIntersect
             | LogicalOperatorType::LogicalAnyJoin
             | LogicalOperatorType::LogicalAsofJoin
+            // 2.0.1: DML operators have side effects and are never reordered away or passed
+            // through (a decorrelated row trigger body puts one below a cross product).
+            | LogicalOperatorType::LogicalInsert
+            | LogicalOperatorType::LogicalUpdate
+            | LogicalOperatorType::LogicalDelete
     )
 }
 
@@ -250,7 +255,12 @@ impl RelationManager {
         let mut limit: Option<u64> = None;
         loop {
             let op = node_mut(root, &path);
-            if op.children.len() != 1 || operator_needs_relation(op.operator_type()) {
+            // 2.0.1: never past a non-reorderable operator such as a DML node, which stays
+            // its own relation rather than being skipped and dropped by the reconstruction.
+            if op.children.len() != 1
+                || operator_needs_relation(op.operator_type())
+                || operator_is_non_reorderable(op.operator_type())
+            {
                 break;
             }
             if matches!(op.kind, LogicalKind::Filter { .. }) {

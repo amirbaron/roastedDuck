@@ -1,0 +1,81 @@
+# name: conformance/regressions/cross/row_triggers.read.test
+# description: Opens the file row_triggers.write.test wrote (with either engine): the checkpoint loads
+#              the first row trigger, the WAL replays the second, the dropped one and every write the
+#              triggers fired; the stored triggers fire on new statements, and the database
+#              checkpoints and reopens.
+#              Run by scripts/regressions.sh with REGRESSION_CROSS_DIR set.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/row_triggers.db' AS db;
+
+query TTT
+SELECT trigger_name, table_name, for_each FROM duckdb_triggers() WHERE database_name = 'db' ORDER BY ALL;
+----
+t_del	t	ROW
+t_ins	t	ROW
+
+query III
+SELECT count(*), sum(i), count(s) FROM db.audit;
+----
+2004	4081	2003
+
+query II
+SELECT count(*), sum(i) FROM db.t;
+----
+1203	1204
+
+query II
+SELECT count(*), sum(i) FROM db.other;
+----
+8	38
+
+query I
+SELECT i FROM db.gone ORDER BY i;
+----
+77
+78
+
+# Unqualified names in a trigger body resolve through the search path, as in the statement.
+statement ok
+USE db;
+
+statement ok
+INSERT INTO db.t VALUES (100, 'again'), (100, 'again');
+
+statement ok
+DELETE FROM db.t WHERE i = 2;
+
+query II
+SELECT count(*), sum(i) FROM db.audit WHERE i = 100;
+----
+2	200
+
+query II
+SELECT count(*), sum(i) FROM db.other;
+----
+7	36
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+USE memory;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/row_triggers.db' AS db;
+
+query III
+SELECT count(*), sum(i), count(s) FROM db.audit;
+----
+2006	4281	2005
+
+statement ok
+DETACH db;

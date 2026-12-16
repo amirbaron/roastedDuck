@@ -1,0 +1,130 @@
+# name: conformance/regressions/row_trigger_stream_close.test
+# description: FOR EACH ROW triggers (M3 part 2) fire for every row of the statement, equal rows
+#              included, and keep their writes when the client closes a result early. The `stream
+#              ok <n>` records (roastedDuck's runner) prepare the statement, run it as the C API's
+#              streaming pending results do, fetch n chunks and destroy the result. A statement on
+#              a table with row triggers returns changed rows, so it never streams: it runs to its
+#              end and the trigger bodies' writes stay. Expectations are C++ DuckDB 2.0.1's; run on
+#              both engines by scripts/regressions.sh.
+# group: [regressions]
+
+statement ok
+CREATE TABLE t(i INTEGER, s VARCHAR);
+
+statement ok
+CREATE TABLE audit(i INTEGER, s VARCHAR);
+
+statement ok
+CREATE TRIGGER t_ins AFTER INSERT ON t FOR EACH ROW INSERT INTO audit VALUES (NEW.i, NEW.s);
+
+statement ok
+CREATE TRIGGER t_del AFTER DELETE ON t FOR EACH ROW INSERT INTO audit VALUES (-OLD.i, 'deleted');
+
+# Equal rows each fire: the body is deduplicated on row identity, not on NEW.
+statement ok
+INSERT INTO t VALUES (1, 'a'), (1, 'a'), (2, NULL), (NULL, 'n');
+
+query III
+SELECT count(*), count(i), count(s) FROM audit
+----
+4	3	3
+
+# A plain INSERT run as a stream and closed before any chunk.
+stream ok 0
+INSERT INTO t SELECT range % 7, 'x' FROM range(100000)
+
+query II
+SELECT count(*), sum(i) FROM audit
+----
+100004	299999
+
+# A data-modifying CTE body fires the row triggers; without RETURNING the statement returns
+# changed rows and does not stream, so closing it early keeps every write.
+stream ok 1
+WITH x AS (INSERT INTO t SELECT range, 'r' FROM range(3000)) SELECT * FROM range(100000)
+
+query II
+SELECT count(*), sum(i) FROM audit
+----
+103004	4798499
+
+stream ok 0
+WITH d AS (DELETE FROM t WHERE i = 3) SELECT 1
+
+query II
+SELECT count(*), sum(i) FROM audit
+----
+117291	4755638
+
+# Rolled back with the statement's transaction.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (7777, 'tx')
+
+stream ok 0
+DELETE FROM t WHERE i = 7777
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM audit WHERE abs(i) = 7777
+----
+0
+
+# TRUNCATE fires the DELETE triggers.
+statement ok
+TRUNCATE t
+
+query II
+SELECT count(*), sum(i) FROM audit
+----
+206008	0
+
+# 2.0.1's limitations, with its messages.
+statement error
+INSERT INTO t VALUES (1, 'a') RETURNING *
+----
+Not implemented Error: RETURNING is not yet supported on tables with FOR EACH ROW triggers
+
+statement error
+INSERT INTO t VALUES (1, 'a') ON CONFLICT DO NOTHING
+----
+Not implemented Error: ON CONFLICT is not yet supported on tables with FOR EACH ROW triggers
+
+statement error
+CREATE TRIGGER t_upd AFTER UPDATE ON t FOR EACH ROW INSERT INTO audit VALUES (NEW.i, 'u')
+----
+Not implemented Error: UPDATE FOR EACH ROW triggers are not yet supported
+
+statement error
+CREATE TRIGGER t_bef BEFORE INSERT ON t FOR EACH ROW INSERT INTO audit VALUES (NEW.i, 'b')
+----
+Not implemented Error: BEFORE FOR EACH ROW triggers are not yet supported
+
+statement ok
+CREATE TABLE t2(i INTEGER)
+
+statement error
+CREATE TRIGGER t2_ins AFTER INSERT ON t2 FOR EACH ROW INSERT INTO t VALUES (NEW.i, 'cascade')
+----
+cascading row triggers are not yet supported
+
+statement error
+CREATE TRIGGER t_nocorr AFTER INSERT ON t FOR EACH ROW INSERT INTO audit VALUES (1, 'x')
+----
+must reference at least one NEW or OLD column in the trigger body
+
+# A body that deletes: every NEW row deletes its matches.
+statement ok
+CREATE TRIGGER t2_del AFTER INSERT ON t2 FOR EACH ROW DELETE FROM audit WHERE i = NEW.i
+
+statement ok
+INSERT INTO t2 VALUES (1), (5)
+
+query II
+SELECT count(*), sum(i) FROM audit
+----
+177433	-85719

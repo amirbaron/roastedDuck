@@ -392,6 +392,7 @@ impl SerializeObject for LogicalOperator {
             | LogicalKind::Prepare { .. }
             | LogicalKind::Execute { .. }
             | LogicalKind::Pragma { .. }
+            | LogicalKind::Trigger(_)
             | LogicalKind::CreateSecret(_) => Err(Error::invalid_input(format!(
                 "Operator '{}' does not support serialization",
                 self.operator_type().name()

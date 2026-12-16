@@ -992,6 +992,43 @@ impl CatalogSet {
         }
     }
 
+    /// Calls `visible` with every entry visible to `transaction`, and first `conflict` with
+    /// every head version `transaction` does not see (another transaction's uncommitted
+    /// version, or one committed after it started) that is not a drop (DuckDB 2.0.1's
+    /// `CatalogSet::ScanWithConflictDetection`). The callbacks run with the set locked.
+    pub fn scan_with_conflict_detection(
+        &self,
+        transaction: &Transaction,
+        mut visible: impl FnMut(&Arc<CatalogEntry>),
+        mut conflict: impl FnMut(&Arc<CatalogEntry>) -> Result<()>,
+    ) -> Result<()> {
+        self.create_defaults();
+        let mut chains = self.lock();
+        self.create_default_types(&mut chains);
+        for chain in chains.values() {
+            if let Some(head) = chain.first()
+                && conflicts(transaction, head.timestamp())
+                && let Some(entry) = &head.entry
+            {
+                conflict(entry)?;
+            }
+            if let Some(entry) = &version_for(transaction, chain).0.entry {
+                visible(entry);
+            }
+        }
+        Ok(())
+    }
+
+    /// The timestamp of the head version of `name`, unless it is a drop.
+    pub(crate) fn head_timestamp(&self, name: impl AsRef<[u8]>) -> Option<u64> {
+        let chains = self.lock();
+        chains
+            .get(&key(name.as_ref()))
+            .and_then(|chain| chain.first())
+            .filter(|head| head.entry.is_some())
+            .map(|head| head.timestamp())
+    }
+
     /// Whether the set never held an entry, or holds none any more: then no transaction
     /// sees one, and a scan finds nothing.
     pub fn is_empty(&self) -> bool {

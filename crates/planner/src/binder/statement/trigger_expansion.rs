@@ -1,4 +1,4 @@
-//! Statement triggers (DuckDB 2.0.1's `bind_trigger_expansion.cpp`).
+//! Statement and row triggers (DuckDB 2.0.1's `bind_trigger_expansion.cpp`).
 //!
 //! An `INSERT`, `UPDATE` or `DELETE` on a table with `FOR EACH STATEMENT` triggers for its
 //! event is bound as a chain of data-modifying CTEs: the `BEFORE` bodies, the statement
@@ -29,7 +29,8 @@ use crate::binder::query_node::bind_node;
 use crate::binder::query_node::build;
 use crate::binder::{BindScope, Binder, Binding, BindingAlias, BindingKind, BoundStatement};
 use crate::expression_binder::{ExpressionBinder, ReturningBinder};
-use crate::operator::{ColumnIndex, LogicalOperator, SharedColumnIds};
+use crate::operator::{ColumnIndex, LogicalKind, LogicalOperator, LogicalTrigger, SharedColumnIds};
+use crate::{ColumnBinding, Expression};
 use crate::prepared::StatementReturnType;
 
 const TRIGGER_BASE_CTE_PREFIX: &str = "__duckdb_trigger_base_";
@@ -536,50 +537,225 @@ pub(super) fn take_old_capture(scope: &BindScope<'_>, table: &CatalogEntry) -> O
     })
 }
 
-/// `Binder::TryExpandRowTriggers` up to the expansion: the `FOR EACH ROW` triggers of
-/// `table` for `event` refuse the statement forms they cannot fire for.
-pub(super) fn check_row_triggers(
+/// Whether a bound trigger body modifies `table` (DuckDB's `BoundBodyTargetsTable`).
+fn bound_body_targets_table(op: &LogicalOperator, table: &CatalogEntry) -> bool {
+    let target = match &op.kind {
+        LogicalKind::Insert(insert) => Some(&insert.table),
+        LogicalKind::Delete(delete) => Some(&delete.table),
+        LogicalKind::Update(update) => Some(&update.table),
+        _ => None,
+    };
+    if target.is_some_and(|target| target.oid == table.oid) {
+        return true;
+    }
+    op.children
+        .iter()
+        .any(|child| bound_body_targets_table(child, table))
+}
+
+/// `Binder::TryExpandRowTriggers`: binds `statement` on `table` with its `AFTER ... FOR EACH
+/// ROW` triggers for `event`, if it has any and they are not expanded already. 2.0.1 fires
+/// row triggers for `INSERT` and `DELETE` (the others are refused when created), without
+/// `ON CONFLICT` or `RETURNING`.
+pub(super) fn try_expand_row_triggers(
     scope: &mut BindScope<'_>,
-    statement: &TriggeredStatement,
+    statement: &mut TriggeredStatement,
     table: &Arc<CatalogEntry>,
     (catalog, schema): (&[u8], &roastedduck_ast::SchemaKey),
     event: TriggerEventType,
-) -> Result<()> {
+) -> Result<Option<BoundStatement>> {
     if scope
         .binder
         .with_triggers(|state| state.expanded_tables.contains(&table.oid))
     {
-        return Ok(());
+        return Ok(None);
     }
     let Some(catalog_entry) = scope.context.catalog(catalog).cloned() else {
-        return Ok(());
+        return Ok(None);
     };
     let triggers = catalog_entry.table_triggers(&scope.context.transaction, schema, table.name());
-    if triggers_for_event(&triggers, TriggerTiming::After, event, TriggerForEach::Row).is_empty() {
-        return Ok(());
+    let triggers = triggers_for_event(&triggers, TriggerTiming::After, event, TriggerForEach::Row);
+    if triggers.is_empty() {
+        return Ok(None);
     }
     if let QueryNodeKind::Insert(insert) = &statement.node.kind
         && insert.on_conflict_info.is_some()
     {
+        // Rows updated through ON CONFLICT would join the INSERT's affected rows and fire
+        // the INSERT triggers.
         return Err(Error::not_implemented(
             "ON CONFLICT is not yet supported on tables with FOR EACH ROW triggers",
         ));
     }
-    let returning = match &statement.node.kind {
-        QueryNodeKind::Insert(insert) => &insert.returning_list,
-        QueryNodeKind::Delete(delete) => &delete.returning_list,
-        QueryNodeKind::Update(update) => &update.returning_list,
-        _ => return Ok(()),
-    };
-    if !returning.is_empty() {
+    if !statement.returning_list().is_empty() {
         return Err(Error::not_implemented(
             "RETURNING is not yet supported on tables with FOR EACH ROW triggers",
         ));
     }
-    // `ExpandRowTriggers` decorrelates each body as a dependent join over the statement's
-    // rows; the flattening of data-modifying operators it needs is part of the 2.0
-    // decorrelation rework, not ported yet.
-    Err(Error::not_implemented(
-        "Firing FOR EACH ROW triggers is not supported yet",
-    ))
+    scope
+        .binder
+        .with_triggers(|state| state.expanded_tables.push(table.oid));
+    let bound = expand_row_triggers(scope, statement, table, &triggers, event);
+    scope.binder.with_triggers(|state| {
+        if let Some(position) = state.expanded_tables.iter().rposition(|&oid| oid == table.oid) {
+            state.expanded_tables.remove(position);
+        }
+    });
+    bound.map(Some)
+}
+
+/// `Binder::ExpandRowTriggers`: the statement becomes a materialized CTE returning its
+/// rows; a projection over a scan of it is the row scope (`NEW` for an insert, `OLD` for a
+/// delete) each body is bound below; each trigger is a [`LogicalTrigger`] of the rows and
+/// its body, chained, in a materialized CTE that runs before the statement's row count is
+/// read. The planner rewrites each trigger into a dependent join, deduplicated on row
+/// identity so that every row fires once.
+///
+/// As in 2.0.1, every row fires in one set-based batch against one snapshot: a firing
+/// does not see what an earlier firing of the statement wrote, rows fire in no particular
+/// order, and with several triggers each fires for all rows before the next.
+fn expand_row_triggers(
+    scope: &mut BindScope<'_>,
+    statement: &mut TriggeredStatement,
+    table: &Arc<CatalogEntry>,
+    triggers: &[Arc<CatalogEntry>],
+    event: TriggerEventType,
+) -> Result<BoundStatement> {
+    let EntryKind::Table(definition) = &table.kind else {
+        return Err(Error::internal("triggers of an entry that is not a table"));
+    };
+    statement.returning_list().push(build::star());
+    let suffix = crate::operator::random_uuid(4);
+    let base_name = ByteString::from(format!("{TRIGGER_BASE_CTE_PREFIX}{suffix}"));
+    let mut outer = build::select_node();
+    outer
+        .select_list
+        .push(ParsedExpression::function("count_star", Vec::new()));
+    *outer.from_table = build::base_table(QualifiedName::new(base_name.clone()));
+    let mut outer = build::query_node(QueryNodeKind::Select(Box::new(outer)));
+    outer.cte_map.map.insert(
+        base_name,
+        cte(statement.node.clone(), CteMaterialize::CteMaterializeAlways, true),
+    );
+    let mut bound = bind_node(scope, &mut outer)?;
+    let LogicalKind::MaterializedCte {
+        table_index: cte_table_index,
+        ..
+    } = &bound.plan.kind
+    else {
+        return Err(Error::internal("the base of a row trigger expansion is not a materialized CTE"));
+    };
+    let cte_table_index = *cte_table_index;
+
+    // The projection whose table index the bodies' NEW / OLD references bind to.
+    let (names, types): (Vec<ByteString>, Vec<LogicalType>) = definition
+        .physical_columns()
+        .map(|(_, _, column)| (column.name.clone(), column.logical_type.clone()))
+        .unzip();
+    let cte_ref_index = scope.generate_table_index();
+    let mut cte_ref = LogicalOperator::new(LogicalKind::CteRef {
+        table_index: cte_ref_index,
+        cte_index: cte_table_index,
+        chunk_types: types.clone(),
+        bound_columns: names.clone(),
+        correlated_columns: 0,
+        is_recurring: false,
+    });
+    cte_ref.resolve_operator_types()?;
+    let projection_index = scope.generate_table_index();
+    let expressions = names
+        .iter()
+        .zip(&types)
+        .enumerate()
+        .map(|(i, (name, ty))| {
+            Expression::column_ref(name.clone(), ty.clone(), ColumnBinding::new(cte_ref_index, i as u64), 0)
+        })
+        .collect();
+    let mut rows = LogicalOperator::projection(projection_index, expressions, cte_ref);
+    rows.resolve_operator_types()?;
+    scope.binder.bind_context.add_generic_binding(
+        projection_index,
+        super::create_trigger::row_scope_name(event),
+        names,
+        types.clone(),
+    )?;
+
+    let mut trigger_plan = rows;
+    for trigger in triggers {
+        let info = trigger_info(trigger);
+        let mut body = info
+            .trigger_action
+            .as_deref()
+            .cloned()
+            .ok_or_else(|| Error::internal("a trigger without a body"))?;
+        let mut body_binder = scope.binder.child()?;
+        let bound_body = {
+            let mut row_scope = crate::expression_binder::BaseBinder::new(scope.binder, None);
+            let mut body_scope = BindScope {
+                binder: &mut body_binder,
+                outer: Some(&mut row_scope),
+            };
+            bind_node(&mut body_scope, &mut body)?
+        };
+        let correlated_columns = std::mem::take(&mut body_binder.correlated_columns);
+        if correlated_columns.is_empty() {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "FOR EACH ROW trigger {} on table {} must reference at least one NEW or OLD column in the trigger \
+                 body (use FOR EACH STATEMENT if row data is not needed)",
+                info.trigger_name,
+                table.name()
+            )));
+        }
+        if bound_body_targets_table(&bound_body.plan, table) {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "FOR EACH ROW trigger {} on table {} writes to the trigger table (self-referential triggers are \
+                 not supported)",
+                info.trigger_name,
+                table.name()
+            )));
+        }
+        // A body on a table with row triggers of its own would fire them once per pair of
+        // rows, and could not see what this firing wrote.
+        if bound_body.plan.contains_operator(crate::LogicalOperatorType::LogicalTrigger) {
+            return Err(Error::not_implemented(roastedduck_common::byte_format!(
+                "FOR EACH ROW trigger {} on table {} writes to a table that has its own FOR EACH ROW trigger \
+                 (cascading row triggers are not yet supported)",
+                info.trigger_name,
+                table.name()
+            )));
+        }
+        let mut fired = LogicalOperator::new(LogicalKind::Trigger(Box::new(LogicalTrigger {
+            trigger_name: info.trigger_name.clone(),
+            timing: info.timing,
+            event_type: info.event_type,
+            correlated_columns,
+        })))
+        .with_children(vec![trigger_plan, bound_body.plan]);
+        fired.resolve_operator_types()?;
+        trigger_plan = fired;
+    }
+
+    let trigger_cte_name = ByteString::from(format!("{TRIGGER_BODY_CTE_PREFIX}row_{suffix}"));
+    let trigger_cte_index = scope.generate_table_index();
+    let outer_query = std::mem::replace(
+        bound
+            .plan
+            .children
+            .get_mut(1)
+            .ok_or_else(|| Error::internal("a materialized CTE without its query"))?,
+        LogicalOperator::new(LogicalKind::DummyScan { table_index: 0 }),
+    );
+    let mut trigger_cte = LogicalOperator::new(LogicalKind::MaterializedCte {
+        ctename: trigger_cte_name,
+        table_index: trigger_cte_index,
+        column_count: types.len() as u64,
+        materialize: CteMaterialize::CteMaterializeDefault,
+        correlated_columns: crate::binder::CorrelatedColumns::default(),
+    })
+    .with_children(vec![trigger_plan, outer_query]);
+    trigger_cte.resolve_operator_types()?;
+    bound.plan.children[1] = trigger_cte;
+    bound.plan.resolve_operator_types()?;
+    scope.with_properties(|properties| properties.return_type = StatementReturnType::ChangedRows);
+    Ok(bound)
 }
