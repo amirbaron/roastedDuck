@@ -278,6 +278,7 @@ fn definition(columns: Vec<TableColumn>, constraints: Vec<Constraint>) -> TableE
         constraints,
         storage: None,
         backend: None,
+        triggers: roastedduck_catalog::TableTriggers::default(),
     }
 }
 

@@ -152,14 +152,13 @@ impl Sink for PhysicalInsert {
 
     fn global_sink_state(&self, _: &ExecutionContext) -> Result<Self::Global> {
         let table = self.target.table(&self.transaction)?;
-        let append = match (&self.shared_append, &table) {
-            (Some(shared), _) => Arc::clone(shared),
-            // A parallel insert appends small collections with appends of their own.
-            (None, Some(_)) if self.parallel => SharedAppend::default(),
-            (None, Some(table)) => Arc::new(Mutex::new(Some(
-                table.initialize_local_append(&self.transaction, self.constraints.clone())?,
-            ))),
-            (None, None) => SharedAppend::default(),
+        // The append starts with the first row (`PhysicalInsert::Sink`): another statement
+        // part appending to the table first (a data-modifying CTE) must have finished its
+        // append by then. A parallel insert appends small collections with appends of
+        // their own.
+        let append = match &self.shared_append {
+            Some(shared) => Arc::clone(shared),
+            None => SharedAppend::default(),
         };
         Ok(InsertGlobal {
             table,

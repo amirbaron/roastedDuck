@@ -32,6 +32,9 @@ pub struct CatalogEntryInfo {
     pub schema: ByteString,
     /// `name` (property 102).
     pub name: ByteString,
+    /// `table` (property 104, from v2.0.0): the table an entry that is only unique within
+    /// its table belongs to (a trigger); empty for every other entry.
+    pub table: ByteString,
 }
 
 impl SerializeObject for CatalogEntryInfo {
@@ -45,8 +48,7 @@ impl SerializeObject for CatalogEntryInfo {
         serializer.write_property_with_default(102, "name", &self.name)?;
         if v2 {
             serializer.write_property_with_default(103, "schema_path", &self.schema_path())?;
-            // `table` (104): the table of a table-level entry (a trigger); roastedduck
-            // has none.
+            serializer.write_property_with_default(104, "table", &self.table)?;
         }
         Ok(())
     }
@@ -60,8 +62,7 @@ impl DeserializeObject for CatalogEntryInfo {
         let schema: ByteString = deserializer.read_property_with_default(101, "schema")?;
         let name: ByteString = deserializer.read_property_with_default(102, "name")?;
         let schema_path: Vec<ByteString> = deserializer.read_property_with_default(103, "schema_path")?;
-        // TODO(M3): the table of a dependency on a trigger.
-        let _table: ByteString = deserializer.read_property_with_default(104, "table")?;
+        let table: ByteString = deserializer.read_property_with_default(104, "table")?;
         let schema = if !schema_path.is_empty() {
             schema_key(&schema_path)
         } else if catalog_type == CatalogType::SchemaEntry {
@@ -75,6 +76,7 @@ impl DeserializeObject for CatalogEntryInfo {
             catalog_type,
             schema,
             name,
+            table,
         })
     }
 }
@@ -104,6 +106,12 @@ impl CatalogEntryInfo {
         self.catalog_type == other.catalog_type
             && self.name.eq_ignore_ascii_case(&other.name)
             && self.schema.eq_ignore_ascii_case(&other.schema)
+    }
+
+    /// Whether `other` is this entry for the dependency manager (`CatalogEntryInfo::
+    /// operator==`): [`CatalogEntryInfo::same_entry`] of the same table.
+    pub fn same_object(&self, other: &Self) -> bool {
+        self.same_entry(other) && self.table.eq_ignore_ascii_case(&other.table)
     }
 }
 
@@ -144,6 +152,7 @@ impl LogicalDependency {
                 catalog_type,
                 schema: schema.into(),
                 name: name.into(),
+                table: ByteString::new(),
             },
             catalog: catalog.into(),
             flags: Self::BLOCKING,

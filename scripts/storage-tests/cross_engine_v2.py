@@ -263,6 +263,62 @@ NESTED_DATA = {
 # A nested schema needs storage version v2.0.0 in a database file.
 NESTED_OLD_VERSION = "CREATE SCHEMA a; CREATE SCHEMA a.b;"
 
+# Triggers (`CREATE TRIGGER`, DuckDB 2.0) and their drops, written by each engine at v2.0.0:
+# statement triggers with transition tables, `UPDATE OF` lists (renamed with their column),
+# triggers in a nested schema, a trigger dropped and one dropped with its table, and the
+# firing of the stored triggers when the database is read back.
+TRIGGER_SCRIPTS = {
+    'create': (
+        "CREATE TABLE people (id INTEGER, name VARCHAR, age INTEGER); "
+        "CREATE TABLE audit (op VARCHAR, n BIGINT); "
+        "CREATE TABLE age_statistics (total_count BIGINT, total_age BIGINT); "
+        "INSERT INTO age_statistics VALUES (0, 0); "
+        "CREATE TRIGGER audit_ins AFTER INSERT ON people REFERENCING NEW TABLE AS new_people FOR EACH STATEMENT "
+        "INSERT INTO audit SELECT 'insert', count(*) FROM new_people; "
+        "CREATE TRIGGER stats_ins AFTER INSERT ON people REFERENCING NEW TABLE AS n FOR EACH STATEMENT "
+        "UPDATE age_statistics SET total_count = total_count + (SELECT count(*) FROM n), "
+        "total_age = total_age + (SELECT coalesce(sum(age), 0) FROM n); "
+        "CREATE TRIGGER stats_upd AFTER UPDATE ON people REFERENCING OLD TABLE AS o NEW TABLE AS n "
+        "FOR EACH STATEMENT UPDATE age_statistics SET total_age = total_age - (SELECT coalesce(sum(age), 0) FROM o) "
+        "+ (SELECT coalesce(sum(age), 0) FROM n); "
+        "CREATE TRIGGER before_del BEFORE DELETE ON people INSERT INTO audit VALUES ('delete', NULL); "
+        "CREATE TRIGGER upd_of AFTER UPDATE OF name ON people INSERT INTO audit VALUES ('rename', NULL); "
+        "INSERT INTO people VALUES (1, 'a', 30), (2, 'b', 40); UPDATE people SET age = age + 1; "
+        "COMMENT ON TABLE people IS 'with triggers';"
+    ),
+    'nested-and-renamed': (
+        "CREATE SCHEMA a; CREATE SCHEMA a.b; CREATE TABLE a.b.t (i INTEGER, j VARCHAR); "
+        "CREATE TABLE a.b.log (k INTEGER); "
+        "CREATE TRIGGER tr AFTER UPDATE OF j ON a.b.t INSERT INTO a.b.log VALUES (1); "
+        "CREATE TRIGGER tr2 AFTER INSERT ON a.b.t INSERT INTO a.b.log VALUES (2); "
+        "ALTER TABLE a.b.t RENAME COLUMN j TO k; INSERT INTO a.b.t VALUES (1, 'x'); "
+        "UPDATE a.b.t SET k = 'y';"
+    ),
+    'drops': (
+        "CREATE TABLE t (i INTEGER); CREATE TABLE u (j INTEGER); CREATE TABLE log (k INTEGER); "
+        "CREATE TRIGGER t1 AFTER INSERT ON t INSERT INTO log VALUES (1); "
+        "CREATE TRIGGER t2 AFTER DELETE ON t INSERT INTO log VALUES (2); "
+        "CREATE TRIGGER u1 AFTER INSERT ON u INSERT INTO log VALUES (3); "
+        "DROP TRIGGER t1 ON t; DROP TABLE u; CREATE OR REPLACE TRIGGER t2 AFTER DELETE ON t "
+        "INSERT INTO log VALUES (4);"
+    ),
+}
+TRIGGER_QUERIES = (
+    "SELECT schema_name, trigger_name, table_name, action_timing, event_manipulation, columns, for_each, comment, "
+    "sql FROM duckdb_triggers() WHERE database_name = 'db' ORDER BY ALL; "
+    "SELECT schema_name, table_name, comment FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL; "
+)
+TRIGGER_DATA = {
+    'create': ("USE db; INSERT INTO people VALUES (3, 'c', 50); UPDATE people SET name = 'x' WHERE id = 1; "
+               "DELETE FROM people WHERE id = 2; SELECT * FROM people ORDER BY ALL; "
+               "SELECT * FROM audit ORDER BY ALL; SELECT * FROM age_statistics;"),
+    'nested-and-renamed': ("USE db; INSERT INTO a.b.t VALUES (2, 'z'); UPDATE a.b.t SET k = 'w'; "
+                           "SELECT * FROM a.b.log ORDER BY ALL;"),
+    'drops': "USE db; INSERT INTO t VALUES (1); DELETE FROM t; SELECT * FROM log ORDER BY ALL;",
+}
+# Triggers need storage version v2.0.0 in a database file.
+TRIGGER_OLD_VERSION = "CREATE TABLE t (i INTEGER); CREATE TRIGGER tr AFTER INSERT ON t INSERT INTO t VALUES (1);"
+
 # Sequences written at v1.5.0 (no `last_value`): a cycled one whose counter wrapped, one
 # whose last value is the counter minus the increment, and one never used.
 SEQUENCE_SCHEMA = ("CREATE SEQUENCE cyc START 1 MAXVALUE 2 CYCLE; SELECT nextval('cyc'), nextval('cyc'); "
@@ -600,13 +656,29 @@ def nested_cases(engines, out, env, tool):
     one, and the files and checkpointed catalog entries (with `--entries-tool`) byte for
     byte; each engine replays both engines' WALs and reads both engines' checkpoints, with
     the same answers. At v1.5.0 both engines refuse a nested schema with the same error."""
+    return v2_object_cases(engines, out, env, tool, 'nested', NESTED_SCRIPTS, NESTED_QUERIES, NESTED_DATA,
+                           NESTED_OLD_VERSION)
+
+
+def trigger_cases(engines, out, env, tool):
+    """Triggers at v2.0.0, as `nested_cases`: TRIGGER_SCRIPTS written into the WAL and into
+    a checkpoint by each engine, compared entry by entry and byte for byte, read back by
+    both engines (which fire the stored triggers) with the same answers; at v1.5.0 both
+    engines refuse `CREATE TRIGGER` with the same error."""
+    return v2_object_cases(engines, out, env, tool, 'trigger', TRIGGER_SCRIPTS, TRIGGER_QUERIES, TRIGGER_DATA,
+                           TRIGGER_OLD_VERSION)
+
+
+def v2_object_cases(engines, out, env, tool, prefix, scripts, queries, data, old_version):
+    """The cases of catalog objects that need storage version v2.0.0 (see `nested_cases`)."""
+    NESTED_SCRIPTS, NESTED_QUERIES, NESTED_DATA, NESTED_OLD_VERSION = scripts, queries, data, old_version
     cases = []
     for name, script in NESTED_SCRIPTS.items():
         for mode in ('wal', 'checkpoint'):
-            case = {'version': f'nested-{name}-{mode}', 'write': {}, 'read': {}}
+            case = {'version': f'{prefix}-{name}-{mode}', 'write': {}, 'read': {}}
             files = {}
             for writer, cli in engines.items():
-                path = out / f'nested-{name}-{mode}-{TAGS[writer]}.db'
+                path = out / f'{prefix}-{name}-{mode}-{TAGS[writer]}.db'
                 sql = ("PRAGMA disable_checkpoint_on_shutdown; SET checkpoint_threshold = '1TB';"
                        + attach(path, 'v2.0.0') + "CREATE TABLE dummy (x INTEGER); CHECKPOINT; " + script
                        + (" CHECKPOINT;" if mode == 'checkpoint' else ''))
@@ -620,25 +692,25 @@ def nested_cases(engines, out, env, tool):
                 case['bytes'] = compare_bytes(files['R'], files['C'])
                 if tool:
                     case['catalog'] = compare_catalog_infos(tool, 'v2.0.0', files['R'], files['C'],
-                                                            out / f'nested-{name}-catalog.txt')
+                                                            out / f'{prefix}-{name}-catalog.txt')
             answers = {}
             for file_tag, path in files.items():
                 for reader, cli in engines.items():
-                    copy = out / f'nested-{name}-{mode}-{file_tag}-by-{TAGS[reader]}.db'
+                    copy = out / f'{prefix}-{name}-{mode}-{file_tag}-by-{TAGS[reader]}.db'
                     copy_database(path, copy)
                     query = f"ATTACH '{copy}' AS db; " + NESTED_QUERIES + NESTED_DATA.get(name, '')
                     code, stdout, stderr = run(cli, query, out, env)
                     answers[f'{file_tag}-by-{TAGS[reader]}'] = (code, stderr.strip() if code else stdout.strip())
                     case['read'][f'{file_tag}-by-{TAGS[reader]}'] = {'exit': code, 'stderr': stderr.strip()[:500]}
-            (out / f'nested-{name}-{mode}.out').write_text(json.dumps(answers, indent=1))
+            (out / f'{prefix}-{name}-{mode}.out').write_text(json.dumps(answers, indent=1))
             reference = answers['C-by-C']
             for key, answer in answers.items():
                 case['read'][f'{key}:agree'] = answer == reference
             cases.append(case)
-    case = {'version': 'nested-v1.5.0-refused', 'write': {}, 'read': {}}
+    case = {'version': f'{prefix}-v1.5.0-refused', 'write': {}, 'read': {}}
     errors = {}
     for writer, cli in engines.items():
-        path = out / f'nested-old-{TAGS[writer]}.db'
+        path = out / f'{prefix}-old-{TAGS[writer]}.db'
         code, _, stderr = run(cli, attach(path, 'v1.5.0') + NESTED_OLD_VERSION, out, env)
         errors[writer] = stderr.strip()
         case['write'][writer] = {'exit': code, 'stderr': stderr.strip()[:500]}
@@ -896,7 +968,7 @@ def main():
     parser.add_argument('out', type=Path)
     parser.add_argument('--entries-tool', type=Path, default=None)
     parser.add_argument('--cases', default=None,
-                        help='comma-separated subset of expression,plain,gap,nested,sequence,statistics,catalog '
+                        help='comma-separated subset of expression,plain,gap,nested,trigger,sequence,statistics,catalog '
                              '(default: all; catalog needs --entries-tool)')
     args = parser.parse_args()
     out = args.out.resolve()
@@ -906,7 +978,7 @@ def main():
     engines = {'rust': args.rust.resolve(), 'cpp': args.cpp.resolve()}
     tool = args.entries_tool.resolve() if args.entries_tool else None
     selected = (args.cases.split(',') if args.cases
-                else ['expression', 'plain', 'gap', 'nested', 'sequence', 'statistics']
+                else ['expression', 'plain', 'gap', 'nested', 'trigger', 'sequence', 'statistics']
                 + (['catalog'] if tool else []))
     cases = []
     if 'expression' in selected:
@@ -917,6 +989,8 @@ def main():
         cases += gap_cases(engines, out, env)
     if 'nested' in selected:
         cases += nested_cases(engines, out, env, tool)
+    if 'trigger' in selected:
+        cases += trigger_cases(engines, out, env, tool)
     if 'sequence' in selected:
         cases += sequence_cases(engines, out, env)
     if 'statistics' in selected:

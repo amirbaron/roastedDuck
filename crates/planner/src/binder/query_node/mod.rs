@@ -90,6 +90,8 @@ struct BoundCteData {
     bind_state: Arc<Mutex<CteBindState>>,
 }
 
+pub(crate) mod build;
+
 /// Binds and plans a query node with its CTEs (DuckDB's `Binder::BindNode(QueryNode &)`).
 ///
 /// Every nested query is bound here (subqueries, views, table macros, CTEs, set operation

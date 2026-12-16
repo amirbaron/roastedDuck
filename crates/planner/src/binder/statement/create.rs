@@ -88,10 +88,7 @@ pub fn bind_create(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<B
                 info: Box::new(info.clone()),
             })
         }
-        // TODO(M3): triggers.
-        CreateInfoKind::Trigger(_) => {
-            return Err(Error::not_implemented("CREATE TRIGGER is not supported yet"));
-        }
+        CreateInfoKind::Trigger(_) => super::create_trigger::bind_create_trigger(scope, info)?,
         CreateInfoKind::Secret(secret) => {
             let input = bind_create_secret(scope, secret, info.on_conflict)?;
             scope.with_properties(|properties| properties.return_type = StatementReturnType::QueryResult);
@@ -442,6 +439,7 @@ pub(crate) fn lookup_dependency(lookup: crate::context::EntryLookup, flags: u8) 
             catalog_type: lookup.entry.dependency_type(),
             schema: lookup.schema,
             name: lookup.entry.name().to_owned(),
+            table: ByteString::new(),
         },
         catalog: lookup.catalog,
         flags,
@@ -1355,8 +1353,12 @@ pub fn bind_drop(scope: &mut BindScope<'_>, drop: &mut DropInfo) -> Result<Bound
         ));
     }
     if drop.catalog_type == AstCatalogType::TriggerEntry {
-        // triggers: a later milestone of the 2.0 port
-        return Err(Error::not_implemented("DROP TRIGGER is not supported yet"));
+        super::create_trigger::bind_drop_trigger(scope, drop)?;
+        return Ok(BoundStatement::new(
+            LogicalOperator::new(LogicalKind::Drop(Box::new(drop.clone()))),
+            vec!["Success".into()],
+            vec![LogicalType::BOOLEAN],
+        ));
     }
     let ty = match drop.catalog_type {
         AstCatalogType::SchemaEntry => None,

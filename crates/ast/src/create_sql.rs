@@ -469,3 +469,55 @@ fn macro_to_sql(function: &crate::MacroFunction) -> ByteString {
         crate::MacroFunctionKind::Table(table) => format!("{head}TABLE ({})", table.query_node),
     }
 }
+
+/// The part of a trigger's SQL from its timing on (`TriggerCatalogEntry::ToSQL` and
+/// `CreateTriggerInfo::ToString` after the name): `timing event [OF columns] ON table
+/// [REFERENCING ...] FOR EACH ... body;`, with the table as `on`.
+fn trigger_definition_sql(info: &crate::CreateTriggerInfo, on: &[u8]) -> ByteString {
+    let mut sql = ByteString::new();
+    let _ = write!(sql, "{} {}", info.timing.name(), info.event_type.name());
+    if info.event_type == crate::TriggerEventType::UpdateEvent && !info.columns.is_empty() {
+        sql.push_bytes(" OF ");
+        let columns: Vec<ByteString> = info
+            .columns
+            .iter()
+            .map(|column| roastedduck_types::identifier::sql_identifier_bytes(column))
+            .collect();
+        sql.push_bytes(ByteString::join(&columns, ", "));
+    }
+    sql.push_bytes(" ON ");
+    sql.push_bytes(on);
+    if !info.referencing_new_table.is_empty() || !info.referencing_old_table.is_empty() {
+        sql.push_bytes(" REFERENCING");
+        if !info.referencing_new_table.is_empty() {
+            sql.push_bytes(" NEW TABLE AS ");
+            sql.push_bytes(roastedduck_types::identifier::sql_identifier_bytes(&info.referencing_new_table));
+        }
+        if !info.referencing_old_table.is_empty() {
+            sql.push_bytes(" OLD TABLE AS ");
+            sql.push_bytes(roastedduck_types::identifier::sql_identifier_bytes(&info.referencing_old_table));
+        }
+    }
+    let _ = write!(sql, " FOR EACH {} ", info.for_each.name());
+    if let Some(action) = &info.trigger_action {
+        sql.push_bytes(action.to_sql_bytes());
+    }
+    sql.push(b';');
+    sql
+}
+
+/// `TriggerCatalogEntry::ToSQL` of trigger `name`: its table as written, without the
+/// default schema.
+pub fn trigger_entry_sql(name: &[u8], info: &crate::CreateTriggerInfo) -> ByteString {
+    let on = match &info.base_table.kind {
+        crate::TableRefKind::BaseTable(table) => table
+            .qualified_name
+            .to_sql(crate::QualifiedNameToStringMode::HideDefaultSchema),
+        _ => ByteString::new(),
+    };
+    let mut sql = ByteString::from("CREATE TRIGGER ");
+    sql.push_bytes(roastedduck_types::identifier::sql_identifier_bytes(name));
+    sql.push(b' ');
+    sql.push_bytes(trigger_definition_sql(info, &on));
+    sql
+}

@@ -699,6 +699,14 @@ enum WalEntry {
     CreateIndex(CreateInfo, UnboundIndexStorage),
     /// Macros, table macros and types.
     CreateEntry(CreateInfo),
+    /// `CREATE_TRIGGER`: a trigger, created on its table.
+    CreateTrigger(CreateInfo),
+    /// `DROP_TRIGGER`: trigger `name` of table `table` of the schema with key `schema`.
+    DropTrigger {
+        schema: ByteString,
+        table: ByteString,
+        name: ByteString,
+    },
     Drop {
         catalog_type: AstCatalogType,
         schema: ByteString,
@@ -780,6 +788,30 @@ fn parse_entry(
         )?),
         WalType::CreateType => {
             WalEntry::CreateEntry(create(WalCreateType::deserialize_fields(d)?.info, AstCatalogType::TypeEntry)?)
+        }
+        // `ReplayCreateTrigger`: the trigger goes into the schema of its base table.
+        WalType::CreateTrigger => {
+            let mut info = create(
+                roastedduck_storage::wal::WalCreateTrigger::deserialize_fields(d)?.trigger,
+                AstCatalogType::TriggerEntry,
+            )?;
+            info.on_conflict = roastedduck_ast::OnCreateConflict::IgnoreOnConflict;
+            WalEntry::CreateTrigger(info)
+        }
+        // `ReplayDropTrigger`.
+        WalType::DropTrigger => {
+            let entry = roastedduck_storage::wal::WalDropTrigger::deserialize_fields(d)?;
+            let (schema, name) = wal_entry_name(entry.qualified_name)?;
+            if entry.table.is_empty() {
+                return Err(Error::internal(roastedduck_common::byte_format!(
+                    "WAL replay: DROP TRIGGER entry has an empty table name for trigger {name}"
+                )));
+            }
+            WalEntry::DropTrigger {
+                schema,
+                table: entry.table,
+                name,
+            }
         }
         WalType::DropTable
         | WalType::DropView
@@ -906,7 +938,8 @@ impl Replayer {
             | WalEntry::CreateView(info)
             | WalEntry::CreateSequence(info)
             | WalEntry::CreateIndex(info, _)
-            | WalEntry::CreateEntry(info) => roastedduck_ast::visit::create_info_depth(info).stack_size(),
+            | WalEntry::CreateEntry(info)
+            | WalEntry::CreateTrigger(info) => roastedduck_ast::visit::create_info_depth(info).stack_size(),
             _ => rows,
         };
         roastedduck_common::stack::grow_to(stack, move || self.apply(connection, entry))
@@ -971,6 +1004,18 @@ impl Replayer {
                     info,
                 }
                 .execute(&transaction)?;
+            }
+            WalEntry::CreateTrigger(info) => {
+                if !matches!(&info.kind, roastedduck_ast::CreateInfoKind::Trigger(_)) {
+                    return Err(Error::new_bytes(
+                        ErrorKind::DataCorruption,
+                        &b"Corrupt WAL file: trigger entry is missing its base table"[..],
+                    ));
+                }
+                self.catalog.create_trigger(&transaction, &info.schema, &info)?;
+            }
+            WalEntry::DropTrigger { schema, table, name } => {
+                self.catalog.drop_trigger(&transaction, &schema, &table, &name)?;
             }
             WalEntry::Drop {
                 catalog_type,

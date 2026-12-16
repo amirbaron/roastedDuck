@@ -79,6 +79,10 @@ pub enum WalType {
     DeleteTuple = 27,
     UpdateTuple = 28,
     RowGroupData = 29,
+    /// `CREATE_TRIGGER` (DuckDB 2.0).
+    CreateTrigger = 30,
+    /// `DROP_TRIGGER` (DuckDB 2.0).
+    DropTrigger = 31,
     WalVersion = 98,
     Checkpoint = 99,
     WalFlush = 100,
@@ -111,6 +115,8 @@ impl WalType {
             27 => Self::DeleteTuple,
             28 => Self::UpdateTuple,
             29 => Self::RowGroupData,
+            30 => Self::CreateTrigger,
+            31 => Self::DropTrigger,
             98 => Self::WalVersion,
             99 => Self::Checkpoint,
             100 => Self::WalFlush,

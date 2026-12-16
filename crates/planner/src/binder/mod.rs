@@ -239,6 +239,23 @@ pub struct GlobalBinderState {
     mode: Mutex<BindingMode>,
     /// The tables found when extracting names (`table_names`).
     table_names: Mutex<BTreeSet<roastedduck_common::ByteString>>,
+    /// The triggers of the statement: what their expansion and validation share.
+    triggers: Mutex<TriggerBindState>,
+}
+
+/// The trigger state of `GlobalBinderState`.
+#[derive(Debug, Default)]
+pub(crate) struct TriggerBindState {
+    /// The tables whose triggers are being expanded (`trigger_expanded_tables`), by object
+    /// id: a statement on one of them in its own trigger chain does not fire them again.
+    pub expanded_tables: Vec<u64>,
+    /// The table and the name of the trigger whose body `CREATE TRIGGER` validates
+    /// (`trigger_creation_table`, `trigger_creation_name`), to detect trigger cycles.
+    pub creation: Option<(u64, roastedduck_common::ByteString)>,
+    /// The `UPDATE`s of trigger expansions that capture the rows' old values
+    /// (`trigger_old_capture`, `trigger_old_capture_cte_names`): the updated table's object
+    /// id and the names the old values of its physical columns are returned under.
+    pub old_capture: Vec<(u64, Vec<roastedduck_common::ByteString>)>,
 }
 
 /// The binder of one query level (DuckDB's `Binder` members).
@@ -404,6 +421,11 @@ impl Binder {
     }
 
     /// The statement's properties.
+    /// Runs `f` on the statement's trigger state.
+    pub(crate) fn with_triggers<T>(&self, f: impl FnOnce(&mut TriggerBindState) -> T) -> T {
+        f(&mut self.global.triggers.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     pub fn with_properties<T>(&self, f: impl FnOnce(&mut StatementProperties) -> T) -> T {
         f(&mut self
             .global

@@ -496,6 +496,75 @@ fn view_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     Ok(rows)
 }
 
+const TRIGGER_COLUMNS: Columns = &[
+    ("database_name", varchar),
+    ("database_oid", bigint),
+    ("schema_name", varchar),
+    ("schema_oid", bigint),
+    ("trigger_name", varchar),
+    ("trigger_oid", bigint),
+    ("table_name", varchar),
+    ("action_timing", varchar),
+    ("event_manipulation", varchar),
+    ("columns", varchar_list),
+    ("for_each", varchar),
+    ("comment", varchar),
+    ("tags", string_map),
+    ("temporary", boolean),
+    ("sql", varchar),
+];
+
+/// `duckdb_triggers()` (`duckdb_triggers.cpp`): the triggers of every table, table by
+/// table.
+fn trigger_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
+    let mut rows = Vec::new();
+    for (catalog, schema_key, schema) in schemas(context)? {
+        for table in catalog.scan_entries(
+            &context.function_client,
+            &context.transaction,
+            roastedduck_catalog::CatalogType::Table,
+            &schema_key,
+        )? {
+            if !matches!(table.kind, EntryKind::Table(_)) {
+                continue;
+            }
+            for entry in catalog.table_triggers(&context.transaction, &schema_key, table.name()) {
+                let EntryKind::Trigger(trigger) = &entry.kind else {
+                    continue;
+                };
+                let row = roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<Vec<Value>> {
+                    Ok(vec![
+                        text(&*catalog.name())?,
+                        oid(catalog.oid()),
+                        text(schema.name())?,
+                        oid(schema.oid),
+                        text(entry.name())?,
+                        oid(entry.oid),
+                        text(entry.trigger_table().cloned().unwrap_or_default())?,
+                        text(trigger.timing.name())?,
+                        text(trigger.event_type.name())?,
+                        Value::list(
+                            LogicalType::VARCHAR,
+                            trigger
+                                .columns
+                                .iter()
+                                .map(|column| Value::try_varchar(column))
+                                .collect::<Result<_>>()?,
+                        ),
+                        text(trigger.for_each.name())?,
+                        comment_text(&entry.comment)?,
+                        empty_map(),
+                        Value::boolean(entry.temporary),
+                        text(roastedduck_ast::trigger_entry_sql(entry.name(), trigger))?,
+                    ])
+                })?;
+                rows.push(row);
+            }
+        }
+    }
+    Ok(rows)
+}
+
 const INDEX_COLUMNS: Columns = &[
     ("database_name", varchar),
     ("database_oid", bigint),
@@ -947,6 +1016,7 @@ pub(crate) fn catalog_table_functions() -> Vec<TableFunctionSet> {
         rows_function("duckdb_tables", TABLE_COLUMNS, table_rows),
         views_function(),
         rows_function("duckdb_indexes", INDEX_COLUMNS, index_rows),
+        rows_function("duckdb_triggers", TRIGGER_COLUMNS, trigger_rows),
         rows_function("duckdb_sequences", SEQUENCE_COLUMNS, sequence_rows),
         rows_function("duckdb_columns", COLUMN_COLUMNS, column_rows),
         rows_function("duckdb_memory", MEMORY_COLUMNS, memory_rows),

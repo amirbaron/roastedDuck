@@ -762,7 +762,9 @@ fn bind_copy_to(
     ))
 }
 
-/// `Binder::BindCopyFrom`: an INSERT whose rows come from the format's reader.
+/// `Binder::BindCopyFrom`: an `INSERT INTO table SELECT * FROM <empty rows>` is bound (with
+/// the table's triggers, which fire for a COPY as for an INSERT), and the source of the empty
+/// rows is replaced by the format's reader.
 fn bind_copy_from(
     scope: &mut BindScope<'_>,
     info: &CopyInfo,
@@ -780,12 +782,42 @@ fn bind_copy_from(
             info.format
         )));
     };
+    // The table to copy into, and the columns the file fills.
+    let found = super::table::find_table(scope, info.catalog(), info.schema(), info.table())?;
+    let EntryKind::Table(table) = &found.entry.kind else {
+        return Err(Error::internal("COPY FROM target is not a table"));
+    };
+    let columns = super::modify::bind_insert_column_list(table, found.entry.name(), &info.select_list, false)?;
+    let expected_types = columns.expected_types.clone();
+    let expected_names: Vec<ByteString> = columns
+        .named_column_map
+        .iter()
+        .map(|&logical| table.columns[logical].name.clone())
+        .collect();
+    // `INSERT INTO table (columns) SELECT * FROM <empty rows> AS __copy_from`.
+    let empty = roastedduck_types::ColumnDataCollection::new(expected_types.clone(), Vec::new());
+    let source = std::sync::Arc::clone(empty.chunks());
+    let mut select = crate::binder::query_node::build::select_node();
+    select.select_list.push(crate::binder::query_node::build::star());
+    let mut from = crate::binder::query_node::build::table_ref(roastedduck_ast::TableRefKind::ColumnData(
+        roastedduck_ast::ColumnDataRef {
+            expected_names: expected_names.clone(),
+            collection: Some(Box::new(empty)),
+        },
+    ));
+    from.alias = ByteString::from("__copy_from");
+    *select.from_table = from;
     let mut insert = InsertStatement {
-        select_statement: None,
-        columns: info.select_list.clone(),
-        catalog: info.catalog().clone().clone(),
-        schema: info.schema().clone().clone(),
-        table: info.table().clone().clone(),
+        select_statement: Some(Box::new(roastedduck_ast::SelectStatement {
+            node: Box::new(crate::binder::query_node::build::query_node(
+                roastedduck_ast::QueryNodeKind::Select(Box::new(select)),
+            )),
+            named_param_map: CaseInsensitiveMap::default(),
+        })),
+        columns: expected_names.clone(),
+        catalog: found.catalog.clone(),
+        schema: found.schema.clone(),
+        table: found.entry.name().clone(),
         table_ref: None,
         returning_list: Vec::new(),
         on_conflict_info: None,
@@ -794,27 +826,6 @@ fn bind_copy_from(
         column_order: InsertColumnOrder::InsertByPosition,
     };
     let mut bound = bind_insert(scope, &mut insert)?;
-    let LogicalKind::Insert(bound_insert) = &bound.plan.kind else {
-        return Err(Error::internal("COPY FROM did not bind to an INSERT"));
-    };
-    let EntryKind::Table(table) = &bound_insert.table.kind else {
-        return Err(Error::internal("COPY FROM target is not a table"));
-    };
-    let expected_types = bound_insert.expected_types.clone();
-    let mut expected_names = vec![ByteString::new(); expected_types.len()];
-    if bound_insert.column_index_map.is_empty() {
-        expected_names = table
-            .physical_columns()
-            .map(|(_, _, column)| column.name.clone())
-            .collect();
-    } else {
-        for ((physical, _, column), mapped) in table.physical_columns().zip(&bound_insert.column_index_map) {
-            let _ = physical;
-            if let Some(index) = mapped {
-                expected_names[*index].clone_from(&column.name);
-            }
-        }
-    }
     let input = CopyFromBindInput {
         options: &info.options,
         file_path: &info.file_path,
@@ -822,8 +833,14 @@ fn bind_copy_from(
         binder: Some(scope.context.as_ref() as &dyn std::any::Any),
     };
     let bind_data = copy_from_bind(&input, &expected_names, &expected_types)?;
+    // `FindCopySource`: the reader takes the place (and the table index) of the empty rows.
+    let source = find_copy_source(&mut bound.plan, &source)
+        .ok_or_else(|| Error::internal("Failed to find the source operator for COPY FROM"))?;
+    let LogicalKind::ChunkGet { table_index, .. } = source.kind else {
+        return Err(Error::internal("Failed to find the source operator for COPY FROM"));
+    };
     let get = LogicalGet {
-        table_index: scope.generate_table_index(),
+        table_index,
         function: copy_from_function,
         bind_data: Some(bind_data),
         returned_types: expected_types.clone(),
@@ -846,13 +863,25 @@ fn bind_copy_from(
         row_group_order: None,
         is_create_index: false,
     };
-    bound
-        .plan
-        .add_child(LogicalOperator::new(LogicalKind::Get(Box::new(get))));
+    *source = LogicalOperator::new(LogicalKind::Get(Box::new(get)));
     scope.with_properties(|properties| properties.return_type = StatementReturnType::ChangedRows);
     Ok(BoundStatement::new(
         bound.plan,
         vec!["Count".into()],
         vec![LogicalType::BIGINT],
     ))
+}
+
+/// `FindCopySource`: the scan of the empty rows `source` in `op`.
+fn find_copy_source<'a>(
+    op: &'a mut LogicalOperator,
+    source: &std::sync::Arc<[roastedduck_types::DataChunk]>,
+) -> Option<&'a mut LogicalOperator> {
+    let found = matches!(&op.kind, LogicalKind::ChunkGet { collection, .. } if std::sync::Arc::ptr_eq(collection, source));
+    if found {
+        return Some(op);
+    }
+    op.children
+        .iter_mut()
+        .find_map(|child| find_copy_source(child, source))
 }

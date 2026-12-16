@@ -12,14 +12,14 @@ use roastedduck_storage::checkpoint::pointers::serialize_index_storage_info;
 use roastedduck_storage::index::art::ArtStorageInfo;
 use roastedduck_storage::wal::{
     WalBatch, WalCreateMacro, WalCreateSchema, WalCreateSequence, WalCreateTable, WalCreateTableMacro,
-    WalCreateType, WalCreateView, WalDropIndex, WalDropMacro, WalDropSchema, WalDropSequence, WalDropTable,
-    WalDropTableMacro, WalDropType, WalDropView, WalType,
+    WalCreateTrigger, WalCreateType, WalCreateView, WalDropIndex, WalDropMacro, WalDropSchema, WalDropSequence,
+    WalDropTable, WalDropTableMacro, WalDropTrigger, WalDropType, WalDropView, WalType,
 };
 use roastedduck_types::Value;
 
 use crate::checkpoint::{
-    index_create_info, macro_create_info, sequence_create_info, table_create_info, type_create_info,
-    view_create_info, write_create_info,
+    index_create_info, macro_create_info, sequence_create_info, table_create_info, trigger_create_info,
+    type_create_info, view_create_info, write_create_info,
 };
 use crate::{CatalogEntry, EntryKind};
 
@@ -159,6 +159,13 @@ pub(crate) fn write_create(
                 write_index_storage(s, &storage)
             })
         }
+        // `WriteCreateTrigger`: the trigger's `GetInfo`.
+        EntryKind::Trigger(trigger) => {
+            let wal_entry = WalCreateTrigger {
+                trigger: info(trigger_create_info(catalog, schema, entry, trigger)),
+            };
+            batch.entry(WalType::CreateTrigger, |s| wal_entry.serialize_fields(s))
+        }
         _ => Ok(()),
     }
 }
@@ -207,6 +214,14 @@ pub(crate) fn write_drop(batch: &mut WalBatch, schema: impl AsRef<[u8]>, entry: 
         EntryKind::TableMacro(_) => {
             let wal_entry = WalDropTableMacro { qualified_name };
             batch.entry(WalType::DropTableMacro, |s| wal_entry.serialize_fields(s))
+        }
+        // `WriteDropTrigger`: the trigger's schema path and name, and its table.
+        EntryKind::Trigger(_) => {
+            let wal_entry = WalDropTrigger {
+                table: entry.trigger_table().cloned().unwrap_or_default(),
+                qualified_name,
+            };
+            batch.entry(WalType::DropTrigger, |s| wal_entry.serialize_fields(s))
         }
         _ => Ok(()),
     }

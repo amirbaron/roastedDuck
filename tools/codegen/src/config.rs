@@ -669,7 +669,6 @@ pub const LEGACY_ENUMS: &[&str] = &[
     "ExtraTypeInfoType",
     "TableFilterType",
     "CompressionType",
-    "LogicalOperatorType",
     "CopyFunctionReturnType",
     "SecretPersistType",
 ];

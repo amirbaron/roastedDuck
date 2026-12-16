@@ -13,6 +13,9 @@ use crate::{
     CatalogEntry, CatalogName, CatalogSet, CatalogType, EntryKind, SchemaEntry, StorageHook, Transaction,
 };
 
+mod triggers;
+pub use triggers::base_table_name;
+
 /// The schema new objects go to when none is given.
 pub const DEFAULT_SCHEMA: &str = "main";
 /// The name of a connection's catalog of temporary objects (`TEMP_CATALOG`).
@@ -822,14 +825,18 @@ impl Catalog {
             CatalogType::Collation => &schema_entry.collations,
             CatalogType::Index => &schema_entry.indexes,
             CatalogType::Schema => &schema_entry.schemas,
+            // A trigger is only unique within its table ([`Catalog::table_triggers`]).
+            CatalogType::Trigger => return None,
         };
         set.get(transaction, name)
     }
 
     /// The set of `schema` holding entries of type `ty` (`DuckSchemaEntry::GetCatalogSet`).
+    /// Triggers are kept in the sets of their tables ([`Catalog::entry_set`]); their tables
+    /// are in the set of tables.
     fn set_for(schema: &SchemaEntry, ty: CatalogType) -> &Arc<CatalogSet> {
         match ty {
-            CatalogType::Table | CatalogType::View => &schema.tables,
+            CatalogType::Table | CatalogType::View | CatalogType::Trigger => &schema.tables,
             CatalogType::TableFunction | CatalogType::TableMacro => &schema.table_functions,
             CatalogType::PragmaFunction => &schema.pragma_functions,
             CatalogType::CopyFunction => &schema.copy_functions,
@@ -1548,7 +1555,9 @@ impl Catalog {
     ) -> Result<()> {
         let schema_entry = self.schema_entry(transaction, schema)?;
         let contents = schema_entry.as_schema().ok_or_else(missing_main)?;
-        let set = Self::set_for(contents, existing.catalog_type());
+        let set = self
+            .entry_set(transaction, schema, contents, existing)
+            .ok_or_else(|| missing_entry(existing.catalog_type(), existing.name()))?;
         // `DropDependencies`.
         if existing.internal && !allow_internal {
             return Err(Error::catalog(roastedduck_common::byte_format!(
@@ -1576,6 +1585,7 @@ impl Catalog {
             ));
         }
         to_drop.extend(targets.indexes);
+        to_drop.extend(targets.triggers);
         to_drop.extend(
             targets
                 .owned
@@ -1610,7 +1620,9 @@ impl Catalog {
         let Some(contents) = contents.as_schema() else {
             return Ok(());
         };
-        let Some(current) = Self::set_for(contents, entry.catalog_type()).get(transaction, entry.name())
+        let Some(current) = self
+            .entry_set(transaction, schema, contents, entry)
+            .and_then(|set| set.get(transaction, entry.name()))
         else {
             return Ok(());
         };
@@ -1653,6 +1665,14 @@ impl Catalog {
                             .dependents
                             .push((schema_key.clone(), Arc::clone(&candidate)));
                     }
+                    // A table's triggers go with it: they depend on it without blocking
+                    // its drop (`BindCreateTriggerInfo`), and the dependency manager
+                    // cascades to them (`CascadeDrop`).
+                    if table && same_schema && Arc::ptr_eq(set, &contents.tables) && candidate.oid == existing.oid {
+                        for trigger in Self::triggers_of(transaction, &candidate) {
+                            targets.triggers.push((schema_key.clone(), trigger));
+                        }
+                    }
                     if index_set
                         && matches!(&candidate.kind, EntryKind::Index(info) if info.info.table.eq_ignore_ascii_case(existing.name()))
                     {
@@ -1668,6 +1688,18 @@ impl Catalog {
                     {
                         targets.owned.push((schema_key.clone(), candidate));
                     }
+                }
+            }
+            // The triggers whose bodies read the entry (of any table but its own: those
+            // went with it above).
+            for trigger in Self::schema_triggers(transaction, contents) {
+                let own = table
+                    && same_schema
+                    && trigger
+                        .trigger_table()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(existing.name()));
+                if !own && depends_on(&trigger, &schema_key, existing, schema) {
+                    targets.dependents.push((schema_key.clone(), trigger));
                 }
             }
         }
@@ -1932,6 +1964,11 @@ impl Catalog {
                     }
                 }
             }
+            for trigger in Self::schema_triggers(transaction, contents) {
+                if depends_on(&trigger, &schema_key, entry, schema) {
+                    result.push((schema_key.clone(), trigger));
+                }
+            }
         }
         result
     }
@@ -2101,6 +2138,8 @@ fn depends_on(
 struct DropTargets {
     dependents: Vec<(ByteString, Arc<CatalogEntry>)>,
     indexes: Vec<(ByteString, Arc<CatalogEntry>)>,
+    /// The triggers of a dropped table.
+    triggers: Vec<(ByteString, Arc<CatalogEntry>)>,
     owned: Vec<(ByteString, Arc<CatalogEntry>)>,
 }
 
@@ -2121,6 +2160,13 @@ fn entry_to_string(entry: &CatalogEntry) -> ByteString {
         CatalogType::CopyFunction => "copy function",
         CatalogType::Macro => "macro function",
         CatalogType::TableMacro => "table macro function",
+        CatalogType::Trigger => {
+            return roastedduck_common::byte_format!(
+                "trigger \"{}\" on table \"{}\"",
+                entry.name(),
+                entry.trigger_table().cloned().unwrap_or_default()
+            );
+        }
     };
     roastedduck_common::byte_format!("{kind} \"{}\"", entry.name())
 }

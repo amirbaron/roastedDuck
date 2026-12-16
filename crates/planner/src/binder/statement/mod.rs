@@ -18,6 +18,8 @@ pub(super) mod copy;
 mod create;
 mod create_index;
 mod create_macro;
+mod create_trigger;
+mod trigger_expansion;
 mod export;
 pub(super) mod merge_into;
 pub(super) mod modify;

@@ -158,6 +158,7 @@ pub fn schema_info(schema: &[u8]) -> roastedduck_ast::CatalogEntryInfo {
         catalog_type: roastedduck_ast::CatalogType::SchemaEntry,
         schema: ByteString::from(roastedduck_ast::schema_key::schema_key_parent(schema).unwrap_or_default()),
         name: ByteString::from(roastedduck_ast::schema_key::schema_key_name(schema)),
+        table: ByteString::new(),
     }
 }
 
@@ -391,7 +392,9 @@ impl CatalogSet {
         use roastedduck_ast::{CatalogType as AstCatalogType, LogicalDependency};
         let dependent = self.entry_info(entry);
         let mut links = Vec::new();
-        if !self.schema.is_empty() {
+        // A trigger goes into its table's set, not through its schema
+        // (`DuckTableEntry::CreateTrigger`), so it does not depend on the schema.
+        if !self.schema.is_empty() && entry.catalog_type() != crate::CatalogType::Trigger {
             let flags = if entry.catalog_type() == crate::CatalogType::Index {
                 LogicalDependency::NO_FLAGS
             } else {

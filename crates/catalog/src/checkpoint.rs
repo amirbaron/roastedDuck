@@ -132,6 +132,19 @@ pub fn table_create_info(
     )
 }
 
+/// `TriggerCatalogEntry::GetInfo`: the trigger in the schema of its table, with its
+/// dependencies and comment.
+pub(crate) fn trigger_create_info(
+    catalog: impl AsRef<[u8]>,
+    schema: impl AsRef<[u8]>,
+    entry: &CatalogEntry,
+    trigger: &roastedduck_ast::CreateTriggerInfo,
+) -> CreateInfo {
+    let mut trigger = trigger.clone();
+    trigger.trigger_name.clone_from(entry.name());
+    entry_info(catalog, schema, entry, false, CreateInfoKind::Trigger(Box::new(trigger)))
+}
+
 /// The `CreateTableInfo` of table `name` with definition `table` (the table part of
 /// `TableCatalogEntry::GetInfo`).
 pub fn table_definition(name: impl AsRef<[u8]>, table: &TableEntry) -> CreateTableInfo {
@@ -764,11 +777,20 @@ fn write_checkpoint_data(
                 _ => {}
             }
         }
-        for table in reorder_tables(tables) {
-            entries.push((schema_name.clone(), table));
+        let tables = reorder_tables(tables);
+        for table in &tables {
+            entries.push((schema_name.clone(), Arc::clone(table)));
         }
         for view in views {
             entries.push((schema_name.clone(), view));
+        }
+        // The triggers of each table (`ScanTriggersNonTransactional`), kept in its set.
+        for table in &tables {
+            for trigger in Catalog::triggers_of(transaction, table) {
+                if !trigger.internal {
+                    entries.push((schema_name.clone(), trigger));
+                }
+            }
         }
         for function in schema_entry.functions.scan(transaction) {
             if !function.internal && matches!(function.kind, EntryKind::Macro(_)) {
@@ -964,6 +986,12 @@ fn write_checkpoint_data(
                         serializer.write_property(99, "catalog_type", &AstCatalogType::IndexEntry)?;
                         let info = index_create_info(&catalog_name, entry, index);
                         write_create_info(serializer, 100, "index", &info)?;
+                    }
+                    // `CheckpointWriter::WriteTrigger`.
+                    EntryKind::Trigger(trigger) => {
+                        serializer.write_property(99, "catalog_type", &AstCatalogType::TriggerEntry)?;
+                        let info = trigger_create_info(&catalog_name, schema, entry, trigger);
+                        write_create_info(serializer, 100, "trigger", &info)?;
                     }
                     _ => {}
                 }
@@ -1391,6 +1419,12 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                     }
                     Ok(())
                 })?;
+            }
+            // `CheckpointReader::ReadTrigger`: into the set of its table.
+            AstCatalogType::TriggerEntry => {
+                let mut info = read_loaded_info(d, ty, "trigger", catalog)?;
+                info.on_conflict = roastedduck_ast::OnCreateConflict::IgnoreOnConflict;
+                with_stored_info(info, |info| catalog.create_trigger_committed(&info.schema, info))?;
             }
             AstCatalogType::ViewEntry => {
                 let info = read_loaded_info(d, ty, "view", catalog)?;

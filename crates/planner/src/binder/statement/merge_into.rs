@@ -315,6 +315,20 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
         _ => (None, 0, Default::default()),
     };
     let entry: Arc<CatalogEntry> = entry.ok_or_else(|| Error::binder("Can only merge into base tables!"))?;
+    // A MERGE of a trigger chain (an upsert in a trigger expansion) fires nothing; a
+    // MERGE of the statement itself cannot fire triggers yet.
+    if let Some(catalog_entry) = scope.context.catalog(&catalog)
+        && !catalog_entry
+            .table_triggers(&scope.context.transaction, &schema, entry.name())
+            .is_empty()
+        && !scope
+            .binder
+            .with_triggers(|state| state.expanded_tables.contains(&entry.oid))
+    {
+        return Err(Error::not_implemented(
+            "MERGE INTO is not supported on tables with triggers",
+        ));
+    }
     let table = table_of(&entry)?;
     let table_name = entry.name().to_owned();
 

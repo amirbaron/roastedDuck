@@ -691,7 +691,7 @@ impl PlanGenerator {
             &storage,
             &update.bound_constraints,
         )?;
-        Ok(Arc::new(PhysicalUpdate::new(
+        let operator = PhysicalUpdate::new(
             child,
             storage,
             Arc::clone(&context.transaction),
@@ -699,7 +699,12 @@ impl PlanGenerator {
             constraints,
             update.update_is_del_and_insert,
             update.return_chunk,
-        )))
+        );
+        Ok(Arc::new(if update.capture_old_rows {
+            operator.with_old_rows()
+        } else {
+            operator
+        }))
     }
 
     /// `MERGE INTO` (DuckDB's `DuckCatalog::PlanMergeInto` and `PlanMergeIntoAction`):
@@ -1593,6 +1598,11 @@ impl PlanGenerator {
                         "CREATE_MACRO",
                         types,
                         Arc::new(CreateEntryAction { catalog, info }),
+                    )?,
+                    LogicalOperatorType::LogicalCreateTrigger => self.ddl(
+                        "CREATE_TRIGGER",
+                        types,
+                        Arc::new(crate::operators::CreateTriggerAction { catalog, info }),
                     )?,
                     other => return Err(not_implemented(other)),
                 }
