@@ -56,6 +56,7 @@ const fn operator_needs_relation(op_type: LogicalOperatorType) -> bool {
         op_type,
         LogicalOperatorType::LogicalProjection
             | LogicalOperatorType::LogicalExpressionGet
+            | LogicalOperatorType::LogicalChunkGet
             | LogicalOperatorType::LogicalGet
             | LogicalOperatorType::LogicalUnnest
             | LogicalOperatorType::LogicalDelimGet
@@ -396,6 +397,17 @@ impl RelationManager {
                     "expression_get_column",
                     "expression_get",
                 );
+                self.add_relation(root, input_path, stats);
+                Ok(true)
+            }
+            LogicalOperatorType::LogicalChunkGet => {
+                // 2.0.1's `ExtractColumnDataGetStats`: the collection's row count, every
+                // column as distinct as the rows.
+                let LogicalKind::ChunkGet { collection, .. } = &op.kind else {
+                    return Ok(false);
+                };
+                let cardinality = collection.iter().map(|chunk| chunk.len() as u64).sum();
+                let stats = uniform_stats(op, cardinality, cardinality, "column_data", "CHUNK_GET");
                 self.add_relation(root, input_path, stats);
                 Ok(true)
             }
