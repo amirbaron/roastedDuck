@@ -1048,6 +1048,11 @@ impl QueryProfiler {
             &operator_type,
             &op.params_to_string(estimates.get_by_key(operator_key(op))),
         )?;
+        // The operators inside a secure view are never profiled into the tree (DuckDB's
+        // `HidesChildren`).
+        if op.name() == "SECURE_VIEW" {
+            return Ok(node);
+        }
         for child in op.children() {
             let child = self.create_tree(config, child.as_ref(), &child_settings, depth + 1, estimates)?;
             node.children.push(child);

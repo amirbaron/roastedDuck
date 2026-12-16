@@ -770,6 +770,21 @@ fn bind_base_table(
                 ));
             }
             let index = bound.plan.root_index()?;
+            let mut bound = bound;
+            if view.security_type == roastedduck_ast::ViewSecurityType::SecureView {
+                // The plan of a secure view is wrapped: the optimizer pushes nothing into it.
+                let plan = std::mem::replace(
+                    &mut bound.plan,
+                    LogicalOperator::new(LogicalKind::DummyScan { table_index: 0 }),
+                );
+                bound.plan = LogicalOperator::new(LogicalKind::SecureView(Box::new(
+                    crate::operator::LogicalSecureView {
+                        view_name: found.entry.name().clone(),
+                        ..Default::default()
+                    },
+                )))
+                .with_children(vec![plan]);
+            }
             let names = alias_column_names(alias, &bound.names, &subquery.column_name_alias)?;
             let view_alias = if alias.is_empty() {
                 BindingAlias::qualified(&found.catalog, found.schema.clone(), found.entry.name())

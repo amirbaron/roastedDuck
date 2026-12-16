@@ -592,6 +592,60 @@ pub enum LogicalKind {
     /// the affected rows, child 1 the body, whose `NEW`/`OLD` references are correlated with
     /// them. Rewritten into a dependent join before decorrelation.
     Trigger(Box<LogicalTrigger>),
+    /// The expanded plan of a secure view (DuckDB 2.0.1's `LogicalSecureView`): it passes
+    /// its child through and is an optimization barrier, nothing of the view's contents
+    /// crossing it but what the view emits.
+    SecureView(Box<LogicalSecureView>),
+}
+
+/// The boundary node of a secure view.
+#[derive(Clone, Debug, Default)]
+pub struct LogicalSecureView {
+    /// The view's name, all that plans show of it.
+    pub view_name: roastedduck_common::ByteString,
+    /// The filters the optimizer pushed into the view, reported by the boundary node.
+    pub pushed_filters: Vec<roastedduck_common::ByteString>,
+    /// Whether the statistics of the emitted columns may cross the boundary: only if the
+    /// view emits every row it reads (`AnalyzeStatistics`).
+    pub propagate_statistics: bool,
+}
+
+impl LogicalSecureView {
+    /// Whether the plan emits every row it reads (DuckDB's `EmitsAllRows`): statistics
+    /// gathered below a row-removing operator also cover rows the view hides.
+    fn emits_all_rows(op: &LogicalOperator) -> bool {
+        match &op.kind {
+            // A nested view applies the rule to its own contents.
+            LogicalKind::SecureView(_) => return true,
+            LogicalKind::Projection { .. }
+            | LogicalKind::Order { .. }
+            | LogicalKind::ExpressionGet { .. }
+            | LogicalKind::DummyScan { .. } => {}
+            LogicalKind::Get(get) => {
+                if !get.table_filters.is_empty()
+                    || get.sample_options.is_some()
+                    || get.dynamic_filters.is_some()
+                    || !op.children.is_empty()
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        op.children.iter().all(Self::emits_all_rows)
+    }
+
+    /// Decides for every secure view of the plan whether its statistics may cross it
+    /// (DuckDB's `LogicalSecureView::AnalyzeStatistics`). Runs before anything is pushed
+    /// into the views: a pushed filter is the caller's, not the view restricting its rows.
+    pub fn analyze_statistics(plan: &mut LogicalOperator) {
+        if let LogicalKind::SecureView(view) = &mut plan.kind {
+            view.propagate_statistics = plan.children.first().is_some_and(Self::emits_all_rows);
+        }
+        for child in &mut plan.children {
+            Self::analyze_statistics(child);
+        }
+    }
 }
 
 /// The trigger a [`LogicalKind::Trigger`] fires.
@@ -1114,6 +1168,7 @@ impl LogicalOperator {
             LogicalKind::Export(_) => T::LogicalExport,
             LogicalKind::Vacuum(_) => T::LogicalVacuum,
             LogicalKind::Trigger(_) => T::LogicalTrigger,
+            LogicalKind::SecureView(_) => T::LogicalSecureView,
         }
     }
 
@@ -1171,7 +1226,8 @@ impl LogicalOperator {
             | LogicalKind::TopN { .. }
             | LogicalKind::Distinct { .. }
             | LogicalKind::Sample { .. }
-            | LogicalKind::Trigger(_) => self.child_bindings(0),
+            | LogicalKind::Trigger(_)
+            | LogicalKind::SecureView(_) => self.child_bindings(0),
             LogicalKind::Pivot {
                 pivot_index,
                 bound_pivot,
@@ -1401,6 +1457,7 @@ impl LogicalOperator {
             | LogicalKind::Sample { .. }
             | LogicalKind::SetOperation { .. }
             | LogicalKind::Trigger(_)
+            | LogicalKind::SecureView(_)
             | LogicalKind::RecursiveCte { .. } => self.child_types(0),
             LogicalKind::MaterializedCte { .. } => self.child_types(1),
             LogicalKind::Pivot { bound_pivot, .. } => bound_pivot.types.clone(),

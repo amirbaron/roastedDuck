@@ -208,6 +208,7 @@ impl DdlAction for CreateViewAction {
                     column_comments: view.column_comments.clone(),
                     sql: self.info.sql.clone(),
                     depth: roastedduck_ast::StatementDepth::default(),
+                    security_type: view.security_type,
                 }
                 .measured(),
             ),

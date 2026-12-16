@@ -454,6 +454,9 @@ pub struct ViewEntry {
     /// How deeply `query` nests ([`ViewEntry::measured`]): binding a statement that reads
     /// the view copies, binds and drops it on a stack that fits it.
     pub depth: roastedduck_ast::StatementDepth,
+    /// `CREATE SECURE VIEW`: an optimization barrier (DuckDB 2.0.1's
+    /// `ViewCatalogEntry::security_type`).
+    pub security_type: roastedduck_ast::ViewSecurityType,
 }
 
 impl ViewEntry {

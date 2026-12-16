@@ -62,6 +62,8 @@ const fn operator_needs_relation(op_type: LogicalOperatorType) -> bool {
             | LogicalOperatorType::LogicalAggregateAndGroupBy
             | LogicalOperatorType::LogicalWindow
             | LogicalOperatorType::LogicalSample
+            // 2.0.1: the view is one relation, its contents optimized on their own.
+            | LogicalOperatorType::LogicalSecureView
     )
 }
 

@@ -148,6 +148,11 @@ impl<'a> FilterPushdown<'a> {
             }
             LogicalOperatorType::LogicalGet => self.pushdown_get(op),
             LogicalOperatorType::LogicalLimit => self.pushdown_limit(op),
+            // 2.0.1 pushes filters into a secure view behind `__internal_barrier`, relying on
+            // its pushdown never moving a fallible filter past a filter that removes rows;
+            // roastedDuck's pushdown (1.5.6's) does move them, so nothing enters the view:
+            // the filters stay above the boundary.
+            LogicalOperatorType::LogicalSecureView => self.finish_pushdown(op),
             LogicalOperatorType::LogicalWindow => self.pushdown_window(op),
             LogicalOperatorType::LogicalUnnest => self.pushdown_unnest(op),
             _ => self.finish_pushdown(op),

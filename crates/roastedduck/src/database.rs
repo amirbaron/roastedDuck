@@ -2490,6 +2490,7 @@ impl Database {
                 column_comments: roastedduck_common::OrderedMap::default(),
                 sql: roastedduck_common::ByteString::new(),
                 depth: roastedduck_ast::StatementDepth::default(),
+                security_type: roastedduck_ast::ViewSecurityType::RegularView,
             }
             .measured();
             attached.catalog.create_entry_committed(

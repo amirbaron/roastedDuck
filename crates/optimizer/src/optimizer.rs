@@ -332,6 +332,8 @@ impl Optimizer {
         self.next_table_index.set(next);
         let mut plan = plan;
         finalize_column_ids(&mut plan);
+        // Before anything is pushed into a secure view (2.0.1's optimizer runs this first).
+        roastedduck_planner::operator::LogicalSecureView::analyze_statistics(&mut plan);
         let plan = self.run_extension_rules(plan, true)?;
         let plan = self.run_built_in_optimizers(plan)?;
         self.run_extension_rules(plan, false)

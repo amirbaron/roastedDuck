@@ -21,6 +21,7 @@ const FALLIBLE_FUNCTIONS: &[&str] = &[
     "<->",
     "<<",
     ">>",
+    "__internal_barrier",
     "acos",
     "add",
     "aggregate",

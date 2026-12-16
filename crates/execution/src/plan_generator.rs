@@ -1460,6 +1460,14 @@ impl PlanGenerator {
             LogicalKind::CopyToFile(copy) => {
                 plan_copy_to_file(*copy, next_child("copy")?, self.context.as_ref())?
             }
+            LogicalKind::SecureView(view) => {
+                let view = *view;
+                Arc::new(crate::operators::PhysicalSecureView::new(
+                    next_child("secure view")?,
+                    view.view_name,
+                    view.pushed_filters,
+                ))
+            }
             LogicalKind::Vacuum(vacuum) => Arc::new(crate::operators::PhysicalVacuum::new(
                 next_child("vacuum")?,
                 table_storage(&vacuum.table)?,
