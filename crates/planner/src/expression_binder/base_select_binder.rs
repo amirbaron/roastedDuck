@@ -760,6 +760,7 @@ impl ExpressionBinder for SelectBinder<'_> {
         self.node
             .unnests
             .values()
+            .chain(self.node.group_unnests.values())
             .map(|node| (node.index, node.expressions.len() as u64))
             .collect()
     }
@@ -1247,270 +1248,324 @@ impl SelectBinder<'_> {
 }
 
 impl SelectBinder<'_> {
-    /// DuckDB's `SelectBinder::BindUnnest`: list unnests become references to the
-    /// node's UNNEST operators, one per nesting level.
-    #[allow(clippy::too_many_lines)]
+    /// DuckDB's `SelectBinder::BindUnnest`: not inside a window function; a struct unnest
+    /// may be the root of a select-list entry.
     fn bind_select_unnest(
         &mut self,
         expr: &mut ParsedExpression,
         depth: u64,
         root_expression: bool,
     ) -> Result<BindResult> {
-        let location = expr.query_location;
-        let alias = expr.alias.clone();
-        let positioned = |message: roastedduck_common::ByteString| {
-            BindResult::Unbound(BindError::binder(message).with_position(location))
-        };
-        let ParsedExpressionKind::Function(function) = &mut expr.kind else {
-            return Err(Error::internal("expected an UNNEST call"));
-        };
-        if depth > 0 {
-            return Ok(positioned(
-                "UNNEST() for correlated expressions is not supported yet".into(),
-            ));
-        }
-        if function.arguments.is_empty() {
-            return Ok(positioned("UNNEST() requires at least one argument".into()));
-        }
         if self.inside_window {
-            return Ok(positioned(self.unsupported_unnest_message().into()));
-        }
-        if function.distinct || function.filter.is_some() || !function.order_bys.orders.is_empty() {
-            return Err(Error::invalid_input(
-                "\"DISTINCT\", \"FILTER\", and \"ORDER BY\" are not applicable to \"UNNEST\"",
+            let message = self.unsupported_unnest_message();
+            return Ok(BindResult::Unbound(
+                BindError::binder(message).with_position(expr.query_location),
             ));
         }
-        let mut max_depth = 1_u64;
-        let mut keep_parent_names = false;
-        let mut error: Option<BindError> = None;
-        if function.arguments.len() != 1 {
-            let mut supported_argument = false;
-            let context = self.base.binder.context.clone();
-            for i in 1..function.arguments.len() {
-                let child = &mut function.arguments[i].expression;
-                if super::parsed_has_parameter(child) {
-                    return Err(Error::new(
-                        roastedduck_common::ErrorKind::ParameterNotAllowed,
-                        "Parameter not allowed in unnest parameter",
-                    ));
-                }
-                if !super::parsed_is_scalar(child) {
-                    break;
-                }
-                let name = child.alias.to_ascii_lowercase();
-                self.bind_child(child, depth, &mut error)?;
-                if let Some(error) = error.take() {
-                    return Ok(BindResult::Unbound(error));
-                }
-                let bound = peek_bound(child).ok_or_else(|| Error::internal("unnest argument not bound"))?;
-                let value = context.evaluator.evaluate_scalar(bound)?;
-                match name.as_bytes() {
-                    b"recursive" => {
-                        if value_get_bool(&value)? {
-                            max_depth = u64::MAX;
-                        }
-                    }
-                    b"max_depth" => {
-                        max_depth = value
-                            .as_i128()
-                            .and_then(|depth| u64::try_from(depth).ok())
-                            .ok_or_else(|| Error::conversion("max_depth must be an unsigned integer"))?;
-                        if max_depth == 0 {
-                            return Err(Error::binder("UNNEST cannot have a max depth of 0"));
-                        }
-                    }
-                    b"keep_parent_names" => keep_parent_names = value_get_bool(&value)?,
-                    b"" => break,
-                    other => {
-                        return Err(Error::binder(roastedduck_common::byte_format!(
-                            "Unsupported parameter \"{other}\" for unnest"
-                        )));
-                    }
-                }
-                supported_argument = true;
-            }
-            if !supported_argument {
-                return Ok(positioned(
-                    "UNNEST - unsupported extra argument, unnest only supports recursive := [true/false], max_depth := \
-                     # or keep_parent_names := [true/false]"
-                        .into(),
+        bind_unnest(
+            self,
+            expr,
+            depth,
+            root_expression,
+            StructUnnestHandling::AllowRoot,
+        )
+    }
+}
+
+/// How an UNNEST of a struct is bound (DuckDB's `StructUnnestHandling`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StructUnnestHandling {
+    /// Expanded into its fields, as the root of a select-list entry only.
+    AllowRoot,
+    /// Refused (GROUP BY).
+    Reject,
+}
+
+/// A binder that collects UNNEST nodes (DuckDB's `UnnestBinder` holds the binder's unnest
+/// map and nesting level): the select list's, below the projection, or the GROUP BY's,
+/// below the aggregate.
+pub(crate) trait UnnestTarget: ExpressionBinder {
+    /// The current UNNEST nesting level and the nodes by level.
+    fn unnest_target(&mut self) -> (&mut u64, &mut std::collections::BTreeMap<u64, BoundUnnestNode>);
+}
+
+impl UnnestTarget for SelectBinder<'_> {
+    fn unnest_target(&mut self) -> (&mut u64, &mut std::collections::BTreeMap<u64, BoundUnnestNode>) {
+        (&mut self.unnest_level, &mut self.node.unnests)
+    }
+}
+
+/// DuckDB's `UnnestBinder::Bind`: list unnests become references to UNNEST operators, one
+/// per nesting level; struct unnests expand into their fields.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn bind_unnest<B: UnnestTarget + ?Sized>(
+    binder: &mut B,
+    expr: &mut ParsedExpression,
+    depth: u64,
+    root_expression: bool,
+    struct_handling: StructUnnestHandling,
+) -> Result<BindResult> {
+    let location = expr.query_location;
+    let alias = expr.alias.clone();
+    let positioned = |message: roastedduck_common::ByteString| {
+        BindResult::Unbound(BindError::binder(message).with_position(location))
+    };
+    let ParsedExpressionKind::Function(function) = &mut expr.kind else {
+        return Err(Error::internal("expected an UNNEST call"));
+    };
+    if depth > 0 {
+        return Ok(positioned(
+            "UNNEST() for correlated expressions is not supported yet".into(),
+        ));
+    }
+    if function.arguments.is_empty() {
+        return Ok(positioned("UNNEST() requires at least one argument".into()));
+    }
+    if function.distinct || function.filter.is_some() || !function.order_bys.orders.is_empty() {
+        return Err(Error::invalid_input(
+            "\"DISTINCT\", \"FILTER\", and \"ORDER BY\" are not applicable to \"UNNEST\"",
+        ));
+    }
+    let mut max_depth = 1_u64;
+    let mut keep_parent_names = false;
+    let mut error: Option<BindError> = None;
+    if function.arguments.len() != 1 {
+        let mut supported_argument = false;
+        let context = binder.binder().context.clone();
+        for i in 1..function.arguments.len() {
+            let child = &mut function.arguments[i].expression;
+            if super::parsed_has_parameter(child) {
+                return Err(Error::new(
+                    roastedduck_common::ErrorKind::ParameterNotAllowed,
+                    "Parameter not allowed in unnest parameter",
                 ));
             }
-        }
-        self.unnest_level += 1;
-        let first = &mut function.arguments[0].expression;
-        self.bind_child(first, depth, &mut error)?;
-        if let Some(bind_error) = error.take() {
-            if let Some(correlated_error) = self.bind_correlated_columns(first, bind_error)? {
-                self.unnest_level -= 1;
-                return Ok(BindResult::Unbound(correlated_error));
+            if !super::parsed_is_scalar(child) {
+                break;
             }
-            if let Some(bound) = peek_bound(first).cloned() {
-                self.base.binder.extract_correlated_expressions(&bound);
+            let name = child.alias.to_ascii_lowercase();
+            binder.bind_child(child, depth, &mut error)?;
+            if let Some(error) = error.take() {
+                return Ok(BindResult::Unbound(error));
             }
-        }
-        let context = self.base.binder.context.clone();
-        let mut child = take_bound(first)?;
-        // Arrays unnest like lists (DuckDB's `AddArrayCastToList`).
-        if child.return_type.id() == LogicalTypeId::Array
-            && let Some((element, _)) = child.return_type.array_child()
-        {
-            let list = LogicalType::list(element.clone());
-            child = add_cast_to_type(&context, child, &list, false)?;
-        }
-        self.unnest_level -= 1;
-        if self.unnest_level > 0 {
-            return Err(Error::binder(
-                "Nested UNNEST calls are not supported - use UNNEST(x, recursive := true) to unnest multiple levels",
-            )
-            .with_position(location));
-        }
-        let child_type = child.return_type.clone();
-        match child_type.id() {
-            LogicalTypeId::Unknown => return Err(super::parameter_not_resolved()),
-            LogicalTypeId::List | LogicalTypeId::Struct | LogicalTypeId::SqlNull => {}
-            _ => {
-                return Ok(positioned(roastedduck_common::byte_format!(
-                    "UNNEST() can only be applied to lists, structs and NULL, not {child_type}"
-                )));
-            }
-        }
-        let mut list_unnests = 0_u64;
-        let mut struct_unnests = 0_u64;
-        if child_type.id() == LogicalTypeId::SqlNull {
-            list_unnests = 1;
-        } else {
-            let mut ty = child_type.clone();
-            while ty.id() == LogicalTypeId::List {
-                ty = ty.child_type().cloned().unwrap_or_default();
-                list_unnests += 1;
-                if list_unnests >= max_depth {
-                    break;
+            let bound = peek_bound(child).ok_or_else(|| Error::internal("unnest argument not bound"))?;
+            let value = context.evaluator.evaluate_scalar(bound)?;
+            match name.as_bytes() {
+                b"recursive" => {
+                    if value_get_bool(&value)? {
+                        max_depth = u64::MAX;
+                    }
+                }
+                b"max_depth" => {
+                    max_depth = value
+                        .as_i128()
+                        .and_then(|depth| u64::try_from(depth).ok())
+                        .ok_or_else(|| Error::conversion("max_depth must be an unsigned integer"))?;
+                    if max_depth == 0 {
+                        return Err(Error::binder("UNNEST cannot have a max depth of 0"));
+                    }
+                }
+                b"keep_parent_names" => keep_parent_names = value_get_bool(&value)?,
+                b"" => break,
+                other => {
+                    return Err(Error::binder(roastedduck_common::byte_format!(
+                        "Unsupported parameter \"{other}\" for unnest"
+                    )));
                 }
             }
-            if ty.id() == LogicalTypeId::Struct {
-                struct_unnests = max_depth - list_unnests;
-            }
+            supported_argument = true;
         }
-        if struct_unnests > 0 && !root_expression {
+        if !supported_argument {
             return Ok(positioned(
-                "UNNEST() on a struct column can only be applied as the root element of a SELECT expression"
+                "UNNEST - unsupported extra argument, unnest only supports recursive := [true/false], max_depth := \
+                 # or keep_parent_names := [true/false]"
                     .into(),
             ));
         }
-        let mut unnest_expr = child;
-        let mut return_type = child_type;
-        for current_depth in 0..list_unnests {
-            if return_type.id() == LogicalTypeId::List {
-                return_type = return_type.child_type().cloned().unwrap_or_default();
-            }
-            let result = Expression::new(
-                ExpressionType::BoundUnnest,
-                return_type.clone(),
-                ExpressionKind::Unnest(Box::new(BoundUnnestExpression { child: unnest_expr })),
-            );
-            let name = if alias.is_empty() {
-                result.to_bytes()
-            } else {
-                alias.clone()
-            };
-            let level = self.unnest_level + list_unnests - current_depth - 1;
-            let (table_index, column_index) = if let Some(node) = self.node.unnests.get_mut(&level) {
-                node.expressions.push(result);
-                (node.index, node.expressions.len() as u64 - 1)
-            } else {
-                let index = self.base.binder.generate_table_index();
-                self.node.unnests.insert(
-                    level,
-                    BoundUnnestNode {
-                        index,
-                        expressions: vec![result],
-                    },
-                );
-                (index, 0)
-            };
-            unnest_expr = Expression::column_ref(
-                name,
-                return_type.clone(),
-                ColumnBinding::new(table_index, column_index),
-                depth,
-            );
+    }
+    let outer_unnest_level = *binder.unnest_target().0;
+    *binder.unnest_target().0 += 1;
+    let first = &mut function.arguments[0].expression;
+    let bound = binder.bind_child(first, depth, &mut error);
+    *binder.unnest_target().0 -= 1;
+    bound?;
+    if let Some(bind_error) = error.take() {
+        if let Some(correlated_error) = binder.bind_correlated_columns(first, bind_error)? {
+            return Ok(BindResult::Unbound(correlated_error));
         }
-        if struct_unnests > 0 {
-            // Each struct is replaced by its fields, level by level (DuckDB's
-            // CreateBoundStructExtract / CreateBoundStructExtractIndex).
-            let mut struct_expressions = vec![unnest_expr];
-            for _ in 0..struct_unnests {
-                let mut expanded = Vec::new();
-                let mut has_structs = false;
-                for expression in struct_expressions {
-                    let Some(fields) = (expression.return_type.id() == LogicalTypeId::Struct)
-                        .then(|| expression.return_type.struct_children().map(<[_]>::to_vec))
-                        .flatten()
-                    else {
-                        expanded.push(expression);
-                        continue;
-                    };
-                    has_structs = true;
-                    if fields.iter().all(|(name, _)| name.is_empty()) {
-                        for index in 0..fields.len() {
-                            let key = Value::bigint(index as i64 + 1);
-                            let mut field = self.bind_struct_extract(expression.clone(), key, depth)?;
-                            field.alias = roastedduck_common::byte_format!("element{}", index + 1);
-                            expanded.push(field);
+        if let Some(bound) = peek_bound(first).cloned() {
+            binder.binder().extract_correlated_expressions(&bound);
+        }
+    }
+    let context = binder.binder().context.clone();
+    let mut child = take_bound(first)?;
+    // Arrays unnest like lists (DuckDB's `AddArrayCastToList`).
+    if child.return_type.id() == LogicalTypeId::Array
+        && let Some((element, _)) = child.return_type.array_child()
+    {
+        let list = LogicalType::list(element.clone());
+        child = add_cast_to_type(&context, child, &list, false)?;
+    }
+    if outer_unnest_level > 0 {
+        return Err(Error::binder(
+            "Nested UNNEST calls are not supported - use UNNEST(x, recursive := true) to unnest multiple levels",
+        )
+        .with_position(location));
+    }
+    let child_type = child.return_type.clone();
+    match child_type.id() {
+        LogicalTypeId::Unknown => return Err(super::parameter_not_resolved()),
+        LogicalTypeId::List | LogicalTypeId::Struct | LogicalTypeId::SqlNull => {}
+        _ => {
+            return Ok(positioned(roastedduck_common::byte_format!(
+                "UNNEST() can only be applied to lists, structs and NULL, not {child_type}"
+            )));
+        }
+    }
+    let mut list_unnests = 0_u64;
+    let mut struct_unnests = 0_u64;
+    if child_type.id() == LogicalTypeId::SqlNull {
+        list_unnests = 1;
+    } else {
+        let mut ty = child_type.clone();
+        while ty.id() == LogicalTypeId::List {
+            ty = ty.child_type().cloned().unwrap_or_default();
+            list_unnests += 1;
+            if list_unnests >= max_depth {
+                break;
+            }
+        }
+        if ty.id() == LogicalTypeId::Struct {
+            struct_unnests = max_depth - list_unnests;
+        }
+    }
+    if struct_unnests > 0 && struct_handling == StructUnnestHandling::Reject {
+        return Ok(positioned(
+            "UNNEST of struct cannot be used in GROUP BY clause".into(),
+        ));
+    }
+    if struct_unnests > 0 && !root_expression {
+        return Ok(positioned(
+            "UNNEST() on a struct column can only be applied as the root element of a SELECT expression"
+                .into(),
+        ));
+    }
+    let mut unnest_expr = child;
+    let mut return_type = child_type;
+    for current_depth in 0..list_unnests {
+        if return_type.id() == LogicalTypeId::List {
+            return_type = return_type.child_type().cloned().unwrap_or_default();
+        }
+        let result = Expression::new(
+            ExpressionType::BoundUnnest,
+            return_type.clone(),
+            ExpressionKind::Unnest(Box::new(BoundUnnestExpression { child: unnest_expr })),
+        );
+        let name = if alias.is_empty() {
+            result.to_bytes()
+        } else {
+            alias.clone()
+        };
+        let level = outer_unnest_level + list_unnests - current_depth - 1;
+        let (table_index, column_index) = if let Some(node) = binder.unnest_target().1.get_mut(&level) {
+            node.expressions.push(result);
+            (node.index, node.expressions.len() as u64 - 1)
+        } else {
+            let index = binder.binder().generate_table_index();
+            binder.unnest_target().1.insert(
+                level,
+                BoundUnnestNode {
+                    index,
+                    expressions: vec![result],
+                },
+            );
+            (index, 0)
+        };
+        unnest_expr = Expression::column_ref(
+            name,
+            return_type.clone(),
+            ColumnBinding::new(table_index, column_index),
+            depth,
+        );
+    }
+    if struct_unnests > 0 {
+        // Each struct is replaced by its fields, level by level (DuckDB's
+        // CreateBoundStructExtract / CreateBoundStructExtractIndex).
+        let mut struct_expressions = vec![unnest_expr];
+        for _ in 0..struct_unnests {
+            let mut expanded = Vec::new();
+            let mut has_structs = false;
+            for expression in struct_expressions {
+                let Some(fields) = (expression.return_type.id() == LogicalTypeId::Struct)
+                    .then(|| expression.return_type.struct_children().map(<[_]>::to_vec))
+                    .flatten()
+                else {
+                    expanded.push(expression);
+                    continue;
+                };
+                has_structs = true;
+                if fields.iter().all(|(name, _)| name.is_empty()) {
+                    for index in 0..fields.len() {
+                        let key = Value::bigint(index as i64 + 1);
+                        let mut field = bind_struct_extract(binder, expression.clone(), key, depth)?;
+                        field.alias = roastedduck_common::byte_format!("element{}", index + 1);
+                        expanded.push(field);
+                    }
+                } else {
+                    for (name, _) in &fields {
+                        let mut key_path = Vec::new();
+                        if keep_parent_names && expression.expression_type == ExpressionType::BoundFunction {
+                            key_path.push(expression.alias.clone());
                         }
-                    } else {
-                        for (name, _) in &fields {
-                            let mut key_path = Vec::new();
-                            if keep_parent_names
-                                && expression.expression_type == ExpressionType::BoundFunction
-                            {
-                                key_path.push(expression.alias.clone());
-                            }
-                            key_path.push(name.clone());
-                            let mut field = self.bind_struct_extract(
-                                expression.clone(),
-                                Value::try_varchar(name.as_bytes())?,
-                                depth,
-                            )?;
-                            field.alias = if keep_parent_names {
-                                let alias = roastedduck_common::ByteString::join(&key_path, ".");
-                                alias.strip_prefix(b".").map_or_else(|| alias.clone(), Into::into)
-                            } else {
-                                key_path[0].clone()
-                            };
-                            expanded.push(field);
-                        }
+                        key_path.push(name.clone());
+                        let mut field = bind_struct_extract(
+                            binder,
+                            expression.clone(),
+                            Value::try_varchar(name.as_bytes())?,
+                            depth,
+                        )?;
+                        field.alias = if keep_parent_names {
+                            let alias = roastedduck_common::ByteString::join(&key_path, ".");
+                            alias.strip_prefix(b".").map_or_else(|| alias.clone(), Into::into)
+                        } else {
+                            key_path[0].clone()
+                        };
+                        expanded.push(field);
                     }
                 }
-                struct_expressions = expanded;
-                if !has_structs {
-                    break;
-                }
             }
-            unnest_expr = Expression::new(
-                ExpressionType::BoundExpanded,
-                LogicalType::INTEGER,
-                ExpressionKind::Expanded(crate::expression::BoundExpandedExpression {
-                    expanded_expressions: struct_expressions,
-                }),
-            );
+            struct_expressions = expanded;
+            if !has_structs {
+                break;
+            }
         }
-        Ok(unnest_expr.into())
-    }
-
-    /// `struct_extract(child, key)` bound as a function call.
-    fn bind_struct_extract(&mut self, child: Expression, key: Value, depth: u64) -> Result<Expression> {
-        let mut argument = ParsedExpression::constant(Value::null(LogicalType::SQLNULL));
-        crate::expression_binder::set_bound(&mut argument, child);
-        let mut call = crate::expression_binder::function_call(
-            "struct_extract",
-            vec![argument, ParsedExpression::constant(key)],
+        unnest_expr = Expression::new(
+            ExpressionType::BoundExpanded,
+            LogicalType::INTEGER,
+            ExpressionKind::Expanded(crate::expression::BoundExpandedExpression {
+                expanded_expressions: struct_expressions,
+            }),
         );
-        match self.bind_expression(&mut call, depth, false)? {
-            BindResult::Bound(expression) => Ok(expression),
-            BindResult::Unbound(error) => Err(error.error),
-        }
+    }
+    Ok(unnest_expr.into())
+}
+
+/// `struct_extract(child, key)` bound as a function call.
+fn bind_struct_extract<B: ExpressionBinder + ?Sized>(
+    binder: &mut B,
+    child: Expression,
+    key: Value,
+    depth: u64,
+) -> Result<Expression> {
+    let mut argument = ParsedExpression::constant(Value::null(LogicalType::SQLNULL));
+    crate::expression_binder::set_bound(&mut argument, child);
+    let mut call = crate::expression_binder::function_call(
+        "struct_extract",
+        vec![argument, ParsedExpression::constant(key)],
+    );
+    match binder.bind_expression(&mut call, depth, false)? {
+        BindResult::Bound(expression) => Ok(expression),
+        BindResult::Unbound(error) => Err(error.error),
     }
 }
 

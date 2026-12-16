@@ -78,8 +78,11 @@ pub struct BoundSelectNode {
     pub aggregates: Vec<Expression>,
     pub grouping_functions: Vec<Vec<u64>>,
     pub windows: Vec<Expression>,
-    /// UNNESTs by nesting level.
+    /// The select list's UNNESTs by nesting level, planned below the projection.
     pub unnests: std::collections::BTreeMap<u64, BoundUnnestNode>,
+    /// The GROUP BY terms' UNNESTs by nesting level (2.0.1's `BoundUnnests::GroupBy`),
+    /// planned below the aggregate: they expand the rows before they are grouped.
+    pub group_unnests: std::collections::BTreeMap<u64, BoundUnnestNode>,
 }
 
 /// A CTE being bound with the node it is attached to (DuckDB's `BoundCTEData`).
