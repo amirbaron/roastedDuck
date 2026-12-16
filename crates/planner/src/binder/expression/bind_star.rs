@@ -8,7 +8,7 @@ use roastedduck_common::string_util::candidates_error_message_bytes;
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
-use crate::binder::BindScope;
+use crate::binder::{BindScope, Scope};
 use crate::expression_binder::{
     ExpressionBinder, TableFunctionBinder, for_each_child, function_call, parameter_not_resolved,
 };
@@ -85,7 +85,7 @@ pub fn try_rewrite_qualified_count_star(expr: &ParsedExpression) -> Option<Parse
 /// Finds the star of `expr` (DuckDB's `FindStarExpression`); a `*` inside COLUMNS is
 /// replaced by the list of column names.
 pub fn find_star_expression(
-    scope: &BindScope<'_>,
+    scope: &mut BindScope<'_>,
     expr: &mut ParsedExpression,
     star: &mut Option<(StarExpression, Option<u64>)>,
     is_root: bool,
@@ -129,9 +129,7 @@ pub fn find_star_expression(
                     "STAR expression with RENAME list is only allowed as the root element of COLUMNS",
                 ));
             }
-            let list = scope
-                .bind_context
-                .generate_all_column_expressions(current, scope.binder.binding_mode())?;
+            let list = generate_star_expressions(scope, current)?;
             let values = list
                 .iter()
                 .map(|e| Value::try_varchar(&columns_string_value(e)))
@@ -392,6 +390,42 @@ pub(crate) fn resolved_column_name(expr: &ParsedExpression) -> Option<roastedduc
 
 /// Expands the star in `expr`, if any, into `new_select_list` (DuckDB's
 /// `ExpandStarExpression`).
+/// The column references `*` / `t.*` / `struct.*` expands to (DuckDB's
+/// `GenerateAllColumnExpressions`): `t.*` naming no binding of this level expands the nearest
+/// enclosing level that has `t`, and expression binding then resolves the correlation depth
+/// of the references, as for explicit qualified columns (`NEW.*` in a row trigger body,
+/// `l.*` of an outer LATERAL side).
+fn generate_star_expressions(
+    scope: &mut BindScope<'_>,
+    star: &StarExpression,
+) -> Result<Vec<ParsedExpression>> {
+    if !star.relation_name.is_empty() && !scope.bind_context.star_relation_exists(&star.relation_name)? {
+        if let Some(list) = generate_in_enclosing_scope(scope.outer_mut(), star) {
+            return list;
+        }
+    }
+    scope
+        .bind_context
+        .generate_all_column_expressions(star, scope.binder.binding_mode())
+}
+
+/// Expands `star` at the nearest of the enclosing levels that has its relation.
+fn generate_in_enclosing_scope(
+    level: Option<&mut dyn Scope>,
+    star: &StarExpression,
+) -> Option<Result<Vec<ParsedExpression>>> {
+    let (binder, outer) = level?.parts();
+    match binder.bind_context.star_relation_exists(&star.relation_name) {
+        Err(error) => Some(Err(error)),
+        Ok(true) => Some(
+            binder
+                .bind_context
+                .generate_all_column_expressions(star, binder.binding_mode()),
+        ),
+        Ok(false) => generate_in_enclosing_scope(outer, star),
+    }
+}
+
 pub fn expand_star_expression(
     scope: &mut BindScope<'_>,
     mut expr: ParsedExpression,
@@ -404,9 +438,7 @@ pub fn expand_star_expression(
         new_select_list.push(expr);
         return Ok(());
     };
-    let mut star_list = scope
-        .bind_context
-        .generate_all_column_expressions(&star, scope.binder.binding_mode())?;
+    let mut star_list = generate_star_expressions(scope, &star)?;
     let mut regex = None;
     if let Some(columns_expr) = &star.expr {
         let mut child = (**columns_expr).clone();

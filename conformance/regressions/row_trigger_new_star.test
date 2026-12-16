@@ -1,0 +1,70 @@
+# name: conformance/regressions/row_trigger_new_star.test
+# description: `rel.*` naming no binding of its own level expands the nearest enclosing level's `rel` (DuckDB
+#              2.0.1's GenerateAllColumnExpressions), so `NEW.*` and `OLD.*` work in a row trigger body without a
+#              FROM clause, and an outer relation's `*` works in a LATERAL subquery. A star with nothing to expand
+#              keeps 2.0.1's errors.
+# group: [regressions]
+
+statement ok
+CREATE TABLE src(i INTEGER, s VARCHAR)
+
+statement ok
+CREATE TABLE audit(seq INTEGER, i INTEGER, s VARCHAR)
+
+statement ok
+CREATE TRIGGER star AFTER INSERT ON src FOR EACH ROW INSERT INTO audit SELECT 0, NEW.*
+
+statement ok
+INSERT INTO src VALUES (5, 'star'), (6, NULL)
+
+query III
+SELECT seq, i, s FROM audit ORDER BY i
+----
+0	5	star
+0	6	NULL
+
+statement ok
+CREATE TABLE t(i INTEGER PRIMARY KEY, s VARCHAR)
+
+statement ok
+CREATE TABLE gone(i INTEGER, s VARCHAR)
+
+statement ok
+CREATE TRIGGER gone_t AFTER DELETE ON t FOR EACH ROW INSERT INTO gone SELECT OLD.* EXCLUDE (s), upper(OLD.s)
+
+statement ok
+INSERT INTO t VALUES (1, 'x'), (2, NULL), (3, 'z')
+
+statement ok
+DELETE FROM t WHERE i <> 2
+
+query II
+SELECT * FROM gone ORDER BY ALL
+----
+1	X
+3	Z
+
+query III
+SELECT 1, x.* FROM (SELECT 2 AS a, 3 AS b) x, LATERAL (SELECT x.*) l ORDER BY ALL
+----
+1	2	3
+
+query II
+SELECT l.* FROM (SELECT 2 AS a, 3 AS b) x, LATERAL (SELECT x.* REPLACE (x.a + 10 AS a)) l
+----
+12	3
+
+statement error
+SELECT nope.*
+----
+Binder Error: * expression without FROM clause!
+
+statement error
+SELECT *
+----
+Binder Error: * expression without FROM clause!
+
+statement error
+SELECT x.* FROM (SELECT 1 AS a) y
+----
+Binder Error: Referenced table "x" not found!
