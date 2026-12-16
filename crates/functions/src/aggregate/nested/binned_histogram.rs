@@ -54,10 +54,9 @@ impl<K: StoredKind, const EXACT: bool> BinnedHistogram<K, EXACT> {
         }
         boundaries.sort_by(|a, b| K::cmp(K::borrow(a), K::borrow(b)));
         boundaries.dedup_by(|a, b| K::cmp(K::borrow(a), K::borrow(b)).is_eq());
-        Ok(BinState {
-            boundaries,
-            counts: vec![0; entry.length as usize + 1],
-        })
+        // DuckDB 2.0.1 sizes the counts by the deduplicated boundaries (`counts->resize(bin_boundaries->size() + 1)`).
+        let counts = vec![0; boundaries.len() + 1];
+        Ok(BinState { boundaries, counts })
     }
 
     /// The bin of `value` (DuckDB's `HistogramRange`/`HistogramExact::GetBin`).

@@ -221,7 +221,7 @@ pub fn write_decimal(unscaled: i128, width: u8, scale: u8, out: &mut Vec<u8>) {
 const fn needs_quotes_char(byte: u8) -> bool {
     matches!(
         byte,
-        b'"' | b'\'' | b'(' | b')' | b',' | b':' | b'=' | b'[' | b']' | b'{' | b'}'
+        b'"' | b'\'' | b'(' | b')' | b',' | b':' | b'=' | b'[' | b'\\' | b']' | b'{' | b'}'
     )
 }
 

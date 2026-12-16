@@ -1663,6 +1663,11 @@ fn negate_percentile_value(value: &Value, descending: bool) -> Result<Value> {
     if !descending {
         return Ok(value.clone());
     }
+    // DuckDB 2.0.1: a zero fraction has no sign to negate, so a negative zero keeps the
+    // descending order.
+    if fraction == 0.0 {
+        return Ok(Value::double(-0.0));
+    }
     if let Some(TypeInfo::Decimal(info)) = value.logical_type().info() {
         let unscaled = value
             .as_i128()
@@ -1686,7 +1691,8 @@ fn negate_percentile_fractions(
         return Ok(());
     }
     let value = context.evaluator.evaluate_scalar(bound)?;
-    let folded = if value.logical_type().id() == LogicalTypeId::List {
+    // DuckDB 2.0.1: a NULL list stays NULL (the quantile bind rejects it).
+    let folded = if value.logical_type().id() == LogicalTypeId::List && !value.is_null() {
         let elements = value
             .children()
             .unwrap_or_default()

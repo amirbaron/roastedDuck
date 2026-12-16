@@ -26,6 +26,15 @@ pub(crate) trait FixedOrd: NativeType {
     }
 }
 
+/// TIME WITH TIME ZONE orders by its normalized time, not by its raw bits (DuckDB's
+/// `dtime_tz_t` comparisons on `sort_key()`).
+impl FixedOrd for roastedduck_types::TimeTz {
+    #[inline]
+    fn sql_cmp(self, other: Self) -> Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
 macro_rules! fixed_ord_sql {
     ($($ty:ty),*) => {$(
         impl FixedOrd for $ty {

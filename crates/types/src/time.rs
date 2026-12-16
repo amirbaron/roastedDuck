@@ -235,7 +235,7 @@ impl TimeNs {
 }
 
 impl TimeTz {
-    const OFFSET_BITS: u32 = 24;
+    pub const OFFSET_BITS: u32 = 24;
     const OFFSET_MASK: u64 = (1 << Self::OFFSET_BITS) - 1;
     /// Largest supported offset: +15:59:59.
     pub const MAX_OFFSET: i32 = 16 * 60 * 60 - 1;
