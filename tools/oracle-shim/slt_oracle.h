@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define SLT_ORACLE_ABI_VERSION 2
+#define SLT_ORACLE_ABI_VERSION 3
 
 typedef struct slt_config slt_config;   // duckdb::DBConfig
 typedef struct slt_db slt_db;           // duckdb::DuckDB
@@ -101,6 +101,12 @@ void slt_session_free(slt_session *session);
 // `timeout_seconds` arms the runner's QueryWatchdog; `timed_out` reports whether it fired and the
 // query ended in an INTERRUPT error.
 slt_result *slt_query(slt_conn *conn, const char *sql, size_t sql_len, double timeout_seconds, bool *timed_out);
+// roastedDuck's `stream` record: prepares `sql` and runs it as the C API's streaming pending results
+// do (duckdb_pending_prepared_streaming, then duckdb_execute_pending): a statement that
+// StreamsByDefault streams, any other is completed. Fetches up to `chunks` chunks, then closes the
+// result before its end, as duckdb_destroy_result does. Never returns NULL; the result carries the
+// error, if any, and no rows.
+slt_result *slt_query_closing_early(slt_conn *conn, const char *sql, size_t sql_len, uint64_t chunks);
 void slt_result_free(slt_result *result);
 // The error message (ErrorData::Message), or NULL on success.
 const char *slt_result_error(const slt_result *result);

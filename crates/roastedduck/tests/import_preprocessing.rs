@@ -5,7 +5,7 @@
 )]
 use std::path::PathBuf;
 
-use roastedduck::{Config, Database, ErrorKind, Result, Value};
+use roastedduck::{Config, Database, ErrorKind, Result, Streaming, Value};
 use roastedduck_ast::{SqlStatementKind, TransactionInvalidationPolicy, TransactionType};
 
 struct Fixture(PathBuf);
@@ -206,7 +206,7 @@ fn failed_extracted_prepare_leaves_the_synthetic_transaction_for_its_query_owner
     let parameters = roastedduck_common::CaseInsensitiveMap::<Value>::new();
     for _ in 0..2 {
         let prepared = connection.prepare_statement(statements.next().unwrap())?;
-        connection.execute_prepared(&prepared, &parameters, false)?;
+        connection.execute_prepared(&prepared, &parameters, Streaming::Off)?;
     }
     assert_eq!(
         connection

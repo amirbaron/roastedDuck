@@ -1,5 +1,5 @@
 //! Relational catalog lookup must not execute a query or finish the caller's result.
-use roastedduck::{Database, Error, QueryResult, Result};
+use roastedduck::{Database, Error, QueryResult, Result, Streaming};
 
 #[test]
 fn table_lookup_distinguishes_views_and_preserves_a_stream() -> Result<()> {
@@ -9,7 +9,7 @@ fn table_lookup_distinguishes_views_and_preserves_a_stream() -> Result<()> {
     connection.query(b"CREATE VIEW \"view_\xC3\xBF\" AS SELECT * FROM \"table_\xC3\xBF\"")?;
     let sql = "SELECT i FROM range(10001)t(i)";
     let statement = connection.extract_statements(sql)?.remove(0);
-    let pending = connection.pending_query(sql, statement, true)?;
+    let pending = connection.pending_query(sql, statement, Streaming::ToTheEnd)?;
     let QueryResult::Stream(stream) = connection.execute_pending(&pending)? else {
         return Err(Error::internal("Expected streaming result"));
     };

@@ -1,7 +1,7 @@
 //! End-to-end statements through `Connection::query`: parse, bind, plan, execute.
 #![allow(clippy::unwrap_used)]
 
-use roastedduck::{Connection, Database, Value};
+use roastedduck::{Connection, Database, Streaming, Value};
 
 fn connect() -> Connection {
     Database::open_in_memory().unwrap().connect().unwrap()
@@ -184,7 +184,7 @@ fn failures_before_a_statement_runs_invalidate_the_transaction() {
         let prepared = con.prepare("SELECT $c + $a + $b").unwrap();
         con.query("BEGIN").unwrap();
         assert_eq!(
-            con.execute_prepared(&prepared, &values, false)
+            con.execute_prepared(&prepared, &values, Streaming::Off)
                 .unwrap_err()
                 .to_string(),
             "Invalid Input Error: Values were not provided for the following parameters: c, a, b"

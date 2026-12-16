@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use roastedduck::{
     AccessMode, ClientSessionSnapshot, Config, ConfigurationSnapshot, Connection, Database, ErrorKind,
-    LogicalType, LogicalTypeId, MaterializedResult, QueryResultMemoryType, Value,
+    LogicalType, LogicalTypeId, MaterializedResult, QueryResultMemoryType, Streaming, Value,
 };
 
 use super::{ColumnClass, Engine, ExtensionLoad, QueryResult, RequireSetting, UserVariable};
@@ -488,6 +488,27 @@ impl Engine for RustEngine {
             },
             timed_out,
         )
+    }
+
+    fn query_closing_early(&self, connection: &mut Connection, sql: &str, chunks: u64) -> RustResult {
+        let run = |connection: &mut Connection| -> roastedduck::Result<MaterializedResult> {
+            let prepared = connection.prepare(crate::text::encode_lossless(sql))?;
+            let values = roastedduck_common::CaseInsensitiveMap::<Value>::new();
+            let pending = connection.pending_prepared(&prepared, &values, Streaming::ToTheEnd)?;
+            if let roastedduck::QueryResult::Stream(stream) = connection.execute_pending(&pending)? {
+                for _ in 0..chunks {
+                    if connection.fetch(&stream)?.is_none() {
+                        break;
+                    }
+                }
+                // `duckdb_destroy_result` before the end of the stream.
+                connection.close_query(stream.id());
+            }
+            Ok(MaterializedResult::new(Vec::new(), Vec::new(), Vec::new()))
+        };
+        RustResult {
+            outcome: run(connection).map_err(|error| error.to_string()),
+        }
     }
 
     fn render(

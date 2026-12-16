@@ -1,6 +1,6 @@
 //! Worker threads can initialize a pending query's HNSW scan before the running
 //! query installs its own context. The planning context must still be valid then.
-use roastedduck::{Database, Error, QueryResult, Result, Value};
+use roastedduck::{Database, Error, QueryResult, Result, Streaming, Value};
 
 const QUERY: &str = "SELECT id FROM vectors ORDER BY array_distance(v,[1,0,0]::FLOAT[3]) LIMIT 1";
 
@@ -19,13 +19,12 @@ fn pending_hnsw_scans_always_find_their_transaction_context() -> Result<()> {
             let statement = roastedduck_parser::parse(QUERY)?
                 .pop()
                 .ok_or_else(|| Error::internal("Missing SELECT"))?;
-            let outcome =
-                connection
-                    .pending_query(QUERY, statement, true)
-                    .and_then(|pending| match connection.execute_pending(&pending)? {
-                        QueryResult::Stream(stream) => connection.materialize(&stream),
-                        QueryResult::Materialized(result) => Ok(result),
-                    });
+            let outcome = connection
+                .pending_query(QUERY, statement, Streaming::ToTheEnd)
+                .and_then(|pending| match connection.execute_pending(&pending)? {
+                    QueryResult::Stream(stream) => connection.materialize(&stream),
+                    QueryResult::Materialized(result) => Ok(result),
+                });
             match outcome {
                 Ok(result) => {
                     assert_eq!(result.row_count(), 1);

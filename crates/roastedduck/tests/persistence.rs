@@ -1,7 +1,7 @@
 //! Database files: data written by checkpoints is there after reopening.
 #![allow(clippy::unwrap_used)]
 
-use roastedduck::{Config, Connection, Database};
+use roastedduck::{Config, Connection, Database, Streaming};
 
 /// A fresh database path in the temporary directory.
 fn temp_path(name: &str) -> String {
@@ -394,7 +394,7 @@ fn prepared_checkpoint_flushes_wal_and_profiles_actual_storage_work() {
         .unwrap();
     let prepared = con.prepare("CHECKPOINT").unwrap();
     let values: CaseInsensitiveMap<Value> = CaseInsensitiveMap::new();
-    for allow_stream in [false, true] {
+    for allow_stream in [Streaming::Off, Streaming::ToTheEnd] {
         con.query("INSERT INTO t VALUES (1)").unwrap();
         assert!(wal_size(&path) > 0);
         let pending = con.pending_prepared(&prepared, &values, allow_stream).unwrap();
@@ -446,11 +446,13 @@ fn prepared_checkpoint_rejects_uncommitted_writes_and_can_be_reused_after_rollba
     let prepared = con.prepare("CHECKPOINT").unwrap();
     let values: CaseInsensitiveMap<Value> = CaseInsensitiveMap::new();
     con.query("BEGIN; INSERT INTO t VALUES (99)").unwrap();
-    let error = con.execute_prepared(&prepared, &values, false).unwrap_err();
+    let error = con
+        .execute_prepared(&prepared, &values, Streaming::Off)
+        .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Transaction);
     assert!(error.to_string().contains("transaction local changes"));
     con.query("ROLLBACK").unwrap();
-    con.execute_prepared(&prepared, &values, false).unwrap();
+    con.execute_prepared(&prepared, &values, Streaming::Off).unwrap();
     assert_eq!(wal_size(&path), 0);
     assert_eq!(rows(&mut con, "SELECT count(*) FROM t"), vec![vec!["0"]]);
 }

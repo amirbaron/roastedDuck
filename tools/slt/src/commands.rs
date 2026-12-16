@@ -78,12 +78,15 @@ pub enum CommandKind {
     Load(LoadCommand),
 }
 
-/// `statement ok|error|maybe|debug`.
+/// `statement ok|error|maybe|debug`, and roastedDuck's `stream ok|error <chunks>`.
 #[derive(Clone, Debug)]
 pub struct StatementCommand {
     pub expected: ExpectedResult,
     /// Expected error text (substring, or `<REGEX>:`/`<!REGEX>:` pattern); may be empty.
     pub expected_error: String,
+    /// `stream`: the statement runs as a streaming result closed after this many chunks
+    /// ([`crate::backend::Engine::query_closing_early`]).
+    pub close_after: Option<u64>,
 }
 
 /// `query <types> [sort|connection] [label]`.

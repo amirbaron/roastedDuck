@@ -13,6 +13,7 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/extension_helper.hpp"
+#include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/storage/storage_info.hpp"
 
@@ -468,6 +469,52 @@ bool slt_session_restore(slt_conn *main_conn, const slt_session *session, char *
 
 void slt_session_free(slt_session *session) {
 	delete session;
+}
+
+slt_result *slt_query_closing_early(slt_conn *conn, const char *sql, size_t sql_len, uint64_t chunks) {
+	auto result = new slt_result();
+	try {
+		auto prepared = conn->con->Prepare(MakeString(sql, sql_len));
+		if (prepared->HasError()) {
+			result->has_error = true;
+			result->error = prepared->GetError();
+			return result;
+		}
+		// duckdb_pending_prepared_streaming
+		identifier_map_t<BoundParameterData> values;
+		auto pending = prepared->Submit(values);
+		if (pending->HasError()) {
+			result->has_error = true;
+			result->error = pending->GetError();
+			return result;
+		}
+		if (!StreamsByDefault(prepared->GetStatementType(), *pending)) {
+			// duckdb_execute_pending of a pending result that does not stream
+			pending->Materialize();
+			pending->Complete();
+			if (pending->HasError()) {
+				result->has_error = true;
+				result->error = pending->GetError();
+			}
+			return result;
+		}
+		// duckdb_execute_pending, duckdb_fetch_chunk, then duckdb_destroy_result before the end
+		QueryResultStream<> stream(std::move(pending));
+		for (uint64_t i = 0; i < chunks; i++) {
+			if (!stream.Fetch()) {
+				break;
+			}
+		}
+		if (stream.HasError()) {
+			result->has_error = true;
+			result->error = stream.GetError();
+		}
+	} catch (std::exception &ex) {
+		ErrorData data(ex);
+		result->has_error = true;
+		result->error = data.Message();
+	}
+	return result;
 }
 
 slt_result *slt_query(slt_conn *conn, const char *sql, size_t sql_len, double timeout_seconds, bool *timed_out) {

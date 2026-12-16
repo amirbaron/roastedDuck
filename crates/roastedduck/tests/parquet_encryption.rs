@@ -5,7 +5,7 @@
 )]
 use std::path::PathBuf;
 
-use roastedduck::{Database, Result, Value};
+use roastedduck::{Database, Result, Streaming, Value};
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -101,7 +101,7 @@ fn prepared_encrypted_copy_and_scan_keep_resolved_keys() -> Result<()> {
         "COPY (SELECT 42 i) TO '{path}' (FORMAT PARQUET, ENCRYPTION_CONFIG {{footer_key:'synthetic'}})"
     ))?;
     let parameters = roastedduck_common::CaseInsensitiveMap::<Value>::new();
-    connection.execute_prepared(&prepared, &parameters, false)?;
+    connection.execute_prepared(&prepared, &parameters, Streaming::Off)?;
     assert_eq!(
         connection
             .query(format!(

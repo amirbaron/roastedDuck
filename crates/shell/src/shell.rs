@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use roastedduck::{
     Connection, Database, PendingExecutionResult, QueryResult, QueryResultMemoryType, Result, SqlStatement,
-    StatementReturnType, Value,
+    StatementReturnType, Streaming, Value,
 };
 use roastedduck_ast::{ExpressionType, QueryNodeKind, ShowType, SqlStatementKind, TableRefKind};
 use roastedduck_common::ByteString;
@@ -641,9 +641,12 @@ impl Shell {
         Ok(())
     }
 
-    /// Runs `statement` and returns its result: streaming unless `materialize`
-    /// (`Connection::SendQuery`). On a terminal with the progress bar on, the progress of
-    /// a long query is shown while it runs.
+    /// Runs `statement` and returns its result: unless `materialize`, a query that writes
+    /// nothing streams, and any other statement runs to completion
+    /// (`StreamsByDefault(..., reads_to_the_end = false)`: a renderer stops at its row cap
+    /// and a closed pipe stops the shell, so a stream is never read to its end). On a
+    /// terminal with the progress bar on, the progress of a long query is shown while it
+    /// runs.
     fn send_statement(&mut self, statement: SqlStatement, materialize: bool) -> Result<QueryResult> {
         let Self { db, conn, state } = self;
         let Some(conn) = conn.as_mut() else {
@@ -659,7 +662,12 @@ impl Shell {
         } else {
             QueryResultMemoryType::InMemory
         };
-        let pending = conn.pending_query_with(&query, statement, !materialize, memory_type)?;
+        let stream = if materialize {
+            Streaming::Off
+        } else {
+            Streaming::ReadOnly
+        };
+        let pending = conn.pending_query_with(&query, statement, stream, memory_type)?;
         if state.stdout_is_console
             && let Some(wait_time) = progress_bar_wait_time(conn)
             // Direct statements such as SET never start a backend progress bar.
@@ -1364,7 +1372,7 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
             values.insert((index + 1).to_string(), Value::try_varchar(&value)?);
         }
         let mut names = Vec::new();
-        match self.conn()?.execute_prepared(&prepared, &values, false) {
+        match self.conn()?.execute_prepared(&prepared, &values, Streaming::Off) {
             Ok(QueryResult::Materialized(result)) => {
                 for row in 0..result.row_count() {
                     names.push(value_to_string(&result.value(0, row)));

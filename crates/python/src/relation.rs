@@ -43,9 +43,16 @@ fn parse(sql: &[u8]) -> Result<SelectStatement> {
     }
     select(statements.remove(0))
 }
+/// Runs the relation's query; with `stream`, a query that writes nothing streams (the client
+/// may stop reading).
 fn run(connection: &mut Connection, select: SelectStatement, stream: bool) -> Result<QueryResult> {
     let statement = statement(select);
     let query = statement.query.clone();
+    let stream = if stream {
+        roastedduck::Streaming::ReadOnly
+    } else {
+        roastedduck::Streaming::Off
+    };
     let pending = connection.pending_query(query, statement, stream)?;
     crate::pending::complete(connection, &pending)
 }
@@ -68,7 +75,7 @@ fn execute_insert(
         )
     };
     let pending = connection
-        .pending_query(query, statement, false)
+        .pending_query(query, statement, roastedduck::Streaming::Off)
         .map_err(|error| {
             // The native optimizer can evaluate a constant cast while starting the pending
             // query. C++ reports this conversion failure from InsertRelation::Execute.
@@ -785,7 +792,7 @@ impl PyRelation {
                 }
                 let result = if let Some(values) = &values {
                     let prepared = connection.prepare_statement(last)?;
-                    connection.execute_python_prepared(&prepared, values, false)?
+                    connection.execute_python_prepared(&prepared, values, roastedduck::Streaming::Off)?
                 } else {
                     let query = last.query.clone();
                     QueryResult::Materialized(connection.execute_python_statement(query, last)?)

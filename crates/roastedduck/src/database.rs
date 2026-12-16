@@ -29,7 +29,7 @@ pub(crate) mod verification;
 
 pub use active_query::{
     ClientHandle, PendingExecutionResult, PendingQuery, QueryId, QueryProgress, QueryResult,
-    StreamQueryResult,
+    StreamQueryResult, Streaming,
 };
 pub(crate) use active_query::{PlanExecution, RunMode, StatementRun};
 pub use appender::{Appender, ColumnDescription, TableDescription};
@@ -5019,8 +5019,9 @@ impl Connection {
     }
 
     /// Starts the bound plan of a statement (`PendingPreparedStatementInternal`): the
-    /// databases it writes join the transaction, and the result streams only if both the
-    /// caller and the statement allow it.
+    /// databases it writes join the transaction, and the result streams only if the
+    /// statement as written (`statement_type`) streams as the caller asks
+    /// ([`Streaming::streams`]).
     pub(crate) fn start_bound_plan(
         &mut self,
         plan: LogicalOperator,
@@ -5030,17 +5031,21 @@ impl Connection {
         statement_type: roastedduck_ast::StatementType,
         mode: RunMode,
     ) -> Result<StatementRun> {
-        self.register_modifications(&plan, &properties.modified_databases, statement_type)?;
+        let writes = self.register_modifications(&plan, &properties.modified_databases, statement_type)?;
         let mode = match mode {
             RunMode::Pending { stream, memory_type } => RunMode::Pending {
-                stream: stream && properties.allow_stream_result,
+                stream: if stream.streams(statement_type, properties.return_type, writes) {
+                    stream
+                } else {
+                    Streaming::Off
+                },
                 memory_type,
             },
             RunMode::Materialize(memory_type) => RunMode::Materialize(memory_type),
         };
         Ok(self
             .start_plan(plan, names, types, mode)?
-            .with_return_type(properties.return_type))
+            .with_statement(properties.return_type, writes))
     }
 
     /// The statements a statement was rewritten into (DuckDB's `UnpackMultiStatement`):
@@ -5127,13 +5132,14 @@ impl Connection {
 
     /// Records which database the statement writes to in the transaction and rejects
     /// writes to read-only databases (`MetaTransaction::ModifyDatabase` and the check in
-    /// `ClientContext::CreatePreparedStatementInternal`).
+    /// `ClientContext::CreatePreparedStatementInternal`). Returns whether the statement
+    /// writes to any database (`!StatementProperties::IsReadOnly`).
     fn register_modifications(
         &mut self,
         plan: &LogicalOperator,
         function_modified: &[roastedduck_common::ByteString],
         statement_type: roastedduck_ast::StatementType,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let instance = self.database.instance();
         // DuckDB walks its `modified_databases` map, which lists the latest registration
         // first: the databases functions write to come before the statement's own target,
@@ -5155,7 +5161,7 @@ impl Connection {
         }
         let instance = self.database.instance();
         if modified.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let transaction = self.transactions.current();
         for name in modified {
@@ -5189,7 +5195,7 @@ impl Connection {
                 needs_vacuum_lock(plan),
             )?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Runs a bound plan to completion (see [`Connection::start_plan`]).

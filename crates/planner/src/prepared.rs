@@ -30,8 +30,6 @@ pub enum StatementReturnType {
 pub struct StatementProperties {
     /// Whether the statement must run inside a valid (not aborted) transaction.
     pub requires_valid_transaction: bool,
-    /// Whether the result can be streamed.
-    pub allow_stream_result: bool,
     /// Whether every parameter's type could be resolved.
     pub bound_all_parameters: bool,
     /// Whether re-executing requires binding again (volatile catalog state, ...).
@@ -48,7 +46,6 @@ impl Default for StatementProperties {
     fn default() -> Self {
         Self {
             requires_valid_transaction: true,
-            allow_stream_result: false,
             bound_all_parameters: true,
             always_require_rebind: false,
             return_type: StatementReturnType::QueryResult,

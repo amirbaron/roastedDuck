@@ -1,5 +1,5 @@
 //! Metadata/client statement operations must preserve native execution and transactions.
-use roastedduck::{Database, Error, ErrorKind, QueryResult, Result};
+use roastedduck::{Database, Error, ErrorKind, QueryResult, Result, Streaming};
 use roastedduck_ast::StatementType;
 use roastedduck_common::ByteString;
 
@@ -8,7 +8,7 @@ fn table_names_and_loading_preserve_active_stream() -> Result<()> {
     let mut connection = Database::open_in_memory()?.connect()?;
     let sql = "SELECT i FROM range(10001) t(i)";
     let statement = connection.extract_statements(sql)?.remove(0);
-    let pending = connection.pending_query(sql, statement, true)?;
+    let pending = connection.pending_query(sql, statement, Streaming::ToTheEnd)?;
     let QueryResult::Stream(stream) = connection.execute_pending(&pending)? else {
         return Err(Error::internal("Expected stream"));
     };

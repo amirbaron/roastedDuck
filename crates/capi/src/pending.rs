@@ -3,7 +3,7 @@
 use std::ffi::c_char;
 use std::sync::Arc;
 
-use roastedduck::{PendingExecutionResult, PendingQuery};
+use roastedduck::{PendingExecutionResult, PendingQuery, Streaming};
 
 use crate::helper::catch;
 use crate::open::SharedConnection;
@@ -22,14 +22,15 @@ pub struct PendingStatementWrapper {
 /// `duckdb_pending_result`
 pub type DuckdbPendingResult = *mut PendingStatementWrapper;
 
-/// Starts the prepared statement with its bound values (`duckdb_pending_prepared_internal`).
+/// Starts the prepared statement with its bound values (`duckdb_pending_prepared_internal`):
+/// a streaming pending result streams a query (`StreamsByDefault`, read to the end).
 ///
 /// # Safety
 /// As for `duckdb_pending_prepared`.
 unsafe fn pending_prepared(
     prepared_statement: DuckdbPreparedStatement,
     out_result: *mut DuckdbPendingResult,
-    allow_streaming: bool,
+    stream: Streaming,
 ) -> DuckdbState {
     // SAFETY: `prepared_statement` is NULL or a live handle.
     let Some(wrapper) = (unsafe { prepared_statement.as_ref() }) else {
@@ -43,7 +44,7 @@ unsafe fn pending_prepared(
             wrapper
                 .context
                 .lock()
-                .pending_prepared(statement, &wrapper.values, allow_streaming)
+                .pending_prepared(statement, &wrapper.values, stream)
         }),
         Err(_) => Err(roastedduck::Error::invalid_input(
             "Attempting to execute an unsuccessfully prepared statement!",
@@ -67,7 +68,7 @@ pub unsafe extern "C" fn duckdb_pending_prepared(
     out_result: *mut DuckdbPendingResult,
 ) -> DuckdbState {
     // SAFETY: forwarded API contract.
-    unsafe { pending_prepared(prepared_statement, out_result, false) }
+    unsafe { pending_prepared(prepared_statement, out_result, Streaming::Off) }
 }
 
 /// `duckdb_state duckdb_pending_prepared_streaming(duckdb_prepared_statement prepared_statement,
@@ -78,7 +79,7 @@ pub unsafe extern "C" fn duckdb_pending_prepared_streaming(
     out_result: *mut DuckdbPendingResult,
 ) -> DuckdbState {
     // SAFETY: forwarded API contract.
-    unsafe { pending_prepared(prepared_statement, out_result, true) }
+    unsafe { pending_prepared(prepared_statement, out_result, Streaming::ToTheEnd) }
 }
 
 /// `void duckdb_destroy_pending(duckdb_pending_result *pending_result)` (capi/pending-c.cpp):

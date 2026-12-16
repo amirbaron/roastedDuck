@@ -1,7 +1,7 @@
 //! Schema evolution must not decode unselected Parquet struct fields.
 #![allow(clippy::unwrap_used, reason = "Small deterministic Parquet fixtures")]
 
-use roastedduck::{Database, Result};
+use roastedduck::{Database, Result, Streaming};
 use roastedduck_parquet::reader::ParquetReader;
 use roastedduck_parquet::schema::ParquetOptions;
 use std::path::PathBuf;
@@ -139,7 +139,7 @@ fn disjoint_struct_cast_keeps_binder_error_during_execution() -> Result<()> {
         let prepared = connection.prepare(query)?;
         let parameters = roastedduck_common::CaseInsensitiveMap::<roastedduck_types::Value>::new();
         let error = connection
-            .execute_prepared(&prepared, &parameters, false)
+            .execute_prepared(&prepared, &parameters, Streaming::Off)
             .unwrap_err();
         assert_eq!(error.kind(), roastedduck::ErrorKind::Binder);
         assert_eq!(

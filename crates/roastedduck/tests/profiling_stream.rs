@@ -1,11 +1,11 @@
 //! Profiling must finish real streaming counters without collecting the output again.
-use roastedduck::{Connection, Database, Error, QueryResult, Result, StreamQueryResult};
+use roastedduck::{Connection, Database, Error, QueryResult, Result, StreamQueryResult, Streaming};
 
 fn stream(connection: &mut Connection, query: &str) -> Result<StreamQueryResult> {
     let statement = roastedduck_parser::parse(query)?
         .pop()
         .ok_or_else(|| Error::internal("Missing SELECT"))?;
-    let pending = connection.pending_query(query, statement, true)?;
+    let pending = connection.pending_query(query, statement, Streaming::ToTheEnd)?;
     match connection.execute_pending(&pending)? {
         QueryResult::Stream(stream) => Ok(stream),
         QueryResult::Materialized(_) => Err(Error::internal("Expected a streaming result")),

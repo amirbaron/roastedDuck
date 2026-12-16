@@ -1,0 +1,182 @@
+# name: conformance/regressions/dml_cte_stream_close.test
+# description: A client that closes a streaming result before its end (M3 part 1 review, B1). The
+#              `stream ok <n>` records (roastedDuck's runner) prepare the statement, run it as the C
+#              API's streaming pending results do, fetch n chunks and destroy the result: DuckDB's
+#              own runner reads every result to its end, which is how the corpus missed this.
+#              A SELECT streams only if it returns rows (StreamsByDefault): a data-modifying CTE
+#              body without RETURNING makes it return changed rows, so it runs to its end and its
+#              writes stay. With RETURNING it streams, and a stream closed before its end abandons
+#              the statement: the auto-commit transaction is rolled back, an explicit one aborted.
+#              Expectations are C++ DuckDB 2.0.1's; run on both engines by scripts/regressions.sh.
+# group: [regressions]
+
+statement ok
+CREATE TABLE u(i INTEGER);
+
+statement ok
+INSERT INTO u VALUES (1), (2), (3);
+
+# Unread bodies without RETURNING: the statement does not stream and its writes stay.
+stream ok 1
+WITH d AS (DELETE FROM u WHERE i = 1) SELECT 'done'
+
+query II
+SELECT count(*), sum(i) FROM u
+----
+2	5
+
+stream ok 0
+WITH x AS (INSERT INTO u VALUES (10)) SELECT 42
+
+stream ok 1
+WITH x AS (UPDATE u SET i = -i WHERE i = 2) SELECT 42
+
+query II
+SELECT count(*), sum(i) FROM u
+----
+3	11
+
+# A large body and a query side of many chunks.
+stream ok 1
+WITH x AS (INSERT INTO u SELECT range + 100 FROM range(5000)) SELECT * FROM range(100000)
+
+query II
+SELECT count(*), sum(i) FROM u
+----
+5003	12997511
+
+statement ok
+DELETE FROM u WHERE i >= 100
+
+# With RETURNING the statement is a query: it streams, and closing it early rolls it back.
+stream ok 1
+WITH x AS (INSERT INTO u VALUES (7) RETURNING *) SELECT 42
+
+stream ok 1
+WITH x AS (DELETE FROM u WHERE i = 3 RETURNING *) SELECT i FROM x
+
+stream ok 1
+WITH x AS (INSERT INTO u VALUES (7) RETURNING *) SELECT * FROM range(100000)
+
+query II
+SELECT count(*), sum(i) FROM u
+----
+3	11
+
+# Read to its end, the same stream ends the query, which commits.
+stream ok 2
+WITH x AS (INSERT INTO u VALUES (7) RETURNING *) SELECT 42
+
+query II
+SELECT count(*), sum(i) FROM u
+----
+4	18
+
+# Several bodies: the first one with or without RETURNING decides, as in C++.
+stream ok 1
+WITH a AS (DELETE FROM u WHERE i = 7), b AS (INSERT INTO u VALUES (20) RETURNING *) SELECT 1
+
+query II
+SELECT count(*), sum(i) FROM u
+----
+4	31
+
+stream ok 1
+WITH a AS (INSERT INTO u VALUES (30) RETURNING *), b AS (DELETE FROM u WHERE i = 20) SELECT 1
+
+query II
+SELECT count(*), sum(i) FROM u
+----
+4	31
+
+# An EXECUTE is no SELECT: it never streams, so even a body with RETURNING runs to its end.
+statement ok
+PREPARE p AS WITH x AS (INSERT INTO u VALUES (40) RETURNING *) SELECT 42
+
+stream ok 1
+EXECUTE p
+
+query II
+SELECT count(*), sum(i) FROM u
+----
+5	71
+
+# A statement that fails while it runs leaves nothing behind.
+stream error 1
+WITH x AS (INSERT INTO u VALUES (50)) SELECT 'x'::INTEGER
+----
+Could not convert string 'x' to INT32
+
+query II
+SELECT count(*), sum(i) FROM u
+----
+5	71
+
+# In an explicit transaction, a writing stream closed early aborts the transaction.
+statement ok
+BEGIN
+
+stream ok 1
+WITH x AS (INSERT INTO u VALUES (60) RETURNING *) SELECT 42
+
+statement error
+SELECT count(*) FROM u
+----
+Current transaction is aborted (please ROLLBACK)
+
+statement ok
+ROLLBACK
+
+# A stream that writes nothing closes without consequence.
+statement ok
+BEGIN
+
+stream ok 1
+SELECT * FROM range(100000)
+
+query II
+SELECT count(*), sum(i) FROM u
+----
+5	71
+
+statement ok
+COMMIT
+
+# Without RETURNING, the body's writes stay in the transaction.
+statement ok
+BEGIN
+
+stream ok 1
+WITH x AS (INSERT INTO u VALUES (60)) SELECT 42
+
+statement ok
+COMMIT
+
+query II
+SELECT count(*), sum(i) FROM u
+----
+6	131
+
+# Statement triggers expand into the same CTEs.
+statement ok
+CREATE TABLE lg(w VARCHAR);
+
+statement ok
+CREATE TABLE tt(i INTEGER);
+
+statement ok
+CREATE TRIGGER a_ins AFTER INSERT ON tt INSERT INTO lg VALUES ('ai');
+
+stream ok 1
+INSERT INTO tt VALUES (5) RETURNING *
+
+stream ok 1
+WITH x AS (INSERT INTO tt VALUES (6)) SELECT 42
+
+stream ok 1
+WITH x AS (INSERT INTO tt VALUES (7) RETURNING *) SELECT 42
+
+query II
+SELECT (SELECT string_agg(i::VARCHAR, ',' ORDER BY i) FROM tt), (SELECT count(*) FROM lg)
+----
+5,6	2
