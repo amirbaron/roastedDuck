@@ -4442,6 +4442,18 @@ impl Connection {
     }
 
     fn start_statement_here(&mut self, statement: SqlStatement, mode: RunMode) -> Result<StatementRun> {
+        // `SubmitStatementInternal`: a statement run directly may use named parameters the
+        // user variables of their names fill (`$name`); any other parameter has no value.
+        if !statement.named_param_map.is_empty()
+            && !matches!(statement.kind, roastedduck_ast::SqlStatementKind::Prepare(_))
+        {
+            let variables = &self.user_variables;
+            roastedduck_planner::verify_parameters_with_variables(
+                &CaseInsensitiveMap::<roastedduck_types::Value, roastedduck_common::ByteString>::default(),
+                &statement.named_param_map,
+                |name| variables.get(name).is_some(),
+            )?;
+        }
         if let roastedduck_ast::SqlStatementKind::Multi(statements) = statement.kind {
             return self.run_multi_statement(statements).map(StatementRun::Done);
         }
@@ -4985,11 +4997,10 @@ impl Connection {
         if self.transactions.is_invalidated() && planned.properties.requires_valid_transaction {
             return Err(TransactionContext::aborted_error());
         }
-        let parameter_count = planned.properties.parameter_count;
-        if parameter_count > 0 {
-            return Err(Error::invalid_input(format!(
-                "Expected {parameter_count} parameters, but none were supplied"
-            )));
+        // `SubmitStatementInternal`: the parameters were verified before binding; the
+        // user variables they read are bound into the plan.
+        if planned.properties.parameter_count > 0 && !planned.properties.bound_all_parameters {
+            return Err(Error::invalid_input("Not all parameters were bound"));
         }
         let PlannedStatement {
             plan,

@@ -544,10 +544,24 @@ pub fn verify_parameters<V, K: AsRef<[u8]>, L: AsRef<[u8]>>(
     provided: &roastedduck_common::CaseInsensitiveMap<V, K>,
     expected: &roastedduck_common::CaseInsensitiveMap<u64, L>,
 ) -> Result<()> {
+    verify_parameters_with_variables(provided, expected, |_| false)
+}
+
+/// [`verify_parameters`] where a named parameter without a value may read a user variable
+/// (`VerifyParameters` with a context): `has_variable` says whether one of that name
+/// exists.
+pub fn verify_parameters_with_variables<V, K: AsRef<[u8]>, L: AsRef<[u8]>>(
+    provided: &roastedduck_common::CaseInsensitiveMap<V, K>,
+    expected: &roastedduck_common::CaseInsensitiveMap<u64, L>,
+    has_variable: impl Fn(&[u8]) -> bool,
+) -> Result<()> {
     // The missing parameters in the order the statement declares them.
     let mut missing: Vec<_> = expected
         .iter_keys()
         .filter(|(name, _)| !provided.contains_key(name.as_ref()))
+        .filter(|(name, _)| {
+            !(crate::binder::expression::allows_user_variable_fallback(name.as_ref()) && has_variable(name.as_ref()))
+        })
         .map(|(name, &position)| (position, roastedduck_common::ByteString::from(name.as_ref())))
         .collect();
     if expected.len() >= provided.len() {
@@ -583,7 +597,30 @@ fn bind_execute(scope: &mut BindScope<'_>, execute: &mut ExecuteStatement) -> Re
             execute.name
         )));
     };
-    verify_parameters(&execute.named_values, &prepared.unbound_statement.named_param_map)?;
+    let variables = scope.context.user_variables.clone();
+    verify_parameters_with_variables(
+        &execute.named_values,
+        &prepared.unbound_statement.named_param_map,
+        |name| variables.get(name).is_some(),
+    )?;
+    // `PopulateMissingParameterValues`: a named parameter without a value takes the user
+    // variable of its name.
+    let names: Vec<roastedduck_common::ByteString> = prepared
+        .unbound_statement
+        .named_param_map
+        .iter_keys()
+        .map(|(name, _)| roastedduck_common::ByteString::from(name.as_ref()))
+        .collect();
+    for name in names {
+        if execute.named_values.get(&name).is_none()
+            && crate::binder::expression::allows_user_variable_fallback(&name)
+            && let Some(value) = variables.get(&name)
+        {
+            execute
+                .named_values
+                .insert(name, roastedduck_ast::ParsedExpression::constant(value.clone()));
+        }
+    }
     prepared.check_parameter_count(execute.named_values.len())?;
     // DuckDB's `PreparedStatementData::Bind`: every parameter needs a value.
     for (identifier, _) in prepared.value_map.iter() {

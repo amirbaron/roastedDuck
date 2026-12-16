@@ -894,6 +894,12 @@ fn resolve_coalesce_type(
     Ok(max_type)
 }
 
+/// `PreparedStatement::AllowsUserVariableFallback`: a parameter without a value reads the
+/// user variable of its name unless it is positional (`?`, `$1`).
+pub fn allows_user_variable_fallback(identifier: &[u8]) -> bool {
+    identifier.first().is_some_and(|first| !first.is_ascii_digit())
+}
+
 /// DuckDB's `BindExpression(ParameterExpression &)`.
 fn bind_parameter<B: ExpressionBinder + ?Sized>(
     binder: &mut B,
@@ -911,6 +917,15 @@ fn bind_parameter<B: ExpressionBinder + ?Sized>(
             .get(&identifier)
             .map(|data| (data.value.clone(), parameters.return_type(&identifier)))
     });
+    // No value: outside `PREPARE`, a named parameter reads the user variable of its name
+    // (`SET VARIABLE`, DuckDB 2.0's `$name`).
+    if !matches!(supplied, Some(Some(_)))
+        && inner.binding_mode() != crate::binder::BindingMode::Prepare
+        && allows_user_variable_fallback(&identifier)
+        && let Some(value) = inner.context.user_variables.get(&identifier)
+    {
+        return Ok(Expression::constant(value.clone()).with_alias(alias).into());
+    }
     let Some(supplied) = supplied else {
         return Err(Error::binder(
             "Unexpected prepared parameter. This type of statement can't be prepared!",

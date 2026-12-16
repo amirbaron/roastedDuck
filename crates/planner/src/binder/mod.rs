@@ -218,6 +218,8 @@ pub enum BindingMode {
     ExtractNames,
     /// Binding only to find the tables the statement uses, by qualified name.
     ExtractQualifiedNames,
+    /// Binding a `PREPARE`d statement: parameters stay parameters (no user variables).
+    Prepare,
 }
 
 impl BindingMode {

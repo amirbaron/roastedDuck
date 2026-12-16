@@ -76,7 +76,7 @@ fn prepared_statements() {
     let mut con = connect();
     assert_eq!(
         error(&mut con, "SELECT $1"),
-        "Invalid Input Error: Expected 1 parameters, but none were supplied"
+        "Invalid Input Error: Values were not provided for the following parameters: 1"
     );
     con.query("PREPARE p AS SELECT $1 + 1").unwrap();
     assert_eq!(rows(&mut con, "EXECUTE P(41)"), vec![vec!["42"]]);

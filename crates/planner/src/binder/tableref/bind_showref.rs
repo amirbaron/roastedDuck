@@ -551,8 +551,90 @@ pub fn bind_show(scope: &mut BindScope<'_>, show: &mut ShowRef) -> Result<BoundS
     if show.show_type == ShowType::Summary {
         return bind_summarize(scope, show);
     }
+    if show.show_type == ShowType::Show {
+        return bind_show_name(scope, show);
+    }
+    bind_describe(scope, show)
+}
+
+/// `Binder::BindDescribe`.
+fn bind_describe(scope: &mut BindScope<'_>, show: &mut ShowRef) -> Result<BoundStatement> {
     match &mut show.query {
         Some(query) => bind_show_query(scope, query),
         None => bind_show_table(scope, show),
     }
+}
+
+/// `Binder::BindShow`: `SHOW name` shows a setting or describes a table, as `show_behavior`
+/// says (`auto`: the table if there is one, else the setting); `SHOW (query)` describes the
+/// query.
+fn bind_show_name(scope: &mut BindScope<'_>, show: &mut ShowRef) -> Result<BoundStatement> {
+    if show.table_name().is_empty() {
+        if show.query.is_none() {
+            return Err(Error::binder("SHOW requires a setting name, a table name or a query"));
+        }
+        return bind_describe(scope, show);
+    }
+    let settings = scope.context.function_client.settings();
+    let behavior = settings
+        .and_then(|settings| settings.current_setting("show_behavior").ok())
+        .and_then(|value| value.to_varchar().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let name = show
+        .qualified_name
+        .to_sql(roastedduck_ast::QualifiedNameToStringMode::Default);
+    // A qualified name cannot be a setting.
+    let can_be_setting = show.qualified_name.path.len() <= 1;
+    match behavior.as_str() {
+        "setting" => {
+            if can_be_setting && let Some(result) = try_bind_show_setting(scope, show)? {
+                return Ok(result);
+            }
+            Err(Error::catalog(roastedduck_common::byte_format!(
+                "Setting with name \"{name}\" does not exist"
+            )))
+        }
+        "table" => bind_describe(scope, show),
+        _ => match bind_describe(scope, show) {
+            Err(error) if can_be_setting && error.kind() == roastedduck_common::ErrorKind::Catalog => {
+                match try_bind_show_setting(scope, show)? {
+                    Some(result) => Ok(result),
+                    None => Err(error),
+                }
+            }
+            result => result,
+        },
+    }
+}
+
+/// `Binder::TryBindShowSetting`: the setting's current value as one row, its column named
+/// as written.
+fn try_bind_show_setting(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<Option<BoundStatement>> {
+    let name = show.table_name().clone();
+    let Ok(text) = std::str::from_utf8(name.as_bytes()) else {
+        return Ok(None);
+    };
+    let Some(Ok(value)) = scope
+        .context
+        .function_client
+        .settings()
+        .map(|settings| settings.current_setting(text))
+    else {
+        return Ok(None);
+    };
+    let types = vec![value.logical_type().clone()];
+    let names = vec![name];
+    let chunk = roastedduck_types::DataChunk::new(vec![roastedduck_types::Vector::constant(&value)?], 1);
+    let table_index = scope.binder.generate_table_index();
+    scope
+        .binder
+        .bind_context
+        .add_generic_binding(table_index, "__show_setting", names.clone(), types.clone())?;
+    let plan = LogicalOperator::new(LogicalKind::ChunkGet {
+        table_index,
+        chunk_types: types.clone(),
+        collection: Arc::from(vec![chunk]),
+    });
+    Ok(Some(BoundStatement::new(plan, names, types)))
 }
