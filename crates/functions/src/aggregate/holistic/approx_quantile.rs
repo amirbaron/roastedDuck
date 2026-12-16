@@ -454,10 +454,9 @@ fn bind(function: &mut AggregateFunction, input: &BindInput<'_>) -> Result<Optio
     };
     let ty = input.argument_types[0].clone();
     if ty.id() == LogicalTypeId::Decimal {
-        // `ReplaceApproxQuantileDecimal`: a new function without a catalog entry that keeps
+        // `ReplaceApproxQuantileDecimal` (`ReplaceImplementation` keeps the catalog entry), which keeps
         // the declared quantile argument.
         let list = function.return_type.id() == LogicalTypeId::List;
-        function.clear_catalog_entry();
         function.ops = typed_ops(ty.physical_type(), &ty, list)?;
         function.return_type = if list {
             LogicalType::list(ty.clone())

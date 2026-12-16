@@ -79,6 +79,8 @@ pub(super) const BUILTIN_FUNCTIONS: &[(FunctionKind, &str)] = &[
     (FunctionKind::Scalar, "current_query_id"),
     (FunctionKind::Scalar, "current_transaction_id"),
     (FunctionKind::Scalar, "currval"),
+    (FunctionKind::Aggregate, "decimal_average"),
+    (FunctionKind::Scalar, "decimal_division"),
     (FunctionKind::Scalar, "divide"),
     (FunctionKind::Scalar, "ends_with"),
     (FunctionKind::Scalar, "error"),

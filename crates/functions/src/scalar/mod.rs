@@ -54,6 +54,7 @@ pub fn scalar_functions() -> Vec<ScalarFunctionSet> {
     let mut sets = vec![
         arithmetic::divide_functions(),
         operator::comparison::between_functions(),
+        operator::decimal_division::decimal_division_functions(),
     ];
     sets.extend(operator::comparison::comparison_functions());
     sets.extend([

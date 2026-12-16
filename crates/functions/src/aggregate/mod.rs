@@ -105,6 +105,7 @@ pub fn aggregate_functions() -> Result<Vec<AggregateFunctionSet>> {
         quantile::median_functions(),
         quantile::mad_functions()?,
         lttb::lttb_functions(),
+        crate::aggregate::distributive::decimal_avg::decimal_average_functions(),
     ]);
     sets.extend(regression::regression_functions());
     sets.push(crate::scalar::aggregate_export::combine_aggr_functions());
