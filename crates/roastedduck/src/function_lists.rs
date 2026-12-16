@@ -18,6 +18,7 @@ pub(super) const BUILTIN_FUNCTIONS: &[(FunctionKind, &str)] = &[
     (FunctionKind::Scalar, "-"),
     (FunctionKind::Scalar, "/"),
     (FunctionKind::Scalar, "//"),
+    (FunctionKind::Scalar, "__internal_barrier"),
     (FunctionKind::Scalar, "__internal_compress_integral_ubigint"),
     (FunctionKind::Scalar, "__internal_compress_integral_uinteger"),
     (FunctionKind::Scalar, "__internal_compress_integral_usmallint"),

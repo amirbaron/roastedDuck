@@ -470,7 +470,8 @@ fn view_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                         query: Box::new(view.query.clone()),
                         names: view.names.clone(),
                         column_comments: view.column_comments.clone(),
-                        security_type: roastedduck_ast::ViewSecurityType::RegularView,
+                        security_type: view.security_type,
+                        defer_binding: false,
                     })),
                 );
                 Ok(vec![
@@ -889,6 +890,7 @@ pub(crate) fn register_default_views(system: &Catalog) -> Result<()> {
                     column_comments: roastedduck_common::OrderedMap::default(),
                     sql: roastedduck_common::ByteString::from(*sql),
                     depth: roastedduck_ast::StatementDepth::default(),
+                    security_type: roastedduck_ast::ViewSecurityType::RegularView,
                 }
                 .measured(),
             ),

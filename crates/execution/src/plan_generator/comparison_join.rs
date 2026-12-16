@@ -141,15 +141,87 @@ fn rewrite_join_condition(expression: &mut Expression, offset: u64) {
 /// The physical join for a comparison join of the planned `left` and `right` inputs
 /// with the given cardinality estimates (DuckDB's `PlanComparisonJoin` after planning
 /// the children).
+/// The output of a join of `left` and `right` without projection maps, and the
+/// references that select the columns the projection maps keep from it: a join operator
+/// that emits whole input rows gets a projection on top.
+pub(crate) fn projection_map_selection(
+    join_type: JoinType,
+    left_types: &[LogicalType],
+    right_types: &[LogicalType],
+    left_projection_map: &[u64],
+    right_projection_map: &[u64],
+) -> Result<(Vec<LogicalType>, Vec<Expression>)> {
+    let select = |types: &[LogicalType], map: &[u64], offset: usize| -> Result<Vec<Expression>> {
+        let indexes: Vec<u64> = if map.is_empty() {
+            (0..types.len() as u64).collect()
+        } else {
+            map.to_vec()
+        };
+        indexes
+            .iter()
+            .map(|&index| {
+                types
+                    .get(index as usize)
+                    .map(|ty| Expression::reference("", ty.clone(), offset as u64 + index))
+                    .ok_or_else(|| Error::internal("join projection map out of range"))
+            })
+            .collect()
+    };
+    let mut join_types = left_types.to_vec();
+    let mut select_list = select(left_types, left_projection_map, 0)?;
+    match join_type {
+        JoinType::Semi | JoinType::Anti => {}
+        JoinType::Mark => {
+            join_types.push(LogicalType::BOOLEAN);
+            select_list.push(Expression::reference("", LogicalType::BOOLEAN, left_types.len() as u64));
+        }
+        JoinType::RightSemi | JoinType::RightAnti => {
+            join_types = right_types.to_vec();
+            select_list = select(right_types, right_projection_map, 0)?;
+        }
+        _ => {
+            join_types.extend(right_types.iter().cloned());
+            select_list.extend(select(right_types, right_projection_map, left_types.len())?);
+        }
+    }
+    Ok((join_types, select_list))
+}
+
 pub(crate) fn create_comparison_join(
     generator: &PlanGenerator,
-    join: LogicalComparisonJoin,
+    mut join: LogicalComparisonJoin,
     types: Vec<LogicalType>,
     left: PhysicalRef,
     right: PhysicalRef,
     cardinalities: (u64, u64),
 ) -> Result<PhysicalRef> {
     let settings = generator.join_settings();
+    let has_projection_maps = !join.left_projection_map.is_empty() || !join.right_projection_map.is_empty();
+    if has_projection_maps {
+        let uses_hash_join = !join.conditions.is_empty() && {
+            let (equality, ranges) = has_equality(&join.conditions)?;
+            let can_iejoin = ranges >= 2
+                && generator.working_tables.is_empty()
+                && !matches!(
+                    join.join_type,
+                    JoinType::Semi | JoinType::Anti | JoinType::RightAnti | JoinType::RightSemi | JoinType::Mark
+                );
+            equality && !(settings.prefer_range_joins && can_iejoin)
+        };
+        if !uses_hash_join {
+            // Only the hash join selects columns by projection map: plan the join over whole
+            // rows and project the mapped columns.
+            let (join_types, select_list) = projection_map_selection(
+                join.join_type,
+                left.types(),
+                right.types(),
+                &std::mem::take(&mut join.left_projection_map),
+                &std::mem::take(&mut join.right_projection_map),
+            )?;
+            let plan = create_comparison_join(generator, join, join_types, left, right, cardinalities)?;
+            return Ok(Arc::new(crate::operators::PhysicalProjection::new(types, select_list, plan)));
+        }
+    }
     if join.conditions.is_empty() {
         return Ok(Arc::new(PhysicalCrossProduct::new(types, left, right)));
     }
@@ -183,9 +255,6 @@ pub(crate) fn create_comparison_join(
                 cardinalities.0,
             ),
         ));
-    }
-    if !join.left_projection_map.is_empty() || !join.right_projection_map.is_empty() {
-        return Err(Error::not_implemented("join projection maps for range joins"));
     }
     let (lhs_cardinality, rhs_cardinality) = cardinalities;
     if lhs_cardinality < settings.nested_loop_join_threshold

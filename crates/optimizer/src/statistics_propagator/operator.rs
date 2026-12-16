@@ -137,6 +137,7 @@ impl StatisticsPropagator<'_> {
             | LogicalOperatorType::LogicalExcept
             | LogicalOperatorType::LogicalIntersect => self.propagate_set_operation(node),
             LogicalOperatorType::LogicalOrderBy => self.propagate_order(node),
+            LogicalOperatorType::LogicalSecureView => self.propagate_secure_view(node),
             LogicalOperatorType::LogicalWindow => self.propagate_window(node),
             LogicalOperatorType::LogicalLimit => {
                 // DuckDB's `PropagateStatistics(LogicalLimit)`: a constant limit bounds the
@@ -505,6 +506,25 @@ impl StatisticsPropagator<'_> {
             return Ok(None);
         };
         Ok(multiply_cardinalities(Some(left), right))
+    }
+
+    /// DuckDB 2.0.1's `PropagateStatistics(LogicalSecureView)`: the view's contents are
+    /// optimized with their own statistics, but only the statistics of the columns it emits
+    /// may cross the boundary, and only if it emits every row it reads; otherwise they
+    /// would expose values of rows it does not return (through `stats()`, or by pruning a
+    /// filter above it). No cardinality escapes a view that hides rows either.
+    fn propagate_secure_view(&mut self, node: &mut LogicalOperator) -> Result<Option<NodeStatistics>> {
+        let before: std::collections::HashSet<ColumnBinding> = self.statistics_map.keys().copied().collect();
+        let child_stats = self.propagate_child(node, 0)?;
+        let propagate = matches!(&node.kind, LogicalKind::SecureView(view) if view.propagate_statistics);
+        let exposed: std::collections::HashSet<ColumnBinding> = if propagate {
+            node.column_bindings().into_iter().collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        self.statistics_map
+            .retain(|binding, _| before.contains(binding) || exposed.contains(binding));
+        Ok(if propagate { child_stats } else { None })
     }
 
     /// DuckDB's `PropagateStatistics(LogicalOrder)`.

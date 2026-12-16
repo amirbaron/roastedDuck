@@ -19,7 +19,7 @@ use roastedduck_types::{LogicalType, Value};
 
 use super::super::query_node::plan_subqueries;
 use super::super::tableref::bind_joinref::{JoinSpec, bind_bound_join};
-use super::super::tableref::{bind_table_ref, table_references};
+use super::super::tableref::bind_table_ref;
 use super::super::{BindScope, Binder, BindingAlias, BoundStatement, Scope};
 use super::modify::{
     InsertColumnList, UpdateSet, bind_insert_column_list, bind_row_id_column, bind_update_constraints,
@@ -245,52 +245,42 @@ fn bind_merge_action(
     Ok(result)
 }
 
-/// Rewrites references to `source_bindings` into references to the projection
-/// `new_table_index` pushed above the source (DuckDB's `RewriteMergeBindings`).
-fn rewrite_merge_bindings(
-    expression: &mut Expression,
-    source_bindings: &[ColumnBinding],
-    new_table_index: u64,
-) {
-    if let crate::expression::ExpressionKind::ColumnRef(column) = &mut expression.kind {
-        if let Some(position) = source_bindings
-            .iter()
-            .position(|binding| *binding == column.binding)
-        {
-            column.binding = ColumnBinding::new(new_table_index, position as u64);
-        }
-        return;
-    }
-    let _: Result<()> = expression.try_for_each_child_mut(|child| {
-        rewrite_merge_bindings(child, source_bindings, new_table_index);
-        Ok(())
-    });
-}
-
-/// Rewrites the references of one operator's expressions (not its children's).
-fn rewrite_operator_bindings(
-    op: &mut LogicalOperator,
-    source_bindings: &[ColumnBinding],
-    new_table_index: u64,
-) {
-    op.for_each_expression_mut(|expression| {
-        rewrite_merge_bindings(expression, source_bindings, new_table_index);
-    });
-}
-
 /// The join operator below the filters/projections that binding the join produced.
-fn join_operator(root: &mut LogicalOperator) -> Result<&mut LogicalOperator> {
-    let mut current = root;
-    while current.children.len() == 1 {
-        current = &mut current.children[0];
+/// Whether the subtree of `op` holds the operator with node id `target`.
+fn contains_operator(op: &LogicalOperator, target: u64) -> bool {
+    op.node_id() == target
+        || roastedduck_common::stack::grow(|| op.children.iter().any(|child| contains_operator(child, target)))
+}
+
+/// The join between the source and the target (DuckDB 2.0.1's `FindMergeJoin`):
+/// subqueries in the join condition add other joins above it. Returns the join and the
+/// position of its source child.
+fn find_merge_join(op: &mut LogicalOperator, source: u64, target: u64) -> Option<(&mut LogicalOperator, usize)> {
+    if op.children.len() == 2 {
+        for source_index in 0..2 {
+            if contains_operator(&op.children[source_index], source)
+                && contains_operator(&op.children[1 - source_index], target)
+            {
+                return Some((op, source_index));
+            }
+        }
     }
-    if current.children.len() != 2 {
-        return Err(Error::not_implemented(roastedduck_common::byte_format!(
+    roastedduck_common::stack::grow(move || {
+        op.children
+            .iter_mut()
+            .find_map(|child| find_merge_join(child, source, target))
+    })
+}
+
+/// [`find_merge_join`], or the error of a join that was not found.
+fn join_operator(root: &mut LogicalOperator, source: u64, target: u64) -> Result<(&mut LogicalOperator, usize)> {
+    let operator_type = root.operator_type();
+    find_merge_join(root, source, target).ok_or_else(|| {
+        Error::not_implemented(roastedduck_common::byte_format!(
             "Expected a join after binding a join operator - but got a {}",
-            current.operator_type().name()
-        )));
-    }
-    Ok(current)
+            operator_type.name()
+        ))
+    })
 }
 
 /// `MERGE INTO` (DuckDB's `Binder::Bind(MergeIntoStatement &)`).
@@ -416,6 +406,10 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
         std::mem::take(&mut stmt.using_columns)
     };
     let mut join_condition = stmt.join_condition.take();
+    let source_node = source_bound.plan.node_id();
+    let target_node = find_get(&mut bound_table.plan, target_index)
+        .map(|get| get.node_id())
+        .ok_or_else(|| Error::internal("MERGE target scan not found"))?;
     let bound_join = bind_bound_join(
         scope,
         JoinSpec {
@@ -482,38 +476,44 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
     if has_not_matched_by_source {
         // A marker pushed into the source tells whether a row has a source match.
         let new_proj_index = scope.generate_table_index();
-        let root_is_join = root.children.len() != 1;
-        let join = join_operator(&mut root)?;
-        let source_side = usize::from(table_references(&join.children[0]).contains(&target_index));
-        let source_plan = &mut join.children[source_side];
-        source_plan.resolve_operator_types()?;
-        let source_bindings = source_plan.column_bindings();
-        let mut select_list: Vec<Expression> = source_bindings
-            .iter()
-            .zip(&source_plan.types)
-            .map(|(&binding, ty)| Expression::column_ref("", ty.clone(), binding, 0))
-            .collect();
-        let marker_binding = ColumnBinding::new(new_proj_index, select_list.len() as u64);
-        let mut marker = Expression::constant(Value::integer(42));
-        marker.alias = "source_marker".into();
-        select_list.push(marker);
-        let source_op = std::mem::replace(source_plan, LogicalOperator::new(LogicalKind::CrossProduct));
-        *source_plan = LogicalOperator::projection(new_proj_index, select_list, source_op);
-
-        for expression in &mut projection_expressions {
-            rewrite_merge_bindings(expression, &source_bindings, new_proj_index);
-        }
-        rewrite_operator_bindings(join, &source_bindings, new_proj_index);
-        if !root_is_join {
-            rewrite_operator_bindings(&mut root, &source_bindings, new_proj_index);
-        }
+        let (source_bindings, marker_binding, source_node) = {
+            let (join, source_side) = join_operator(&mut root, source_node, target_node)?;
+            let source_plan = &mut join.children[source_side];
+            source_plan.resolve_operator_types()?;
+            let source_bindings = source_plan.column_bindings();
+            let mut select_list: Vec<Expression> = source_bindings
+                .iter()
+                .zip(&source_plan.types)
+                .map(|(&binding, ty)| Expression::column_ref("", ty.clone(), binding, 0))
+                .collect();
+            let marker_binding = ColumnBinding::new(new_proj_index, select_list.len() as u64);
+            let mut marker = Expression::constant(Value::integer(42));
+            marker.alias = "source_marker".into();
+            select_list.push(marker);
+            let source_op = std::mem::replace(source_plan, LogicalOperator::new(LogicalKind::CrossProduct));
+            *source_plan = LogicalOperator::projection(new_proj_index, select_list, source_op);
+            (source_bindings, marker_binding, source_plan.node_id())
+        };
+        // Remap the source references above the marker projection, those of correlated
+        // subqueries in the join condition included (2.0.1's `CorrelatedColumnBindingReplacer`
+        // with the source as stop operator).
+        let mut replacer = crate::binding_rewrite::ColumnBindingReplacer::correlated();
+        replacer.add_replacements(
+            &source_bindings,
+            &crate::generate_column_bindings(new_proj_index, source_bindings.len()),
+        )?;
+        replacer.stop_operator = Some(source_node);
+        replacer.visit_operator(&mut root, Some(scope.binder));
         for action in merge.actions.values_mut().flatten() {
             if let Some(condition) = &mut action.condition {
-                rewrite_merge_bindings(condition, &source_bindings, new_proj_index);
+                replacer.visit_expression(condition, Some(scope.binder));
             }
             for expression in &mut action.expressions {
-                rewrite_merge_bindings(expression, &source_bindings, new_proj_index);
+                replacer.visit_expression(expression, Some(scope.binder));
             }
+        }
+        for expression in &mut projection_expressions {
+            replacer.visit_expression(expression, Some(scope.binder));
         }
         merge.source_marker = Some(projection_expressions.len());
         let mut marker_ref = Expression::column_ref("source_marker", LogicalType::INTEGER, marker_binding, 0);

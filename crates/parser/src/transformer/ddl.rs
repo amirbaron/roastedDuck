@@ -663,6 +663,7 @@ impl<'a> Transformer<'a> {
             names: Vec::new(),
             column_comments: roastedduck_common::OrderedMap::default(),
             security_type: roastedduck_ast::ViewSecurityType::RegularView,
+            defer_binding: false,
         };
         let mut info = create_info("", CreateInfoKind::View(Box::new(view_info)));
         info.catalog = catalog;

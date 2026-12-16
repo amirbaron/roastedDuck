@@ -359,9 +359,23 @@ fn bind_create_view_info(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
     let CreateInfoKind::View(view) = &mut info.kind else {
         return Err(Error::internal("expected a view"));
     };
-    // secure views: a later milestone of the 2.0 port
-    if view.security_type == roastedduck_ast::ViewSecurityType::SecureView {
-        return Err(Error::not_implemented("CREATE SECURE VIEW is not supported yet"));
+    // A secure view cannot be stored in older storage formats: its creation is refused
+    // rather than the view silently becoming a regular one at the next checkpoint.
+    if view.security_type == roastedduck_ast::ViewSecurityType::SecureView
+        && !info.temporary
+        && let Some(found) = scope.context.catalog(&info.catalog)
+        && let Some(version) = found.storage_version()
+        && version < roastedduck_serde::StorageVersion::V2_0_0
+    {
+        return Err(Error::binder(
+            "CREATE SECURE VIEW is only supported for storage versions v2.0.0 and higher.\nUse an in-memory \
+             database, or ATTACH with (STORAGE_VERSION v2.0.0)",
+        ));
+    }
+    // `WITH (DEFER_BINDING)`: the query is bound when the view is read
+    // (`CreateViewBindingMode::SKIP_BINDING`).
+    if view.defer_binding {
+        return Ok(());
     }
     // A data-modifying CTE would run every time the view is read.
     for (_, cte) in view.query.node.cte_map.map.iter() {

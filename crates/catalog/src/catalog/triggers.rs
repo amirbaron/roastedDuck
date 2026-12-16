@@ -138,6 +138,19 @@ impl Catalog {
             return Err(entry_already_exists(CatalogType::Trigger, &name));
         }
         self.verify_dependencies_on_commit(transaction, &name, &dependencies);
+        // An `UPDATE OF` trigger names columns: the table it was bound against must still
+        // be current when it commits.
+        if !trigger.columns.is_empty()
+            && let Some(schema_entry) = self.schema(transaction, schema)
+            && let Some(contents) = schema_entry.as_schema()
+        {
+            transaction.push_catalog_undo(Box::new(crate::transaction::CommitCheck::TriggerTable {
+                trigger: name.clone(),
+                table: table_name.clone(),
+                tables: Arc::clone(&contents.tables),
+                transaction_id: transaction.transaction_id,
+            }));
+        }
         Ok(true)
     }
 
@@ -203,7 +216,32 @@ impl Catalog {
         let Some(set) = definition.triggers.set() else {
             return Ok(());
         };
-        for trigger in set.scan(transaction) {
+        // Concurrent uncommitted (or later committed) triggers that read the column are
+        // not in this snapshot: they conflict, and the caller retries once they are done.
+        let mut visible = Vec::new();
+        set.scan_with_conflict_detection(
+            transaction,
+            |entry| visible.push(Arc::clone(entry)),
+            |entry| {
+                let EntryKind::Trigger(info) = &entry.kind else {
+                    return Ok(());
+                };
+                if info.columns.iter().any(|column| column.eq_ignore_ascii_case(old)) {
+                    return Err(Error::new_bytes(
+                        roastedduck_common::ErrorKind::Transaction,
+                        roastedduck_common::byte_format!(
+                            "Catalog write-write conflict on alter with {}: trigger {} references column {} which \
+                             is being renamed",
+                            table.name(),
+                            entry.name(),
+                            old
+                        ),
+                    ));
+                }
+                Ok(())
+            },
+        )?;
+        for trigger in visible {
             let EntryKind::Trigger(info) = &trigger.kind else {
                 continue;
             };

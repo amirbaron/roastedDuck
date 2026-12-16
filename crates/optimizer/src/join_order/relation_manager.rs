@@ -20,7 +20,7 @@ use super::cardinality_estimator::DEFAULT_SEMI_ANTI_SELECTIVITY;
 use super::query_graph_manager::FilterInfo;
 use super::relation_set::RelationSet;
 use super::relation_statistics::{
-    DEFAULT_SELECTIVITY, RelationStats, combine_stats_of_non_reorderable_operator, extract_aggregation_stats,
+    DEFAULT_SELECTIVITY, DistinctCount, RelationStats, combine_stats_of_non_reorderable_operator, extract_aggregation_stats,
     extract_get_stats, extract_projection_stats, extract_window_stats, uniform_stats,
 };
 use crate::expression_util::visit_column_refs;
@@ -62,6 +62,8 @@ const fn operator_needs_relation(op_type: LogicalOperatorType) -> bool {
             | LogicalOperatorType::LogicalAggregateAndGroupBy
             | LogicalOperatorType::LogicalWindow
             | LogicalOperatorType::LogicalSample
+            // 2.0.1: the view is one relation, its contents optimized on their own.
+            | LogicalOperatorType::LogicalSecureView
     )
 }
 
@@ -74,6 +76,11 @@ const fn operator_is_non_reorderable(op_type: LogicalOperatorType) -> bool {
             | LogicalOperatorType::LogicalIntersect
             | LogicalOperatorType::LogicalAnyJoin
             | LogicalOperatorType::LogicalAsofJoin
+            // 2.0.1: DML operators have side effects and are never reordered away or passed
+            // through (a decorrelated row trigger body puts one below a cross product).
+            | LogicalOperatorType::LogicalInsert
+            | LogicalOperatorType::LogicalUpdate
+            | LogicalOperatorType::LogicalDelete
     )
 }
 
@@ -91,6 +98,10 @@ fn join_is_reorderable(op: &LogicalOperator) -> bool {
         LogicalKind::ComparisonJoin(join)
             if op.operator_type() == LogicalOperatorType::LogicalComparisonJoin =>
         {
+            // 2.0.1: a join that selects its output by projection map keeps its place.
+            if !join.left_projection_map.is_empty() || !join.right_projection_map.is_empty() {
+                return false;
+            }
             matches!(join.join_type, JoinType::Inner | JoinType::Semi | JoinType::Anti)
                 && join.conditions.iter().any(|condition| {
                     contains_column_ref(&condition.left) && contains_column_ref(&condition.right)
@@ -246,7 +257,12 @@ impl RelationManager {
         let mut limit: Option<u64> = None;
         loop {
             let op = node_mut(root, &path);
-            if op.children.len() != 1 || operator_needs_relation(op.operator_type()) {
+            // 2.0.1: never past a non-reorderable operator such as a DML node, which stays
+            // its own relation rather than being skipped and dropped by the reconstruction.
+            if op.children.len() != 1
+                || operator_needs_relation(op.operator_type())
+                || operator_is_non_reorderable(op.operator_type())
+            {
                 break;
             }
             if matches!(op.kind, LogicalKind::Filter { .. }) {
@@ -471,6 +487,10 @@ impl RelationManager {
                 self.extract_delim_join(optimizer, root, &path, input_path)?;
                 Ok(false)
             }
+            LogicalOperatorType::LogicalSecureView => {
+                self.add_secure_view_relation(optimizer, root, &path, input_path)?;
+                Ok(true)
+            }
             LogicalOperatorType::LogicalDelimGet => {
                 let stats = optimizer
                     .delim_scan_stats
@@ -482,6 +502,57 @@ impl RelationManager {
             }
             _ => Ok(false),
         }
+    }
+
+    /// The secure view case of `ExtractJoinRelations` (DuckDB 2.0.1): the view is one
+    /// relation, its contents are optimized on their own, and only what the view reports
+    /// crosses the boundary: its own estimate, and the distinct counts of its columns only
+    /// if it may propagate statistics.
+    fn add_secure_view_relation(
+        &mut self,
+        optimizer: &JoinOrderOptimizer<'_>,
+        root: &mut LogicalOperator,
+        path: &[usize],
+        input_path: &[usize],
+    ) -> Result<()> {
+        let mut child_stats = RelationStats::default();
+        Self::optimize_child(optimizer, root, path, 0, &mut child_stats)?;
+        let op = node_mut(root, path);
+        let cardinality = op.estimate_cardinality();
+        op.estimated_cardinality = Some(cardinality);
+        let column_count = op.column_bindings().len();
+        let LogicalKind::SecureView(view) = &op.kind else {
+            return Err(roastedduck_common::Error::internal("expected a secure view"));
+        };
+        let mut stats = RelationStats {
+            cardinality,
+            table_name: view.view_name.clone(),
+            stats_initialized: true,
+            ..RelationStats::default()
+        };
+        let domain_cap = cardinality.max(1);
+        for index in 0..column_count {
+            let child_domain = child_stats
+                .column_distinct_count
+                .get(index)
+                .filter(|_| view.propagate_statistics);
+            let domain = child_domain.map_or(
+                DistinctCount {
+                    distinct_count: domain_cap,
+                    from_hll: false,
+                },
+                |domain| DistinctCount {
+                    distinct_count: domain.distinct_count.min(domain_cap),
+                    from_hll: domain.from_hll,
+                },
+            );
+            stats.column_distinct_count.push(domain);
+            stats
+                .column_names
+                .push(child_stats.column_names.get(index).cloned().unwrap_or_default());
+        }
+        self.add_relation(root, input_path, stats);
+        Ok(())
     }
 
     /// The delim join case of `ExtractJoinRelations`: its inputs are optimized with the
@@ -611,6 +682,13 @@ impl RelationManager {
             } else {
                 let mut leftover = Vec::new();
                 for expression in std::mem::take(&mut op.expressions) {
+                    // 2.0.1 keeps a filter with a barrier at the root of the reordered
+                    // joins (`must_remain_at_root`): it must not end up below one of them.
+                    // It stays in its filter, above the joins this pass reorders.
+                    if expression.contains_barrier() {
+                        leftover.push(expression);
+                        continue;
+                    }
                     if filter_set.iter().any(|existing| existing.equals(&expression)) {
                         continue;
                     }

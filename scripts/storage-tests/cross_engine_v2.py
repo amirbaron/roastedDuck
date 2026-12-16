@@ -319,6 +319,37 @@ TRIGGER_DATA = {
 # Triggers need storage version v2.0.0 in a database file.
 TRIGGER_OLD_VERSION = "CREATE TABLE t (i INTEGER); CREATE TRIGGER tr AFTER INSERT ON t INSERT INTO t VALUES (1);"
 
+# Secure views (`CREATE SECURE VIEW`, `security_type` property 207 of the view's CreateInfo,
+# v2.0.0) and FOR EACH ROW triggers with the writes they fire (M3 part 2), written into the
+# WAL and into a checkpoint by each engine at v2.0.0.
+SECURE_SCRIPTS = {
+    'views': (
+        "CREATE TABLE hidden (i INTEGER, s VARCHAR); INSERT INTO hidden VALUES (1, 'a'), (2, 'secret'); "
+        "CREATE SECURE VIEW sv AS SELECT i FROM hidden WHERE s <> 'secret'; "
+        "CREATE SECURE VIEW sv2 (x) AS SELECT i + 1 FROM hidden; "
+        "CREATE VIEW rv AS SELECT * FROM sv; "
+        "CREATE SECURE VIEW gone AS SELECT 1; DROP VIEW gone; "
+        "CREATE OR REPLACE SECURE VIEW sv2 (x, y) AS SELECT i, s FROM hidden WHERE i > 1; "
+        "COMMENT ON VIEW sv IS 'barrier';"
+    ),
+    'row-triggers': (
+        "CREATE TABLE t (i INTEGER, s VARCHAR); CREATE TABLE audit (i INTEGER, s VARCHAR); "
+        "CREATE TRIGGER t_ins AFTER INSERT ON t FOR EACH ROW INSERT INTO audit VALUES (NEW.i, NEW.s); "
+        "CREATE TRIGGER t_del AFTER DELETE ON t FOR EACH ROW INSERT INTO audit VALUES (-OLD.i, 'del'); "
+        "INSERT INTO t VALUES (1, 'a'), (1, 'a'), (2, NULL); DELETE FROM t WHERE i = 2;"
+    ),
+}
+SECURE_QUERIES = (
+    "SELECT schema_name, view_name, comment, sql FROM duckdb_views() WHERE database_name = 'db' ORDER BY ALL; "
+    "SELECT trigger_name, table_name, for_each, sql FROM duckdb_triggers() WHERE database_name = 'db' ORDER BY ALL; "
+)
+SECURE_DATA = {
+    'views': "USE db; SELECT * FROM sv ORDER BY ALL; SELECT * FROM sv2 ORDER BY ALL; SELECT * FROM rv ORDER BY ALL;",
+    'row-triggers': ("USE db; SELECT * FROM audit ORDER BY ALL; INSERT INTO t VALUES (5, 'x'); "
+                     "SELECT * FROM audit ORDER BY ALL;"),
+}
+SECURE_OLD_VERSION = "CREATE TABLE t (i INTEGER); CREATE SECURE VIEW v AS SELECT * FROM t;"
+
 # Sequences written at v1.5.0 (no `last_value`): a cycled one whose counter wrapped, one
 # whose last value is the counter minus the increment, and one never used.
 SEQUENCE_SCHEMA = ("CREATE SEQUENCE cyc START 1 MAXVALUE 2 CYCLE; SELECT nextval('cyc'), nextval('cyc'); "
@@ -669,6 +700,15 @@ def trigger_cases(engines, out, env, tool):
                            TRIGGER_OLD_VERSION)
 
 
+def secure_cases(engines, out, env, tool):
+    """Secure views and row triggers at v2.0.0, as `nested_cases`: SECURE_SCRIPTS written
+    into the WAL and into a checkpoint by each engine, compared entry by entry and byte for
+    byte, read back by both engines with the same answers; at v1.5.0 both engines refuse
+    `CREATE SECURE VIEW` with the same error."""
+    return v2_object_cases(engines, out, env, tool, 'secure', SECURE_SCRIPTS, SECURE_QUERIES, SECURE_DATA,
+                           SECURE_OLD_VERSION)
+
+
 def v2_object_cases(engines, out, env, tool, prefix, scripts, queries, data, old_version):
     """The cases of catalog objects that need storage version v2.0.0 (see `nested_cases`)."""
     NESTED_SCRIPTS, NESTED_QUERIES, NESTED_DATA, NESTED_OLD_VERSION = scripts, queries, data, old_version
@@ -968,7 +1008,7 @@ def main():
     parser.add_argument('out', type=Path)
     parser.add_argument('--entries-tool', type=Path, default=None)
     parser.add_argument('--cases', default=None,
-                        help='comma-separated subset of expression,plain,gap,nested,trigger,sequence,statistics,catalog '
+                        help='comma-separated subset of expression,plain,gap,nested,trigger,secure,sequence,statistics,catalog '
                              '(default: all; catalog needs --entries-tool)')
     args = parser.parse_args()
     out = args.out.resolve()
@@ -978,7 +1018,7 @@ def main():
     engines = {'rust': args.rust.resolve(), 'cpp': args.cpp.resolve()}
     tool = args.entries_tool.resolve() if args.entries_tool else None
     selected = (args.cases.split(',') if args.cases
-                else ['expression', 'plain', 'gap', 'nested', 'trigger', 'sequence', 'statistics']
+                else ['expression', 'plain', 'gap', 'nested', 'trigger', 'secure', 'sequence', 'statistics']
                 + (['catalog'] if tool else []))
     cases = []
     if 'expression' in selected:
@@ -991,6 +1031,8 @@ def main():
         cases += nested_cases(engines, out, env, tool)
     if 'trigger' in selected:
         cases += trigger_cases(engines, out, env, tool)
+    if 'secure' in selected:
+        cases += secure_cases(engines, out, env, tool)
     if 'sequence' in selected:
         cases += sequence_cases(engines, out, env)
     if 'statistics' in selected:

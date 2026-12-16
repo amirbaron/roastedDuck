@@ -134,6 +134,17 @@ impl LogicalOperator {
     /// The operator's key-value lines in `EXPLAIN` output (DuckDB's `ParamsToString`).
     pub fn params_to_string(&self) -> RenderParams {
         let mut result = RenderParams::new();
+        if let LogicalKind::SecureView(view) = &self.kind {
+            // `LogicalSecureView::ParamsToString`.
+            result.insert("View".to_owned(), view.view_name.clone());
+            if !view.pushed_filters.is_empty() {
+                result.insert(
+                    "Filters".to_owned(),
+                    roastedduck_common::ByteString::join(&view.pushed_filters, b"\n"),
+                );
+            }
+            return result;
+        }
         match &self.kind {
             LogicalKind::Aggregate(aggregate) => {
                 result.insert("Groups".to_owned(), names(&aggregate.groups));
@@ -240,6 +251,10 @@ impl RenderSource for &LogicalOperator {
     }
 
     fn render_children(&self) -> Vec<Self> {
+        // The operators inside a secure view are never shown (DuckDB's `HidesChildren`).
+        if matches!(self.kind, LogicalKind::SecureView(_)) {
+            return Vec::new();
+        }
         self.children.iter().collect()
     }
 }

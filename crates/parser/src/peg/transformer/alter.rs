@@ -293,9 +293,16 @@ impl PegTransformer {
             }
             _ => return Err(Error::not_implemented("Altering schemas is not yet supported")),
         };
+        // The schema's whole path, resolved by the binder as `CREATE SCHEMA` resolves it
+        // (`ResolveCatalog`): its first part may be a catalog.
+        let path: Vec<ByteString> = std::iter::once(qualified_name.catalog)
+            .chain(qualified_name.schema.path())
+            .chain(std::iter::once(qualified_name.name))
+            .filter(|part| !part.is_empty())
+            .collect();
         Ok(AlterInfo {
-            catalog: qualified_name.schema.leaf(),
-            schema: SchemaKey::new(qualified_name.name),
+            catalog: ByteString::new(),
+            schema: SchemaKey::from_path(&path),
             name: ByteString::new(),
             if_not_found: on_entry_not_found(if_exists),
             allow_internal: false,

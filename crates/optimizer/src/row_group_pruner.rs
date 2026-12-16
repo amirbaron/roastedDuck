@@ -150,6 +150,7 @@ fn find_logical_get(
     let options = PushdownOptions {
         allow_casts: false,
         through_limits: true,
+        cross_secure_views: false,
     };
     let mut path = vec![0];
     let mut targets = Vec::new();

@@ -31,6 +31,7 @@ mod partitioned_aggregate;
 mod perfect_hash_aggregate;
 mod pivot;
 mod projection;
+mod secure_view;
 mod radix_sink;
 mod remote_modify;
 mod result_collector;
@@ -93,6 +94,7 @@ pub use perfect_hash_aggregate::{
 };
 pub use pivot::PhysicalPivot;
 pub use projection::PhysicalProjection;
+pub use secure_view::PhysicalSecureView;
 pub use remote_modify::{PhysicalRemoteModify, RemoteModifyTarget};
 pub use result_collector::{
     CollectedResult, CollectedRows, CollectorKind, PhysicalResultCollector, QueryResultMemoryType,

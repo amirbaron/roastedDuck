@@ -37,6 +37,37 @@ pub struct Planner {
     context: Arc<ClientContext>,
 }
 
+/// Replaces each row trigger by a dependent join of its rows and its body, so that the
+/// decorrelation of dependent joins flattens the body (DuckDB 2.0.1's
+/// `RewriteTriggersToDependent`). A body has side effects and fires once per row: it is
+/// deduplicated on a `row_number()` key, not on the `NEW` columns, under which rows with
+/// equal values would fire once (`PerformDuplicateElimination`'s `perform_delim = false`).
+fn rewrite_triggers_to_dependent(binder: &Binder, op: &mut LogicalOperator) {
+    use crate::operator::{LogicalDependentJoin, LogicalKind};
+    roastedduck_common::stack::grow(|| {
+        for child in &mut op.children {
+            rewrite_triggers_to_dependent(binder, child);
+        }
+    });
+    for child in &mut op.children {
+        let LogicalKind::Trigger(trigger) = &mut child.kind else {
+            continue;
+        };
+        let mut join = LogicalDependentJoin::new(roastedduck_ast::JoinType::Inner);
+        join.correlated_columns = std::mem::take(&mut trigger.correlated_columns);
+        join.correlated_columns.add_column(crate::binder::CorrelatedColumnInfo {
+            binding: crate::ColumnBinding::new(binder.generate_table_index(), 0),
+            logical_type: LogicalType::BIGINT,
+            name: "delim_index".into(),
+            depth: 0,
+        });
+        join.correlated_columns.set_delim_index_to_zero();
+        join.perform_delim = false;
+        let children = std::mem::take(&mut child.children);
+        *child = LogicalOperator::new(LogicalKind::DependentJoin(Box::new(join))).with_children(children);
+    }
+}
+
 /// DuckDB's `CheckTreeDepth`, walking the plan without recursion.
 fn check_tree_depth(op: &LogicalOperator, max_depth: u64) -> Result<()> {
     let mut pending = vec![(op, 0)];
@@ -315,9 +346,17 @@ impl Planner {
             }
             Err(error) => return Err(error),
         };
-        if let Some(bound_plan) = plan.take() {
+        if let Some(mut bound_plan) = plan.take() {
             check_tree_depth(&bound_plan, self.context.config.max_expression_depth)?;
-            plan = Some(crate::subquery::decorrelate_independent(&binder, bound_plan)?);
+            // planner.cpp: row triggers become dependent joins, what binding left of the
+            // subqueries is planned, then everything is flattened.
+            rewrite_triggers_to_dependent(&binder, &mut bound_plan);
+            crate::binder::query_node::RecursiveDependentJoinPlanner::plan(&mut binder, &mut bound_plan)?;
+            let decorrelated = crate::subquery::decorrelate_independent(&binder, bound_plan)?;
+            if crate::operator::debug_plan_enabled() {
+                eprintln!("{}", crate::operator::debug_plan(&decorrelated));
+            }
+            plan = Some(decorrelated);
         }
         let table_index_count = binder.table_index_count();
         let parameter_map = binder.take_parameters().unwrap_or_default();

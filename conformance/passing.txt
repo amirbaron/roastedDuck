@@ -351,6 +351,7 @@ test/issues/general/test_21832.test
 test/issues/general/test_2240.test
 test/issues/general/test_22624.test
 test/issues/general/test_23940.test
+test/issues/general/test_24049.test
 test/issues/general/test_2407.test
 test/issues/general/test_2416.test
 test/issues/general/test_24212.test
@@ -363,6 +364,7 @@ test/issues/general/test_2496.test
 test/issues/general/test_25373.test
 test/issues/general/test_2554.test_slow
 test/issues/general/test_26175_bind_once.test
+test/issues/general/test_26177.test
 test/issues/general/test_26274.test
 test/issues/general/test_26328.test
 test/issues/general/test_26957.test
@@ -610,7 +612,9 @@ test/optimizer/pushdown/issue_18202.test
 test/optimizer/pushdown/issue_18603.test
 test/optimizer/pushdown/issue_18653.test_slow
 test/optimizer/pushdown/lateral_projection_evaluation.test
+test/optimizer/pushdown/mark_to_semi_projection_map.test
 test/optimizer/pushdown/no_mark_to_semi_if_mark_index_is_projected.test
+test/optimizer/pushdown/non_inner_join_subquery_pushdown.test
 test/optimizer/pushdown/prefix_pushdown_null_constant.test
 test/optimizer/pushdown/pushdown_after_statistics.test
 test/optimizer/pushdown/pushdown_filter_on_coalesced_equal_outer_join_keys.test
@@ -636,6 +640,7 @@ test/optimizer/remove_unused_filter_column.test
 test/optimizer/reported_bugs/in_vs_where.test
 test/optimizer/row_number_virtual_column_local.test
 test/optimizer/sampling_pushdown.test_slow
+test/optimizer/statistics/constant_or_null_conjunction_effects.test
 test/optimizer/statistics/statistics_aggregate.test
 test/optimizer/statistics/statistics_between.test
 test/optimizer/statistics/statistics_case.test
@@ -644,6 +649,7 @@ test/optimizer/statistics/statistics_early_join_range.test
 test/optimizer/statistics/statistics_filter.test_slow
 test/optimizer/statistics/statistics_filter_multicolumn.test
 test/optimizer/statistics/statistics_is_null.test
+test/optimizer/statistics/statistics_join.test
 test/optimizer/statistics/statistics_join_arbitrary_condition.test
 test/optimizer/statistics/statistics_join_multicolumn.test
 test/optimizer/statistics/statistics_join_null.test
@@ -905,6 +911,7 @@ test/sql/alter/alter_col/test_drop_not_null.test
 test/sql/alter/alter_col/test_not_null_multi_tran.test
 test/sql/alter/alter_col/test_set_collate.test
 test/sql/alter/alter_col/test_set_not_null.test
+test/sql/alter/alter_schema_set_schema_options.test
 test/sql/alter/alter_table_nullability_requires_column.test
 test/sql/alter/alter_table_set_partitioned_by.test
 test/sql/alter/alter_table_set_sorted_by.test
@@ -1188,6 +1195,7 @@ test/sql/catalog/function/test_complex_macro.test
 test/sql/catalog/function/test_cross_catalog_macros.test
 test/sql/catalog/function/test_cte_macro.test
 test/sql/catalog/function/test_drop_macro.test
+test/sql/catalog/function/test_macro_correlated_cte.test
 test/sql/catalog/function/test_macro_default_arg.test_slow
 test/sql/catalog/function/test_macro_issue_13104.test
 test/sql/catalog/function/test_macro_issue_14276.test
@@ -1282,9 +1290,12 @@ test/sql/catalog/test_temporary.test
 test/sql/catalog/test_temporary_index.test
 test/sql/catalog/test_temporary_schema.test
 test/sql/catalog/test_unicode_schema.test
+test/sql/catalog/view/deferred_binding.test
 test/sql/catalog/view/nested_view_search_path.test
 test/sql/catalog/view/recursive_view.test
 test/sql/catalog/view/recursive_view_with_dependencies.test
+test/sql/catalog/view/secure_view.test
+test/sql/catalog/view/secure_view_persistence.test
 test/sql/catalog/view/test_loosely_qualified_view_sql.test
 test/sql/catalog/view/test_stacked_view.test
 test/sql/catalog/view/test_view.test
@@ -1951,6 +1962,7 @@ test/sql/create/create_using_index.test
 test/sql/cte/cte_bc.test
 test/sql/cte/cte_colname_issue_10074.test
 test/sql/cte/cte_describe.test
+test/sql/cte/cte_filter_pushdown_predicates.test
 test/sql/cte/cte_inlining_empty_result.test
 test/sql/cte/cte_issue_17311.test
 test/sql/cte/cte_null_values.test
@@ -1997,6 +2009,8 @@ test/sql/cte/materialized/test_recursive_cte_union_all_materialized.test
 test/sql/cte/materialized/test_recursive_cte_union_materialized.test
 test/sql/cte/recursive_array_slice.test
 test/sql/cte/recursive_cte_batch_index.test
+test/sql/cte/recursive_cte_complex_pipelines.test
+test/sql/cte/recursive_cte_correlated_bindings.test
 test/sql/cte/recursive_cte_correlated_complex.test
 test/sql/cte/recursive_cte_correlated_subquery.test_slow
 test/sql/cte/recursive_cte_error.test
@@ -2188,6 +2202,7 @@ test/sql/function/generic/least_greatest_enum.test
 test/sql/function/generic/least_greatest_types.test
 test/sql/function/generic/table_func_varargs.test
 test/sql/function/generic/test_approx_database_count.test
+test/sql/function/generic/test_barrier.test
 test/sql/function/generic/test_between_sideeffects.test
 test/sql/function/generic/test_boolean_test.test
 test/sql/function/generic/test_case.test_slow
@@ -2771,10 +2786,20 @@ test/sql/join/mark/large_mark_join.test_slow
 test/sql/join/mark/residual_predicate.test
 test/sql/join/mark/residual_vector_reuse.test
 test/sql/join/mark/test_mark_join_types.test_slow
+test/sql/join/natural/natural_join.test
 test/sql/join/nearest/nearest_basic.test
 test/sql/join/nearest/nearest_errors.test
 test/sql/join/nearest/nearest_parser.test
 test/sql/join/nearest/nearest_storage.test
+test/sql/join/non_inner_join_subquery.test
+test/sql/join/non_inner_join_subquery_pushdown.test
+test/sql/join/pair_dependent_full_outer_join_subquery.test
+test/sql/join/pair_dependent_full_outer_join_subquery_bindings.test
+test/sql/join/pair_dependent_full_outer_join_subquery_cte.test
+test/sql/join/pair_dependent_join_subquery.test
+test/sql/join/pair_dependent_outer_reference_subquery.test
+test/sql/join/pair_dependent_right_semi_anti.test
+test/sql/join/pair_dependent_volatile_subquery.test
 test/sql/join/positional/issue20086.test
 test/sql/join/positional/test_positional_join.test
 test/sql/join/pushdown/pushdown_generated_columns.test
@@ -2793,6 +2818,7 @@ test/sql/join/runtime_filter_row_number.test
 test/sql/join/runtime_filter_scalar_pushdown.test
 test/sql/join/semianti/10406-anti-on-ints-strings.test
 test/sql/join/semianti/antijoin.test
+test/sql/join/semianti/constant_comparison_join.test
 test/sql/join/semianti/mix_equality_inequality.test
 test/sql/join/semianti/plan_blockwise_NL_join_with_mutliple_conditions.test
 test/sql/join/semianti/right_anti.test
@@ -2939,10 +2965,12 @@ test/sql/merge/merge_into_returning_explain_no_optimizer.test
 test/sql/merge/merge_into_subquery.test
 test/sql/merge/merge_into_subquery_action.test
 test/sql/merge/merge_into_subquery_condition.test
+test/sql/merge/merge_into_subquery_condition_delete.test
 test/sql/merge/merge_into_too_few_columns.test
 test/sql/merge/merge_into_tpch.test_slow
 test/sql/merge/merge_into_tpch_by_name.test_slow
 test/sql/merge/merge_into_update_star.test
+test/sql/merge/merge_not_matched_by_source_join_order.test
 test/sql/merge/trigger_merge_into.test
 test/sql/multi_file/multi_file_schema_filter_casts.test
 test/sql/optimizer/anti_join_empty_rhs_projection_map.test
@@ -2985,6 +3013,11 @@ test/sql/optimizer/predicate_factoring.test
 test/sql/optimizer/projection_placement/lift_through_left_join_filter.test
 test/sql/optimizer/projection_placement/lift_through_nested_joins.test
 test/sql/optimizer/pushdown_extract_multiple_filters.test
+test/sql/optimizer/secure_view_build_side.test_slow
+test/sql/optimizer/secure_view_fallible_functions.test
+test/sql/optimizer/secure_view_join_order.test
+test/sql/optimizer/secure_view_pushdown.test
+test/sql/optimizer/secure_view_pushdown_compression.test
 test/sql/optimizer/string_stats_merge_truncated_prefix.test
 test/sql/optimizer/struct_extract_struct_pack_collation.test
 test/sql/optimizer/test_common_subplan_cte_binding_order.test
@@ -3292,6 +3325,7 @@ test/sql/pg_catalog/pg_settings.test
 test/sql/pg_catalog/pg_tablespace.test
 test/sql/pg_catalog/pg_type.test
 test/sql/pg_catalog/pg_views.test
+test/sql/pg_catalog/sqlalchemy.test
 test/sql/pg_catalog/system_functions.test
 test/sql/pivot/optional_pivots.test
 test/sql/pivot/pivot_15141.test
@@ -4245,6 +4279,8 @@ test/sql/subquery/any_all/test_any_all.test
 test/sql/subquery/any_all/test_any_array_subquery.test
 test/sql/subquery/any_all/test_any_left_join_in_on_clause.test
 test/sql/subquery/any_all/test_correlated_any_all.test
+test/sql/subquery/any_all/test_correlated_cte_in.test
+test/sql/subquery/any_all/test_correlated_in_left_join_mark.test
 test/sql/subquery/any_all/test_correlated_tuple_in.test
 test/sql/subquery/any_all/test_row_comparison_any_all.test
 test/sql/subquery/any_all/test_scalar_any_all.test
@@ -4259,7 +4295,9 @@ test/sql/subquery/complex/correlated_internal_issue_5975.test
 test/sql/subquery/complex/correlated_list_aggregate.test_slow
 test/sql/subquery/complex/correlated_list_any_join.test
 test/sql/subquery/complex/expensive_deduplication_3593.test_slow
+test/sql/subquery/complex/nested_correlated_list.test_slow
 test/sql/subquery/complex/nested_unnest_subquery.test
+test/sql/subquery/exists/test_correlated_exists.test
 test/sql/subquery/exists/test_correlated_exists_with_derived_table.test
 test/sql/subquery/exists/test_exists_union_by_name.test
 test/sql/subquery/exists/test_issue_22267.test
@@ -4270,6 +4308,7 @@ test/sql/subquery/exists/test_uncorrelated_exists_subquery.test
 test/sql/subquery/lateral/lateral_arrays.test
 test/sql/subquery/lateral/lateral_binding_views.test
 test/sql/subquery/lateral/lateral_cte_list_correlation.test
+test/sql/subquery/lateral/lateral_empty_grouping_sets.test
 test/sql/subquery/lateral/lateral_fuzzer_1463.test
 test/sql/subquery/lateral/lateral_fuzzer_5984_23.test
 test/sql/subquery/lateral/lateral_grouping_sets.test
@@ -4278,7 +4317,9 @@ test/sql/subquery/lateral/lateral_join_generated_columns.test
 test/sql/subquery/lateral/lateral_join_macro.test
 test/sql/subquery/lateral/lateral_join_nested.test_slow
 test/sql/subquery/lateral/lateral_large_lists.test
+test/sql/subquery/lateral/lateral_null_propagation_shortcut.test
 test/sql/subquery/lateral/lateral_qualify.test
+test/sql/subquery/lateral/lateral_recursive_filter_pushdown.test
 test/sql/subquery/lateral/lateral_unnest.test_slow
 test/sql/subquery/lateral/lateral_unnest_large.test_slow
 test/sql/subquery/lateral/lateral_values.test
@@ -4286,6 +4327,7 @@ test/sql/subquery/lateral/test_lateral_join.test
 test/sql/subquery/scalar/array_order_subquery.test
 test/sql/subquery/scalar/array_subquery.test
 test/sql/subquery/scalar/coalesce_subquery.test
+test/sql/subquery/scalar/correlated_cte_definition_subquery.test
 test/sql/subquery/scalar/correlated_missing_columns.test
 test/sql/subquery/scalar/correlated_pivot.test
 test/sql/subquery/scalar/correlated_unnest_join_null.test
@@ -4297,11 +4339,15 @@ test/sql/subquery/scalar/pg_grouping_expression_references.test
 test/sql/subquery/scalar/subquery_row_in_any.test
 test/sql/subquery/scalar/test_complex_nested_correlated_subquery.test
 test/sql/subquery/scalar/test_correlated_aggregate_correlation_key.test
+test/sql/subquery/scalar/test_correlated_aggregate_correlation_key_plan.test
 test/sql/subquery/scalar/test_correlated_aggregate_subquery.test_slow
 test/sql/subquery/scalar/test_correlated_count_nested_subquery.test
 test/sql/subquery/scalar/test_correlated_grouping_set.test
+test/sql/subquery/scalar/test_correlated_having.test
 test/sql/subquery/scalar/test_correlated_set_op.test
+test/sql/subquery/scalar/test_correlated_side_effects.test
 test/sql/subquery/scalar/test_correlated_subquery.test
+test/sql/subquery/scalar/test_correlated_subquery_cte.test
 test/sql/subquery/scalar/test_correlated_subquery_where.test
 test/sql/subquery/scalar/test_count_star_subquery.test
 test/sql/subquery/scalar/test_delete_subquery.test
@@ -4311,6 +4357,8 @@ test/sql/subquery/scalar/test_issue_6184.test
 test/sql/subquery/scalar/test_issue_7079.test
 test/sql/subquery/scalar/test_join_in_subquery.test
 test/sql/subquery/scalar/test_many_correlated_columns.test
+test/sql/subquery/scalar/test_nested_correlated_subquery.test_slow
+test/sql/subquery/scalar/test_scalar_subquery.test
 test/sql/subquery/scalar/test_scalar_subquery_cte.test
 test/sql/subquery/scalar/test_subquery_any_join.test
 test/sql/subquery/scalar/test_tpcds_correlated_subquery.test
@@ -4501,8 +4549,11 @@ test/sql/trigger/drop_trigger.test
 test/sql/trigger/drop_trigger_parse.test
 test/sql/trigger/drop_trigger_unsupported_table.test
 test/sql/trigger/drop_trigger_wal.test
+test/sql/trigger/row_trigger_into_table_with_statement_trigger.test
 test/sql/trigger/temporary_trigger.test
+test/sql/trigger/trigger_after_delete.test
 test/sql/trigger/trigger_after_delete_referencing.test
+test/sql/trigger/trigger_after_insert.test
 test/sql/trigger/trigger_after_insert_referencing.test
 test/sql/trigger/trigger_after_update.test
 test/sql/trigger/trigger_after_update_old_new.test
@@ -4513,8 +4564,10 @@ test/sql/trigger/trigger_before_after_mixed.test
 test/sql/trigger/trigger_before_delete.test
 test/sql/trigger/trigger_before_insert.test
 test/sql/trigger/trigger_before_update.test
+test/sql/trigger/trigger_concurrent_rename.test
 test/sql/trigger/trigger_dependency.test
 test/sql/trigger/trigger_dependency_restart.test
+test/sql/trigger/trigger_for_each_row.test
 test/sql/trigger/trigger_multiple_per_event.test
 test/sql/trigger/trigger_referencing_validation.test
 test/sql/types/alias/nested_alias.test

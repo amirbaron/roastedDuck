@@ -62,6 +62,11 @@ pub struct PlannerConfig {
     /// Whether RIGHT joins are planned as LEFT joins with the sides swapped: the optimizer
     /// is enabled and `build_side_probe_side` is not disabled.
     pub flip_right_joins: bool,
+    /// `enable_optimizer`: without it, correlated subqueries always deduplicate their
+    /// correlated columns (`PerformDuplicateElimination`).
+    pub enable_optimizer: bool,
+    /// `delim_join_as_cte`: decorrelation rewrites delim joins into materialized CTEs.
+    pub delim_join_as_cte: bool,
     /// `old_implicit_casting`: any type casts implicitly to VARCHAR, and types combine
     /// even without a common type.
     pub old_implicit_casting: bool,
@@ -98,6 +103,8 @@ impl Default for PlannerConfig {
             enable_macro_dependencies: false,
             allow_unredacted_secrets: false,
             flip_right_joins: true,
+            enable_optimizer: true,
+            delim_join_as_cte: true,
             old_implicit_casting: false,
             ignore_unknown_crs: false,
             replaying_wal: false,

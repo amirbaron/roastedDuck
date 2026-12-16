@@ -143,6 +143,14 @@ impl ExpressionFilter for ExpressionTableFilter {
         FilterPropagateResult::NoPruningPossible
     }
 
+    fn can_throw(&self) -> bool {
+        crate::expression::can_throw(&self.expression)
+    }
+
+    fn contains_barrier(&self) -> bool {
+        self.expression.contains_barrier()
+    }
+
     fn to_sql(&self, column_name: &[u8]) -> roastedduck_common::ByteString {
         self.to_expression(column_name).to_bytes()
     }

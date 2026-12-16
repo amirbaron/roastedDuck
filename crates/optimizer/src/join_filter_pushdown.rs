@@ -95,6 +95,11 @@ pub struct PushdownOptions {
     /// Whether LIMIT and Top-N may be crossed: only for filters that cannot change which
     /// rows those keep (the Top-N's own boundary).
     pub through_limits: bool,
+    /// Whether secure views may be crossed (DuckDB 2.0.1's `cross_secure_views`): only by
+    /// the join filter pushdown, whose filter enters the view as a pushed `WHERE` filter
+    /// would and cannot fail. Other callers act on what they find (a target's estimate),
+    /// which must not depend on a view's contents.
+    pub cross_secure_views: bool,
 }
 
 /// Collects the scans below `op` that a filter on `columns` can be pushed into.
@@ -117,6 +122,11 @@ pub fn get_pushdown_filter_targets(
     match op.operator_type() {
         LogicalOperatorType::LogicalLimit | LogicalOperatorType::LogicalTopN => {
             if options.through_limits {
+                recurse(0, columns, targets);
+            }
+        }
+        LogicalOperatorType::LogicalSecureView => {
+            if options.cross_secure_views {
                 recurse(0, columns, targets);
             }
         }
@@ -334,6 +344,7 @@ fn generate_join_filters(op: &mut LogicalOperator) {
         let options = PushdownOptions {
             allow_casts: true,
             through_limits: false,
+            cross_secure_views: true,
         };
         get_pushdown_filter_targets(probe, columns, options, &mut path, &mut targets);
     }

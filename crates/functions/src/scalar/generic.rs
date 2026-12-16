@@ -219,6 +219,29 @@ pub fn error_functions() -> ScalarFunctionSet {
     set("error", vec![function])
 }
 
+/// `__internal_barrier(x)`: `x` unchanged (DuckDB 2.0.1's `BarrierFun`). The optimizer wraps
+/// filters that can throw, are volatile or hold subqueries in it before pushing them into a
+/// secure view: it counts as fallible, so they are never evaluated on rows a filter of the
+/// view removes. Its NULL handling is special: a NULL-typed argument such as
+/// `error('boom')` must not fold to a NULL constant.
+pub fn barrier_functions() -> ScalarFunctionSet {
+    let mut function = ScalarFunction::new(
+        "__internal_barrier",
+        vec![LogicalType::ANY],
+        LogicalType::ANY,
+        |args, _, result| {
+            *result = args.column(0).clone();
+            Ok(())
+        },
+    )
+    .with_bind(|function, input| {
+        function.return_type = input.argument_types[0].clone();
+        Ok(None)
+    });
+    function.null_handling = NullHandling::Special;
+    set("__internal_barrier", vec![function])
+}
+
 /// `constant_or_null(constant, x, ...)`: the constant where every other argument is
 /// non-NULL (used by the optimizer).
 pub fn constant_or_null_functions() -> ScalarFunctionSet {
@@ -708,6 +731,7 @@ pub fn generic_functions() -> Vec<ScalarFunctionSet> {
         can_cast_implicitly_functions(),
         cast_to_type_functions(),
         error_functions(),
+        barrier_functions(),
         constant_or_null_functions(),
         hash_functions(),
         least_functions(),

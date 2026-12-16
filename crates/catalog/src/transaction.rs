@@ -173,6 +173,17 @@ pub(crate) enum CommitCheck {
         set: Arc<CatalogSet>,
         oid: Option<u64>,
     },
+    /// A created `UPDATE OF` trigger (2.0.1's check in `CommitState::CommitEntry`): the
+    /// table it was bound against must still be current. A column check would not do: a
+    /// concurrent transaction can rename the column and add another of the same name.
+    /// `table` of `tables` (its schema's table set) fails the check when another
+    /// transaction committed a version of it after this one started, or is changing it.
+    TriggerTable {
+        trigger: roastedduck_common::ByteString,
+        table: roastedduck_common::ByteString,
+        tables: Arc<CatalogSet>,
+        transaction_id: u64,
+    },
 }
 
 impl CatalogUndo for CommitCheck {
@@ -217,6 +228,35 @@ impl CatalogUndo for CommitCheck {
                     }
                     Lookup::Found(_) | Lookup::NotPresent | Lookup::Invisible => {}
                 }
+            }
+            Self::TriggerTable {
+                trigger,
+                table,
+                tables,
+                transaction_id,
+            } => {
+                let Some(timestamp) = tables.head_timestamp(table) else {
+                    return Ok(());
+                };
+                let reason = if timestamp >= TRANSACTION_ID_START && timestamp != *transaction_id {
+                    // An uncommitted alter is in flight: this trigger would commit first and
+                    // be stale once it does.
+                    "is being altered by a concurrent transaction"
+                } else if timestamp < TRANSACTION_ID_START && timestamp > start_time {
+                    // A concurrent alter committed while this trigger was bound.
+                    "was altered by a concurrent transaction"
+                } else {
+                    return Ok(());
+                };
+                return Err(roastedduck_common::Error::new_bytes(
+                    roastedduck_common::ErrorKind::Transaction,
+                    roastedduck_common::byte_format!(
+                        "Catalog write-write conflict on create with {}: table {} {}",
+                        trigger,
+                        table,
+                        reason
+                    ),
+                ));
             }
         }
         Ok(())

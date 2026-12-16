@@ -135,13 +135,15 @@ pub fn bind_insert(scope: &mut BindScope<'_>, stmt: &mut InsertStatement) -> Res
     )? {
         return Ok(expanded);
     }
-    super::trigger_expansion::check_row_triggers(
+    if let Some(expanded) = super::trigger_expansion::try_expand_row_triggers(
         scope,
-        &triggered,
+        &mut triggered,
         &found.entry,
         (&found.catalog, &found.schema),
         roastedduck_ast::TriggerEventType::InsertEvent,
-    )?;
+    )? {
+        return Ok(expanded);
+    }
     if stmt.on_conflict_info.is_some() {
         // ON CONFLICT is bound as the equivalent MERGE INTO.
         let mut merge_into = super::merge_into::generate_merge_into(stmt, &found.entry)?;
@@ -401,13 +403,15 @@ pub fn bind_delete(scope: &mut BindScope<'_>, stmt: &mut DeleteStatement) -> Res
     )? {
         return Ok(expanded);
     }
-    super::trigger_expansion::check_row_triggers(
+    if let Some(expanded) = super::trigger_expansion::try_expand_row_triggers(
         scope,
-        &triggered,
+        &mut triggered,
         &entry,
         (&table_schema.0, &table_schema.1),
         roastedduck_ast::TriggerEventType::DeleteEvent,
-    )?;
+    )? {
+        return Ok(expanded);
+    }
     let table = table_of(&entry)?;
     let table_name = entry.name().to_owned();
     for using in &mut stmt.using_clauses {

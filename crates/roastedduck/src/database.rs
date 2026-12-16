@@ -2490,6 +2490,7 @@ impl Database {
                 column_comments: roastedduck_common::OrderedMap::default(),
                 sql: roastedduck_common::ByteString::new(),
                 depth: roastedduck_ast::StatementDepth::default(),
+                security_type: roastedduck_ast::ViewSecurityType::RegularView,
             }
             .measured();
             attached.catalog.create_entry_committed(
@@ -4166,6 +4167,8 @@ impl Connection {
                         && !optimizer
                             .disabled
                             .contains(&roastedduck_optimizer::OptimizerType::BuildSideProbeSide),
+                    enable_optimizer: optimizer.enabled,
+                    delim_join_as_cte: self.settings.flag("delim_join_as_cte"),
                     ..self.settings.planner.clone()
                 }
             },

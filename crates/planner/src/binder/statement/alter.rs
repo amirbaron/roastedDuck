@@ -25,6 +25,66 @@ use crate::operator::{
 };
 use crate::prepared::StatementReturnType;
 
+/// `ALTER SCHEMA ... SET / RESET (options)` (DuckDB 2.0.1's `Bind(AlterStatement &)` for
+/// `ALTER_SCHEMA` and `Catalog::Alter`): the schema path resolves as `CREATE SCHEMA`'s does;
+/// a missing schema is an error unless `IF EXISTS`, and DuckDB schemas have no options, which
+/// the alter refuses when it runs.
+fn bind_alter_schema(scope: &mut BindScope<'_>, info: &AlterInfo, reset: bool) -> Result<BoundStatement> {
+    let mut path = info.schema.path();
+    if path.is_empty() {
+        return Err(Error::internal("ALTER SCHEMA without a name"));
+    }
+    let leading_is_catalog = match path.len() {
+        1 => false,
+        2 => !scope
+            .context
+            .bind_schema_or_catalog(b"", &roastedduck_ast::SchemaKey::new(&path[0]))?
+            .0
+            .is_empty(),
+        _ => scope.context.is_database(&path[0]),
+    };
+    let catalog = if leading_is_catalog {
+        path.remove(0)
+    } else if path.len() > 1 {
+        scope.context.catalog_of_schema(&path[0])
+    } else {
+        scope.context.default_catalog()
+    };
+    let schema = roastedduck_ast::SchemaKey::from_path(&path);
+    let entry = scope
+        .context
+        .catalog(&catalog)
+        .and_then(|found| found.schema(&scope.context.transaction, &schema));
+    let entry = match entry {
+        Some(entry) => Some(entry),
+        None if info.if_not_found == OnEntryNotFound::ReturnNull => None,
+        None => {
+            return Err(Error::catalog(roastedduck_common::byte_format!(
+                "Schema with name {} does not exist!",
+                schema.leaf()
+            )));
+        }
+    };
+    let plan = LogicalAlter {
+        catalog,
+        schema,
+        action: if entry.is_some() {
+            AlterAction::SchemaOptions { reset }
+        } else {
+            AlterAction::Nothing
+        },
+        entry,
+        dependents_allowed: true,
+        info: None,
+        dependencies: None,
+    };
+    Ok(BoundStatement::new(
+        LogicalOperator::new(LogicalKind::Alter(Box::new(plan))),
+        vec!["Success".into()],
+        vec![LogicalType::BOOLEAN],
+    ))
+}
+
 /// Binds `ALTER TABLE` / `ALTER VIEW`.
 pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<BoundStatement> {
     scope.with_properties(|properties| properties.return_type = StatementReturnType::Nothing);
@@ -36,9 +96,9 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
             .ok_or_else(|| Error::internal("ALTER OWNED BY of an unexpected entry"))?,
         AlterInfoKind::SetComment(comment) => CatalogType::from_ast(comment.entry_catalog_type)
             .ok_or_else(|| Error::internal("COMMENT ON an unexpected entry"))?,
-        // TODO(M3): schema options (`ALTER SCHEMA ... SET / RESET`).
-        AlterInfoKind::AlterSchema(_) => {
-            return Err(Error::not_implemented("Altering schemas is not yet supported"));
+        AlterInfoKind::AlterSchema(schema_info) => {
+            let reset = matches!(schema_info, roastedduck_ast::AlterSchemaInfo::ResetSchemaOptions(_));
+            return bind_alter_schema(scope, info, reset);
         }
         // `ALTER DATABASE` changes the database manager, not a catalog.
         AlterInfoKind::AlterDatabase(_) => {

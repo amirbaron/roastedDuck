@@ -193,7 +193,8 @@ pub(crate) fn view_create_info(
             query: Box::new(view.query.clone()),
             names: view.names.clone(),
             column_comments: view.column_comments.clone(),
-            security_type: roastedduck_ast::ViewSecurityType::RegularView,
+            security_type: view.security_type,
+            defer_binding: false,
         })),
     );
     info.sql.clone_from(&view.sql);
@@ -1428,6 +1429,7 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                                 column_comments: view.column_comments.clone(),
                                 sql: info.sql.clone(),
                                 depth: roastedduck_ast::StatementDepth::default(),
+                                security_type: view.security_type,
                             }
                             .measured(),
                         ),

@@ -241,7 +241,11 @@ impl CreateInfo {
         match &self.kind {
             CreateInfoKind::Table(table) => Some(self.table_to_sql(table)),
             CreateInfoKind::View(view) => {
-                let mut result = self.create_prefix("VIEW");
+                let mut result = self.create_prefix(if view.security_type == crate::ViewSecurityType::SecureView {
+                    "SECURE VIEW"
+                } else {
+                    "VIEW"
+                });
                 result.push_bytes(self.qualified(&view.view_name));
                 if !view.aliases.is_empty() {
                     let aliases: Vec<ByteString> = view.aliases.iter().map(write_optionally_quoted).collect();
