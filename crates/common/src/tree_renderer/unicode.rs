@@ -124,8 +124,41 @@ fn grapheme_break(left: i32, right: i32, state: &mut (u8, u8)) -> bool {
     permitted
 }
 
+/// The width of each ASCII character (`property(c).0`), looked up once.
+fn ascii_widths() -> &'static [u8; 128] {
+    static WIDTHS: std::sync::OnceLock<[u8; 128]> = std::sync::OnceLock::new();
+    WIDTHS.get_or_init(|| {
+        let mut widths = [0; 128];
+        for (c, width) in (0i32..).zip(widths.iter_mut()) {
+            *width = property(c).0 as u8;
+        }
+        widths
+    })
+}
+
 /// Next cluster boundary and the width of its first codepoint.
+///
+/// Two ASCII characters are always separate clusters but a CR followed by an LF (ASCII has
+/// only controls, CR, LF and "other" grapheme classes: GB3 to GB5 and GB999), so the common
+/// case skips the property table's binary searches; the result is the same.
 pub(crate) fn cluster(bytes: &[u8], start: usize) -> Result<(usize, usize)> {
+    if let Some(&first) = bytes.get(start)
+        && first.is_ascii()
+    {
+        let width = usize::from(ascii_widths()[usize::from(first)]);
+        match bytes.get(start + 1) {
+            None => return Ok((bytes.len(), width)),
+            Some(&second) if second.is_ascii() && !(first == b'\r' && second == b'\n') => {
+                return Ok((start + 1, width));
+            }
+            _ => {}
+        }
+    }
+    cluster_by_properties(bytes, start)
+}
+
+/// [`cluster`] by the grapheme break rules over the property table.
+fn cluster_by_properties(bytes: &[u8], start: usize) -> Result<(usize, usize)> {
     let (mut previous, mut size) = codepoint(bytes, start)?;
     let width = property(previous).0;
     let mut offset = start;
@@ -141,5 +174,32 @@ pub(crate) fn cluster(bytes: &[u8], start: usize) -> Result<(usize, usize)> {
         }
         previous = next;
         size = next_size;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ASCII fast path gives the grapheme rules' answer for every pair, at the end and
+    /// before a non-ASCII codepoint.
+    #[test]
+    fn ascii_fast_path_matches_the_properties() {
+        for first in 0u8..128 {
+            let seconds = (0u8..128)
+                .map(|b| vec![b])
+                .chain([vec![0xcc, 0x81], vec![0xe2, 0x94, 0x80]]);
+            for second in seconds {
+                let text = [&[first][..], &second, b"x"].concat();
+                assert_eq!(
+                    cluster(&text, 0).unwrap(),
+                    cluster_by_properties(&text, 0).unwrap()
+                );
+            }
+            assert_eq!(
+                cluster(&[first], 0).unwrap(),
+                cluster_by_properties(&[first], 0).unwrap()
+            );
+        }
     }
 }
