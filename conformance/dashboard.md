@@ -1,8 +1,8 @@
 # roastedduck conformance dashboard
 
-Rust passing: **5100 / 7027 files**. "Passing" means the Rust run passed, or both engines skipped the file for the same reason; only a pass on both engines matches the C++ verdict:
+Rust passing: **5101 / 7027 files**. "Passing" means the Rust run passed, or both engines skipped the file for the same reason; only a pass on both engines matches the C++ verdict:
 
-- 5007 pass on both engines;
+- 5008 pass on both engines;
 - 41 pass on Rust where C++ skipped the file;
 - 0 pass on Rust where C++ failed or has no verdict;
 - 52 are skipped by both engines for the same reason.
@@ -52,7 +52,7 @@ Rust passing: **5100 / 7027 files**. "Passing" means the Rust run passed, or bot
 | test/sql/attach | 116 | 106 | 10 | 0 | 96 | 87 | 5 | 4 | 20 | 0 | 0 | 82.8% |
 | test/sql/binder | 44 | 44 | 0 | 0 | 39 | 39 | 0 | 0 | 5 | 0 | 0 | 88.6% |
 | test/sql/cast | 53 | 53 | 0 | 0 | 25 | 25 | 0 | 0 | 28 | 0 | 0 | 47.2% |
-| test/sql/catalog | 189 | 188 | 1 | 0 | 158 | 157 | 0 | 1 | 31 | 0 | 0 | 83.6% |
+| test/sql/catalog | 189 | 188 | 1 | 0 | 159 | 158 | 0 | 1 | 30 | 0 | 0 | 84.1% |
 | test/sql/collate | 42 | 42 | 0 | 0 | 26 | 26 | 0 | 0 | 16 | 0 | 0 | 61.9% |
 | test/sql/conjunction | 3 | 3 | 0 | 0 | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/connect | 7 | 2 | 5 | 0 | 5 | 0 | 0 | 5 | 2 | 0 | 0 | 71.4% |
@@ -127,4 +127,4 @@ Rust passing: **5100 / 7027 files**. "Passing" means the Rust run passed, or bot
 | test/sqlite | 4 | 4 | 0 | 0 | 4 | 4 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sqlite/tags | 4 | 0 | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 | 0 | 100.0% |
 | test/sqlserver | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| **total** | 7027 | 6919 | 105 | 3 | 5100 | 5007 | 41 | 52 | 1914 | 11 | 2 | 72.6% |
+| **total** | 7027 | 6919 | 105 | 3 | 5101 | 5008 | 41 | 52 | 1913 | 11 | 2 | 72.6% |

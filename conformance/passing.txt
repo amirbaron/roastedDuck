@@ -1225,6 +1225,7 @@ test/sql/catalog/nested_schema/nested_foreign_key_paths.test
 test/sql/catalog/nested_schema/nested_main_schema.test
 test/sql/catalog/nested_schema/nested_missing_entries.test
 test/sql/catalog/nested_schema/nested_schema_limits.test
+test/sql/catalog/nested_schema/nested_schema_search_path.test
 test/sql/catalog/nested_schema/nested_schema_storage_version.test
 test/sql/catalog/nested_schema/nested_search_path.test
 test/sql/catalog/nested_schema/nested_show_all_tables.test
