@@ -113,6 +113,23 @@ impl BufferPool {
         self.usage.tag(tag, true)
     }
 
+    /// DuckDB 2.0.1's `BufferPool::GetEvictionQueueInfo`: per queue its global index, the
+    /// type of buffers it holds, its approximate size, its dead nodes and how many nodes
+    /// were ever inserted.
+    pub fn eviction_queue_info(&self) -> Vec<(u64, &'static str, u64, u64, u64)> {
+        const QUEUE_TYPE_NAMES: [&str; 3] = ["BLOCK_AND_EXTERNAL_FILE", "MANAGED_BUFFER", "TINY_BUFFER"];
+        let mut result = Vec::with_capacity(self.queues.len());
+        let mut index = 0;
+        for (type_index, &count) in QUEUE_SIZES.iter().enumerate() {
+            for _ in 0..count {
+                let (size, dead, insertions) = self.queues[index].info();
+                result.push((index as u64, QUEUE_TYPE_NAMES[type_index], size, dead, insertions));
+                index += 1;
+            }
+        }
+        result
+    }
+
     /// The memory limit.
     pub fn max_memory(&self) -> u64 {
         self.maximum_memory.load(Ordering::Relaxed)

@@ -284,6 +284,11 @@ pub fn pragma_tpcds_query(parameters: &[Value]) -> Result<String> {
             )));
         }
     };
+    if parameter.is_null() {
+        return Err(Error::invalid_input(
+            "Cannot use NULL as argument for the TPC-DS query number",
+        ));
+    }
     let value = parameter
         .default_cast_as(&LogicalType::BIGINT)?
         .as_i64()

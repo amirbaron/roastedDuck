@@ -166,6 +166,15 @@ pub fn parse_base64(input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
     let (groups, _) = input.as_chunks::<4>();
     for (group_idx, group) in groups.iter().enumerate() {
         let is_last = group_idx + 1 == groups.len();
+        if is_last && group[2] == BASE64_PADDING && group[3] != BASE64_PADDING {
+            // DuckDB 2.0.1: padding must be at the end, data cannot follow it.
+            out.truncate(start_len);
+            return Err(format!(
+                "Could not decode string \"{}\" as base64: data after the padding at position {}",
+                lossy(input),
+                group_idx * 4 + 3
+            ));
+        }
         let mut combined = 0u32;
         for (i, &c) in group.iter().enumerate() {
             let value = if is_last && i >= 2 && c == BASE64_PADDING {

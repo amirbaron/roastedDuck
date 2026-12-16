@@ -294,6 +294,9 @@ pub fn list_distinct_functions() -> Vec<(ScalarFunctionSet, &'static [&'static s
 struct ListAggregateData {
     function: AggregateFunction,
     bind_data: Option<Arc<dyn FunctionData>>,
+    /// The aggregate's trailing arguments (e.g. the separator of `string_agg`), constants
+    /// passed along as constant vectors (DuckDB 2.0.1 keeps them in the argument list).
+    extra: Vec<roastedduck_types::Value>,
     /// The aggregate as the binder bound it (`aggr_expr`), for serialized plans.
     expression: BoundAggregateFunction,
 }
@@ -355,11 +358,23 @@ fn bind_list_aggregate_function(function: &mut ScalarFunction, input: &BindInput
         *separator = roastedduck_types::Value::varchar(",");
     }
     let bound = resolver.bind_aggregate(&name, &arguments)?;
-    if bound.argument_count > 1 {
-        return Err(Error::invalid_input(format!(
-            "Aggregate function {} is not supported for list_aggr: extra arguments were not removed during bind",
-            bound.display
-        )));
+    // DuckDB 2.0.1: the extra arguments are passed to the aggregate as constant vectors, so
+    // they have to be constant.
+    let mut extra = Vec::new();
+    for index in 1..bound.argument_count {
+        let Some((_, Some(value))) = arguments.get(index) else {
+            return Err(Error::invalid_input(format!(
+                "Aggregate function {} is not supported for list_aggr: extra arguments must be constant",
+                bound.display
+            )));
+        };
+        let target = bound
+            .function
+            .arguments
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| value.logical_type().clone());
+        extra.push(roastedduck_function::cast::ValueCast::default_cast_as(value, &target)?);
     }
     let element = bound
         .function
@@ -374,6 +389,7 @@ fn bind_list_aggregate_function(function: &mut ScalarFunction, input: &BindInput
     Ok(Some(Arc::new(ListAggregateData {
         function: bound.function.clone(),
         bind_data: bound.bind_data.clone(),
+        extra,
         expression: bound,
     })))
 }
@@ -432,8 +448,12 @@ fn list_aggregate(args: &DataChunk, state: &FunctionState, result: &mut Vector) 
             return Ok(());
         }
         let slice = child.slice(&SelectionVector::new(std::mem::take(selection)));
+        let mut inputs = vec![slice];
+        for value in &data.extra {
+            inputs.push(Vector::constant(value)?);
+        }
         // SAFETY: every target is a state of `states`, initialised and not yet destroyed.
-        unsafe { ops.update(&[slice], aggregate_input, targets, targets.len())? };
+        unsafe { ops.update(&inputs, aggregate_input, targets, targets.len())? };
         targets.clear();
         Ok(())
     };

@@ -183,6 +183,16 @@ impl EvictionQueue {
     pub(crate) fn len(&self) -> usize {
         self.len.load(Ordering::Relaxed)
     }
+
+    /// `GetApproximateSize`, `GetDeadNodes` and `GetTotalInsertions` (DuckDB 2.0.1). A dead
+    /// node count that briefly dipped below zero reads as zero.
+    pub(crate) fn info(&self) -> (u64, u64, u64) {
+        (
+            self.len.load(Ordering::Relaxed) as u64,
+            self.dead_nodes.load(Ordering::Relaxed).max(0).unsigned_abs(),
+            self.insertions.load(Ordering::Relaxed),
+        )
+    }
 }
 
 #[cfg(test)]

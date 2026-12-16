@@ -429,6 +429,83 @@ fn sum_aggregate(physical: PhysicalType, input: LogicalType) -> Result<Aggregate
     Ok(function.order_independent())
 }
 
+/// DuckDB 2.0.1's `DecimalSumOperation`: the sum `S` of a DECIMAL, whose result must fit
+/// in a DECIMAL(38) (checked when finalizing, also for imported states).
+struct DecimalSum<S>(PhantomData<fn() -> S>);
+
+impl<S: UnaryAggregate<Output = i128>> UnaryAggregate for DecimalSum<S> {
+    type Input = S::Input;
+    type State = S::State;
+    type Output = i128;
+
+    #[inline]
+    fn update(state: &mut S::State, value: S::Input) -> Result<()> {
+        S::update(state, value)
+    }
+
+    fn update_values(state: &mut S::State, values: &[S::Input]) -> Result<()> {
+        S::update_values(state, values)
+    }
+
+    fn update_repeated(state: &mut S::State, value: S::Input, count: usize) -> Result<()> {
+        S::update_repeated(state, value, count)
+    }
+
+    fn combine(source: &S::State, target: &mut S::State) -> Result<()> {
+        S::combine(source, target)
+    }
+
+    fn finalize(state: &S::State) -> Result<Option<i128>> {
+        let result = S::finalize(state)?;
+        if let Some(value) = result {
+            let max_value = 10i128.pow(u32::from(LogicalType::MAX_DECIMAL_WIDTH));
+            if value >= max_value || value <= -max_value {
+                return Err(Error::out_of_range(format!(
+                    "Overflow in SUM of DECIMAL: the result does not fit in DECIMAL({})",
+                    LogicalType::MAX_DECIMAL_WIDTH
+                )));
+            }
+        }
+        Ok(result)
+    }
+
+    fn combine_repeated(source: &S::State, target: &mut S::State, count: u64) -> Option<Result<()>> {
+        S::combine_repeated(source, target, count)
+    }
+
+    fn state_type(input: &StateTypeInput<'_>) -> Option<LogicalType> {
+        S::state_type(input)
+    }
+
+    fn export_state(state: &S::State, ty: &LogicalType) -> Result<Value> {
+        S::export_state(state, ty)
+    }
+
+    fn import_state(state: &mut S::State, value: &Value, ty: &LogicalType) -> Result<()> {
+        S::import_state(state, value, ty)
+    }
+}
+
+/// DuckDB 2.0.1's `GetDecimalSumAggregate`: the sums of DECIMALs stored in 32 bits or more
+/// are checked against DECIMAL(38); smaller ones always fit.
+fn decimal_sum_aggregate(physical: PhysicalType, input: LogicalType) -> Result<AggregateFunction> {
+    let ret = LogicalType::HUGEINT;
+    let args = vec![input.clone()];
+    let function = match physical {
+        PhysicalType::Int32 => {
+            AggregateFunction::new("sum", args, ret, Unary::<DecimalSum<SumToHugeint<i32>>>::default())
+        }
+        PhysicalType::Int64 => {
+            AggregateFunction::new("sum", args, ret, Unary::<DecimalSum<SumToHugeint<i64>>>::default())
+        }
+        PhysicalType::Int128 => {
+            AggregateFunction::new("sum", args, ret, Unary::<DecimalSum<HugeintSum>>::default())
+        }
+        _ => return sum_aggregate(physical, input),
+    };
+    Ok(function.order_independent())
+}
+
 /// DuckDB's `BindDecimalSum`: sums the unscaled values into `DECIMAL(38, scale)`.
 fn bind_decimal_sum(
     function: &mut AggregateFunction,
@@ -436,7 +513,7 @@ fn bind_decimal_sum(
 ) -> Result<Option<Arc<dyn FunctionData>>> {
     let decimal_type = input.argument_types[0].clone();
     let scale = decimal_type.decimal_properties().map_or(0, |(_, scale)| scale);
-    let mut bound = sum_aggregate(decimal_type.physical_type(), decimal_type)?;
+    let mut bound = decimal_sum_aggregate(decimal_type.physical_type(), decimal_type)?;
     bound.return_type = LogicalType::decimal(LogicalType::MAX_DECIMAL_WIDTH, scale);
     function.replace_with(bound);
     Ok(None)

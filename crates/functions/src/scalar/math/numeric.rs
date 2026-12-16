@@ -117,6 +117,72 @@ fn double_binary_function(
     set
 }
 
+/// Whether the connection uses IEEE 754 semantics for floating point functions
+/// (`ieee_floating_point_ops`, default true).
+fn ieee_floating_point_ops(input: &BindInput<'_>) -> Result<bool> {
+    Ok(match input.client.settings() {
+        Some(settings) => settings
+            .current_setting("ieee_floating_point_ops")?
+            .as_bool()
+            .unwrap_or(true),
+        None => true,
+    })
+}
+
+/// DuckDB 2.0.1's `BindIEEEFloatingUnary`: `name(DOUBLE) -> DOUBLE` running `ieee_op` with
+/// `ieee_floating_point_ops` (NaN and infinities instead of errors) and the checking
+/// `error_op` without.
+fn ieee_double_function(
+    name: &str,
+    error_op: fn(f64) -> Result<f64>,
+    ieee_op: fn(f64) -> f64,
+) -> ScalarFunctionSet {
+    let mut set = ScalarFunctionSet::new(name);
+    set.add(
+        function(
+            name,
+            vec![LogicalType::DOUBLE],
+            LogicalType::DOUBLE,
+            kernel::<f64, f64>(move |x| Ok(ieee_op(x))),
+        )
+        .with_bind(move |function, input| {
+            if !ieee_floating_point_ops(input)? {
+                function.kernel = kernel::<f64, f64>(error_op);
+            }
+            Ok(None)
+        }),
+    );
+    set
+}
+
+/// DuckDB 2.0.1's `BindIEEEFloatingBinary`: [`ieee_double_function`] of two arguments.
+fn ieee_double_binary_function(
+    name: &str,
+    error_op: fn(f64, f64) -> Result<f64>,
+    ieee_op: fn(f64, f64) -> f64,
+) -> ScalarFunction {
+    function(
+        name,
+        vec![LogicalType::DOUBLE, LogicalType::DOUBLE],
+        LogicalType::DOUBLE,
+        binary_kernel::<f64, f64, f64>(move |a, b| Ok(ieee_op(a, b))),
+    )
+    .with_bind(move |function, input| {
+        if !ieee_floating_point_ops(input)? {
+            function.kernel = binary_kernel::<f64, f64, f64>(error_op);
+        }
+        Ok(None)
+    })
+}
+
+/// DuckDB 2.0.1's `PowOperator`: zero to a negative power is an error.
+fn pow_checked(base: f64, exponent: f64) -> Result<f64> {
+    if base == 0.0 && exponent < 0.0 {
+        return Err(Error::out_of_range("zero raised to a negative power is undefined"));
+    }
+    Ok(base.powf(exponent))
+}
+
 fn decimal_properties(ty: &LogicalType) -> Result<(u8, u8)> {
     ty.decimal_properties()
         .ok_or_else(|| Error::internal(format!("Could not get the decimal properties of {ty}")))
@@ -1079,7 +1145,7 @@ fn log10(input: f64) -> Result<f64> {
 fn log_base(base: f64, input: f64) -> Result<f64> {
     let divisor = log10(base)?;
     if divisor == 0.0 {
-        return Err(Error::out_of_range("divison by zero in based logarithm"));
+        return Err(Error::out_of_range("division by zero in based logarithm"));
     }
     Ok(log10(input)? / divisor)
 }
@@ -1093,15 +1159,11 @@ fn sqrt(input: f64) -> Result<f64> {
     Ok(input.sqrt())
 }
 
-/// `log` (DuckDB's `LogFun`): base 10, or an explicit base.
+/// `log` (DuckDB's `LogFun`): base 10, or an explicit base (`IEEELogBaseOperator`:
+/// `log10(x) / log10(b)`).
 pub fn log_functions() -> ScalarFunctionSet {
-    let mut set = double_function("log", log10);
-    set.add(function(
-        "log",
-        vec![LogicalType::DOUBLE, LogicalType::DOUBLE],
-        LogicalType::DOUBLE,
-        binary_kernel::<f64, f64, f64>(log_base),
-    ));
+    let mut set = ieee_double_function("log", log10, f64::log10);
+    set.add(ieee_double_binary_function("log", log_base, |base, x| x.log10() / base.log10()));
     set
 }
 
@@ -1152,13 +1214,16 @@ fn acos(input: f64) -> Result<f64> {
     })
 }
 
-/// `atanh(x)`; DuckDB returns +infinity at both -1 and 1.
+/// `atanh(x)` (DuckDB 2.0.1's `AtanhOperator`): infinities at -1 and 1.
 fn atanh(input: f64) -> Result<f64> {
     if input < -1.0 || input > 1.0 {
         return Err(Error::invalid_input("ATANH is undefined outside [-1,1]"));
     }
-    if input == -1.0 || input == 1.0 {
+    if input == 1.0 {
         return Ok(f64::INFINITY);
+    }
+    if input == -1.0 {
+        return Ok(f64::NEG_INFINITY);
     }
     Ok(input.atanh())
 }
@@ -1358,12 +1423,17 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
     vec![
         (abs_functions(), &["abs"]),
         (
-            double_binary_function("**", |base, exponent| Ok(base.powf(exponent))).fallible(),
+            {
+                // `PowFun`: `BindIEEEFloatingBinary<PowOperator, IEEEPowOperator>`.
+                let mut set = ScalarFunctionSet::new("**");
+                set.add(ieee_double_binary_function("**", pow_checked, f64::powf));
+                set.fallible()
+            },
             &["pow", "power", "^"],
         ),
         (factorial_set.fallible(), &["factorial"]),
-        (double_function("acos", acos).fallible(), &[]),
-        (double_function("asin", asin).fallible(), &[]),
+        (ieee_double_function("acos", acos, f64::acos).fallible(), &[]),
+        (ieee_double_function("asin", asin, f64::asin).fallible(), &[]),
         (double_function("atan", |x| Ok(x.atan())), &[]),
         (double_binary_function("atan2", |y, x| Ok(y.atan2(x))), &[]),
         (bit_count_functions(), &[]),
@@ -1384,10 +1454,10 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
         (double_function("cbrt", |x| Ok(x.cbrt())), &[]),
         (ceil_functions(), &["ceiling"]),
         (
-            double_function("cos", |x| no_infinite(x, |x| Ok(x.cos()))).fallible(),
+            ieee_double_function("cos", |x| no_infinite(x, |x| Ok(x.cos())), f64::cos).fallible(),
             &[],
         ),
-        (double_function("cot", cot).fallible(), &[]),
+        (ieee_double_function("cot", cot, |x| 1.0 / x.tan()).fallible(), &[]),
         (double_function("degrees", |x| Ok(x * (180.0 / PI))), &[]),
         (double_function("even", even), &[]),
         (double_function("exp", |x| Ok(x.exp())), &[]),
@@ -1395,7 +1465,7 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
         (finiteness("isfinite", true), &[]),
         (finiteness("isinf", false), &[]),
         (float_predicate("isnan", f32::is_nan, f64::is_nan), &[]),
-        (double_function("gamma", gamma).fallible(), &[]),
+        (ieee_double_function("gamma", gamma, libm::gamma).fallible(), &[]),
         (
             integer_binary(
                 "greatest_common_divisor",
@@ -1414,24 +1484,32 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
             .fallible(),
             &["lcm"],
         ),
-        (double_function("lgamma", log_gamma).fallible(), &[]),
+        (ieee_double_function("lgamma", log_gamma, libm::log_gamma).fallible(), &[]),
         (
-            double_function("ln", |x| {
-                check_logarithm(x)?;
-                Ok(x.ln())
-            })
+            ieee_double_function(
+                "ln",
+                |x| {
+                    check_logarithm(x)?;
+                    Ok(x.ln())
+                },
+                f64::ln,
+            )
             .fallible(),
             &[],
         ),
         (
-            double_function("log2", |x| {
-                check_logarithm(x)?;
-                Ok(x.log2())
-            })
+            ieee_double_function(
+                "log2",
+                |x| {
+                    check_logarithm(x)?;
+                    Ok(x.log2())
+                },
+                f64::log2,
+            )
             .fallible(),
             &[],
         ),
-        (double_function("log10", log10).fallible(), &[]),
+        (ieee_double_function("log10", log10, f64::log10).fallible(), &[]),
         (log_functions().fallible(), &[]),
         (next_after, &[]),
         (pi, &[]),
@@ -1444,12 +1522,12 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
             &[],
         ),
         (
-            double_function("sin", |x| no_infinite(x, |x| Ok(x.sin()))).fallible(),
+            ieee_double_function("sin", |x| no_infinite(x, |x| Ok(x.sin())), f64::sin).fallible(),
             &[],
         ),
-        (double_function("sqrt", sqrt).fallible(), &[]),
+        (ieee_double_function("sqrt", sqrt, f64::sqrt).fallible(), &[]),
         (
-            double_function("tan", |x| no_infinite(x, |x| Ok(x.tan()))).fallible(),
+            ieee_double_function("tan", |x| no_infinite(x, |x| Ok(x.tan())), f64::tan).fallible(),
             &[],
         ),
         (trunc_functions(), &[]),
@@ -1458,7 +1536,7 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
         (double_function("tanh", |x| Ok(x.tanh())), &[]),
         (double_function("acosh", |x| Ok(x.acosh())), &[]),
         (double_function("asinh", |x| Ok(x.asinh())), &[]),
-        (double_function("atanh", atanh).fallible(), &[]),
+        (ieee_double_function("atanh", atanh, f64::atanh).fallible(), &[]),
     ]
 }
 

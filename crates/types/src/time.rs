@@ -85,7 +85,13 @@ impl Time {
         if hour < 0 || hour >= 24 {
             return hour == 24 && minute == 0 && second == 0 && micros == 0;
         }
-        minute >= 0 && minute < 60 && second >= 0 && second <= 60 && micros >= 0 && micros <= 1_000_000
+        if !(minute >= 0 && minute < 60 && second >= 0 && second <= 60 && micros >= 0 && micros <= 1_000_000) {
+            return false;
+        }
+        // DuckDB 2.0.1: a leap second (or a full second of microseconds) is allowed, as long
+        // as the time does not exceed 24:00:00.
+        let total_micros = ((hour as i64 * 60 + minute as i64) * 60 + second as i64) * 1_000_000 + micros as i64;
+        total_micros <= 86_400_000_000
     }
 
     /// Parses a TIME the way `CAST(varchar AS TIME)` does (`Time::TryConvertTime`).

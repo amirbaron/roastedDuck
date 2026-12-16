@@ -87,6 +87,8 @@ impl<A: BinaryAggregate> AggregateOps for Binary<A> {
         states: &[StatePtr],
         count: usize,
     ) -> Result<()> {
+        let flat = super::flat_inputs(inputs, count);
+        let inputs: &[Vector] = &flat;
         let a = inputs[0].unified::<A::A>();
         let b = inputs[1].unified::<A::B>();
         for (row, &state) in states.iter().enumerate().take(count) {
@@ -105,6 +107,8 @@ impl<A: BinaryAggregate> AggregateOps for Binary<A> {
         state: StatePtr,
         count: usize,
     ) -> Result<()> {
+        let flat = super::flat_inputs(inputs, count);
+        let inputs: &[Vector] = &flat;
         // SAFETY: per the trait contract the state is initialised and exclusive.
         let state = unsafe { state_mut::<A::State>(state) };
         let a = inputs[0].unified::<A::A>();

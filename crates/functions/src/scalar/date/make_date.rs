@@ -26,17 +26,21 @@ fn make_date(year: i64, month: i64, day: i64) -> Result<Date> {
 fn make_time(hour: i64, minute: i64, seconds: f64) -> Result<Time> {
     let hour = to_i32(hour)?;
     let minute = to_i32(minute)?;
-    let whole: i32 = if seconds < 0.0 || seconds > 60.0 {
-        seconds
-            .try_cast_to()
-            .ok_or_else(|| cast_error(seconds, "INT32"))?
-    } else {
-        seconds as i32
-    };
+    // DuckDB 2.0.1: the seconds must be finite, and are truncated (not rounded) to whole
+    // seconds.
+    if !seconds.is_finite() {
+        return Err(Error::conversion(
+            "Time out of range: seconds must be a finite number",
+        ));
+    }
+    let floored = seconds.floor();
+    let whole: i32 = floored
+        .try_cast_to()
+        .ok_or_else(|| cast_error(floored, "INT32"))?;
     let micros = ((seconds - f64::from(whole)) * Interval::MICROS_PER_SEC as f64).round() as i32;
     if !Time::is_valid_hms(hour, minute, whole, micros) {
         return Err(Error::conversion(format!(
-            "Time out of range: {hour}:{minute}:{whole}.{micros}"
+            "Time out of range: {hour}:{minute}:{whole}.{micros:06}"
         )));
     }
     Ok(Time::from_hms_micros(hour, minute, whole, micros))

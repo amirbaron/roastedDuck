@@ -147,37 +147,63 @@ fn bind_enum_range_boundary(_: &mut ScalarFunction, input: &BindInput<'_>) -> Bi
     Ok(None)
 }
 
-/// The member index stored in row 0 of an ENUM vector, or `None` if it is NULL.
-fn first_code(vector: &Vector) -> Option<u64> {
-    fn get<T: roastedduck_types::NativeType + Into<u64>>(vector: &Vector) -> Option<u64> {
-        vector.unified::<T>().get(0).map(Into::into)
+/// The member index stored in row `row` of an ENUM vector, or `None` if it is NULL (or the
+/// vector is not an ENUM, e.g. a NULL literal).
+fn code_at(vector: &Vector, row: usize) -> Option<u64> {
+    fn get<T: roastedduck_types::NativeType + Into<u64>>(vector: &Vector, row: usize) -> Option<u64> {
+        vector.unified::<T>().get(row).map(Into::into)
     }
-    if vector.is_null(0) {
+    if vector.logical_type().id() != LogicalTypeId::Enum || vector.is_null(row) {
         return None;
     }
     match vector.logical_type().physical_type() {
-        PhysicalType::UInt8 => get::<u8>(vector),
-        PhysicalType::UInt16 => get::<u16>(vector),
-        PhysicalType::UInt32 => get::<u32>(vector),
-        PhysicalType::UInt64 => get::<u64>(vector),
+        PhysicalType::UInt8 => get::<u8>(vector, row),
+        PhysicalType::UInt16 => get::<u16>(vector, row),
+        PhysicalType::UInt32 => get::<u32>(vector, row),
+        PhysicalType::UInt64 => get::<u64>(vector, row),
         _ => None,
     }
 }
 
-/// `enum_range_boundary(start, end)`: the members from `start` to `end` (inclusive); a
-/// NULL bound means the first or last member. Like DuckDB, only the first row is read.
+/// DuckDB 2.0.1's `EnumRangeBoundaryFunction`: per row the members from `start` to `end`
+/// (inclusive) of the ENUM argument's type; a NULL bound means the first or last member.
 fn enum_range_boundary(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    let (first, second) = (args.column(0), args.column(1));
-    let start = first_code(first);
-    let source = if start.is_none() { second } else { first };
-    let values = members(source.logical_type())?;
-    let start = usize::try_from(start.unwrap_or(0)).unwrap_or(usize::MAX);
-    let end = match first_code(second) {
-        Some(code) => usize::try_from(code).map_or(usize::MAX, |code| code.saturating_add(1)),
-        None => members(first.logical_type())?.len(),
+    let count = args.len();
+    let (first, second) = (
+        crate::scalar::executor::addressable(args.column(0), count),
+        crate::scalar::executor::addressable(args.column(1), count),
+    );
+    // The binder guarantees that at least one of the arguments is an ENUM.
+    let enum_type = if first.logical_type().id() == LogicalTypeId::Enum {
+        first.logical_type()
+    } else {
+        second.logical_type()
     };
-    let range = values.get(start..end.min(values.len())).unwrap_or_default();
-    constant(result, &varchar_list(range)?)
+    let values = members(enum_type)?;
+    let constant_input = first.is_constant() && second.is_constant();
+    let rows = if constant_input { 1 } else { count };
+    let mut lists = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let start = code_at(&first, row).map_or(0, |code| usize::try_from(code).unwrap_or(usize::MAX));
+        let end = code_at(&second, row).map_or(values.len(), |code| {
+            usize::try_from(code).map_or(usize::MAX, |code| code.saturating_add(1))
+        });
+        let range = if end > start {
+            values.get(start..end.min(values.len())).unwrap_or_default()
+        } else {
+            &[]
+        };
+        lists.push(varchar_list(range)?);
+    }
+    if constant_input {
+        return constant(result, &lists[0]);
+    }
+    let mut out = Vector::flat(LogicalType::list(LogicalType::VARCHAR), rows.max(1));
+    for (row, list) in lists.iter().enumerate() {
+        out.set_value(row, list)?;
+    }
+    *result = out;
+    Ok(())
 }
 
 /// `enum_range_boundary(enum, enum)`.

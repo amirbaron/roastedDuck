@@ -1080,6 +1080,7 @@ pub(crate) fn catalog_table_functions() -> Vec<TableFunctionSet> {
         rows_function("duckdb_sequences", SEQUENCE_COLUMNS, sequence_rows),
         rows_function("duckdb_columns", COLUMN_COLUMNS, column_rows),
         rows_function("duckdb_memory", MEMORY_COLUMNS, memory_rows),
+        rows_function("duckdb_eviction_queues", EVICTION_QUEUE_COLUMNS, eviction_queue_rows),
         rows_function(
             "duckdb_external_file_cache",
             EXTERNAL_FILE_CACHE_COLUMNS,
@@ -1983,6 +1984,38 @@ fn memory_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 text(info.tag.name())?,
                 clamp(info.size),
                 clamp(info.evicted_data),
+            ])
+        })
+        .collect::<Result<_>>()
+}
+
+const EVICTION_QUEUE_COLUMNS: Columns = &[
+    ("queue_index", bigint),
+    ("queue_type", varchar),
+    ("approximate_size", bigint),
+    ("dead_nodes", bigint),
+    ("total_insertions", bigint),
+];
+
+/// DuckDB 2.0.1's `duckdb_eviction_queues()` (`DuckDBEvictionQueuesFunction`): per
+/// eviction queue of the buffer pool its type, size, dead nodes and insertions.
+fn eviction_queue_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
+    let Some(io) = context.catalogs.iter().find_map(|catalog| catalog.io().ok()) else {
+        return Ok(Vec::new());
+    };
+    #[allow(clippy::cast_possible_wrap, reason = "UnsafeNumericCast<int64_t>")]
+    let bigint = |value: u64| Value::bigint(value as i64);
+    io.buffer_manager()
+        .pool()
+        .eviction_queue_info()
+        .into_iter()
+        .map(|(index, queue_type, size, dead, insertions)| {
+            Ok(vec![
+                bigint(index),
+                text(queue_type)?,
+                bigint(size),
+                bigint(dead),
+                bigint(insertions),
             ])
         })
         .collect::<Result<_>>()

@@ -273,6 +273,10 @@ fn read_integer(path: &[u8], idx: &mut u64) -> usize {
         *idx = u64::from(digit) + *idx * 10;
         i += 1;
     }
+    // DuckDB 2.0.1: no closing `]`, or too many digits, is invalid.
+    if path.get(i) != Some(&b']') {
+        return 0;
+    }
     if *idx == u64::MAX { 0 } else { i }
 }
 
