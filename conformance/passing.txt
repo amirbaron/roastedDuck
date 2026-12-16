@@ -12,6 +12,8 @@ test/extension/autoloading_types.test
 test/extension/duckdb_extensions.test
 test/extension/duckdb_extensions_user_repository.test
 test/extension/install_and_load.test
+test/extension/install_extension.test
+test/extension/install_extension_httpfs.test
 test/extension/install_version.test
 test/extension/load_error.test
 test/extension/update_extensions.test
@@ -4436,6 +4438,7 @@ test/sql/table_function/duckdb_constraints_issue11284.test
 test/sql/table_function/duckdb_constraints_issue12863.test
 test/sql/table_function/duckdb_databases.test
 test/sql/table_function/duckdb_dependencies.test
+test/sql/table_function/duckdb_extensions.test
 test/sql/table_function/duckdb_indexes.test
 test/sql/table_function/duckdb_keywords.test
 test/sql/table_function/duckdb_memory.test_slow
