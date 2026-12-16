@@ -64,6 +64,44 @@ impl TDigest {
         }
     }
 
+    /// The digest of processed centroids (`TDigest(processed, unprocessed, compression,
+    /// 0, 0)`, used to import an exported state).
+    pub(crate) fn from_centroids(centroids: Vec<(f64, f64)>, compression: f64) -> Self {
+        let mut digest = Self::new(compression);
+        digest.processed = centroids
+            .into_iter()
+            .map(|(mean, weight)| Centroid::new(mean, weight))
+            .collect();
+        digest.processed_weight = digest.processed.iter().map(|centroid| centroid.weight).sum();
+        if let (Some(first), Some(last)) = (digest.processed.first(), digest.processed.last()) {
+            digest.min = digest.min.min(first.mean);
+            digest.max = digest.max.max(last.mean);
+        }
+        digest.update_cumulative();
+        digest
+    }
+
+    /// `setMinMax`.
+    pub(crate) fn set_min_max(&mut self, min: f64, max: f64) {
+        self.min = min;
+        self.max = max;
+    }
+
+    /// The tracked minimum (`min()`).
+    pub(crate) fn min(&self) -> f64 {
+        self.min
+    }
+
+    /// The tracked maximum (`max()`).
+    pub(crate) fn max(&self) -> f64 {
+        self.max
+    }
+
+    /// The processed centroids as `(mean, weight)` (`processed()`).
+    pub(crate) fn processed_centroids(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.processed.iter().map(|centroid| (centroid.mean, centroid.weight))
+    }
+
     fn is_dirty(&self) -> bool {
         self.processed.len() > self.max_processed || self.unprocessed.len() > self.max_unprocessed
     }

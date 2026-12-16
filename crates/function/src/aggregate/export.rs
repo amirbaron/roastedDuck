@@ -292,7 +292,7 @@ pub fn exportable_layout(
     }
     let input = StateTypeInput {
         return_type: &function.return_type,
-        arguments: &function.arguments,
+        arguments: &function.signature_arguments(),
         bind_data: bind_data.map(|data| &**data),
     };
     function.ops.state_type(&input).ok_or_else(|| {

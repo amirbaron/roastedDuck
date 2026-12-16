@@ -105,7 +105,7 @@ fn state_layout(aggregate: &AggregateFunction, bind_data: Option<&Arc<dyn Functi
         .ops
         .state_type(&StateTypeInput {
             return_type: &aggregate.return_type,
-            arguments: &aggregate.arguments,
+            arguments: &aggregate.signature_arguments(),
             bind_data: bind_data.map(|data| &**data),
         })
         .ok_or_else(|| {

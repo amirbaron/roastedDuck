@@ -1400,7 +1400,7 @@ impl roastedduck_function::AggregateResolver for ClientContext {
             .ops
             .state_type(&roastedduck_function::aggregate::StateTypeInput {
                 return_type: &aggregate.function.return_type,
-                arguments: &aggregate.function.arguments,
+                arguments: &aggregate.function.signature_arguments(),
                 bind_data: aggregate.bind_info.as_deref(),
             });
         if let Some(layout) = &layout
