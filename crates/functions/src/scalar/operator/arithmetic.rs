@@ -947,6 +947,73 @@ fn bind_decimal_modulo(
     Ok(Some(Arc::new(data)))
 }
 
+/// DuckDB 2.0.1's `FlooredModuloOperator`: the remainder with the sign of the divisor
+/// (`fmod` returns a zero remainder as a positive zero).
+fn floored_modulo<T>(left: T, right: T) -> T
+where
+    T: NativeType + PartialOrd + Default + std::ops::Rem<Output = T> + std::ops::Add<Output = T>,
+{
+    let result = left % right;
+    let zero = T::default();
+    if result == zero {
+        return zero;
+    }
+    if (result < zero) != (right < zero) {
+        return result + right;
+    }
+    result
+}
+
+fn fmod_kernel<T>(zero_is_null: bool) -> Kernel
+where
+    T: NativeType + PartialOrd + Default + std::ops::Rem<Output = T> + std::ops::Add<Output = T>,
+{
+    Arc::new(move |args: &DataChunk, result: &mut Vector| {
+        binary::<T, T, T>(args, result, |left, right, out| {
+            if zero_is_null && right == T::default() {
+                return Ok(false);
+            }
+            *out = floored_modulo(left, right);
+            Ok(true)
+        })
+    })
+}
+
+/// `fmod(x, y)` (DuckDB 2.0.1's `FmodFun`, a macro before): the floored modulo of FLOAT
+/// or DOUBLE values, bound like `%` (`BindBinaryFloatingPoint`: without
+/// `ieee_floating_point_ops` a zero divisor gives NULL).
+pub fn fmod_functions() -> ScalarFunctionSet {
+    let mut set = ScalarFunctionSet::new("fmod");
+    for ty in [LogicalType::FLOAT, LogicalType::DOUBLE] {
+        let kernel = match ty.physical_type() {
+            PhysicalType::Float => fmod_kernel::<f32>(false),
+            _ => fmod_kernel::<f64>(false),
+        };
+        set.add(
+            function("fmod", vec![ty.clone(), ty.clone()], ty, move |args, result| kernel(args, result)).with_bind(
+                |function, input| {
+                    let ieee = match input.client.settings() {
+                        Some(settings) => settings
+                            .current_setting("ieee_floating_point_ops")?
+                            .as_bool()
+                            .unwrap_or(true),
+                        None => true,
+                    };
+                    if !ieee {
+                        let kernel = match function.return_type.physical_type() {
+                            PhysicalType::Float => fmod_kernel::<f32>(true),
+                            _ => fmod_kernel::<f64>(true),
+                        };
+                        set_kernel(function, kernel);
+                    }
+                    Ok(None)
+                },
+            ),
+        );
+    }
+    set.fallible()
+}
+
 /// The `%` set (DuckDB's `OperatorModuloFun`).
 pub fn modulo_functions() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("%");

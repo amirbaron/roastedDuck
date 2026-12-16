@@ -101,6 +101,7 @@ pub fn scalar_functions() -> Vec<ScalarFunctionSet> {
     with_aliases(&mut sets, arithmetic::multiply_functions(), &["multiply"]);
     with_aliases(&mut sets, arithmetic::integer_divide_functions(), &["divide"]);
     with_aliases(&mut sets, arithmetic::modulo_functions(), &["mod"]);
+    sets.push(arithmetic::fmod_functions());
     with_aliases(
         &mut sets,
         list::list_value::list_value_functions(),
