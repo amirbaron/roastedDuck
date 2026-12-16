@@ -1,5 +1,8 @@
-// Public verification keys copied verbatim from DuckDB1.5.6 extension_helper.cpp.
-pub(super) const CORE_KEYS: &[&str] = &[
+//! DuckDB's extension signing keys (`public_keys` and `community_public_keys` of
+//! `extension_helper.cpp`), verbatim; 2.0.1's lists equal 1.5.6's.
+
+/// The core keys: the only keys trusted for DuckDB's own repositories and any origin not known.
+pub(crate) const CORE_KEYS: &[&str] = &[
     r"-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6aZuHUa1cLR9YDDYaEfi
 UDbWY8m2t7b71S+k1ZkXfHqu+5drAxm+dIDzdOHOKZSIdwnJbT3sSqwFoG6PlXF3
@@ -181,7 +184,8 @@ EMS5gLv50CzQqJXK9mNzPuYXNUIc4Pw4ssVWe0OfN3Od90gl5uFUwk/G9lWSYnBN
 3wIDAQAB
 -----END PUBLIC KEY-----",
 ];
-pub(super) const COMMUNITY_KEYS: &[&str] = &[
+/// The community repository's keys.
+pub(crate) const COMMUNITY_KEYS: &[&str] = &[
     r"-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtXl28loGwAH3ZGQXXgJQ
 3omhIEiUb3z9Petjl+jmdtEQnMNUFEZiXkfJB02UFWBL1OoKKnjiGhcr5oGiIZKR

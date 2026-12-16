@@ -53,6 +53,9 @@ pub enum ErrorKind {
     /// Data corruption was detected in persistent storage (`DataCorruptionException`,
     /// DuckDB 2.0).
     DataCorruption = 43,
+    /// A resource is already in use (`ResourceInUseException`, DuckDB 2.0): a statement does not
+    /// invalidate the transaction by failing with it.
+    ResourceInUse = 44,
 }
 
 impl ErrorKind {
@@ -103,6 +106,7 @@ impl ErrorKind {
             Self::Sequence => "Sequence",
             Self::InvalidConfiguration => "Invalid Configuration",
             Self::DataCorruption => "Data Corruption",
+            Self::ResourceInUse => "Resource In Use",
         }
     }
 }
@@ -271,7 +275,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 const INTERNAL_ERROR_SUFFIX: &str = "\nThis error signals an assertion failure within DuckDB. This usually occurs due to \
 unexpected conditions or errors in the program's logic.\nFor more information, see \
-https://duckdb.org/docs/stable/dev/internal_errors";
+https://duckdb.org/docs/current/dev/internal_errors";
 
 impl Error {
     pub fn new(kind: ErrorKind, message: impl Into<Cow<'static, str>>) -> Self {

@@ -1,0 +1,39 @@
+# name: conformance/regressions/attach_unique_file_handle.test
+# description: Attaching a database file another attached database holds is a Resource In Use error
+#              (2.0.1's DatabaseFilePathManager::InsertDatabasePath throws ResourceInUseException; 1.5.6 raised
+#              a Binder Error). M3 part 3 review, backlog 5. Expectations are C++ DuckDB 2.0.1's; run on both
+#              engines by scripts/regressions.sh.
+# group: [regressions]
+
+statement ok
+ATTACH '__TEST_DIR__/attach_unique_file_handle.db' AS a
+
+statement error
+ATTACH '__TEST_DIR__/attach_unique_file_handle.db' AS b
+----
+Resource In Use Error: Unique file handle conflict: Cannot attach "b" - the database file
+
+# The same name with IF NOT EXISTS is no conflict.
+statement ok
+ATTACH IF NOT EXISTS '__TEST_DIR__/attach_unique_file_handle.db' AS a
+
+# Read-only attaches of a file attached read-write conflict too.
+statement error
+ATTACH '__TEST_DIR__/attach_unique_file_handle.db' AS c (READ_ONLY)
+----
+Resource In Use Error: Unique file handle conflict
+
+query I
+SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY ALL
+----
+a
+memory
+
+statement ok
+DETACH a
+
+statement ok
+ATTACH '__TEST_DIR__/attach_unique_file_handle.db' AS b
+
+statement ok
+DETACH b

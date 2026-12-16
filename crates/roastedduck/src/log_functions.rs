@@ -236,7 +236,7 @@ fn run_action(
         } => {
             let warning = "The logging settings have been changed so you may lose warnings printed in the CLI.\nTo \
                            continue printing warnings to the console, set storage='shell_log_sink'.\nFor more \
-                           info see https://duckdb.org/docs/stable/operations_manual/logging/overview.";
+                           info see https://duckdb.org/docs/current/operations_manual/logging/overview.";
             if data
                 .logger
                 .should_log(LogScope::Connection, "", LogLevel::Warning)

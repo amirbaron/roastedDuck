@@ -26,7 +26,6 @@ const METADATA_FORMAT_VERSION: u64 = 1;
 const PEM_HEADER: &str = "-----BEGIN PUBLIC KEY-----";
 const PEM_FOOTER: &str = "-----END PUBLIC KEY-----";
 /// `PEM_LINE_LENGTH`.
-#[cfg(test)]
 const PEM_LINE_LENGTH: usize = 64;
 /// `MAX_METADATA_FILE_SIZE`.
 const MAX_METADATA_FILE_SIZE: u64 = 65536;
@@ -305,7 +304,6 @@ fn is_valid_rsa_2048_public_key(compact: &str) -> bool {
 }
 
 /// `ToPEMPublicKey`.
-#[cfg(test)]
 fn to_pem_public_key(compact: &str) -> String {
     let mut result = format!("{PEM_HEADER}\n");
     for line in compact.as_bytes().chunks(PEM_LINE_LENGTH) {
@@ -490,6 +488,34 @@ fn io_error(message: String) -> Error {
     Error::new(ErrorKind::Io, message)
 }
 
+// The repository files are read and written through the client's local file system
+// (`FileSystem::GetLocal(db)`, an `OpenerFileSystem`), so every operation is subject to the file
+// access settings first: with `enable_external_access = false` none is allowed, unless the
+// path is under `allowed_directories` or in `allowed_paths` (`VerifyCanAccessFile` and
+// `VerifyCanAccessDirectory`, `opener_file_system.cpp:39-56`).
+
+/// `VerifyCanAccessFile` of a repository file.
+fn verify_file(path: &Path) -> Result<()> {
+    roastedduck_function::file_system::verify_can_access_file(path.as_os_str().as_encoded_bytes())
+}
+
+/// `VerifyCanAccessDirectory` of the repository directory.
+fn verify_directory(path: &Path) -> Result<()> {
+    roastedduck_function::file_system::verify_can_access_directory(path.as_os_str().as_encoded_bytes())
+}
+
+/// `OpenerFileSystem::FileExists`.
+fn file_exists(path: &Path) -> Result<bool> {
+    verify_file(path)?;
+    Ok(path.exists())
+}
+
+/// `OpenerFileSystem::DirectoryExists`.
+fn directory_exists(path: &Path) -> Result<bool> {
+    verify_directory(path)?;
+    Ok(path.is_dir())
+}
+
 /// `ReadJSONString`.
 fn json_string(root: &serde_json::Map<String, serde_json::Value>, field: &str, path: &str) -> Result<String> {
     root.get(field)
@@ -505,6 +531,7 @@ fn json_string(root: &serde_json::Map<String, serde_json::Value>, field: &str, p
 /// `ReadRepository`: a stored repository file, checked against its file name.
 fn read_repository(path: &Path) -> Result<Repository> {
     let display = path.to_string_lossy().into_owned();
+    verify_file(path)?;
     let contents = std::fs::read(path).map_err(|error| {
         io_error(format!(
             "Cannot open file \"{display}\": {}",
@@ -703,10 +730,14 @@ impl DatabaseReader<'_> {
 
 impl MetadataReader for DatabaseReader<'_> {
     fn read(&self, path: &str) -> Result<Vec<u8>> {
+        // `ReadSmallRemoteFile`: opened through the database's file system, which checks the
+        // file access settings once the remote file system is loaded.
         if path.starts_with("http://") || path.starts_with("https://") {
             self.load_extension_for_remote_path(path)?;
+            roastedduck_function::file_system::verify_access_settings(path.as_bytes(), false)?;
             return self.get(path).map_err(io_error);
         }
+        roastedduck_function::file_system::verify_can_access_file(path)?;
         let native = crate::extensions::native_path(path.as_bytes())?;
         let open_error = |error: std::io::Error| {
             io_error(format!(
@@ -738,6 +769,8 @@ impl MetadataReader for DatabaseReader<'_> {
                  secret or setting applies), and a repository is only resolved from a host that is verified"
             )));
         }
+        // The request itself is checked against the file access settings (`HTTPUtil::Request`).
+        roastedduck_function::file_system::verify_can_request(url)?;
         self.get(url)
             .map_err(|error| io_error(format!("Failed to read the {what} '{url}': {error}")))
     }
@@ -891,7 +924,7 @@ pub(crate) fn create_repository(
         )));
     }
     let file_path = settings.repository_path(&name);
-    if file_path.exists() {
+    if file_exists(&file_path)? {
         match on_conflict {
             OnCreateConflict::ErrorOnConflict => {
                 return Err(Error::catalog(format!(
@@ -935,7 +968,7 @@ pub(crate) fn create_repository(
     // The fetches took time: check the access again before persisting.
     settings.check_can_create(&name, from_host)?;
     let directory = Path::new(&settings.directory);
-    if !directory.is_dir() {
+    if !directory_exists(directory)? {
         std::fs::create_dir_all(directory).map_err(|error| {
             io_error(format!(
                 "Failed to create directory \"{}\": {}",
@@ -954,7 +987,9 @@ pub(crate) fn create_repository(
             roastedduck_common::os_error_text(&error)
         ))
     };
+    verify_file(&temp_path)?;
     std::fs::write(&temp_path, contents.as_bytes()).map_err(write_error)?;
+    verify_file(&file_path)?;
     let _ = std::fs::remove_file(&file_path);
     std::fs::rename(&temp_path, &file_path).map_err(|error| {
         io_error(format!(
@@ -997,7 +1032,7 @@ pub(crate) fn drop_repository(settings: &Settings, name: &str, missing_ok: bool)
         )));
     }
     let file_path = settings.repository_path(&name);
-    if !file_path.exists() {
+    if !file_exists(&file_path)? {
         if missing_ok {
             return Ok(());
         }
@@ -1018,7 +1053,7 @@ pub(crate) fn drop_repository(settings: &Settings, name: &str, missing_ok: bool)
 /// repository are ignored.
 pub(crate) fn repositories(settings: &Settings) -> Result<Vec<Repository>> {
     let directory = Path::new(&settings.directory);
-    if !directory.is_dir() {
+    if !directory_exists(directory)? {
         return Ok(Vec::new());
     }
     let mut files: Vec<String> = std::fs::read_dir(directory)
@@ -1055,44 +1090,121 @@ pub(crate) fn try_get_repository(settings: &Settings, name: &str) -> Result<Opti
         return Ok(None);
     }
     let file_path = settings.repository_path(&name);
-    if !file_path.exists() {
+    if !file_exists(&file_path)? {
         return Ok(None);
     }
     read_repository(&file_path).map(Some)
 }
 
-/// `duckdb_extension_repositories()`: the built-in repositories, then the ones the user added.
-pub(crate) fn table_function() -> roastedduck_function::TableFunctionSet {
-    use std::sync::Arc;
-
-    use roastedduck_function::{FunctionData, TableFunction, TableFunctionBindOutput, TableFunctionSet};
-    use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
-
-    #[derive(Debug)]
-    struct Rows(Vec<Vec<Value>>);
-    impl FunctionData for Rows {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
+/// `ExtensionHelper::GetTrustedPublicKeys`: the keys, in PEM form, trusted to sign an extension
+/// that came from a repository of type `kind` (for a user-provided one, the repository named
+/// `name`).
+///
+/// - Community: the community keys, while `allow_community_extensions` is on.
+/// - User provided: only the repository's own pinned keys, while it exists and is trusted (none
+///   under `forbidden`, and under `hosts_only` none for a repository added by prefix).
+/// - Core, and any origin not known: DuckDB's core keys only.
+pub(crate) fn trusted_public_keys(
+    settings: Option<&Settings>,
+    allow_community: bool,
+    kind: RepositoryType,
+    name: &str,
+) -> Result<Vec<std::borrow::Cow<'static, str>>> {
+    use std::borrow::Cow;
+    match kind {
+        RepositoryType::Community => Ok(if allow_community {
+            crate::extension_keys::COMMUNITY_KEYS
+                .iter()
+                .map(|key| Cow::Borrowed(*key))
+                .collect()
+        } else {
+            Vec::new()
+        }),
+        RepositoryType::UserProvided => {
+            // Under 'forbidden' the user repositories are distrusted entirely; 'hosts' still
+            // trusts the existing ones.
+            let Some(settings) = settings.filter(|settings| settings.trusts_existing_repositories()) else {
+                return Ok(Vec::new());
+            };
+            Ok(match try_get_repository(settings, name)? {
+                Some(repository) if settings.trusts_repository(&repository) => repository
+                    .public_keys
+                    .iter()
+                    .map(|key| Cow::Owned(to_pem_public_key(key)))
+                    .collect(),
+                _ => Vec::new(),
+            })
         }
+        RepositoryType::Core => Ok(crate::extension_keys::CORE_KEYS
+            .iter()
+            .map(|key| Cow::Borrowed(*key))
+            .collect()),
     }
-    fn types() -> Vec<LogicalType> {
-        vec![
-            LogicalType::VARCHAR,
-            LogicalType::VARCHAR,
-            LogicalType::VARCHAR,
-            LogicalType::list(LogicalType::VARCHAR),
-            LogicalType::list(LogicalType::VARCHAR),
-            LogicalType::VARCHAR,
-        ]
+}
+
+/// `ExtensionHelper::ResolveTrustedSignatureOrigin`: the origin whose keys a load trusts. A load
+/// with `FROM` trusts the origin recorded at install; autoloading (`core_only`) only the core
+/// keys; a bare load the core keys, or the community keys for a community extension, never a
+/// user-provided repository's own.
+pub(crate) const fn resolve_trusted_signature_origin(
+    has_from_clause: bool,
+    core_only: bool,
+    recorded_origin: RepositoryType,
+) -> RepositoryType {
+    if has_from_clause {
+        return recorded_origin;
     }
-    let function = TableFunction::new("duckdb_extension_repositories", Vec::new())
-        .with_bind(|input| {
-            let context = input
-                .binder
-                .and_then(|binder| binder.downcast_ref::<roastedduck_planner::ClientContext>())
-                .ok_or_else(|| {
-                    Error::internal("duckdb_extension_repositories bound without a client context")
-                })?;
+    if core_only {
+        return RepositoryType::Core;
+    }
+    if matches!(recorded_origin, RepositoryType::Community) {
+        return RepositoryType::Community;
+    }
+    RepositoryType::Core
+}
+
+/// The type an install info records (`ExtensionRepositoryType`'s number), as a type; an
+/// unknown number is the core fallback.
+pub(crate) const fn repository_type_from_number(number: u8) -> RepositoryType {
+    match number {
+        1 => RepositoryType::Community,
+        2 => RepositoryType::UserProvided,
+        _ => RepositoryType::Core,
+    }
+}
+
+/// `ExtensionRepositoryType`'s number, as an install info records it.
+pub(crate) const fn repository_type_number(kind: RepositoryType) -> u8 {
+    match kind {
+        RepositoryType::Core => 0,
+        RepositoryType::Community => 1,
+        RepositoryType::UserProvided => 2,
+    }
+}
+
+/// The columns of `duckdb_extension_repositories()`.
+const REPOSITORY_COLUMNS: crate::system_functions::Columns = &[
+    ("repository_name", || roastedduck_types::LogicalType::VARCHAR),
+    ("prefix", || roastedduck_types::LogicalType::VARCHAR),
+    ("type", || roastedduck_types::LogicalType::VARCHAR),
+    ("key_fingerprints", || {
+        roastedduck_types::LogicalType::list(roastedduck_types::LogicalType::VARCHAR)
+    }),
+    ("public_keys", || {
+        roastedduck_types::LogicalType::list(roastedduck_types::LogicalType::VARCHAR)
+    }),
+    ("host", || roastedduck_types::LogicalType::VARCHAR),
+];
+
+/// `duckdb_extension_repositories()`: the built-in repositories, then the ones the user added.
+/// As in DuckDB the stored ones are read when the scan starts (`DuckDBExtensionRepositoriesInit`),
+/// through the client's file system.
+pub(crate) fn table_function() -> roastedduck_function::TableFunctionSet {
+    use roastedduck_types::{LogicalType, Value};
+    crate::system_functions::init_rows_function(
+        "duckdb_extension_repositories",
+        REPOSITORY_COLUMNS,
+        |context| {
             let source = context.function_client.settings();
             let settings = Settings::from_settings(|name| {
                 source
@@ -1112,7 +1224,7 @@ pub(crate) fn table_function() -> roastedduck_function::TableFunctionSet {
                     Value::list(LogicalType::VARCHAR, values)
                 }
             };
-            let rows = entries
+            Ok(entries
                 .into_iter()
                 .map(|repository| {
                     vec![
@@ -1134,47 +1246,9 @@ pub(crate) fn table_function() -> roastedduck_function::TableFunctionSet {
                         },
                     ]
                 })
-                .collect();
-            Ok(TableFunctionBindOutput {
-                return_types: types(),
-                names: [
-                    "repository_name",
-                    "prefix",
-                    "type",
-                    "key_fingerprints",
-                    "public_keys",
-                    "host",
-                ]
-                .map(Into::into)
-                .to_vec(),
-                bind_data: Some(Arc::new(Rows(rows))),
-            })
-        })
-        .with_scan(|data, _, state, output| {
-            let rows = &data
-                .and_then(|data| data.as_any().downcast_ref::<Rows>())
-                .ok_or_else(|| Error::internal("duckdb_extension_repositories without rows"))?
-                .0;
-            let start = usize::try_from(state.position)
-                .unwrap_or(usize::MAX)
-                .min(rows.len());
-            let end = (start + roastedduck_common::STANDARD_VECTOR_SIZE).min(rows.len());
-            let mut vectors: Vec<Vector> = types()
-                .into_iter()
-                .map(|ty| Vector::flat(ty, (end - start).max(1)))
-                .collect();
-            for (position, row) in rows[start..end].iter().enumerate() {
-                for (vector, value) in vectors.iter_mut().zip(row) {
-                    vector.set_value(position, value)?;
-                }
-            }
-            *output = DataChunk::new(vectors, end - start);
-            state.position = end as u64;
-            Ok(end < rows.len())
-        });
-    let mut set = TableFunctionSet::new("duckdb_extension_repositories");
-    set.add(function);
-    set
+                .collect())
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1196,6 +1270,104 @@ mod tests {
         assert_eq!(to_compact_public_key(&to_pem_public_key(KEY)).unwrap(), KEY);
         assert!(to_compact_public_key("not a key").is_err());
         assert!(to_compact_public_key(&KEY[..64]).is_err());
+    }
+
+    /// `GetTrustedPublicKeys`: a user-provided repository trusts only its own pinned keys,
+    /// never DuckDB's core or community keys, and none while it is not trusted.
+    #[test]
+    fn trusted_keys_by_origin() {
+        struct NoReader;
+        impl MetadataReader for NoReader {
+            fn read(&self, path: &str) -> Result<Vec<u8>> {
+                panic!("read {path}")
+            }
+            fn read_https(&self, url: &str, _: &str) -> Result<Vec<u8>> {
+                panic!("read {url}")
+            }
+        }
+        let directory = std::env::temp_dir().join(format!("roastedduck-trusted-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let settings = |access| Settings {
+            access,
+            directory: directory.to_string_lossy().into_owned(),
+            locked: false,
+        };
+        let allowed = settings(Access::Allowed);
+        create_repository(
+            &allowed,
+            &NoReader,
+            &Requested {
+                name: "r1".into(),
+                prefix: "/served/r1".into(),
+                public_keys: vec![KEY.into()],
+            },
+            roastedduck_ast::OnCreateConflict::ErrorOnConflict,
+        )
+        .unwrap();
+        let keys = |settings: &Settings, community, kind, name| {
+            trusted_public_keys(Some(settings), community, kind, name)
+                .unwrap()
+                .into_iter()
+                .map(|key| to_compact_public_key(&key).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let compact = |keys: &[&str]| {
+            keys.iter()
+                .map(|key| to_compact_public_key(key).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let core = compact(crate::extension_keys::CORE_KEYS);
+        let community = compact(crate::extension_keys::COMMUNITY_KEYS);
+        for access in [Access::Hosts, Access::Allowed] {
+            assert_eq!(
+                keys(&settings(access), true, RepositoryType::UserProvided, "r1"),
+                vec![KEY.to_owned()]
+            );
+        }
+        let none: Vec<String> = Vec::new();
+        // A repository added by prefix under hosts_only, any under forbidden, one not stored.
+        for (access, name) in [
+            (Access::HostsOnly, "r1"),
+            (Access::Forbidden, "r1"),
+            (Access::Allowed, "r2"),
+        ] {
+            assert_eq!(
+                keys(&settings(access), true, RepositoryType::UserProvided, name),
+                none
+            );
+        }
+        assert_eq!(
+            trusted_public_keys(None, true, RepositoryType::UserProvided, "r1")
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(keys(&allowed, true, RepositoryType::Core, ""), core);
+        assert_eq!(keys(&allowed, true, RepositoryType::Core, "r1"), core);
+        assert_eq!(keys(&allowed, true, RepositoryType::Community, ""), community);
+        assert_eq!(keys(&allowed, false, RepositoryType::Community, ""), none);
+        assert!(core.iter().chain(&community).all(|key| key != KEY));
+        // `ResolveTrustedSignatureOrigin`: FROM trusts the recorded origin; a bare load the
+        // core keys, or the community keys for a community extension; autoloading the core.
+        for recorded in [
+            RepositoryType::Core,
+            RepositoryType::Community,
+            RepositoryType::UserProvided,
+        ] {
+            assert_eq!(resolve_trusted_signature_origin(true, false, recorded), recorded);
+            assert_eq!(
+                resolve_trusted_signature_origin(false, true, recorded),
+                RepositoryType::Core
+            );
+        }
+        for (recorded, trusted) in [
+            (RepositoryType::Community, RepositoryType::Community),
+            (RepositoryType::UserProvided, RepositoryType::Core),
+            (RepositoryType::Core, RepositoryType::Core),
+        ] {
+            assert_eq!(resolve_trusted_signature_origin(false, false, recorded), trusted);
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

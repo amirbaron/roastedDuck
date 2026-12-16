@@ -6727,5 +6727,6 @@ const fn invalidates_transaction(kind: ErrorKind) -> bool {
             | ErrorKind::ParameterNotAllowed
             | ErrorKind::Parser
             | ErrorKind::Permission
+            | ErrorKind::ResourceInUse
     )
 }

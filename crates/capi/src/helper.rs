@@ -185,7 +185,7 @@ pub(crate) const fn error_type_to_c(kind: ErrorKind) -> DuckdbErrorType {
 /// `ErrorTypeFromC`
 pub(crate) fn error_type_from_c(ty: DuckdbErrorType) -> ErrorKind {
     use ErrorKind as K;
-    const KINDS: [ErrorKind; 43] = [
+    const KINDS: [ErrorKind; 45] = [
         K::Invalid,
         K::OutOfRange,
         K::Conversion,
@@ -229,6 +229,8 @@ pub(crate) fn error_type_from_c(ty: DuckdbErrorType) -> ErrorKind {
         K::Autoload,
         K::Sequence,
         K::InvalidConfiguration,
+        K::DataCorruption,
+        K::ResourceInUse,
     ];
     KINDS.get(ty as usize).copied().unwrap_or(K::Invalid)
 }

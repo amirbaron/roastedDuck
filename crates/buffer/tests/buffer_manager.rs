@@ -113,7 +113,7 @@ fn out_of_memory_without_temp_directory_matches_duckdb() {
          * Reducing the number of threads (SET threads=X)\n\
          * Disabling insertion-order preservation (SET preserve_insertion_order=false)\n\
          * Increasing the memory limit (SET memory_limit='...GB')\n\n\
-         See also https://duckdb.org/docs/stable/guides/performance/how_to_tune_workloads"
+         See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads"
     );
     // Unpinned blocks that must be kept cannot be evicted without a temp directory either.
     let blocks: Vec<_> = pins.iter().map(|pin| Arc::clone(pin.block())).collect();

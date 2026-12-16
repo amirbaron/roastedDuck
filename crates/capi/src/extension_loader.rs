@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use libloading::Library;
+use roastedduck::external_extensions::{InstallRequest, InstallValidation, LoadRequest};
 use roastedduck::{Database, Error, ErrorKind, Result};
 use roastedduck_common::{ByteString, byte_format};
 use roastedduck_function::cast::ValueCast;
@@ -39,7 +40,7 @@ fn setting(db: &Database, name: &str) -> bool {
         })
         .and_then(|value| value.default_cast_as(&roastedduck::LogicalType::BOOLEAN).ok())
         .and_then(|value| value.as_bool())
-        .unwrap_or(name == "allow_community_extensions")
+        .unwrap_or(false)
 }
 fn semver(version: &[u8]) -> Option<(u64, u64, u64)> {
     let text = std::str::from_utf8(version).ok()?.strip_prefix('v')?;
@@ -176,16 +177,10 @@ fn mismatch(meta: &Metadata) -> Result<ByteString> {
     Ok(result)
 }
 
-/// Hash independent 1MiB chunks, then their raw SHA256 digests, as C++ does.
-fn signature_valid(file: &mut File, community: bool) -> Result<bool> {
-    let keys = crate::extension_keys::CORE_KEYS
-        .iter()
-        .chain(crate::extension_keys::COMMUNITY_KEYS.iter().filter(|_| community))
-        .copied();
-    signature_valid_with_keys(file, keys)
-}
-
-fn signature_valid_with_keys(file: &mut File, keys: impl Iterator<Item = &'static str>) -> Result<bool> {
+/// `CheckKnownSignatures`: the index of the first trusted key (PEM) whose signature the file
+/// carries. The digest hashes independent 1MiB chunks, then their raw SHA256 digests, as C++
+/// does.
+fn signing_key<'a>(file: &mut File, keys: impl IntoIterator<Item = &'a str>) -> Result<Option<usize>> {
     let length = file.metadata().map_err(|error| io_error(&error))?.len() - 256;
     file.seek(SeekFrom::Start(0)).map_err(|error| io_error(&error))?;
     let mut remaining = length;
@@ -209,12 +204,12 @@ fn signature_valid_with_keys(file: &mut File, keys: impl Iterator<Item = &'stati
     let mut signature = [0; 256];
     file.read_exact(&mut signature)
         .map_err(|error| io_error(&error))?;
-    Ok(keys
-        .filter_map(|pem| PublicKey::from_public_key_pem(pem).ok())
-        .any(|key| {
+    Ok(keys.into_iter().position(|pem| {
+        PublicKey::from_public_key_pem(pem.trim()).is_ok_and(|key| {
             key.verify(Pkcs1v15Sign::new::<rsa::sha2::Sha256>(), &digest, &signature)
                 .is_ok()
-        }))
+        })
+    }))
 }
 
 #[derive(Debug)]
@@ -324,7 +319,17 @@ fn open_library(path: &Path) -> Result<Arc<Library>> {
     ))
 }
 
-pub(crate) fn load(database: &Database, filename: &[u8], requested: &[u8], direct: bool) -> Result<()> {
+/// Loads the file the engine resolved (`TryInitialLoad` from the footer on, and
+/// `LoadExternalExtensionInternal`): checks its metadata and its signature against the keys
+/// the engine trusts for its origin, then initializes it.
+pub(crate) fn load(database: &Database, request: &LoadRequest<'_>) -> Result<()> {
+    let LoadRequest {
+        filename,
+        requested,
+        direct,
+        trusted_keys,
+        unsigned_error,
+    } = *request;
     let path = roastedduck_common::native_file_path(filename)?;
     let basename = path
         .file_stem()
@@ -359,13 +364,8 @@ pub(crate) fn load(database: &Database, filename: &[u8], requested: &[u8], direc
             "Failed to load '{requested}', {error}"
         )));
     }
-    if !unsigned && !signature_valid(&mut file, setting(database, "allow_community_extensions"))? {
-        return Err(Error::new_bytes(
-            ErrorKind::Io,
-            byte_format!(
-                "Extension \"{filename}\" could not be loaded because its signature is either missing or invalid and unsigned extensions are disabled by configuration (allow_unsigned_extensions)"
-            ),
-        ));
+    if !unsigned && signing_key(&mut file, trusted_keys.iter().map(AsRef::as_ref))?.is_none() {
+        return Err(Error::new_bytes(ErrorKind::Io, unsigned_error.to_vec()));
     }
     if ported_httpfs {
         if !direct {
@@ -375,6 +375,7 @@ pub(crate) fn load(database: &Database, filename: &[u8], requested: &[u8], direc
         state.finish_load(roastedduck::external_extensions::ExternalExtensionRecord {
             name: name.into(),
             version: meta.version,
+            path: filename.into(),
         });
         return Ok(());
     }
@@ -438,12 +439,23 @@ pub(crate) fn load(database: &Database, filename: &[u8], requested: &[u8], direc
     state.finish_load(roastedduck::external_extensions::ExternalExtensionRecord {
         name: name.into(),
         version: meta.version,
+        path: filename.into(),
     });
     Ok(())
 }
 
-/// Validate install bytes without executing any initializer or opening its code.
-pub(crate) fn validate_install(database: &Database, filename: &[u8], name: &[u8]) -> Result<ByteString> {
+/// Validate install bytes without executing any initializer or opening its code
+/// (`CheckExtensionMetadataOnInstall` and `WriteExtensionFileToDisk`): the signature must be
+/// one of the keys trusted for the repository the extension comes from.
+pub(crate) fn validate_install(
+    database: &Database,
+    request: &InstallRequest<'_>,
+) -> Result<InstallValidation> {
+    let InstallRequest {
+        filename,
+        name,
+        trusted_keys,
+    } = *request;
     let mut file =
         File::open(roastedduck_common::native_file_path(filename)?).map_err(|error| io_error(&error))?;
     if file.metadata().map_err(|error| io_error(&error))?.len() < 512 {
@@ -460,15 +472,20 @@ pub(crate) fn validate_install(database: &Database, filename: &[u8], name: &[u8]
             byte_format!("Failed to install '{name}'\n{error}"),
         ));
     }
-    if !setting(database, "allow_unsigned_extensions")
-        && !signature_valid(&mut file, setting(database, "allow_community_extensions"))?
-    {
-        return Err(Error::new(
-            ErrorKind::Io,
-            "Attempting to install an extension file that doesn't have a valid signature, see https://duckdb.org/docs/stable/operations_manual/securing_duckdb/securing_extensions",
-        ));
+    let mut signing = None;
+    if !setting(database, "allow_unsigned_extensions") {
+        signing = signing_key(&mut file, trusted_keys.iter().map(AsRef::as_ref))?;
+        if signing.is_none() {
+            return Err(Error::new(
+                ErrorKind::Io,
+                "Attempting to install an extension file that doesn't have a valid signature, see https://duckdb.org/docs/current/operations_manual/securing_duckdb/securing_extensions",
+            ));
+        }
     }
-    Ok(meta.version)
+    Ok(InstallValidation {
+        version: meta.version,
+        signing_key: signing,
+    })
 }
 
 #[cfg(test)]
@@ -535,30 +552,29 @@ mod tests {
             file.write_all(&bytes).map_err(|error| io_error(&error))?;
             drop(file);
             let mut file = File::open(&path).map_err(|error| io_error(&error))?;
-            assert!(signature_valid_with_keys(
-                &mut file,
-                std::iter::once(TEST_PUBLIC_KEY)
-            )?);
-            assert!(
-                !signature_valid(&mut file, true)?,
+            assert_eq!(signing_key(&mut file, [TEST_PUBLIC_KEY])?, Some(0));
+            // Found among other keys, at its own position.
+            let mut keys: Vec<&str> = roastedduck::external_extensions::public_keys(false).collect();
+            keys.push(TEST_PUBLIC_KEY);
+            assert_eq!(
+                signing_key(&mut file, keys.iter().copied())?,
+                Some(keys.len() - 1)
+            );
+            assert_eq!(
+                signing_key(&mut file, roastedduck::external_extensions::public_keys(true))?,
+                None,
                 "Synthetic test key must never be a production trust anchor"
             );
             bytes[0] ^= 1;
             std::fs::write(&path, &bytes).map_err(|error| io_error(&error))?;
             let mut file = File::open(&path).map_err(|error| io_error(&error))?;
-            assert!(!signature_valid_with_keys(
-                &mut file,
-                std::iter::once(TEST_PUBLIC_KEY)
-            )?);
+            assert_eq!(signing_key(&mut file, [TEST_PUBLIC_KEY])?, None);
             bytes[0] ^= 1;
             let last = bytes.len() - 1;
             bytes[last] ^= 1;
             std::fs::write(&path, &bytes).map_err(|error| io_error(&error))?;
             let mut file = File::open(&path).map_err(|error| io_error(&error))?;
-            assert!(!signature_valid_with_keys(
-                &mut file,
-                std::iter::once(TEST_PUBLIC_KEY)
-            )?);
+            assert_eq!(signing_key(&mut file, [TEST_PUBLIC_KEY])?, None);
             std::fs::remove_file(path).map_err(|error| io_error(&error))?;
         }
         Ok(())

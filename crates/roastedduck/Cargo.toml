@@ -53,3 +53,4 @@ workspace = true
 
 [dev-dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
+libc = "0.2"

@@ -1,6 +1,8 @@
 //! Statistics of join relations (DuckDB's `RelationStats` and `RelationStatisticsHelper`):
 //! cardinalities and per-column distinct counts that feed the cardinality estimator.
 
+use std::collections::HashMap;
+
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_catalog::EntryKind;
 use roastedduck_planner::operator::{COLUMN_IDENTIFIER_ROW_ID, ColumnIndex, LogicalAggregate, LogicalGet};
@@ -210,6 +212,108 @@ fn child_column_binding(expression: &Expression) -> Option<(Option<ColumnBinding
         if let Some(found) = child_column_binding(child) {
             result = Some(found);
         }
+    }
+    result
+}
+
+/// The operator creating each table index of `op`'s subtree (each binding names one).
+fn index_producers<'a>(op: &'a LogicalOperator, producers: &mut HashMap<u64, &'a LogicalOperator>) {
+    if !matches!(
+        op.kind,
+        LogicalKind::MaterializedCte { .. } | LogicalKind::RecursiveCte { .. }
+    ) {
+        for table_index in op.table_indexes() {
+            producers.insert(table_index, op);
+        }
+    }
+    for child in &op.children {
+        index_producers(child, producers);
+    }
+}
+
+/// The distinct count of the column `binding` names, traced to the column it comes from:
+/// through projections (a constant has one value) and an aggregate's groups, to a base
+/// table's statistics or a materialised CTE's output statistics. `None` when it is computed
+/// (an aggregate, a window, a function of several columns) or not known.
+fn trace_distinct_count(
+    binding: ColumnBinding,
+    producers: &HashMap<u64, &LogicalOperator>,
+    context: &ClientContext,
+    cte_stats: &HashMap<u64, RelationStats>,
+    depth: usize,
+) -> Option<DistinctCount> {
+    let op = producers.get(&binding.table_index)?;
+    let column = usize::try_from(binding.column_index).ok()?;
+    let next = |child: ColumnBinding| {
+        if depth >= 256 {
+            return None;
+        }
+        trace_distinct_count(child, producers, context, cte_stats, depth + 1)
+    };
+    match &op.kind {
+        LogicalKind::Get(get) => {
+            let count = distinct_count(context, get, get.column_ids.get(column)?);
+            (count > 0).then_some(DistinctCount {
+                distinct_count: count,
+                from_hll: true,
+            })
+        }
+        LogicalKind::Projection { .. } => match child_column_binding(op.expressions.get(column)?)? {
+            (_, true) => Some(DistinctCount {
+                distinct_count: 1,
+                from_hll: true,
+            }),
+            (Some(child), false) => next(child),
+            (None, false) => None,
+        },
+        LogicalKind::Aggregate(aggregate) if binding.table_index == aggregate.group_index => {
+            next(aggregate.groups.get(column)?.as_column_ref()?.binding)
+        }
+        LogicalKind::CteRef { cte_index, .. } => cte_stats
+            .get(cte_index)?
+            .column_distinct_count
+            .get(column)
+            .copied(),
+        _ => None,
+    }
+}
+
+/// The statistics a reference to a materialised CTE reads (DuckDB 2.0.1's `LOGICAL_CTE_REF`:
+/// `RebindOutputStats` of the definition's output statistics, `relation_manager.cpp:578-651`):
+/// one distinct count per output column of `definition`, in the order of its bindings, which
+/// is how the reference's columns are looked up. The statistics `stats` the definition's
+/// optimizer returns concatenate its relations' columns instead (an aggregate's own columns
+/// come after its input's), so a reference read another column's distinct count by position:
+/// TPC-DS Q1's `ctr_store_sk` was estimated with a customer column's, and its joins at about
+/// 0 rows. A column whose distinct count is not known has the cardinality, as 1.5.6's
+/// projection of a computed expression.
+pub fn cte_output_stats(
+    definition: &LogicalOperator,
+    stats: &RelationStats,
+    context: &ClientContext,
+    cte_stats: &HashMap<u64, RelationStats>,
+) -> RelationStats {
+    let mut producers = HashMap::new();
+    index_producers(definition, &mut producers);
+    let mut result = RelationStats {
+        cardinality: stats.cardinality,
+        filter_strength: stats.filter_strength,
+        stats_initialized: stats.stats_initialized,
+        table_name: stats.table_name.clone(),
+        ..RelationStats::default()
+    };
+    for binding in definition.column_bindings() {
+        result.column_distinct_count.push(
+            trace_distinct_count(binding, &producers, context, cte_stats, 0).unwrap_or(DistinctCount {
+                distinct_count: stats.cardinality,
+                from_hll: false,
+            }),
+        );
+        result.column_names.push(roastedduck_common::byte_format!(
+            "#[{}.{}]",
+            binding.table_index,
+            binding.column_index
+        ));
     }
     result
 }

@@ -122,6 +122,11 @@ fn file_url_offset_bytes(path: &[u8]) -> usize {
     }
     0
 }
+/// The local path a `file:/`, `file:///` or `file://localhost/` url names, as the local file
+/// system reads it (`GetFileUrlOffset`); other paths as they are.
+pub fn strip_file_url(path: &[u8]) -> &[u8] {
+    &path[file_url_offset_bytes(path)..]
+}
 pub fn expand_path_bytes(path: &[u8]) -> roastedduck_common::ByteString {
     if let Some(rest) = path.strip_prefix(b"~") {
         return roastedduck_common::byte_format!("{}{rest}", home_directory_bytes());
@@ -395,11 +400,10 @@ pub fn external_access_enabled() -> bool {
         .unwrap_or(true)
 }
 
-fn verify_can_access(path: &[u8], directory: bool) -> roastedduck_common::Result<()> {
-    let Some(client) = opener() else {
-        return Ok(());
-    };
-    if let Some(settings) = client.settings()
+/// The file access settings' verdict on `path` (`DBConfig::CanAccessFile`), with the error of
+/// `VerifyCanAccessFile` / `VerifyCanAccessDirectory`; not whether its file system is loaded.
+pub fn verify_access_settings(path: &[u8], directory: bool) -> roastedduck_common::Result<()> {
+    if let Some(settings) = opener().and_then(|client| client.settings())
         && !can_access_bytes(settings.as_ref(), path, directory)
     {
         return Err(roastedduck_common::Error::new_bytes(
@@ -410,6 +414,14 @@ fn verify_can_access(path: &[u8], directory: bool) -> roastedduck_common::Result
             ),
         ));
     }
+    Ok(())
+}
+
+fn verify_can_access(path: &[u8], directory: bool) -> roastedduck_common::Result<()> {
+    let Some(client) = opener() else {
+        return Ok(());
+    };
+    verify_access_settings(path, directory)?;
     let registered = crate::registered_files::lookup(path);
     let name = registered
         .as_ref()
@@ -635,6 +647,23 @@ pub fn verify_can_access_file(path: impl AsRef<[u8]>) -> roastedduck_common::Res
 /// `OpenerFileSystem::VerifyCanAccessDirectory`.
 pub fn verify_can_access_directory(path: impl AsRef<[u8]>) -> roastedduck_common::Result<()> {
     verify_can_access(path.as_ref(), true)
+}
+
+/// `HTTPUtil::Request`'s central check, for a request that does not go through a file system:
+/// an http request reaches an external resource, which the file access settings must allow.
+pub fn verify_can_request(url: impl AsRef<[u8]>) -> roastedduck_common::Result<()> {
+    let url = url.as_ref();
+    if let Some(settings) = opener().and_then(|client| client.settings())
+        && !can_access_bytes(settings.as_ref(), url, false)
+    {
+        return Err(roastedduck_common::Error::new_bytes(
+            roastedduck_common::ErrorKind::Permission,
+            roastedduck_common::byte_format!(
+                "Cannot access \"{url}\" - file system operations are disabled by configuration"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

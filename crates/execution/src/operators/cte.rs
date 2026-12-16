@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
+use roastedduck_buffer::MemoryTag;
 use roastedduck_common::{Error, Result};
 use roastedduck_row::hash::hash_columns;
+use roastedduck_row::{ColumnDataAppendState, ColumnDataCollection, ColumnDataScanState};
 use roastedduck_types::{DataChunk, LogicalType, STANDARD_VECTOR_SIZE, SelectionVector, Value, Vector};
 
 use crate::aggregate_hashtable::{GroupedAggregateHashTable, initial_capacity};
@@ -16,11 +18,38 @@ use crate::operator::{
 use crate::operators::{CollectedResult, PhysicalResultCollector};
 use crate::{ClientEnv, ExecutionContext, Executor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
+/// The rows of a CTE.
+#[derive(Debug)]
+pub enum CteRows {
+    /// Chunks on the heap: a recursive CTE's working and recurring tables, and a materialised
+    /// CTE of columns the collection cannot hold (none, or `BIT`).
+    Chunks(Vec<DataChunk>),
+    /// A materialised CTE's working table (`PhysicalCTE::working_table`, a
+    /// `ColumnDataCollection` on the buffer manager): counted against `memory_limit`, and
+    /// spilled to the temporary directory when memory runs short.
+    Collection(ColumnDataCollection),
+}
+
+impl Default for CteRows {
+    fn default() -> Self {
+        Self::Chunks(Vec::new())
+    }
+}
+
+impl CteRows {
+    fn chunk_count(&self) -> usize {
+        match self {
+            Self::Chunks(chunks) => chunks.len(),
+            Self::Collection(collection) => collection.chunk_count(),
+        }
+    }
+}
+
 /// The rows a CTE reference reads: the materialised CTE, or a recursive CTE's working
 /// table for the current iteration.
 #[derive(Debug, Default)]
 pub struct CteData {
-    chunks: Mutex<Arc<Vec<DataChunk>>>,
+    rows: Mutex<Arc<CteRows>>,
     /// The CTE operator materialising these rows (unset for recursive working tables),
     /// so scans can make their pipelines wait for it.
     sink: OnceLock<Weak<PhysicalCte>>,
@@ -37,11 +66,15 @@ impl SinkData for CteData {
 
 impl CteData {
     fn set(&self, chunks: Vec<DataChunk>) {
-        *self.chunks.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(chunks);
+        self.set_rows(CteRows::Chunks(chunks));
     }
 
-    fn snapshot(&self) -> Arc<Vec<DataChunk>> {
-        Arc::clone(&self.chunks.lock().unwrap_or_else(PoisonError::into_inner))
+    fn set_rows(&self, rows: CteRows) {
+        *self.rows.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(rows);
+    }
+
+    fn snapshot(&self) -> Arc<CteRows> {
+        Arc::clone(&self.rows.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -165,16 +198,62 @@ impl CteLocal {
     }
 }
 
-impl Sink for PhysicalCte {
-    type Global = Mutex<Vec<DataChunk>>;
-    type Local = CteLocal;
+impl PhysicalCte {
+    /// Whether the working table is a buffer-managed collection: unless the collection cannot
+    /// hold the columns (none, or a type without a copy function), or blocks cannot be spilled
+    /// (no temporary directory).
+    ///
+    /// Without a temporary directory 2.0.1 does not materialise such a CTE where it would not fit:
+    /// its consumers read it through a streaming exchange (`PipelineBroadcastExchange`, a CTE
+    /// `Execution Mode` other than `MATERIALIZED`), which roastedDuck does not have yet (M6). Until
+    /// then a CTE that cannot spill keeps its rows on the heap as before, so that queries 2.0.1
+    /// streams (`cte_streaming_over_materialization.test`) do not fail on the memory limit.
+    fn buffer_managed(&self, ctx: &ExecutionContext) -> bool {
+        let types = self.children[0].types();
+        !types.is_empty()
+            && ColumnDataCollection::supports(types)
+            && ctx.env.buffer_manager.has_temporary_directory()
+    }
+}
 
-    fn global_sink_state(&self, _: &ExecutionContext) -> Result<Self::Global> {
-        Ok(Mutex::default())
+/// The rows one thread materialised (`CTELocalState`): appended to a collection of its own
+/// (`lhs_data`), or packed on the heap.
+#[derive(Debug)]
+pub enum CteSinkLocal {
+    Collection(ColumnDataCollection, ColumnDataAppendState),
+    Chunks(CteLocal),
+}
+
+impl Sink for PhysicalCte {
+    /// The working table being built (`CTEGlobalState`): the threads' collections are
+    /// combined into it (`MergeIT`).
+    type Global = Mutex<CteRows>;
+    type Local = CteSinkLocal;
+
+    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<Self::Global> {
+        Ok(Mutex::new(if self.buffer_managed(ctx) {
+            CteRows::Collection(ColumnDataCollection::new(
+                ctx.env.buffer_manager.clone(),
+                self.children[0].types().to_vec(),
+                MemoryTag::ColumnData,
+            )?)
+        } else {
+            CteRows::Chunks(Vec::new())
+        }))
     }
 
-    fn local_sink_state(&self, _: &ExecutionContext, _: &Self::Global) -> Result<CteLocal> {
-        Ok(CteLocal::default())
+    fn local_sink_state(&self, ctx: &ExecutionContext, _: &Self::Global) -> Result<CteSinkLocal> {
+        if !self.buffer_managed(ctx) {
+            return Ok(CteSinkLocal::Chunks(CteLocal::default()));
+        }
+        let mut collection = ColumnDataCollection::new(
+            ctx.env.buffer_manager.clone(),
+            self.children[0].types().to_vec(),
+            MemoryTag::ColumnData,
+        )?;
+        let mut append = ColumnDataAppendState::default();
+        collection.initialize_append(&mut append)?;
+        Ok(CteSinkLocal::Collection(collection, append))
     }
 
     fn sink(
@@ -182,23 +261,33 @@ impl Sink for PhysicalCte {
         _: &ExecutionContext,
         chunk: &DataChunk,
         _: &Self::Global,
-        local: &mut CteLocal,
+        local: &mut CteSinkLocal,
     ) -> Result<SinkResult> {
-        local.push(chunk, self.children[0].types())?;
+        match local {
+            CteSinkLocal::Collection(collection, append) => collection.append(append, chunk)?,
+            CteSinkLocal::Chunks(local) => local.push(chunk, self.children[0].types())?,
+        }
         Ok(SinkResult::NeedMoreInput)
     }
 
-    fn combine(&self, _: &ExecutionContext, global: &Self::Global, mut local: CteLocal) -> Result<()> {
-        local.flush();
-        global
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .append(&mut local.chunks);
-        Ok(())
+    fn combine(&self, _: &ExecutionContext, global: &Self::Global, local: CteSinkLocal) -> Result<()> {
+        let mut global = global.lock().unwrap_or_else(PoisonError::into_inner);
+        match (&mut *global, local) {
+            (CteRows::Collection(working_table), CteSinkLocal::Collection(collection, mut append)) => {
+                collection.finalize_append(&mut append);
+                working_table.combine(collection)
+            }
+            (CteRows::Chunks(chunks), CteSinkLocal::Chunks(mut local)) => {
+                local.flush();
+                chunks.append(&mut local.chunks);
+                Ok(())
+            }
+            _ => Err(Error::internal("CTE sink states of different kinds")),
+        }
     }
 
     fn finalize(&self, _: &ExecutionContext, global: &mut Self::Global) -> Result<SinkFinalize> {
-        self.data.set(std::mem::take(
+        self.data.set_rows(std::mem::take(
             global.get_mut().unwrap_or_else(PoisonError::into_inner),
         ));
         Ok(SinkFinalize::Ready)
@@ -272,39 +361,78 @@ impl PhysicalOperator for PhysicalCteScan {
     }
 }
 
+/// One thread's scan of a CTE (`ColumnDataLocalScanState`): the blocks of the chunk it read
+/// last, pinned until it reads the next, and the chunks it claimed and has not read yet.
+#[derive(Debug, Default)]
+pub struct CteScanLocal {
+    scan: ColumnDataScanState,
+    columns: Vec<usize>,
+    claimed: std::ops::Range<usize>,
+}
+
+/// How many consecutive chunks a thread claims at once: a few, once there are enough to go
+/// round, so that it reads on in the blocks it has pinned rather than every thread pinning
+/// every block.
+fn chunks_per_claim(chunk_count: usize) -> usize {
+    (chunk_count / 64).clamp(1, 8)
+}
+
 impl Source for PhysicalCteScan {
-    /// The rows at the time the scan started and the next chunk to hand out.
-    type Global = (Arc<Vec<DataChunk>>, AtomicUsize);
-    type Local = ();
+    /// The rows at the time the scan started and the next chunk to hand out
+    /// (`ColumnDataParallelScanState`).
+    type Global = (Arc<CteRows>, AtomicUsize);
+    type Local = CteScanLocal;
 
     fn global_source_state(&self, _: &ExecutionContext, _: Option<&SinkState>) -> Result<Self::Global> {
         Ok((self.data.snapshot(), AtomicUsize::new(0)))
     }
 
-    fn local_source_state(&self, _: &ExecutionContext, _: &Self::Global) -> Result<()> {
-        Ok(())
+    fn local_source_state(&self, _: &ExecutionContext, (rows, _): &Self::Global) -> Result<Self::Local> {
+        Ok(match &**rows {
+            CteRows::Collection(collection) => CteScanLocal {
+                scan: collection.initialize_scan(),
+                columns: (0..collection.column_count()).collect(),
+                claimed: 0..0,
+            },
+            CteRows::Chunks(_) => CteScanLocal::default(),
+        })
     }
 
     fn get_data(
         &self,
         _: &ExecutionContext,
         chunk: &mut DataChunk,
-        (chunks, next): &Self::Global,
-        (): &mut (),
+        (rows, next): &Self::Global,
+        local: &mut Self::Local,
     ) -> Result<SourceResult> {
-        let index = next.fetch_add(1, Ordering::Relaxed);
-        if let Some(source) = chunks.get(index) {
-            chunk.set_columns(source.columns().to_vec(), source.len());
+        let count = rows.chunk_count();
+        if local.claimed.is_empty() {
+            let claim = chunks_per_claim(count);
+            let start = next.fetch_add(claim, Ordering::Relaxed).min(count);
+            local.claimed = start..(start + claim).min(count);
         }
-        Ok(if index + 1 < chunks.len() {
-            SourceResult::HaveMoreOutput
-        } else {
-            SourceResult::Finished
-        })
+        if let Some(index) = local.claimed.next() {
+            match &**rows {
+                CteRows::Chunks(chunks) => {
+                    let source = &chunks[index];
+                    chunk.set_columns(source.columns().to_vec(), source.len());
+                }
+                CteRows::Collection(collection) => {
+                    collection.fetch_chunk(&mut local.scan, index, &local.columns, chunk)?;
+                }
+            }
+        }
+        Ok(
+            if !local.claimed.is_empty() || next.load(Ordering::Relaxed) < count {
+                SourceResult::HaveMoreOutput
+            } else {
+                SourceResult::Finished
+            },
+        )
     }
 
-    fn max_threads(&self, (chunks, _): &Self::Global) -> usize {
-        chunks.len().max(1)
+    fn max_threads(&self, (rows, _): &Self::Global) -> usize {
+        rows.chunk_count().max(1)
     }
 }
 
