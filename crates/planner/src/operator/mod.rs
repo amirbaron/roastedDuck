@@ -1425,6 +1425,10 @@ impl LogicalOperator {
             LogicalKind::Insert(insert) => {
                 modify_bindings(insert.return_chunk, insert.table_index, &insert.table)
             }
+            // 2.0.1: a DELETE with RETURNING also outputs the table's virtual columns (`rowid`).
+            LogicalKind::Delete(delete) if delete.return_chunk => {
+                generate_column_bindings(delete.table_index, table_types(&delete.table).len() + 1)
+            }
             LogicalKind::Delete(delete) => {
                 modify_bindings(delete.return_chunk, delete.table_index, &delete.table)
             }
@@ -1640,7 +1644,11 @@ impl LogicalOperator {
             | LogicalKind::Alter(_)
             | LogicalKind::Drop(_) => vec![LogicalType::BOOLEAN],
             LogicalKind::Insert(insert) if insert.return_chunk => insert.table_types(),
-            LogicalKind::Delete(delete) if delete.return_chunk => table_types(&delete.table),
+            LogicalKind::Delete(delete) if delete.return_chunk => {
+                let mut types = table_types(&delete.table);
+                types.push(LogicalType::BIGINT);
+                types
+            }
             LogicalKind::Update(update) if update.capture_old_rows => {
                 let mut types = table_types(&update.table);
                 types.extend(table_types(&update.table));

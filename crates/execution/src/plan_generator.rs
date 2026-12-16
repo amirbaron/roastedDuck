@@ -614,6 +614,7 @@ impl PlanGenerator {
                 row_id_index,
                 delete.return_chunk,
             )
+            .returning_row_id()
             .with_constraints(constraints),
         ))
     }

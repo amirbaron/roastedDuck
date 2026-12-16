@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_common::{Error, Result};
 use roastedduck_storage::{DataTable, TableConstraints, Transaction};
-use roastedduck_types::{DataChunk, LogicalType, SelectionVector};
+use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
 use super::modify::{ModifyResult, all_columns, count_types, row_ids};
 use crate::operator::{ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState};
@@ -23,6 +23,9 @@ pub struct PhysicalDelete {
     /// Position of the BIGINT row id column in the input.
     row_id_index: usize,
     return_chunk: bool,
+    /// Whether the returned rows end with the virtual column `rowid` (a `DELETE ... RETURNING`:
+    /// 2.0.1's `PhysicalDelete` returns the table's virtual columns after its columns).
+    returns_row_id: bool,
     /// Foreign keys referencing the table (verified before rows are deleted).
     constraints: TableConstraints,
 }
@@ -47,8 +50,19 @@ impl PhysicalDelete {
             transaction,
             row_id_index,
             return_chunk,
+            returns_row_id: false,
             constraints: TableConstraints::default(),
         }
+    }
+
+    /// Returns the virtual column `rowid` after the table's columns.
+    #[must_use]
+    pub fn returning_row_id(mut self) -> Self {
+        if self.return_chunk {
+            self.returns_row_id = true;
+            self.types.push(LogicalType::BIGINT);
+        }
+        self
     }
 
     /// The rows of `deleted` (fetched for `ids`) not returned before, each once. When
@@ -141,6 +155,13 @@ impl Sink for PhysicalDelete {
             let columns = all_columns(self.table.columns().len());
             self.table
                 .fetch(&self.transaction, &mut deleted, &columns, &ids)?;
+            if self.returns_row_id {
+                let mut columns = deleted.columns().to_vec();
+                let mut row_ids = Vector::flat(LogicalType::BIGINT, ids.len().max(1));
+                row_ids.values_mut::<i64>()[..ids.len()].copy_from_slice(&ids);
+                columns.push(row_ids);
+                deleted = DataChunk::new(columns, deleted.len());
+            }
             Some(deleted)
         } else {
             None
