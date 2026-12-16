@@ -102,7 +102,14 @@ impl<K: StoredKind, const LAST: bool, const SKIP_NULLS: bool> Aggregate for Firs
     }
 
     fn combine(&self, source: &Self::State, target: &mut Self::State, _: AggregateInput<'_>) -> Result<()> {
-        if source.is_set && (LAST || !target.is_set) {
+        if K::FIXED_SIZE {
+            // DuckDB's `FirstFunction::Combine` (fixed-size values): a target that is set
+            // is kept, for `last` too (`combine_aggr` of `last` states keeps the first).
+            if !target.is_set {
+                target.clone_from(source);
+            }
+        } else if source.is_set && (LAST || !target.is_set) {
+            // `FirstFunctionStringBase::Combine` (strings and sort keys)
             target.clone_from(source);
         }
         Ok(())

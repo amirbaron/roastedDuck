@@ -67,6 +67,10 @@ impl FixedOrd for Interval {
 
 /// How an aggregate state stores input values of some physical representation.
 pub(crate) trait StoredKind: Send + Sync + 'static {
+    /// Whether values are fixed-size (DuckDB's templated states over `T`, as opposed to
+    /// the string and sort-key states).
+    const FIXED_SIZE: bool = false;
+
     /// The owned copy kept in a state.
     type Owned: Clone + Default + Send + 'static;
     /// A borrowed input value.
@@ -125,6 +129,8 @@ pub(crate) fn import_native<T: NativeType>(value: &Value) -> Result<T> {
 pub(crate) struct Fixed<T>(PhantomData<fn() -> T>);
 
 impl<T: FixedOrd> StoredKind for Fixed<T> {
+    const FIXED_SIZE: bool = true;
+
     type Owned = T;
     type Ref<'a> = T;
     type Input<'a> = Unified<'a, T>;

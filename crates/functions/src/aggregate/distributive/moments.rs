@@ -216,7 +216,8 @@ impl<const BIAS_CORRECTION: bool> UnaryAggregate for Kurtosis<BIAS_CORRECTION> {
         // m4 / m2^2 with the population moments m4 = M4 / n and m2 = M2 / n.
         let m4_over_m2_sqr = n * (state.m4 / state.m2) / state.m2;
         let result = if BIAS_CORRECTION {
-            (n - 1.0) * ((n + 1.0) * m4_over_m2_sqr - 3.0 * (n - 1.0)) / ((n - 2.0) * (n - 3.0))
+            // Clang contracts `(n + 1) * m4_over_m2_sqr - 3 * (n - 1)` into an FMA.
+            (n - 1.0) * (n + 1.0).mul_add(m4_over_m2_sqr, -(3.0 * (n - 1.0))) / ((n - 2.0) * (n - 3.0))
         } else {
             m4_over_m2_sqr - 3.0
         };
