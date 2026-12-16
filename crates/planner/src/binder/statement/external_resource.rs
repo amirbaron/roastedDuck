@@ -98,7 +98,7 @@ pub(super) fn bind_external_resource(
     if statement.operation != ExternalResourceOperation::Destroy {
         // CREATE / REGISTER: the resource type is a string literal; only the create params
         // need resolving.
-        data.type_name = statement.type_name.clone();
+        data.type_name.clone_from(&statement.type_name);
         data.params = bind_external_resource_params(scope, &statement.options)?
             .into_iter()
             .collect();

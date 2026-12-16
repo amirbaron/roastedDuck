@@ -1331,7 +1331,7 @@ impl DedupJoinAnalysis {
     }
 }
 
-impl<'a> GeneratedDedupRefEliminator<'a> {
+impl GeneratedDedupRefEliminator<'_> {
     fn is_dedup_cte(&self, cte_index: u64) -> bool {
         cte_index == self.dedup_cte_index
     }
@@ -1622,10 +1622,10 @@ impl<'a> GeneratedDedupRefEliminator<'a> {
                 ) {
                     match join_comparison {
                         ExpressionType::CompareEqual => {
-                            join_comparison = ExpressionType::CompareNotDistinctFrom
+                            join_comparison = ExpressionType::CompareNotDistinctFrom;
                         }
                         ExpressionType::CompareNotequal => {
-                            join_comparison = ExpressionType::CompareDistinctFrom
+                            join_comparison = ExpressionType::CompareDistinctFrom;
                         }
                         ExpressionType::CompareDistinctFrom | ExpressionType::CompareNotDistinctFrom => {}
                         _ => {
@@ -1731,7 +1731,7 @@ impl<'a> GeneratedDedupRefEliminator<'a> {
         if left_is_generated == right_is_generated {
             return Ok(false);
         }
-        let dedup_index = if left_is_generated { 0 } else { 1 };
+        let dedup_index = usize::from(!left_is_generated);
         if join.join_type == JoinType::Semi && dedup_index == 0 {
             return Ok(false);
         }
@@ -1821,14 +1821,10 @@ impl<'a> GeneratedDedupRefEliminator<'a> {
                 return Ok(false);
             }
         }
-        let dedup_index = if self
-            .get_generated_dedup_ref(&at(root, path).children[0].children[0], false, true)
-            .is_some()
-        {
-            0
-        } else {
-            1
-        };
+        let dedup_index = usize::from(
+            self.get_generated_dedup_ref(&at(root, path).children[0].children[0], false, true)
+                .is_none(),
+        );
         let Some(dedup_ref) =
             self.get_generated_dedup_ref(&at(root, path).children[0].children[dedup_index], false, true)
         else {
@@ -1949,7 +1945,7 @@ impl<'a> GeneratedDedupRefEliminator<'a> {
         if left_is_generated == right_is_generated {
             return Ok(false);
         }
-        let dedup_index = if left_is_generated { 0 } else { 1 };
+        let dedup_index = usize::from(!left_is_generated);
         let Some(mut dedup_ref) = self.get_generated_dedup_ref(&join_op.children[dedup_index], true, true)
         else {
             return Ok(false);
@@ -2064,14 +2060,10 @@ impl<'a> GeneratedDedupRefEliminator<'a> {
         path: &[usize],
         replacements: &mut BindingReplacementGraph,
     ) -> Result<bool> {
-        let dedup_index = if self
-            .get_generated_dedup_ref(&at(root, path).children[0].children[0], false, false)
-            .is_some()
-        {
-            0
-        } else {
-            1
-        };
+        let dedup_index = usize::from(
+            self.get_generated_dedup_ref(&at(root, path).children[0].children[0], false, false)
+                .is_none(),
+        );
         let Some(mut dedup_ref) =
             self.get_generated_dedup_ref(&at(root, path).children[0].children[dedup_index], true, false)
         else {
@@ -2498,7 +2490,7 @@ impl GeneratedDomainJoinEliminator<'_> {
         if left_is_generated == right_is_generated {
             return Ok(false);
         }
-        let dedup_index = if left_is_generated { 0 } else { 1 };
+        let dedup_index = usize::from(!left_is_generated);
         if Self::contains_recursive_cte_ref(root, &join_op.children[1 - dedup_index]) {
             return Ok(false);
         }
@@ -2678,7 +2670,7 @@ impl GeneratedDomainJoinEliminator<'_> {
         if left_is_generated == left_is_domain {
             return Ok(false);
         }
-        let generated_index = if left_is_generated { 0 } else { 1 };
+        let generated_index = usize::from(!left_is_generated);
         let domain_index = 1 - generated_index;
         let generated_ref = self.get_generated_dedup_ref(&join_op.children[generated_index], true, true);
         let domain_ref = self.get_generated_domain_ref(root, &join_op.children[domain_index], true, true);

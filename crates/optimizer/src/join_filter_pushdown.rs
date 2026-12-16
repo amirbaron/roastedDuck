@@ -269,7 +269,7 @@ pub fn push_join_filters(plan: &mut LogicalOperator) {
 
 /// Whether the join type lets the probe side be filtered by the build keys: MARK/SINGLE
 /// cannot change the probe cardinality, LEFT/OUTER keep every probe row (DuckDB 2.0.1's
-/// `JoinTypeIsSupported`, which no longer excludes RIGHT_SEMI: a probe row without a key on
+/// `JoinTypeIsSupported`, which no longer excludes `RIGHT_SEMI`: a probe row without a key on
 /// the build side matches nothing there either).
 const fn join_type_allows_filters(join_type: JoinType) -> bool {
     !matches!(

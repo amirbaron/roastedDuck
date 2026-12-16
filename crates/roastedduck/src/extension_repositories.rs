@@ -7,6 +7,7 @@
 //! `~/.duckdb/extension_repositories`), one per repository, named
 //! `<name>.duckdb_extension.repo.json` so that only `CREATE EXTENSION REPOSITORY` writes them.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use roastedduck_common::{Error, ErrorKind, Result};
@@ -58,7 +59,7 @@ pub(crate) struct Repository {
     pub path: String,
     /// The compact public keys (user provided repositories only).
     pub public_keys: Vec<String>,
-    pub repository_type: RepositoryType,
+    pub kind: RepositoryType,
     /// The host the repository was resolved from; empty for one added by prefix.
     pub host: String,
 }
@@ -97,7 +98,7 @@ pub(crate) fn known_repository(name: &str) -> Option<Repository> {
             name: (*name).to_owned(),
             path: (*url).to_owned(),
             public_keys: Vec::new(),
-            repository_type: *repository_type,
+            kind: *repository_type,
             host: String::new(),
         })
 }
@@ -156,7 +157,7 @@ impl Settings {
         };
         let mut directory = text("extension_repository_directory");
         if directory.is_empty() {
-            directory = "~/.duckdb/extension_repositories".to_owned();
+            "~/.duckdb/extension_repositories".clone_into(&mut directory);
         }
         Self {
             access: Access::parse(&text("allow_extension_repositories")),
@@ -232,17 +233,19 @@ impl Settings {
                 "`CREATE EXTENSION REPOSITORY <host>` without a prefix".to_owned()
             };
             if self.access == Access::Hosts {
-                message.push_str(&format!(
+                let _ = write!(
+                    message,
                     "\nConsider changing the setting, or creating the repository by its host: {host_form}."
-                ));
+                );
             } else {
-                message.push_str(&format!(
+                let _ = write!(
+                    message,
                     "\nConsider creating the repository by its host: {host_form}."
-                ));
+                );
             }
             message
         };
-        message.push_str(&format!("\nCheck the docs: {REPOSITORIES_DOCS}"));
+        let _ = write!(message, "\nCheck the docs: {REPOSITORIES_DOCS}");
         Err(Error::new(ErrorKind::Permission, message))
     }
 
@@ -269,7 +272,7 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
         })
     };
     let bytes = text.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let mut result = Vec::with_capacity(bytes.len() / 4 * 3);
@@ -390,7 +393,7 @@ pub(crate) fn public_key_fingerprint(compact: &str) -> String {
     let hash = Sha256::digest(&der);
     let mut result = String::from("sha256:");
     for byte in hash {
-        result.push_str(&format!("{byte:02x}"));
+        let _ = write!(result, "{byte:02x}");
     }
     result
 }
@@ -575,7 +578,7 @@ fn read_repository(path: &Path) -> Result<Repository> {
         name,
         path: url,
         public_keys,
-        repository_type: RepositoryType::UserProvided,
+        kind: RepositoryType::UserProvided,
         host,
     })
 }
@@ -593,7 +596,9 @@ fn json_literal(text: &str) -> String {
             '\t' => result.push_str("\\t"),
             '\u{08}' => result.push_str("\\b"),
             '\u{0c}' => result.push_str("\\f"),
-            c if u32::from(c) < 0x20 => result.push_str(&format!("\\u{:04X}", u32::from(c))),
+            c if u32::from(c) < 0x20 => {
+                let _ = write!(result, "\\u{:04X}", u32::from(c));
+            }
             c => result.push(c),
         }
     }
@@ -609,7 +614,7 @@ fn repository_json(repository: &Repository) -> String {
         json_literal(&repository.path)
     );
     if !repository.host.is_empty() {
-        json.push_str(&format!("    \"host\": {},\n", json_literal(&repository.host)));
+        let _ = writeln!(json, "    \"host\": {},", json_literal(&repository.host));
     }
     json.push_str("    \"public_keys\": [");
     for (index, key) in repository.public_keys.iter().enumerate() {
@@ -903,7 +908,7 @@ pub(crate) fn create_repository(
         name: name.clone(),
         path: requested.prefix.clone(),
         public_keys: Vec::new(),
-        repository_type: RepositoryType::UserProvided,
+        kind: RepositoryType::UserProvided,
         host: String::new(),
     };
     let public_keys = if from_host {
@@ -967,7 +972,10 @@ fn uuid_text() -> Result<String> {
     roastedduck_crypto::generate_random_data(&mut bytes)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex = bytes.iter().fold(String::with_capacity(32), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    });
     Ok(format!(
         "{}-{}-{}-{}-{}",
         &hex[0..8],
@@ -1021,7 +1029,7 @@ pub(crate) fn repositories(settings: &Settings) -> Result<Vec<Repository>> {
                 roastedduck_common::os_error_text(&error)
             ))
         })?
-        .filter_map(|entry| entry.ok())
+        .filter_map(std::result::Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| !kind.is_dir()))
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name.ends_with(FILE_EXTENSION))
@@ -1110,7 +1118,7 @@ pub(crate) fn table_function() -> roastedduck_function::TableFunctionSet {
                     vec![
                         Value::varchar(&repository.name),
                         Value::varchar(&repository.path),
-                        Value::varchar(repository.repository_type.name()),
+                        Value::varchar(repository.kind.name()),
                         list(
                             repository
                                 .public_keys
