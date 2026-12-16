@@ -1245,7 +1245,9 @@ impl Catalog {
                         pk_columns: fk.pk_columns.clone(),
                         fk_columns: fk.fk_columns.clone(),
                         fk_type: ForeignKeyType::FkTypePrimaryKeyTable,
-                        schema: info.schema.clone(),
+                        // `fk_info.schema = info.GetQualifiedName().Schema()`: the innermost
+                        // schema.
+                        schema: ByteString::from(schema_key_name(&info.schema)),
                         table: fk.fk_table.clone(),
                         pk_keys: fk.pk_keys.clone(),
                         fk_keys: fk.fk_keys.clone(),

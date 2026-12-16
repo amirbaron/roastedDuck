@@ -20,10 +20,12 @@ default storage version (v2.0.0 keeps the gap) and at v1.5.0 (row ids are made d
 the files are compared byte for byte and read by both engines, each engine appends to
 and checkpoints each engine's file (the writes C++ must read back), and each engine
 replays the other's WAL of deletes and updates by row id. The nested-schema cases
-(`nested_cases`) leave C++ 2.0.1 WAL entries of nested schemas (`CREATE SCHEMA a.b`,
-entries in it, sequence values, drops); roastedDuck has no nested schemas yet, so its
-replay must refuse them with the nested-schema error and leave the files as they were,
-instead of replaying them into top-level schemas. The sequence cases (`sequence_cases`)
+(`nested_cases`) have both engines write nested schemas (`CREATE SCHEMA a.b`), entries in
+them (tables with indexes, foreign keys and defaults, views, macros, types, sequences), DML,
+ALTERs, comments and drops at v2.0.0, into the WAL and into a checkpoint: the WAL entries,
+files and checkpointed catalog entries are compared byte for byte, each engine replays and
+reads both engines' files with the same answers, and both refuse nested schemas at v1.5.0
+alike. The sequence cases (`sequence_cases`)
 have C++ write sequences at v1.5.0, which does not store the value `currval` returns: each
 engine reads them, upgrades the file to v2.0.0 and C++ reads both upgrades; a cycled
 sequence whose last value cannot be derived must stay without one. The statistics cases
@@ -218,15 +220,48 @@ GAP_LAYOUT = ("SELECT row_group_id, column_name, segment_id, start, count, segme
               "ORDER BY ALL")
 
 # WAL entries of nested schemas (C++ 2.0.1), one script per kind of entry.
-NESTED_WALS = {
-    'create-schema': "CREATE SCHEMA a; CREATE SCHEMA a.b;",
-    'schema-created-and-dropped': "CREATE SCHEMA a; CREATE SCHEMA a.b; DROP SCHEMA a.b;",
-    'entries': "CREATE SCHEMA a; CREATE SCHEMA a.b; CREATE TABLE a.b.t (i INTEGER); INSERT INTO a.b.t VALUES (1); "
-               "CREATE SEQUENCE a.b.s; SELECT nextval('a.b.s'); DROP TABLE a.b.t;",
-    # A checkpointed nested schema fails when the checkpoint is loaded, before the WAL.
-    'checkpointed-schema': "CREATE SCHEMA a; CREATE SCHEMA a.b; CHECKPOINT; CREATE TABLE a.b.t (i INTEGER);",
+# Nested schemas (`CREATE SCHEMA a.b`) and the entries in them, written into the WAL (and,
+# with `CHECKPOINT`, into the file) by each engine at v2.0.0.
+NESTED_SCRIPTS = {
+    'create-schema': "CREATE SCHEMA a; CREATE SCHEMA a.b; CREATE SCHEMA a.b.c; CREATE SCHEMA a.x;",
+    'schema-created-and-dropped': "CREATE SCHEMA a; CREATE SCHEMA a.b; CREATE SCHEMA a.b.c; DROP SCHEMA a.b.c; "
+                                  "CREATE SCHEMA a.c;",
+    'entries': (
+        "CREATE SCHEMA a; CREATE SCHEMA a.b; CREATE TYPE a.b.mood AS ENUM ('sad', 'ok'); "
+        "CREATE SEQUENCE a.b.s START 3; "
+        "CREATE TABLE a.b.t (i INTEGER PRIMARY KEY, s VARCHAR DEFAULT 'x', m a.b.mood, n BIGINT DEFAULT nextval('a.b.s')); "
+        "CREATE TABLE a.b.f (k INTEGER REFERENCES t(i)); "
+        "INSERT INTO a.b.t (i, s, m) VALUES (1, 'one', 'ok'), (2, 'two', 'sad'), (3, 'three', NULL); "
+        "INSERT INTO a.b.f VALUES (1), (3); "
+        "CREATE INDEX t_s ON a.b.t(s); CREATE VIEW a.b.v AS SELECT i * 10 AS x FROM a.b.t; "
+        "CREATE MACRO a.b.twice(x) AS x * 2; CREATE MACRO a.b.tab() AS TABLE SELECT 42 AS answer; "
+        "UPDATE a.b.t SET s = 'TWO' WHERE i = 2; DELETE FROM a.b.t WHERE i = 3 AND i NOT IN (SELECT k FROM a.b.f); "
+        "ALTER TABLE a.b.t ADD COLUMN extra INTEGER DEFAULT 7; COMMENT ON TABLE a.b.t IS 'nested';"
+    ),
+    'drops': (
+        "CREATE SCHEMA a; CREATE SCHEMA a.b; CREATE SCHEMA a.b.c; CREATE TABLE a.b.t (i INTEGER); "
+        "CREATE TABLE a.b.c.u (j INTEGER); INSERT INTO a.b.c.u VALUES (5); CREATE SEQUENCE a.b.c.s; "
+        "SELECT nextval('a.b.c.s'); DROP TABLE a.b.t; DROP SCHEMA a.b CASCADE; CREATE SCHEMA a.b;"
+    ),
 }
-NESTED_ERROR = 'Nested schemas are not supported yet'
+NESTED_QUERIES = (
+    "SELECT schema_name, parent_schema, comment FROM duckdb_schemas() WHERE database_name = 'db' ORDER BY ALL; "
+    "SELECT schema_name, table_name, comment, sql FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL; "
+    "SELECT schema_name, view_name, sql FROM duckdb_views() WHERE database_name = 'db' AND NOT internal ORDER BY ALL; "
+    "SELECT schema_name, index_name, sql FROM duckdb_indexes() WHERE database_name = 'db' ORDER BY ALL; "
+    "SELECT schema_name, sequence_name, start_value, last_value FROM duckdb_sequences() WHERE database_name = 'db' "
+    "ORDER BY ALL; "
+    "SELECT schema_name, function_name, macro_definition FROM duckdb_functions() WHERE database_name = 'db' "
+    "AND NOT internal ORDER BY ALL; "
+    "SELECT schema_name, type_name FROM duckdb_types() WHERE database_name = 'db' AND NOT internal ORDER BY ALL; "
+)
+NESTED_DATA = {
+    'entries': ("SELECT * FROM db.a.b.t ORDER BY i; SELECT * FROM db.a.b.f ORDER BY k; SELECT * FROM db.a.b.v ORDER BY x; "
+                "SELECT db.a.b.twice(21); SELECT * FROM db.a.b.tab(); SELECT nextval('db.a.b.s');"),
+    'drops': "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'db';",
+}
+# A nested schema needs storage version v2.0.0 in a database file.
+NESTED_OLD_VERSION = "CREATE SCHEMA a; CREATE SCHEMA a.b;"
 
 # Sequences written at v1.5.0 (no `last_value`): a cycled one whose counter wrapped, one
 # whose last value is the counter minus the increment, and one never used.
@@ -559,30 +594,58 @@ def compare_layout(cpp, out, env, rust_path, cpp_path):
     return {'identical': layouts[0] == layouts[1], 'exit': [layouts[0][0], layouts[1][0]]}
 
 
-def nested_cases(engines, out, env):
-    """C++ 2.0.1 WALs of nested-schema entries replayed by roastedDuck: each must be refused
-    with the nested-schema error (no misplaced top-level entries) and the files left alone.
-    Until nested schemas exist (M3) the first nested entry of a WAL ends the replay, so the
-    later ones are refused by the same check without being reached."""
-    case = {'version': 'nested-schema-wal', 'write': {}, 'read': {}}
-    for name, script in NESTED_WALS.items():
-        path = out / f'nested-{name}.db'
-        sql = ("PRAGMA disable_checkpoint_on_shutdown; SET checkpoint_threshold = '1TB';"
-               f"ATTACH '{path}' AS db; USE db; CREATE TABLE dummy (x INTEGER); CHECKPOINT; {script}")
-        code, _, stderr = run(engines['cpp'], sql, out, env)
-        case['write'][f'cpp:{name}'] = {'exit': code, 'stderr': stderr.strip()[:500],
-                                        'wal': Path(f'{path}.wal').exists()}
-        copy = out / f'nested-{name}-for-R.db'
-        copy_database(path, copy)
-        files = [Path(f'{copy}{suffix}') for suffix in ('', '.wal')]
-        before = [file.read_bytes() if file.exists() else b'' for file in files]
-        code, _, stderr = run(engines['rust'], f"ATTACH '{copy}' AS db; CHECKPOINT db;", out, env)
-        after = [file.read_bytes() if file.exists() else b'' for file in files]
-        refused = code != 0 and NESTED_ERROR in stderr
-        case['read'][f'{name}:rust-refuses'] = {'exit': code, 'stderr': stderr.strip()[:500]}
-        case['read'][f'{name}:agree<-cpp'] = refused and before == after
+def nested_cases(engines, out, env, tool):
+    """Nested schemas at v2.0.0: each engine writes NESTED_SCRIPTS into the WAL and, in a
+    second run, into a checkpoint. The WAL entries of the two engines are compared one by
+    one, and the files and checkpointed catalog entries (with `--entries-tool`) byte for
+    byte; each engine replays both engines' WALs and reads both engines' checkpoints, with
+    the same answers. At v1.5.0 both engines refuse a nested schema with the same error."""
+    cases = []
+    for name, script in NESTED_SCRIPTS.items():
+        for mode in ('wal', 'checkpoint'):
+            case = {'version': f'nested-{name}-{mode}', 'write': {}, 'read': {}}
+            files = {}
+            for writer, cli in engines.items():
+                path = out / f'nested-{name}-{mode}-{TAGS[writer]}.db'
+                sql = ("PRAGMA disable_checkpoint_on_shutdown; SET checkpoint_threshold = '1TB';"
+                       + attach(path, 'v2.0.0') + "CREATE TABLE dummy (x INTEGER); CHECKPOINT; " + script
+                       + (" CHECKPOINT;" if mode == 'checkpoint' else ''))
+                code, _, stderr = run(cli, sql, out, env)
+                case['write'][writer] = {'exit': code, 'stderr': stderr.strip()[:500]}
+                files[TAGS[writer]] = path
+            if mode == 'wal':
+                case['wal'] = compare_wals(files['R'], files['C'])
+                case['bytes'] = {'identical': None, 'first_difference': None, 'headers_identical': None}
+            else:
+                case['bytes'] = compare_bytes(files['R'], files['C'])
+                if tool:
+                    case['catalog'] = compare_catalog_infos(tool, 'v2.0.0', files['R'], files['C'],
+                                                            out / f'nested-{name}-catalog.txt')
+            answers = {}
+            for file_tag, path in files.items():
+                for reader, cli in engines.items():
+                    copy = out / f'nested-{name}-{mode}-{file_tag}-by-{TAGS[reader]}.db'
+                    copy_database(path, copy)
+                    query = f"ATTACH '{copy}' AS db; " + NESTED_QUERIES + NESTED_DATA.get(name, '')
+                    code, stdout, stderr = run(cli, query, out, env)
+                    answers[f'{file_tag}-by-{TAGS[reader]}'] = (code, stderr.strip() if code else stdout.strip())
+                    case['read'][f'{file_tag}-by-{TAGS[reader]}'] = {'exit': code, 'stderr': stderr.strip()[:500]}
+            (out / f'nested-{name}-{mode}.out').write_text(json.dumps(answers, indent=1))
+            reference = answers['C-by-C']
+            for key, answer in answers.items():
+                case['read'][f'{key}:agree'] = answer == reference
+            cases.append(case)
+    case = {'version': 'nested-v1.5.0-refused', 'write': {}, 'read': {}}
+    errors = {}
+    for writer, cli in engines.items():
+        path = out / f'nested-old-{TAGS[writer]}.db'
+        code, _, stderr = run(cli, attach(path, 'v1.5.0') + NESTED_OLD_VERSION, out, env)
+        errors[writer] = stderr.strip()
+        case['write'][writer] = {'exit': code, 'stderr': stderr.strip()[:500]}
+    case['read']['refused:agree'] = errors['rust'] == errors['cpp'] and 'v2.0.0' in errors['cpp']
     case['bytes'] = {'identical': None, 'first_difference': None, 'headers_identical': None}
-    return [case]
+    cases.append(case)
+    return cases
 
 
 def sequence_cases(engines, out, env):
@@ -853,7 +916,7 @@ def main():
     if 'gap' in selected:
         cases += gap_cases(engines, out, env)
     if 'nested' in selected:
-        cases += nested_cases(engines, out, env)
+        cases += nested_cases(engines, out, env, tool)
     if 'sequence' in selected:
         cases += sequence_cases(engines, out, env)
     if 'statistics' in selected:
@@ -873,8 +936,10 @@ def main():
                        for stage in ('catalog', 'wal', 'reload', 'replay')}
             print(case['version'], json.dumps({'nonzero_exits': exits, **summary}))
             continue
+        wal = case.get('wal')
         print(case['version'], json.dumps({'agree': reads, 'nonzero_exits': exits, 'bytes': case['bytes'],
                                            'catalog': case.get('catalog', {}).get('summary'),
+                                           'wal': {k: wal[k] for k in ('entries', 'identical')} if wal else None,
                                            'layout': layouts or None}))
     return 0
 

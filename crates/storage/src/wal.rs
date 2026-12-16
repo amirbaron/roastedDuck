@@ -271,10 +271,12 @@ impl WalBatch {
         counter: i64,
         last_value: Option<i64>,
     ) -> Result<()> {
+        // The sequence's schema path (its schema key expanded) and its name.
         let entry = WalSequenceValue {
-            qualified_name: QualifiedName {
-                path: vec![schema.as_ref().into(), name.as_ref().into()],
-            },
+            qualified_name: QualifiedName::from_qualification(
+                roastedduck_ast::schema_key::schema_key_path(schema.as_ref()),
+                name.as_ref(),
+            ),
             usage_count,
             counter,
             last_value,
