@@ -706,8 +706,15 @@ impl StrTimeFormat {
                 values[2] = d;
             }
             Spec::DayOfYearPadded | Spec::DayOfYearDecimal => {
+                let year = values[0];
                 let yeardate = calendar::days_from_ymd(values[0], 1, 1) + yearday as i64 - 1;
                 let (y, m, d) = Date(yeardate as i32).to_ymd();
+                if y != year {
+                    // DuckDB 2.0.1: day 366 of a year that is not a leap year.
+                    result.error_message = "Year day out of range for the year".to_owned();
+                    result.error_position = Some(0);
+                    return Err(());
+                }
                 values[0] = y;
                 values[1] = m;
                 values[2] = d;

@@ -350,6 +350,11 @@ fn parse_group_names(
             )));
         }
         let name = crate::values::as_text_bytes(child)?;
+        if name.is_empty() {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "Empty group name in {function_name}"
+            )));
+        }
         if names.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Duplicate group name '{name}' in {function_name}"

@@ -418,6 +418,8 @@ fn bind_approx_top_k(
     {
         return Err(crate::parameter_not_resolved());
     }
+    // DuckDB 2.0.1: k must be constant (`input.GetConstant(1)`).
+    crate::constant_argument(input, 1, "k", "approx_top_k", true)?;
     function.arguments[0] = input.argument_types[0].clone();
     function.return_type = LogicalType::list(input.argument_types[0].clone());
     Ok(None)
