@@ -171,8 +171,9 @@ impl TypeBinder<'_> {
     fn bind_unbound(&self, info: &UnboundTypeInfo) -> Result<LogicalType> {
         let found = self.lookup_type(info).map_err(|error| {
             // Type extension hints are plain CatalogExceptions without a query
-            // position. Only the ordinary missing-type exception gets a caret.
-            if error.subtype() == Some("MISSING_ENTRY") {
+            // position. Only the exceptions built with the lookup's error context (a
+            // missing type, a missing schema of its path) get a caret.
+            if error.holds_extra_info("position") {
                 position_missing_entry(error, info.query_location)
             } else {
                 error

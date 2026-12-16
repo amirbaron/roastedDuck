@@ -82,3 +82,14 @@ query III
 SELECT s1.s2.tbl.i, memory.s1.s2.tbl.s.a, tbl.s.b FROM s1.s2.tbl
 ----
 1	10	20
+
+# A type of a missing nested schema points at its reference.
+statement error
+SELECT 'happy'::s1.nope.mood
+----
+LINE 1: SELECT 'happy'::s1.nope.mood
+
+statement error
+SELECT cast(1 AS memory.main.bla.text)
+----
+LINE 1: SELECT cast(1 AS memory.main.bla.text)

@@ -728,11 +728,15 @@ impl ClientContext {
                 }
             }
             if !schema_exists {
+                // `CatalogException(lookup_info.GetErrorContext(), ...)`: the lookup's position
+                // is attached by the caller.
                 let schema = schema.dotted();
                 return Err(Error::catalog(roastedduck_common::byte_format!(
                     "{} with name \"{schema}.{name}\" does not exist because schema \"{schema}\" does not exist.",
                     ty.display_name()
-                )));
+                ))
+                .with_extra_info_slot("position")
+                .with_extra_info_round_trip());
             }
         }
         Err(self.missing_entry_error(&path, ty, name)?)
