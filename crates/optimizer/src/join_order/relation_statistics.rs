@@ -161,6 +161,13 @@ pub fn extract_get_stats(op: &mut LogicalOperator, context: &ClientContext) -> R
             if let Some(column_stats) =
                 table_column_statistics(context, get, &ColumnIndex::new(column as u64))
             {
+                // 2.0.1 (`ExtractGetStats`): a filter the statistics prove always true, such as
+                // `IS NOT NULL` on a column without NULLs, selects nothing.
+                if filter.check_statistics(&column_stats)
+                    == roastedduck_storage::statistics::FilterPropagateResult::FilterAlwaysTrue
+                {
+                    continue;
+                }
                 let with_filter = inspect_table_filter(base_table_cardinality, filter, &column_stats);
                 cardinality_after_filters = cardinality_after_filters.min(with_filter);
             }

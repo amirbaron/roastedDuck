@@ -201,6 +201,24 @@ impl ExpressionFilter for ExpressionTableFilter {
         if stats.geometry().is_some() {
             return geometry_check_zonemap(stats, &self.expression);
         }
+        // `IS [NOT] NULL` of the column, from its validity statistics (DuckDB's
+        // `ExpressionFilter::CheckStatistics` propagates the expression's statistics).
+        if let ExpressionKind::Operator(operator) = &self.expression.kind
+            && let [child] = operator.children.as_slice()
+            && matches!(child.kind, ExpressionKind::Reference(_))
+        {
+            let (always_true, always_false) = match self.expression.expression_type {
+                ExpressionType::OperatorIsNotNull => (!stats.can_have_null(), !stats.can_have_no_null()),
+                ExpressionType::OperatorIsNull => (!stats.can_have_no_null(), !stats.can_have_null()),
+                _ => (false, false),
+            };
+            if always_true {
+                return FilterPropagateResult::FilterAlwaysTrue;
+            }
+            if always_false {
+                return FilterPropagateResult::FilterAlwaysFalse;
+            }
+        }
         FilterPropagateResult::NoPruningPossible
     }
 
@@ -210,6 +228,15 @@ impl ExpressionFilter for ExpressionTableFilter {
 
     fn contains_barrier(&self) -> bool {
         self.expression.contains_barrier()
+    }
+
+    fn checks_null(&self) -> bool {
+        self.expression.any(&|expression| {
+            matches!(
+                expression.expression_type,
+                ExpressionType::OperatorIsNull | ExpressionType::OperatorIsNotNull
+            )
+        })
     }
 
     fn to_sql(&self, column_name: &[u8]) -> roastedduck_common::ByteString {

@@ -51,6 +51,12 @@ pub trait ExpressionFilter: Send + Sync + fmt::Debug {
         false
     }
 
+    /// Whether the expression tests the column for NULL (`IS [NOT] NULL`), see
+    /// [`TableFilter::checks_null`].
+    fn checks_null(&self) -> bool {
+        false
+    }
+
     /// The filter as SQL text over `column_name`.
     fn to_sql(&self, column_name: &[u8]) -> ByteString;
 
@@ -376,6 +382,22 @@ impl TableFilter {
     /// Whether the filter holds an expression with `__internal_barrier`.
     pub fn contains_barrier(&self) -> bool {
         self.any_expression(&|filter| filter.contains_barrier())
+    }
+
+    /// Whether the filter tests the column for NULL anywhere. The statistics of a data
+    /// segment do not record its NULLs (its validity child's segments do), so such a filter
+    /// is not checked against them: DuckDB 2.0.1 judges a direct null check on the validity
+    /// child's segment instead (`ColumnData::IsDirectNullCheckFilter`).
+    pub fn checks_null(&self) -> bool {
+        match self {
+            Self::IsNull | Self::IsNotNull => true,
+            Self::Expression(filter) => filter.checks_null(),
+            Self::Or(children) | Self::And(children) => children.iter().any(Self::checks_null),
+            Self::StructExtract { child_filter, .. } => child_filter.checks_null(),
+            Self::Optional(child) => child.as_ref().is_some_and(|child| child.checks_null()),
+            Self::SelectivityOptional(filter) => filter.child.checks_null(),
+            Self::ConstantComparison { .. } | Self::In(_) | Self::Dynamic(_) => false,
+        }
     }
 
     /// Whether `predicate` holds for an expression filter in this filter.
