@@ -108,11 +108,13 @@ impl FunctionData for ListLambdaBindData {
     }
 }
 
-/// The bind data of `stats(x)` (DuckDB's `StatsBindData`): the statistics of `x` as
-/// text, filled in by the optimizer's statistics propagation.
+/// The bind data of `stats(x)` (DuckDB 2.0.1's `StatsBindData`, `stats.cpp`): the
+/// statistics of `x` as a VARIANT value (`BaseStatistics::ToStruct` cast to VARIANT),
+/// filled in by the optimizer's statistics propagation; `None` (a NULL VARIANT) when the
+/// optimizer did not run.
 #[derive(Debug, Default)]
 pub struct StatsBindData {
-    pub stats: std::sync::Mutex<String>,
+    pub stats: std::sync::Mutex<Option<roastedduck_types::Value>>,
 }
 
 impl FunctionData for StatsBindData {

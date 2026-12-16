@@ -614,13 +614,14 @@ fn sleep_ms_functions() -> ScalarFunctionSet {
     set("sleep_ms", vec![function])
 }
 
-/// `stats(x) -> VARCHAR`: the statistics the optimizer derived for `x` (DuckDB's
-/// `StatsFun`).
+/// `stats(x) -> VARIANT`: the statistics the optimizer derived for `x` (DuckDB 2.0.1's
+/// `StatsFun`, `core_functions/scalar/generic/stats.cpp`): `BaseStatistics::ToStruct`
+/// cast to VARIANT, or a NULL VARIANT without statistics propagation.
 pub fn stats_functions() -> ScalarFunctionSet {
     let mut function = ScalarFunction::new(
         "stats",
         vec![LogicalType::ANY],
-        LogicalType::VARCHAR,
+        LogicalType::variant(),
         |_, state, result| {
             let stats = state
                 .bind_data
@@ -629,19 +630,16 @@ pub fn stats_functions() -> ScalarFunctionSet {
                     data.as_any()
                         .downcast_ref::<roastedduck_function::StatsBindData>()
                 })
-                .map(|data| {
+                .and_then(|data| {
                     data.stats
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone()
-                })
-                .unwrap_or_default();
-            let text = if stats.is_empty() {
-                "No statistics".to_owned()
-            } else {
-                stats
+                });
+            *result = match stats {
+                Some(value) => Vector::constant(&value)?,
+                None => Vector::constant_null(LogicalType::variant()),
             };
-            *result = Vector::constant(&Value::varchar(text))?;
             Ok(())
         },
     )

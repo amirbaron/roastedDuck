@@ -3208,7 +3208,7 @@ const STORAGE_INFO_COLUMNS: Columns = &[
     ("start", bigint),
     ("count", bigint),
     ("compression", varchar),
-    ("stats", varchar),
+    ("stats", LogicalType::variant),
     ("has_updates", boolean),
     ("persistent", boolean),
     ("block_id", bigint),
@@ -3280,7 +3280,9 @@ fn storage_info_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Valu
             big(info.segment_start),
             big(info.segment_count),
             text(info.compression_type)?,
-            text(info.segment_stats)?,
+            // 2.0.1: the `ToStruct()` statistics as a VARIANT.
+            roastedduck_types::variant::encode_value(&info.segment_stats)?
+                .unwrap_or_else(|| Value::null(LogicalType::variant())),
             Value::boolean(info.has_updates),
             Value::boolean(info.persistent),
             block_id,

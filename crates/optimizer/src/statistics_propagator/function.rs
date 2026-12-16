@@ -110,7 +110,8 @@ pub(super) fn propagate_scalar_function(
             Ok(Some(stats))
         }
         b"stats" => {
-            // DuckDB's `StatsPropagateStats`: record the argument's statistics.
+            // DuckDB 2.0.1's `StatsPropagateStats`: record the argument's statistics as
+            // `ToStruct().CastAs(VARIANT)`.
             if let (Some(data), Some(stats)) = (
                 function.bind_info.as_ref().and_then(|data| {
                     data.as_any()
@@ -121,7 +122,8 @@ pub(super) fn propagate_scalar_function(
                 *data
                     .stats
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = stats.to_string();
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    roastedduck_types::variant::encode_value(&stats.to_struct())?;
             }
             Ok(None)
         }

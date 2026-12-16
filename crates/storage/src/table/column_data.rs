@@ -477,7 +477,8 @@ pub struct ColumnSegmentInfo {
     pub segment_start: u64,
     pub segment_count: u64,
     pub compression_type: String,
-    pub segment_stats: String,
+    /// The segment's statistics as a STRUCT (2.0.1: `segment.GetStats().ToStruct()`).
+    pub segment_stats: roastedduck_types::Value,
     pub has_updates: bool,
     pub persistent: bool,
     pub block_id: i64,
@@ -895,7 +896,7 @@ impl ColumnData {
                 segment_start: node.row_start,
                 segment_count: segment.count(),
                 compression_type: segment.compression().name().to_owned(),
-                segment_stats: segment.statistics().to_string(),
+                segment_stats: segment.statistics().to_struct(),
                 has_updates,
                 persistent,
                 block_id: if persistent { segment.block_id() } else { -1 },
