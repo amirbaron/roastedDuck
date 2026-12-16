@@ -642,7 +642,15 @@ impl ClientContext {
         let name = name.as_ref();
         let (catalog, schema) = self.resolve_qualification(catalog.as_ref(), schema.as_ref());
         let (catalog, schema) = (catalog.as_bytes(), schema.as_bytes());
-        let path = self.search_path(catalog, schema, ty);
+        let mut path = self.search_path(catalog, schema, ty);
+        // A schema without a parent is a top-level schema of each catalog of the search path
+        // (the search path's schemas are not its parents).
+        if ty == CatalogType::Schema && schema.is_empty() {
+            for (_, schema_name) in &mut path {
+                schema_name.clear();
+            }
+            path.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+        }
         // An unqualified table name may name an attached database with a default table
         // (`TryLookupDefaultTable`).
         let default_lookup = catalog.is_empty() && schema.is_empty() && ty == CatalogType::Table;

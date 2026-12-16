@@ -176,10 +176,8 @@ fn dotted_create_schema_names_resolve_like_duckdb() {
         error(&mut con, "CREATE SCHEMA a.b.c"),
         "Catalog Error: Schema with name b does not exist!"
     );
-    assert_eq!(
-        error(&mut con, "CREATE SCHEMA a.b"),
-        "Not implemented Error: Nested schemas are not supported yet: \"a.b\""
-    );
+    // A schema nested in `a`.
+    con.query("CREATE SCHEMA a.b").unwrap();
     // A leading attached database is the catalog.
     con.query("CREATE SCHEMA memory.s2").unwrap();
     con.query("ATTACH ':memory:' AS a").unwrap();
@@ -189,7 +187,7 @@ fn dotted_create_schema_names_resolve_like_duckdb() {
             &mut con,
             "SELECT database_name FROM duckdb_schemas() WHERE schema_name IN ('b', 's2') ORDER BY 1"
         ),
-        vec![vec!["a"], vec!["memory"]]
+        vec![vec!["a"], vec!["memory"], vec!["memory"]]
     );
 }
 

@@ -277,7 +277,7 @@ fn dependencies_keep_their_flags_from_v2_0_0() {
             catalog_type: CatalogType::TableEntry,
             schema: "main".into(),
             name: "t".into(),
-            table: ByteString::new(),
+            table: roastedduck_common::ByteString::new(),
         },
         catalog: "w".into(),
         // An index's dependency on its table (`DuckSchemaEntry::CreateIndex`).

@@ -465,7 +465,7 @@ impl Catalog {
         key: &[u8],
     ) -> std::result::Result<Vec<Arc<CatalogEntry>>, usize> {
         let mut entries: Vec<Arc<CatalogEntry>> = Vec::new();
-        for (index, component) in key.split(|&byte| byte == SCHEMA_KEY_SEPARATOR).enumerate() {
+        for (index, component) in roastedduck_ast::schema_key::schema_key_path(key).iter().enumerate() {
             let found = match entries.last() {
                 None => self.schemas.get(transaction, component),
                 Some(parent) => parent
@@ -559,14 +559,14 @@ impl Catalog {
         let mut result = Vec::new();
         for schema in self.schemas.scan(transaction) {
             let key = schema.name().clone();
-            Self::visit_schema_tree(transaction, key, schema, &mut result);
+            Self::visit_schema_tree(transaction, &key, schema, &mut result);
         }
         result
     }
 
     fn visit_schema_tree(
         transaction: &Transaction,
-        key: ByteString,
+        key: &[u8],
         schema: Arc<CatalogEntry>,
         result: &mut Vec<(ByteString, Arc<CatalogEntry>)>,
     ) {
@@ -574,10 +574,10 @@ impl Catalog {
             .as_schema()
             .map(|contents| contents.schemas.scan(transaction))
             .unwrap_or_default();
-        result.push((key.clone(), schema));
+        result.push((ByteString::from(key), schema));
         for child in children {
-            let child_key = child_schema_key(&key, child.name());
-            Self::visit_schema_tree(transaction, child_key, child, result);
+            let child_key = child_schema_key(key, child.name());
+            Self::visit_schema_tree(transaction, &child_key, child, result);
         }
     }
 

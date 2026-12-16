@@ -33,6 +33,7 @@ impl AlterInfo {
 /// `SetQualifiedName(catalog, schema, name)` and the `finalize_deserialization` of
 /// `AlterInfo::Deserialize`: a stored `qualified_name` names the entry. Returns the
 /// catalog, the schema key and the name.
+#[allow(clippy::needless_pass_by_value, reason = "the generated finalize_deserialization passes the read values")]
 pub(crate) fn qualification(
     catalog: ByteString,
     schema: ByteString,

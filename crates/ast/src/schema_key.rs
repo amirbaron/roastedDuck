@@ -47,19 +47,27 @@ pub fn schema_key_path(key: &[u8]) -> Vec<ByteString> {
     if key.is_empty() {
         return Vec::new();
     }
+    if !is_nested_schema_key(key) {
+        return vec![ByteString::from(key)];
+    }
     key.split(|&byte| byte == SCHEMA_KEY_SEPARATOR)
         .map(ByteString::from)
         .collect()
 }
 
-/// Whether `key` names a nested schema (a path of more than one schema).
+/// Whether `key` names a nested schema (a path of more than one schema). Schema names are
+/// never empty, so a key with an empty component is one name that holds a NUL byte (the
+/// 1.5.6 oracle has such names).
 pub fn is_nested_schema_key(key: &[u8]) -> bool {
-    key.contains(&SCHEMA_KEY_SEPARATOR)
+    key.contains(&SCHEMA_KEY_SEPARATOR) && key.split(|&byte| byte == SCHEMA_KEY_SEPARATOR).all(|part| !part.is_empty())
 }
 
 /// The schema's own name: the last component of its path (`SchemaCatalogEntry::name`,
 /// and `QualifiedName::Schema()` of an entry in it).
 pub fn schema_key_name(key: &[u8]) -> &[u8] {
+    if !is_nested_schema_key(key) {
+        return key;
+    }
     match key.iter().rposition(|&byte| byte == SCHEMA_KEY_SEPARATOR) {
         Some(position) => &key[position + 1..],
         None => key,
@@ -69,6 +77,9 @@ pub fn schema_key_name(key: &[u8]) -> &[u8] {
 /// The key of the schema containing the schema `key`, if it is nested
 /// (`GetParentSchema`).
 pub fn schema_key_parent(key: &[u8]) -> Option<&[u8]> {
+    if !is_nested_schema_key(key) {
+        return None;
+    }
     key.iter()
         .rposition(|&byte| byte == SCHEMA_KEY_SEPARATOR)
         .map(|position| &key[..position])
@@ -76,6 +87,9 @@ pub fn schema_key_parent(key: &[u8]) -> Option<&[u8]> {
 
 /// The first schema of the path of `key`: the top-level schema containing it.
 pub fn schema_key_root(key: &[u8]) -> &[u8] {
+    if !is_nested_schema_key(key) {
+        return key;
+    }
     match key.iter().position(|&byte| byte == SCHEMA_KEY_SEPARATOR) {
         Some(position) => &key[..position],
         None => key,
@@ -84,6 +98,9 @@ pub fn schema_key_root(key: &[u8]) -> &[u8] {
 
 /// Whether the schema `key` is the schema `ancestor` or nested in it.
 pub fn schema_key_within(key: &[u8], ancestor: &[u8]) -> bool {
+    if !is_nested_schema_key(key) {
+        return key.eq_ignore_ascii_case(ancestor);
+    }
     key.len() >= ancestor.len()
         && key[..ancestor.len()].eq_ignore_ascii_case(ancestor)
         && (key.len() == ancestor.len() || key[ancestor.len()] == SCHEMA_KEY_SEPARATOR)
@@ -137,7 +154,7 @@ mod tests {
         assert_eq!(schema_key_root(&key), b"a");
         assert_eq!(child_schema_key(b"a\0b.c", b"D"), key);
         assert_eq!(child_schema_key(b"", b"a"), "a");
-        assert_eq!(schema_key_display(&key), "a.\"b.c\".\"D\"");
+        assert_eq!(schema_key_display(&key), "a.\"b.c\".D");
         assert_eq!(schema_key_dotted(&key), "a.b.c.D");
         assert!(schema_key_within(&key, b"A"));
         assert!(schema_key_within(&key, b"a\0B.C"));

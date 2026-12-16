@@ -64,6 +64,7 @@ pub(crate) fn split_qualified_path(path: &[ByteString]) -> (ByteString, ByteStri
 /// `SetQualification(catalog, schema)` and the `finalize_deserialization` of
 /// `CreateInfo::Deserialize`: a stored `qualified_name` names the entry. Returns the
 /// catalog and the schema key.
+#[allow(clippy::needless_pass_by_value, reason = "the generated finalize_deserialization passes the read values")]
 pub(crate) fn qualification(
     catalog: ByteString,
     schema: ByteString,

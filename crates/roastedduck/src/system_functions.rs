@@ -173,7 +173,10 @@ fn visible_catalogs(context: &ClientContext) -> Vec<&Arc<Catalog>> {
 /// Every `(catalog, schema key, schema entry)` visible to the transaction: each schema
 /// followed by the schemas nested in it (`Catalog::ScanSchemas`). The key names the schema
 /// to the catalog; the entry's name is the schema's own (the `schema_name` columns).
-fn schemas(context: &ClientContext) -> Result<Vec<(&Arc<Catalog>, ByteString, Arc<CatalogEntry>)>> {
+/// A schema of [`schemas`]: its catalog, its schema key and its entry.
+type SchemaRow<'a> = (&'a Arc<Catalog>, ByteString, Arc<CatalogEntry>);
+
+fn schemas(context: &ClientContext) -> Result<Vec<SchemaRow<'_>>> {
     let mut result = Vec::new();
     for catalog in visible_catalogs(context) {
         for (key, schema) in catalog.scan_schemas(&context.function_client, &context.transaction)? {
@@ -264,7 +267,7 @@ fn schema_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             .and_then(|parent| catalog.schema(&context.transaction, parent));
         rows.push((
             catalog_name.to_ascii_lowercase().into(),
-            schema.name().to_ascii_lowercase().into(),
+            schema.name().to_ascii_lowercase(),
             vec![
                 oid(schema.oid),
                 text(&*catalog_name)?,

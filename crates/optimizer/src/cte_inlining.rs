@@ -153,7 +153,7 @@ fn contains_delim_get(op: &LogicalOperator) -> bool {
     op.operator_type() == LogicalOperatorType::LogicalDelimGet || op.children.iter().any(contains_delim_get)
 }
 
-/// Whether a reader of CTE `cte_index` is below a DELIM_JOIN in `op` (DuckDB's
+/// Whether a reader of CTE `cte_index` is below a `DELIM_JOIN` in `op` (DuckDB's
 /// `HasCTEReferenceBelowDelimJoin`).
 fn has_cte_reference_below_delim_join(op: &LogicalOperator, cte_index: u64, below_delim_join: bool) -> bool {
     if let LogicalKind::CteRef {

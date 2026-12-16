@@ -165,21 +165,21 @@ fn check_header(
 
 /// The schema key and name of the catalog entry a WAL entry names by its `qualified_name`:
 /// the schema path, which has no catalog, and the name (`ReplayEntryName`).
-fn wal_entry_name(qualified_name: QualifiedName) -> Result<(ByteString, ByteString)> {
+fn wal_entry_name(qualified_name: QualifiedName) -> (ByteString, ByteString) {
     let mut path = qualified_name.path;
     let name = path.pop().unwrap_or_default();
-    Ok((roastedduck_ast::schema_key::schema_key(&path), name))
+    (roastedduck_ast::schema_key::schema_key(&path), name)
 }
 
 /// The schema key of the schema a `CREATE SCHEMA` or `DROP SCHEMA` entry names: the
 /// legacy `schema` property before v2.0.0, else the schema's path, parents first
 /// (`ReplayCreateSchema`, `ReplayDropSchema`).
-fn wal_schema_name(schema: ByteString, qualified_name: QualifiedName) -> Result<ByteString> {
+fn wal_schema_name(schema: ByteString, qualified_name: QualifiedName) -> ByteString {
     let mut path = qualified_name.path;
     if path.is_empty() {
         path.push(schema);
     }
-    Ok(roastedduck_ast::schema_key::schema_key(&path))
+    roastedduck_ast::schema_key::schema_key(&path)
 }
 
 /// The `CreateInfo` of a `CREATE` entry, which must be there and create an entry of type
@@ -769,7 +769,7 @@ fn parse_entry(
         )?),
         WalType::CreateSchema => {
             let entry = WalCreateSchema::deserialize_fields(d)?;
-            WalEntry::CreateSchema(wal_schema_name(entry.schema, entry.qualified_name)?)
+            WalEntry::CreateSchema(wal_schema_name(entry.schema, entry.qualified_name))
         }
         WalType::CreateIndex => {
             let mut info = read_create_info_property(d, 101, AstCatalogType::IndexEntry, "index_catalog_entry")?;
@@ -801,7 +801,7 @@ fn parse_entry(
         // `ReplayDropTrigger`.
         WalType::DropTrigger => {
             let entry = roastedduck_storage::wal::WalDropTrigger::deserialize_fields(d)?;
-            let (schema, name) = wal_entry_name(entry.qualified_name)?;
+            let (schema, name) = wal_entry_name(entry.qualified_name);
             if entry.table.is_empty() {
                 return Err(Error::internal(roastedduck_common::byte_format!(
                     "WAL replay: DROP TRIGGER entry has an empty table name for trigger {name}"
@@ -844,7 +844,7 @@ fn parse_entry(
                 ),
                 _ => (AstCatalogType::TypeEntry, WalDropType::deserialize_fields(d)?.qualified_name),
             };
-            let (schema, name) = wal_entry_name(qualified_name)?;
+            let (schema, name) = wal_entry_name(qualified_name);
             WalEntry::Drop {
                 catalog_type,
                 schema,
@@ -856,7 +856,7 @@ fn parse_entry(
             WalEntry::Drop {
                 catalog_type: AstCatalogType::SchemaEntry,
                 schema: ByteString::new(),
-                name: wal_schema_name(entry.schema, entry.qualified_name)?,
+                name: wal_schema_name(entry.schema, entry.qualified_name),
             }
         }
         WalType::AlterInfo => {
@@ -879,7 +879,7 @@ fn parse_entry(
         }
         WalType::SequenceValue => {
             let entry = WalSequenceValue::deserialize_fields(d)?;
-            let (schema, name) = wal_entry_name(entry.qualified_name)?;
+            let (schema, name) = wal_entry_name(entry.qualified_name);
             WalEntry::SequenceValue {
                 schema,
                 name,
@@ -889,7 +889,7 @@ fn parse_entry(
             }
         }
         WalType::UseTable => {
-            let (schema, name) = wal_entry_name(WalUseTable::deserialize_fields(d)?.qualified_name)?;
+            let (schema, name) = wal_entry_name(WalUseTable::deserialize_fields(d)?.qualified_name);
             WalEntry::UseTable { schema, name }
         }
         WalType::InsertTuple => WalEntry::Insert(d.read_object_property(101, "chunk", deserialize_chunk)?),
@@ -1288,13 +1288,13 @@ mod tests {
 
     #[test]
     fn nested_schema_paths_replay_as_schema_keys() {
-        let (schema, entry) = wal_entry_name(name(&["s", "t"])).unwrap();
+        let (schema, entry) = wal_entry_name(name(&["s", "t"]));
         assert_eq!((schema.as_bytes(), entry.as_bytes()), (&b"s"[..], &b"t"[..]));
-        let (schema, entry) = wal_entry_name(name(&["a", "b", "t"])).unwrap();
+        let (schema, entry) = wal_entry_name(name(&["a", "b", "t"]));
         assert_eq!((schema.as_bytes(), entry.as_bytes()), (&b"a\0b"[..], &b"t"[..]));
-        assert_eq!(wal_schema_name("b".into(), name(&[])).unwrap(), "b");
-        assert_eq!(wal_schema_name(ByteString::new(), name(&["b"])).unwrap(), "b");
-        assert_eq!(wal_schema_name(ByteString::new(), name(&["a", "b"])).unwrap(), "a\0b");
+        assert_eq!(wal_schema_name("b".into(), name(&[])), "b");
+        assert_eq!(wal_schema_name(ByteString::new(), name(&["b"])), "b");
+        assert_eq!(wal_schema_name(ByteString::new(), name(&["a", "b"])), "a\0b");
     }
 
     #[test]
