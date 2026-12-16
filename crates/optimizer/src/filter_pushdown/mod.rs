@@ -85,60 +85,89 @@ pub fn empty_result(mut op: LogicalOperator) -> Result<LogicalOperator> {
     }))
 }
 
+/// Whether a filter may inline a projection's computed expressions when it crosses the
+/// projection (DuckDB 2.0.1's `FilterPushdown::ProjectionMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionMode {
+    AllowComputedExpressions,
+    /// A filter over a computed expression stays above the projection's input, which
+    /// computes the expression once in a projection of its own below the filter (the CTE
+    /// filter pusher's mode).
+    PreserveComputedExpressions,
+}
+
 /// Pushes filters down one subtree (DuckDB's `FilterPushdown`).
 #[derive(Debug)]
 pub struct FilterPushdown<'a> {
     optimizer: &'a Optimizer,
     combiner: FilterCombiner<'a>,
     convert_mark_joins: bool,
+    projection_mode: ProjectionMode,
     filters: Vec<Filter>,
 }
 
 impl<'a> FilterPushdown<'a> {
     pub fn new(optimizer: &'a Optimizer, convert_mark_joins: bool) -> Self {
+        Self::with_projection_mode(
+            optimizer,
+            convert_mark_joins,
+            ProjectionMode::AllowComputedExpressions,
+        )
+    }
+
+    /// A pushdown with a projection mode (DuckDB's three-argument `FilterPushdown`).
+    pub fn with_projection_mode(
+        optimizer: &'a Optimizer,
+        convert_mark_joins: bool,
+        projection_mode: ProjectionMode,
+    ) -> Self {
         Self {
             optimizer,
             combiner: FilterCombiner::new(optimizer.context()),
             convert_mark_joins,
+            projection_mode,
             filters: Vec::new(),
         }
     }
 
     /// A pushdown for a child, with the same settings.
     fn child(&self) -> Self {
-        Self::new(self.optimizer, self.convert_mark_joins)
+        Self::with_projection_mode(self.optimizer, self.convert_mark_joins, self.projection_mode)
     }
 
-    /// Clears `convert_mark_to_semi` of MARK joins whose marker is used above them
-    /// (DuckDB's `FilterPushdown::CheckMarkToSemi`).
-    pub fn check_mark_to_semi(op: &mut LogicalOperator, table_bindings: &mut BTreeSet<u64>) {
-        match &mut op.kind {
-            LogicalKind::ComparisonJoin(join) => {
-                if join.join_type == JoinType::Mark && table_bindings.contains(&join.mark_index) {
+    /// Clears `convert_mark_to_semi` of MARK joins whose marker an operator above them reads
+    /// other than as a filter, and of every MARK delim join (DuckDB 2.0.1's
+    /// `FilterPushdown::CheckMarkToSemi`). `table_bindings` are the table indexes read on the
+    /// path above `op`.
+    pub fn check_mark_to_semi(op: &mut LogicalOperator, table_bindings: &BTreeSet<u64>) {
+        let mut referenced_bindings = table_bindings.clone();
+        if !expressions_become_filters(op) {
+            op.for_each_expression(|expression| collect_column_tables(expression, &mut referenced_bindings));
+        }
+        let operator_type = op.operator_type();
+        if let LogicalKind::ComparisonJoin(join) = &mut op.kind
+            && join.join_type == JoinType::Mark
+        {
+            match operator_type {
+                // Duplicate-eliminated correlated subqueries must keep MARK semantics;
+                // converting to SEMI can drop correlation for nested RHS shapes (issue #22267).
+                LogicalOperatorType::LogicalDelimJoin => join.convert_mark_to_semi = false,
+                // if an operator above the mark join includes the mark join index, then the
+                // mark join cannot be converted to a semi join
+                LogicalOperatorType::LogicalComparisonJoin
+                    if referenced_bindings.contains(&join.mark_index) =>
+                {
                     join.convert_mark_to_semi = false;
                 }
+                _ => {}
             }
-            LogicalKind::Projection { .. } => {
-                let mut new_bindings = BTreeSet::new();
-                for expression in &op.expressions {
-                    collect_column_tables(expression, &mut new_bindings);
-                }
-                if !op.expressions.is_empty() {
-                    *table_bindings = new_bindings;
-                }
-            }
-            LogicalKind::Aggregate(aggregate) => {
-                let mut new_bindings = BTreeSet::new();
-                for expression in aggregate.groups.iter().chain(&op.expressions) {
-                    collect_column_tables(expression, &mut new_bindings);
-                }
-                *table_bindings = new_bindings;
-            }
-            _ => {}
         }
-        for child in &mut op.children {
-            Self::check_mark_to_semi(child, table_bindings);
-        }
+        // Recurse into each child with the bindings referenced on this path.
+        roastedduck_common::stack::grow(|| {
+            for child in &mut op.children {
+                Self::check_mark_to_semi(child, &referenced_bindings);
+            }
+        });
     }
 
     /// Pushes the collected filters into `op` (DuckDB's `FilterPushdown::Rewrite`).
@@ -386,6 +415,18 @@ impl<'a> FilterPushdown<'a> {
             return empty_result(op);
         }
         Ok(Self::add_logical_filter(op, remain_expressions))
+    }
+}
+
+/// Whether the expressions of `op` act as filters on its output, so that reading a marker
+/// there lets its MARK join become a SEMI join (DuckDB 2.0.1's `ExpressionsBecomeFilters`).
+fn expressions_become_filters(op: &LogicalOperator) -> bool {
+    match op.operator_type() {
+        LogicalOperatorType::LogicalFilter => true,
+        LogicalOperatorType::LogicalComparisonJoin
+        | LogicalOperatorType::LogicalAnyJoin
+        | LogicalOperatorType::LogicalDelimJoin => op.join_type() == Some(JoinType::Inner),
+        _ => false,
     }
 }
 

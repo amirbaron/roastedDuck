@@ -1102,6 +1102,9 @@ impl ColumnData {
             return FilterPropagateResult::NoPruningPossible;
         };
         state.segment_checked = !matches!(filter, TableFilter::Dynamic(_));
+        if filter.checks_null() {
+            return FilterPropagateResult::NoPruningPossible;
+        }
         let result = filter.check_statistics(&current.node.statistics());
         if result == FilterPropagateResult::NoPruningPossible {
             return result;

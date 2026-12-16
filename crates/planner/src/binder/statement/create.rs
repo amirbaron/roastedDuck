@@ -372,6 +372,12 @@ fn bind_create_view_info(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
              database, or ATTACH with (STORAGE_VERSION v2.0.0)",
         ));
     }
+    // References to the view's own catalog resolve through the view's search path anyway:
+    // the qualifier goes, so the view keeps working when its database is attached under
+    // another alias (2.0.1 `BindCreateViewInfo`, before the deferred-binding check).
+    if !info.catalog.is_empty() {
+        super::strip_catalog::strip_catalog_name(&mut view.query.node, info.catalog.as_bytes());
+    }
     // `WITH (DEFER_BINDING)`: the query is bound when the view is read
     // (`CreateViewBindingMode::SKIP_BINDING`).
     if view.defer_binding {

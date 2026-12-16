@@ -1079,7 +1079,14 @@ fn can_optimize(op: &LogicalOperator) -> Option<usize> {
         let [reference] = references.as_slice() else {
             return None;
         };
-        references = referenced_bindings(child.expressions.get(reference.column_index as usize)?);
+        let projected = child.expressions.get(reference.column_index as usize)?;
+        // 2.0.1 (issue #27811): the filter has to name the window column itself. An expression
+        // that only mentions it, such as row_number + 10, is a different predicate, and
+        // following the inner reference would drop that expression.
+        if projected.expression_type != ExpressionType::BoundColumnRef {
+            return None;
+        }
+        references = referenced_bindings(projected);
         child = child.children.first()?;
         depth += 1;
     }

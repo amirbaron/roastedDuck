@@ -46,6 +46,7 @@ mod execute;
 mod explain;
 mod export;
 mod expression;
+mod external_resource;
 mod generic_copy_option;
 mod import;
 mod indirection;

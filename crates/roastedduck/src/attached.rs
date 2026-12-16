@@ -148,9 +148,50 @@ pub(crate) struct AttachedDatabase {
     closed: std::sync::atomic::AtomicBool,
     /// The instance's log manager, which records a failed checkpoint on close.
     log_manager: Arc<crate::logging::LogManager>,
+    /// The external resource behind the attachment, if any.
+    external_resource: Mutex<AttachmentResource>,
+}
+
+/// The external resource of an attachment (DuckDB 2.0.1's deleter binding and
+/// `borrowed_resource_name` of `AttachedDatabase`).
+#[derive(Debug, Default)]
+pub(crate) struct AttachmentResource {
+    /// The resource the attachment owns (`ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE`): torn
+    /// down when the attachment is detached.
+    pub deleter: Option<crate::external_resources::ResourceDeleter>,
+    /// The registered resource the attachment borrows (`ATTACH TO EXTERNAL RESOURCE <name>`):
+    /// destroying it detaches the attachment.
+    pub borrowed: String,
 }
 
 impl AttachedDatabase {
+    /// Records the external resource behind the attachment.
+    pub(crate) fn set_external_resource(&self, resource: AttachmentResource) {
+        *self
+            .external_resource
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = resource;
+    }
+
+    /// `ExtractDeleter`: the deleter binding, moved out (run it with no lock held, as it runs
+    /// SQL).
+    pub(crate) fn extract_deleter(&self) -> Option<crate::external_resources::ResourceDeleter> {
+        self.external_resource
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .deleter
+            .take()
+    }
+
+    /// `GetBorrowedResourceName`.
+    pub(crate) fn borrowed_resource_name(&self) -> String {
+        self.external_resource
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .borrowed
+            .clone()
+    }
+
     /// The database's name, which is its catalog's (`AttachedDatabase::GetName`).
     pub fn name(&self) -> Arc<[u8]> {
         self.catalog.name()
@@ -872,6 +913,7 @@ impl DatabaseManager {
             closing: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
             log_manager: self.log_manager.clone(),
+            external_resource: Mutex::default(),
         });
         let mut databases = self.write();
         if let Some(index) = databases
@@ -1091,6 +1133,7 @@ impl DatabaseManager {
             closing: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
             log_manager: Arc::clone(&self.log_manager),
+            external_resource: Mutex::default(),
         });
         let mut databases = self.write();
         if let Some(position) = databases

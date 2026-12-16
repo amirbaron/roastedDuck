@@ -67,6 +67,9 @@ pub struct PlannerConfig {
     pub enable_optimizer: bool,
     /// `delim_join_as_cte`: decorrelation rewrites delim joins into materialized CTEs.
     pub delim_join_as_cte: bool,
+    /// Whether the `deliminator` optimizer is enabled: the delim-join CTE rewrite then also
+    /// removes the joins with the generated CTEs (DuckDB 2.0.1's `cte_deliminator_enabled`).
+    pub cte_deliminator: bool,
     /// `old_implicit_casting`: any type casts implicitly to VARCHAR, and types combine
     /// even without a common type.
     pub old_implicit_casting: bool,
@@ -105,6 +108,7 @@ impl Default for PlannerConfig {
             flip_right_joins: true,
             enable_optimizer: true,
             delim_join_as_cte: true,
+            cte_deliminator: true,
             old_implicit_casting: false,
             ignore_unknown_crs: false,
             replaying_wal: false,
@@ -273,11 +277,26 @@ impl ClientContext {
     /// The name of the default catalog (`DatabaseManager::GetDefaultDatabase`): the
     /// catalog of the first `search_path` entry, else the database opened first.
     pub fn default_catalog(&self) -> ByteString {
-        match self.search_path.first() {
-            Some((catalog, _)) => catalog.clone(),
-            None => self.catalogs.first().map_or_else(ByteString::new, |catalog| {
+        let default_database = || {
+            self.catalogs.first().map_or_else(ByteString::new, |catalog| {
                 ByteString::from(catalog.name().as_ref())
-            }),
+            })
+        };
+        match (self.search_path.first(), self.raw_search_path.first()) {
+            // A system schema (`pg_catalog`) set without a catalog keeps the catalog it was
+            // set in, else the default database (`CatalogSearchPath::Set` stores the set
+            // catalog with the schema).
+            (Some((resolved, _)), Some((set, _)))
+                if resolved.eq_ignore_ascii_case(b"system") && !set.eq_ignore_ascii_case(b"system") =>
+            {
+                if set.is_empty() {
+                    default_database()
+                } else {
+                    set.clone()
+                }
+            }
+            (Some((catalog, _)), _) => catalog.clone(),
+            (None, _) => default_database(),
         }
     }
 

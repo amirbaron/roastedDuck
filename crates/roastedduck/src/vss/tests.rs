@@ -182,6 +182,11 @@ fn lateral_join_traverses_index_and_reports_local_fallback() -> Result<()> {
     // both engines (join-eligible-probes/limit1-verification.json).
     connection.query("INSERT INTO vectors SELECT i,[i+10,20]::FLOAT[2],'extra' FROM range(4,33)r(i)")?;
     connection.query("SET disabled_optimizers='top_n_window_elimination'")?;
+    // The pinned rule (duckdb-vss b833341) matches the LogicalDelimJoin / DelimGet shape of
+    // 1.5.6's decorrelation; 2.0.1's default `delim_join_as_cte` rewrites that delim join into
+    // a materialized CTE, which the rule does not know. Moving the rule to the 2.0 vss
+    // extension is M8's; until then the test keeps the delim join.
+    connection.query("SET delim_join_as_cte = false")?;
     connection.query(
         "CREATE TABLE queries(qid INTEGER, q FLOAT[2]); INSERT INTO queries VALUES (10,[1,0]),(20,[0,1])",
     )?;

@@ -10,9 +10,9 @@ use roastedduck_common::CaseInsensitiveMap;
 
 use crate::{
     AlterInfo, AttachInfo, CommonTableExpressionMap, CopyInfo, CreateInfo, DetachInfo, DropInfo,
-    ExplainFormat, ExplainType, InsertColumnOrder, LoadInfo, MergeActionCondition, MergeIntoAction,
-    OnConflictInfo, ParsedExpression, PragmaInfo, SelectStatement, SetScope, StatementType, TableRef,
-    TransactionInfo, UpdateExtensionsInfo, UpdateSetInfo, VacuumInfo,
+    ExplainFormat, ExplainType, ExternalResourceOperation, InsertColumnOrder, LoadInfo, MergeActionCondition,
+    MergeIntoAction, OnConflictInfo, ParsedExpression, PragmaInfo, SelectStatement, SetScope, StatementType,
+    TableRef, TransactionInfo, UpdateExtensionsInfo, UpdateSetInfo, VacuumInfo,
 };
 
 /// One statement of a query string, with its position in it.
@@ -174,6 +174,8 @@ pub enum SqlStatementKind {
     Detach(DetachInfo),
     /// `UPDATE EXTENSIONS ...`
     UpdateExtensions(UpdateExtensionsInfo),
+    /// `CREATE/REGISTER/DESTROY EXTERNAL RESOURCE ...`
+    ExternalResource(Box<ExternalResourceStatement>),
     /// Several statements the parser expands one statement into.
     Multi(Vec<SqlStatement>),
 }
@@ -205,9 +207,27 @@ impl SqlStatementKind {
             Self::Attach(_) => StatementType::AttachStatement,
             Self::Detach(_) => StatementType::DetachStatement,
             Self::UpdateExtensions(_) => StatementType::UpdateExtensionsStatement,
+            Self::ExternalResource(_) => StatementType::ExternalResourceStatement,
             Self::Multi(_) => StatementType::MultiStatement,
         }
     }
+}
+
+/// `CREATE/REGISTER/DESTROY EXTERNAL RESOURCE` (DuckDB 2.0.1's `ExternalResourceStatement`): CREATE
+/// provisions a resource and registers it under a local name, REGISTER registers an already
+/// provisioned one from its handle, DESTROY tears one down and deregisters it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalResourceStatement {
+    pub operation: ExternalResourceOperation,
+    /// The resource type: a string literal, fixed at parse time (CREATE and REGISTER).
+    pub type_name: String,
+    /// The local name: the `AS <name>` alias of CREATE/REGISTER, or DESTROY's target.
+    pub name: roastedduck_common::ByteString,
+    /// CREATE's parameters `(k v, ...)`, evaluated by the binder; DuckDB's
+    /// `case_insensitive_map_t` in its iteration order.
+    pub options: CaseInsensitiveMap<ParsedExpression, roastedduck_common::ByteString>,
+    /// REGISTER's `FROM <value>` handle.
+    pub handle: Option<Box<ParsedExpression>>,
 }
 
 /// `INSERT` (DuckDB's `InsertStatement`).

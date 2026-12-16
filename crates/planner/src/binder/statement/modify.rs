@@ -470,7 +470,18 @@ pub fn bind_delete(scope: &mut BindScope<'_>, stmt: &mut DeleteStatement) -> Res
     if !stmt.returning_list.is_empty() {
         let returning = std::mem::take(&mut stmt.returning_list);
         let alias = stmt.table.alias.clone();
-        return bind_returning(scope, returning, &table_name, &entry, &alias, table_index, delete);
+        // `Binder::Bind(DeleteStatement &)`: the table's virtual columns (`rowid`) can be
+        // returned too; the delete outputs them after the table's columns.
+        return super::table::bind_returning_with_virtual(
+            scope,
+            returning,
+            &table_name,
+            &entry,
+            &alias,
+            table_index,
+            delete,
+            Some(("rowid", LogicalType::BIGINT)),
+        );
     }
     scope.with_properties(|properties| properties.return_type = StatementReturnType::ChangedRows);
     Ok(count_result(delete))

@@ -326,6 +326,8 @@ impl Optimizer {
     /// `RequireOptimizer`, then `Optimizer::Optimize`).
     pub fn optimize(&mut self, plan: LogicalOperator) -> Result<LogicalOperator> {
         if !self.config.enabled || matches!(plan.kind, LogicalKind::Prepare { .. }) {
+            let mut plan = plan;
+            crate::cte_filter_pusher::clear_dependencies(&mut plan);
             return Ok(plan);
         }
         let next = self.next_table_index.get().max(max_table_index(&plan) + 1);
@@ -411,13 +413,14 @@ impl Optimizer {
             FilterPullup::default().rewrite(plan)
         })?;
         let plan = self.run(OptimizerType::FilterPushdown, plan, |optimizer, mut plan| {
-            FilterPushdown::check_mark_to_semi(&mut plan, &mut BTreeSet::new());
+            FilterPushdown::check_mark_to_semi(&mut plan, &BTreeSet::new());
             FilterPushdown::new(optimizer, true).rewrite(plan)
         })?;
         // Filters on every reference of a materialized CTE also filter its definition.
-        let plan = self.run(OptimizerType::CteFilterPusher, plan, |optimizer, plan| {
+        let mut plan = self.run(OptimizerType::CteFilterPusher, plan, |optimizer, plan| {
             crate::cte_filter_pusher::push_cte_filters(optimizer, plan)
         })?;
+        crate::cte_filter_pusher::clear_dependencies(&mut plan);
         // IN lists as comparisons or MARK joins.
         let plan = self.run(OptimizerType::InClause, plan, |optimizer, mut plan| {
             crate::in_clause_rewriter::rewrite_in_clauses(optimizer, &mut plan)?;
@@ -454,8 +457,8 @@ impl Optimizer {
             Ok(plan)
         })?;
         // A lateral UNNEST runs on the outer rows instead of through a delim join.
-        let plan = self.run(OptimizerType::UnnestRewriter, plan, |_, mut plan| {
-            crate::unnest_rewriter::rewrite_unnests(&mut plan)?;
+        let plan = self.run(OptimizerType::UnnestRewriter, plan, |optimizer, mut plan| {
+            crate::unnest_rewriter::rewrite_unnests(&optimizer.context, &mut plan)?;
             Ok(plan)
         })?;
         let plan = self.run(OptimizerType::UnusedColumns, plan, |optimizer, mut plan| {

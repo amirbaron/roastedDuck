@@ -51,33 +51,9 @@ impl PegTransformer {
             info.name = name;
         }
         let copy_options: Vec<GenericCopyOption> = self.transform_optional(list, 6)?.unwrap_or_default();
-        let mut parsed_options = CiHashMap::new();
-        for copy_option in copy_options {
-            if let Some(expression) = copy_option.expression {
-                parsed_options.set(copy_option.name, expression);
-                continue;
-            }
-            let value = match <[Value; 1]>::try_from(copy_option.children) {
-                Ok([value]) => {
-                    if value.is_null() {
-                        return Err(Error::binder(format!(
-                            "NULL is not supported as a valid option for ATTACH option \"{}\"",
-                            copy_option.name
-                        )));
-                    }
-                    value
-                }
-                Err(children) if children.is_empty() => Value::boolean(true),
-                Err(_) => {
-                    return Err(Error::parser(format!(
-                        "Option {} can only have one argument",
-                        copy_option.name
-                    )));
-                }
-            };
-            info.options.insert(copy_option.name.into(), value);
-        }
-        info.parsed_options = parsed_options.into_ordered().into_iter().collect();
+        let (parsed_options, options) = split_generic_options(copy_options, "ATTACH")?;
+        info.parsed_options = parsed_options;
+        info.options = options;
         Ok(SqlStatement::new(SqlStatementKind::Attach(Box::new(info))))
     }
 
@@ -102,4 +78,43 @@ impl PegTransformer {
     pub(super) fn transform_database_path(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
         self.transform_child(parse_result.list()?, 0)
     }
+}
+
+/// The options of `ATTACH` (and of `ATTACH TO ... EXTERNAL RESOURCE`): expressions to bind, and
+/// values, a bare flag as `true` (DuckDB's `SplitGenericOptions`).
+pub(super) fn split_generic_options(
+    copy_options: Vec<GenericCopyOption>,
+    statement_name: &str,
+) -> Result<(
+    CaseInsensitiveMap<ParsedExpression, ByteString>,
+    OrderedMap<ByteString, Value>,
+)> {
+    let mut parsed_options = CiHashMap::new();
+    let mut options = OrderedMap::default();
+    for copy_option in copy_options {
+        if let Some(expression) = copy_option.expression {
+            parsed_options.set(copy_option.name, expression);
+            continue;
+        }
+        let value = match <[Value; 1]>::try_from(copy_option.children) {
+            Ok([value]) => {
+                if value.is_null() {
+                    return Err(Error::binder(format!(
+                        "NULL is not supported as a valid option for {statement_name} option \"{}\"",
+                        copy_option.name
+                    )));
+                }
+                value
+            }
+            Err(children) if children.is_empty() => Value::boolean(true),
+            Err(_) => {
+                return Err(Error::parser(format!(
+                    "Option {} can only have one argument",
+                    copy_option.name
+                )));
+            }
+        };
+        options.insert(copy_option.name.into(), value);
+    }
+    Ok((parsed_options.into_ordered().into_iter().collect(), options))
 }

@@ -62,6 +62,34 @@ fn take_children(op: &mut LogicalOperator) -> Result<(LogicalOperator, LogicalOp
     }
 }
 
+/// Once a MARK join is reduced to SEMI, a null-safe equality is equivalent to regular equality
+/// if either join key is known not to be NULL; regular equality unlocks the run-time join
+/// filters (DuckDB 2.0.1's `SimplifyNullSafeSemiJoinConditions`).
+fn simplify_null_safe_semi_join_conditions(op: &mut LogicalOperator) {
+    let analyzer = crate::expression_nullability::NotNullExpressionAnalyzer::new(None);
+    let (left, right) = (&op.children[0], &op.children[1]);
+    let LogicalKind::ComparisonJoin(join) = &op.kind else {
+        return;
+    };
+    let simplify: Vec<bool> = join
+        .conditions
+        .iter()
+        .map(|condition| {
+            condition.comparison == ExpressionType::CompareNotDistinctFrom
+                && (analyzer.is_not_null(left, &condition.left)
+                    || analyzer.is_not_null(right, &condition.right))
+        })
+        .collect();
+    let LogicalKind::ComparisonJoin(join) = &mut op.kind else {
+        return;
+    };
+    for (condition, simplify) in join.conditions.iter_mut().zip(simplify) {
+        if simplify {
+            condition.comparison = ExpressionType::CompareEqual;
+        }
+    }
+}
+
 /// Replaces column references of the right side by NULL (DuckDB's `ReplaceColRefWithNull`).
 fn replace_right_with_null(expression: &mut Expression, right: &BTreeSet<u64>) {
     replace_column_refs(expression, &mut |column| {
@@ -420,6 +448,9 @@ impl FilterPushdown<'_> {
         let mut right_pushdown = right_pushdown;
         let right = right_pushdown.rewrite(right)?;
         op.children = vec![left, right];
+        if op.join_type() == Some(JoinType::Semi) {
+            simplify_null_safe_semi_join_conditions(&mut op);
+        }
         Ok(self.push_final_filters(op))
     }
 

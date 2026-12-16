@@ -584,11 +584,28 @@ impl DisabledFileSystems {
     }
 }
 
-/// `OpenerFileSystem::VerifyCanAccessExtension`: files ending with `.duckdb_extension`
-/// are only written by `INSTALL`.
+/// `OpenerFileSystem::IsDuckDBExtensionName`: the files of DuckDB's extension trust domain,
+/// the loadable binary and every file that decides whether it may be loaded (install
+/// provenance, trusted repositories): a file name, compared case-insensitively, ending with
+/// `.duckdb_extension` or holding a `.duckdb_extension.` segment.
+pub fn is_duckdb_extension_name(path: &[u8]) -> bool {
+    let name = path
+        .rsplit(|byte| *byte == b'/' || (cfg!(windows) && *byte == b'\\'))
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    name.ends_with(b".duckdb_extension")
+        || name
+            .windows(b".duckdb_extension.".len())
+            .any(|window| window == b".duckdb_extension.")
+}
+
+/// `OpenerFileSystem::VerifyCanAccessExtension`: the files of the extension trust domain
+/// ([`is_duckdb_extension_name`]) are only written by `INSTALL` and `CREATE EXTENSION
+/// REPOSITORY`.
 pub fn verify_can_write(path: impl AsRef<[u8]>) -> roastedduck_common::Result<()> {
     let path = path.as_ref();
-    if path.ends_with(b".duckdb_extension") {
+    if is_duckdb_extension_name(path) {
         return Err(roastedduck_common::Error::new_bytes(
             roastedduck_common::ErrorKind::Permission,
             roastedduck_common::byte_format!(

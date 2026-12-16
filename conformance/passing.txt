@@ -57,6 +57,7 @@ test/fuzzer/duckfuzz/enum_const_cast.test
 test/fuzzer/duckfuzz/filter_combiner_assert.test
 test/fuzzer/duckfuzz/fuzzer_issue_2698.test
 test/fuzzer/duckfuzz/fuzzer_issue_2980.test
+test/fuzzer/duckfuzz/fuzzer_issue_4325.test
 test/fuzzer/duckfuzz/generate_null_timestamp.test
 test/fuzzer/duckfuzz/group_by_all_positional_ref.test
 test/fuzzer/duckfuzz/hash_constant.test
@@ -125,6 +126,7 @@ test/fuzzer/pedro/buffer_manager_resize_issue.test
 test/fuzzer/pedro/cardinality_estimator_assertion_error.test
 test/fuzzer/pedro/cardinality_estimator_runtime_issue.test
 test/fuzzer/pedro/comparison_to_string.test
+test/fuzzer/pedro/complex_offset_clause_crash.test
 test/fuzzer/pedro/concurrent_catalog_usage.test
 test/fuzzer/pedro/concurrent_set_threads.test
 test/fuzzer/pedro/constraints_temp_table.test
@@ -203,6 +205,7 @@ test/fuzzer/pedro/rename_table_index_storage.test
 test/fuzzer/pedro/restart_current_time.test
 test/fuzzer/pedro/restart_random.test
 test/fuzzer/pedro/returning_clause_sizes_not_match.test
+test/fuzzer/pedro/returning_clause_with_rowid.test
 test/fuzzer/pedro/rollup_wrong_result.test
 test/fuzzer/pedro/sample_limit_overflow.test
 test/fuzzer/pedro/segment_tree_index_issue.test
@@ -395,6 +398,7 @@ test/issues/general/test_5200.test
 test/issues/general/test_5390.test
 test/issues/general/test_5488.test
 test/issues/general/test_5614.test
+test/issues/general/test_5660.test
 test/issues/general/test_5664.test
 test/issues/general/test_6822.test
 test/issues/general/test_8287.test
@@ -529,6 +533,8 @@ test/optimizer/constant_or_null_value_arg.test
 test/optimizer/constant_order_normalization.test
 test/optimizer/csv_pushdown.test
 test/optimizer/cte_inlining.test
+test/optimizer/deliminator.test
+test/optimizer/deliminator_nullability.test
 test/optimizer/distributivity_rule.test
 test/optimizer/eager_aggregate_execution.test
 test/optimizer/eager_aggregate_execution_parquet.test
@@ -548,6 +554,7 @@ test/optimizer/issue_25819.test
 test/optimizer/issue_topn_window_elimination_cte_mixed_partition_types.test
 test/optimizer/join_dependent_filter.test
 test/optimizer/join_reorder_optimizer.test
+test/optimizer/joins/always_true_scan_filter_estimate.test
 test/optimizer/joins/asof_join_adds_rows.test
 test/optimizer/joins/better_ce_estimates_for_bad_join_conditions.test
 test/optimizer/joins/cross_join_and_unnest_dont_work.test
@@ -677,6 +684,7 @@ test/optimizer/topn_window_elimination_late_materialization_scan.test
 test/optimizer/topn_window_elimination_nearest_setop.test
 test/optimizer/topn_window_elimination_parquet.test_slow
 test/optimizer/union_exclude.test
+test/optimizer/unnest_rewriter.test_slow
 test/optimizer/unnest_rewriter_issue_14542.test
 test/optimizer/unused_columns/deliver_child_columns.test
 test/optimizer/unused_columns/distinct_on_projection_pushdown.test
@@ -1079,8 +1087,17 @@ test/sql/attach/attach_wal_alter.test
 test/sql/attach/attach_wal_alter_sequence.test
 test/sql/attach/detach_keyword.test
 test/sql/attach/detach_manager_default_database.test
+test/sql/attach/external_resource_attach_failure.test
+test/sql/attach/external_resource_discovery.test
 test/sql/attach/external_resource_lifecycle.test
 test/sql/attach/external_resource_logging.test
+test/sql/attach/external_resource_null_handle.test
+test/sql/attach/external_resource_option_collision.test
+test/sql/attach/external_resource_show_subquery.test
+test/sql/attach/external_resource_show_types.test
+test/sql/attach/external_resource_show_with_type.test
+test/sql/attach/external_resource_statements.test
+test/sql/attach/external_resource_type_dotted.test
 test/sql/attach/in_memory_attach.test
 test/sql/attach/reattach_schema.test
 test/sql/attach/remote_file_concurrently.test
@@ -1243,6 +1260,7 @@ test/sql/catalog/nested_schema/nested_schema_limits.test
 test/sql/catalog/nested_schema/nested_schema_search_path.test
 test/sql/catalog/nested_schema/nested_schema_storage_version.test
 test/sql/catalog/nested_schema/nested_search_path.test
+test/sql/catalog/nested_schema/nested_search_path_catalog.test
 test/sql/catalog/nested_schema/nested_show_all_tables.test
 test/sql/catalog/nested_schema/nested_show_tables.test
 test/sql/catalog/nested_schema/nested_table.test
@@ -1250,7 +1268,9 @@ test/sql/catalog/nested_schema/nested_table_columnref.test
 test/sql/catalog/nested_schema/nested_table_dml.test
 test/sql/catalog/nested_schema/nested_table_dml_persist.test
 test/sql/catalog/nested_schema/nested_table_persist.test
+test/sql/catalog/nested_schema/nested_view_attached.test
 test/sql/catalog/nested_schema/nested_view_function_attached.test
+test/sql/catalog/nested_schema/nested_view_function_catalog.test
 test/sql/catalog/nested_schema/nested_wal_replay.test
 test/sql/catalog/nested_schema/nested_wal_replay_index.test
 test/sql/catalog/nested_schema/persist.test
@@ -1314,6 +1334,7 @@ test/sql/catalog/view/test_view_schema_change.test
 test/sql/catalog/view/test_view_schema_change_with_dependencies.test
 test/sql/catalog/view/test_view_sql.test
 test/sql/catalog/view/test_view_sql_with_dependencies.test
+test/sql/catalog/view/view_catalog_alias.test
 test/sql/catalog/view/view_if_not_exists.test
 test/sql/collate/collate_filter_pushdown.test
 test/sql/collate/collate_in_subquery.test
@@ -2118,7 +2139,14 @@ test/sql/export/parquet_export.test
 test/sql/extensions/attach_type_alias_conflict.test
 test/sql/extensions/checked_load.test
 test/sql/extensions/concurrent_failed_aliased_load.test
+test/sql/extensions/extension_repositories.test
+test/sql/extensions/extension_repositories_lock.test
+test/sql/extensions/extension_repository_from_host.test
+test/sql/extensions/extension_repository_from_host_httpfs.test
+test/sql/extensions/extension_repository_from_host_no_httpfs.test
+test/sql/extensions/extension_repository_not_autoloaded.test
 test/sql/extensions/load_arbitrary_path.test
+test/sql/extensions/permissions_duckdb_extension.test
 test/sql/extensions/require_direct_load.test
 test/sql/extensions/sqlite_alter_table_add_pk.test
 test/sql/extensions/version_is_valid_sqlite.test
@@ -3069,6 +3097,7 @@ test/sql/order/order_parallel_fixed.test_slow
 test/sql/order/order_parallel_many_ties.test_slow
 test/sql/order/order_parallel_varsize.test_slow
 test/sql/order/persistent_list_of_varchar_order.test_slow
+test/sql/order/test_limit.test
 test/sql/order/test_limit_cte.test
 test/sql/order/test_limit_nested_types.test
 test/sql/order/test_limit_parameter.test
@@ -3189,6 +3218,7 @@ test/sql/parser/dollar_quotes_internal_issue2224.test
 test/sql/parser/drop_qualified_names.test
 test/sql/parser/empty_quoted_identifier.test
 test/sql/parser/expression_depth_limit.test
+test/sql/parser/external_resource_roundtrip.test
 test/sql/parser/fetch_first.test
 test/sql/parser/from_first.test
 test/sql/parser/function_chaining.test
@@ -3483,6 +3513,7 @@ test/sql/projection/test_scalar_projection.test
 test/sql/projection/test_simple_projection.test
 test/sql/projection/test_table_star.test
 test/sql/returning/no_crash_when_no_returning_columns.test
+test/sql/returning/returning_delete.test
 test/sql/returning/returning_delete_list.test
 test/sql/returning/returning_delete_same_transaction.test
 test/sql/returning/returning_insert.test
@@ -4313,6 +4344,7 @@ test/sql/subquery/exists/test_correlated_exists.test
 test/sql/subquery/exists/test_correlated_exists_with_derived_table.test
 test/sql/subquery/exists/test_exists_union_by_name.test
 test/sql/subquery/exists/test_issue_22267.test
+test/sql/subquery/exists/test_issue_23979.test
 test/sql/subquery/exists/test_issue_26401.test
 test/sql/subquery/exists/test_issue_9308.test
 test/sql/subquery/exists/test_scalar_exists.test
@@ -4320,6 +4352,7 @@ test/sql/subquery/exists/test_uncorrelated_exists_subquery.test
 test/sql/subquery/lateral/lateral_arrays.test
 test/sql/subquery/lateral/lateral_binding_views.test
 test/sql/subquery/lateral/lateral_cte_list_correlation.test
+test/sql/subquery/lateral/lateral_domain_join_filter_semantics.test
 test/sql/subquery/lateral/lateral_empty_grouping_sets.test
 test/sql/subquery/lateral/lateral_fuzzer_1463.test
 test/sql/subquery/lateral/lateral_fuzzer_5984_23.test
@@ -4392,6 +4425,8 @@ test/sql/subquery/table/test_table_subquery.test
 test/sql/subquery/table/test_unnamed_subquery.test
 test/sql/subquery/test_neumann.test
 test/sql/subquery/test_offset.test
+test/sql/table_function/create_external_resource.test
+test/sql/table_function/create_external_resource_timeout.test_slow
 test/sql/table_function/database_oid.test
 test/sql/table_function/duckdb_available_metrics.test
 test/sql/table_function/duckdb_columns.test
@@ -4414,6 +4449,13 @@ test/sql/table_function/duckdb_settings_extension.test
 test/sql/table_function/duckdb_tables.test
 test/sql/table_function/duckdb_types.test
 test/sql/table_function/duckdb_views.test
+test/sql/table_function/external_resource_callback_recursion.test
+test/sql/table_function/external_resource_discovery.test
+test/sql/table_function/external_resource_discovery_error.test
+test/sql/table_function/external_resource_logging.test
+test/sql/table_function/external_resource_types.test
+test/sql/table_function/external_resources_type_pruning.test
+test/sql/table_function/external_resources_where_pruning.test
 test/sql/table_function/glob_prepared.test
 test/sql/table_function/icu_range_timestamptz.test
 test/sql/table_function/information_schema_fkey_constraint_names.test
@@ -4430,6 +4472,7 @@ test/sql/table_function/range_non_foldable.test
 test/sql/table_function/range_timestamp.test
 test/sql/table_function/range_timestamp_lateral_empty.test
 test/sql/table_function/read_text_and_blob.test
+test/sql/table_function/register_external_resource.test
 test/sql/table_function/sqlite_master.test
 test/sql/table_function/sqlite_master_connections.test
 test/sql/table_function/sqlite_master_quotes.test
@@ -4585,6 +4628,7 @@ test/sql/trigger/trigger_dependency_restart.test
 test/sql/trigger/trigger_for_each_row.test
 test/sql/trigger/trigger_multiple_per_event.test
 test/sql/trigger/trigger_referencing_validation.test
+test/sql/trigger/trigger_returning_binder_parity.test
 test/sql/types/alias/nested_alias.test
 test/sql/types/alias/recursive_alias.test
 test/sql/types/alias/test_alias.test
@@ -4755,6 +4799,7 @@ test/sql/types/list/recursive_unnest.test
 test/sql/types/list/unnest_aggregate.test
 test/sql/types/list/unnest_complex_types.test
 test/sql/types/list/unnest_expand.test
+test/sql/types/list/unnest_group_by.test
 test/sql/types/list/unnest_having_qualify.test
 test/sql/types/list/unnest_many_empty_lists.test_slow
 test/sql/types/list/unnest_null_empty.test

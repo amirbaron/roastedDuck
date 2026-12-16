@@ -76,7 +76,7 @@ pub use result_modifier::LimitModifier;
 pub use schema_key::SchemaKey;
 pub use sql_statement::{
     CallStatement, CopyDatabaseStatement, CopyDatabaseType, DeleteStatement, ExecuteStatement,
-    ExplainStatement, ExportStatement, InsertStatement, MergeIntoStatement, PrepareStatement, SetStatement,
+    ExplainStatement, ExportStatement, ExternalResourceStatement, InsertStatement, MergeIntoStatement, PrepareStatement, SetStatement,
     SqlStatement, SqlStatementKind, StatementDepth, UpdateStatement,
 };
 pub use tableref::{

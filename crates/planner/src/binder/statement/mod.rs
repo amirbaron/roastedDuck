@@ -21,6 +21,8 @@ mod create_macro;
 mod create_trigger;
 mod trigger_expansion;
 mod export;
+mod external_resource;
+mod strip_catalog;
 pub(super) mod merge_into;
 pub(super) mod modify;
 mod table;
@@ -82,6 +84,9 @@ pub fn bind_statement(scope: &mut BindScope<'_>, statement: &mut SqlStatement) -
         SqlStatementKind::Call(call) => bind_call(scope, call),
         SqlStatementKind::Alter(info) => alter::bind_alter(scope, info),
         SqlStatementKind::Attach(info) => bind_attach(scope, info),
+        SqlStatementKind::ExternalResource(statement) => {
+            external_resource::bind_external_resource(scope, statement)
+        }
         SqlStatementKind::Detach(info) => Ok(bind_detach(scope, info)),
         SqlStatementKind::Load(info) => Ok(bind_load(scope, info)),
         SqlStatementKind::UpdateExtensions(info) => Ok(BoundStatement::new(
@@ -371,6 +376,10 @@ fn bind_attach(scope: &mut BindScope<'_>, info: &mut roastedduck_ast::AttachInfo
         }
         bound_info.options.insert(name.to_ascii_lowercase(), value);
     }
+    // The external resource clause (`ATTACH TO [NEW TEMPORARY] EXTERNAL RESOURCE ...`).
+    if let Some(external_resource) = bound_info.external_resource.as_deref_mut() {
+        external_resource::bind_attach_external_resource(scope, external_resource)?;
+    }
     Ok(success(LogicalOperator::new(LogicalKind::Attach(Box::new(
         bound_info,
     )))))
@@ -387,8 +396,40 @@ fn bind_detach(scope: &BindScope<'_>, info: &roastedduck_ast::DetachInfo) -> Bou
 
 /// `LOAD` / `INSTALL` (DuckDB's `Binder::Bind(LoadStatement &)`).
 fn bind_load(scope: &BindScope<'_>, info: &roastedduck_ast::LoadInfo) -> BoundStatement {
-    scope.with_properties(|properties| properties.return_type = StatementReturnType::Nothing);
-    success(LogicalOperator::new(LogicalKind::Load(Box::new(info.clone()))))
+    // `CREATE EXTENSION REPOSITORY` reports the repository as stored (`LoadInfo::GetResultTypes`).
+    let creates_repository = info.load_type == roastedduck_ast::LoadType::CreateRepository;
+    scope.with_properties(|properties| {
+        properties.return_type = if creates_repository {
+            StatementReturnType::QueryResult
+        } else {
+            StatementReturnType::Nothing
+        };
+    });
+    let plan = LogicalOperator::new(LogicalKind::Load(Box::new(info.clone())));
+    if creates_repository {
+        return BoundStatement::new(
+            plan,
+            vec![
+                "repository_name".into(),
+                "prefix".into(),
+                "key_fingerprints".into(),
+            ],
+            load_types(info),
+        );
+    }
+    success(plan)
+}
+
+/// `LoadInfo::GetResultTypes`.
+pub fn load_types(info: &roastedduck_ast::LoadInfo) -> Vec<LogicalType> {
+    if info.load_type == roastedduck_ast::LoadType::CreateRepository {
+        return vec![
+            LogicalType::VARCHAR,
+            LogicalType::VARCHAR,
+            LogicalType::list(LogicalType::VARCHAR),
+        ];
+    }
+    vec![LogicalType::BOOLEAN]
 }
 
 /// `BEGIN` / `COMMIT` / `ROLLBACK` (DuckDB's `Bind(TransactionStatement &)`).

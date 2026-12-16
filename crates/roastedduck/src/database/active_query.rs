@@ -424,6 +424,16 @@ impl Default for ClientHandle {
 }
 
 impl ClientHandle {
+    /// A handle whose interrupt flag is `interrupted`, another connection's: an internal
+    /// connection is interrupted with the client it runs for (DuckDB 2.0.1's
+    /// `ClientContext::IsInterrupted` through `base_context`).
+    pub(crate) fn sharing(interrupted: Arc<AtomicBool>) -> Self {
+        Self {
+            interrupted,
+            progress: Mutex::new(QueryProgress::NONE),
+        }
+    }
+
     /// Interrupts the running query, which then fails with `INTERRUPT Error: Interrupted!`
     /// (`ClientContext::Interrupt`).
     pub fn interrupt(&self) {
@@ -564,7 +574,10 @@ impl Connection {
     pub(crate) fn initial_cleanup(&mut self) {
         self.cleanup_active_query();
         self.client.set_progress(QueryProgress::NONE);
-        self.client.interrupted.store(false, Ordering::Release);
+        // An internal connection's flag is its client's, which only that client clears.
+        if !self.shares_interrupt {
+            self.client.interrupted.store(false, Ordering::Release);
+        }
     }
 
     /// Abandons the active query, if one is running: its results are closed and nothing it

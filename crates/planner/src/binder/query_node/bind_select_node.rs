@@ -153,6 +153,7 @@ pub fn bind_select_node(
                 &mut select_list,
                 &result.bind_state,
                 &mut group_alias_map,
+                &mut result.group_unnests,
             );
             for (i, mut group) in groups.into_iter().enumerate() {
                 group_binder.unbound_expression = Some(group.clone());
@@ -295,6 +296,10 @@ pub fn bind_select_node(
                 select_binder.node_mut().bind_state.set_expression_has_subquery(i);
             }
             select_binder.node_mut().bind_state.add_regular_column();
+            // 2.0.1 refuses an UNNEST under GROUP BY ALL whether or not it reads a column.
+            if can_group_by_all && select_binder.node_mut().unnests.len() > unnest_count {
+                return Err(Error::binder("Cannot group on an UNNEST or UNLIST clause"));
+            }
             if can_group_by_all && select_binder.has_bound_columns() {
                 if select_binder.bound_aggregates() {
                     return Err(Error::binder(
@@ -303,9 +308,6 @@ pub fn bind_select_node(
                 }
                 if is_window {
                     return Err(Error::binder("Cannot group on a window clause"));
-                }
-                if select_binder.node_mut().unnests.len() > unnest_count {
-                    return Err(Error::binder("Cannot group on an UNNEST or UNLIST clause"));
                 }
                 group_by_all_indexes.push(i);
             }
@@ -408,6 +410,26 @@ pub fn bind_select_node(
     Ok(statement_result)
 }
 
+/// One UNNEST operator per nesting level, the deepest level first (`CreatePlan`'s
+/// `plan_unnests`).
+fn plan_unnests(
+    scope: &mut BindScope<'_>,
+    unnests: std::collections::BTreeMap<u64, super::BoundUnnestNode>,
+    mut root: LogicalOperator,
+) -> Result<LogicalOperator> {
+    for (_, mut unnest) in unnests.into_iter().rev() {
+        for expr in &mut unnest.expressions {
+            plan_subqueries(scope, expr, &mut root)?;
+        }
+        root = LogicalOperator::new(LogicalKind::Unnest {
+            unnest_index: unnest.index,
+        })
+        .with_expressions(unnest.expressions)
+        .with_children(vec![root]);
+    }
+    Ok(root)
+}
+
 /// DuckDB's `Binder::CreatePlan(BoundSelectNode &)`.
 fn create_plan(
     scope: &mut BindScope<'_>,
@@ -422,6 +444,8 @@ fn create_plan(
         plan_subqueries(scope, &mut condition, &mut root)?;
         root = LogicalOperator::filter(condition, root);
     }
+    // GROUP BY terms holding an UNNEST expand the rows before they are grouped.
+    root = plan_unnests(scope, std::mem::take(&mut statement.group_unnests), root)?;
     if !statement.aggregates.is_empty()
         || !statement.groups.group_expressions.is_empty()
         || statement.having.is_some()
@@ -470,17 +494,7 @@ fn create_plan(
         plan_subqueries(scope, &mut qualify, &mut root)?;
         root = LogicalOperator::filter(qualify, root);
     }
-    let unnests = std::mem::take(&mut statement.unnests);
-    for (_, mut unnest) in unnests.into_iter().rev() {
-        for expr in &mut unnest.expressions {
-            plan_subqueries(scope, expr, &mut root)?;
-        }
-        root = LogicalOperator::new(LogicalKind::Unnest {
-            unnest_index: unnest.index,
-        })
-        .with_expressions(unnest.expressions)
-        .with_children(vec![root]);
-    }
+    root = plan_unnests(scope, std::mem::take(&mut statement.unnests), root)?;
     let mut select_list = std::mem::take(&mut statement.select_list);
     for expr in &mut select_list {
         plan_subqueries(scope, expr, &mut root)?;

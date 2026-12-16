@@ -162,36 +162,6 @@ impl PegTransformer {
         })
     }
 
-    /// `CREATE/REGISTER/DESTROY EXTERNAL RESOURCE`, `ATTACH TO` / `CONNECT TO` an external
-    /// resource (external resources: milestone M3).
-    pub(super) fn transform_external_resource_statement(
-        &mut self,
-        _parse_result: &ParseResult,
-    ) -> Result<SqlStatement> {
-        Err(not_supported_yet("External resources"))
-    }
-
-    /// `CREATE/DROP EXTENSION REPOSITORY` (extension repositories: milestone M3), after the
-    /// check of `TransformRepositoryPrefix`.
-    pub(super) fn transform_extension_repository_statement(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<SqlStatement> {
-        let statement = parse_result.list()?.choice(0)?;
-        if statement.name == "CreateExtensionRepositoryStmt" {
-            // 'CREATE' OrReplace? 'EXTENSION' 'REPOSITORY' IfNotExists? Name RepositoryPrefix ...
-            // RepositoryPrefix <- 'WITH'? 'PREFIX' StringLiteral
-            let prefix: String = self.transform_child(statement.list()?.child(6)?.list()?, 2)?;
-            if prefix.is_empty() {
-                return Err(Error::parser(
-                    "CREATE EXTENSION REPOSITORY: the prefix cannot be empty. Leave WITH PREFIX out to resolve \
-                     the repository from its host",
-                ));
-            }
-        }
-        Err(not_supported_yet("Extension repositories"))
-    }
-
     /// `CONNECT [target]` (sessions: milestone M3).
     pub(super) fn transform_connect_statement(&mut self, _parse_result: &ParseResult) -> Result<SqlStatement> {
         Err(not_supported_yet("CONNECT"))
@@ -391,11 +361,7 @@ impl PegTransformer {
         }
         if let Some(resource_type) = list.optional(4)? {
             // ShowExternalResourcesType <- 'WITH' 'TYPE' ExternalResourceType
-            let resource_type = resource_type.list()?.list(2)?.choice(0)?;
-            let resource_type: String = match &resource_type.kind {
-                ParseResultKind::String { text, .. } => text.clone(),
-                _ => super::names::name_text(resource_type).or_else(|_| self.transform(resource_type))?,
-            };
+            let resource_type = self.transform_external_resource_type(resource_type.list()?.child(2)?)?;
             let mut type_argument = build::varchar_constant(&resource_type);
             type_argument.alias = "type".into();
             arguments.push(type_argument);

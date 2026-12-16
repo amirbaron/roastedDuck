@@ -364,6 +364,10 @@ pub struct FunctionClient {
     active_transaction: Mutex<Option<Weak<dyn Any + Send + Sync>>>,
     /// The database's task scheduler (`TaskScheduler::GetScheduler(context)`).
     scheduler: Mutex<Option<Arc<dyn FunctionScheduler>>>,
+    /// How many internal connections deep this connection runs (DuckDB 2.0.1's
+    /// `ClientContext::internal_depth`): 0 for a client's own connection, one more for each
+    /// internal connection a callback runs on (external resource callbacks).
+    internal_depth: AtomicU64,
 }
 
 /// A task a function hands to the database's scheduler ([`TaskGroup::schedule`]).
@@ -442,6 +446,7 @@ impl Default for FunctionClient {
             transaction_context: Mutex::default(),
             active_transaction: Mutex::default(),
             scheduler: Mutex::default(),
+            internal_depth: AtomicU64::new(0),
         }
     }
 }
@@ -455,6 +460,22 @@ impl FunctionClient {
     /// Sets when the running query runs out of time (`ClientContext::query_deadline`).
     pub fn set_query_deadline(&self, deadline: Option<std::time::Instant>) {
         *self.query_deadline.lock().unwrap_or_else(PoisonError::into_inner) = deadline;
+    }
+
+    /// When the running query runs out of time, if it has a deadline.
+    pub fn query_deadline(&self) -> Option<std::time::Instant> {
+        *self.query_deadline.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// See [`FunctionClient::set_internal_depth`].
+    pub fn internal_depth(&self) -> u64 {
+        self.internal_depth.load(Ordering::Relaxed)
+    }
+
+    /// Sets how many internal connections deep the connection runs (DuckDB 2.0.1's
+    /// `ClientContext::internal_depth`).
+    pub fn set_internal_depth(&self, depth: u64) {
+        self.internal_depth.store(depth, Ordering::Relaxed);
     }
 
     /// `ClientContext::InterruptCheck`: fails once the query was interrupted or ran past

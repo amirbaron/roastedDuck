@@ -38,7 +38,7 @@ pub use copy_to_file::{
 pub use debug_plan::{debug_plan, debug_plan_enabled};
 pub use display::render_plan;
 pub use explain::{logical_operator_name, renderer_kind};
-pub use expression_filter::ExpressionTableFilter;
+pub use expression_filter::{ExpressionTableFilter, table_filter_is_not_null, table_filter_rejects_null};
 
 /// A LIMIT or OFFSET value (DuckDB's `BoundLimitNode`).
 #[derive(Clone, Debug, Default)]
@@ -183,7 +183,9 @@ fn modify_bindings(
     if return_chunk {
         generate_column_bindings(table_index, table_types(table).len())
     } else {
-        vec![ColumnBinding::new(0, 0)]
+        // 2.0.1: the count column is the statement's own binding, so that two statements
+        // in one plan (row trigger bodies) never share it.
+        vec![ColumnBinding::new(table_index, 0)]
     }
 }
 
@@ -393,6 +395,47 @@ pub struct LogicalDependentJoin {
     pub propagate_null_values: bool,
 }
 
+/// The bound payload of `CREATE / REGISTER / DESTROY EXTERNAL RESOURCE` (DuckDB 2.0.1's
+/// `BoundExternalResource`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundExternalResource {
+    pub operation: roastedduck_ast::ExternalResourceOperation,
+    /// The resource type (provider); set for CREATE and REGISTER.
+    pub type_name: String,
+    /// The local name: the `AS <name>` alias (CREATE/REGISTER) or the target (DESTROY).
+    pub name: roastedduck_common::ByteString,
+    /// The create params, in the iteration order of DuckDB's `unordered_map<string, Value>`.
+    pub params: roastedduck_common::OrderedMap<roastedduck_common::ByteString, Value>,
+    /// The handle; set for REGISTER.
+    pub handle: Value,
+}
+
+impl roastedduck_serde::SerializeObject for BoundExternalResource {
+    /// `BoundExternalResource::Serialize`.
+    fn serialize_fields(&self, serializer: &mut dyn roastedduck_serde::Serializer) -> Result<()> {
+        serializer.write_property(100, "operation", &self.operation)?;
+        serializer.write_property_with_default(101, "type", &self.type_name)?;
+        serializer.write_property_with_default(102, "name", &self.name)?;
+        serializer.write_property_with_default(103, "params", &self.params)?;
+        serializer.write_property(104, "handle", &self.handle)
+    }
+}
+
+impl roastedduck_serde::DeserializeObject for BoundExternalResource {
+    /// `BoundExternalResource::Deserialize`.
+    fn deserialize_fields(deserializer: &mut dyn roastedduck_serde::Deserializer) -> Result<Self> {
+        Ok(Self {
+            operation: deserializer.read_property(100, "operation")?,
+            type_name: deserializer.read_property_with_default(101, "type")?,
+            name: deserializer.read_property_with_default(102, "name")?,
+            params: deserializer.read_property_with_default(103, "params")?,
+            handle: deserializer.read_property(104, "handle")?,
+        })
+    }
+}
+
+roastedduck_serde::impl_object_serde!(BoundExternalResource);
+
 /// Operator-specific data of a logical operator.
 #[derive(Clone, Debug)]
 pub enum LogicalKind {
@@ -514,6 +557,9 @@ pub enum LogicalKind {
         column_count: u64,
         materialize: CteMaterialize,
         correlated_columns: CorrelatedColumns,
+        /// A delim-join CTE whose consumers may be restricted to its deduplicated domain
+        /// (DuckDB 2.0.1's `LogicalMaterializedCTE::filter_dependency`).
+        filter_dependency: Option<CteFilterDependency>,
     },
     Explain {
         explain_type: ExplainType,
@@ -541,6 +587,9 @@ pub enum LogicalKind {
     },
     /// `ATTACH`, options evaluated.
     Attach(Box<roastedduck_ast::AttachInfo>),
+    /// `CREATE / REGISTER / DESTROY EXTERNAL RESOURCE` (DuckDB 2.0.1's
+    /// `LogicalExternalResource`).
+    ExternalResource(Box<BoundExternalResource>),
     /// `DETACH`.
     Detach(roastedduck_ast::DetachInfo),
     /// `LOAD` / `INSTALL` (DuckDB's `LogicalSimple` of a `LoadInfo`).
@@ -968,6 +1017,36 @@ pub struct BoundPivotInfo {
     pub aggregates: Vec<Expression>,
 }
 
+/// The consumers of a delim-join CTE: its rows are read by `row_scan`, and `domain_scan`
+/// reads them only to deduplicate the correlation domain. A filter on the row scan may then
+/// enter the CTE's definition although the domain scan is unfiltered (DuckDB 2.0.1's
+/// `CTEFilterDependency`, `logical_materialized_cte.hpp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CteFilterDependency {
+    pub row_scan: u64,
+    pub domain_scan: u64,
+}
+
+impl CteFilterDependency {
+    /// Whether the CTE's consumers are exactly the row scan and the domain scan, once each
+    /// (DuckDB's `CTEFilterDependency::MatchesConsumers`); `references` are the table
+    /// indexes of the CTE's references.
+    pub fn matches_consumers(&self, references: &[u64]) -> bool {
+        if references.len() != 2 {
+            return false;
+        }
+        let row = references
+            .iter()
+            .filter(|&&reference| reference == self.row_scan)
+            .count();
+        let domain = references
+            .iter()
+            .filter(|&&reference| reference == self.domain_scan)
+            .count();
+        row == 1 && domain == 1
+    }
+}
+
 /// A node of a logical plan (DuckDB's `LogicalOperator`).
 #[derive(Debug)]
 pub struct LogicalOperator {
@@ -1096,7 +1175,8 @@ impl LogicalOperator {
     pub fn has_volatile_expressions(&self) -> bool {
         let mut is_volatile = false;
         self.for_each_expression(|expression| is_volatile = is_volatile || expression.is_volatile());
-        is_volatile || roastedduck_common::stack::grow(|| self.children.iter().any(Self::has_volatile_expressions))
+        is_volatile
+            || roastedduck_common::stack::grow(|| self.children.iter().any(Self::has_volatile_expressions))
     }
 
     /// Whether an operator of type `ty` is in the plan.
@@ -1110,7 +1190,11 @@ impl LogicalOperator {
         use LogicalOperatorType as T;
         matches!(
             self.operator_type(),
-            T::LogicalInsert | T::LogicalUpdate | T::LogicalDelete | T::LogicalMergeInto | T::LogicalCopyToFile
+            T::LogicalInsert
+                | T::LogicalUpdate
+                | T::LogicalDelete
+                | T::LogicalMergeInto
+                | T::LogicalCopyToFile
         ) || self.children.iter().any(Self::has_side_effects)
     }
 
@@ -1152,6 +1236,7 @@ impl LogicalOperator {
             LogicalKind::Set { .. } => T::LogicalSet,
             LogicalKind::Reset { .. } => T::LogicalReset,
             LogicalKind::Attach(_) => T::LogicalAttach,
+            LogicalKind::ExternalResource(_) => T::LogicalExternalResource,
             LogicalKind::Detach(_) => T::LogicalDetach,
             LogicalKind::Load(_) => T::LogicalLoad,
             LogicalKind::UpdateExtensions(_) => T::LogicalUpdateExtensions,
@@ -1314,12 +1399,16 @@ impl LogicalOperator {
             LogicalKind::MaterializedCte { .. } => self.child_bindings(1),
             LogicalKind::Explain { .. } => vec![ColumnBinding::new(0, 0), ColumnBinding::new(0, 1)],
             LogicalKind::Execute { prepared } => generate_column_bindings(0, prepared.types.len()),
+            LogicalKind::Load(info) if info.load_type == roastedduck_ast::LoadType::CreateRepository => {
+                generate_column_bindings(0, 3)
+            }
             LogicalKind::Prepare { .. }
             | LogicalKind::Export(_)
             | LogicalKind::Vacuum(_)
             | LogicalKind::Set { .. }
             | LogicalKind::Reset { .. }
             | LogicalKind::Attach(_)
+            | LogicalKind::ExternalResource(_)
             | LogicalKind::Detach(_)
             | LogicalKind::Load(_)
             | LogicalKind::UpdateExtensions(_)
@@ -1335,6 +1424,10 @@ impl LogicalOperator {
             | LogicalKind::Drop(_) => vec![ColumnBinding::new(0, 0)],
             LogicalKind::Insert(insert) => {
                 modify_bindings(insert.return_chunk, insert.table_index, &insert.table)
+            }
+            // 2.0.1: a DELETE with RETURNING also outputs the table's virtual columns (`rowid`).
+            LogicalKind::Delete(delete) if delete.return_chunk => {
+                generate_column_bindings(delete.table_index, table_types(&delete.table).len() + 1)
             }
             LogicalKind::Delete(delete) => {
                 modify_bindings(delete.return_chunk, delete.table_index, &delete.table)
@@ -1508,8 +1601,11 @@ impl LogicalOperator {
                 right_projection_map,
                 ..
             } => {
-                let (join_type, left, right) =
-                    (*join_type, left_projection_map.clone(), right_projection_map.clone());
+                let (join_type, left, right) = (
+                    *join_type,
+                    left_projection_map.clone(),
+                    right_projection_map.clone(),
+                );
                 self.join_types(join_type, &left, &right)
             }
             LogicalKind::DependentJoin(dependent) => {
@@ -1527,6 +1623,9 @@ impl LogicalOperator {
             }
             LogicalKind::Explain { .. } => vec![LogicalType::VARCHAR, LogicalType::VARCHAR],
             LogicalKind::Execute { prepared } => prepared.types.clone(),
+            LogicalKind::Load(info) if info.load_type == roastedduck_ast::LoadType::CreateRepository => {
+                crate::binder::statement::load_types(info)
+            }
             LogicalKind::Prepare { .. }
             | LogicalKind::Export(_)
             | LogicalKind::Vacuum(_)
@@ -1534,6 +1633,7 @@ impl LogicalOperator {
             | LogicalKind::Set { .. }
             | LogicalKind::Reset { .. }
             | LogicalKind::Attach(_)
+            | LogicalKind::ExternalResource(_)
             | LogicalKind::Detach(_)
             | LogicalKind::Load(_)
             | LogicalKind::UpdateExtensions(_)
@@ -1544,7 +1644,11 @@ impl LogicalOperator {
             | LogicalKind::Alter(_)
             | LogicalKind::Drop(_) => vec![LogicalType::BOOLEAN],
             LogicalKind::Insert(insert) if insert.return_chunk => insert.table_types(),
-            LogicalKind::Delete(delete) if delete.return_chunk => table_types(&delete.table),
+            LogicalKind::Delete(delete) if delete.return_chunk => {
+                let mut types = table_types(&delete.table);
+                types.push(LogicalType::BIGINT);
+                types
+            }
             LogicalKind::Update(update) if update.capture_old_rows => {
                 let mut types = table_types(&update.table);
                 types.extend(table_types(&update.table));

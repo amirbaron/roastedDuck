@@ -267,6 +267,7 @@ fn materialized_cte(
         column_count: side.types.len() as u64,
         materialize: CteMaterialize::CteMaterializeDefault,
         correlated_columns: crate::binder::CorrelatedColumns::default(),
+        filter_dependency: None,
     })
     .with_children(vec![source, query]))
 }

@@ -24,8 +24,11 @@ fn typed_placeholders_are_replaced_by_real_core_and_icu_implementations() -> Res
         // the autocomplete extension added duckdb_format_sql (two overloads); 2.0.1 dropped
         // the verify_external / verify_serializer / verify_fetch_row pragmas (with their
         // disable_ forms) and all_profiling_output, and added duckdb_available_metrics. M3
-        // added duckdb_triggers, M3 part 2 __internal_barrier (secure views).
-        Value::bigint(2951)
+        // added duckdb_triggers, M3 part 2 __internal_barrier (secure views), M3 part 3 the
+        // seven external resource functions (register_external_resource_type,
+        // duckdb_external_resource_types, create/destroy/register/deregister_external_resource,
+        // duckdb_external_resources) and duckdb_extension_repositories.
+        Value::bigint(2959)
     );
     Ok(())
 }
@@ -78,8 +81,8 @@ fn independently_initialized_main_identities_are_the_same() -> Result<()> {
                 .query("SELECT database_oid FROM duckdb_databases() WHERE database_name='memory'")?
                 .value(0, 0),
             // 2.0.1's pragma and table function changes (see above) took 12 off;
-            // duckdb_triggers added 2, __internal_barrier 2.
-            Value::bigint(20616)
+            // duckdb_triggers added 2, __internal_barrier 2, M3 part 3's eight functions 16.
+            Value::bigint(20632)
         );
     }
     Ok(())

@@ -38,6 +38,7 @@ pub mod column_binding_resolver;
 pub mod context;
 pub mod expression;
 pub mod expression_binder;
+pub mod expression_nullability;
 pub mod function_binder;
 mod function_serialization;
 mod generated;
@@ -49,7 +50,8 @@ pub mod subquery;
 
 pub use binder::expression::bind_logical_type;
 pub use binder::statement::{
-    BoundPragmaInfo, bind_index_expressions, rebind_table_dependencies, verify_parameters, verify_parameters_with_variables,
+    BoundPragmaInfo, bind_index_expressions, load_types, rebind_table_dependencies, verify_parameters,
+    verify_parameters_with_variables,
 };
 pub use binder::tableref::{JoinSide, create_join, extract_join_conditions};
 pub use binder::tableref::{SHOW_TABLES_EXPANDED, deduplicate_columns};

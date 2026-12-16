@@ -697,6 +697,22 @@ fn request_error(error: &ureq::Error, method: &str, url: &str, httplib: bool) ->
     io_error(format!("{error} error for HTTP {method} to '{url}'"))
 }
 
+/// Whether an HTTP secret that applies to `url` switches certificate verification off (DuckDB
+/// 2.0.1's `HTTPParams::override_verify_ssl` with `verify_ssl` false), as a fetch that must be
+/// verified refuses it.
+pub fn certificate_verification_disabled(url: &str) -> Result<bool> {
+    let resolver = roastedduck_function::file_system::opener()
+        .and_then(|c| c.object_cache())
+        .and_then(|cache| cache.get::<HttpSecretResolver>(HTTP_SECRET_RESOLVER_KEY));
+    let Some(resolver) = resolver else {
+        return Ok(false);
+    };
+    Ok(resolver
+        .0
+        .resolve(url)?
+        .is_some_and(|secret| secret.verify_ssl == Some(false)))
+}
+
 /// The installer's streaming GET result. Installer retries and publication stay
 /// in the core; HTTPFS supplies its configured TLS/proxy transport when loaded.
 pub struct ExtensionResponse {
