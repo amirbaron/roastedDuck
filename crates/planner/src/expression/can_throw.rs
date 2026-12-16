@@ -16,21 +16,21 @@ use super::{Expression, ExpressionKind};
 pub fn can_throw(expression: &Expression) -> bool {
     match &expression.kind {
         // `BoundFunctionExpression::CanThrow`
-        ExpressionKind::Function(function) => {
-            if function.function.can_throw() || function.lambda.as_deref().is_some_and(can_throw) {
-                return true;
-            }
+        ExpressionKind::Function(function)
+            if function.function.can_throw() || function.lambda.as_deref().is_some_and(can_throw) =>
+        {
+            return true;
         }
         // 2.0.1's casts are `__cast` functions whose error mode is `BoundCastCanThrow`.
-        ExpressionKind::Cast(cast) => {
+        ExpressionKind::Cast(cast)
             if bound_cast_can_throw(
                 &cast.bound_cast,
                 &cast.child.return_type,
                 &expression.return_type,
                 cast.try_cast,
-            ) {
-                return true;
-            }
+            ) =>
+        {
+            return true;
         }
         _ => {}
     }

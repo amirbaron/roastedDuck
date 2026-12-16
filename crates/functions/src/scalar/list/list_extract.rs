@@ -92,6 +92,7 @@ fn extract_overloads(name: &str) -> [ScalarFunction; 2] {
 
 /// DuckDB's `StringExtractBind`: extracting from a string throws when the index is outside
 /// the range `substring` supports; a constant index within it cannot throw.
+#[allow(clippy::unnecessary_wraps, reason = "the signature of a bind callback")]
 fn bind_string_extract(
     function: &mut ScalarFunction,
     input: &roastedduck_function::BindInput<'_>,

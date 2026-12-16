@@ -399,10 +399,11 @@ fn generate_star_expressions(
     scope: &mut BindScope<'_>,
     star: &StarExpression,
 ) -> Result<Vec<ParsedExpression>> {
-    if !star.relation_name.is_empty() && !scope.bind_context.star_relation_exists(&star.relation_name)? {
-        if let Some(list) = generate_in_enclosing_scope(scope.outer_mut(), star) {
-            return list;
-        }
+    if !star.relation_name.is_empty()
+        && !scope.bind_context.star_relation_exists(&star.relation_name)?
+        && let Some(list) = generate_in_enclosing_scope(scope.outer_mut(), star)
+    {
+        return list;
     }
     scope
         .bind_context

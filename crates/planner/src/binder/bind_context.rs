@@ -504,7 +504,7 @@ impl BindContext {
     /// column has the name (DuckDB's `GetBinding` or `GetMatchingBinding` succeeding); a
     /// column name that several bindings have is an error.
     pub fn star_relation_exists(&self, name: &[u8]) -> Result<bool> {
-        if matches!(self.binding_index_for(&BindingAlias::new(name))?, Ok(_)) {
+        if self.binding_index_for(&BindingAlias::new(name))?.is_ok() {
             return Ok(true);
         }
         Ok(self.matching_binding(name, None)?.is_some())

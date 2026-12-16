@@ -3650,13 +3650,13 @@ mod error_mode_tests {
                 .get(key.as_str())
                 .inspect(|_| shared += 1)
                 .or_else(|| by_name.get(&name).filter(|modes| modes.len() == 1));
-            if let Some(modes) = modes {
-                if !modes.contains(fallible) {
-                    mismatches.push(format!(
-                        "{key}: roastedDuck {}",
-                        if *fallible { "fallible" } else { "infallible" }
-                    ));
-                }
+            if let Some(modes) = modes
+                && !modes.contains(fallible)
+            {
+                mismatches.push(format!(
+                    "{key}: roastedDuck {}",
+                    if *fallible { "fallible" } else { "infallible" }
+                ));
             }
         }
         assert!(shared > 2_400, "only {shared} overloads matched the fixture");
