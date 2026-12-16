@@ -714,6 +714,9 @@ pub struct AlterDependencies {
 pub enum AlterAction {
     /// Nothing (`IF EXISTS` / `IF NOT EXISTS` found nothing to do).
     Nothing,
+    /// `ALTER SCHEMA ... SET / RESET (options)` of a DuckDB schema, which has none
+    /// (`DuckCatalog::AlterSchema`).
+    SchemaOptions { reset: bool },
     /// `RENAME TO`.
     Rename(roastedduck_common::ByteString),
     /// `COMMENT ON <entry> IS value`.

@@ -250,6 +250,11 @@ impl AlterEntryAction {
         };
         match &self.action {
             AlterAction::Nothing => Ok(()),
+            AlterAction::SchemaOptions { reset } => Err(Error::not_implemented(if *reset {
+                "RESET (<options>) is not supported for DuckDB schemas"
+            } else {
+                "SET (<options>) is not supported for DuckDB schemas"
+            })),
             AlterAction::SetComment(comment) => self.catalog.set_comment(
                 transaction,
                 &self.schema,
