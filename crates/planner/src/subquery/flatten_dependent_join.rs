@@ -273,7 +273,58 @@ fn finalize_any_joins(plan: &mut LogicalOperator) -> Result<()> {
     for child in &mut plan.children {
         finalize_any_joins(child)?;
     }
-    try_specialize_any_join(plan)
+    try_specialize_any_join(plan)?;
+    promote_any_join_projection_maps(plan);
+    Ok(())
+}
+
+/// An ANY join that keeps projection maps selects its output with a filter without
+/// conditions instead (as DuckDB's `LogicalJoin::PromoteJoinSide` carries a side's map):
+/// the blockwise nested loop join and the optimizer passes over ANY joins see whole input
+/// rows, and the filter keeps the output bindings.
+fn promote_any_join_projection_maps(plan: &mut LogicalOperator) {
+    let target = if matches!(plan.kind, LogicalKind::Filter { .. }) && plan.expressions.is_empty() {
+        return;
+    } else {
+        plan
+    };
+    let LogicalKind::AnyJoin {
+        join_type,
+        left_projection_map,
+        right_projection_map,
+        ..
+    } = &mut target.kind
+    else {
+        return;
+    };
+    if left_projection_map.is_empty() && right_projection_map.is_empty() {
+        return;
+    }
+    let left_count = target.children[0].column_bindings().len() as u64;
+    let right_count = target.children[1].column_bindings().len() as u64;
+    let left_map: Vec<u64> = if left_projection_map.is_empty() {
+        (0..left_count).collect()
+    } else {
+        std::mem::take(left_projection_map)
+    };
+    let right_map: Vec<u64> = if right_projection_map.is_empty() {
+        (0..right_count).collect()
+    } else {
+        std::mem::take(right_projection_map)
+    };
+    left_projection_map.clear();
+    right_projection_map.clear();
+    let projection_map: Vec<u64> = match join_type {
+        JoinType::Semi | JoinType::Anti => left_map,
+        JoinType::Mark => left_map.into_iter().chain(std::iter::once(left_count)).collect(),
+        JoinType::RightSemi | JoinType::RightAnti => right_map,
+        _ => left_map
+            .into_iter()
+            .chain(right_map.into_iter().map(|index| left_count + index))
+            .collect(),
+    };
+    let join = take(target);
+    *target = LogicalOperator::new(LogicalKind::Filter { projection_map }).with_children(vec![join]);
 }
 
 /// A stable, non-volatile ANY join becomes a comparison join when its condition compares

@@ -66,8 +66,73 @@ struct BuildProbeSideOptimizer {
     prefer_range_joins: bool,
 }
 
+/// The correlation domain decorrelation attached to a recursive CTE's anchor (DuckDB
+/// 2.0.1's `FindCorrelatedDomainAttachment`): a cross product, below projections that pass
+/// the correlated columns through, whose right side is exactly the correlated columns the
+/// anchor ends with. Returns the number of projections above it.
+fn find_correlated_domain_attachment(op: &LogicalOperator) -> Option<usize> {
+    let LogicalKind::RecursiveCte {
+        correlated_columns,
+        column_count,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    let correlated_count = correlated_columns.len();
+    if correlated_count == 0 {
+        return None;
+    }
+    let anchor = op.children.first()?;
+    let anchor_bindings = anchor.column_bindings();
+    if anchor_bindings.len() as u64 != *column_count || anchor_bindings.len() < correlated_count {
+        return None;
+    }
+    let mut correlated_bindings = anchor_bindings[anchor_bindings.len() - correlated_count..].to_vec();
+    let mut current = anchor;
+    let mut depth = 0;
+    while let LogicalKind::Projection { table_index } = &current.kind {
+        for binding in &mut correlated_bindings {
+            if binding.table_index != *table_index {
+                return None;
+            }
+            let column = current.expressions.get(binding.column_index as usize)?.as_column_ref()?;
+            if column.depth != 0 {
+                return None;
+            }
+            *binding = column.binding;
+        }
+        if current.children.len() != 1 {
+            return None;
+        }
+        current = &current.children[0];
+        depth += 1;
+    }
+    if !matches!(current.kind, LogicalKind::CrossProduct) {
+        return None;
+    }
+    (current.children.get(1)?.column_bindings() == correlated_bindings).then_some(depth)
+}
+
 impl BuildProbeSideOptimizer {
     fn visit_operator(&self, op: &mut LogicalOperator) {
+        if matches!(op.kind, LogicalKind::RecursiveCte { .. }) && op.children.len() == 2 {
+            // FlattenDependentJoins appends the correlation domain to the recursive anchor:
+            // both inputs are optimized, the orientation of that attachment is kept.
+            if let Some(depth) = find_correlated_domain_attachment(op) {
+                let mut current = &mut op.children[0];
+                for _ in 0..depth {
+                    current = &mut current.children[0];
+                }
+                for child in &mut current.children {
+                    self.visit_operator(child);
+                }
+            } else {
+                self.visit_operator(&mut op.children[0]);
+            }
+            self.visit_operator(&mut op.children[1]);
+            return;
+        }
         match &mut op.kind {
             LogicalKind::ComparisonJoin(join) => match join.operator_type {
                 LogicalOperatorType::LogicalDelimJoin => {

@@ -367,6 +367,11 @@ impl Optimizer {
         let start = Instant::now();
         let result = pass(self, plan);
         self.timings.push((ty, start.elapsed()));
+        if roastedduck_planner::operator::debug_plan_enabled()
+            && let Ok(plan) = &result
+        {
+            eprintln!("--- after {ty:?}\n{}", roastedduck_planner::operator::debug_plan(plan));
+        }
         result
     }
 

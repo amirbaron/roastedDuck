@@ -319,7 +319,11 @@ impl Planner {
             check_tree_depth(&bound_plan, self.context.config.max_expression_depth)?;
             // planner.cpp: plan what binding left of the subqueries, then flatten.
             crate::binder::query_node::RecursiveDependentJoinPlanner::plan(&mut binder, &mut bound_plan)?;
-            plan = Some(crate::subquery::decorrelate_independent(&binder, bound_plan)?);
+            let decorrelated = crate::subquery::decorrelate_independent(&binder, bound_plan)?;
+            if crate::operator::debug_plan_enabled() {
+                eprintln!("{}", crate::operator::debug_plan(&decorrelated));
+            }
+            plan = Some(decorrelated);
         }
         let table_index_count = binder.table_index_count();
         let parameter_map = binder.take_parameters().unwrap_or_default();

@@ -7,6 +7,7 @@
 mod cardinality;
 mod copy_to_file;
 pub(crate) use copy_to_file::random_uuid;
+mod debug_plan;
 mod display;
 mod explain;
 mod expression_filter;
@@ -34,6 +35,7 @@ pub use copy_to_file::{
     CopyFunctionReturnType, CopyOverwriteMode, ExportedTable, FileNameSegment, FilenamePattern,
     LogicalCopyToFile, LogicalExport,
 };
+pub use debug_plan::{debug_plan, debug_plan_enabled};
 pub use display::render_plan;
 pub use explain::{logical_operator_name, renderer_kind};
 pub use expression_filter::ExpressionTableFilter;

@@ -19,7 +19,7 @@ use roastedduck_types::{LogicalType, Value};
 
 use super::super::query_node::plan_subqueries;
 use super::super::tableref::bind_joinref::{JoinSpec, bind_bound_join};
-use super::super::tableref::{bind_table_ref, table_references};
+use super::super::tableref::bind_table_ref;
 use super::super::{BindScope, Binder, BindingAlias, BoundStatement, Scope};
 use super::modify::{
     InsertColumnList, UpdateSet, bind_insert_column_list, bind_row_id_column, bind_update_constraints,

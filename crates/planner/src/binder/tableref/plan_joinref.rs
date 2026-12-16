@@ -160,13 +160,22 @@ pub fn flip_comparison(expression_type: ExpressionType) -> Result<ExpressionType
     })
 }
 
-/// Whether a condition on the left side alone can become a filter below the join.
-const fn can_push_to_left_child(join_type: JoinType) -> bool {
+/// Whether a condition on the left side alone can become a filter below the join
+/// (DuckDB 2.0.1's `CanPushToLeftChild`; ASOF joins other than INNER and LEFT take no
+/// arbitrary predicates).
+fn can_push_to_left_child(join_type: JoinType, ref_type: JoinRefType) -> bool {
+    if ref_type == JoinRefType::Asof && !matches!(join_type, JoinType::Inner | JoinType::Left) {
+        return false;
+    }
     matches!(join_type, JoinType::Inner | JoinType::Semi | JoinType::Right)
 }
 
-/// Whether a condition on the right side alone can become a filter below the join.
-const fn can_push_to_right_child(join_type: JoinType) -> bool {
+/// Whether a condition on the right side alone can become a filter below the join
+/// (DuckDB 2.0.1's `CanPushToRightChild`).
+fn can_push_to_right_child(join_type: JoinType, ref_type: JoinRefType) -> bool {
+    if ref_type == JoinRefType::Asof && !matches!(join_type, JoinType::Inner | JoinType::Left) {
+        return false;
+    }
     matches!(
         join_type,
         JoinType::Inner | JoinType::Semi | JoinType::Anti | JoinType::Left
@@ -255,14 +264,19 @@ fn create_join_condition(
     };
     let left_side = JoinSide::of_expression(&comparison.left, left)?;
     let right_side = JoinSide::of_expression(&comparison.right, left)?;
-    if left_side == JoinSide::Both || right_side == JoinSide::Both {
+    // 2.0.1: each side references one input or none, in either order.
+    let normal =
+        matches!(left_side, JoinSide::Left | JoinSide::None) && matches!(right_side, JoinSide::Right | JoinSide::None);
+    let reversed =
+        matches!(left_side, JoinSide::Right | JoinSide::None) && matches!(right_side, JoinSide::Left | JoinSide::None);
+    if !normal && !reversed {
         return Ok(Some(expression));
     }
     let ExpressionKind::Comparison(comparison) = expression.kind else {
         return Err(Error::internal("expected a comparison"));
     };
     let (mut first, mut second, mut comparison_type) = (comparison.left, comparison.right, expression_type);
-    if left_side == JoinSide::Right {
+    if !normal {
         std::mem::swap(&mut first, &mut second);
         comparison_type = flip_comparison(expression_type)?;
     }
@@ -292,17 +306,20 @@ pub fn extract_join_conditions(
         let side = JoinSide::of_expression(&expression, &left)?;
         let remaining = match side {
             JoinSide::None if can_eliminate(context, join_type, &expression) => None,
-            JoinSide::Left if can_push_to_left_child(join_type) => {
+            JoinSide::Left if can_push_to_left_child(join_type, ref_type) => {
                 push_filter_to_child(left_child, expression);
                 None
             }
-            JoinSide::Right if can_push_to_right_child(join_type) => {
+            JoinSide::Right if can_push_to_right_child(join_type, ref_type) => {
                 push_filter_to_child(right_child, expression);
                 None
             }
-            JoinSide::Both
-                if is_comparison(expression.expression_type)
-                    && is_join_type_condition(ref_type, expression.expression_type) =>
+            // 2.0.1: MARK and RIGHT SEMI/ANTI joins also keep a comparison of one side with
+            // a constant as a condition.
+            _ if (side == JoinSide::Both
+                || matches!(join_type, JoinType::Mark | JoinType::RightSemi | JoinType::RightAnti))
+                && is_comparison(expression.expression_type)
+                && is_join_type_condition(ref_type, expression.expression_type) =>
             {
                 create_join_condition(expression, &left, conditions)?
             }
@@ -484,6 +501,7 @@ fn is_dependent_condition(expression: &Expression) -> bool {
 /// child and returns the rest, which the join evaluates (DuckDB 2.0.1's
 /// `PushSingleSideConjuncts`).
 fn push_single_side_conjuncts(
+    ref_type: JoinRefType,
     join_type: JoinType,
     left_child: &mut LogicalOperator,
     right_child: &mut LogicalOperator,
@@ -495,9 +513,9 @@ fn push_single_side_conjuncts(
     let mut remaining = Vec::new();
     for expression in expressions {
         let side = JoinSide::of_expression(&expression, &left)?;
-        if side == JoinSide::Left && can_push_to_left_child(join_type) {
+        if side == JoinSide::Left && can_push_to_left_child(join_type, ref_type) {
             push_filter_to_child(left_child, expression);
-        } else if side == JoinSide::Right && can_push_to_right_child(join_type) {
+        } else if side == JoinSide::Right && can_push_to_right_child(join_type, ref_type) {
             push_filter_to_child(right_child, expression);
         } else {
             remaining.push(expression);
@@ -543,7 +561,7 @@ pub fn create_join_plan(scope: &mut BindScope<'_>, bound: BoundJoinRef) -> Resul
         ref_type == JoinRefType::Regular && join_type != JoinType::Inner && is_dependent_condition(&condition);
     if has_dependent_condition {
         // Only the conjuncts that stay at the join need dependent join planning.
-        condition = push_single_side_conjuncts(join_type, &mut left, &mut right, condition)?;
+        condition = push_single_side_conjuncts(ref_type, join_type, &mut left, &mut right, condition)?;
         has_dependent_condition = is_dependent_condition(&condition);
     }
     if !has_dependent_condition
