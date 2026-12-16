@@ -37,7 +37,8 @@ impl FilterPushdown<'_> {
                 index += 1;
                 continue;
             }
-            let mut is_volatile = false;
+            // A volatile filter is evaluated once per group, not once per input row.
+            let mut is_volatile = filter.filter.is_volatile();
             visit_column_refs(&filter.filter, &mut |column| {
                 if aggregate
                     .groups
@@ -62,6 +63,9 @@ impl FilterPushdown<'_> {
         }
         child_pushdown.generate_filters();
         op.children = child_pushdown.rewrite_children_with_self(std::mem::take(&mut op.children))?;
-        self.finish_pushdown(op)
+        // The child is pushed into once: the remaining filters stay on top
+        // (`PushFinalFilters`). 1.5.6 pushed into it a second time (`FinishPushdown`), which
+        // doubled the work at every aggregate of nested decorrelated subqueries.
+        Ok(self.push_final_filters(op))
     }
 }
