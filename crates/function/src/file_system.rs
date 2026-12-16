@@ -122,6 +122,11 @@ fn file_url_offset_bytes(path: &[u8]) -> usize {
     }
     0
 }
+/// The local path a `file:/`, `file:///` or `file://localhost/` url names, as the local file
+/// system reads it (`GetFileUrlOffset`); other paths as they are.
+pub fn strip_file_url(path: &[u8]) -> &[u8] {
+    &path[file_url_offset_bytes(path)..]
+}
 pub fn expand_path_bytes(path: &[u8]) -> roastedduck_common::ByteString {
     if let Some(rest) = path.strip_prefix(b"~") {
         return roastedduck_common::byte_format!("{}{rest}", home_directory_bytes());

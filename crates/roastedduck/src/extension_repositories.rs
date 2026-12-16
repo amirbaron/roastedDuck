@@ -26,7 +26,6 @@ const METADATA_FORMAT_VERSION: u64 = 1;
 const PEM_HEADER: &str = "-----BEGIN PUBLIC KEY-----";
 const PEM_FOOTER: &str = "-----END PUBLIC KEY-----";
 /// `PEM_LINE_LENGTH`.
-#[cfg(test)]
 const PEM_LINE_LENGTH: usize = 64;
 /// `MAX_METADATA_FILE_SIZE`.
 const MAX_METADATA_FILE_SIZE: u64 = 65536;
@@ -305,7 +304,6 @@ fn is_valid_rsa_2048_public_key(compact: &str) -> bool {
 }
 
 /// `ToPEMPublicKey`.
-#[cfg(test)]
 fn to_pem_public_key(compact: &str) -> String {
     let mut result = format!("{PEM_HEADER}\n");
     for line in compact.as_bytes().chunks(PEM_LINE_LENGTH) {
@@ -1061,6 +1059,92 @@ pub(crate) fn try_get_repository(settings: &Settings, name: &str) -> Result<Opti
     read_repository(&file_path).map(Some)
 }
 
+/// `ExtensionHelper::GetTrustedPublicKeys`: the keys, in PEM form, trusted to sign an extension
+/// that came from a repository of type `kind` (for a user-provided one, the repository named
+/// `name`).
+///
+/// - Community: the community keys, while `allow_community_extensions` is on.
+/// - User provided: only the repository's own pinned keys, while it exists and is trusted (none
+///   under `forbidden`, and under `hosts_only` none for a repository added by prefix).
+/// - Core, and any origin not known: DuckDB's core keys only.
+pub(crate) fn trusted_public_keys(
+    settings: Option<&Settings>,
+    allow_community: bool,
+    kind: RepositoryType,
+    name: &str,
+) -> Result<Vec<std::borrow::Cow<'static, str>>> {
+    use std::borrow::Cow;
+    match kind {
+        RepositoryType::Community => Ok(if allow_community {
+            crate::extension_keys::COMMUNITY_KEYS
+                .iter()
+                .map(|key| Cow::Borrowed(*key))
+                .collect()
+        } else {
+            Vec::new()
+        }),
+        RepositoryType::UserProvided => {
+            // Under 'forbidden' the user repositories are distrusted entirely; 'hosts' still
+            // trusts the existing ones.
+            let Some(settings) = settings.filter(|settings| settings.trusts_existing_repositories()) else {
+                return Ok(Vec::new());
+            };
+            Ok(match try_get_repository(settings, name)? {
+                Some(repository) if settings.trusts_repository(&repository) => repository
+                    .public_keys
+                    .iter()
+                    .map(|key| Cow::Owned(to_pem_public_key(key)))
+                    .collect(),
+                _ => Vec::new(),
+            })
+        }
+        RepositoryType::Core => Ok(crate::extension_keys::CORE_KEYS
+            .iter()
+            .map(|key| Cow::Borrowed(*key))
+            .collect()),
+    }
+}
+
+/// `ExtensionHelper::ResolveTrustedSignatureOrigin`: the origin whose keys a load trusts. A load
+/// with `FROM` trusts the origin recorded at install; autoloading (`core_only`) only the core
+/// keys; a bare load the core keys, or the community keys for a community extension, never a
+/// user-provided repository's own.
+pub(crate) const fn resolve_trusted_signature_origin(
+    has_from_clause: bool,
+    core_only: bool,
+    recorded_origin: RepositoryType,
+) -> RepositoryType {
+    if has_from_clause {
+        return recorded_origin;
+    }
+    if core_only {
+        return RepositoryType::Core;
+    }
+    if matches!(recorded_origin, RepositoryType::Community) {
+        return RepositoryType::Community;
+    }
+    RepositoryType::Core
+}
+
+/// The type an install info records (`ExtensionRepositoryType`'s number), as a type; an
+/// unknown number is the core fallback.
+pub(crate) const fn repository_type_from_number(number: u8) -> RepositoryType {
+    match number {
+        1 => RepositoryType::Community,
+        2 => RepositoryType::UserProvided,
+        _ => RepositoryType::Core,
+    }
+}
+
+/// `ExtensionRepositoryType`'s number, as an install info records it.
+pub(crate) const fn repository_type_number(kind: RepositoryType) -> u8 {
+    match kind {
+        RepositoryType::Core => 0,
+        RepositoryType::Community => 1,
+        RepositoryType::UserProvided => 2,
+    }
+}
+
 /// `duckdb_extension_repositories()`: the built-in repositories, then the ones the user added.
 pub(crate) fn table_function() -> roastedduck_function::TableFunctionSet {
     use std::sync::Arc;
@@ -1196,6 +1280,104 @@ mod tests {
         assert_eq!(to_compact_public_key(&to_pem_public_key(KEY)).unwrap(), KEY);
         assert!(to_compact_public_key("not a key").is_err());
         assert!(to_compact_public_key(&KEY[..64]).is_err());
+    }
+
+    /// `GetTrustedPublicKeys`: a user-provided repository trusts only its own pinned keys,
+    /// never DuckDB's core or community keys, and none while it is not trusted.
+    #[test]
+    fn trusted_keys_by_origin() {
+        struct NoReader;
+        impl MetadataReader for NoReader {
+            fn read(&self, path: &str) -> Result<Vec<u8>> {
+                panic!("read {path}")
+            }
+            fn read_https(&self, url: &str, _: &str) -> Result<Vec<u8>> {
+                panic!("read {url}")
+            }
+        }
+        let directory = std::env::temp_dir().join(format!("roastedduck-trusted-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let settings = |access| Settings {
+            access,
+            directory: directory.to_string_lossy().into_owned(),
+            locked: false,
+        };
+        let allowed = settings(Access::Allowed);
+        create_repository(
+            &allowed,
+            &NoReader,
+            &Requested {
+                name: "r1".into(),
+                prefix: "/served/r1".into(),
+                public_keys: vec![KEY.into()],
+            },
+            roastedduck_ast::OnCreateConflict::ErrorOnConflict,
+        )
+        .unwrap();
+        let keys = |settings: &Settings, community, kind, name| {
+            trusted_public_keys(Some(settings), community, kind, name)
+                .unwrap()
+                .into_iter()
+                .map(|key| to_compact_public_key(&key).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let compact = |keys: &[&str]| {
+            keys.iter()
+                .map(|key| to_compact_public_key(key).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let core = compact(crate::extension_keys::CORE_KEYS);
+        let community = compact(crate::extension_keys::COMMUNITY_KEYS);
+        for access in [Access::Hosts, Access::Allowed] {
+            assert_eq!(
+                keys(&settings(access), true, RepositoryType::UserProvided, "r1"),
+                vec![KEY.to_owned()]
+            );
+        }
+        let none: Vec<String> = Vec::new();
+        // A repository added by prefix under hosts_only, any under forbidden, one not stored.
+        for (access, name) in [
+            (Access::HostsOnly, "r1"),
+            (Access::Forbidden, "r1"),
+            (Access::Allowed, "r2"),
+        ] {
+            assert_eq!(
+                keys(&settings(access), true, RepositoryType::UserProvided, name),
+                none
+            );
+        }
+        assert_eq!(
+            trusted_public_keys(None, true, RepositoryType::UserProvided, "r1")
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(keys(&allowed, true, RepositoryType::Core, ""), core);
+        assert_eq!(keys(&allowed, true, RepositoryType::Core, "r1"), core);
+        assert_eq!(keys(&allowed, true, RepositoryType::Community, ""), community);
+        assert_eq!(keys(&allowed, false, RepositoryType::Community, ""), none);
+        assert!(core.iter().chain(&community).all(|key| key != KEY));
+        // `ResolveTrustedSignatureOrigin`: FROM trusts the recorded origin; a bare load the
+        // core keys, or the community keys for a community extension; autoloading the core.
+        for recorded in [
+            RepositoryType::Core,
+            RepositoryType::Community,
+            RepositoryType::UserProvided,
+        ] {
+            assert_eq!(resolve_trusted_signature_origin(true, false, recorded), recorded);
+            assert_eq!(
+                resolve_trusted_signature_origin(false, true, recorded),
+                RepositoryType::Core
+            );
+        }
+        for (recorded, trusted) in [
+            (RepositoryType::Community, RepositoryType::Community),
+            (RepositoryType::UserProvided, RepositoryType::Core),
+            (RepositoryType::Core, RepositoryType::Core),
+        ] {
+            assert_eq!(resolve_trusted_signature_origin(false, false, recorded), trusted);
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

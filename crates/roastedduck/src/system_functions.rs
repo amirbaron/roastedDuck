@@ -1774,6 +1774,7 @@ const EXTENSIONS_COLUMNS: Columns = &[
     ("extension_version", varchar),
     ("install_mode", varchar),
     ("installed_from", varchar),
+    ("signature_key_fingerprint", varchar),
 ];
 
 /// `duckdb_extensions()`.

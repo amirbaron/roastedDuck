@@ -10,3 +10,7 @@ regexes = ['''dbapi\.py": "ce3febfacb48dca2631f5a7d0c11cdd82f77bf2cd90e768439736
 description = "Ordinary documentation prose mistaken for a generic key"
 regexTarget = "match"
 regexes = ['''^keys, environment/global ''', '''APIs, UDF/replacement''']
+
+[[allowlists]]
+description = "Synthetic signing keys of the extension repository trust test, never trusted outside it"
+paths = ['''^crates/capi/tests/data/repository-test-k[12]\.pem$''']
