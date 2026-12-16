@@ -134,8 +134,9 @@ pub fn table_constraints(
             .map(|(_, _, column)| column.name.clone())
             .collect();
     }
-    // Foreign keys reference tables of the table's own catalog
-    // (`Catalog::GetEntry(table.catalog, fk.schema, fk.table)`).
+    // Foreign keys reference tables of the table's own catalog and schema: foreign keys
+    // across schemas cannot be created (`info.schema.GetEntry(fk.info.table)`,
+    // `duck_table_entry.cpp:146`), and the schema of a nested table is its whole path.
     let own_catalog: Vec<Arc<Catalog>> = catalogs
         .iter()
         .filter(|catalog| catalog.io().is_ok_and(|io| Arc::ptr_eq(io, storage.io())))
@@ -169,7 +170,7 @@ pub fn table_constraints(
                 let other = if fk.fk_type == ForeignKeyType::FkTypeSelfReferenceTable {
                     Some(Arc::clone(storage))
                 } else {
-                    find_storage(transaction, catalogs, &fk.schema, &fk.table)
+                    find_storage(transaction, catalogs, &storage.info().schema_name(), &fk.table)
                 };
                 let Some(other) = other else {
                     continue;

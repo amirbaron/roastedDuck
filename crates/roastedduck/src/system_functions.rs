@@ -1335,8 +1335,9 @@ pub(crate) fn context_scalar_functions() -> Vec<ScalarFunctionSet> {
             "current_database",
             roastedduck_planner::ClientContext::default_catalog,
         ),
+        // `CatalogSearchEntry::GetSchemaName`: a nested schema by its path.
         context_function("current_schema", |context| {
-            context.default_schema().to_owned().into()
+            roastedduck_ast::schema_key::schema_key_display(context.default_schema())
         }),
         in_search_path_function(),
         getvariable_function(),
@@ -3185,8 +3186,11 @@ fn in_search_path_function() -> ScalarFunctionSet {
                     } else {
                         let database = database.to_varchar_bytes()?;
                         let schema = schema.to_varchar_bytes()?;
+                        // `SchemaInSearchPath` compares `GetSchemaName()`: a nested schema by its
+                        // path, written as a qualified name.
                         Value::boolean(path.0.iter().any(|(c, s)| {
-                            c.eq_ignore_ascii_case(&database) && s.eq_ignore_ascii_case(&schema)
+                            c.eq_ignore_ascii_case(&database)
+                                && roastedduck_ast::schema_key::schema_key_display(s).eq_ignore_ascii_case(&schema)
                         }))
                     };
                 output.set_value(row, &value)?;
@@ -3290,7 +3294,8 @@ pub(crate) fn pragma_query(name: impl AsRef<[u8]>, parameters: &[Value]) -> Resu
         b"table_info" => format!("SELECT * FROM pragma_table_info({});", quoted(&first()?)),
         b"storage_info" => format!("SELECT * FROM pragma_storage_info({});", quoted(&first()?)),
         b"show_tables_expanded" => roastedduck_planner::SHOW_TABLES_EXPANDED.to_owned(),
-        b"show_tables" => "with \"tables\" as (SELECT table_name as \"name\" FROM duckdb_tables WHERE in_search_path(database_name, schema_name)), \"views\" as (SELECT view_name as \"name\" FROM duckdb_views WHERE in_search_path(database_name, schema_name)), db_objects as (SELECT \"name\" FROM \"tables\" UNION ALL SELECT \"name\" FROM \"views\") SELECT \"name\" FROM db_objects ORDER BY \"name\";".to_owned(),
+        // `PragmaShowTables`: the statement itself (2.0.1 filters by schema object ids).
+        b"show_tables" => "SHOW TABLES".to_owned(),
         b"show_databases" => "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY database_name;".to_owned(),
         b"database_list" => "SELECT * FROM pragma_database_list;".to_owned(),
         b"database_size" => "SELECT * FROM pragma_database_size();".to_owned(),

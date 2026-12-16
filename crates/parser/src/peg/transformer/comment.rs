@@ -30,7 +30,7 @@ impl PegTransformer {
                         roastedduck_ast::keyword::sql_identifier_bytes(column_name.as_bytes())
                     )));
                 }
-                let qualified_name = QualifiedName::from_parts(dotted_identifier)?;
+                let qualified_name = QualifiedName::from_path(dotted_identifier)?;
                 AlterInfo {
                     catalog: qualified_name.catalog,
                     schema: qualified_name.schema,
@@ -55,7 +55,7 @@ impl PegTransformer {
                 ));
             }
             entry_catalog_type => {
-                let qualified_name = QualifiedName::from_parts(dotted_identifier)?;
+                let qualified_name = QualifiedName::from_path(dotted_identifier)?;
                 AlterInfo {
                     catalog: qualified_name.catalog,
                     schema: qualified_name.schema,

@@ -198,11 +198,11 @@ pub const SHOW_TABLES_EXPANDED: &str = "\n\tSELECT\n\t\tt.database_name AS datab
                                      name,\n\t\tLIST(c.column_name order by c.column_index) AS column_names,\n\t\tLIST(c.data_type \
                                      order by c.column_index) AS column_types,\n\t\tFIRST(t.temporary) AS temporary,\n\tFROM \
                                      duckdb_tables t\n\tJOIN duckdb_columns c\n\tUSING (table_oid)\n\tGROUP BY database, schema, \
-                                     name\n\n\tUNION ALL\n\n\tSELECT\n\t\tv.database_name AS database,\n\t\tv.schema_name AS \
+                                     name, t.table_oid\n\n\tUNION ALL\n\n\tSELECT\n\t\tv.database_name AS database,\n\t\tv.schema_name AS \
                                      schema,\n\t\tv.view_name AS name,\n\t\tLIST(c.column_name order by c.column_index) AS \
                                      column_names,\n\t\tLIST(c.data_type order by c.column_index) AS column_types,\n\t\t\
                                      FIRST(v.temporary) AS temporary,\n\tFROM duckdb_views v\n\tJOIN duckdb_columns c\n\tON \
-                                     (v.view_oid=c.table_oid)\n\tGROUP BY database, schema, name\n\n\tORDER BY database, \
+                                     (v.view_oid=c.table_oid)\n\tGROUP BY database, schema, name, v.view_oid\n\n\tORDER BY database, \
                                      schema, name\n\t";
 
 // C++ reparses SHOW's generated filter as a VARCHAR literal. Keep the catalog
@@ -215,88 +215,119 @@ fn show_filter_literal(bytes: &[u8]) -> Result<String> {
     Ok(sql_string(text))
 }
 
-/// DuckDB's `PragmaShowTables(database, schema)`.
-fn pragma_show_tables(database: &[u8], schema: &[u8]) -> Result<String> {
-    let mut conditions = Vec::new();
-    if !database.is_empty() {
-        conditions.push(format!(
-            "lower(database_name) = lower({})",
-            show_filter_literal(database)?
-        ));
-    }
-    if !schema.is_empty() {
-        conditions.push(format!(
-            "lower(schema_name) = lower({})",
-            show_filter_literal(schema)?
-        ));
-    }
-    if conditions.is_empty() {
-        conditions.push("in_search_path(database_name, schema_name)".to_owned());
-    }
-    let where_clause = format!("WHERE {}", conditions.join(" AND "));
-    Ok(format!(
+/// DuckDB's `PragmaShowTables(filter)`: the tables and views the filter selects.
+fn pragma_show_tables(filter: &str) -> String {
+    let where_clause = format!("WHERE {filter}");
+    format!(
         "\n\twith \"tables\" as\n\t(\n\t\tSELECT table_name as \"name\"\n\t\tFROM duckdb_tables\n\t\t{where_clause}\n\t), \
          \"views\" as\n\t(\n\t\tSELECT view_name as \"name\"\n\t\tFROM duckdb_views\n\t\t{where_clause}\n\t), db_objects \
          as\n\t(\n\t\tSELECT \"name\" FROM \"tables\"\n\t\tUNION ALL\n\t\tSELECT \"name\" FROM \"views\"\n\t)\n\tSELECT \
          \"name\"\n\tFROM db_objects\n\tORDER BY \"name\";"
-    ))
+    )
 }
 
-/// `SHOW TABLES`, `SHOW <table>` and friends (DuckDB's `Binder::BindShowTable`).
+/// The schema with key `schema` of `catalog` (`Catalog::GetSchema` with a schema path), if
+/// it exists.
+fn find_schema(
+    scope: &BindScope<'_>,
+    catalog: &[u8],
+    schema: &[u8],
+) -> Result<Option<(ByteString, Arc<roastedduck_catalog::CatalogEntry>)>> {
+    let Some(found) = scope.context.catalog(catalog) else {
+        return Ok(None);
+    };
+    let entry = if roastedduck_ast::schema_key::is_nested_schema_key(schema) {
+        found.schema(&scope.context.transaction, schema)
+    } else {
+        found.lookup_schema(&scope.context.function_client, &scope.context.transaction, schema)?
+    };
+    Ok(entry.map(|entry| (ByteString::from(found.name().as_ref()), entry)))
+}
+
+/// `SHOW TABLES`, `SHOW <table>` and friends (DuckDB's `Binder::BindDescribeTable`).
 fn bind_show_table(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundStatement> {
     let lname = show.table_name().clone().to_ascii_lowercase();
     let sql = match lname.as_bytes() {
         b"\"databases\"" => "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY database_name;".to_owned(),
-        b"\"schemas\"" => "SELECT  schema.database_name,  schema.schema_name,  ((select current_schema() = \
-                          schema.schema_name)   and (select current_database() = schema.database_name)) \"current\" \
-                          FROM duckdb_schemas() schema JOIN duckdb_databases dbs USING (database_oid) WHERE \
-                          dbs.internal = false ORDER BY all;"
-            .to_owned(),
-        b"\"tables\"" => pragma_show_tables(b"", b"")?,
+        b"\"schemas\"" => {
+            // The current schema by its object ids, as nested schemas share names.
+            let catalog = scope.context.default_catalog();
+            let schema = ByteString::from(scope.context.default_schema());
+            let current = match find_schema(scope, &catalog, &schema)? {
+                Some((_, entry)) => {
+                    let database_oid = scope.context.catalog(&catalog).map_or(0, |catalog| catalog.oid());
+                    format!("(schema.oid = {} AND schema.database_oid = {database_oid})", entry.oid)
+                }
+                None => "false".to_owned(),
+            };
+            format!(
+                "SELECT schema.database_name, schema.schema_name, {current} \"current\" FROM duckdb_schemas() schema \
+                 JOIN duckdb_databases dbs USING (database_oid) WHERE dbs.internal = false ORDER BY all;"
+            )
+        }
+        b"\"tables\"" => {
+            // The schemas of the search path, by their object ids.
+            let mut schemas = Vec::new();
+            for (catalog, schema) in scope.context.full_search_path() {
+                if let Some((catalog_name, entry)) = find_schema(scope, &catalog, &schema)? {
+                    schemas.push(format!(
+                        "(database_name = {} AND schema_oid = {})",
+                        show_filter_literal(&catalog_name)?,
+                        entry.oid
+                    ));
+                }
+            }
+            pragma_show_tables(&if schemas.is_empty() {
+                "false".to_owned()
+            } else {
+                schemas.join(" OR ")
+            })
+        }
         _ if show.show_type == ShowType::ShowFrom => {
-            // `catalog.s1.s2`: nested schemas are a later milestone of the 2.0 port
-            if show.qualified_name.path.len() > 3 {
-                let parent: Vec<String> = show.qualified_name.path[..show.qualified_name.path.len() - 1]
-                    .iter()
-                    .map(|part| String::from_utf8_lossy(part.as_bytes()).into_owned())
-                    .collect();
-                return Err(Error::not_implemented(format!(
-                    "Nested schemas are not supported yet: \"{}\"",
-                    parent.join(".")
-                )));
+            // `SHOW TABLES FROM [catalog.][schema path]`: a lone name is a catalog or a schema
+            // (`BindSchemaOrCatalog`); of several, the first is the catalog when it names one.
+            let mut schema_path: Vec<ByteString> =
+                show.qualified_name.path[..show.qualified_name.path.len().saturating_sub(1)].to_vec();
+            let mut catalog = ByteString::new();
+            if schema_path.len() == 1 {
+                let (bound_catalog, bound_schema) = scope.context.bind_schema_or_catalog(b"", &schema_path[0])?;
+                catalog = bound_catalog;
+                if bound_schema.is_empty() {
+                    schema_path.clear();
+                }
+            } else if schema_path.len() > 1 && scope.context.catalog(&schema_path[0]).is_some() {
+                catalog = schema_path.remove(0);
             }
-            let (mut catalog, mut schema): (ByteString, ByteString) = (show.catalog_name().clone().clone(), show.schema_name().clone().clone());
-            if catalog.is_empty() && !schema.is_empty() && scope.context.catalog(&schema).is_some() {
-                catalog = std::mem::take(&mut schema);
-            }
-            if !schema.is_empty() {
+            let mut schema_oid = None;
+            if !schema_path.is_empty() {
                 if catalog.is_empty() {
-                    // The catalog of the default search path entry, which is empty
-                    // without a `USE` or `SET search_path`.
-                    catalog = scope
-                        .context
-                        .search_path
-                        .first()
-                        .map(|(catalog, _)| catalog.clone())
-                        .unwrap_or_default();
+                    catalog = scope.context.catalog_of_schema(&schema_path[0]);
                 }
-                let lookup = if catalog.is_empty() {
-                    &scope.context.default_catalog()
-                } else {
-                    &catalog
-                };
-                let exists = scope
-                    .context
-                    .catalog(lookup)
-                    .and_then(|entry| entry.schema(&scope.context.transaction, &schema))
-                    .is_some();
-                if !exists {
+                let key = roastedduck_ast::schema_key::schema_key(&schema_path);
+                let Some((catalog_name, entry)) = find_schema(scope, &catalog, &key)? else {
+                    let mut name = show.qualified_name.parent();
+                    if name.path.len() == 1 {
+                        name.path.insert(0, catalog.clone());
+                    }
                     return Err(Error::catalog(roastedduck_common::byte_format!(
-                        "SHOW TABLES FROM: No catalog + schema named \"{catalog}.{schema}\" found."
+                        "SHOW TABLES FROM: No catalog + schema named \"{}\" found.",
+                        name.to_sql(roastedduck_ast::QualifiedNameToStringMode::Default)
                     )));
-                }
+                };
+                catalog = catalog_name;
+                schema_oid = Some(entry.oid);
             }
-            pragma_show_tables(&catalog, &schema)?
+            let mut filters = Vec::new();
+            if !catalog.is_empty() {
+                filters.push(format!(
+                    "lower(database_name) = lower({})",
+                    show_filter_literal(&catalog)?
+                ));
+            }
+            if let Some(oid) = schema_oid {
+                filters.push(format!("schema_oid = {oid}"));
+            }
+            pragma_show_tables(&filters.join(" AND "))
         }
         b"\"variables\"" => "SELECT * FROM duckdb_variables() ORDER BY name".to_owned(),
         b"__show_tables_expanded" => SHOW_TABLES_EXPANDED.to_owned(),

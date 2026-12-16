@@ -43,55 +43,36 @@ impl FunctionData for SequenceBindData {
     }
 }
 
-/// `QualifiedName::ParseComponents`: dot-separated parts, double quotes protect dots.
-fn parse_components(input: &str) -> Result<Vec<String>> {
-    let mut result = Vec::new();
-    let mut entry = String::new();
-    let mut chars = input.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => loop {
-                match chars.next() {
-                    Some('"') => break,
-                    Some(c) => entry.push(c),
-                    None => {
-                        return Err(Error::parser(format!(
-                            "Unterminated quote in qualified name! (input: {input})"
-                        )));
-                    }
-                }
-            },
-            '.' => result.push(std::mem::take(&mut entry)),
-            c => entry.push(c),
-        }
-    }
-    if !entry.is_empty() {
-        result.push(entry);
-    }
-    Ok(result)
+/// `QualifiedName::Parse`: the dot-separated parts of `input` (`ParseComponents`: only whole
+/// parts can be double-quoted), as the catalog, the schema key and the name
+/// (`QualifiedName::FromPath`: a deeper path names a nested schema).
+pub(crate) fn parse_qualified_name(input: &str) -> Result<(String, String, String)> {
+    let components = roastedduck_ast::QualifiedName::parse_components(input.as_bytes()).map_err(Error::parser)?;
+    Ok(qualified_parts(components))
 }
 
-/// `QualifiedName::Parse`: (catalog, schema, name).
-pub(crate) fn parse_qualified_name(input: &str) -> Result<(String, String, String)> {
-    let mut parts = parse_components(input)?;
-    Ok(match parts.len() {
-        0 => (String::new(), String::new(), String::new()),
-        1 => (String::new(), String::new(), parts.remove(0)),
-        2 => {
-            let name = parts.remove(1);
-            (String::new(), parts.remove(0), name)
-        }
-        3 => {
-            let name = parts.remove(2);
-            let schema = parts.remove(1);
-            (parts.remove(0), schema, name)
-        }
-        _ => {
-            return Err(Error::parser(format!(
-                "Expected catalog.entry, schema.entry or entry: too many entries found (input: {input})"
-            )));
-        }
-    })
+/// `QualifiedName::TryParse`: [`parse_qualified_name`], refusing empty parts.
+fn try_parse_qualified_name(input: &str) -> Result<(String, String, String)> {
+    let components = roastedduck_ast::QualifiedName::parse_components(input.as_bytes()).map_err(Error::parser)?;
+    if components.is_empty() || components.iter().any(|component| component.is_empty()) {
+        return Err(Error::parser(format!(
+            "Zero-length identifier in qualified name! (input: {input})"
+        )));
+    }
+    Ok(qualified_parts(components))
+}
+
+fn qualified_parts(components: Vec<roastedduck_common::ByteString>) -> (String, String, String) {
+    let text = |part: roastedduck_common::ByteString| String::from_utf8_lossy(part.as_bytes()).into_owned();
+    if components.is_empty() {
+        return (String::new(), String::new(), String::new());
+    }
+    let (catalog, schema, name) = roastedduck_ast::QualifiedName::from_path(components).into_parts_or(
+        roastedduck_common::ByteString::new(),
+        roastedduck_common::ByteString::new(),
+        roastedduck_common::ByteString::new(),
+    );
+    (text(catalog), text(schema), text(name))
 }
 
 /// `NextValBind`: the sequence named by the constant argument.
@@ -113,7 +94,8 @@ fn bind_sequence(input: &BindInput<'_>, modifies: bool) -> Result<Option<Arc<dyn
         .binder
         .and_then(|client| client.downcast_ref::<ClientContext>())
         .ok_or_else(|| Error::internal("nextval bound without a client context"))?;
-    let (catalog, schema, name) = parse_qualified_name(&name.to_varchar()?)?;
+    // `BindSequence`: `QualifiedName::TryParse`, then `BindTableName`.
+    let (catalog, schema, name) = try_parse_qualified_name(&name.to_varchar()?)?;
     let (catalog, schema) = context.bind_schema_or_catalog(&catalog, &schema)?;
     let found = context
         .get_entry(&catalog, &schema, CatalogType::Sequence, &name, false)?
@@ -234,6 +216,10 @@ mod tests {
             parse_qualified_name("s.seq").unwrap(),
             (String::new(), "s".to_owned(), "seq".to_owned())
         );
-        assert!(parse_qualified_name("a.b.c.d").is_err());
+        assert_eq!(
+            parse_qualified_name("a.b.c.d").unwrap(),
+            ("a".to_owned(), "b\0c".to_owned(), "d".to_owned())
+        );
+        assert!(try_parse_qualified_name("a..d").is_err());
     }
 }

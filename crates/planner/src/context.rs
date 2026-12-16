@@ -861,6 +861,20 @@ impl ClientContext {
         paths.push((ByteString::new(), ByteString::from(DEFAULT_SCHEMA)));
         paths.push((ByteString::from("system"), ByteString::from(DEFAULT_SCHEMA)));
         paths.push((ByteString::from("system"), ByteString::from("pg_catalog")));
+        if is_nested_schema_key(schema) {
+            // A nested schema is qualified by its whole path, and by its catalog too unless
+            // the search path holds that very schema (`FindMinimalQualification` never
+            // qualifies a nested schema by its catalog alone).
+            let dotted = schema_key_dotted(schema);
+            let on_path = paths.iter().any(|(c, s)| {
+                s.eq_ignore_ascii_case(schema) && (c.is_empty() || c.eq_ignore_ascii_case(catalog))
+            });
+            return if on_path {
+                roastedduck_common::byte_format!("{dotted}.{name}")
+            } else {
+                roastedduck_common::byte_format!("{catalog}.{dotted}.{name}")
+            };
+        }
         let mut schema_catalogs: Vec<ByteString> = if is_default_schema(schema) {
             vec![ByteString::from("system")]
         } else {

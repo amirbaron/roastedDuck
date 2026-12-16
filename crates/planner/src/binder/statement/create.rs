@@ -8,7 +8,7 @@ use roastedduck_ast::{
     CreateInfo, CreateInfoKind, DependencySet, DropInfo, ForeignKeyConstraint, ForeignKeyType,
     LogicalDependency, LogicalDependencyList, NotNullConstraint, OnEntryNotFound, TableColumnType,
 };
-use roastedduck_ast::schema_key::is_nested_schema_key;
+use roastedduck_ast::schema_key::{is_nested_schema_key, schema_key_name};
 use roastedduck_catalog::{CatalogType, EntryKind, TableEntry};
 use roastedduck_common::{ByteString, CaseInsensitiveSet, Error, LogicalIndex, PhysicalIndex, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
@@ -320,8 +320,9 @@ pub fn bind_create_schema(scope: &BindScope<'_>, info: &mut CreateInfo) -> Resul
         }
     }
     let Some(found) = scope.context.catalog(&catalog) else {
-        return Err(Error::binder(roastedduck_common::byte_format!(
-            "Catalog \"{catalog}\" does not exist!"
+        // The search path's database is gone (detached, or its ATTACH rolled back).
+        return Err(Error::catalog(roastedduck_common::byte_format!(
+            "Catalog with name {catalog} does not exist!"
         )));
     };
     if found.name().eq_ignore_ascii_case(b"system") {
@@ -1234,8 +1235,51 @@ fn bind_create_table_constraints(
             return Ok(());
         }
         fk.fk_keys = find_foreign_key_indexes(columns, &fk.fk_columns)?;
-        if fk.table.eq_ignore_ascii_case(table_name) {
+        // The referenced table is resolved in the catalog and schema of the table being
+        // created, not through the search path: its qualification, when it has one, is
+        // resolved by `ResolveCatalog` (without a default catalog), and the parts it leaves
+        // out are the new table's (`bind_create_table.cpp:566-603`).
+        let reference = if !fk.referenced_table.path.is_empty() {
+            fk.referenced_table.clone()
+        } else if fk.schema.is_empty() || fk.schema.eq_ignore_ascii_case(schema_key_name(schema)) {
+            roastedduck_ast::QualifiedName::new(fk.table.clone())
+        } else {
+            roastedduck_ast::QualifiedName::from_parts("", fk.schema.clone(), fk.table.clone())
+        };
+        let qualification = &reference.path[..reference.path.len().saturating_sub(1)];
+        let (reference_catalog, reference_path): (ByteString, &[ByteString]) = match qualification {
+            [] => (ByteString::new(), &[]),
+            [only] => {
+                let (resolved, _) = scope.context.bind_schema_or_catalog(b"", only)?;
+                if resolved.is_empty() {
+                    (ByteString::new(), qualification)
+                } else {
+                    (resolved, &[])
+                }
+            }
+            [first, rest @ ..] if scope.context.is_database(first) => (first.clone(), rest),
+            _ => (ByteString::new(), qualification),
+        };
+        let fk_catalog = if reference_catalog.is_empty() {
+            ByteString::from(catalog)
+        } else {
+            reference_catalog
+        };
+        let fk_schema = if reference_path.is_empty() {
+            ByteString::from(schema)
+        } else {
+            roastedduck_ast::schema_key::schema_key(reference_path)
+        };
+        // The self-reference.
+        if fk_catalog.eq_ignore_ascii_case(catalog)
+            && fk_schema.eq_ignore_ascii_case(schema)
+            && fk.table.eq_ignore_ascii_case(table_name)
+        {
             fk.fk_type = ForeignKeyType::FkTypeSelfReferenceTable;
+            fk.referenced_table = roastedduck_ast::QualifiedName::from_qualification(
+                roastedduck_ast::schema_key::schema_key_path(schema),
+                fk.table.clone(),
+            );
             find_matching_primary_key_columns(columns, &own_constraints, fk)?;
             fk.pk_keys = find_foreign_key_indexes(columns, &fk.pk_columns)?;
             check_foreign_key_types(columns, columns, fk)?;
@@ -1243,17 +1287,21 @@ fn bind_create_table_constraints(
         }
         let found = scope
             .context
-            .get_entry("", &fk.schema, CatalogType::Table, &fk.table, false)?
+            .get_entry(&fk_catalog, &fk_schema, CatalogType::Table, &fk.table, false)?
             .ok_or_else(|| Error::internal("foreign key table lookup"))?;
         let EntryKind::Table(pk_table) = &found.entry.kind else {
             return Err(Error::binder("cannot reference a VIEW with a FOREIGN KEY"));
         };
-        fk.schema.clone_from(&found.schema);
+        fk.schema = ByteString::from(schema_key_name(&found.schema));
         if !found.schema.eq_ignore_ascii_case(schema) || !found.catalog.eq_ignore_ascii_case(catalog) {
             return Err(Error::binder(
                 "Creating foreign keys across different schemas or catalogs is not supported",
             ));
         }
+        fk.referenced_table = roastedduck_ast::QualifiedName::from_qualification(
+            roastedduck_ast::schema_key::schema_key_path(schema),
+            fk.table.clone(),
+        );
         let pk_columns = entry_column_definitions(pk_table);
         find_matching_primary_key_columns(&pk_columns, &pk_table.constraints, fk)?;
         fk.pk_keys = find_foreign_key_indexes(&pk_columns, &fk.pk_columns)?;

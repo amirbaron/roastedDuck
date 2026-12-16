@@ -1,5 +1,6 @@
 //! The relations in scope of one query level (DuckDB's `BindContext`).
 
+use roastedduck_ast::schema_key::schema_key_dotted;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_ast::{
@@ -55,7 +56,7 @@ fn minimum_unique_alias(alias: &BindingAlias, other: &BindingAlias) -> ByteStrin
         return alias.alias.clone();
     }
     if !alias.schema.eq_ignore_ascii_case(&other.schema) {
-        return byte_format!("{}.{}", alias.schema, alias.alias);
+        return byte_format!("{}.{}", schema_key_dotted(&alias.schema), alias.alias);
     }
     alias.to_bytes()
 }
@@ -67,17 +68,21 @@ fn candidate_alias(main: &BindingAlias, new: &BindingAlias) -> ByteString {
         candidate.push(b'.');
     }
     if !main.schema.is_empty() && !new.schema.is_empty() {
-        candidate.push_bytes(&new.schema);
+        candidate.push_bytes(schema_key_dotted(&new.schema));
         candidate.push(b'.');
     }
     candidate.push_bytes(&new.alias);
     candidate
 }
 
-/// The alias part of a qualified column reference (DuckDB's `GetBindingAlias(ColumnRefExpression)`).
+/// The alias part of a qualified column reference (DuckDB's `GetBindingAlias(ColumnRefExpression)`):
+/// the last name is the column, the one before it the table, and of four or more the first
+/// is the catalog and the ones between it and the table the (possibly nested) schema path.
 pub fn column_ref_binding_alias(names: &[ByteString]) -> BindingAlias {
     match names {
-        [catalog, schema, table, _, ..] => BindingAlias::qualified(catalog, schema, table),
+        [catalog, schema_path @ .., table, _] if names.len() >= 4 => {
+            BindingAlias::qualified(catalog, roastedduck_ast::schema_key::schema_key(schema_path), table)
+        }
         [schema, table, _] => BindingAlias::qualified("", schema, table),
         [table, ..] => BindingAlias::new(table),
         [] => BindingAlias::default(),
@@ -466,14 +471,7 @@ impl BindContext {
         column_name: impl AsRef<[u8]>,
     ) -> ParsedExpression {
         let column_name = column_name.as_ref();
-        let mut names = Vec::new();
-        if !alias.catalog.is_empty() {
-            names.push(alias.catalog.clone());
-        }
-        if !alias.schema.is_empty() {
-            names.push(alias.schema.clone());
-        }
-        names.push(alias.alias.clone());
+        let mut names = alias.qualified_parts();
         names.push(ByteString::from(column_name));
         let mut result = ParsedExpression::column_ref(names);
         if let Ok(Ok(index)) = self.binding_with_column(alias, column_name) {

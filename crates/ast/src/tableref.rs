@@ -400,9 +400,9 @@ impl crate::CopyInfo {
         self.qualified_name.name()
     }
 
-    /// Its schema, or empty.
-    pub fn schema(&self) -> &roastedduck_common::ByteString {
-        self.qualified_name.schema()
+    /// Its schema as a schema key, or empty.
+    pub fn schema(&self) -> roastedduck_common::ByteString {
+        self.qualified_name.schema_key()
     }
 
     /// Its catalog, or empty.

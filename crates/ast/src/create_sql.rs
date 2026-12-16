@@ -59,16 +59,22 @@ impl Constraint {
                 format!("{base}{})", ByteString::join(&columns, ", "))
             }
             Self::ForeignKey(fk) => {
-                if fk.fk_type != ForeignKeyType::FkTypeForeignKeyTable {
+                // `ForeignKeyConstraint::ToString`: the referenced table by its whole path,
+                // else by its schema and name, without the default schema.
+                if !matches!(
+                    fk.fk_type,
+                    ForeignKeyType::FkTypeForeignKeyTable | ForeignKeyType::FkTypeSelfReferenceTable
+                ) {
                     return ByteString::new();
                 }
                 let columns: Vec<ByteString> = fk.fk_columns.iter().map(write_optionally_quoted).collect();
                 let mut base = format!("FOREIGN KEY ({}) REFERENCES ", ByteString::join(&columns, ", "));
-                if !fk.schema.is_empty() && fk.schema.as_bytes() != DEFAULT_SCHEMA.as_bytes() {
-                    base.push_bytes(&fk.schema);
-                    base.push(b'.');
-                }
-                base.push_bytes(&fk.table);
+                let table_name = if fk.referenced_table.path.is_empty() {
+                    crate::QualifiedName::from_parts(ByteString::new(), fk.schema.clone(), fk.table.clone())
+                } else {
+                    fk.referenced_table.clone()
+                };
+                base.push_bytes(table_name.to_sql(crate::QualifiedNameToStringMode::HideDefaultSchema));
                 if !fk.pk_columns.is_empty() {
                     let columns: Vec<ByteString> =
                         fk.pk_columns.iter().map(write_optionally_quoted).collect();

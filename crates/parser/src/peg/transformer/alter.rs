@@ -550,18 +550,10 @@ impl PegTransformer {
             AlterInfoKind::AlterTable(AlterTableInfo::SetNotNull(set_not_null)) => {
                 set_not_null.column_path = column_path;
             }
+            // Without USING, the binder casts the column to the target type it binds in the
+            // table's schema (`BindAlterTypes`).
             AlterInfoKind::AlterTable(AlterTableInfo::AlterColumnType(change_column_type)) => {
                 change_column_type.column_path = column_path;
-                if change_column_type.expression.is_none() {
-                    let column_ref = ParsedExpression::new(
-                        ExpressionType::ColumnRef,
-                        ParsedExpressionKind::ColumnRef(nested_column_name),
-                    );
-                    change_column_type.expression = Some(Box::new(ParsedExpression::cast(
-                        column_ref,
-                        &change_column_type.target_type,
-                    )));
-                }
             }
             _ => {
                 return Err(Error::not_implemented(

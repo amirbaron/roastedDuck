@@ -365,9 +365,10 @@ impl FunctionExpression {
         self.qualified_name.name()
     }
 
-    /// The schema qualification, or empty.
-    pub fn schema(&self) -> &ByteString {
-        self.qualified_name.schema()
+    /// The schema qualification as a schema key (the whole schema path of a function of a
+    /// nested schema), or empty.
+    pub fn schema(&self) -> ByteString {
+        self.qualified_name.schema_key()
     }
 
     /// The catalog qualification, or empty.
