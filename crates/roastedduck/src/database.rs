@@ -2075,6 +2075,7 @@ impl Database {
         for set in crate::external_resources::table_functions() {
             system_catalog.register_table_functions(set)?;
         }
+        system_catalog.register_table_functions(crate::extension_repositories::table_function())?;
         for set in crate::system_functions::builtin_pragma_functions() {
             system_catalog.register_pragma_functions(set)?;
         }
@@ -4399,12 +4400,66 @@ impl Connection {
     fn run_load(&mut self, info: &roastedduck_ast::LoadInfo) -> Result<()> {
         let config =
             crate::extensions::ExtensionConfig::from_settings(|name| self.current_setting(name).ok());
-        if let Some(name) = crate::extensions::load_extension(info, &config, &self.database)?
+        let repositories = self.repository_settings();
+        if let Some(name) = crate::extensions::load_extension(info, &config, &self.database, &repositories)?
             && let Some(extension) = StaticExtension::from_name(&name)
         {
             self.database.instance.load_static_extension(extension)?;
         }
         Ok(())
+    }
+
+    /// The extension repository configuration of the running statement.
+    fn repository_settings(&self) -> crate::extension_repositories::Settings {
+        crate::extension_repositories::Settings::from_settings(|name| self.current_setting(name).ok())
+    }
+
+    /// `ExecuteRepositoryStatement` of `PhysicalLoad`: `CREATE EXTENSION REPOSITORY` stores the
+    /// repository and reports it as stored, with its keys' fingerprints; `DROP EXTENSION
+    /// REPOSITORY` removes it.
+    fn run_repository_statement(
+        &mut self,
+        info: &roastedduck_ast::LoadInfo,
+        names: Vec<roastedduck_common::ByteString>,
+        types: Vec<LogicalType>,
+    ) -> Result<MaterializedResult> {
+        use crate::extension_repositories as repositories;
+        let settings = self.repository_settings();
+        let name = String::from_utf8_lossy(&info.repository).into_owned();
+        if info.load_type == roastedduck_ast::LoadType::DropRepository {
+            repositories::drop_repository(&settings, &name, info.missing_ok)?;
+            return Ok(MaterializedResult::new(names, types, Vec::new()));
+        }
+        let reader = repositories::DatabaseReader {
+            database: &self.database,
+            autoload: self
+                .current_setting("autoload_known_extensions")
+                .ok()
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
+        };
+        let requested = repositories::Requested {
+            name,
+            prefix: info.repository_url.clone(),
+            public_keys: info.public_keys.clone(),
+        };
+        let repository = repositories::create_repository(&settings, &reader, &requested, info.on_conflict)?;
+        let fingerprints = repository
+            .public_keys
+            .iter()
+            .map(|key| Value::varchar(repositories::public_key_fingerprint(key)))
+            .collect();
+        let row = [
+            Value::varchar(&repository.name),
+            Value::varchar(&repository.path),
+            Value::list(LogicalType::VARCHAR, fingerprints),
+        ];
+        let mut chunk = roastedduck_types::DataChunk::with_types(&types, 1);
+        for (column, value) in row.iter().enumerate() {
+            chunk.column_mut(column).set_value(0, value)?;
+        }
+        chunk.set_len(1);
+        Ok(MaterializedResult::new(names, types, vec![chunk]))
     }
 
     /// Load a native extension without closing an active client result.
@@ -4539,6 +4594,32 @@ impl Connection {
         if let roastedduck_ast::SqlStatementKind::Load(info) = &statement.kind {
             // PhysicalLoad runs inside ExecutorTask in DuckDB, whose error catch
             // rebuilds the exception metadata before the client receives it.
+            if matches!(
+                info.load_type,
+                roastedduck_ast::LoadType::CreateRepository | roastedduck_ast::LoadType::DropRepository
+            ) {
+                let creates = info.load_type == roastedduck_ast::LoadType::CreateRepository;
+                let (names, types) = if creates {
+                    (
+                        vec![
+                            "repository_name".into(),
+                            "prefix".into(),
+                            "key_fingerprints".into(),
+                        ],
+                        roastedduck_planner::load_types(info),
+                    )
+                } else {
+                    (vec!["Success".into()], vec![LogicalType::BOOLEAN])
+                };
+                let result = self
+                    .run_repository_statement(info, names, types)
+                    .map_err(Error::caught)?;
+                return Ok(StatementRun::Done(result.with_return_type(if creates {
+                    roastedduck_planner::StatementReturnType::QueryResult
+                } else {
+                    roastedduck_planner::StatementReturnType::Nothing
+                })));
+            }
             self.run_load(info).map_err(Error::caught)?;
             // `Binder::Bind(LoadStatement &)`: the statement returns nothing.
             return Ok(StatementRun::Done(

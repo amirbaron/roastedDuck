@@ -1399,6 +1399,9 @@ impl LogicalOperator {
             LogicalKind::MaterializedCte { .. } => self.child_bindings(1),
             LogicalKind::Explain { .. } => vec![ColumnBinding::new(0, 0), ColumnBinding::new(0, 1)],
             LogicalKind::Execute { prepared } => generate_column_bindings(0, prepared.types.len()),
+            LogicalKind::Load(info) if info.load_type == roastedduck_ast::LoadType::CreateRepository => {
+                generate_column_bindings(0, 3)
+            }
             LogicalKind::Prepare { .. }
             | LogicalKind::Export(_)
             | LogicalKind::Vacuum(_)
@@ -1616,6 +1619,9 @@ impl LogicalOperator {
             }
             LogicalKind::Explain { .. } => vec![LogicalType::VARCHAR, LogicalType::VARCHAR],
             LogicalKind::Execute { prepared } => prepared.types.clone(),
+            LogicalKind::Load(info) if info.load_type == roastedduck_ast::LoadType::CreateRepository => {
+                crate::binder::statement::load_types(info)
+            }
             LogicalKind::Prepare { .. }
             | LogicalKind::Export(_)
             | LogicalKind::Vacuum(_)

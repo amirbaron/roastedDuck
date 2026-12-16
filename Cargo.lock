@@ -2332,6 +2332,7 @@ dependencies = [
  "roastedduck-types",
  "roastedduck-zstd",
  "roxmltree",
+ "rsa",
  "serde_json",
  "snap",
  "ssf-rs",

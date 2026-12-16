@@ -395,8 +395,40 @@ fn bind_detach(scope: &BindScope<'_>, info: &roastedduck_ast::DetachInfo) -> Bou
 
 /// `LOAD` / `INSTALL` (DuckDB's `Binder::Bind(LoadStatement &)`).
 fn bind_load(scope: &BindScope<'_>, info: &roastedduck_ast::LoadInfo) -> BoundStatement {
-    scope.with_properties(|properties| properties.return_type = StatementReturnType::Nothing);
-    success(LogicalOperator::new(LogicalKind::Load(Box::new(info.clone()))))
+    // `CREATE EXTENSION REPOSITORY` reports the repository as stored (`LoadInfo::GetResultTypes`).
+    let creates_repository = info.load_type == roastedduck_ast::LoadType::CreateRepository;
+    scope.with_properties(|properties| {
+        properties.return_type = if creates_repository {
+            StatementReturnType::QueryResult
+        } else {
+            StatementReturnType::Nothing
+        };
+    });
+    let plan = LogicalOperator::new(LogicalKind::Load(Box::new(info.clone())));
+    if creates_repository {
+        return BoundStatement::new(
+            plan,
+            vec![
+                "repository_name".into(),
+                "prefix".into(),
+                "key_fingerprints".into(),
+            ],
+            load_types(info),
+        );
+    }
+    success(plan)
+}
+
+/// `LoadInfo::GetResultTypes`.
+pub fn load_types(info: &roastedduck_ast::LoadInfo) -> Vec<LogicalType> {
+    if info.load_type == roastedduck_ast::LoadType::CreateRepository {
+        return vec![
+            LogicalType::VARCHAR,
+            LogicalType::VARCHAR,
+            LogicalType::list(LogicalType::VARCHAR),
+        ];
+    }
+    vec![LogicalType::BOOLEAN]
 }
 
 /// `BEGIN` / `COMMIT` / `ROLLBACK` (DuckDB's `Bind(TransactionStatement &)`).

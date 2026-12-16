@@ -249,6 +249,21 @@ impl ExtensionConfig {
         Ok(byte_format!("{}/{name}.duckdb_extension", self.directories[0]))
     }
 
+    /// The file of an extension installed from the user-provided repository `repository`: the
+    /// first existing candidate of its folder in each directory, or the first path.
+    fn repository_extension_path(&self, repository: &str, name: &[u8]) -> Result<ByteString> {
+        for directory in &self.directories {
+            let path = byte_format!("{directory}/repositories/{repository}/{name}.duckdb_extension");
+            if native_path(&path)?.is_file() {
+                return Ok(path);
+            }
+        }
+        Ok(byte_format!(
+            "{}/repositories/{repository}/{name}.duckdb_extension",
+            self.directories[0]
+        ))
+    }
+
     /// `ExtensionHelper::ExtensionDirectory`: the directory, created if missing through
     /// the client's file system.
     fn create_directory(&self) -> Result<&str> {
@@ -274,6 +289,27 @@ impl ExtensionConfig {
 /// An extension repository (`ExtensionRepository`).
 struct Repository {
     path: ByteString,
+    /// The name of a user-provided repository, whose extensions install into a folder of
+    /// their own.
+    user: Option<String>,
+}
+
+/// The `repository_type` an install records (`ExtensionRepositoryType`: 2 for a
+/// user-provided repository, else 0, core).
+fn repository_type(repository: Option<&Repository>) -> u8 {
+    if repository.is_some_and(|repository| repository.user.is_some()) {
+        2
+    } else {
+        0
+    }
+}
+
+/// The `repository_name` an install records: a user-provided repository's name.
+fn repository_name_of(repository: Option<&Repository>) -> ByteString {
+    repository
+        .and_then(|repository| repository.user.as_deref())
+        .map(ByteString::from)
+        .unwrap_or_default()
 }
 
 /// `ExtensionInstallDocumentationLink`.
@@ -284,13 +320,22 @@ fn documentation_link(name: &[u8]) -> ByteString {
     )
 }
 
-/// `Binder::Bind(LoadStatement &)`: a repository given by name must be known.
-fn check_repository_alias(info: &LoadInfo) -> Result<()> {
+/// `Binder::Bind(LoadStatement &)`: a repository given by name must be known, built in or
+/// added by the user.
+fn check_repository_alias(
+    info: &LoadInfo,
+    repositories: &crate::extension_repositories::Settings,
+) -> Result<()> {
     if info.repo_is_alias
         && !info.repository.is_empty()
         && !REPOSITORIES
             .iter()
             .any(|(name, _)| name.as_bytes() == info.repository.as_bytes())
+        && crate::extension_repositories::try_get_repository(
+            repositories,
+            &String::from_utf8_lossy(&info.repository),
+        )?
+        .is_none()
     {
         let repository = &info.repository;
         return Err(Error::binder(byte_format!(
@@ -303,8 +348,13 @@ fn check_repository_alias(info: &LoadInfo) -> Result<()> {
 
 /// `INSTALL` / `FORCE INSTALL` (`PhysicalLoad::GetDataInternal` and
 /// `ExtensionHelper::InstallExtensionInternal`).
-fn install_extension(info: &LoadInfo, config: &ExtensionConfig, database: &crate::Database) -> Result<()> {
-    install_extension_options(info, config, database, false)
+fn install_extension(
+    info: &LoadInfo,
+    config: &ExtensionConfig,
+    database: &crate::Database,
+    repositories: &crate::extension_repositories::Settings,
+) -> Result<()> {
+    install_extension_options(info, config, database, false, Some(repositories))
 }
 
 fn install_extension_options(
@@ -312,6 +362,7 @@ fn install_extension_options(
     config: &ExtensionConfig,
     database: &crate::Database,
     use_etags: bool,
+    repositories: Option<&crate::extension_repositories::Settings>,
 ) -> Result<()> {
     // These first-party implementations ship in the engine. Installing by name
     // must not download an unrelated C++ binary or require a writable cache.
@@ -330,19 +381,53 @@ fn install_extension_options(
         }
     }
     let force = info.load_type == LoadType::ForceInstall;
-    let mut repository = if info.repository.is_empty() {
+    // `InstallFromRepository`: a repository the user added, a built-in name or a url.
+    let user_repository = match repositories {
+        Some(repositories) if !info.repository.is_empty() => {
+            crate::extension_repositories::try_get_repository(
+                repositories,
+                &String::from_utf8_lossy(&info.repository),
+            )?
+        }
+        _ => None,
+    };
+    let mut repository = if let Some(user_repository) = &user_repository {
+        Some(Repository {
+            path: user_repository.path.as_str().into(),
+            user: Some(user_repository.name.clone()),
+        })
+    } else if info.repository.is_empty() {
         None
     } else if info.repo_is_alias {
         REPOSITORIES
             .iter()
             .find(|(name, _)| name.as_bytes() == info.repository.as_bytes())
-            .map(|(_, path)| Repository { path: (*path).into() })
+            .map(|(_, path)| Repository {
+                path: (*path).into(),
+                user: None,
+            })
     } else {
         Some(Repository {
             path: info.repository.clone(),
+            user: None,
         })
     };
-    let directory = config.create_directory()?;
+    let mut directory = config.create_directory()?.to_owned();
+    // `InstallExternalExtension`: a user-provided repository installs into a folder of its own,
+    // and only while it is trusted.
+    if let (Some(user_repository), Some(repositories)) = (&user_repository, repositories) {
+        if !repositories.trusts_repository(user_repository) {
+            return Err(repositories.untrusted_install_error(user_repository));
+        }
+        directory = format!("{directory}/repositories/{}", user_repository.name);
+        std::fs::create_dir_all(native_path(directory.as_bytes())?).map_err(|error| {
+            Error::new(
+                ErrorKind::Io,
+                format!("Failed to create directory \"{directory}\": {error}"),
+            )
+        })?;
+    }
+    let directory = directory.as_str();
     let extension = &info.filename;
     let base_name = extension
         .rsplit(|byte| matches!(byte, b'/' | b'\\'))
@@ -369,6 +454,7 @@ fn install_extension_options(
                 .clone()
                 .unwrap_or_else(|| REPOSITORIES[0].1.to_owned())
                 .into(),
+            user: None,
         });
     }
     if is_full_path(extension) {
@@ -402,13 +488,13 @@ fn install_extension_options(
             &url,
             &name,
             &local_path,
-            Some(&repository.path),
+            Some(&repository),
             database,
             force,
             use_etags,
         )
     } else {
-        direct_install(&url, &name, &local_path, Some(&repository.path), database)
+        direct_install(&url, &name, &local_path, Some(&repository), database)
     }
 }
 
@@ -451,7 +537,7 @@ fn direct_install(
     path: &[u8],
     name: &[u8],
     destination: &[u8],
-    repository: Option<&[u8]>,
+    repository: Option<&Repository>,
     database: &crate::Database,
 ) -> Result<()> {
     // Local INSTALL explicitly uses C++'s local filesystem. Recognized remote
@@ -495,11 +581,13 @@ fn direct_install(
             InstallMode::CustomPath
         },
         full_path: file.clone(),
-        repository_url: repository.unwrap_or_default().into(),
+        repository_url: repository
+            .map(|repository| repository.path.clone())
+            .unwrap_or_default(),
         version: ByteString::new(),
         etag: ByteString::new(),
-        repository_type: 0,
-        repository_name: ByteString::new(),
+        repository_type: repository_type(repository),
+        repository_name: repository_name_of(repository),
         signature_key_fingerprint: ByteString::new(),
     };
     write_installed_extension(destination, name, metadata, database, |output| {
@@ -602,7 +690,7 @@ fn install_from_http_url(
     url: &[u8],
     name: &[u8],
     destination: &[u8],
-    repository: Option<&[u8]>,
+    repository: Option<&Repository>,
     database: &crate::Database,
     force: bool,
     use_etags: bool,
@@ -650,11 +738,13 @@ fn install_from_http_url(
                     InstallMode::CustomPath
                 },
                 full_path: url.into(),
-                repository_url: repository.unwrap_or_default().into(),
+                repository_url: repository
+                    .map(|repository| repository.path.clone())
+                    .unwrap_or_default(),
                 version: ByteString::new(),
                 etag: response.etag,
-                repository_type: 0,
-                repository_name: ByteString::new(),
+                repository_type: repository_type(repository),
+                repository_name: repository_name_of(repository),
                 signature_key_fingerprint: ByteString::new(),
             };
             let result = write_installed_extension(destination, name, metadata, database, |output| {
@@ -705,15 +795,40 @@ pub(crate) fn load_extension(
     info: &LoadInfo,
     config: &ExtensionConfig,
     database: &crate::Database,
+    repositories: &crate::extension_repositories::Settings,
 ) -> Result<Option<String>> {
-    check_repository_alias(info)?;
+    check_repository_alias(info, repositories)?;
     if info.load_type != LoadType::Load {
-        install_extension(info, config, database)?;
-        return Ok(None);
+        install_extension(info, config, database, repositories)?;
+        if !info.load_after_install {
+            return Ok(None);
+        }
     }
     let extension = &info.filename;
+    // `TryInitialLoad`: a FROM repository is resolved; a user-provided one's extensions live in
+    // a folder of their own, which a bare load never looks into.
+    let mut user_repository = None;
+    if !info.repository.is_empty() {
+        if is_full_path(extension) {
+            return Err(Error::new_bytes(
+                ErrorKind::Io,
+                b"Cannot combine a FROM repository with a file path",
+            ));
+        }
+        let name = String::from_utf8_lossy(&info.repository).into_owned();
+        if let Some(repository) = crate::extension_repositories::try_get_repository(repositories, &name)? {
+            user_repository = Some(repository.name);
+        } else if crate::extension_repositories::known_repository(&name).is_none() {
+            return Err(Error::new_bytes(
+                ErrorKind::Io,
+                byte_format!("'{name}' is not a known extension repository"),
+            ));
+        }
+    }
     let filename = if is_full_path(extension) {
         extension.clone()
+    } else if let Some(user_repository) = &user_repository {
+        config.repository_extension_path(user_repository, &apply_extension_alias(extension))?
     } else {
         let name = apply_extension_alias(extension);
         if LINKED_EXTENSIONS
@@ -850,7 +965,7 @@ fn update_extension(
         missing_ok: false,
         load_after_install: false,
     };
-    install_extension_options(&load, config, database, true).map_err(|error| {
+    install_extension_options(&load, config, database, true, None).map_err(|error| {
         Error::new_bytes(
             error.kind(),
             byte_format!(

@@ -162,27 +162,6 @@ impl PegTransformer {
         })
     }
 
-    /// `CREATE/DROP EXTENSION REPOSITORY` (extension repositories: milestone M3), after the
-    /// check of `TransformRepositoryPrefix`.
-    pub(super) fn transform_extension_repository_statement(
-        &mut self,
-        parse_result: &ParseResult,
-    ) -> Result<SqlStatement> {
-        let statement = parse_result.list()?.choice(0)?;
-        if statement.name == "CreateExtensionRepositoryStmt" {
-            // 'CREATE' OrReplace? 'EXTENSION' 'REPOSITORY' IfNotExists? Name RepositoryPrefix ...
-            // RepositoryPrefix <- 'WITH'? 'PREFIX' StringLiteral
-            let prefix: String = self.transform_child(statement.list()?.child(6)?.list()?, 2)?;
-            if prefix.is_empty() {
-                return Err(Error::parser(
-                    "CREATE EXTENSION REPOSITORY: the prefix cannot be empty. Leave WITH PREFIX out to resolve \
-                     the repository from its host",
-                ));
-            }
-        }
-        Err(not_supported_yet("Extension repositories"))
-    }
-
     /// `CONNECT [target]` (sessions: milestone M3).
     pub(super) fn transform_connect_statement(&mut self, _parse_result: &ParseResult) -> Result<SqlStatement> {
         Err(not_supported_yet("CONNECT"))

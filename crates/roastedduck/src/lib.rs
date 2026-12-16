@@ -22,6 +22,7 @@ mod default_functions;
 mod default_settings;
 mod default_views;
 mod extension_http;
+mod extension_repositories;
 mod excel;
 mod extensions;
 pub mod external_extensions;

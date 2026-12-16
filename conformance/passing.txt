@@ -2131,7 +2131,14 @@ test/sql/export/parquet_export.test
 test/sql/extensions/attach_type_alias_conflict.test
 test/sql/extensions/checked_load.test
 test/sql/extensions/concurrent_failed_aliased_load.test
+test/sql/extensions/extension_repositories.test
+test/sql/extensions/extension_repositories_lock.test
+test/sql/extensions/extension_repository_from_host.test
+test/sql/extensions/extension_repository_from_host_httpfs.test
+test/sql/extensions/extension_repository_from_host_no_httpfs.test
+test/sql/extensions/extension_repository_not_autoloaded.test
 test/sql/extensions/load_arbitrary_path.test
+test/sql/extensions/permissions_duckdb_extension.test
 test/sql/extensions/require_direct_load.test
 test/sql/extensions/sqlite_alter_table_add_pk.test
 test/sql/extensions/version_is_valid_sqlite.test
