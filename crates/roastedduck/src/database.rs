@@ -5268,8 +5268,10 @@ impl Connection {
             ));
             set_paths.push((catalog, schema));
         }
+        // `new_paths[0].GetCatalog()`: the catalog the first entry was set with, which keeps
+        // the user catalog for a system schema (`SET schema = 'pg_catalog'`).
         if set_schema
-            && let Some((catalog, _)) = resolved.first()
+            && let Some((catalog, _)) = set_paths.first()
             && (catalog.eq_ignore_ascii_case("temp") || catalog.eq_ignore_ascii_case("system"))
         {
             return Err(Error::catalog(roastedduck_common::byte_format!(
@@ -5390,10 +5392,22 @@ impl Connection {
 
     /// The name of the default database of this connection.
     fn default_catalog(&self) -> roastedduck_common::ByteString {
-        self.search_path.first().map_or_else(
-            || self.database.instance().default_database_name(),
-            |(catalog, _)| catalog.clone(),
-        )
+        match (self.search_path.first(), self.search_path_set.first()) {
+            // A system schema (`pg_catalog`, `information_schema`) set without a catalog keeps
+            // the catalog it was set in, else the default database (`GetDefault().GetCatalog()`
+            // of `CatalogSearchPath::Set`, which stores the set catalog with the schema).
+            (Some((resolved, _)), Some((set, _)))
+                if resolved.eq_ignore_ascii_case(b"system") && !set.eq_ignore_ascii_case(b"system") =>
+            {
+                if set.is_empty() {
+                    self.database.instance().default_database_name()
+                } else {
+                    set.clone()
+                }
+            }
+            (Some((catalog, _)), _) => catalog.clone(),
+            (None, _) => self.database.instance().default_database_name(),
+        }
     }
 
     fn run_planned(&mut self, statement: SqlStatement) -> Result<MaterializedResult> {

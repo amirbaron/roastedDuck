@@ -277,11 +277,26 @@ impl ClientContext {
     /// The name of the default catalog (`DatabaseManager::GetDefaultDatabase`): the
     /// catalog of the first `search_path` entry, else the database opened first.
     pub fn default_catalog(&self) -> ByteString {
-        match self.search_path.first() {
-            Some((catalog, _)) => catalog.clone(),
-            None => self.catalogs.first().map_or_else(ByteString::new, |catalog| {
+        let default_database = || {
+            self.catalogs.first().map_or_else(ByteString::new, |catalog| {
                 ByteString::from(catalog.name().as_ref())
-            }),
+            })
+        };
+        match (self.search_path.first(), self.raw_search_path.first()) {
+            // A system schema (`pg_catalog`) set without a catalog keeps the catalog it was
+            // set in, else the default database (`CatalogSearchPath::Set` stores the set
+            // catalog with the schema).
+            (Some((resolved, _)), Some((set, _)))
+                if resolved.eq_ignore_ascii_case(b"system") && !set.eq_ignore_ascii_case(b"system") =>
+            {
+                if set.is_empty() {
+                    default_database()
+                } else {
+                    set.clone()
+                }
+            }
+            (Some((catalog, _)), _) => catalog.clone(),
+            (None, _) => default_database(),
         }
     }
 
