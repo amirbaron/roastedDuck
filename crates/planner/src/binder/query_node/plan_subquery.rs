@@ -742,6 +742,27 @@ fn has_join_condition_expressions(op: &LogicalOperator) -> bool {
     )
 }
 
+/// Takes over the columns binding added to each scan of `op`, those of the plans of its
+/// subqueries included ([`crate::operator::LogicalGet::sync_column_ids`]).
+fn sync_scan_column_ids(op: &mut LogicalOperator) {
+    if let LogicalKind::Get(get) = &mut op.kind {
+        get.sync_column_ids();
+    }
+    op.for_each_expression_mut(sync_subquery_scans);
+    roastedduck_common::stack::grow(|| {
+        for child in &mut op.children {
+            sync_scan_column_ids(child);
+        }
+    });
+}
+
+fn sync_subquery_scans(expression: &mut Expression) {
+    if let ExpressionKind::Subquery(subquery) = &mut expression.kind {
+        sync_scan_column_ids(&mut subquery.subquery.plan);
+    }
+    roastedduck_common::stack::grow(|| expression.for_each_child_mut(sync_subquery_scans));
+}
+
 /// Recursively plans the subqueries binding left in a plan and its join conditions, from
 /// the outermost to the innermost (DuckDB 2.0.1's `RecursiveDependentJoinPlanner`).
 #[derive(Debug)]
@@ -752,6 +773,10 @@ pub struct RecursiveDependentJoinPlanner<'a> {
 impl RecursiveDependentJoinPlanner<'_> {
     /// DuckDB's `RecursiveDependentJoinPlanner::Plan`.
     pub fn plan(binder: &mut Binder, op: &mut LogicalOperator) -> Result<()> {
+        // The statement is bound: every scan outputs the columns binding added to it (a
+        // MERGE's row id is added after its join is bound), as DuckDB's `AddColumnId`
+        // changes the scan itself, so the rewrites below see the final output bindings.
+        sync_scan_column_ids(op);
         let mut planner = RecursiveDependentJoinPlanner { binder };
         planner.plan_operator(op)?;
         Ok(())
