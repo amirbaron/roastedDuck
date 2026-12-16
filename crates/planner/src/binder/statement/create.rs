@@ -14,7 +14,7 @@ use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use super::super::expression::{bind_logical_type, bind_logical_type_in_schema};
 use super::super::query_node::bind_node;
-use super::super::{BindScope, BoundStatement, Scope};
+use super::super::{BindScope, BoundStatement};
 use super::table::{bind_default_value_in, bind_schema_or_catalog, table_of};
 use crate::expression_binder::{CheckColumn, ExpressionBinder};
 use crate::generated::enums::LogicalOperatorType;
@@ -190,14 +190,10 @@ fn bind_create_type(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<
         return Err(Error::internal("expected a type"));
     };
     let query = if let Some(mut query) = create_type.query.take() {
+        // `Bind(*create_type_info.query)`: the statement's own query level, so a
+        // data-modifying CTE is at the top level.
         let mut child = scope.binder.child()?;
-        let bound = {
-            let mut child_scope = BindScope {
-                binder: &mut child,
-                outer: Some(scope as &mut dyn Scope),
-            };
-            bind_node(&mut child_scope, &mut query.node)?
-        };
+        let bound = bind_node(&mut BindScope::root(&mut child), &mut query.node)?;
         let [sql_type] = bound.types.as_slice() else {
             return Err(Error::binder("The query must return a single column"));
         };
@@ -509,14 +505,10 @@ pub fn bind_create_table_info(
     };
     let mut query_plan = None;
     if let Some(mut query) = table.query.take() {
+        // `Bind(*base.query)`: the statement's own query level, so a data-modifying CTE is
+        // at the top level.
         let mut child = scope.binder.child()?;
-        let bound = {
-            let mut child_scope = BindScope {
-                binder: &mut child,
-                outer: Some(scope as &mut dyn Scope),
-            };
-            bind_node(&mut child_scope, &mut query.node)?
-        };
+        let bound = bind_node(&mut BindScope::root(&mut child), &mut query.node)?;
         let mut target: Vec<ByteString> = table.columns.columns.iter().map(|c| c.name.clone()).collect();
         if target.len() > bound.types.len() {
             return Err(Error::binder(
