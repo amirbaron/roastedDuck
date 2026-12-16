@@ -287,6 +287,36 @@ fn a_torn_wal_tail_is_ignored() {
     );
 }
 
+/// Zero bytes after the last commit (a file system that extended the WAL before the data
+/// reached it) read as an empty entry: a torn tail, as in DuckDB (`AllocateEntryBuffer`),
+/// not a checksum mismatch that refuses the database.
+#[test]
+fn a_zeroed_wal_tail_is_a_torn_tail() {
+    let path = temp_path("wal-zero-tail");
+    {
+        let (_database, mut con) = open_without_checkpoint(&path);
+        con.query("CREATE TABLE t(i INTEGER)").unwrap();
+        con.query("INSERT INTO t VALUES (1), (2)").unwrap();
+    }
+    let complete = wal_size(&path);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(format!("{path}.wal"))
+        .unwrap();
+    file.set_len(complete + 64).unwrap();
+    drop(file);
+    {
+        let (_database, mut con) = open_without_checkpoint(&path);
+        assert_eq!(rows(&mut con, "SELECT i FROM t ORDER BY i"), vec![vec!["1"], vec!["2"]]);
+        con.query("INSERT INTO t VALUES (3)").unwrap();
+    }
+    let (_database, mut con) = open(&path);
+    assert_eq!(
+        rows(&mut con, "SELECT i FROM t ORDER BY i"),
+        vec![vec!["1"], vec!["2"], vec!["3"]]
+    );
+}
+
 #[test]
 fn checkpoint_empties_the_wal() {
     let path = temp_path("wal-checkpoint");

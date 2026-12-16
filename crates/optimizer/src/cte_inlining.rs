@@ -28,9 +28,24 @@ pub fn inline_ctes(optimizer: &Optimizer, mut op: LogicalOperator) -> LogicalOpe
         return op;
     }
     let reference_count = count_cte_references(&op, table_index);
+    let side_effects = op.children[0].has_side_effects();
     if reference_count == 0 {
+        if side_effects {
+            // A data-modifying CTE runs even when nothing reads it.
+            return op;
+        }
         // Unreferenced: keep only the query.
         return op.children.pop().unwrap_or(op);
+    }
+    if side_effects {
+        // Never inline a data-modifying CTE: the materialized CTE runs it exactly once,
+        // before the query.
+        return op;
+    }
+    if contains_delim_get(&op.children[0]) && has_cte_reference_below_delim_join(&op.children[1], table_index, false) {
+        // The inlined definition's DELIM_GETs would attach to the wrong duplicate-eliminated
+        // join once a reader is below another DELIM_JOIN.
+        return op;
     }
     if materialize == CteMaterialize::CteMaterializeAlways {
         return op;
@@ -44,14 +59,16 @@ pub fn inline_ctes(optimizer: &Optimizer, mut op: LogicalOperator) -> LogicalOpe
         if ends_in_aggregate_or_distinct(definition) {
             return op;
         }
+        let cheap_to_inline = matches!(
+            definition.operator_type(),
+            LogicalOperatorType::LogicalEmptyResult | LogicalOperatorType::LogicalCteRef
+        ) || ends_in_dummy_scan(definition);
         let base_tables = count_base_table_references(definition);
-        if base_tables > 2 && base_tables * reference_count > 10 {
+        if !cheap_to_inline && base_tables > 2 && base_tables * reference_count > 10 {
             return op;
         }
         // The materialization cannot stop early for a LIMIT above the readers.
-        if !contains_limit(&op.children[1])
-            && definition.operator_type() != LogicalOperatorType::LogicalEmptyResult
-        {
+        if !cheap_to_inline && !contains_limit(&op.children[1]) {
             return op;
         }
     }
@@ -115,6 +132,41 @@ fn inline(
     for child in &mut op.children {
         inline(optimizer, child, cte_index, definition, requires_copy);
     }
+}
+
+/// Whether a single-child chain below `op` ends in a dummy scan, an empty result or a CTE
+/// reader: a definition that costs nothing to repeat (DuckDB's `EndsInDummyScan`).
+fn ends_in_dummy_scan(op: &LogicalOperator) -> bool {
+    if matches!(
+        op.operator_type(),
+        LogicalOperatorType::LogicalDummyScan
+            | LogicalOperatorType::LogicalEmptyResult
+            | LogicalOperatorType::LogicalCteRef
+    ) {
+        return true;
+    }
+    op.children.len() == 1 && op.children.iter().any(ends_in_dummy_scan)
+}
+
+/// DuckDB's `ContainsDelimGet`.
+fn contains_delim_get(op: &LogicalOperator) -> bool {
+    op.operator_type() == LogicalOperatorType::LogicalDelimGet || op.children.iter().any(contains_delim_get)
+}
+
+/// Whether a reader of CTE `cte_index` is below a `DELIM_JOIN` in `op` (DuckDB's
+/// `HasCTEReferenceBelowDelimJoin`).
+fn has_cte_reference_below_delim_join(op: &LogicalOperator, cte_index: u64, below_delim_join: bool) -> bool {
+    if let LogicalKind::CteRef {
+        cte_index: reference, ..
+    } = op.kind
+        && reference == cte_index
+    {
+        return below_delim_join;
+    }
+    let child_below = below_delim_join || op.operator_type() == LogicalOperatorType::LogicalDelimJoin;
+    op.children
+        .iter()
+        .any(|child| has_cte_reference_below_delim_join(child, cte_index, child_below))
 }
 
 /// The readers of CTE `cte_index` in `op` (DuckDB's `CountCTEReferences`).

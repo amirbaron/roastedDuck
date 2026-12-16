@@ -2,6 +2,7 @@
 //! `ExpressionBinder::QualifyColumnName(s)`, `CreateStructExtract`, `CreateStructPack` and
 //! `BindAndQualifyFunction`).
 
+use roastedduck_ast::schema_key::schema_key;
 use std::collections::HashSet;
 
 use roastedduck_ast::{
@@ -382,14 +383,26 @@ fn qualify_single<Q: ColumnQualifier + ?Sized>(
 }
 
 fn column_reference(alias: &BindingAlias, column: &[u8]) -> ParsedExpression {
-    let mut names = Vec::new();
-    for part in [&alias.catalog, &alias.schema, &alias.alias] {
-        if !part.is_empty() {
-            names.push(part.clone());
-        }
-    }
+    let mut names = alias.qualified_parts();
     names.push(column.into());
     ParsedExpression::column_ref(names)
+}
+
+/// The bindings `names[..=table_index]` can name (`GetTableQualifications`): the first name
+/// as the catalog and the ones up to the table as the schema path, then every name before
+/// the table as a (nested) schema path.
+fn table_qualifications(names: &[roastedduck_common::ByteString], table_index: usize) -> Vec<BindingAlias> {
+    let table = &names[table_index];
+    let mut result = Vec::with_capacity(2);
+    if table_index >= 1 {
+        result.push(BindingAlias::qualified(
+            &names[0],
+            schema_key(&names[1..table_index]),
+            table,
+        ));
+    }
+    result.push(BindingAlias::qualified("", schema_key(&names[..table_index]), table));
+    result
 }
 
 /// An implicit `struct_pack` of all columns of a table referenced by name
@@ -402,15 +415,17 @@ fn create_struct_pack(
     let lookup = |alias: BindingAlias| -> Result<Option<BindingAlias>> {
         Ok(context.binding(&alias)?.map(|binding| binding.alias.clone()))
     };
-    let alias = match names {
-        [table] => lookup(BindingAlias::new(table))?,
-        [first, second] => match lookup(BindingAlias::qualified("", first, second))? {
-            Some(alias) => Some(alias),
-            None => lookup(BindingAlias::qualified(first, "", second))?,
-        },
-        [catalog, schema, table] => lookup(BindingAlias::qualified(catalog, schema, table))?,
-        _ => return Ok(None),
-    };
+    // The whole reference names a table: `[catalog.][schema path.]table`
+    // (`GetTableQualifications`).
+    let mut alias = None;
+    if let Some(table_index) = names.len().checked_sub(1) {
+        for candidate in table_qualifications(names, table_index) {
+            alias = lookup(candidate)?;
+            if alias.is_some() {
+                break;
+            }
+        }
+    }
     let Some(alias) = alias else { return Ok(None) };
     let Some(binding) = context.binding(&alias)? else {
         return Ok(None);
@@ -466,13 +481,37 @@ fn qualify_many_dots<Q: ColumnQualifier + ?Sized>(
     let attempt = |alias: BindingAlias, column: &[u8]| matching_binding(binder, &alias, column);
     let mut fully_qualified_error = None;
     let mut resolved: Option<(ParsedExpression, usize)> = None;
-    if names.len() > 3 {
+    // A table qualified by a nested schema path (`GetTableQualifications`), the table as far
+    // right as possible: `catalog.s1...sn.table.column` or `s1...sn.table.column`.
+    for table_index in (3..names.len().saturating_sub(1)).rev() {
+        if resolved.is_some() {
+            break;
+        }
+        let column = &names[table_index + 1];
+        let candidates = [
+            BindingAlias::qualified(&names[0], schema_key(&names[1..table_index]), &names[table_index]),
+            BindingAlias::qualified("", schema_key(&names[..table_index]), &names[table_index]),
+        ];
+        for alias in candidates {
+            if let Ok(found) = attempt(alias, column)? {
+                resolved = Some((context.create_column_reference(&found, column), table_index + 2));
+                break;
+            }
+        }
+    }
+    if resolved.is_none() && names.len() > 3 {
         match attempt(
             BindingAlias::qualified(&names[0], &names[1], &names[2]),
             &names[3],
         )? {
             Ok(alias) => resolved = Some((context.create_column_reference(&alias, &names[3]), 4)),
             Err(error) => fully_qualified_error = Some(error),
+        }
+        // `s1.s2.table.column`: the same position read as a nested schema path.
+        if resolved.is_none()
+            && let Ok(alias) = attempt(BindingAlias::qualified("", schema_key(&names[..2]), &names[2]), &names[3])?
+        {
+            resolved = Some((context.create_column_reference(&alias, &names[3]), 4));
         }
     }
     let mut catalog_table_error = None;
@@ -558,7 +597,7 @@ pub fn bind_and_qualify_function<Q: ColumnQualifier + ?Sized>(
     let context = binder.context.clone();
     let (mut catalog, mut schema) = (
         function.qualified_name.catalog().clone(),
-        function.qualified_name.schema().clone(),
+        function.qualified_name.schema_key(),
     );
     if !schema.is_empty() && catalog.is_empty() && context.catalog(&schema).is_some() {
         catalog = std::mem::take(&mut schema);

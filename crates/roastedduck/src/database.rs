@@ -4260,20 +4260,16 @@ impl Connection {
                 }
             } else {
                 let mut tables = Vec::new();
-                for schema in source.catalog.scan_entries(
-                    &self.function_client,
-                    &snapshot,
-                    roastedduck_catalog::CatalogType::Schema,
-                    b"",
-                )? {
+                // Every schema by its schema key, nested ones included.
+                for (schema, _) in source.catalog.scan_schemas(&self.function_client, &snapshot)? {
                     for entry in source.catalog.scan_entries(
                         &self.function_client,
                         &snapshot,
                         roastedduck_catalog::CatalogType::Table,
-                        schema.name(),
+                        &schema,
                     )? {
                         if matches!(entry.kind, roastedduck_catalog::EntryKind::Table(_)) && !entry.internal {
-                            tables.push((schema.name().to_owned(), entry));
+                            tables.push((schema.clone(), entry));
                         }
                     }
                 }
@@ -4446,6 +4442,18 @@ impl Connection {
     }
 
     fn start_statement_here(&mut self, statement: SqlStatement, mode: RunMode) -> Result<StatementRun> {
+        // `SubmitStatementInternal`: a statement run directly may use named parameters the
+        // user variables of their names fill (`$name`); any other parameter has no value.
+        if !statement.named_param_map.is_empty()
+            && !matches!(statement.kind, roastedduck_ast::SqlStatementKind::Prepare(_))
+        {
+            let variables = &self.user_variables;
+            roastedduck_planner::verify_parameters_with_variables(
+                &CaseInsensitiveMap::<roastedduck_types::Value, roastedduck_common::ByteString>::default(),
+                &statement.named_param_map,
+                |name| variables.get(name).is_some(),
+            )?;
+        }
         if let roastedduck_ast::SqlStatementKind::Multi(statements) = statement.kind {
             return self.run_multi_statement(statements).map(StatementRun::Done);
         }
@@ -4702,17 +4710,80 @@ impl Connection {
             .first()
             .map(|(catalog, _)| catalog.clone())
             .unwrap_or_default();
-        for (catalog, schema) in entries {
-            let display = if catalog.is_empty() {
-                schema.clone()
+        // An entry without a catalog keeps the catalog it was resolved in unless the new
+        // default catalog resolves it the same way (`CatalogSearchPath::Set`): the default
+        // database for the first entry or when the first has no catalog, else the first
+        // entry's catalog.
+        let first_catalog = entries.first().map(|(catalog, _)| catalog.clone()).unwrap_or_default();
+        let current_default = self.default_catalog();
+        let set_catalog_for = |index: usize, resolved_catalog: &[u8]| -> roastedduck_common::ByteString {
+            let default_catalog: &[u8] = if index == 0 || first_catalog.is_empty() {
+                &current_default
             } else {
-                roastedduck_common::byte_format!("{catalog}.{schema}")
+                &first_catalog
             };
+            if !resolved_catalog.eq_ignore_ascii_case(b"system")
+                && (!previous_default.is_empty() || !resolved_catalog.eq_ignore_ascii_case(default_catalog))
+            {
+                roastedduck_common::ByteString::from(resolved_catalog)
+            } else {
+                previous_default.clone()
+            }
+        };
+        for (index, (catalog, schema)) in entries.into_iter().enumerate() {
+            // `CatalogSearchEntry::ToString`.
+            let display = search_entry_display(&catalog, &schema);
             let not_found = || {
                 Error::catalog(roastedduck_common::byte_format!(
                     "{set_name}: No catalog + schema named \"{display}\" found."
                 ))
             };
+            // A first part that names no database is the first schema of the path; a nested
+            // path is looked up in the default catalog of its first schema
+            // (`CatalogSearchPath::Set`).
+            let is_database = |name: &[u8]| {
+                instance.databases.get(name).is_some()
+                    || name.eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG.as_bytes())
+                    || name.eq_ignore_ascii_case(b"system")
+            };
+            let (catalog, schema) = if !catalog.is_empty() && !is_database(&catalog) {
+                (
+                    roastedduck_common::ByteString::new(),
+                    roastedduck_ast::schema_key::child_schema_key(&catalog, &schema),
+                )
+            } else {
+                (catalog, schema)
+            };
+            if roastedduck_ast::schema_key::is_nested_schema_key(&schema) {
+                // Without a catalog, the path starts in the catalog of the search path entry
+                // naming its first schema (`GetDefaultCatalog`), else the default database.
+                let lookup_catalog = if catalog.is_empty() {
+                    let root = roastedduck_ast::schema_key::schema_key_root(&schema);
+                    self.search_path
+                        .iter()
+                        .find(|(path_catalog, path_schema)| {
+                            !path_catalog.eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG)
+                                && path_schema.eq_ignore_ascii_case(root)
+                        })
+                        .map_or_else(|| self.default_catalog(), |(path_catalog, _)| path_catalog.clone())
+                } else {
+                    catalog.clone()
+                };
+                let database = instance.databases.get(&lookup_catalog).ok_or_else(not_found)?;
+                let key = database
+                    .catalog
+                    .canonical_schema_key(&transaction, &schema)
+                    .ok_or_else(not_found)?;
+                let database_name: roastedduck_common::ByteString = (&*database.name()).into();
+                let set_catalog = if catalog.is_empty() {
+                    set_catalog_for(index, &database_name)
+                } else {
+                    catalog
+                };
+                resolved.push((database_name, key));
+                set_paths.push((set_catalog, schema));
+                continue;
+            }
             if catalog.is_empty() {
                 // The `temp` and `system` catalogs alone mean their `main` schema.
                 if schema.eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG)
@@ -4737,7 +4808,16 @@ impl Connection {
                     set_paths.push((schema.clone(), main.name().to_owned()));
                     continue;
                 }
-                let default = self.default_catalog();
+                // `GetDefaultCatalog(schema)`: the catalog of the search path entry naming the
+                // schema, else the default database.
+                let default = self
+                    .search_path
+                    .iter()
+                    .find(|(path_catalog, path_schema)| {
+                        !path_catalog.eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG)
+                            && path_schema.eq_ignore_ascii_case(&schema)
+                    })
+                    .map_or_else(|| self.default_catalog(), |(path_catalog, _)| path_catalog.clone());
                 let database = instance.databases.get(&default).ok_or_else(not_found)?;
                 if let Some(found) =
                     database
@@ -4753,7 +4833,8 @@ impl Connection {
                         .ok_or_else(not_found)?;
                     resolved.push(("system".into(), found.name().to_owned()));
                 }
-                set_paths.push((previous_default.clone(), schema));
+                let resolved_catalog = resolved.last().map(|(catalog, _)| catalog.clone()).unwrap_or_default();
+                set_paths.push((set_catalog_for(index, &resolved_catalog), schema));
                 continue;
             }
             let database = instance.databases.get(&catalog).ok_or_else(not_found)?;
@@ -4853,21 +4934,26 @@ impl Connection {
                 part.into()
             }
         };
+        // `CatalogSearchEntry::ToString`: the catalog and each schema of the path.
         let paths: Vec<_> = self
             .search_path_set
             .iter()
             .map(|(catalog, schema)| {
-                if catalog.is_empty() {
-                    quoted(schema)
-                } else {
-                    roastedduck_common::byte_format!("{}.{}", quoted(catalog), quoted(schema))
+                let mut parts = Vec::new();
+                if !catalog.is_empty() {
+                    parts.push(quoted(catalog));
                 }
+                for component in roastedduck_ast::schema_key::schema_key_path(schema) {
+                    parts.push(quoted(&component));
+                }
+                roastedduck_common::ByteString::join(&parts, b".")
             })
             .collect();
         let search_path = roastedduck_common::ByteString::join(&paths, b",");
+        // `CatalogSearchEntry::GetSchemaName`: a nested schema by its path.
         let schema = self.search_path.first().map_or_else(
             || roastedduck_catalog::DEFAULT_SCHEMA.into(),
-            |(_, schema)| schema.clone(),
+            |(_, schema)| roastedduck_ast::schema_key::schema_key_display(schema),
         );
         crate::settings::SettingsSnapshot {
             instance: Arc::downgrade(&self.database.instance),
@@ -4911,11 +4997,10 @@ impl Connection {
         if self.transactions.is_invalidated() && planned.properties.requires_valid_transaction {
             return Err(TransactionContext::aborted_error());
         }
-        let parameter_count = planned.properties.parameter_count;
-        if parameter_count > 0 {
-            return Err(Error::invalid_input(format!(
-                "Expected {parameter_count} parameters, but none were supplied"
-            )));
+        // `SubmitStatementInternal`: the parameters were verified before binding; the
+        // user variables they read are bound into the plan.
+        if planned.properties.parameter_count > 0 && !planned.properties.bound_all_parameters {
+            return Err(Error::invalid_input("Not all parameters were bound"));
         }
         let PlannedStatement {
             plan,
@@ -5762,9 +5847,9 @@ impl Connection {
             }
             _ => {}
         }
-        // `PhysicalDrop`: dropping the current schema resets the schema to `main`.
+        // `PhysicalDrop`: dropping the current schema, or a schema it is nested in, resets the
+        // schema to `main`. The dropped schema is named by its schema key.
         let dropped_schema = match &plan.kind {
-            // (A schema below a parent schema is never dropped: see `bind_drop_schema`.)
             LogicalKind::Drop(info)
                 if info.catalog_type == roastedduck_ast::CatalogType::SchemaEntry
                     && info.schema.is_empty() =>
@@ -5783,7 +5868,9 @@ impl Connection {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| (self.default_catalog(), roastedduck_catalog::DEFAULT_SCHEMA.into()));
-            if catalog == current_catalog && schema == current_schema {
+            if catalog.eq_ignore_ascii_case(&current_catalog)
+                && roastedduck_ast::schema_key::schema_key_within(&current_schema, &schema)
+            {
                 self.set_search_path(
                     "schema",
                     &roastedduck_types::Value::varchar(roastedduck_catalog::DEFAULT_SCHEMA),
@@ -5994,8 +6081,8 @@ fn is_search_path_setting(name: impl AsRef<[u8]>) -> bool {
     name.eq_ignore_ascii_case(b"schema") || name.eq_ignore_ascii_case(b"search_path")
 }
 
-/// `CatalogSearchEntry::ParseList`: comma-separated `[catalog.]schema` entries with
-/// double-quoted identifiers.
+/// `CatalogSearchEntry::ParseList`: comma-separated `[catalog.][parents.]schema` entries
+/// with double-quoted identifiers; a deeper entry keeps its schema path as a schema key.
 fn parse_search_path(
     input: &[u8],
 ) -> Result<Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>> {
@@ -6013,12 +6100,8 @@ fn parse_search_path(
         parts.push(std::mem::take(current));
         let entry = match parts.len() {
             1 => (roastedduck_common::ByteString::new(), parts[0].clone()),
-            2 => (parts[0].clone(), parts[1].clone()),
-            _ => {
-                return Err(Error::parser(roastedduck_common::byte_format!(
-                    "Too many dots - expected [schema] or [catalog.schema] for search path entry \"{input}\""
-                )));
-            }
+            // `FromSchemaPath`: the first part is the catalog, the rest the schema path.
+            _ => (parts[0].clone(), roastedduck_ast::schema_key::schema_key(&parts[1..])),
         };
         parts.clear();
         if !entry.1.is_empty() {
@@ -6051,6 +6134,26 @@ fn parse_search_path(
     }
     finish_entry(&mut parts, &mut current, &mut entries)?;
     Ok(entries)
+}
+
+/// `CatalogSearchEntry::ToString`: the catalog and each schema of the path, quoted when
+/// they hold a `.`, `,` or `"`.
+fn search_entry_display(catalog: &[u8], schema: &[u8]) -> roastedduck_common::ByteString {
+    let quoted = |name: &[u8]| {
+        if name.iter().any(|&byte| matches!(byte, b'.' | b',' | b'"')) {
+            roastedduck_types::identifier::write_quoted_bytes(name, b'"')
+        } else {
+            roastedduck_common::ByteString::from(name)
+        }
+    };
+    let mut parts = Vec::new();
+    if !catalog.is_empty() {
+        parts.push(quoted(catalog));
+    }
+    for component in roastedduck_ast::schema_key::schema_key_path(schema) {
+        parts.push(quoted(&component));
+    }
+    roastedduck_common::ByteString::join(&parts, ".")
 }
 
 /// The databases a plan writes to: the catalog of DDL statements and the database of

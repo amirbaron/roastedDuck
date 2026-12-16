@@ -211,6 +211,30 @@ pub struct Optimizer {
 
 /// Fixes the columns of every scan: the binder shares them with its table bindings
 /// while binding; from here on the optimizer owns them.
+/// Whether `op` has an `INSERT`, `UPDATE`, `DELETE` or `MERGE INTO` (DuckDB's `ContainsDML`).
+fn contains_dml(op: &LogicalOperator) -> bool {
+    matches!(
+        op.operator_type(),
+        LogicalOperatorType::LogicalInsert
+            | LogicalOperatorType::LogicalUpdate
+            | LogicalOperatorType::LogicalDelete
+            | LogicalOperatorType::LogicalMergeInto
+    ) || op.children.iter().any(contains_dml)
+}
+
+/// Whether a CTE definition in `op` modifies data (DuckDB's `CTEContainsDML`). A top-level
+/// DML statement is not flagged; `COPY ... TO` does not change table statistics.
+fn cte_contains_dml(op: &LogicalOperator) -> bool {
+    if matches!(
+        op.operator_type(),
+        LogicalOperatorType::LogicalMaterializedCte | LogicalOperatorType::LogicalRecursiveCte
+    ) && op.children.first().is_some_and(contains_dml)
+    {
+        return true;
+    }
+    op.children.iter().any(cte_contains_dml)
+}
+
 fn finalize_column_ids(op: &mut LogicalOperator) {
     if let LogicalKind::Get(get) = &mut op.kind {
         get.sync_column_ids();
@@ -454,11 +478,16 @@ impl Optimizer {
             optimize_build_probe_side(&mut plan, optimizer.config.prefer_range_joins)?;
             Ok(plan)
         })?;
-        // Identical subplans are computed once, as a CTE.
-        let plan = self.run(OptimizerType::CommonSubplan, plan, |optimizer, mut plan| {
-            crate::common_subplan::optimize_common_subplans(optimizer, &mut plan)?;
-            Ok(plan)
-        })?;
+        // Identical subplans are computed once, as a CTE; not with a data-modifying CTE,
+        // whose writes the rest of the statement sees.
+        let plan = if cte_contains_dml(&plan) {
+            plan
+        } else {
+            self.run(OptimizerType::CommonSubplan, plan, |optimizer, mut plan| {
+                crate::common_subplan::optimize_common_subplans(optimizer, &mut plan)?;
+                Ok(plan)
+            })?
+        };
         // LIMIT below projections.
         let plan = self.run(OptimizerType::LimitPushdown, plan, |_, plan| {
             Ok(crate::limit_pushdown::optimize(plan))
@@ -484,16 +513,22 @@ impl Optimizer {
             Ok(plan)
         })?;
         let mut statistics_map = HashMap::new();
-        let plan = self.run(
-            OptimizerType::StatisticsPropagation,
-            plan,
-            |optimizer, mut plan| {
-                let mut propagator = StatisticsPropagator::new(optimizer, &mut plan)?;
-                propagator.propagate_statistics(&mut plan)?;
-                statistics_map = propagator.into_statistics_map();
-                Ok(plan)
-            },
-        )?;
+        // The tables' statistics do not describe what a data-modifying CTE leaves for the
+        // rest of the statement to read.
+        let plan = if cte_contains_dml(&plan) {
+            plan
+        } else {
+            self.run(
+                OptimizerType::StatisticsPropagation,
+                plan,
+                |optimizer, mut plan| {
+                    let mut propagator = StatisticsPropagator::new(optimizer, &mut plan)?;
+                    propagator.propagate_statistics(&mut plan)?;
+                    statistics_map = propagator.into_statistics_map();
+                    Ok(plan)
+                },
+            )?
+        };
         // `row_number()` windows filtered to the first rows become grouped aggregates.
         let plan = self.run(
             OptimizerType::TopNWindowElimination,

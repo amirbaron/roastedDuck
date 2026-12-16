@@ -5,31 +5,14 @@
 //! entry's `qualified_name` written from its `catalog`, `schema` and name, and the
 //! qualification read back from it (`SetQualification` and `finalize_deserialization`).
 //! The members stay 1.5.6's `catalog`/`schema` (and the subclass's name), which binder and
-//! catalog use; an entry of a nested schema keeps its whole path in `nested_path`.
+//! catalog use; `schema` is a schema key ([`crate::schema_key`]), so an entry of a nested
+//! schema keeps its whole schema path there.
 
+use crate::schema_key::{is_nested_schema_key, schema_key_name};
 use crate::{CreateInfo, CreateInfoKind, QualifiedName};
 use roastedduck_common::ByteString;
 
 impl CreateInfo {
-    /// An error for an entry of a nested schema, which cannot be created yet.
-    pub fn reject_nested_schema(&self) -> roastedduck_common::Result<()> {
-        if !self.nested_path.is_empty() {
-            return Err(crate::qualified_name::nested_schema_error(&self.nested_path));
-        }
-        if let CreateInfoKind::Table(table) = &self.kind {
-            for constraint in &table.constraints {
-                if let crate::Constraint::ForeignKey(foreign_key) = constraint
-                    && foreign_key.referenced_table.path.len() > 3
-                {
-                    return Err(crate::qualified_name::nested_schema_error(
-                        &foreign_key.referenced_table.path,
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// The name of the entry the subclass creates (`qualified_name.Name()`); a schema
     /// is named by its schema.
     fn entry_name(&self) -> &[u8] {
@@ -46,67 +29,51 @@ impl CreateInfo {
     }
 
     /// The `qualified_name` of the entry: `catalog.schema.name` as the C++
-    /// `QualifiedName(catalog, schema, name)` builds it, and for a schema (whose name is
-    /// its own schema) `schema` followed by an empty name (`SchemaCatalogEntry::GetInfo`).
+    /// `QualifiedName::FromCatalogSchema(catalog, schema_path, name)` builds it. A schema
+    /// (whose name is its own schema) ends in an empty name: `[schema, ""]` for a stored
+    /// top-level one (`SchemaCatalogEntry::GetInfo`, which has no catalog), `[catalog,
+    /// parents..., schema, ""]` for a nested one or one written with its catalog.
     pub(crate) fn qualified_path(&self) -> Vec<ByteString> {
-        if !self.nested_path.is_empty() {
-            return self.nested_path.clone();
-        }
-        if matches!(self.kind, CreateInfoKind::Schema(_)) {
-            return vec![self.schema.clone(), ByteString::new()];
-        }
         qualified_path(&self.catalog, &self.schema, self.entry_name())
+    }
+
+    /// Whether the entry's `qualified_name` is longer than `catalog.schema.name`, which
+    /// is written at every storage version (the serialize condition of `qualified_name`).
+    pub(crate) fn has_nested_name(&self) -> bool {
+        is_nested_schema_key(&self.schema)
+    }
+
+    /// `qualified_name.Schema()`: the innermost schema, the one `schema` property written
+    /// before v2.0.0.
+    pub(crate) fn legacy_schema(&self) -> ByteString {
+        ByteString::from(schema_key_name(&self.schema))
     }
 }
 
 /// The path of the C++ `QualifiedName(catalog, schema, name)`: the non-empty prefix of
-/// `catalog.schema` followed by the name.
+/// `catalog.schema` followed by the name, with a schema key expanded into its path.
 pub(crate) fn qualified_path(catalog: &ByteString, schema: &ByteString, name: &[u8]) -> Vec<ByteString> {
-    let name = ByteString::from(name);
-    if !catalog.is_empty() {
-        vec![catalog.clone(), schema.clone(), name]
-    } else if !schema.is_empty() {
-        vec![schema.clone(), name]
-    } else {
-        vec![name]
-    }
+    QualifiedName::from_parts(catalog.clone(), schema.clone(), ByteString::from(name)).path
 }
 
-/// `QualifiedName::Catalog()`, `Schema()` and `Name()` of a non-empty path; a nested
-/// schema path keeps its innermost schema (nested schemas are M3's).
+/// `QualifiedName::Catalog()`, the schema key and `Name()` of a non-empty path.
 pub(crate) fn split_qualified_path(path: &[ByteString]) -> (ByteString, ByteString, ByteString) {
-    let len = path.len();
-    let catalog = if len >= 3 {
-        path[0].clone()
-    } else {
-        ByteString::new()
-    };
-    let schema = if len >= 2 {
-        path[len - 2].clone()
-    } else {
-        ByteString::new()
-    };
-    (catalog, schema, path.last().cloned().unwrap_or_default())
+    QualifiedName::from_path(path.to_vec()).into_parts_or(ByteString::new(), ByteString::new(), ByteString::new())
 }
 
 /// `SetQualification(catalog, schema)` and the `finalize_deserialization` of
-/// `CreateInfo::Deserialize`: a stored `qualified_name` names the entry; one longer than
-/// `catalog.schema.name` (a nested schema) is kept whole. Returns the catalog, the schema
-/// and the nested path.
+/// `CreateInfo::Deserialize`: a stored `qualified_name` names the entry. Returns the
+/// catalog and the schema key.
+#[allow(clippy::needless_pass_by_value, reason = "the generated finalize_deserialization passes the read values")]
 pub(crate) fn qualification(
     catalog: ByteString,
     schema: ByteString,
     qualified_name: QualifiedName,
-) -> (ByteString, ByteString, Vec<ByteString>) {
+) -> (ByteString, ByteString) {
     if qualified_name.path.is_empty() {
-        return (catalog, schema, Vec::new());
+        return (catalog, schema);
     }
     // The name is the subclass's own property.
     let (catalog, schema, _) = split_qualified_path(&qualified_name.path);
-    let nested_path = if qualified_name.path.len() > 3 {
-        qualified_name.path
-    } else {
-        Vec::new()
-    };
-    (catalog, schema, nested_path)
+    (catalog, schema)
 }

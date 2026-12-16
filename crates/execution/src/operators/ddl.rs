@@ -241,6 +241,22 @@ impl DdlAction for CreateEntryAction {
     }
 }
 
+/// `PhysicalCreateTrigger`: creates the trigger on its table, which is in the trigger's
+/// catalog and schema.
+#[derive(Debug)]
+pub struct CreateTriggerAction {
+    pub catalog: Arc<Catalog>,
+    pub info: CreateInfo,
+}
+
+impl DdlAction for CreateTriggerAction {
+    fn execute(&self, transaction: &Transaction) -> Result<()> {
+        self.catalog
+            .create_trigger(transaction, &self.info.schema, &self.info)?;
+        Ok(())
+    }
+}
+
 /// The types nested in `ty`, `ty` first (DuckDB's `TypeVisitor`).
 fn visit_types(ty: &LogicalType, visit: &mut dyn FnMut(&LogicalType) -> Result<()>) -> Result<()> {
     visit(ty)?;
@@ -564,6 +580,31 @@ impl DdlAction for DropAction {
     fn execute(&self, transaction: &Transaction) -> Result<()> {
         let info = &self.info;
         let if_exists = info.if_not_found == OnEntryNotFound::ReturnNull;
+        if info.catalog_type == AstCatalogType::TriggerEntry {
+            // `PhysicalDrop`: triggers are dropped through their table.
+            let Some(roastedduck_ast::ExtraDropInfo::Trigger(extra)) = info.extra_drop_info.as_deref() else {
+                return Err(Error::internal(
+                    "DROP TRIGGER: missing extra_drop_info (expected ExtraDropTriggerInfo)",
+                ));
+            };
+            let base_table = extra
+                .base_table
+                .as_deref()
+                .ok_or_else(|| Error::internal("DROP TRIGGER: ExtraDropTriggerInfo has no base_table"))?;
+            let table = roastedduck_catalog::base_table_name(base_table)?;
+            if !self
+                .catalog
+                .drop_trigger(transaction, &info.schema, &table, &info.name)?
+                && !if_exists
+            {
+                return Err(Error::catalog(roastedduck_common::byte_format!(
+                    "Trigger with name {} does not exist on table {}",
+                    roastedduck_types::identifier::write_quoted_bytes(&info.name, b'"'),
+                    roastedduck_types::identifier::write_quoted_bytes(&table, b'"')
+                )));
+            }
+            return Ok(());
+        }
         let ty = match info.catalog_type {
             AstCatalogType::SchemaEntry => CatalogType::Schema,
             AstCatalogType::TableEntry => CatalogType::Table,

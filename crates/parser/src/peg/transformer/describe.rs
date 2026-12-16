@@ -249,7 +249,6 @@ impl PegTransformer {
         parse_result: &ParseResult,
     ) -> Result<DescribeTarget> {
         let BaseTable(table) = self.transform(parse_result.list()?.child(0)?)?;
-        super::nodes::flat_base_table(&table)?;
         Ok(DescribeTarget {
             table_ref: Some(table),
             ..DescribeTarget::default()

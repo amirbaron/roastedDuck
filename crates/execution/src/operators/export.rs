@@ -79,9 +79,13 @@ impl PhysicalExport {
         let mut result = ByteString::new();
         for table in &export.tables {
             result.push_bytes("COPY ");
+            // The table by its schema path (`QualifiedName::ToString` without the catalog and
+            // the default schema).
             if table.schema_name != "main" && !table.schema_name.is_empty() {
-                result.push_bytes(write_optionally_quoted(&table.schema_name));
-                result.push(b'.');
+                for schema in roastedduck_ast::schema_key::schema_key_path(&table.schema_name) {
+                    result.push_bytes(write_optionally_quoted(&schema));
+                    result.push(b'.');
+                }
             }
             let file_path = table.file_path.replace_byte(b'\\', b"/");
             let _ = byte_write!(

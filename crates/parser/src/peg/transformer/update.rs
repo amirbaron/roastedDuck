@@ -50,7 +50,6 @@ impl PegTransformer {
     /// `TransformBaseTableSet`: `BaseTableName SET`.
     pub(super) fn transform_base_table_set(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
         let BaseTable(table_ref) = self.transform_child(parse_result.list()?, 0)?;
-        super::nodes::flat_base_table(&table_ref)?;
         Ok(table_ref)
     }
 
@@ -58,7 +57,6 @@ impl PegTransformer {
     pub(super) fn transform_base_table_alias_set(&mut self, parse_result: &ParseResult) -> Result<TableRef> {
         let list = parse_result.list()?;
         let BaseTable(mut table_ref) = self.transform_child(list, 0)?;
-        super::nodes::flat_base_table(&table_ref)?;
         if let Some(alias) = self.transform_optional(list, 1)? {
             table_ref.alias = alias;
         }

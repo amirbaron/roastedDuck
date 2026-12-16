@@ -60,7 +60,6 @@ fn create_info(schema: impl Into<ByteString>, kind: CreateInfoKind) -> CreateInf
         dependencies: LogicalDependencyList::default(),
         kind,
         extension_name: roastedduck_common::ByteString::new(),
-        nested_path: Vec::new(),
     }
 }
 
@@ -303,7 +302,6 @@ fn alter_info(data: &AlterEntryData, kind: AlterInfoKind) -> AlterInfo {
         if_not_found: data.if_not_found,
         allow_internal: false,
         kind,
-        nested_path: Vec::new(),
     }
 }
 

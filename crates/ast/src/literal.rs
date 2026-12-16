@@ -746,9 +746,9 @@ impl TypeExpression {
         self.qualified_name.name()
     }
 
-    /// The type's schema qualification, or empty.
-    pub fn schema(&self) -> &ByteString {
-        self.qualified_name.schema()
+    /// The type's schema qualification as a schema key, or empty.
+    pub fn schema(&self) -> ByteString {
+        self.qualified_name.schema_key()
     }
 
     /// The type's catalog qualification, or empty.
@@ -894,7 +894,7 @@ impl TypeExpression {
             .collect::<Result<Vec<_>>>()?;
         Ok(UnboundTypeInfo {
             catalog: self.qualified_name.catalog().clone(),
-            schema: self.qualified_name.schema().clone(),
+            schema: self.qualified_name.schema_key(),
             name: self.qualified_name.name().clone(),
             parameters,
             query_location,

@@ -1,6 +1,7 @@
 //! Tables in scope (DuckDB's `Binding`, `TableBinding`, `DummyBinding`, `EntryBinding`,
 //! `CTEBinding` and `BindingAlias`).
 
+use roastedduck_ast::schema_key::schema_key_path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_ast::QueryNode;
@@ -45,12 +46,37 @@ impl BindingAlias {
         !self.alias.is_empty()
     }
 
-    /// Whether this alias is what `other` refers to: `tbl` matches `catalog.schema.tbl`,
-    /// but `schema2.tbl` does not match `schema.tbl`.
+    /// Whether this alias is what `other` refers to (`BindingAlias::Matches`): `tbl` matches
+    /// `catalog.schema.tbl`, and `schema2.tbl` matches `catalog.schema1.schema2.tbl`, but
+    /// `schema1.tbl` does not (the reference's schema qualification must end this
+    /// binding's schema path; `schema` is a schema key).
     pub fn matches(&self, other: &Self) -> bool {
-        (other.catalog.is_empty() || self.catalog.eq_ignore_ascii_case(&other.catalog))
-            && (other.schema.is_empty() || self.schema.eq_ignore_ascii_case(&other.schema))
-            && self.alias.eq_ignore_ascii_case(&other.alias)
+        if !self.alias.eq_ignore_ascii_case(&other.alias) {
+            return false;
+        }
+        if !other.catalog.is_empty() && !self.catalog.eq_ignore_ascii_case(&other.catalog) {
+            return false;
+        }
+        let path = schema_key_path(&self.schema);
+        let other_path = schema_key_path(&other.schema);
+        other_path.len() <= path.len()
+            && other_path
+                .iter()
+                .rev()
+                .zip(path.iter().rev())
+                .all(|(reference, schema)| reference.eq_ignore_ascii_case(schema))
+    }
+
+    /// The catalog, the schema path and the alias: the qualification a column reference
+    /// to this binding carries (`BindContext::CreateColumnReference`).
+    pub fn qualified_parts(&self) -> Vec<ByteString> {
+        let mut parts = Vec::with_capacity(3);
+        if !self.catalog.is_empty() {
+            parts.push(self.catalog.clone());
+        }
+        parts.extend(schema_key_path(&self.schema));
+        parts.push(self.alias.clone());
+        parts
     }
 }
 
@@ -63,15 +89,15 @@ impl PartialEq for BindingAlias {
 }
 
 impl BindingAlias {
+    /// `BindingAlias::ToString`: the catalog, each schema of the path and the alias.
     pub fn to_bytes(&self) -> ByteString {
         let mut out = ByteString::new();
-        for part in [&self.catalog, &self.schema] {
-            if !part.is_empty() {
-                out.push_bytes(write_optionally_quoted_bytes(part));
+        for part in self.qualified_parts() {
+            if !out.is_empty() {
                 out.push(b'.');
             }
+            out.push_bytes(write_optionally_quoted_bytes(&part));
         }
-        out.push_bytes(write_optionally_quoted_bytes(&self.alias));
         out
     }
 }

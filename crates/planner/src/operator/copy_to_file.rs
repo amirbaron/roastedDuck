@@ -92,7 +92,7 @@ impl Default for FilenamePattern {
 }
 
 /// A random version 4 UUID in its text form.
-fn random_uuid(version: u8) -> String {
+pub(crate) fn random_uuid(version: u8) -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     let mut bytes = [0u8; 16];

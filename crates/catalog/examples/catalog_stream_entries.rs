@@ -94,6 +94,7 @@ fn run() -> Result<()> {
             CatalogType::TableEntry => "table",
             CatalogType::ViewEntry => "view",
             CatalogType::IndexEntry => "index",
+            CatalogType::TriggerEntry => "trigger",
             _ => return Err(Error::invalid_input(format!("unexpected catalog type {ty:?}"))),
         };
         let info = read_create_info_property(d, 100, ty, tag)?;

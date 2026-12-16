@@ -151,6 +151,17 @@ impl std::fmt::Debug for DeferredEntry {
     }
 }
 
+/// The schema with key `schema` as the subject of a dependency (`CatalogEntryInfo` of a
+/// `SchemaCatalogEntry`): its name, in the schema containing it.
+pub fn schema_info(schema: &[u8]) -> roastedduck_ast::CatalogEntryInfo {
+    roastedduck_ast::CatalogEntryInfo {
+        catalog_type: roastedduck_ast::CatalogType::SchemaEntry,
+        schema: ByteString::from(roastedduck_ast::schema_key::schema_key_parent(schema).unwrap_or_default()),
+        name: ByteString::from(roastedduck_ast::schema_key::schema_key_name(schema)),
+        table: ByteString::new(),
+    }
+}
+
 /// The name of a catalog, shared by its sets: `ALTER DATABASE ... SET ALIAS TO` renames
 /// the attached database, and DuckDB's catalog name is the attached database's
 /// (`Catalog::GetName`). The sets also share the catalog's object ids and its dependency
@@ -375,24 +386,21 @@ impl CatalogSet {
     /// The links the dependency manager records for `entry` (`AddEntryInternal` with
     /// `CreateDependencies`): one on its schema, which every entry depends on (without
     /// flags for an index, `CreateDependencies`' legacy correction), one per entry it
-    /// depends on in this catalog, and the ownership of its owner.
+    /// depends on in this catalog, and the ownership of its owner. A nested schema depends
+    /// on its parent (`DuckSchemaEntry::CreateSchema`) the same way.
     fn entry_links(&self, entry: &CatalogEntry) -> Vec<Link> {
         use roastedduck_ast::{CatalogType as AstCatalogType, LogicalDependency};
         let dependent = self.entry_info(entry);
         let mut links = Vec::new();
-        if !self.schema.is_empty() {
+        // A trigger goes into its table's set, not through its schema
+        // (`DuckTableEntry::CreateTrigger`), so it does not depend on the schema.
+        if !self.schema.is_empty() && entry.catalog_type() != crate::CatalogType::Trigger {
             let flags = if entry.catalog_type() == crate::CatalogType::Index {
                 LogicalDependency::NO_FLAGS
             } else {
                 LogicalDependency::BLOCKING
             };
-            let schema = roastedduck_ast::CatalogEntryInfo {
-                catalog_type: AstCatalogType::SchemaEntry,
-                schema: ByteString::new(),
-                name: self.schema.clone(),
-                nested_schema_path: Vec::new(),
-            };
-            links.push(Link::dependency(&dependent, schema, flags));
+            links.push(Link::dependency(&dependent, schema_info(&self.schema), flags));
         }
         let catalog = self.catalog.get();
         for dependency in &entry.dependencies {

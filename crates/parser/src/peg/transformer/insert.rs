@@ -24,7 +24,6 @@ impl PegTransformer {
         }
         let or_action = list.optional(2)?;
         let BaseTable(insert_target) = self.transform_child(list, 4)?;
-        super::nodes::flat_base_table(&insert_target)?;
         // DuckDB leaves the insert alias out here (`TODO(Dtenwolde)`).
         let TableRefKind::BaseTable(base_table) = &insert_target.kind else {
             return Err(Error::internal("InsertTarget is not a base table"));

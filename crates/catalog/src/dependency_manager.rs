@@ -93,6 +93,11 @@ pub(crate) fn mangle(info: &CatalogEntryInfo) -> ByteString {
         mangled.push(0);
     }
     mangled.push_bytes(&info.name);
+    // `[\0Table]`: a trigger is only unique within its table.
+    if !info.table.is_empty() {
+        mangled.push(0);
+        mangled.push_bytes(&info.table);
+    }
     mangled
 }
 
@@ -562,7 +567,7 @@ mod tests {
             catalog_type: ty,
             schema: schema.into(),
             name: name.into(),
-            nested_schema_path: Vec::new(),
+            table: ByteString::new(),
         }
     }
 

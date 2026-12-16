@@ -163,32 +163,23 @@ fn check_header(
     Ok(header.version)
 }
 
-/// The schema and name of the catalog entry a WAL entry names by its `qualified_name`
-/// (the schema path and the name; `ReplayEntryName`). An entry of a nested schema (a path
-/// longer than `[schema, name]`) is refused: nested schemas are M3's catalog work, and
-/// replaying it into its innermost schema would put it into another schema.
-fn wal_entry_name(qualified_name: QualifiedName) -> Result<(ByteString, ByteString)> {
+/// The schema key and name of the catalog entry a WAL entry names by its `qualified_name`:
+/// the schema path, which has no catalog, and the name (`ReplayEntryName`).
+fn wal_entry_name(qualified_name: QualifiedName) -> (ByteString, ByteString) {
     let mut path = qualified_name.path;
-    if path.len() > 2 {
-        return Err(roastedduck_ast::nested_schema_error(&path));
-    }
     let name = path.pop().unwrap_or_default();
-    let schema = path.pop().unwrap_or_default();
-    Ok((schema, name))
+    (roastedduck_ast::schema_key::schema_key(&path), name)
 }
 
-/// The name of the schema a `CREATE SCHEMA` or `DROP SCHEMA` entry names: the legacy
-/// `schema` property before v2.0.0, else the schema's path (`ReplayCreateSchema`). A nested
-/// schema is refused (see [`wal_entry_name`]).
-fn wal_schema_name(schema: ByteString, qualified_name: QualifiedName) -> Result<ByteString> {
+/// The schema key of the schema a `CREATE SCHEMA` or `DROP SCHEMA` entry names: the
+/// legacy `schema` property before v2.0.0, else the schema's path, parents first
+/// (`ReplayCreateSchema`, `ReplayDropSchema`).
+fn wal_schema_name(schema: ByteString, qualified_name: QualifiedName) -> ByteString {
     let mut path = qualified_name.path;
     if path.is_empty() {
         path.push(schema);
     }
-    if path.len() > 1 {
-        return Err(roastedduck_ast::nested_schema_error(&path));
-    }
-    Ok(path.pop().unwrap_or_default())
+    roastedduck_ast::schema_key::schema_key(&path)
 }
 
 /// The `CreateInfo` of a `CREATE` entry, which must be there and create an entry of type
@@ -213,7 +204,13 @@ fn checked_create_info(info: Option<Box<CreateInfo>>, expected: AstCatalogType) 
 fn entry_type(d: &mut dyn Deserializer) -> Result<WalType> {
     d.on_object_begin()?;
     let value: u8 = d.read_property(100, "wal_type")?;
-    WalType::from_u8(value).ok_or_else(|| Error::internal("Invalid WAL entry type!"))
+    // `ReplayEntry`'s default case (`wal_replay.cpp:795`).
+    WalType::from_u8(value).ok_or_else(|| {
+        Error::new_bytes(
+            ErrorKind::DataCorruption,
+            roastedduck_common::byte_format!("Invalid WAL entry type {value} - corrupt WAL?"),
+        )
+    })
 }
 
 /// What the first pass needs of an entry.
@@ -276,7 +273,10 @@ fn scan_log(
             match reader.read_entry(|d| scan_entry(d, whole))? {
                 ScannedEntry::Checkpoint(meta_block) => {
                     if state.checkpoint.is_some() {
-                        return Err(io_error("WAL cannot contain more than one checkpoint marker"));
+                        return Err(Error::new(
+                            ErrorKind::DataCorruption,
+                            "WAL cannot contain more than one checkpoint marker",
+                        ));
                     }
                     state.checkpoint = Some((meta_block, state.current_position, reader.offset()));
                     state.checkpoint_truncate_offset = state.last_flush_end;
@@ -358,7 +358,10 @@ fn replay_log(
             )));
         }
         if scan.current_position != checkpoint_end {
-            return Err(io_error("WAL checkpoint marker must be at the end of the WAL"));
+            return Err(Error::new(
+                ErrorKind::DataCorruption,
+                "WAL checkpoint marker must be at the end of the WAL",
+            ));
         }
         // `IsCheckpointClean`: the header points at the checkpoint the marker announced.
         let checkpoint_succeeded = storage.meta_block().block_pointer == meta_block.block_pointer;
@@ -696,6 +699,14 @@ enum WalEntry {
     CreateIndex(CreateInfo, UnboundIndexStorage),
     /// Macros, table macros and types.
     CreateEntry(CreateInfo),
+    /// `CREATE_TRIGGER`: a trigger, created on its table.
+    CreateTrigger(CreateInfo),
+    /// `DROP_TRIGGER`: trigger `name` of table `table` of the schema with key `schema`.
+    DropTrigger {
+        schema: ByteString,
+        table: ByteString,
+        name: ByteString,
+    },
     Drop {
         catalog_type: AstCatalogType,
         schema: ByteString,
@@ -734,11 +745,10 @@ fn parse_entry(
     storage: Option<&StorageManager>,
 ) -> Result<WalEntry> {
     let wal_type = entry_type(d)?;
-    // The `CreateInfo` of a `CREATE` entry goes to `catalog`; entries of nested schemas are
-    // refused (`ReplayQualifiedName`).
+    // The `CreateInfo` of a `CREATE` entry goes to `catalog`, keeping its (possibly nested)
+    // schema path (`ReplayQualifiedName`).
     let create = |info: Option<Box<CreateInfo>>, expected: AstCatalogType| {
         let mut info = checked_create_info(info, expected)?;
-        info.reject_nested_schema()?;
         info.catalog = catalog.into();
         // The dependencies are read into the replayed catalog too.
         info.dependencies.set =
@@ -759,7 +769,7 @@ fn parse_entry(
         )?),
         WalType::CreateSchema => {
             let entry = WalCreateSchema::deserialize_fields(d)?;
-            WalEntry::CreateSchema(wal_schema_name(entry.schema, entry.qualified_name)?)
+            WalEntry::CreateSchema(wal_schema_name(entry.schema, entry.qualified_name))
         }
         WalType::CreateIndex => {
             let mut info = read_create_info_property(d, 101, AstCatalogType::IndexEntry, "index_catalog_entry")?;
@@ -778,6 +788,30 @@ fn parse_entry(
         )?),
         WalType::CreateType => {
             WalEntry::CreateEntry(create(WalCreateType::deserialize_fields(d)?.info, AstCatalogType::TypeEntry)?)
+        }
+        // `ReplayCreateTrigger`: the trigger goes into the schema of its base table.
+        WalType::CreateTrigger => {
+            let mut info = create(
+                roastedduck_storage::wal::WalCreateTrigger::deserialize_fields(d)?.trigger,
+                AstCatalogType::TriggerEntry,
+            )?;
+            info.on_conflict = roastedduck_ast::OnCreateConflict::IgnoreOnConflict;
+            WalEntry::CreateTrigger(info)
+        }
+        // `ReplayDropTrigger`.
+        WalType::DropTrigger => {
+            let entry = roastedduck_storage::wal::WalDropTrigger::deserialize_fields(d)?;
+            let (schema, name) = wal_entry_name(entry.qualified_name);
+            if entry.table.is_empty() {
+                return Err(Error::internal(roastedduck_common::byte_format!(
+                    "WAL replay: DROP TRIGGER entry has an empty table name for trigger {name}"
+                )));
+            }
+            WalEntry::DropTrigger {
+                schema,
+                table: entry.table,
+                name,
+            }
         }
         WalType::DropTable
         | WalType::DropView
@@ -810,7 +844,7 @@ fn parse_entry(
                 ),
                 _ => (AstCatalogType::TypeEntry, WalDropType::deserialize_fields(d)?.qualified_name),
             };
-            let (schema, name) = wal_entry_name(qualified_name)?;
+            let (schema, name) = wal_entry_name(qualified_name);
             WalEntry::Drop {
                 catalog_type,
                 schema,
@@ -822,7 +856,7 @@ fn parse_entry(
             WalEntry::Drop {
                 catalog_type: AstCatalogType::SchemaEntry,
                 schema: ByteString::new(),
-                name: wal_schema_name(entry.schema, entry.qualified_name)?,
+                name: wal_schema_name(entry.schema, entry.qualified_name),
             }
         }
         WalType::AlterInfo => {
@@ -836,7 +870,6 @@ fn parse_entry(
             let roastedduck_ast::ParseInfo::Alter(alter) = info else {
                 return Err(Error::serialization("ALTER entry with another statement"));
             };
-            alter.reject_nested_schema()?;
             let index = if is_add_primary_key(&alter) {
                 Some(read_index_storage(d, storage)?)
             } else {
@@ -846,7 +879,7 @@ fn parse_entry(
         }
         WalType::SequenceValue => {
             let entry = WalSequenceValue::deserialize_fields(d)?;
-            let (schema, name) = wal_entry_name(entry.qualified_name)?;
+            let (schema, name) = wal_entry_name(entry.qualified_name);
             WalEntry::SequenceValue {
                 schema,
                 name,
@@ -856,7 +889,7 @@ fn parse_entry(
             }
         }
         WalType::UseTable => {
-            let (schema, name) = wal_entry_name(WalUseTable::deserialize_fields(d)?.qualified_name)?;
+            let (schema, name) = wal_entry_name(WalUseTable::deserialize_fields(d)?.qualified_name);
             WalEntry::UseTable { schema, name }
         }
         WalType::InsertTuple => WalEntry::Insert(d.read_object_property(101, "chunk", deserialize_chunk)?),
@@ -905,7 +938,8 @@ impl Replayer {
             | WalEntry::CreateView(info)
             | WalEntry::CreateSequence(info)
             | WalEntry::CreateIndex(info, _)
-            | WalEntry::CreateEntry(info) => roastedduck_ast::visit::create_info_depth(info).stack_size(),
+            | WalEntry::CreateEntry(info)
+            | WalEntry::CreateTrigger(info) => roastedduck_ast::visit::create_info_depth(info).stack_size(),
             _ => rows,
         };
         roastedduck_common::stack::grow_to(stack, move || self.apply(connection, entry))
@@ -970,6 +1004,18 @@ impl Replayer {
                     info,
                 }
                 .execute(&transaction)?;
+            }
+            WalEntry::CreateTrigger(info) => {
+                if !matches!(&info.kind, roastedduck_ast::CreateInfoKind::Trigger(_)) {
+                    return Err(Error::new_bytes(
+                        ErrorKind::DataCorruption,
+                        &b"Corrupt WAL file: trigger entry is missing its base table"[..],
+                    ));
+                }
+                self.catalog.create_trigger(&transaction, &info.schema, &info)?;
+            }
+            WalEntry::DropTrigger { schema, table, name } => {
+                self.catalog.drop_trigger(&transaction, &schema, &table, &name)?;
             }
             WalEntry::Drop {
                 catalog_type,
@@ -1241,16 +1287,14 @@ mod tests {
     }
 
     #[test]
-    fn nested_schema_paths_are_refused_not_truncated() {
-        let (schema, entry) = wal_entry_name(name(&["s", "t"])).unwrap();
+    fn nested_schema_paths_replay_as_schema_keys() {
+        let (schema, entry) = wal_entry_name(name(&["s", "t"]));
         assert_eq!((schema.as_bytes(), entry.as_bytes()), (&b"s"[..], &b"t"[..]));
-        let error = wal_entry_name(name(&["a", "b", "t"])).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::NotImplemented);
-        assert!(error.to_string().contains("Nested schemas are not supported yet: \"a.b.t\""));
-        assert_eq!(wal_schema_name("b".into(), name(&[])).unwrap(), "b");
-        assert_eq!(wal_schema_name(ByteString::new(), name(&["b"])).unwrap(), "b");
-        let error = wal_schema_name(ByteString::new(), name(&["a", "b"])).unwrap_err();
-        assert!(error.to_string().contains("Nested schemas are not supported yet: \"a.b\""));
+        let (schema, entry) = wal_entry_name(name(&["a", "b", "t"]));
+        assert_eq!((schema.as_bytes(), entry.as_bytes()), (&b"a\0b"[..], &b"t"[..]));
+        assert_eq!(wal_schema_name("b".into(), name(&[])), "b");
+        assert_eq!(wal_schema_name(ByteString::new(), name(&["b"])), "b");
+        assert_eq!(wal_schema_name(ByteString::new(), name(&["a", "b"])), "a\0b");
     }
 
     #[test]

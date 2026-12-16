@@ -346,7 +346,7 @@ pub fn bind_returning(
 }
 
 /// `VerifyNotExcluded`: `excluded.column` (of `ON CONFLICT`) cannot be returned.
-fn verify_not_excluded(expression: &mut ParsedExpression) -> Result<()> {
+pub(crate) fn verify_not_excluded(expression: &mut ParsedExpression) -> Result<()> {
     if let ParsedExpressionKind::ColumnRef(column) = &expression.kind {
         let names = &column.column_names;
         let table_name = match names.len() {

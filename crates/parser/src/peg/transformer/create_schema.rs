@@ -9,8 +9,8 @@ const DEFAULT_SCHEMA: &str = "main";
 impl PegTransformer {
     /// `TransformCreateSchemaStmt`: `SCHEMA [IF NOT EXISTS] name`, a dotted path whose leading
     /// parts the binder resolves into a catalog and parent schemas (`Binder::BindCreateSchema`).
-    /// `a.b` keeps the 1.5.6 shape (catalog `a`, schema `b`); a longer path is kept whole in
-    /// `nested_path`.
+    /// `a.b` keeps the 1.5.6 shape (catalog `a`, schema `b`); a longer path keeps its first
+    /// part as the catalog and the rest as the schema key (`[catalog, path..., ""]`).
     pub(super) fn transform_create_schema_stmt(&mut self, parse_result: &ParseResult) -> Result<CreateInfo> {
         let list = parse_result.list()?;
         let if_not_exists = list.has(1)?;
@@ -20,13 +20,11 @@ impl PegTransformer {
             CreateInfoKind::Schema(CreateSchemaInfo::default()),
         );
         info.on_conflict = on_create_conflict(if_not_exists);
-        if path.len() > 2 {
-            info.nested_path = path.iter().map(|part| part.as_str().into()).collect();
+        if path.len() > 1 {
+            info.catalog = path.remove(0).into();
         }
-        info.schema = path.pop().unwrap_or_default().into();
-        if let Some(first) = path.first() {
-            info.catalog = first.as_str().into();
-        }
+        let schema: Vec<ByteString> = path.into_iter().map(ByteString::from).collect();
+        info.schema = roastedduck_ast::schema_key::schema_key(&schema);
         Ok(info)
     }
 

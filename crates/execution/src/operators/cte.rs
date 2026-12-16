@@ -55,6 +55,9 @@ pub struct PhysicalCte {
     children: [PhysicalRef; 2],
     ctename: roastedduck_common::ByteString,
     table_index: u64,
+    /// Whether the definition writes (a data-modifying CTE): everything the query side
+    /// runs waits for it (`cte_body_has_side_effects`).
+    body_has_side_effects: bool,
 }
 
 impl PhysicalCte {
@@ -64,6 +67,7 @@ impl PhysicalCte {
         data: &Arc<CteData>,
         definition: PhysicalRef,
         query: PhysicalRef,
+        body_has_side_effects: bool,
     ) -> Arc<Self> {
         let cte = Arc::new(Self {
             types: query.types().to_vec(),
@@ -71,6 +75,7 @@ impl PhysicalCte {
             children: [definition, query],
             ctename,
             table_index,
+            body_has_side_effects,
         });
         let _ = data.sink.set(Arc::downgrade(&cte));
         cte
@@ -95,6 +100,9 @@ impl PhysicalOperator for PhysicalCte {
     }
     fn is_cte(&self) -> bool {
         true
+    }
+    fn cte_body_has_side_effects(&self) -> bool {
+        self.body_has_side_effects
     }
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();

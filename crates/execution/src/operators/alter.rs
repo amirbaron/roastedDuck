@@ -95,7 +95,22 @@ impl AlterEntryAction {
                 .catalog
                 .table_indexes(transaction, &self.schema, entry.name())
                 .is_empty();
+        // The triggers of a table block altering it if their bodies read it, and renaming
+        // it: they name it (`AlterObject`).
+        let triggers_block = matches!(entry.kind, EntryKind::Table(_))
+            && self
+                .catalog
+                .table_triggers(transaction, &self.schema, entry.name())
+                .iter()
+                .any(|trigger| {
+                    matches!(self.action, AlterAction::Rename(_))
+                        || trigger.dependencies.iter().any(|dependency| {
+                            dependency.flags & roastedduck_ast::LogicalDependency::ALTER_BLOCKING != 0
+                                && entry.is_described_by(&self.schema, &dependency.entry)
+                        })
+                });
         if !has_indexes
+            && !triggers_block
             && self
                 .catalog
                 .dependents(transaction, &self.schema, entry)
@@ -122,6 +137,10 @@ impl AlterEntryAction {
         hook: StorageHook,
     ) -> Result<()> {
         definition.storage = storage;
+        // Every version of the table shares its triggers (`DuckTableEntry(..., triggers)`).
+        if let EntryKind::Table(table) = &entry.kind {
+            definition.triggers = table.triggers.clone();
+        }
         let mut new_entry = self.catalog.new_entry(entry.name(), EntryKind::Table(definition));
         new_entry.inherit_links(entry);
         let mut new_dependencies = None;
@@ -144,6 +163,15 @@ impl AlterEntryAction {
             hook,
             self.info.as_deref().cloned(),
         )?;
+        // `DuckTableEntry::RenameColumn`: the `UPDATE OF` lists of the table's triggers
+        // follow the column.
+        if let Some(roastedduck_ast::AlterInfoKind::AlterTable(roastedduck_ast::AlterTableInfo::RenameColumn(
+            rename,
+        ))) = self.info.as_deref().map(|info| &info.kind)
+        {
+            self.catalog
+                .rename_trigger_columns(transaction, entry, &rename.old_name, &rename.new_name)?;
+        }
         // `AlterObject` records the alter's new dependencies (`CreateDependencies`), which
         // must still exist when the transaction commits.
         if let Some(stored) = new_dependencies {

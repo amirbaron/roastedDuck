@@ -1876,6 +1876,7 @@ impl PegTransformer {
                 materialized,
                 key_targets,
                 payload_aggregates: Vec::new(),
+                is_trigger_generated: false,
             },
         ))
     }

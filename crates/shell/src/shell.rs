@@ -715,7 +715,13 @@ impl Shell {
 
     /// `ExecuteStatement`: runs a statement and renders its result.
     pub fn execute_statement(&mut self, statement: SqlStatement) -> Result<SuccessState> {
-        if !statement.named_param_map.is_empty() {
+        // `has_anonymous_parameters`: positional parameters have no value to take; a named
+        // one may read the user variable of its name (DuckDB 2.0's `$name`).
+        if statement
+            .named_param_map
+            .iter_keys()
+            .any(|(name, _)| name.as_ref().first().is_some_and(u8::is_ascii_digit))
+        {
             self.print_database_error(
                 "Prepared statement parameters cannot be used directly\nTo use prepared statement parameters, use \
                  PREPARE to prepare a statement, followed by EXECUTE",

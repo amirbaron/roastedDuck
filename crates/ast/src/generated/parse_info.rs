@@ -148,8 +148,6 @@ pub struct AlterInfo {
     pub if_not_found: OnEntryNotFound,
     /// `allow_internal` (property 205).
     pub allow_internal: bool,
-    /// The whole `qualified_name` path of an entry in a nested schema (longer than `catalog.schema.name`), empty otherwise. Nested schemas are bound in a later milestone (M3).
-    pub nested_path: Vec<roastedduck_common::ByteString>,
     /// The subclass, serialized as `type` (property 200).
     pub kind: AlterInfoKind,
 }
@@ -211,11 +209,11 @@ impl SerializeObject for AlterInfo {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_property(200, "type", &self.kind.alter_type())?;
         serializer.write_property_with_default(201, "catalog", &(self.catalog))?;
-        serializer.write_property_with_default(202, "schema", &(self.schema))?;
+        serializer.write_property_with_default(202, "schema", &(self.legacy_schema()))?;
         serializer.write_property_with_default(203, "name", &(self.name))?;
         serializer.write_property(204, "if_not_found", &self.if_not_found)?;
         serializer.write_property_with_default(205, "allow_internal", &self.allow_internal)?;
-        if serializer.should_serialize(StorageVersion::V2_0_0) || (self.nested_path.len() > 3) {
+        if serializer.should_serialize(StorageVersion::V2_0_0) || (self.has_nested_name()) {
             serializer.write_property(
                 206,
                 "qualified_name",
@@ -243,8 +241,7 @@ impl DeserializeObject for AlterInfo {
             "qualified_name",
             QualifiedName::default(),
         )?;
-        let (catalog, schema, name, nested_path) =
-            crate::alter_info::qualification(catalog, schema, name, qualified_name);
+        let (catalog, schema, name) = crate::alter_info::qualification(catalog, schema, name, qualified_name);
         let kind = match alter_type {
             AlterType::AlterTable => {
                 AlterInfoKind::AlterTable(AlterTableInfo::deserialize_fields(deserializer)?)
@@ -282,7 +279,6 @@ impl DeserializeObject for AlterInfo {
             name,
             if_not_found,
             allow_internal,
-            nested_path,
             kind,
         })
     }

@@ -90,6 +90,8 @@ struct BoundCteData {
     bind_state: Arc<Mutex<CteBindState>>,
 }
 
+pub(crate) mod build;
+
 /// Binds and plans a query node with its CTEs (DuckDB's `Binder::BindNode(QueryNode &)`).
 ///
 /// Every nested query is bound here (subqueries, views, table macros, CTEs, set operation
@@ -133,9 +135,45 @@ pub fn bind_statement_with_ctes(
     bind_with_ctes(scope, &ctes, bind_inner)
 }
 
+/// `Binder::BindNode(QueryNode &)`'s check of the `WITH` clause: a data-modifying CTE
+/// (`INSERT`, `UPDATE`, `DELETE`, `MERGE` or `COPY`) runs once for the statement, so it
+/// can only be part of the statement's own `WITH` clause, not of a subquery's (the CTEs a
+/// trigger expansion generates excepted).
+fn check_side_effecting_ctes(
+    scope: &BindScope<'_>,
+    ctes: &[(roastedduck_common::ByteString, CommonTableExpressionInfo)],
+) -> Result<()> {
+    if scope.outer.is_none() {
+        return Ok(());
+    }
+    for (_, info) in ctes {
+        if is_side_effecting(&info.query_node) && !info.is_trigger_generated {
+            if matches!(info.query_node.kind, QueryNodeKind::Copy(_)) {
+                return Err(roastedduck_common::Error::binder(
+                    "WITH clause containing a COPY statement must be at the top level",
+                ));
+            }
+            return Err(roastedduck_common::Error::binder(
+                "WITH clause containing a data-modifying statement must be at the top level",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Prepares the first CTE in a child binder, binds the rest and the inner part in it,
-/// then wraps the result in the materialized CTE if it was referenced.
+/// then wraps the result in the materialized CTE if it was referenced, or if it has side
+/// effects (`FinishCTE`).
 fn bind_with_ctes(
+    scope: &mut BindScope<'_>,
+    ctes: &[(roastedduck_common::ByteString, CommonTableExpressionInfo)],
+    bind_inner: &mut dyn FnMut(&mut BindScope<'_>) -> Result<BoundStatement>,
+) -> Result<BoundStatement> {
+    check_side_effecting_ctes(scope, ctes)?;
+    bind_cte_chain(scope, ctes, bind_inner)
+}
+
+fn bind_cte_chain(
     scope: &mut BindScope<'_>,
     ctes: &[(roastedduck_common::ByteString, CommonTableExpressionInfo)],
     bind_inner: &mut dyn FnMut(&mut BindScope<'_>) -> Result<BoundStatement>,
@@ -143,11 +181,6 @@ fn bind_with_ctes(
     let Some(((name, info), rest)) = ctes.split_first() else {
         return bind_inner(scope);
     };
-    // A data-modifying CTE runs whether or not it is referenced, so it cannot wait for
-    // the lazy binding of its first reference.
-    if is_data_modifying(&info.query_node) {
-        return Err(data_modifying_cte_error());
-    }
     let cte = prepare_cte(scope, name, info);
     let mut child = scope.binder.child()?;
     let binding = Binding::new(
@@ -168,9 +201,9 @@ fn bind_with_ctes(
             outer: Some(scope),
         };
         // One child binder per CTE: a `WITH` of many CTEs recurses as deep as it is long.
-        roastedduck_common::stack::grow(|| bind_with_ctes(&mut child_scope, rest, bind_inner))?
+        roastedduck_common::stack::grow(|| bind_cte_chain(&mut child_scope, rest, bind_inner))?
     };
-    Ok(finish_cte(scope, cte, child, child_result))
+    finish_cte(scope, cte, child, child_result)
 }
 
 /// DuckDB's `Binder::PrepareCTE`: the CTE is bound lazily, on first reference.
@@ -193,13 +226,29 @@ fn prepare_cte(
     }
 }
 
-/// DuckDB's `Binder::FinishCTE`.
+/// DuckDB's `Binder::FinishCTE`. A side-effecting CTE that was not referenced is bound
+/// now: it always runs.
 fn finish_cte(
     scope: &mut BindScope<'_>,
     cte: BoundCteData,
     mut child_binder: super::Binder,
     child: BoundStatement,
-) -> BoundStatement {
+) -> Result<BoundStatement> {
+    let unbound_side_effects = {
+        let state = cte
+            .bind_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.bound.is_none() && is_side_effecting(&state.definition)
+    };
+    if unbound_side_effects {
+        super::tableref::bind_cte_query(
+            &cte.bind_state,
+            cte.setop_index,
+            &BindingAlias::new(&cte.name),
+            Some(scope),
+        )?;
+    }
     let (bound, query_binder) = {
         let mut state = cte
             .bind_state
@@ -210,7 +259,7 @@ fn finish_cte(
     let (Some(bound), Some(mut query_binder)) = (bound, query_binder) else {
         // Never referenced: the CTE is not bound at all.
         scope.binder.move_correlated_expressions(&mut child_binder);
-        return child;
+        return Ok(child);
     };
     child_binder.merge_correlated_columns(&query_binder.correlated_columns.clone());
     scope.binder.move_correlated_expressions(&mut child_binder);
@@ -227,7 +276,7 @@ fn finish_cte(
     scope.binder.has_unplanned_dependent_joins = scope.binder.has_unplanned_dependent_joins
         || child_binder.has_unplanned_dependent_joins
         || query_binder.has_unplanned_dependent_joins;
-    BoundStatement::new(plan, child.names, child.types)
+    Ok(BoundStatement::new(plan, child.names, child.types))
 }
 
 /// Binds the node itself (DuckDB's `BindNode` switch).
@@ -236,17 +285,86 @@ fn bind_node_kind(scope: &mut BindScope<'_>, node: &mut QueryNode) -> Result<Bou
         QueryNodeKind::Select(_) => bind_select_node::bind_select(scope, node),
         QueryNodeKind::SetOperation(_) => bind_setop_node::bind_set_operation(scope, node),
         QueryNodeKind::RecursiveCte(_) => bind_recursive_cte_node::bind_recursive_cte(scope, node),
-        // TODO(M3): data-modifying CTEs.
         QueryNodeKind::Insert(_)
         | QueryNodeKind::Update(_)
         | QueryNodeKind::Delete(_)
         | QueryNodeKind::Merge(_)
-        | QueryNodeKind::Copy(_) => Err(data_modifying_cte_error()),
+        | QueryNodeKind::Copy(_) => bind_dml_node(scope, node),
     }
 }
 
-/// Whether `node` is the DML node of a data-modifying CTE.
-const fn is_data_modifying(node: &QueryNode) -> bool {
+/// `BindNode` of an `InsertQueryNode`, `UpdateQueryNode`, `DeleteQueryNode`,
+/// `MergeQueryNode` or `CopyQueryNode`: the body of a data-modifying CTE, bound as its
+/// statement (whose own `WITH` clause is the node's CTE map, bound around it already).
+fn bind_dml_node(scope: &mut BindScope<'_>, node: &QueryNode) -> Result<BoundStatement> {
+    let cte_map = roastedduck_ast::CommonTableExpressionMap::default();
+    match node.kind.clone() {
+        QueryNodeKind::Insert(insert) => {
+            let insert = *insert;
+            let (catalog, schema, table) = insert.qualified_name.clone().into_parts_or(
+                roastedduck_common::ByteString::new(),
+                roastedduck_common::ByteString::new(),
+                roastedduck_common::ByteString::new(),
+            );
+            let mut statement = roastedduck_ast::InsertStatement {
+                select_statement: insert.select_statement,
+                columns: insert.columns,
+                catalog,
+                schema,
+                table,
+                table_ref: insert.table_ref,
+                returning_list: insert.returning_list,
+                on_conflict_info: insert.on_conflict_info,
+                cte_map,
+                default_values: insert.default_values,
+                column_order: insert.column_order,
+            };
+            super::statement::modify::bind_insert(scope, &mut statement)
+        }
+        QueryNodeKind::Update(update) => {
+            let mut statement = roastedduck_ast::UpdateStatement {
+                table: update.table,
+                from_table: update.from_table,
+                set_info: update.set_info,
+                returning_list: update.returning_list,
+                cte_map,
+                prioritize_table_when_binding: update.prioritize_table_when_binding,
+            };
+            super::statement::modify::bind_update(scope, &mut statement)
+        }
+        QueryNodeKind::Delete(delete) => {
+            let mut statement = roastedduck_ast::DeleteStatement {
+                table: delete.table,
+                condition: delete.condition,
+                using_clauses: delete.using_clauses,
+                returning_list: delete.returning_list,
+                cte_map,
+            };
+            super::statement::modify::bind_delete(scope, &mut statement)
+        }
+        QueryNodeKind::Merge(merge) => {
+            let merge = *merge;
+            let mut statement = roastedduck_ast::MergeIntoStatement {
+                target: merge.target,
+                source: merge.source,
+                join_condition: merge.join_condition,
+                using_columns: merge.using_columns,
+                actions: merge.actions.into_iter().collect(),
+                returning_list: merge.returning_list,
+                cte_map,
+            };
+            super::statement::merge_into::bind_merge_into(scope, &mut statement)
+        }
+        QueryNodeKind::Copy(copy) => {
+            let mut info = copy.info;
+            super::statement::copy::bind_copy(scope, &mut info)
+        }
+        _ => Err(roastedduck_common::Error::internal("not a data-modifying query node")),
+    }
+}
+
+/// Whether `node` is the body of a side-effecting CTE (`IsSideEffectingQueryNode`).
+pub(crate) const fn is_side_effecting(node: &QueryNode) -> bool {
     matches!(
         node.kind,
         QueryNodeKind::Insert(_)
@@ -254,11 +372,5 @@ const fn is_data_modifying(node: &QueryNode) -> bool {
             | QueryNodeKind::Delete(_)
             | QueryNodeKind::Merge(_)
             | QueryNodeKind::Copy(_)
-    )
-}
-
-fn data_modifying_cte_error() -> roastedduck_common::Error {
-    roastedduck_common::Error::not_implemented(
-        "Data-modifying statements (INSERT, UPDATE, DELETE, COPY) in a WITH clause are not supported yet",
     )
 }

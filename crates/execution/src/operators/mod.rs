@@ -59,6 +59,7 @@ pub use cross_product::{CrossProductExecutor, CrossProductGlobal, PhysicalCrossP
 pub use cte::{CteData, PhysicalCte, PhysicalCteScan, PhysicalRecursiveCte, RecursiveCteState};
 pub use ddl::{
     BackendAlterAction, BackendCreateAction, BackendDropAction, CatalogTableCreator, CreateEntryAction,
+    CreateTriggerAction,
     CreateIndexAction, CreateSchemaAction, CreateSequenceAction, CreateViewAction, DdlAction, DropAction,
     IndexBindIntent, NoAction, PhysicalDdl, bind_table_indexes, bind_table_indexes_with_intent,
     dropped_table_references, replaced_table_references,

@@ -23,6 +23,8 @@ pub enum CatalogType {
     CopyFunction,
     Macro,
     TableMacro,
+    /// A trigger, kept in the set of its table (`TRIGGER_ENTRY`).
+    Trigger,
 }
 
 impl CatalogType {
@@ -44,6 +46,7 @@ impl CatalogType {
             Self::CopyFunction => A::CopyFunctionEntry,
             Self::Macro => A::MacroEntry,
             Self::TableMacro => A::TableMacroEntry,
+            Self::Trigger => A::TriggerEntry,
         }
     }
 
@@ -65,6 +68,7 @@ impl CatalogType {
             A::CopyFunctionEntry => Self::CopyFunction,
             A::MacroEntry => Self::Macro,
             A::TableMacroEntry => Self::TableMacro,
+            A::TriggerEntry => Self::Trigger,
             _ => return None,
         })
     }
@@ -86,13 +90,19 @@ impl CatalogType {
             Self::CopyFunction => "Copy Function",
             Self::Macro => "Macro Function",
             Self::TableMacro => "Table Macro Function",
+            Self::Trigger => "Trigger",
         }
     }
 }
 
 /// A schema and the sets holding its objects (DuckDB's `DuckSchemaEntry`).
+///
+/// A schema's sets belong to its schema key ([`roastedduck_ast::schema_key`]): its name for
+/// a top-level schema, its whole path for a nested one.
 #[derive(Debug, Default)]
 pub struct SchemaEntry {
+    /// The schemas nested in this one (`DuckSchemaEntry::schemas`).
+    pub schemas: Arc<CatalogSet>,
     /// Tables and views share one namespace.
     pub tables: Arc<CatalogSet>,
     /// Scalar/aggregate functions and macros share one namespace.
@@ -107,11 +117,12 @@ pub struct SchemaEntry {
 }
 
 impl SchemaEntry {
-    /// The empty schema `schema` of catalog `catalog`.
+    /// The empty schema of catalog `catalog` whose schema key is `schema`.
     pub fn new(catalog: &crate::CatalogName, schema: impl AsRef<[u8]>) -> Self {
         let schema = schema.as_ref();
         let set = || Arc::new(CatalogSet::new(catalog, schema));
         Self {
+            schemas: set(),
             tables: set(),
             functions: set(),
             table_functions: set(),
@@ -163,6 +174,28 @@ pub struct TableEntry {
     pub storage: Option<Arc<roastedduck_storage::DataTable>>,
     /// Engine-owned remote table implementation; mutually exclusive with storage.
     pub backend: Option<Arc<dyn crate::backend::TableBackend>>,
+    /// The table's triggers (`DuckTableEntry::triggers`), which every version of the table
+    /// shares.
+    pub triggers: TableTriggers,
+}
+
+/// The set of a table's triggers (`DuckTableEntry::triggers`): a trigger is only unique
+/// within its table. Every version an `ALTER` makes of the table shares it, as DuckDB hands
+/// the set on to each new `DuckTableEntry`; it is created with the table's first trigger,
+/// in the table's catalog and schema.
+#[derive(Clone, Debug, Default)]
+pub struct TableTriggers(Arc<std::sync::OnceLock<Arc<CatalogSet>>>);
+
+impl TableTriggers {
+    /// The set, if a trigger was ever created on the table.
+    pub fn set(&self) -> Option<&Arc<CatalogSet>> {
+        self.0.get()
+    }
+
+    /// The set, created by `create` for the table's first trigger.
+    pub fn get_or_create(&self, create: impl FnOnce() -> CatalogSet) -> &Arc<CatalogSet> {
+        self.0.get_or_init(|| Arc::new(create()))
+    }
 }
 
 impl TableEntry {
@@ -199,6 +232,7 @@ impl TableEntry {
             constraints: info.constraints.clone(),
             storage: None,
             backend: None,
+            triggers: TableTriggers::default(),
         }
     }
 
@@ -494,6 +528,9 @@ pub enum EntryKind {
     TableMacro(MacroEntry),
     /// A collation an extension registers (`CollateCatalogEntry`).
     Collation(CollationEntry),
+    /// `CREATE TRIGGER` (`TriggerCatalogEntry`): the trigger's definition, its name and
+    /// schema in the entry and its set.
+    Trigger(Box<roastedduck_ast::CreateTriggerInfo>),
 }
 
 impl EntryKind {
@@ -658,6 +695,11 @@ impl CatalogEntry {
                 trees_depth(index.info.parsed_expressions.iter_mut(), types.iter())
             }
             EntryKind::Type(ty) => trees_depth([], [&ty.user_type]),
+            EntryKind::Trigger(trigger) => trigger
+                .trigger_action
+                .as_deref_mut()
+                .map(query_depth)
+                .unwrap_or_default(),
             _ => roastedduck_ast::StatementDepth::default(),
         };
     }
@@ -682,6 +724,7 @@ impl CatalogEntry {
             EntryKind::Macro(function) => EntryKind::Macro(function.clone()),
             EntryKind::TableMacro(function) => EntryKind::TableMacro(function.clone()),
             EntryKind::Index(index) => EntryKind::Index(index.clone()),
+            EntryKind::Trigger(trigger) => EntryKind::Trigger(trigger.clone()),
             _ => return None,
         };
         let mut copy = Self::with_oid(self.name.clone(), kind, oid);
@@ -702,13 +745,28 @@ impl CatalogEntry {
         self.comment.clone_from(&previous.comment);
     }
 
-    /// This entry of `schema` as the subject of a dependency.
+    /// This entry of the schema with key `schema` as the subject of a dependency (for a
+    /// schema: the key of the schema containing it).
+    ///
+    /// A trigger is named with its table (`GetLookupProperties`): it is only unique within
+    /// it.
     pub fn info(&self, schema: impl AsRef<[u8]>) -> roastedduck_ast::CatalogEntryInfo {
         roastedduck_ast::CatalogEntryInfo {
             catalog_type: self.dependency_type(),
             schema: schema.as_ref().into(),
             name: self.name.clone(),
-            nested_schema_path: Vec::new(),
+            table: self.trigger_table().cloned().unwrap_or_default(),
+        }
+    }
+
+    /// The table a trigger is defined on.
+    pub fn trigger_table(&self) -> Option<&roastedduck_common::ByteString> {
+        match &self.kind {
+            EntryKind::Trigger(trigger) => match &trigger.base_table.kind {
+                roastedduck_ast::TableRefKind::BaseTable(table) => Some(table.qualified_name.name()),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -721,6 +779,9 @@ impl CatalogEntry {
         info.catalog_type == self.dependency_type()
             && info.schema.eq_ignore_ascii_case(schema.as_ref())
             && info.name.eq_ignore_ascii_case(&self.name)
+            && info
+                .table
+                .eq_ignore_ascii_case(self.trigger_table().map_or(&[][..], |table| table.as_bytes()))
     }
 
     pub fn name(&self) -> &roastedduck_common::ByteString {
@@ -743,6 +804,7 @@ impl CatalogEntry {
             EntryKind::Macro(_) => CatalogType::Macro,
             EntryKind::TableMacro(_) => CatalogType::TableMacro,
             EntryKind::Collation(_) => CatalogType::Collation,
+            EntryKind::Trigger(_) => CatalogType::Trigger,
         }
     }
 

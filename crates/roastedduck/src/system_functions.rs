@@ -170,17 +170,17 @@ fn visible_catalogs(context: &ClientContext) -> Vec<&Arc<Catalog>> {
     catalogs
 }
 
-/// Every `(catalog, schema entry, schema)` visible to the transaction.
-fn schemas(context: &ClientContext) -> Result<Vec<(&Arc<Catalog>, Arc<CatalogEntry>)>> {
+/// Every `(catalog, schema key, schema entry)` visible to the transaction: each schema
+/// followed by the schemas nested in it (`Catalog::ScanSchemas`). The key names the schema
+/// to the catalog; the entry's name is the schema's own (the `schema_name` columns).
+/// A schema of [`schemas`]: its catalog, its schema key and its entry.
+type SchemaRow<'a> = (&'a Arc<Catalog>, ByteString, Arc<CatalogEntry>);
+
+fn schemas(context: &ClientContext) -> Result<Vec<SchemaRow<'_>>> {
     let mut result = Vec::new();
     for catalog in visible_catalogs(context) {
-        for schema in catalog.scan_entries(
-            &context.function_client,
-            &context.transaction,
-            roastedduck_catalog::CatalogType::Schema,
-            b"",
-        )? {
-            result.push((catalog, schema));
+        for (key, schema) in catalog.scan_schemas(&context.function_client, &context.transaction)? {
+            result.push((catalog, key, schema));
         }
     }
     Ok(result)
@@ -253,37 +253,38 @@ const SCHEMA_COLUMNS: Columns = &[
     ("tags", string_map),
     ("internal", boolean),
     ("sql", varchar),
+    ("parent_schema", varchar),
+    ("parent_schema_oid", bigint),
 ];
 
 /// `duckdb_schemas()`.
 fn schema_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     let mut rows: Vec<(ByteString, ByteString, Vec<Value>)> = Vec::new();
-    let mut push =
-        |catalog: &[u8], catalog_oid: u64, schema: &[u8], schema_oid: u64, internal: bool| -> Result<()> {
-            rows.push((
-                catalog.to_ascii_lowercase().into(),
-                schema.to_ascii_lowercase().into(),
-                vec![
-                    oid(schema_oid),
-                    text(catalog)?,
-                    oid(catalog_oid),
-                    text(schema)?,
-                    null_text(),
-                    empty_map(),
-                    Value::boolean(internal),
-                    null_text(),
-                ],
-            ));
-            Ok(())
-        };
-    for (catalog, schema) in schemas(context)? {
-        push(
-            &catalog.name(),
-            catalog.oid(),
-            schema.name(),
-            schema.oid,
-            schema.internal,
-        )?;
+    for (catalog, schema_key, schema) in schemas(context)? {
+        let catalog_name = catalog.name();
+        // A nested schema names its parent (`GetParentSchema`).
+        let parent = roastedduck_ast::schema_key::schema_key_parent(&schema_key)
+            .and_then(|parent| catalog.schema(&context.transaction, parent));
+        rows.push((
+            catalog_name.to_ascii_lowercase().into(),
+            schema.name().to_ascii_lowercase(),
+            vec![
+                oid(schema.oid),
+                text(&*catalog_name)?,
+                oid(catalog.oid()),
+                text(schema.name())?,
+                null_text(),
+                empty_map(),
+                Value::boolean(schema.internal),
+                null_text(),
+                parent
+                    .as_ref()
+                    .map_or_else(|| Ok(null_text()), |parent| text(parent.name()))?,
+                parent
+                    .as_ref()
+                    .map_or_else(|| Value::null(LogicalType::BIGINT), |parent| oid(parent.oid)),
+            ],
+        ));
     }
     rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     Ok(rows.into_iter().map(|(_, _, row)| row).collect())
@@ -349,7 +350,6 @@ fn base_info(
         dependencies: LogicalDependencyList::default(),
         kind,
         extension_name: roastedduck_common::ByteString::new(),
-        nested_path: Vec::new(),
     }
 }
 
@@ -375,12 +375,12 @@ const TABLE_COLUMNS: Columns = &[
 /// `duckdb_tables()`.
 fn table_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
-    for (catalog, schema) in schemas(context)? {
+    for (catalog, schema_key, schema) in schemas(context)? {
         for entry in catalog.scan_entries(
             &context.function_client,
             &context.transaction,
             roastedduck_catalog::CatalogType::Table,
-            schema.name(),
+            &schema_key,
         )? {
             let EntryKind::Table(table) = &entry.kind else {
                 continue;
@@ -400,7 +400,7 @@ fn table_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             // The entry's `CreateInfo` copies its trees, which are rendered and dropped: on
             // the stack that takes.
             let row = roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<Vec<Value>> {
-                let info = table_create_info("", schema.name(), &entry, table);
+                let info = table_create_info("", &schema_key, &entry, table);
                 Ok(vec![
                     text(&*catalog.name())?,
                     oid(catalog.oid()),
@@ -445,12 +445,12 @@ const VIEW_COLUMNS: Columns = &[
 /// `duckdb_views()`.
 fn view_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
-    for (catalog, schema) in schemas(context)? {
+    for (catalog, schema_key, schema) in schemas(context)? {
         for entry in catalog.scan_entries(
             &context.function_client,
             &context.transaction,
             roastedduck_catalog::CatalogType::Table,
-            schema.name(),
+            &schema_key,
         )? {
             let EntryKind::View(view) = &entry.kind else {
                 continue;
@@ -460,7 +460,7 @@ fn view_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             let row = roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<Vec<Value>> {
                 let info = base_info(
                     "",
-                    schema.name(),
+                    &schema_key,
                     entry.temporary,
                     CreateInfoKind::View(Box::new(CreateViewInfo {
                         view_name: entry.name().to_owned(),
@@ -499,6 +499,75 @@ fn view_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     Ok(rows)
 }
 
+const TRIGGER_COLUMNS: Columns = &[
+    ("database_name", varchar),
+    ("database_oid", bigint),
+    ("schema_name", varchar),
+    ("schema_oid", bigint),
+    ("trigger_name", varchar),
+    ("trigger_oid", bigint),
+    ("table_name", varchar),
+    ("action_timing", varchar),
+    ("event_manipulation", varchar),
+    ("columns", varchar_list),
+    ("for_each", varchar),
+    ("comment", varchar),
+    ("tags", string_map),
+    ("temporary", boolean),
+    ("sql", varchar),
+];
+
+/// `duckdb_triggers()` (`duckdb_triggers.cpp`): the triggers of every table, table by
+/// table.
+fn trigger_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
+    let mut rows = Vec::new();
+    for (catalog, schema_key, schema) in schemas(context)? {
+        for table in catalog.scan_entries(
+            &context.function_client,
+            &context.transaction,
+            roastedduck_catalog::CatalogType::Table,
+            &schema_key,
+        )? {
+            if !matches!(table.kind, EntryKind::Table(_)) {
+                continue;
+            }
+            for entry in catalog.table_triggers(&context.transaction, &schema_key, table.name()) {
+                let EntryKind::Trigger(trigger) = &entry.kind else {
+                    continue;
+                };
+                let row = roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<Vec<Value>> {
+                    Ok(vec![
+                        text(&*catalog.name())?,
+                        oid(catalog.oid()),
+                        text(schema.name())?,
+                        oid(schema.oid),
+                        text(entry.name())?,
+                        oid(entry.oid),
+                        text(entry.trigger_table().cloned().unwrap_or_default())?,
+                        text(trigger.timing.name())?,
+                        text(trigger.event_type.name())?,
+                        Value::list(
+                            LogicalType::VARCHAR,
+                            trigger
+                                .columns
+                                .iter()
+                                .map(|column| Value::try_varchar(column))
+                                .collect::<Result<_>>()?,
+                        ),
+                        text(trigger.for_each.name())?,
+                        comment_text(&entry.comment)?,
+                        empty_map(),
+                        Value::boolean(entry.temporary),
+                        text(roastedduck_ast::trigger_entry_sql(entry.name(), trigger))?,
+                    ])
+                })?;
+                rows.push(row);
+            }
+        }
+    }
+    Ok(rows)
+}
+
 const INDEX_COLUMNS: Columns = &[
     ("database_name", varchar),
     ("database_oid", bigint),
@@ -519,12 +588,12 @@ const INDEX_COLUMNS: Columns = &[
 /// `duckdb_indexes()`.
 fn index_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
-    for (catalog, schema) in schemas(context)? {
+    for (catalog, schema_key, schema) in schemas(context)? {
         for entry in catalog.scan_entries(
             &context.function_client,
             &context.transaction,
             roastedduck_catalog::CatalogType::Index,
-            schema.name(),
+            &schema_key,
         )? {
             let EntryKind::Index(index) = &entry.kind else {
                 continue;
@@ -534,7 +603,7 @@ fn index_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                     &context.function_client,
                     &context.transaction,
                     roastedduck_catalog::CatalogType::Table,
-                    schema.name(),
+                    &schema_key,
                     &index.info.table,
                 )?
                 .map_or_else(|| Value::null(LogicalType::BIGINT), |table| oid(table.oid));
@@ -608,12 +677,12 @@ const SEQUENCE_COLUMNS: Columns = &[
 /// `duckdb_sequences()`.
 fn sequence_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
-    for (catalog, schema) in schemas(context)? {
+    for (catalog, schema_key, schema) in schemas(context)? {
         for entry in catalog.scan_entries(
             &context.function_client,
             &context.transaction,
             roastedduck_catalog::CatalogType::Sequence,
-            schema.name(),
+            &schema_key,
         )? {
             let EntryKind::Sequence(sequence) = &entry.kind else {
                 continue;
@@ -742,12 +811,12 @@ fn column_row(
 /// `duckdb_columns()`: the columns of every table and view.
 fn column_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
-    for (catalog, schema) in schemas(context)? {
+    for (catalog, schema_key, schema) in schemas(context)? {
         for entry in catalog.scan_entries(
             &context.function_client,
             &context.transaction,
             roastedduck_catalog::CatalogType::Table,
-            schema.name(),
+            &schema_key,
         )? {
             match &entry.kind {
                 EntryKind::Table(table) => {
@@ -950,6 +1019,7 @@ pub(crate) fn catalog_table_functions() -> Vec<TableFunctionSet> {
         rows_function("duckdb_tables", TABLE_COLUMNS, table_rows),
         views_function(),
         rows_function("duckdb_indexes", INDEX_COLUMNS, index_rows),
+        rows_function("duckdb_triggers", TRIGGER_COLUMNS, trigger_rows),
         rows_function("duckdb_sequences", SEQUENCE_COLUMNS, sequence_rows),
         rows_function("duckdb_columns", COLUMN_COLUMNS, column_rows),
         rows_function("duckdb_memory", MEMORY_COLUMNS, memory_rows),
@@ -1045,7 +1115,7 @@ struct CoordinateSystemOids(Vec<u64>);
 fn coordinate_system_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     use roastedduck_types::geometry::DEFAULT_COORDINATE_SYSTEMS;
     const KEY: &str = "duckdb_coordinate_systems_oids";
-    let Some((system, main)) = schemas(context)?.into_iter().find(|(catalog, schema)| {
+    let Some((system, _, main)) = schemas(context)?.into_iter().find(|(catalog, _, schema)| {
         catalog.name().eq_ignore_ascii_case(b"system") && schema.name() == roastedduck_catalog::DEFAULT_SCHEMA
     }) else {
         return Ok(Vec::new());
@@ -1338,8 +1408,9 @@ pub(crate) fn context_scalar_functions() -> Vec<ScalarFunctionSet> {
             "current_database",
             roastedduck_planner::ClientContext::default_catalog,
         ),
+        // `CatalogSearchEntry::GetSchemaName`: a nested schema by its path.
         context_function("current_schema", |context| {
-            context.default_schema().to_owned().into()
+            roastedduck_ast::schema_key::schema_key_display(context.default_schema())
         }),
         in_search_path_function(),
         getvariable_function(),
@@ -2049,7 +2120,7 @@ const DEPENDENCY_COLUMNS: Columns = &[
 fn dependency_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     let mut entries = Vec::new();
     if let Some(catalog) = context.catalogs.first() {
-        for schema in catalog.schemas().scan(&context.transaction) {
+        for (schema_key, schema) in catalog.schema_tree(&context.transaction) {
             let Some(contents) = schema_contents(&schema) else {
                 continue;
             };
@@ -2062,7 +2133,7 @@ fn dependency_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 &contents.indexes,
             ] {
                 for entry in set.scan(&context.transaction) {
-                    entries.push((schema.name().to_owned(), entry));
+                    entries.push((schema_key.clone(), entry));
                 }
             }
         }
@@ -2472,7 +2543,7 @@ fn function_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
         ]);
         Ok(())
     };
-    for (catalog, schema) in schemas(context)? {
+    for (catalog, _, schema) in schemas(context)? {
         let Some(contents) = schema_contents(&schema) else {
             continue;
         };
@@ -2603,13 +2674,13 @@ fn type_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     }
     let mut rows = Vec::new();
     let mut seen_oids = std::collections::HashSet::new();
-    for (catalog, schema) in schemas(context)? {
+    for (catalog, schema_key, schema) in schemas(context)? {
         let mut types: Vec<TypeRow> = Vec::new();
         for entry in catalog.scan_entries(
             &context.function_client,
             &context.transaction,
             roastedduck_catalog::CatalogType::Type,
-            schema.name(),
+            &schema_key,
         )? {
             if let EntryKind::Type(ty) = &entry.kind {
                 types.push(TypeRow {
@@ -2847,13 +2918,13 @@ fn constraint_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
     let mut constraint_index = 0i64;
     let list = |ty: LogicalType, values: Vec<Value>| Value::list(ty, values);
-    for (catalog, schema) in schemas(context)? {
+    for (catalog, schema_key, schema) in schemas(context)? {
         let mut tables: Vec<_> = catalog
             .scan_entries(
                 &context.function_client,
                 &context.transaction,
                 roastedduck_catalog::CatalogType::Table,
-                schema.name(),
+                &schema_key,
             )?
             .into_iter()
             .filter(|entry| matches!(entry.kind, EntryKind::Table(_)))
@@ -3188,8 +3259,11 @@ fn in_search_path_function() -> ScalarFunctionSet {
                     } else {
                         let database = database.to_varchar_bytes()?;
                         let schema = schema.to_varchar_bytes()?;
+                        // `SchemaInSearchPath` compares `GetSchemaName()`: a nested schema by its
+                        // path, written as a qualified name.
                         Value::boolean(path.0.iter().any(|(c, s)| {
-                            c.eq_ignore_ascii_case(&database) && s.eq_ignore_ascii_case(&schema)
+                            c.eq_ignore_ascii_case(&database)
+                                && roastedduck_ast::schema_key::schema_key_display(s).eq_ignore_ascii_case(&schema)
                         }))
                     };
                 output.set_value(row, &value)?;
@@ -3293,7 +3367,8 @@ pub(crate) fn pragma_query(name: impl AsRef<[u8]>, parameters: &[Value]) -> Resu
         b"table_info" => format!("SELECT * FROM pragma_table_info({});", quoted(&first()?)),
         b"storage_info" => format!("SELECT * FROM pragma_storage_info({});", quoted(&first()?)),
         b"show_tables_expanded" => roastedduck_planner::SHOW_TABLES_EXPANDED.to_owned(),
-        b"show_tables" => "with \"tables\" as (SELECT table_name as \"name\" FROM duckdb_tables WHERE in_search_path(database_name, schema_name)), \"views\" as (SELECT view_name as \"name\" FROM duckdb_views WHERE in_search_path(database_name, schema_name)), db_objects as (SELECT \"name\" FROM \"tables\" UNION ALL SELECT \"name\" FROM \"views\") SELECT \"name\" FROM db_objects ORDER BY \"name\";".to_owned(),
+        // `PragmaShowTables`: the statement itself (2.0.1 filters by schema object ids).
+        b"show_tables" => "SHOW TABLES".to_owned(),
         b"show_databases" => "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY database_name;".to_owned(),
         b"database_list" => "SELECT * FROM pragma_database_list;".to_owned(),
         b"database_size" => "SELECT * FROM pragma_database_size();".to_owned(),

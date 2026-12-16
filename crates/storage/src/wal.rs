@@ -79,6 +79,10 @@ pub enum WalType {
     DeleteTuple = 27,
     UpdateTuple = 28,
     RowGroupData = 29,
+    /// `CREATE_TRIGGER` (DuckDB 2.0).
+    CreateTrigger = 30,
+    /// `DROP_TRIGGER` (DuckDB 2.0).
+    DropTrigger = 31,
     WalVersion = 98,
     Checkpoint = 99,
     WalFlush = 100,
@@ -111,6 +115,8 @@ impl WalType {
             27 => Self::DeleteTuple,
             28 => Self::UpdateTuple,
             29 => Self::RowGroupData,
+            30 => Self::CreateTrigger,
+            31 => Self::DropTrigger,
             98 => Self::WalVersion,
             99 => Self::Checkpoint,
             100 => Self::WalFlush,
@@ -209,12 +215,14 @@ impl WalBatch {
         self.use_table(table)
     }
 
-    /// Writes `USE_TABLE` for `table` (`WriteSetTable`).
+    /// Writes `USE_TABLE` for `table` (`WriteSetTable`): the table's schema path (its
+    /// schema key expanded) and its name.
     pub fn use_table(&mut self, table: &Arc<DataTableInfo>) -> Result<()> {
         let entry = WalUseTable {
-            qualified_name: QualifiedName {
-                path: vec![table.schema_name(), table.table_name()],
-            },
+            qualified_name: QualifiedName::from_qualification(
+                roastedduck_ast::schema_key::schema_key_path(&table.schema_name()),
+                table.table_name(),
+            ),
         };
         self.entry(WalType::UseTable, |s| entry.serialize_fields(s))?;
         self.current_table = Some(Arc::clone(table));
@@ -269,10 +277,12 @@ impl WalBatch {
         counter: i64,
         last_value: Option<i64>,
     ) -> Result<()> {
+        // The sequence's schema path (its schema key expanded) and its name.
         let entry = WalSequenceValue {
-            qualified_name: QualifiedName {
-                path: vec![schema.as_ref().into(), name.as_ref().into()],
-            },
+            qualified_name: QualifiedName::from_qualification(
+                roastedduck_ast::schema_key::schema_key_path(schema.as_ref()),
+                name.as_ref(),
+            ),
             usage_count,
             counter,
             last_value,
@@ -758,10 +768,15 @@ impl WalGuard<'_> {
         }
         let mut batch = self.wal.batch();
         batch.entry(WalType::Checkpoint, |s| WalCheckpoint { meta_block }.serialize_fields(s))?;
-        // The marker is written even when commits are not (`WriteCheckpoint`).
+        // The marker is written even when commits are not (`WriteCheckpoint`), and it is
+        // written and synced with `WriteCheckpoint` + `Flush` (`storage_manager.cpp:292-293`),
+        // not a commit's `FlushCommit`: `debug_checkpoint_abort = 'before_wal_flush'` does
+        // not apply to it.
         let no_writes = std::mem::take(&mut self.state.no_writes);
+        let abort_before_flush = std::mem::take(&mut self.state.abort_before_flush);
         let result = self.commit(batch);
         self.state.no_writes = no_writes;
+        self.state.abort_before_flush = abort_before_flush;
         result?;
         // A checkpoint WAL left by an earlier checkpoint is obsolete; the new one is
         // created by the first commit.
@@ -1024,8 +1039,9 @@ impl WalReader {
         }
     }
 
-    /// Reads the payload of the next entry and verifies its checksum. A torn entry is a
-    /// serialization error, a checksum mismatch an I/O error.
+    /// Reads the payload of the next entry and verifies its checksum
+    /// (`GetEntryDeserializer`). A torn or empty entry is a serialization error, a checksum
+    /// mismatch data corruption.
     pub fn next_entry(&mut self) -> Result<Vec<u8>> {
         if self.version == WAL_ENCRYPTED_VERSION_NUMBER {
             return self.next_encrypted_entry();
@@ -1044,15 +1060,11 @@ impl WalReader {
                 self.file_size
             )));
         }
-        let mut payload =
-            vec![0u8; usize::try_from(size).map_err(|_| Error::serialization("WAL entry too large"))?];
+        let mut payload = allocate_entry_buffer(size)?;
         self.read_data(&mut payload)?;
         let computed = checksum(&payload);
         if computed != stored {
-            return Err(io_error(roastedduck_common::byte_format!(
-                "Corrupt WAL file: entry at byte position {offset} computed checksum {computed} does not match \
-                 stored checksum {stored}"
-            )));
+            return Err(checksum_mismatch(offset, computed, stored));
         }
         Ok(payload)
     }
@@ -1060,7 +1072,7 @@ impl WalReader {
     /// Reads and decrypts the payload of the next entry of an encrypted WAL
     /// (`GetEntryDeserializer` of version 3): `[size][nonce][encrypted checksum and
     /// payload][tag of GCM]`. A torn entry is a serialization error, a wrong tag an
-    /// invalid input error, a checksum mismatch an I/O error.
+    /// invalid input error, a checksum mismatch data corruption.
     fn next_encrypted_entry(&mut self) -> Result<Vec<u8>> {
         let Some(encryption) = self.encryption.clone() else {
             return Err(io_error(roastedduck_common::byte_format!(
@@ -1092,11 +1104,12 @@ impl WalReader {
             roastedduck_crypto::DEFAULT_ENCRYPTION_KEY_LENGTH,
             encryption.version,
         )?;
-        let mut buffer = vec![
-            0u8;
-            usize::try_from(ciphertext_size)
-                .map_err(|_| Error::serialization("WAL entry too large"))?
-        ];
+        let mut buffer = allocate_entry_buffer(ciphertext_size)?;
+        // `AllocateEntryBuffer(state_p, size)` for the decrypted payload: an empty entry is
+        // a torn tail here too.
+        if size == 0 {
+            return Err(empty_entry());
+        }
         self.read_data(&mut buffer)?;
         if encryption.cipher == CipherType::Gcm {
             let mut tag = EncryptionTag::default();
@@ -1111,13 +1124,41 @@ impl WalReader {
         let payload = buffer.split_off(8);
         let computed = checksum(&payload);
         if computed != stored {
-            return Err(io_error(roastedduck_common::byte_format!(
-                "Corrupt WAL file: entry at byte position {offset} computed checksum {computed} does not match \
-                 stored checksum {stored}"
-            )));
+            return Err(checksum_mismatch(offset, computed, stored));
         }
         Ok(payload)
     }
+}
+
+/// The error of an entry whose frame says it is empty (`AllocateEntryBuffer`,
+/// `wal_replay.cpp:102-105`). A crash can leave zeroed bytes after the last complete
+/// entry (a file system that extended the file before the data reached it), so this is a
+/// serialization error: replay treats it as a torn tail and recovers up to the last
+/// `WAL_FLUSH`, as it does for an entry cut short.
+fn empty_entry() -> Error {
+    Error::serialization("Corrupt WAL file: found an empty entry")
+}
+
+/// The buffer an entry of `size` bytes is read into (`AllocateEntryBuffer`): an empty
+/// entry is a torn tail.
+fn allocate_entry_buffer(size: u64) -> Result<Vec<u8>> {
+    if size == 0 {
+        return Err(empty_entry());
+    }
+    let size = usize::try_from(size).map_err(|_| Error::serialization("WAL entry too large"))?;
+    Ok(vec![0u8; size])
+}
+
+/// A stored checksum that does not match the entry: data corruption, which replay never
+/// skips (`wal_replay.cpp:137`, `:219`).
+fn checksum_mismatch(offset: u64, computed: u64, stored: u64) -> Error {
+    Error::new_bytes(
+        ErrorKind::DataCorruption,
+        roastedduck_common::byte_format!(
+            "Corrupt WAL file: entry at byte position {offset} computed checksum {computed} does not match stored \
+             checksum {stored}"
+        ),
+    )
 }
 
 #[cfg(test)]

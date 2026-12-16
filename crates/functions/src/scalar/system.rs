@@ -87,10 +87,26 @@ fn set_path_schemas(client: &FunctionClient) -> Vec<String> {
     else {
         return Vec::new();
     };
+    // Each entry is `[catalog.]schema` or `catalog.parents...schema`; `GetSchemaName` is the
+    // schema's name, or the path of a nested one written as a qualified name.
     let mut schemas = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     let mut part = String::new();
     let mut quoted = false;
     let mut chars = text.chars().peekable();
+    let finish = |parts: &mut Vec<String>, schemas: &mut Vec<String>| {
+        if parts.len() > 2 {
+            let path: Vec<roastedduck_common::ByteString> = parts[1..]
+                .iter()
+                .map(|part| roastedduck_types::identifier::sql_identifier_bytes(part.as_bytes()))
+                .collect();
+            let name = roastedduck_common::ByteString::join(&path, ".");
+            schemas.push(String::from_utf8_lossy(name.as_bytes()).into_owned());
+        } else if let Some(last) = parts.pop() {
+            schemas.push(last);
+        }
+        parts.clear();
+    };
     while let Some(c) = chars.next() {
         match c {
             '"' if quoted && chars.peek() == Some(&'"') => {
@@ -98,13 +114,17 @@ fn set_path_schemas(client: &FunctionClient) -> Vec<String> {
                 chars.next();
             }
             '"' => quoted = !quoted,
-            '.' if !quoted => part.clear(),
-            ',' if !quoted => schemas.push(std::mem::take(&mut part)),
+            '.' if !quoted => parts.push(std::mem::take(&mut part)),
+            ',' if !quoted => {
+                parts.push(std::mem::take(&mut part));
+                finish(&mut parts, &mut schemas);
+            }
             _ => part.push(c),
         }
     }
     if !part.is_empty() {
-        schemas.push(part);
+        parts.push(part);
+        finish(&mut parts, &mut schemas);
     }
     schemas
 }

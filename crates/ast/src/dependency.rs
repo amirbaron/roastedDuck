@@ -2,9 +2,9 @@
 //! `unordered_set` a `LogicalDependencyList` keeps them in.
 //!
 //! Written by hand after DuckDB 2.0.1's generated `serialize_dependency.cpp`: the members
-//! keep roastedDuck's flat `schema` with a nested `schema_path` beside it (nested schemas
-//! are M3's), and `flags` is the raw `DependencyDependentFlags` value, so the spec's member
-//! shapes and its `LogicalDependency` constructor (`?Catalog`) do not apply.
+//! keep roastedDuck's `schema`, a schema key holding the whole `schema_path`, and `flags`
+//! is the raw `DependencyDependentFlags` value, so the spec's member shapes and its
+//! `LogicalDependency` constructor (`?Catalog`) do not apply.
 //!
 //! A `LogicalDependencyList` is serialized in the iteration order of its libc++
 //! `unordered_set` (`LogicalDependencyHashFunction`, `LogicalDependencyEquality`), which
@@ -12,6 +12,7 @@
 //! replays those operations so that the lists come out in DuckDB's order; a list itself
 //! ([`crate::LogicalDependencyList`]) keeps that iteration order.
 
+use crate::schema_key::{schema_key, schema_key_name, schema_key_path};
 use crate::{CatalogType, LogicalDependencyList};
 use roastedduck_common::ByteString;
 use roastedduck_common::hash::{hash_bytes, murmur_hash64};
@@ -25,15 +26,15 @@ use roastedduck_serde::{
 pub struct CatalogEntryInfo {
     /// `type` (property 100).
     pub catalog_type: CatalogType,
-    /// `schema` (property 101; the last element of `schema_path`, property 103, from
-    /// v2.0.0).
+    /// The schema key ([`crate::schema_key`]) of the schemas containing the entry
+    /// (`schema_path`, property 103; its innermost schema is `schema`, property 101, before
+    /// v2.0.0): the parents of a schema, so empty for a top-level schema.
     pub schema: ByteString,
     /// `name` (property 102).
     pub name: ByteString,
-    /// The whole `schema_path` (property 103) of an entry in a nested schema (`schema` is
-    /// its last element), or of a nested schema; empty otherwise. Nested schemas are bound
-    /// in a later milestone (M3).
-    pub nested_schema_path: Vec<ByteString>,
+    /// `table` (property 104, from v2.0.0): the table an entry that is only unique within
+    /// its table belongs to (a trigger); empty for every other entry.
+    pub table: ByteString,
 }
 
 impl SerializeObject for CatalogEntryInfo {
@@ -42,41 +43,40 @@ impl SerializeObject for CatalogEntryInfo {
         let v2 = serializer.should_serialize(StorageVersion::V2_0_0);
         serializer.write_property(100, "type", &self.catalog_type)?;
         if !v2 {
-            serializer.write_property_with_default(101, "schema", self.legacy_schema())?;
+            serializer.write_property_with_default(101, "schema", &self.legacy_schema())?;
         }
         serializer.write_property_with_default(102, "name", &self.name)?;
         if v2 {
             serializer.write_property_with_default(103, "schema_path", &self.schema_path())?;
-            // `table` (104): the table of a table-level entry (a trigger); roastedduck
-            // has none.
+            serializer.write_property_with_default(104, "table", &self.table)?;
         }
         Ok(())
     }
 }
 
 impl DeserializeObject for CatalogEntryInfo {
-    /// `CatalogEntryInfo::Deserialize` of DuckDB 2.0.1.
+    /// `CatalogEntryInfo::Deserialize` of DuckDB 2.0.1, with its `finalize_deserialization`:
+    /// an entry stored before v2.0.0 has its one `schema` as its path.
     fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
         let catalog_type: CatalogType = deserializer.read_property(100, "type")?;
-        let mut schema: ByteString = deserializer.read_property_with_default(101, "schema")?;
+        let schema: ByteString = deserializer.read_property_with_default(101, "schema")?;
         let name: ByteString = deserializer.read_property_with_default(102, "name")?;
         let schema_path: Vec<ByteString> = deserializer.read_property_with_default(103, "schema_path")?;
-        // TODO(M3): the table of a dependency on a trigger.
-        let _table: ByteString = deserializer.read_property_with_default(104, "table")?;
-        // A nested schema path keeps its innermost schema (nested schemas are M3's).
-        if let Some(last) = schema_path.last() {
-            schema.clone_from(last);
-        }
-        let nested_schema_path = if schema_path.len() > 1 || catalog_type == CatalogType::SchemaEntry {
-            schema_path
+        let table: ByteString = deserializer.read_property_with_default(104, "table")?;
+        let schema = if !schema_path.is_empty() {
+            schema_key(&schema_path)
+        } else if catalog_type == CatalogType::SchemaEntry {
+            // A schema's `schema` was its own name (`LegacySchema()`); a legacy schema is
+            // top-level.
+            ByteString::new()
         } else {
-            Vec::new()
+            schema
         };
         Ok(Self {
             catalog_type,
             schema,
             name,
-            nested_schema_path,
+            table,
         })
     }
 }
@@ -87,37 +87,31 @@ impl CatalogEntryInfo {
     /// DuckDB's `schema_path`: the schemas that contain the entry, outermost first (the
     /// parents of a schema, so none for a top-level schema).
     pub fn schema_path(&self) -> Vec<ByteString> {
-        if !self.nested_schema_path.is_empty() {
-            self.nested_schema_path.clone()
-        } else if self.schema.is_empty() || self.catalog_type == CatalogType::SchemaEntry {
-            Vec::new()
-        } else {
-            vec![self.schema.clone()]
-        }
+        schema_key_path(&self.schema)
     }
 
     /// `LegacySchema()`, the one schema name written before v2.0.0: a schema's own name,
-    /// the containing schema's for any other entry.
-    pub fn legacy_schema(&self) -> &ByteString {
+    /// the innermost containing schema's for any other entry.
+    pub fn legacy_schema(&self) -> ByteString {
         if self.catalog_type == CatalogType::SchemaEntry {
-            &self.name
+            self.name.clone()
         } else {
-            &self.schema
+            ByteString::from(schema_key_name(&self.schema))
         }
     }
 
     /// Whether `other` names the same entry (`LogicalDependencyEquality` without the
     /// catalog: the type, and the name and schema path compared as identifiers).
     pub fn same_entry(&self, other: &Self) -> bool {
-        if self.catalog_type != other.catalog_type || !self.name.eq_ignore_ascii_case(&other.name) {
-            return false;
-        }
-        let (path, other_path) = (self.schema_path(), other.schema_path());
-        path.len() == other_path.len()
-            && path
-                .iter()
-                .zip(&other_path)
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        self.catalog_type == other.catalog_type
+            && self.name.eq_ignore_ascii_case(&other.name)
+            && self.schema.eq_ignore_ascii_case(&other.schema)
+    }
+
+    /// Whether `other` is this entry for the dependency manager (`CatalogEntryInfo::
+    /// operator==`): [`CatalogEntryInfo::same_entry`] of the same table.
+    pub fn same_object(&self, other: &Self) -> bool {
+        self.same_entry(other) && self.table.eq_ignore_ascii_case(&other.table)
     }
 }
 
@@ -158,7 +152,7 @@ impl LogicalDependency {
                 catalog_type,
                 schema: schema.into(),
                 name: name.into(),
-                nested_schema_path: Vec::new(),
+                table: ByteString::new(),
             },
             catalog: catalog.into(),
             flags: Self::BLOCKING,

@@ -216,15 +216,90 @@ fn bind_join_side(
     result
 }
 
+/// `Binder::BindNearestJoin`: `left JOIN target NEAREST k BY ranking` is a lateral join
+/// against the top `k` rows of the target:
+/// `left JOIN (SELECT * FROM target WHERE ranking IS NOT NULL ORDER BY ranking LIMIT k)
+/// target_alias ON TRUE`. The target stays visible under its alias, else its table name.
+fn bind_nearest_join(scope: &mut BindScope<'_>, join: &mut JoinRef, location: Option<u64>) -> Result<BoundStatement> {
+    use roastedduck_ast::{
+        LimitModifier, LimitValueType, OrderByNode, OrderByNullType, OrderModifier, ResultModifier, SubqueryRef,
+        TableRefKind,
+    };
+    let target = std::mem::replace(
+        &mut join.right,
+        Box::new(crate::binder::query_node::build::table_ref(TableRefKind::Empty)),
+    );
+    let target_alias = if !target.alias.is_empty() {
+        target.alias.clone()
+    } else if let TableRefKind::BaseTable(base) = &target.kind {
+        base.qualified_name.name().clone()
+    } else {
+        roastedduck_common::ByteString::new()
+    };
+    let ranking = join
+        .ranking_expression
+        .take()
+        .ok_or_else(|| Error::internal("NEAREST join without a ranking expression"))?;
+    let mut select = crate::binder::query_node::build::select_node();
+    select.select_list.push(crate::binder::query_node::build::star());
+    select.from_table = target;
+    // Candidates whose ranking is NULL never rank.
+    select.where_clause = Some(Box::new(ParsedExpression::operator(
+        roastedduck_ast::ExpressionType::OperatorIsNotNull,
+        vec![(*ranking).clone()],
+    )));
+    let mut node = crate::binder::query_node::build::query_node(roastedduck_ast::QueryNodeKind::Select(Box::new(select)));
+    node.modifiers.push(ResultModifier::Order(OrderModifier {
+        orders: vec![OrderByNode {
+            order_type: join.nearest_order_type,
+            null_order: OrderByNullType::OrderDefault,
+            expression: ranking,
+        }],
+    }));
+    node.modifiers.push(ResultModifier::Limit(LimitModifier {
+        limit: Some(Box::new(ParsedExpression::constant(roastedduck_types::Value::bigint(
+            i64::try_from(join.nearest_count).unwrap_or(i64::MAX),
+        )))),
+        offset: None,
+        limit_type: LimitValueType::RowCount,
+    }));
+    let mut right = crate::binder::query_node::build::table_ref(TableRefKind::Subquery(SubqueryRef {
+        subquery: Box::new(roastedduck_ast::SelectStatement {
+            node: Box::new(node),
+            named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
+        }),
+        column_name_alias: Vec::new(),
+    }));
+    right.alias = target_alias;
+    let mut lateral = JoinRef {
+        left: std::mem::replace(
+            &mut join.left,
+            Box::new(crate::binder::query_node::build::table_ref(TableRefKind::Empty)),
+        ),
+        right: Box::new(right),
+        condition: Some(Box::new(ParsedExpression::constant(roastedduck_types::Value::boolean(true)))),
+        join_type: join.join_type,
+        ref_type: JoinRefType::Regular,
+        using_columns: Vec::new(),
+        delim_flipped: false,
+        duplicate_eliminated_columns: Vec::new(),
+        is_implicit: false,
+        ranking_expression: None,
+        nearest_count: 0,
+        nearest_order_type: join.nearest_order_type,
+        nearest_approx: false,
+    };
+    bind_join(scope, &mut lateral, location)
+}
+
 /// `left JOIN right ...` (DuckDB's `Binder::Bind(JoinRef &)`).
 pub fn bind_join(
     scope: &mut BindScope<'_>,
     join: &mut JoinRef,
     location: Option<u64>,
 ) -> Result<BoundStatement> {
-    // `BindNearestJoin` (a lateral top-k join): a later milestone of the 2.0 port
     if join.ref_type == JoinRefType::Nearest {
-        return Err(Error::not_implemented("NEAREST joins is not supported yet"));
+        return bind_nearest_join(scope, join, location);
     }
     let mut left_binder = scope.binder.child()?;
     let mut right_binder = scope.binder.child()?;

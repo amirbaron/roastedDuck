@@ -84,6 +84,7 @@ impl<'a> Transformer<'a> {
                 materialized,
                 key_targets,
                 payload_aggregates: Vec::new(),
+                is_trigger_generated: false,
             };
             if let Some(slot) = slot {
                 self.frame().stored_cte_maps[slot]

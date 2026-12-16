@@ -23,8 +23,9 @@ fn typed_placeholders_are_replaced_by_real_core_and_icu_implementations() -> Res
         // has the 2.0.1 functions roastedDuck has not ported yet (M4). Since the 2.0 port,
         // the autocomplete extension added duckdb_format_sql (two overloads); 2.0.1 dropped
         // the verify_external / verify_serializer / verify_fetch_row pragmas (with their
-        // disable_ forms) and all_profiling_output, and added duckdb_available_metrics.
-        Value::bigint(2949)
+        // disable_ forms) and all_profiling_output, and added duckdb_available_metrics. M3
+        // added duckdb_triggers.
+        Value::bigint(2950)
     );
     Ok(())
 }
@@ -76,8 +77,9 @@ fn independently_initialized_main_identities_are_the_same() -> Result<()> {
             connection
                 .query("SELECT database_oid FROM duckdb_databases() WHERE database_name='memory'")?
                 .value(0, 0),
-            // 2.0.1's pragma and table function changes (see above) took 12 off.
-            Value::bigint(20612)
+            // 2.0.1's pragma and table function changes (see above) took 12 off;
+            // duckdb_triggers added 2.
+            Value::bigint(20614)
         );
     }
     Ok(())

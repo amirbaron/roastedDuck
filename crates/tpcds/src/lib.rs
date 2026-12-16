@@ -65,6 +65,7 @@ fn dsdgen_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOu
     // The current catalog and schema.
     let mut catalog = context.default_catalog();
     let mut schema = roastedduck_common::ByteString::from(context.default_schema());
+    let mut schema_argument = None;
     let mut sf = 0.0;
     let mut suffix = roastedduck_common::ByteString::new();
     let mut overwrite = false;
@@ -76,7 +77,7 @@ fn dsdgen_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOu
         match name.as_bytes() {
             b"sf" => sf = value.as_f64().unwrap_or_default(),
             b"catalog" => catalog = value.to_varchar_bytes()?,
-            b"schema" => schema = value.to_varchar_bytes()?,
+            b"schema" => schema_argument = Some(value.to_varchar_bytes()?),
             b"suffix" => suffix = value.to_varchar_bytes()?,
             b"overwrite" => overwrite = value.as_bool().unwrap_or_default(),
             b"keys" => keys = value.as_bool().unwrap_or_default(),
@@ -89,6 +90,10 @@ fn dsdgen_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOu
             "Catalog \"{catalog}\" does not exist!"
         ))
     })?;
+    // `Catalog::ResolveSchema`: a dotted argument names a nested schema when one exists.
+    if let Some(argument) = schema_argument {
+        schema = catalog.resolve_schema_argument(&context.transaction, &argument)?;
+    }
     let data = DsdgenFunctionData {
         finished: AtomicBool::new(false),
         sf,

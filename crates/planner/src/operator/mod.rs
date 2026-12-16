@@ -6,6 +6,7 @@
 
 mod cardinality;
 mod copy_to_file;
+pub(crate) use copy_to_file::random_uuid;
 mod display;
 mod explain;
 mod expression_filter;
@@ -833,6 +834,10 @@ pub struct LogicalUpdate {
     pub bound_constraints: Vec<BoundConstraint>,
     pub update_is_del_and_insert: bool,
     pub return_chunk: bool,
+    /// Whether the update also returns the rows' old values (the stored columns, after the
+    /// new row): the base `UPDATE` of a trigger chain with `REFERENCING OLD TABLE`
+    /// (`capture_old_rows`).
+    pub capture_old_rows: bool,
 }
 
 /// One `WHEN ... THEN ...` of a bound `MERGE INTO` (DuckDB's `BoundMergeIntoAction`).
@@ -1004,6 +1009,21 @@ impl LogicalOperator {
             return left;
         }
         Self::new(LogicalKind::CrossProduct).with_children(vec![left, right])
+    }
+
+    /// Whether an operator of type `ty` is in the plan.
+    pub fn contains_operator(&self, ty: LogicalOperatorType) -> bool {
+        self.operator_type() == ty || self.children.iter().any(|child| child.contains_operator(ty))
+    }
+
+    /// Whether the plan writes anything: an `INSERT`, `UPDATE`, `DELETE`, `MERGE INTO` or
+    /// `COPY ... TO` anywhere in it (DuckDB's `LogicalOperator::HasSideEffects`).
+    pub fn has_side_effects(&self) -> bool {
+        use LogicalOperatorType as T;
+        matches!(
+            self.operator_type(),
+            T::LogicalInsert | T::LogicalUpdate | T::LogicalDelete | T::LogicalMergeInto | T::LogicalCopyToFile
+        ) || self.children.iter().any(Self::has_side_effects)
     }
 
     /// The operator's type (DuckDB's `LogicalOperator::type`).
@@ -1221,6 +1241,10 @@ impl LogicalOperator {
             LogicalKind::Delete(delete) => {
                 modify_bindings(delete.return_chunk, delete.table_index, &delete.table)
             }
+            // Captured old values follow the new row.
+            LogicalKind::Update(update) if update.capture_old_rows => {
+                generate_column_bindings(update.table_index, 2 * table_types(&update.table).len())
+            }
             LogicalKind::Update(update) => {
                 modify_bindings(update.return_chunk, update.table_index, &update.table)
             }
@@ -1415,6 +1439,11 @@ impl LogicalOperator {
             | LogicalKind::Drop(_) => vec![LogicalType::BOOLEAN],
             LogicalKind::Insert(insert) if insert.return_chunk => insert.table_types(),
             LogicalKind::Delete(delete) if delete.return_chunk => table_types(&delete.table),
+            LogicalKind::Update(update) if update.capture_old_rows => {
+                let mut types = table_types(&update.table);
+                types.extend(table_types(&update.table));
+                types
+            }
             LogicalKind::Update(update) if update.return_chunk => table_types(&update.table),
             LogicalKind::CopyToFile(copy) => copy.return_type.types(),
             LogicalKind::MergeInto(merge) if merge.return_chunk => {

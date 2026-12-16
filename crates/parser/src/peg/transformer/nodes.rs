@@ -13,7 +13,10 @@ use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
 use roastedduck_types::{LogicalType, Value};
 
 /// A possibly qualified name, `[catalog.][schema.]name` (DuckDB's `QualifiedName`);
-/// missing parts are empty (`INVALID_CATALOG` / `INVALID_SCHEMA`).
+/// missing parts are empty (`INVALID_CATALOG` / `INVALID_SCHEMA`). `schema` is a schema key
+/// ([`roastedduck_ast::schema_key`]): a path deeper than `catalog.schema.name` keeps every
+/// component between the first and the name there, for the binder to resolve
+/// (`Binder::ResolveCatalog`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct QualifiedName {
     pub catalog: ByteString,
@@ -23,11 +26,19 @@ pub(crate) struct QualifiedName {
 
 impl QualifiedName {
     /// `QualifiedName(qualification, name)` / `QualifiedName::FromPath`: the last part is the
-    /// name, the one before it the schema, a third the catalog. Deeper paths name nested
-    /// schemas, which roastedDuck's catalog does not have yet.
-    pub fn from_path(path: Vec<String>) -> Result<Self> {
+    /// name, the one before it the schema, a third the catalog. A deeper path names an
+    /// entry of a nested schema: the first part is the catalog and the parts between it
+    /// and the name the schema path, until the binder decides.
+    pub fn from_path(mut path: Vec<String>) -> Result<Self> {
         if path.len() > 3 {
-            return Err(nested_schema_error(&path));
+            let name = path.pop().unwrap_or_default();
+            let catalog = path.remove(0);
+            let schema: Vec<ByteString> = path.into_iter().map(ByteString::from).collect();
+            return Ok(Self {
+                catalog: catalog.into(),
+                schema: roastedduck_ast::schema_key::schema_key(&schema),
+                name: name.into(),
+            });
         }
         Self::from_parts(path)
     }
@@ -66,33 +77,6 @@ impl QualifiedName {
         }
         Ok(result)
     }
-}
-
-/// The error for a name qualified deeper than `catalog.schema.name`: DuckDB 2.0 resolves
-/// such names in nested schemas, which roastedDuck's catalog does not support yet.
-pub(crate) fn nested_schema_error(path: &[String]) -> Error {
-    Error::not_implemented(format!(
-        "Nested schemas are not supported yet: \"{}\"",
-        path.join(".")
-    ))
-}
-
-/// The nested-schema error for a base table named deeper than `catalog.schema.name` where
-/// the statement keeps only those three parts (the parse tree of a `FROM` clause keeps the
-/// whole path, for the binder to reject).
-pub(crate) fn flat_base_table(table: &TableRef) -> Result<()> {
-    if let roastedduck_ast::TableRefKind::BaseTable(base) = &table.kind
-        && base.qualified_name.path.len() > 3
-    {
-        let path: Vec<String> = base
-            .qualified_name
-            .path
-            .iter()
-            .map(|part| String::from_utf8_lossy(part.as_bytes()).into_owned())
-            .collect();
-        return Err(nested_schema_error(&path));
-    }
-    Ok(())
 }
 
 /// An option of `COPY`, `ATTACH`, `EXPORT`, ... (DuckDB's `GenericCopyOption`): a name

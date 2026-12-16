@@ -27,7 +27,6 @@ use crate::prepared::StatementReturnType;
 
 /// Binds `ALTER TABLE` / `ALTER VIEW`.
 pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<BoundStatement> {
-    info.reject_nested_schema()?;
     scope.with_properties(|properties| properties.return_type = StatementReturnType::Nothing);
     let ty = match &info.kind {
         // `SetColumnCommentInfo::TryResolveCatalogEntry` looks up a table or a view.
@@ -51,6 +50,8 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
         }
     };
     let (catalog, schema) = bind_schema_or_catalog(scope, &info.catalog, &info.schema)?;
+    // `ResolveCatalog`: a nested schema path names its catalog.
+    let (catalog, schema) = scope.context.resolve_qualification(&catalog, &schema);
     let if_exists = info.if_not_found == OnEntryNotFound::ReturnNull;
     let found = scope
         .context
@@ -193,11 +194,14 @@ fn bind_alter_types(
             add.new_field.logical_type = bind(&add.new_field.logical_type)?;
         }
         AlterTableInfo::AlterColumnType(change) => {
+            // The logged cast names the type as written; replay binds it in the table's
+            // schema again.
+            let written = change.target_type.clone();
             change.target_type = bind(&change.target_type)?;
             if change.expression.is_none() && change.target_type.id() != LogicalTypeId::Unknown {
                 change.expression = Some(Box::new(ParsedExpression::cast(
                     ParsedExpression::column_ref(change.column_path.clone()),
-                    &change.target_type,
+                    &written,
                 )));
             }
         }
@@ -274,6 +278,7 @@ fn definition(columns: Vec<TableColumn>, constraints: Vec<Constraint>) -> TableE
         constraints,
         storage: None,
         backend: None,
+        triggers: roastedduck_catalog::TableTriggers::default(),
     }
 }
 
@@ -782,9 +787,16 @@ fn alter_column_type(
         )?)
     };
     let index = column_index(table, table_name, column_name)?;
-    let mut expression = expression
-        .cloned()
-        .unwrap_or_else(|| ParsedExpression::column_ref(vec![table.columns[index].name.clone()]));
+    // `BindAlterTypes`: without USING, the column is cast to the target type, bound in the
+    // table's schema.
+    let mut expression = match (expression, &target) {
+        (Some(expression), _) => expression.clone(),
+        (None, Some(target)) => ParsedExpression::cast(
+            ParsedExpression::column_ref(vec![table.columns[index].name.clone()]),
+            target,
+        ),
+        (None, None) => ParsedExpression::column_ref(vec![table.columns[index].name.clone()]),
+    };
     let columns = check_columns(table);
     let mut binder = scope.binder.child()?;
     let mut alter_binder = AlterBinder::new(&mut binder, table_name, &columns, target.clone());

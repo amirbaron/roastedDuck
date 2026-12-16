@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use roastedduck_ast::schema_key::{child_schema_key, schema_key_path};
 use roastedduck_ast::{AlterInfo, AlterInfoKind, AlterTableInfo, Constraint, CreateInfo, ParseInfo, QualifiedName};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
 use roastedduck_serde::{SerializeObject, Serializer};
@@ -11,14 +12,14 @@ use roastedduck_storage::checkpoint::pointers::serialize_index_storage_info;
 use roastedduck_storage::index::art::ArtStorageInfo;
 use roastedduck_storage::wal::{
     WalBatch, WalCreateMacro, WalCreateSchema, WalCreateSequence, WalCreateTable, WalCreateTableMacro,
-    WalCreateType, WalCreateView, WalDropIndex, WalDropMacro, WalDropSchema, WalDropSequence, WalDropTable,
-    WalDropTableMacro, WalDropType, WalDropView, WalType,
+    WalCreateTrigger, WalCreateType, WalCreateView, WalDropIndex, WalDropMacro, WalDropSchema, WalDropSequence,
+    WalDropTable, WalDropTableMacro, WalDropTrigger, WalDropType, WalDropView, WalType,
 };
 use roastedduck_types::Value;
 
 use crate::checkpoint::{
-    index_create_info, macro_create_info, sequence_create_info, table_create_info, type_create_info,
-    view_create_info, write_create_info,
+    index_create_info, macro_create_info, sequence_create_info, table_create_info, trigger_create_info,
+    type_create_info, view_create_info, write_create_info,
 };
 use crate::{CatalogEntry, EntryKind};
 
@@ -90,7 +91,8 @@ fn write_index_storage(
     })
 }
 
-/// Logs the creation of `entry` in schema `schema` of catalog `catalog`.
+/// Logs the creation of `entry` in the schema with key `schema` of catalog `catalog` (for a
+/// schema: in the schema containing it).
 pub(crate) fn write_create(
     batch: &mut WalBatch,
     catalog: impl AsRef<[u8]>,
@@ -104,11 +106,11 @@ pub(crate) fn write_create(
     }
     let info = |info: CreateInfo| Some(Box::new(info));
     match &entry.kind {
-        // `WriteCreateSchema`: the schema's path (a top-level schema here).
+        // `WriteCreateSchema`: the schema's path, parents first (`GetSchemaPath`).
         EntryKind::Schema(_) => {
             let wal_entry = WalCreateSchema {
                 schema: entry.name().to_owned(),
-                qualified_name: QualifiedName::new(entry.name().to_owned()),
+                qualified_name: QualifiedName::from_path(schema_key_path(&child_schema_key(schema, entry.name()))),
             };
             batch.entry(WalType::CreateSchema, |s| wal_entry.serialize_fields(s))
         }
@@ -157,11 +159,19 @@ pub(crate) fn write_create(
                 write_index_storage(s, &storage)
             })
         }
+        // `WriteCreateTrigger`: the trigger's `GetInfo`.
+        EntryKind::Trigger(trigger) => {
+            let wal_entry = WalCreateTrigger {
+                trigger: info(trigger_create_info(catalog, schema, entry, trigger)),
+            };
+            batch.entry(WalType::CreateTrigger, |s| wal_entry.serialize_fields(s))
+        }
         _ => Ok(()),
     }
 }
 
-/// Logs the drop of `entry` from schema `schema`.
+/// Logs the drop of `entry` from the schema with key `schema` (for a schema: the schema
+/// containing it).
 pub(crate) fn write_drop(batch: &mut WalBatch, schema: impl AsRef<[u8]>, entry: &CatalogEntry) -> Result<()> {
     let schema = schema.as_ref();
     if entry.temporary || entry.internal {
@@ -170,14 +180,12 @@ pub(crate) fn write_drop(batch: &mut WalBatch, schema: impl AsRef<[u8]>, entry: 
     if matches!(entry.kind, EntryKind::Schema(_)) {
         let wal_entry = WalDropSchema {
             schema: entry.name().to_owned(),
-            qualified_name: QualifiedName::new(entry.name().to_owned()),
+            qualified_name: QualifiedName::from_path(schema_key_path(&child_schema_key(schema, entry.name()))),
         };
         return batch.entry(WalType::DropSchema, |s| wal_entry.serialize_fields(s));
     }
     // `WriteDropTable` and the like: the entry's schema path and its name.
-    let qualified_name = QualifiedName {
-        path: vec![schema.into(), entry.name().to_owned()],
-    };
+    let qualified_name = QualifiedName::from_qualification(schema_key_path(schema), entry.name().to_owned());
     match &entry.kind {
         EntryKind::Table(_) => {
             let wal_entry = WalDropTable { qualified_name };
@@ -206,6 +214,14 @@ pub(crate) fn write_drop(batch: &mut WalBatch, schema: impl AsRef<[u8]>, entry: 
         EntryKind::TableMacro(_) => {
             let wal_entry = WalDropTableMacro { qualified_name };
             batch.entry(WalType::DropTableMacro, |s| wal_entry.serialize_fields(s))
+        }
+        // `WriteDropTrigger`: the trigger's schema path and name, and its table.
+        EntryKind::Trigger(_) => {
+            let wal_entry = WalDropTrigger {
+                table: entry.trigger_table().cloned().unwrap_or_default(),
+                qualified_name,
+            };
+            batch.entry(WalType::DropTrigger, |s| wal_entry.serialize_fields(s))
         }
         _ => Ok(()),
     }

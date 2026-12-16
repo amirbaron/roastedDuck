@@ -691,7 +691,7 @@ impl PlanGenerator {
             &storage,
             &update.bound_constraints,
         )?;
-        Ok(Arc::new(PhysicalUpdate::new(
+        let operator = PhysicalUpdate::new(
             child,
             storage,
             Arc::clone(&context.transaction),
@@ -699,7 +699,12 @@ impl PlanGenerator {
             constraints,
             update.update_is_del_and_insert,
             update.return_chunk,
-        )))
+        );
+        Ok(Arc::new(if update.capture_old_rows {
+            operator.with_old_rows()
+        } else {
+            operator
+        }))
     }
 
     /// `MERGE INTO` (DuckDB's `DuckCatalog::PlanMergeInto` and `PlanMergeIntoAction`):
@@ -1326,12 +1331,20 @@ impl PlanGenerator {
                 table_index, ctename, ..
             } => {
                 let [definition, query] = two_children(children, "CTE")?;
+                let body_has_side_effects = definition.has_side_effects();
                 let definition = self.plan(definition)?;
                 let data = Arc::new(CteData::default());
                 self.materialized
                     .insert(table_index, (Arc::clone(&data), self.external.len()));
                 let query = self.plan(query)?;
-                return Ok(PhysicalCte::new(ctename, table_index, &data, definition, query));
+                return Ok(PhysicalCte::new(
+                    ctename,
+                    table_index,
+                    &data,
+                    definition,
+                    query,
+                    body_has_side_effects,
+                ));
             }
             LogicalKind::RecursiveCte {
                 ctename,
@@ -1585,6 +1598,11 @@ impl PlanGenerator {
                         "CREATE_MACRO",
                         types,
                         Arc::new(CreateEntryAction { catalog, info }),
+                    )?,
+                    LogicalOperatorType::LogicalCreateTrigger => self.ddl(
+                        "CREATE_TRIGGER",
+                        types,
+                        Arc::new(crate::operators::CreateTriggerAction { catalog, info }),
                     )?,
                     other => return Err(not_implemented(other)),
                 }

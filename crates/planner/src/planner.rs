@@ -278,6 +278,16 @@ impl Planner {
         values: CaseInsensitiveMap<BoundParameterData, roastedduck_common::ByteString>,
         retain_external: Option<&mut Vec<roastedduck_ast::TableRef>>,
     ) -> Result<PlannedStatement> {
+        self.create_plan_in_mode(statement, values, retain_external, BindingMode::Standard)
+    }
+
+    fn create_plan_in_mode(
+        &self,
+        statement: &mut SqlStatement,
+        values: CaseInsensitiveMap<BoundParameterData, roastedduck_common::ByteString>,
+        retain_external: Option<&mut Vec<roastedduck_ast::TableRef>>,
+        mode: BindingMode,
+    ) -> Result<PlannedStatement> {
         // The statements DuckDB's `Planner::CreatePlan` plans: all but the expanded ones
         // (`StatementTypeToString(MULTI_STATEMENT)` is `MULTI`).
         if let roastedduck_ast::SqlStatementKind::Multi(_) = statement.kind {
@@ -286,6 +296,7 @@ impl Planner {
         // DuckDB counts the parameters the parser found, bound or not.
         let parameter_count = statement.named_param_map.len();
         let mut binder = Binder::new(Arc::clone(&self.context))?;
+        binder.set_binding_mode(mode);
         if retain_external.is_some() {
             binder.capture_external_replacements();
         }
@@ -369,7 +380,12 @@ impl Planner {
 
     /// Prepares `statement` (DuckDB's `Planner::PrepareSQLStatement`).
     pub fn prepare(&self, statement: SqlStatement) -> Result<PreparedStatementData> {
-        let mut planned = self.create_plan(statement.clone())?;
+        let mut planned = self.create_plan_in_mode(
+            &mut statement.clone(),
+            CaseInsensitiveMap::default(),
+            None,
+            BindingMode::Prepare,
+        )?;
         let mut prepared = Self::prepared_data(statement, &planned);
         prepared.preparation_plan = planned.plan.take();
         Ok(prepared)
