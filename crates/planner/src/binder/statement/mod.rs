@@ -22,6 +22,7 @@ mod create_trigger;
 mod trigger_expansion;
 mod export;
 mod external_resource;
+mod strip_catalog;
 pub(super) mod merge_into;
 pub(super) mod modify;
 mod table;
