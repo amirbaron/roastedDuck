@@ -19,7 +19,7 @@ use distributive::{
     approx_count, arg_min_max, bitagg, bitstring_agg, bool, count, first_last_any, minmax, moments, product,
     string_agg, sum,
 };
-use holistic::{approx_quantile, approx_top_k, mode, quantile, reservoir_quantile};
+use holistic::{approx_quantile, approx_top_k, lttb, mode, quantile, reservoir_quantile};
 use nested::{binned_histogram, list};
 
 /// Every builtin aggregate function set, aliases included.
@@ -104,6 +104,7 @@ pub fn aggregate_functions() -> Result<Vec<AggregateFunctionSet>> {
         quantile::quantile_cont_functions(),
         quantile::median_functions(),
         quantile::mad_functions()?,
+        lttb::lttb_functions(),
     ]);
     sets.extend(regression::regression_functions());
     sets.push(crate::scalar::aggregate_export::combine_aggr_functions());

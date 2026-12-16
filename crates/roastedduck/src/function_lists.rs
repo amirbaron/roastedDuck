@@ -381,6 +381,7 @@ pub(super) const CORE_FUNCTIONS: &[(FunctionKind, &str)] = &[
     (FunctionKind::Scalar, "log2"),
     (FunctionKind::Scalar, "lpad"),
     (FunctionKind::Scalar, "ltrim"),
+    (FunctionKind::Aggregate, "lttb"),
     (FunctionKind::Aggregate, "mad"),
     (FunctionKind::Scalar, "make_date"),
     (FunctionKind::Scalar, "make_time"),
