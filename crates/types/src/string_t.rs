@@ -51,6 +51,7 @@ impl StringT {
     /// # Safety
     /// The memory behind `bytes` must outlive every read of the returned value; callers keep
     /// the owning heap alive (see `Vector::add_heap`).
+    #[inline]
     pub unsafe fn from_raw(bytes: &[u8]) -> Self {
         if bytes.len() <= Self::INLINE_LENGTH {
             return Self::inline(bytes);
@@ -64,6 +65,7 @@ impl StringT {
         }
     }
 
+    #[inline]
     pub const fn len(&self) -> usize {
         self.len as usize
     }
@@ -72,6 +74,7 @@ impl StringT {
         self.len == 0
     }
 
+    #[inline]
     pub const fn is_inlined(&self) -> bool {
         self.len as usize <= Self::INLINE_LENGTH
     }
@@ -127,6 +130,7 @@ impl StringT {
     }
 
     /// The first (up to) four bytes; equal prefixes are needed for equal strings.
+    #[inline]
     pub fn prefix(&self) -> [u8; 4] {
         [self.data[0], self.data[1], self.data[2], self.data[3]]
     }
@@ -137,6 +141,7 @@ impl StringT {
     /// # Safety
     /// `this` must point to a valid `StringT`; the result is only valid as long as that
     /// value (inlined) or its heap (not inlined) is.
+    #[inline]
     pub unsafe fn data_ptr(this: *const Self) -> *const u8 {
         // SAFETY: guaranteed by the caller.
         let value = unsafe { &*this };
