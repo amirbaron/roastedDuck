@@ -296,9 +296,6 @@ impl ExtensionConfig {
 /// An extension repository (`ExtensionRepository`).
 struct Repository {
     path: ByteString,
-    /// The name of a user-provided repository, whose extensions install into a folder of
-    /// their own.
-    user: Option<String>,
     /// The repository's name, empty for a url not known (`ExtensionRepository::name`).
     name: String,
     /// Which keys sign its extensions: a property of the repository, never derived from a url
@@ -318,7 +315,6 @@ impl Repository {
                 String::from_utf8_lossy(&known).into_owned()
             },
             path: url,
-            user: None,
             kind: RepositoryType::Core,
         }
     }
@@ -352,11 +348,11 @@ impl Trust<'_> {
     }
 }
 
-/// The `repository_name` an install records: a user-provided repository's name.
+/// The `repository_name` an install records (`options.repository->name`): the repository's
+/// name, `core` for the default repository, empty for a url no repository is known by.
 fn repository_name_of(repository: Option<&Repository>) -> ByteString {
     repository
-        .and_then(|repository| repository.user.as_deref())
-        .map(ByteString::from)
+        .map(|repository| ByteString::from(repository.name.as_str()))
         .unwrap_or_default()
 }
 
@@ -451,7 +447,6 @@ fn install_extension_options(
     let mut repository = if let Some(user_repository) = &user_repository {
         Some(Repository {
             path: user_repository.path.as_str().into(),
-            user: Some(user_repository.name.clone()),
             name: user_repository.name.clone(),
             kind: RepositoryType::UserProvided,
         })
@@ -461,7 +456,6 @@ fn install_extension_options(
         crate::extension_repositories::known_repository(&String::from_utf8_lossy(&info.repository)).map(
             |known| Repository {
                 path: known.path.as_str().into(),
-                user: None,
                 name: known.name,
                 kind: known.kind,
             },
@@ -520,13 +514,11 @@ fn install_extension_options(
         repository = Some(match &config.custom_repository {
             Some(custom) => Repository {
                 path: custom.as_str().into(),
-                user: None,
                 name: String::new(),
                 kind: RepositoryType::Core,
             },
             None => Repository {
                 path: REPOSITORIES[0].1.into(),
-                user: None,
                 name: REPOSITORIES[0].0.to_owned(),
                 kind: RepositoryType::Core,
             },
