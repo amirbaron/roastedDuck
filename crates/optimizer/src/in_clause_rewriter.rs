@@ -15,6 +15,25 @@ use roastedduck_types::{DataChunk, LogicalType};
 use crate::expression_util::try_evaluate_scalar;
 use crate::optimizer::Optimizer;
 
+/// The number of children (the input and its values) from which a constant IN list
+/// becomes a MARK join (DuckDB's `IN_CLAUSE_REWRITE_THRESHOLD`).
+pub const IN_CLAUSE_REWRITE_THRESHOLD: usize = 6;
+
+/// Whether `expression` holds an IN list this rewriter turns into a MARK join (DuckDB's
+/// `InClauseRewriter::HasRewritableInClause`).
+pub fn has_rewritable_in_clause(expression: &Expression) -> bool {
+    if matches!(
+        expression.expression_type,
+        ExpressionType::CompareIn | ExpressionType::CompareNotIn
+    ) && let ExpressionKind::Operator(operator) = &expression.kind
+        && operator.children.len() >= IN_CLAUSE_REWRITE_THRESHOLD
+        && operator.children[1..].iter().all(Expression::is_foldable)
+    {
+        return true;
+    }
+    expression.children().into_iter().any(has_rewritable_in_clause)
+}
+
 /// Rewrites the IN lists of the filters and projections in `op` (DuckDB's
 /// `InClauseRewriter::Rewrite`).
 pub fn rewrite_in_clauses(optimizer: &Optimizer, op: &mut LogicalOperator) -> Result<()> {
@@ -99,7 +118,7 @@ fn rewrite_expression(
         return Ok(());
     }
     let all_scalar = operator.children[1..].iter().all(Expression::is_foldable);
-    if operator.children.len() < 6 || !all_scalar {
+    if operator.children.len() < IN_CLAUSE_REWRITE_THRESHOLD || !all_scalar {
         // A short or non-constant list: `x = 1 OR x = 2 ...`.
         let mut children = std::mem::take(&mut operator.children).into_iter();
         let Some(input) = children.next() else {
