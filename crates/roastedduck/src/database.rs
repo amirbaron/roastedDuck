@@ -4260,20 +4260,16 @@ impl Connection {
                 }
             } else {
                 let mut tables = Vec::new();
-                for schema in source.catalog.scan_entries(
-                    &self.function_client,
-                    &snapshot,
-                    roastedduck_catalog::CatalogType::Schema,
-                    b"",
-                )? {
+                // Every schema by its schema key, nested ones included.
+                for (schema, _) in source.catalog.scan_schemas(&self.function_client, &snapshot)? {
                     for entry in source.catalog.scan_entries(
                         &self.function_client,
                         &snapshot,
                         roastedduck_catalog::CatalogType::Table,
-                        schema.name(),
+                        &schema,
                     )? {
                         if matches!(entry.kind, roastedduck_catalog::EntryKind::Table(_)) && !entry.internal {
-                            tables.push((schema.name().to_owned(), entry));
+                            tables.push((schema.clone(), entry));
                         }
                     }
                 }

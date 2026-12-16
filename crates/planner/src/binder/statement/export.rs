@@ -106,20 +106,16 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
     })?;
     let transaction = Arc::clone(&scope.context.transaction);
     let mut tables = Vec::new();
-    for schema in catalog.scan_entries(
-        &scope.context.function_client,
-        &transaction,
-        roastedduck_catalog::CatalogType::Schema,
-        b"",
-    )? {
+    // Every schema with its schema key: the tables of nested schemas too.
+    for (schema, _) in catalog.scan_schemas(&scope.context.function_client, &transaction)? {
         for entry in catalog.scan_entries(
             &scope.context.function_client,
             &transaction,
             roastedduck_catalog::CatalogType::Table,
-            schema.name(),
+            &schema,
         )? {
             if matches!(entry.kind, EntryKind::Table(_)) {
-                tables.push((schema.name().to_owned(), entry));
+                tables.push((schema.clone(), entry));
             }
         }
     }
@@ -135,7 +131,13 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
         let mut id = 0;
         let file_path = loop {
             let suffix = if id == 0 { String::new() } else { format!("_{id}") };
-            let name = create_file_name(&suffix, schema, entry.name(), &function.extension);
+            // Named by the table's own schema (`table.schema.name`).
+            let name = create_file_name(
+                &suffix,
+                roastedduck_ast::schema_key::schema_key_name(schema),
+                entry.name(),
+                &function.extension,
+            );
             let separator = if info.file_path.ends_with(b"/") { "" } else { "/" };
             let full_path = roastedduck_common::byte_format!("{}{separator}{name}", info.file_path);
             if taken_names.insert(full_path.clone()) {

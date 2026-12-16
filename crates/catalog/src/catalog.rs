@@ -477,6 +477,58 @@ impl Catalog {
         Ok(entries)
     }
 
+    /// `Catalog::ResolveSchema`: the schema a string argument names (a `schema` parameter of a
+    /// function): a dotted path names a nested schema when that schema exists, else the
+    /// argument is one schema name (`SchemaPathCandidates`). An argument with an empty part
+    /// that names no schema is an error; a missing schema is one too. Returns the schema
+    /// key, spelled as the schemas were created.
+    pub fn resolve_schema_argument(&self, transaction: &Transaction, argument: &[u8]) -> Result<ByteString> {
+        let literal = ByteString::from(argument);
+        let mut candidates = Vec::with_capacity(2);
+        let mut parse_error = None;
+        match roastedduck_ast::QualifiedName::parse_components(argument) {
+            Ok(mut path) => {
+                if argument.is_empty() || argument.last() == Some(&b'.') {
+                    path.push(ByteString::new());
+                }
+                if path.iter().any(|component| component.is_empty()) {
+                    let text = String::from_utf8_lossy(argument);
+                    parse_error = Some(format!(
+                        "Failed to parse schema path \"{text}\" - schema paths cannot contain empty components. Schema \
+                         names that contain a '.' or a '\"' must be double-quoted (e.g. '\"my.schema\"')"
+                    ));
+                    candidates.push(literal);
+                } else {
+                    let is_literal = path.len() == 1 && path[0] == literal;
+                    candidates.push(roastedduck_ast::schema_key::schema_key(&path));
+                    if !is_literal {
+                        candidates.push(literal);
+                    }
+                }
+            }
+            Err(_) => candidates.push(literal),
+        }
+        if candidates.len() > 1 || parse_error.is_some() {
+            for candidate in &candidates {
+                if let Some(key) = self.canonical_schema_key(transaction, candidate) {
+                    return Ok(key);
+                }
+            }
+            if let Some(error) = parse_error {
+                return Err(Error::invalid_input(error));
+            }
+        }
+        let key = &candidates[0];
+        self.canonical_schema_key(transaction, key).ok_or_else(|| {
+            let missing = self
+                .schema_path_entries(transaction, key)
+                .err()
+                .and_then(|index| roastedduck_ast::schema_key::schema_key_path(key).into_iter().nth(index))
+                .unwrap_or_else(|| key.clone());
+            missing_entry(CatalogType::Schema, missing)
+        })
+    }
+
     /// The schema key `key` spelled as its schemas were created, if they exist.
     pub fn canonical_schema_key(&self, transaction: &Transaction, key: &[u8]) -> Option<ByteString> {
         let entries = self.schema_path_entries(transaction, key).ok()?;

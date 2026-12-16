@@ -438,8 +438,8 @@ pub fn export_create_infos(
     let mut macros = Vec::new();
     let mut views = Vec::new();
     let mut indexes = Vec::new();
-    for schema in catalog.scan_entries(client, transaction, crate::CatalogType::Schema, b"")? {
-        let schema_name = schema.name().to_owned();
+    // `ScanSchemas`: each schema followed by the schemas nested in it, by schema key.
+    for (schema_name, schema) in catalog.scan_schemas(client, transaction)? {
         if !schema.internal {
             schemas.push(schema_create_info("", &schema_name));
         }
