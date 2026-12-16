@@ -53,6 +53,9 @@ pub enum ErrorKind {
     /// Data corruption was detected in persistent storage (`DataCorruptionException`,
     /// DuckDB 2.0).
     DataCorruption = 43,
+    /// A resource is already in use (`ResourceInUseException`, DuckDB 2.0): a statement does not
+    /// invalidate the transaction by failing with it.
+    ResourceInUse = 44,
 }
 
 impl ErrorKind {
@@ -103,6 +106,7 @@ impl ErrorKind {
             Self::Sequence => "Sequence",
             Self::InvalidConfiguration => "Invalid Configuration",
             Self::DataCorruption => "Data Corruption",
+            Self::ResourceInUse => "Resource In Use",
         }
     }
 }

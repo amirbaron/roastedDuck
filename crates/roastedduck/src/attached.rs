@@ -1046,16 +1046,22 @@ impl DatabaseManager {
                     .get(&name)
                     .is_none_or(|current| !Arc::ptr_eq(&current, existing))
             {
-                return Err(Error::binder(byte_format!(
-                    "Unique file handle conflict: Cannot attach \"{name}\" - the database file \"{path}\" is in the \
-                     process of being detached"
-                )));
+                return Err(Error::new_bytes(
+                    ErrorKind::ResourceInUse,
+                    byte_format!(
+                        "Unique file handle conflict: Cannot attach \"{name}\" - the database file \"{path}\" is in the \
+                          process of being detached"
+                    ),
+                ));
             }
-            return Err(Error::binder(byte_format!(
-                "Unique file handle conflict: Cannot attach \"{name}\" - the database file \"{path}\" is already \
-                 attached by database \"{}\"",
-                existing.name()
-            )));
+            return Err(Error::new_bytes(
+                ErrorKind::ResourceInUse,
+                byte_format!(
+                    "Unique file handle conflict: Cannot attach \"{name}\" - the database file \"{path}\" is already \
+                      attached by database \"{}\"",
+                    existing.name()
+                ),
+            ));
         }
         if let Some(existing) = name_taken {
             return Err(Error::binder(byte_format!(
