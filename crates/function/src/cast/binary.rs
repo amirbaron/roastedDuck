@@ -95,6 +95,24 @@ fn from_uuid(target: &LogicalType) -> Option<BoundCastInfo> {
     })
 }
 
+/// DuckDB's `TypeCastSwitch` (`type_cast.cpp`): a TYPE value casts only to VARCHAR, the text
+/// of the type it serializes (`CastFromType`; a value that does not deserialize becomes the
+/// error text, like DuckDB's catch).
+pub(super) fn from_type(target: &LogicalType) -> Option<BoundCastInfo> {
+    if target.id() != LogicalTypeId::Varchar {
+        return None;
+    }
+    Some(BoundCastInfo::new(|source, result, count, params| {
+        try_map_strings_to_string(source, result, count, params, |bytes, out| {
+            match roastedduck_serde::binary::BinaryDeserializer::deserialize::<LogicalType>(bytes) {
+                Ok(ty) => out.extend_from_slice(ty.to_string().as_bytes()),
+                Err(error) => out.extend_from_slice(error.raw_message_bytes()),
+            }
+            Ok(())
+        })
+    }))
+}
+
 /// Casts whose source is BLOB, BIT or UUID.
 pub(super) fn cast_switch(source: &LogicalType, target: &LogicalType) -> Option<BoundCastInfo> {
     match source.id() {

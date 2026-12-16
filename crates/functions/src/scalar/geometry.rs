@@ -161,6 +161,94 @@ pub fn st_setcrs_functions() -> ScalarFunctionSet {
     single(function)
 }
 
+/// `VertexExtractBindData`: the coordinate (0 = x, 1 = y, 2 = z, 3 = m).
+#[derive(Debug, PartialEq, Eq)]
+struct VertexExtractBindData(usize);
+
+impl FunctionData for VertexExtractBindData {
+    fn equals(&self, other: &dyn FunctionData) -> bool {
+        other
+            .as_any()
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self == other)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// `VertexExtractBind`: the constant coordinate name, case-insensitive.
+fn bind_vertex_extract(_: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> {
+    let value = crate::constant_argument(input, 1, "coordinate", "vertex_extract", false)?;
+    let name = value.to_varchar()?.to_lowercase();
+    let index = match name.as_str() {
+        "x" => 0,
+        "y" => 1,
+        "z" => 2,
+        "m" => 3,
+        _ => {
+            return Err(Error::binder(format!(
+                "vertex_extract: invalid vertex argument '{name}', expected one of 'x', 'y', 'z', or 'm'"
+            )));
+        }
+    };
+    Ok(Some(Arc::new(VertexExtractBindData(index))))
+}
+
+/// `VertexExtractFunction`: a coordinate of a (non-empty) POINT; NULL for other geometries,
+/// missing coordinates and NaN.
+fn vertex_extract(geometry: &[u8], index: usize) -> Option<f64> {
+    let read = |offset: usize| -> Option<f64> {
+        let bytes = geometry.get(offset..offset + 8)?;
+        Some(f64::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let meta = u32::from_le_bytes(geometry.get(1..5)?.try_into().ok()?);
+    let type_id = (meta & 0xFFFF) % 1000;
+    let flag_id = (meta & 0xFFFF) / 1000;
+    let (has_z, has_m) = (flag_id & 1 != 0, flag_id & 2 != 0);
+    if type_id != 1 {
+        return None;
+    }
+    let value = match index {
+        0 => read(5)?,
+        1 => read(13)?,
+        2 if has_z => read(21)?,
+        3 if has_m => read(5 + (2 + usize::from(has_z)) * 8)?,
+        _ => return None,
+    };
+    (!value.is_nan()).then_some(value)
+}
+
+/// `vertex_extract(geom GEOMETRY, coordinate VARCHAR) -> DOUBLE` (DuckDB 2.0.1's
+/// `VertexExtractFun`, also `geom.x`).
+pub fn vertex_extract_functions() -> ScalarFunctionSet {
+    let mut function = ScalarFunction::new(
+        "vertex_extract",
+        vec![LogicalType::GEOMETRY, LogicalType::VARCHAR],
+        LogicalType::DOUBLE,
+        |args: &roastedduck_types::DataChunk,
+         state: &mut roastedduck_function::FunctionState,
+         result: &mut Vector| {
+            let index = state
+                .bind_data
+                .as_ref()
+                .and_then(|data| data.as_any().downcast_ref::<VertexExtractBindData>())
+                .map_or(0, |data| data.0);
+            unary::<Str, f64>(args, result, |geometry, out| match vertex_extract(geometry, index) {
+                Some(value) => {
+                    *out = value;
+                    Ok(true)
+                }
+                None => Ok(false),
+            })
+        },
+    )
+    .with_bind(bind_vertex_extract);
+    function.null_handling = NullHandling::Special;
+    single(function)
+}
+
 /// Every GEOMETRY function set with its aliases.
 pub fn geometry_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> {
     vec![
@@ -170,5 +258,6 @@ pub fn geometry_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])>
         (st_intersects_extent_functions(), &["&&"]),
         (st_crs_functions(), &[]),
         (st_setcrs_functions(), &[]),
+        (vertex_extract_functions(), &[]),
     ]
 }

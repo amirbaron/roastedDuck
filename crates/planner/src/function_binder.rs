@@ -617,16 +617,34 @@ impl<'a> FunctionBinder<'a> {
             } else {
                 LogicalType::SQLNULL
             };
-            for child in &children {
-                if child.return_type.id() == LogicalTypeId::SqlNull {
+            if children
+                .iter()
+                .any(|child| child.return_type.id() == LogicalTypeId::SqlNull)
+            {
+                return Ok(Ok(Expression::constant(Value::null(null_type))));
+            }
+            let has_null_constant = children.iter().any(|child| {
+                child.is_foldable()
+                    && self
+                        .context
+                        .evaluator
+                        .evaluate_scalar(child)
+                        .is_ok_and(|value| value.is_null())
+            });
+            if has_null_constant {
+                if null_type.id() != LogicalTypeId::SqlNull {
                     return Ok(Ok(Expression::constant(Value::null(null_type))));
                 }
-                if child.is_foldable()
-                    && let Ok(value) = self.context.evaluator.evaluate_scalar(child)
-                    && value.is_null()
-                {
-                    return Ok(Ok(Expression::constant(Value::null(null_type))));
-                }
+                // DuckDB 2.0.1: a typed NULL argument keeps the return type the function
+                // resolves to (`ResolveScalarFunctionTypes`), e.g. `NULL::VARCHAR || 'z'`
+                // is a VARCHAR NULL.
+                let resolved = self
+                    .bind_scalar_overload(function, children, is_operator)
+                    .map(|bound| bound.return_type)
+                    .ok()
+                    .filter(|ty| ty.is_valid() && !is_templated(ty))
+                    .unwrap_or(LogicalType::SQLNULL);
+                return Ok(Ok(Expression::constant(Value::null(resolved))));
             }
         }
         self.bind_scalar_overload(function, children, is_operator).map(Ok)

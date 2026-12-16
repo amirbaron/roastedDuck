@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use roastedduck_common::hash::murmur_hash64;
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::aggregate::AggregateInput;
 use roastedduck_function::{
@@ -38,7 +39,9 @@ enum HistogramKey {
     Bytes(Vec<u8>),
 }
 
-/// `std::hash` of a fixed-size value read as `bits` with `float` flags.
+/// DuckDB 2.0.1's `sql_value_map_t` hash (`duckdb::Hash`): `MurmurHash64` of the value
+/// widened to 32 bits (64 for 64-bit types), with -0.0 as 0.0 and every NaN as the quiet
+/// NaN (`FloatingPointEqualityTransform`).
 fn fixed_keys(child: &Vector, size: usize) -> Option<Vec<Option<(u64, HistogramKey)>>> {
     let physical = child.logical_type().physical_type();
     let read = |row: usize| -> Option<(u64, HistogramKey)> {
@@ -49,25 +52,44 @@ fn fixed_keys(child: &Vector, size: usize) -> Option<Vec<Option<(u64, HistogramK
         let (hash, key) = match physical {
             PhysicalType::Bool => {
                 let v = u64::from(value.as_bool()?);
-                (v, HistogramKey::Fixed(v, None))
+                (murmur_hash64(v), HistogramKey::Fixed(v, None))
             }
-            PhysicalType::Int8 | PhysicalType::Int16 | PhysicalType::Int32 | PhysicalType::Int64 => {
+            PhysicalType::Int8 | PhysicalType::Int16 | PhysicalType::Int32 => {
                 let v = value.as_i128()? as i64 as u64;
-                (v, HistogramKey::Fixed(v, None))
+                (murmur_hash64(u64::from(v as u32)), HistogramKey::Fixed(v, None))
             }
-            PhysicalType::UInt8 | PhysicalType::UInt16 | PhysicalType::UInt32 | PhysicalType::UInt64 => {
+            PhysicalType::Int64 | PhysicalType::UInt64 => {
                 let v = value.as_i128()? as u64;
-                (v, HistogramKey::Fixed(v, None))
+                (murmur_hash64(v), HistogramKey::Fixed(v, None))
+            }
+            PhysicalType::UInt8 | PhysicalType::UInt16 | PhysicalType::UInt32 => {
+                let v = value.as_i128()? as u64;
+                (murmur_hash64(u64::from(v as u32)), HistogramKey::Fixed(v, None))
             }
             PhysicalType::Float => {
                 let v = value.as_f32()?;
-                let hash = if v == 0.0 { 0 } else { u64::from(v.to_bits()) };
-                (hash, HistogramKey::Fixed(0, Some(f64::from(v))))
+                let normalized = if v == 0.0 {
+                    0.0
+                } else if v.is_nan() {
+                    f32::NAN
+                } else {
+                    v
+                };
+                (
+                    murmur_hash64(u64::from(normalized.to_bits())),
+                    HistogramKey::Fixed(0, Some(f64::from(v))),
+                )
             }
             PhysicalType::Double => {
                 let v = value.as_f64()?;
-                let hash = if v == 0.0 { 0 } else { v.to_bits() };
-                (hash, HistogramKey::Fixed(0, Some(v)))
+                let normalized = if v == 0.0 {
+                    0.0
+                } else if v.is_nan() {
+                    f64::NAN
+                } else {
+                    v
+                };
+                (murmur_hash64(normalized.to_bits()), HistogramKey::Fixed(0, Some(v)))
             }
             _ => return None,
         };
@@ -93,7 +115,8 @@ fn fixed_keys(child: &Vector, size: usize) -> Option<Vec<Option<(u64, HistogramK
 fn key_equal(a: &HistogramKey, b: &HistogramKey) -> bool {
     match (a, b) {
         (HistogramKey::Fixed(x, None), HistogramKey::Fixed(y, None)) => x == y,
-        (HistogramKey::Fixed(_, Some(x)), HistogramKey::Fixed(_, Some(y))) => x == y,
+        // SQL equality: NaN equals NaN (`SQLValueEquality`).
+        (HistogramKey::Fixed(_, Some(x)), HistogramKey::Fixed(_, Some(y))) => x == y || (x.is_nan() && y.is_nan()),
         (HistogramKey::Bytes(x), HistogramKey::Bytes(y)) => x == y,
         _ => false,
     }

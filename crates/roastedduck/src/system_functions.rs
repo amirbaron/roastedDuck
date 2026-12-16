@@ -1115,6 +1115,8 @@ pub(crate) fn catalog_table_functions() -> Vec<TableFunctionSet> {
             temporary_file_rows,
         ),
         rows_function("duckdb_dependencies", DEPENDENCY_COLUMNS, dependency_rows),
+        // DuckDB 2.0.1's `duckdb_dialects()`: the installed dialect extensions (none).
+        rows_function("duckdb_dialects", &[("dialect_name", varchar)], |_| Ok(Vec::new())),
         rows_function("duckdb_types", TYPE_COLUMNS, type_rows),
         secrets_function(),
         which_secret_function(),
@@ -2445,6 +2447,7 @@ struct FunctionRow {
 /// overload with `arguments`, and its parameter names (`col<i>` beyond the described ones).
 fn describe_overload(
     info: Option<&roastedduck_function::function_descriptions::FunctionInfo>,
+    signature: Option<(&str, &str)>,
     arguments: &[LogicalType],
 ) -> (
     Vec<ByteString>,
@@ -2454,6 +2457,16 @@ fn describe_overload(
         roastedduck_function::function_descriptions::description_index(&info.descriptions, arguments)
             .map(|index| info.descriptions[index].clone())
     });
+    // DuckDB 2.0.1: the signature's parameter names, when it names every parameter.
+    if let Some((name, kind)) = signature
+        && let Some(names) = roastedduck_function::function_descriptions::signature_parameter_names(
+            name,
+            kind,
+            &arguments.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        )
+    {
+        return (names.into_iter().map(Into::into).collect(), description);
+    }
     let parameters = match &description {
         Some(description) if !description.parameter_names.is_empty() => (0..arguments.len())
             .map(|index| {
@@ -2530,6 +2543,8 @@ fn entry_function_rows(
     entry: &CatalogEntry,
     info: Option<&roastedduck_function::function_descriptions::FunctionInfo>,
 ) -> Result<Vec<FunctionRow>> {
+    let entry_name = String::from_utf8_lossy(entry.name().as_bytes()).into_owned();
+    let builtin = entry.internal;
     let varargs =
         |varargs: Option<&LogicalType>| varargs.map_or_else(|| Ok(null_text()), |ty| text(ty.to_bytes()));
     match &entry.kind {
@@ -2537,7 +2552,8 @@ fn entry_function_rows(
             .functions
             .iter()
             .map(|function| {
-                let (parameters, description) = describe_overload(info, &function.arguments);
+                let signature = builtin.then_some((entry_name.as_str(), "scalar"));
+                let (parameters, description) = describe_overload(info, signature, &function.arguments);
                 Ok(FunctionRow {
                     function_type: "scalar",
                     return_type: text(function.return_type.to_bytes())?,
@@ -2557,7 +2573,8 @@ fn entry_function_rows(
             .functions
             .iter()
             .map(|function| {
-                let (parameters, description) = describe_overload(info, &function.arguments);
+                let signature = builtin.then_some((entry_name.as_str(), "aggregate"));
+                let (parameters, description) = describe_overload(info, signature, &function.arguments);
                 Ok(FunctionRow {
                     function_type: "aggregate",
                     return_type: text(function.return_type.to_bytes())?,

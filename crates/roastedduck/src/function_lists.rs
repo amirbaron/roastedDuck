@@ -176,6 +176,7 @@ pub(super) const BUILTIN_FUNCTIONS: &[(FunctionKind, &str)] = &[
     (FunctionKind::Scalar, "variant_extract"),
     (FunctionKind::Scalar, "variant_normalize"),
     (FunctionKind::Scalar, "variant_typeof"),
+    (FunctionKind::Scalar, "vertex_extract"),
     (FunctionKind::Scalar, "write_log"),
     (FunctionKind::Scalar, "||"),
     (FunctionKind::Scalar, "~~"),

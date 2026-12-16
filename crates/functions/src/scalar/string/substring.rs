@@ -50,14 +50,16 @@ fn check_range(input_size: usize, offset: i64, length: i64) -> Result<()> {
 
 /// The byte (or character) range of a substring (DuckDB's `SubstringStartEnd`), or `None`
 /// for an empty result.
-fn start_end(input_size: i64, offset: i64, mut length: i64) -> Option<(i64, i64)> {
+fn start_end(offset: i64, mut length: i64) -> Option<(i64, i64)> {
+    // DuckDB 2.0.1's `SubstringStartEnd`: the window before clamping to the input.
     if length == 0 {
         return None;
     }
     let mut start = match offset.cmp(&0) {
-        std::cmp::Ordering::Greater => input_size.min(offset - 1),
-        std::cmp::Ordering::Less => (input_size + offset).max(0),
+        std::cmp::Ordering::Greater => offset - 1,
+        std::cmp::Ordering::Less => offset,
         std::cmp::Ordering::Equal => {
+            // Offset 0 starts one character before the first one.
             length -= 1;
             if length <= 0 {
                 return None;
@@ -67,18 +69,31 @@ fn start_end(input_size: i64, offset: i64, mut length: i64) -> Option<(i64, i64)
     };
     let end;
     if length > 0 {
-        end = input_size.min(start + length);
+        end = start + length;
     } else {
         end = start;
-        start = (start + length).max(0);
+        start += length;
     }
-    (start != end).then_some((start, end))
+    Some((start, end))
+}
+
+/// DuckDB 2.0.1's `SubstringASCIIBounds`: the window clamped to an input of
+/// `input_size` units (counted from the end for a negative offset), `None` if empty.
+fn ascii_bounds(input_size: i64, offset: i64, length: i64) -> Option<(i64, i64)> {
+    let (mut start, mut end) = start_end(offset, length)?;
+    if offset < 0 {
+        start += input_size;
+        end += input_size;
+    }
+    let start = start.clamp(0, input_size);
+    let end = end.clamp(0, input_size);
+    (start < end).then_some((start, end))
 }
 
 /// The substring of `input` counted in bytes (DuckDB's `SubstringASCII`).
 pub(crate) fn substring_ascii(input: &[u8], offset: i64, length: i64) -> Result<&[u8]> {
     check_range(input.len(), offset, length)?;
-    Ok(match start_end(input.len() as i64, offset, length) {
+    Ok(match ascii_bounds(input.len() as i64, offset, length) {
         Some((start, end)) => &input[start as usize..end as usize],
         None => &[],
     })
@@ -160,26 +175,30 @@ pub(crate) fn substring_unicode(input: &[u8], offset: i64, length: i64) -> Resul
 /// The substring of `input` counted in grapheme clusters (DuckDB's `SubstringGrapheme`).
 pub(crate) fn substring_grapheme(input: &[u8], offset: i64, length: i64) -> Result<&[u8]> {
     check_range(input.len(), offset, length)?;
-    let Some((mut start, mut end)) = start_end(input.len() as i64, offset, length) else {
+    // DuckDB 2.0.1's `SubstringGrapheme`: the window as if the input were ASCII first.
+    let Some((mut start, mut end)) = ascii_bounds(input.len() as i64, offset, length) else {
         return Ok(&[]);
     };
-    let ascii_end = ((end + 1) as usize).min(input.len());
-    if input[..ascii_end].is_ascii() {
+    // The characters that determine the window: counted from the end, one before the window
+    // (a prepended character) to the end; from the start, up to one after the window (a
+    // combining character).
+    let (ascii_start, ascii_end) = if offset < 0 {
+        (usize::try_from(start - 1).unwrap_or(0), input.len())
+    } else {
+        (0, usize::try_from(end + 1).map_or(input.len(), |end| end.min(input.len())))
+    };
+    if input[ascii_start..ascii_end].is_ascii() {
         return Ok(&input[start as usize..end as usize]);
     }
     let text = String::from_utf8_lossy(input);
     let clusters: Vec<usize> = text.grapheme_indices(true).map(|(index, _)| index).collect();
     if offset < 0 {
-        // DuckDB ignores the result of this second `SubstringStartEnd` call: an
-        // empty range (`start == end`) still scans from `start` to the end.
-        let count = clusters.len() as i64;
-        start = (count + offset).max(0);
-        if length > 0 {
-            end = count.min(start + length);
-        } else {
-            end = start;
-            start = (start + length).max(0);
-        }
+        // Counted from the end: the window in grapheme clusters.
+        let Some((cluster_start, cluster_end)) = ascii_bounds(clusters.len() as i64, offset, length) else {
+            return Ok(&[]);
+        };
+        start = cluster_start;
+        end = cluster_end;
     }
     let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
         return Ok(&[]);
@@ -187,11 +206,7 @@ pub(crate) fn substring_grapheme(input: &[u8], offset: i64, length: i64) -> Resu
     let Some(&start_pos) = clusters.get(start) else {
         return Ok(&[]);
     };
-    let end_pos = if end > start {
-        clusters.get(end).copied().unwrap_or(input.len())
-    } else {
-        input.len()
-    };
+    let end_pos = clusters.get(end).copied().unwrap_or(input.len());
     Ok(input.get(start_pos..end_pos).unwrap_or_default())
 }
 

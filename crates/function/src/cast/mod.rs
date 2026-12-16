@@ -454,6 +454,7 @@ impl CastFunctionSet {
             L::Geometry => geometry::cast_switch(source, target)?,
             L::Variant => variant::cast_switch(target),
             L::AggregateState => Some(aggregate_state_to_blob(source, target)),
+            L::Type => binary::from_type(target),
             _ => None,
         })
     }

@@ -27,12 +27,8 @@ impl FunctionData for StrfTimeBindData {
 /// DuckDB's `StrfTimeBindFunction`.
 fn bind_strftime(format_index: usize) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> BindResult {
     move |_, input| {
-        if input.argument_types[format_index].id() == LogicalTypeId::Unknown {
-            return Err(crate::parameter_not_resolved());
-        }
-        let Some(Some(value)) = input.constants.get(format_index) else {
-            return Err(Error::invalid_input("strftime format must be a constant"));
-        };
+        // DuckDB 2.0.1: `input.GetConstant(format_idx)`.
+        let value = &crate::constant_argument(input, format_index, "format", "strftime", true)?;
         if value.is_null() {
             return Ok(Some(Arc::new(StrfTimeBindData(None))));
         }
