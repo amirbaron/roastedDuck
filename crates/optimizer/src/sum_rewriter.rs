@@ -105,7 +105,9 @@ fn match_sum_of_addition(expression: &Expression) -> Option<usize> {
     let ExpressionKind::Aggregate(aggregate) = &expression.kind else {
         return None;
     };
+    // An exported state does not match (2.0.1's `ExpressionMatcher` skips state exports).
     if &*aggregate.function.name != "sum"
+        || expression.return_type.is_aggregate_state()
         || aggregate.filter.is_some()
         || aggregate.order_bys.is_some()
         || aggregate.is_distinct()

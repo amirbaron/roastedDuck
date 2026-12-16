@@ -719,6 +719,10 @@ impl StatisticsPropagator<'_> {
         stats: &BaseStatistics,
     ) -> Result<Option<CompressExpression>> {
         let ty = input.return_type.clone();
+        // 2.0.1: aggregate states are not compressed.
+        if ty.is_aggregate_state() {
+            return Ok(None);
+        }
         if &ty != stats.logical_type() {
             return Ok(None);
         }

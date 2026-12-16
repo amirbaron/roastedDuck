@@ -13,7 +13,8 @@ use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, F
 use roastedduck_types::{Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, TimeTz, Value};
 
 use crate::aggregate::distributive::sum::{
-    hugeint_add, hugeint_multiply, kahan_add, wrapping_sum_i64, wrapping_sum_i128,
+    RepeatedValue, repeated_overflow,
+    hugeint_add, hugeint_multiply, kahan_add, kahan_finalize, wrapping_sum_i64, wrapping_sum_i128,
 };
 use crate::operator::{interval_add, interval_multiply};
 use crate::temporal::time_tz_normalized_micros;
@@ -95,6 +96,22 @@ impl<T: StateScalar + Default> ExportableState for AvgState<T> {
     }
 }
 
+/// 2.0.1's `RepeatedAverageState::Combine`: the count and the sum `count` times.
+fn repeated_average<T: RepeatedValue + Default>(
+    source: &AvgState<T>,
+    target: &mut AvgState<T>,
+    count: u64,
+) -> Result<()> {
+    if source.count == 0 {
+        return Ok(());
+    }
+    let repeated = source.count.checked_mul(count).ok_or_else(repeated_overflow)?;
+    target.count = target.count.checked_add(repeated).ok_or_else(repeated_overflow)?;
+    let (value, total) = (source.value, target.value);
+    target.value = total.add(value.multiply(count)?)?;
+    Ok(())
+}
+
 /// The state type of the TIMESTAMP and TIME averages (`AvgState<hugeint_t>`).
 fn hugeint_avg_state_type() -> LogicalType {
     <AvgState<i128> as ExportableState>::state_type(&StateTypeInput {
@@ -166,6 +183,11 @@ impl<I: NativeType + Into<i64>> UnaryAggregate for SmallIntegerAverage<I> {
         Ok(Some(state.value as f64 / divident(state.count, input)))
     }
 
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_average(source, target, count))
+    }
+
+
     roastedduck_function::exportable_state!();
 }
 
@@ -214,6 +236,11 @@ impl<I: NativeType + Into<i128>> UnaryAggregate for IntegerAverage<I> {
         Ok(Some(wide_average(state.value, state.count, input)))
     }
 
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_average(source, target, count))
+    }
+
+
     roastedduck_function::exportable_state!();
 }
 
@@ -255,6 +282,11 @@ impl UnaryAggregate for HugeintAverage {
         Ok(Some(wide_average(state.value, state.count, input)))
     }
 
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_average(source, target, count))
+    }
+
+
     roastedduck_function::exportable_state!();
 }
 
@@ -289,6 +321,11 @@ impl UnaryAggregate for DoubleAverage {
         Ok((state.count > 0).then(|| state.value / state.count as f64))
     }
 
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_average(source, target, count))
+    }
+
+
     roastedduck_function::exportable_state!();
 }
 
@@ -320,19 +357,20 @@ impl UnaryAggregate for KahanAverage {
         Ok(())
     }
 
+    // 2.0.1 `KahanAvgState::Combine`.
     fn combine(source: &KahanAvgState, target: &mut KahanAvgState) -> Result<()> {
         target.count += source.count;
         kahan_add(source.value, &mut target.value, &mut target.error);
-        kahan_add(source.error, &mut target.value, &mut target.error);
+        target.error += source.error;
         Ok(())
     }
 
+    // 2.0.1 `KahanAverageOperation::Finalize`.
     fn finalize(state: &KahanAvgState) -> Result<Option<f64>> {
         if state.count == 0 {
             return Ok(None);
         }
-        let count = state.count as f64;
-        Ok(Some((state.value / count) + (state.error / count)))
+        Ok(Some(kahan_finalize(state.value, state.error) / state.count as f64))
     }
 
     roastedduck_function::exportable_state!();
@@ -441,6 +479,11 @@ impl UnaryAggregate for IntervalAverage {
         ))
     }
 
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_average(source, target, count))
+    }
+
+
     fn import_state(state: &mut AvgState<Interval>, value: &Value, _: &LogicalType) -> Result<()> {
         if let Some(count) = fields::get(value, 0) {
             state.count = fields::i64_of(count)? as u64;
@@ -502,6 +545,11 @@ impl UnaryAggregate for DiscreteAverage {
     fn export_state(state: &AvgState<i128>, ty: &LogicalType) -> Result<Value> {
         state.export(ty)
     }
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_average(source, target, count))
+    }
+
 
     fn import_state(state: &mut AvgState<i128>, value: &Value, ty: &LogicalType) -> Result<()> {
         state.import(value, ty)?;
@@ -582,6 +630,26 @@ impl UnaryAggregate for TimestampAverage {
         Ok(())
     }
 
+    // 2.0.1 `TimestampAverageOperation::RepeatedCombine`.
+    fn combine_repeated(source: &AvgState<i128>, target: &mut AvgState<i128>, count: u64) -> Option<Result<()>> {
+        if source.count == Self::INFINITE_COUNT {
+            if count > 0 {
+                Self::add_infinities(target, source.value);
+            }
+            return Some(Ok(()));
+        }
+        if target.count == Self::INFINITE_COUNT {
+            return Some(Ok(()));
+        }
+        Some(repeated_average(source, target, count).and_then(|()| {
+            if target.count == Self::INFINITE_COUNT {
+                Err(repeated_overflow())
+            } else {
+                Ok(())
+            }
+        }))
+    }
+
     fn finalize(state: &AvgState<i128>) -> Result<Option<i64>> {
         if state.count != Self::INFINITE_COUNT {
             return DiscreteAverage::finalize(state);
@@ -651,6 +719,11 @@ impl UnaryAggregate for TimeTzAverage {
     fn export_state(state: &AvgState<i128>, ty: &LogicalType) -> Result<Value> {
         DiscreteAverage::export_state(state, ty)
     }
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_average(source, target, count))
+    }
+
 
     fn import_state(state: &mut AvgState<i128>, value: &Value, ty: &LogicalType) -> Result<()> {
         DiscreteAverage::import_state(state, value, ty)

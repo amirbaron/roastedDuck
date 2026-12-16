@@ -547,8 +547,7 @@ impl<'a> SelectBinder<'a> {
             && let ExpressionKind::Aggregate(bound) = &mut aggregate.kind
         {
             // `ExportAggregateFunction::Bind`; the aggregate keeps its bind data.
-            bound.function =
-                roastedduck_function::aggregate::export_aggregate(&bound.function, bound.bind_info.as_ref())?;
+            bound.function = export_bound_aggregate(bound)?;
             aggregate.return_type = bound.function.return_type.clone();
         }
         let index = if let Some(index) = self
@@ -576,6 +575,74 @@ impl<'a> SelectBinder<'a> {
         )
         .into())
     }
+}
+
+/// DuckDB 2.0.1's `ExportAggregateFunction::Bind`: the aggregate returning its state. An
+/// ordered aggregate (with arguments) exports its buffer of values: the buffered columns
+/// are `MapSortedColumns` of the arguments and the ORDER BY keys, recorded with the keys
+/// in the state type; the sorted wrapper itself is built at physical planning.
+fn export_bound_aggregate(
+    bound: &crate::expression::BoundAggregateExpression,
+) -> Result<roastedduck_function::AggregateFunction> {
+    use roastedduck_function::aggregate as aggr;
+    let ordered = bound
+        .order_bys
+        .as_ref()
+        .filter(|order_bys| !order_bys.orders.is_empty() && !bound.children.is_empty());
+    let Some(order_bys) = ordered else {
+        return aggr::export_aggregate(&bound.function, bound.bind_info.as_ref());
+    };
+    let layout = aggr::export::exportable_layout(&bound.function, bound.bind_info.as_ref())?;
+    // `MapSortedColumns`.
+    let mut column_types: Vec<LogicalType> = bound
+        .children
+        .iter()
+        .map(|child| child.return_type.clone())
+        .collect();
+    let mut orders = Vec::with_capacity(order_bys.orders.len());
+    for order in &order_bys.orders {
+        let column = match bound
+            .children
+            .iter()
+            .position(|child| child.equals(&order.expression))
+        {
+            Some(column) => column,
+            None => {
+                column_types.push(order.expression.return_type.clone());
+                column_types.len() - 1
+            }
+        };
+        let order_text = if order.order_type == OrderType::Descending {
+            "DESCENDING"
+        } else {
+            "ASCENDING"
+        };
+        let nulls = if order.null_order == roastedduck_ast::OrderByNullType::NullsLast {
+            "NULLS LAST"
+        } else {
+            "NULLS FIRST"
+        };
+        orders.push((column as u32, format!("{order_text} {nulls}")));
+    }
+    let buffer_struct = LogicalType::struct_type(
+        column_types
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| (format!("v{index}").into(), ty.clone()))
+            .collect(),
+    );
+    let state_type = aggr::sorted_aggregate_state_type(
+        &bound.function.name,
+        &bound.function.signature_arguments(),
+        &layout,
+        &buffer_struct,
+        &orders,
+    )?;
+    Ok(aggr::export::set_state_export(
+        &bound.function,
+        &LogicalType::list(buffer_struct),
+        state_type,
+    ))
 }
 
 /// Whether `expression` is determined by `dependencies` (DuckDB's `IsFunctionallyDependent`).

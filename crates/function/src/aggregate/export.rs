@@ -126,6 +126,17 @@ impl AggregateOps for ExportOps {
         unsafe { self.inner.destroy(states) }
     }
 
+    unsafe fn combine_repeated(
+        &self,
+        source: StatePtr,
+        target: StatePtr,
+        input: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
+        // SAFETY: forwarded under the caller's contract.
+        unsafe { self.inner.combine_repeated(source, target, input, count) }
+    }
+
     fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
         self.inner.state_type(input)
     }

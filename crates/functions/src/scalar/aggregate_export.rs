@@ -155,15 +155,69 @@ fn bind_aggregate_state_internal(
             )
         })?;
     let (argument_types, constants) = parse_state_parameters(parameters)?;
-    if properties.is_some_and(|properties| properties.get("order_bys").is_some()) {
-        return Err(Error::not_implemented(
-            "ordered aggregate states (the ORDER BY of an exported aggregate) are not supported yet",
-        ));
-    }
     let resolver = input
         .aggregates
         .ok_or_else(|| Error::internal("aggregate state function bound without an aggregate resolver"))?;
-    bind_exported(resolver, &name, &argument_types, &constants)
+    let inner = bind_exported(resolver, &name, &argument_types, &constants)?;
+    let Some(order_value) = properties.and_then(|properties| properties.get("order_bys")) else {
+        // A plain (non-ordered) aggregate state.
+        return Ok(inner);
+    };
+    // An ordered aggregate state: the value is the buffer (LIST of the buffered struct);
+    // reconstruct the sorted wrapper around the aggregate.
+    let buffer_types = list_struct_fields(&state_type)
+        .ok_or_else(|| Error::internal("ordered aggregate state is not a LIST of STRUCTs"))?;
+    let orders = crate::aggregate::sorted::parse_state_orders(order_value, buffer_types.len())?;
+    bind_ordered(&name, inner, &buffer_types, &orders)
+}
+
+/// The field types of a `LIST(STRUCT(...))` type.
+fn list_struct_fields(ty: &LogicalType) -> Option<Vec<LogicalType>> {
+    let child = ty.child_type().filter(|_| ty.id() == LogicalTypeId::List)?;
+    if child.id() != LogicalTypeId::Struct {
+        return None;
+    }
+    Some(
+        child
+            .struct_children()?
+            .iter()
+            .map(|(_, ty)| ty.clone())
+            .collect(),
+    )
+}
+
+/// The re-bind of an ordered aggregate state (the end of `BindAggregateStateInternal`):
+/// the leading buffered columns are the inner aggregate's bound arguments.
+fn bind_ordered(
+    name: &str,
+    inner: ExportAggregateBindData,
+    buffer_types: &[LogicalType],
+    orders: &[(usize, crate::aggregate::sorted::OrderModifiers)],
+) -> Result<ExportAggregateBindData> {
+    let argument_count = inner.aggregate.arguments.len();
+    if argument_count == 0 {
+        return Err(Error::binder(format!(
+            "Aggregate \"{name}\" has no arguments and cannot have an ordered aggregate state"
+        )));
+    }
+    if argument_count > buffer_types.len() {
+        return Err(Error::binder(format!(
+            "to_aggregate_state: argument count {argument_count} exceeds the number of state columns ({})",
+            buffer_types.len()
+        )));
+    }
+    let binding = crate::aggregate::sorted::bind_sorted_aggregate_state(
+        inner.aggregate,
+        inner.bind_data,
+        buffer_types,
+        orders,
+        argument_count,
+    )?;
+    Ok(ExportAggregateBindData {
+        aggregate: binding.function,
+        bind_data: Some(binding.bind_data),
+        state_type: LogicalType::list(crate::aggregate::sorted::buffer_struct_type(buffer_types)),
+    })
 }
 
 /// `BindAggregateState`: the bind of `finalize` and `combine`.
@@ -438,9 +492,73 @@ fn bind_to_aggregate_state(function: &mut ScalarFunction, input: &BindInput<'_>)
     let aggregate = bound.function;
     let layout = state_layout(&aggregate, bound.bind_data.as_ref())?;
     if input.argument_types.len() > 4 {
-        return Err(Error::not_implemented(
-            "ordered aggregate states (the ORDER BY of an exported aggregate) are not supported yet",
-        ));
+        // An ordered aggregate state: the value is the buffer (a LIST of STRUCTs), the
+        // fifth argument the ORDER BY.
+        let state_type = &input.argument_types[0];
+        let Some(mut buffer_types) = list_struct_fields(state_type) else {
+            return Err(Error::binder(
+                "to_aggregate_state: an ordered aggregate state value must be a LIST of STRUCTs (the buffer of \
+                 values), e.g. [{'v0': ...}, ...]",
+            ));
+        };
+        let column_count = buffer_types.len();
+        // The leading buffered columns are the aggregate's arguments: cast them to the
+        // argument types.
+        if aggregate.arguments.is_empty() {
+            return Err(Error::binder(format!(
+                "to_aggregate_state: aggregate \"{function_name}\" has no arguments and cannot have an ordered \
+                 aggregate state"
+            )));
+        }
+        if aggregate.arguments.len() > column_count {
+            return Err(Error::binder(format!(
+                "to_aggregate_state: argument count {} exceeds the number of state columns ({column_count})",
+                aggregate.arguments.len()
+            )));
+        }
+        for (index, argument) in aggregate.arguments.iter().enumerate() {
+            if argument.is_complete() {
+                buffer_types[index] = argument.clone();
+            }
+        }
+        let buffer_struct = crate::aggregate::sorted::buffer_struct_type(&buffer_types);
+        if !buffer_struct.is_complete() {
+            return Err(Error::binder(
+                "to_aggregate_state: the ordered state buffer must have a complete type",
+            ));
+        }
+        let order_value = constant_argument(input, 4, true)?;
+        let orders = crate::aggregate::sorted::parse_state_orders(&order_value, column_count)?;
+        if orders.is_empty() {
+            return Err(Error::binder(
+                "to_aggregate_state: an ordered aggregate state must have at least one ORDER BY key",
+            ));
+        }
+        let texts: Vec<(u32, String)> = orders
+            .iter()
+            .map(|&(column, modifiers)| {
+                (column as u32, crate::aggregate::sorted::order_modifier_text(modifiers))
+            })
+            .collect();
+        function.arguments[0] = LogicalType::list(buffer_struct.clone());
+        function.return_type = roastedduck_function::aggregate::sorted_aggregate_state_type(
+            &aggregate.name,
+            &aggregate.signature_arguments(),
+            &layout,
+            &buffer_struct,
+            &texts,
+        )?;
+        let inner = ExportAggregateBindData {
+            aggregate,
+            bind_data: bound.bind_data,
+            state_type: layout.ty,
+        };
+        return Ok(Some(Arc::new(bind_ordered(
+            &function_name,
+            inner,
+            &buffer_types,
+            &orders,
+        )?)));
     }
     function.arguments[0] = layout.ty.clone();
     function.return_type = aggregate_state_type(&aggregate.name, &aggregate.signature_arguments(), &layout)?;
@@ -545,6 +663,10 @@ impl CombineAggrOps {
             // SAFETY: distinct initialised states.
             return unsafe { ops.combine(&[source], &[target], input) };
         }
+        // SAFETY: distinct initialised states.
+        if let Some(result) = unsafe { ops.combine_repeated(source, target, input, multiplicity) } {
+            return result;
+        }
         let scratch = OwnedStates::new(Arc::clone(ops), 3);
         let scratch = scratch.pointers();
         let (result, mut power, mut next_power) = (scratch[0], scratch[1], scratch[2]);
@@ -607,6 +729,17 @@ impl AggregateOps for CombineAggrOps {
         // `CombineAggrStateCombine`: the underlying combine with its own bind data.
         // SAFETY: forwarded under the caller's contract.
         unsafe { self.inner().combine(source, target, self.data.input()) }
+    }
+
+    unsafe fn combine_repeated(
+        &self,
+        source: StatePtr,
+        target: StatePtr,
+        _: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
+        // SAFETY: forwarded under the caller's contract.
+        unsafe { self.inner().combine_repeated(source, target, self.data.input(), count) }
     }
 
     unsafe fn finalize(&self, states: &[StatePtr], _: AggregateInput<'_>, result: &mut Vector, offset: usize) -> Result<()> {

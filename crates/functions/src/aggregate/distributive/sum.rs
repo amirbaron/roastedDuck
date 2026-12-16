@@ -59,6 +59,68 @@ pub(crate) struct SumState<T> {
     pub(crate) value: T,
 }
 
+/// `Overflow in repeated aggregate state combine`.
+pub(crate) fn repeated_overflow() -> Error {
+    Error::out_of_range("Overflow in repeated aggregate state combine")
+}
+
+/// A summed state value that can be added `count` times (2.0.1's `RepeatedStateValue`).
+pub(crate) trait RepeatedValue: Copy {
+    /// `Multiply(input, count)`.
+    fn multiply(self, count: u64) -> Result<Self>;
+    /// `Add(target, input)`.
+    fn add(self, other: Self) -> Result<Self>;
+}
+
+impl RepeatedValue for f64 {
+    fn multiply(self, count: u64) -> Result<Self> {
+        Ok(self * count as f64)
+    }
+    fn add(self, other: Self) -> Result<Self> {
+        Ok(self + other)
+    }
+}
+
+impl RepeatedValue for i64 {
+    fn multiply(self, count: u64) -> Result<Self> {
+        let count = i64::try_from(count).map_err(|_| repeated_overflow())?;
+        self.checked_mul(count).ok_or_else(repeated_overflow)
+    }
+    fn add(self, other: Self) -> Result<Self> {
+        self.checked_add(other).ok_or_else(repeated_overflow)
+    }
+}
+
+impl RepeatedValue for i128 {
+    fn multiply(self, count: u64) -> Result<Self> {
+        hugeint_multiply(self, i128::from(count))
+    }
+    fn add(self, other: Self) -> Result<Self> {
+        self.checked_add(other).ok_or_else(repeated_overflow)
+    }
+}
+
+impl RepeatedValue for roastedduck_types::Interval {
+    fn multiply(self, count: u64) -> Result<Self> {
+        let count = i64::try_from(count).map_err(|_| repeated_overflow())?;
+        crate::operator::interval_multiply(self, count)
+    }
+    fn add(self, other: Self) -> Result<Self> {
+        crate::operator::interval_add(self, other)
+    }
+}
+
+/// 2.0.1's `RepeatedSumState::Combine`.
+pub(crate) fn repeated_sum<T: RepeatedValue>(source: &SumState<T>, target: &mut SumState<T>, count: u64) -> Result<()> {
+    if !source.is_set {
+        return Ok(());
+    }
+    target.is_set = true;
+    let (value, total) = (source.value, target.value);
+    target.value = total.add(value.multiply(count)?)?;
+    Ok(())
+}
+
 /// 2.0.1 `SumState::STATE_TYPE = OptionalStateType<T>`: the physical sum (HUGEINT, BIGINT
 /// or DOUBLE), NULL before the first value.
 impl<T: StateScalar + Default> ExportableState for SumState<T> {
@@ -121,6 +183,10 @@ impl<I: NativeType + Into<i64>> UnaryAggregate for IntegerSum<I> {
     }
 
     roastedduck_function::exportable_state!();
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_sum(source, target, count))
+    }
 }
 
 /// Sums INTEGER/BIGINT values into a 128-bit integer without overflow checks
@@ -162,6 +228,10 @@ impl<I: NativeType + Into<i128>> UnaryAggregate for SumToHugeint<I> {
     }
 
     roastedduck_function::exportable_state!();
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_sum(source, target, count))
+    }
 }
 
 /// Sums HUGEINT values with overflow checks (DuckDB's `HugeintSumOperation`).
@@ -197,6 +267,10 @@ impl UnaryAggregate for HugeintSum {
     }
 
     roastedduck_function::exportable_state!();
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_sum(source, target, count))
+    }
 }
 
 /// Sums DOUBLE values in input order (DuckDB's `NumericSumOperation`).
@@ -231,15 +305,29 @@ impl UnaryAggregate for DoubleSum {
     }
 
     roastedduck_function::exportable_state!();
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_sum(source, target, count))
+    }
 }
 
-/// One step of Kahan summation (DuckDB's `KahanAddInternal`).
+/// One step of compensated summation (DuckDB 2.0.1's `KahanAddInternal`, Neumaier
+/// summation): the exact rounding error of each addition (TwoSum) is accumulated in
+/// `error`; the compensated sum is `summed - error` ([`kahan_finalize`]).
 #[inline]
 pub(crate) fn kahan_add(input: f64, summed: &mut f64, error: &mut f64) {
-    let diff = input - *error;
-    let new_value = *summed + diff;
-    *error = (new_value - *summed) - diff;
+    let new_value = *summed + input;
+    let input_part = new_value - *summed;
+    let rounding = (*summed - (new_value - input_part)) + (input - input_part);
+    *error -= rounding;
     *summed = new_value;
+}
+
+/// `KahanFinalize`: the compensated sum; once the sum overflows the error term is
+/// meaningless (inf - inf).
+#[inline]
+pub(crate) fn kahan_finalize(summed: f64, error: f64) -> f64 {
+    if summed.is_finite() { summed - error } else { summed }
 }
 
 /// A compensated sum (DuckDB's `KahanSumState`).
@@ -306,15 +394,16 @@ impl UnaryAggregate for KahanSum {
         Ok(())
     }
 
+    // 2.0.1 `KahanSumState::Combine`.
     fn combine(source: &KahanState, target: &mut KahanState) -> Result<()> {
         target.is_set |= source.is_set;
         kahan_add(source.value, &mut target.value, &mut target.error);
-        kahan_add(source.error, &mut target.value, &mut target.error);
+        target.error += source.error;
         Ok(())
     }
 
     fn finalize(state: &KahanState) -> Result<Option<f64>> {
-        Ok(state.is_set.then_some(state.value))
+        Ok(state.is_set.then(|| kahan_finalize(state.value, state.error)))
     }
 
     roastedduck_function::exportable_state!();

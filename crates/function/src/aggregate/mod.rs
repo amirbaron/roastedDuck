@@ -14,7 +14,7 @@
 //!   states, for aggregates over strings, nested values or several arguments.
 
 mod binary;
-mod export;
+pub mod export;
 mod owned;
 pub mod state_export;
 mod typed;
@@ -234,6 +234,23 @@ pub trait AggregateOps: Send + Sync + 'static {
     /// The function's own windowed evaluation, if it has one (DuckDB's `window` and
     /// `window_init` callbacks, used for holistic aggregates such as `quantile`).
     fn window(&self) -> Option<&dyn WindowAggregate> {
+        None
+    }
+
+    /// DuckDB 2.0.1's `RepeatedCombine` (`combine_aggr` with multiplicities): merges
+    /// `source` into `target` `count` times, for aggregates that have a specialized one;
+    /// `None` makes the caller combine by doubling (`GenericRepeatedCombine`).
+    ///
+    /// # Safety
+    /// See the trait-level contract; `source` and `target` are distinct states.
+    unsafe fn combine_repeated(
+        &self,
+        source: StatePtr,
+        target: StatePtr,
+        input: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
+        let _ = (source, target, input, count);
         None
     }
 

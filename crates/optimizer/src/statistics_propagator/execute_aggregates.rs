@@ -154,6 +154,10 @@ impl StatisticsPropagator<'_> {
             if aggregate.filter.is_some() {
                 return;
             }
+            // An aggregate in state export mode cannot be replaced with a constant.
+            if aggregate.function.return_type.is_aggregate_state() {
+                return;
+            }
             match &*aggregate.function.name {
                 name @ ("min" | "max") => {
                     let [child] = aggregate.children.as_slice() else {

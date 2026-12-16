@@ -51,6 +51,12 @@ pub trait UnaryAggregate: Send + Sync + 'static {
         Self::finalize(state)
     }
 
+    /// DuckDB 2.0.1's specialized `RepeatedCombine`: merges `source` into `target` `count`
+    /// times; `None` when the aggregate has none.
+    fn combine_repeated(_source: &Self::State, _target: &mut Self::State, _count: u64) -> Option<Result<()>> {
+        None
+    }
+
     /// DuckDB 2.0.1's state type (`get_state_type`); `None` when the state cannot be
     /// exported. See [`crate::aggregate::state_export`].
     fn state_type(_input: &StateTypeInput<'_>) -> Option<LogicalType> {
@@ -368,6 +374,18 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
             // SAFETY: per the trait contract the state is initialised and not used again.
             unsafe { std::ptr::drop_in_place(state.as_ptr().cast::<A::State>()) };
         }
+    }
+
+    unsafe fn combine_repeated(
+        &self,
+        source: StatePtr,
+        target: StatePtr,
+        _: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
+        // SAFETY: per the trait contract; source and target are distinct states.
+        let (source, target) = unsafe { (state_mut::<A::State>(source), state_mut::<A::State>(target)) };
+        A::combine_repeated(source, target, count)
     }
 
     fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {

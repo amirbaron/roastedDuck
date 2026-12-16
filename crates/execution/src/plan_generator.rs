@@ -1193,7 +1193,7 @@ impl PlanGenerator {
                 (group_count + aggregates.len()) as u64,
             ));
             aggregate_types.push(ty.clone());
-            aggregates.push(bind_sorted_aggregate(*first)?);
+            aggregates.push(bind_sorted_aggregate(*first, client.as_deref())?);
             requires_projection = true;
         }
         let child = self.extract_aggregate_expressions(child, &mut aggregates, &mut groups);
@@ -1849,7 +1849,7 @@ impl PlanGenerator {
                 let mut aggregates = expressions
                     .into_iter()
                     .map(|expression| match expression.kind {
-                        ExpressionKind::Aggregate(aggregate) => bind_sorted_aggregate(*aggregate),
+                        ExpressionKind::Aggregate(aggregate) => bind_sorted_aggregate(*aggregate, self.context.as_ref().map(|context| &*context.client)),
                         _ => Err(Error::internal(format!(
                             "non-aggregate {expression} in an aggregate operator"
                         ))),
@@ -2304,12 +2304,20 @@ fn perfect_hash_groups(
     Some((minima, required_bits))
 }
 
-fn bind_sorted_aggregate(mut aggregate: BoundAggregateExpression) -> Result<BoundAggregateExpression> {
+fn bind_sorted_aggregate(
+    mut aggregate: BoundAggregateExpression,
+    client: Option<&roastedduck_planner::ClientContext>,
+) -> Result<BoundAggregateExpression> {
     let Some(order_bys) = aggregate.order_bys.take() else {
         return Ok(aggregate);
     };
     if aggregate.children.is_empty() {
         return Ok(aggregate);
+    }
+    // 2.0.1: an exported state is the buffer of values, whose layout was fixed at bind
+    // time and is part of its type.
+    if let Some(export_layout) = ordered_export_layout(&aggregate.function.return_type) {
+        return bind_sorted_export(aggregate, order_bys.orders, &export_layout, client);
     }
     // `BoundOrderModifier::Simplify`: each ordering is only needed once.
     let mut orders: Vec<BoundOrderByNode> = Vec::with_capacity(order_bys.orders.len());
@@ -2360,6 +2368,94 @@ fn bind_sorted_aggregate(mut aggregate: BoundAggregateExpression) -> Result<Boun
             .extend(orders.into_iter().map(|order| order.expression));
     }
     aggregate.function = binding.function;
+    aggregate.bind_info = Some(binding.bind_data);
+    Ok(aggregate)
+}
+
+/// The buffer types and ORDER BY keys of an ordered aggregate's exported state type, if
+/// `ty` is one (2.0.1's `ExportAggregateFunction::GetSortedStateOrders`).
+fn ordered_export_layout(ty: &LogicalType) -> Option<(Vec<LogicalType>, Vec<(usize, OrderModifiers)>)> {
+    if !ty.is_aggregate_state() || ty.id() != roastedduck_types::LogicalTypeId::List {
+        return None;
+    }
+    let orders = ty.extension_info()?.properties.get("order_bys")?;
+    let buffer: Vec<LogicalType> = ty
+        .child_type()?
+        .struct_children()?
+        .iter()
+        .map(|(_, child)| child.clone())
+        .collect();
+    let orders = sorted::parse_state_orders(orders, buffer.len()).ok()?;
+    Some((buffer, orders))
+}
+
+/// `BindSortedAggregate` of an exported ordered aggregate: the arguments and keys are cast
+/// to the buffer types fixed at bind time, the keys are not simplified, and the sorted
+/// wrapper exports its buffer.
+fn bind_sorted_export(
+    mut aggregate: BoundAggregateExpression,
+    mut orders: Vec<BoundOrderByNode>,
+    (buffer, keys): &(Vec<LogicalType>, Vec<(usize, OrderModifiers)>),
+    client: Option<&roastedduck_planner::ClientContext>,
+) -> Result<BoundAggregateExpression> {
+    if keys.len() != orders.len() || aggregate.children.len() > buffer.len() {
+        return Err(Error::internal(format!(
+            "Exported state layout of ordered aggregate {} does not match its ORDER BY",
+            aggregate.function.name
+        )));
+    }
+    // The statistics optimizer may have narrowed the buffered columns since the exported
+    // type was fixed (e.g. INTEGER to UTINYINT): cast them back (the widening preserves the
+    // sort order).
+    let name = Arc::clone(&aggregate.function.name);
+    let cast_to = |expression: Expression, ty: &LogicalType| -> Result<Expression> {
+        if &expression.return_type == ty {
+            return Ok(expression);
+        }
+        let client = client.ok_or_else(|| {
+            Error::internal(format!(
+                "Exported state of ordered aggregate {name} buffers {ty}, got {}",
+                expression.return_type
+            ))
+        })?;
+        roastedduck_planner::function_binder::add_cast_to_type(client, expression, ty, false)
+    };
+    aggregate.children = std::mem::take(&mut aggregate.children)
+        .into_iter()
+        .zip(buffer)
+        .map(|(child, ty)| cast_to(child, ty))
+        .collect::<Result<_>>()?;
+    for (order, &(column, _)) in orders.iter_mut().zip(keys) {
+        let expression = std::mem::replace(
+            &mut order.expression,
+            Expression::constant(Value::null(LogicalType::SQLNULL)),
+        );
+        order.expression = cast_to(expression, &buffer[column])?;
+    }
+    let argument_count = aggregate.children.len();
+    let sorted_orders: Vec<SortedOrder> = keys
+        .iter()
+        .map(|&(column, modifiers)| SortedOrder {
+            ty: buffer[column].clone(),
+            modifiers,
+            argument: (column < argument_count).then_some(column),
+        })
+        .collect();
+    let binding = sorted::bind_sorted_aggregate(
+        aggregate.function.clone(),
+        aggregate.bind_info.take(),
+        &buffer[..argument_count],
+        &sorted_orders,
+    )?;
+    if binding.append_orders {
+        aggregate
+            .children
+            .extend(orders.drain(..).map(|order| order.expression));
+    }
+    let state_type = aggregate.function.return_type.clone();
+    let layout_type = LogicalType::list(roastedduck_functions::aggregate::sorted::buffer_struct_type(buffer));
+    aggregate.function =
+        roastedduck_function::aggregate::export::set_state_export(&binding.function, &layout_type, state_type);
     aggregate.bind_info = Some(binding.bind_data);
     Ok(aggregate)
 }

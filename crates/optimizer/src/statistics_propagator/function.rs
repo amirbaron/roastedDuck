@@ -395,6 +395,11 @@ pub(super) fn propagate_aggregate_function(
     let ExpressionKind::Aggregate(aggregate) = &mut expression.kind else {
         return Ok(None);
     };
+    // 2.0.1 `SetStateExport`: an exported state has no statistics callback (the count and
+    // sum rewrites below are those callbacks).
+    if aggregate.function.return_type.is_aggregate_state() {
+        return Ok(None);
+    }
     // The aggregate's own statistics callback may update its bind data.
     if let Some(statistics) = aggregate.function.statistics.clone() {
         let bounds: Vec<Option<(Value, Value)>> = child_stats
