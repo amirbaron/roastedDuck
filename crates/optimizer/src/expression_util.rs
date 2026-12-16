@@ -111,70 +111,10 @@ pub fn decimal_properties(ty: &LogicalType) -> Option<(u8, u8)> {
     })
 }
 
-const fn is_signed(id: LogicalTypeId) -> bool {
-    use LogicalTypeId as T;
-    matches!(id, T::TinyInt | T::SmallInt | T::Integer | T::BigInt | T::HugeInt)
-}
-
-const fn is_unsigned(id: LogicalTypeId) -> bool {
-    use LogicalTypeId as T;
-    matches!(
-        id,
-        T::UTinyInt | T::USmallInt | T::UInteger | T::UBigInt | T::UHugeInt
-    )
-}
-
-/// Whether casting from `source` to `target` and back gives the original value, so that
-/// a comparison can be done on the uncast side (DuckDB's
-/// `BoundCastExpression::CastIsInvertible`).
-pub fn cast_is_invertible(source: &LogicalType, target: &LogicalType) -> bool {
-    use LogicalTypeId as T;
-    let (source_id, target_id) = (source.id(), target.id());
-    let either = |id: LogicalTypeId| source_id == id || target_id == id;
-    if either(T::Boolean) || either(T::Float) || either(T::Double) || either(T::Variant) {
-        return false;
-    }
-    if either(T::Decimal) {
-        let (Some((_, source_scale)), Some((_, target_scale))) =
-            (decimal_properties(source), decimal_properties(target))
-        else {
-            return false;
-        };
-        return target_scale >= source_scale;
-    }
-    match source_id {
-        T::Timestamp | T::TimestampTz | T::TimestampSec | T::TimestampMs | T::TimestampNs => {
-            match target_id {
-                T::Timestamp => return (source_id as u8) <= (T::Timestamp as u8),
-                T::TimestampSec => return (source_id as u8) <= (T::TimestampSec as u8),
-                T::TimestampMs => return (source_id as u8) <= (T::TimestampMs as u8),
-                T::TimestampNs => return (source_id as u8) <= (T::TimestampNs as u8),
-                T::Date | T::Time | T::TimeTz => return false,
-                T::TimestampTz => return source_id == T::TimestampTz,
-                _ => {}
-            }
-        }
-        T::Varchar | T::Bit | T::TimeTz => return false,
-        _ => {}
-    }
-    if target_id == T::Varchar {
-        return matches!(
-            source_id,
-            T::Date
-                | T::Time
-                | T::TimeNs
-                | T::Timestamp
-                | T::TimestampNs
-                | T::TimestampMs
-                | T::TimestampSec
-                | T::TimeTz
-                | T::TimestampTz
-        );
-    }
-    !(is_signed(source_id) && is_unsigned(target_id))
-}
-
 pub use roastedduck_planner::expression::can_throw;
+/// Whether casting from `source` to `target` and back gives the original value (DuckDB
+/// 2.0.1's `BoundCastExpression::CastIsInvertible`).
+pub use roastedduck_planner::expression::cast_is_invertible;
 
 /// The value of a foldable expression, or `None` if evaluating it fails (DuckDB's
 /// `ExpressionExecutor::TryEvaluateScalar`).

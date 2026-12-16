@@ -1,0 +1,87 @@
+# name: conformance/regressions/cast_comparison_errors.test
+# description: A comparison or IN list over a cast moves to the uncast column only when the cast is invertible
+#              (DuckDB 2.0.1's CastIsInvertible and ConstantCastIsInvertible): a narrowing cast that can fail keeps
+#              its error, as C++ 2.0.1 raises it. Widening casts and lossless integer to floating point casts are
+#              still removed. A TRY_CAST in an IN list keeps its NULLs.
+# group: [regressions]
+
+statement ok
+CREATE TABLE t(n BIGINT, i INTEGER, d DECIMAL(9,2), s SMALLINT)
+
+statement ok
+INSERT INTO t VALUES (5, 1, 1.25, 3), (5000000000, 2, 2.50, 4)
+
+statement error
+SELECT n FROM t WHERE n::INTEGER > 0 ORDER BY n
+----
+Conversion Error: Type INT64 with value 5000000000 can't be cast because the value is out of range for the destination type INT32
+
+statement error
+SELECT n FROM t WHERE n::INTEGER = 5 ORDER BY n
+----
+Conversion Error: Type INT64 with value 5000000000 can't be cast because the value is out of range for the destination type INT32
+
+statement error
+SELECT n FROM t WHERE 10 > n::SMALLINT ORDER BY n
+----
+Conversion Error: Type INT64 with value 5000000000 can't be cast because the value is out of range for the destination type INT16
+
+statement error
+SELECT n FROM t WHERE n::DECIMAL(4,0) > 0 ORDER BY n
+----
+Conversion Error: Could not cast value 5000000000 to DECIMAL(4,0)
+
+statement error
+SELECT n FROM t WHERE n::INTEGER IN (5, 6) ORDER BY n
+----
+Conversion Error: Type INT64 with value 5000000000 can't be cast because the value is out of range for the destination type INT32
+
+query I
+SELECT n FROM t WHERE TRY_CAST(n AS INTEGER) IN (5, 6) ORDER BY n
+----
+5
+
+query I
+SELECT n FROM t WHERE TRY_CAST(n AS INTEGER) IS NULL ORDER BY n
+----
+5000000000
+
+query I
+SELECT n FROM t WHERE n::HUGEINT > 0 ORDER BY n
+----
+5
+5000000000
+
+query I
+SELECT n FROM t WHERE n::DOUBLE > 10 ORDER BY n
+----
+5000000000
+
+query I
+SELECT i FROM t WHERE i::BIGINT = 2
+----
+2
+
+query I
+SELECT i FROM t WHERE i::DOUBLE = 1.0
+----
+1
+
+query I
+SELECT s FROM t WHERE s::FLOAT < 3.5
+----
+3
+
+query I
+SELECT i FROM t WHERE i::DOUBLE = 1.5
+----
+
+query R
+SELECT d FROM t WHERE d::DECIMAL(18,4) = 2.5
+----
+2.50
+
+query I
+SELECT i FROM t WHERE i::BIGINT IN (1, 7) ORDER BY i
+----
+1
