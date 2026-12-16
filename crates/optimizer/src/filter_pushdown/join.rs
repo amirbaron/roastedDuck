@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use roastedduck_ast::{ExpressionType, JoinRefType, JoinType};
 use roastedduck_common::{Error, Result};
+use roastedduck_planner::binding_rewrite::{promote_join_side, remap_projection_map};
 use roastedduck_planner::operator::JoinCondition;
 use roastedduck_planner::{
     Expression, ExpressionKind, JoinSide, LogicalKind, LogicalOperator, LogicalOperatorType, create_join,
@@ -79,6 +80,11 @@ impl FilterPushdown<'_> {
             return self.finish_pushdown(op);
         };
         let restore = !left_projection_map.is_empty() || !right_projection_map.is_empty();
+        let child_bindings_before = if restore {
+            [op.children[0].column_bindings(), op.children[1].column_bindings()]
+        } else {
+            [Vec::new(), Vec::new()]
+        };
         let left_bindings = table_references(&op.children[0]);
         let right_bindings = table_references(&op.children[1]);
         let is_asof = op.operator_type() == LogicalOperatorType::LogicalAsofJoin;
@@ -92,9 +98,42 @@ impl FilterPushdown<'_> {
             JoinType::Semi | JoinType::Anti => self.pushdown_semi_anti_join(op)?,
             _ => return self.finish_pushdown(op),
         };
-        if restore && let LogicalKind::ComparisonJoin(join) = &mut result.kind {
-            join.left_projection_map = left_projection_map;
-            join.right_projection_map = right_projection_map;
+        if restore {
+            // The join's projection maps keep selecting the same bindings of its rewritten
+            // children (`RewriteChild`'s `RemapProjectionMap`); an inner join re-created from
+            // its cross product with the same children gets them back (`PushdownInnerJoin`).
+            let join_op = match &mut result.kind {
+                LogicalKind::ComparisonJoin(_) => Some(&mut result),
+                LogicalKind::Filter { projection_map }
+                    if projection_map.is_empty() && join_type != JoinType::Inner =>
+                {
+                    result
+                        .children
+                        .first_mut()
+                        .filter(|child| matches!(child.kind, LogicalKind::ComparisonJoin(_)))
+                }
+                _ => None,
+            };
+            if let Some(join_op) = join_op {
+                let after = [
+                    join_op.children[0].column_bindings(),
+                    join_op.children[1].column_bindings(),
+                ];
+                if let LogicalKind::ComparisonJoin(join) = &mut join_op.kind {
+                    join.left_projection_map = left_projection_map;
+                    join.right_projection_map = right_projection_map;
+                    remap_projection_map(
+                        &mut join.left_projection_map,
+                        &child_bindings_before[0],
+                        &after[0],
+                    );
+                    remap_projection_map(
+                        &mut join.right_projection_map,
+                        &child_bindings_before[1],
+                        &after[1],
+                    );
+                }
+            }
         }
         Ok(result)
     }
@@ -409,6 +448,7 @@ impl FilterPushdown<'_> {
     /// simplify the join.
     fn pushdown_semi_anti_join(&mut self, mut op: LogicalOperator) -> Result<LogicalOperator> {
         let join_type = op.join_type();
+        let left_bindings_before = op.children[0].column_bindings();
         let (left, right) = take_children(&mut op)?;
         let left = self.rewrite(left)?;
         let right = self.child().rewrite(right)?;
@@ -424,8 +464,19 @@ impl FilterPushdown<'_> {
         if right_empty {
             match join_type {
                 Some(JoinType::Anti) => {
+                    // Nothing to match against: every left row passes, and the join's output
+                    // layout stays (`PromoteJoinSide`).
+                    let mut left_projection_map = match &mut op.kind {
+                        LogicalKind::ComparisonJoin(join) => std::mem::take(&mut join.left_projection_map),
+                        _ => Vec::new(),
+                    };
                     let left = op.children.swap_remove(0);
-                    return Ok(left);
+                    remap_projection_map(
+                        &mut left_projection_map,
+                        &left_bindings_before,
+                        &left.column_bindings(),
+                    );
+                    return promote_join_side(left, left_projection_map);
                 }
                 Some(JoinType::Semi) => return empty_result(op),
                 _ => {}
