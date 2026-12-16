@@ -2302,6 +2302,7 @@ dependencies = [
  "apache-avro",
  "crc32fast",
  "flate2",
+ "libc",
  "lzma-rust2",
  "roastedduck-arrow",
  "roastedduck-ast",
