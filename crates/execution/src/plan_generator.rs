@@ -1326,12 +1326,20 @@ impl PlanGenerator {
                 table_index, ctename, ..
             } => {
                 let [definition, query] = two_children(children, "CTE")?;
+                let body_has_side_effects = definition.has_side_effects();
                 let definition = self.plan(definition)?;
                 let data = Arc::new(CteData::default());
                 self.materialized
                     .insert(table_index, (Arc::clone(&data), self.external.len()));
                 let query = self.plan(query)?;
-                return Ok(PhysicalCte::new(ctename, table_index, &data, definition, query));
+                return Ok(PhysicalCte::new(
+                    ctename,
+                    table_index,
+                    &data,
+                    definition,
+                    query,
+                    body_has_side_effects,
+                ));
             }
             LogicalKind::RecursiveCte {
                 ctename,

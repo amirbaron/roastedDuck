@@ -1006,6 +1006,16 @@ impl LogicalOperator {
         Self::new(LogicalKind::CrossProduct).with_children(vec![left, right])
     }
 
+    /// Whether the plan writes anything: an `INSERT`, `UPDATE`, `DELETE`, `MERGE INTO` or
+    /// `COPY ... TO` anywhere in it (DuckDB's `LogicalOperator::HasSideEffects`).
+    pub fn has_side_effects(&self) -> bool {
+        use LogicalOperatorType as T;
+        matches!(
+            self.operator_type(),
+            T::LogicalInsert | T::LogicalUpdate | T::LogicalDelete | T::LogicalMergeInto | T::LogicalCopyToFile
+        ) || self.children.iter().any(Self::has_side_effects)
+    }
+
     /// The operator's type (DuckDB's `LogicalOperator::type`).
     pub fn operator_type(&self) -> LogicalOperatorType {
         use LogicalOperatorType as T;

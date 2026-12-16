@@ -294,7 +294,7 @@ fn reference_cte(
 }
 
 /// Binds a CTE's query next to the binder that defined it (DuckDB's `CTEBindState::Bind`).
-fn bind_cte_query(
+pub(super) fn bind_cte_query(
     state: &Arc<std::sync::Mutex<super::binding::CteBindState>>,
     index: u64,
     alias: &BindingAlias,

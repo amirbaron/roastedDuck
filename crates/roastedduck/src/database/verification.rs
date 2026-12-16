@@ -312,6 +312,12 @@ impl Constants {
         }
     }
 
+    /// The `SET` expressions, then the condition, of an `UPDATE` or `DO UPDATE`.
+    fn update_set_info(&mut self, set_info: &mut roastedduck_ast::UpdateSetInfo) {
+        self.all(&mut set_info.expressions);
+        self.optional(&mut set_info.condition);
+    }
+
     /// `EnumerateQueryNodeChildren`.
     fn query_node(&mut self, node: &mut QueryNode) {
         match &mut node.kind {
@@ -332,12 +338,63 @@ impl Constants {
                     self.query_node(child);
                 }
             }
-            // TODO(M3): data-modifying CTE bodies (not bound yet).
-            QueryNodeKind::Insert(_)
-            | QueryNodeKind::Update(_)
-            | QueryNodeKind::Delete(_)
-            | QueryNodeKind::Merge(_)
-            | QueryNodeKind::Copy(_) => {}
+            QueryNodeKind::Update(update) => {
+                self.table_ref(&mut update.table);
+                if let Some(from) = &mut update.from_table {
+                    self.table_ref(from);
+                }
+                self.update_set_info(&mut update.set_info);
+                self.all(&mut update.returning_list);
+            }
+            QueryNodeKind::Delete(delete) => {
+                self.table_ref(&mut delete.table);
+                for using in &mut delete.using_clauses {
+                    self.table_ref(using);
+                }
+                self.optional(&mut delete.condition);
+                self.all(&mut delete.returning_list);
+            }
+            QueryNodeKind::Insert(insert) => {
+                if let Some(select) = &mut insert.select_statement {
+                    self.query_node(&mut select.node);
+                }
+                if let Some(table) = &mut insert.table_ref {
+                    self.table_ref(table);
+                }
+                self.all(&mut insert.returning_list);
+                if let Some(on_conflict) = &mut insert.on_conflict_info {
+                    if let Some(set_info) = &mut on_conflict.set_info {
+                        self.update_set_info(set_info);
+                    }
+                    self.optional(&mut on_conflict.condition);
+                }
+            }
+            QueryNodeKind::Merge(merge) => {
+                self.table_ref(&mut merge.target);
+                self.table_ref(&mut merge.source);
+                self.optional(&mut merge.join_condition);
+                for (_, actions) in merge.actions.iter_mut() {
+                    for action in actions {
+                        self.optional(&mut action.condition);
+                        if let Some(update_info) = &mut action.update_info {
+                            self.update_set_info(update_info);
+                        }
+                        self.all(&mut action.expressions);
+                    }
+                }
+                self.all(&mut merge.returning_list);
+            }
+            QueryNodeKind::Copy(copy) => {
+                if let Some(select) = &mut copy.info.select_statement {
+                    self.query_node(select);
+                }
+                self.optional(&mut copy.info.file_path_expression);
+                for (_, option) in copy.info.parsed_options.iter_mut() {
+                    if let Some(option) = option {
+                        self.expression(option);
+                    }
+                }
+            }
         }
         for modifier in &mut node.modifiers {
             match modifier {

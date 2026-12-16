@@ -370,6 +370,22 @@ fn bind_create_view_info(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
     if view.security_type == roastedduck_ast::ViewSecurityType::SecureView {
         return Err(Error::not_implemented("CREATE SECURE VIEW is not supported yet"));
     }
+    // A data-modifying CTE would run every time the view is read.
+    for (_, cte) in view.query.node.cte_map.map.iter() {
+        match cte.query_node.kind {
+            roastedduck_ast::QueryNodeKind::Insert(_)
+            | roastedduck_ast::QueryNodeKind::Update(_)
+            | roastedduck_ast::QueryNodeKind::Delete(_) => {
+                return Err(Error::binder(
+                    "DML statements (INSERT/UPDATE/DELETE) are not allowed as CTE bodies inside a VIEW",
+                ));
+            }
+            roastedduck_ast::QueryNodeKind::Copy(_) => {
+                return Err(Error::binder("COPY statements are not allowed as CTE bodies inside a VIEW"));
+            }
+            _ => {}
+        }
+    }
     let mut query = view.query.clone();
     let mut view_binder = super::super::Binder::new(Arc::new(
         scope.context.with_view_search_path(&info.catalog, &info.schema),

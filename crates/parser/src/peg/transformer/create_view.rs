@@ -99,6 +99,7 @@ fn wrap_recursive_view(
         materialized: CteMaterialize::CteMaterializeDefault,
         key_targets: Vec::new(),
         payload_aggregates: Vec::new(),
+        is_trigger_generated: false,
     };
     let mut outer_select = build::select_node();
     outer_select.select_list = aliases

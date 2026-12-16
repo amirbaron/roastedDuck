@@ -203,6 +203,10 @@ pub trait PhysicalOperator: OperatorAny + Send + Sync + fmt::Debug + 'static {
     fn is_cte(&self) -> bool {
         false
     }
+    /// Whether this materialised CTE's definition writes (a data-modifying CTE).
+    fn cte_body_has_side_effects(&self) -> bool {
+        false
+    }
     /// Whether every child (not only the first) feeds this sink, each in its own
     /// pipeline, the last child first (DuckDB's `PhysicalIEJoin::BuildPipelines`).
     fn sinks_all_children(&self) -> bool {

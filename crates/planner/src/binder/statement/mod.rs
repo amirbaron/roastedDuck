@@ -14,13 +14,13 @@ use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 mod alter;
 mod alter_struct;
-mod copy;
+pub(super) mod copy;
 mod create;
 mod create_index;
 mod create_macro;
 mod export;
-mod merge_into;
-mod modify;
+pub(super) mod merge_into;
+pub(super) mod modify;
 mod table;
 
 pub use create::rebind_table_dependencies;

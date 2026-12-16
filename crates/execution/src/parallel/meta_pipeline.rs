@@ -253,6 +253,40 @@ impl PipelineBuilder {
         Ok(())
     }
 
+    /// The last meta pipeline created below `meta` (`MetaPipeline::GetLastChild`).
+    fn last_child(&self, meta: usize) -> usize {
+        let mut last = meta;
+        while let Some(&child) = self.meta_pipelines[last].children.last() {
+            last = child;
+        }
+        last
+    }
+
+    /// `meta` and its descendants, each child directly followed by its own descendants
+    /// (`GetMetaPipelines(recursive = true)`).
+    fn meta_pipelines_below(&self, meta: usize, out: &mut Vec<usize>) {
+        for &child in &self.meta_pipelines[meta].children {
+            out.push(child);
+            self.meta_pipelines_below(child, out);
+        }
+    }
+
+    /// Makes every pipeline of the meta pipelines created below `meta` after
+    /// `last_child` wait for `dependencies` (`AddRecursiveDependencies` with
+    /// `RecursiveDependencyMode::FORCE`: the order is needed for correctness).
+    fn add_recursive_dependencies(&mut self, meta: usize, dependencies: &[usize], last_child: usize) {
+        let mut order = vec![meta];
+        self.meta_pipelines_below(meta, &mut order);
+        let Some(position) = order.iter().position(|&id| id == last_child) else {
+            return;
+        };
+        for &later in &order[position + 1..] {
+            for pipeline in self.meta_pipelines[later].pipelines.clone() {
+                self.pipelines[pipeline].intra_dependencies.extend_from_slice(dependencies);
+            }
+        }
+    }
+
     /// Gives `pipeline` its own finish event; the pipelines created after it finish with
     /// it (`MetaPipeline::AddFinishEvent`).
     fn add_finish_event(&mut self, meta: usize, pipeline: usize) {
@@ -345,6 +379,7 @@ impl PipelineBuilder {
                 return Err(Error::internal("CTE must have two inputs"));
             };
             let key = operator_key(op);
+            let mut side_effects = None;
             if let Some(&existing) = self.sink_meta_pipelines.get(&key) {
                 let base = self.meta_pipelines[existing].base();
                 self.pipelines[current].dependencies.push(base);
@@ -352,8 +387,17 @@ impl PipelineBuilder {
                 let child = self.create_child_meta_pipeline(current, meta, op, MetaPipelineType::Regular);
                 let base = self.meta_pipelines[child].base();
                 self.build_operator(definition, base, child)?;
+                if op.cte_body_has_side_effects() {
+                    // Everything the query side builds runs after the data-modifying
+                    // definition, as if each read it.
+                    side_effects = Some((self.meta_pipelines[child].pipelines.clone(), self.last_child(meta)));
+                }
             }
-            return self.build_operator(query, current, meta);
+            self.build_operator(query, current, meta)?;
+            if let Some((pipelines, last_child)) = side_effects {
+                self.add_recursive_dependencies(meta, &pipelines, last_child);
+            }
+            return Ok(());
         }
         if op.as_sink().is_some() && op.as_operator().is_some() {
             return self.build_join(op, current, meta);

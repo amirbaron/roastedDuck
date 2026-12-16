@@ -190,6 +190,9 @@ pub struct CommonTableExpressionInfo {
     pub key_targets: Vec<ParsedExpression>,
     /// `payload_aggregates` (property 104): aggregates of a `USING KEY` recursive CTE.
     pub payload_aggregates: Vec<ParsedExpression>,
+    /// `is_trigger_generated` (not serialized): a CTE of a trigger expansion, which may
+    /// modify data below the top level.
+    pub is_trigger_generated: bool,
 }
 
 impl CommonTableExpressionInfo {
@@ -258,6 +261,7 @@ impl DeserializeObject for CommonTableExpressionInfo {
             materialized,
             key_targets,
             payload_aggregates,
+            is_trigger_generated: false,
         })
     }
 }

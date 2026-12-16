@@ -691,6 +691,7 @@ fn parse_with_appended_data(
         materialized: CteMaterialize::CteMaterializeNever,
         key_targets: Vec::new(),
         payload_aggregates: Vec::new(),
+        is_trigger_generated: false,
     };
     let cte_map = match &mut statement.kind {
         SqlStatementKind::Insert(insert) => &mut insert.cte_map,
