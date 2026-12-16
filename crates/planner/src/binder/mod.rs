@@ -243,6 +243,11 @@ pub struct GlobalBinderState {
     table_names: Mutex<BTreeSet<roastedduck_common::ByteString>>,
     /// The triggers of the statement: what their expansion and validation share.
     triggers: Mutex<TriggerBindState>,
+    /// The correlated columns of the CTEs decorrelation has seen, by CTE table index
+    /// (DuckDB's `Binder::recursive_ctes`, which points at the CTE operators; the
+    /// operators here are owned by the plan, so their correlated columns are kept and
+    /// updated where DuckDB would read them through the pointer).
+    recursive_ctes: Mutex<std::collections::HashMap<u64, CorrelatedColumns>>,
 }
 
 /// The trigger state of `GlobalBinderState`.
@@ -410,6 +415,41 @@ impl Binder {
             )));
         }
         Ok(())
+    }
+
+    /// Registers the correlated columns of the CTE with table index `table_index`
+    /// (DuckDB's `binder.recursive_ctes[table_index] = &cte`).
+    pub fn register_recursive_cte(&self, table_index: u64, correlated_columns: CorrelatedColumns) {
+        self.global
+            .recursive_ctes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(table_index, correlated_columns);
+    }
+
+    /// The correlated columns of a registered CTE (DuckDB's
+    /// `binder.recursive_ctes.find(cte_index)->second->Cast<LogicalCTE>().correlated_columns`).
+    pub fn recursive_cte(&self, table_index: u64) -> Option<CorrelatedColumns> {
+        self.global
+            .recursive_ctes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&table_index)
+            .cloned()
+    }
+
+    /// Updates a registered CTE's correlated columns after its bindings were rewritten;
+    /// unregistered CTEs are left alone.
+    pub fn update_recursive_cte(&self, table_index: u64, correlated_columns: &CorrelatedColumns) {
+        if let Some(entry) = self
+            .global
+            .recursive_ctes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&table_index)
+        {
+            entry.clone_from(correlated_columns);
+        }
     }
 
     /// An unused table index (DuckDB's `GenerateTableIndex`).

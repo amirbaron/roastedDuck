@@ -278,7 +278,7 @@ impl FilterPushdown<'_> {
         let (left, right) = take_children(&mut op)?;
         let left = left_pushdown.rewrite(left)?;
         let mut never_matches = false;
-        if let LogicalKind::AnyJoin { join_type, condition } = &op.kind {
+        if let LogicalKind::AnyJoin { join_type, condition, .. } = &op.kind {
             let join_type = *join_type;
             let condition = (**condition).clone();
             never_matches =

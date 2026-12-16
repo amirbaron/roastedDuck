@@ -195,7 +195,7 @@ impl SerializeObject for LogicalOperator {
             .serialize_fields(serializer),
             LogicalKind::ComparisonJoin(join) => serialize_comparison_join(join, serializer),
             LogicalKind::DependentJoin(dependent) => serialize_comparison_join(&dependent.join, serializer),
-            LogicalKind::AnyJoin { join_type, condition } => properties::LogicalAnyJoin {
+            LogicalKind::AnyJoin { join_type, condition, .. } => properties::LogicalAnyJoin {
                 join_type: *join_type,
                 mark_index: 0,
                 left_projection_map: &[],

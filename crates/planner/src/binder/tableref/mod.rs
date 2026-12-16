@@ -21,7 +21,7 @@ pub use plan_joinref::{JoinSide, create_join, extract_join_conditions};
 
 pub(crate) use bind_table_function::bind_named_parameters;
 pub use plan_joinref::extract_join_conditions_from;
-pub(crate) use plan_joinref::table_references;
+pub(crate) use plan_joinref::{flip_comparison, table_references};
 
 use super::bind_context::alias_column_names;
 use super::binding::{Binding, BindingAlias, BindingKind};

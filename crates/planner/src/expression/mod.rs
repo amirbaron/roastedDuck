@@ -5,6 +5,7 @@
 //! [`ExpressionKind`]. The `expression_type` refines the class: a
 //! [`ExpressionKind::Comparison`] is `COMPARE_EQUAL`, `COMPARE_LESSTHAN`, ...
 
+mod can_throw;
 mod display;
 mod equality;
 mod serialize;
@@ -23,6 +24,7 @@ use roastedduck_types::{LogicalType, Value};
 use crate::ColumnBinding;
 use crate::binder::{Binder, BoundStatement};
 
+pub use can_throw::can_throw;
 pub use display::expression_list_to_string;
 
 /// A bound, typed expression (DuckDB's `Expression`).
@@ -746,6 +748,8 @@ impl Expression {
                         .as_ref()
                         .is_some_and(|lambda| lambda.is_volatile())
             }
+            // 2.0.1's `BoundSubqueryExpression::IsVolatile`: so is a subquery whose plan is.
+            ExpressionKind::Subquery(subquery) => subquery.subquery.plan.has_volatile_expressions(),
             _ => false,
         })
     }

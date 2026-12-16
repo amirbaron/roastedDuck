@@ -1952,12 +1952,34 @@ impl PlanGenerator {
                 let right = next_child("cross product")?;
                 Arc::new(PhysicalCrossProduct::new(types, left, right))
             }
-            LogicalKind::AnyJoin { join_type, condition } => {
+            LogicalKind::AnyJoin {
+                join_type,
+                condition,
+                left_projection_map,
+                right_projection_map,
+                ..
+            } => {
                 let left = next_child("join")?;
                 let right = next_child("join")?;
-                Arc::new(PhysicalBlockwiseNLJoin::new(
-                    types, join_type, *condition, left, right,
-                )?)
+                if left_projection_map.is_empty() && right_projection_map.is_empty() {
+                    Arc::new(PhysicalBlockwiseNLJoin::new(
+                        types, join_type, *condition, left, right,
+                    )?)
+                } else {
+                    // The blockwise join emits whole input rows: a projection selects the
+                    // mapped columns of each side.
+                    let (join_types, select_list) = comparison_join::projection_map_selection(
+                        join_type,
+                        left.types(),
+                        right.types(),
+                        &left_projection_map,
+                        &right_projection_map,
+                    )?;
+                    let join: PhysicalRef = Arc::new(PhysicalBlockwiseNLJoin::new(
+                        join_types, join_type, *condition, left, right,
+                    )?);
+                    Arc::new(PhysicalProjection::new(types, select_list, join))
+                }
             }
             LogicalKind::SetOperation {
                 operator_type,

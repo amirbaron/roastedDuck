@@ -8,7 +8,7 @@ use roastedduck_ast::{JoinRefType, JoinType};
 use roastedduck_common::{Error, Result};
 use roastedduck_types::Value;
 
-use crate::binder::query_node::{plan_lateral_join, plan_subqueries, recursive_dependent_join_planner};
+use crate::binder::query_node::{plan_lateral_join, plan_subqueries};
 use crate::binder::{BindScope, BoundStatement, CorrelatedColumns};
 use crate::context::ClientContext;
 use crate::expression::{Expression, ExpressionKind};
@@ -65,10 +65,9 @@ impl JoinSide {
     /// not in `left` is on the right.
     pub fn of_expression(expression: &Expression, left: &HashSet<u64>) -> Result<Self> {
         if let Some(column) = expression.as_column_ref() {
+            // 2.0.1: a correlated column is on neither side.
             if column.depth > 0 {
-                return Err(Error::not_implemented(
-                    "Non-inner join on correlated columns not supported",
-                ));
+                return Ok(Self::None);
             }
             return Ok(Self::of_table(column.binding.table_index, left));
         }
@@ -91,6 +90,50 @@ impl JoinSide {
             side = Self::of_expression(child, left)?.combine(side);
         }
         Ok(side)
+    }
+}
+
+impl JoinSide {
+    /// The side of a table index; with `current_scope_only`, a table of neither input is
+    /// on no side (DuckDB's `GetJoinSideInternal(TableIndex, ...)`).
+    fn of_table_in(table_index: u64, left: &HashSet<u64>, right: &HashSet<u64>) -> Self {
+        if left.contains(&table_index) {
+            Self::Left
+        } else if right.contains(&table_index) {
+            Self::Right
+        } else {
+            Self::None
+        }
+    }
+
+    /// The sides `expression` references in the current scope only (DuckDB 2.0.1's
+    /// `JoinSide::GetCurrentJoinSide`): correlated columns of enclosing queries and tables
+    /// of neither input are on no side.
+    pub fn current(expression: &Expression, left: &HashSet<u64>, right: &HashSet<u64>) -> Self {
+        if let Some(column) = expression.as_column_ref() {
+            if column.depth > 0 {
+                return Self::None;
+            }
+            return Self::of_table_in(column.binding.table_index, left, right);
+        }
+        if let ExpressionKind::Subquery(subquery) = &expression.kind {
+            let mut side = Self::None;
+            for child in &subquery.children {
+                side = side.combine(Self::current(child, left, right));
+            }
+            for column in &subquery.binder.correlated_columns {
+                if column.depth > 1 {
+                    continue;
+                }
+                side = side.combine(Self::of_table_in(column.binding.table_index, left, right));
+            }
+            return side;
+        }
+        let mut side = Self::None;
+        for child in expression.children() {
+            side = Self::current(child, left, right).combine(side);
+        }
+        side
     }
 }
 
@@ -366,11 +409,7 @@ pub fn create_join(
         }
         let condition =
             conjunction(arbitrary_expressions).ok_or_else(|| Error::internal("empty join condition"))?;
-        return Ok(LogicalOperator::new(LogicalKind::AnyJoin {
-            join_type,
-            condition: Box::new(condition),
-        })
-        .with_children(vec![left_child, right_child]));
+        return Ok(LogicalOperator::any_join(join_type, condition, left_child, right_child));
     }
     if !arbitrary_expressions.is_empty() {
         if join_type == JoinType::Inner {
@@ -391,11 +430,7 @@ pub fn create_join(
             .collect();
         predicates.extend(arbitrary_expressions);
         let condition = conjunction(predicates).ok_or_else(|| Error::internal("empty join condition"))?;
-        return Ok(LogicalOperator::new(LogicalKind::AnyJoin {
-            join_type,
-            condition: Box::new(condition),
-        })
-        .with_children(vec![left_child, right_child]));
+        return Ok(LogicalOperator::any_join(join_type, condition, left_child, right_child));
     }
     let mut join = LogicalComparisonJoin::new(join_type, LogicalOperatorType::LogicalComparisonJoin);
     join.conditions = conditions;
@@ -440,41 +475,35 @@ fn has_correlated_columns(expression: &Expression) -> bool {
         || expression.children().into_iter().any(has_correlated_columns)
 }
 
-/// Plans subqueries in the filters directly below a join and in its conditions.
-fn plan_join_subqueries(scope: &mut BindScope<'_>, join: &mut LogicalOperator) -> Result<()> {
-    for child in &mut join.children {
-        if matches!(child.kind, LogicalKind::Filter { .. }) {
-            let LogicalOperator {
-                expressions,
-                children,
-                ..
-            } = child;
-            if let Some(input) = children.first_mut() {
-                for expression in expressions {
-                    plan_subqueries(scope, expression, input)?;
-                }
-            }
+/// DuckDB 2.0.1's `IsDependentCondition`.
+fn is_dependent_condition(expression: &Expression) -> bool {
+    expression.has_subquery() || has_correlated_columns(expression)
+}
+
+/// Pushes the conjuncts of a non-inner join condition that reference one side into that
+/// child and returns the rest, which the join evaluates (DuckDB 2.0.1's
+/// `PushSingleSideConjuncts`).
+fn push_single_side_conjuncts(
+    join_type: JoinType,
+    left_child: &mut LogicalOperator,
+    right_child: &mut LogicalOperator,
+    condition: Expression,
+) -> Result<Expression> {
+    let left = table_references(left_child);
+    let mut expressions = vec![condition];
+    split_predicates(&mut expressions);
+    let mut remaining = Vec::new();
+    for expression in expressions {
+        let side = JoinSide::of_expression(&expression, &left)?;
+        if side == JoinSide::Left && can_push_to_left_child(join_type) {
+            push_filter_to_child(left_child, expression);
+        } else if side == JoinSide::Right && can_push_to_right_child(join_type) {
+            push_filter_to_child(right_child, expression);
+        } else {
+            remaining.push(expression);
         }
     }
-    let LogicalOperator { kind, children, .. } = join;
-    match kind {
-        LogicalKind::ComparisonJoin(comparison_join) => {
-            let [left, right] = children.as_mut_slice() else {
-                return Err(Error::internal("join without two inputs"));
-            };
-            for condition in &mut comparison_join.conditions {
-                plan_subqueries(scope, &mut condition.left, left)?;
-                plan_subqueries(scope, &mut condition.right, right)?;
-            }
-        }
-        LogicalKind::AnyJoin { condition, .. } if condition.has_subquery() => {
-            return Err(Error::not_implemented(
-                "Cannot perform non-inner join on subquery!",
-            ));
-        }
-        _ => {}
-    }
-    Ok(())
+    Ok(conjunction(remaining).unwrap_or_else(|| Expression::constant(Value::boolean(true))))
 }
 
 /// The plan of a bound join (DuckDB's `Binder::CreatePlan(BoundJoinRef &)`).
@@ -496,19 +525,11 @@ pub fn create_join_plan(scope: &mut BindScope<'_>, bound: BoundJoinRef) -> Resul
     if !lateral && !correlated_columns.is_empty() {
         reduce_expression_depth(&mut right, &correlated_columns);
     }
-    if join_type == JoinType::Right && ref_type != JoinRefType::Asof && scope.context.config.flip_right_joins
-    {
-        // Right outer joins become left outer joins with the sides swapped (for the
-        // build/probe side optimizer).
-        join_type = JoinType::Left;
-        std::mem::swap(&mut left, &mut right);
-    }
     if lateral {
-        let mut plan = plan_lateral_join(scope, left, right, &mut correlated_columns, join_type, condition)?;
-        if scope.binder.has_unplanned_dependent_joins {
-            recursive_dependent_join_planner(scope, &mut plan)?;
+        if join_type == JoinType::Mark {
+            return Err(Error::not_implemented("Unsupported explicit MARK join conditions"));
         }
-        return Ok(plan);
+        return plan_lateral_join(scope, left, right, &mut correlated_columns, join_type, condition);
     }
     match ref_type {
         JoinRefType::Cross => return Ok(LogicalOperator::cross_product(left, right)),
@@ -517,16 +538,40 @@ pub fn create_join_plan(scope: &mut BindScope<'_>, bound: BoundJoinRef) -> Resul
         }
         _ => {}
     }
-    let condition = condition.ok_or_else(|| Error::internal("join without a condition"))?;
-    if join_type == JoinType::Inner
-        && (condition.has_subquery() || has_correlated_columns(&condition))
-        && ref_type == JoinRefType::Regular
+    let mut condition = condition.ok_or_else(|| Error::internal("join without a condition"))?;
+    let mut has_dependent_condition =
+        ref_type == JoinRefType::Regular && join_type != JoinType::Inner && is_dependent_condition(&condition);
+    if has_dependent_condition {
+        // Only the conjuncts that stay at the join need dependent join planning.
+        condition = push_single_side_conjuncts(join_type, &mut left, &mut right, condition)?;
+        has_dependent_condition = is_dependent_condition(&condition);
+    }
+    if !has_dependent_condition
+        && join_type == JoinType::Right
+        && ref_type != JoinRefType::Asof
+        && scope.context.config.flip_right_joins
     {
+        // Binding follows the syntactic order: finalized RIGHT joins become LEFT joins with
+        // the sides swapped only now, after both sides and ON are bound.
+        join_type = JoinType::Left;
+        std::mem::swap(&mut left, &mut right);
+    }
+    if join_type == JoinType::Inner && is_dependent_condition(&condition) && ref_type == JoinRefType::Regular {
         // A cross product with a filter; the optimizer turns it into a join.
         let mut root = LogicalOperator::cross_product(left, right);
-        let mut condition = condition;
         plan_subqueries(scope, &mut condition, &mut root)?;
         return Ok(LogicalOperator::filter(condition, root));
+    }
+    if has_dependent_condition {
+        if join_type == JoinType::Mark {
+            return Err(Error::not_implemented("Unsupported explicit MARK join conditions"));
+        }
+        // Planned by the RecursiveDependentJoinPlanner once the statement is bound.
+        let mut join = LogicalOperator::any_join(join_type, condition, left, right);
+        if let LogicalKind::AnyJoin { mark_index: index, .. } = &mut join.kind {
+            *index = mark_index;
+        }
+        return Ok(join);
     }
     let context = scope.binder.context.clone();
     let mut result = create_join_from_condition(&context, join_type, ref_type, left, right, condition)?;
@@ -538,11 +583,12 @@ pub fn create_join_plan(scope: &mut BindScope<'_>, bound: BoundJoinRef) -> Resul
     } else {
         &mut result
     };
-    if join_type == JoinType::Mark
-        && let LogicalKind::ComparisonJoin(comparison_join) = &mut join.kind
-    {
-        comparison_join.mark_index = mark_index;
+    if join_type == JoinType::Mark {
+        match &mut join.kind {
+            LogicalKind::ComparisonJoin(comparison_join) => comparison_join.mark_index = mark_index,
+            LogicalKind::AnyJoin { mark_index: index, .. } => *index = mark_index,
+            _ => {}
+        }
     }
-    plan_join_subqueries(scope, join)?;
     Ok(result)
 }

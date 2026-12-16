@@ -17,6 +17,7 @@ mod column_alias_binder;
 mod dml_binders;
 mod group_binder;
 mod lateral_binder;
+mod lateral_scope;
 mod order_binder;
 mod qualify;
 mod simple_binders;
@@ -43,6 +44,7 @@ pub use dml_binders::{
 };
 pub use group_binder::GroupBinder;
 pub use lateral_binder::{LateralBinder, reduce_expression_depth};
+pub use lateral_scope::insert_lateral_scope;
 pub use order_binder::OrderBinder;
 pub use qualify::{
     ColumnQualifier, QualifyContext, bind_and_qualify_function, create_struct_extract, for_each_child,

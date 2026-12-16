@@ -28,7 +28,7 @@ use crate::column_binding::generate_column_bindings;
 use crate::expression::{BoundOrderByNode, BoundOrderModifier, Expression, ExpressionKind};
 use crate::generated::enums::{DistinctType, LogicalOperatorType, TupleDataValidityType};
 use crate::prepared::PreparedStatementData;
-use crate::{ColumnBinding, SubqueryType};
+use crate::ColumnBinding;
 
 pub use copy_to_file::{
     CopyFunctionReturnType, CopyOverwriteMode, ExportedTable, FileNameSegment, FilenamePattern,
@@ -365,41 +365,30 @@ impl LogicalDependentJoin {
     pub fn new(join_type: JoinType) -> Self {
         Self {
             join: LogicalComparisonJoin::new(join_type, LogicalOperatorType::LogicalDependentJoin),
-            join_condition: None,
+            condition: None,
             correlated_columns: CorrelatedColumns::default(),
-            subquery_type: SubqueryType::Invalid,
             perform_delim: true,
             any_join: false,
             propagate_null_values: true,
-            is_lateral_join: false,
-            arbitrary_expressions: Vec::new(),
-            expression_children: Vec::new(),
-            child_types: Vec::new(),
-            child_targets: Vec::new(),
-            comparison_type: ExpressionType::Invalid,
         }
     }
 }
 
-/// A dependent (correlated) join to be decorrelated (DuckDB's `LogicalDependentJoin`,
-/// which extends `LogicalComparisonJoin`: `join` holds the members it inherits).
+/// A dependent (correlated) join to be decorrelated (DuckDB 2.0.1's `LogicalDependentJoin`,
+/// a `LogicalJoin`: `join` holds the members it inherits, its join type, mark index and
+/// projection maps; its conditions stay empty).
 // Mirrors DuckDB's `LogicalDependentJoin` field for field, flags included.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub struct LogicalDependentJoin {
     pub join: LogicalComparisonJoin,
-    pub join_condition: Option<Expression>,
+    /// The condition of the dependent join, if any.
+    pub condition: Option<Expression>,
+    /// The columns of the left side the right side references.
     pub correlated_columns: CorrelatedColumns,
-    pub subquery_type: SubqueryType,
     pub perform_delim: bool,
     pub any_join: bool,
     pub propagate_null_values: bool,
-    pub is_lateral_join: bool,
-    pub arbitrary_expressions: Vec<Expression>,
-    pub expression_children: Vec<Expression>,
-    pub child_types: Vec<LogicalType>,
-    pub child_targets: Vec<LogicalType>,
-    pub comparison_type: ExpressionType,
 }
 
 /// Operator-specific data of a logical operator.
@@ -487,10 +476,14 @@ pub enum LogicalKind {
         is_recurring: bool,
     },
     ComparisonJoin(Box<LogicalComparisonJoin>),
-    /// A join on an arbitrary condition.
+    /// A join on an arbitrary condition (DuckDB's `LogicalAnyJoin`, a `LogicalJoin`).
     AnyJoin {
         join_type: JoinType,
         condition: Box<Expression>,
+        /// The table index of the boolean column of a MARK join.
+        mark_index: u64,
+        left_projection_map: Vec<u64>,
+        right_projection_map: Vec<u64>,
     },
     CrossProduct,
     PositionalJoin,
@@ -999,6 +992,18 @@ impl LogicalOperator {
         .with_children(vec![child])
     }
 
+    /// `LOGICAL_ANY_JOIN` of two inputs on `condition` (DuckDB's `LogicalAnyJoin`).
+    pub fn any_join(join_type: JoinType, condition: Expression, left: Self, right: Self) -> Self {
+        Self::new(LogicalKind::AnyJoin {
+            join_type,
+            condition: Box::new(condition),
+            mark_index: 0,
+            left_projection_map: Vec::new(),
+            right_projection_map: Vec::new(),
+        })
+        .with_children(vec![left, right])
+    }
+
     /// `LOGICAL_CROSS_PRODUCT` of two inputs; a dummy scan (one row, no columns) on
     /// either side is dropped (DuckDB's `LogicalCrossProduct::Create`).
     pub fn cross_product(left: Self, right: Self) -> Self {
@@ -1009,6 +1014,14 @@ impl LogicalOperator {
             return left;
         }
         Self::new(LogicalKind::CrossProduct).with_children(vec![left, right])
+    }
+
+    /// Whether an expression of this operator or below is volatile (DuckDB's
+    /// `HasVolatileExpressions`).
+    pub fn has_volatile_expressions(&self) -> bool {
+        let mut is_volatile = false;
+        self.for_each_expression(|expression| is_volatile = is_volatile || expression.is_volatile());
+        is_volatile || self.children.iter().any(Self::has_volatile_expressions)
     }
 
     /// Whether an operator of type `ty` is in the plan.
@@ -1191,7 +1204,13 @@ impl LogicalOperator {
                 &join.left_projection_map,
                 &join.right_projection_map,
             ),
-            LogicalKind::AnyJoin { join_type, .. } => self.join_bindings(*join_type, 0, &[], &[]),
+            LogicalKind::AnyJoin {
+                join_type,
+                mark_index,
+                left_projection_map,
+                right_projection_map,
+                ..
+            } => self.join_bindings(*join_type, *mark_index, left_projection_map, right_projection_map),
             LogicalKind::DependentJoin(dependent) => self.join_bindings(
                 dependent.join.join_type,
                 dependent.join.mark_index,
@@ -1402,9 +1421,15 @@ impl LogicalOperator {
                 );
                 self.join_types(join_type, &left, &right)
             }
-            LogicalKind::AnyJoin { join_type, .. } => {
-                let join_type = *join_type;
-                self.join_types(join_type, &[], &[])
+            LogicalKind::AnyJoin {
+                join_type,
+                left_projection_map,
+                right_projection_map,
+                ..
+            } => {
+                let (join_type, left, right) =
+                    (*join_type, left_projection_map.clone(), right_projection_map.clone());
+                self.join_types(join_type, &left, &right)
             }
             LogicalKind::DependentJoin(dependent) => {
                 let (join_type, left, right) = (
@@ -1528,18 +1553,8 @@ impl LogicalOperator {
             }
             LogicalKind::AnyJoin { condition, .. } => callback(condition)?,
             LogicalKind::DependentJoin(dependent) => {
-                for target in &mut dependent.join.duplicate_eliminated_columns {
-                    callback(target)?;
-                }
-                for condition in &mut dependent.join.conditions {
-                    callback(&mut condition.left)?;
-                    callback(&mut condition.right)?;
-                }
-                for expression in &mut dependent.arbitrary_expressions {
-                    callback(expression)?;
-                }
-                for expression in &mut dependent.expression_children {
-                    callback(expression)?;
+                if let Some(condition) = &mut dependent.condition {
+                    callback(condition)?;
                 }
             }
             LogicalKind::Limit { limit, offset } => {
@@ -1575,6 +1590,98 @@ impl LogicalOperator {
             callback(expression)?;
         }
         Ok(())
+    }
+
+    pub fn try_for_each_expression<E>(
+        &self,
+        mut callback: impl FnMut(&Expression) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match &self.kind {
+            LogicalKind::ExpressionGet { expressions, .. } => {
+                for row in expressions {
+                    for expression in row {
+                        callback(expression)?;
+                    }
+                }
+            }
+            LogicalKind::Order { orders, .. } | LogicalKind::TopN { orders, .. } => {
+                for order in orders {
+                    callback(&order.expression)?;
+                }
+            }
+            LogicalKind::Distinct {
+                distinct_targets,
+                order_by,
+                ..
+            } => {
+                for target in distinct_targets {
+                    callback(target)?;
+                }
+                if let Some(order_by) = order_by {
+                    for order in &order_by.orders {
+                        callback(&order.expression)?;
+                    }
+                }
+            }
+            LogicalKind::ComparisonJoin(join) => {
+                for target in &join.duplicate_eliminated_columns {
+                    callback(target)?;
+                }
+                for condition in &join.conditions {
+                    callback(&condition.left)?;
+                    callback(&condition.right)?;
+                }
+                if let Some(predicate) = &join.predicate {
+                    callback(predicate)?;
+                }
+            }
+            LogicalKind::AnyJoin { condition, .. } => callback(condition)?,
+            LogicalKind::DependentJoin(dependent) => {
+                if let Some(condition) = &dependent.condition {
+                    callback(condition)?;
+                }
+            }
+            LogicalKind::Limit { limit, offset } => {
+                for node in [limit, offset] {
+                    if let Some(expression) = node.expression() {
+                        callback(expression)?;
+                    }
+                }
+            }
+            LogicalKind::Aggregate(aggregate) => {
+                for group in &aggregate.groups {
+                    callback(group)?;
+                }
+            }
+            LogicalKind::RecursiveCte { key_targets, .. } => {
+                for target in key_targets {
+                    callback(target)?;
+                }
+            }
+            LogicalKind::MergeInto(merge) => {
+                for action in merge.actions.values().flatten() {
+                    if let Some(condition) = &action.condition {
+                        callback(condition)?;
+                    }
+                    for expression in &action.expressions {
+                        callback(expression)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        for expression in &self.expressions {
+            callback(expression)?;
+        }
+        Ok(())
+    }
+
+    /// Calls `callback` on every expression of this operator, immutably.
+    pub fn for_each_expression(&self, mut callback: impl FnMut(&Expression)) {
+        let _: Result<(), ()> = self.try_for_each_expression(|expression| {
+            callback(expression);
+            Ok(())
+        });
     }
 
     /// Calls `callback` on every expression of this operator.

@@ -4166,6 +4166,8 @@ impl Connection {
                         && !optimizer
                             .disabled
                             .contains(&roastedduck_optimizer::OptimizerType::BuildSideProbeSide),
+                    enable_optimizer: optimizer.enabled,
+                    delim_join_as_cte: self.settings.flag("delim_join_as_cte"),
                     ..self.settings.planner.clone()
                 }
             },
