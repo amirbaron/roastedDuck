@@ -378,16 +378,22 @@ fn bit_count<T: SignedInt>(value: T) -> Result<i8> {
 pub fn bit_count_functions() -> ScalarFunctionSet {
     const NAME: &str = "bit_count";
     let mut set = ScalarFunctionSet::new(NAME);
-    let integers: [(LogicalType, ScalarKernel); 5] = [
+    let integers: [(LogicalType, ScalarKernel); 4] = [
         (LogicalType::TINYINT, kernel::<i8, i8>(bit_count)),
         (LogicalType::SMALLINT, kernel::<i16, i8>(bit_count)),
         (LogicalType::INTEGER, kernel::<i32, i8>(bit_count)),
         (LogicalType::BIGINT, kernel::<i64, i8>(bit_count)),
-        (LogicalType::HUGEINT, kernel::<i128, i8>(bit_count)),
     ];
     for (ty, kernel) in integers {
         set.add(function(NAME, vec![ty], LogicalType::TINYINT, kernel));
     }
+    // 2.0.1's `HugeIntBitCntOperator` counts into a SMALLINT (a HUGEINT has up to 128).
+    set.add(function(
+        NAME,
+        vec![LogicalType::HUGEINT],
+        LogicalType::SMALLINT,
+        kernel::<i128, i16>(|value: i128| Ok(value.count_ones() as i16)),
+    ));
     set.add(ScalarFunction::new(
         NAME,
         vec![LogicalType::BIT],

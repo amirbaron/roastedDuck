@@ -181,7 +181,8 @@ fn strptime_bind(
             return bind_strptime(function, input);
         }
         let Some(Some(format_value)) = input.constants.get(1) else {
-            return Err(Error::invalid_input("strptime format must be a constant"));
+            // `GetConstant(1)`'s binder error, which the non-ICU bind raises too
+            return bind_strptime(function, input);
         };
         let try_parse = &*function.name == b"try_strptime";
         let mut icu_formats = None;
