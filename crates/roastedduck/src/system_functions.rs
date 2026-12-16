@@ -1629,7 +1629,8 @@ const TABLE_INFO_COLUMNS: Columns = &[
 
 /// `pragma_table_info(name)` (`PragmaTableInfoFunction`): the columns of a table or view.
 fn table_info_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Value>>> {
-    let (catalog, schema, table) = crate::sequence::parse_qualified_name(name)?;
+    // `QualifiedName::TryParse` (2.0.1 `PragmaTableInfoBind`).
+    let (catalog, schema, table) = crate::sequence::try_parse_qualified_name(name)?;
     let (catalog, schema) = context.bind_schema_or_catalog(&catalog, &schema)?;
     let found = context
         .get_entry(
@@ -1711,7 +1712,8 @@ const SHOW_COLUMNS: Columns = &[
 /// `pragma_show(name)` (`PragmaTableInfoFunction` with `PragmaShowHelper`): the columns of
 /// a table or view in the form of DESCRIBE.
 fn show_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Value>>> {
-    let (catalog, schema, table) = crate::sequence::parse_qualified_name(name)?;
+    // `QualifiedName::TryParse` (2.0.1 `PragmaTableInfoBind`).
+    let (catalog, schema, table) = crate::sequence::try_parse_qualified_name(name)?;
     let (catalog, schema) = context.bind_schema_or_catalog(&catalog, &schema)?;
     let found = context
         .get_entry(
@@ -3219,7 +3221,8 @@ const STORAGE_INFO_COLUMNS: Columns = &[
 
 /// `pragma_storage_info(name)` (`PragmaStorageInfoFunction`): every segment of a table.
 fn storage_info_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Value>>> {
-    let (catalog, schema, table) = crate::sequence::parse_qualified_name(name)?;
+    // `QualifiedName::TryParse` (2.0.1 `PragmaStorageInfoBind`).
+    let (catalog, schema, table) = crate::sequence::try_parse_qualified_name(name)?;
     let (catalog, schema) = context.bind_schema_or_catalog(&catalog, &schema)?;
     let found = context
         .get_entry(

@@ -287,7 +287,7 @@ pub fn to_base_functions() -> ScalarFunctionSet {
 
 /// `StringUtil::URLEncode` (slashes encoded).
 #[allow(clippy::unnecessary_wraps, reason = "the signature of a fallible kernel")]
-fn url_encode(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn url_encode_into(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
     for &c in input {
         if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'~' | b'.') {
             out.push(c);
@@ -336,7 +336,7 @@ pub fn url_functions() -> Vec<ScalarFunctionSet> {
                 "url_encode",
                 &[LogicalType::VARCHAR],
                 &LogicalType::VARCHAR,
-                url_encode,
+                url_encode_into,
             )],
         ),
         set_of(

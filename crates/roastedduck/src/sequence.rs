@@ -64,7 +64,7 @@ pub(crate) fn parse_qualified_name(input: &str) -> Result<ParsedName> {
 }
 
 /// `QualifiedName::TryParse`: [`parse_qualified_name`], refusing empty parts.
-fn try_parse_qualified_name(input: &str) -> Result<ParsedName> {
+pub(crate) fn try_parse_qualified_name(input: &str) -> Result<ParsedName> {
     let components = roastedduck_ast::QualifiedName::parse_components(input.as_bytes()).map_err(Error::parser)?;
     if components.is_empty() || components.iter().any(|component| component.is_empty()) {
         return Err(Error::parser(format!(

@@ -212,6 +212,32 @@ fn greatest_common_divisor<T: SignedInt>(left: T, right: T) -> Result<T> {
     }
 }
 
+/// DuckDB 2.0.1's `BinomOperator`: the binomial coefficient `n` over `k` as a HUGEINT,
+/// cancelling common factors before each multiplication.
+fn binomial(n: i32, k: i32) -> Result<i128> {
+    if n < 0 || k < 0 {
+        return Err(Error::out_of_range("binom with negative input is undefined"));
+    }
+    if n < k {
+        return Ok(0);
+    }
+    let mut result: i128 = 1;
+    let k = k.min(n - k);
+    for i in 1..=k {
+        let mut numerator = i128::from(n - k + i);
+        let mut denominator = i128::from(i);
+        let divisor = greatest_common_divisor(numerator, denominator)?;
+        numerator /= divisor;
+        denominator /= divisor;
+        let divisor = greatest_common_divisor(result, denominator)?;
+        result /= divisor;
+        result = result
+            .checked_mul(numerator)
+            .ok_or_else(|| Error::out_of_range("Value out of range"))?;
+    }
+    Ok(result)
+}
+
 /// DuckDB's `LeastCommonMultipleOperator`.
 fn least_common_multiple<T: SignedInt>(left: T, right: T) -> Result<T> {
     if left == T::ZERO || right == T::ZERO {
@@ -1105,6 +1131,20 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
         (double_function("atan", |x| Ok(x.atan())), &[]),
         (double_binary_function("atan2", |y, x| Ok(y.atan2(x))), &[]),
         (bit_count_functions(), &[]),
+        (
+            {
+                // `BinomFun`: binom(n INTEGER, k INTEGER) -> HUGEINT.
+                let mut set = ScalarFunctionSet::new("binom");
+                set.add(function(
+                    "binom",
+                    vec![LogicalType::INTEGER, LogicalType::INTEGER],
+                    LogicalType::HUGEINT,
+                    binary_kernel::<i32, i32, i128>(binomial),
+                ));
+                set.fallible()
+            },
+            &[],
+        ),
         (double_function("cbrt", |x| Ok(x.cbrt())), &[]),
         (ceil_functions(), &["ceiling"]),
         (
