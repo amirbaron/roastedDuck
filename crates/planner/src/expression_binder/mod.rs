@@ -472,15 +472,12 @@ pub trait ExpressionBinder: ColumnQualifier {
         crate::binder::expression::bind_unsupported_expression(self, expr, depth, &message)
     }
 
-    /// A window function call; only some binders allow them. The base binder has no case
-    /// for them (`ExpressionBinder::BindExpression`'s default).
-    fn bind_window(&mut self, _expr: &mut ParsedExpression, _depth: u64) -> Result<BindResult> {
-        Ok(BindResult::Unbound(
-            Error::not_implemented(
-                "Unimplemented expression class in ExpressionBinder::BindExpression: WINDOW",
-            )
-            .into(),
-        ))
+    /// A window function call; only some binders allow them. A binder that does not handle
+    /// them reports them unsupported (2.0.1's `ExpressionBinder::BindExpression` WINDOW case;
+    /// 1.5.6 had no case and raised `Not implemented`).
+    fn bind_window(&mut self, expr: &mut ParsedExpression, depth: u64) -> Result<BindResult> {
+        let message = self.unsupported_window_message();
+        crate::binder::expression::bind_unsupported_expression(self, expr, depth, &message)
     }
 
     fn unsupported_aggregate_message(&self) -> roastedduck_common::ByteString {
@@ -489,6 +486,10 @@ pub trait ExpressionBinder: ColumnQualifier {
 
     fn unsupported_unnest_message(&self) -> String {
         "UNNEST not supported here".to_owned()
+    }
+
+    fn unsupported_window_message(&self) -> String {
+        "Window functions are not supported here".to_owned()
     }
 
     /// The `(table index, column count)` of the UNNEST nodes bound so far, which lambda
