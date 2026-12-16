@@ -324,6 +324,71 @@ fn read_array_index(path: &[u8]) -> std::result::Result<(ArrayIndex, usize), usi
     Ok((ArrayIndex::Index { index, from_back }, pos + len + 1))
 }
 
+/// DuckDB 2.0.1's `JSONPathElement`: one step of a `$...` path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathElement {
+    /// `.key`
+    Key(Vec<u8>),
+    /// `[i]`
+    Index(u64),
+    /// `[#-i]` or `[-i]`: counted from the back.
+    ReverseIndex(u64),
+    /// `[#]`: the position after the last element.
+    Append,
+    /// `.*` or `[*]`
+    Wildcard,
+    /// `.**` (and `..key`)
+    RecursiveWildcard,
+}
+
+/// DuckDB 2.0.1's `JSONCommon::ParsePathElements` (`JSONPathIterator`): the steps of a
+/// `$...` path, with `ValidatePath`'s errors.
+pub fn parse_path_elements(path: &[u8], binder: bool) -> Result<Vec<PathElement>> {
+    let mut elements = Vec::new();
+    let end = path.len();
+    let mut pos = 1;
+    while pos != end {
+        let c = path[pos];
+        pos += 1;
+        if pos == end {
+            return Err(path_error(path, pos, binder));
+        }
+        match c {
+            b'.' => {
+                let key = read_key(&path[pos..]);
+                if !key.is_valid() {
+                    return Err(path_error(path, pos, binder));
+                }
+                pos += key.chars_read;
+                elements.push(if key.recursive {
+                    PathElement::RecursiveWildcard
+                } else if key.is_wildcard() {
+                    PathElement::Wildcard
+                } else {
+                    PathElement::Key(key.key.into_owned())
+                });
+            }
+            b'[' => {
+                if path[pos..].starts_with(b"#]") {
+                    elements.push(PathElement::Append);
+                    pos += 2;
+                    continue;
+                }
+                let (index, consumed) = read_array_index(&path[pos..])
+                    .map_err(|failed| path_error(path, pos + failed, binder))?;
+                elements.push(match index {
+                    ArrayIndex::Wildcard => PathElement::Wildcard,
+                    ArrayIndex::Index { index, from_back: false } => PathElement::Index(index),
+                    ArrayIndex::Index { index, from_back: true } => PathElement::ReverseIndex(index),
+                });
+                pos += consumed;
+            }
+            _ => return Err(path_error(path, pos, binder)),
+        }
+    }
+    Ok(elements)
+}
+
 /// `JSONCommon::ValidatePath`: checks a `$...` path and reports whether it has wildcards.
 pub fn validate_path(path: &[u8], binder: bool) -> Result<JsonPathType> {
     let mut path_type = JsonPathType::Regular;

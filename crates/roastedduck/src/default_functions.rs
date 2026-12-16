@@ -508,6 +508,21 @@ pub(crate) const DEFAULT_MACROS: &[DefaultMacro] = &[
         named_parameters: &[],
         body: "CASE WHEN a THEN b ELSE c END",
     },
+    // DuckDB 2.0.1's `assert_true(condition[, message])`.
+    DefaultMacro {
+        schema: "main",
+        name: "assert_true",
+        parameters: &["condition"],
+        named_parameters: &[],
+        body: "CASE WHEN condition THEN NULL ELSE error('Assertion failed') END",
+    },
+    DefaultMacro {
+        schema: "main",
+        name: "assert_true",
+        parameters: &["condition", "message"],
+        named_parameters: &[],
+        body: "CASE WHEN condition THEN NULL ELSE error(COALESCE('Assertion: ' || message, 'Assertion failed')) END",
+    },
     DefaultMacro {
         schema: "main",
         name: "list_append",

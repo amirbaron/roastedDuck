@@ -9,6 +9,8 @@ pub(crate) mod json_exists;
 pub(crate) mod json_extract;
 pub(crate) mod json_keys;
 pub(crate) mod json_merge_patch;
+pub(crate) mod json_modify;
+pub(crate) mod json_object_ops;
 pub(crate) mod json_pretty;
 pub mod json_serialize_plan;
 pub mod json_serialize_sql;
@@ -232,6 +234,8 @@ pub fn json_scalar_functions() -> Vec<ScalarFunctionSet> {
     functions.push(json_create::array_to_json_function());
     functions.push(json_create::row_to_json_function());
     functions.push(json_merge_patch::merge_patch_function());
+    functions.push(json_object_ops::merge_patch_diff_function());
+    functions.push(json_object_ops::deep_merge_function());
     functions.push(json_structure::structure_function());
     add_aliases(
         &["json_transform", "from_json"],
@@ -254,6 +258,12 @@ pub fn json_scalar_functions() -> Vec<ScalarFunctionSet> {
     functions.push(json_serialize_plan::serialize_plan_function());
     functions.push(json_serialize_sql::deserialize_sql_function());
     functions.push(json_pretty::pretty_function());
+    functions.push(json_object_ops::normalize_function());
+    functions.push(json_object_ops::strip_nulls_function());
+    functions.push(json_modify::insert_function());
+    functions.push(json_modify::remove_function());
+    functions.push(json_modify::replace_function());
+    functions.push(json_modify::set_function());
     functions
 }
 
