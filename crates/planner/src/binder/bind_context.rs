@@ -500,6 +500,16 @@ impl BindContext {
         result
     }
 
+    /// Whether `t.*` with relation name `name` expands at this level: a binding or a STRUCT
+    /// column has the name (DuckDB's `GetBinding` or `GetMatchingBinding` succeeding); a
+    /// column name that several bindings have is an error.
+    pub fn star_relation_exists(&self, name: &[u8]) -> Result<bool> {
+        if self.binding_index_for(&BindingAlias::new(name))?.is_ok() {
+            return Ok(true);
+        }
+        Ok(self.matching_binding(name, None)?.is_some())
+    }
+
     /// Expands `*` / `t.*` / `struct.*` into column references (DuckDB's
     /// `GenerateAllColumnExpressions`); binding to extract table names does not verify the
     /// EXCLUDE and REPLACE lists.
@@ -508,7 +518,7 @@ impl BindContext {
         star: &StarExpression,
         mode: BindingMode,
     ) -> Result<Vec<ParsedExpression>> {
-        if self.bindings.is_empty() {
+        if self.bindings.is_empty() && star.relation_name.is_empty() {
             return Err(binder_error("* expression without FROM clause!"));
         }
         let mut list = Vec::new();
@@ -596,6 +606,9 @@ impl BindContext {
                 Ok(index) => (&self.bindings[index], false),
                 Err(error) => match self.matching_binding(&star.relation_name, None)? {
                     Some(binding) => (binding, true),
+                    None if self.bindings.is_empty() => {
+                        return Err(binder_error("* expression without FROM clause!"));
+                    }
                     None => return Err(error),
                 },
             };

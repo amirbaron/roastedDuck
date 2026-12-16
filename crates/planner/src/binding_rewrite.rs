@@ -478,6 +478,67 @@ pub fn projection_map_mut(op: &mut LogicalOperator, child_index: usize) -> Optio
     Some(if child_index == 0 { left } else { right })
 }
 
+/// Points `projection_map`, which selected columns of a child whose output was
+/// `child_bindings_before`, at the same bindings in `child_bindings_after`; a binding the
+/// child no longer outputs clears the map, so that the operator emits every column of the
+/// child (DuckDB's `LogicalOperatorVisitor::RemapProjectionMap`).
+pub fn remap_projection_map(
+    projection_map: &mut Vec<u64>,
+    child_bindings_before: &[ColumnBinding],
+    child_bindings_after: &[ColumnBinding],
+) {
+    if projection_map.is_empty() || child_bindings_before == child_bindings_after {
+        return;
+    }
+    let mut new_map = Vec::with_capacity(projection_map.len());
+    for &index in projection_map.iter() {
+        let position = child_bindings_before
+            .get(index as usize)
+            .and_then(|desired| child_bindings_after.iter().position(|after| after == desired));
+        let Some(position) = position else {
+            projection_map.clear();
+            return;
+        };
+        new_map.push(position as u64);
+    }
+    *projection_map = new_map;
+}
+
+/// Runs `visit` on child `child_index` of `op` and keeps `op`'s projection map over that
+/// child pointing at the same bindings (DuckDB's
+/// `LogicalOperatorVisitor::VisitChildOfOperatorWithProjectionMap`).
+pub fn visit_child_with_projection_map<T>(
+    op: &mut LogicalOperator,
+    child_index: usize,
+    visit: impl FnOnce(&mut LogicalOperator) -> T,
+) -> T {
+    let has_map = projection_map_mut(op, child_index).is_some_and(|map| !map.is_empty());
+    if !has_map {
+        return visit(&mut op.children[child_index]);
+    }
+    let before = op.children[child_index].column_bindings();
+    let result = visit(&mut op.children[child_index]);
+    let after = op.children[child_index].column_bindings();
+    if let Some(map) = projection_map_mut(op, child_index) {
+        remap_projection_map(map, &before, &after);
+    }
+    result
+}
+
+/// A side of a join that replaces the join, selecting the columns the join emitted of it
+/// (DuckDB's `LogicalJoin::PromoteJoinSide`): a filter without conditions carries the
+/// projection map, so the output keeps its layout.
+pub fn promote_join_side(child: LogicalOperator, projection_map: Vec<u64>) -> Result<LogicalOperator> {
+    if projection_map.is_empty() {
+        return Ok(child);
+    }
+    let estimated_cardinality = child.estimated_cardinality;
+    let mut filter = LogicalOperator::new(LogicalKind::Filter { projection_map }).with_children(vec![child]);
+    filter.estimated_cardinality = estimated_cardinality;
+    filter.resolve_operator_types()?;
+    Ok(filter)
+}
+
 /// Whether `op` selects columns of its children through a projection map (DuckDB's
 /// `HasProjectionMap`).
 pub fn has_projection_map(op: &LogicalOperator) -> bool {

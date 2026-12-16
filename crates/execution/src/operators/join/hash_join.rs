@@ -116,8 +116,14 @@ impl PhysicalHashJoin {
                 if let Some(&condition) = build_columns_in_conditions.get(&column) {
                     rhs_output_columns.push(condition);
                 } else {
+                    let ty = rhs_types.get(column).ok_or_else(|| {
+                        Error::internal(format!(
+                            "hash join projection map references column {column} of a build side with {} columns",
+                            rhs_types.len()
+                        ))
+                    })?;
                     payload_columns.push(column);
-                    payload_types.push(rhs_types[column].clone());
+                    payload_types.push(ty.clone());
                     rhs_output_columns.push(conditions.len() + payload_types.len() - 1);
                 }
             }

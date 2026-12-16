@@ -56,5 +56,5 @@ pub fn chr_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }

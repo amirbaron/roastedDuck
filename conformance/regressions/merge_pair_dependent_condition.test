@@ -1,0 +1,129 @@
+# name: conformance/regressions/merge_pair_dependent_condition.test
+# description: MERGE whose ON clause holds a correlated subquery over both sides, with WHEN NOT MATCHED BY SOURCE
+#              or subqueries in the action conditions. The pair-dependent join condition is planned after the
+#              statement is bound (2.0.1's RecursiveDependentJoinPlanner), when the target scan also outputs the
+#              row id the MERGE added to it; the join's output layout is restored around it. These failed with an
+#              INTERNAL "Failed to bind column reference" error. Expectations are C++ 2.0.1's.
+# group: [regressions]
+
+statement ok
+CREATE TABLE base(k INTEGER, v INTEGER, c VARCHAR)
+
+statement ok
+INSERT INTO base VALUES (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'z'), (NULL, 5, 'n'), (4, 40, NULL), (5, 50, 'x')
+
+statement ok
+CREATE TABLE src(k INTEGER, v INTEGER, c VARCHAR)
+
+statement ok
+INSERT INTO src VALUES (1, 11, 'x'), (2, 22, 'q'), (2, 23, 'q'), (6, 60, 'x'), (NULL, 7, 'n'), (7, NULL, NULL), (3, 33, 'z')
+
+statement ok
+CREATE TABLE aux(a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO aux VALUES (1, 1), (2, NULL), (NULL, 3), (3, 3), (6, 6), (1, 1)
+
+statement ok
+CREATE TABLE e(a INTEGER, b INTEGER)
+
+statement ok
+DROP TABLE IF EXISTS tgt
+
+statement ok
+CREATE TABLE tgt AS SELECT * FROM base
+
+query I
+MERGE INTO tgt t USING src s ON t.k = s.k AND EXISTS (SELECT 1 FROM aux x WHERE x.a = s.k AND x.b = t.k) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET c = 'nmbs'
+----
+4
+
+query III
+SELECT k, v, c FROM tgt ORDER BY ALL
+----
+1	10	x
+2	20	nmbs
+3	NULL	z
+4	40	nmbs
+5	50	nmbs
+NULL	5	nmbs
+
+statement ok
+DROP TABLE IF EXISTS tgt
+
+statement ok
+CREATE TABLE tgt AS SELECT * FROM base
+
+query I
+MERGE INTO tgt t USING src s ON t.k = s.k AND EXISTS (SELECT 1 FROM aux x WHERE x.a = s.k AND x.b = t.k) WHEN NOT MATCHED BY SOURCE AND NOT EXISTS (SELECT 1 FROM e x WHERE x.b = t.k) THEN UPDATE SET c = 'nmbs'
+----
+4
+
+query III
+SELECT k, v, c FROM tgt ORDER BY ALL
+----
+1	10	x
+2	20	nmbs
+3	NULL	z
+4	40	nmbs
+5	50	nmbs
+NULL	5	nmbs
+
+statement ok
+DROP TABLE IF EXISTS tgt
+
+statement ok
+CREATE TABLE tgt AS SELECT * FROM base
+
+query I
+MERGE INTO tgt t USING src s ON t.k = s.k AND EXISTS (SELECT 1 FROM e x WHERE x.a = s.k AND x.b = t.k) WHEN MATCHED AND EXISTS (SELECT 1 FROM e x WHERE x.a = s.k) AND s.v > 0 THEN UPDATE SET v = coalesce(s.v, 0) + 1000 WHEN NOT MATCHED BY SOURCE AND t.v NOT IN (SELECT x.b FROM e x WHERE x.a <= t.k) THEN UPDATE SET c = 'nmbs'
+----
+6
+
+query III
+SELECT k, v, c FROM tgt ORDER BY ALL
+----
+1	10	nmbs
+2	20	nmbs
+3	NULL	nmbs
+4	40	nmbs
+5	50	nmbs
+NULL	5	nmbs
+
+statement ok
+DROP TABLE IF EXISTS tgt
+
+statement ok
+CREATE TABLE tgt AS SELECT * FROM base
+
+query I
+MERGE INTO tgt t USING src s ON t.k = s.k AND EXISTS (SELECT 1 FROM e x WHERE x.a = s.k AND x.b = t.k) WHEN MATCHED AND t.v > ALL (SELECT x.a FROM aux x WHERE x.b = t.k) THEN UPDATE SET v = coalesce(s.v, 0) + 1000 WHEN NOT MATCHED BY SOURCE THEN DELETE WHEN MATCHED AND EXISTS (SELECT 1 FROM aux x WHERE x.a = s.k AND x.b = t.k) THEN UPDATE SET c = (SELECT max(x.a)::VARCHAR FROM aux x WHERE x.b = s.k)
+----
+6
+
+query III
+SELECT k, v, c FROM tgt ORDER BY ALL
+----
+
+
+statement ok
+DROP TABLE IF EXISTS tgt
+
+statement ok
+CREATE TABLE tgt AS SELECT * FROM base
+
+query I
+MERGE INTO tgt t USING src s ON t.k = s.k AND EXISTS (SELECT 1 FROM aux x WHERE x.a = s.k AND x.b = t.k) WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED BY SOURCE THEN DELETE WHEN NOT MATCHED BY TARGET THEN INSERT VALUES (s.k, s.v, 'new')
+----
+11
+
+query III
+SELECT k, v, c FROM tgt ORDER BY ALL
+----
+1	11	x
+2	22	new
+2	23	new
+3	33	z
+6	60	new
+7	NULL	new
+NULL	7	new

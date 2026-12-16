@@ -10,6 +10,7 @@ use roastedduck_planner::{Expression, ExpressionKind, LogicalKind, LogicalOperat
 use super::{Filter, FilterPushdown, empty_result};
 use crate::expression_util::can_throw;
 use crate::filter_combiner::{FilterPushdownResult, FilterResult, try_pushdown_generic_expression};
+use crate::in_clause_rewriter::has_rewritable_in_clause;
 
 /// Whether a scan applies table filters itself (DuckDB's `TableFunction::filter_pushdown`):
 /// base table scans and table functions that take filters do.
@@ -203,10 +204,13 @@ impl FilterPushdown<'_> {
                 continue;
             }
             let expression = &self.filters[index].filter;
-            if expression.is_volatile()
-                || (can_throw(expression)
-                    && (expression.expression_type == ExpressionType::CompareIn || self.filters.len() > 1))
-            {
+            // An IN list the IN clause rewriter turns into a hash join stays in the plan, and
+            // so does one that can throw (a scan does not short-circuit). A filter that can
+            // throw enters the scan only if it is the only one.
+            let in_list_stays = expression.expression_type == ExpressionType::CompareIn
+                && (can_throw(expression) || has_rewritable_in_clause(expression));
+            let throws_among_others = can_throw(expression) && self.filters.len() > 1;
+            if expression.is_volatile() || in_list_stays || throws_among_others {
                 index += 1;
                 continue;
             }

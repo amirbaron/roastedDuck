@@ -334,5 +334,5 @@ pub fn functions() -> Vec<ScalarFunctionSet> {
     );
     function.null_handling = NullHandling::Special;
     from_bytes.add(function);
-    vec![to_parquet, from_bytes]
+    vec![to_parquet.fallible(), from_bytes.fallible()]
 }

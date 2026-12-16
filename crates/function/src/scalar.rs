@@ -32,6 +32,16 @@ pub enum CollationHandling {
     PushCombinableCollations,
 }
 
+/// Whether a function can raise an error at run time (DuckDB's `FunctionErrors`). The
+/// optimizer keeps a fallible expression where it was written: it is not pushed into a
+/// secure view, below a join, or ahead of other filters (`Expression::CanThrow`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FunctionErrors {
+    #[default]
+    CannotError,
+    CanThrowRuntimeError,
+}
+
 /// Whether a function's result may change for the same input (DuckDB's `FunctionStability`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Stability {
@@ -246,6 +256,9 @@ pub struct ScalarFunction {
     pub kernel: ScalarKernel,
     pub null_handling: NullHandling,
     pub stability: Stability,
+    /// Whether the overload can raise a runtime error (DuckDB's `errors`, set by
+    /// `SetFallible`); a bind may change it for the call it binds.
+    pub errors: FunctionErrors,
     /// Called once per call site after overload resolution.
     pub bind: Option<ScalarBind>,
     /// The lambda parameter types, for functions taking a lambda (DuckDB's
@@ -310,6 +323,7 @@ impl ScalarFunction {
             kernel: Arc::new(kernel),
             null_handling: NullHandling::Default,
             stability: Stability::Consistent,
+            errors: FunctionErrors::CannotError,
             bind: None,
             bind_lambda: None,
             lambda_cast: None,
@@ -324,6 +338,24 @@ impl ScalarFunction {
             schema_name: Arc::from(b"".as_slice()),
             serialize: None,
         }
+    }
+
+    /// Marks the overload as able to raise a runtime error (DuckDB's `SetFallible`).
+    pub fn set_fallible(&mut self) {
+        self.errors = FunctionErrors::CanThrowRuntimeError;
+    }
+
+    /// [`ScalarFunction::set_fallible`] as a builder.
+    #[must_use]
+    pub fn fallible(mut self) -> Self {
+        self.set_fallible();
+        self
+    }
+
+    /// Whether the overload can raise a runtime error (DuckDB's `GetErrorMode() ==
+    /// CAN_THROW_RUNTIME_ERROR`).
+    pub fn can_throw(&self) -> bool {
+        self.errors == FunctionErrors::CanThrowRuntimeError
     }
 
     /// Sets the catalog and schema of the function's catalog entry (see
@@ -429,6 +461,7 @@ impl fmt::Debug for ScalarFunction {
             .field("return_type", &self.return_type)
             .field("null_handling", &self.null_handling)
             .field("stability", &self.stability)
+            .field("errors", &self.errors)
             .field("has_bind", &self.bind.is_some())
             .finish_non_exhaustive()
     }
@@ -451,6 +484,21 @@ impl ScalarFunctionSet {
 
     pub fn add(&mut self, function: ScalarFunction) {
         self.functions.push(function);
+    }
+
+    /// Marks every overload as able to raise a runtime error (DuckDB's
+    /// `ScalarFunctionSet::SetFallible`).
+    pub fn set_fallible(&mut self) {
+        for function in &mut self.functions {
+            function.set_fallible();
+        }
+    }
+
+    /// [`ScalarFunctionSet::set_fallible`] as a builder.
+    #[must_use]
+    pub fn fallible(mut self) -> Self {
+        self.set_fallible();
+        self
     }
 
     /// Adds the overloads of `new_functions` (DuckDB's `FunctionSet::MergeFunctionSet`): an

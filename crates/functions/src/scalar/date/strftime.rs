@@ -172,7 +172,7 @@ pub fn strftime_functions() -> ScalarFunctionSet {
     add_reversed!(i64, LogicalType::TIMESTAMP_NS);
     add!(Timestamp, LogicalType::TIMESTAMP_TZ);
     add_reversed!(Timestamp, LogicalType::TIMESTAMP_TZ);
-    set
+    set.fallible()
 }
 
 /// The bound formats of a `strptime` call (empty for a NULL format).
@@ -325,7 +325,7 @@ fn strptime_set(name: &str, try_parse: bool) -> ScalarFunctionSet {
 /// `strptime` and `try_strptime`.
 pub fn strptime_functions() -> Vec<ScalarFunctionSet> {
     vec![
-        strptime_set("strptime", false),
+        strptime_set("strptime", false).fallible(),
         strptime_set("try_strptime", true),
     ]
 }

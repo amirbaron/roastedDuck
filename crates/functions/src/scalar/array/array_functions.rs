@@ -129,7 +129,8 @@ fn array_fold_set(name: &'static str, fold: Fold) -> ScalarFunctionSet {
             .with_bind(bind_array_binary),
         );
     }
-    set
+    // Every array fold can throw (`AddArrayFoldFunction` calls `SetFallible`).
+    set.fallible()
 }
 
 /// DuckDB's `ArrayFixedCombine` with the cross product.
@@ -195,7 +196,7 @@ fn array_cross_product_set() -> ScalarFunctionSet {
         double,
         |args, _, result| array_cross::<f64>(args, result),
     ));
-    set
+    set.fallible()
 }
 
 /// DuckDB's `ListGenericFold`.
@@ -266,7 +267,7 @@ fn list_fold_set(name: &'static str, fold: Fold) -> ScalarFunctionSet {
             },
         ));
     }
-    set
+    set.fallible()
 }
 
 /// Every vector distance function set with its aliases.

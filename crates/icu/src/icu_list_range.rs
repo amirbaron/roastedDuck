@@ -148,7 +148,7 @@ fn list_range_set(name: &str, inclusive_bound: bool) -> ScalarFunctionSet {
         )
         .with_bind(icu_datefunc::bind),
     );
-    set
+    set.fallible()
 }
 
 /// `ICUListRange::AddICUListRangeFunction`: `range` and `generate_series` (inclusive

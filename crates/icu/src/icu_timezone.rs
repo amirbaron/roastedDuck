@@ -477,7 +477,7 @@ pub(crate) fn timezone_functions() -> ScalarFunctionSet {
         )
         .with_bind(icu_datefunc::bind),
     );
-    set
+    set.fallible()
 }
 
 // ---------------------------------------------------------------------- local now

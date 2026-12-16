@@ -162,7 +162,7 @@ fn write_log_functions() -> ScalarFunctionSet {
     function.null_handling = NullHandling::Special;
     let mut set = ScalarFunctionSet::new("write_log");
     set.add(function);
-    set
+    set.fallible()
 }
 
 /// The target of `parse_duckdb_log_message` (`ParseLogMessageData`): `None` wraps
@@ -246,7 +246,7 @@ fn parse_log_message_functions() -> ScalarFunctionSet {
     .with_bind(bind_parse_log_message);
     let mut set = ScalarFunctionSet::new("parse_duckdb_log_message");
     set.add(function);
-    set
+    set.fallible()
 }
 
 /// The logging scalar functions.

@@ -1,0 +1,35 @@
+# name: conformance/regressions/in_list_scan_pushdown.test
+# description: An IN list of six or more constants over an expression stays a filter, which the IN clause
+#              rewriter turns into a MARK join, instead of entering the scan as an expression filter that
+#              compares every row with every value (2.0.1's PushdownGet with HasRewritableInClause). Since
+#              substring with constant bounds cannot throw, TPC-DS Q8's 400-value list entered the scan and
+#              the query took 7 times as long. A short list still enters the scan. Expectations are C++ 2.0.1's.
+# group: [regressions]
+
+statement ok
+CREATE TABLE addr AS SELECT lpad((range * 7919 % 100000)::VARCHAR, 10, '0') AS zip FROM range(50000)
+
+query I
+SELECT count(*) FROM addr WHERE substring(zip, 6, 5) IN ('24128', '76232', '65084', '87816', '83926', '77556', '20548')
+----
+4
+
+query II
+EXPLAIN SELECT count(*) FROM addr WHERE substring(zip, 6, 5) IN ('24128', '76232', '65084', '87816', '83926', '77556', '20548')
+----
+physical_plan	<REGEX>:.*MARK.*
+
+query I
+SELECT count(*) FROM addr WHERE substring(zip, 6, 5) NOT IN ('24128', '76232', '65084', '87816', '83926', '77556', '20548')
+----
+49996
+
+query I
+SELECT count(*) FROM addr WHERE substring(zip, 6, 5) IN ('24128', '76232')
+----
+1
+
+query II
+EXPLAIN SELECT count(*) FROM addr WHERE substring(zip, 6, 5) IN ('24128', '76232')
+----
+physical_plan	<!REGEX>:.*MARK.*

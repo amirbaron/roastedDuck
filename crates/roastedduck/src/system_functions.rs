@@ -3497,3 +3497,174 @@ pub(crate) fn pragma_query(name: impl AsRef<[u8]>, parameters: &[Value]) -> Resu
         _ => return Ok(None),
     }))
 }
+
+#[cfg(test)]
+mod error_mode_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::{EntryKind, LogicalType, schema_contents, schemas};
+
+    /// Every scalar and aggregate overload of C++ DuckDB 2.0.1's catalog with its error mode
+    /// (`kind schema name parameters varargs return fallible|-`), written by
+    /// `scripts/function-error-modes/errmodes.cpp`.
+    const DUCKDB_ERROR_MODES: &str = include_str!("../tests/fixtures/function_error_modes_2.0.1.tsv");
+
+    fn signature(
+        arguments: &[LogicalType],
+        varargs: Option<&LogicalType>,
+        return_type: &LogicalType,
+    ) -> String {
+        let text = |ty: &LogicalType| String::from_utf8_lossy(&ty.to_bytes()).into_owned();
+        let parameters: Vec<String> = arguments.iter().map(text).collect();
+        format!(
+            "{}\t{}\t{}",
+            parameters.join(","),
+            varargs.map(text).unwrap_or_default(),
+            text(return_type)
+        )
+    }
+
+    /// Each overload as `(key, fallible)`, the key being the fixture's line without the mode.
+    fn roastedduck_error_modes() -> Vec<(String, bool)> {
+        let database = crate::Database::open_in_memory().expect("open");
+        let mut connection = database.connect().expect("connect");
+        connection.query("LOAD json").expect("load json");
+        connection.query("LOAD icu").expect("load icu");
+        connection.with_client_context(|context| {
+            let mut lines = Vec::new();
+            for (_, _, schema) in schemas(context).expect("schemas") {
+                let Some(contents) = schema_contents(&schema) else {
+                    continue;
+                };
+                let schema_name = String::from_utf8_lossy(schema.name()).into_owned();
+                for entry in contents.functions.scan(&context.transaction) {
+                    let name = String::from_utf8_lossy(entry.name()).into_owned();
+                    match &entry.kind {
+                        EntryKind::ScalarFunction(set) => {
+                            for function in &set.functions {
+                                let key = format!(
+                                    "scalar\t{schema_name}\t{name}\t{}",
+                                    signature(
+                                        &function.arguments,
+                                        function.varargs.as_ref(),
+                                        &function.return_type
+                                    )
+                                );
+                                lines.push((key, function.can_throw()));
+                            }
+                        }
+                        EntryKind::AggregateFunction(set) => {
+                            for function in &set.functions {
+                                let key = format!(
+                                    "aggregate\t{schema_name}\t{name}\t{}",
+                                    signature(
+                                        &function.arguments,
+                                        function.varargs.as_ref(),
+                                        &function.return_type
+                                    )
+                                );
+                                lines.push((key, function.can_throw()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            lines
+        })
+    }
+
+    /// `BoundCastExpression::CastCanThrow` of C++ DuckDB 2.0.1 for every ordered pair of 52
+    /// types (`source target throws|-`), from `scripts/function-error-modes/errmodes.cpp casts`.
+    const DUCKDB_CAST_CAN_THROW: &str = include_str!("../tests/fixtures/cast_can_throw_2.0.1.tsv");
+
+    /// Whether a cast can throw decides whether the filter holding it may enter a secure
+    /// view: the rules agree with DuckDB 2.0.1's for every pair of types of the fixture.
+    #[test]
+    fn cast_can_throw_matches_duckdb() {
+        let database = crate::Database::open_in_memory().expect("open");
+        let mut connection = database.connect().expect("connect");
+        connection.query("LOAD json").expect("load json");
+        let mismatches = connection.with_client_context(|context| {
+            let mut mismatches = Vec::new();
+            for line in DUCKDB_CAST_CAN_THROW.lines() {
+                let mut fields = line.split('\t');
+                let (Some(source), Some(target), Some(expected)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    panic!("fixture line {line}");
+                };
+                let parse = |text: &str| {
+                    roastedduck_csv::read_csv::transform_string_to_logical_type(context, text)
+                        .unwrap_or_else(|error| panic!("type {text}: {error}"))
+                };
+                let can_throw =
+                    roastedduck_function::cast::cast_can_throw(&parse(source), &parse(target), false);
+                if can_throw != (expected == "throws") {
+                    mismatches.push(format!("{source} -> {target}: roastedDuck {can_throw}"));
+                }
+            }
+            mismatches
+        });
+        assert!(
+            mismatches.is_empty(),
+            "{} casts differ:\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    }
+
+    /// Every overload roastedDuck shares with DuckDB 2.0.1 has its error mode
+    /// (`SetFallible`), which decides where the optimizer may move a filter: a secure view's
+    /// hidden rows must never reach a fallible filter. `ROASTEDDUCK_DUMP_ERROR_MODES=<path>`
+    /// writes roastedDuck's own list.
+    #[test]
+    fn overload_error_modes_match_duckdb() {
+        let mut expected: BTreeMap<&str, BTreeSet<bool>> = BTreeMap::new();
+        // By `kind schema name`: the modes of all of the name's overloads, for overloads
+        // whose signature roastedDuck spells differently (`ANY[]` for `T[]`, ...).
+        let mut by_name: BTreeMap<String, BTreeSet<bool>> = BTreeMap::new();
+        for line in DUCKDB_ERROR_MODES.lines() {
+            let (key, mode) = line.rsplit_once('\t').expect("fixture line");
+            expected.entry(key).or_default().insert(mode == "fallible");
+            by_name
+                .entry(key.splitn(4, '\t').take(3).collect::<Vec<_>>().join("\t"))
+                .or_default()
+                .insert(mode == "fallible");
+        }
+        let actual = roastedduck_error_modes();
+        if let Ok(path) = std::env::var("ROASTEDDUCK_DUMP_ERROR_MODES") {
+            let mut text: Vec<String> = actual
+                .iter()
+                .map(|(key, fallible)| format!("{key}\t{}", if *fallible { "fallible" } else { "-" }))
+                .collect();
+            text.sort();
+            text.dedup();
+            std::fs::write(path, text.join("\n") + "\n").expect("dump");
+        }
+        let mut mismatches = Vec::new();
+        let mut shared = 0;
+        for (key, fallible) in &actual {
+            let name = key.splitn(4, '\t').take(3).collect::<Vec<_>>().join("\t");
+            let modes = expected
+                .get(key.as_str())
+                .inspect(|_| shared += 1)
+                .or_else(|| by_name.get(&name).filter(|modes| modes.len() == 1));
+            if let Some(modes) = modes
+                && !modes.contains(fallible)
+            {
+                mismatches.push(format!(
+                    "{key}: roastedDuck {}",
+                    if *fallible { "fallible" } else { "infallible" }
+                ));
+            }
+        }
+        assert!(shared > 2_400, "only {shared} overloads matched the fixture");
+        assert!(
+            mismatches.is_empty(),
+            "{} error modes differ:\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    }
+}

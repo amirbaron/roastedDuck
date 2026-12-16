@@ -194,7 +194,8 @@ pub fn unhex_unbin_functions() -> (ScalarFunctionSet, ScalarFunctionSet) {
                 &LogicalType::BLOB,
                 unhex,
             )],
-        ),
+        )
+        .fallible(),
         set_of(
             "unbin",
             vec![string_set::<Str>(
@@ -203,7 +204,8 @@ pub fn unhex_unbin_functions() -> (ScalarFunctionSet, ScalarFunctionSet) {
                 &LogicalType::BLOB,
                 unbin,
             )],
-        ),
+        )
+        .fallible(),
     )
 }
 
@@ -280,7 +282,7 @@ pub fn to_base_functions() -> ScalarFunctionSet {
             },
         ));
     }
-    set
+    set.fallible()
 }
 
 /// `StringUtil::URLEncode` (slashes encoded).
@@ -345,7 +347,8 @@ pub fn url_functions() -> Vec<ScalarFunctionSet> {
                 &LogicalType::VARCHAR,
                 url_decode,
             )],
-        ),
+        )
+        .fallible(),
     ]
 }
 
@@ -470,7 +473,7 @@ pub fn parse_formatted_bytes_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 /// DuckDB's `BarScalarFunction`.
@@ -533,7 +536,7 @@ pub fn bar_functions() -> ScalarFunctionSet {
             },
         ));
     }
-    set
+    set.fallible()
 }
 
 #[cfg(test)]

@@ -1,0 +1,2961 @@
+aggregate	main	any_value	ANY		ANY	-
+aggregate	main	any_value	DECIMAL		DECIMAL	-
+aggregate	main	approx_count_distinct	ANY		BIGINT	-
+aggregate	main	approx_quantile	BIGINT,FLOAT		BIGINT	-
+aggregate	main	approx_quantile	BIGINT,FLOAT[]		BIGINT[]	-
+aggregate	main	approx_quantile	DATE,FLOAT		DATE	-
+aggregate	main	approx_quantile	DATE,FLOAT[]		DATE[]	-
+aggregate	main	approx_quantile	DECIMAL,FLOAT		DECIMAL	-
+aggregate	main	approx_quantile	DECIMAL,FLOAT[]		DECIMAL[]	-
+aggregate	main	approx_quantile	DOUBLE,FLOAT		DOUBLE	-
+aggregate	main	approx_quantile	DOUBLE,FLOAT[]		DOUBLE[]	-
+aggregate	main	approx_quantile	FLOAT,FLOAT[]		FLOAT[]	-
+aggregate	main	approx_quantile	HUGEINT,FLOAT		HUGEINT	-
+aggregate	main	approx_quantile	HUGEINT,FLOAT[]		HUGEINT[]	-
+aggregate	main	approx_quantile	INTEGER,FLOAT		INTEGER	-
+aggregate	main	approx_quantile	INTEGER,FLOAT[]		INTEGER[]	-
+aggregate	main	approx_quantile	SMALLINT,FLOAT		SMALLINT	-
+aggregate	main	approx_quantile	SMALLINT,FLOAT[]		SMALLINT[]	-
+aggregate	main	approx_quantile	TIME WITH TIME ZONE,FLOAT		TIME WITH TIME ZONE	-
+aggregate	main	approx_quantile	TIME WITH TIME ZONE,FLOAT[]		TIME WITH TIME ZONE[]	-
+aggregate	main	approx_quantile	TIME,FLOAT		TIME	-
+aggregate	main	approx_quantile	TIME,FLOAT[]		TIME[]	-
+aggregate	main	approx_quantile	TIMESTAMP WITH TIME ZONE,FLOAT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	approx_quantile	TIMESTAMP WITH TIME ZONE,FLOAT[]		TIMESTAMP WITH TIME ZONE[]	-
+aggregate	main	approx_quantile	TIMESTAMP,FLOAT		TIMESTAMP	-
+aggregate	main	approx_quantile	TIMESTAMP,FLOAT[]		TIMESTAMP[]	-
+aggregate	main	approx_quantile	TIMESTAMPTZ_NS,FLOAT		TIMESTAMPTZ_NS	-
+aggregate	main	approx_quantile	TIMESTAMP_NS,FLOAT		TIMESTAMP_NS	-
+aggregate	main	approx_quantile	TIME_NS,FLOAT		TIME_NS	-
+aggregate	main	approx_quantile	TINYINT,FLOAT[]		TINYINT[]	-
+aggregate	main	approx_top_k	ANY,BIGINT		ANY[]	-
+aggregate	main	arbitrary	ANY		ANY	-
+aggregate	main	arbitrary	DECIMAL		DECIMAL	-
+aggregate	main	arg_max	ANY,ANY		ANY	-
+aggregate	main	arg_max	ANY,ANY,BIGINT		ANY[]	-
+aggregate	main	arg_max	ANY,BIGINT		ANY	-
+aggregate	main	arg_max	ANY,BLOB		ANY	-
+aggregate	main	arg_max	ANY,DATE		ANY	-
+aggregate	main	arg_max	ANY,DOUBLE		ANY	-
+aggregate	main	arg_max	ANY,HUGEINT		ANY	-
+aggregate	main	arg_max	ANY,INTEGER		ANY	-
+aggregate	main	arg_max	ANY,TIMESTAMP		ANY	-
+aggregate	main	arg_max	ANY,TIMESTAMP WITH TIME ZONE		ANY	-
+aggregate	main	arg_max	ANY,VARCHAR		ANY	-
+aggregate	main	arg_max	BIGINT,BIGINT		BIGINT	-
+aggregate	main	arg_max	BIGINT,BLOB		BIGINT	-
+aggregate	main	arg_max	BIGINT,DATE		BIGINT	-
+aggregate	main	arg_max	BIGINT,DOUBLE		BIGINT	-
+aggregate	main	arg_max	BIGINT,HUGEINT		BIGINT	-
+aggregate	main	arg_max	BIGINT,INTEGER		BIGINT	-
+aggregate	main	arg_max	BIGINT,TIMESTAMP		BIGINT	-
+aggregate	main	arg_max	BIGINT,TIMESTAMP WITH TIME ZONE		BIGINT	-
+aggregate	main	arg_max	BIGINT,VARCHAR		BIGINT	-
+aggregate	main	arg_max	BLOB,BIGINT		BLOB	-
+aggregate	main	arg_max	BLOB,BLOB		BLOB	-
+aggregate	main	arg_max	BLOB,DATE		BLOB	-
+aggregate	main	arg_max	BLOB,DOUBLE		BLOB	-
+aggregate	main	arg_max	BLOB,HUGEINT		BLOB	-
+aggregate	main	arg_max	BLOB,INTEGER		BLOB	-
+aggregate	main	arg_max	BLOB,TIMESTAMP		BLOB	-
+aggregate	main	arg_max	BLOB,TIMESTAMP WITH TIME ZONE		BLOB	-
+aggregate	main	arg_max	BLOB,VARCHAR		BLOB	-
+aggregate	main	arg_max	DATE,BIGINT		DATE	-
+aggregate	main	arg_max	DATE,BLOB		DATE	-
+aggregate	main	arg_max	DATE,DATE		DATE	-
+aggregate	main	arg_max	DATE,DOUBLE		DATE	-
+aggregate	main	arg_max	DATE,HUGEINT		DATE	-
+aggregate	main	arg_max	DATE,INTEGER		DATE	-
+aggregate	main	arg_max	DATE,TIMESTAMP		DATE	-
+aggregate	main	arg_max	DATE,TIMESTAMP WITH TIME ZONE		DATE	-
+aggregate	main	arg_max	DATE,VARCHAR		DATE	-
+aggregate	main	arg_max	DECIMAL,BIGINT		DECIMAL	-
+aggregate	main	arg_max	DECIMAL,BLOB		DECIMAL	-
+aggregate	main	arg_max	DECIMAL,DATE		DECIMAL	-
+aggregate	main	arg_max	DECIMAL,DOUBLE		DECIMAL	-
+aggregate	main	arg_max	DECIMAL,HUGEINT		DECIMAL	-
+aggregate	main	arg_max	DECIMAL,INTEGER		DECIMAL	-
+aggregate	main	arg_max	DECIMAL,TIMESTAMP		DECIMAL	-
+aggregate	main	arg_max	DECIMAL,TIMESTAMP WITH TIME ZONE		DECIMAL	-
+aggregate	main	arg_max	DECIMAL,VARCHAR		DECIMAL	-
+aggregate	main	arg_max	DOUBLE,BIGINT		DOUBLE	-
+aggregate	main	arg_max	DOUBLE,BLOB		DOUBLE	-
+aggregate	main	arg_max	DOUBLE,DATE		DOUBLE	-
+aggregate	main	arg_max	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	arg_max	DOUBLE,HUGEINT		DOUBLE	-
+aggregate	main	arg_max	DOUBLE,INTEGER		DOUBLE	-
+aggregate	main	arg_max	DOUBLE,TIMESTAMP		DOUBLE	-
+aggregate	main	arg_max	DOUBLE,TIMESTAMP WITH TIME ZONE		DOUBLE	-
+aggregate	main	arg_max	DOUBLE,VARCHAR		DOUBLE	-
+aggregate	main	arg_max	INTEGER,BIGINT		INTEGER	-
+aggregate	main	arg_max	INTEGER,BLOB		INTEGER	-
+aggregate	main	arg_max	INTEGER,DATE		INTEGER	-
+aggregate	main	arg_max	INTEGER,DOUBLE		INTEGER	-
+aggregate	main	arg_max	INTEGER,HUGEINT		INTEGER	-
+aggregate	main	arg_max	INTEGER,INTEGER		INTEGER	-
+aggregate	main	arg_max	INTEGER,TIMESTAMP		INTEGER	-
+aggregate	main	arg_max	INTEGER,TIMESTAMP WITH TIME ZONE		INTEGER	-
+aggregate	main	arg_max	INTEGER,VARCHAR		INTEGER	-
+aggregate	main	arg_max	TIMESTAMP WITH TIME ZONE,BIGINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max	TIMESTAMP WITH TIME ZONE,BLOB		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max	TIMESTAMP WITH TIME ZONE,DATE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max	TIMESTAMP WITH TIME ZONE,DOUBLE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max	TIMESTAMP WITH TIME ZONE,HUGEINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max	TIMESTAMP WITH TIME ZONE,INTEGER		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max	TIMESTAMP WITH TIME ZONE,TIMESTAMP		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max	TIMESTAMP WITH TIME ZONE,VARCHAR		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max	TIMESTAMP,BIGINT		TIMESTAMP	-
+aggregate	main	arg_max	TIMESTAMP,BLOB		TIMESTAMP	-
+aggregate	main	arg_max	TIMESTAMP,DATE		TIMESTAMP	-
+aggregate	main	arg_max	TIMESTAMP,DOUBLE		TIMESTAMP	-
+aggregate	main	arg_max	TIMESTAMP,HUGEINT		TIMESTAMP	-
+aggregate	main	arg_max	TIMESTAMP,INTEGER		TIMESTAMP	-
+aggregate	main	arg_max	TIMESTAMP,TIMESTAMP		TIMESTAMP	-
+aggregate	main	arg_max	TIMESTAMP,TIMESTAMP WITH TIME ZONE		TIMESTAMP	-
+aggregate	main	arg_max	TIMESTAMP,VARCHAR		TIMESTAMP	-
+aggregate	main	arg_max	VARCHAR,BIGINT		VARCHAR	-
+aggregate	main	arg_max	VARCHAR,BLOB		VARCHAR	-
+aggregate	main	arg_max	VARCHAR,DATE		VARCHAR	-
+aggregate	main	arg_max	VARCHAR,DOUBLE		VARCHAR	-
+aggregate	main	arg_max	VARCHAR,HUGEINT		VARCHAR	-
+aggregate	main	arg_max	VARCHAR,INTEGER		VARCHAR	-
+aggregate	main	arg_max	VARCHAR,TIMESTAMP		VARCHAR	-
+aggregate	main	arg_max	VARCHAR,TIMESTAMP WITH TIME ZONE		VARCHAR	-
+aggregate	main	arg_max	VARCHAR,VARCHAR		VARCHAR	-
+aggregate	main	arg_max_null	ANY,ANY		ANY	-
+aggregate	main	arg_max_null	ANY,BIGINT		ANY	-
+aggregate	main	arg_max_null	ANY,BLOB		ANY	-
+aggregate	main	arg_max_null	ANY,DATE		ANY	-
+aggregate	main	arg_max_null	ANY,DOUBLE		ANY	-
+aggregate	main	arg_max_null	ANY,HUGEINT		ANY	-
+aggregate	main	arg_max_null	ANY,INTEGER		ANY	-
+aggregate	main	arg_max_null	ANY,TIMESTAMP		ANY	-
+aggregate	main	arg_max_null	ANY,TIMESTAMP WITH TIME ZONE		ANY	-
+aggregate	main	arg_max_null	ANY,VARCHAR		ANY	-
+aggregate	main	arg_max_null	BIGINT,BIGINT		BIGINT	-
+aggregate	main	arg_max_null	BIGINT,BLOB		BIGINT	-
+aggregate	main	arg_max_null	BIGINT,DATE		BIGINT	-
+aggregate	main	arg_max_null	BIGINT,DOUBLE		BIGINT	-
+aggregate	main	arg_max_null	BIGINT,HUGEINT		BIGINT	-
+aggregate	main	arg_max_null	BIGINT,INTEGER		BIGINT	-
+aggregate	main	arg_max_null	BIGINT,TIMESTAMP		BIGINT	-
+aggregate	main	arg_max_null	BIGINT,TIMESTAMP WITH TIME ZONE		BIGINT	-
+aggregate	main	arg_max_null	BIGINT,VARCHAR		BIGINT	-
+aggregate	main	arg_max_null	BLOB,BIGINT		BLOB	-
+aggregate	main	arg_max_null	BLOB,BLOB		BLOB	-
+aggregate	main	arg_max_null	BLOB,DATE		BLOB	-
+aggregate	main	arg_max_null	BLOB,DOUBLE		BLOB	-
+aggregate	main	arg_max_null	BLOB,HUGEINT		BLOB	-
+aggregate	main	arg_max_null	BLOB,INTEGER		BLOB	-
+aggregate	main	arg_max_null	BLOB,TIMESTAMP		BLOB	-
+aggregate	main	arg_max_null	BLOB,TIMESTAMP WITH TIME ZONE		BLOB	-
+aggregate	main	arg_max_null	BLOB,VARCHAR		BLOB	-
+aggregate	main	arg_max_null	DATE,BIGINT		DATE	-
+aggregate	main	arg_max_null	DATE,BLOB		DATE	-
+aggregate	main	arg_max_null	DATE,DATE		DATE	-
+aggregate	main	arg_max_null	DATE,DOUBLE		DATE	-
+aggregate	main	arg_max_null	DATE,HUGEINT		DATE	-
+aggregate	main	arg_max_null	DATE,INTEGER		DATE	-
+aggregate	main	arg_max_null	DATE,TIMESTAMP		DATE	-
+aggregate	main	arg_max_null	DATE,TIMESTAMP WITH TIME ZONE		DATE	-
+aggregate	main	arg_max_null	DATE,VARCHAR		DATE	-
+aggregate	main	arg_max_null	DECIMAL,BIGINT		DECIMAL	-
+aggregate	main	arg_max_null	DECIMAL,BLOB		DECIMAL	-
+aggregate	main	arg_max_null	DECIMAL,DATE		DECIMAL	-
+aggregate	main	arg_max_null	DECIMAL,DOUBLE		DECIMAL	-
+aggregate	main	arg_max_null	DECIMAL,HUGEINT		DECIMAL	-
+aggregate	main	arg_max_null	DECIMAL,INTEGER		DECIMAL	-
+aggregate	main	arg_max_null	DECIMAL,TIMESTAMP		DECIMAL	-
+aggregate	main	arg_max_null	DECIMAL,TIMESTAMP WITH TIME ZONE		DECIMAL	-
+aggregate	main	arg_max_null	DECIMAL,VARCHAR		DECIMAL	-
+aggregate	main	arg_max_null	DOUBLE,BIGINT		DOUBLE	-
+aggregate	main	arg_max_null	DOUBLE,BLOB		DOUBLE	-
+aggregate	main	arg_max_null	DOUBLE,DATE		DOUBLE	-
+aggregate	main	arg_max_null	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	arg_max_null	DOUBLE,HUGEINT		DOUBLE	-
+aggregate	main	arg_max_null	DOUBLE,INTEGER		DOUBLE	-
+aggregate	main	arg_max_null	DOUBLE,TIMESTAMP		DOUBLE	-
+aggregate	main	arg_max_null	DOUBLE,TIMESTAMP WITH TIME ZONE		DOUBLE	-
+aggregate	main	arg_max_null	DOUBLE,VARCHAR		DOUBLE	-
+aggregate	main	arg_max_null	INTEGER,BIGINT		INTEGER	-
+aggregate	main	arg_max_null	INTEGER,BLOB		INTEGER	-
+aggregate	main	arg_max_null	INTEGER,DATE		INTEGER	-
+aggregate	main	arg_max_null	INTEGER,DOUBLE		INTEGER	-
+aggregate	main	arg_max_null	INTEGER,HUGEINT		INTEGER	-
+aggregate	main	arg_max_null	INTEGER,INTEGER		INTEGER	-
+aggregate	main	arg_max_null	INTEGER,TIMESTAMP		INTEGER	-
+aggregate	main	arg_max_null	INTEGER,TIMESTAMP WITH TIME ZONE		INTEGER	-
+aggregate	main	arg_max_null	INTEGER,VARCHAR		INTEGER	-
+aggregate	main	arg_max_null	TIMESTAMP WITH TIME ZONE,BIGINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_null	TIMESTAMP WITH TIME ZONE,BLOB		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_null	TIMESTAMP WITH TIME ZONE,DATE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_null	TIMESTAMP WITH TIME ZONE,DOUBLE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_null	TIMESTAMP WITH TIME ZONE,HUGEINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_null	TIMESTAMP WITH TIME ZONE,INTEGER		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_null	TIMESTAMP WITH TIME ZONE,TIMESTAMP		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_null	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_null	TIMESTAMP WITH TIME ZONE,VARCHAR		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_null	TIMESTAMP,BIGINT		TIMESTAMP	-
+aggregate	main	arg_max_null	TIMESTAMP,BLOB		TIMESTAMP	-
+aggregate	main	arg_max_null	TIMESTAMP,DATE		TIMESTAMP	-
+aggregate	main	arg_max_null	TIMESTAMP,DOUBLE		TIMESTAMP	-
+aggregate	main	arg_max_null	TIMESTAMP,HUGEINT		TIMESTAMP	-
+aggregate	main	arg_max_null	TIMESTAMP,INTEGER		TIMESTAMP	-
+aggregate	main	arg_max_null	TIMESTAMP,TIMESTAMP		TIMESTAMP	-
+aggregate	main	arg_max_null	TIMESTAMP,TIMESTAMP WITH TIME ZONE		TIMESTAMP	-
+aggregate	main	arg_max_null	TIMESTAMP,VARCHAR		TIMESTAMP	-
+aggregate	main	arg_max_null	VARCHAR,BIGINT		VARCHAR	-
+aggregate	main	arg_max_null	VARCHAR,BLOB		VARCHAR	-
+aggregate	main	arg_max_null	VARCHAR,DATE		VARCHAR	-
+aggregate	main	arg_max_null	VARCHAR,DOUBLE		VARCHAR	-
+aggregate	main	arg_max_null	VARCHAR,HUGEINT		VARCHAR	-
+aggregate	main	arg_max_null	VARCHAR,INTEGER		VARCHAR	-
+aggregate	main	arg_max_null	VARCHAR,TIMESTAMP		VARCHAR	-
+aggregate	main	arg_max_null	VARCHAR,TIMESTAMP WITH TIME ZONE		VARCHAR	-
+aggregate	main	arg_max_null	VARCHAR,VARCHAR		VARCHAR	-
+aggregate	main	arg_max_nulls_last	ANY,ANY		ANY	-
+aggregate	main	arg_max_nulls_last	ANY,ANY,BIGINT		ANY[]	-
+aggregate	main	arg_max_nulls_last	ANY,BIGINT		ANY	-
+aggregate	main	arg_max_nulls_last	ANY,BLOB		ANY	-
+aggregate	main	arg_max_nulls_last	ANY,DATE		ANY	-
+aggregate	main	arg_max_nulls_last	ANY,DOUBLE		ANY	-
+aggregate	main	arg_max_nulls_last	ANY,HUGEINT		ANY	-
+aggregate	main	arg_max_nulls_last	ANY,INTEGER		ANY	-
+aggregate	main	arg_max_nulls_last	ANY,TIMESTAMP		ANY	-
+aggregate	main	arg_max_nulls_last	ANY,TIMESTAMP WITH TIME ZONE		ANY	-
+aggregate	main	arg_max_nulls_last	ANY,VARCHAR		ANY	-
+aggregate	main	arg_max_nulls_last	BIGINT,BIGINT		BIGINT	-
+aggregate	main	arg_max_nulls_last	BIGINT,BLOB		BIGINT	-
+aggregate	main	arg_max_nulls_last	BIGINT,DATE		BIGINT	-
+aggregate	main	arg_max_nulls_last	BIGINT,DOUBLE		BIGINT	-
+aggregate	main	arg_max_nulls_last	BIGINT,HUGEINT		BIGINT	-
+aggregate	main	arg_max_nulls_last	BIGINT,INTEGER		BIGINT	-
+aggregate	main	arg_max_nulls_last	BIGINT,TIMESTAMP		BIGINT	-
+aggregate	main	arg_max_nulls_last	BIGINT,TIMESTAMP WITH TIME ZONE		BIGINT	-
+aggregate	main	arg_max_nulls_last	BIGINT,VARCHAR		BIGINT	-
+aggregate	main	arg_max_nulls_last	BLOB,BIGINT		BLOB	-
+aggregate	main	arg_max_nulls_last	BLOB,BLOB		BLOB	-
+aggregate	main	arg_max_nulls_last	BLOB,DATE		BLOB	-
+aggregate	main	arg_max_nulls_last	BLOB,DOUBLE		BLOB	-
+aggregate	main	arg_max_nulls_last	BLOB,HUGEINT		BLOB	-
+aggregate	main	arg_max_nulls_last	BLOB,INTEGER		BLOB	-
+aggregate	main	arg_max_nulls_last	BLOB,TIMESTAMP		BLOB	-
+aggregate	main	arg_max_nulls_last	BLOB,TIMESTAMP WITH TIME ZONE		BLOB	-
+aggregate	main	arg_max_nulls_last	BLOB,VARCHAR		BLOB	-
+aggregate	main	arg_max_nulls_last	DATE,BIGINT		DATE	-
+aggregate	main	arg_max_nulls_last	DATE,BLOB		DATE	-
+aggregate	main	arg_max_nulls_last	DATE,DATE		DATE	-
+aggregate	main	arg_max_nulls_last	DATE,DOUBLE		DATE	-
+aggregate	main	arg_max_nulls_last	DATE,HUGEINT		DATE	-
+aggregate	main	arg_max_nulls_last	DATE,INTEGER		DATE	-
+aggregate	main	arg_max_nulls_last	DATE,TIMESTAMP		DATE	-
+aggregate	main	arg_max_nulls_last	DATE,TIMESTAMP WITH TIME ZONE		DATE	-
+aggregate	main	arg_max_nulls_last	DATE,VARCHAR		DATE	-
+aggregate	main	arg_max_nulls_last	DECIMAL,BIGINT		DECIMAL	-
+aggregate	main	arg_max_nulls_last	DECIMAL,BLOB		DECIMAL	-
+aggregate	main	arg_max_nulls_last	DECIMAL,DATE		DECIMAL	-
+aggregate	main	arg_max_nulls_last	DECIMAL,DOUBLE		DECIMAL	-
+aggregate	main	arg_max_nulls_last	DECIMAL,HUGEINT		DECIMAL	-
+aggregate	main	arg_max_nulls_last	DECIMAL,INTEGER		DECIMAL	-
+aggregate	main	arg_max_nulls_last	DECIMAL,TIMESTAMP		DECIMAL	-
+aggregate	main	arg_max_nulls_last	DECIMAL,TIMESTAMP WITH TIME ZONE		DECIMAL	-
+aggregate	main	arg_max_nulls_last	DECIMAL,VARCHAR		DECIMAL	-
+aggregate	main	arg_max_nulls_last	DOUBLE,BIGINT		DOUBLE	-
+aggregate	main	arg_max_nulls_last	DOUBLE,BLOB		DOUBLE	-
+aggregate	main	arg_max_nulls_last	DOUBLE,DATE		DOUBLE	-
+aggregate	main	arg_max_nulls_last	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	arg_max_nulls_last	DOUBLE,HUGEINT		DOUBLE	-
+aggregate	main	arg_max_nulls_last	DOUBLE,INTEGER		DOUBLE	-
+aggregate	main	arg_max_nulls_last	DOUBLE,TIMESTAMP		DOUBLE	-
+aggregate	main	arg_max_nulls_last	DOUBLE,TIMESTAMP WITH TIME ZONE		DOUBLE	-
+aggregate	main	arg_max_nulls_last	DOUBLE,VARCHAR		DOUBLE	-
+aggregate	main	arg_max_nulls_last	INTEGER,BIGINT		INTEGER	-
+aggregate	main	arg_max_nulls_last	INTEGER,BLOB		INTEGER	-
+aggregate	main	arg_max_nulls_last	INTEGER,DATE		INTEGER	-
+aggregate	main	arg_max_nulls_last	INTEGER,DOUBLE		INTEGER	-
+aggregate	main	arg_max_nulls_last	INTEGER,HUGEINT		INTEGER	-
+aggregate	main	arg_max_nulls_last	INTEGER,INTEGER		INTEGER	-
+aggregate	main	arg_max_nulls_last	INTEGER,TIMESTAMP		INTEGER	-
+aggregate	main	arg_max_nulls_last	INTEGER,TIMESTAMP WITH TIME ZONE		INTEGER	-
+aggregate	main	arg_max_nulls_last	INTEGER,VARCHAR		INTEGER	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP WITH TIME ZONE,BIGINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP WITH TIME ZONE,BLOB		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP WITH TIME ZONE,DATE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP WITH TIME ZONE,DOUBLE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP WITH TIME ZONE,HUGEINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP WITH TIME ZONE,INTEGER		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP WITH TIME ZONE,TIMESTAMP		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP WITH TIME ZONE,VARCHAR		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP,BIGINT		TIMESTAMP	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP,BLOB		TIMESTAMP	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP,DATE		TIMESTAMP	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP,DOUBLE		TIMESTAMP	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP,HUGEINT		TIMESTAMP	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP,INTEGER		TIMESTAMP	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP,TIMESTAMP		TIMESTAMP	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP,TIMESTAMP WITH TIME ZONE		TIMESTAMP	-
+aggregate	main	arg_max_nulls_last	TIMESTAMP,VARCHAR		TIMESTAMP	-
+aggregate	main	arg_max_nulls_last	VARCHAR,BIGINT		VARCHAR	-
+aggregate	main	arg_max_nulls_last	VARCHAR,BLOB		VARCHAR	-
+aggregate	main	arg_max_nulls_last	VARCHAR,DATE		VARCHAR	-
+aggregate	main	arg_max_nulls_last	VARCHAR,DOUBLE		VARCHAR	-
+aggregate	main	arg_max_nulls_last	VARCHAR,HUGEINT		VARCHAR	-
+aggregate	main	arg_max_nulls_last	VARCHAR,INTEGER		VARCHAR	-
+aggregate	main	arg_max_nulls_last	VARCHAR,TIMESTAMP		VARCHAR	-
+aggregate	main	arg_max_nulls_last	VARCHAR,TIMESTAMP WITH TIME ZONE		VARCHAR	-
+aggregate	main	arg_max_nulls_last	VARCHAR,VARCHAR		VARCHAR	-
+aggregate	main	arg_min	ANY,ANY		ANY	-
+aggregate	main	arg_min	ANY,ANY,BIGINT		ANY[]	-
+aggregate	main	arg_min	ANY,BIGINT		ANY	-
+aggregate	main	arg_min	ANY,BLOB		ANY	-
+aggregate	main	arg_min	ANY,DATE		ANY	-
+aggregate	main	arg_min	ANY,DOUBLE		ANY	-
+aggregate	main	arg_min	ANY,HUGEINT		ANY	-
+aggregate	main	arg_min	ANY,INTEGER		ANY	-
+aggregate	main	arg_min	ANY,TIMESTAMP		ANY	-
+aggregate	main	arg_min	ANY,TIMESTAMP WITH TIME ZONE		ANY	-
+aggregate	main	arg_min	ANY,VARCHAR		ANY	-
+aggregate	main	arg_min	BIGINT,BIGINT		BIGINT	-
+aggregate	main	arg_min	BIGINT,BLOB		BIGINT	-
+aggregate	main	arg_min	BIGINT,DATE		BIGINT	-
+aggregate	main	arg_min	BIGINT,DOUBLE		BIGINT	-
+aggregate	main	arg_min	BIGINT,HUGEINT		BIGINT	-
+aggregate	main	arg_min	BIGINT,INTEGER		BIGINT	-
+aggregate	main	arg_min	BIGINT,TIMESTAMP		BIGINT	-
+aggregate	main	arg_min	BIGINT,TIMESTAMP WITH TIME ZONE		BIGINT	-
+aggregate	main	arg_min	BIGINT,VARCHAR		BIGINT	-
+aggregate	main	arg_min	BLOB,BIGINT		BLOB	-
+aggregate	main	arg_min	BLOB,BLOB		BLOB	-
+aggregate	main	arg_min	BLOB,DATE		BLOB	-
+aggregate	main	arg_min	BLOB,DOUBLE		BLOB	-
+aggregate	main	arg_min	BLOB,HUGEINT		BLOB	-
+aggregate	main	arg_min	BLOB,INTEGER		BLOB	-
+aggregate	main	arg_min	BLOB,TIMESTAMP		BLOB	-
+aggregate	main	arg_min	BLOB,TIMESTAMP WITH TIME ZONE		BLOB	-
+aggregate	main	arg_min	BLOB,VARCHAR		BLOB	-
+aggregate	main	arg_min	DATE,BIGINT		DATE	-
+aggregate	main	arg_min	DATE,BLOB		DATE	-
+aggregate	main	arg_min	DATE,DATE		DATE	-
+aggregate	main	arg_min	DATE,DOUBLE		DATE	-
+aggregate	main	arg_min	DATE,HUGEINT		DATE	-
+aggregate	main	arg_min	DATE,INTEGER		DATE	-
+aggregate	main	arg_min	DATE,TIMESTAMP		DATE	-
+aggregate	main	arg_min	DATE,TIMESTAMP WITH TIME ZONE		DATE	-
+aggregate	main	arg_min	DATE,VARCHAR		DATE	-
+aggregate	main	arg_min	DECIMAL,BIGINT		DECIMAL	-
+aggregate	main	arg_min	DECIMAL,BLOB		DECIMAL	-
+aggregate	main	arg_min	DECIMAL,DATE		DECIMAL	-
+aggregate	main	arg_min	DECIMAL,DOUBLE		DECIMAL	-
+aggregate	main	arg_min	DECIMAL,HUGEINT		DECIMAL	-
+aggregate	main	arg_min	DECIMAL,INTEGER		DECIMAL	-
+aggregate	main	arg_min	DECIMAL,TIMESTAMP		DECIMAL	-
+aggregate	main	arg_min	DECIMAL,TIMESTAMP WITH TIME ZONE		DECIMAL	-
+aggregate	main	arg_min	DECIMAL,VARCHAR		DECIMAL	-
+aggregate	main	arg_min	DOUBLE,BIGINT		DOUBLE	-
+aggregate	main	arg_min	DOUBLE,BLOB		DOUBLE	-
+aggregate	main	arg_min	DOUBLE,DATE		DOUBLE	-
+aggregate	main	arg_min	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	arg_min	DOUBLE,HUGEINT		DOUBLE	-
+aggregate	main	arg_min	DOUBLE,INTEGER		DOUBLE	-
+aggregate	main	arg_min	DOUBLE,TIMESTAMP		DOUBLE	-
+aggregate	main	arg_min	DOUBLE,TIMESTAMP WITH TIME ZONE		DOUBLE	-
+aggregate	main	arg_min	DOUBLE,VARCHAR		DOUBLE	-
+aggregate	main	arg_min	INTEGER,BIGINT		INTEGER	-
+aggregate	main	arg_min	INTEGER,BLOB		INTEGER	-
+aggregate	main	arg_min	INTEGER,DATE		INTEGER	-
+aggregate	main	arg_min	INTEGER,DOUBLE		INTEGER	-
+aggregate	main	arg_min	INTEGER,HUGEINT		INTEGER	-
+aggregate	main	arg_min	INTEGER,INTEGER		INTEGER	-
+aggregate	main	arg_min	INTEGER,TIMESTAMP		INTEGER	-
+aggregate	main	arg_min	INTEGER,TIMESTAMP WITH TIME ZONE		INTEGER	-
+aggregate	main	arg_min	INTEGER,VARCHAR		INTEGER	-
+aggregate	main	arg_min	TIMESTAMP WITH TIME ZONE,BIGINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min	TIMESTAMP WITH TIME ZONE,BLOB		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min	TIMESTAMP WITH TIME ZONE,DATE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min	TIMESTAMP WITH TIME ZONE,DOUBLE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min	TIMESTAMP WITH TIME ZONE,HUGEINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min	TIMESTAMP WITH TIME ZONE,INTEGER		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min	TIMESTAMP WITH TIME ZONE,TIMESTAMP		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min	TIMESTAMP WITH TIME ZONE,VARCHAR		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min	TIMESTAMP,BIGINT		TIMESTAMP	-
+aggregate	main	arg_min	TIMESTAMP,BLOB		TIMESTAMP	-
+aggregate	main	arg_min	TIMESTAMP,DATE		TIMESTAMP	-
+aggregate	main	arg_min	TIMESTAMP,DOUBLE		TIMESTAMP	-
+aggregate	main	arg_min	TIMESTAMP,HUGEINT		TIMESTAMP	-
+aggregate	main	arg_min	TIMESTAMP,INTEGER		TIMESTAMP	-
+aggregate	main	arg_min	TIMESTAMP,TIMESTAMP		TIMESTAMP	-
+aggregate	main	arg_min	TIMESTAMP,TIMESTAMP WITH TIME ZONE		TIMESTAMP	-
+aggregate	main	arg_min	TIMESTAMP,VARCHAR		TIMESTAMP	-
+aggregate	main	arg_min	VARCHAR,BIGINT		VARCHAR	-
+aggregate	main	arg_min	VARCHAR,BLOB		VARCHAR	-
+aggregate	main	arg_min	VARCHAR,DATE		VARCHAR	-
+aggregate	main	arg_min	VARCHAR,DOUBLE		VARCHAR	-
+aggregate	main	arg_min	VARCHAR,HUGEINT		VARCHAR	-
+aggregate	main	arg_min	VARCHAR,INTEGER		VARCHAR	-
+aggregate	main	arg_min	VARCHAR,TIMESTAMP		VARCHAR	-
+aggregate	main	arg_min	VARCHAR,TIMESTAMP WITH TIME ZONE		VARCHAR	-
+aggregate	main	arg_min	VARCHAR,VARCHAR		VARCHAR	-
+aggregate	main	arg_min_null	ANY,ANY		ANY	-
+aggregate	main	arg_min_null	ANY,BIGINT		ANY	-
+aggregate	main	arg_min_null	ANY,BLOB		ANY	-
+aggregate	main	arg_min_null	ANY,DATE		ANY	-
+aggregate	main	arg_min_null	ANY,DOUBLE		ANY	-
+aggregate	main	arg_min_null	ANY,HUGEINT		ANY	-
+aggregate	main	arg_min_null	ANY,INTEGER		ANY	-
+aggregate	main	arg_min_null	ANY,TIMESTAMP		ANY	-
+aggregate	main	arg_min_null	ANY,TIMESTAMP WITH TIME ZONE		ANY	-
+aggregate	main	arg_min_null	ANY,VARCHAR		ANY	-
+aggregate	main	arg_min_null	BIGINT,BIGINT		BIGINT	-
+aggregate	main	arg_min_null	BIGINT,BLOB		BIGINT	-
+aggregate	main	arg_min_null	BIGINT,DATE		BIGINT	-
+aggregate	main	arg_min_null	BIGINT,DOUBLE		BIGINT	-
+aggregate	main	arg_min_null	BIGINT,HUGEINT		BIGINT	-
+aggregate	main	arg_min_null	BIGINT,INTEGER		BIGINT	-
+aggregate	main	arg_min_null	BIGINT,TIMESTAMP		BIGINT	-
+aggregate	main	arg_min_null	BIGINT,TIMESTAMP WITH TIME ZONE		BIGINT	-
+aggregate	main	arg_min_null	BIGINT,VARCHAR		BIGINT	-
+aggregate	main	arg_min_null	BLOB,BIGINT		BLOB	-
+aggregate	main	arg_min_null	BLOB,BLOB		BLOB	-
+aggregate	main	arg_min_null	BLOB,DATE		BLOB	-
+aggregate	main	arg_min_null	BLOB,DOUBLE		BLOB	-
+aggregate	main	arg_min_null	BLOB,HUGEINT		BLOB	-
+aggregate	main	arg_min_null	BLOB,INTEGER		BLOB	-
+aggregate	main	arg_min_null	BLOB,TIMESTAMP		BLOB	-
+aggregate	main	arg_min_null	BLOB,TIMESTAMP WITH TIME ZONE		BLOB	-
+aggregate	main	arg_min_null	BLOB,VARCHAR		BLOB	-
+aggregate	main	arg_min_null	DATE,BIGINT		DATE	-
+aggregate	main	arg_min_null	DATE,BLOB		DATE	-
+aggregate	main	arg_min_null	DATE,DATE		DATE	-
+aggregate	main	arg_min_null	DATE,DOUBLE		DATE	-
+aggregate	main	arg_min_null	DATE,HUGEINT		DATE	-
+aggregate	main	arg_min_null	DATE,INTEGER		DATE	-
+aggregate	main	arg_min_null	DATE,TIMESTAMP		DATE	-
+aggregate	main	arg_min_null	DATE,TIMESTAMP WITH TIME ZONE		DATE	-
+aggregate	main	arg_min_null	DATE,VARCHAR		DATE	-
+aggregate	main	arg_min_null	DECIMAL,BIGINT		DECIMAL	-
+aggregate	main	arg_min_null	DECIMAL,BLOB		DECIMAL	-
+aggregate	main	arg_min_null	DECIMAL,DATE		DECIMAL	-
+aggregate	main	arg_min_null	DECIMAL,DOUBLE		DECIMAL	-
+aggregate	main	arg_min_null	DECIMAL,HUGEINT		DECIMAL	-
+aggregate	main	arg_min_null	DECIMAL,INTEGER		DECIMAL	-
+aggregate	main	arg_min_null	DECIMAL,TIMESTAMP		DECIMAL	-
+aggregate	main	arg_min_null	DECIMAL,TIMESTAMP WITH TIME ZONE		DECIMAL	-
+aggregate	main	arg_min_null	DECIMAL,VARCHAR		DECIMAL	-
+aggregate	main	arg_min_null	DOUBLE,BIGINT		DOUBLE	-
+aggregate	main	arg_min_null	DOUBLE,BLOB		DOUBLE	-
+aggregate	main	arg_min_null	DOUBLE,DATE		DOUBLE	-
+aggregate	main	arg_min_null	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	arg_min_null	DOUBLE,HUGEINT		DOUBLE	-
+aggregate	main	arg_min_null	DOUBLE,INTEGER		DOUBLE	-
+aggregate	main	arg_min_null	DOUBLE,TIMESTAMP		DOUBLE	-
+aggregate	main	arg_min_null	DOUBLE,TIMESTAMP WITH TIME ZONE		DOUBLE	-
+aggregate	main	arg_min_null	DOUBLE,VARCHAR		DOUBLE	-
+aggregate	main	arg_min_null	INTEGER,BIGINT		INTEGER	-
+aggregate	main	arg_min_null	INTEGER,BLOB		INTEGER	-
+aggregate	main	arg_min_null	INTEGER,DATE		INTEGER	-
+aggregate	main	arg_min_null	INTEGER,DOUBLE		INTEGER	-
+aggregate	main	arg_min_null	INTEGER,HUGEINT		INTEGER	-
+aggregate	main	arg_min_null	INTEGER,INTEGER		INTEGER	-
+aggregate	main	arg_min_null	INTEGER,TIMESTAMP		INTEGER	-
+aggregate	main	arg_min_null	INTEGER,TIMESTAMP WITH TIME ZONE		INTEGER	-
+aggregate	main	arg_min_null	INTEGER,VARCHAR		INTEGER	-
+aggregate	main	arg_min_null	TIMESTAMP WITH TIME ZONE,BIGINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_null	TIMESTAMP WITH TIME ZONE,BLOB		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_null	TIMESTAMP WITH TIME ZONE,DATE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_null	TIMESTAMP WITH TIME ZONE,DOUBLE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_null	TIMESTAMP WITH TIME ZONE,HUGEINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_null	TIMESTAMP WITH TIME ZONE,INTEGER		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_null	TIMESTAMP WITH TIME ZONE,TIMESTAMP		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_null	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_null	TIMESTAMP WITH TIME ZONE,VARCHAR		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_null	TIMESTAMP,BIGINT		TIMESTAMP	-
+aggregate	main	arg_min_null	TIMESTAMP,BLOB		TIMESTAMP	-
+aggregate	main	arg_min_null	TIMESTAMP,DATE		TIMESTAMP	-
+aggregate	main	arg_min_null	TIMESTAMP,DOUBLE		TIMESTAMP	-
+aggregate	main	arg_min_null	TIMESTAMP,HUGEINT		TIMESTAMP	-
+aggregate	main	arg_min_null	TIMESTAMP,INTEGER		TIMESTAMP	-
+aggregate	main	arg_min_null	TIMESTAMP,TIMESTAMP		TIMESTAMP	-
+aggregate	main	arg_min_null	TIMESTAMP,TIMESTAMP WITH TIME ZONE		TIMESTAMP	-
+aggregate	main	arg_min_null	TIMESTAMP,VARCHAR		TIMESTAMP	-
+aggregate	main	arg_min_null	VARCHAR,BIGINT		VARCHAR	-
+aggregate	main	arg_min_null	VARCHAR,BLOB		VARCHAR	-
+aggregate	main	arg_min_null	VARCHAR,DATE		VARCHAR	-
+aggregate	main	arg_min_null	VARCHAR,DOUBLE		VARCHAR	-
+aggregate	main	arg_min_null	VARCHAR,HUGEINT		VARCHAR	-
+aggregate	main	arg_min_null	VARCHAR,INTEGER		VARCHAR	-
+aggregate	main	arg_min_null	VARCHAR,TIMESTAMP		VARCHAR	-
+aggregate	main	arg_min_null	VARCHAR,TIMESTAMP WITH TIME ZONE		VARCHAR	-
+aggregate	main	arg_min_null	VARCHAR,VARCHAR		VARCHAR	-
+aggregate	main	arg_min_nulls_last	ANY,ANY		ANY	-
+aggregate	main	arg_min_nulls_last	ANY,ANY,BIGINT		ANY[]	-
+aggregate	main	arg_min_nulls_last	ANY,BIGINT		ANY	-
+aggregate	main	arg_min_nulls_last	ANY,BLOB		ANY	-
+aggregate	main	arg_min_nulls_last	ANY,DATE		ANY	-
+aggregate	main	arg_min_nulls_last	ANY,DOUBLE		ANY	-
+aggregate	main	arg_min_nulls_last	ANY,HUGEINT		ANY	-
+aggregate	main	arg_min_nulls_last	ANY,INTEGER		ANY	-
+aggregate	main	arg_min_nulls_last	ANY,TIMESTAMP		ANY	-
+aggregate	main	arg_min_nulls_last	ANY,TIMESTAMP WITH TIME ZONE		ANY	-
+aggregate	main	arg_min_nulls_last	ANY,VARCHAR		ANY	-
+aggregate	main	arg_min_nulls_last	BIGINT,BIGINT		BIGINT	-
+aggregate	main	arg_min_nulls_last	BIGINT,BLOB		BIGINT	-
+aggregate	main	arg_min_nulls_last	BIGINT,DATE		BIGINT	-
+aggregate	main	arg_min_nulls_last	BIGINT,DOUBLE		BIGINT	-
+aggregate	main	arg_min_nulls_last	BIGINT,HUGEINT		BIGINT	-
+aggregate	main	arg_min_nulls_last	BIGINT,INTEGER		BIGINT	-
+aggregate	main	arg_min_nulls_last	BIGINT,TIMESTAMP		BIGINT	-
+aggregate	main	arg_min_nulls_last	BIGINT,TIMESTAMP WITH TIME ZONE		BIGINT	-
+aggregate	main	arg_min_nulls_last	BIGINT,VARCHAR		BIGINT	-
+aggregate	main	arg_min_nulls_last	BLOB,BIGINT		BLOB	-
+aggregate	main	arg_min_nulls_last	BLOB,BLOB		BLOB	-
+aggregate	main	arg_min_nulls_last	BLOB,DATE		BLOB	-
+aggregate	main	arg_min_nulls_last	BLOB,DOUBLE		BLOB	-
+aggregate	main	arg_min_nulls_last	BLOB,HUGEINT		BLOB	-
+aggregate	main	arg_min_nulls_last	BLOB,INTEGER		BLOB	-
+aggregate	main	arg_min_nulls_last	BLOB,TIMESTAMP		BLOB	-
+aggregate	main	arg_min_nulls_last	BLOB,TIMESTAMP WITH TIME ZONE		BLOB	-
+aggregate	main	arg_min_nulls_last	BLOB,VARCHAR		BLOB	-
+aggregate	main	arg_min_nulls_last	DATE,BIGINT		DATE	-
+aggregate	main	arg_min_nulls_last	DATE,BLOB		DATE	-
+aggregate	main	arg_min_nulls_last	DATE,DATE		DATE	-
+aggregate	main	arg_min_nulls_last	DATE,DOUBLE		DATE	-
+aggregate	main	arg_min_nulls_last	DATE,HUGEINT		DATE	-
+aggregate	main	arg_min_nulls_last	DATE,INTEGER		DATE	-
+aggregate	main	arg_min_nulls_last	DATE,TIMESTAMP		DATE	-
+aggregate	main	arg_min_nulls_last	DATE,TIMESTAMP WITH TIME ZONE		DATE	-
+aggregate	main	arg_min_nulls_last	DATE,VARCHAR		DATE	-
+aggregate	main	arg_min_nulls_last	DECIMAL,BIGINT		DECIMAL	-
+aggregate	main	arg_min_nulls_last	DECIMAL,BLOB		DECIMAL	-
+aggregate	main	arg_min_nulls_last	DECIMAL,DATE		DECIMAL	-
+aggregate	main	arg_min_nulls_last	DECIMAL,DOUBLE		DECIMAL	-
+aggregate	main	arg_min_nulls_last	DECIMAL,HUGEINT		DECIMAL	-
+aggregate	main	arg_min_nulls_last	DECIMAL,INTEGER		DECIMAL	-
+aggregate	main	arg_min_nulls_last	DECIMAL,TIMESTAMP		DECIMAL	-
+aggregate	main	arg_min_nulls_last	DECIMAL,TIMESTAMP WITH TIME ZONE		DECIMAL	-
+aggregate	main	arg_min_nulls_last	DECIMAL,VARCHAR		DECIMAL	-
+aggregate	main	arg_min_nulls_last	DOUBLE,BIGINT		DOUBLE	-
+aggregate	main	arg_min_nulls_last	DOUBLE,BLOB		DOUBLE	-
+aggregate	main	arg_min_nulls_last	DOUBLE,DATE		DOUBLE	-
+aggregate	main	arg_min_nulls_last	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	arg_min_nulls_last	DOUBLE,HUGEINT		DOUBLE	-
+aggregate	main	arg_min_nulls_last	DOUBLE,INTEGER		DOUBLE	-
+aggregate	main	arg_min_nulls_last	DOUBLE,TIMESTAMP		DOUBLE	-
+aggregate	main	arg_min_nulls_last	DOUBLE,TIMESTAMP WITH TIME ZONE		DOUBLE	-
+aggregate	main	arg_min_nulls_last	DOUBLE,VARCHAR		DOUBLE	-
+aggregate	main	arg_min_nulls_last	INTEGER,BIGINT		INTEGER	-
+aggregate	main	arg_min_nulls_last	INTEGER,BLOB		INTEGER	-
+aggregate	main	arg_min_nulls_last	INTEGER,DATE		INTEGER	-
+aggregate	main	arg_min_nulls_last	INTEGER,DOUBLE		INTEGER	-
+aggregate	main	arg_min_nulls_last	INTEGER,HUGEINT		INTEGER	-
+aggregate	main	arg_min_nulls_last	INTEGER,INTEGER		INTEGER	-
+aggregate	main	arg_min_nulls_last	INTEGER,TIMESTAMP		INTEGER	-
+aggregate	main	arg_min_nulls_last	INTEGER,TIMESTAMP WITH TIME ZONE		INTEGER	-
+aggregate	main	arg_min_nulls_last	INTEGER,VARCHAR		INTEGER	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP WITH TIME ZONE,BIGINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP WITH TIME ZONE,BLOB		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP WITH TIME ZONE,DATE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP WITH TIME ZONE,DOUBLE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP WITH TIME ZONE,HUGEINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP WITH TIME ZONE,INTEGER		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP WITH TIME ZONE,TIMESTAMP		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP WITH TIME ZONE,VARCHAR		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP,BIGINT		TIMESTAMP	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP,BLOB		TIMESTAMP	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP,DATE		TIMESTAMP	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP,DOUBLE		TIMESTAMP	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP,HUGEINT		TIMESTAMP	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP,INTEGER		TIMESTAMP	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP,TIMESTAMP		TIMESTAMP	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP,TIMESTAMP WITH TIME ZONE		TIMESTAMP	-
+aggregate	main	arg_min_nulls_last	TIMESTAMP,VARCHAR		TIMESTAMP	-
+aggregate	main	arg_min_nulls_last	VARCHAR,BIGINT		VARCHAR	-
+aggregate	main	arg_min_nulls_last	VARCHAR,BLOB		VARCHAR	-
+aggregate	main	arg_min_nulls_last	VARCHAR,DATE		VARCHAR	-
+aggregate	main	arg_min_nulls_last	VARCHAR,DOUBLE		VARCHAR	-
+aggregate	main	arg_min_nulls_last	VARCHAR,HUGEINT		VARCHAR	-
+aggregate	main	arg_min_nulls_last	VARCHAR,INTEGER		VARCHAR	-
+aggregate	main	arg_min_nulls_last	VARCHAR,TIMESTAMP		VARCHAR	-
+aggregate	main	arg_min_nulls_last	VARCHAR,TIMESTAMP WITH TIME ZONE		VARCHAR	-
+aggregate	main	arg_min_nulls_last	VARCHAR,VARCHAR		VARCHAR	-
+aggregate	main	argmax	ANY,ANY		ANY	-
+aggregate	main	argmax	ANY,ANY,BIGINT		ANY[]	-
+aggregate	main	argmax	ANY,BIGINT		ANY	-
+aggregate	main	argmax	ANY,BLOB		ANY	-
+aggregate	main	argmax	ANY,DATE		ANY	-
+aggregate	main	argmax	ANY,DOUBLE		ANY	-
+aggregate	main	argmax	ANY,HUGEINT		ANY	-
+aggregate	main	argmax	ANY,INTEGER		ANY	-
+aggregate	main	argmax	ANY,TIMESTAMP		ANY	-
+aggregate	main	argmax	ANY,TIMESTAMP WITH TIME ZONE		ANY	-
+aggregate	main	argmax	ANY,VARCHAR		ANY	-
+aggregate	main	argmax	BIGINT,BIGINT		BIGINT	-
+aggregate	main	argmax	BIGINT,BLOB		BIGINT	-
+aggregate	main	argmax	BIGINT,DATE		BIGINT	-
+aggregate	main	argmax	BIGINT,DOUBLE		BIGINT	-
+aggregate	main	argmax	BIGINT,HUGEINT		BIGINT	-
+aggregate	main	argmax	BIGINT,INTEGER		BIGINT	-
+aggregate	main	argmax	BIGINT,TIMESTAMP		BIGINT	-
+aggregate	main	argmax	BIGINT,TIMESTAMP WITH TIME ZONE		BIGINT	-
+aggregate	main	argmax	BIGINT,VARCHAR		BIGINT	-
+aggregate	main	argmax	BLOB,BIGINT		BLOB	-
+aggregate	main	argmax	BLOB,BLOB		BLOB	-
+aggregate	main	argmax	BLOB,DATE		BLOB	-
+aggregate	main	argmax	BLOB,DOUBLE		BLOB	-
+aggregate	main	argmax	BLOB,HUGEINT		BLOB	-
+aggregate	main	argmax	BLOB,INTEGER		BLOB	-
+aggregate	main	argmax	BLOB,TIMESTAMP		BLOB	-
+aggregate	main	argmax	BLOB,TIMESTAMP WITH TIME ZONE		BLOB	-
+aggregate	main	argmax	BLOB,VARCHAR		BLOB	-
+aggregate	main	argmax	DATE,BIGINT		DATE	-
+aggregate	main	argmax	DATE,BLOB		DATE	-
+aggregate	main	argmax	DATE,DATE		DATE	-
+aggregate	main	argmax	DATE,DOUBLE		DATE	-
+aggregate	main	argmax	DATE,HUGEINT		DATE	-
+aggregate	main	argmax	DATE,INTEGER		DATE	-
+aggregate	main	argmax	DATE,TIMESTAMP		DATE	-
+aggregate	main	argmax	DATE,TIMESTAMP WITH TIME ZONE		DATE	-
+aggregate	main	argmax	DATE,VARCHAR		DATE	-
+aggregate	main	argmax	DECIMAL,BIGINT		DECIMAL	-
+aggregate	main	argmax	DECIMAL,BLOB		DECIMAL	-
+aggregate	main	argmax	DECIMAL,DATE		DECIMAL	-
+aggregate	main	argmax	DECIMAL,DOUBLE		DECIMAL	-
+aggregate	main	argmax	DECIMAL,HUGEINT		DECIMAL	-
+aggregate	main	argmax	DECIMAL,INTEGER		DECIMAL	-
+aggregate	main	argmax	DECIMAL,TIMESTAMP		DECIMAL	-
+aggregate	main	argmax	DECIMAL,TIMESTAMP WITH TIME ZONE		DECIMAL	-
+aggregate	main	argmax	DECIMAL,VARCHAR		DECIMAL	-
+aggregate	main	argmax	DOUBLE,BIGINT		DOUBLE	-
+aggregate	main	argmax	DOUBLE,BLOB		DOUBLE	-
+aggregate	main	argmax	DOUBLE,DATE		DOUBLE	-
+aggregate	main	argmax	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	argmax	DOUBLE,HUGEINT		DOUBLE	-
+aggregate	main	argmax	DOUBLE,INTEGER		DOUBLE	-
+aggregate	main	argmax	DOUBLE,TIMESTAMP		DOUBLE	-
+aggregate	main	argmax	DOUBLE,TIMESTAMP WITH TIME ZONE		DOUBLE	-
+aggregate	main	argmax	DOUBLE,VARCHAR		DOUBLE	-
+aggregate	main	argmax	INTEGER,BIGINT		INTEGER	-
+aggregate	main	argmax	INTEGER,BLOB		INTEGER	-
+aggregate	main	argmax	INTEGER,DATE		INTEGER	-
+aggregate	main	argmax	INTEGER,DOUBLE		INTEGER	-
+aggregate	main	argmax	INTEGER,HUGEINT		INTEGER	-
+aggregate	main	argmax	INTEGER,INTEGER		INTEGER	-
+aggregate	main	argmax	INTEGER,TIMESTAMP		INTEGER	-
+aggregate	main	argmax	INTEGER,TIMESTAMP WITH TIME ZONE		INTEGER	-
+aggregate	main	argmax	INTEGER,VARCHAR		INTEGER	-
+aggregate	main	argmax	TIMESTAMP WITH TIME ZONE,BIGINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmax	TIMESTAMP WITH TIME ZONE,BLOB		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmax	TIMESTAMP WITH TIME ZONE,DATE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmax	TIMESTAMP WITH TIME ZONE,DOUBLE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmax	TIMESTAMP WITH TIME ZONE,HUGEINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmax	TIMESTAMP WITH TIME ZONE,INTEGER		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmax	TIMESTAMP WITH TIME ZONE,TIMESTAMP		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmax	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmax	TIMESTAMP WITH TIME ZONE,VARCHAR		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmax	TIMESTAMP,BIGINT		TIMESTAMP	-
+aggregate	main	argmax	TIMESTAMP,BLOB		TIMESTAMP	-
+aggregate	main	argmax	TIMESTAMP,DATE		TIMESTAMP	-
+aggregate	main	argmax	TIMESTAMP,DOUBLE		TIMESTAMP	-
+aggregate	main	argmax	TIMESTAMP,HUGEINT		TIMESTAMP	-
+aggregate	main	argmax	TIMESTAMP,INTEGER		TIMESTAMP	-
+aggregate	main	argmax	TIMESTAMP,TIMESTAMP		TIMESTAMP	-
+aggregate	main	argmax	TIMESTAMP,TIMESTAMP WITH TIME ZONE		TIMESTAMP	-
+aggregate	main	argmax	TIMESTAMP,VARCHAR		TIMESTAMP	-
+aggregate	main	argmax	VARCHAR,BIGINT		VARCHAR	-
+aggregate	main	argmax	VARCHAR,BLOB		VARCHAR	-
+aggregate	main	argmax	VARCHAR,DATE		VARCHAR	-
+aggregate	main	argmax	VARCHAR,DOUBLE		VARCHAR	-
+aggregate	main	argmax	VARCHAR,HUGEINT		VARCHAR	-
+aggregate	main	argmax	VARCHAR,INTEGER		VARCHAR	-
+aggregate	main	argmax	VARCHAR,TIMESTAMP		VARCHAR	-
+aggregate	main	argmax	VARCHAR,TIMESTAMP WITH TIME ZONE		VARCHAR	-
+aggregate	main	argmax	VARCHAR,VARCHAR		VARCHAR	-
+aggregate	main	argmin	ANY,ANY		ANY	-
+aggregate	main	argmin	ANY,ANY,BIGINT		ANY[]	-
+aggregate	main	argmin	ANY,BIGINT		ANY	-
+aggregate	main	argmin	ANY,BLOB		ANY	-
+aggregate	main	argmin	ANY,DATE		ANY	-
+aggregate	main	argmin	ANY,DOUBLE		ANY	-
+aggregate	main	argmin	ANY,HUGEINT		ANY	-
+aggregate	main	argmin	ANY,INTEGER		ANY	-
+aggregate	main	argmin	ANY,TIMESTAMP		ANY	-
+aggregate	main	argmin	ANY,TIMESTAMP WITH TIME ZONE		ANY	-
+aggregate	main	argmin	ANY,VARCHAR		ANY	-
+aggregate	main	argmin	BIGINT,BIGINT		BIGINT	-
+aggregate	main	argmin	BIGINT,BLOB		BIGINT	-
+aggregate	main	argmin	BIGINT,DATE		BIGINT	-
+aggregate	main	argmin	BIGINT,DOUBLE		BIGINT	-
+aggregate	main	argmin	BIGINT,HUGEINT		BIGINT	-
+aggregate	main	argmin	BIGINT,INTEGER		BIGINT	-
+aggregate	main	argmin	BIGINT,TIMESTAMP		BIGINT	-
+aggregate	main	argmin	BIGINT,TIMESTAMP WITH TIME ZONE		BIGINT	-
+aggregate	main	argmin	BIGINT,VARCHAR		BIGINT	-
+aggregate	main	argmin	BLOB,BIGINT		BLOB	-
+aggregate	main	argmin	BLOB,BLOB		BLOB	-
+aggregate	main	argmin	BLOB,DATE		BLOB	-
+aggregate	main	argmin	BLOB,DOUBLE		BLOB	-
+aggregate	main	argmin	BLOB,HUGEINT		BLOB	-
+aggregate	main	argmin	BLOB,INTEGER		BLOB	-
+aggregate	main	argmin	BLOB,TIMESTAMP		BLOB	-
+aggregate	main	argmin	BLOB,TIMESTAMP WITH TIME ZONE		BLOB	-
+aggregate	main	argmin	BLOB,VARCHAR		BLOB	-
+aggregate	main	argmin	DATE,BIGINT		DATE	-
+aggregate	main	argmin	DATE,BLOB		DATE	-
+aggregate	main	argmin	DATE,DATE		DATE	-
+aggregate	main	argmin	DATE,DOUBLE		DATE	-
+aggregate	main	argmin	DATE,HUGEINT		DATE	-
+aggregate	main	argmin	DATE,INTEGER		DATE	-
+aggregate	main	argmin	DATE,TIMESTAMP		DATE	-
+aggregate	main	argmin	DATE,TIMESTAMP WITH TIME ZONE		DATE	-
+aggregate	main	argmin	DATE,VARCHAR		DATE	-
+aggregate	main	argmin	DECIMAL,BIGINT		DECIMAL	-
+aggregate	main	argmin	DECIMAL,BLOB		DECIMAL	-
+aggregate	main	argmin	DECIMAL,DATE		DECIMAL	-
+aggregate	main	argmin	DECIMAL,DOUBLE		DECIMAL	-
+aggregate	main	argmin	DECIMAL,HUGEINT		DECIMAL	-
+aggregate	main	argmin	DECIMAL,INTEGER		DECIMAL	-
+aggregate	main	argmin	DECIMAL,TIMESTAMP		DECIMAL	-
+aggregate	main	argmin	DECIMAL,TIMESTAMP WITH TIME ZONE		DECIMAL	-
+aggregate	main	argmin	DECIMAL,VARCHAR		DECIMAL	-
+aggregate	main	argmin	DOUBLE,BIGINT		DOUBLE	-
+aggregate	main	argmin	DOUBLE,BLOB		DOUBLE	-
+aggregate	main	argmin	DOUBLE,DATE		DOUBLE	-
+aggregate	main	argmin	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	argmin	DOUBLE,HUGEINT		DOUBLE	-
+aggregate	main	argmin	DOUBLE,INTEGER		DOUBLE	-
+aggregate	main	argmin	DOUBLE,TIMESTAMP		DOUBLE	-
+aggregate	main	argmin	DOUBLE,TIMESTAMP WITH TIME ZONE		DOUBLE	-
+aggregate	main	argmin	DOUBLE,VARCHAR		DOUBLE	-
+aggregate	main	argmin	INTEGER,BIGINT		INTEGER	-
+aggregate	main	argmin	INTEGER,BLOB		INTEGER	-
+aggregate	main	argmin	INTEGER,DATE		INTEGER	-
+aggregate	main	argmin	INTEGER,DOUBLE		INTEGER	-
+aggregate	main	argmin	INTEGER,HUGEINT		INTEGER	-
+aggregate	main	argmin	INTEGER,INTEGER		INTEGER	-
+aggregate	main	argmin	INTEGER,TIMESTAMP		INTEGER	-
+aggregate	main	argmin	INTEGER,TIMESTAMP WITH TIME ZONE		INTEGER	-
+aggregate	main	argmin	INTEGER,VARCHAR		INTEGER	-
+aggregate	main	argmin	TIMESTAMP WITH TIME ZONE,BIGINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmin	TIMESTAMP WITH TIME ZONE,BLOB		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmin	TIMESTAMP WITH TIME ZONE,DATE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmin	TIMESTAMP WITH TIME ZONE,DOUBLE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmin	TIMESTAMP WITH TIME ZONE,HUGEINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmin	TIMESTAMP WITH TIME ZONE,INTEGER		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmin	TIMESTAMP WITH TIME ZONE,TIMESTAMP		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmin	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmin	TIMESTAMP WITH TIME ZONE,VARCHAR		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	argmin	TIMESTAMP,BIGINT		TIMESTAMP	-
+aggregate	main	argmin	TIMESTAMP,BLOB		TIMESTAMP	-
+aggregate	main	argmin	TIMESTAMP,DATE		TIMESTAMP	-
+aggregate	main	argmin	TIMESTAMP,DOUBLE		TIMESTAMP	-
+aggregate	main	argmin	TIMESTAMP,HUGEINT		TIMESTAMP	-
+aggregate	main	argmin	TIMESTAMP,INTEGER		TIMESTAMP	-
+aggregate	main	argmin	TIMESTAMP,TIMESTAMP		TIMESTAMP	-
+aggregate	main	argmin	TIMESTAMP,TIMESTAMP WITH TIME ZONE		TIMESTAMP	-
+aggregate	main	argmin	TIMESTAMP,VARCHAR		TIMESTAMP	-
+aggregate	main	argmin	VARCHAR,BIGINT		VARCHAR	-
+aggregate	main	argmin	VARCHAR,BLOB		VARCHAR	-
+aggregate	main	argmin	VARCHAR,DATE		VARCHAR	-
+aggregate	main	argmin	VARCHAR,DOUBLE		VARCHAR	-
+aggregate	main	argmin	VARCHAR,HUGEINT		VARCHAR	-
+aggregate	main	argmin	VARCHAR,INTEGER		VARCHAR	-
+aggregate	main	argmin	VARCHAR,TIMESTAMP		VARCHAR	-
+aggregate	main	argmin	VARCHAR,TIMESTAMP WITH TIME ZONE		VARCHAR	-
+aggregate	main	argmin	VARCHAR,VARCHAR		VARCHAR	-
+aggregate	main	array_agg	T		T[]	-
+aggregate	main	avg	BIGINT		DOUBLE	-
+aggregate	main	avg	DECIMAL		DECIMAL	-
+aggregate	main	avg	DOUBLE		DOUBLE	-
+aggregate	main	avg	HUGEINT		DOUBLE	-
+aggregate	main	avg	INTEGER		DOUBLE	-
+aggregate	main	avg	INTERVAL		INTERVAL	-
+aggregate	main	avg	SMALLINT		DOUBLE	-
+aggregate	main	avg	TIME		TIME	-
+aggregate	main	avg	TIME WITH TIME ZONE		TIME WITH TIME ZONE	-
+aggregate	main	avg	TIMESTAMP		TIMESTAMP	-
+aggregate	main	avg	TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	avg	TIMESTAMPTZ_NS		TIMESTAMPTZ_NS	-
+aggregate	main	avg	TIMESTAMP_NS		TIMESTAMP_NS	-
+aggregate	main	avg	TIME_NS		TIME_NS	-
+aggregate	main	bit_and	BIGINT		BIGINT	-
+aggregate	main	bit_and	BIT		BIT	-
+aggregate	main	bit_and	HUGEINT		HUGEINT	-
+aggregate	main	bit_and	INTEGER		INTEGER	-
+aggregate	main	bit_and	SMALLINT		SMALLINT	-
+aggregate	main	bit_and	TINYINT		TINYINT	-
+aggregate	main	bit_and	UBIGINT		UBIGINT	-
+aggregate	main	bit_and	UHUGEINT		UHUGEINT	-
+aggregate	main	bit_and	UINTEGER		UINTEGER	-
+aggregate	main	bit_and	USMALLINT		USMALLINT	-
+aggregate	main	bit_and	UTINYINT		UTINYINT	-
+aggregate	main	bit_or	BIGINT		BIGINT	-
+aggregate	main	bit_or	BIT		BIT	-
+aggregate	main	bit_or	HUGEINT		HUGEINT	-
+aggregate	main	bit_or	INTEGER		INTEGER	-
+aggregate	main	bit_or	SMALLINT		SMALLINT	-
+aggregate	main	bit_or	TINYINT		TINYINT	-
+aggregate	main	bit_or	UBIGINT		UBIGINT	-
+aggregate	main	bit_or	UHUGEINT		UHUGEINT	-
+aggregate	main	bit_or	UINTEGER		UINTEGER	-
+aggregate	main	bit_or	USMALLINT		USMALLINT	-
+aggregate	main	bit_or	UTINYINT		UTINYINT	-
+aggregate	main	bit_xor	BIGINT		BIGINT	-
+aggregate	main	bit_xor	BIT		BIT	-
+aggregate	main	bit_xor	HUGEINT		HUGEINT	-
+aggregate	main	bit_xor	INTEGER		INTEGER	-
+aggregate	main	bit_xor	SMALLINT		SMALLINT	-
+aggregate	main	bit_xor	TINYINT		TINYINT	-
+aggregate	main	bit_xor	UBIGINT		UBIGINT	-
+aggregate	main	bit_xor	UHUGEINT		UHUGEINT	-
+aggregate	main	bit_xor	UINTEGER		UINTEGER	-
+aggregate	main	bit_xor	USMALLINT		USMALLINT	-
+aggregate	main	bit_xor	UTINYINT		UTINYINT	-
+aggregate	main	bitstring_agg	BIGINT		BIT	fallible
+aggregate	main	bitstring_agg	BIGINT,BIGINT,BIGINT		BIT	fallible
+aggregate	main	bitstring_agg	HUGEINT		BIT	fallible
+aggregate	main	bitstring_agg	HUGEINT,HUGEINT,HUGEINT		BIT	fallible
+aggregate	main	bitstring_agg	INTEGER		BIT	fallible
+aggregate	main	bitstring_agg	INTEGER,INTEGER,INTEGER		BIT	fallible
+aggregate	main	bitstring_agg	SMALLINT		BIT	fallible
+aggregate	main	bitstring_agg	SMALLINT,SMALLINT,SMALLINT		BIT	fallible
+aggregate	main	bitstring_agg	TINYINT		BIT	fallible
+aggregate	main	bitstring_agg	TINYINT,TINYINT,TINYINT		BIT	fallible
+aggregate	main	bitstring_agg	UBIGINT		BIT	fallible
+aggregate	main	bitstring_agg	UBIGINT,UBIGINT,UBIGINT		BIT	fallible
+aggregate	main	bitstring_agg	UHUGEINT		BIT	fallible
+aggregate	main	bitstring_agg	UHUGEINT,UHUGEINT,UHUGEINT		BIT	fallible
+aggregate	main	bitstring_agg	UINTEGER		BIT	fallible
+aggregate	main	bitstring_agg	UINTEGER,UINTEGER,UINTEGER		BIT	fallible
+aggregate	main	bitstring_agg	USMALLINT		BIT	fallible
+aggregate	main	bitstring_agg	USMALLINT,USMALLINT,USMALLINT		BIT	fallible
+aggregate	main	bitstring_agg	UTINYINT		BIT	fallible
+aggregate	main	bitstring_agg	UTINYINT,UTINYINT,UTINYINT		BIT	fallible
+aggregate	main	bool_and	BOOLEAN		BOOLEAN	-
+aggregate	main	bool_or	BOOLEAN		BOOLEAN	-
+aggregate	main	combine_aggr	ANY		ANY	-
+aggregate	main	combine_aggr	ANY,BIGINT		ANY	-
+aggregate	main	corr	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	count			BIGINT	-
+aggregate	main	count	ANY		BIGINT	-
+aggregate	main	count_if	BOOLEAN		HUGEINT	-
+aggregate	main	count_star			BIGINT	-
+aggregate	main	countif	BOOLEAN		HUGEINT	-
+aggregate	main	covar_pop	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	covar_samp	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	decimal_average	DECIMAL		DECIMAL	-
+aggregate	main	entropy	ANY		DOUBLE	-
+aggregate	main	favg	DOUBLE		DOUBLE	-
+aggregate	main	first	ANY		ANY	-
+aggregate	main	first	DECIMAL		DECIMAL	-
+aggregate	main	fsum	DOUBLE		DOUBLE	-
+aggregate	main	group_concat	ANY		VARCHAR	-
+aggregate	main	group_concat	ANY,VARCHAR		VARCHAR	-
+aggregate	main	histogram	ANY		MAP	-
+aggregate	main	histogram	T,T[]		MAP	-
+aggregate	main	histogram_exact	T,T[]		MAP	-
+aggregate	main	kahan_sum	DOUBLE		DOUBLE	-
+aggregate	main	kurtosis	DOUBLE		DOUBLE	fallible
+aggregate	main	kurtosis_pop	DOUBLE		DOUBLE	fallible
+aggregate	main	last	ANY		ANY	-
+aggregate	main	last	DECIMAL		DECIMAL	-
+aggregate	main	list	T		T[]	-
+aggregate	main	listagg	ANY		VARCHAR	-
+aggregate	main	listagg	ANY,VARCHAR		VARCHAR	-
+aggregate	main	lttb	DOUBLE,DOUBLE,BIGINT		STRUCT(x DOUBLE, y DOUBLE)[]	-
+aggregate	main	lttb	DOUBLE,FLOAT,BIGINT		STRUCT(x DOUBLE, y FLOAT)[]	-
+aggregate	main	lttb	FLOAT,DOUBLE,BIGINT		STRUCT(x FLOAT, y DOUBLE)[]	-
+aggregate	main	lttb	FLOAT,FLOAT,BIGINT		STRUCT(x FLOAT, y FLOAT)[]	-
+aggregate	main	lttb	TIMESTAMP WITH TIME ZONE,DOUBLE,BIGINT		STRUCT(x TIMESTAMP WITH TIME ZONE, y DOUBLE)[]	-
+aggregate	main	lttb	TIMESTAMP WITH TIME ZONE,FLOAT,BIGINT		STRUCT(x TIMESTAMP WITH TIME ZONE, y FLOAT)[]	-
+aggregate	main	lttb	TIMESTAMP,DOUBLE,BIGINT		STRUCT(x TIMESTAMP, y DOUBLE)[]	-
+aggregate	main	lttb	TIMESTAMP,FLOAT,BIGINT		STRUCT(x TIMESTAMP, y FLOAT)[]	-
+aggregate	main	lttb	TIMESTAMPTZ_NS,DOUBLE,BIGINT		STRUCT(x TIMESTAMPTZ_NS, y DOUBLE)[]	-
+aggregate	main	lttb	TIMESTAMPTZ_NS,FLOAT,BIGINT		STRUCT(x TIMESTAMPTZ_NS, y FLOAT)[]	-
+aggregate	main	lttb	TIMESTAMP_MS,DOUBLE,BIGINT		STRUCT(x TIMESTAMP_MS, y DOUBLE)[]	-
+aggregate	main	lttb	TIMESTAMP_MS,FLOAT,BIGINT		STRUCT(x TIMESTAMP_MS, y FLOAT)[]	-
+aggregate	main	lttb	TIMESTAMP_NS,DOUBLE,BIGINT		STRUCT(x TIMESTAMP_NS, y DOUBLE)[]	-
+aggregate	main	lttb	TIMESTAMP_NS,FLOAT,BIGINT		STRUCT(x TIMESTAMP_NS, y FLOAT)[]	-
+aggregate	main	lttb	TIMESTAMP_S,DOUBLE,BIGINT		STRUCT(x TIMESTAMP_S, y DOUBLE)[]	-
+aggregate	main	lttb	TIMESTAMP_S,FLOAT,BIGINT		STRUCT(x TIMESTAMP_S, y FLOAT)[]	-
+aggregate	main	mad	DATE		INTERVAL	fallible
+aggregate	main	mad	DECIMAL		DECIMAL	-
+aggregate	main	mad	DOUBLE		DOUBLE	fallible
+aggregate	main	mad	FLOAT		FLOAT	fallible
+aggregate	main	mad	TIME		INTERVAL	fallible
+aggregate	main	mad	TIME WITH TIME ZONE		INTERVAL	fallible
+aggregate	main	mad	TIMESTAMP		INTERVAL	fallible
+aggregate	main	mad	TIMESTAMP WITH TIME ZONE		INTERVAL	fallible
+aggregate	main	max	ANY		ANY	-
+aggregate	main	max	ANY,BIGINT		ANY[]	-
+aggregate	main	max_by	ANY,ANY		ANY	-
+aggregate	main	max_by	ANY,ANY,BIGINT		ANY[]	-
+aggregate	main	max_by	ANY,BIGINT		ANY	-
+aggregate	main	max_by	ANY,BLOB		ANY	-
+aggregate	main	max_by	ANY,DATE		ANY	-
+aggregate	main	max_by	ANY,DOUBLE		ANY	-
+aggregate	main	max_by	ANY,HUGEINT		ANY	-
+aggregate	main	max_by	ANY,INTEGER		ANY	-
+aggregate	main	max_by	ANY,TIMESTAMP		ANY	-
+aggregate	main	max_by	ANY,TIMESTAMP WITH TIME ZONE		ANY	-
+aggregate	main	max_by	ANY,VARCHAR		ANY	-
+aggregate	main	max_by	BIGINT,BIGINT		BIGINT	-
+aggregate	main	max_by	BIGINT,BLOB		BIGINT	-
+aggregate	main	max_by	BIGINT,DATE		BIGINT	-
+aggregate	main	max_by	BIGINT,DOUBLE		BIGINT	-
+aggregate	main	max_by	BIGINT,HUGEINT		BIGINT	-
+aggregate	main	max_by	BIGINT,INTEGER		BIGINT	-
+aggregate	main	max_by	BIGINT,TIMESTAMP		BIGINT	-
+aggregate	main	max_by	BIGINT,TIMESTAMP WITH TIME ZONE		BIGINT	-
+aggregate	main	max_by	BIGINT,VARCHAR		BIGINT	-
+aggregate	main	max_by	BLOB,BIGINT		BLOB	-
+aggregate	main	max_by	BLOB,BLOB		BLOB	-
+aggregate	main	max_by	BLOB,DATE		BLOB	-
+aggregate	main	max_by	BLOB,DOUBLE		BLOB	-
+aggregate	main	max_by	BLOB,HUGEINT		BLOB	-
+aggregate	main	max_by	BLOB,INTEGER		BLOB	-
+aggregate	main	max_by	BLOB,TIMESTAMP		BLOB	-
+aggregate	main	max_by	BLOB,TIMESTAMP WITH TIME ZONE		BLOB	-
+aggregate	main	max_by	BLOB,VARCHAR		BLOB	-
+aggregate	main	max_by	DATE,BIGINT		DATE	-
+aggregate	main	max_by	DATE,BLOB		DATE	-
+aggregate	main	max_by	DATE,DATE		DATE	-
+aggregate	main	max_by	DATE,DOUBLE		DATE	-
+aggregate	main	max_by	DATE,HUGEINT		DATE	-
+aggregate	main	max_by	DATE,INTEGER		DATE	-
+aggregate	main	max_by	DATE,TIMESTAMP		DATE	-
+aggregate	main	max_by	DATE,TIMESTAMP WITH TIME ZONE		DATE	-
+aggregate	main	max_by	DATE,VARCHAR		DATE	-
+aggregate	main	max_by	DECIMAL,BIGINT		DECIMAL	-
+aggregate	main	max_by	DECIMAL,BLOB		DECIMAL	-
+aggregate	main	max_by	DECIMAL,DATE		DECIMAL	-
+aggregate	main	max_by	DECIMAL,DOUBLE		DECIMAL	-
+aggregate	main	max_by	DECIMAL,HUGEINT		DECIMAL	-
+aggregate	main	max_by	DECIMAL,INTEGER		DECIMAL	-
+aggregate	main	max_by	DECIMAL,TIMESTAMP		DECIMAL	-
+aggregate	main	max_by	DECIMAL,TIMESTAMP WITH TIME ZONE		DECIMAL	-
+aggregate	main	max_by	DECIMAL,VARCHAR		DECIMAL	-
+aggregate	main	max_by	DOUBLE,BIGINT		DOUBLE	-
+aggregate	main	max_by	DOUBLE,BLOB		DOUBLE	-
+aggregate	main	max_by	DOUBLE,DATE		DOUBLE	-
+aggregate	main	max_by	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	max_by	DOUBLE,HUGEINT		DOUBLE	-
+aggregate	main	max_by	DOUBLE,INTEGER		DOUBLE	-
+aggregate	main	max_by	DOUBLE,TIMESTAMP		DOUBLE	-
+aggregate	main	max_by	DOUBLE,TIMESTAMP WITH TIME ZONE		DOUBLE	-
+aggregate	main	max_by	DOUBLE,VARCHAR		DOUBLE	-
+aggregate	main	max_by	INTEGER,BIGINT		INTEGER	-
+aggregate	main	max_by	INTEGER,BLOB		INTEGER	-
+aggregate	main	max_by	INTEGER,DATE		INTEGER	-
+aggregate	main	max_by	INTEGER,DOUBLE		INTEGER	-
+aggregate	main	max_by	INTEGER,HUGEINT		INTEGER	-
+aggregate	main	max_by	INTEGER,INTEGER		INTEGER	-
+aggregate	main	max_by	INTEGER,TIMESTAMP		INTEGER	-
+aggregate	main	max_by	INTEGER,TIMESTAMP WITH TIME ZONE		INTEGER	-
+aggregate	main	max_by	INTEGER,VARCHAR		INTEGER	-
+aggregate	main	max_by	TIMESTAMP WITH TIME ZONE,BIGINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	max_by	TIMESTAMP WITH TIME ZONE,BLOB		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	max_by	TIMESTAMP WITH TIME ZONE,DATE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	max_by	TIMESTAMP WITH TIME ZONE,DOUBLE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	max_by	TIMESTAMP WITH TIME ZONE,HUGEINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	max_by	TIMESTAMP WITH TIME ZONE,INTEGER		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	max_by	TIMESTAMP WITH TIME ZONE,TIMESTAMP		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	max_by	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	max_by	TIMESTAMP WITH TIME ZONE,VARCHAR		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	max_by	TIMESTAMP,BIGINT		TIMESTAMP	-
+aggregate	main	max_by	TIMESTAMP,BLOB		TIMESTAMP	-
+aggregate	main	max_by	TIMESTAMP,DATE		TIMESTAMP	-
+aggregate	main	max_by	TIMESTAMP,DOUBLE		TIMESTAMP	-
+aggregate	main	max_by	TIMESTAMP,HUGEINT		TIMESTAMP	-
+aggregate	main	max_by	TIMESTAMP,INTEGER		TIMESTAMP	-
+aggregate	main	max_by	TIMESTAMP,TIMESTAMP		TIMESTAMP	-
+aggregate	main	max_by	TIMESTAMP,TIMESTAMP WITH TIME ZONE		TIMESTAMP	-
+aggregate	main	max_by	TIMESTAMP,VARCHAR		TIMESTAMP	-
+aggregate	main	max_by	VARCHAR,BIGINT		VARCHAR	-
+aggregate	main	max_by	VARCHAR,BLOB		VARCHAR	-
+aggregate	main	max_by	VARCHAR,DATE		VARCHAR	-
+aggregate	main	max_by	VARCHAR,DOUBLE		VARCHAR	-
+aggregate	main	max_by	VARCHAR,HUGEINT		VARCHAR	-
+aggregate	main	max_by	VARCHAR,INTEGER		VARCHAR	-
+aggregate	main	max_by	VARCHAR,TIMESTAMP		VARCHAR	-
+aggregate	main	max_by	VARCHAR,TIMESTAMP WITH TIME ZONE		VARCHAR	-
+aggregate	main	max_by	VARCHAR,VARCHAR		VARCHAR	-
+aggregate	main	mean	BIGINT		DOUBLE	-
+aggregate	main	mean	DECIMAL		DECIMAL	-
+aggregate	main	mean	DOUBLE		DOUBLE	-
+aggregate	main	mean	HUGEINT		DOUBLE	-
+aggregate	main	mean	INTEGER		DOUBLE	-
+aggregate	main	mean	INTERVAL		INTERVAL	-
+aggregate	main	mean	SMALLINT		DOUBLE	-
+aggregate	main	mean	TIME		TIME	-
+aggregate	main	mean	TIME WITH TIME ZONE		TIME WITH TIME ZONE	-
+aggregate	main	mean	TIMESTAMP		TIMESTAMP	-
+aggregate	main	mean	TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	mean	TIMESTAMPTZ_NS		TIMESTAMPTZ_NS	-
+aggregate	main	mean	TIMESTAMP_NS		TIMESTAMP_NS	-
+aggregate	main	mean	TIME_NS		TIME_NS	-
+aggregate	main	median	ANY		ANY	-
+aggregate	main	min	ANY		ANY	-
+aggregate	main	min	ANY,BIGINT		ANY[]	-
+aggregate	main	min_by	ANY,ANY		ANY	-
+aggregate	main	min_by	ANY,ANY,BIGINT		ANY[]	-
+aggregate	main	min_by	ANY,BIGINT		ANY	-
+aggregate	main	min_by	ANY,BLOB		ANY	-
+aggregate	main	min_by	ANY,DATE		ANY	-
+aggregate	main	min_by	ANY,DOUBLE		ANY	-
+aggregate	main	min_by	ANY,HUGEINT		ANY	-
+aggregate	main	min_by	ANY,INTEGER		ANY	-
+aggregate	main	min_by	ANY,TIMESTAMP		ANY	-
+aggregate	main	min_by	ANY,TIMESTAMP WITH TIME ZONE		ANY	-
+aggregate	main	min_by	ANY,VARCHAR		ANY	-
+aggregate	main	min_by	BIGINT,BIGINT		BIGINT	-
+aggregate	main	min_by	BIGINT,BLOB		BIGINT	-
+aggregate	main	min_by	BIGINT,DATE		BIGINT	-
+aggregate	main	min_by	BIGINT,DOUBLE		BIGINT	-
+aggregate	main	min_by	BIGINT,HUGEINT		BIGINT	-
+aggregate	main	min_by	BIGINT,INTEGER		BIGINT	-
+aggregate	main	min_by	BIGINT,TIMESTAMP		BIGINT	-
+aggregate	main	min_by	BIGINT,TIMESTAMP WITH TIME ZONE		BIGINT	-
+aggregate	main	min_by	BIGINT,VARCHAR		BIGINT	-
+aggregate	main	min_by	BLOB,BIGINT		BLOB	-
+aggregate	main	min_by	BLOB,BLOB		BLOB	-
+aggregate	main	min_by	BLOB,DATE		BLOB	-
+aggregate	main	min_by	BLOB,DOUBLE		BLOB	-
+aggregate	main	min_by	BLOB,HUGEINT		BLOB	-
+aggregate	main	min_by	BLOB,INTEGER		BLOB	-
+aggregate	main	min_by	BLOB,TIMESTAMP		BLOB	-
+aggregate	main	min_by	BLOB,TIMESTAMP WITH TIME ZONE		BLOB	-
+aggregate	main	min_by	BLOB,VARCHAR		BLOB	-
+aggregate	main	min_by	DATE,BIGINT		DATE	-
+aggregate	main	min_by	DATE,BLOB		DATE	-
+aggregate	main	min_by	DATE,DATE		DATE	-
+aggregate	main	min_by	DATE,DOUBLE		DATE	-
+aggregate	main	min_by	DATE,HUGEINT		DATE	-
+aggregate	main	min_by	DATE,INTEGER		DATE	-
+aggregate	main	min_by	DATE,TIMESTAMP		DATE	-
+aggregate	main	min_by	DATE,TIMESTAMP WITH TIME ZONE		DATE	-
+aggregate	main	min_by	DATE,VARCHAR		DATE	-
+aggregate	main	min_by	DECIMAL,BIGINT		DECIMAL	-
+aggregate	main	min_by	DECIMAL,BLOB		DECIMAL	-
+aggregate	main	min_by	DECIMAL,DATE		DECIMAL	-
+aggregate	main	min_by	DECIMAL,DOUBLE		DECIMAL	-
+aggregate	main	min_by	DECIMAL,HUGEINT		DECIMAL	-
+aggregate	main	min_by	DECIMAL,INTEGER		DECIMAL	-
+aggregate	main	min_by	DECIMAL,TIMESTAMP		DECIMAL	-
+aggregate	main	min_by	DECIMAL,TIMESTAMP WITH TIME ZONE		DECIMAL	-
+aggregate	main	min_by	DECIMAL,VARCHAR		DECIMAL	-
+aggregate	main	min_by	DOUBLE,BIGINT		DOUBLE	-
+aggregate	main	min_by	DOUBLE,BLOB		DOUBLE	-
+aggregate	main	min_by	DOUBLE,DATE		DOUBLE	-
+aggregate	main	min_by	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	min_by	DOUBLE,HUGEINT		DOUBLE	-
+aggregate	main	min_by	DOUBLE,INTEGER		DOUBLE	-
+aggregate	main	min_by	DOUBLE,TIMESTAMP		DOUBLE	-
+aggregate	main	min_by	DOUBLE,TIMESTAMP WITH TIME ZONE		DOUBLE	-
+aggregate	main	min_by	DOUBLE,VARCHAR		DOUBLE	-
+aggregate	main	min_by	INTEGER,BIGINT		INTEGER	-
+aggregate	main	min_by	INTEGER,BLOB		INTEGER	-
+aggregate	main	min_by	INTEGER,DATE		INTEGER	-
+aggregate	main	min_by	INTEGER,DOUBLE		INTEGER	-
+aggregate	main	min_by	INTEGER,HUGEINT		INTEGER	-
+aggregate	main	min_by	INTEGER,INTEGER		INTEGER	-
+aggregate	main	min_by	INTEGER,TIMESTAMP		INTEGER	-
+aggregate	main	min_by	INTEGER,TIMESTAMP WITH TIME ZONE		INTEGER	-
+aggregate	main	min_by	INTEGER,VARCHAR		INTEGER	-
+aggregate	main	min_by	TIMESTAMP WITH TIME ZONE,BIGINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	min_by	TIMESTAMP WITH TIME ZONE,BLOB		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	min_by	TIMESTAMP WITH TIME ZONE,DATE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	min_by	TIMESTAMP WITH TIME ZONE,DOUBLE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	min_by	TIMESTAMP WITH TIME ZONE,HUGEINT		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	min_by	TIMESTAMP WITH TIME ZONE,INTEGER		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	min_by	TIMESTAMP WITH TIME ZONE,TIMESTAMP		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	min_by	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	min_by	TIMESTAMP WITH TIME ZONE,VARCHAR		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	min_by	TIMESTAMP,BIGINT		TIMESTAMP	-
+aggregate	main	min_by	TIMESTAMP,BLOB		TIMESTAMP	-
+aggregate	main	min_by	TIMESTAMP,DATE		TIMESTAMP	-
+aggregate	main	min_by	TIMESTAMP,DOUBLE		TIMESTAMP	-
+aggregate	main	min_by	TIMESTAMP,HUGEINT		TIMESTAMP	-
+aggregate	main	min_by	TIMESTAMP,INTEGER		TIMESTAMP	-
+aggregate	main	min_by	TIMESTAMP,TIMESTAMP		TIMESTAMP	-
+aggregate	main	min_by	TIMESTAMP,TIMESTAMP WITH TIME ZONE		TIMESTAMP	-
+aggregate	main	min_by	TIMESTAMP,VARCHAR		TIMESTAMP	-
+aggregate	main	min_by	VARCHAR,BIGINT		VARCHAR	-
+aggregate	main	min_by	VARCHAR,BLOB		VARCHAR	-
+aggregate	main	min_by	VARCHAR,DATE		VARCHAR	-
+aggregate	main	min_by	VARCHAR,DOUBLE		VARCHAR	-
+aggregate	main	min_by	VARCHAR,HUGEINT		VARCHAR	-
+aggregate	main	min_by	VARCHAR,INTEGER		VARCHAR	-
+aggregate	main	min_by	VARCHAR,TIMESTAMP		VARCHAR	-
+aggregate	main	min_by	VARCHAR,TIMESTAMP WITH TIME ZONE		VARCHAR	-
+aggregate	main	min_by	VARCHAR,VARCHAR		VARCHAR	-
+aggregate	main	mode	ANY		ANY	-
+aggregate	main	product	DOUBLE		DOUBLE	-
+aggregate	main	quantile	ANY		ANY	-
+aggregate	main	quantile	ANY,DOUBLE		ANY	-
+aggregate	main	quantile	ANY,DOUBLE[]		ANY	-
+aggregate	main	quantile_cont	BIGINT,DOUBLE		BIGINT	-
+aggregate	main	quantile_cont	BIGINT,DOUBLE[]		BIGINT	-
+aggregate	main	quantile_cont	DATE,DOUBLE		DATE	-
+aggregate	main	quantile_cont	DATE,DOUBLE[]		DATE	-
+aggregate	main	quantile_cont	DECIMAL,DOUBLE		DECIMAL	-
+aggregate	main	quantile_cont	DECIMAL,DOUBLE[]		DECIMAL	-
+aggregate	main	quantile_cont	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	quantile_cont	DOUBLE,DOUBLE[]		DOUBLE	-
+aggregate	main	quantile_cont	FLOAT,DOUBLE		FLOAT	-
+aggregate	main	quantile_cont	FLOAT,DOUBLE[]		FLOAT	-
+aggregate	main	quantile_cont	HUGEINT,DOUBLE		HUGEINT	-
+aggregate	main	quantile_cont	HUGEINT,DOUBLE[]		HUGEINT	-
+aggregate	main	quantile_cont	INTEGER,DOUBLE		INTEGER	-
+aggregate	main	quantile_cont	INTEGER,DOUBLE[]		INTEGER	-
+aggregate	main	quantile_cont	SMALLINT,DOUBLE		SMALLINT	-
+aggregate	main	quantile_cont	SMALLINT,DOUBLE[]		SMALLINT	-
+aggregate	main	quantile_cont	TIME WITH TIME ZONE,DOUBLE		TIME WITH TIME ZONE	-
+aggregate	main	quantile_cont	TIME WITH TIME ZONE,DOUBLE[]		TIME WITH TIME ZONE	-
+aggregate	main	quantile_cont	TIME,DOUBLE		TIME	-
+aggregate	main	quantile_cont	TIME,DOUBLE[]		TIME	-
+aggregate	main	quantile_cont	TIMESTAMP WITH TIME ZONE,DOUBLE		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	quantile_cont	TIMESTAMP WITH TIME ZONE,DOUBLE[]		TIMESTAMP WITH TIME ZONE	-
+aggregate	main	quantile_cont	TIMESTAMP,DOUBLE		TIMESTAMP	-
+aggregate	main	quantile_cont	TIMESTAMP,DOUBLE[]		TIMESTAMP	-
+aggregate	main	quantile_cont	TIMESTAMPTZ_NS,DOUBLE		TIMESTAMPTZ_NS	-
+aggregate	main	quantile_cont	TIMESTAMPTZ_NS,DOUBLE[]		TIMESTAMPTZ_NS	-
+aggregate	main	quantile_cont	TINYINT,DOUBLE		TINYINT	-
+aggregate	main	quantile_cont	TINYINT,DOUBLE[]		TINYINT	-
+aggregate	main	quantile_disc	ANY		ANY	-
+aggregate	main	quantile_disc	ANY,DOUBLE		ANY	-
+aggregate	main	quantile_disc	ANY,DOUBLE[]		ANY	-
+aggregate	main	regr_avgx	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	regr_avgy	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	regr_count	DOUBLE,DOUBLE		UINTEGER	-
+aggregate	main	regr_intercept	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	regr_r2	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	regr_slope	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	regr_sxx	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	regr_sxy	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	regr_syy	DOUBLE,DOUBLE		DOUBLE	-
+aggregate	main	reservoir_quantile	BIGINT,DOUBLE,INTEGER		BIGINT	-
+aggregate	main	reservoir_quantile	BIGINT,DOUBLE[],INTEGER		BIGINT[]	-
+aggregate	main	reservoir_quantile	DECIMAL,DOUBLE,INTEGER		DECIMAL	-
+aggregate	main	reservoir_quantile	DECIMAL,DOUBLE[],INTEGER		DECIMAL[]	-
+aggregate	main	reservoir_quantile	DOUBLE,DOUBLE,INTEGER		DOUBLE	-
+aggregate	main	reservoir_quantile	DOUBLE,DOUBLE[],INTEGER		DOUBLE[]	-
+aggregate	main	reservoir_quantile	FLOAT,DOUBLE,INTEGER		FLOAT	-
+aggregate	main	reservoir_quantile	FLOAT,DOUBLE[],INTEGER		FLOAT[]	-
+aggregate	main	reservoir_quantile	HUGEINT,DOUBLE,INTEGER		HUGEINT	-
+aggregate	main	reservoir_quantile	HUGEINT,DOUBLE[],INTEGER		HUGEINT[]	-
+aggregate	main	reservoir_quantile	INTEGER,DOUBLE,INTEGER		INTEGER	-
+aggregate	main	reservoir_quantile	INTEGER,DOUBLE[],INTEGER		INTEGER[]	-
+aggregate	main	reservoir_quantile	SMALLINT,DOUBLE,INTEGER		SMALLINT	-
+aggregate	main	reservoir_quantile	SMALLINT,DOUBLE[],INTEGER		SMALLINT[]	-
+aggregate	main	reservoir_quantile	TINYINT,DOUBLE,INTEGER		TINYINT	-
+aggregate	main	reservoir_quantile	TINYINT,DOUBLE[],INTEGER		TINYINT[]	-
+aggregate	main	sem	DOUBLE		DOUBLE	-
+aggregate	main	skewness	DOUBLE		DOUBLE	-
+aggregate	main	stddev	DOUBLE		DOUBLE	-
+aggregate	main	stddev_pop	DOUBLE		DOUBLE	-
+aggregate	main	stddev_samp	DOUBLE		DOUBLE	-
+aggregate	main	string_agg	ANY		VARCHAR	-
+aggregate	main	string_agg	ANY,VARCHAR		VARCHAR	-
+aggregate	main	sum	BIGINT		HUGEINT	-
+aggregate	main	sum	BIGNUM		BIGNUM	-
+aggregate	main	sum	BOOLEAN		HUGEINT	-
+aggregate	main	sum	DECIMAL		DECIMAL	-
+aggregate	main	sum	DOUBLE		DOUBLE	-
+aggregate	main	sum	HUGEINT		HUGEINT	-
+aggregate	main	sum	INTEGER		HUGEINT	-
+aggregate	main	sum	SMALLINT		HUGEINT	-
+aggregate	main	sum_no_overflow	BIGINT		HUGEINT	-
+aggregate	main	sum_no_overflow	DECIMAL		DECIMAL	-
+aggregate	main	sum_no_overflow	INTEGER		HUGEINT	-
+aggregate	main	sumkahan	DOUBLE		DOUBLE	-
+aggregate	main	var_pop	DOUBLE		DOUBLE	-
+aggregate	main	var_samp	DOUBLE		DOUBLE	-
+aggregate	main	variance	DOUBLE		DOUBLE	-
+aggregate	main	variant_group_object	VARCHAR,VARIANT		VARIANT	-
+scalar	main	!=	ANY,ANY		BOOLEAN	-
+scalar	main	!__postfix	INTEGER		HUGEINT	fallible
+scalar	main	!~~	VARCHAR,VARCHAR		BOOLEAN	-
+scalar	main	!~~*	VARCHAR,VARCHAR		BOOLEAN	-
+scalar	main	%	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	%	DECIMAL,DECIMAL		DECIMAL	fallible
+scalar	main	%	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	%	FLOAT,FLOAT		FLOAT	fallible
+scalar	main	%	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	%	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	%	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	%	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	%	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	%	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	%	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	%	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	%	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	&	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	&	BIT,BIT		BIT	fallible
+scalar	main	&	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	&	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	&	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	&	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	&	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	&	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	&	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	&	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	&	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	&&	GEOMETRY,GEOMETRY		BOOLEAN	-
+scalar	main	&&	T[],T[]		BOOLEAN	-
+scalar	main	*	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	*	BIGINT,INTERVAL		INTERVAL	fallible
+scalar	main	*	DECIMAL,DECIMAL		DECIMAL	fallible
+scalar	main	*	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	*	DOUBLE,INTERVAL		INTERVAL	fallible
+scalar	main	*	FLOAT,FLOAT		FLOAT	fallible
+scalar	main	*	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	*	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	*	INTERVAL,BIGINT		INTERVAL	fallible
+scalar	main	*	INTERVAL,DOUBLE		INTERVAL	fallible
+scalar	main	*	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	*	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	*	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	*	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	*	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	*	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	*	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	**	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	+		ANY[]	ANY[]	-
+scalar	main	+	BIGINT		BIGINT	-
+scalar	main	+	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	+	BIGNUM,BIGNUM		BIGNUM	fallible
+scalar	main	+	DATE,INTEGER		DATE	fallible
+scalar	main	+	DATE,INTERVAL		TIMESTAMP	fallible
+scalar	main	+	DATE,TIME		TIMESTAMP	fallible
+scalar	main	+	DATE,TIME WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	+	DECIMAL		DECIMAL	-
+scalar	main	+	DECIMAL,DECIMAL		DECIMAL	fallible
+scalar	main	+	DOUBLE		DOUBLE	-
+scalar	main	+	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	+	FLOAT		FLOAT	-
+scalar	main	+	FLOAT,FLOAT		FLOAT	fallible
+scalar	main	+	HUGEINT		HUGEINT	-
+scalar	main	+	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	+	INTEGER		INTEGER	-
+scalar	main	+	INTEGER,DATE		DATE	fallible
+scalar	main	+	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	+	INTERVAL,DATE		TIMESTAMP	fallible
+scalar	main	+	INTERVAL,INTERVAL		INTERVAL	fallible
+scalar	main	+	INTERVAL,TIME		TIME	fallible
+scalar	main	+	INTERVAL,TIME WITH TIME ZONE		TIME WITH TIME ZONE	fallible
+scalar	main	+	INTERVAL,TIMESTAMP		TIMESTAMP	fallible
+scalar	main	+	INTERVAL,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	+	INTERVAL,TIMESTAMPTZ_NS		TIMESTAMPTZ_NS	fallible
+scalar	main	+	INTERVAL,TIMESTAMP_MS		TIMESTAMP	fallible
+scalar	main	+	INTERVAL,TIMESTAMP_NS		TIMESTAMP_NS	fallible
+scalar	main	+	INTERVAL,TIMESTAMP_S		TIMESTAMP	fallible
+scalar	main	+	SMALLINT		SMALLINT	-
+scalar	main	+	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	+	TIME WITH TIME ZONE,DATE		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	+	TIME WITH TIME ZONE,INTERVAL		TIME WITH TIME ZONE	fallible
+scalar	main	+	TIME,DATE		TIMESTAMP	fallible
+scalar	main	+	TIME,INTERVAL		TIME	fallible
+scalar	main	+	TIMESTAMP WITH TIME ZONE,INTERVAL		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	+	TIMESTAMP,INTERVAL		TIMESTAMP	fallible
+scalar	main	+	TIMESTAMPTZ_NS,INTERVAL		TIMESTAMPTZ_NS	fallible
+scalar	main	+	TIMESTAMP_MS,INTERVAL		TIMESTAMP	fallible
+scalar	main	+	TIMESTAMP_NS,INTERVAL		TIMESTAMP_NS	fallible
+scalar	main	+	TIMESTAMP_S,INTERVAL		TIMESTAMP	fallible
+scalar	main	+	TINYINT		TINYINT	-
+scalar	main	+	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	+	UBIGINT		UBIGINT	-
+scalar	main	+	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	+	UHUGEINT		UHUGEINT	-
+scalar	main	+	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	+	UINTEGER		UINTEGER	-
+scalar	main	+	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	+	USMALLINT		USMALLINT	-
+scalar	main	+	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	+	UTINYINT		UTINYINT	-
+scalar	main	+	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	-	BIGINT		BIGINT	fallible
+scalar	main	-	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	-	BIGNUM		BIGNUM	-
+scalar	main	-	BIGNUM,BIGNUM		BIGNUM	-
+scalar	main	-	DATE,DATE		BIGINT	fallible
+scalar	main	-	DATE,INTEGER		DATE	fallible
+scalar	main	-	DATE,INTERVAL		TIMESTAMP	fallible
+scalar	main	-	DECIMAL		DECIMAL	-
+scalar	main	-	DECIMAL,DECIMAL		DECIMAL	fallible
+scalar	main	-	DOUBLE		DOUBLE	fallible
+scalar	main	-	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	-	FLOAT		FLOAT	fallible
+scalar	main	-	FLOAT,FLOAT		FLOAT	fallible
+scalar	main	-	HUGEINT		HUGEINT	fallible
+scalar	main	-	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	-	INTEGER		INTEGER	fallible
+scalar	main	-	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	-	INTERVAL		INTERVAL	fallible
+scalar	main	-	INTERVAL,INTERVAL		INTERVAL	fallible
+scalar	main	-	SMALLINT		SMALLINT	fallible
+scalar	main	-	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	-	TIME WITH TIME ZONE,INTERVAL		TIME WITH TIME ZONE	fallible
+scalar	main	-	TIME,INTERVAL		TIME	fallible
+scalar	main	-	TIMESTAMP WITH TIME ZONE,INTERVAL		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	-	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		INTERVAL	fallible
+scalar	main	-	TIMESTAMP,INTERVAL		TIMESTAMP	fallible
+scalar	main	-	TIMESTAMP,TIMESTAMP		INTERVAL	fallible
+scalar	main	-	TIMESTAMPTZ_NS,INTERVAL		TIMESTAMPTZ_NS	fallible
+scalar	main	-	TIMESTAMP_MS,INTERVAL		TIMESTAMP	fallible
+scalar	main	-	TIMESTAMP_NS,INTERVAL		TIMESTAMP_NS	fallible
+scalar	main	-	TIMESTAMP_S,INTERVAL		TIMESTAMP	fallible
+scalar	main	-	TINYINT		TINYINT	fallible
+scalar	main	-	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	-	UBIGINT		UBIGINT	fallible
+scalar	main	-	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	-	UHUGEINT		UHUGEINT	fallible
+scalar	main	-	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	-	UINTEGER		UINTEGER	fallible
+scalar	main	-	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	-	USMALLINT		USMALLINT	fallible
+scalar	main	-	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	-	UTINYINT		UTINYINT	fallible
+scalar	main	-	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	->>	JSON,BIGINT		VARCHAR	-
+scalar	main	->>	JSON,VARCHAR		VARCHAR	fallible
+scalar	main	->>	JSON,VARCHAR[]		VARCHAR[]	fallible
+scalar	main	->>	VARCHAR,BIGINT		VARCHAR	fallible
+scalar	main	->>	VARCHAR,VARCHAR		VARCHAR	fallible
+scalar	main	->>	VARCHAR,VARCHAR[]		VARCHAR[]	fallible
+scalar	main	/	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	/	FLOAT,FLOAT		FLOAT	fallible
+scalar	main	/	INTERVAL,DOUBLE		INTERVAL	fallible
+scalar	main	//	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	//	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	//	FLOAT,FLOAT		FLOAT	fallible
+scalar	main	//	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	//	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	//	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	//	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	//	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	//	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	//	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	//	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	//	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	<	ANY,ANY		BOOLEAN	-
+scalar	main	<->	DOUBLE[],DOUBLE[]		DOUBLE	fallible
+scalar	main	<->	FLOAT[],FLOAT[]		FLOAT	fallible
+scalar	main	<<	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	<<	BIT,INTEGER		BIT	fallible
+scalar	main	<<	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	<<	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	<<	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	<<	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	<<	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	<<	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	<<	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	<<	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	<<	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	<=	ANY,ANY		BOOLEAN	-
+scalar	main	<=>	DOUBLE[],DOUBLE[]		DOUBLE	fallible
+scalar	main	<=>	FLOAT[],FLOAT[]		FLOAT	fallible
+scalar	main	<@	T[],T[]		BOOLEAN	-
+scalar	main	=	ANY,ANY		BOOLEAN	-
+scalar	main	>	ANY,ANY		BOOLEAN	-
+scalar	main	>=	ANY,ANY		BOOLEAN	-
+scalar	main	>>	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	>>	BIT,INTEGER		BIT	fallible
+scalar	main	>>	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	>>	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	>>	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	>>	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	>>	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	>>	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	>>	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	>>	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	>>	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	@	BIGINT		BIGINT	fallible
+scalar	main	@	DECIMAL		DECIMAL	fallible
+scalar	main	@	DOUBLE		DOUBLE	fallible
+scalar	main	@	FLOAT		FLOAT	fallible
+scalar	main	@	HUGEINT		HUGEINT	fallible
+scalar	main	@	INTEGER		INTEGER	fallible
+scalar	main	@	SMALLINT		SMALLINT	fallible
+scalar	main	@	TINYINT		TINYINT	fallible
+scalar	main	@	UBIGINT		UBIGINT	fallible
+scalar	main	@	UHUGEINT		UHUGEINT	fallible
+scalar	main	@	UINTEGER		UINTEGER	fallible
+scalar	main	@	USMALLINT		USMALLINT	fallible
+scalar	main	@	UTINYINT		UTINYINT	fallible
+scalar	main	@>	T[],T[]		BOOLEAN	-
+scalar	main	IS DISTINCT FROM	ANY,ANY		BOOLEAN	-
+scalar	main	IS NOT DISTINCT FROM	ANY,ANY		BOOLEAN	-
+scalar	main	^	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	^@	VARCHAR,VARCHAR		BOOLEAN	-
+scalar	main	__between	ANY,ANY,ANY		BOOLEAN	-
+scalar	main	__cast	ANY		ANY	-
+scalar	main	__internal_barrier	ANY		ANY	fallible
+scalar	main	__internal_compress_geometry_point	GEOMETRY		UHUGEINT	fallible
+scalar	main	__internal_compress_integral_ubigint	HUGEINT,HUGEINT		UBIGINT	-
+scalar	main	__internal_compress_integral_ubigint	UHUGEINT,UHUGEINT		UBIGINT	-
+scalar	main	__internal_compress_integral_uinteger	BIGINT,BIGINT		UINTEGER	-
+scalar	main	__internal_compress_integral_uinteger	HUGEINT,HUGEINT		UINTEGER	-
+scalar	main	__internal_compress_integral_uinteger	UBIGINT,UBIGINT		UINTEGER	-
+scalar	main	__internal_compress_integral_uinteger	UHUGEINT,UHUGEINT		UINTEGER	-
+scalar	main	__internal_compress_integral_usmallint	BIGINT,BIGINT		USMALLINT	-
+scalar	main	__internal_compress_integral_usmallint	HUGEINT,HUGEINT		USMALLINT	-
+scalar	main	__internal_compress_integral_usmallint	INTEGER,INTEGER		USMALLINT	-
+scalar	main	__internal_compress_integral_usmallint	UBIGINT,UBIGINT		USMALLINT	-
+scalar	main	__internal_compress_integral_usmallint	UHUGEINT,UHUGEINT		USMALLINT	-
+scalar	main	__internal_compress_integral_usmallint	UINTEGER,UINTEGER		USMALLINT	-
+scalar	main	__internal_compress_integral_utinyint	BIGINT,BIGINT		UTINYINT	-
+scalar	main	__internal_compress_integral_utinyint	HUGEINT,HUGEINT		UTINYINT	-
+scalar	main	__internal_compress_integral_utinyint	INTEGER,INTEGER		UTINYINT	-
+scalar	main	__internal_compress_integral_utinyint	SMALLINT,SMALLINT		UTINYINT	-
+scalar	main	__internal_compress_integral_utinyint	UBIGINT,UBIGINT		UTINYINT	-
+scalar	main	__internal_compress_integral_utinyint	UHUGEINT,UHUGEINT		UTINYINT	-
+scalar	main	__internal_compress_integral_utinyint	UINTEGER,UINTEGER		UTINYINT	-
+scalar	main	__internal_compress_integral_utinyint	USMALLINT,USMALLINT		UTINYINT	-
+scalar	main	__internal_compress_string_hugeint	VARCHAR		HUGEINT	-
+scalar	main	__internal_compress_string_ubigint	VARCHAR		UBIGINT	-
+scalar	main	__internal_compress_string_uhugeint	VARCHAR		UHUGEINT	-
+scalar	main	__internal_compress_string_uinteger	VARCHAR		UINTEGER	-
+scalar	main	__internal_compress_string_usmallint	VARCHAR		USMALLINT	-
+scalar	main	__internal_compress_string_utinyint	VARCHAR		UTINYINT	-
+scalar	main	__internal_compressed_materialization_cast	ANY		ANY	-
+scalar	main	__internal_decompress_geometry_point	UHUGEINT		GEOMETRY	-
+scalar	main	__internal_decompress_integral_bigint	UINTEGER,BIGINT		BIGINT	-
+scalar	main	__internal_decompress_integral_bigint	USMALLINT,BIGINT		BIGINT	-
+scalar	main	__internal_decompress_integral_bigint	UTINYINT,BIGINT		BIGINT	-
+scalar	main	__internal_decompress_integral_hugeint	UBIGINT,HUGEINT		HUGEINT	-
+scalar	main	__internal_decompress_integral_hugeint	UINTEGER,HUGEINT		HUGEINT	-
+scalar	main	__internal_decompress_integral_hugeint	USMALLINT,HUGEINT		HUGEINT	-
+scalar	main	__internal_decompress_integral_hugeint	UTINYINT,HUGEINT		HUGEINT	-
+scalar	main	__internal_decompress_integral_integer	USMALLINT,INTEGER		INTEGER	-
+scalar	main	__internal_decompress_integral_integer	UTINYINT,INTEGER		INTEGER	-
+scalar	main	__internal_decompress_integral_smallint	UTINYINT,SMALLINT		SMALLINT	-
+scalar	main	__internal_decompress_integral_ubigint	UINTEGER,UBIGINT		UBIGINT	-
+scalar	main	__internal_decompress_integral_ubigint	USMALLINT,UBIGINT		UBIGINT	-
+scalar	main	__internal_decompress_integral_ubigint	UTINYINT,UBIGINT		UBIGINT	-
+scalar	main	__internal_decompress_integral_uhugeint	UBIGINT,UHUGEINT		UHUGEINT	-
+scalar	main	__internal_decompress_integral_uhugeint	UINTEGER,UHUGEINT		UHUGEINT	-
+scalar	main	__internal_decompress_integral_uhugeint	USMALLINT,UHUGEINT		UHUGEINT	-
+scalar	main	__internal_decompress_integral_uhugeint	UTINYINT,UHUGEINT		UHUGEINT	-
+scalar	main	__internal_decompress_integral_uinteger	USMALLINT,UINTEGER		UINTEGER	-
+scalar	main	__internal_decompress_integral_uinteger	UTINYINT,UINTEGER		UINTEGER	-
+scalar	main	__internal_decompress_integral_usmallint	UTINYINT,USMALLINT		USMALLINT	-
+scalar	main	__internal_decompress_string	HUGEINT		VARCHAR	-
+scalar	main	__internal_decompress_string	UBIGINT		VARCHAR	-
+scalar	main	__internal_decompress_string	UHUGEINT		VARCHAR	-
+scalar	main	__internal_decompress_string	UINTEGER		VARCHAR	-
+scalar	main	__internal_decompress_string	USMALLINT		VARCHAR	-
+scalar	main	__internal_decompress_string	UTINYINT		VARCHAR	-
+scalar	main	__internal_json_copy_to_geojson	ANY,VARCHAR,VARCHAR,VARCHAR,VARCHAR,BOOLEAN		JSON	fallible
+scalar	main	__internal_json_copy_to_json	ANY,VARCHAR,VARCHAR		JSON	fallible
+scalar	main	__internal_tablefilter_bloom_filter	ANY		BOOLEAN	-
+scalar	main	__internal_tablefilter_dynamic	ANY		BOOLEAN	-
+scalar	main	__internal_tablefilter_optional	ANY		BOOLEAN	-
+scalar	main	__internal_tablefilter_prefix_range	ANY		BOOLEAN	-
+scalar	main	__internal_tablefilter_selectivity_optional	ANY		BOOLEAN	-
+scalar	main	abs	BIGINT		BIGINT	fallible
+scalar	main	abs	DECIMAL		DECIMAL	fallible
+scalar	main	abs	DOUBLE		DOUBLE	fallible
+scalar	main	abs	FLOAT		FLOAT	fallible
+scalar	main	abs	HUGEINT		HUGEINT	fallible
+scalar	main	abs	INTEGER		INTEGER	fallible
+scalar	main	abs	SMALLINT		SMALLINT	fallible
+scalar	main	abs	TINYINT		TINYINT	fallible
+scalar	main	abs	UBIGINT		UBIGINT	fallible
+scalar	main	abs	UHUGEINT		UHUGEINT	fallible
+scalar	main	abs	UINTEGER		UINTEGER	fallible
+scalar	main	abs	USMALLINT		USMALLINT	fallible
+scalar	main	abs	UTINYINT		UTINYINT	fallible
+scalar	main	acos	DOUBLE		DOUBLE	fallible
+scalar	main	acosh	DOUBLE		DOUBLE	-
+scalar	main	add		ANY[]	ANY[]	-
+scalar	main	add	BIGINT		BIGINT	-
+scalar	main	add	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	add	BIGNUM,BIGNUM		BIGNUM	fallible
+scalar	main	add	DATE,INTEGER		DATE	fallible
+scalar	main	add	DATE,INTERVAL		TIMESTAMP	fallible
+scalar	main	add	DATE,TIME		TIMESTAMP	fallible
+scalar	main	add	DATE,TIME WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	add	DECIMAL		DECIMAL	-
+scalar	main	add	DECIMAL,DECIMAL		DECIMAL	fallible
+scalar	main	add	DOUBLE		DOUBLE	-
+scalar	main	add	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	add	FLOAT		FLOAT	-
+scalar	main	add	FLOAT,FLOAT		FLOAT	fallible
+scalar	main	add	HUGEINT		HUGEINT	-
+scalar	main	add	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	add	INTEGER		INTEGER	-
+scalar	main	add	INTEGER,DATE		DATE	fallible
+scalar	main	add	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	add	INTERVAL,DATE		TIMESTAMP	fallible
+scalar	main	add	INTERVAL,INTERVAL		INTERVAL	fallible
+scalar	main	add	INTERVAL,TIME		TIME	fallible
+scalar	main	add	INTERVAL,TIME WITH TIME ZONE		TIME WITH TIME ZONE	fallible
+scalar	main	add	INTERVAL,TIMESTAMP		TIMESTAMP	fallible
+scalar	main	add	INTERVAL,TIMESTAMP_MS		TIMESTAMP	fallible
+scalar	main	add	INTERVAL,TIMESTAMP_NS		TIMESTAMP_NS	fallible
+scalar	main	add	INTERVAL,TIMESTAMP_S		TIMESTAMP	fallible
+scalar	main	add	SMALLINT		SMALLINT	-
+scalar	main	add	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	add	TIME WITH TIME ZONE,DATE		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	add	TIME WITH TIME ZONE,INTERVAL		TIME WITH TIME ZONE	fallible
+scalar	main	add	TIME,DATE		TIMESTAMP	fallible
+scalar	main	add	TIME,INTERVAL		TIME	fallible
+scalar	main	add	TIMESTAMP,INTERVAL		TIMESTAMP	fallible
+scalar	main	add	TIMESTAMP_MS,INTERVAL		TIMESTAMP	fallible
+scalar	main	add	TIMESTAMP_NS,INTERVAL		TIMESTAMP_NS	fallible
+scalar	main	add	TIMESTAMP_S,INTERVAL		TIMESTAMP	fallible
+scalar	main	add	TINYINT		TINYINT	-
+scalar	main	add	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	add	UBIGINT		UBIGINT	-
+scalar	main	add	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	add	UHUGEINT		UHUGEINT	-
+scalar	main	add	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	add	UINTEGER		UINTEGER	-
+scalar	main	add	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	add	USMALLINT		USMALLINT	-
+scalar	main	add	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	add	UTINYINT		UTINYINT	-
+scalar	main	add	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	add_numbers_together	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	age	TIMESTAMP		INTERVAL	-
+scalar	main	age	TIMESTAMP WITH TIME ZONE		INTERVAL	fallible
+scalar	main	age	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		INTERVAL	fallible
+scalar	main	age	TIMESTAMP,TIMESTAMP		INTERVAL	-
+scalar	main	aggregate	ANY[],VARCHAR	ANY	ANY	fallible
+scalar	main	alias	ANY		VARCHAR	-
+scalar	main	apply	ANY[],LAMBDA		ANY[]	fallible
+scalar	main	array_aggr	ANY[],VARCHAR	ANY	ANY	fallible
+scalar	main	array_aggregate	ANY[],VARCHAR	ANY	ANY	fallible
+scalar	main	array_apply	ANY[],LAMBDA		ANY[]	fallible
+scalar	main	array_cat		ANY[]	ANY[]	-
+scalar	main	array_concat		ANY[]	ANY[]	-
+scalar	main	array_contains	T[],T		BOOLEAN	-
+scalar	main	array_cosine_distance	DOUBLE[ANY],DOUBLE[ANY]		DOUBLE	fallible
+scalar	main	array_cosine_distance	FLOAT[ANY],FLOAT[ANY]		FLOAT	fallible
+scalar	main	array_cosine_similarity	DOUBLE[ANY],DOUBLE[ANY]		DOUBLE	fallible
+scalar	main	array_cosine_similarity	FLOAT[ANY],FLOAT[ANY]		FLOAT	fallible
+scalar	main	array_cross_product	DOUBLE[3],DOUBLE[3]		DOUBLE[3]	fallible
+scalar	main	array_cross_product	FLOAT[3],FLOAT[3]		FLOAT[3]	fallible
+scalar	main	array_distance	DOUBLE[ANY],DOUBLE[ANY]		DOUBLE	fallible
+scalar	main	array_distance	FLOAT[ANY],FLOAT[ANY]		FLOAT	fallible
+scalar	main	array_distinct	T[]		T[]	-
+scalar	main	array_dot_product	DOUBLE[ANY],DOUBLE[ANY]		DOUBLE	fallible
+scalar	main	array_dot_product	FLOAT[ANY],FLOAT[ANY]		FLOAT	fallible
+scalar	main	array_extract	STRUCT,VARCHAR		ANY	-
+scalar	main	array_extract	TUPLE,BIGINT		ANY	-
+scalar	main	array_extract	T[],BIGINT		T	-
+scalar	main	array_extract	VARCHAR,BIGINT		VARCHAR	-
+scalar	main	array_filter	ANY[],LAMBDA		ANY[]	fallible
+scalar	main	array_grade_up	ANY[]		BIGINT[]	-
+scalar	main	array_grade_up	ANY[],VARCHAR		BIGINT[]	-
+scalar	main	array_grade_up	ANY[],VARCHAR,VARCHAR		BIGINT[]	-
+scalar	main	array_has	T[],T		BOOLEAN	-
+scalar	main	array_has_all	T[],T[]		BOOLEAN	-
+scalar	main	array_has_any	T[],T[]		BOOLEAN	-
+scalar	main	array_indexof	T[],T		INTEGER	-
+scalar	main	array_inner_product	DOUBLE[ANY],DOUBLE[ANY]		DOUBLE	fallible
+scalar	main	array_inner_product	FLOAT[ANY],FLOAT[ANY]		FLOAT	fallible
+scalar	main	array_intersect	T[],T[]		T[]	-
+scalar	main	array_length	ANY[]		BIGINT	fallible
+scalar	main	array_length	ANY[],BIGINT		BIGINT	fallible
+scalar	main	array_negative_dot_product	DOUBLE[ANY],DOUBLE[ANY]		DOUBLE	fallible
+scalar	main	array_negative_dot_product	FLOAT[ANY],FLOAT[ANY]		FLOAT	fallible
+scalar	main	array_negative_inner_product	DOUBLE[ANY],DOUBLE[ANY]		DOUBLE	fallible
+scalar	main	array_negative_inner_product	FLOAT[ANY],FLOAT[ANY]		FLOAT	fallible
+scalar	main	array_position	T[],T		INTEGER	-
+scalar	main	array_reduce	ANY[],LAMBDA		ANY	fallible
+scalar	main	array_reduce	ANY[],LAMBDA,ANY		ANY	fallible
+scalar	main	array_resize	ANY[],ANY		ANY[]	fallible
+scalar	main	array_resize	ANY[],ANY,ANY		ANY[]	fallible
+scalar	main	array_reverse_sort	ANY[]		ANY[]	-
+scalar	main	array_reverse_sort	ANY[],VARCHAR		ANY[]	-
+scalar	main	array_select	T[],BIGINT[]		T[]	fallible
+scalar	main	array_slice	ANY,ANY,ANY		ANY	fallible
+scalar	main	array_slice	ANY,ANY,ANY,BIGINT		ANY	fallible
+scalar	main	array_sort	ANY[]		ANY[]	-
+scalar	main	array_sort	ANY[],VARCHAR		ANY[]	-
+scalar	main	array_sort	ANY[],VARCHAR,VARCHAR		ANY[]	-
+scalar	main	array_to_json		ANY	JSON	-
+scalar	main	array_transform	ANY[],LAMBDA		ANY[]	fallible
+scalar	main	array_unique	ANY[]		UBIGINT	-
+scalar	main	array_value		ANY	ARRAY	fallible
+scalar	main	array_where	T[],BOOLEAN[]		T[]	fallible
+scalar	main	array_zip		ANY	STRUCT[]	-
+scalar	main	ascii	VARCHAR		INTEGER	-
+scalar	main	asin	DOUBLE		DOUBLE	fallible
+scalar	main	asinh	DOUBLE		DOUBLE	-
+scalar	main	atan	DOUBLE		DOUBLE	-
+scalar	main	atan2	DOUBLE,DOUBLE		DOUBLE	-
+scalar	main	atanh	DOUBLE		DOUBLE	fallible
+scalar	main	bar	DOUBLE,DOUBLE,DOUBLE		VARCHAR	fallible
+scalar	main	bar	DOUBLE,DOUBLE,DOUBLE,DOUBLE		VARCHAR	fallible
+scalar	main	base64	BLOB		VARCHAR	-
+scalar	main	bin	BIGINT		VARCHAR	-
+scalar	main	bin	BIGNUM		VARCHAR	-
+scalar	main	bin	HUGEINT		VARCHAR	-
+scalar	main	bin	UBIGINT		VARCHAR	-
+scalar	main	bin	UHUGEINT		VARCHAR	-
+scalar	main	bin	VARCHAR		VARCHAR	-
+scalar	main	binom	INTEGER,INTEGER		HUGEINT	fallible
+scalar	main	bit_count	BIGINT		TINYINT	-
+scalar	main	bit_count	BIT		BIGINT	-
+scalar	main	bit_count	HUGEINT		SMALLINT	-
+scalar	main	bit_count	INTEGER		TINYINT	-
+scalar	main	bit_count	SMALLINT		TINYINT	-
+scalar	main	bit_count	TINYINT		TINYINT	-
+scalar	main	bit_length	BIT		BIGINT	-
+scalar	main	bit_length	VARCHAR		BIGINT	-
+scalar	main	bit_position	BIT,BIT		INTEGER	-
+scalar	main	bitstring	BIT,INTEGER		BIT	fallible
+scalar	main	bitstring	VARCHAR,INTEGER		BIT	fallible
+scalar	main	bitstring_byte_comparable	BIT		BLOB	-
+scalar	main	can_cast_implicitly	ANY,ANY		BOOLEAN	-
+scalar	main	cardinality	ANY	ANY	UBIGINT	-
+scalar	main	cast_to_type	ANY,ANY		ANY	-
+scalar	main	cbrt	DOUBLE		DOUBLE	-
+scalar	main	ceil	DECIMAL		DECIMAL	-
+scalar	main	ceil	DOUBLE		DOUBLE	-
+scalar	main	ceil	FLOAT		FLOAT	-
+scalar	main	ceiling	DECIMAL		DECIMAL	-
+scalar	main	ceiling	DOUBLE		DOUBLE	-
+scalar	main	ceiling	FLOAT		FLOAT	-
+scalar	main	century	DATE		BIGINT	fallible
+scalar	main	century	INTERVAL		BIGINT	fallible
+scalar	main	century	TIMESTAMP		BIGINT	fallible
+scalar	main	century	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	century	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	char_length	ANY[]		BIGINT	-
+scalar	main	char_length	BIT		BIGINT	-
+scalar	main	char_length	VARCHAR		BIGINT	-
+scalar	main	character_length	ANY[]		BIGINT	-
+scalar	main	character_length	BIT		BIGINT	-
+scalar	main	character_length	VARCHAR		BIGINT	-
+scalar	main	chr	INTEGER		VARCHAR	fallible
+scalar	main	collate_aa	VARCHAR		BLOB	-
+scalar	main	collate_af	VARCHAR		BLOB	-
+scalar	main	collate_am	VARCHAR		BLOB	-
+scalar	main	collate_ar	VARCHAR		BLOB	-
+scalar	main	collate_ar_sa	VARCHAR		BLOB	-
+scalar	main	collate_as	VARCHAR		BLOB	-
+scalar	main	collate_az	VARCHAR		BLOB	-
+scalar	main	collate_bal	VARCHAR		BLOB	-
+scalar	main	collate_be	VARCHAR		BLOB	-
+scalar	main	collate_bg	VARCHAR		BLOB	-
+scalar	main	collate_blo	VARCHAR		BLOB	-
+scalar	main	collate_bn	VARCHAR		BLOB	-
+scalar	main	collate_bo	VARCHAR		BLOB	-
+scalar	main	collate_br	VARCHAR		BLOB	-
+scalar	main	collate_bs	VARCHAR		BLOB	-
+scalar	main	collate_ca	VARCHAR		BLOB	-
+scalar	main	collate_ceb	VARCHAR		BLOB	-
+scalar	main	collate_chr	VARCHAR		BLOB	-
+scalar	main	collate_cs	VARCHAR		BLOB	-
+scalar	main	collate_cu	VARCHAR		BLOB	-
+scalar	main	collate_cy	VARCHAR		BLOB	-
+scalar	main	collate_da	VARCHAR		BLOB	-
+scalar	main	collate_de	VARCHAR		BLOB	-
+scalar	main	collate_de_at	VARCHAR		BLOB	-
+scalar	main	collate_dsb	VARCHAR		BLOB	-
+scalar	main	collate_dz	VARCHAR		BLOB	-
+scalar	main	collate_ee	VARCHAR		BLOB	-
+scalar	main	collate_el	VARCHAR		BLOB	-
+scalar	main	collate_en	VARCHAR		BLOB	-
+scalar	main	collate_en_us	VARCHAR		BLOB	-
+scalar	main	collate_eo	VARCHAR		BLOB	-
+scalar	main	collate_es	VARCHAR		BLOB	-
+scalar	main	collate_et	VARCHAR		BLOB	-
+scalar	main	collate_fa	VARCHAR		BLOB	-
+scalar	main	collate_fa_af	VARCHAR		BLOB	-
+scalar	main	collate_ff	VARCHAR		BLOB	-
+scalar	main	collate_fi	VARCHAR		BLOB	-
+scalar	main	collate_fil	VARCHAR		BLOB	-
+scalar	main	collate_fo	VARCHAR		BLOB	-
+scalar	main	collate_fr	VARCHAR		BLOB	-
+scalar	main	collate_fr_ca	VARCHAR		BLOB	-
+scalar	main	collate_fy	VARCHAR		BLOB	-
+scalar	main	collate_ga	VARCHAR		BLOB	-
+scalar	main	collate_gl	VARCHAR		BLOB	-
+scalar	main	collate_gu	VARCHAR		BLOB	-
+scalar	main	collate_ha	VARCHAR		BLOB	-
+scalar	main	collate_haw	VARCHAR		BLOB	-
+scalar	main	collate_he	VARCHAR		BLOB	-
+scalar	main	collate_he_il	VARCHAR		BLOB	-
+scalar	main	collate_hi	VARCHAR		BLOB	-
+scalar	main	collate_hr	VARCHAR		BLOB	-
+scalar	main	collate_hsb	VARCHAR		BLOB	-
+scalar	main	collate_hu	VARCHAR		BLOB	-
+scalar	main	collate_hy	VARCHAR		BLOB	-
+scalar	main	collate_id	VARCHAR		BLOB	-
+scalar	main	collate_id_id	VARCHAR		BLOB	-
+scalar	main	collate_ig	VARCHAR		BLOB	-
+scalar	main	collate_is	VARCHAR		BLOB	-
+scalar	main	collate_it	VARCHAR		BLOB	-
+scalar	main	collate_ja	VARCHAR		BLOB	-
+scalar	main	collate_ka	VARCHAR		BLOB	-
+scalar	main	collate_kk	VARCHAR		BLOB	-
+scalar	main	collate_kl	VARCHAR		BLOB	-
+scalar	main	collate_km	VARCHAR		BLOB	-
+scalar	main	collate_kn	VARCHAR		BLOB	-
+scalar	main	collate_ko	VARCHAR		BLOB	-
+scalar	main	collate_kok	VARCHAR		BLOB	-
+scalar	main	collate_ku	VARCHAR		BLOB	-
+scalar	main	collate_ky	VARCHAR		BLOB	-
+scalar	main	collate_lb	VARCHAR		BLOB	-
+scalar	main	collate_lij	VARCHAR		BLOB	-
+scalar	main	collate_lkt	VARCHAR		BLOB	-
+scalar	main	collate_ln	VARCHAR		BLOB	-
+scalar	main	collate_lo	VARCHAR		BLOB	-
+scalar	main	collate_lt	VARCHAR		BLOB	-
+scalar	main	collate_lv	VARCHAR		BLOB	-
+scalar	main	collate_mk	VARCHAR		BLOB	-
+scalar	main	collate_ml	VARCHAR		BLOB	-
+scalar	main	collate_mn	VARCHAR		BLOB	-
+scalar	main	collate_mr	VARCHAR		BLOB	-
+scalar	main	collate_ms	VARCHAR		BLOB	-
+scalar	main	collate_mt	VARCHAR		BLOB	-
+scalar	main	collate_my	VARCHAR		BLOB	-
+scalar	main	collate_nb	VARCHAR		BLOB	-
+scalar	main	collate_nb_no	VARCHAR		BLOB	-
+scalar	main	collate_ne	VARCHAR		BLOB	-
+scalar	main	collate_nl	VARCHAR		BLOB	-
+scalar	main	collate_nn	VARCHAR		BLOB	-
+scalar	main	collate_no	VARCHAR		BLOB	-
+scalar	main	collate_noaccent	VARCHAR		BLOB	-
+scalar	main	collate_nso	VARCHAR		BLOB	-
+scalar	main	collate_om	VARCHAR		BLOB	-
+scalar	main	collate_or	VARCHAR		BLOB	-
+scalar	main	collate_pa	VARCHAR		BLOB	-
+scalar	main	collate_pa_in	VARCHAR		BLOB	-
+scalar	main	collate_pl	VARCHAR		BLOB	-
+scalar	main	collate_ps	VARCHAR		BLOB	-
+scalar	main	collate_pt	VARCHAR		BLOB	-
+scalar	main	collate_ro	VARCHAR		BLOB	-
+scalar	main	collate_ru	VARCHAR		BLOB	-
+scalar	main	collate_sa	VARCHAR		BLOB	-
+scalar	main	collate_se	VARCHAR		BLOB	-
+scalar	main	collate_sgs	VARCHAR		BLOB	-
+scalar	main	collate_si	VARCHAR		BLOB	-
+scalar	main	collate_sk	VARCHAR		BLOB	-
+scalar	main	collate_sl	VARCHAR		BLOB	-
+scalar	main	collate_smn	VARCHAR		BLOB	-
+scalar	main	collate_sq	VARCHAR		BLOB	-
+scalar	main	collate_sr	VARCHAR		BLOB	-
+scalar	main	collate_sr_ba	VARCHAR		BLOB	-
+scalar	main	collate_sr_me	VARCHAR		BLOB	-
+scalar	main	collate_sr_rs	VARCHAR		BLOB	-
+scalar	main	collate_ssy	VARCHAR		BLOB	-
+scalar	main	collate_st	VARCHAR		BLOB	-
+scalar	main	collate_sv	VARCHAR		BLOB	-
+scalar	main	collate_sw	VARCHAR		BLOB	-
+scalar	main	collate_ta	VARCHAR		BLOB	-
+scalar	main	collate_te	VARCHAR		BLOB	-
+scalar	main	collate_th	VARCHAR		BLOB	-
+scalar	main	collate_tk	VARCHAR		BLOB	-
+scalar	main	collate_tn	VARCHAR		BLOB	-
+scalar	main	collate_to	VARCHAR		BLOB	-
+scalar	main	collate_tr	VARCHAR		BLOB	-
+scalar	main	collate_ug	VARCHAR		BLOB	-
+scalar	main	collate_uk	VARCHAR		BLOB	-
+scalar	main	collate_ur	VARCHAR		BLOB	-
+scalar	main	collate_uz	VARCHAR		BLOB	-
+scalar	main	collate_vi	VARCHAR		BLOB	-
+scalar	main	collate_vo	VARCHAR		BLOB	-
+scalar	main	collate_wae	VARCHAR		BLOB	-
+scalar	main	collate_wo	VARCHAR		BLOB	-
+scalar	main	collate_xh	VARCHAR		BLOB	-
+scalar	main	collate_yi	VARCHAR		BLOB	-
+scalar	main	collate_yo	VARCHAR		BLOB	-
+scalar	main	collate_zh	VARCHAR		BLOB	-
+scalar	main	collate_zh_cn	VARCHAR		BLOB	-
+scalar	main	collate_zh_hk	VARCHAR		BLOB	-
+scalar	main	collate_zh_mo	VARCHAR		BLOB	-
+scalar	main	collate_zh_sg	VARCHAR		BLOB	-
+scalar	main	collate_zh_tw	VARCHAR		BLOB	-
+scalar	main	collate_zu	VARCHAR		BLOB	-
+scalar	main	combine	ANY,ANY		ANY	-
+scalar	main	concat	ANY	ANY	ANY	-
+scalar	main	concat_ws	VARCHAR,ANY	ANY	VARCHAR	-
+scalar	main	constant_or_null	ANY,ANY	ANY	ANY	-
+scalar	main	contains	MAP(K, V),K		BOOLEAN	-
+scalar	main	contains	TUPLE,ANY		BOOLEAN	-
+scalar	main	contains	T[],T		BOOLEAN	-
+scalar	main	contains	VARCHAR,VARCHAR		BOOLEAN	-
+scalar	main	cos	DOUBLE		DOUBLE	fallible
+scalar	main	cosh	DOUBLE		DOUBLE	-
+scalar	main	cot	DOUBLE		DOUBLE	fallible
+scalar	main	create_sort_key	ANY	ANY	BLOB	-
+scalar	main	current_connection_id			UBIGINT	-
+scalar	main	current_database			VARCHAR	-
+scalar	main	current_date			DATE	-
+scalar	main	current_localtime			TIME	-
+scalar	main	current_localtimestamp			TIMESTAMP	-
+scalar	main	current_query			VARCHAR	-
+scalar	main	current_query_id			UBIGINT	-
+scalar	main	current_schema			VARCHAR	-
+scalar	main	current_schemas	BOOLEAN		VARCHAR[]	-
+scalar	main	current_setting	VARCHAR		ANY	-
+scalar	main	current_transaction_id			UBIGINT	-
+scalar	main	currval	VARCHAR		BIGINT	fallible
+scalar	main	damerau_levenshtein	VARCHAR,VARCHAR		BIGINT	-
+scalar	main	date_diff	VARCHAR,DATE,DATE		BIGINT	fallible
+scalar	main	date_diff	VARCHAR,TIME,TIME		BIGINT	fallible
+scalar	main	date_diff	VARCHAR,TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	date_diff	VARCHAR,TIMESTAMP,TIMESTAMP		BIGINT	fallible
+scalar	main	date_diff	VARCHAR,TIMESTAMPTZ_NS,TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	date_part	VARCHAR,DATE		DOUBLE	fallible
+scalar	main	date_part	VARCHAR,INTERVAL		DOUBLE	fallible
+scalar	main	date_part	VARCHAR,TIME		DOUBLE	fallible
+scalar	main	date_part	VARCHAR,TIME WITH TIME ZONE		DOUBLE	fallible
+scalar	main	date_part	VARCHAR,TIMESTAMP		DOUBLE	fallible
+scalar	main	date_part	VARCHAR,TIMESTAMP WITH TIME ZONE		DOUBLE	fallible
+scalar	main	date_part	VARCHAR,TIMESTAMPTZ_NS		DOUBLE	fallible
+scalar	main	date_part	VARCHAR,TIMESTAMP_NS		DOUBLE	fallible
+scalar	main	date_part	VARCHAR,TIME_NS		DOUBLE	fallible
+scalar	main	date_part	VARCHAR[],DATE		STRUCT	fallible
+scalar	main	date_part	VARCHAR[],INTERVAL		STRUCT	fallible
+scalar	main	date_part	VARCHAR[],TIME		STRUCT	fallible
+scalar	main	date_part	VARCHAR[],TIME WITH TIME ZONE		STRUCT	fallible
+scalar	main	date_part	VARCHAR[],TIMESTAMP		STRUCT	fallible
+scalar	main	date_part	VARCHAR[],TIMESTAMP WITH TIME ZONE		STRUCT	fallible
+scalar	main	date_part	VARCHAR[],TIMESTAMPTZ_NS		STRUCT	fallible
+scalar	main	date_part	VARCHAR[],TIMESTAMP_NS		STRUCT	fallible
+scalar	main	date_part	VARCHAR[],TIME_NS		STRUCT	fallible
+scalar	main	date_sub	VARCHAR,DATE,DATE		BIGINT	fallible
+scalar	main	date_sub	VARCHAR,TIME,TIME		BIGINT	fallible
+scalar	main	date_sub	VARCHAR,TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	date_sub	VARCHAR,TIMESTAMP,TIMESTAMP		BIGINT	fallible
+scalar	main	date_trunc	VARCHAR,DATE		TIMESTAMP	fallible
+scalar	main	date_trunc	VARCHAR,INTERVAL		INTERVAL	fallible
+scalar	main	date_trunc	VARCHAR,TIMESTAMP		TIMESTAMP	fallible
+scalar	main	date_trunc	VARCHAR,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	date_trunc	VARCHAR,TIMESTAMPTZ_NS		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	datediff	VARCHAR,DATE,DATE		BIGINT	fallible
+scalar	main	datediff	VARCHAR,TIME,TIME		BIGINT	fallible
+scalar	main	datediff	VARCHAR,TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	datediff	VARCHAR,TIMESTAMP,TIMESTAMP		BIGINT	fallible
+scalar	main	datediff	VARCHAR,TIMESTAMPTZ_NS,TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	datepart	VARCHAR,DATE		DOUBLE	fallible
+scalar	main	datepart	VARCHAR,INTERVAL		DOUBLE	fallible
+scalar	main	datepart	VARCHAR,TIME		DOUBLE	fallible
+scalar	main	datepart	VARCHAR,TIME WITH TIME ZONE		DOUBLE	fallible
+scalar	main	datepart	VARCHAR,TIMESTAMP		DOUBLE	fallible
+scalar	main	datepart	VARCHAR,TIMESTAMP WITH TIME ZONE		DOUBLE	fallible
+scalar	main	datepart	VARCHAR,TIMESTAMPTZ_NS		DOUBLE	fallible
+scalar	main	datepart	VARCHAR,TIMESTAMP_NS		DOUBLE	fallible
+scalar	main	datepart	VARCHAR,TIME_NS		DOUBLE	fallible
+scalar	main	datepart	VARCHAR[],DATE		STRUCT	fallible
+scalar	main	datepart	VARCHAR[],INTERVAL		STRUCT	fallible
+scalar	main	datepart	VARCHAR[],TIME		STRUCT	fallible
+scalar	main	datepart	VARCHAR[],TIME WITH TIME ZONE		STRUCT	fallible
+scalar	main	datepart	VARCHAR[],TIMESTAMP		STRUCT	fallible
+scalar	main	datepart	VARCHAR[],TIMESTAMP WITH TIME ZONE		STRUCT	fallible
+scalar	main	datepart	VARCHAR[],TIMESTAMPTZ_NS		STRUCT	fallible
+scalar	main	datepart	VARCHAR[],TIMESTAMP_NS		STRUCT	fallible
+scalar	main	datepart	VARCHAR[],TIME_NS		STRUCT	fallible
+scalar	main	datesub	VARCHAR,DATE,DATE		BIGINT	fallible
+scalar	main	datesub	VARCHAR,TIME,TIME		BIGINT	fallible
+scalar	main	datesub	VARCHAR,TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	datesub	VARCHAR,TIMESTAMP,TIMESTAMP		BIGINT	fallible
+scalar	main	datetrunc	VARCHAR,DATE		TIMESTAMP	fallible
+scalar	main	datetrunc	VARCHAR,INTERVAL		INTERVAL	fallible
+scalar	main	datetrunc	VARCHAR,TIMESTAMP		TIMESTAMP	fallible
+scalar	main	datetrunc	VARCHAR,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	datetrunc	VARCHAR,TIMESTAMPTZ_NS		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	day	DATE		BIGINT	fallible
+scalar	main	day	INTERVAL		BIGINT	fallible
+scalar	main	day	TIMESTAMP		BIGINT	fallible
+scalar	main	day	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	day	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	dayname	DATE		VARCHAR	-
+scalar	main	dayname	TIMESTAMP		VARCHAR	-
+scalar	main	dayname	TIMESTAMP WITH TIME ZONE		VARCHAR	fallible
+scalar	main	dayname	TIMESTAMPTZ_NS		VARCHAR	fallible
+scalar	main	dayofmonth	DATE		BIGINT	fallible
+scalar	main	dayofmonth	INTERVAL		BIGINT	fallible
+scalar	main	dayofmonth	TIMESTAMP		BIGINT	fallible
+scalar	main	dayofmonth	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	dayofmonth	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	dayofweek	DATE		BIGINT	fallible
+scalar	main	dayofweek	INTERVAL		BIGINT	fallible
+scalar	main	dayofweek	TIMESTAMP		BIGINT	fallible
+scalar	main	dayofweek	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	dayofweek	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	dayofyear	DATE		BIGINT	fallible
+scalar	main	dayofyear	INTERVAL		BIGINT	fallible
+scalar	main	dayofyear	TIMESTAMP		BIGINT	fallible
+scalar	main	dayofyear	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	dayofyear	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	decade	DATE		BIGINT	fallible
+scalar	main	decade	INTERVAL		BIGINT	fallible
+scalar	main	decade	TIMESTAMP		BIGINT	fallible
+scalar	main	decade	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	decade	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	decimal_division	DECIMAL,DECIMAL		DECIMAL	fallible
+scalar	main	decimal_division	DECIMAL,DECIMAL,INTEGER		DECIMAL	fallible
+scalar	main	decode	BLOB		VARCHAR	fallible
+scalar	main	decode	BLOB,VARCHAR		VARCHAR	fallible
+scalar	main	degrees	DOUBLE		DOUBLE	-
+scalar	main	divide	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	divide	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	divide	FLOAT,FLOAT		FLOAT	fallible
+scalar	main	divide	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	divide	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	divide	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	divide	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	divide	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	divide	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	divide	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	divide	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	divide	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	duckdb_format_sql	VARCHAR		VARCHAR	-
+scalar	main	duckdb_format_sql	VARCHAR,MAP(VARCHAR, VARCHAR)		VARCHAR	-
+scalar	main	editdist3	VARCHAR,VARCHAR		BIGINT	-
+scalar	main	element_at	MAP(K, V),K		V[]	-
+scalar	main	encode	VARCHAR		BLOB	-
+scalar	main	ends_with	VARCHAR,VARCHAR		BOOLEAN	-
+scalar	main	enum_code	ANY		ANY	-
+scalar	main	enum_first	ANY		VARCHAR	-
+scalar	main	enum_last	ANY		VARCHAR	-
+scalar	main	enum_range	ANY		VARCHAR[]	-
+scalar	main	enum_range_boundary	ANY,ANY		VARCHAR[]	-
+scalar	main	epoch	DATE		DOUBLE	-
+scalar	main	epoch	INTERVAL		DOUBLE	-
+scalar	main	epoch	TIME		DOUBLE	-
+scalar	main	epoch	TIME WITH TIME ZONE		DOUBLE	-
+scalar	main	epoch	TIMESTAMP		DOUBLE	-
+scalar	main	epoch	TIMESTAMP WITH TIME ZONE		DOUBLE	fallible
+scalar	main	epoch	TIMESTAMPTZ_NS		DOUBLE	fallible
+scalar	main	epoch	TIMESTAMP_NS		DOUBLE	-
+scalar	main	epoch	TIME_NS		DOUBLE	-
+scalar	main	epoch_ms	BIGINT		TIMESTAMP	fallible
+scalar	main	epoch_ms	DATE		BIGINT	fallible
+scalar	main	epoch_ms	INTERVAL		BIGINT	fallible
+scalar	main	epoch_ms	TIME		BIGINT	fallible
+scalar	main	epoch_ms	TIME WITH TIME ZONE		BIGINT	fallible
+scalar	main	epoch_ms	TIMESTAMP		BIGINT	fallible
+scalar	main	epoch_ms	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	epoch_ms	TIMESTAMP_NS		BIGINT	fallible
+scalar	main	epoch_ms	TIME_NS		BIGINT	fallible
+scalar	main	epoch_ns	DATE		BIGINT	fallible
+scalar	main	epoch_ns	INTERVAL		BIGINT	fallible
+scalar	main	epoch_ns	TIME		BIGINT	fallible
+scalar	main	epoch_ns	TIME WITH TIME ZONE		BIGINT	fallible
+scalar	main	epoch_ns	TIMESTAMP		BIGINT	fallible
+scalar	main	epoch_ns	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	epoch_ns	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	epoch_ns	TIMESTAMP_NS		BIGINT	fallible
+scalar	main	epoch_ns	TIME_NS		BIGINT	fallible
+scalar	main	epoch_us	DATE		BIGINT	fallible
+scalar	main	epoch_us	INTERVAL		BIGINT	fallible
+scalar	main	epoch_us	TIME		BIGINT	fallible
+scalar	main	epoch_us	TIME WITH TIME ZONE		BIGINT	fallible
+scalar	main	epoch_us	TIMESTAMP		BIGINT	fallible
+scalar	main	epoch_us	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	epoch_us	TIMESTAMP_NS		BIGINT	fallible
+scalar	main	epoch_us	TIME_NS		BIGINT	fallible
+scalar	main	equi_width_bins	ANY,ANY,BIGINT,BOOLEAN		ANY[]	fallible
+scalar	main	equi_width_bins	BIGINT,BIGINT,BIGINT,BOOLEAN		ANY[]	fallible
+scalar	main	equi_width_bins	DOUBLE,DOUBLE,BIGINT,BOOLEAN		ANY[]	fallible
+scalar	main	equi_width_bins	TIMESTAMP,TIMESTAMP,BIGINT,BOOLEAN		ANY[]	fallible
+scalar	main	era	DATE		BIGINT	fallible
+scalar	main	era	INTERVAL		BIGINT	fallible
+scalar	main	era	TIMESTAMP		BIGINT	fallible
+scalar	main	era	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	era	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	error	VARCHAR		"NULL"	fallible
+scalar	main	even	DOUBLE		DOUBLE	-
+scalar	main	exp	DOUBLE		DOUBLE	-
+scalar	main	factorial	INTEGER		HUGEINT	fallible
+scalar	main	filter	ANY[],LAMBDA		ANY[]	fallible
+scalar	main	finalize	ANY		INVALID	-
+scalar	main	flatten	T[][]		T[]	-
+scalar	main	floor	DECIMAL		DECIMAL	-
+scalar	main	floor	DOUBLE		DOUBLE	-
+scalar	main	floor	FLOAT		FLOAT	-
+scalar	main	fmod	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	fmod	FLOAT,FLOAT		FLOAT	fallible
+scalar	main	format	VARCHAR	ANY	VARCHAR	fallible
+scalar	main	formatReadableDecimalSize	BIGINT		VARCHAR	-
+scalar	main	formatReadableSize	BIGINT		VARCHAR	-
+scalar	main	format_bytes	BIGINT		VARCHAR	-
+scalar	main	from_base64	VARCHAR		BLOB	fallible
+scalar	main	from_binary	VARCHAR		BLOB	fallible
+scalar	main	from_hex	VARCHAR		BLOB	fallible
+scalar	main	from_json	JSON,VARCHAR		ANY	fallible
+scalar	main	from_json	VARCHAR,VARCHAR		ANY	fallible
+scalar	main	from_json_strict	JSON,VARCHAR		ANY	fallible
+scalar	main	from_json_strict	VARCHAR,VARCHAR		ANY	fallible
+scalar	main	gamma	DOUBLE		DOUBLE	fallible
+scalar	main	gcd	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	gcd	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	gen_random_uuid			UUID	-
+scalar	main	generate_series	BIGINT		BIGINT[]	fallible
+scalar	main	generate_series	BIGINT,BIGINT		BIGINT[]	fallible
+scalar	main	generate_series	BIGINT,BIGINT,BIGINT		BIGINT[]	fallible
+scalar	main	generate_series	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE,INTERVAL		TIMESTAMP WITH TIME ZONE[]	fallible
+scalar	main	generate_series	TIMESTAMP,TIMESTAMP,INTERVAL		TIMESTAMP[]	fallible
+scalar	main	get_bit	BIT,INTEGER		INTEGER	fallible
+scalar	main	get_current_time			TIME WITH TIME ZONE	fallible
+scalar	main	get_current_timestamp			TIMESTAMP WITH TIME ZONE	-
+scalar	main	get_type	ANY		TYPE	-
+scalar	main	getvariable	VARCHAR		ANY	-
+scalar	main	grade_up	ANY[]		BIGINT[]	-
+scalar	main	grade_up	ANY[],VARCHAR		BIGINT[]	-
+scalar	main	grade_up	ANY[],VARCHAR,VARCHAR		BIGINT[]	-
+scalar	main	greatest	ANY	ANY	ANY	-
+scalar	main	greatest_common_divisor	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	greatest_common_divisor	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	hamming	VARCHAR,VARCHAR		BIGINT	fallible
+scalar	main	hash	ANY	ANY	UBIGINT	-
+scalar	main	hex	BIGINT		VARCHAR	-
+scalar	main	hex	BIGNUM		VARCHAR	-
+scalar	main	hex	BLOB		VARCHAR	-
+scalar	main	hex	HUGEINT		VARCHAR	-
+scalar	main	hex	UBIGINT		VARCHAR	-
+scalar	main	hex	UHUGEINT		VARCHAR	-
+scalar	main	hex	VARCHAR		VARCHAR	-
+scalar	main	hive_partition_component	VARCHAR,ANY		VARCHAR	-
+scalar	main	hour	DATE		BIGINT	-
+scalar	main	hour	INTERVAL		BIGINT	-
+scalar	main	hour	TIME		BIGINT	-
+scalar	main	hour	TIME WITH TIME ZONE		BIGINT	-
+scalar	main	hour	TIMESTAMP		BIGINT	-
+scalar	main	hour	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	hour	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	hour	TIMESTAMP_NS		BIGINT	-
+scalar	main	hour	TIME_NS		BIGINT	-
+scalar	main	icu_collate_aa	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_af	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_am	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ar	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ar_sa	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_as	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_az	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_bal	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_be	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_bg	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_blo	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_bn	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_bo	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_br	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_bs	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ca	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ceb	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_chr	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_cs	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_cu	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_cy	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_da	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_de	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_de_at	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_dsb	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_dz	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ee	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_el	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_en	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_en_us	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_eo	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_es	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_et	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_fa	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_fa_af	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ff	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_fi	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_fil	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_fo	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_fr	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_fr_ca	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_fy	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ga	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_gl	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_gu	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ha	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_haw	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_he	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_he_il	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_hi	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_hr	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_hsb	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_hu	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_hy	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_id	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_id_id	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ig	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_is	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_it	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ja	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ka	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_kk	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_kl	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_km	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_kn	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ko	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_kok	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ku	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ky	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_lb	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_lij	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_lkt	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ln	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_lo	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_lt	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_lv	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_mk	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ml	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_mn	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_mr	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ms	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_mt	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_my	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_nb	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_nb_no	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ne	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_nl	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_nn	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_no	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_noaccent	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_nso	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_om	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_or	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_pa	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_pa_in	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_pl	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ps	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_pt	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ro	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ru	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_sa	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_se	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_sgs	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_si	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_sk	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_sl	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_smn	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_sq	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_sr	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_sr_ba	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_sr_me	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_sr_rs	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ssy	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_st	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_sv	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_sw	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ta	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_te	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_th	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_tk	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_tn	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_to	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_tr	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ug	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_uk	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_ur	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_uz	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_vi	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_vo	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_wae	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_wo	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_xh	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_yi	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_yo	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_zh	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_zh_cn	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_zh_hk	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_zh_mo	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_zh_sg	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_zh_tw	VARCHAR		VARCHAR	-
+scalar	main	icu_collate_zu	VARCHAR		VARCHAR	-
+scalar	main	icu_sort_key	VARCHAR,VARCHAR		VARCHAR	-
+scalar	main	ilike_escape	VARCHAR,VARCHAR,VARCHAR		BOOLEAN	fallible
+scalar	main	in_search_path	VARCHAR,VARCHAR		BOOLEAN	-
+scalar	main	index_key	STRUCT,VARCHAR	ANY	BLOB	-
+scalar	main	instr	VARCHAR,VARCHAR		BIGINT	-
+scalar	main	invoke	LAMBDA,ANY	ANY	ANY	fallible
+scalar	main	is_histogram_other_bin	ANY		BOOLEAN	-
+scalar	main	isfinite	DATE		BOOLEAN	-
+scalar	main	isfinite	DOUBLE		BOOLEAN	-
+scalar	main	isfinite	FLOAT		BOOLEAN	-
+scalar	main	isfinite	TIMESTAMP		BOOLEAN	-
+scalar	main	isfinite	TIMESTAMP WITH TIME ZONE		BOOLEAN	-
+scalar	main	isinf	DATE		BOOLEAN	-
+scalar	main	isinf	DOUBLE		BOOLEAN	-
+scalar	main	isinf	FLOAT		BOOLEAN	-
+scalar	main	isinf	TIMESTAMP		BOOLEAN	-
+scalar	main	isinf	TIMESTAMP WITH TIME ZONE		BOOLEAN	-
+scalar	main	isnan	DOUBLE		BOOLEAN	-
+scalar	main	isnan	FLOAT		BOOLEAN	-
+scalar	main	isodow	DATE		BIGINT	fallible
+scalar	main	isodow	INTERVAL		BIGINT	fallible
+scalar	main	isodow	TIMESTAMP		BIGINT	fallible
+scalar	main	isodow	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	isodow	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	isoyear	DATE		BIGINT	fallible
+scalar	main	isoyear	INTERVAL		BIGINT	fallible
+scalar	main	isoyear	TIMESTAMP		BIGINT	fallible
+scalar	main	isoyear	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	isoyear	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	jaccard	VARCHAR,VARCHAR		DOUBLE	fallible
+scalar	main	jaro_similarity	VARCHAR,VARCHAR		DOUBLE	-
+scalar	main	jaro_similarity	VARCHAR,VARCHAR,DOUBLE		DOUBLE	-
+scalar	main	jaro_winkler_similarity	VARCHAR,VARCHAR		DOUBLE	-
+scalar	main	jaro_winkler_similarity	VARCHAR,VARCHAR,DOUBLE		DOUBLE	-
+scalar	main	json_array		ANY	JSON	-
+scalar	main	json_array_length	JSON		UBIGINT	-
+scalar	main	json_array_length	JSON,VARCHAR		UBIGINT	fallible
+scalar	main	json_array_length	JSON,VARCHAR[]		UBIGINT[]	fallible
+scalar	main	json_array_length	VARCHAR		UBIGINT	fallible
+scalar	main	json_array_length	VARCHAR,VARCHAR		UBIGINT	fallible
+scalar	main	json_array_length	VARCHAR,VARCHAR[]		UBIGINT[]	fallible
+scalar	main	json_contains	JSON,JSON		BOOLEAN	-
+scalar	main	json_contains	JSON,VARCHAR		BOOLEAN	fallible
+scalar	main	json_contains	VARCHAR,JSON		BOOLEAN	fallible
+scalar	main	json_contains	VARCHAR,VARCHAR		BOOLEAN	fallible
+scalar	main	json_deep_merge	JSON,JSON	JSON	JSON	fallible
+scalar	main	json_deserialize_sql	JSON		VARCHAR	fallible
+scalar	main	json_exists	JSON,VARCHAR		BOOLEAN	fallible
+scalar	main	json_exists	JSON,VARCHAR[]		BOOLEAN[]	fallible
+scalar	main	json_exists	VARCHAR,VARCHAR		BOOLEAN	fallible
+scalar	main	json_exists	VARCHAR,VARCHAR[]		BOOLEAN[]	fallible
+scalar	main	json_extract	JSON,BIGINT		JSON	-
+scalar	main	json_extract	JSON,VARCHAR		JSON	fallible
+scalar	main	json_extract	JSON,VARCHAR[]		JSON[]	fallible
+scalar	main	json_extract	VARCHAR,BIGINT		JSON	fallible
+scalar	main	json_extract	VARCHAR,VARCHAR		JSON	fallible
+scalar	main	json_extract	VARCHAR,VARCHAR[]		JSON[]	fallible
+scalar	main	json_extract_path	JSON,BIGINT		JSON	-
+scalar	main	json_extract_path	JSON,VARCHAR		JSON	fallible
+scalar	main	json_extract_path	JSON,VARCHAR[]		JSON[]	fallible
+scalar	main	json_extract_path	VARCHAR,BIGINT		JSON	fallible
+scalar	main	json_extract_path	VARCHAR,VARCHAR		JSON	fallible
+scalar	main	json_extract_path	VARCHAR,VARCHAR[]		JSON[]	fallible
+scalar	main	json_extract_path_text	JSON,BIGINT		VARCHAR	-
+scalar	main	json_extract_path_text	JSON,VARCHAR		VARCHAR	fallible
+scalar	main	json_extract_path_text	JSON,VARCHAR[]		VARCHAR[]	fallible
+scalar	main	json_extract_path_text	VARCHAR,BIGINT		VARCHAR	fallible
+scalar	main	json_extract_path_text	VARCHAR,VARCHAR		VARCHAR	fallible
+scalar	main	json_extract_path_text	VARCHAR,VARCHAR[]		VARCHAR[]	fallible
+scalar	main	json_extract_string	JSON,BIGINT		VARCHAR	-
+scalar	main	json_extract_string	JSON,VARCHAR		VARCHAR	fallible
+scalar	main	json_extract_string	JSON,VARCHAR[]		VARCHAR[]	fallible
+scalar	main	json_extract_string	VARCHAR,BIGINT		VARCHAR	fallible
+scalar	main	json_extract_string	VARCHAR,VARCHAR		VARCHAR	fallible
+scalar	main	json_extract_string	VARCHAR,VARCHAR[]		VARCHAR[]	fallible
+scalar	main	json_insert	JSON,VARCHAR,JSON		JSON	fallible
+scalar	main	json_keys	JSON		VARCHAR[]	-
+scalar	main	json_keys	JSON,VARCHAR		VARCHAR[]	fallible
+scalar	main	json_keys	JSON,VARCHAR[]		VARCHAR[][]	fallible
+scalar	main	json_keys	VARCHAR		VARCHAR[]	fallible
+scalar	main	json_keys	VARCHAR,VARCHAR		VARCHAR[]	fallible
+scalar	main	json_keys	VARCHAR,VARCHAR[]		VARCHAR[][]	fallible
+scalar	main	json_merge_patch	JSON,JSON	JSON	JSON	-
+scalar	main	json_merge_patch_diff	JSON,JSON		JSON	fallible
+scalar	main	json_normalize	JSON		VARCHAR	-
+scalar	main	json_object		ANY	JSON	fallible
+scalar	main	json_pretty	JSON		VARCHAR	-
+scalar	main	json_quote		ANY	JSON	-
+scalar	main	json_remove	JSON,VARCHAR		JSON	fallible
+scalar	main	json_replace	JSON,VARCHAR,JSON		JSON	fallible
+scalar	main	json_serialize_plan	VARCHAR,BOOLEAN,BOOLEAN,BOOLEAN,BOOLEAN,BOOLEAN		JSON	-
+scalar	main	json_serialize_sql	VARCHAR,BOOLEAN,BOOLEAN,BOOLEAN,BOOLEAN		JSON	-
+scalar	main	json_set	JSON,VARCHAR,JSON		JSON	fallible
+scalar	main	json_strip_nulls	JSON		JSON	-
+scalar	main	json_structure	JSON		JSON	-
+scalar	main	json_structure	VARCHAR		JSON	fallible
+scalar	main	json_transform	JSON,VARCHAR		ANY	fallible
+scalar	main	json_transform	VARCHAR,VARCHAR		ANY	fallible
+scalar	main	json_transform_strict	JSON,VARCHAR		ANY	fallible
+scalar	main	json_transform_strict	VARCHAR,VARCHAR		ANY	fallible
+scalar	main	json_type	JSON		VARCHAR	-
+scalar	main	json_type	JSON,VARCHAR		VARCHAR	fallible
+scalar	main	json_type	JSON,VARCHAR[]		VARCHAR[]	fallible
+scalar	main	json_type	VARCHAR		VARCHAR	fallible
+scalar	main	json_type	VARCHAR,VARCHAR		VARCHAR	fallible
+scalar	main	json_type	VARCHAR,VARCHAR[]		VARCHAR[]	fallible
+scalar	main	json_valid	JSON		BOOLEAN	-
+scalar	main	json_valid	VARCHAR		BOOLEAN	-
+scalar	main	json_value	JSON,BIGINT		VARCHAR	-
+scalar	main	json_value	JSON,VARCHAR		VARCHAR	fallible
+scalar	main	json_value	JSON,VARCHAR[]		VARCHAR[]	fallible
+scalar	main	json_value	VARCHAR,BIGINT		VARCHAR	fallible
+scalar	main	json_value	VARCHAR,VARCHAR		VARCHAR	fallible
+scalar	main	json_value	VARCHAR,VARCHAR[]		VARCHAR[]	fallible
+scalar	main	julian	DATE		DOUBLE	-
+scalar	main	julian	TIMESTAMP		DOUBLE	-
+scalar	main	julian	TIMESTAMP WITH TIME ZONE		DOUBLE	fallible
+scalar	main	julian	TIMESTAMPTZ_NS		DOUBLE	fallible
+scalar	main	last_day	DATE		DATE	fallible
+scalar	main	last_day	TIMESTAMP		DATE	fallible
+scalar	main	last_day	TIMESTAMP WITH TIME ZONE		DATE	fallible
+scalar	main	last_day	TIMESTAMPTZ_NS		DATE	fallible
+scalar	main	lcase	VARCHAR		VARCHAR	-
+scalar	main	lcm	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	lcm	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	least	ANY	ANY	ANY	-
+scalar	main	least_common_multiple	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	least_common_multiple	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	left	VARCHAR,BIGINT		VARCHAR	fallible
+scalar	main	left_grapheme	VARCHAR,BIGINT		VARCHAR	fallible
+scalar	main	len	ANY[]		BIGINT	-
+scalar	main	len	BIT		BIGINT	-
+scalar	main	len	VARCHAR		BIGINT	-
+scalar	main	length	ANY[]		BIGINT	-
+scalar	main	length	BIT		BIGINT	-
+scalar	main	length	VARCHAR		BIGINT	-
+scalar	main	length_grapheme	VARCHAR		BIGINT	-
+scalar	main	levenshtein	VARCHAR,VARCHAR		BIGINT	-
+scalar	main	lgamma	DOUBLE		DOUBLE	fallible
+scalar	main	like_escape	VARCHAR,VARCHAR,VARCHAR		BOOLEAN	fallible
+scalar	main	list_aggr	ANY[],VARCHAR	ANY	ANY	fallible
+scalar	main	list_aggregate	ANY[],VARCHAR	ANY	ANY	fallible
+scalar	main	list_apply	ANY[],LAMBDA		ANY[]	fallible
+scalar	main	list_cat		ANY[]	ANY[]	-
+scalar	main	list_concat		ANY[]	ANY[]	-
+scalar	main	list_contains	T[],T		BOOLEAN	-
+scalar	main	list_cosine_distance	DOUBLE[],DOUBLE[]		DOUBLE	fallible
+scalar	main	list_cosine_distance	FLOAT[],FLOAT[]		FLOAT	fallible
+scalar	main	list_cosine_similarity	DOUBLE[],DOUBLE[]		DOUBLE	fallible
+scalar	main	list_cosine_similarity	FLOAT[],FLOAT[]		FLOAT	fallible
+scalar	main	list_distance	DOUBLE[],DOUBLE[]		DOUBLE	fallible
+scalar	main	list_distance	FLOAT[],FLOAT[]		FLOAT	fallible
+scalar	main	list_distinct	T[]		T[]	-
+scalar	main	list_dot_product	DOUBLE[],DOUBLE[]		DOUBLE	fallible
+scalar	main	list_dot_product	FLOAT[],FLOAT[]		FLOAT	fallible
+scalar	main	list_element	T[],BIGINT		T	fallible
+scalar	main	list_element	VARCHAR,BIGINT		VARCHAR	-
+scalar	main	list_extract	T[],BIGINT		T	fallible
+scalar	main	list_extract	VARCHAR,BIGINT		VARCHAR	-
+scalar	main	list_filter	ANY[],LAMBDA		ANY[]	fallible
+scalar	main	list_grade_up	ANY[]		BIGINT[]	-
+scalar	main	list_grade_up	ANY[],VARCHAR		BIGINT[]	-
+scalar	main	list_grade_up	ANY[],VARCHAR,VARCHAR		BIGINT[]	-
+scalar	main	list_has	T[],T		BOOLEAN	-
+scalar	main	list_has_all	T[],T[]		BOOLEAN	-
+scalar	main	list_has_any	T[],T[]		BOOLEAN	-
+scalar	main	list_indexof	T[],T		INTEGER	-
+scalar	main	list_inner_product	DOUBLE[],DOUBLE[]		DOUBLE	fallible
+scalar	main	list_inner_product	FLOAT[],FLOAT[]		FLOAT	fallible
+scalar	main	list_intersect	T[],T[]		T[]	-
+scalar	main	list_negative_dot_product	DOUBLE[],DOUBLE[]		DOUBLE	fallible
+scalar	main	list_negative_dot_product	FLOAT[],FLOAT[]		FLOAT	fallible
+scalar	main	list_negative_inner_product	DOUBLE[],DOUBLE[]		DOUBLE	fallible
+scalar	main	list_negative_inner_product	FLOAT[],FLOAT[]		FLOAT	fallible
+scalar	main	list_pack			"NULL"[]	-
+scalar	main	list_pack	T	T	T[]	-
+scalar	main	list_position	T[],T		INTEGER	-
+scalar	main	list_reduce	ANY[],LAMBDA		ANY	fallible
+scalar	main	list_reduce	ANY[],LAMBDA,ANY		ANY	fallible
+scalar	main	list_resize	ANY[],ANY		ANY[]	fallible
+scalar	main	list_resize	ANY[],ANY,ANY		ANY[]	fallible
+scalar	main	list_reverse_sort	ANY[]		ANY[]	-
+scalar	main	list_reverse_sort	ANY[],VARCHAR		ANY[]	-
+scalar	main	list_select	T[],BIGINT[]		T[]	fallible
+scalar	main	list_slice	ANY,ANY,ANY		ANY	fallible
+scalar	main	list_slice	ANY,ANY,ANY,BIGINT		ANY	fallible
+scalar	main	list_sort	ANY[]		ANY[]	-
+scalar	main	list_sort	ANY[],VARCHAR		ANY[]	-
+scalar	main	list_sort	ANY[],VARCHAR,VARCHAR		ANY[]	-
+scalar	main	list_transform	ANY[],LAMBDA		ANY[]	fallible
+scalar	main	list_unique	ANY[]		UBIGINT	-
+scalar	main	list_value			"NULL"[]	-
+scalar	main	list_value	T	T	T[]	-
+scalar	main	list_where	T[],BOOLEAN[]		T[]	fallible
+scalar	main	list_zip		ANY	STRUCT[]	-
+scalar	main	ln	DOUBLE		DOUBLE	fallible
+scalar	main	log	DOUBLE		DOUBLE	fallible
+scalar	main	log	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	log10	DOUBLE		DOUBLE	fallible
+scalar	main	log2	DOUBLE		DOUBLE	fallible
+scalar	main	lower	VARCHAR		VARCHAR	-
+scalar	main	lpad	VARCHAR,INTEGER,VARCHAR		VARCHAR	fallible
+scalar	main	ltrim	VARCHAR		VARCHAR	-
+scalar	main	ltrim	VARCHAR,VARCHAR		VARCHAR	-
+scalar	main	make_date	BIGINT,BIGINT,BIGINT		DATE	fallible
+scalar	main	make_date	INTEGER		DATE	fallible
+scalar	main	make_date	STRUCT("year" BIGINT, "month" BIGINT, "day" BIGINT)		DATE	fallible
+scalar	main	make_time	BIGINT,BIGINT,DOUBLE		TIME	fallible
+scalar	main	make_timestamp	BIGINT		TIMESTAMP	fallible
+scalar	main	make_timestamp	BIGINT,BIGINT,BIGINT,BIGINT,BIGINT,DOUBLE		TIMESTAMP	fallible
+scalar	main	make_timestamp_ms	BIGINT		TIMESTAMP	fallible
+scalar	main	make_timestamp_ns	BIGINT		TIMESTAMP_NS	fallible
+scalar	main	make_timestamptz	BIGINT		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	make_timestamptz	BIGINT,BIGINT,BIGINT,BIGINT,BIGINT,DOUBLE		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	make_timestamptz	BIGINT,BIGINT,BIGINT,BIGINT,BIGINT,DOUBLE,VARCHAR		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	make_type	VARCHAR	ANY	TYPE	-
+scalar	main	map			MAP("NULL", "NULL")	fallible
+scalar	main	map	K[],V[]		MAP(K, V)	fallible
+scalar	main	map_concat		ANY	LIST	-
+scalar	main	map_contains	MAP(K, V),K		BOOLEAN	-
+scalar	main	map_entries	MAP(K, V)		STRUCT("key" K, "value" V)[]	-
+scalar	main	map_extract	MAP(K, V),K		V[]	-
+scalar	main	map_extract_value	MAP(K, V),K		V	-
+scalar	main	map_from_entries	TUPLE(K, V)[]		MAP(K, V)	fallible
+scalar	main	map_keys	MAP(K, V)		K[]	fallible
+scalar	main	map_values	MAP(K, V)		V[]	fallible
+scalar	main	md5	BLOB		VARCHAR	-
+scalar	main	md5	VARCHAR		VARCHAR	-
+scalar	main	md5_number	BLOB		UHUGEINT	-
+scalar	main	md5_number	VARCHAR		UHUGEINT	-
+scalar	main	microsecond	DATE		BIGINT	-
+scalar	main	microsecond	INTERVAL		BIGINT	-
+scalar	main	microsecond	TIME		BIGINT	-
+scalar	main	microsecond	TIME WITH TIME ZONE		BIGINT	-
+scalar	main	microsecond	TIMESTAMP		BIGINT	-
+scalar	main	microsecond	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	microsecond	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	microsecond	TIMESTAMP_NS		BIGINT	-
+scalar	main	microsecond	TIME_NS		BIGINT	-
+scalar	main	millennium	DATE		BIGINT	fallible
+scalar	main	millennium	INTERVAL		BIGINT	fallible
+scalar	main	millennium	TIMESTAMP		BIGINT	fallible
+scalar	main	millennium	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	millennium	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	millisecond	DATE		BIGINT	-
+scalar	main	millisecond	INTERVAL		BIGINT	-
+scalar	main	millisecond	TIME		BIGINT	-
+scalar	main	millisecond	TIME WITH TIME ZONE		BIGINT	-
+scalar	main	millisecond	TIMESTAMP		BIGINT	-
+scalar	main	millisecond	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	millisecond	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	millisecond	TIMESTAMP_NS		BIGINT	-
+scalar	main	millisecond	TIME_NS		BIGINT	-
+scalar	main	minute	DATE		BIGINT	-
+scalar	main	minute	INTERVAL		BIGINT	-
+scalar	main	minute	TIME		BIGINT	-
+scalar	main	minute	TIME WITH TIME ZONE		BIGINT	-
+scalar	main	minute	TIMESTAMP		BIGINT	-
+scalar	main	minute	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	minute	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	minute	TIMESTAMP_NS		BIGINT	-
+scalar	main	minute	TIME_NS		BIGINT	-
+scalar	main	mismatches	VARCHAR,VARCHAR		BIGINT	fallible
+scalar	main	mod	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	mod	DECIMAL,DECIMAL		DECIMAL	fallible
+scalar	main	mod	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	mod	FLOAT,FLOAT		FLOAT	fallible
+scalar	main	mod	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	mod	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	mod	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	mod	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	mod	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	mod	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	mod	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	mod	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	mod	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	month	DATE		BIGINT	fallible
+scalar	main	month	INTERVAL		BIGINT	fallible
+scalar	main	month	TIMESTAMP		BIGINT	fallible
+scalar	main	month	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	month	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	monthname	DATE		VARCHAR	-
+scalar	main	monthname	TIMESTAMP		VARCHAR	-
+scalar	main	monthname	TIMESTAMP WITH TIME ZONE		VARCHAR	fallible
+scalar	main	monthname	TIMESTAMPTZ_NS		VARCHAR	fallible
+scalar	main	multiply	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	multiply	BIGINT,INTERVAL		INTERVAL	fallible
+scalar	main	multiply	DECIMAL,DECIMAL		DECIMAL	fallible
+scalar	main	multiply	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	multiply	DOUBLE,INTERVAL		INTERVAL	fallible
+scalar	main	multiply	FLOAT,FLOAT		FLOAT	fallible
+scalar	main	multiply	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	multiply	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	multiply	INTERVAL,BIGINT		INTERVAL	fallible
+scalar	main	multiply	INTERVAL,DOUBLE		INTERVAL	fallible
+scalar	main	multiply	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	multiply	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	multiply	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	multiply	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	multiply	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	multiply	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	multiply	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	nanosecond	DATE		BIGINT	-
+scalar	main	nanosecond	INTERVAL		BIGINT	-
+scalar	main	nanosecond	TIME		BIGINT	-
+scalar	main	nanosecond	TIME WITH TIME ZONE		BIGINT	-
+scalar	main	nanosecond	TIMESTAMP		BIGINT	-
+scalar	main	nanosecond	TIMESTAMP WITH TIME ZONE		BIGINT	-
+scalar	main	nanosecond	TIMESTAMPTZ_NS		BIGINT	-
+scalar	main	nanosecond	TIMESTAMP_NS		BIGINT	-
+scalar	main	nanosecond	TIME_NS		BIGINT	-
+scalar	main	nextafter	DOUBLE,DOUBLE		DOUBLE	-
+scalar	main	nextafter	FLOAT,FLOAT		FLOAT	-
+scalar	main	nextval	VARCHAR		BIGINT	fallible
+scalar	main	nfc_normalize	VARCHAR		VARCHAR	-
+scalar	main	normalized_interval	INTERVAL		INTERVAL	-
+scalar	main	not_ilike_escape	VARCHAR,VARCHAR,VARCHAR		BOOLEAN	fallible
+scalar	main	not_like_escape	VARCHAR,VARCHAR,VARCHAR		BOOLEAN	fallible
+scalar	main	now			TIMESTAMP WITH TIME ZONE	-
+scalar	main	octet_length	BIT		BIGINT	-
+scalar	main	octet_length	BLOB		BIGINT	-
+scalar	main	ord	VARCHAR		INTEGER	-
+scalar	main	overlay	VARCHAR,VARCHAR,BIGINT		VARCHAR	-
+scalar	main	overlay	VARCHAR,VARCHAR,BIGINT,BIGINT		VARCHAR	-
+scalar	main	parse_dirname	VARCHAR		VARCHAR	-
+scalar	main	parse_dirname	VARCHAR,VARCHAR		VARCHAR	-
+scalar	main	parse_dirpath	VARCHAR		VARCHAR	-
+scalar	main	parse_dirpath	VARCHAR,VARCHAR		VARCHAR	-
+scalar	main	parse_duckdb_log_message	VARCHAR,VARCHAR		ANY	fallible
+scalar	main	parse_filename	VARCHAR		VARCHAR	-
+scalar	main	parse_filename	VARCHAR,BOOLEAN		VARCHAR	-
+scalar	main	parse_filename	VARCHAR,BOOLEAN,VARCHAR		VARCHAR	-
+scalar	main	parse_filename	VARCHAR,VARCHAR		VARCHAR	-
+scalar	main	parse_formatted_bytes	VARCHAR		UBIGINT	fallible
+scalar	main	parse_path	VARCHAR		VARCHAR[]	-
+scalar	main	parse_path	VARCHAR,VARCHAR		VARCHAR[]	-
+scalar	main	path_join	VARCHAR	VARCHAR	VARCHAR	fallible
+scalar	main	pi			DOUBLE	-
+scalar	main	position	VARCHAR,VARCHAR		BIGINT	-
+scalar	main	pow	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	power	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	prefix	VARCHAR,VARCHAR		BOOLEAN	-
+scalar	main	printf	VARCHAR	ANY	VARCHAR	fallible
+scalar	main	quarter	DATE		BIGINT	fallible
+scalar	main	quarter	INTERVAL		BIGINT	fallible
+scalar	main	quarter	TIMESTAMP		BIGINT	fallible
+scalar	main	quarter	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	quarter	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	radians	DOUBLE		DOUBLE	-
+scalar	main	random			DOUBLE	-
+scalar	main	range	BIGINT		BIGINT[]	fallible
+scalar	main	range	BIGINT,BIGINT		BIGINT[]	fallible
+scalar	main	range	BIGINT,BIGINT,BIGINT		BIGINT[]	fallible
+scalar	main	range	TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE,INTERVAL		TIMESTAMP WITH TIME ZONE[]	fallible
+scalar	main	range	TIMESTAMP,TIMESTAMP,INTERVAL		TIMESTAMP[]	fallible
+scalar	main	reduce	ANY[],LAMBDA		ANY	fallible
+scalar	main	reduce	ANY[],LAMBDA,ANY		ANY	fallible
+scalar	main	regexp_escape	VARCHAR		VARCHAR	-
+scalar	main	regexp_extract	VARCHAR,VARCHAR		VARCHAR	fallible
+scalar	main	regexp_extract	VARCHAR,VARCHAR,INTEGER		VARCHAR	fallible
+scalar	main	regexp_extract	VARCHAR,VARCHAR,INTEGER,VARCHAR		VARCHAR	fallible
+scalar	main	regexp_extract	VARCHAR,VARCHAR,VARCHAR		VARCHAR	fallible
+scalar	main	regexp_extract	VARCHAR,VARCHAR,VARCHAR[]		VARCHAR	fallible
+scalar	main	regexp_extract	VARCHAR,VARCHAR,VARCHAR[],VARCHAR		VARCHAR	fallible
+scalar	main	regexp_extract_all	VARCHAR,VARCHAR		VARCHAR[]	fallible
+scalar	main	regexp_extract_all	VARCHAR,VARCHAR,INTEGER		VARCHAR[]	fallible
+scalar	main	regexp_extract_all	VARCHAR,VARCHAR,INTEGER,VARCHAR		VARCHAR[]	fallible
+scalar	main	regexp_extract_all	VARCHAR,VARCHAR,VARCHAR[]		VARCHAR[]	fallible
+scalar	main	regexp_extract_all	VARCHAR,VARCHAR,VARCHAR[],VARCHAR		VARCHAR[]	fallible
+scalar	main	regexp_full_match	VARCHAR,VARCHAR		BOOLEAN	fallible
+scalar	main	regexp_full_match	VARCHAR,VARCHAR,VARCHAR		BOOLEAN	fallible
+scalar	main	regexp_matches	VARCHAR,VARCHAR		BOOLEAN	fallible
+scalar	main	regexp_matches	VARCHAR,VARCHAR,VARCHAR		BOOLEAN	fallible
+scalar	main	regexp_replace	VARCHAR,VARCHAR,VARCHAR		VARCHAR	fallible
+scalar	main	regexp_replace	VARCHAR,VARCHAR,VARCHAR,VARCHAR		VARCHAR	fallible
+scalar	main	regexp_split_to_array	VARCHAR,VARCHAR		VARCHAR[]	fallible
+scalar	main	regexp_split_to_array	VARCHAR,VARCHAR,VARCHAR		VARCHAR[]	fallible
+scalar	main	remap_struct	ANY,ANY,ANY,ANY		ANY	-
+scalar	main	repeat	BLOB,BIGINT		BLOB	fallible
+scalar	main	repeat	T[],BIGINT		T[]	fallible
+scalar	main	repeat	VARCHAR,BIGINT		VARCHAR	fallible
+scalar	main	replace	VARCHAR,VARCHAR,VARCHAR		VARCHAR	-
+scalar	main	replace_type	ANY,ANY,ANY		ANY	-
+scalar	main	reverse	VARCHAR		VARCHAR	-
+scalar	main	right	VARCHAR,BIGINT		VARCHAR	fallible
+scalar	main	right_grapheme	VARCHAR,BIGINT		VARCHAR	fallible
+scalar	main	round	BIGINT		BIGINT	-
+scalar	main	round	BIGINT,INTEGER		BIGINT	fallible
+scalar	main	round	DECIMAL		DECIMAL	fallible
+scalar	main	round	DECIMAL,INTEGER		DECIMAL	fallible
+scalar	main	round	DOUBLE		DOUBLE	-
+scalar	main	round	DOUBLE,INTEGER		DOUBLE	-
+scalar	main	round	FLOAT		FLOAT	-
+scalar	main	round	FLOAT,INTEGER		FLOAT	-
+scalar	main	round	HUGEINT		HUGEINT	-
+scalar	main	round	HUGEINT,INTEGER		HUGEINT	fallible
+scalar	main	round	INTEGER		INTEGER	-
+scalar	main	round	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	round	SMALLINT		SMALLINT	-
+scalar	main	round	SMALLINT,INTEGER		SMALLINT	fallible
+scalar	main	round	TINYINT		TINYINT	-
+scalar	main	round	TINYINT,INTEGER		TINYINT	fallible
+scalar	main	round_even	BIGINT,INTEGER		BIGINT	fallible
+scalar	main	round_even	DECIMAL,INTEGER		DECIMAL	fallible
+scalar	main	round_even	DOUBLE,INTEGER		DOUBLE	-
+scalar	main	round_even	FLOAT,INTEGER		FLOAT	-
+scalar	main	round_even	HUGEINT,INTEGER		HUGEINT	fallible
+scalar	main	round_even	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	round_even	SMALLINT,INTEGER		SMALLINT	fallible
+scalar	main	round_even	TINYINT,INTEGER		TINYINT	fallible
+scalar	main	roundbankers	BIGINT,INTEGER		BIGINT	fallible
+scalar	main	roundbankers	DECIMAL,INTEGER		DECIMAL	fallible
+scalar	main	roundbankers	DOUBLE,INTEGER		DOUBLE	-
+scalar	main	roundbankers	FLOAT,INTEGER		FLOAT	-
+scalar	main	roundbankers	HUGEINT,INTEGER		HUGEINT	fallible
+scalar	main	roundbankers	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	roundbankers	SMALLINT,INTEGER		SMALLINT	fallible
+scalar	main	roundbankers	TINYINT,INTEGER		TINYINT	fallible
+scalar	main	row		ANY	TUPLE	-
+scalar	main	row_to_json		ANY	JSON	-
+scalar	main	rpad	VARCHAR,INTEGER,VARCHAR		VARCHAR	fallible
+scalar	main	rtrim	VARCHAR		VARCHAR	-
+scalar	main	rtrim	VARCHAR,VARCHAR		VARCHAR	-
+scalar	main	second	DATE		BIGINT	-
+scalar	main	second	INTERVAL		BIGINT	-
+scalar	main	second	TIME		BIGINT	-
+scalar	main	second	TIME WITH TIME ZONE		BIGINT	-
+scalar	main	second	TIMESTAMP		BIGINT	-
+scalar	main	second	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	second	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	second	TIMESTAMP_NS		BIGINT	-
+scalar	main	second	TIME_NS		BIGINT	-
+scalar	main	set_bit	BIT,INTEGER,INTEGER		BIT	fallible
+scalar	main	setseed	DOUBLE		"NULL"	fallible
+scalar	main	setval	VARCHAR,BIGINT		BIGINT	fallible
+scalar	main	setval	VARCHAR,BIGINT,BOOLEAN		BIGINT	fallible
+scalar	main	sha1	BLOB		VARCHAR	-
+scalar	main	sha1	VARCHAR		VARCHAR	-
+scalar	main	sha256	BLOB		VARCHAR	-
+scalar	main	sha256	VARCHAR		VARCHAR	-
+scalar	main	sign	BIGINT		TINYINT	-
+scalar	main	sign	DOUBLE		TINYINT	-
+scalar	main	sign	FLOAT		TINYINT	-
+scalar	main	sign	HUGEINT		TINYINT	-
+scalar	main	sign	INTEGER		TINYINT	-
+scalar	main	sign	SMALLINT		TINYINT	-
+scalar	main	sign	TINYINT		TINYINT	-
+scalar	main	sign	UBIGINT		TINYINT	-
+scalar	main	sign	UHUGEINT		TINYINT	-
+scalar	main	sign	UINTEGER		TINYINT	-
+scalar	main	sign	USMALLINT		TINYINT	-
+scalar	main	sign	UTINYINT		TINYINT	-
+scalar	main	signbit	DOUBLE		BOOLEAN	-
+scalar	main	signbit	FLOAT		BOOLEAN	-
+scalar	main	sin	DOUBLE		DOUBLE	fallible
+scalar	main	sinh	DOUBLE		DOUBLE	-
+scalar	main	sleep_ms	BIGINT		"NULL"	-
+scalar	main	split	VARCHAR,VARCHAR		VARCHAR[]	-
+scalar	main	sqrt	DOUBLE		DOUBLE	fallible
+scalar	main	st_asbinary	GEOMETRY		BLOB	-
+scalar	main	st_asgeojson	GEOMETRY		JSON	fallible
+scalar	main	st_astext	GEOMETRY		VARCHAR	-
+scalar	main	st_aswkb	GEOMETRY		BLOB	-
+scalar	main	st_aswkt	GEOMETRY		VARCHAR	-
+scalar	main	st_crs	GEOMETRY		VARCHAR	-
+scalar	main	st_geomfromgeojson	JSON		GEOMETRY	fallible
+scalar	main	st_geomfromgeojson	VARCHAR		GEOMETRY	fallible
+scalar	main	st_geomfromwkb	BLOB		GEOMETRY	fallible
+scalar	main	st_intersects_extent	GEOMETRY,GEOMETRY		BOOLEAN	-
+scalar	main	st_setcrs	GEOMETRY,VARCHAR		GEOMETRY	-
+scalar	main	starts_with	VARCHAR,VARCHAR		BOOLEAN	-
+scalar	main	stats	ANY		VARIANT	-
+scalar	main	str_split	VARCHAR,VARCHAR		VARCHAR[]	-
+scalar	main	str_split_regex	VARCHAR,VARCHAR		VARCHAR[]	fallible
+scalar	main	str_split_regex	VARCHAR,VARCHAR,VARCHAR		VARCHAR[]	fallible
+scalar	main	strftime	DATE,VARCHAR		VARCHAR	fallible
+scalar	main	strftime	TIMESTAMP WITH TIME ZONE,VARCHAR		VARCHAR	fallible
+scalar	main	strftime	TIMESTAMP,VARCHAR		VARCHAR	fallible
+scalar	main	strftime	TIMESTAMPTZ_NS,VARCHAR		VARCHAR	fallible
+scalar	main	strftime	TIMESTAMP_NS,VARCHAR		VARCHAR	fallible
+scalar	main	strftime	VARCHAR,DATE		VARCHAR	fallible
+scalar	main	strftime	VARCHAR,TIMESTAMP		VARCHAR	fallible
+scalar	main	strftime	VARCHAR,TIMESTAMP WITH TIME ZONE		VARCHAR	fallible
+scalar	main	strftime	VARCHAR,TIMESTAMPTZ_NS		VARCHAR	fallible
+scalar	main	strftime	VARCHAR,TIMESTAMP_NS		VARCHAR	fallible
+scalar	main	string_split	VARCHAR,VARCHAR		VARCHAR[]	-
+scalar	main	string_split_regex	VARCHAR,VARCHAR		VARCHAR[]	fallible
+scalar	main	string_split_regex	VARCHAR,VARCHAR,VARCHAR		VARCHAR[]	fallible
+scalar	main	string_to_array	VARCHAR,VARCHAR		VARCHAR[]	-
+scalar	main	strip_accents	VARCHAR		VARCHAR	-
+scalar	main	strlen	VARCHAR		BIGINT	-
+scalar	main	strpos	VARCHAR,VARCHAR		BIGINT	-
+scalar	main	strptime	VARCHAR,VARCHAR		TIMESTAMP	fallible
+scalar	main	strptime	VARCHAR,VARCHAR[]		TIMESTAMP	fallible
+scalar	main	struct_concat		ANY	STRUCT	-
+scalar	main	struct_contains	TUPLE,ANY		BOOLEAN	-
+scalar	main	struct_extract	STRUCT,VARCHAR		ANY	-
+scalar	main	struct_extract	TUPLE,BIGINT		ANY	-
+scalar	main	struct_extract_at	STRUCT,BIGINT		ANY	-
+scalar	main	struct_has	TUPLE,ANY		BOOLEAN	-
+scalar	main	struct_indexof	TUPLE,ANY		INTEGER	-
+scalar	main	struct_insert	ANY	ANY	STRUCT	-
+scalar	main	struct_keys	ANY		VARCHAR[]	-
+scalar	main	struct_pack		ANY	STRUCT	-
+scalar	main	struct_position	TUPLE,ANY		INTEGER	-
+scalar	main	struct_update	ANY	ANY	STRUCT	-
+scalar	main	struct_values	STRUCT		TUPLE	-
+scalar	main	substr	VARCHAR,BIGINT		VARCHAR	fallible
+scalar	main	substr	VARCHAR,BIGINT,BIGINT		VARCHAR	fallible
+scalar	main	substring	VARCHAR,BIGINT		VARCHAR	fallible
+scalar	main	substring	VARCHAR,BIGINT,BIGINT		VARCHAR	fallible
+scalar	main	substring_grapheme	VARCHAR,BIGINT		VARCHAR	fallible
+scalar	main	substring_grapheme	VARCHAR,BIGINT,BIGINT		VARCHAR	fallible
+scalar	main	subtract	BIGINT		BIGINT	fallible
+scalar	main	subtract	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	subtract	BIGNUM		BIGNUM	-
+scalar	main	subtract	BIGNUM,BIGNUM		BIGNUM	-
+scalar	main	subtract	DATE,DATE		BIGINT	fallible
+scalar	main	subtract	DATE,INTEGER		DATE	fallible
+scalar	main	subtract	DATE,INTERVAL		TIMESTAMP	fallible
+scalar	main	subtract	DECIMAL		DECIMAL	-
+scalar	main	subtract	DECIMAL,DECIMAL		DECIMAL	fallible
+scalar	main	subtract	DOUBLE		DOUBLE	fallible
+scalar	main	subtract	DOUBLE,DOUBLE		DOUBLE	fallible
+scalar	main	subtract	FLOAT		FLOAT	fallible
+scalar	main	subtract	FLOAT,FLOAT		FLOAT	fallible
+scalar	main	subtract	HUGEINT		HUGEINT	fallible
+scalar	main	subtract	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	subtract	INTEGER		INTEGER	fallible
+scalar	main	subtract	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	subtract	INTERVAL		INTERVAL	fallible
+scalar	main	subtract	INTERVAL,INTERVAL		INTERVAL	fallible
+scalar	main	subtract	SMALLINT		SMALLINT	fallible
+scalar	main	subtract	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	subtract	TIME WITH TIME ZONE,INTERVAL		TIME WITH TIME ZONE	fallible
+scalar	main	subtract	TIME,INTERVAL		TIME	fallible
+scalar	main	subtract	TIMESTAMP,INTERVAL		TIMESTAMP	fallible
+scalar	main	subtract	TIMESTAMP,TIMESTAMP		INTERVAL	fallible
+scalar	main	subtract	TIMESTAMP_MS,INTERVAL		TIMESTAMP	fallible
+scalar	main	subtract	TIMESTAMP_NS,INTERVAL		TIMESTAMP_NS	fallible
+scalar	main	subtract	TIMESTAMP_S,INTERVAL		TIMESTAMP	fallible
+scalar	main	subtract	TINYINT		TINYINT	fallible
+scalar	main	subtract	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	subtract	UBIGINT		UBIGINT	fallible
+scalar	main	subtract	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	subtract	UHUGEINT		UHUGEINT	fallible
+scalar	main	subtract	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	subtract	UINTEGER		UINTEGER	fallible
+scalar	main	subtract	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	subtract	USMALLINT		USMALLINT	fallible
+scalar	main	subtract	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	subtract	UTINYINT		UTINYINT	fallible
+scalar	main	subtract	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	suffix	VARCHAR,VARCHAR		BOOLEAN	-
+scalar	main	switch	K,MAP(K, V)		V	-
+scalar	main	switch	K,MAP(K, V),V		V	-
+scalar	main	switch	MAP(K, V)		V	-
+scalar	main	switch	MAP(K, V),V		V	-
+scalar	main	tan	DOUBLE		DOUBLE	fallible
+scalar	main	tanh	DOUBLE		DOUBLE	-
+scalar	main	time_bucket	INTERVAL,DATE		DATE	fallible
+scalar	main	time_bucket	INTERVAL,DATE,DATE		DATE	fallible
+scalar	main	time_bucket	INTERVAL,DATE,INTERVAL		DATE	fallible
+scalar	main	time_bucket	INTERVAL,TIME		TIME	fallible
+scalar	main	time_bucket	INTERVAL,TIME,INTERVAL		TIME	fallible
+scalar	main	time_bucket	INTERVAL,TIME,TIME		TIME	fallible
+scalar	main	time_bucket	INTERVAL,TIMESTAMP		TIMESTAMP	fallible
+scalar	main	time_bucket	INTERVAL,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	time_bucket	INTERVAL,TIMESTAMP WITH TIME ZONE,INTERVAL		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	time_bucket	INTERVAL,TIMESTAMP WITH TIME ZONE,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	time_bucket	INTERVAL,TIMESTAMP WITH TIME ZONE,VARCHAR		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	time_bucket	INTERVAL,TIMESTAMP,INTERVAL		TIMESTAMP	fallible
+scalar	main	time_bucket	INTERVAL,TIMESTAMP,TIMESTAMP		TIMESTAMP	fallible
+scalar	main	time_bucket	INTERVAL,TIMESTAMPTZ_NS		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	time_bucket	INTERVAL,TIMESTAMPTZ_NS,INTERVAL		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	time_bucket	INTERVAL,TIMESTAMPTZ_NS,TIMESTAMP WITH TIME ZONE		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	time_bucket	INTERVAL,TIMESTAMPTZ_NS,VARCHAR		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	timetz_byte_comparable	TIME WITH TIME ZONE		UBIGINT	-
+scalar	main	timezone	DATE		BIGINT	fallible
+scalar	main	timezone	INTERVAL		BIGINT	fallible
+scalar	main	timezone	INTERVAL,TIME WITH TIME ZONE		TIME WITH TIME ZONE	fallible
+scalar	main	timezone	TIME		BIGINT	fallible
+scalar	main	timezone	TIME WITH TIME ZONE		BIGINT	fallible
+scalar	main	timezone	TIMESTAMP		BIGINT	fallible
+scalar	main	timezone	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	timezone	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	timezone	TIMESTAMP_NS		BIGINT	fallible
+scalar	main	timezone	TIME_NS		BIGINT	fallible
+scalar	main	timezone	VARCHAR,DATE		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	timezone	VARCHAR,TIME WITH TIME ZONE		TIME WITH TIME ZONE	fallible
+scalar	main	timezone	VARCHAR,TIMESTAMP		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	timezone	VARCHAR,TIMESTAMP WITH TIME ZONE		TIMESTAMP	fallible
+scalar	main	timezone	VARCHAR,TIMESTAMPTZ_NS		TIMESTAMP_NS	fallible
+scalar	main	timezone	VARCHAR,TIMESTAMP_NS		TIMESTAMPTZ_NS	fallible
+scalar	main	timezone_hour	DATE		BIGINT	fallible
+scalar	main	timezone_hour	INTERVAL		BIGINT	fallible
+scalar	main	timezone_hour	TIME		BIGINT	-
+scalar	main	timezone_hour	TIME WITH TIME ZONE		BIGINT	-
+scalar	main	timezone_hour	TIMESTAMP		BIGINT	-
+scalar	main	timezone_hour	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	timezone_hour	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	timezone_hour	TIMESTAMP_NS		BIGINT	-
+scalar	main	timezone_hour	TIME_NS		BIGINT	-
+scalar	main	timezone_minute	DATE		BIGINT	fallible
+scalar	main	timezone_minute	INTERVAL		BIGINT	fallible
+scalar	main	timezone_minute	TIME		BIGINT	-
+scalar	main	timezone_minute	TIME WITH TIME ZONE		BIGINT	-
+scalar	main	timezone_minute	TIMESTAMP		BIGINT	-
+scalar	main	timezone_minute	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	timezone_minute	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	timezone_minute	TIMESTAMP_NS		BIGINT	-
+scalar	main	timezone_minute	TIME_NS		BIGINT	-
+scalar	main	to_aggregate_state	ANY,VARCHAR,ANY[]		ANY	-
+scalar	main	to_aggregate_state	ANY,VARCHAR,ANY[],ANY		ANY	-
+scalar	main	to_aggregate_state	ANY,VARCHAR,ANY[],ANY,ANY		ANY	-
+scalar	main	to_base	BIGINT,INTEGER,INTEGER		VARCHAR	fallible
+scalar	main	to_base64	BLOB		VARCHAR	-
+scalar	main	to_binary	BIGINT		VARCHAR	-
+scalar	main	to_binary	BIGNUM		VARCHAR	-
+scalar	main	to_binary	HUGEINT		VARCHAR	-
+scalar	main	to_binary	UBIGINT		VARCHAR	-
+scalar	main	to_binary	UHUGEINT		VARCHAR	-
+scalar	main	to_binary	VARCHAR		VARCHAR	-
+scalar	main	to_centuries	BIGINT		INTERVAL	fallible
+scalar	main	to_centuries	INTEGER		INTERVAL	fallible
+scalar	main	to_days	BIGINT		INTERVAL	fallible
+scalar	main	to_days	INTEGER		INTERVAL	fallible
+scalar	main	to_decades	BIGINT		INTERVAL	fallible
+scalar	main	to_decades	INTEGER		INTERVAL	fallible
+scalar	main	to_hex	BIGINT		VARCHAR	-
+scalar	main	to_hex	BIGNUM		VARCHAR	-
+scalar	main	to_hex	BLOB		VARCHAR	-
+scalar	main	to_hex	HUGEINT		VARCHAR	-
+scalar	main	to_hex	UBIGINT		VARCHAR	-
+scalar	main	to_hex	UHUGEINT		VARCHAR	-
+scalar	main	to_hex	VARCHAR		VARCHAR	-
+scalar	main	to_hours	BIGINT		INTERVAL	fallible
+scalar	main	to_json		ANY	JSON	-
+scalar	main	to_microseconds	BIGINT		INTERVAL	fallible
+scalar	main	to_millennia	BIGINT		INTERVAL	fallible
+scalar	main	to_millennia	INTEGER		INTERVAL	fallible
+scalar	main	to_milliseconds	DOUBLE		INTERVAL	fallible
+scalar	main	to_minutes	BIGINT		INTERVAL	fallible
+scalar	main	to_months	BIGINT		INTERVAL	fallible
+scalar	main	to_months	INTEGER		INTERVAL	fallible
+scalar	main	to_quarters	BIGINT		INTERVAL	fallible
+scalar	main	to_quarters	INTEGER		INTERVAL	fallible
+scalar	main	to_seconds	DOUBLE		INTERVAL	fallible
+scalar	main	to_timestamp	DOUBLE		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	to_weeks	BIGINT		INTERVAL	fallible
+scalar	main	to_weeks	INTEGER		INTERVAL	fallible
+scalar	main	to_years	BIGINT		INTERVAL	fallible
+scalar	main	to_years	INTEGER		INTERVAL	fallible
+scalar	main	today			DATE	-
+scalar	main	transaction_timestamp			TIMESTAMP WITH TIME ZONE	-
+scalar	main	translate	VARCHAR,VARCHAR,VARCHAR		VARCHAR	fallible
+scalar	main	trim	VARCHAR		VARCHAR	-
+scalar	main	trim	VARCHAR,VARCHAR		VARCHAR	-
+scalar	main	trunc	BIGINT		BIGINT	-
+scalar	main	trunc	BIGINT,INTEGER		BIGINT	-
+scalar	main	trunc	DECIMAL		DECIMAL	-
+scalar	main	trunc	DECIMAL,INTEGER		DECIMAL	-
+scalar	main	trunc	DOUBLE		DOUBLE	-
+scalar	main	trunc	DOUBLE,INTEGER		DOUBLE	-
+scalar	main	trunc	FLOAT		FLOAT	-
+scalar	main	trunc	FLOAT,INTEGER		FLOAT	-
+scalar	main	trunc	HUGEINT		HUGEINT	-
+scalar	main	trunc	HUGEINT,INTEGER		HUGEINT	-
+scalar	main	trunc	INTEGER		INTEGER	-
+scalar	main	trunc	INTEGER,INTEGER		INTEGER	-
+scalar	main	trunc	SMALLINT		SMALLINT	-
+scalar	main	trunc	SMALLINT,INTEGER		SMALLINT	-
+scalar	main	trunc	TINYINT		TINYINT	-
+scalar	main	trunc	TINYINT,INTEGER		TINYINT	-
+scalar	main	trunc	UBIGINT		UBIGINT	-
+scalar	main	trunc	UBIGINT,INTEGER		UBIGINT	-
+scalar	main	trunc	UHUGEINT		UHUGEINT	-
+scalar	main	trunc	UHUGEINT,INTEGER		UHUGEINT	-
+scalar	main	trunc	UINTEGER		UINTEGER	-
+scalar	main	trunc	UINTEGER,INTEGER		UINTEGER	-
+scalar	main	trunc	USMALLINT		USMALLINT	-
+scalar	main	trunc	USMALLINT,INTEGER		USMALLINT	-
+scalar	main	trunc	UTINYINT		UTINYINT	-
+scalar	main	trunc	UTINYINT,INTEGER		UTINYINT	-
+scalar	main	try_strptime	VARCHAR,VARCHAR		TIMESTAMP	-
+scalar	main	try_strptime	VARCHAR,VARCHAR[]		TIMESTAMP	-
+scalar	main	txid_current			UBIGINT	-
+scalar	main	typeof	ANY		VARCHAR	-
+scalar	main	ucase	VARCHAR		VARCHAR	-
+scalar	main	unbin	VARCHAR		BLOB	fallible
+scalar	main	unhex	VARCHAR		BLOB	fallible
+scalar	main	unicode	VARCHAR		INTEGER	-
+scalar	main	union_extract	UNION,VARCHAR		ANY	-
+scalar	main	union_tag	UNION		ANY	-
+scalar	main	union_value		ANY	UNION	-
+scalar	main	unpivot_list		ANY	LIST	-
+scalar	main	upper	VARCHAR		VARCHAR	-
+scalar	main	url_decode	VARCHAR		VARCHAR	fallible
+scalar	main	url_encode	VARCHAR		VARCHAR	-
+scalar	main	uuid			UUID	-
+scalar	main	uuid_extract_timestamp	UUID		TIMESTAMP WITH TIME ZONE	fallible
+scalar	main	uuid_extract_version	UUID		UINTEGER	-
+scalar	main	uuidv4			UUID	-
+scalar	main	uuidv7			UUID	-
+scalar	main	variant_array_length	VARIANT		UBIGINT	-
+scalar	main	variant_array_length	VARIANT,VARCHAR		UBIGINT	-
+scalar	main	variant_array_length	VARIANT,VARCHAR[]		UBIGINT[]	-
+scalar	main	variant_bytes_to_variant	BLOB		VARIANT	fallible
+scalar	main	variant_comparator	VARIANT		BLOB	-
+scalar	main	variant_contains	VARIANT,VARIANT		BOOLEAN	-
+scalar	main	variant_exists	VARIANT,VARCHAR		BOOLEAN	-
+scalar	main	variant_exists	VARIANT,VARCHAR[]		BOOLEAN[]	-
+scalar	main	variant_extract	VARIANT,UINTEGER		VARIANT	-
+scalar	main	variant_extract	VARIANT,VARCHAR		VARIANT	-
+scalar	main	variant_extract_string	VARIANT,VARCHAR		VARCHAR	-
+scalar	main	variant_extract_string	VARIANT,VARCHAR[]		VARCHAR[]	-
+scalar	main	variant_keys	VARIANT		VARCHAR[]	-
+scalar	main	variant_keys	VARIANT,VARCHAR		VARCHAR[]	-
+scalar	main	variant_keys	VARIANT,VARCHAR[]		VARCHAR[][]	-
+scalar	main	variant_normalize	VARIANT		VARIANT	-
+scalar	main	variant_to_parquet_variant	VARIANT		ANY	fallible
+scalar	main	variant_type	VARIANT		VARCHAR	-
+scalar	main	variant_type	VARIANT,VARCHAR		VARCHAR	-
+scalar	main	variant_type	VARIANT,VARCHAR[]		VARCHAR[]	-
+scalar	main	variant_typeof	VARIANT		VARCHAR	-
+scalar	main	vector_type	ANY		VARCHAR	-
+scalar	main	version			VARCHAR	-
+scalar	main	vertex_extract	GEOMETRY,VARCHAR		DOUBLE	-
+scalar	main	week	DATE		BIGINT	fallible
+scalar	main	week	INTERVAL		BIGINT	fallible
+scalar	main	week	TIMESTAMP		BIGINT	fallible
+scalar	main	week	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	week	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	weekday	DATE		BIGINT	fallible
+scalar	main	weekday	INTERVAL		BIGINT	fallible
+scalar	main	weekday	TIMESTAMP		BIGINT	fallible
+scalar	main	weekday	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	weekday	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	weekofyear	DATE		BIGINT	fallible
+scalar	main	weekofyear	INTERVAL		BIGINT	fallible
+scalar	main	weekofyear	TIMESTAMP		BIGINT	fallible
+scalar	main	weekofyear	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	weekofyear	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	write_log	VARCHAR	ANY	ANY	fallible
+scalar	main	xor	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	xor	BIT,BIT		BIT	fallible
+scalar	main	xor	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	xor	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	xor	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	xor	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	xor	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	xor	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	xor	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	xor	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	xor	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	year	DATE		BIGINT	fallible
+scalar	main	year	INTERVAL		BIGINT	fallible
+scalar	main	year	TIMESTAMP		BIGINT	fallible
+scalar	main	year	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	year	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	yearweek	DATE		BIGINT	fallible
+scalar	main	yearweek	INTERVAL		BIGINT	fallible
+scalar	main	yearweek	TIMESTAMP		BIGINT	fallible
+scalar	main	yearweek	TIMESTAMP WITH TIME ZONE		BIGINT	fallible
+scalar	main	yearweek	TIMESTAMPTZ_NS		BIGINT	fallible
+scalar	main	|	BIGINT,BIGINT		BIGINT	fallible
+scalar	main	|	BIT,BIT		BIT	fallible
+scalar	main	|	HUGEINT,HUGEINT		HUGEINT	fallible
+scalar	main	|	INTEGER,INTEGER		INTEGER	fallible
+scalar	main	|	SMALLINT,SMALLINT		SMALLINT	fallible
+scalar	main	|	TINYINT,TINYINT		TINYINT	fallible
+scalar	main	|	UBIGINT,UBIGINT		UBIGINT	fallible
+scalar	main	|	UHUGEINT,UHUGEINT		UHUGEINT	fallible
+scalar	main	|	UINTEGER,UINTEGER		UINTEGER	fallible
+scalar	main	|	USMALLINT,USMALLINT		USMALLINT	fallible
+scalar	main	|	UTINYINT,UTINYINT		UTINYINT	fallible
+scalar	main	||	ANY,ANY		ANY	-
+scalar	main	~	BIGINT		BIGINT	fallible
+scalar	main	~	BIT		BIT	fallible
+scalar	main	~	HUGEINT		HUGEINT	fallible
+scalar	main	~	INTEGER		INTEGER	fallible
+scalar	main	~	SMALLINT		SMALLINT	fallible
+scalar	main	~	TINYINT		TINYINT	fallible
+scalar	main	~	UBIGINT		UBIGINT	fallible
+scalar	main	~	UHUGEINT		UHUGEINT	fallible
+scalar	main	~	UINTEGER		UINTEGER	fallible
+scalar	main	~	USMALLINT		USMALLINT	fallible
+scalar	main	~	UTINYINT		UTINYINT	fallible
+scalar	main	~~	VARCHAR,VARCHAR		BOOLEAN	-
+scalar	main	~~*	VARCHAR,VARCHAR		BOOLEAN	-
+scalar	main	~~~	VARCHAR,VARCHAR		BOOLEAN	-

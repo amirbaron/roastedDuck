@@ -565,7 +565,8 @@ fn date_part_set(name: &str, part: Part) -> ScalarFunctionSet {
     add!(Date, LogicalType::DATE);
     add!(Timestamp, LogicalType::TIMESTAMP);
     add!(Interval, LogicalType::INTERVAL);
-    set
+    // `GetGenericDatePartFunction` marks the set fallible.
+    set.fallible()
 }
 
 /// A part function over every temporal type (DuckDB's `GetTimePartFunction`).
@@ -1079,7 +1080,7 @@ pub fn date_part_functions() -> ScalarFunctionSet {
             .with_serialize(serialize_struct_date_part),
         );
     }
-    set
+    set.fallible()
 }
 
 /// `last_day(date)`: the last day of the month (DuckDB's `LastDayOperator`).
@@ -1143,6 +1144,23 @@ fn timestamp_from_millis() -> ScalarFunction {
     )
 }
 
+/// `timezone_hour` and `timezone_minute` throw on every DATE and INTERVAL, but not on the
+/// other types (DuckDB's `SetDateAndIntervalFallible` over a time part set, which is not
+/// fallible as a whole).
+fn date_and_interval_fallible(mut set: ScalarFunctionSet) -> ScalarFunctionSet {
+    for function in &mut set.functions {
+        function.errors = if matches!(
+            function.arguments.first().map(LogicalType::id),
+            Some(LogicalTypeId::Date | LogicalTypeId::Interval)
+        ) {
+            roastedduck_function::FunctionErrors::CanThrowRuntimeError
+        } else {
+            roastedduck_function::FunctionErrors::CannotError
+        };
+    }
+    set
+}
+
 fn renamed(mut function: ScalarFunction, name: &str) -> ScalarFunction {
     function.name = name.into();
     function
@@ -1165,8 +1183,14 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         (date_part_set("week", Part::Week), &[]),
         (date_part_set("isoyear", Part::IsoYear), &[]),
         (date_part_set("era", Part::Era), &[]),
-        (date_part_set("timezone_hour", Part::TimezoneHour), &[]),
-        (date_part_set("timezone_minute", Part::TimezoneMinute), &[]),
+        (
+            date_and_interval_fallible(date_part_set("timezone_hour", Part::TimezoneHour)),
+            &[],
+        ),
+        (
+            date_and_interval_fallible(date_part_set("timezone_minute", Part::TimezoneMinute)),
+            &[],
+        ),
         (date_part_set("yearweek", Part::YearWeek), &[]),
         (date_part_set("dayofmonth", Part::Day), &[]),
         (date_part_set("weekday", Part::Dow), &[]),
@@ -1227,7 +1251,7 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
             })
         },
     ));
-    sets.push((timezone, &[]));
+    sets.push((timezone.fallible(), &[]));
 
     let mut epoch_ns = time_part_set("epoch_ns", LogicalType::BIGINT, time_ops!(to_epoch_ns));
     epoch_ns.add(overload::<Timestamp, i64>(
@@ -1247,7 +1271,7 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
             })
         },
     ));
-    sets.push((epoch_ns, &[]));
+    sets.push((epoch_ns.fallible(), &[]));
     let mut epoch_us = time_part_set("epoch_us", LogicalType::BIGINT, time_ops!(to_epoch_us));
     epoch_us.add(overload::<Timestamp, i64>(
         "epoch_us",
@@ -1255,7 +1279,7 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         LogicalType::BIGINT,
         <Timestamp as Temporal>::to_epoch_us,
     ));
-    sets.push((epoch_us, &[]));
+    sets.push((epoch_us.fallible(), &[]));
     let mut epoch_ms = time_part_set("epoch_ms", LogicalType::BIGINT, time_ops!(to_epoch_ms));
     epoch_ms.add(overload::<Timestamp, i64>(
         "epoch_ms",
@@ -1264,10 +1288,10 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         <Timestamp as Temporal>::to_epoch_ms,
     ));
     epoch_ms.add(timestamp_from_millis());
-    sets.push((epoch_ms, &[]));
+    sets.push((epoch_ms.fallible(), &[]));
     let mut make_timestamp_ms = ScalarFunctionSet::new("make_timestamp_ms");
     make_timestamp_ms.add(renamed(timestamp_from_millis(), "make_timestamp_ms"));
-    sets.push((make_timestamp_ms, &[]));
+    sets.push((make_timestamp_ms.fallible(), &[]));
 
     let mut nanosecond = time_part_set("nanosecond", LogicalType::BIGINT, time_ops!(to_nanosecond));
     nanosecond.add(ScalarFunction::new(
@@ -1308,7 +1332,7 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         LogicalType::DATE,
         |ts| last_day(ts.to_date()),
     ));
-    sets.push((last_day_set, &[]));
+    sets.push((last_day_set.fallible(), &[]));
     sets.push((
         name_set("monthname", &calendar::MONTH_NAMES, |date| {
             (date.to_ymd().1 - 1) as usize

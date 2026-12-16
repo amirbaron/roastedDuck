@@ -619,8 +619,10 @@ fn propagate_arithmetic(
         && let Some(kernel) = unchecked_kernel(&function.function.name, physical)
     {
         // No overflow is possible: the plain operator replaces the overflow-checking one
-        // (`SetFunctionCallback(GetScalarIntegerFunction<OP>(...))`).
+        // (`SetFunctionCallback(GetScalarIntegerFunction<OP>(...))`), and the call cannot
+        // throw any more (`SetErrorMode(CANNOT_ERROR)`).
         function.function.kernel = kernel;
+        function.function.errors = roastedduck_function::FunctionErrors::CannotError;
         if function.bind_info.as_ref().is_some_and(|data| {
             data.as_any()
                 .is::<roastedduck_function::DecimalArithmeticBindData>()

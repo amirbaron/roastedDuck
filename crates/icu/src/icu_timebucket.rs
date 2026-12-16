@@ -444,5 +444,5 @@ pub(crate) fn time_bucket_functions() -> ScalarFunctionSet {
         )
         .with_bind(icu_datefunc::bind),
     );
-    set
+    set.fallible()
 }

@@ -629,7 +629,7 @@ fn unary_part_set(name: &str, result_type: LogicalType) -> ScalarFunctionSet {
         ScalarFunction::new(name, vec![LogicalType::TIMESTAMP_TZ], result_type, kernel)
             .with_bind(bind_unary_date_part),
     );
-    set
+    set.fallible()
 }
 
 /// `ICUDatePart::AddDatePartFunctions`.
@@ -654,7 +654,7 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
         .with_bind(bind_struct)
         .with_serialize(serialize_struct),
     );
-    set
+    set.fallible()
 }
 
 /// A unary function with a fixed adapter.
@@ -669,7 +669,7 @@ fn adapter_set(
         ScalarFunction::new(name, vec![LogicalType::TIMESTAMP_TZ], result_type, kernel)
             .with_bind(bind_adapter(adapter)),
     );
-    set
+    set.fallible()
 }
 
 /// `RegisterICUDatePartFunctions`.

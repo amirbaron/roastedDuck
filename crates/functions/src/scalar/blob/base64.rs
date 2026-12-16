@@ -144,7 +144,7 @@ pub fn from_base64_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 #[cfg(test)]

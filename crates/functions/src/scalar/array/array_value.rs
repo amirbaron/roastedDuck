@@ -64,5 +64,5 @@ pub fn array_value_functions() -> ScalarFunctionSet {
     function.null_handling = NullHandling::Special;
     let mut set = ScalarFunctionSet::new("array_value");
     set.add(function);
-    set
+    set.fallible()
 }

@@ -216,13 +216,14 @@ pub fn error_functions() -> ScalarFunctionSet {
         },
     );
     function.stability = Stability::Volatile;
+    function.set_fallible();
     set("error", vec![function])
 }
 
 /// `__internal_barrier(x)`: `x` unchanged (DuckDB 2.0.1's `BarrierFun`). The optimizer wraps
 /// filters that can throw, are volatile or hold subqueries in it before pushing them into a
-/// secure view: it counts as fallible, so they are never evaluated on rows a filter of the
-/// view removes. Its NULL handling is special: a NULL-typed argument such as
+/// secure view: it is fallible (`SetFallible`), so they are never evaluated on rows a filter
+/// of the view removes. Its NULL handling is special: a NULL-typed argument such as
 /// `error('boom')` must not fold to a NULL constant.
 pub fn barrier_functions() -> ScalarFunctionSet {
     let mut function = ScalarFunction::new(
@@ -239,6 +240,7 @@ pub fn barrier_functions() -> ScalarFunctionSet {
         Ok(None)
     });
     function.null_handling = NullHandling::Special;
+    function.set_fallible();
     set("__internal_barrier", vec![function])
 }
 

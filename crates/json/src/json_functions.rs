@@ -178,6 +178,32 @@ pub(crate) fn is_json_type(ty: &LogicalType) -> bool {
     ty.id() == LogicalTypeId::Varchar && ty.alias().is_some_and(|alias| alias.as_bytes() == b"JSON")
 }
 
+/// Marks every overload fallible but those reading a JSON value (which is valid JSON) at an
+/// integer index, which cannot throw (the `ApplyToFunctions` of `GetExtractFunction`,
+/// `GetExtractStringFunction` and `GetValueFunction`).
+pub(crate) fn fallible_unless_json_at_index(mut set: ScalarFunctionSet) -> ScalarFunctionSet {
+    for function in &mut set.functions {
+        let json_at_index = function.arguments.first().is_some_and(is_json_type)
+            && function.arguments.get(1).is_some_and(LogicalType::is_numeric);
+        if !json_at_index {
+            function.set_fallible();
+        }
+    }
+    set
+}
+
+/// Marks every overload fallible but the one reading a JSON value without a path, which
+/// cannot throw (the `ApplyToFunctions` of `GetArrayLengthFunction`, `GetKeysFunction` and
+/// `GetTypeFunction`).
+pub(crate) fn fallible_unless_json_without_path(mut set: ScalarFunctionSet) -> ScalarFunctionSet {
+    for function in &mut set.functions {
+        if !(function.arguments.len() == 1 && is_json_type(&function.arguments[0])) {
+            function.set_fallible();
+        }
+    }
+    set
+}
+
 /// The input types of the read functions: VARCHAR and JSON.
 pub(crate) fn input_types() -> [LogicalType; 2] {
     [LogicalType::VARCHAR, json_type()]

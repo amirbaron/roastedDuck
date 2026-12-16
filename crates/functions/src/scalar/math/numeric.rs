@@ -264,7 +264,7 @@ pub fn abs_functions() -> ScalarFunctionSet {
         };
         set.add(function(NAME, vec![ty.clone()], ty, kernel));
     }
-    set
+    set.fallible()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -727,9 +727,17 @@ pub fn round_functions() -> ScalarFunctionSet {
             PhysicalType::Int128 => integer_round_overloads::<i128>(NAME, &ty),
             _ => continue,
         };
-        for overload in overloads {
-            set.add(overload);
+        let [mut round, mut round_precision] = overloads;
+        if ty.id() == LogicalTypeId::Decimal {
+            // Rounding a DECIMAL can overflow.
+            round.set_fallible();
+            round_precision.set_fallible();
+        } else if ty.is_integral() {
+            // Rounding an integer to a negative precision can overflow.
+            round_precision.set_fallible();
         }
+        set.add(round);
+        set.add(round_precision);
     }
     set
 }
@@ -1088,19 +1096,22 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
     vec![
         (abs_functions(), &["abs"]),
         (
-            double_binary_function("**", |base, exponent| Ok(base.powf(exponent))),
+            double_binary_function("**", |base, exponent| Ok(base.powf(exponent))).fallible(),
             &["pow", "power", "^"],
         ),
-        (factorial_set, &["factorial"]),
-        (double_function("acos", acos), &[]),
-        (double_function("asin", asin), &[]),
+        (factorial_set.fallible(), &["factorial"]),
+        (double_function("acos", acos).fallible(), &[]),
+        (double_function("asin", asin).fallible(), &[]),
         (double_function("atan", |x| Ok(x.atan())), &[]),
         (double_binary_function("atan2", |y, x| Ok(y.atan2(x))), &[]),
         (bit_count_functions(), &[]),
         (double_function("cbrt", |x| Ok(x.cbrt())), &[]),
         (ceil_functions(), &["ceiling"]),
-        (double_function("cos", |x| no_infinite(x, |x| Ok(x.cos()))), &[]),
-        (double_function("cot", cot), &[]),
+        (
+            double_function("cos", |x| no_infinite(x, |x| Ok(x.cos()))).fallible(),
+            &[],
+        ),
+        (double_function("cot", cot).fallible(), &[]),
         (double_function("degrees", |x| Ok(x * (180.0 / PI))), &[]),
         (double_function("even", even), &[]),
         (double_function("exp", |x| Ok(x.exp())), &[]),
@@ -1108,13 +1119,14 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
         (finiteness("isfinite", true), &[]),
         (finiteness("isinf", false), &[]),
         (float_predicate("isnan", f32::is_nan, f64::is_nan), &[]),
-        (double_function("gamma", gamma), &[]),
+        (double_function("gamma", gamma).fallible(), &[]),
         (
             integer_binary(
                 "greatest_common_divisor",
                 greatest_common_divisor::<i64>,
                 greatest_common_divisor::<i128>,
-            ),
+            )
+            .fallible(),
             &["gcd"],
         ),
         (
@@ -1122,26 +1134,29 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
                 "least_common_multiple",
                 least_common_multiple::<i64>,
                 least_common_multiple::<i128>,
-            ),
+            )
+            .fallible(),
             &["lcm"],
         ),
-        (double_function("lgamma", log_gamma), &[]),
+        (double_function("lgamma", log_gamma).fallible(), &[]),
         (
             double_function("ln", |x| {
                 check_logarithm(x)?;
                 Ok(x.ln())
-            }),
+            })
+            .fallible(),
             &[],
         ),
         (
             double_function("log2", |x| {
                 check_logarithm(x)?;
                 Ok(x.log2())
-            }),
+            })
+            .fallible(),
             &[],
         ),
-        (double_function("log10", log10), &[]),
-        (log_functions(), &[]),
+        (double_function("log10", log10).fallible(), &[]),
+        (log_functions().fallible(), &[]),
         (next_after, &[]),
         (pi, &[]),
         (double_function("radians", |x| Ok(x * (PI / 180.0))), &[]),
@@ -1151,16 +1166,22 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
             float_predicate("signbit", f32::is_sign_negative, f64::is_sign_negative),
             &[],
         ),
-        (double_function("sin", |x| no_infinite(x, |x| Ok(x.sin()))), &[]),
-        (double_function("sqrt", sqrt), &[]),
-        (double_function("tan", |x| no_infinite(x, |x| Ok(x.tan()))), &[]),
+        (
+            double_function("sin", |x| no_infinite(x, |x| Ok(x.sin()))).fallible(),
+            &[],
+        ),
+        (double_function("sqrt", sqrt).fallible(), &[]),
+        (
+            double_function("tan", |x| no_infinite(x, |x| Ok(x.tan()))).fallible(),
+            &[],
+        ),
         (trunc_functions(), &[]),
         (double_function("cosh", |x| Ok(x.cosh())), &[]),
         (double_function("sinh", |x| Ok(x.sinh())), &[]),
         (double_function("tanh", |x| Ok(x.tanh())), &[]),
         (double_function("acosh", |x| Ok(x.acosh())), &[]),
         (double_function("asinh", |x| Ok(x.asinh())), &[]),
-        (double_function("atanh", atanh), &[]),
+        (double_function("atanh", atanh).fallible(), &[]),
     ]
 }
 

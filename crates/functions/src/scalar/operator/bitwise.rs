@@ -174,17 +174,17 @@ fn binary_set(name: &str, integer: IntegerOp, bit: BitwiseOp) -> ScalarFunctionS
 
 /// `&` (DuckDB's `BitwiseAndFun`).
 pub fn bitwise_and_functions() -> ScalarFunctionSet {
-    binary_set("&", IntegerOp::And, BitwiseOp::And)
+    binary_set("&", IntegerOp::And, BitwiseOp::And).fallible()
 }
 
 /// `|` (DuckDB's `BitwiseOrFun`).
 pub fn bitwise_or_functions() -> ScalarFunctionSet {
-    binary_set("|", IntegerOp::Or, BitwiseOp::Or)
+    binary_set("|", IntegerOp::Or, BitwiseOp::Or).fallible()
 }
 
 /// `xor` (DuckDB's `BitwiseXorFun`).
 pub fn bitwise_xor_functions() -> ScalarFunctionSet {
-    binary_set("xor", IntegerOp::Xor, BitwiseOp::Xor)
+    binary_set("xor", IntegerOp::Xor, BitwiseOp::Xor).fallible()
 }
 
 /// `~` (DuckDB's `BitwiseNotFun`).
@@ -215,7 +215,7 @@ pub fn bitwise_not_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 /// `bits << shift` on a BIT string (DuckDB's `BitwiseShiftLeftOperation`).
@@ -275,12 +275,12 @@ fn shift_set(name: &str, integer: IntegerOp) -> ScalarFunctionSet {
 
 /// `<<` (DuckDB's `LeftShiftFun`).
 pub fn left_shift_functions() -> ScalarFunctionSet {
-    shift_set("<<", IntegerOp::ShiftLeft)
+    shift_set("<<", IntegerOp::ShiftLeft).fallible()
 }
 
 /// `>>` (DuckDB's `RightShiftFun`).
 pub fn right_shift_functions() -> ScalarFunctionSet {
-    shift_set(">>", IntegerOp::ShiftRight)
+    shift_set(">>", IntegerOp::ShiftRight).fallible()
 }
 
 #[cfg(test)]

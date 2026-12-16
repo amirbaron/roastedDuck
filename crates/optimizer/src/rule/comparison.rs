@@ -11,7 +11,9 @@ use roastedduck_types::{Date, LogicalType, LogicalTypeId, Value};
 
 use super::RuleOutcome;
 use crate::expression_rewriter::RuleContext;
-use crate::expression_util::{cast_is_invertible, constant_or_null, evaluate_scalar, try_evaluate_scalar};
+use roastedduck_planner::expression::cast_is_invertible;
+
+use crate::expression_util::{constant_or_null, evaluate_scalar, try_evaluate_scalar};
 
 /// The microseconds in a day.
 const MICROS_PER_DAY: i64 = 86_400_000_000;
@@ -31,6 +33,9 @@ fn date_timestamp_comparison(
     let Some(timestamp) = constant.as_timestamp() else {
         return Ok(Ok(Some(cast_constant.clone())));
     };
+    if !timestamp.is_finite() {
+        return Ok(Ok(None));
+    }
     if timestamp.0.rem_euclid(MICROS_PER_DAY) == 0 {
         return Ok(Ok(Some(cast_constant.clone())));
     }
@@ -62,6 +67,23 @@ fn date_timestamp_comparison(
         return Ok(Ok(Some(Value::date(Date(date.0 + 1)))));
     }
     Ok(Ok(Some(cast_constant.clone())))
+}
+
+/// Whether every value of the integral `source_type` survives a cast to the floating point
+/// `target_type` (DuckDB's `IsLosslessIntegralToFloatingCast`).
+fn is_lossless_integral_to_floating_cast(source_type: &LogicalType, target_type: &LogicalType) -> bool {
+    use LogicalTypeId as L;
+    match target_type.id() {
+        L::Double => matches!(
+            source_type.id(),
+            L::TinyInt | L::SmallInt | L::Integer | L::UTinyInt | L::USmallInt | L::UInteger
+        ),
+        L::Float => matches!(
+            source_type.id(),
+            L::TinyInt | L::SmallInt | L::UTinyInt | L::USmallInt
+        ),
+        _ => false,
+    }
 }
 
 pub fn comparison_simplification(
@@ -107,18 +129,34 @@ pub fn comparison_simplification(
     let ExpressionKind::Cast(cast) = &column_ref_expr.kind else {
         return Ok(RuleOutcome::Unchanged);
     };
+    // The comparison can move to the uncast side when the cast is invertible: a cast that
+    // can lose values (a narrowing integer cast, ...) would also lose its error.
     let target_type = cast.child.return_type.clone();
-    if !cast_is_invertible(&target_type, &column_ref_expr.return_type) {
+    let cast_type = &column_ref_expr.return_type;
+    if !cast_is_invertible(&target_type, cast_type)
+        && !is_lossless_integral_to_floating_cast(&target_type, cast_type)
+    {
         return Ok(RuleOutcome::Unchanged);
     }
     let Ok(cast_constant) = constant_value.try_cast_as(&context.client.casts, &target_type, true) else {
         return Ok(RuleOutcome::Unchanged);
     };
     let mut new_constant = cast_constant.clone();
-    if !cast_constant.is_null() && !cast_is_invertible(&column_ref_expr.return_type, &target_type) {
-        if target_type.id() != LogicalTypeId::Date
-            || column_ref_expr.return_type.id() != LogicalTypeId::Timestamp
-        {
+    // DuckDB's `ConstantCastIsInvertible`: the constant must survive the cast back.
+    let round_trips = || {
+        cast_constant
+            .try_cast_as(&context.client.casts, cast_type, true)
+            .is_ok_and(|round_trip| round_trip == constant_value)
+    };
+    let constant_invertible = cast_constant.is_null()
+        || cast_is_invertible(cast_type, &target_type)
+        || (cast_type.is_integral() && target_type.is_integral())
+        || (is_lossless_integral_to_floating_cast(&target_type, cast_type) && round_trips())
+        || (target_type.id() == LogicalTypeId::Decimal
+            && cast_type.id() == LogicalTypeId::Decimal
+            && round_trips());
+    if !constant_invertible {
+        if target_type.id() != LogicalTypeId::Date || cast_type.id() != LogicalTypeId::Timestamp {
             return Ok(RuleOutcome::Unchanged);
         }
         match date_timestamp_comparison(
@@ -170,6 +208,10 @@ pub fn in_clause_simplification(
     let ExpressionKind::Cast(cast) = &probe.kind else {
         return Ok(RuleOutcome::Unchanged);
     };
+    if cast.try_cast {
+        // A TRY_CAST turns failing values into NULL, which is lost when the cast is removed.
+        return Ok(RuleOutcome::Unchanged);
+    }
     if !matches!(cast.child.kind, ExpressionKind::ColumnRef(_)) {
         return Ok(RuleOutcome::Unchanged);
     }

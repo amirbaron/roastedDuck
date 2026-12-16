@@ -229,7 +229,7 @@ fn part_set(
         )
         .with_bind(icu_datefunc::bind),
     );
-    set
+    set.fallible()
 }
 
 /// `RegisterICUDateSubFunctions`.

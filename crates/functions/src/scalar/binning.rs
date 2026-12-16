@@ -566,5 +566,5 @@ pub fn equi_width_bins_functions() -> ScalarFunctionSet {
     for function in &mut set.functions {
         function.serialize = Some(std::sync::Arc::new(|_, _, _| Ok(())));
     }
-    set
+    set.fallible()
 }

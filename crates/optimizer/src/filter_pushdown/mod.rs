@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 
 use roastedduck_ast::JoinType;
 use roastedduck_common::Result;
+use roastedduck_planner::binding_rewrite::visit_child_with_projection_map;
 use roastedduck_planner::operator::split_predicates;
 use roastedduck_planner::{BoundLimitNode, Expression, LogicalKind, LogicalOperator, LogicalOperatorType};
 
@@ -268,10 +269,17 @@ impl<'a> FilterPushdown<'a> {
     /// Pushes down into the children with fresh pushdowns and puts the filters on top
     /// (DuckDB's `FinishPushdown`).
     fn finish_pushdown(&mut self, mut op: LogicalOperator) -> Result<LogicalOperator> {
-        op.children = std::mem::take(&mut op.children)
-            .into_iter()
-            .map(|child| self.child().rewrite(child))
-            .collect::<Result<_>>()?;
+        for index in 0..op.children.len() {
+            // `RewriteChild`: a projection map over the child keeps selecting its bindings.
+            visit_child_with_projection_map(&mut op, index, |child| -> Result<()> {
+                let input = std::mem::replace(
+                    child,
+                    LogicalOperator::new(LogicalKind::DummyScan { table_index: 0 }),
+                );
+                *child = self.child().rewrite(input)?;
+                Ok(())
+            })?;
+        }
         Ok(self.push_final_filters(op))
     }
 

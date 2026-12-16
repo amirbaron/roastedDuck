@@ -1,0 +1,51 @@
+# name: conformance/regressions/nested_correlated_planning.test
+# description: Nested correlated subqueries plan in linear time. Filter pushdown through an aggregate or a window
+#              pushes into the child once and keeps the remaining filters on top (2.0.1's PushFinalFilters);
+#              1.5.6 pushed into the child a second time (FinishPushdown), which doubled the work at every level
+#              of a decorrelated chain: depth 20 took 7.7 s (parent-only chain) and 14 s (scalar chain over the
+#              parent and the root). Expectations are C++ 2.0.1's.
+# group: [regressions]
+
+statement ok
+CREATE TABLE t AS SELECT range % 10 AS a FROM range(100)
+
+query I
+SELECT sum((SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT x10.a FROM t x10 WHERE x10.a = x9.a LIMIT 1) FROM t x9 WHERE x9.a = x8.a LIMIT 1) FROM t x8 WHERE x8.a = x7.a LIMIT 1) FROM t x7 WHERE x7.a = x6.a LIMIT 1) FROM t x6 WHERE x6.a = x5.a LIMIT 1) FROM t x5 WHERE x5.a = x4.a LIMIT 1) FROM t x4 WHERE x4.a = x3.a LIMIT 1) FROM t x3 WHERE x3.a = x2.a LIMIT 1) FROM t x2 WHERE x2.a = x1.a LIMIT 1) FROM t x1 WHERE x1.a = x0.a LIMIT 1)) FROM t x0
+----
+450
+
+query I
+SELECT sum((SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT x15.a FROM t x15 WHERE x15.a = x14.a LIMIT 1) FROM t x14 WHERE x14.a = x13.a LIMIT 1) FROM t x13 WHERE x13.a = x12.a LIMIT 1) FROM t x12 WHERE x12.a = x11.a LIMIT 1) FROM t x11 WHERE x11.a = x10.a LIMIT 1) FROM t x10 WHERE x10.a = x9.a LIMIT 1) FROM t x9 WHERE x9.a = x8.a LIMIT 1) FROM t x8 WHERE x8.a = x7.a LIMIT 1) FROM t x7 WHERE x7.a = x6.a LIMIT 1) FROM t x6 WHERE x6.a = x5.a LIMIT 1) FROM t x5 WHERE x5.a = x4.a LIMIT 1) FROM t x4 WHERE x4.a = x3.a LIMIT 1) FROM t x3 WHERE x3.a = x2.a LIMIT 1) FROM t x2 WHERE x2.a = x1.a LIMIT 1) FROM t x1 WHERE x1.a = x0.a LIMIT 1)) FROM t x0
+----
+450
+
+query I
+SELECT sum((SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT x20.a FROM t x20 WHERE x20.a = x19.a LIMIT 1) FROM t x19 WHERE x19.a = x18.a LIMIT 1) FROM t x18 WHERE x18.a = x17.a LIMIT 1) FROM t x17 WHERE x17.a = x16.a LIMIT 1) FROM t x16 WHERE x16.a = x15.a LIMIT 1) FROM t x15 WHERE x15.a = x14.a LIMIT 1) FROM t x14 WHERE x14.a = x13.a LIMIT 1) FROM t x13 WHERE x13.a = x12.a LIMIT 1) FROM t x12 WHERE x12.a = x11.a LIMIT 1) FROM t x11 WHERE x11.a = x10.a LIMIT 1) FROM t x10 WHERE x10.a = x9.a LIMIT 1) FROM t x9 WHERE x9.a = x8.a LIMIT 1) FROM t x8 WHERE x8.a = x7.a LIMIT 1) FROM t x7 WHERE x7.a = x6.a LIMIT 1) FROM t x6 WHERE x6.a = x5.a LIMIT 1) FROM t x5 WHERE x5.a = x4.a LIMIT 1) FROM t x4 WHERE x4.a = x3.a LIMIT 1) FROM t x3 WHERE x3.a = x2.a LIMIT 1) FROM t x2 WHERE x2.a = x1.a LIMIT 1) FROM t x1 WHERE x1.a = x0.a LIMIT 1)) FROM t x0
+----
+450
+
+statement ok
+DROP TABLE t
+
+statement ok
+CREATE TABLE t AS SELECT range % 50 AS a, range % 7 AS b, range AS c FROM range(2000)
+
+query I
+SELECT count(*) FROM t t0 WHERE t0.c >= coalesce((SELECT max(t1.c) FROM t t1 WHERE t1.a = t0.a AND t1.b = t0.b AND t1.c > coalesce((SELECT max(t2.c) FROM t t2 WHERE t2.a = t1.a AND t2.b = t0.b AND t2.c > coalesce((SELECT max(t3.c) FROM t t3 WHERE t3.a = t2.a AND t3.b = t0.b AND t3.c > coalesce((SELECT max(t4.c) FROM t t4 WHERE t4.a = t3.a AND t4.b = t0.b AND t4.c > coalesce((SELECT max(t5.c) FROM t t5 WHERE t5.a = t4.a AND t5.b = t0.b AND t5.c > coalesce((SELECT max(t6.c) FROM t t6 WHERE t6.a = t5.a AND t6.b = t0.b AND t6.c > coalesce((SELECT max(t7.c) FROM t t7 WHERE t7.a = t6.a AND t7.b = t0.b AND t7.c > coalesce((SELECT max(t8.c) FROM t t8 WHERE t8.a = t7.a AND t8.b = t0.b AND t8.c > coalesce((SELECT max(t9.c) FROM t t9 WHERE t9.a = t8.a AND t9.b = t0.b AND t9.c > coalesce((SELECT max(t10.c) FROM t t10 WHERE t10.a = t9.a AND t10.b = t0.b), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), 0)
+----
+2000
+
+query I
+SELECT count(*) FROM t t0 WHERE t0.c >= coalesce((SELECT max(t1.c) FROM t t1 WHERE t1.a = t0.a AND t1.b = t0.b AND t1.c > coalesce((SELECT max(t2.c) FROM t t2 WHERE t2.a = t1.a AND t2.b = t0.b AND t2.c > coalesce((SELECT max(t3.c) FROM t t3 WHERE t3.a = t2.a AND t3.b = t0.b AND t3.c > coalesce((SELECT max(t4.c) FROM t t4 WHERE t4.a = t3.a AND t4.b = t0.b AND t4.c > coalesce((SELECT max(t5.c) FROM t t5 WHERE t5.a = t4.a AND t5.b = t0.b AND t5.c > coalesce((SELECT max(t6.c) FROM t t6 WHERE t6.a = t5.a AND t6.b = t0.b AND t6.c > coalesce((SELECT max(t7.c) FROM t t7 WHERE t7.a = t6.a AND t7.b = t0.b AND t7.c > coalesce((SELECT max(t8.c) FROM t t8 WHERE t8.a = t7.a AND t8.b = t0.b AND t8.c > coalesce((SELECT max(t9.c) FROM t t9 WHERE t9.a = t8.a AND t9.b = t0.b AND t9.c > coalesce((SELECT max(t10.c) FROM t t10 WHERE t10.a = t9.a AND t10.b = t0.b AND t10.c > coalesce((SELECT max(t11.c) FROM t t11 WHERE t11.a = t10.a AND t11.b = t0.b AND t11.c > coalesce((SELECT max(t12.c) FROM t t12 WHERE t12.a = t11.a AND t12.b = t0.b AND t12.c > coalesce((SELECT max(t13.c) FROM t t13 WHERE t13.a = t12.a AND t13.b = t0.b AND t13.c > coalesce((SELECT max(t14.c) FROM t t14 WHERE t14.a = t13.a AND t14.b = t0.b AND t14.c > coalesce((SELECT max(t15.c) FROM t t15 WHERE t15.a = t14.a AND t15.b = t0.b), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), 0)
+----
+350
+
+query I
+SELECT count(*) FROM t t0 WHERE t0.c >= coalesce((SELECT max(t1.c) FROM t t1 WHERE t1.a = t0.a AND t1.b = t0.b AND t1.c > coalesce((SELECT max(t2.c) FROM t t2 WHERE t2.a = t1.a AND t2.b = t0.b AND t2.c > coalesce((SELECT max(t3.c) FROM t t3 WHERE t3.a = t2.a AND t3.b = t0.b AND t3.c > coalesce((SELECT max(t4.c) FROM t t4 WHERE t4.a = t3.a AND t4.b = t0.b AND t4.c > coalesce((SELECT max(t5.c) FROM t t5 WHERE t5.a = t4.a AND t5.b = t0.b AND t5.c > coalesce((SELECT max(t6.c) FROM t t6 WHERE t6.a = t5.a AND t6.b = t0.b AND t6.c > coalesce((SELECT max(t7.c) FROM t t7 WHERE t7.a = t6.a AND t7.b = t0.b AND t7.c > coalesce((SELECT max(t8.c) FROM t t8 WHERE t8.a = t7.a AND t8.b = t0.b AND t8.c > coalesce((SELECT max(t9.c) FROM t t9 WHERE t9.a = t8.a AND t9.b = t0.b AND t9.c > coalesce((SELECT max(t10.c) FROM t t10 WHERE t10.a = t9.a AND t10.b = t0.b AND t10.c > coalesce((SELECT max(t11.c) FROM t t11 WHERE t11.a = t10.a AND t11.b = t0.b AND t11.c > coalesce((SELECT max(t12.c) FROM t t12 WHERE t12.a = t11.a AND t12.b = t0.b AND t12.c > coalesce((SELECT max(t13.c) FROM t t13 WHERE t13.a = t12.a AND t13.b = t0.b AND t13.c > coalesce((SELECT max(t14.c) FROM t t14 WHERE t14.a = t13.a AND t14.b = t0.b AND t14.c > coalesce((SELECT max(t15.c) FROM t t15 WHERE t15.a = t14.a AND t15.b = t0.b AND t15.c > coalesce((SELECT max(t16.c) FROM t t16 WHERE t16.a = t15.a AND t16.b = t0.b AND t16.c > coalesce((SELECT max(t17.c) FROM t t17 WHERE t17.a = t16.a AND t17.b = t0.b AND t17.c > coalesce((SELECT max(t18.c) FROM t t18 WHERE t18.a = t17.a AND t18.b = t0.b AND t18.c > coalesce((SELECT max(t19.c) FROM t t19 WHERE t19.a = t18.a AND t19.b = t0.b AND t19.c > coalesce((SELECT max(t20.c) FROM t t20 WHERE t20.a = t19.a AND t20.b = t0.b), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), -1)), 0)
+----
+2000
+
+query I
+SELECT count(*) FROM (SELECT a FROM t GROUP BY a) WHERE a + random() * 0 < 5
+----
+5

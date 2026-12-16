@@ -16,6 +16,7 @@ mod compare;
 mod decimal;
 mod enums;
 pub mod executor;
+mod fallibility;
 mod geometry;
 mod nested;
 pub mod numeric;
@@ -39,6 +40,7 @@ pub use compare::{
     values_are_equal, values_distinct_greater_than, values_equal, values_greater_than, values_not_distinct,
     variant_order,
 };
+pub use fallibility::{bound_cast_can_throw, cast_can_throw, cast_is_invertible};
 pub use roastedduck_types::implicit_cast_cost;
 pub use value::{ValueCast, cast_vector};
 
@@ -128,6 +130,18 @@ pub type CastKernel = dyn Fn(&Vector, &mut Vector, usize, &mut CastParameters) -
 #[derive(Clone)]
 pub struct BoundCastInfo {
     kernel: Arc<CastKernel>,
+    kind: BoundCastKind,
+}
+
+/// What a bound cast is, for [`BoundCastInfo::is_nop_cast`] and
+/// [`BoundCastInfo::is_null_cast`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundCastKind {
+    /// A cast between identical types (DuckDB's `DefaultCasts::NopCast`).
+    Nop,
+    /// No cast exists between the types (DuckDB's `DefaultCasts::TryVectorNullCast`).
+    Null,
+    Other,
 }
 
 impl fmt::Debug for BoundCastInfo {
@@ -142,7 +156,19 @@ impl BoundCastInfo {
     ) -> Self {
         Self {
             kernel: Arc::new(kernel),
+            kind: BoundCastKind::Other,
         }
+    }
+
+    /// Whether this is the cast between identical types (DuckDB's `IsNopCast`).
+    pub fn is_nop_cast(&self) -> bool {
+        self.kind == BoundCastKind::Nop
+    }
+
+    /// Whether no cast exists between the types, so that the cast fails for every
+    /// non-NULL value (DuckDB's `IsNullCast`).
+    pub fn is_null_cast(&self) -> bool {
+        self.kind == BoundCastKind::Null
     }
 
     /// Casts the first `count` rows of `source` into `result`.
@@ -158,10 +184,13 @@ impl BoundCastInfo {
 
     /// The cast between identical types: the result references the source.
     pub fn nop() -> Self {
-        Self::new(|source, result, _, _| {
-            *result = source.clone();
-            Ok(true)
-        })
+        Self {
+            kind: BoundCastKind::Nop,
+            ..Self::new(|source, result, _, _| {
+                *result = source.clone();
+                Ok(true)
+            })
+        }
     }
 
     /// Reuses the source data under the target type (identical physical layout).
@@ -184,15 +213,18 @@ impl BoundCastInfo {
     /// every input row is NULL.
     pub fn unsupported(source: &LogicalType, target: &LogicalType) -> Self {
         let message = unimplemented_cast_message(source, target);
-        Self::new(move |input, result, count, params| {
-            let has_value = (0..count).any(|row| !input.is_null(row));
-            *result = Vector::constant_null(result.logical_type().clone());
-            if has_value {
-                params.assign_error_bytes(message.clone().into_bytes())?;
-                return Ok(false);
-            }
-            Ok(true)
-        })
+        Self {
+            kind: BoundCastKind::Null,
+            ..Self::new(move |input, result, count, params| {
+                let has_value = (0..count).any(|row| !input.is_null(row));
+                *result = Vector::constant_null(result.logical_type().clone());
+                if has_value {
+                    params.assign_error_bytes(message.clone().into_bytes())?;
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+        }
     }
 }
 

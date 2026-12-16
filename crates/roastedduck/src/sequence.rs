@@ -195,6 +195,8 @@ pub(crate) fn sequence_functions() -> Vec<ScalarFunctionSet> {
         function.stability = Stability::Volatile;
         function.null_handling = roastedduck_function::NullHandling::Special;
         function.serialize = Some(Arc::new(serialize_sequence));
+        // A sequence can run out of values (`SetFallible`).
+        function.set_fallible();
         let mut set = ScalarFunctionSet::new(name);
         set.add(function);
         set

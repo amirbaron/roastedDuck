@@ -315,12 +315,12 @@ fn difference_set(name: &str, function: &'static str, sub: bool) -> ScalarFuncti
 
 /// `date_diff`.
 pub fn date_diff_functions() -> ScalarFunctionSet {
-    difference_set("date_diff", "DATEDIFF", false)
+    difference_set("date_diff", "DATEDIFF", false).fallible()
 }
 
 /// `date_sub`.
 pub fn date_sub_functions() -> ScalarFunctionSet {
-    difference_set("date_sub", "DATESUB", true)
+    difference_set("date_sub", "DATESUB", true).fallible()
 }
 
 const NORMAL_DAYS: [i64; 13] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];

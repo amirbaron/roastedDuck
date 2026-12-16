@@ -187,7 +187,7 @@ pub(crate) fn deserialize_sql_function() -> ScalarFunctionSet {
         LogicalType::VARCHAR,
         deserialize_rows,
     ));
-    set
+    set.fallible()
 }
 
 /// `ExecuteJsonSerializedSqlPragmaFunction`: the SQL `PRAGMA json_execute_serialized_sql`

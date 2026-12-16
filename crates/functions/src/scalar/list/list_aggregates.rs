@@ -479,5 +479,5 @@ pub fn list_aggregate_functions() -> ScalarFunctionSet {
     function.varargs = Some(LogicalType::ANY);
     let mut set = ScalarFunctionSet::new("list_aggregate");
     set.add(function);
-    set
+    set.fallible()
 }

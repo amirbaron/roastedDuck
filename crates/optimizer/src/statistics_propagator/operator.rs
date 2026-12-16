@@ -19,6 +19,8 @@ use super::{
     NodeStatistics, StatisticsPropagator, greater, has_min_max, is_always_false, numeric_max, numeric_min,
     numeric_value, set_max, set_min,
 };
+use roastedduck_planner::binding_rewrite::promote_join_side;
+
 use crate::expression_util::{flip_comparison, try_evaluate_scalar};
 use crate::filter_pushdown::{FilterPushdown, empty_result};
 use crate::join_order::relation_statistics::table_column_statistics;
@@ -748,28 +750,9 @@ impl StatisticsPropagator<'_> {
                 }
                 let prune_result = Self::propagate_comparison(left, right, comparison);
                 if is_always_false(prune_result) {
-                    match join_type {
-                        JoinType::RightSemi | JoinType::Semi | JoinType::Inner => {
-                            replace_with_empty_result(node)?;
-                            return Ok(());
-                        }
-                        JoinType::RightAnti | JoinType::Anti => {
-                            if join_type == JoinType::RightAnti {
-                                node.children.swap(0, 1);
-                            }
-                            let child = std::mem::replace(&mut node.children[0], placeholder());
-                            *node = child;
-                            return Ok(());
-                        }
-                        JoinType::Left => {
-                            replace_with_empty_result(&mut node.children[1])?;
-                            return Ok(());
-                        }
-                        JoinType::Right => {
-                            replace_with_empty_result(&mut node.children[0])?;
-                            return Ok(());
-                        }
-                        _ => {}
+                    // None of the join conditions matter.
+                    if handle_join_never_matches(node)? {
+                        return Ok(());
                     }
                 } else if prune_result == FilterPropagateResult::FilterAlwaysTrue {
                     let asof_inequality = is_asof
@@ -789,34 +772,9 @@ impl StatisticsPropagator<'_> {
                         join.conditions.remove(index);
                         continue;
                     }
-                    match join_type {
-                        JoinType::RightSemi | JoinType::Semi => {
-                            if join_type == JoinType::RightSemi {
-                                node.children.swap(0, 1);
-                            }
-                            // The right side only has to produce a row.
-                            let right = std::mem::replace(&mut node.children[1], placeholder());
-                            let mut limit = LogicalOperator::new(LogicalKind::Limit {
-                                limit: BoundLimitNode::ConstantValue(1),
-                                offset: BoundLimitNode::Unset,
-                            })
-                            .with_children(vec![right]);
-                            limit.estimated_cardinality = Some(1);
-                            let left = std::mem::replace(&mut node.children[0], placeholder());
-                            *node = cross_product(left, limit);
-                            return Ok(());
-                        }
-                        JoinType::Inner => {
-                            let left = std::mem::replace(&mut node.children[0], placeholder());
-                            let right = std::mem::replace(&mut node.children[1], placeholder());
-                            *node = cross_product(left, right);
-                            return Ok(());
-                        }
-                        JoinType::Anti | JoinType::RightAnti => {
-                            replace_with_empty_result(node)?;
-                            return Ok(());
-                        }
-                        _ => {}
+                    // The only condition is always true.
+                    if handle_join_always_matches(node)? {
+                        return Ok(());
                     }
                 }
             }
@@ -910,6 +868,113 @@ impl StatisticsPropagator<'_> {
         *child = FilterPushdown::new(self.optimizer, false).rewrite(filter)?;
         Ok(())
     }
+}
+
+/// Appends the columns a join emits of one side to the projection map of its replacement
+/// (DuckDB's `AddProjectedColumns`).
+fn add_projected_columns(result: &mut Vec<u64>, projection_map: &[u64], column_count: usize, offset: usize) {
+    if projection_map.is_empty() {
+        result.extend((0..column_count).map(|column| (offset + column) as u64));
+    } else {
+        result.extend(projection_map.iter().map(|&column| offset as u64 + column));
+    }
+}
+
+/// A join whose condition never matches (DuckDB's `HandleJoinNeverMatches`): inner and
+/// semi joins are empty, an anti join is the side it emits, an outer join pads an empty
+/// side. Returns whether the join was replaced.
+fn handle_join_never_matches(node: &mut LogicalOperator) -> Result<bool> {
+    let LogicalKind::ComparisonJoin(join) = &mut node.kind else {
+        return Ok(false);
+    };
+    match join.join_type {
+        JoinType::RightSemi | JoinType::Semi | JoinType::Inner => {
+            replace_with_empty_result(node)?;
+        }
+        // The output is exactly one side: promote it with its projection map, so that the
+        // output layout stays the same.
+        JoinType::RightAnti => {
+            let projection_map = std::mem::take(&mut join.right_projection_map);
+            let child = std::mem::replace(&mut node.children[1], placeholder());
+            *node = promote_join_side(child, projection_map)?;
+        }
+        JoinType::Anti => {
+            let projection_map = std::mem::take(&mut join.left_projection_map);
+            let child = std::mem::replace(&mut node.children[0], placeholder());
+            *node = promote_join_side(child, projection_map)?;
+        }
+        JoinType::Left => replace_with_empty_result(&mut node.children[1])?,
+        JoinType::Right => replace_with_empty_result(&mut node.children[0])?,
+        // A full outer join needs both sides; mark and single joins need to know whether
+        // the right side has NULLs.
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// A join whose only condition always matches (DuckDB's `HandleJoinAlwaysMatches`): an
+/// inner join is a cross product and a semi join a cross product with one row of the other
+/// side, both keeping the columns the join emitted. Anti joins stay: with no rows on the
+/// other side every row survives. Returns whether the join was replaced.
+fn handle_join_always_matches(node: &mut LogicalOperator) -> Result<bool> {
+    let LogicalKind::ComparisonJoin(join) = &mut node.kind else {
+        return Ok(false);
+    };
+    let estimated_cardinality = node.estimated_cardinality;
+    let join_type = join.join_type;
+    match join_type {
+        JoinType::RightSemi | JoinType::Semi => {
+            let emitted = if join_type == JoinType::RightSemi {
+                std::mem::take(&mut join.right_projection_map)
+            } else {
+                std::mem::take(&mut join.left_projection_map)
+            };
+            if join_type == JoinType::RightSemi {
+                node.children.swap(0, 1);
+            }
+            // The cross product also emits the other side: project it out again.
+            let mut projection_map = Vec::new();
+            add_projected_columns(
+                &mut projection_map,
+                &emitted,
+                node.children[0].column_bindings().len(),
+                0,
+            );
+            // The other side only has to produce a row.
+            let right = std::mem::replace(&mut node.children[1], placeholder());
+            let mut limit = LogicalOperator::new(LogicalKind::Limit {
+                limit: BoundLimitNode::ConstantValue(1),
+                offset: BoundLimitNode::Unset,
+            })
+            .with_children(vec![right]);
+            limit.estimated_cardinality = Some(1);
+            let left = std::mem::replace(&mut node.children[0], placeholder());
+            let mut product = cross_product(left, limit);
+            product.estimated_cardinality = estimated_cardinality;
+            *node = promote_join_side(product, projection_map)?;
+        }
+        JoinType::Inner => {
+            // Keep the columns the join emits.
+            let mut projection_map = Vec::new();
+            if !join.left_projection_map.is_empty() || !join.right_projection_map.is_empty() {
+                let left_count = node.children[0].column_bindings().len();
+                add_projected_columns(&mut projection_map, &join.left_projection_map, left_count, 0);
+                add_projected_columns(
+                    &mut projection_map,
+                    &join.right_projection_map,
+                    node.children[1].column_bindings().len(),
+                    left_count,
+                );
+            }
+            let left = std::mem::replace(&mut node.children[0], placeholder());
+            let right = std::mem::replace(&mut node.children[1], placeholder());
+            let mut product = cross_product(left, right);
+            product.estimated_cardinality = estimated_cardinality;
+            *node = promote_join_side(product, projection_map)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 /// A cross product of two inputs (DuckDB's `LogicalCrossProduct::Create`).
