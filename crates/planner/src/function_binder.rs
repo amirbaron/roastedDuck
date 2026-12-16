@@ -1369,7 +1369,7 @@ impl roastedduck_function::AggregateResolver for ClientContext {
             return Err(Error::internal("aggregate binding did not produce an aggregate"));
         };
         let aggregate = (**aggregate).clone();
-        let bound_arguments = &aggregate.function.arguments;
+        let bound_arguments = &aggregate.function.signature_arguments();
         let signature_matches = bound_arguments.len() == argument_types.len()
             && bound_arguments.iter().zip(argument_types).all(|(bound, requested)| {
                 // An ANY argument of the signature matches any requested type.

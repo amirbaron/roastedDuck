@@ -443,7 +443,7 @@ fn bind_to_aggregate_state(function: &mut ScalarFunction, input: &BindInput<'_>)
         ));
     }
     function.arguments[0] = layout.ty.clone();
-    function.return_type = aggregate_state_type(&aggregate.name, &aggregate.arguments, &layout)?;
+    function.return_type = aggregate_state_type(&aggregate.name, &aggregate.signature_arguments(), &layout)?;
     Ok(Some(Arc::new(ExportAggregateBindData {
         aggregate,
         bind_data: bound.bind_data,

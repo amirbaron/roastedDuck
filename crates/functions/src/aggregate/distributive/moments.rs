@@ -1,47 +1,141 @@
-//! `skewness`, `kurtosis` and `kurtosis_pop` from power sums (DuckDB's `skew.cpp` and
-//! `kurtosis.cpp`).
-//!
-//! The formulas and the order of floating point operations follow DuckDB exactly, with
-//! `pow` from the C library. The reference build contracts `a * b + c` inside one C++
-//! expression into a fused multiply-add (clang's default `-ffp-contract=on`), so those
-//! spots use `mul_add`; results are then bit-identical.
+//! `skewness`, `kurtosis` and `kurtosis_pop` (DuckDB 2.0.1's `skew.cpp` and `kurtosis.cpp`):
+//! online central moments (Terriberry / Pébay), the higher-moment extension of Welford's
+//! method: M2..M4 are exactly zero for constant input instead of the rounding noise of the
+//! 1.5 power sums. The order of floating point operations follows the C++ source.
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::{Unary, UnaryAggregate};
+use roastedduck_function::aggregate::state_export::fields;
+use roastedduck_function::aggregate::{ExportableState, StateTypeInput, Unary, UnaryAggregate};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet};
-use roastedduck_types::LogicalType;
+use roastedduck_types::{LogicalType, Value};
 
-/// Count and power sums up to the fourth power.
+use crate::aggregate::algebraic::stddev::combined_count;
+
+/// Count, mean and the central moments M2, M3 (and M4 for kurtosis) (DuckDB's
+/// `SkewState` / `KurtosisState`); `FOURTH` selects the kurtosis state.
 #[derive(Clone, Copy, Debug, Default)]
-struct PowerSums {
+struct Moments<const FOURTH: bool> {
     n: u64,
-    sum: f64,
-    sum_sqr: f64,
-    sum_cub: f64,
-    sum_four: f64,
+    mean: f64,
+    m2: f64,
+    m3: f64,
+    m4: f64,
 }
 
-impl PowerSums {
+impl<const FOURTH: bool> Moments<FOURTH> {
+    /// `Operation`: adds one value.
     #[inline]
-    fn add(&mut self, value: f64, fourth: bool) {
+    fn add(&mut self, input: f64) {
+        let n1 = self.n as f64;
         self.n += 1;
-        self.sum += value;
-        self.sum_sqr += value.powf(2.0);
-        self.sum_cub += value.powf(3.0);
-        if fourth {
-            self.sum_four += value.powf(4.0);
+        let n = self.n as f64;
+        let delta = input - self.mean;
+        let delta_n = delta / n;
+        let term1 = delta * delta_n * n1;
+        self.mean += delta_n;
+        if FOURTH {
+            let delta_n2 = delta_n * delta_n;
+            self.m4 += term1 * delta_n2 * (n * n - 3.0 * n + 3.0) + 6.0 * delta_n2 * self.m2
+                - 4.0 * delta_n * self.m3;
         }
+        self.m3 += term1 * delta_n * (n - 2.0) - 3.0 * delta_n * self.m2;
+        self.m2 += term1;
     }
 
-    fn merge(&mut self, other: &Self) {
-        if other.n == 0 {
-            return;
+    /// `Combine`; the kurtosis state refuses counts that overflow.
+    fn merge(&mut self, source: &Self) -> Result<()> {
+        if source.n == 0 {
+            return Ok(());
         }
-        self.n += other.n;
-        self.sum += other.sum;
-        self.sum_sqr += other.sum_sqr;
-        self.sum_cub += other.sum_cub;
-        self.sum_four += other.sum_four;
+        if self.n == 0 {
+            *self = *source;
+            return Ok(());
+        }
+        let count = if FOURTH {
+            combined_count(self.n, source.n)?
+        } else {
+            self.n.wrapping_add(source.n)
+        };
+        let na = self.n as f64;
+        let nb = source.n as f64;
+        let n = count as f64;
+        let delta = source.mean - self.mean;
+        let delta_n = delta / n;
+        if FOURTH {
+            let delta_n2 = delta_n * delta_n;
+            self.m4 += source.m4
+                + delta * delta_n * delta_n2 * na * nb * (na * na - na * nb + nb * nb)
+                + 6.0 * delta_n2 * (na * na * source.m2 + nb * nb * self.m2)
+                + 4.0 * delta_n * (na * source.m3 - nb * self.m3);
+            self.m3 += source.m3
+                + delta * delta_n2 * na * nb * (na - nb)
+                + 3.0 * delta_n * (na * source.m2 - nb * self.m2);
+        } else {
+            self.m3 += source.m3
+                + delta * delta_n * delta_n * na * nb * (na - nb)
+                + 3.0 * delta_n * (na * source.m2 - nb * self.m2);
+        }
+        self.m2 += source.m2 + delta * delta_n * na * nb;
+        self.mean += delta_n * nb;
+        self.n = count;
+        Ok(())
+    }
+
+    /// `ConstantOperation`: a block of `count` identical values has mean `input` and zero
+    /// central moments.
+    fn add_repeated(&mut self, input: f64, count: usize) -> Result<()> {
+        let constant = Self {
+            n: count as u64,
+            mean: input,
+            ..Self::default()
+        };
+        self.merge(&constant)
+    }
+}
+
+/// 2.0.1 `SkewState::STATE_TYPE = StructStateType<idx_t, double, double, double>` (`n`,
+/// `mean`, `m2`, `m3`) and `KurtosisState` (with `m4`).
+impl<const FOURTH: bool> ExportableState for Moments<FOURTH> {
+    fn state_type(_: &StateTypeInput<'_>) -> LogicalType {
+        let mut children = vec![
+            ("n".into(), LogicalType::UBIGINT),
+            ("mean".into(), LogicalType::DOUBLE),
+            ("m2".into(), LogicalType::DOUBLE),
+            ("m3".into(), LogicalType::DOUBLE),
+        ];
+        if FOURTH {
+            children.push(("m4".into(), LogicalType::DOUBLE));
+        }
+        LogicalType::struct_type(children)
+    }
+
+    fn export(&self, ty: &LogicalType) -> Result<Value> {
+        let mut children = vec![
+            Value::ubigint(self.n),
+            Value::double(self.mean),
+            Value::double(self.m2),
+            Value::double(self.m3),
+        ];
+        if FOURTH {
+            children.push(Value::double(self.m4));
+        }
+        Ok(fields::make(ty, children))
+    }
+
+    fn import(&mut self, value: &Value, _: &LogicalType) -> Result<()> {
+        if let Some(field) = fields::get(value, 0) {
+            self.n = fields::u64_of(field)?;
+        }
+        let doubles: [&mut f64; 4] = [&mut self.mean, &mut self.m2, &mut self.m3, &mut self.m4];
+        for (index, target) in doubles.into_iter().enumerate() {
+            if index == 3 && !FOURTH {
+                break;
+            }
+            if let Some(field) = fields::get(value, index + 1) {
+                *target = fields::f64_of(field)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -50,45 +144,42 @@ struct Skewness;
 
 impl UnaryAggregate for Skewness {
     type Input = f64;
-    type State = PowerSums;
+    type State = Moments<false>;
     type Output = f64;
 
     #[inline]
-    fn update(state: &mut PowerSums, value: f64) -> Result<()> {
-        state.add(value, false);
+    fn update(state: &mut Moments<false>, value: f64) -> Result<()> {
+        state.add(value);
         Ok(())
     }
 
-    fn combine(source: &PowerSums, target: &mut PowerSums) -> Result<()> {
-        target.merge(source);
-        Ok(())
+    fn update_repeated(state: &mut Moments<false>, value: f64, count: usize) -> Result<()> {
+        state.add_repeated(value, count)
     }
 
-    fn finalize(state: &PowerSums) -> Result<Option<f64>> {
+    fn combine(source: &Moments<false>, target: &mut Moments<false>) -> Result<()> {
+        target.merge(source)
+    }
+
+    fn finalize(state: &Moments<false>) -> Result<Option<f64>> {
         if state.n <= 2 {
             return Ok(None);
         }
+        // Skewness is undefined for zero variance (M2 is exactly 0 for constant input).
+        if state.m2 <= 0.0 {
+            return Ok(None);
+        }
         let n = state.n as f64;
-        let temp = 1.0 / n;
-        let mut p = (temp * (-(state.sum * state.sum)).mul_add(temp, state.sum_sqr)).powf(3.0);
-        if p < 0.0 {
-            p = 0.0;
-        }
-        let div = p.sqrt();
-        if div == 0.0 {
-            return Ok(Some(f64::NAN));
-        }
-        let temp1 = (n * (n - 1.0)).sqrt() / (n - 2.0);
-        let inner = (2.0 * state.sum.powf(3.0) * temp).mul_add(
-            temp,
-            (-(3.0 * state.sum_sqr * state.sum)).mul_add(temp, state.sum_cub),
-        );
-        let result = temp1 * temp * inner / div;
+        // g1 = sqrt(n) * M3 / M2^1.5, with the bias correction sqrt(n (n - 1)) / (n - 2).
+        let g1 = n.sqrt() * (state.m3 / state.m2) / state.m2.sqrt();
+        let result = (n * (n - 1.0)).sqrt() / (n - 2.0) * g1;
         if !result.is_finite() {
             return Err(Error::out_of_range("SKEW is out of range!"));
         }
         Ok(Some(result))
     }
+
+    roastedduck_function::exportable_state!();
 }
 
 /// `kurtosis` (bias corrected) and `kurtosis_pop` (DuckDB's `KurtosisOperation`).
@@ -96,53 +187,46 @@ struct Kurtosis<const BIAS_CORRECTION: bool>;
 
 impl<const BIAS_CORRECTION: bool> UnaryAggregate for Kurtosis<BIAS_CORRECTION> {
     type Input = f64;
-    type State = PowerSums;
+    type State = Moments<true>;
     type Output = f64;
 
     #[inline]
-    fn update(state: &mut PowerSums, value: f64) -> Result<()> {
-        state.add(value, true);
+    fn update(state: &mut Moments<true>, value: f64) -> Result<()> {
+        state.add(value);
         Ok(())
     }
 
-    fn combine(source: &PowerSums, target: &mut PowerSums) -> Result<()> {
-        target.merge(source);
-        Ok(())
+    fn update_repeated(state: &mut Moments<true>, value: f64, count: usize) -> Result<()> {
+        state.add_repeated(value, count)
     }
 
-    fn finalize(state: &PowerSums) -> Result<Option<f64>> {
+    fn combine(source: &Moments<true>, target: &mut Moments<true>) -> Result<()> {
+        target.merge(source)
+    }
+
+    fn finalize(state: &Moments<true>) -> Result<Option<f64>> {
+        if state.n <= 1 || (BIAS_CORRECTION && state.n <= 3) {
+            return Ok(None);
+        }
+        // Kurtosis is undefined for zero variance (M2 is exactly 0 for constant input).
+        if state.m2 <= 0.0 {
+            return Ok(None);
+        }
         let n = state.n as f64;
-        if n <= 1.0 || (BIAS_CORRECTION && n <= 3.0) {
-            return Ok(None);
-        }
-        let temp = 1.0 / n;
-        // DuckDB also checks with `long double`, which is `double` on the reference build.
-        let centered = (-(state.sum * state.sum)).mul_add(temp, state.sum_sqr);
-        if centered == 0.0 {
-            return Ok(None);
-        }
-        let m4 = temp
-            * (-(3.0 * state.sum.powf(4.0))).mul_add(
-                temp.powf(3.0),
-                (6.0 * state.sum_sqr * state.sum * state.sum * temp).mul_add(
-                    temp,
-                    (-(4.0 * state.sum_cub * state.sum)).mul_add(temp, state.sum_four),
-                ),
-            );
-        let m2 = temp * centered;
-        if m2 <= 0.0 {
-            return Ok(None);
-        }
+        // m4 / m2^2 with the population moments m4 = M4 / n and m2 = M2 / n.
+        let m4_over_m2_sqr = n * (state.m4 / state.m2) / state.m2;
         let result = if BIAS_CORRECTION {
-            (n - 1.0) * (-3.0f64).mul_add(n - 1.0, (n + 1.0) * m4 / (m2 * m2)) / ((n - 2.0) * (n - 3.0))
+            (n - 1.0) * ((n + 1.0) * m4_over_m2_sqr - 3.0 * (n - 1.0)) / ((n - 2.0) * (n - 3.0))
         } else {
-            m4 / (m2 * m2) - 3.0
+            m4_over_m2_sqr - 3.0
         };
         if !result.is_finite() {
             return Err(Error::out_of_range("Kurtosis is out of range!"));
         }
         Ok(Some(result))
     }
+
+    roastedduck_function::exportable_state!();
 }
 
 fn double_aggregate<A: UnaryAggregate<Input = f64, Output = f64>>(name: &str) -> AggregateFunctionSet {

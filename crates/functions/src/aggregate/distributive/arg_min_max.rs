@@ -9,9 +9,12 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use roastedduck_common::Result;
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, AggregateOps, States, Typed};
+use roastedduck_function::aggregate::state_export::fields;
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, AggregateOps, StateLayout, StateTypeInput, States, Typed,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Vector};
+use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Value, Vector};
 
 use crate::aggregate::distributive::minmax::check_top_n;
 use crate::aggregate::heap::TopN;
@@ -172,6 +175,46 @@ impl<A: StoredKind, B: StoredKind, const GREATER: bool> Aggregate for ArgMinMax<
                 Ok(())
             }
         }
+    }
+
+    // 2.0.1 `ArgMinMaxState::STATE_TYPE = OptionalStateType<StructStateType<
+    // OptionalStateType<StateTypedValue<A, StateReturnType>>, OptionalStateType<
+    // StateTypedValue<B, StateInputType<1>>>>>` (or sort keys of those types): NULL before
+    // the first row, then `{'arg': ..., 'by': ...}`, either field possibly NULL.
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        let by = input.arguments.get(1)?.clone();
+        Some(StateLayout::new(LogicalType::struct_type(vec![
+            ("arg".into(), input.return_type.clone()),
+            ("by".into(), by),
+        ])))
+    }
+
+    fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
+        if !state.initialized {
+            return Ok(Value::null(ty.clone()));
+        }
+        let types = fields::types(ty);
+        let arg = match &state.arg {
+            Some(arg) => A::export(arg, &types[0])?,
+            None => Value::null(types[0].clone()),
+        };
+        let by = match &state.value {
+            Some(value) => B::export(value, &types[1])?,
+            None => Value::null(types[1].clone()),
+        };
+        Ok(fields::make(ty, vec![arg, by]))
+    }
+
+    fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
+        let types = fields::types(ty);
+        state.initialized = true;
+        state.arg = fields::get(value, 0)
+            .map(|arg| A::import(arg, &types[0]))
+            .transpose()?;
+        state.value = fields::get(value, 1)
+            .map(|by| B::import(by, &types[1]))
+            .transpose()?;
+        Ok(())
     }
 }
 

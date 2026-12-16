@@ -275,7 +275,7 @@ pub fn export_aggregate(
     bind_data: Option<&Arc<dyn FunctionData>>,
 ) -> Result<AggregateFunction> {
     let layout = exportable_layout(function, bind_data)?;
-    let state_type = aggregate_state_type(&function.name, &function.arguments, &layout)?;
+    let state_type = aggregate_state_type(&function.name, &function.signature_arguments(), &layout)?;
     Ok(set_state_export(function, &layout.ty, state_type))
 }
 

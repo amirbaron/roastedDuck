@@ -5,9 +5,13 @@ use std::marker::PhantomData;
 use std::ops::{BitAnd, BitOr, BitXor};
 
 use roastedduck_common::Result;
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, States, Typed, Unary, UnaryAggregate};
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, StateTypeInput, States, Typed, Unary, UnaryAggregate,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet};
-use roastedduck_types::{LogicalType, NativeType, StringT, Vector};
+use roastedduck_types::{LogicalType, NativeType, StringT, Value, Vector};
+
+use crate::aggregate::stored::{export_native, import_native};
 
 use crate::bitstring::{BitwiseOp, bitwise_in_place};
 
@@ -66,6 +70,23 @@ impl<T: Bits, const OP: u8> UnaryAggregate for BitAgg<T, OP> {
 
     fn finalize(state: &Option<T>) -> Result<Option<T>> {
         Ok(*state)
+    }
+
+    // 2.0.1 `BitState::STATE_TYPE = OptionalStateType<StateTypedValue<T, StateReturnType>>`.
+    fn state_type(input: &StateTypeInput<'_>) -> Option<LogicalType> {
+        Some(input.return_type.clone())
+    }
+
+    fn export_state(state: &Option<T>, ty: &LogicalType) -> Result<Value> {
+        match state {
+            Some(value) => export_native(*value, ty),
+            None => Ok(Value::null(ty.clone())),
+        }
+    }
+
+    fn import_state(state: &mut Option<T>, value: &Value, _: &LogicalType) -> Result<()> {
+        *state = Some(import_native(value)?);
+        Ok(())
     }
 }
 

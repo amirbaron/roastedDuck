@@ -574,6 +574,29 @@ impl AggregateFunction {
         self.arguments.remove(index);
     }
 
+    /// The bound signature as DuckDB 2.0.1 keeps it: the bound arguments followed by the
+    /// constant arguments the bind consumed (2.0.1 keeps e.g. `string_agg`'s separator in
+    /// the expression, where the Rust binds erase it), an `ANY` with a target type as that
+    /// type. Exported state types record it.
+    pub fn signature_arguments(&self) -> Vec<LogicalType> {
+        let mut arguments = self.arguments.clone();
+        if self.original_arguments.len() > arguments.len() {
+            for ty in &self.original_arguments[arguments.len()..] {
+                let resolved = match ty.info() {
+                    Some(roastedduck_types::TypeInfo::Any(info))
+                        if ty.id() == roastedduck_types::LogicalTypeId::Any
+                            && info.target_type.id() != roastedduck_types::LogicalTypeId::Invalid =>
+                    {
+                        info.target_type.clone()
+                    }
+                    _ => ty.clone(),
+                };
+                arguments.push(resolved);
+            }
+        }
+        arguments
+    }
+
     /// Marks the aggregate as able to raise a runtime error (DuckDB's `SetFallible`).
     #[must_use]
     pub fn fallible(mut self) -> Self {
