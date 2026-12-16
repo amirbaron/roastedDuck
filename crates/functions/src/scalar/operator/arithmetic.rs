@@ -785,18 +785,26 @@ macro_rules! integer_divide {
 integer_divide!(signed: i8, i16, i32, i64, i128);
 integer_divide!(unsigned: u8, u16, u32, u64, u128);
 
-/// `left / right` or `left % right` of integers: division by zero is NULL, `MIN / -1`
-/// overflows (DuckDB's `BinaryNumericDivideWrapper`; unsigned types use
-/// `BinaryZeroIsNullWrapper`).
-fn integer_division<T: IntegerDivide>(remainder: bool) -> Kernel {
+/// `left / right` or `left % right` of integers (DuckDB 2.0.1's
+/// `BinaryNumericDivideWrapper`; unsigned types use `BinaryZeroCheckWrapper`): a division
+/// by zero raises, or is NULL with `null_on_zero`; `MIN / -1` overflows and `MIN % -1` is 0.
+fn integer_division<T: IntegerDivide>(remainder: bool, null_on_zero: bool) -> Kernel {
     Arc::new(move |args: &DataChunk, result: &mut Vector| {
         binary::<T, T, T>(args, result, |left, right, out| {
             if Some(left) == T::SIGNED_MIN && Some(right) == T::minus_one() {
+                if remainder {
+                    // The remainder of MIN / -1 is 0: only the division itself overflows.
+                    *out = T::ZERO;
+                    return Ok(true);
+                }
                 return Err(Error::out_of_range(format!(
                     "Overflow in division of {left} / {right}"
                 )));
             }
             if right == T::ZERO {
+                if !null_on_zero {
+                    return Err(roastedduck_function::division_by_zero());
+                }
                 return Ok(false);
             }
             *out = if remainder {
@@ -824,53 +832,76 @@ where
     }
 }
 
-/// DuckDB's `BindBinaryFloatingPoint`: without `ieee_floating_point_ops`, division and
-/// modulo by zero give NULL.
+/// A boolean setting of the calling connection (true when there is none).
+fn bool_setting(input: &BindInput<'_>, name: &str) -> Result<bool> {
+    Ok(match input.client.settings() {
+        Some(settings) => settings.current_setting(name)?.as_bool().unwrap_or(true),
+        None => true,
+    })
+}
+
+/// `!error_on_division_by_zero`: whether a division by zero gives NULL instead of raising
+/// (DuckDB 2.0.1's `ErrorOnDivisionByZeroSetting`, deprecated, default true).
+fn null_on_zero(input: &BindInput<'_>) -> Result<bool> {
+    Ok(!bool_setting(input, "error_on_division_by_zero")?)
+}
+
+/// DuckDB 2.0.1's `BindBinaryFloatingPoint`: with `ieee_floating_point_ops` (default) the
+/// IEEE 754 result; otherwise a zero divisor raises, or gives NULL with
+/// `error_on_division_by_zero=false`.
 fn bind_float_division(
     remainder: bool,
 ) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> + Send + Sync {
     move |function, input| {
-        let ieee = match input.client.settings() {
-            Some(settings) => settings
-                .current_setting("ieee_floating_point_ops")?
-                .as_bool()
-                .unwrap_or(true),
-            None => true,
-        };
+        let ieee = bool_setting(input, "ieee_floating_point_ops")?;
+        let null_on_zero = null_on_zero(input)?;
         if !ieee {
             let kernel = match function.return_type.physical_type() {
-                PhysicalType::Float => zero_is_null_float::<f32>(remainder),
-                _ => zero_is_null_float::<f64>(remainder),
+                PhysicalType::Float => zero_check_float::<f32>(remainder, null_on_zero),
+                _ => zero_check_float::<f64>(remainder, null_on_zero),
             };
             set_kernel(function, kernel);
         }
-        if !remainder {
-            // A division by zero yields inf, NaN or NULL instead of raising an error
-            // (DuckDB's `ieee_ops || null_on_zero`; roastedDuck has no
-            // `error_on_division_by_zero` and always returns NULL without IEEE semantics).
+        if !remainder && (ieee || null_on_zero) {
+            // A division by zero yields inf, NaN or NULL instead of raising an error.
             function.errors = FunctionErrors::CannotError;
         }
         Ok(None)
     }
 }
 
-fn division_kernel(physical: PhysicalType, remainder: bool) -> Kernel {
-    match physical {
-        PhysicalType::Float => float_division::<f32>(remainder),
-        PhysicalType::Double => float_division::<f64>(remainder),
-        physical => with_int!(physical, T => integer_division::<T>(remainder)),
+/// DuckDB 2.0.1's `BindDivisionByZero`: the zero-checking kernel of the return type.
+fn bind_division_by_zero(
+    remainder: bool,
+) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> + Send + Sync {
+    move |function, input| {
+        let kernel = division_kernel(function.return_type.physical_type(), remainder, null_on_zero(input)?);
+        set_kernel(function, kernel);
+        Ok(None)
     }
 }
 
-/// Integer division by zero is NULL even for floats in `//` (DuckDB's
-/// `GetBinaryFunctionIgnoreZero`).
-fn zero_is_null_float<T>(remainder: bool) -> Kernel
+/// `GetBinaryFunctionZeroCheck` of a physical type.
+fn division_kernel(physical: PhysicalType, remainder: bool, null_on_zero: bool) -> Kernel {
+    match physical {
+        PhysicalType::Float => zero_check_float::<f32>(remainder, null_on_zero),
+        PhysicalType::Double => zero_check_float::<f64>(remainder, null_on_zero),
+        physical => with_int!(physical, T => integer_division::<T>(remainder, null_on_zero)),
+    }
+}
+
+/// `BinaryZeroCheckWrapper` of floating point values: a zero divisor raises, or is NULL
+/// with `null_on_zero`.
+fn zero_check_float<T>(remainder: bool, null_on_zero: bool) -> Kernel
 where
     T: NativeType + PartialEq + Default + std::ops::Div<Output = T> + std::ops::Rem<Output = T>,
 {
     Arc::new(move |args: &DataChunk, result: &mut Vector| {
         binary::<T, T, T>(args, result, |left, right, out| {
             if right == T::default() {
+                if !null_on_zero {
+                    return Err(roastedduck_function::division_by_zero());
+                }
                 return Ok(false);
             }
             *out = if remainder { left % right } else { left / right };
@@ -884,7 +915,10 @@ pub fn divide_functions() -> ScalarFunctionSet {
     use LogicalType as T;
     let mut set = ScalarFunctionSet::new("/");
     for ty in [T::FLOAT, T::DOUBLE] {
-        let kernel = division_kernel(ty.physical_type(), false);
+        let kernel = match ty.physical_type() {
+            PhysicalType::Float => float_division::<f32>(false),
+            _ => float_division::<f64>(false),
+        };
         set.add(
             function("/", vec![ty.clone(), ty.clone()], ty, move |args, result| {
                 kernel(args, result)
@@ -892,21 +926,31 @@ pub fn divide_functions() -> ScalarFunctionSet {
             .with_bind(bind_float_division(false)),
         );
     }
-    set.add(function(
-        "/",
-        vec![T::INTERVAL, T::DOUBLE],
-        T::INTERVAL,
-        |args, result| {
+    // `BindIntervalDivide`: a zero divisor raises, or is NULL with
+    // `error_on_division_by_zero=false`.
+    let interval_division = |null_on_zero: bool| -> Kernel {
+        Arc::new(move |args: &DataChunk, result: &mut Vector| {
             binary::<Interval, f64, Interval>(args, result, |interval, divisor, out| {
                 if divisor == 0.0 {
+                    if !null_on_zero {
+                        return Err(roastedduck_function::division_by_zero());
+                    }
                     return Ok(false);
                 }
                 *out = temporal::interval_multiply_double(interval, 1.0 / divisor)
                     .ok_or_else(|| Error::out_of_range("Overflow in INTERVAL division"))?;
                 Ok(true)
             })
-        },
-    ));
+        })
+    };
+    set.add(
+        function("/", vec![T::INTERVAL, T::DOUBLE], T::INTERVAL, |_, _| Err(unbound())).with_bind(
+            move |function, input| {
+                set_kernel(function, interval_division(null_on_zero(input)?));
+                Ok(None)
+            },
+        ),
+    );
     set.fallible()
 }
 
@@ -914,18 +958,14 @@ pub fn divide_functions() -> ScalarFunctionSet {
 pub fn integer_divide_functions() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("//");
     for ty in numeric_types() {
-        let kernel = match ty.id() {
-            LogicalTypeId::Decimal => continue,
-            LogicalTypeId::Float => zero_is_null_float::<f32>(false),
-            LogicalTypeId::Double => zero_is_null_float::<f64>(false),
-            _ => division_kernel(ty.physical_type(), false),
-        };
-        set.add(function(
-            "//",
-            vec![ty.clone(), ty.clone()],
-            ty,
-            move |args, result| kernel(args, result),
-        ));
+        if ty.id() == LogicalTypeId::Decimal {
+            continue;
+        }
+        // `BindDivisionByZero<DivideOperator>`.
+        set.add(
+            function("//", vec![ty.clone(), ty.clone()], ty, |_, _| Err(unbound()))
+                .with_bind(bind_division_by_zero(false)),
+        );
     }
     set.fallible()
 }
@@ -937,13 +977,13 @@ fn bind_decimal_modulo(
 ) -> Result<Option<Arc<dyn FunctionData>>> {
     let data = bind_decimal_arithmetic(function, input, true)?;
     if data.check_overflow {
+        // Through DOUBLE when the DECIMAL may not fit the maximum width.
         function.arguments.fill(LogicalType::DOUBLE);
         function.return_type = LogicalType::DOUBLE;
-        set_kernel(function, zero_is_null_float::<f64>(true));
-    } else {
-        let kernel = division_kernel(function.return_type.physical_type(), true);
-        set_kernel(function, kernel);
     }
+    // `DecimalModuloResolveTypes`: the zero-checking kernel of the result type.
+    let kernel = division_kernel(function.return_type.physical_type(), true, null_on_zero(input)?);
+    set_kernel(function, kernel);
     Ok(Some(Arc::new(data)))
 }
 
@@ -964,13 +1004,20 @@ where
     result
 }
 
-fn fmod_kernel<T>(zero_is_null: bool) -> Kernel
+/// `fmod`'s kernel; `zero_check` is `Some(null_on_zero)` without IEEE semantics
+/// (`GetBinaryFunctionZeroCheck`).
+fn fmod_kernel<T>(zero_check: Option<bool>) -> Kernel
 where
     T: NativeType + PartialOrd + Default + std::ops::Rem<Output = T> + std::ops::Add<Output = T>,
 {
     Arc::new(move |args: &DataChunk, result: &mut Vector| {
         binary::<T, T, T>(args, result, |left, right, out| {
-            if zero_is_null && right == T::default() {
+            if let Some(null_on_zero) = zero_check
+                && right == T::default()
+            {
+                if !null_on_zero {
+                    return Err(roastedduck_function::division_by_zero());
+                }
                 return Ok(false);
             }
             *out = floored_modulo(left, right);
@@ -986,23 +1033,17 @@ pub fn fmod_functions() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("fmod");
     for ty in [LogicalType::FLOAT, LogicalType::DOUBLE] {
         let kernel = match ty.physical_type() {
-            PhysicalType::Float => fmod_kernel::<f32>(false),
-            _ => fmod_kernel::<f64>(false),
+            PhysicalType::Float => fmod_kernel::<f32>(None),
+            _ => fmod_kernel::<f64>(None),
         };
         set.add(
             function("fmod", vec![ty.clone(), ty.clone()], ty, move |args, result| kernel(args, result)).with_bind(
                 |function, input| {
-                    let ieee = match input.client.settings() {
-                        Some(settings) => settings
-                            .current_setting("ieee_floating_point_ops")?
-                            .as_bool()
-                            .unwrap_or(true),
-                        None => true,
-                    };
-                    if !ieee {
+                    if !bool_setting(input, "ieee_floating_point_ops")? {
+                        let zero_check = Some(null_on_zero(input)?);
                         let kernel = match function.return_type.physical_type() {
-                            PhysicalType::Float => fmod_kernel::<f32>(true),
-                            _ => fmod_kernel::<f64>(true),
+                            PhysicalType::Float => fmod_kernel::<f32>(zero_check),
+                            _ => fmod_kernel::<f64>(zero_check),
                         };
                         set_kernel(function, kernel);
                     }
@@ -1024,13 +1065,17 @@ pub fn modulo_functions() -> ScalarFunctionSet {
             continue;
         }
         let float = matches!(ty.id(), LogicalTypeId::Float | LogicalTypeId::Double);
-        let kernel = division_kernel(ty.physical_type(), true);
-        let modulo = function("%", args, ty, move |args, result| kernel(args, result));
-        set.add(if float {
-            modulo.with_bind(bind_float_division(true))
+        if float {
+            let kernel = match ty.physical_type() {
+                PhysicalType::Float => float_division::<f32>(true),
+                _ => float_division::<f64>(true),
+            };
+            let modulo = function("%", args, ty, move |args, result| kernel(args, result));
+            set.add(modulo.with_bind(bind_float_division(true)));
         } else {
-            modulo
-        });
+            // `BindDivisionByZero<ModuloOperator>`.
+            set.add(function("%", args, ty, |_, _| Err(unbound())).with_bind(bind_division_by_zero(true)));
+        }
     }
     set.fallible()
 }
@@ -1069,8 +1114,8 @@ mod tests {
     }
 
     #[test]
-    fn division_by_zero_is_null() {
-        let kernel = division_kernel(PhysicalType::Int32, false);
+    fn division_by_zero_is_null_without_error_on_division_by_zero() {
+        let kernel = division_kernel(PhysicalType::Int32, false, true);
         let args = DataChunk::new(
             vec![
                 Vector::constant(&Value::integer(7)).unwrap(),

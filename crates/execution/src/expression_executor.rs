@@ -237,7 +237,14 @@ fn execute_expression(
             }
             Ok(compact(input.column(index).clone(), sel))
         }
-        ExpressionKind::Function(function) => execute_function(function, state, input, sel, count),
+        ExpressionKind::Function(function) => execute_function(function, state, input, sel, count).map_err(|error| {
+            // `ThrowDivisionByZero` names the expression that divided by zero.
+            if error.raw_message_bytes() == roastedduck_function::DIVISION_BY_ZERO_MARKER.as_bytes() {
+                Error::invalid_input(roastedduck_function::division_by_zero_message(&expression.to_string()))
+            } else {
+                error
+            }
+        }),
         ExpressionKind::Comparison(comparison) => {
             let [left_state, right_state] = &mut state.children[..] else {
                 return Err(Error::internal("comparison state must have two children"));
