@@ -178,10 +178,17 @@ pub fn cardinality_functions() -> ScalarFunctionSet {
         if input.argument_types.len() != 1 {
             return Err(Error::binder("Cardinality must have exactly one arguments"));
         }
-        if input.argument_types[0].id() != LogicalTypeId::Map {
-            return Err(Error::binder("Cardinality can only operate on MAPs"));
-        }
-        function.arguments[0] = input.argument_types[0].clone();
+        // 2.0.1's `CardinalityBind`: MAPs and LISTs, an ARRAY is read as a LIST.
+        let ty = &input.argument_types[0];
+        function.arguments[0] = match ty.id() {
+            LogicalTypeId::Map | LogicalTypeId::List => ty.clone(),
+            LogicalTypeId::Array => LogicalType::list(list_child_type(ty)?),
+            _ => {
+                return Err(Error::binder(
+                    "Cardinality can only operate on MAPs, LISTs and ARRAYs",
+                ));
+            }
+        };
         function.varargs = None;
         function.return_type = LogicalType::UBIGINT;
         Ok(None)

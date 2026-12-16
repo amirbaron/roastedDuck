@@ -16,7 +16,7 @@ use roastedduck_types::{DataChunk, ListEntry, LogicalType, LogicalTypeId, Value,
 
 use crate::scalar::executor::{ScalarOutput, Str, StrOut, addressable, binary, ternary, unary};
 use crate::scalar::structs::build_struct;
-use util::{RegexOptions, compile, constant_pattern, group_count, parse_options_argument};
+use util::{RegexOptions, compile, constant_pattern, group_count, parse_options_value};
 
 type BindResult = Result<Option<Arc<dyn FunctionData>>>;
 
@@ -32,6 +32,8 @@ struct RegexpBindData {
     group: Option<usize>,
     /// Group names of the STRUCT variants.
     names: Vec<roastedduck_common::ByteString>,
+    /// 2.0.1's `k` option of `regexp_extract`: no match returns the input.
+    keep_input: bool,
 }
 
 impl FunctionData for RegexpBindData {
@@ -71,17 +73,25 @@ fn varchar() -> LogicalType {
     LogicalType::VARCHAR
 }
 
-fn options_from(input: &BindInput<'_>, index: usize, global: Option<&mut bool>) -> Result<RegexOptions> {
+/// The options argument at `index`, if the call has one: 2.0.1 reads it with
+/// `GetConstant`, so a non-constant one is a binder error naming the parameter.
+fn options_from(
+    input: &BindInput<'_>,
+    index: usize,
+    function: &roastedduck_common::ByteString,
+    global: Option<&mut bool>,
+    keep: Option<&mut bool>,
+) -> Result<RegexOptions> {
     let mut options = RegexOptions::default();
     if input.argument_types.len() > index {
-        parse_options_argument(
-            &input.argument_types[index],
-            input.constants.get(index),
-            &mut options,
-            global,
-        )?;
+        let value = crate::constant_argument(input, index, "options", &function_name(function), true)?;
+        parse_options_value(&value, &mut options, global, keep)?;
     }
     Ok(options)
+}
+
+fn function_name(name: &roastedduck_common::ByteString) -> String {
+    String::from_utf8_lossy(name.as_ref()).into_owned()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -91,8 +101,8 @@ fn options_from(input: &BindInput<'_>, index: usize, global: Option<&mut bool>) 
 /// DuckDB's `RegexpMatchesBind` (also used by `string_split_regex`); `full` anchors the
 /// constant pattern.
 fn bind_matches(full: bool) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> BindResult {
-    move |_, input| {
-        let options = options_from(input, 2, None)?;
+    move |function, input| {
+        let options = options_from(input, 2, &function.name, None, None)?;
         let constant = constant_pattern(input.constants.get(1))
             .map(|pattern| compile(pattern.as_bytes(), options, full))
             .transpose()?;
@@ -102,6 +112,7 @@ fn bind_matches(full: bool) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> B
             global_replace: false,
             group: None,
             names: Vec::new(),
+            keep_input: false,
         })))
     }
 }
@@ -230,7 +241,7 @@ fn valid_rewrite_string(rewrite: &[u8], regex: &Regex) -> bool {
 
 fn bind_replace(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
     let mut global_replace = false;
-    let options = options_from(input, 3, Some(&mut global_replace))?;
+    let options = options_from(input, 3, &function.name, Some(&mut global_replace), None)?;
     let pattern = constant_pattern(input.constants.get(1));
     let constant = pattern
         .as_ref()
@@ -254,6 +265,7 @@ fn bind_replace(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
         global_replace,
         group: None,
         names: Vec::new(),
+        keep_input: false,
     })))
 }
 
@@ -300,21 +312,23 @@ fn replace_set() -> ScalarFunctionSet {
 // regexp_extract
 // ---------------------------------------------------------------------------------------
 
-/// `RE2::Extract` with the rewrite `\N`: group `N` of the first match, or the empty string.
-fn extract<'a>(input: &'a [u8], regex: &Regex, group: Option<usize>) -> &'a [u8] {
+/// 2.0.1's `ExtractCaptureGroup`: group `N` of the first match; without one (or for a NULL
+/// or missing group) the empty string, or the input with the `k` option.
+fn extract<'a>(input: &'a [u8], regex: &Regex, group: Option<usize>, keep_input: bool) -> &'a [u8] {
+    let no_match: &'a [u8] = if keep_input { input } else { &[] };
     let Some(group) = group else {
-        return &[];
+        return no_match;
     };
     if group > group_count(regex) {
-        return &[];
+        return no_match;
     }
     if group == 0 {
-        return regex.find(input).map_or(&[], |found| found.as_bytes());
+        return regex.find(input).map_or(no_match, |found| found.as_bytes());
     }
-    regex
-        .captures(input)
-        .and_then(|captures| captures.get(group))
-        .map_or(&[], |found| found.as_bytes())
+    match regex.captures(input) {
+        Some(captures) => captures.get(group).map_or(&[], |found| found.as_bytes()),
+        None => no_match,
+    }
 }
 
 /// DuckDB's `ParseGroupNameList`: the STRUCT fields of the named-group variants.
@@ -329,9 +343,9 @@ fn parse_group_names(
         return Err(crate::parameter_not_resolved());
     }
     let Some(Some(value)) = constant else {
-        return Err(Error::invalid_input(
-            "Group specification field must be a constant list",
-        ));
+        return Err(Error::binder(roastedduck_common::byte_format!(
+            "The \"name_list\" argument in function \"{function_name}\" must be a constant expression"
+        )));
     };
     let children = (value.logical_type().id() == LogicalTypeId::List && !value.is_null())
         .then(|| value.children())
@@ -385,9 +399,16 @@ fn pattern_failed(error: Error) -> Error {
     Error::binder(format!("Pattern failed to parse: {}", error.raw_message()))
 }
 
-/// DuckDB's `RegexExtractBind`.
+/// DuckDB 2.0.1's `RegexExtractBind`: the third argument is a group index, a LIST of
+/// group names or (new) the options.
 fn bind_extract(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
-    let options = options_from(input, 3, None)?;
+    let mut keep_input = false;
+    let mut options = options_from(input, 3, &function.name, None, Some(&mut keep_input))?;
+    // the options overload (string, regex, options): parsed before the pattern is compiled
+    if input.argument_types.get(2).is_some_and(|ty| ty.id() == LogicalTypeId::Varchar) {
+        let value = crate::constant_argument(input, 2, "options", &function_name(&function.name), true)?;
+        parse_options_value(&value, &mut options, None, Some(&mut keep_input))?;
+    }
     let pattern = constant_pattern(input.constants.get(1));
     // With a LIST of group names the pattern is checked while binding
     // (`ParseGroupNameList`): parse errors are binder errors.
@@ -405,15 +426,15 @@ fn bind_extract(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
     let mut group = Some(0);
     let mut names = Vec::new();
     if input.argument_types.len() >= 3 {
-        if input.argument_types[2].id() == LogicalTypeId::Unknown {
-            return Err(crate::parameter_not_resolved());
-        }
-        let Some(Some(value)) = input.constants.get(2) else {
-            return Err(Error::invalid_input(
-                "Group specification field must be a constant!",
-            ));
+        let parameter = match input.argument_types[2].id() {
+            LogicalTypeId::List => "name_list",
+            LogicalTypeId::Varchar => "options",
+            _ => "group",
         };
-        if value.is_null() {
+        let value = crate::constant_argument(input, 2, parameter, &function_name(&function.name), true)?;
+        if value.logical_type().id() == LogicalTypeId::Varchar {
+            // the options, parsed above
+        } else if value.is_null() {
             group = None;
         } else if value.logical_type().id() == LogicalTypeId::List {
             if constant.is_none() {
@@ -452,6 +473,7 @@ fn bind_extract(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
         global_replace: false,
         group,
         names,
+        keep_input,
     })))
 }
 
@@ -461,11 +483,11 @@ fn extract_kernel(
     result: &mut Vector,
 ) -> Result<()> {
     let data = bind_data(state)?;
-    let group = data.group;
+    let (group, keep_input) = (data.group, data.keep_input);
     if let Some(regex) = &data.constant {
         let strings = DataChunk::new(vec![args.column(0).clone()], args.len());
         return unary::<Str, StrOut>(&strings, result, |input, out| {
-            out.extend_from_slice(extract(input, regex, group));
+            out.extend_from_slice(extract(input, regex, group, keep_input));
             Ok(true)
         });
     }
@@ -473,10 +495,9 @@ fn extract_kernel(
     let options = data.options;
     let inputs = DataChunk::new(vec![args.column(0).clone(), args.column(1).clone()], args.len());
     binary::<Str, Str, StrOut>(&inputs, result, |input, pattern, out| {
-        // DuckDB does not check the pattern here: an invalid one extracts nothing.
-        if let Ok(regex) = cache.get(pattern, options, false) {
-            out.extend_from_slice(extract(input, regex, group));
-        }
+        // 2.0.1 raises the parse error of a non-constant pattern
+        let regex = cache.get(pattern, options, false)?;
+        out.extend_from_slice(extract(input, regex, group, keep_input));
         Ok(true)
     })
 }
@@ -554,6 +575,7 @@ fn extract_set() -> ScalarFunctionSet {
     for arguments in [
         vec![varchar(), varchar()],
         vec![varchar(), varchar(), LogicalType::INTEGER],
+        vec![varchar(), varchar(), varchar()],
         vec![varchar(), varchar(), LogicalType::INTEGER, varchar()],
         vec![varchar(), varchar(), names.clone()],
         vec![varchar(), varchar(), names.clone(), varchar()],
@@ -585,11 +607,11 @@ fn for_each_match(
         let whole = captures
             .get(0)
             .ok_or_else(|| Error::internal("match without group 0"))?;
-        let mut consumed = whole.end() - start;
-        if consumed == 0 {
-            consumed = util::advance_one_utf8(input, start)?;
+        // 2.0.1's `ExtractAll`: an empty match advances one UTF-8 character past it
+        start = whole.end();
+        if whole.start() == whole.end() {
+            start += util::advance_one_utf8(input, start)?;
         }
-        start += consumed;
         each(&captures)?;
         if start > input.len() {
             return Ok(());
@@ -626,8 +648,8 @@ fn varchar_lists(lists: &[Option<Vec<Option<Vec<u8>>>>], constant: bool) -> Resu
     Ok(output)
 }
 
-fn bind_extract_all(_: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
-    let options = options_from(input, 3, None)?;
+fn bind_extract_all(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
+    let options = options_from(input, 3, &function.name, None, None)?;
     let constant = constant_pattern(input.constants.get(1))
         .map(|pattern| compile(pattern.as_bytes(), options, false))
         .transpose()?;
@@ -637,6 +659,7 @@ fn bind_extract_all(_: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult
         global_replace: false,
         group: Some(0),
         names: Vec::new(),
+        keep_input: false,
     })))
 }
 
@@ -712,7 +735,7 @@ fn bind_extract_all_struct(function: &mut ScalarFunction, input: &BindInput<'_>)
             function.name
         )));
     };
-    let options = options_from(input, 3, None)?;
+    let options = options_from(input, 3, &function.name, None, None)?;
     let regex = compile(pattern.as_bytes(), options, false).map_err(pattern_failed)?;
     let names = parse_group_names(
         &function.name,
@@ -727,6 +750,7 @@ fn bind_extract_all_struct(function: &mut ScalarFunction, input: &BindInput<'_>)
         global_replace: false,
         group: None,
         names,
+        keep_input: false,
     })))
 }
 
@@ -838,19 +862,26 @@ fn escape_set() -> ScalarFunctionSet {
     set
 }
 
-/// DuckDB's `StringSplitter::Split`; `find` returns the next delimiter's offset and size
-/// within the remaining input.
-fn split(
-    mut input: &[u8],
-    mut find: impl FnMut(&[u8]) -> Result<Option<(usize, usize)>>,
-) -> Result<Vec<&[u8]>> {
+/// DuckDB 2.0.1's `StringSplitter::Split`; `find(start)` returns the offset (in the whole
+/// input, so that a regex's anchors see the original context) and size of the next
+/// delimiter at or after `start`. An empty string split by an empty delimiter has no parts.
+fn split<'a>(
+    input: &'a [u8],
+    delimiter: &[u8],
+    mut find: impl FnMut(usize) -> Result<Option<(usize, usize)>>,
+) -> Result<Vec<&'a [u8]>> {
     let mut parts = Vec::new();
-    while !input.is_empty() {
-        let Some((mut position, size)) = find(input)? else {
+    if input.is_empty() && delimiter.is_empty() {
+        return Ok(parts);
+    }
+    let mut start = 0;
+    while start < input.len() {
+        let Some((mut position, size)) = find(start)? else {
             break;
         };
-        if size == 0 && position == 0 {
-            position = 1;
+        if size == 0 && position == start {
+            // a zero-length match at the start: move to the next character
+            position += 1;
             while position < input.len() && input[position] & 0xc0 == 0x80 {
                 position += 1;
             }
@@ -858,10 +889,10 @@ fn split(
                 break;
             }
         }
-        parts.push(&input[..position]);
-        input = &input[position + size..];
+        parts.push(&input[start..position]);
+        start = position + size;
     }
-    parts.push(input);
+    parts.push(&input[start..]);
     Ok(parts)
 }
 
@@ -903,12 +934,12 @@ fn split_set() -> ScalarFunctionSet {
         LogicalType::list(varchar()),
         |args, _, result| {
             split_executor(args, result, |input, delimiter| {
-                let parts = split(input, |rest| {
+                let parts = split(input, delimiter, |start| {
                     if delimiter.is_empty() {
-                        return Ok(Some((0, 0)));
+                        return Ok(Some((start, 0)));
                     }
-                    Ok(crate::scalar::string::contains::find(rest, delimiter)
-                        .map(|position| (position, delimiter.len())))
+                    Ok(crate::scalar::string::contains::find(&input[start..], delimiter)
+                        .map(|position| (start + position, delimiter.len())))
                 })?;
                 Ok(parts.into_iter().map(<[u8]>::to_vec).collect())
             })
@@ -920,9 +951,11 @@ fn split_set() -> ScalarFunctionSet {
     set
 }
 
-fn regex_split(input: &[u8], regex: &Regex) -> Result<Vec<Vec<u8>>> {
-    let parts = split(input, |rest| {
-        Ok(regex.find(rest).map(|found| (found.start(), found.len())))
+fn regex_split(input: &[u8], delimiter: &[u8], regex: &Regex) -> Result<Vec<Vec<u8>>> {
+    let parts = split(input, delimiter, |start| {
+        Ok(regex
+            .find_at(input, start)
+            .map(|found| (found.start(), found.len())))
     })?;
     Ok(parts.into_iter().map(<[u8]>::to_vec).collect())
 }
@@ -937,12 +970,15 @@ fn split_regex_set() -> ScalarFunctionSet {
             |args, state, result| {
                 let data = bind_data(state)?;
                 if let Some(regex) = &data.constant {
-                    return split_executor(args, result, |input, _| regex_split(input, regex));
+                    return split_executor(args, result, |input, delimiter| {
+                        regex_split(input, delimiter, regex)
+                    });
                 }
-                // DuckDB compiles a non-constant delimiter with the default options.
+                // 2.0.1 compiles a non-constant delimiter with the call's options.
                 let mut cache = PatternCache::default();
+                let options = data.options;
                 split_executor(args, result, |input, delimiter| {
-                    regex_split(input, cache.get(delimiter, RegexOptions::default(), false)?)
+                    regex_split(input, delimiter, cache.get(delimiter, options, false)?)
                 })
             },
         )

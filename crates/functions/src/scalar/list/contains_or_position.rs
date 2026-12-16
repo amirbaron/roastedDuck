@@ -47,13 +47,14 @@ pub(crate) fn list_search(
             continue;
         };
         let target_valid = !target.is_null(row);
+        // 2.0.1: an empty list never contains anything, not even NULL.
+        if entry.length == 0 && !position {
+            out.values_mut::<bool>()[row] = false;
+            continue;
+        }
         let finished = !find_nulls && !target_valid;
         if finished || entry.length == 0 {
-            if finished || position {
-                nulls.push(row);
-            } else {
-                out.values_mut::<bool>()[row] = false;
-            }
+            nulls.push(row);
             continue;
         }
         let (offset, length) = (entry.offset as usize, entry.length as usize);
@@ -98,15 +99,18 @@ fn list_search_function(args: &DataChunk, result: &mut Vector, position: bool) -
     )
 }
 
-/// The `list_contains(LIST(T), T)` overload (also used by `contains`).
+/// The `list_contains(LIST(T), T)` overload (also used by `contains`). 2.0.1 handles NULLs
+/// itself: an empty list does not contain a NULL needle.
 pub(crate) fn list_contains_function(name: &str) -> ScalarFunction {
     let element = template("T");
-    ScalarFunction::new(
+    let mut function = ScalarFunction::new(
         name,
         vec![LogicalType::list(element.clone()), element],
         LogicalType::BOOLEAN,
         |args, _, result| list_search_function(args, result, false),
-    )
+    );
+    function.null_handling = NullHandling::Special;
+    function
 }
 
 /// `list_contains`.
@@ -135,7 +139,7 @@ pub fn list_position_functions() -> ScalarFunctionSet {
 pub(crate) fn map_contains_function(name: &str) -> ScalarFunction {
     let key = template("K");
     let value = template("V");
-    ScalarFunction::new(
+    let mut function = ScalarFunction::new(
         name,
         vec![LogicalType::map(key.clone(), value), key],
         LogicalType::BOOLEAN,
@@ -150,7 +154,9 @@ pub(crate) fn map_contains_function(name: &str) -> ScalarFunction {
             let keys = struct_field(&child, 0, child_size)?;
             list_search(&maps, &keys, child_size, &target, count, false, false, result)
         },
-    )
+    );
+    function.null_handling = NullHandling::Special;
+    function
 }
 
 /// `map_contains`.
