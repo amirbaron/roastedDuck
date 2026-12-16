@@ -132,6 +132,12 @@ pub trait AggregateOps: Send + Sync + 'static {
         true
     }
 
+    /// Whether the aggregate finalizes into its exported state (DuckDB's
+    /// `AggregateStateExportMode::STATE_EXPORT`), which its text shows as `EXPORT_STATE`.
+    fn is_state_export(&self) -> bool {
+        false
+    }
+
     /// Size and alignment of one state.
     fn state_layout(&self) -> Layout;
 

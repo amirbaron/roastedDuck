@@ -31,6 +31,10 @@ struct ExportOps {
 }
 
 impl AggregateOps for ExportOps {
+    fn is_state_export(&self) -> bool {
+        true
+    }
+
     fn callback_identity(&self) -> AggregateCallbackIdentity {
         let mut identity = self.inner.callback_identity();
         identity.finalize = TypeId::of::<Self>();

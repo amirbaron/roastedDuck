@@ -27,8 +27,10 @@ fn typed_placeholders_are_replaced_by_real_core_and_icu_implementations() -> Res
         // added duckdb_triggers, M3 part 2 __internal_barrier (secure views), M3 part 3 the
         // seven external resource functions (register_external_resource_type,
         // duckdb_external_resource_types, create/destroy/register/deregister_external_resource,
-        // duckdb_external_resources) and duckdb_extension_repositories.
-        Value::bigint(2959)
+        // duckdb_external_resources) and duckdb_extension_repositories. M4 part 1 added 69
+        // rows: 2.0.1's new functions (lttb, setval, comparison functions, json_set & co,
+        // round_even, fmod, vertex_extract, duckdb_dialects, ...) and new overloads.
+        Value::bigint(3028)
     );
     Ok(())
 }
@@ -81,8 +83,9 @@ fn independently_initialized_main_identities_are_the_same() -> Result<()> {
                 .query("SELECT database_oid FROM duckdb_databases() WHERE database_name='memory'")?
                 .value(0, 0),
             // 2.0.1's pragma and table function changes (see above) took 12 off;
-            // duckdb_triggers added 2, __internal_barrier 2, M3 part 3's eight functions 16.
-            Value::bigint(20632)
+            // duckdb_triggers added 2, __internal_barrier 2, M3 part 3's eight functions 16,
+            // M4 part 1's 21 new function entries 42.
+            Value::bigint(20674)
         );
     }
     Ok(())
