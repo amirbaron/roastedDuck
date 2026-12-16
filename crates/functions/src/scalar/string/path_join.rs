@@ -138,12 +138,12 @@ const DEFAULT_PARTITION_NAME: &[u8] = b"__HIVE_DEFAULT_PARTITION__";
 /// `HivePartitioning::EscapeValue`: URL-encoded; a value that equals the NULL directory
 /// name (case-insensitively) gets its first character percent-encoded.
 fn escape_value(input: &[u8]) -> Result<Vec<u8>> {
+    const HEX_DIGIT: &[u8; 16] = b"0123456789ABCDEF";
     let mut result = Vec::new();
     super::encode::url_encode_into(input, &mut result)?;
     if !result.eq_ignore_ascii_case(DEFAULT_PARTITION_NAME) {
         return Ok(result);
     }
-    const HEX_DIGIT: &[u8; 16] = b"0123456789ABCDEF";
     let first = result[0];
     let mut escaped = vec![b'%', HEX_DIGIT[usize::from(first >> 4)], HEX_DIGIT[usize::from(first & 15)]];
     escaped.extend_from_slice(&result[1..]);

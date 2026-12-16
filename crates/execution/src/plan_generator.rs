@@ -2372,9 +2372,12 @@ fn bind_sorted_aggregate(
     Ok(aggregate)
 }
 
+/// The buffer types and ORDER BY keys of an ordered aggregate state.
+type OrderedExportLayout = (Vec<LogicalType>, Vec<(usize, OrderModifiers)>);
+
 /// The buffer types and ORDER BY keys of an ordered aggregate's exported state type, if
 /// `ty` is one (2.0.1's `ExportAggregateFunction::GetSortedStateOrders`).
-fn ordered_export_layout(ty: &LogicalType) -> Option<(Vec<LogicalType>, Vec<(usize, OrderModifiers)>)> {
+fn ordered_export_layout(ty: &LogicalType) -> Option<OrderedExportLayout> {
     if !ty.is_aggregate_state() || ty.id() != roastedduck_types::LogicalTypeId::List {
         return None;
     }

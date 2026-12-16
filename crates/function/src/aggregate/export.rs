@@ -223,7 +223,7 @@ pub fn order_by_entry_type() -> LogicalType {
 }
 
 /// Builds the extension info of a state type from its properties, in libc++ order.
-fn extension_info(properties: Vec<(&'static str, Value)>) -> ExtensionTypeInfo {
+fn extension_info(properties: &[(&'static str, Value)]) -> ExtensionTypeInfo {
     let keys: Vec<&str> = properties.iter().map(|(key, _)| *key).collect();
     let mut map = OrderedMap::default();
     for index in property_order(&keys) {
@@ -240,7 +240,7 @@ fn extension_info(properties: Vec<(&'static str, Value)>) -> ExtensionTypeInfo {
 /// state layout aliased with the function name and signature in its extension info.
 pub fn aggregate_state_type(function_name: &str, arguments: &[LogicalType], layout: &StateLayout) -> Result<LogicalType> {
     let (name, parameters) = encode_state_parameters(function_name, arguments, &layout.constant_parameters)?;
-    let info = extension_info(vec![("function_name", name), ("parameters", parameters)]);
+    let info = extension_info(&[("function_name", name), ("parameters", parameters)]);
     Ok(layout
         .ty
         .clone()
@@ -269,7 +269,7 @@ pub fn sorted_aggregate_state_type(
             )
         })
         .collect();
-    let info = extension_info(vec![
+    let info = extension_info(&[
         ("function_name", name),
         ("parameters", parameters),
         ("order_bys", Value::list(entry_type, order_values)),

@@ -133,8 +133,9 @@ impl<X: Axis, Y: Axis> Lttb<X, Y> {
         let to_x = |index: usize| points[index].x.to_double(x_origin);
         let to_y = |index: usize| points[index].y.to_double(y_origin);
 
-        let mut sel = vec![0usize; n];
-        sel[n - 1] = v - 1;
+        // The first point, one per middle bucket, then the last point.
+        let mut sel = Vec::with_capacity(n);
+        sel.push(0);
         #[allow(clippy::cast_precision_loss, reason = "LTTBFinalize computes in double")]
         let width = (v - 2) as f64 / (n - 2) as f64;
         #[allow(
@@ -176,9 +177,10 @@ impl<X: Axis, Y: Axis> Lttb<X, Y> {
                     best_idx = curr_idx;
                 }
             }
-            sel[i] = best_idx;
+            sel.push(best_idx);
             prev_idx = best_idx;
         }
+        sel.push(v - 1);
         Ok(sel)
     }
 }

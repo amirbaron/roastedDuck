@@ -327,6 +327,7 @@ impl Aggregate for ApproxTopK {
 
     // `ApproxTopKImportState`.
     fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
+        const MAX_APPROX_K: u64 = 1_000_000;
         let invalid = |message: &str| Error::invalid_input(format!("Invalid approx_top_k state - {message}"));
         *state = None;
         let children = value.children().unwrap_or_default();
@@ -335,7 +336,6 @@ impl Aggregate for ApproxTopK {
             return Err(invalid("the k, values and filter cannot be NULL"));
         };
         let k = k.as_u64().unwrap_or_default();
-        const MAX_APPROX_K: u64 = 1_000_000;
         if k > MAX_APPROX_K {
             return Err(Error::invalid_input(format!(
                 "Requested 'k' ({k}) is bigger than accepted max ({MAX_APPROX_K})"

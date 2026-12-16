@@ -1049,10 +1049,7 @@ pub fn round_even_functions() -> ScalarFunctionSet {
     set
 }
 
-fn round_even_integer_kernel<T: NativeType>() -> ScalarKernel
-where
-    T: RoundPrecisionDispatch,
-{
+fn round_even_integer_kernel<T: RoundPrecisionDispatch>() -> ScalarKernel {
     T::round_even_kernel()
 }
 
@@ -1545,11 +1542,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn integer_round_wraps_like_duckdb() {
-        assert_eq!(125i8.round_precision(-1), -126);
-        assert_eq!((-125i8).round_precision(-1), 126);
-        assert_eq!(i64::MAX.round_precision(-1), -9_223_372_036_854_775_800);
-        assert_eq!(1234i32.round_precision(-20), 0);
+    fn integer_round_matches_duckdb_2_0_1() {
+        // `RoundIntegerOperator`: rounding in HUGEINT, an error when the result does not fit.
+        assert!(125i8.round_precision(-1, Rounding::Round).is_err());
+        assert_eq!(125i8.round_precision(-2, Rounding::Round).ok(), Some(100));
+        assert_eq!(25i8.round_precision(-1, Rounding::RoundEven).ok(), Some(20));
+        assert_eq!((-25i8).round_precision(-1, Rounding::Round).ok(), Some(-30));
+        assert!(i64::MAX.round_precision(-1, Rounding::Round).is_err());
+        assert_eq!(1234i32.round_precision(-20, Rounding::Round).ok(), Some(0));
         assert_eq!(1299u16.trunc_precision(-2), 1200);
     }
 

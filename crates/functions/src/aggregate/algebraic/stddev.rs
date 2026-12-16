@@ -421,6 +421,7 @@ impl CorrState {
 
     /// DuckDB 2.0.1's `CorrOperation::Finalize` (without the 1.5 range checks of the
     /// standard deviations).
+    #[allow(clippy::unnecessary_wraps, reason = "the signature of the finalize operations")]
     pub(crate) fn corr(&self) -> Result<Option<f64>> {
         if self.cov_pop.count == 0 || self.dev_pop_x.count == 0 || self.dev_pop_y.count == 0 {
             return Ok(None);

@@ -80,7 +80,7 @@ impl<T: FixedOrd, const MAX: bool> UnaryAggregate for NumericMinMax<T, MAX> {
 
 /// The export of an optional stored value (`OptionalStateType<StateTypedValue/StateString/
 /// StateSortKey<StateReturnType>>`): the value with type `ty`, NULL when unset.
-pub(crate) fn export_optional<K: StoredKind>(state: &Option<K::Owned>, ty: &LogicalType) -> Result<Value> {
+pub(crate) fn export_optional<K: StoredKind>(state: Option<&K::Owned>, ty: &LogicalType) -> Result<Value> {
     match state {
         Some(value) => K::export(value, ty),
         None => Ok(Value::null(ty.clone())),
@@ -162,7 +162,7 @@ impl<K: StoredKind, const GREATER: bool> Aggregate for StoredMinMax<K, GREATER> 
     }
 
     fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        export_optional::<K>(state, ty)
+        export_optional::<K>(state.as_ref(), ty)
     }
 
     fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {

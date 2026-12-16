@@ -312,7 +312,7 @@ impl UnaryAggregate for DoubleSum {
 }
 
 /// One step of compensated summation (DuckDB 2.0.1's `KahanAddInternal`, Neumaier
-/// summation): the exact rounding error of each addition (TwoSum) is accumulated in
+/// summation): the exact rounding error of each addition (`TwoSum`) is accumulated in
 /// `error`; the compensated sum is `summed - error` ([`kahan_finalize`]).
 #[inline]
 pub(crate) fn kahan_add(input: f64, summed: &mut f64, error: &mut f64) {

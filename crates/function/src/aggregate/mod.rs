@@ -876,6 +876,29 @@ pub(crate) fn set_nulls(result: &mut Vector, rows: &[usize]) {
     }
 }
 
+/// The aggregate inputs with sequence vectors flattened over their first `count` rows:
+/// DuckDB's `ToUnifiedFormat` reads a sequence vector as its values, while roastedDuck's
+/// unified access needs them materialized (e.g. `range` columns of a decorrelated
+/// subquery).
+pub(crate) fn flat_inputs(inputs: &[Vector], count: usize) -> std::borrow::Cow<'_, [Vector]> {
+    use roastedduck_types::VectorKind;
+    if inputs.iter().all(|input| input.kind() != VectorKind::Sequence) {
+        return std::borrow::Cow::Borrowed(inputs);
+    }
+    std::borrow::Cow::Owned(
+        inputs
+            .iter()
+            .map(|input| {
+                if input.kind() == VectorKind::Sequence {
+                    input.flattened(count)
+                } else {
+                    input.clone()
+                }
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::ptr::NonNull;
@@ -905,27 +928,4 @@ pub(crate) mod test_support {
             unsafe { StatePtr::new(base.add(index * self.stride)) }
         }
     }
-}
-
-/// The aggregate inputs with sequence vectors flattened over their first `count` rows:
-/// DuckDB's `ToUnifiedFormat` reads a sequence vector as its values, while roastedDuck's
-/// unified access needs them materialized (e.g. `range` columns of a decorrelated
-/// subquery).
-pub(crate) fn flat_inputs(inputs: &[Vector], count: usize) -> std::borrow::Cow<'_, [Vector]> {
-    use roastedduck_types::VectorKind;
-    if inputs.iter().all(|input| input.kind() != VectorKind::Sequence) {
-        return std::borrow::Cow::Borrowed(inputs);
-    }
-    std::borrow::Cow::Owned(
-        inputs
-            .iter()
-            .map(|input| {
-                if input.kind() == VectorKind::Sequence {
-                    input.flattened(count)
-                } else {
-                    input.clone()
-                }
-            })
-            .collect(),
-    )
 }

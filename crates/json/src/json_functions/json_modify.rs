@@ -1,5 +1,5 @@
 //! DuckDB 2.0.1's `json_set`, `json_insert`, `json_replace` and `json_remove`
-//! (`json_modify.cpp`): modify a document at a JSONPath (`$...`), a bare key, or a JSON
+//! (`json_modify.cpp`): modify a document at a `JSONPath` (`$...`), a bare key, or a JSON
 //! pointer (`/...`).
 
 use std::any::Any;
@@ -22,7 +22,7 @@ enum ModifyType {
     Remove,
 }
 
-/// `ParseModifyPath`: a JSONPath (wildcards refused) or a bare key; the empty path
+/// `ParseModifyPath`: a `JSONPath` (wildcards refused) or a bare key; the empty path
 /// addresses the whole document.
 fn parse_modify_path(path: &[u8], binder: bool) -> Result<Vec<PathElement>> {
     if path.is_empty() {

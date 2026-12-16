@@ -122,10 +122,10 @@ fn bind_sequence(
     );
     let catalog = context.catalog(&found.catalog).cloned();
     let exhausted_counter = found.entry.temporary
-        || !catalog
+        || catalog
             .as_ref()
             .and_then(|catalog| catalog.storage_version())
-            .is_some_and(|version| version < roastedduck_serde::StorageVersion::V2_0_0);
+            .is_none_or(|version| version >= roastedduck_serde::StorageVersion::V2_0_0);
     Ok(Some(Arc::new(SequenceBindData {
         name: found.entry.name().to_owned(),
         schema: found.schema,

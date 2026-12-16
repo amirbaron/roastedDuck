@@ -590,11 +590,11 @@ impl<Q: QuantileKind, const LIST: bool> Aggregate for Quantile<Q, LIST> {
     }
 
     fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        export_buffered(state, ty, |value, child| Q::Stored::export(value, child))
+        export_buffered(state, ty, Q::Stored::export)
     }
 
     fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
-        import_buffered(state, value, ty, |value, child| Q::Stored::import(value, child))
+        import_buffered(state, value, ty, Q::Stored::import)
     }
 }
 

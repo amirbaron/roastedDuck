@@ -106,6 +106,7 @@ pub(crate) trait StoredKind: Send + Sync + 'static {
 /// A stored native value as a value of `ty` (a `StateTypedValue` field: the physical value
 /// with the aggregate's logical type). Goes through a vector, so that the value has the
 /// canonical payload of `ty` (TIMETZ, ENUM, UUID, ...).
+#[allow(clippy::unnecessary_wraps, reason = "the signature of StoredKind::export")]
 pub(crate) fn export_native<T: NativeType>(value: T, ty: &LogicalType) -> Result<Value> {
     let mut vector = Vector::flat(ty.clone(), 1);
     vector.values_mut::<T>()[0] = value;

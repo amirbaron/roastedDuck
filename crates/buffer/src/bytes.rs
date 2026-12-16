@@ -87,7 +87,7 @@ pub fn try_parse_formatted_bytes(arg: &str) -> std::result::Result<u64, String> 
     }
     // double(u64::MAX) rounds up to 2^64, so the product itself has to be below it.
     let bytes = multiplier as f64 * limit;
-    if !(bytes < u64::MAX as f64) {
+    if bytes.is_nan() || bytes >= u64::MAX as f64 {
         return Err("Memory value out of range: value is too large".to_owned());
     }
     Ok(bytes as u64)

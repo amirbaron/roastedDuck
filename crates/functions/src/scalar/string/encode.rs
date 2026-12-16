@@ -462,7 +462,7 @@ fn parse_formatted_bytes(input: &[u8]) -> Result<u64> {
     }
     // double(u64::MAX) rounds up to 2^64, so the product itself has to be below it.
     let bytes = multiplier as f64 * limit;
-    if !(bytes < u64::MAX as f64) {
+    if bytes.is_nan() || bytes >= u64::MAX as f64 {
         return Err(too_large());
     }
     Ok(bytes as u64)

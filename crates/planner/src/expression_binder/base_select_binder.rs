@@ -601,16 +601,15 @@ fn export_bound_aggregate(
         .collect();
     let mut orders = Vec::with_capacity(order_bys.orders.len());
     for order in &order_bys.orders {
-        let column = match bound
+        let column = if let Some(column) = bound
             .children
             .iter()
             .position(|child| child.equals(&order.expression))
         {
-            Some(column) => column,
-            None => {
-                column_types.push(order.expression.return_type.clone());
-                column_types.len() - 1
-            }
+            column
+        } else {
+            column_types.push(order.expression.return_type.clone());
+            column_types.len() - 1
         };
         let order_text = if order.order_type == OrderType::Descending {
             "DESCENDING"
