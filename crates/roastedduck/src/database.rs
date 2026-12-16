@@ -4781,6 +4781,7 @@ impl Connection {
             return;
         }
         let instance = self.database.instance();
+        let mut teardowns = Vec::new();
         for attached in attaches {
             let was_current = instance
                 .databases
@@ -4789,11 +4790,15 @@ impl Connection {
             instance
                 .databases
                 .detach_if_current(&attached, instance.checkpoint_on_shutdown());
-            // The rollback of an attach tears down the resource it owned, best-effort, once
-            // the rollback is done (`AddPendingTeardown`, `DrainPendingTeardowns`).
             if was_current && let Some(deleter) = attached.extract_deleter() {
-                deleter.try_delete();
+                teardowns.push(deleter);
             }
+        }
+        // The rollback of an attach tears down the resource it owned, best-effort, once the
+        // rollback is done and the attachment closed (`AddPendingTeardown`,
+        // `DrainPendingTeardowns`).
+        for deleter in teardowns {
+            deleter.try_delete();
         }
     }
 
@@ -4889,11 +4894,18 @@ impl Connection {
             .then(|| self.database.instance.databases.get(&info.name))
             .flatten();
         let attached = self.attach_database_inner(info)?;
-        if let (Some(replaced), Some(attached)) = (&replaced, &attached)
-            && !Arc::ptr_eq(replaced, attached)
-            && let Some(deleter) = replaced.extract_deleter()
+        if let Some(replaced) = replaced
+            && attached
+                .as_ref()
+                .is_some_and(|attached| !Arc::ptr_eq(&replaced, attached))
         {
-            deleter.try_delete();
+            let deleter = replaced.extract_deleter();
+            // `detached_db.reset()`: the replaced database closes, if this was its last
+            // reference, before its resource is torn down.
+            drop(replaced);
+            if let Some(deleter) = deleter {
+                deleter.try_delete();
+            }
         }
         Ok(attached)
     }
@@ -5058,14 +5070,18 @@ impl Connection {
         }
         let instance = self.database.instance();
         // `ExtractDeleter`: the resource the attachment owns is torn down last, as it runs SQL;
-        // the detach itself is complete either way.
-        let detached = instance.databases.get(&info.name);
+        // the detach itself is complete either way. No reference to the database is kept
+        // across the detach: the last one closes it, and that checkpoint's error is the
+        // DETACH's (`InvokeCloseIfLastReference`).
+        let deleter = instance
+            .databases
+            .get(&info.name)
+            .and_then(|database| database.extract_deleter());
         match instance
             .databases
             .detach(&info.name, instance.checkpoint_on_shutdown())
         {
             Some(result) => {
-                let deleter = detached.and_then(|database| database.extract_deleter());
                 result?;
                 match deleter {
                     Some(deleter) => deleter.delete(),
