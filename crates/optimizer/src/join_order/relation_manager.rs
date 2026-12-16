@@ -20,8 +20,9 @@ use super::cardinality_estimator::DEFAULT_SEMI_ANTI_SELECTIVITY;
 use super::query_graph_manager::FilterInfo;
 use super::relation_set::RelationSet;
 use super::relation_statistics::{
-    DEFAULT_SELECTIVITY, DistinctCount, RelationStats, combine_stats_of_non_reorderable_operator, extract_aggregation_stats,
-    extract_get_stats, extract_projection_stats, extract_window_stats, uniform_stats,
+    DEFAULT_SELECTIVITY, DistinctCount, RelationStats, combine_stats_of_non_reorderable_operator,
+    cte_output_stats, extract_aggregation_stats, extract_get_stats, extract_projection_stats,
+    extract_window_stats, uniform_stats,
 };
 use crate::expression_util::visit_column_refs;
 
@@ -457,6 +458,13 @@ impl RelationManager {
                 } else {
                     0
                 };
+                // 2.0.1: the references read the definition's output statistics, by column.
+                let lhs_stats = cte_output_stats(
+                    &node_mut(root, &path).children[0],
+                    &lhs_stats,
+                    optimizer.context,
+                    &optimizer.materialized_cte_stats,
+                );
                 let mut rhs_optimizer = optimizer.create_child_optimizer();
                 rhs_optimizer
                     .materialized_cte_stats
