@@ -26,7 +26,7 @@ use roastedduck_planner::ClientContext;
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value, Vector};
 
 /// The output columns of a catalog function: names and types.
-type Columns = &'static [(&'static str, fn() -> LogicalType)];
+pub(crate) type Columns = &'static [(&'static str, fn() -> LogicalType)];
 
 /// The rows of a call, computed at bind time.
 #[derive(Debug)]
@@ -69,6 +69,60 @@ fn rows_function(
                 })
             })
             .with_scan(rows_scan),
+    );
+    set
+}
+
+/// The rows of a call that DuckDB computes when its scan starts (an `Init` callback): they are
+/// computed at bind time, but an error computing them is the scan's, raised once the statement
+/// bound (so a binder error comes first, and the error has no query location).
+#[derive(Debug)]
+struct InitRows {
+    rows: Rows,
+    error: Option<Error>,
+}
+
+impl FunctionData for InitRows {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// A table function without arguments whose `columns` are filled by `rows` when the scan
+/// starts ([`InitRows`]).
+pub(crate) fn init_rows_function(
+    name: &'static str,
+    columns: Columns,
+    rows: impl Fn(&ClientContext) -> Result<Vec<Vec<Value>>> + Send + Sync + 'static,
+) -> TableFunctionSet {
+    let mut set = TableFunctionSet::new(name);
+    set.add(
+        TableFunction::new(name, Vec::new())
+            .with_bind(move |input| {
+                let context = client_context(input)?;
+                let types: Vec<LogicalType> = columns.iter().map(|(_, ty)| ty()).collect();
+                let (rows, error) = match rows(context) {
+                    Ok(rows) => (rows, None),
+                    Err(error) => (Vec::new(), Some(error)),
+                };
+                Ok(TableFunctionBindOutput {
+                    return_types: types.clone(),
+                    names: columns.iter().map(|(name, _)| (*name).into()).collect(),
+                    bind_data: Some(Arc::new(InitRows {
+                        rows: Rows { types, rows },
+                        error,
+                    })),
+                })
+            })
+            .with_scan(|bind_data, column_ids, state, chunk| {
+                let data = bind_data
+                    .and_then(|data| data.as_any().downcast_ref::<InitRows>())
+                    .ok_or_else(|| Error::internal("catalog function without rows"))?;
+                if let Some(error) = &data.error {
+                    return Err(error.clone());
+                }
+                rows_scan(Some(&data.rows), column_ids, state, chunk)
+            }),
     );
     set
 }
@@ -3318,7 +3372,7 @@ pub(crate) fn pragma_table_functions() -> Vec<TableFunctionSet> {
         rows_function("pragma_version", VERSION_COLUMNS, version_rows),
         rows_function("pragma_platform", PLATFORM_COLUMNS, platform_rows),
         rows_function("pragma_user_agent", USER_AGENT_COLUMNS, user_agent_rows),
-        rows_function("duckdb_extensions", EXTENSIONS_COLUMNS, extensions_rows),
+        init_rows_function("duckdb_extensions", EXTENSIONS_COLUMNS, extensions_rows),
     ]
 }
 

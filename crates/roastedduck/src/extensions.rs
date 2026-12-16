@@ -485,6 +485,8 @@ fn install_extension_options(
             return Err(repositories.untrusted_install_error(user_repository));
         }
         directory = format!("{directory}/repositories/{}", user_repository.name);
+        // `FileSystem::GetLocal(db).CreateDirectoriesRecursive`.
+        roastedduck_function::file_system::verify_can_access_directory(&directory)?;
         std::fs::create_dir_all(native_path(directory.as_bytes())?).map_err(|error| {
             Error::new(
                 ErrorKind::Io,

@@ -1,0 +1,92 @@
+# name: conformance/regressions/extension_repository_external_access.test
+# description: The extension repository files are read and written through the client's local file
+#              system (2.0.1's ExtensionRepositoryManager on FileSystem::GetLocal, an OpenerFileSystem):
+#              with enable_external_access = false every repository statement is refused before it
+#              touches a file (VerifyCanAccessFile / VerifyCanAccessDirectory), unless the path is
+#              under allowed_directories. M3 part 3 review, B2. Expectations are C++ DuckDB 2.0.1's;
+#              run on both engines by scripts/regressions.sh.
+# group: [regressions]
+
+statement ok
+SET extension_repository_directory = '__TEST_DIR__/rea_allowed'
+
+statement ok
+SET allow_extension_repositories = 'allowed'
+
+statement ok
+CREATE OR REPLACE EXTENSION REPOSITORY r0 WITH PREFIX '__TEST_DIR__/rea_served' USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAt9+KeDkWJa7SiBb7AMdXAPV2qpRunztoC2c7DtRmN9+Lq2YQm4rMQmmAQcwyxTxcK8vwPKOiE4mLMwmQMvTty9tL+buREfvg5KJ+FY3Bv05cZYsf7VuYgUDcw41zSEE5W1thh5PiafcrMn7CPF0jN0oFfVvAHB/fAM0yaZGPKs3WYqnHAHa6v/cVMeiWZ/lQORCBqqL2hii1fEiuIqw6AOEoZVsN0/lqm7GfnD899zrzLOPRuP4YFg46drL1UyNdg+4TquJ2OV9kR4CAfdGRexqHFWLmoxkTfnUxJ4yL+gkV57K1H+smEdKrDhDX68pEFM/34E2eVKZoRU/0paxDZQIDAQAB'
+
+statement ok
+DROP EXTENSION REPOSITORY IF EXISTS r1
+
+statement ok
+SET allowed_directories = ['__TEST_DIR__/rea_allowed/']
+
+statement ok
+SET enable_external_access = false
+
+# The repository directory is allowed: a repository with its key given is stored, listed, dropped.
+statement ok
+CREATE EXTENSION REPOSITORY r1 WITH PREFIX '__TEST_DIR__/rea_served' USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAt9+KeDkWJa7SiBb7AMdXAPV2qpRunztoC2c7DtRmN9+Lq2YQm4rMQmmAQcwyxTxcK8vwPKOiE4mLMwmQMvTty9tL+buREfvg5KJ+FY3Bv05cZYsf7VuYgUDcw41zSEE5W1thh5PiafcrMn7CPF0jN0oFfVvAHB/fAM0yaZGPKs3WYqnHAHa6v/cVMeiWZ/lQORCBqqL2hii1fEiuIqw6AOEoZVsN0/lqm7GfnD899zrzLOPRuP4YFg46drL1UyNdg+4TquJ2OV9kR4CAfdGRexqHFWLmoxkTfnUxJ4yL+gkV57K1H+smEdKrDhDX68pEFM/34E2eVKZoRU/0paxDZQIDAQAB'
+
+query I
+SELECT repository_name FROM duckdb_extension_repositories() WHERE type = 'USER_PROVIDED' ORDER BY ALL
+----
+r0
+r1
+
+# A key served under a prefix outside the allowed directories is not read.
+statement error
+CREATE EXTENSION REPOSITORY r2 WITH PREFIX '__TEST_DIR__/rea_served'
+----
+rea_served/.well-known/duckdb-extension-repo.json" - file system operations are disabled by configuration
+
+statement ok
+DROP EXTENSION REPOSITORY r1
+
+query I
+SELECT repository_name FROM duckdb_extension_repositories() WHERE type = 'USER_PROVIDED' ORDER BY ALL
+----
+r0
+
+# A repository directory that is not allowed: nothing is read, written or removed.
+statement ok
+SET extension_repository_directory = '__TEST_DIR__/rea_allowed_not'
+
+statement error
+CREATE EXTENSION REPOSITORY r3 WITH PREFIX '__TEST_DIR__/rea_served' USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAt9+KeDkWJa7SiBb7AMdXAPV2qpRunztoC2c7DtRmN9+Lq2YQm4rMQmmAQcwyxTxcK8vwPKOiE4mLMwmQMvTty9tL+buREfvg5KJ+FY3Bv05cZYsf7VuYgUDcw41zSEE5W1thh5PiafcrMn7CPF0jN0oFfVvAHB/fAM0yaZGPKs3WYqnHAHa6v/cVMeiWZ/lQORCBqqL2hii1fEiuIqw6AOEoZVsN0/lqm7GfnD899zrzLOPRuP4YFg46drL1UyNdg+4TquJ2OV9kR4CAfdGRexqHFWLmoxkTfnUxJ4yL+gkV57K1H+smEdKrDhDX68pEFM/34E2eVKZoRU/0paxDZQIDAQAB'
+----
+rea_allowed_not/r3.duckdb_extension.repo.json" - file system operations are disabled by configuration
+
+statement error
+CREATE EXTENSION REPOSITORY IF NOT EXISTS r3 WITH PREFIX '__TEST_DIR__/rea_served'
+----
+rea_allowed_not/r3.duckdb_extension.repo.json" - file system operations are disabled by configuration
+
+statement error
+DROP EXTENSION REPOSITORY IF EXISTS r3
+----
+rea_allowed_not/r3.duckdb_extension.repo.json" - file system operations are disabled by configuration
+
+statement error
+SELECT * FROM duckdb_extension_repositories()
+----
+rea_allowed_not" - file system operations are disabled by configuration
+
+statement error
+INSTALL json FROM r3
+----
+rea_allowed_not/r3.duckdb_extension.repo.json" - file system operations are disabled by configuration
+
+statement error
+LOAD json FROM r3
+----
+rea_allowed_not/r3.duckdb_extension.repo.json" - file system operations are disabled by configuration
+
+statement ok
+SET extension_repository_directory = '__TEST_DIR__/rea_allowed'
+
+query I
+SELECT repository_name FROM duckdb_extension_repositories() WHERE type = 'USER_PROVIDED' ORDER BY ALL
+----
+r0

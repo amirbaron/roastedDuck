@@ -488,6 +488,34 @@ fn io_error(message: String) -> Error {
     Error::new(ErrorKind::Io, message)
 }
 
+// The repository files are read and written through the client's local file system
+// (`FileSystem::GetLocal(db)`, an `OpenerFileSystem`), so every operation is subject to the file
+// access settings first: with `enable_external_access = false` none is allowed, unless the
+// path is under `allowed_directories` or in `allowed_paths` (`VerifyCanAccessFile` and
+// `VerifyCanAccessDirectory`, `opener_file_system.cpp:39-56`).
+
+/// `VerifyCanAccessFile` of a repository file.
+fn verify_file(path: &Path) -> Result<()> {
+    roastedduck_function::file_system::verify_can_access_file(path.as_os_str().as_encoded_bytes())
+}
+
+/// `VerifyCanAccessDirectory` of the repository directory.
+fn verify_directory(path: &Path) -> Result<()> {
+    roastedduck_function::file_system::verify_can_access_directory(path.as_os_str().as_encoded_bytes())
+}
+
+/// `OpenerFileSystem::FileExists`.
+fn file_exists(path: &Path) -> Result<bool> {
+    verify_file(path)?;
+    Ok(path.exists())
+}
+
+/// `OpenerFileSystem::DirectoryExists`.
+fn directory_exists(path: &Path) -> Result<bool> {
+    verify_directory(path)?;
+    Ok(path.is_dir())
+}
+
 /// `ReadJSONString`.
 fn json_string(root: &serde_json::Map<String, serde_json::Value>, field: &str, path: &str) -> Result<String> {
     root.get(field)
@@ -503,6 +531,7 @@ fn json_string(root: &serde_json::Map<String, serde_json::Value>, field: &str, p
 /// `ReadRepository`: a stored repository file, checked against its file name.
 fn read_repository(path: &Path) -> Result<Repository> {
     let display = path.to_string_lossy().into_owned();
+    verify_file(path)?;
     let contents = std::fs::read(path).map_err(|error| {
         io_error(format!(
             "Cannot open file \"{display}\": {}",
@@ -701,10 +730,14 @@ impl DatabaseReader<'_> {
 
 impl MetadataReader for DatabaseReader<'_> {
     fn read(&self, path: &str) -> Result<Vec<u8>> {
+        // `ReadSmallRemoteFile`: opened through the database's file system, which checks the
+        // file access settings once the remote file system is loaded.
         if path.starts_with("http://") || path.starts_with("https://") {
             self.load_extension_for_remote_path(path)?;
+            roastedduck_function::file_system::verify_access_settings(path.as_bytes(), false)?;
             return self.get(path).map_err(io_error);
         }
+        roastedduck_function::file_system::verify_can_access_file(path)?;
         let native = crate::extensions::native_path(path.as_bytes())?;
         let open_error = |error: std::io::Error| {
             io_error(format!(
@@ -736,6 +769,8 @@ impl MetadataReader for DatabaseReader<'_> {
                  secret or setting applies), and a repository is only resolved from a host that is verified"
             )));
         }
+        // The request itself is checked against the file access settings (`HTTPUtil::Request`).
+        roastedduck_function::file_system::verify_can_request(url)?;
         self.get(url)
             .map_err(|error| io_error(format!("Failed to read the {what} '{url}': {error}")))
     }
@@ -889,7 +924,7 @@ pub(crate) fn create_repository(
         )));
     }
     let file_path = settings.repository_path(&name);
-    if file_path.exists() {
+    if file_exists(&file_path)? {
         match on_conflict {
             OnCreateConflict::ErrorOnConflict => {
                 return Err(Error::catalog(format!(
@@ -933,7 +968,7 @@ pub(crate) fn create_repository(
     // The fetches took time: check the access again before persisting.
     settings.check_can_create(&name, from_host)?;
     let directory = Path::new(&settings.directory);
-    if !directory.is_dir() {
+    if !directory_exists(directory)? {
         std::fs::create_dir_all(directory).map_err(|error| {
             io_error(format!(
                 "Failed to create directory \"{}\": {}",
@@ -952,7 +987,9 @@ pub(crate) fn create_repository(
             roastedduck_common::os_error_text(&error)
         ))
     };
+    verify_file(&temp_path)?;
     std::fs::write(&temp_path, contents.as_bytes()).map_err(write_error)?;
+    verify_file(&file_path)?;
     let _ = std::fs::remove_file(&file_path);
     std::fs::rename(&temp_path, &file_path).map_err(|error| {
         io_error(format!(
@@ -995,7 +1032,7 @@ pub(crate) fn drop_repository(settings: &Settings, name: &str, missing_ok: bool)
         )));
     }
     let file_path = settings.repository_path(&name);
-    if !file_path.exists() {
+    if !file_exists(&file_path)? {
         if missing_ok {
             return Ok(());
         }
@@ -1016,7 +1053,7 @@ pub(crate) fn drop_repository(settings: &Settings, name: &str, missing_ok: bool)
 /// repository are ignored.
 pub(crate) fn repositories(settings: &Settings) -> Result<Vec<Repository>> {
     let directory = Path::new(&settings.directory);
-    if !directory.is_dir() {
+    if !directory_exists(directory)? {
         return Ok(Vec::new());
     }
     let mut files: Vec<String> = std::fs::read_dir(directory)
@@ -1053,7 +1090,7 @@ pub(crate) fn try_get_repository(settings: &Settings, name: &str) -> Result<Opti
         return Ok(None);
     }
     let file_path = settings.repository_path(&name);
-    if !file_path.exists() {
+    if !file_exists(&file_path)? {
         return Ok(None);
     }
     read_repository(&file_path).map(Some)
@@ -1145,38 +1182,29 @@ pub(crate) const fn repository_type_number(kind: RepositoryType) -> u8 {
     }
 }
 
+/// The columns of `duckdb_extension_repositories()`.
+const REPOSITORY_COLUMNS: crate::system_functions::Columns = &[
+    ("repository_name", || roastedduck_types::LogicalType::VARCHAR),
+    ("prefix", || roastedduck_types::LogicalType::VARCHAR),
+    ("type", || roastedduck_types::LogicalType::VARCHAR),
+    ("key_fingerprints", || {
+        roastedduck_types::LogicalType::list(roastedduck_types::LogicalType::VARCHAR)
+    }),
+    ("public_keys", || {
+        roastedduck_types::LogicalType::list(roastedduck_types::LogicalType::VARCHAR)
+    }),
+    ("host", || roastedduck_types::LogicalType::VARCHAR),
+];
+
 /// `duckdb_extension_repositories()`: the built-in repositories, then the ones the user added.
+/// As in DuckDB the stored ones are read when the scan starts (`DuckDBExtensionRepositoriesInit`),
+/// through the client's file system.
 pub(crate) fn table_function() -> roastedduck_function::TableFunctionSet {
-    use std::sync::Arc;
-
-    use roastedduck_function::{FunctionData, TableFunction, TableFunctionBindOutput, TableFunctionSet};
-    use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
-
-    #[derive(Debug)]
-    struct Rows(Vec<Vec<Value>>);
-    impl FunctionData for Rows {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-    fn types() -> Vec<LogicalType> {
-        vec![
-            LogicalType::VARCHAR,
-            LogicalType::VARCHAR,
-            LogicalType::VARCHAR,
-            LogicalType::list(LogicalType::VARCHAR),
-            LogicalType::list(LogicalType::VARCHAR),
-            LogicalType::VARCHAR,
-        ]
-    }
-    let function = TableFunction::new("duckdb_extension_repositories", Vec::new())
-        .with_bind(|input| {
-            let context = input
-                .binder
-                .and_then(|binder| binder.downcast_ref::<roastedduck_planner::ClientContext>())
-                .ok_or_else(|| {
-                    Error::internal("duckdb_extension_repositories bound without a client context")
-                })?;
+    use roastedduck_types::{LogicalType, Value};
+    crate::system_functions::init_rows_function(
+        "duckdb_extension_repositories",
+        REPOSITORY_COLUMNS,
+        |context| {
             let source = context.function_client.settings();
             let settings = Settings::from_settings(|name| {
                 source
@@ -1196,7 +1224,7 @@ pub(crate) fn table_function() -> roastedduck_function::TableFunctionSet {
                     Value::list(LogicalType::VARCHAR, values)
                 }
             };
-            let rows = entries
+            Ok(entries
                 .into_iter()
                 .map(|repository| {
                     vec![
@@ -1218,47 +1246,9 @@ pub(crate) fn table_function() -> roastedduck_function::TableFunctionSet {
                         },
                     ]
                 })
-                .collect();
-            Ok(TableFunctionBindOutput {
-                return_types: types(),
-                names: [
-                    "repository_name",
-                    "prefix",
-                    "type",
-                    "key_fingerprints",
-                    "public_keys",
-                    "host",
-                ]
-                .map(Into::into)
-                .to_vec(),
-                bind_data: Some(Arc::new(Rows(rows))),
-            })
-        })
-        .with_scan(|data, _, state, output| {
-            let rows = &data
-                .and_then(|data| data.as_any().downcast_ref::<Rows>())
-                .ok_or_else(|| Error::internal("duckdb_extension_repositories without rows"))?
-                .0;
-            let start = usize::try_from(state.position)
-                .unwrap_or(usize::MAX)
-                .min(rows.len());
-            let end = (start + roastedduck_common::STANDARD_VECTOR_SIZE).min(rows.len());
-            let mut vectors: Vec<Vector> = types()
-                .into_iter()
-                .map(|ty| Vector::flat(ty, (end - start).max(1)))
-                .collect();
-            for (position, row) in rows[start..end].iter().enumerate() {
-                for (vector, value) in vectors.iter_mut().zip(row) {
-                    vector.set_value(position, value)?;
-                }
-            }
-            *output = DataChunk::new(vectors, end - start);
-            state.position = end as u64;
-            Ok(end < rows.len())
-        });
-    let mut set = TableFunctionSet::new("duckdb_extension_repositories");
-    set.add(function);
-    set
+                .collect())
+        },
+    )
 }
 
 #[cfg(test)]
