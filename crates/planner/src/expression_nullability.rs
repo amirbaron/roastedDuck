@@ -1,12 +1,13 @@
-//! Proving that an expression cannot be NULL at an operator's output (DuckDB's
-//! `NotNullExpressionAnalyzer`): from filters that reject NULLs, joins that keep a side's
-//! rows intact, and table statistics without NULLs.
+//! Proving that an expression cannot be NULL at an operator's output (DuckDB 2.0.1's
+//! `planner/expression_nullability.cpp`, `NotNullExpressionAnalyzer`): from filters that
+//! reject NULLs, joins that keep a side's rows intact, and table statistics without NULLs.
 
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_catalog::EntryKind;
-use roastedduck_planner::operator::COLUMN_IDENTIFIER_ROW_ID;
-use roastedduck_planner::{ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator};
 use roastedduck_storage::statistics::BaseStatistics;
+
+use crate::operator::COLUMN_IDENTIFIER_ROW_ID;
+use crate::{ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator};
 
 /// Proves expressions non-NULL over a plan (DuckDB's `NotNullExpressionAnalyzer`).
 #[derive(Debug)]
@@ -71,7 +72,7 @@ const fn join_preserves_child_non_nullability(join_type: JoinType, child_index: 
 /// The statistics of column `column` of the scanned base table, as the storage keeps
 /// them (DuckDB's `DuckTableEntry::GetStatistics`): none for the row id and generated
 /// columns.
-fn table_statistics(get: &roastedduck_planner::operator::LogicalGet, column: u64) -> Option<BaseStatistics> {
+fn table_statistics(get: &crate::operator::LogicalGet, column: u64) -> Option<BaseStatistics> {
     if column == COLUMN_IDENTIFIER_ROW_ID {
         return None;
     }
@@ -141,7 +142,7 @@ impl<'a> NotNullExpressionAnalyzer<'a> {
                 matches!(op.children.as_slice(), [child] if self.is_not_null_inner(child, expression, seen_ctes))
             }
             LogicalKind::ComparisonJoin(join)
-                if op.operator_type() == roastedduck_planner::LogicalOperatorType::LogicalComparisonJoin =>
+                if op.operator_type() == crate::LogicalOperatorType::LogicalComparisonJoin =>
             {
                 if op.children.len() != 2 {
                     return false;
@@ -178,6 +179,14 @@ impl<'a> NotNullExpressionAnalyzer<'a> {
                 let Some(column) = get.column_ids.get(binding.column_index as usize) else {
                     return false;
                 };
+                // 2.0.1: a filter pushed into the scan that rejects NULLs proves it.
+                if let Some(filter) = usize::try_from(column.index)
+                    .ok()
+                    .and_then(|key| get.table_filters.filters.get(&key))
+                    && crate::operator::table_filter_rejects_null(filter)
+                {
+                    return true;
+                }
                 if !column.child_indexes.is_empty() {
                     return false;
                 }

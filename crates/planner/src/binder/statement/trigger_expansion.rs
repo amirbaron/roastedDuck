@@ -753,6 +753,7 @@ fn expand_row_triggers(
         column_count: types.len() as u64,
         materialize: CteMaterialize::CteMaterializeDefault,
         correlated_columns: crate::binder::CorrelatedColumns::default(),
+        filter_dependency: None,
     })
     .with_children(vec![trigger_plan, outer_query]);
     trigger_cte.resolve_operator_types()?;

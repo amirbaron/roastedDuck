@@ -75,15 +75,25 @@ fn replace_bindings(op: &mut LogicalOperator, replacements: &HashMap<u64, u64>) 
         }
         LogicalKind::RecursiveCte {
             correlated_columns, ..
-        }
-        | LogicalKind::MaterializedCte {
-            correlated_columns, ..
         } => {
             for column in correlated_columns.iter_mut() {
                 if let Some(&new_index) = replacements.get(&column.binding.table_index) {
                     column.binding.table_index = new_index;
                 }
             }
+        }
+        LogicalKind::MaterializedCte {
+            correlated_columns,
+            filter_dependency,
+            ..
+        } => {
+            for column in correlated_columns.iter_mut() {
+                if let Some(&new_index) = replacements.get(&column.binding.table_index) {
+                    column.binding.table_index = new_index;
+                }
+            }
+            // DuckDB copies through serialization, which does not keep the dependency.
+            *filter_dependency = None;
         }
         LogicalKind::DependentJoin(join) => {
             for column in &mut join.correlated_columns {

@@ -38,6 +38,7 @@ pub mod column_binding_resolver;
 pub mod context;
 pub mod expression;
 pub mod expression_binder;
+pub mod expression_nullability;
 pub mod function_binder;
 mod function_serialization;
 mod generated;

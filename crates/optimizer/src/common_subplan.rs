@@ -512,6 +512,7 @@ impl CommonSubplanFinder {
             column_count: types.len() as u64,
             materialize: CteMaterialize::CteMaterializeDefault,
             correlated_columns: roastedduck_planner::binder::CorrelatedColumns::default(),
+            filter_dependency: None,
         })
         .with_children(vec![materialized_projection, remainder]);
         let cte_id = cte.node_id();

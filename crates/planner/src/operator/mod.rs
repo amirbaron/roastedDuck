@@ -38,7 +38,7 @@ pub use copy_to_file::{
 pub use debug_plan::{debug_plan, debug_plan_enabled};
 pub use display::render_plan;
 pub use explain::{logical_operator_name, renderer_kind};
-pub use expression_filter::ExpressionTableFilter;
+pub use expression_filter::{ExpressionTableFilter, table_filter_is_not_null, table_filter_rejects_null};
 
 /// A LIMIT or OFFSET value (DuckDB's `BoundLimitNode`).
 #[derive(Clone, Debug, Default)]
@@ -183,7 +183,9 @@ fn modify_bindings(
     if return_chunk {
         generate_column_bindings(table_index, table_types(table).len())
     } else {
-        vec![ColumnBinding::new(0, 0)]
+        // 2.0.1: the count column is the statement's own binding, so that two statements
+        // in one plan (row trigger bodies) never share it.
+        vec![ColumnBinding::new(table_index, 0)]
     }
 }
 
@@ -514,6 +516,9 @@ pub enum LogicalKind {
         column_count: u64,
         materialize: CteMaterialize,
         correlated_columns: CorrelatedColumns,
+        /// A delim-join CTE whose consumers may be restricted to its deduplicated domain
+        /// (DuckDB 2.0.1's `LogicalMaterializedCTE::filter_dependency`).
+        filter_dependency: Option<CteFilterDependency>,
     },
     Explain {
         explain_type: ExplainType,
@@ -968,6 +973,36 @@ pub struct BoundPivotInfo {
     pub aggregates: Vec<Expression>,
 }
 
+/// The consumers of a delim-join CTE: its rows are read by `row_scan`, and `domain_scan`
+/// reads them only to deduplicate the correlation domain. A filter on the row scan may then
+/// enter the CTE's definition although the domain scan is unfiltered (DuckDB 2.0.1's
+/// `CTEFilterDependency`, `logical_materialized_cte.hpp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CteFilterDependency {
+    pub row_scan: u64,
+    pub domain_scan: u64,
+}
+
+impl CteFilterDependency {
+    /// Whether the CTE's consumers are exactly the row scan and the domain scan, once each
+    /// (DuckDB's `CTEFilterDependency::MatchesConsumers`); `references` are the table
+    /// indexes of the CTE's references.
+    pub fn matches_consumers(&self, references: &[u64]) -> bool {
+        if references.len() != 2 {
+            return false;
+        }
+        let row = references
+            .iter()
+            .filter(|&&reference| reference == self.row_scan)
+            .count();
+        let domain = references
+            .iter()
+            .filter(|&&reference| reference == self.domain_scan)
+            .count();
+        row == 1 && domain == 1
+    }
+}
+
 /// A node of a logical plan (DuckDB's `LogicalOperator`).
 #[derive(Debug)]
 pub struct LogicalOperator {
@@ -1096,7 +1131,8 @@ impl LogicalOperator {
     pub fn has_volatile_expressions(&self) -> bool {
         let mut is_volatile = false;
         self.for_each_expression(|expression| is_volatile = is_volatile || expression.is_volatile());
-        is_volatile || roastedduck_common::stack::grow(|| self.children.iter().any(Self::has_volatile_expressions))
+        is_volatile
+            || roastedduck_common::stack::grow(|| self.children.iter().any(Self::has_volatile_expressions))
     }
 
     /// Whether an operator of type `ty` is in the plan.
@@ -1110,7 +1146,11 @@ impl LogicalOperator {
         use LogicalOperatorType as T;
         matches!(
             self.operator_type(),
-            T::LogicalInsert | T::LogicalUpdate | T::LogicalDelete | T::LogicalMergeInto | T::LogicalCopyToFile
+            T::LogicalInsert
+                | T::LogicalUpdate
+                | T::LogicalDelete
+                | T::LogicalMergeInto
+                | T::LogicalCopyToFile
         ) || self.children.iter().any(Self::has_side_effects)
     }
 
@@ -1508,8 +1548,11 @@ impl LogicalOperator {
                 right_projection_map,
                 ..
             } => {
-                let (join_type, left, right) =
-                    (*join_type, left_projection_map.clone(), right_projection_map.clone());
+                let (join_type, left, right) = (
+                    *join_type,
+                    left_projection_map.clone(),
+                    right_projection_map.clone(),
+                );
                 self.join_types(join_type, &left, &right)
             }
             LogicalKind::DependentJoin(dependent) => {

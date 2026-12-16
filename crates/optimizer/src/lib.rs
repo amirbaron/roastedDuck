@@ -27,7 +27,8 @@ pub mod cte_inlining;
 pub mod deliminator;
 pub mod empty_result_pullup;
 pub mod expression_heuristics;
-pub mod expression_nullability;
+/// The nullability analyzer lives in the planner, as DuckDB's `planner/expression_nullability.cpp`.
+pub use roastedduck_planner::expression_nullability;
 pub mod expression_rewriter;
 pub mod expression_util;
 mod extension;

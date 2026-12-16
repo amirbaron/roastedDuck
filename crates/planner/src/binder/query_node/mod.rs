@@ -272,6 +272,7 @@ fn finish_cte(
         column_count,
         materialize: cte.materialized,
         correlated_columns: super::CorrelatedColumns::default(),
+        filter_dependency: None,
     })
     .with_children(vec![bound.plan, child.plan]);
     scope.binder.has_unplanned_dependent_joins = scope.binder.has_unplanned_dependent_joins
