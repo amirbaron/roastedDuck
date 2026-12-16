@@ -64,7 +64,6 @@ impl AlterEntryData {
             if_not_found: self.if_not_found,
             allow_internal: false,
             kind,
-            nested_path: Vec::new(),
         }
     }
 }
@@ -79,7 +78,6 @@ fn unnamed_alter_info(kind: AlterInfoKind) -> AlterInfo {
         if_not_found: OnEntryNotFound::ThrowException,
         allow_internal: false,
         kind,
-        nested_path: Vec::new(),
     }
 }
 
@@ -302,7 +300,6 @@ impl PegTransformer {
             if_not_found: on_entry_not_found(if_exists),
             allow_internal: false,
             kind: AlterInfoKind::AlterSchema(kind),
-            nested_path: Vec::new(),
         })
     }
 

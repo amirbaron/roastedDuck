@@ -109,7 +109,6 @@ fn generate_create_enum_stmt(entry: CreatePivotEntry) -> Result<SqlStatement> {
             logical_type: LogicalType::INVALID,
             query: Some(Box::new(build::select_statement(subselect))),
         }),
-        nested_path: Vec::new(),
     };
     Ok(SqlStatement::new(SqlStatementKind::Create(Box::new(info))))
 }

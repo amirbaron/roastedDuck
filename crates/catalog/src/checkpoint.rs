@@ -14,6 +14,7 @@ use roastedduck_ast::{
     IndexConstraintType as AstIndexConstraintType, LogicalDependency, LogicalDependencyList,
     OnCreateConflict, ParsedExpressionKind, TableColumnType,
 };
+use roastedduck_ast::schema_key::{is_nested_schema_key, schema_key_name, schema_key_parent, schema_key_path};
 use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use roastedduck_serde::binary::BinarySerializer;
 use roastedduck_serde::{Deserializer, Serializer};
@@ -81,7 +82,6 @@ pub(crate) fn base_info(
         dependencies: LogicalDependencyList::default(),
         kind,
         extension_name: roastedduck_common::ByteString::new(),
-        nested_path: Vec::new(),
     }
 }
 
@@ -561,13 +561,20 @@ fn reorder_entries(
         }
         order.push(index);
     }
+    // A schema is paired with its own schema key, any other entry with its schema's.
+    let schema_name = |key: &[u8]| {
+        mangled_name(
+            CatalogType::Schema,
+            &schema_key_path(schema_key_parent(key).unwrap_or_default()),
+            schema_key_name(key),
+        )
+    };
     let entry_name = |(schema, entry): &(roastedduck_common::ByteString, Arc<CatalogEntry>)| {
-        let path = if entry.catalog_type() == CatalogType::Schema {
-            Vec::new()
+        if entry.catalog_type() == CatalogType::Schema {
+            schema_name(schema)
         } else {
-            vec![schema.clone()]
-        };
-        mangled_name(entry.catalog_type(), &path, entry.name())
+            mangled_name(entry.catalog_type(), &schema_key_path(schema), entry.name())
+        }
     };
     let names: Vec<Vec<u8>> = entries.iter().map(entry_name).collect();
     let position = |name: &[u8]| names.iter().position(|candidate| candidate == name);
@@ -577,7 +584,10 @@ fn reorder_entries(
         .map(|(index, (schema, entry))| {
             let mut keys = Vec::new();
             if entry.catalog_type() != CatalogType::Schema {
-                keys.push(mangled_name(CatalogType::Schema, &[], schema));
+                keys.push(schema_name(schema));
+            } else if let Some(parent) = schema_key_parent(schema) {
+                // A nested schema depends on its parent (`DuckSchemaEntry::CreateSchema`).
+                keys.push(schema_name(parent));
             }
             for dependency in &entry.dependencies {
                 if let Some(ty) = CatalogType::from_ast(dependency.entry.catalog_type) {
@@ -597,7 +607,7 @@ fn reorder_entries(
                 {
                     keys.push(mangled_name(
                         owned.catalog_type(),
-                        std::slice::from_ref(owned_schema),
+                        &schema_key_path(owned_schema),
                         owned.name(),
                     ));
                 }
@@ -724,13 +734,13 @@ fn write_checkpoint_data(
     let table_settings = storage.table_write_settings(replace_in_memory && vacuum, lowest_active_start);
     let catalog_name = catalog.name();
 
-    // `GetCatalogEntries`.
+    // `GetCatalogEntries` over `ScanSchemas`: each schema followed by the schemas nested in
+    // it, each paired with its schema key.
     let mut entries: Vec<(roastedduck_common::ByteString, Arc<CatalogEntry>)> = Vec::new();
-    for schema in catalog.schemas().scan(transaction) {
+    for (schema_name, schema) in catalog.schema_tree(transaction) {
         let Some(schema_entry) = schema.as_schema() else {
             continue;
         };
-        let schema_name = schema.name().to_owned();
         entries.push((schema_name.clone(), Arc::clone(&schema)));
         for ty in schema_entry.types.scan(transaction) {
             if !ty.internal {
@@ -830,10 +840,12 @@ fn write_checkpoint_data(
                 match &entry.kind {
                     EntryKind::Schema(_) => {
                         serializer.write_property(99, "catalog_type", &AstCatalogType::SchemaEntry)?;
-                        // `SchemaCatalogEntry::GetInfo`: the schema name and comment, no catalog.
+                        // `SchemaCatalogEntry::GetInfo`: the schema name and comment, no
+                        // catalog; a nested schema by its whole path in its catalog.
+                        let info_catalog: &[u8] = if is_nested_schema_key(schema) { &catalog_name } else { b"" };
                         let mut info = base_info(
-                            "",
-                            entry.name(),
+                            info_catalog,
+                            schema,
                             false,
                             CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()),
                         );
@@ -1142,17 +1154,16 @@ pub fn read_create_info_property(
     deserializer.on_property_begin(field, tag)?;
     if !deserializer.on_nullable_begin()? {
         return Err(Error::new_bytes(
-            roastedduck_common::ErrorKind::Io,
+            roastedduck_common::ErrorKind::DataCorruption,
             roastedduck_common::byte_format!("corrupt database file - {tag} entry without create info"),
         ));
     }
     let info: CreateInfo = deserializer.read_object()?;
     deserializer.on_nullable_end()?;
     deserializer.on_property_end()?;
-    info.reject_nested_schema()?;
     if info.catalog_type() != expected {
         return Err(Error::new_bytes(
-            roastedduck_common::ErrorKind::Io,
+            roastedduck_common::ErrorKind::DataCorruption,
             roastedduck_common::byte_format!("corrupt database file - catalog entry type mismatch for {tag}"),
         ));
     }

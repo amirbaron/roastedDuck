@@ -350,9 +350,10 @@ impl crate::BaseTableRef {
         self.qualified_name.name()
     }
 
-    /// `GetSchemaName()`: the schema qualification, or empty.
-    pub fn schema_name(&self) -> &roastedduck_common::ByteString {
-        self.qualified_name.schema()
+    /// `GetSchemaName()`: the schema qualification as a schema key (the whole schema path
+    /// of a name deeper than `catalog.schema.table`), or empty.
+    pub fn schema_name(&self) -> roastedduck_common::ByteString {
+        self.qualified_name.schema_key()
     }
 
     /// `GetCatalogName()`: the catalog qualification, or empty.
@@ -382,9 +383,9 @@ impl crate::ShowRef {
         self.qualified_name.name()
     }
 
-    /// The schema qualification, or empty.
-    pub fn schema_name(&self) -> &roastedduck_common::ByteString {
-        self.qualified_name.schema()
+    /// The schema qualification as a schema key, or empty.
+    pub fn schema_name(&self) -> roastedduck_common::ByteString {
+        self.qualified_name.schema_key()
     }
 
     /// The catalog qualification, or empty.

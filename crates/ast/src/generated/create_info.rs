@@ -34,8 +34,6 @@ pub struct CreateInfo {
     pub dependencies: LogicalDependencyList,
     /// `extension_name` (property 110).
     pub extension_name: roastedduck_common::ByteString,
-    /// The whole `qualified_name` path of an entry in a nested schema (longer than `catalog.schema.name`), empty otherwise; `catalog` and `schema` hold its `Catalog()` and `Schema()`. Nested schemas are bound in a later milestone (M3).
-    pub nested_path: Vec<roastedduck_common::ByteString>,
     /// The subclass, serialized as `type` (property 100).
     pub kind: CreateInfoKind,
 }
@@ -111,7 +109,7 @@ impl SerializeObject for CreateInfo {
             serializer.write_property_with_default(101, "catalog", &(self.catalog))?;
         }
         if !serializer.should_serialize(StorageVersion::V2_0_0) {
-            serializer.write_property_with_default(102, "schema", &(self.schema))?;
+            serializer.write_property_with_default(102, "schema", &(self.legacy_schema()))?;
         }
         serializer.write_property_with_default(103, "temporary", &self.temporary)?;
         serializer.write_property_with_default(104, "internal", &self.internal)?;
@@ -133,7 +131,7 @@ impl SerializeObject for CreateInfo {
             )?;
         }
         serializer.write_property_with_default(110, "extension_name", &self.extension_name)?;
-        if serializer.should_serialize(StorageVersion::V2_0_0) || (self.nested_path.len() > 3) {
+        if serializer.should_serialize(StorageVersion::V2_0_0) || (self.has_nested_name()) {
             serializer.write_property(
                 111,
                 "qualified_name",
@@ -173,8 +171,7 @@ impl DeserializeObject for CreateInfo {
             "qualified_name",
             QualifiedName::default(),
         )?;
-        let (catalog, schema, nested_path) =
-            crate::create_info::qualification(catalog, schema, qualified_name);
+        let (catalog, schema) = crate::create_info::qualification(catalog, schema, qualified_name);
         let kind = match catalog_type {
             CatalogType::IndexEntry => {
                 CreateInfoKind::Index(Box::new(CreateIndexInfo::deserialize_fields(deserializer)?))
@@ -234,7 +231,6 @@ impl DeserializeObject for CreateInfo {
             tags,
             dependencies,
             extension_name,
-            nested_path,
             kind,
         })
     }

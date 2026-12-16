@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
+use roastedduck_ast::schema_key::{child_schema_key, is_nested_schema_key, schema_key_dotted, schema_key_root};
 use roastedduck_ast::{OrderByNullType, OrderType};
 use roastedduck_catalog::{Catalog, CatalogEntry, CatalogType, DEFAULT_SCHEMA, TEMP_CATALOG, Transaction};
 use roastedduck_common::string_util::similarity_rating;
@@ -310,6 +311,49 @@ impl ClientContext {
         Ok((ByteString::from(schema), ByteString::new()))
     }
 
+    /// Whether `name` names a database in `Binder::ResolveCatalog`'s sense: an attached one,
+    /// or `temp` and `system`, which are databases in DuckDB whether or not they are
+    /// attached here.
+    pub fn is_database(&self, name: impl AsRef<[u8]>) -> bool {
+        let name = name.as_ref();
+        self.catalog(name).is_some()
+            || name.eq_ignore_ascii_case(TEMP_CATALOG.as_bytes())
+            || name.eq_ignore_ascii_case(b"system")
+    }
+
+    /// `Binder::ResolveCatalog` and `BindTableName` for a name the parser split into
+    /// `catalog` and the schema key `schema` (a path of the parser's `[catalog, schema...,
+    /// name]`): a leading part that names no database is the first schema of a nested
+    /// schema path, and a nested path without a catalog resolves to the catalog holding its
+    /// outermost schema (the search path's, else the default database). Other names are
+    /// returned as they are, for the search path to resolve.
+    pub fn resolve_qualification(&self, catalog: &[u8], schema: &[u8]) -> (ByteString, ByteString) {
+        let (catalog, schema) = if !catalog.is_empty() && !self.is_database(catalog) {
+            (ByteString::new(), child_schema_key(catalog, schema))
+        } else {
+            (ByteString::from(catalog), ByteString::from(schema))
+        };
+        if catalog.is_empty() && is_nested_schema_key(&schema) {
+            return (self.catalog_of_schema(schema_key_root(&schema)), schema);
+        }
+        (catalog, schema)
+    }
+
+    /// The catalog holding the top-level schema `schema` (`Catalog::GetSchema` through the
+    /// search path, then its `ParentCatalog`): the first search path catalog that has it,
+    /// else the default database.
+    pub fn catalog_of_schema(&self, schema: &[u8]) -> ByteString {
+        for (catalog, _) in self.lookup_paths() {
+            if catalog.eq_ignore_ascii_case(TEMP_CATALOG.as_bytes()) {
+                continue;
+            }
+            if self.has_schema(&catalog, schema) {
+                return catalog;
+            }
+        }
+        self.default_catalog()
+    }
+
     /// The default schema (`CatalogSearchPath::GetDefault`).
     pub fn default_schema(&self) -> &[u8] {
         self.search_path
@@ -595,9 +639,9 @@ impl ClientContext {
         name: impl AsRef<[u8]>,
         if_exists: bool,
     ) -> Result<Option<EntryLookup>> {
-        let catalog = catalog.as_ref();
-        let schema = schema.as_ref();
         let name = name.as_ref();
+        let (catalog, schema) = self.resolve_qualification(catalog.as_ref(), schema.as_ref());
+        let (catalog, schema) = (catalog.as_bytes(), schema.as_bytes());
         let path = self.search_path(catalog, schema, ty);
         // An unqualified table name may name an attached database with a default table
         // (`TryLookupDefaultTable`).
@@ -608,9 +652,6 @@ impl ClientContext {
             if self.catalog(catalog_name).is_none() {
                 if if_exists {
                     return Ok(None);
-                }
-                if !catalog.is_empty() {
-                    return Err(missing_catalog_error(ty, catalog, schema, name));
                 }
                 return Err(Error::binder(roastedduck_common::byte_format!(
                     "Catalog \"{catalog_name}\" does not exist!"
@@ -650,11 +691,16 @@ impl ClientContext {
             return Ok(None);
         }
         if !catalog.is_empty() && self.catalog(catalog).is_none() {
-            return Err(missing_catalog_error(ty, catalog, schema, name));
+            // `Catalog::GetCatalog`: `temp` or `system` without that database.
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "Catalog \"{}\" does not exist!",
+                ByteString::from(catalog)
+            )));
         }
         // Metadata providers may need I/O to distinguish a missing schema from
-        // a missing table. Preserve errors from that lookup as well.
-        if ty == CatalogType::Table && !schema.is_empty() {
+        // a missing table. Preserve errors from that lookup as well. A nested schema path is
+        // unambiguous, so it is reported for every entry type.
+        if (ty == CatalogType::Table || is_nested_schema_key(schema)) && !schema.is_empty() {
             let mut schema_exists = false;
             for (catalog_name, schema_name) in &path {
                 if let Some(catalog) = self.catalog(catalog_name)
@@ -667,8 +713,10 @@ impl ClientContext {
                 }
             }
             if !schema_exists {
+                let schema = schema_key_dotted(schema);
                 return Err(Error::catalog(roastedduck_common::byte_format!(
-                    "Table with name \"{schema}.{name}\" does not exist because schema \"{schema}\" does not exist."
+                    "{} with name \"{schema}.{name}\" does not exist because schema \"{schema}\" does not exist.",
+                    ty.display_name()
                 )));
             }
         }
@@ -929,13 +977,8 @@ impl ClientContext {
         let (seen_score, seen) = self.similar_entries(searched, ty, name)?;
         let mut unseen_schemas = Vec::new();
         for catalog in &self.catalogs {
-            for schema in
-                catalog.scan_entries(&self.function_client, &self.transaction, CatalogType::Schema, b"")?
-            {
-                let key = (
-                    ByteString::from(catalog.name().as_ref()),
-                    schema.name().to_owned(),
-                );
+            for (schema, _) in catalog.scan_schemas(&self.function_client, &self.transaction)? {
+                let key = (ByteString::from(catalog.name().as_ref()), schema);
                 if unseen_schemas.len() < self.config.catalog_error_max_schemas {
                     unseen_schemas.push(key);
                 }
@@ -1029,18 +1072,3 @@ fn default_table_ambiguity(
     ))
 }
 
-/// The error for an entry qualified with a catalog that is not attached. DuckDB 2.0 reads
-/// `a.b.name` then as the nested schema `a.b` of the default catalog
-/// (`Catalog::TryLookupEntry`), and reports that schema as missing.
-fn missing_catalog_error(ty: CatalogType, catalog: &[u8], schema: &[u8], name: &[u8]) -> Error {
-    let mut schema_path = ByteString::from(catalog);
-    if !schema.is_empty() {
-        schema_path.push_bytes(b".");
-        schema_path.push_bytes(schema);
-    }
-    Error::catalog(roastedduck_common::byte_format!(
-        "{} with name \"{schema_path}.{}\" does not exist because schema \"{schema_path}\" does not exist.",
-        ty.display_name(),
-        ByteString::from(name)
-    ))
-}

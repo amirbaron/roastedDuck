@@ -37,7 +37,6 @@ impl PegTransformer {
     pub(super) fn transform_analyze_target(&mut self, parse_result: &ParseResult) -> Result<AnalyzeTarget> {
         let list = parse_result.list()?;
         let BaseTable(table) = self.transform_child(list, 0)?;
-        super::nodes::flat_base_table(&table)?;
         let mut result = AnalyzeTarget {
             table: Some(table),
             columns: Vec::new(),

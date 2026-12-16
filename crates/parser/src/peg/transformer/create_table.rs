@@ -23,7 +23,6 @@ pub(super) fn create_info(schema: impl AsRef<[u8]>, kind: CreateInfoKind) -> Cre
         dependencies: LogicalDependencyList::default(),
         extension_name: ByteString::new(),
         kind,
-        nested_path: Vec::new(),
     }
 }
 
@@ -60,7 +59,6 @@ pub(super) fn column_definition(name: impl Into<ByteString>, logical_type: Logic
 
 /// The `BaseTableRef` of a `BaseTableName` result.
 pub(super) fn base_table_ref(table: BaseTable) -> Result<BaseTableRef> {
-    super::nodes::flat_base_table(&table.0)?;
     match table.0.kind {
         TableRefKind::BaseTable(table) => Ok(*table),
         _ => Err(Error::internal("Expected a base table reference")),

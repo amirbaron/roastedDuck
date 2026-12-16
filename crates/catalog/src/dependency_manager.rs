@@ -562,7 +562,6 @@ mod tests {
             catalog_type: ty,
             schema: schema.into(),
             name: name.into(),
-            nested_schema_path: Vec::new(),
         }
     }
 

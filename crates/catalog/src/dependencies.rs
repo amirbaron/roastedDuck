@@ -99,7 +99,6 @@ pub fn foreign_key_alters(
             name: fk.table.clone(),
             if_not_found: roastedduck_ast::OnEntryNotFound::ThrowException,
             allow_internal: false,
-            nested_path: Vec::new(),
             kind: AlterInfoKind::AlterTable(AlterTableInfo::ForeignKeyConstraint(Box::new(
                 AlterForeignKeyInfo {
                     fk_table: table.as_ref().into(),

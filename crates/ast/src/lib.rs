@@ -35,6 +35,7 @@ mod parsed_data;
 mod qualified_name;
 mod query_node;
 mod result_modifier;
+pub mod schema_key;
 mod sql_statement;
 mod tableref;
 pub mod visit;
@@ -67,7 +68,7 @@ pub use parsed_data::{
     CreateMacroInfo, CreateSecretInfo, CreateViewInfo, ExternalResourceOptions, MacroFunction,
     MacroFunctionKind, SampleOptions,
 };
-pub use qualified_name::{QualifiedName, QualifiedNameToStringMode, nested_schema_error};
+pub use qualified_name::{QualifiedName, QualifiedNameToStringMode};
 pub use query_node::{CommonTableExpressionInfo, SetOperationNode};
 pub use result_modifier::LimitModifier;
 pub use sql_statement::{

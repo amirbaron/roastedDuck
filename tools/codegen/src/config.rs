@@ -1215,9 +1215,9 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "CreateInfo",
         // The entry keeps its 1.5.6 `catalog` and `schema` members (and the subclass its
-        // name), which binder and catalog use; `qualified_name` is written from them. An
-        // entry of a nested schema keeps its whole path in `nested_path` (nested schemas
-        // are bound in M3; `crates/ast/src/create_info.rs`).
+        // name), which binder and catalog use; `schema` is a schema key, so an entry of a
+        // nested schema keeps its whole schema path there, and `qualified_name` is written
+        // from them (`crates/ast/src/create_info.rs`).
         fields: &[
             FieldConfig {
                 member: "catalog",
@@ -1229,7 +1229,7 @@ pub const CLASSES: &[ClassConfig] = &[
             FieldConfig {
                 member: "schema",
                 field: true,
-                serialize_with: Some("self.schema"),
+                serialize_with: Some("self.legacy_schema()"),
                 field_type: Some("roastedduck_common::ByteString"),
                 ..FieldConfig::DEFAULT
             },
@@ -1238,23 +1238,15 @@ pub const CLASSES: &[ClassConfig] = &[
                 member: "qualified_name",
                 local: true,
                 serialize_with: Some("crate::QualifiedName { path: self.qualified_path() }"),
-                serialize_condition: Some("self.nested_path.len() > 3"),
+                serialize_condition: Some("self.has_nested_name()"),
                 ..FieldConfig::DEFAULT
             },
         ],
         // `SetQualification(catalog, schema)` and `finalize_deserialization`: a stored
         // `qualified_name` names the entry.
         finalize: Some(
-            "let (catalog, schema, nested_path) = crate::create_info::qualification(catalog, schema, qualified_name);",
+            "let (catalog, schema) = crate::create_info::qualification(catalog, schema, qualified_name);",
         ),
-        extra_fields: &[ExtraField {
-            name: "nested_path",
-            ty: "Vec<roastedduck_common::ByteString>",
-            doc: "The whole `qualified_name` path of an entry in a nested schema (longer than \
-                  `catalog.schema.name`), empty otherwise; `catalog` and `schema` hold its `Catalog()` and \
-                  `Schema()`. Nested schemas are bound in a later milestone (M3).",
-            default: "nested_path",
-        }],
         strip_suffix: Some("_ENTRY"),
         extra_variants: &[ExtraVariant {
             variant: "Secret",
@@ -1546,8 +1538,8 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "AlterInfo",
         // The entry keeps its 1.5.6 `catalog`, `schema` and `name` members, which binder and
-        // catalog use; `qualified_name` is written from them, and an entry of a nested schema
-        // keeps its whole path in `nested_path` (`crates/ast/src/alter_info.rs`).
+        // catalog use; `schema` is a schema key, and `qualified_name` is written from them
+        // (`crates/ast/src/alter_info.rs`).
         fields: &[
             FieldConfig {
                 member: "catalog",
@@ -1559,7 +1551,7 @@ pub const CLASSES: &[ClassConfig] = &[
             FieldConfig {
                 member: "schema",
                 field: true,
-                serialize_with: Some("self.schema"),
+                serialize_with: Some("self.legacy_schema()"),
                 field_type: Some("roastedduck_common::ByteString"),
                 ..FieldConfig::DEFAULT
             },
@@ -1574,23 +1566,15 @@ pub const CLASSES: &[ClassConfig] = &[
                 member: "qualified_name",
                 local: true,
                 serialize_with: Some("crate::QualifiedName { path: self.qualified_path() }"),
-                serialize_condition: Some("self.nested_path.len() > 3"),
+                serialize_condition: Some("self.has_nested_name()"),
                 ..FieldConfig::DEFAULT
             },
         ],
         // `SetQualifiedName(catalog, schema, name)` and `finalize_deserialization`: a stored
         // `qualified_name` names the entry.
         finalize: Some(
-            "let (catalog, schema, name, nested_path) = crate::alter_info::qualification(catalog, schema, name, \
-             qualified_name);",
+            "let (catalog, schema, name) = crate::alter_info::qualification(catalog, schema, name, qualified_name);",
         ),
-        extra_fields: &[ExtraField {
-            name: "nested_path",
-            ty: "Vec<roastedduck_common::ByteString>",
-            doc: "The whole `qualified_name` path of an entry in a nested schema (longer than \
-                  `catalog.schema.name`), empty otherwise. Nested schemas are bound in a later milestone (M3).",
-            default: "nested_path",
-        }],
         boxed: Some(true),
         ..ClassConfig::DEFAULT
     },

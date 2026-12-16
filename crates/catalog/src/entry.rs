@@ -91,8 +91,13 @@ impl CatalogType {
 }
 
 /// A schema and the sets holding its objects (DuckDB's `DuckSchemaEntry`).
+///
+/// A schema's sets belong to its schema key ([`roastedduck_ast::schema_key`]): its name for
+/// a top-level schema, its whole path for a nested one.
 #[derive(Debug, Default)]
 pub struct SchemaEntry {
+    /// The schemas nested in this one (`DuckSchemaEntry::schemas`).
+    pub schemas: Arc<CatalogSet>,
     /// Tables and views share one namespace.
     pub tables: Arc<CatalogSet>,
     /// Scalar/aggregate functions and macros share one namespace.
@@ -107,11 +112,12 @@ pub struct SchemaEntry {
 }
 
 impl SchemaEntry {
-    /// The empty schema `schema` of catalog `catalog`.
+    /// The empty schema of catalog `catalog` whose schema key is `schema`.
     pub fn new(catalog: &crate::CatalogName, schema: impl AsRef<[u8]>) -> Self {
         let schema = schema.as_ref();
         let set = || Arc::new(CatalogSet::new(catalog, schema));
         Self {
+            schemas: set(),
             tables: set(),
             functions: set(),
             table_functions: set(),
@@ -702,13 +708,13 @@ impl CatalogEntry {
         self.comment.clone_from(&previous.comment);
     }
 
-    /// This entry of `schema` as the subject of a dependency.
+    /// This entry of the schema with key `schema` as the subject of a dependency (for a
+    /// schema: the key of the schema containing it).
     pub fn info(&self, schema: impl AsRef<[u8]>) -> roastedduck_ast::CatalogEntryInfo {
         roastedduck_ast::CatalogEntryInfo {
             catalog_type: self.dependency_type(),
             schema: schema.as_ref().into(),
             name: self.name.clone(),
-            nested_schema_path: Vec::new(),
         }
     }
 

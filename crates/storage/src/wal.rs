@@ -209,12 +209,14 @@ impl WalBatch {
         self.use_table(table)
     }
 
-    /// Writes `USE_TABLE` for `table` (`WriteSetTable`).
+    /// Writes `USE_TABLE` for `table` (`WriteSetTable`): the table's schema path (its
+    /// schema key expanded) and its name.
     pub fn use_table(&mut self, table: &Arc<DataTableInfo>) -> Result<()> {
         let entry = WalUseTable {
-            qualified_name: QualifiedName {
-                path: vec![table.schema_name(), table.table_name()],
-            },
+            qualified_name: QualifiedName::from_qualification(
+                roastedduck_ast::schema_key::schema_key_path(&table.schema_name()),
+                table.table_name(),
+            ),
         };
         self.entry(WalType::UseTable, |s| entry.serialize_fields(s))?;
         self.current_table = Some(Arc::clone(table));

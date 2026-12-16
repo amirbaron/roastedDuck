@@ -251,7 +251,6 @@ fn alters_name_their_entry_with_a_qualified_name_from_v2_0_0() {
             entry_catalog_type: CatalogType::TableEntry,
             comment_value: Value::default(),
         }),
-        nested_path: Vec::new(),
     };
     let v1_5 = json(&alter, StorageCompatibility::from_version_name("v1.5.0").unwrap());
     assert!(!v1_5.contains("qualified_name"), "{v1_5}");
@@ -278,7 +277,6 @@ fn dependencies_keep_their_flags_from_v2_0_0() {
             catalog_type: CatalogType::TableEntry,
             schema: "main".into(),
             name: "t".into(),
-            nested_schema_path: Vec::new(),
         },
         catalog: "w".into(),
         // An index's dependency on its table (`DuckSchemaEntry::CreateIndex`).

@@ -163,32 +163,23 @@ fn check_header(
     Ok(header.version)
 }
 
-/// The schema and name of the catalog entry a WAL entry names by its `qualified_name`
-/// (the schema path and the name; `ReplayEntryName`). An entry of a nested schema (a path
-/// longer than `[schema, name]`) is refused: nested schemas are M3's catalog work, and
-/// replaying it into its innermost schema would put it into another schema.
+/// The schema key and name of the catalog entry a WAL entry names by its `qualified_name`:
+/// the schema path, which has no catalog, and the name (`ReplayEntryName`).
 fn wal_entry_name(qualified_name: QualifiedName) -> Result<(ByteString, ByteString)> {
     let mut path = qualified_name.path;
-    if path.len() > 2 {
-        return Err(roastedduck_ast::nested_schema_error(&path));
-    }
     let name = path.pop().unwrap_or_default();
-    let schema = path.pop().unwrap_or_default();
-    Ok((schema, name))
+    Ok((roastedduck_ast::schema_key::schema_key(&path), name))
 }
 
-/// The name of the schema a `CREATE SCHEMA` or `DROP SCHEMA` entry names: the legacy
-/// `schema` property before v2.0.0, else the schema's path (`ReplayCreateSchema`). A nested
-/// schema is refused (see [`wal_entry_name`]).
+/// The schema key of the schema a `CREATE SCHEMA` or `DROP SCHEMA` entry names: the
+/// legacy `schema` property before v2.0.0, else the schema's path, parents first
+/// (`ReplayCreateSchema`, `ReplayDropSchema`).
 fn wal_schema_name(schema: ByteString, qualified_name: QualifiedName) -> Result<ByteString> {
     let mut path = qualified_name.path;
     if path.is_empty() {
         path.push(schema);
     }
-    if path.len() > 1 {
-        return Err(roastedduck_ast::nested_schema_error(&path));
-    }
-    Ok(path.pop().unwrap_or_default())
+    Ok(roastedduck_ast::schema_key::schema_key(&path))
 }
 
 /// The `CreateInfo` of a `CREATE` entry, which must be there and create an entry of type
@@ -746,11 +737,10 @@ fn parse_entry(
     storage: Option<&StorageManager>,
 ) -> Result<WalEntry> {
     let wal_type = entry_type(d)?;
-    // The `CreateInfo` of a `CREATE` entry goes to `catalog`; entries of nested schemas are
-    // refused (`ReplayQualifiedName`).
+    // The `CreateInfo` of a `CREATE` entry goes to `catalog`, keeping its (possibly nested)
+    // schema path (`ReplayQualifiedName`).
     let create = |info: Option<Box<CreateInfo>>, expected: AstCatalogType| {
         let mut info = checked_create_info(info, expected)?;
-        info.reject_nested_schema()?;
         info.catalog = catalog.into();
         // The dependencies are read into the replayed catalog too.
         info.dependencies.set =
@@ -848,7 +838,6 @@ fn parse_entry(
             let roastedduck_ast::ParseInfo::Alter(alter) = info else {
                 return Err(Error::serialization("ALTER entry with another statement"));
             };
-            alter.reject_nested_schema()?;
             let index = if is_add_primary_key(&alter) {
                 Some(read_index_storage(d, storage)?)
             } else {
@@ -1253,16 +1242,14 @@ mod tests {
     }
 
     #[test]
-    fn nested_schema_paths_are_refused_not_truncated() {
+    fn nested_schema_paths_replay_as_schema_keys() {
         let (schema, entry) = wal_entry_name(name(&["s", "t"])).unwrap();
         assert_eq!((schema.as_bytes(), entry.as_bytes()), (&b"s"[..], &b"t"[..]));
-        let error = wal_entry_name(name(&["a", "b", "t"])).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::NotImplemented);
-        assert!(error.to_string().contains("Nested schemas are not supported yet: \"a.b.t\""));
+        let (schema, entry) = wal_entry_name(name(&["a", "b", "t"])).unwrap();
+        assert_eq!((schema.as_bytes(), entry.as_bytes()), (&b"a\0b"[..], &b"t"[..]));
         assert_eq!(wal_schema_name("b".into(), name(&[])).unwrap(), "b");
         assert_eq!(wal_schema_name(ByteString::new(), name(&["b"])).unwrap(), "b");
-        let error = wal_schema_name(ByteString::new(), name(&["a", "b"])).unwrap_err();
-        assert!(error.to_string().contains("Nested schemas are not supported yet: \"a.b\""));
+        assert_eq!(wal_schema_name(ByteString::new(), name(&["a", "b"])).unwrap(), "a\0b");
     }
 
     #[test]

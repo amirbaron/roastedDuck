@@ -76,7 +76,6 @@ impl roastedduck_function::TempCatalog for StatementTempCatalog {
                 options: CaseInsensitiveMap::default(),
             })),
             extension_name: roastedduck_common::ByteString::new(),
-            nested_path: Vec::new(),
         };
         let creator = CatalogTableCreator {
             catalog: Arc::clone(&self.catalog),
