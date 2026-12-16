@@ -194,6 +194,7 @@ pub(crate) fn view_create_info(
             names: view.names.clone(),
             column_comments: view.column_comments.clone(),
             security_type: view.security_type,
+            defer_binding: false,
         })),
     );
     info.sql.clone_from(&view.sql);

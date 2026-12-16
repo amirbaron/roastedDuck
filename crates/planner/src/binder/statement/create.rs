@@ -372,6 +372,11 @@ fn bind_create_view_info(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
              database, or ATTACH with (STORAGE_VERSION v2.0.0)",
         ));
     }
+    // `WITH (DEFER_BINDING)`: the query is bound when the view is read
+    // (`CreateViewBindingMode::SKIP_BINDING`).
+    if view.defer_binding {
+        return Ok(());
+    }
     // A data-modifying CTE would run every time the view is read.
     for (_, cte) in view.query.node.cte_map.map.iter() {
         match cte.query_node.kind {

@@ -146,18 +146,27 @@ impl PegTransformer {
             return Err(Error::parser("CREATE RECURSIVE VIEW requires a column list"));
         }
         let column_list: Vec<ByteString> = self.transform_optional(list, 5)?.unwrap_or_default();
+        let mut defer_binding = false;
         if let Some(with_list) = list.optional(6)? {
             let options: CaseInsensitiveMap<ParsedExpression, ByteString> = self.transform(with_list)?;
-            for (name, _) in options.iter() {
+            for (name, value) in options.iter() {
                 if !name.eq_ignore_ascii_case("defer_binding") {
                     return Err(Error::parser(
                         "Only DEFER_BINDING is currently supported as option for CREATE VIEW",
                     ));
                 }
+                let ParsedExpressionKind::Constant(constant) = &value.kind else {
+                    return Err(Error::invalid_input("Defer binding option must be a constant value"));
+                };
+                let literal = constant.value()?;
+                if literal.is_null() {
+                    defer_binding = true;
+                } else if literal.logical_type().id() != roastedduck_types::LogicalTypeId::Boolean {
+                    return Err(Error::invalid_input("Defer binding option must be a boolean"));
+                } else if literal.as_bool() == Some(true) {
+                    defer_binding = true;
+                }
             }
-            return Err(Error::not_implemented(
-                "CREATE VIEW ... WITH (DEFER_BINDING) is not supported yet",
-            ));
         }
         let select_statement: SelectStatement = self.transform_child(list, 8)?;
         let query = if recursive {
@@ -184,6 +193,7 @@ impl PegTransformer {
             } else {
                 ViewSecurityType::RegularView
             },
+            defer_binding,
         };
         let mut info = create_info(
             qualified_name.schema.clone(),

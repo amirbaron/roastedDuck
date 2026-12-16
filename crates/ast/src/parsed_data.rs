@@ -252,6 +252,9 @@ pub struct CreateViewInfo {
     pub column_comments: OrderedMap<roastedduck_common::ByteString, Value>,
     /// `CREATE SECURE VIEW` (`security_type`, property 207, v2.0.0).
     pub security_type: ViewSecurityType,
+    /// `WITH (DEFER_BINDING)`: the query is bound when the view is read, not when it is
+    /// created (2.0.1's `CreateViewBindingMode::SKIP_BINDING`; not serialized).
+    pub defer_binding: bool,
 }
 
 impl CreateViewInfo {
@@ -340,6 +343,7 @@ impl DeserializeObject for CreateViewInfo {
             names,
             column_comments,
             security_type,
+            defer_binding: false,
         })
     }
 }

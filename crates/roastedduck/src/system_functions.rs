@@ -471,6 +471,7 @@ fn view_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                         names: view.names.clone(),
                         column_comments: view.column_comments.clone(),
                         security_type: view.security_type,
+                        defer_binding: false,
                     })),
                 );
                 Ok(vec![
