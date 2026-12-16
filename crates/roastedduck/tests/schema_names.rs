@@ -3,7 +3,7 @@
 //! never separates schemas, so no string can reach a nested schema it does not spell out. The
 //! expected texts are DuckDB 2.0.1's (its official Python client, which passes NUL through),
 //! without their location context.
-use roastedduck::{Config, Connection, Database, Error, Result, Value};
+use roastedduck::{Config, Connection, Database, Error, Result};
 
 fn connection() -> Result<Connection> {
     let mut connection = Database::open_in_memory()?.connect()?;
@@ -41,6 +41,10 @@ fn answer(connection: &mut Connection, sql: &str) -> Answer {
     }
 }
 
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the expected answer of a query that succeeds"
+)]
 fn rows(rows: &[&[&str]]) -> Answer {
     Ok(rows
         .iter()

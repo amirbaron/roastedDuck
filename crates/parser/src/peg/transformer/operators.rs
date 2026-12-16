@@ -39,7 +39,7 @@ fn transform_operator_function(operator: &str, children: Vec<ParsedExpression>) 
     };
     let mut function = build::function_full(
         String::new(),
-        SchemaKey::new(schema),
+        &SchemaKey::new(schema),
         name,
         children,
         None,

@@ -506,14 +506,13 @@ fn qualify_many_dots<Q: ColumnQualifier + ?Sized>(
             // `TableNameExists`.
             let priority = if context.binding(&alias).map_or(true, |binding| binding.is_some()) {
                 2
-            } else if context
-                .bindings()
-                .iter()
-                .any(|binding| binding.alias.alias.eq_ignore_ascii_case(&alias.alias))
-            {
-                1
             } else {
-                0
+                u8::from(
+                    context
+                        .bindings()
+                        .iter()
+                        .any(|binding| binding.alias.alias.eq_ignore_ascii_case(&alias.alias)),
+                )
             };
             if priority > best_priority || best_error.is_none() {
                 best_error = Some(error);

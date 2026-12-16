@@ -246,7 +246,7 @@ impl PegTransformer {
         }
         Ok(build::function_full(
             function.catalog,
-            function.schema,
+            &function.schema,
             &lowercase_name,
             children,
             filter_expr.map(Box::new),
@@ -548,7 +548,7 @@ impl PegTransformer {
         }
         let aggregate = build::function_full(
             String::new(),
-            SchemaKey::default(),
+            &SchemaKey::default(),
             "array_agg",
             vec![array_agg_child],
             None,

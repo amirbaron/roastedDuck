@@ -2207,7 +2207,7 @@ pub(super) fn table_function_ref(
 ) -> TableRef {
     let call = build::function_full(
         function.catalog.clone(),
-        function.schema.clone(),
+        &function.schema,
         &function.name,
         arguments,
         None,

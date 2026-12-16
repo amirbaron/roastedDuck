@@ -179,7 +179,7 @@ fn transform_array_subquery(mut subquery: SelectStatement, location: Option<u64>
     }
     let aggr = build::function_full(
         String::new(),
-        roastedduck_ast::SchemaKey::default(),
+        &roastedduck_ast::SchemaKey::default(),
         "array_agg",
         vec![array_agg_child],
         None,

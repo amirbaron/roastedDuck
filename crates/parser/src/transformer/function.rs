@@ -379,7 +379,7 @@ impl<'a> Transformer<'a> {
                     let nulls = build::varchar_constant(order_by.null_order.name());
                     let unordered = build::function_full(
                         catalog.clone(),
-                        roastedduck_ast::SchemaKey::new(&schema),
+                        &roastedduck_ast::SchemaKey::new(&schema),
                         &lowercase_name,
                         std::mem::take(&mut children),
                         filter.take(),
@@ -404,7 +404,7 @@ impl<'a> Transformer<'a> {
         }
         let mut function = build::function_full(
             catalog,
-            roastedduck_ast::SchemaKey::new(schema),
+            &roastedduck_ast::SchemaKey::new(schema),
             &lowercase_name,
             children,
             filter,

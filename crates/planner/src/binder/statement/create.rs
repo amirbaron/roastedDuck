@@ -1244,7 +1244,7 @@ fn bind_create_table_constraints(
         // out are the new table's (`bind_create_table.cpp:566-603`).
         let reference = if !fk.referenced_table.path.is_empty() {
             fk.referenced_table.clone()
-        } else if fk.schema.is_empty() || fk.schema.eq_ignore_ascii_case(&schema.leaf()) {
+        } else if fk.schema.is_empty() || fk.schema.eq_ignore_ascii_case(schema.leaf()) {
             roastedduck_ast::QualifiedName::new(fk.table.clone())
         } else {
             roastedduck_ast::QualifiedName::from_parts("", &SchemaKey::new(&fk.schema), fk.table.clone())

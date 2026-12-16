@@ -41,8 +41,8 @@ pub struct SchemaKey(ByteString);
 fn push_component(key: &mut ByteString, name: &[u8]) {
     for &byte in name {
         match byte {
-            SEPARATOR => key.push_bytes(&[ESCAPE, ESCAPED_NUL]),
-            ESCAPE => key.push_bytes(&[ESCAPE, ESCAPE]),
+            SEPARATOR => key.push_bytes([ESCAPE, ESCAPED_NUL]),
+            ESCAPE => key.push_bytes([ESCAPE, ESCAPE]),
             _ => key.push(byte),
         }
     }

@@ -186,7 +186,7 @@ impl PegTransformer {
             if col.pivot_expressions.len() > 1 {
                 let row_function = build::function_full(
                     String::new(),
-                    SchemaKey::new("main"),
+                    &SchemaKey::main(),
                     "row",
                     std::mem::take(&mut col.pivot_expressions),
                     None,
