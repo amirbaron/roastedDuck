@@ -99,6 +99,9 @@ fn read_bitpacked_values(
     Ok((start, group_count * group_bytes))
 }
 
+/// A decoded dictionary, back to back, with the byte range of every entry.
+type DecodedDictionary = (Arc<Vec<u8>>, Vec<std::ops::Range<usize>>);
+
 /// The scan state of a `DICT_FSST` segment (DuckDB's `dict_fsst::CompressedStringScanState`
 /// with its validated `SegmentLayout`). A scan decodes the dictionary once (`Initialize`
 /// with a dictionary); `FSST_ONLY` segments and fetches decode the strings they read.
@@ -118,7 +121,7 @@ pub(crate) struct DictFsstScanState {
     /// `all_values_inlined` (set by scans from the segment statistics).
     all_values_inlined: bool,
     /// The decoded dictionary, back to back, with the range of every entry.
-    dictionary: Option<(Arc<Vec<u8>>, Vec<std::ops::Range<usize>>)>,
+    dictionary: Option<DecodedDictionary>,
     /// The sequential position of scans without a dictionary (`decompress_position`,
     /// `decompress_offset`).
     decompress_position: usize,
@@ -188,7 +191,7 @@ impl DictFsstScanState {
             None
         } else {
             match FsstDecoder::import_checked(symbol_table.bytes()) {
-                FsstImport::Imported(decoder, _) => Some(decoder),
+                FsstImport::Imported(decoder, _) => Some(*decoder),
                 FsstImport::VersionMismatch | FsstImport::OutOfBounds => {
                     return Err(dict_fsst_errors::invalid_symbol_table());
                 }
@@ -246,23 +249,19 @@ impl DictFsstScanState {
         let (start, size) = self.dictionary_range;
         let raw = SegmentReader::new(&self.data.bytes()[start..start + size], "DICT_FSST dictionary")
             .get_bytes(offset, length)?;
-        match &self.decoder {
-            Some(decoder) => {
-                if length == 0 {
-                    return Ok(());
-                }
-                let begin = out.len();
-                decoder.decompress_into(raw, out)?;
-                if self.all_values_inlined && out.len() - begin > StringT::INLINE_LENGTH {
-                    return Err(super::fsst::decoded_string_too_large(out.len() - begin));
-                }
-                Ok(())
-            }
-            None => {
-                out.extend_from_slice(raw);
-                Ok(())
-            }
+        let Some(decoder) = &self.decoder else {
+            out.extend_from_slice(raw);
+            return Ok(());
+        };
+        if length == 0 {
+            return Ok(());
         }
+        let begin = out.len();
+        decoder.decompress_into(raw, out)?;
+        if self.all_values_inlined && out.len() - begin > StringT::INLINE_LENGTH {
+            return Err(super::fsst::decoded_string_too_large(out.len() - begin));
+        }
+        Ok(())
     }
 
     /// Decodes every dictionary entry (index 0 is NULL and stays empty).

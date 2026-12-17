@@ -251,7 +251,7 @@ impl ZstdScanState {
         let input_size = if block_id != INVALID_BLOCK || segment.block_offset() == 0 {
             let page_remaining = page_end.wrapping_sub(reader.position());
             // The next page id is not passed to the decompressor.
-            let data_remaining = if page_remaining > 8 { page_remaining - 8 } else { 0 };
+            let data_remaining = page_remaining.saturating_sub(8);
             if compressed_size > data_remaining && data_remaining == 0 {
                 return Err(zstd_errors::page_too_small());
             }

@@ -198,6 +198,7 @@ impl CheckpointAbort {
 
 /// The settings checkpoints of a database follow (DuckDB's `experimental_metadata_reuse`
 /// and `force_column_metadata_reuse`).
+#[allow(clippy::struct_excessive_bools, reason = "independent settings, as DuckDB's")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointConfig {
     /// Unchanged row groups and tables keep their metadata.

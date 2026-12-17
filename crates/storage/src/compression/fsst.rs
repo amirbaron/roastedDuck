@@ -150,7 +150,7 @@ impl FsstScanState {
             FsstImport::VersionMismatch => None,
             FsstImport::Imported(decoder, consumed) => {
                 layout.dictionary = (table_start + consumed, symbol_table.size() - consumed);
-                Some(decoder)
+                Some(*decoder)
             }
         };
         Ok((layout, decoder))
@@ -180,11 +180,10 @@ impl FsstScanState {
         let start_group = bitunpack_start / GROUP_SIZE;
         let group_count = total_bitunpack.div_ceil(GROUP_SIZE);
         let (lengths_start, lengths_size) = self.layout.lengths;
-        if bytes_per_group > 0 {
-            let available = lengths_size / bytes_per_group;
-            if start_group > available || group_count > available - start_group {
-                return Err(invalid_fsst_segment("bitpacking buffer was out of range"));
-            }
+        if let Some(available) = lengths_size.checked_div(bytes_per_group)
+            && (start_group > available || group_count > available - start_group)
+        {
+            return Err(invalid_fsst_segment("bitpacking buffer was out of range"));
         }
         let bytes = self.data.bytes();
         let source = SegmentReader::new(&bytes[lengths_start..lengths_start + lengths_size], "FSST lengths")
@@ -357,11 +356,10 @@ impl FsstScanState {
             match vector_buffer {
                 // The decoder reports the whole length even past the buffer.
                 Some(buffer) if length > buffer => return Err(fsst_vector_buffer_overflow()),
-                Some(_) => {}
                 None if self.all_values_inlined && length > StringT::INLINE_LENGTH => {
                     return Err(decoded_string_too_large(length));
                 }
-                None => {}
+                Some(_) | None => {}
             }
             // SAFETY: `decompress_to` initialised those `length` bytes.
             unsafe { decoded.set_len(begin + length) };

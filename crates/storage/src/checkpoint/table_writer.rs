@@ -1118,20 +1118,18 @@ pub(crate) fn write_row_groups_to_disk(
         .zip(columns)
         .map(|(row_group, data)| {
             let types = column_types(collection, &data);
-            Ok(Arc::new(match &append_blocks {
-                Some(append_blocks) => row_group.with_optimistic_write(io, &types, &data, append_blocks)?,
-                None => {
-                    let statistics = data
-                        .iter()
-                        .map(|column| {
-                            let mut stats = BaseStatistics::create_empty(column.logical_type.clone());
-                            merge_persistent_statistics(column, &mut stats);
-                            Some(stats)
-                        })
-                        .collect();
-                    row_group.with_persistent(Arc::clone(io), types, data, RowGroupMetadata::default(), statistics)
-                }
-            }))
+            if let Some(append_blocks) = &append_blocks {
+                return Ok(Arc::new(row_group.with_optimistic_write(io, &types, &data, append_blocks)?));
+            }
+                let statistics = data
+                    .iter()
+                    .map(|column| {
+                        let mut stats = BaseStatistics::create_empty(column.logical_type.clone());
+                        merge_persistent_statistics(column, &mut stats);
+                        Some(stats)
+                    })
+                    .collect();
+                Ok(Arc::new(row_group.with_persistent(Arc::clone(io), types, data, RowGroupMetadata::default(), statistics)))
         })
         .collect()
 }

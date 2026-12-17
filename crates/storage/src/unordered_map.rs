@@ -35,6 +35,7 @@ const fn hash(key: BlockId) -> u64 {
     key as u64
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "UnorderedOrder compares keys by reference")]
 fn same(a: &BlockId, b: &BlockId) -> bool {
     a == b
 }
@@ -70,23 +71,21 @@ impl<V> BlockIdMap<V> {
 
     /// The value of `key`, inserted as `default()` first if missing (`map[key]`).
     pub fn entry_or_insert_with(&mut self, key: BlockId, default: impl FnOnce() -> V) -> &mut V {
-        let (inserted, slot) = self.order.insert(hash(key), key, same);
+        let (_, slot) = self.order.insert(hash(key), key, same);
         if self.values.len() <= slot {
             self.values.resize_with(slot + 1, || None);
         }
-        if inserted {
-            self.values[slot] = Some(default());
-        }
-        self.values[slot].as_mut().expect("a live slot has a value")
+        // A new key's slot has no value yet (a reused slot's was taken when it was erased).
+        self.values[slot].get_or_insert_with(default)
     }
 
     /// Sets `key` to `value` (`map[key] = value`): an existing entry keeps its place.
     pub fn insert(&mut self, key: BlockId, value: V) {
-        let mut value = Some(value);
-        let slot = self.entry_or_insert_with(key, || value.take().expect("taken once"));
-        if let Some(value) = value {
-            *slot = value;
+        let (_, slot) = self.order.insert(hash(key), key, same);
+        if self.values.len() <= slot {
+            self.values.resize_with(slot + 1, || None);
         }
+        self.values[slot] = Some(value);
     }
 
     /// Removes `key` (`erase`), returning its value; the other keys keep their order.
@@ -104,12 +103,10 @@ impl<V> BlockIdMap<V> {
 
     /// The entries in iteration order.
     pub fn iter(&self) -> impl Iterator<Item = (BlockId, &V)> + '_ {
-        self.order.order().into_iter().map(|slot| {
-            (
-                self.order.keys()[slot],
-                self.values[slot].as_ref().expect("a live slot has a value"),
-            )
-        })
+        self.order
+            .order()
+            .into_iter()
+            .filter_map(|slot| self.values[slot].as_ref().map(|value| (self.order.keys()[slot], value)))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = BlockId> + '_ {
@@ -122,6 +119,7 @@ impl<V> BlockIdMap<V> {
 
     /// A copy as libc++'s copy constructor makes it: the same order and bucket count (none
     /// when empty).
+    #[must_use]
     pub fn copy(&self) -> Self
     where
         V: Clone,

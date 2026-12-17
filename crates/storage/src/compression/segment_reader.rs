@@ -139,7 +139,7 @@ impl<'a> SegmentReader<'a> {
     /// are aligned, so the alignment of the offset from the block start is what decides.
     pub(crate) fn check_alignment(&self, offset: usize, align: usize) -> Result<()> {
         let address = self.data.as_ptr() as usize;
-        if (address.wrapping_add(offset)) % align != 0 {
+        if !address.wrapping_add(offset).is_multiple_of(align) {
             return Err(self.misaligned_error());
         }
         Ok(())

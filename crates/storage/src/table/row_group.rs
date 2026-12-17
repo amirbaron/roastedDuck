@@ -394,19 +394,16 @@ impl RowGroup {
     /// A row group sharing this one's versions whose columns are `sources` (ALTER TABLE's
     /// `AddColumn`, `RemoveColumn` and `AlterType`): kept columns stay as they are, built or
     /// not, so that an ALTER loads only the column it changes (`is_loaded`); it has changes.
-    #[must_use]
-    pub fn with_column_sources(&self, types: &[LogicalType], sources: Vec<ColumnSource>) -> Self {
+    pub fn with_column_sources(&self, types: &[LogicalType], sources: Vec<ColumnSource>) -> Result<Self> {
         let Some(unloaded) = &self.unloaded else {
             let columns = sources
                 .into_iter()
                 .map(|source| match source {
-                    ColumnSource::Kept(index) => {
-                        Arc::clone(self.columns[index].get().expect("a row group without stored columns is built"))
-                    }
-                    ColumnSource::New(column) => column,
+                    ColumnSource::Kept(index) => self.column(index).map(Arc::clone),
+                    ColumnSource::New(column) => Ok(column),
                 })
-                .collect();
-            return self.with_columns(columns);
+                .collect::<Result<_>>()?;
+            return Ok(self.with_columns(columns));
         };
         let mut columns = Vec::with_capacity(sources.len());
         let mut pointers = Vec::with_capacity(sources.len());
@@ -435,7 +432,7 @@ impl RowGroup {
                 }
             }
         }
-        Self {
+        Ok(Self {
             count: AtomicU64::new(self.count()),
             columns,
             unloaded: Some(Box::new(UnloadedColumns {
@@ -450,7 +447,7 @@ impl RowGroup {
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(true),
             transient: Mutex::default(),
-        }
+        })
     }
 
     /// A row group sharing this one's columns and versions, with `columns` replaced

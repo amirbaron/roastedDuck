@@ -1226,7 +1226,7 @@ impl RowGroupCollection {
             }
             let mut sources: Vec<ColumnSource> = (0..node.node.column_count()).map(ColumnSource::Kept).collect();
             sources.push(ColumnSource::New(Arc::clone(&column)));
-            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources));
+            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources)?);
             row_group.set_metadata(node.node.metadata().with_added_column());
             if let Some(column_stats) = result.stats().columns.get_mut(column_index) {
                 column.merge_into_statistics(column_stats)?;
@@ -1254,7 +1254,7 @@ impl RowGroupCollection {
                 .filter(|&index| index != column)
                 .map(ColumnSource::Kept)
                 .collect();
-            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources));
+            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources)?);
             row_group.set_metadata(node.node.metadata().without_column(column));
             target.tree.push(node.row_start, row_group);
         }
@@ -1345,7 +1345,7 @@ impl RowGroupCollection {
             if let Some(column_stats) = result.stats().columns.get_mut(changed) {
                 column.merge_into_statistics(column_stats)?;
             }
-            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources));
+            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources)?);
             row_group.set_metadata(node.node.metadata().with_changed_column(changed));
             target_tree.tree.push(node.row_start, row_group);
         }

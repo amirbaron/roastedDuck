@@ -217,6 +217,7 @@ fn validate_boolean_group<T: PackInt>(
     count: usize,
 ) -> Result<()> {
     let mut first = frame_of_reference.as_i128() as i64;
+    #[allow(clippy::needless_late_init, reason = "the arms validate before they compute the last value")]
     let last;
     match mode {
         BitpackingMode::Constant => {

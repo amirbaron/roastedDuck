@@ -874,7 +874,7 @@ pub(crate) const FSST_DECOMPRESS_INVALID_INPUT: usize = usize::MAX;
 /// What `duckdb_fsst_import` found (2.0.1's `DUCKDB_FSST_IMPORT_*` results).
 #[derive(Debug)]
 pub(crate) enum FsstImport {
-    Imported(FsstDecoder, usize),
+    Imported(Box<FsstDecoder>, usize),
     VersionMismatch,
     OutOfBounds,
 }
@@ -900,7 +900,7 @@ impl FsstDecoder {
             return FsstImport::VersionMismatch;
         }
         match Self::import_symbols(buf) {
-            Some((decoder, consumed)) => FsstImport::Imported(decoder, consumed),
+            Some((decoder, consumed)) => FsstImport::Imported(Box::new(decoder), consumed),
             None => FsstImport::OutOfBounds,
         }
     }
