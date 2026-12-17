@@ -490,6 +490,39 @@ fn bind_cast_to_time_tz(
     })))
 }
 
+/// `ICUToTimeTZ::BindCastFromTime`: a TIME takes the session time zone's current UTC
+/// offset (with DST), as a TIMETZ string without an offset does
+/// (`ICUStrptime::VarcharToTimeTZ`), so `'00:00:00'::TIME::TIMETZ` equals
+/// `'00:00:00'::TIMETZ`.
+#[allow(clippy::unnecessary_wraps)] // a cast bind callback
+fn bind_cast_from_time(
+    casts: &CastFunctionSet,
+    _source: &LogicalType,
+    _target: &LogicalType,
+) -> Result<Option<BoundCastInfo>> {
+    let Some(info) = cast_bind_data(casts) else {
+        return Ok(None);
+    };
+    Ok(Some(BoundCastInfo::new(move |source, result, count, params| {
+        let mut calendar: CalendarPtr = info.calendar.clone();
+        // `TryGetTimeTZOffset`: the offset must fit a TIMETZ.
+        let offset = extract_offset_seconds(&mut calendar)?;
+        let in_range = (TimeTz::MIN_OFFSET..=TimeTz::MAX_OFFSET).contains(&offset);
+        let source = addressable(source, count);
+        let values = source.values::<Time>();
+        cast_rows::<TimeTz>(&source, result, count, params, |slot| {
+            if !in_range {
+                // `TimeTZOffsetError`.
+                return Err(RowError::Invalid(format!(
+                    "Time zone offset {} is out of range, expected a value between -15:59:59 and +15:59:59",
+                    Interval::new(0, 0, i64::from(offset) * Interval::MICROS_PER_SEC)
+                )));
+            }
+            Ok(TimeTz::new(values[slot], offset))
+        })
+    })))
+}
+
 /// Registers the casts of `icu-timezone.cpp` (`ICUFromNaiveTimestamp::AddCasts`,
 /// `ICUToNaiveTimestamp::AddCasts`, `ICUToTimeTZ::AddCasts`).
 pub(crate) fn add_casts(casts: &mut CastFunctionSet) {
@@ -522,6 +555,13 @@ pub(crate) fn add_casts(casts: &mut CastFunctionSet) {
         LogicalType::TIMESTAMP_TZ,
         LogicalType::TIME_TZ,
         Arc::new(bind_cast_to_time_tz),
+        cost,
+    );
+    let cost = implicit_cast_cost(&LogicalType::TIME, &LogicalType::TIME_TZ);
+    casts.register_bind_function(
+        LogicalType::TIME,
+        LogicalType::TIME_TZ,
+        Arc::new(bind_cast_from_time),
         cost,
     );
 }
