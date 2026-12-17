@@ -55,6 +55,11 @@ impl<T: FixedOrd, const MAX: bool> UnaryAggregate for NumericMinMax<T, MAX> {
         Ok(())
     }
 
+    // `NumericMinMaxBase::RepeatedCombine`: combining a state again changes nothing.
+    fn combine_repeated(source: &Option<T>, target: &mut Option<T>, count: u64) -> Option<Result<()>> {
+        Some(if count == 0 { Ok(()) } else { Self::combine(source, target) })
+    }
+
     fn finalize(state: &Option<T>) -> Result<Option<T>> {
         Ok(*state)
     }
@@ -138,6 +143,18 @@ impl<K: StoredKind, const GREATER: bool> Aggregate for StoredMinMax<K, GREATER> 
             Self::offer(target, K::borrow(value));
         }
         Ok(())
+    }
+
+    // `StringMinMaxBase::RepeatedCombine` / `VectorMinMaxBase::RepeatedCombine`: combining
+    // a state again changes nothing.
+    fn combine_repeated(
+        &self,
+        source: &Self::State,
+        target: &mut Self::State,
+        input: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
+        Some(if count == 0 { Ok(()) } else { self.combine(source, target, input) })
     }
 
     fn finalize(

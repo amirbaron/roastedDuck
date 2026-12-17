@@ -131,6 +131,19 @@ pub trait Aggregate: Send + Sync + 'static {
         row: usize,
     ) -> Result<()>;
 
+    /// DuckDB 2.0.1's specialized `RepeatedCombine` (`combine_aggr` with multiplicities):
+    /// merges `source` into `target` `count` times; `None` makes the caller combine by
+    /// doubling (`GenericRepeatedCombine`).
+    fn combine_repeated(
+        &self,
+        _source: &Self::State,
+        _target: &mut Self::State,
+        _input: AggregateInput<'_>,
+        _count: u64,
+    ) -> Option<Result<()>> {
+        None
+    }
+
     /// DuckDB 2.0.1's state layout (`get_state_type`); `None` when the state cannot be
     /// exported. See [`crate::aggregate::state_export`].
     fn state_type(&self, _input: &StateTypeInput<'_>) -> Option<StateLayout> {
@@ -271,6 +284,18 @@ impl<A: Aggregate> AggregateOps for Typed<A> {
             // SAFETY: per the trait contract the state is initialised and not used again.
             unsafe { std::ptr::drop_in_place(state.as_ptr().cast::<A::State>()) };
         }
+    }
+
+    unsafe fn combine_repeated(
+        &self,
+        source: StatePtr,
+        target: StatePtr,
+        input: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
+        // SAFETY: per the trait contract; source and target are distinct states.
+        let (source, target) = unsafe { (state_mut::<A::State>(source), state_mut::<A::State>(target)) };
+        self.0.combine_repeated(source, target, input, count)
     }
 
     fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
