@@ -136,6 +136,17 @@ pub(crate) fn compare_rows(
     }
 }
 
+/// Compares two rows of prepared formats (of the same type) with NULL above every value,
+/// for callers that compare many rows of the same vectors.
+pub fn compare_format_rows(lhs: &VectorFormat<'_>, lhs_row: usize, rhs: &VectorFormat<'_>, rhs_row: usize) -> Ordering {
+    compare_rows(lhs, lhs_row, rhs, rhs_row)
+}
+
+/// Whether row `row` of a prepared format is NULL.
+pub fn format_row_is_null(format: &VectorFormat<'_>, row: usize) -> bool {
+    !format.slot_is_valid(format.slot(row))
+}
+
 /// Compares row `lhs_row` of `lhs` with row `rhs_row` of `rhs` (vectors of the same type)
 /// with NULL above every value, recursively.
 pub fn compare_values(lhs: &Vector, lhs_row: usize, rhs: &Vector, rhs_row: usize) -> Result<Ordering> {

@@ -189,6 +189,9 @@ struct Unifier {
     all_nulls_set: bool,
     can_have_nan: bool,
     has_nan: bool,
+    nan_count: u64,
+    min_is_exact: bool,
+    max_is_exact: bool,
     column_size_bytes: u64,
     num_values: u64,
     /// The geometry statistics of a GEOMETRY column (`UnifyGeoStats`).
@@ -204,6 +207,9 @@ impl Unifier {
             kind,
             global_min: None,
             global_max: None,
+            nan_count: 0,
+            min_is_exact: true,
+            max_is_exact: true,
             all_min_max_set: true,
             null_count: 0,
             all_nulls_set: true,
@@ -322,11 +328,13 @@ fn quoted(name: &[u8]) -> roastedduck_common::ByteString {
 }
 
 /// `GetStatsUnifier`: one unifier per leaf, named by the quoted path without the
-/// repeated groups.
+/// repeated groups; the LIST and STRUCT columns get their names by schema index
+/// (`nested_stats`).
 fn collect_unifiers(
     writer: &ColumnWriter,
     mut base_name: roastedduck_common::ByteString,
     unifiers: &mut Vec<Unifier>,
+    nested: &mut Vec<(usize, roastedduck_common::ByteString)>,
 ) {
     let schema = writer.schema();
     if schema.repetition != FieldRepetitionType::REPEATED {
@@ -342,17 +350,25 @@ fn collect_unifiers(
                 stats_kind(&primitive.schema.logical_type),
             ));
         }
-        ColumnWriter::List(list) => collect_unifiers(&list.child, base_name, unifiers),
+        ColumnWriter::List(list) => {
+            if schema.repetition != FieldRepetitionType::REPEATED {
+                nested.push((list.schema_index, base_name.clone()));
+            }
+            collect_unifiers(&list.child, base_name, unifiers, nested);
+        }
         ColumnWriter::Struct(node) => {
+            if schema.repetition != FieldRepetitionType::REPEATED {
+                nested.push((node.schema_index, base_name.clone()));
+            }
             for child in &node.children {
-                collect_unifiers(child, base_name.clone(), unifiers);
+                collect_unifiers(child, base_name.clone(), unifiers, nested);
             }
         }
         ColumnWriter::Variant(node) => {
             if let ColumnWriter::Struct(inner) = &node.inner {
                 for child in &inner.children {
                     let start = unifiers.len();
-                    collect_unifiers(child, base_name.clone(), unifiers);
+                    collect_unifiers(child, base_name.clone(), unifiers, nested);
                     // The 'metadata' field carries the layout of the VARIANT.
                     if child.schema().name == "metadata"
                         && let Some(unifier) = unifiers.get_mut(start)
@@ -370,12 +386,19 @@ pub fn gather(
     columns: &[ColumnWriter],
     metadata: &FileMetaData,
     finished: &[Vec<FinishedColumn>],
+    nested_stats: &[super::column::NestedStats],
     file_size_bytes: u64,
     footer_size: u64,
 ) -> CopyFunctionFileStatistics {
     let mut unifiers = Vec::new();
+    let mut nested_names = Vec::new();
     for column in columns {
-        collect_unifiers(column, roastedduck_common::ByteString::new(), &mut unifiers);
+        collect_unifiers(
+            column,
+            roastedduck_common::ByteString::new(),
+            &mut unifiers,
+            &mut nested_names,
+        );
     }
     // `FlushColumnStats` for every column chunk.
     for (group_index, group) in metadata.row_groups.iter().enumerate() {
@@ -388,7 +411,9 @@ pub fn gather(
                 .and_then(|columns| columns.iter().find(|column| column.column_index == leaf));
             if let Some(stats) = writer_stats {
                 unifier.can_have_nan = stats.can_have_nan;
-                unifier.has_nan = stats.has_nan;
+                // Called once per row group: NaNs of earlier row groups stay counted.
+                unifier.has_nan = unifier.has_nan || stats.has_nan;
+                unifier.nan_count += stats.nan_count;
             }
             let Some(meta) = &chunk.meta_data else {
                 continue;
@@ -396,11 +421,19 @@ pub fn gather(
             let Some(statistics) = &meta.statistics else {
                 continue;
             };
-            if let Some((min, max)) = writer_stats.and_then(|stats| stats.nan_min_max.as_ref()) {
+            if let Some((min, max, min_exact, max_exact)) =
+                writer_stats.and_then(|stats| stats.nan_min_max.as_ref())
+            {
                 // NaNs kept the min/max out of the file, but they are known.
                 unifier.unify_min_max(min, max);
+                unifier.min_is_exact = unifier.min_is_exact && *min_exact;
+                unifier.max_is_exact = unifier.max_is_exact && *max_exact;
             } else if let (Some(min), Some(max)) = (&statistics.min_value, &statistics.max_value) {
                 unifier.unify_min_max(min, max);
+                unifier.min_is_exact = unifier.min_is_exact && statistics.is_min_value_exact == Some(true);
+                unifier.max_is_exact = unifier.max_is_exact && statistics.is_max_value_exact == Some(true);
+            } else if statistics.null_count.is_some() && statistics.null_count == Some(meta.num_values) {
+                // Every value of the row group is NULL: it has no min/max to contribute.
             } else {
                 unifier.all_min_max_set = false;
             }
@@ -418,9 +451,29 @@ pub fn gather(
             unifier.num_values += meta.num_values.max(0) as u64;
         }
     }
-    let column_statistics = unifiers
-        .iter()
-        .map(|unifier| {
+    // `nested_stats`: the LIST and STRUCT columns in schema order.
+    let mut nested_names = nested_names;
+    nested_names.sort_by_key(|(index, _)| *index);
+    let mut column_statistics: Vec<(roastedduck_common::ByteString, Vec<(String, Value)>)> = nested_names
+        .into_iter()
+        .map(|(index, name)| {
+            let stats = nested_stats.iter().find(|stats| stats.schema_index == index);
+            (
+                name,
+                vec![
+                    (
+                        "null_count".to_owned(),
+                        Value::ubigint(stats.map_or(0, |stats| stats.null_count)),
+                    ),
+                    (
+                        "num_values".to_owned(),
+                        Value::ubigint(stats.map_or(0, |stats| stats.num_values)),
+                    ),
+                ],
+            )
+        })
+        .collect();
+    column_statistics.extend(unifiers.iter().map(|unifier| {
             let mut stats = vec![
                 (
                     "column_size_bytes".to_owned(),
@@ -431,9 +484,11 @@ pub fn gather(
             if unifier.all_min_max_set {
                 if let Some(min) = &unifier.global_min {
                     stats.push(("min".to_owned(), Value::varchar(unifier.stats_to_string(min))));
+                    stats.push(("min_is_exact".to_owned(), Value::boolean(unifier.min_is_exact)));
                 }
                 if let Some(max) = &unifier.global_max {
                     stats.push(("max".to_owned(), Value::varchar(unifier.stats_to_string(max))));
+                    stats.push(("max_is_exact".to_owned(), Value::boolean(unifier.max_is_exact)));
                 }
             }
             if let Some(variant_type) = &unifier.variant_type {
@@ -444,6 +499,7 @@ pub fn gather(
             }
             if unifier.can_have_nan {
                 stats.push(("has_nan".to_owned(), Value::boolean(unifier.has_nan)));
+                stats.push(("nan_count".to_owned(), Value::ubigint(unifier.nan_count)));
             }
             if let Some(geo) = &unifier.geo_stats {
                 let extent = &geo.extent;
@@ -472,12 +528,16 @@ pub fn gather(
                 }
             }
             (unifier.column_name.clone(), stats)
-        })
-        .collect();
+        }));
     CopyFunctionFileStatistics {
         row_count: metadata.num_rows.max(0) as u64,
         file_size_bytes,
         footer_size_bytes: Value::ubigint(footer_size),
         column_statistics,
+        // `ParquetWriter::FinishWrite`: `extra_info["row_group_count"]`.
+        extra_info: vec![(
+            "row_group_count".to_owned(),
+            Value::ubigint(metadata.row_groups.len() as u64),
+        )],
     }
 }

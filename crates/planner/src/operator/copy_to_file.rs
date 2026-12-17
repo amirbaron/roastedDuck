@@ -16,19 +16,65 @@ pub enum CopyOverwriteMode {
     Append,
 }
 
-/// What a COPY returns (DuckDB's `CopyFunctionReturnType`).
+/// What a COPY returns (DuckDB's `CopyFunctionReturnType`). The `...AndColumnTypes` forms
+/// end with the `columns` column of `RETURN_COLUMN_TYPES`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyFunctionReturnType {
     ChangedRows,
     ChangedRowsAndFileList,
     WrittenFileStatistics,
+    ChangedRowsAndColumnTypes,
+    ChangedRowsAndFileListAndColumnTypes,
+    WrittenFileStatisticsAndColumnTypes,
 }
 
 impl CopyFunctionReturnType {
+    /// `CopyFunctionReturnsColumnTypes`.
+    pub fn returns_column_types(self) -> bool {
+        matches!(
+            self,
+            Self::ChangedRowsAndColumnTypes
+                | Self::ChangedRowsAndFileListAndColumnTypes
+                | Self::WrittenFileStatisticsAndColumnTypes
+        )
+    }
+
+    /// `GetCopyFunctionBaseReturnType`: without the `columns` column.
+    pub fn base(self) -> Self {
+        match self {
+            Self::ChangedRowsAndColumnTypes => Self::ChangedRows,
+            Self::ChangedRowsAndFileListAndColumnTypes => Self::ChangedRowsAndFileList,
+            Self::WrittenFileStatisticsAndColumnTypes => Self::WrittenFileStatistics,
+            other => other,
+        }
+    }
+
+    /// `GetCopyFunctionReturnTypeWithColumnTypes`: with the `columns` column.
+    pub fn with_column_types(self) -> Self {
+        match self {
+            Self::ChangedRows => Self::ChangedRowsAndColumnTypes,
+            Self::ChangedRowsAndFileList => Self::ChangedRowsAndFileListAndColumnTypes,
+            Self::WrittenFileStatistics => Self::WrittenFileStatisticsAndColumnTypes,
+            other => other,
+        }
+    }
+
+    /// The type of the `columns` column: the name and type of every copied column.
+    pub fn column_types_type() -> LogicalType {
+        LogicalType::list(LogicalType::struct_type(vec![
+            ("name".into(), LogicalType::VARCHAR),
+            ("type".into(), LogicalType::simple(roastedduck_types::LogicalTypeId::Type)),
+        ]))
+    }
+
     /// `GetCopyFunctionReturnNames`.
     pub fn names(self) -> Vec<roastedduck_common::ByteString> {
+        if self.returns_column_types() {
+            let mut names = self.base().names();
+            names.push("columns".into());
+            return names;
+        }
         match self {
-            Self::ChangedRows => vec!["Count".into()],
             Self::ChangedRowsAndFileList => vec!["Count".into(), "Files".into()],
             Self::WrittenFileStatistics => [
                 "filename",
@@ -37,17 +83,23 @@ impl CopyFunctionReturnType {
                 "footer_size_bytes",
                 "column_statistics",
                 "partition_keys",
+                "extra_info",
             ]
             .into_iter()
             .map(Into::into)
             .collect(),
+            _ => vec!["Count".into()],
         }
     }
 
     /// `GetCopyFunctionReturnLogicalTypes`.
     pub fn types(self) -> Vec<LogicalType> {
+        if self.returns_column_types() {
+            let mut types = self.base().types();
+            types.push(Self::column_types_type());
+            return types;
+        }
         match self {
-            Self::ChangedRows => vec![LogicalType::BIGINT],
             Self::ChangedRowsAndFileList => {
                 vec![LogicalType::BIGINT, LogicalType::list(LogicalType::VARCHAR)]
             }
@@ -61,7 +113,9 @@ impl CopyFunctionReturnType {
                     LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR),
                 ),
                 LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR),
+                LogicalType::map(LogicalType::VARCHAR, LogicalType::variant()),
             ],
+            _ => vec![LogicalType::BIGINT],
         }
     }
 }
@@ -253,15 +307,31 @@ pub struct LogicalCopyToFile {
     pub file_extension: String,
     pub per_thread_output: bool,
     pub file_size_bytes: Option<u64>,
+    /// The rows of a batch (row group): `ROW_GROUP_SIZE` / `BATCH_SIZE`, else the format's
+    /// `desired_batch_size`.
+    pub batch_size: Option<u64>,
+    /// `ROW_GROUP_SIZE_BYTES` / `BATCH_SIZE_BYTES`.
+    pub batch_size_bytes: Option<u64>,
+    /// `ROW_GROUPS_PER_FILE` / `BATCHES_PER_FILE`.
+    pub batches_per_file: Option<u64>,
     pub rotate: bool,
     pub partition_output: bool,
     pub write_partition_columns: bool,
     pub partition_columns: Vec<usize>,
+    /// `ORDER_BY`: the sort within each written file, over references to the query's
+    /// columns.
+    pub order_columns: Vec<crate::expression::BoundOrderByNode>,
+    /// `PARTITION_PATH`: the directory of a partition, over references to the partition
+    /// columns in `PARTITION_BY` order.
+    pub partition_path_expression: Option<crate::Expression>,
     pub write_empty_file: bool,
     pub hive_file_pattern: bool,
     /// The `PRESERVE_ORDER` option (`PreserveOrderType`); `None` when not given.
     pub preserve_order: Option<bool>,
     pub return_type: CopyFunctionReturnType,
+    /// The query's names and types for `RETURN_COLUMN_TYPES`, before the format's casts.
+    pub query_names: Vec<roastedduck_common::ByteString>,
+    pub query_types: Vec<LogicalType>,
     pub names: Vec<roastedduck_common::ByteString>,
     pub expected_types: Vec<LogicalType>,
     /// The statement, its query filled in (DuckDB's `copy_info`).

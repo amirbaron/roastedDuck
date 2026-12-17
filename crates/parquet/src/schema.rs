@@ -61,10 +61,92 @@ pub struct ParquetOptions {
     pub prefetch: bool,
     /// The explicit setting also disables the bounded remote-footer prefetch.
     pub disable_prefetch: bool,
+    /// Whether scans skip the pages the page index rules out (`parquet_use_page_index`).
+    pub use_page_index: bool,
+    /// How INT96 columns read (`int96_as`).
+    pub int96_as: Int96As,
+    /// What happens to invalid UTF-8 in VARCHAR columns (`utf8_validation`).
+    pub utf8_validation: Utf8Validation,
+    /// `prefetch_strategy`.
+    pub prefetch_strategy: PrefetchStrategy,
     /// The database's external file cache, which files are read through (`CachingFileSystem`).
     pub file_cache: Option<std::sync::Arc<roastedduck_function::external_file_cache::ExternalFileCache>>,
     /// `validate_external_file_cache`.
     pub cache_validation: roastedduck_function::external_file_cache::CacheValidationMode,
+}
+
+/// `ParquetInt96AsOption`: INT96 values as TIMESTAMP, TIMESTAMP_NS or the raw
+/// STRUCT(date DATE, time TIME_NS).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Int96As {
+    #[default]
+    Timestamp,
+    TimestampNs,
+    Struct,
+}
+
+impl Int96As {
+    /// `ParquetInt96AsOptionFromString`.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "timestamp" => Ok(Self::Timestamp),
+            "timestamp_ns" => Ok(Self::TimestampNs),
+            "struct" => Ok(Self::Struct),
+            _ => Err(Error::binder(format!(
+                "Unrecognized int96_as '{value}' (supported: 'timestamp', 'timestamp_ns', 'struct')"
+            ))),
+        }
+    }
+}
+
+/// `StringColumnReader::Utf8ValidationOption`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Utf8Validation {
+    /// Invalid UTF-8 is an error.
+    #[default]
+    Strict,
+    /// Invalid bytes become `?` (`Utf8Proc::MakeValid`).
+    Replace,
+    /// Invalid bytes are dropped (`Utf8Proc::RemoveInvalid`).
+    Ignore,
+}
+
+impl Utf8Validation {
+    /// `StringColumnReader::GetUtf8ValidationOption`.
+    pub fn parse(value: &str) -> Result<Self> {
+        if value.eq_ignore_ascii_case("strict") {
+            Ok(Self::Strict)
+        } else if value.eq_ignore_ascii_case("replace") {
+            Ok(Self::Replace)
+        } else if value.eq_ignore_ascii_case("ignore") {
+            Ok(Self::Ignore)
+        } else {
+            Err(Error::binder(format!(
+                "utf8_validation option \"{value}\" not recognized, must be one of 'strict', 'replace', 'ignore'"
+            )))
+        }
+    }
+}
+
+/// `ParquetPrefetchStrategyOption`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrefetchStrategy {
+    #[default]
+    Auto,
+    WholeGroup,
+}
+
+impl PrefetchStrategy {
+    /// `ParquetPrefetchStrategyOptionFromString`.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "whole_group" => Ok(Self::WholeGroup),
+            _ => Err(Error::binder(format!(
+                "Unrecognized prefetch_strategy '{value}' (supported: 'auto', 'whole_group')"
+            ))),
+        }
+    }
 }
 
 /// One column of the `schema` parameter (`ParquetColumnDefinition`).
@@ -155,6 +237,54 @@ fn io_error(message: impl Into<roastedduck_common::ByteString>) -> Error {
     Error::new_bytes(ErrorKind::Io, message.into())
 }
 
+/// `ParquetColumnSchema::ValidateColumnMetadata`: the offsets, sizes and value count of a
+/// column chunk are sane; with `validate_row_count` a plain column has a value per row.
+/// The messages name `file_name` when given.
+pub fn validate_column_metadata(
+    schema: &ColumnSchema,
+    chunk: &crate::thrift::ColumnChunk,
+    row_group_num_rows: i64,
+    validate_row_count: bool,
+    file_name: Option<&[u8]>,
+) -> Result<()> {
+    let Some(meta) = &chunk.meta_data else {
+        return Ok(());
+    };
+    let corrupt = |what: String| {
+        let message = match file_name {
+            Some(file_name) => roastedduck_common::byte_format!(
+                "Failed to read file \"{file_name}\": metadata is corrupt. {what}"
+            ),
+            None => format!("Parquet metadata is corrupt. {what}").into(),
+        };
+        Error::new_bytes(ErrorKind::DataCorruption, message)
+    };
+    if meta.data_page_offset < 0
+        || meta.dictionary_page_offset.unwrap_or(0) < 0
+        || meta.index_page_offset.unwrap_or(0) < 0
+        || meta.total_compressed_size < 0
+    {
+        return Err(corrupt("Column chunk has a negative offset or size".to_owned()));
+    }
+    if meta.num_values < 0 {
+        return Err(corrupt(format!(
+            "Column has invalid number of values ({})",
+            meta.num_values
+        )));
+    }
+    if validate_row_count
+        && !schema.logical_type.is_nested()
+        && schema.max_repeat == 0
+        && meta.num_values != row_group_num_rows
+    {
+        return Err(corrupt(format!(
+            "Column has {} values but row group has {row_group_num_rows} rows",
+            meta.num_values
+        )));
+    }
+    Ok(())
+}
+
 /// `ParquetReader::DeriveLogicalType`: the DuckDB type of a leaf, recording how its
 /// physical values are converted in `schema`.
 pub fn derive_logical_type(
@@ -167,11 +297,13 @@ pub fn derive_logical_type(
         return Err(io_error("FIXED_LEN_BYTE_ARRAY requires length to be set"));
     }
     if let Some(length) = element.type_length {
-        schema.type_length = u32::try_from(length).map_err(|_| {
-            Error::conversion(roastedduck_common::byte_format!(
-                "Type INT32 with value {length} can't be cast because the value is out of range for the destination type UINT32"
-            ))
-        })?;
+        if length < 0 {
+            return Err(io_error(roastedduck_common::byte_format!(
+                "Invalid negative type_length {length} for column \"{}\"",
+                element.name
+            )));
+        }
+        schema.type_length = length as u32;
     }
     schema.parquet_type = physical;
     if let Some(logical) = &element.logical_type {
@@ -285,11 +417,12 @@ pub fn derive_logical_type(
                 let (Some(precision), Some(scale)) = (element.precision, element.scale) else {
                     return Err(io_error("DECIMAL requires a length and scale specifier!"));
                 };
-                schema.type_scale = u32::try_from(scale).map_err(|_| {
-                    Error::conversion(roastedduck_common::byte_format!(
-                        "Type INT32 with value {scale} can't be cast because the value is out of range for the destination type UINT32"
-                    ))
-                })?;
+                if precision < 1 || scale < 0 || scale > precision {
+                    return Err(io_error(format!(
+                        "Invalid DECIMAL precision {precision} and scale {scale}"
+                    )));
+                }
+                schema.type_scale = scale as u32;
                 if precision > 38 {
                     schema.type_info = ExtraTypeInfo::DecimalByteArray;
                     return Ok(LogicalType::DOUBLE);
@@ -304,12 +437,6 @@ pub fn derive_logical_type(
                         ));
                     }
                 };
-                // `LogicalType::DECIMAL(width, scale)` validates its arguments.
-                if precision < 1 || scale < 0 || scale > precision {
-                    return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                        "Invalid DECIMAL({precision}, {scale}) type in Parquet file"
-                    )));
-                }
                 Ok(LogicalType::decimal(precision as u8, scale as u8))
             }
             ConvertedType::UTF8 | ConvertedType::ENUM => match physical {
@@ -334,7 +461,15 @@ pub fn derive_logical_type(
                     "TIME_MICROS converted type can only be set for value of Type::INT64",
                 )
             }
-            ConvertedType::INTERVAL => Ok(LogicalType::INTERVAL),
+            ConvertedType::INTERVAL => {
+                if physical != Type::FIXED_LEN_BYTE_ARRAY || element.type_length != Some(12) {
+                    return Err(Error::new(
+                        ErrorKind::DataCorruption,
+                        "INTERVAL converted type can only be set for value of Type::FIXED_LEN_BYTE_ARRAY of length 12",
+                    ));
+                }
+                Ok(LogicalType::INTERVAL)
+            }
             ConvertedType::JSON => Ok(LogicalType::VARCHAR.with_alias("JSON")),
             _ => Err(io_error(roastedduck_common::byte_format!(
                 "Unsupported converted type ({})",
@@ -347,8 +482,16 @@ pub fn derive_logical_type(
         Type::INT32 => LogicalType::INTEGER,
         Type::INT64 => LogicalType::BIGINT,
         Type::INT96 => {
+            // Always a timestamp, it would seem.
             schema.type_info = ExtraTypeInfo::ImpalaTimestamp;
-            LogicalType::TIMESTAMP
+            match options.int96_as {
+                Int96As::Timestamp => LogicalType::TIMESTAMP,
+                Int96As::TimestampNs => LogicalType::TIMESTAMP_NS,
+                Int96As::Struct => LogicalType::struct_type(vec![
+                    ("date".into(), LogicalType::DATE),
+                    ("time".into(), LogicalType::TIME_NS),
+                ]),
+            }
         }
         Type::FLOAT => LogicalType::FLOAT,
         Type::DOUBLE => LogicalType::DOUBLE,
@@ -447,10 +590,15 @@ impl<'a> SchemaParser<'a> {
                 "Failed to read Parquet file \"{path}\": root schema element has no children"
             )));
         }
-        let mut root = self.parse_recursive(0, 0)?;
+        let mut root = self.parse_recursive(0, 0, 0)?;
         if !root.logical_type.is_struct() {
             return Err(Error::invalid_input(roastedduck_common::byte_format!(
                 "Failed to read Parquet file \"{path}\": Root element of Parquet file must be a struct"
+            )));
+        }
+        if self.next_schema_index != self.metadata.schema.len() - 1 {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Failed to read Parquet file \"{path}\": schema has elements that are not part of the schema tree"
             )));
         }
         if let Some(first) = self.metadata.row_groups.first()
@@ -476,7 +624,15 @@ impl<'a> SchemaParser<'a> {
     }
 
     /// `ParquetReader::ParseSchemaRecursive`.
-    fn parse_recursive(&mut self, mut max_define: u8, mut max_repeat: u8) -> Result<ColumnSchema> {
+    fn parse_recursive(&mut self, depth: usize, mut max_define: u8, mut max_repeat: u8) -> Result<ColumnSchema> {
+        /// `MAX_PARQUET_SCHEMA_DEPTH`.
+        const MAX_SCHEMA_DEPTH: usize = 500;
+        if depth > MAX_SCHEMA_DEPTH {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Malformed Parquet schema in file \"{}\": the schema is nested more than {MAX_SCHEMA_DEPTH} levels deep",
+                self.file_path
+            )));
+        }
         let metadata = self.metadata;
         let this_index = self.next_schema_index;
         let Some(element) = metadata.schema.get(this_index) else {
@@ -540,7 +696,7 @@ impl<'a> SchemaParser<'a> {
             self.depth += 1;
             for _ in 0..count {
                 self.next_schema_index += 1;
-                children.push(self.parse_recursive(max_define, max_repeat)?);
+                children.push(self.parse_recursive(depth + 1, max_define, max_repeat)?);
             }
             self.depth -= 1;
             // Rename case-insensitive duplicates by appending _1, _2, ...

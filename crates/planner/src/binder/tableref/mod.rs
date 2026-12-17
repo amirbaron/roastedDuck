@@ -19,7 +19,7 @@ mod plan_joinref;
 pub use bind_showref::SHOW_TABLES_EXPANDED;
 pub use plan_joinref::{JoinSide, create_join, extract_join_conditions};
 
-pub(crate) use bind_table_function::bind_named_parameters;
+pub(crate) use bind_table_function::{bind_named_parameters, client_parser_options};
 pub use plan_joinref::extract_join_conditions_from;
 pub(crate) use plan_joinref::{flip_comparison, table_references};
 

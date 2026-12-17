@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use roastedduck_common::{CaseInsensitiveMap, Error, ErrorKind, Result};
 use roastedduck_function::cast::{CastFunctionSet, CastParameters};
 use roastedduck_function::copy::{
-    CopyFromBindInput, CopyFunctionBindInput, CopyFunctionExecutionMode, CopyGlobalState, CopyLocalState,
+    CopyFromBindInput, CopyFunctionBindInput, CopyFunctionExecutionMode, CopyGlobalState,
     PreparedBatch,
 };
 use roastedduck_function::{CopyFunction, CopyOption, CopyOptionMode, FunctionData};
@@ -803,13 +803,13 @@ fn csv_copy_options() -> Vec<(String, CopyOption)> {
         option("parallel", LogicalType::BOOLEAN, ReadOnly),
         option("allow_quoted_nulls", LogicalType::BOOLEAN, ReadOnly),
         option("store_rejects", LogicalType::BOOLEAN, ReadOnly),
-        option("force_not_null", LogicalType::ANY, ReadOnly),
+        option("force_not_null", LogicalType::list(LogicalType::VARCHAR), ReadOnly),
         option("rejects_table", LogicalType::VARCHAR, ReadOnly),
         option("rejects_scan", LogicalType::VARCHAR, ReadOnly),
         option("rejects_limit", LogicalType::BIGINT, ReadOnly),
         option("encoding", LogicalType::VARCHAR, ReadOnly),
         option("thousands", LogicalType::VARCHAR, ReadOnly),
-        option("force_quote", LogicalType::ANY, WriteOnly),
+        option("force_quote", LogicalType::list(LogicalType::VARCHAR), WriteOnly),
         option("prefix", LogicalType::VARCHAR, WriteOnly),
         option("suffix", LogicalType::VARCHAR, WriteOnly),
         option("new_line", LogicalType::VARCHAR, ReadWrite),
@@ -844,13 +844,6 @@ pub fn csv_copy_function() -> CopyFunction {
     function.execution_mode = Some(Arc::new(write_csv_execution_mode));
     function.prepare_batch = Some(Arc::new(write_csv_prepare_batch));
     function.flush_batch = Some(Arc::new(write_csv_flush_batch));
-    // Parallel writes encode each chunk on its thread and append it under the file lock
-    // (`WriteCSVInitializeLocal` / `WriteCSVSink` / `WriteCSVCombine`).
-    function.copy_to_initialize_local = Some(Arc::new(|_| Ok(Box::new(()) as CopyLocalState)));
-    function.copy_to_sink_local = Some(Arc::new(|bind_data, state, _, chunk| {
-        write_csv_sink(bind_data, state, chunk)
-    }));
-    function.copy_to_combine = Some(Arc::new(|_, _, _| Ok(())));
     function.copy_to_file_size = Some(Arc::new(write_csv_file_size));
     function.copy_from_bind = Some(Arc::new(read_csv_copy_bind));
     function.copy_from_function = read_csv_functions()

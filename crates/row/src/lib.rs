@@ -45,7 +45,7 @@ pub use aggregate::{
 };
 pub use collection::{ChunkIterator, TupleDataCollection};
 pub use column_data::{ColumnDataAppendState, ColumnDataCollection, ColumnDataScanState};
-pub use compare::{compare_values, values_distinct};
+pub use compare::{compare_format_rows, compare_values, format_row_is_null, values_distinct};
 pub use format::{ChunkFormat, VectorFormat};
 pub use gather::HeapKeepAlive;
 pub use layout::{RowAggregate, SortKeyColumn, TupleDataLayout, ValidityType};
@@ -53,4 +53,5 @@ pub use matcher::{MatchPredicate, RowMatcher};
 pub use partitioned::{PartitionedAppendState, PartitionedTupleData};
 pub use radix::RadixPartitioning;
 pub use row::RowPtr;
+pub use scatter::chunk_heap_sizes;
 pub use state::{AppendState, ChunkState, ParallelScanState, PinProperties, PinState, ScanState};

@@ -194,6 +194,21 @@ fn conversion_error(message: &'static str) -> Error {
     Error::conversion(message)
 }
 
+/// `ParquetTimeIsValid`: a time of day lies within one day (its end included).
+pub fn time_is_valid(raw: i64, day: i64) -> bool {
+    (0..=day).contains(&raw)
+}
+
+/// `CheckParquetTime`.
+fn check_time(raw: i64, day: i64) -> Result<()> {
+    if !time_is_valid(raw, day) {
+        return Err(Error::invalid_input(format!(
+            "Invalid TIME value {raw} in Parquet file - TIME values must be within a day"
+        )));
+    }
+    Ok(())
+}
+
 callback_conversion!(
     /// `ParquetTimestampMsToTimestamp`.
     TimestampMsToUs, i64 => i64, |raw| {
@@ -235,7 +250,24 @@ callback_conversion!(
 );
 callback_conversion!(
     /// `ParquetMsIntToTime`.
-    TimeMsToUs, i32 => i64, |raw| Ok(i64::from(raw) * 1000)
+    TimeMsToUs, i32 => i64, |raw| {
+        check_time(i64::from(raw), i64::from(MILLIS_PER_DAY))?;
+        Ok(i64::from(raw) * 1000)
+    }
+);
+callback_conversion!(
+    /// `ParquetIntToTime`.
+    IntToTime, i64 => i64, |raw| {
+        check_time(raw, MICROS_PER_DAY)?;
+        Ok(raw)
+    }
+);
+callback_conversion!(
+    /// `ParquetIntToTimeNs`.
+    IntToTimeNs, i64 => i64, |raw| {
+        check_time(raw, NANOS_PER_DAY)?;
+        Ok(raw)
+    }
 );
 callback_conversion!(
     /// `ParquetNsIntToTime`.
@@ -282,6 +314,23 @@ fn impala_parts(bytes: &[u8]) -> (i64, i64) {
     (day - JULIAN_TO_UNIX_EPOCH_DAYS, nanos)
 }
 
+/// `ImpalaTimestampToDate`: the day of an INT96 value.
+pub fn impala_to_date(bytes: &[u8]) -> Result<i32> {
+    let (days, _) = impala_parts(bytes);
+    // The Julian day is unsigned, so the day count can lie outside the finite DATE range.
+    if days <= -i64::from(i32::MAX) || days >= i64::from(i32::MAX) {
+        return Err(Error::invalid_input("Int96 timestamp is out of range"));
+    }
+    Ok(days as i32)
+}
+
+/// `ImpalaTimestampToTimeNs`: the time of day of an INT96 value.
+pub fn impala_to_time_ns(bytes: &[u8]) -> Result<i64> {
+    let (_, nanos) = impala_parts(bytes);
+    check_time(nanos, NANOS_PER_DAY)?;
+    Ok(nanos)
+}
+
 /// `ImpalaTimestampToTimestamp`.
 #[derive(Debug)]
 pub struct ImpalaToUs;
@@ -293,7 +342,9 @@ impl FixedConversion for ImpalaToUs {
     #[inline]
     fn convert(bytes: &[u8]) -> Result<i64> {
         let (days, nanos) = impala_parts(bytes);
-        Ok(days.wrapping_mul(MICROS_PER_DAY).wrapping_add(nanos / 1000))
+        days.checked_mul(MICROS_PER_DAY)
+            .and_then(|micros| micros.checked_add(nanos / 1000))
+            .ok_or_else(|| Error::invalid_input("Int96 timestamp is out of range"))
     }
 }
 
@@ -308,7 +359,20 @@ impl FixedConversion for ImpalaToNs {
     #[inline]
     fn convert(bytes: &[u8]) -> Result<i64> {
         let (days, nanos) = impala_parts(bytes);
-        Ok(days.wrapping_mul(NANOS_PER_DAY).wrapping_add(nanos))
+        if days < 0 {
+            // Don't saturate the minimum value by going past it.
+            return Ok((days + 1)
+                .checked_mul(NANOS_PER_DAY)
+                .zip(nanos.checked_sub(NANOS_PER_DAY))
+                .and_then(|(day_nanos, nanos)| day_nanos.checked_add(nanos))
+                // Out of range for TIMESTAMP_NS: -infinity.
+                .unwrap_or(-i64::MAX));
+        }
+        Ok(days
+            .checked_mul(NANOS_PER_DAY)
+            .and_then(|day_nanos| day_nanos.checked_add(nanos))
+            // Out of range for TIMESTAMP_NS: infinity.
+            .unwrap_or(i64::MAX))
     }
 }
 
@@ -555,10 +619,11 @@ impl StringDecoder {
             StringKind::Other
         };
         Self {
-            fixed_length: if schema.parquet_type == Type::FIXED_LEN_BYTE_ARRAY {
-                schema.type_length as usize
-            } else {
-                0
+            fixed_length: match schema.parquet_type {
+                Type::FIXED_LEN_BYTE_ARRAY => schema.type_length as usize,
+                // INT96 is read as a raw 12-byte blob for `int96_as='struct'`.
+                Type::INT96 => 12,
+                _ => 0,
             },
             kind,
             file_name,
@@ -949,14 +1014,14 @@ pub fn create_decoder(schema: &ColumnSchema, file_name: &Arc<[u8]>) -> Result<Bo
         },
         L::Time => match info {
             ExtraTypeInfo::UnitMs => fixed::<TimeMsToUs>(),
-            ExtraTypeInfo::UnitMicros => fixed::<Copy<i64>>(),
+            ExtraTypeInfo::UnitMicros => fixed::<IntToTime>(),
             ExtraTypeInfo::UnitNs => fixed::<TimeNsToUs>(),
             _ => return Err(type_info_error("TIME")),
         },
         L::TimeNs => match info {
             ExtraTypeInfo::UnitMs => fixed::<TimeMsToNs>(),
             ExtraTypeInfo::UnitMicros => fixed::<TimeUsToNs>(),
-            ExtraTypeInfo::UnitNs => fixed::<Copy<i64>>(),
+            ExtraTypeInfo::UnitNs => fixed::<IntToTimeNs>(),
             _ => return Err(type_info_error("TIME")),
         },
         L::TimeTz => match info {

@@ -158,6 +158,7 @@ thrift_struct! {
         6: optional min_value: Binary,
         7: optional is_max_value_exact: bool,
         8: optional is_min_value_exact: bool,
+        9: optional nan_count: i64,
     }
 }
 

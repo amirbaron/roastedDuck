@@ -72,7 +72,35 @@ pub struct WriterOptions {
     pub geoparquet_version: crate::geo::GeoParquetVersion,
     /// Whether `GeoParquet` metadata is written at all (`enable_geoparquet_conversion`).
     pub geoparquet_conversion: bool,
+    /// The largest uncompressed data page (`DATA_PAGE_SIZE_LIMIT`; with the page index
+    /// `DEFAULT_DATA_PAGE_SIZE_LIMIT`, else `MAX_UNCOMPRESSED_PAGE_SIZE`).
+    pub data_page_size_limit: usize,
+    /// `WRITE_PAGE_INDEX`: the ColumnIndex and OffsetIndex of every column chunk.
+    pub write_page_index: bool,
+    /// `WRITE_TIMESTAMP_AS_INT96`.
+    pub write_timestamp_as_int96: bool,
+    /// `TIMESTAMP_IS_ADJUSTED_TO_UTC`.
+    pub timestamp_is_adjusted_to_utc: TimestampIsAdjustedToUtc,
+    /// The columns the query's statistics prove free of NULLs, written REQUIRED
+    /// (`not_null_columns`, from `copy_to_propagate_statistics`).
+    pub not_null_columns: Vec<bool>,
 }
+
+/// `TimeStampIsAdjustedToUTC`: the `isAdjustedToUTC` of TIMESTAMP columns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TimestampIsAdjustedToUtc {
+    /// True for time zone types (`AUTO`).
+    #[default]
+    Auto,
+    AlwaysTrue,
+    AlwaysFalse,
+}
+
+/// The largest uncompressed data page (`MAX_UNCOMPRESSED_PAGE_SIZE`).
+pub const MAX_UNCOMPRESSED_PAGE_SIZE: usize = 104_857_600;
+/// The page size with the page index unless `DATA_PAGE_SIZE_LIMIT` says otherwise
+/// (`DEFAULT_DATA_PAGE_SIZE_LIMIT`).
+pub const DEFAULT_DATA_PAGE_SIZE_LIMIT: usize = 1_048_576;
 
 impl Default for WriterOptions {
     fn default() -> Self {
@@ -93,6 +121,11 @@ impl Default for WriterOptions {
             geoparquet_version: crate::geo::GeoParquetVersion::V1,
             geoparquet_conversion: true,
             shredding: Vec::new(),
+            data_page_size_limit: MAX_UNCOMPRESSED_PAGE_SIZE,
+            write_page_index: false,
+            write_timestamp_as_int96: false,
+            timestamp_is_adjusted_to_utc: TimestampIsAdjustedToUtc::Auto,
+            not_null_columns: Vec::new(),
         }
     }
 }
@@ -216,6 +249,14 @@ struct PendingBloomFilter {
     filter: bloom::BloomFilter,
 }
 
+/// A page index waiting to be written before the footer (`BufferPageIndex`).
+#[derive(Debug)]
+struct PendingPageIndex {
+    row_group: usize,
+    column: usize,
+    index: column::PageIndexEntry,
+}
+
 /// Writes one Parquet file (`ParquetWriter`).
 #[derive(Debug)]
 pub struct ParquetWriter {
@@ -226,8 +267,11 @@ pub struct ParquetWriter {
     columns: Vec<ColumnWriter>,
     metadata: FileMetaData,
     bloom_filters: Vec<PendingBloomFilter>,
+    page_indexes: Vec<PendingPageIndex>,
     /// The finished column chunks of every row group, for `RETURN_STATS`.
     pub finished: Vec<Vec<FinishedColumn>>,
+    /// The NULLs and values of the LIST and STRUCT columns, for `RETURN_STATS`.
+    pub nested_stats: Vec<column::NestedStats>,
     /// The footer size, once written.
     pub footer_size: Option<u64>,
     /// The size of the finished file.
@@ -286,7 +330,7 @@ impl RowGroupPreparer {
     /// Column writers like the file writer's own.
     fn fresh_columns(&self) -> Result<Vec<ColumnWriter>> {
         let mut columns = Vec::with_capacity(self.types.len());
-        for (name, ty) in self.names.iter().zip(&self.types) {
+        for (index, (name, ty)) in self.names.iter().zip(&self.types).enumerate() {
             columns.push(create_writer(
                 &[],
                 ty,
@@ -294,10 +338,12 @@ impl RowGroupPreparer {
                 Some(&self.options.field_ids),
                 0,
                 1,
-                true,
+                can_have_nulls(&self.options, index),
+                self.options.write_timestamp_as_int96,
             )?);
         }
-        let mut schema = Vec::new();
+        // The root element comes first, so the schema indices match the file writer's.
+        let mut schema = vec![SchemaElement::default()];
         for column in &mut columns {
             column.finalize_schema(&mut schema, &self.options)?;
         }
@@ -326,6 +372,12 @@ pub struct PreparedRowGroup {
     columns: Vec<ColumnWriter>,
 }
 
+/// Whether column `index` may hold NULLs: unless the query's statistics proved it cannot
+/// (`not_null_columns`), which writes it REQUIRED.
+fn can_have_nulls(options: &WriterOptions, index: usize) -> bool {
+    options.not_null_columns.is_empty() || !options.not_null_columns.get(index).copied().unwrap_or(false)
+}
+
 /// `ColumnWriter::CreateWriterRecursive`.
 fn create_writer(
     path: &[roastedduck_common::ByteString],
@@ -335,6 +387,7 @@ fn create_writer(
     max_repeat: u16,
     mut max_define: u16,
     can_have_nulls: bool,
+    int96: bool,
 ) -> Result<ColumnWriter> {
     let name = name.as_ref();
     let mut path = path.to_vec();
@@ -360,6 +413,11 @@ fn create_writer(
     };
     match ty.id() {
         LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Union => {
+            if ty.id() != LogicalTypeId::Union && ty.struct_children().is_some_and(<[_]>::is_empty) {
+                return Err(Error::invalid_input(
+                    "Empty STRUCT columns are not supported in the Parquet format",
+                ));
+            }
             // TUPLE members have empty names: `TupleType::NamedChildren` makes positional
             // ones for a valid Parquet schema.
             let children = if ty.id() == LogicalTypeId::Tuple {
@@ -379,8 +437,7 @@ fn create_writer(
                     child_ids,
                     max_repeat,
                     max_define + 1,
-                    true,
-                )?);
+                    true, int96)?);
             }
             Ok(ColumnWriter::Struct(StructWriter::new(schema, writers)))
         }
@@ -400,8 +457,7 @@ fn create_writer(
                 child_ids,
                 max_repeat + 1,
                 max_define + 2,
-                true,
-            )?;
+                true, int96)?;
             Ok(ColumnWriter::List(Box::new(ListWriter::new(
                 schema, child, !is_list,
             ))))
@@ -418,8 +474,7 @@ fn create_writer(
                 child_ids,
                 max_repeat + 1,
                 max_define + 2,
-                false,
-            )?;
+                false, int96)?;
             let value_writer = create_writer(
                 &path,
                 value,
@@ -427,8 +482,7 @@ fn create_writer(
                 child_ids,
                 max_repeat + 1,
                 max_define + 2,
-                true,
-            )?;
+                true, int96)?;
             let key_value_type =
                 LogicalType::struct_type(vec![("key".into(), key.clone()), ("value".into(), value.clone())]);
             let key_value_schema = WriterSchema {
@@ -468,11 +522,11 @@ fn create_writer(
                 shredding: None,
                 analyzed: false,
             };
-            build_variant_children(&mut writer, None)?;
+            build_variant_children(&mut writer, None, int96)?;
             Ok(ColumnWriter::Variant(Box::new(writer)))
         }
         _ => {
-            let values = primitive_values(ty)?;
+            let values = primitive_values(ty, int96)?;
             Ok(ColumnWriter::Primitive(Box::new(PrimitiveWriter::new(
                 schema, values,
             ))))
@@ -482,7 +536,7 @@ fn create_writer(
 
 /// `CreateWriterRecursive` for VARIANT (and `AnalyzeSchemaFinalize`): the `metadata`,
 /// `value` and, when shredded on `shredding`, `typed_value` writers.
-fn build_variant_children(writer: &mut VariantWriter, shredding: Option<&LogicalType>) -> Result<()> {
+fn build_variant_children(writer: &mut VariantWriter, shredding: Option<&LogicalType>, int96: bool) -> Result<()> {
     let schema = &writer.schema;
     let path = schema.path.clone();
     let parent_path = &path[..path.len().saturating_sub(1)];
@@ -502,8 +556,7 @@ fn build_variant_children(writer: &mut VariantWriter, shredding: Option<&Logical
             None,
             schema.max_repeat,
             child_define,
-            false,
-        )?,
+            false, int96)?,
         create_writer(
             &column_path,
             &LogicalType::BLOB,
@@ -511,8 +564,7 @@ fn build_variant_children(writer: &mut VariantWriter, shredding: Option<&Logical
             None,
             schema.max_repeat,
             child_define,
-            is_shredded,
-        )?,
+            is_shredded, int96)?,
     ];
     let mut fields = vec![
         ("metadata".into(), LogicalType::BLOB),
@@ -526,8 +578,7 @@ fn build_variant_children(writer: &mut VariantWriter, shredding: Option<&Logical
             None,
             schema.max_repeat,
             child_define,
-            true,
-        )?);
+            true, int96)?);
         fields.push(("typed_value".into(), typed.clone()));
     }
     let inner_schema = WriterSchema {
@@ -571,7 +622,7 @@ fn transform_variant_columns(
             }
             writer.analyzed = true;
             if let Some(shredded) = analysis.shredded_type() {
-                build_variant_children(writer, Some(&shredded))?;
+                build_variant_children(writer, Some(&shredded), false)?;
             }
         }
         let struct_type = writer.transformed_type().clone();
@@ -609,7 +660,7 @@ fn apply_shredding(
             } else {
                 ty.clone()
             };
-            build_variant_children(writer, Some(&shredding))?;
+            build_variant_children(writer, Some(&shredding), options.write_timestamp_as_int96)?;
         }
     }
     Ok(())
@@ -624,11 +675,21 @@ where
 }
 
 /// The value writer of a leaf type (the leaf cases of `CreateWriterRecursive`).
-fn primitive_values(ty: &LogicalType) -> Result<Box<dyn ValueWriter>> {
+fn primitive_values(ty: &LogicalType, write_timestamp_as_int96: bool) -> Result<Box<dyn ValueWriter>> {
     use LogicalTypeId as L;
     use types::{
-        BigInt, Integer, SmallInt, TimeTz, TimestampSec, TinyInt, UBigInt, UInteger, USmallInt, UTinyInt,
+        BigInt, Integer, SmallInt, TimeTz, TimestampInt96, TimestampSec, TinyInt, UBigInt, UInteger, USmallInt,
+        UTinyInt,
     };
+    if write_timestamp_as_int96 {
+        match ty.id() {
+            L::Timestamp | L::TimestampTz => return Ok(standard::<TimestampInt96<1_000_000>>(false)),
+            L::TimestampMs => return Ok(standard::<TimestampInt96<1_000>>(false)),
+            L::TimestampSec => return Ok(standard::<TimestampInt96<1>>(false)),
+            L::TimestampNs | L::TimestampTzNs => return Ok(standard::<TimestampInt96<1_000_000_000>>(false)),
+            _ => {}
+        }
+    }
     Ok(match ty.id() {
         L::Boolean => Box::new(BooleanWriter::default()),
         L::TinyInt => standard::<Numeric<TinyInt>>(false),
@@ -689,7 +750,7 @@ impl ParquetWriter {
         }
         sink.encryption.clone_from(&options.encryption);
         let mut columns = Vec::with_capacity(types.len());
-        for (name, ty) in names.iter().zip(types) {
+        for (index, (name, ty)) in names.iter().zip(types).enumerate() {
             columns.push(create_writer(
                 &[],
                 ty,
@@ -697,7 +758,8 @@ impl ParquetWriter {
                 Some(&options.field_ids),
                 0,
                 1,
-                true,
+                can_have_nulls(&options, index),
+                options.write_timestamp_as_int96,
             )?);
         }
         apply_shredding(&mut columns, names, &options)?;
@@ -736,7 +798,9 @@ impl ParquetWriter {
             columns,
             metadata,
             bloom_filters: Vec::new(),
+            page_indexes: Vec::new(),
             finished: Vec::new(),
+            nested_stats: Vec::new(),
             footer_size: None,
             final_size: 0,
             geo: crate::geo::GeoParquetMetadata::default(),
@@ -758,6 +822,7 @@ impl ParquetWriter {
             &self.columns,
             &self.metadata,
             &self.finished,
+            &self.nested_stats,
             self.final_size,
             self.footer_size.unwrap_or(0),
         )
@@ -904,15 +969,30 @@ impl ParquetWriter {
         row_group.file_offset = Some(file_offset as i64);
         let mut finished = Vec::new();
         let mut total_byte_size = 0i64;
+        let mut nested = Vec::new();
         for column in columns.iter_mut() {
             column.finalize_write(
                 &mut row_group.columns,
                 &mut total_byte_size,
                 sink,
                 &options,
-                0,
                 &mut finished,
+                &mut nested,
             )?;
+        }
+        // `FlushNestedColumnStats`.
+        for stats in nested {
+            match self
+                .nested_stats
+                .iter_mut()
+                .find(|existing| existing.schema_index == stats.schema_index)
+            {
+                Some(existing) => {
+                    existing.null_count += stats.null_count;
+                    existing.num_values += stats.num_values;
+                }
+                None => self.nested_stats.push(stats),
+            }
         }
         row_group.total_byte_size = total_byte_size;
         row_group.total_compressed_size = Some((sink.written() - file_offset) as i64);
@@ -930,6 +1010,16 @@ impl ParquetWriter {
             }
         }
         for column in &mut finished {
+            if let Some(index) = column.page_index.take()
+                && options.encryption.is_none()
+            {
+                // The page index of an encrypted file would have to be encrypted as well.
+                self.page_indexes.push(PendingPageIndex {
+                    row_group: row_group_index,
+                    column: column.column_index,
+                    index,
+                });
+            }
             if let Some(filter) = column.bloom_filter.take() {
                 self.bloom_filters.push(PendingBloomFilter {
                     row_group: row_group_index,
@@ -977,6 +1067,38 @@ impl ParquetWriter {
             {
                 meta.bloom_filter_offset = Some(offset as i64);
                 meta.bloom_filter_length = Some((header_size + bytes.len() as u64) as i32);
+            }
+        }
+        // The page index goes right in front of the footer, after the bloom filters: first the
+        // ColumnIndex of every column chunk, then the OffsetIndex of every column chunk.
+        let page_indexes = std::mem::take(&mut self.page_indexes);
+        for pending in &page_indexes {
+            if !pending.index.has_column_index {
+                continue;
+            }
+            let offset = sink.written();
+            let length = sink.write_thrift(&pending.index.column_index)?;
+            if let Some(column) = self
+                .metadata
+                .row_groups
+                .get_mut(pending.row_group)
+                .and_then(|group| group.columns.get_mut(pending.column))
+            {
+                column.column_index_offset = Some(offset as i64);
+                column.column_index_length = Some(length as i32);
+            }
+        }
+        for pending in &page_indexes {
+            let offset = sink.written();
+            let length = sink.write_thrift(&pending.index.offset_index)?;
+            if let Some(column) = self
+                .metadata
+                .row_groups
+                .get_mut(pending.row_group)
+                .and_then(|group| group.columns.get_mut(pending.column))
+            {
+                column.offset_index_offset = Some(offset as i64);
+                column.offset_index_length = Some(length as i32);
             }
         }
         // The GeoParquet metadata follows the user's key/value metadata.

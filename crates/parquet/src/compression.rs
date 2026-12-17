@@ -2,7 +2,7 @@
 //! `ColumnWriter::CompressPage`), all in pure Rust: snappy (our own decoder, `snap` to compress), gzip (`miniz_oxide`
 //! through `flate2`), zstd (`roastedduck-zstd`), LZ4 raw blocks (`lz4_flex`) and brotli (`brotli`).
 
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 
 use roastedduck_common::{Error, ErrorKind, Result};
 
@@ -28,12 +28,78 @@ fn read_failure(file_name: &[u8], what: impl AsRef<[u8]>) -> Error {
     ))
 }
 
+fn data_corruption(file_name: &[u8], what: impl AsRef<[u8]>) -> Error {
+    let what = what.as_ref();
+    Error::new_bytes(
+        ErrorKind::DataCorruption,
+        roastedduck_common::byte_format!("Failed to read file \"{file_name}\": {what}"),
+    )
+}
+
+/// `TryDecompressLZ4Hadoop`: Hadoop framing stores a big-endian uncompressed block size,
+/// followed by one or more chunks, each prefixed by its big-endian compressed size.
+fn try_decompress_lz4_hadoop(mut src: &[u8], mut dst: &mut [u8]) -> bool {
+    fn take_u32(src: &mut &[u8]) -> Option<u32> {
+        let (head, rest) = src.split_first_chunk::<4>()?;
+        *src = rest;
+        Some(u32::from_be_bytes(*head))
+    }
+    while !src.is_empty() {
+        let Some(block_size) = take_u32(&mut src) else {
+            return false;
+        };
+        let block_size = block_size as usize;
+        if block_size > dst.len() {
+            return false;
+        }
+        if block_size == 0 {
+            // Hadoop uses a zero-sized block to terminate an empty stream.
+            return src.is_empty() && dst.is_empty();
+        }
+        let mut remaining = block_size;
+        while remaining > 0 {
+            let Some(compressed_size) = take_u32(&mut src) else {
+                return false;
+            };
+            let compressed_size = compressed_size as usize;
+            if compressed_size == 0 || compressed_size > src.len() {
+                return false;
+            }
+            let decompressed = match lz4_flex::block::decompress_into(&src[..compressed_size], &mut dst[..remaining]) {
+                Ok(written) if written > 0 => written,
+                _ => return false,
+            };
+            src = &src[compressed_size..];
+            dst = &mut std::mem::take(&mut dst)[decompressed..];
+            remaining -= decompressed;
+        }
+    }
+    dst.is_empty()
+}
+
 /// Decompresses `src` into `dst`, which has exactly the page's uncompressed size.
 pub fn decompress(codec: CompressionCodec, src: &[u8], dst: &mut [u8], file_name: &[u8]) -> Result<()> {
     match codec {
         CompressionCodec::UNCOMPRESSED => Err(Error::internal("Parquet data unexpectedly uncompressed")),
-        CompressionCodec::GZIP => gzip_decompress(src, dst),
-        CompressionCodec::LZ4_RAW => {
+        CompressionCodec::GZIP => {
+            let remaining = gzip_decompress(src, dst)?;
+            if remaining != 0 {
+                return Err(data_corruption(
+                    file_name,
+                    format!(
+                        "GZIP uncompressed data size mismatch (expected {}, actual: {})",
+                        dst.len(),
+                        dst.len() - remaining
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        CompressionCodec::LZ4 | CompressionCodec::LZ4_RAW => {
+            if codec == CompressionCodec::LZ4 && try_decompress_lz4_hadoop(src, dst) {
+                return Ok(());
+            }
+            // Early parquet-cpp writers used raw LZ4 under the legacy codec identifier.
             let written = lz4_flex::block::decompress_into(src, dst)
                 .map_err(|_| read_failure(file_name, "LZ4 decompression failure"))?;
             if written != dst.len() {
@@ -57,9 +123,33 @@ pub fn decompress(codec: CompressionCodec, src: &[u8], dst: &mut [u8], file_name
             Ok(())
         }
         CompressionCodec::BROTLI => {
-            let failure = || read_failure(file_name, "Brotli Decompression failure");
-            let mut decoder = brotli::Decompressor::new(src, 4096);
-            decoder.read_exact(dst).map_err(|_| failure())?;
+            // `BrotliDecoderDecompressStream` over the whole page at once.
+            let alloc = brotli::enc::StandardAlloc::default;
+            let mut state = brotli::BrotliState::new(alloc(), alloc(), alloc());
+            let (mut available_in, mut input_offset) = (src.len(), 0);
+            let (mut available_out, mut output_offset, mut total_out) = (dst.len(), 0, 0);
+            let result = brotli::BrotliDecompressStream(
+                &mut available_in,
+                &mut input_offset,
+                src,
+                &mut available_out,
+                &mut output_offset,
+                dst,
+                &mut total_out,
+                &mut state,
+            );
+            if !matches!(result, brotli::BrotliResult::ResultSuccess) {
+                return Err(read_failure(file_name, "Brotli Decompression failure"));
+            }
+            if total_out != dst.len() {
+                return Err(data_corruption(
+                    file_name,
+                    format!(
+                        "Brotli uncompressed data size mismatch (expected {}, actual: {total_out})",
+                        dst.len()
+                    ),
+                ));
+            }
             Ok(())
         }
         _ => {
@@ -67,15 +157,16 @@ pub fn decompress(codec: CompressionCodec, src: &[u8], dst: &mut [u8], file_name
             Err(read_failure(
                 file_name,
                 &roastedduck_common::byte_format!(
-                    "Unsupported compression codec \"{name}\". Supported options are uncompressed, brotli, gzip, lz4_raw, snappy or zstd"
+                    "Unsupported compression codec \"{name}\". Supported options are uncompressed, brotli, gzip, lz4, lz4_raw, snappy or zstd"
                 ),
             ))
         }
     }
 }
 
-/// `MiniZStream::Decompress`: a sequence of gzip members, each inflated into the output.
-fn gzip_decompress(mut src: &[u8], dst: &mut [u8]) -> Result<()> {
+/// `MiniZStream::Decompress`: a sequence of gzip members, each inflated into the output;
+/// returns how many bytes of `dst` no member produced.
+fn gzip_decompress(mut src: &[u8], dst: &mut [u8]) -> Result<usize> {
     let mut out_position = 0;
     while !src.is_empty() {
         if src.len() < GZIP_HEADER_MINSIZE {
@@ -96,13 +187,15 @@ fn gzip_decompress(mut src: &[u8], dst: &mut [u8]) -> Result<()> {
         }
         let consumed = usize::try_from(inflater.total_in()).unwrap_or(usize::MAX);
         let produced = usize::try_from(inflater.total_out()).unwrap_or(usize::MAX);
-        let skip = (consumed + GZIP_FOOTER_SIZE).min(src.len());
-        src = &src[skip..];
+        if consumed > src.len() || src.len() - consumed < GZIP_FOOTER_SIZE {
+            return Err(runtime_error(
+                "Failed to decompress GZIP block: incomplete GZIP member footer",
+            ));
+        }
+        src = &src[consumed + GZIP_FOOTER_SIZE..];
         out_position = (out_position + produced).min(dst.len());
     }
-    // Bytes no member produced read as zero.
-    dst[out_position..].fill(0);
-    Ok(())
+    Ok(dst.len() - out_position)
 }
 
 /// Compresses a page with `codec` (`level` applies to zstd), appending to `out`.

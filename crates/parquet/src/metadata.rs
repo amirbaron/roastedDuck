@@ -1,11 +1,11 @@
 //! The metadata table functions (DuckDB's `parquet_metadata.cpp`): `parquet_metadata`,
 //! `parquet_schema`, `parquet_kv_metadata`, `parquet_file_metadata`,
-//! `parquet_bloom_probe` and `parquet_full_metadata`.
+//! `parquet_bloom_probe`, `parquet_page_index` and `parquet_full_metadata`.
 
 use std::any::Any;
 use std::sync::Arc;
 
-use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_csv::multi_file::{FileList, glob_file_list, parse_paths};
 use roastedduck_function::cast::{CastFunctionSet, ValueCast as _};
 use roastedduck_function::{
@@ -29,6 +29,7 @@ enum MetadataKind {
     KeyValue,
     File,
     BloomProbe,
+    PageIndex,
     Full,
 }
 
@@ -61,6 +62,41 @@ fn geo_bbox_type() -> LogicalType {
         ["xmin", "xmax", "ymin", "ymax", "zmin", "zmax", "mmin", "mmax"]
             .into_iter()
             .map(|name| (name.into(), LogicalType::DOUBLE))
+            .collect(),
+    )
+}
+
+/// The element type of `parquet_metadata`'s `encoding_stats`.
+fn encoding_stats_type() -> LogicalType {
+    LogicalType::struct_type(vec![
+        ("page_type".into(), LogicalType::VARCHAR),
+        ("encoding".into(), LogicalType::VARCHAR),
+        ("count".into(), LogicalType::INTEGER),
+    ])
+}
+
+/// `ConvertParquetEncodingStats`.
+fn encoding_stats_value(meta: &crate::thrift::ColumnMetaData) -> Value {
+    let Some(stats) = &meta.encoding_stats else {
+        return Value::null(LogicalType::list(encoding_stats_type()));
+    };
+    Value::list(
+        encoding_stats_type(),
+        stats
+            .iter()
+            .map(|entry| {
+                Value::struct_value(vec![
+                    (
+                        "page_type".into(),
+                        Value::varchar(enum_text(entry.page_type.name(), entry.page_type.0)),
+                    ),
+                    (
+                        "encoding".into(),
+                        Value::varchar(enum_text(entry.encoding.name(), entry.encoding.0)),
+                    ),
+                    ("count".into(), Value::integer(entry.count)),
+                ])
+            })
             .collect(),
     )
 }
@@ -101,6 +137,12 @@ fn schema_of(kind: MetadataKind) -> Vec<(&'static str, LogicalType)> {
             ("row_group_compressed_bytes", T::BIGINT),
             ("geo_bbox", geo_bbox_type()),
             ("geo_types", T::list(T::VARCHAR)),
+            ("encoding_stats", T::list(encoding_stats_type())),
+            ("stats_nan_count", T::BIGINT),
+            ("column_index_offset", T::BIGINT),
+            ("column_index_length", T::BIGINT),
+            ("offset_index_offset", T::BIGINT),
+            ("offset_index_length", T::BIGINT),
         ],
         MetadataKind::Schema => vec![
             ("file_name", T::VARCHAR),
@@ -134,6 +176,22 @@ fn schema_of(kind: MetadataKind) -> Vec<(&'static str, LogicalType)> {
             ("file_name", T::VARCHAR),
             ("row_group_id", T::BIGINT),
             ("bloom_filter_excludes", T::BOOLEAN),
+        ],
+        MetadataKind::PageIndex => vec![
+            ("file_name", T::VARCHAR),
+            ("row_group_id", T::BIGINT),
+            ("column_id", T::BIGINT),
+            ("path_in_schema", T::VARCHAR),
+            ("page_id", T::BIGINT),
+            ("page_offset", T::BIGINT),
+            ("compressed_page_size", T::BIGINT),
+            ("first_row_index", T::BIGINT),
+            ("num_rows", T::BIGINT),
+            ("null_page", T::BOOLEAN),
+            ("min_value", T::VARCHAR),
+            ("max_value", T::VARCHAR),
+            ("null_count", T::BIGINT),
+            ("boundary_order", T::VARCHAR),
         ],
         MetadataKind::Full => {
             let nested = |kind| {
@@ -335,6 +393,14 @@ fn stats_text(
     value.try_cast_as(casts, &LogicalType::VARCHAR, false)
 }
 
+/// The error of a row group whose column chunks do not match the schema's leaves.
+fn column_count_mismatch(group_index: usize, expected: usize, found: usize) -> Error {
+    Error::new(
+        ErrorKind::DataCorruption,
+        format!("Parquet row group {group_index} column count mismatch (expected {expected}, found {found})"),
+    )
+}
+
 /// The rows of `parquet_metadata` for one file.
 fn row_group_rows(reader: &ParquetReader, data: &MetadataBindData) -> Result<Vec<Vec<Value>>> {
     let metadata = reader.metadata();
@@ -342,11 +408,10 @@ fn row_group_rows(reader: &ParquetReader, data: &MetadataBindData) -> Result<Vec
     let mut rows = Vec::new();
     let bigint = |value: Option<i64>| optional(value, Value::bigint, &LogicalType::BIGINT);
     for (group_index, group) in metadata.row_groups.iter().enumerate() {
-        for (column_index, schema) in schemas.iter().enumerate() {
-            let column = group
-                .columns
-                .get(column_index)
-                .ok_or_else(|| Error::internal("row group has fewer columns than the schema"))?;
+        if group.columns.len() != schemas.len() {
+            return Err(column_count_mismatch(group_index, schemas.len(), group.columns.len()));
+        }
+        for (column_index, (schema, column)) in schemas.iter().zip(&group.columns).enumerate() {
             let meta = column.meta_data.clone().unwrap_or_default();
             let stats = meta.statistics.clone().unwrap_or_default();
             let encodings: Vec<String> = meta
@@ -441,6 +506,12 @@ fn row_group_rows(reader: &ParquetReader, data: &MetadataBindData) -> Result<Vec
                 bigint(group.total_compressed_size),
                 bbox,
                 geo_types,
+                encoding_stats_value(&meta),
+                bigint(stats.nan_count),
+                bigint(column.column_index_offset),
+                bigint(column.column_index_length.map(i64::from)),
+                bigint(column.offset_index_offset),
+                bigint(column.offset_index_length.map(i64::from)),
             ]);
         }
     }
@@ -448,7 +519,7 @@ fn row_group_rows(reader: &ParquetReader, data: &MetadataBindData) -> Result<Vec
 }
 
 /// The rows of `parquet_schema` for one file.
-fn schema_rows(reader: &ParquetReader, data: &MetadataBindData) -> Result<Vec<Vec<Value>>> {
+fn schema_rows(reader: &ParquetReader) -> Result<Vec<Vec<Value>>> {
     let metadata = reader.metadata();
     let mut rows = Vec::new();
     let varchar = |value: Option<String>| optional(value, Value::varchar, &LogicalType::VARCHAR);
@@ -459,14 +530,13 @@ fn schema_rows(reader: &ParquetReader, data: &MetadataBindData) -> Result<Vec<Ve
             &LogicalType::BIGINT,
         )
     };
+    // `ParquetSchemaProcessor::InitializeInternal`: the DuckDB type of every element.
+    let mut element_types = vec![None; metadata.schema.len()];
+    for column in &reader.root_schema.children {
+        collect_element_types(column, &mut element_types);
+    }
     for (index, element) in metadata.schema.iter().enumerate() {
-        let duckdb_type = match element.type_ {
-            Some(_) => {
-                let mut schema = ColumnSchema::file_row_number();
-                Value::varchar(derive_logical_type(element, &data.options, &mut schema)?.to_string())
-            }
-            None => Value::null(LogicalType::VARCHAR),
-        };
+        let duckdb_type = optional(element_types[index].clone(), Value::varchar, &LogicalType::VARCHAR);
         rows.push(vec![
             Value::try_varchar(reader.file_name())?,
             Value::try_varchar(&element.name)?,
@@ -484,6 +554,21 @@ fn schema_rows(reader: &ParquetReader, data: &MetadataBindData) -> Result<Vec<Ve
         ]);
     }
     Ok(rows)
+}
+
+/// `CollectElementTypes`: a group collapsed into its only child has the type of that
+/// child.
+fn collect_element_types(schema: &ColumnSchema, element_types: &mut [Option<String>]) {
+    for index in [schema.parent_schema_index, schema.schema_index].into_iter().flatten() {
+        if let Some(slot) = element_types.get_mut(index)
+            && slot.is_none()
+        {
+            *slot = Some(schema.logical_type.to_string());
+        }
+    }
+    for child in &schema.children {
+        collect_element_types(child, element_types);
+    }
 }
 
 /// The rows of `parquet_kv_metadata` for one file.
@@ -589,6 +674,126 @@ fn bloom_probe_rows(reader: &ParquetReader, data: &MetadataBindData) -> Result<V
     Ok(rows)
 }
 
+/// The rows of `parquet_page_index` for one file: one per data page, from the
+/// `OffsetIndex` (location, first row) and `ColumnIndex` (bounds, NULL count) entries
+/// (`ParquetPageIndexProcessor`).
+fn page_index_rows(reader: &ParquetReader, data: &MetadataBindData) -> Result<Vec<Vec<Value>>> {
+    use crate::page_index::{
+        IndexBuffer, has_column_index, has_offset_index, index_range, read_column_index, read_offset_index,
+    };
+    let mut rows = Vec::new();
+    if reader.options.encryption.is_some() {
+        // The page index of an encrypted file is encrypted as well: not supported (yet).
+        return Ok(rows);
+    }
+    let metadata = reader.metadata();
+    let schemas = leaf_schemas(metadata, &data.options)?;
+    let file = &reader.context.file;
+    let bigint = |value: Option<i64>| optional(value, Value::bigint, &LogicalType::BIGINT);
+    for (group_index, group) in metadata.row_groups.iter().enumerate() {
+        // The indexes of a row group are stored next to each other: fetch them in one go.
+        let (index_begin, index_end) = index_range(&group.columns);
+        if index_end == 0 {
+            continue;
+        }
+        if index_end > file.size() {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Failed to read file \"{}\": metadata is corrupt. Page index lies outside the file",
+                reader.file_name()
+            )));
+        }
+        let buffer = IndexBuffer::read(file, index_begin, index_end)?;
+        for (column_index, column) in group.columns.iter().enumerate() {
+            let offset_index = if has_offset_index(column) {
+                Some(read_offset_index(file, &buffer, column)?)
+            } else {
+                None
+            };
+            let column_index_entry = if has_column_index(column) {
+                Some(read_column_index(file, &buffer, column)?)
+            } else {
+                None
+            };
+            let page_count = offset_index
+                .as_ref()
+                .map_or(0, |index| index.page_locations.len())
+                .max(column_index_entry.as_ref().map_or(0, |index| index.null_pages.len()));
+            if page_count == 0 {
+                continue;
+            }
+            let schema = schemas
+                .get(column_index)
+                .ok_or_else(|| column_count_mismatch(group_index, schemas.len(), group.columns.len()))?;
+            let path = match &column.meta_data {
+                Some(meta) => roastedduck_common::ByteString::join(&meta.path_in_schema, b", "),
+                None => roastedduck_common::ByteString::new(),
+            };
+            for page in 0..page_count {
+                let location = offset_index
+                    .as_ref()
+                    .and_then(|index| index.page_locations.get(page).map(|location| (index, location)));
+                let (offset, size, first_row, num_rows) = match location {
+                    Some((index, location)) => {
+                        let next_row = index
+                            .page_locations
+                            .get(page + 1)
+                            .map_or(group.num_rows, |next| next.first_row_index);
+                        (
+                            Some(location.offset),
+                            Some(i64::from(location.compressed_page_size)),
+                            Some(location.first_row_index),
+                            Some(next_row - location.first_row_index),
+                        )
+                    }
+                    None => (None, None, None, None),
+                };
+                let bounds = column_index_entry.as_ref().filter(|index| {
+                    page < index.null_pages.len() && page < index.min_values.len() && page < index.max_values.len()
+                });
+                let (null_page, min_value, max_value, null_count, boundary_order) = match bounds {
+                    Some(index) => {
+                        let is_null_page = index.null_pages[page];
+                        let bound = |value: &crate::thrift::Binary| {
+                            stats_text(schema, (!is_null_page).then_some(value), &data.casts)
+                        };
+                        (
+                            Value::boolean(is_null_page),
+                            bound(&index.min_values[page])?,
+                            bound(&index.max_values[page])?,
+                            bigint(index.null_counts.as_ref().and_then(|counts| counts.get(page).copied())),
+                            Value::varchar(enum_text(index.boundary_order.name(), index.boundary_order.0)),
+                        )
+                    }
+                    None => (
+                        Value::null(LogicalType::BOOLEAN),
+                        Value::null(LogicalType::VARCHAR),
+                        Value::null(LogicalType::VARCHAR),
+                        Value::null(LogicalType::BIGINT),
+                        Value::null(LogicalType::VARCHAR),
+                    ),
+                };
+                rows.push(vec![
+                    Value::try_varchar(reader.file_name())?,
+                    Value::bigint(group_index as i64),
+                    Value::bigint(column_index as i64),
+                    Value::try_varchar(&path)?,
+                    Value::bigint(page as i64),
+                    bigint(offset),
+                    bigint(size),
+                    bigint(first_row),
+                    bigint(num_rows),
+                    null_page,
+                    min_value,
+                    max_value,
+                    null_count,
+                    boundary_order,
+                ]);
+            }
+        }
+    }
+    Ok(rows)
+}
+
 /// `ValueXXH64`: the hash of a constant as its Parquet plain encoding (0 when unsupported).
 pub fn value_hash(constant: &Value) -> u64 {
     use crate::writer::types::xxhash64;
@@ -614,7 +819,9 @@ pub fn value_hash(constant: &Value) -> u64 {
     }
 }
 
-/// Reads the bloom filter of a column chunk, if it has a usable one.
+/// Reads the bloom filter of a column chunk, if it has a usable one: offsets, lengths and
+/// the header are validated as in `ParquetStatisticsUtils::BloomFilterExcludes`, and a
+/// filter that fails a check is not used.
 pub fn read_bloom_filter(
     reader: &ParquetReader,
     meta: &crate::thrift::ColumnMetaData,
@@ -623,14 +830,24 @@ pub fn read_bloom_filter(
         return Ok(None);
     };
     let file = &reader.context.file;
-    let available = file.size().saturating_sub(offset as u64);
-    let len = meta
-        .bloom_filter_length
-        .filter(|&length| length > 0)
-        .map_or(available, |length| {
-            u64::from(length.unsigned_abs()).min(available)
-        });
-    let bytes = file.read_range(offset as u64, len as usize)?;
+    let file_size = file.size();
+    let start = offset as u64;
+    if start >= file_size {
+        return Ok(None);
+    }
+    let mut length = 0u64;
+    if let Some(declared) = meta.bloom_filter_length {
+        if declared <= 0 {
+            return Ok(None);
+        }
+        length = declared as u64;
+        if length > file_size || start > file_size - length {
+            return Ok(None);
+        }
+    }
+    // The header is read from the declared range, or from what follows the offset.
+    let available = if length > 0 { length } else { file_size - start };
+    let bytes = file.read_range(start, usize::try_from(available).unwrap_or(usize::MAX))?;
     let mut thrift = crate::thrift::CompactReader::new(&bytes);
     let header = <crate::thrift::BloomFilterHeader as crate::thrift::ThriftValue>::read(&mut thrift)?;
     if header.algorithm.block.is_none()
@@ -639,12 +856,28 @@ pub fn read_bloom_filter(
     {
         return Ok(None);
     }
-    let start = thrift.position();
-    let size = usize::try_from(header.num_bytes).unwrap_or(0);
-    let filter_bytes = if start + size <= bytes.len() {
-        bytes[start..start + size].to_vec()
+    if header.num_bytes <= 0 {
+        return Ok(None);
+    }
+    let header_size = thrift.position() as u64;
+    let data_start = start + header_size;
+    let data_size = header.num_bytes as u64;
+    if data_size % 32 != 0 {
+        // Not a whole number of blocks (`sizeof(ParquetBloomBlock)`).
+        return Ok(None);
+    }
+    if data_size > file_size || data_start > file_size - data_size {
+        return Ok(None);
+    }
+    if length > 0 && (header_size > length || data_size != length - header_size) {
+        return Ok(None);
+    }
+    let data_size = data_size as usize;
+    let header_size = header_size as usize;
+    let filter_bytes = if header_size + data_size <= bytes.len() {
+        bytes[header_size..header_size + data_size].to_vec()
     } else {
-        file.read_range(offset as u64 + start as u64, size)?
+        file.read_range(data_start, data_size)?
     };
     Ok(Some(BloomFilter::from_bytes(&filter_bytes)))
 }
@@ -695,14 +928,15 @@ fn file_metadata_rows(data: &MetadataBindData, path: &[u8]) -> Result<Vec<Vec<Va
     let reader = ParquetReader::open(path, data.options.clone())?;
     match data.kind {
         MetadataKind::RowGroups => row_group_rows(&reader, data),
-        MetadataKind::Schema => schema_rows(&reader, data),
+        MetadataKind::Schema => schema_rows(&reader),
         MetadataKind::KeyValue => key_value_rows(&reader),
         MetadataKind::File => file_rows(&reader),
         MetadataKind::BloomProbe => bloom_probe_rows(&reader, data),
+        MetadataKind::PageIndex => page_index_rows(&reader, data),
         MetadataKind::Full => Ok(vec![vec![
             nested_rows(MetadataKind::File, file_rows(&reader)?),
             nested_rows(MetadataKind::RowGroups, row_group_rows(&reader, data)?),
-            nested_rows(MetadataKind::Schema, schema_rows(&reader, data)?),
+            nested_rows(MetadataKind::Schema, schema_rows(&reader)?),
             nested_rows(MetadataKind::KeyValue, key_value_rows(&reader)?),
         ]]),
     }
@@ -842,6 +1076,7 @@ pub fn metadata_functions() -> Vec<TableFunctionSet> {
         ("parquet_kv_metadata", MetadataKind::KeyValue),
         ("parquet_file_metadata", MetadataKind::File),
         ("parquet_bloom_probe", MetadataKind::BloomProbe),
+        ("parquet_page_index", MetadataKind::PageIndex),
         ("parquet_full_metadata", MetadataKind::Full),
     ]
     .into_iter()

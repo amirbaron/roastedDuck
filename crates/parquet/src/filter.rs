@@ -4,7 +4,7 @@
 
 use std::cmp::Ordering;
 
-use roastedduck_common::Result;
+use roastedduck_common::{Error, Result};
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_storage::TableFilter;
 use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult, NumericValue, StatsData};
@@ -200,10 +200,23 @@ pub fn prune_row_group(
     let Some(group) = metadata.row_groups.get(group_index) else {
         return Ok(false);
     };
+    if group.num_rows < 0 {
+        return Err(Error::invalid_input(format!(
+            "Parquet metadata is corrupt. Row group has invalid number of rows ({})",
+            group.num_rows
+        )));
+    }
     for &(file_column, filter) in filters {
         let Some(schema) = reader.root_schema.children.get(file_column) else {
             continue;
         };
+        // `ParquetColumnSchema::Stats` validates the column chunk first.
+        if schema.kind == SchemaKind::Column
+            && schema.children.is_empty()
+            && let Some(chunk) = group.columns.get(schema.column_index)
+        {
+            crate::schema::validate_column_metadata(schema, chunk, group.num_rows, true, None)?;
+        }
         let Some(stats) = transform_column_statistics(schema, &group.columns, can_have_nan, casts)? else {
             continue;
         };

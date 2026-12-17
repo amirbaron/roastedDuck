@@ -57,7 +57,13 @@ impl Metadata {
         self.entries
             .get(row.metadata)
             .and_then(Option::as_ref)
-            .ok_or_else(|| super::io_error("Corrupted VARIANT 'metadata' buffer, empty or nullptr"))
+            // `ParquetVariantIterator::GetMetadata`.
+            .ok_or_else(|| {
+                Error::new(
+                    roastedduck_common::ErrorKind::DataCorruption,
+                    "VARIANT metadata cannot be NULL",
+                )
+            })
     }
 
     /// Decodes the binary `value` of `row`.

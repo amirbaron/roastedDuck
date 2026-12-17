@@ -218,14 +218,18 @@ pub fn decrypt_module(key: &[u8], aad: &[u8], bytes: &[u8]) -> Result<(Vec<u8>, 
 pub fn decrypt_data(key: &[u8], aad: &[u8], bytes: &[u8], expected: usize) -> Result<(Vec<u8>, usize)> {
     let total = module_len(bytes)?;
     let length = total - LENGTH_BYTES;
-    if length < NONCE_BYTES + TAG_BYTES || expected > length - NONCE_BYTES - TAG_BYTES {
-        return Err(Error::invalid_input(
-            "Too many bytes requested from crypto buffer",
-        ));
+    if length < NONCE_BYTES + TAG_BYTES {
+        return Err(Error::invalid_input(format!(
+            "Encoded ciphertext length {length} is smaller than the nonce and tag"
+        )));
     }
-    if expected != length - NONCE_BYTES - TAG_BYTES {
-        return Err(Error::invalid_input(
-            "Encoded ciphertext length differs from actual ciphertext length",
+    // `DecryptionTransport::read_virt`: the page header and the module must agree on the
+    // decrypted size before decryption.
+    let actual = length - NONCE_BYTES - TAG_BYTES;
+    if expected != actual {
+        return Err(Error::new(
+            roastedduck_common::ErrorKind::DataCorruption,
+            format!("Encrypted Parquet module size mismatch (expected {expected} bytes, actual {actual} bytes)"),
         ));
     }
     decrypt_module(key, aad, bytes)

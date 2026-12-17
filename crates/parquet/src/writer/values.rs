@@ -52,6 +52,13 @@ pub trait ValueWriter: Send + std::fmt::Debug {
     fn init_stats(&mut self);
     /// The statistics, `None` when the column has none.
     fn stats(&self) -> Option<&dyn WriterStatistics>;
+    /// The statistics so far, with fresh ones in their place: those of a finished page when
+    /// the page index is written.
+    fn take_stats(&mut self) -> Option<Box<dyn WriterStatistics>> {
+        let stats = self.stats().map(WriterStatistics::boxed);
+        self.init_stats();
+        stats
+    }
     /// Whether every plain value has the same size (`TypeIsConstantSize`).
     fn is_constant_size(&self) -> bool {
         true
@@ -151,6 +158,9 @@ pub struct StandardWriter<T: WriteType> {
     stats: Option<T::Stats>,
     page: PageEncoder,
     is_string: bool,
+    /// Whether dictionary pages update the statistics per row (`STATS_PER_OCCURRENCE`, or the
+    /// page index, which needs the bounds of every page).
+    stats_per_occurrence: bool,
 }
 
 impl<T: WriteType> StandardWriter<T>
@@ -169,6 +179,7 @@ where
             stats: None,
             page: PageEncoder::Plain,
             is_string,
+            stats_per_occurrence: T::STATS_PER_OCCURRENCE,
         }
     }
 
@@ -229,6 +240,7 @@ where
         self.total_value_count = 0;
         self.total_string_size = 0;
         self.key_bit_width = 0;
+        self.stats_per_occurrence = T::STATS_PER_OCCURRENCE || options.write_page_index;
     }
 
     fn has_analyze(&self) -> bool {
@@ -359,8 +371,12 @@ where
                             encoder.begin_write();
                             *written_value = true;
                         }
-                        let index = T::lookup(&self.dictionary.indexes, T::get(batch, row))
+                        let src = T::get(batch, row);
+                        let index = T::lookup(&self.dictionary.indexes, src)
                             .ok_or_else(|| Error::internal("value missing from the Parquet dictionary"))?;
+                        if self.stats_per_occurrence {
+                            self.update_stats(src)?;
+                        }
                         encoder.write_value(out, index);
                     }
                 }
@@ -488,8 +504,11 @@ where
             }
             filter
         });
-        // The dictionary values contribute to the statistics.
-        if let (Some(dictionary_stats), true) = (self.dictionary_stats.take(), self.stats.is_some()) {
+        // The dictionary values make the statistics, unless every row updated them.
+        let dictionary_stats = self.dictionary_stats.take();
+        if let (Some(dictionary_stats), true, false) =
+            (dictionary_stats, self.stats.is_some(), self.stats_per_occurrence)
+        {
             self.stats = Some(dictionary_stats);
         }
         Ok(DictionaryPage {

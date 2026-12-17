@@ -845,14 +845,21 @@ pub enum CopyFunctionReturnType {
     ChangedRows = 0,
     ChangedRowsAndFileList = 1,
     WrittenFileStatistics = 2,
+    /// ! The above, followed by a "columns" column with the name and type of every copied column (`RETURN_COLUMN_TYPES`)
+    ChangedRowsAndColumnTypes = 3,
+    ChangedRowsAndFileListAndColumnTypes = 4,
+    WrittenFileStatisticsAndColumnTypes = 5,
 }
 
 impl CopyFunctionReturnType {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 6] = [
         Self::ChangedRows,
         Self::ChangedRowsAndFileList,
         Self::WrittenFileStatistics,
+        Self::ChangedRowsAndColumnTypes,
+        Self::ChangedRowsAndFileListAndColumnTypes,
+        Self::WrittenFileStatisticsAndColumnTypes,
     ];
 
     /// The name `EnumUtil::ToChars` prints.
@@ -861,6 +868,9 @@ impl CopyFunctionReturnType {
             Self::ChangedRows => "CHANGED_ROWS",
             Self::ChangedRowsAndFileList => "CHANGED_ROWS_AND_FILE_LIST",
             Self::WrittenFileStatistics => "WRITTEN_FILE_STATISTICS",
+            Self::ChangedRowsAndColumnTypes => "CHANGED_ROWS_AND_COLUMN_TYPES",
+            Self::ChangedRowsAndFileListAndColumnTypes => "CHANGED_ROWS_AND_FILE_LIST_AND_COLUMN_TYPES",
+            Self::WrittenFileStatisticsAndColumnTypes => "WRITTEN_FILE_STATISTICS_AND_COLUMN_TYPES",
         }
     }
 
@@ -876,6 +886,18 @@ impl CopyFunctionReturnType {
                 "WRITTEN_FILE_STATISTICS",
                 CopyFunctionReturnType::WrittenFileStatistics,
             ),
+            (
+                "CHANGED_ROWS_AND_COLUMN_TYPES",
+                CopyFunctionReturnType::ChangedRowsAndColumnTypes,
+            ),
+            (
+                "CHANGED_ROWS_AND_FILE_LIST_AND_COLUMN_TYPES",
+                CopyFunctionReturnType::ChangedRowsAndFileListAndColumnTypes,
+            ),
+            (
+                "WRITTEN_FILE_STATISTICS_AND_COLUMN_TYPES",
+                CopyFunctionReturnType::WrittenFileStatisticsAndColumnTypes,
+            ),
         ];
         NAMES
             .iter()
@@ -889,6 +911,9 @@ impl CopyFunctionReturnType {
             0 => Some(Self::ChangedRows),
             1 => Some(Self::ChangedRowsAndFileList),
             2 => Some(Self::WrittenFileStatistics),
+            3 => Some(Self::ChangedRowsAndColumnTypes),
+            4 => Some(Self::ChangedRowsAndFileListAndColumnTypes),
+            5 => Some(Self::WrittenFileStatisticsAndColumnTypes),
             _ => None,
         }
     }

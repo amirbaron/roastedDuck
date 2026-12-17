@@ -23,11 +23,14 @@ use crate::writer::{FieldId, ParquetVersion, ParquetWriter, WriterOptions};
 const DUCKDB_FIELD_ID: &str = "__duckdb_field_id";
 
 /// The bind data of a Parquet write (`ParquetWriteBindData`).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ParquetWriteBindData {
     pub names: Vec<roastedduck_common::ByteString>,
     pub types: Vec<LogicalType>,
     pub options: WriterOptions,
+    /// `DATA_PAGE_SIZE_LIMIT` as given (0 when not set: the default then depends on
+    /// whether the page index is written).
+    pub data_page_size_limit: u64,
 }
 
 impl FunctionData for ParquetWriteBindData {
@@ -116,32 +119,24 @@ fn client_context(binder: Option<&dyn Any>) -> Result<&ClientContext> {
         .ok_or_else(|| Error::internal("parquet copy bound without a client context"))
 }
 
-/// `ParquetListCopyOptions`.
+/// `ParquetListCopyOptions` (2.0.1).
 fn parquet_copy_options() -> Vec<(String, CopyOption)> {
     use CopyOptionMode::{ReadOnly, ReadWrite, WriteOnly};
     let option =
         |name: &str, ty: LogicalType, mode: CopyOptionMode| (name.to_owned(), CopyOption::new(ty, mode));
     vec![
-        option("row_group_size", LogicalType::UBIGINT, ReadWrite),
-        option("chunk_size", LogicalType::UBIGINT, WriteOnly),
-        option("row_group_size_bytes", LogicalType::ANY, WriteOnly),
-        option("row_groups_per_file", LogicalType::UBIGINT, WriteOnly),
         option("compression", LogicalType::VARCHAR, ReadWrite),
         option("codec", LogicalType::VARCHAR, ReadWrite),
         option("field_ids", LogicalType::ANY, WriteOnly),
         option("kv_metadata", LogicalType::ANY, WriteOnly),
         option("encryption_config", LogicalType::ANY, ReadWrite),
-        option(
-            "dictionary_compression_ratio_threshold",
-            LogicalType::ANY,
-            WriteOnly,
-        ),
         option("dictionary_size_limit", LogicalType::BIGINT, WriteOnly),
         option(
             "string_dictionary_page_size_limit",
             LogicalType::UBIGINT,
             WriteOnly,
         ),
+        option("data_page_size_limit", LogicalType::UBIGINT, WriteOnly),
         option(
             "bloom_filter_false_positive_ratio",
             LogicalType::DOUBLE,
@@ -149,13 +144,27 @@ fn parquet_copy_options() -> Vec<(String, CopyOption)> {
         ),
         option("debug_use_openssl", LogicalType::BOOLEAN, ReadWrite),
         option("write_bloom_filter", LogicalType::BOOLEAN, WriteOnly),
+        option("write_page_index", LogicalType::BOOLEAN, WriteOnly),
         option("compression_level", LogicalType::BIGINT, WriteOnly),
         option("parquet_version", LogicalType::VARCHAR, WriteOnly),
         option("binary_as_string", LogicalType::BOOLEAN, ReadOnly),
         option("file_row_number", LogicalType::BOOLEAN, ReadOnly),
         option("can_have_nan", LogicalType::BOOLEAN, ReadOnly),
+        option("int96_as", LogicalType::VARCHAR, ReadOnly),
         option("geoparquet_version", LogicalType::VARCHAR, WriteOnly),
         option("shredding", LogicalType::ANY, WriteOnly),
+        option("write_timestamp_as_int96", LogicalType::BOOLEAN, WriteOnly),
+        option("timestamp_is_adjusted_to_utc", LogicalType::ANY, WriteOnly),
+        // Deprecated: the generic COPY options take these.
+        option("row_group_size", LogicalType::UBIGINT, WriteOnly),
+        option("chunk_size", LogicalType::UBIGINT, WriteOnly),
+        option("row_group_size_bytes", LogicalType::ANY, WriteOnly),
+        option("row_groups_per_file", LogicalType::UBIGINT, WriteOnly),
+        option(
+            "dictionary_compression_ratio_threshold",
+            LogicalType::ANY,
+            WriteOnly,
+        ),
     ]
 }
 
@@ -361,8 +370,8 @@ fn parquet_write_bind(
         geoparquet_conversion: crate::scan::setting_bool(context, "enable_geoparquet_conversion"),
         ..WriterOptions::default()
     };
-    let mut row_group_size_bytes_set = false;
     let mut compression_level_set = false;
+    let mut data_page_size_limit = None;
     for (name, values) in input.options.iter() {
         let option = name.to_ascii_lowercase();
         let [value] = values.as_slice() else {
@@ -372,19 +381,6 @@ fn parquet_write_bind(
             )));
         };
         match option.as_bytes() {
-            b"row_group_size" | b"chunk_size" => {
-                options.row_group_size = usize::try_from(u64_value(context, value)?).unwrap_or(usize::MAX);
-            }
-            b"row_group_size_bytes" => {
-                let bytes = if value.logical_type().id() == LogicalTypeId::Varchar {
-                    roastedduck_buffer::parse_memory_limit(&value.to_varchar()?)?
-                } else {
-                    u64_value(context, value)?
-                };
-                options.row_group_size_bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-                row_group_size_bytes_set = true;
-            }
-            b"row_groups_per_file" => options.row_groups_per_file = Some(u64_value(context, value)?),
             b"compression" | b"codec" => {
                 options.codec = match value.to_varchar()?.to_lowercase().as_str() {
                     "uncompressed" => CompressionCodec::UNCOMPRESSED,
@@ -482,6 +478,11 @@ fn parquet_write_bind(
                 }
                 let keys = ty.struct_children().unwrap_or_default();
                 for ((key, _), child) in keys.iter().zip(value.children().unwrap_or_default()) {
+                    if child.is_null() {
+                        return Err(Error::binder(roastedduck_common::byte_format!(
+                            "kv_metadata value for key {key} cannot be NULL"
+                        )));
+                    }
                     let bytes = if child.logical_type().id() == LogicalTypeId::Blob {
                         child.as_bytes().map(<[u8]>::to_vec).unwrap_or_default()
                     } else {
@@ -494,7 +495,13 @@ fn parquet_write_bind(
                 let cache = context.function_client.object_cache();
                 options.encryption = Some(crate::crypto::parse_encryption_config(value, cache.as_deref())?);
             }
-            b"dictionary_compression_ratio_threshold" | b"debug_use_openssl" => {}
+            // Deprecated, the setting is ignored (the generic COPY options take the row group sizes).
+            b"dictionary_compression_ratio_threshold"
+            | b"debug_use_openssl"
+            | b"row_group_size"
+            | b"chunk_size"
+            | b"row_group_size_bytes"
+            | b"row_groups_per_file" => {}
             b"dictionary_size_limit" => {
                 let limit = i64_value(context, value)?;
                 if limit < 0 {
@@ -523,12 +530,50 @@ fn parquet_write_bind(
             }
             b"bloom_filter_false_positive_ratio" => {
                 let ratio = f64_value(context, value)?;
-                if ratio <= 0.0 {
+                if !(ratio > 0.0 && ratio <= 1.0) {
                     return Err(Error::binder(
-                        "bloom_filter_false_positive_ratio must be greater than 0",
+                        "bloom_filter_false_positive_ratio must be greater than 0 and at most 1",
                     ));
                 }
                 options.bloom_filter_false_positive_ratio = ratio;
+            }
+            b"data_page_size_limit" => {
+                let limit = u64_value(context, value)?;
+                if limit > crate::writer::MAX_UNCOMPRESSED_PAGE_SIZE as u64 || limit == 0 {
+                    return Err(Error::binder(roastedduck_common::byte_format!(
+                        "data_page_size_limit cannot be 0 and must be less than or equal to {}",
+                        crate::writer::MAX_UNCOMPRESSED_PAGE_SIZE
+                    )));
+                }
+                data_page_size_limit = Some(limit as usize);
+            }
+            b"write_page_index" => {
+                use roastedduck_function::cast::ValueCast as _;
+                options.write_page_index = value
+                    .default_cast_as(&LogicalType::BOOLEAN)?
+                    .as_bool()
+                    .unwrap_or(false);
+            }
+            b"write_timestamp_as_int96" => {
+                use roastedduck_function::cast::ValueCast as _;
+                options.write_timestamp_as_int96 = value
+                    .default_cast_as(&LogicalType::BOOLEAN)?
+                    .as_bool()
+                    .unwrap_or(false);
+            }
+            b"timestamp_is_adjusted_to_utc" => {
+                use crate::writer::TimestampIsAdjustedToUtc as Utc;
+                // `EnumUtil::FromString<TimeStampIsAdjustedToUTC>` over the upper-cased text.
+                options.timestamp_is_adjusted_to_utc = match value.to_varchar()?.to_uppercase().as_str() {
+                    "AUTO" => Utc::Auto,
+                    "TRUE" => Utc::AlwaysTrue,
+                    "FALSE" => Utc::AlwaysFalse,
+                    other => {
+                        return Err(Error::not_implemented(format!(
+                            "Enum value: '{other}' not implemented"
+                        )));
+                    }
+                };
             }
             b"compression_level" => {
                 let level = i64_value(context, value)?;
@@ -566,31 +611,24 @@ fn parquet_write_bind(
             }
         }
     }
-    if row_group_size_bytes_set && preserve_insertion_order(context) {
-        return Err(Error::binder(
-            "ROW_GROUP_SIZE_BYTES does not work while preserving insertion order. Use \"SET preserve_insertion_order=false;\" to disable preserving insertion order.",
-        ));
-    }
     if compression_level_set && options.codec != CompressionCodec::ZSTD {
         return Err(Error::binder(
             "Compression level is only supported for the ZSTD compression codec",
         ));
     }
+    // Pages are what the page index lets readers skip: with the index, pages follow the 1 MiB
+    // default of the other writers; without it the whole column chunk stays one page.
+    options.data_page_size_limit = data_page_size_limit.unwrap_or(if options.write_page_index {
+        crate::writer::DEFAULT_DATA_PAGE_SIZE_LIMIT
+    } else {
+        crate::writer::MAX_UNCOMPRESSED_PAGE_SIZE
+    });
     Ok(Arc::new(ParquetWriteBindData {
         names: names.to_vec(),
         types: types.to_vec(),
         options,
+        data_page_size_limit: data_page_size_limit.map_or(0, |limit| limit as u64),
     }))
-}
-
-/// The `preserve_insertion_order` setting.
-fn preserve_insertion_order(context: &ClientContext) -> bool {
-    context
-        .function_client
-        .settings()
-        .and_then(|settings| settings.current_setting("preserve_insertion_order").ok())
-        .and_then(|value| value.as_bool())
-        .unwrap_or(true)
 }
 
 fn bind_data(data: &dyn FunctionData) -> Result<&ParquetWriteBindData> {
@@ -649,71 +687,6 @@ fn flush_rows(global: &ParquetWriteGlobal, buffer: &RowBuffer) -> Result<()> {
     inner.0.flush_prepared(prepared)
 }
 
-/// `ParquetWriteSink` with a thread's buffer (parallel writes).
-fn parquet_write_sink_local(
-    data: &dyn FunctionData,
-    state: &CopyGlobalState,
-    local: &mut roastedduck_function::copy::CopyLocalState,
-    chunk: &DataChunk,
-) -> Result<()> {
-    let data = bind_data(data)?;
-    let global = global_state(state)?;
-    let buffer = local
-        .downcast_mut::<RowBuffer>()
-        .ok_or_else(|| Error::internal("parquet write with a foreign local state"))?;
-    if chunk.is_empty() {
-        return Ok(());
-    }
-    buffer.rows += chunk.len();
-    buffer.bytes += chunk_size_in_bytes(chunk);
-    buffer.chunks.push(chunk.clone());
-    if buffer.rows >= data.options.row_group_size || buffer.bytes >= data.options.row_group_size_bytes {
-        global.log_flushing_row_group(buffer, row_group_size_reason(data, buffer))?;
-        flush_rows(global, buffer)?;
-        *buffer = RowBuffer::default();
-    }
-    Ok(())
-}
-
-/// `ParquetWriteCombine`: a thread's buffer is written if it is at least half a row
-/// group, else combined with the other threads' leftovers.
-fn parquet_write_combine(
-    data: &dyn FunctionData,
-    state: &CopyGlobalState,
-    local: roastedduck_function::copy::CopyLocalState,
-) -> Result<()> {
-    let data = bind_data(data)?;
-    let global = global_state(state)?;
-    let buffer = *local
-        .downcast::<RowBuffer>()
-        .map_err(|_| Error::internal("parquet write with a foreign local state"))?;
-    let half_rows = data.options.row_group_size / 2;
-    let half_bytes = data.options.row_group_size_bytes / 2;
-    if buffer.rows >= half_rows || buffer.bytes >= half_bytes {
-        global.log_flushing_row_group(&buffer, "Combine")?;
-        return flush_rows(global, &buffer);
-    }
-    let mut combine = global
-        .combine_buffer
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    match combine.as_mut() {
-        Some(combined) => {
-            combined.rows += buffer.rows;
-            combined.bytes += buffer.bytes;
-            combined.chunks.extend(buffer.chunks);
-            if combined.rows >= half_rows || combined.bytes >= half_bytes {
-                let owned = combine.take().unwrap_or_default();
-                drop(combine);
-                global.log_flushing_row_group(&owned, "Combine")?;
-                return flush_rows(global, &owned);
-            }
-        }
-        None => *combine = Some(buffer),
-    }
-    Ok(())
-}
-
 /// `ParquetWriteExecutionMode` (regular for VARIANT columns, whose shredding the first
 /// row group decides).
 fn parquet_write_execution_mode(
@@ -722,37 +695,53 @@ fn parquet_write_execution_mode(
     supports_batch_index: bool,
 ) -> roastedduck_function::copy::CopyFunctionExecutionMode {
     use roastedduck_function::copy::CopyFunctionExecutionMode as Mode;
-    let batches = bind_data(data).is_ok_and(|data| ParquetWriter::supports_batches(&data.types));
+    let _ = data;
     if !preserve_insertion_order {
-        return if batches {
-            Mode::ParallelCopyToFile
-        } else {
-            Mode::RegularCopyToFile
-        };
+        return Mode::ParallelCopyToFile;
     }
-    if supports_batch_index && batches {
+    if supports_batch_index {
         return Mode::BatchCopyToFile;
     }
     Mode::RegularCopyToFile
 }
 
-/// `ParquetWritePrepareBatch`: encodes a row group.
+/// A row group of VARIANT columns, whose shredding the writer decides from the first row group
+/// it writes: its rows, encoded when they are written.
+#[derive(Debug)]
+struct UnpreparedRowGroup(Vec<DataChunk>);
+
+/// `ParquetWritePrepareBatch`: encodes a row group (`PrepareRowGroup`).
 fn parquet_write_prepare_batch(
-    _: &dyn FunctionData,
+    data: &dyn FunctionData,
     state: &CopyGlobalState,
     batch: &dyn roastedduck_function::copy::CopyBatch,
 ) -> Result<roastedduck_function::copy::PreparedBatch> {
     let global = global_state(state)?;
+    if !ParquetWriter::supports_batches(&bind_data(data)?.types) {
+        let mut chunks = Vec::new();
+        batch.scan(None, &mut |chunk| {
+            chunks.push(chunk.clone());
+            Ok(())
+        })?;
+        return Ok(Box::new(UnpreparedRowGroup(chunks)));
+    }
     Ok(Box::new(global.preparer.prepare_batch(batch)?))
 }
 
-/// `ParquetWriteFlushBatch`: writes a prepared row group.
+/// `ParquetWriteFlushBatch`: writes a prepared row group (`FlushRowGroup`).
 fn parquet_write_flush_batch(
     _: &dyn FunctionData,
     state: &CopyGlobalState,
     batch: roastedduck_function::copy::PreparedBatch,
 ) -> Result<()> {
     let global = global_state(state)?;
+    let batch = match batch.downcast::<UnpreparedRowGroup>() {
+        Ok(rows) => {
+            let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            return inner.0.flush(&rows.0);
+        }
+        Err(batch) => batch,
+    };
     let prepared = batch
         .downcast::<crate::writer::PreparedRowGroup>()
         .map_err(|_| Error::internal("parquet flush of a batch it did not prepare"))?;
@@ -857,36 +846,6 @@ fn parquet_write_file_size(state: &CopyGlobalState) -> u64 {
     })
 }
 
-/// `ParquetWriteRotateFiles`.
-fn parquet_write_rotate_files(bind_data: &dyn FunctionData, file_size_bytes: Option<u64>) -> bool {
-    file_size_bytes.is_some()
-        || bind_data
-            .as_any()
-            .downcast_ref::<ParquetWriteBindData>()
-            .is_some_and(|data| data.options.row_groups_per_file.is_some())
-}
-
-/// `ParquetWriteRotateNextFile`.
-fn parquet_write_rotate_next_file(
-    state: &CopyGlobalState,
-    bind_data: &dyn FunctionData,
-    file_size_bytes: Option<u64>,
-) -> bool {
-    let Ok(global) = global_state(state) else {
-        return false;
-    };
-    let inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
-    let writer = &inner.0;
-    if file_size_bytes.is_some_and(|limit| writer.file_size() > limit) {
-        return true;
-    }
-    bind_data
-        .as_any()
-        .downcast_ref::<ParquetWriteBindData>()
-        .and_then(|data| data.options.row_groups_per_file)
-        .is_some_and(|limit| writer.row_group_count() as u64 >= limit)
-}
-
 /// `MultiFileBindCopy` for Parquet.
 fn parquet_copy_from_bind(
     input: &CopyFromBindInput<'_>,
@@ -937,6 +896,21 @@ fn parquet_copy_from_bind(
                     .ok_or_else(|| Error::binder("Parquet encryption_config cannot be empty"))?;
                 let cache = context.function_client.object_cache();
                 options.encryption = Some(crate::crypto::parse_encryption_config(value, cache.as_deref())?);
+            }
+            b"prefetch_strategy" | b"utf8_validation" | b"int96_as" => {
+                let [value] = values.as_slice() else {
+                    return Err(Error::binder(roastedduck_common::byte_format!(
+                        "Parquet {option} cannot be empty!"
+                    )));
+                };
+                let text = value.to_varchar()?;
+                match option.as_bytes() {
+                    b"prefetch_strategy" => {
+                        options.prefetch_strategy = crate::schema::PrefetchStrategy::parse(&text)?;
+                    }
+                    b"utf8_validation" => options.utf8_validation = crate::schema::Utf8Validation::parse(&text)?,
+                    _ => options.int96_as = crate::schema::Int96As::parse(&text)?,
+                }
             }
             _ => {
                 return Err(Error::not_implemented(roastedduck_common::byte_format!(
@@ -1181,12 +1155,7 @@ fn serialize_parquet_copy(
     serializer.write_property(100, "sql_types", &data.types)?;
     serializer.write_property(101, "column_names", &data.names)?;
     serializer.write_property(102, "codec", options.codec.name().unwrap_or_default())?;
-    serializer.write_property(103, "row_group_size", &(options.row_group_size as u64))?;
-    serializer.write_property(
-        104,
-        "row_group_size_bytes",
-        &(options.row_group_size_bytes as u64),
-    )?;
+    // 103 was row_group_size and 104 row_group_size_bytes: both deleted.
     serializer.on_property_begin(105, "kv_metadata");
     serializer.on_list_begin(options.kv_metadata.len());
     for (key, value) in &options.kv_metadata {
@@ -1220,12 +1189,7 @@ fn serialize_parquet_copy(
         &OptionalIdx(Some(compression_level)),
         &OptionalIdx(None),
     )?;
-    serializer.write_property_with_explicit_default(
-        110,
-        "row_groups_per_file",
-        &OptionalIdx(options.row_groups_per_file),
-        &OptionalIdx(None),
-    )?;
+    // 110 was row_groups_per_file: deleted.
     serializer.write_property_with_explicit_default(
         112,
         "dictionary_size_limit",
@@ -1274,7 +1238,55 @@ fn serialize_parquet_copy(
         .collect();
     serializer.write_optional_with(117, "shredding_types", shredded.is_empty(), |serializer| {
         serializer.write_object_with(|serializer| serialize_shredding_type(serializer, None, &shredded))
-    })
+    })?;
+    let adjusted_to_utc = match options.timestamp_is_adjusted_to_utc {
+        crate::writer::TimestampIsAdjustedToUtc::Auto => "AUTO",
+        crate::writer::TimestampIsAdjustedToUtc::AlwaysTrue => "TRUE",
+        crate::writer::TimestampIsAdjustedToUtc::AlwaysFalse => "FALSE",
+    };
+    serializer.write_optional(
+        118,
+        "timestamp_is_adjusted_to_utc",
+        options.timestamp_is_adjusted_to_utc == defaults.timestamp_is_adjusted_to_utc,
+        adjusted_to_utc,
+    )?;
+    serializer.write_optional(
+        119,
+        "write_timestamp_as_int96",
+        !options.write_timestamp_as_int96,
+        &options.write_timestamp_as_int96,
+    )?;
+    serializer.write_optional(
+        120,
+        "not_null_columns",
+        options.not_null_columns.is_empty(),
+        &options.not_null_columns,
+    )?;
+    serializer.write_optional(
+        121,
+        "data_page_size_limit",
+        data.data_page_size_limit == 0,
+        &data.data_page_size_limit,
+    )?;
+    serializer.write_optional(122, "write_page_index", !options.write_page_index, &options.write_page_index)
+}
+
+/// `ParquetCopyToPropagateStatistics`: columns whose statistics rule out NULLs are
+/// written REQUIRED (`not_null_columns`).
+fn parquet_copy_to_propagate_statistics(
+    bind_data: &dyn FunctionData,
+    column_can_have_null: &[Option<bool>],
+) -> Option<Arc<dyn FunctionData>> {
+    let data = bind_data.as_any().downcast_ref::<ParquetWriteBindData>()?;
+    if column_can_have_null.len() != data.types.len() {
+        return None;
+    }
+    let mut data = data.clone();
+    data.options.not_null_columns = column_can_have_null
+        .iter()
+        .map(|can_have_null| *can_have_null == Some(false))
+        .collect();
+    Some(Arc::new(data))
 }
 
 pub fn parquet_copy_function() -> CopyFunction {
@@ -1290,20 +1302,14 @@ pub fn parquet_copy_function() -> CopyFunction {
     function.execution_mode = Some(Arc::new(parquet_write_execution_mode));
     function.prepare_batch = Some(Arc::new(parquet_write_prepare_batch));
     function.flush_batch = Some(Arc::new(parquet_write_flush_batch));
-    // `ParquetWriteDesiredBatchSize`.
-    function.copy_to_initialize_local = Some(Arc::new(|_| {
-        Ok(Box::new(RowBuffer::default()) as roastedduck_function::copy::CopyLocalState)
-    }));
-    function.copy_to_sink_local = Some(Arc::new(parquet_write_sink_local));
-    function.copy_to_combine = Some(Arc::new(parquet_write_combine));
+    // `ParquetWriteDesiredBatchSize`: `DEFAULT_ROW_GROUP_SIZE`.
     function.desired_batch_size = Some(Arc::new(|data| {
         bind_data(data).map_or(0, |data| data.options.row_group_size as u64)
     }));
     function.copy_to_finalize = Some(Arc::new(parquet_write_finalize));
     function.copy_to_get_written_statistics = Some(Arc::new(parquet_write_get_written_statistics));
     function.copy_to_file_size = Some(Arc::new(parquet_write_file_size));
-    function.rotate_files = Some(Arc::new(parquet_write_rotate_files));
-    function.rotate_next_file = Some(Arc::new(parquet_write_rotate_next_file));
+    function.copy_to_propagate_statistics = Some(Arc::new(parquet_copy_to_propagate_statistics));
     function.copy_from_bind = Some(Arc::new(parquet_copy_from_bind));
     function.copy_from_function = crate::scan::read_parquet_functions()
         .into_iter()

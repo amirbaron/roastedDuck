@@ -74,6 +74,9 @@ pub trait WriteType: Send + std::fmt::Debug + 'static {
     }
     /// Whether the column chunk gets statistics at all (`InitializeStats` is not null).
     const HAS_STATISTICS: bool = true;
+    /// Whether dictionary-encoded values update the statistics per row instead of once per
+    /// distinct value (`STATS_PER_OCCURRENCE`: floating point statistics count every NaN).
+    const STATS_PER_OCCURRENCE: bool = false;
 }
 
 /// A fast hasher for the dictionaries (multiply-rotate with a final fold).
@@ -305,6 +308,80 @@ numeric_cast!(
     }
 );
 
+/// A timestamp written as an Impala INT96 (`WRITE_TIMESTAMP_AS_INT96`,
+/// `ParquetTimestamp*Int96Operator` and `TimestampToImpalaTimestamp`): nanoseconds of the day,
+/// then the Julian day, without statistics. `UNIT` is the source's ticks per second (1 for
+/// `TIMESTAMP_S`, 1,000 for `_MS`, 1,000,000 for microseconds, 1,000,000,000 for `_NS`).
+#[derive(Debug)]
+pub struct TimestampInt96<const UNIT: u64>;
+
+/// `JULIAN_TO_UNIX_EPOCH_DAYS`.
+const JULIAN_TO_UNIX_EPOCH_DAYS: i64 = 2_440_588;
+
+impl<const UNIT: u64> TimestampInt96<UNIT> {
+    /// The 12 bytes of the INT96 value of a source timestamp.
+    fn impala(value: i64) -> Result<[u8; 12]> {
+        const MICROS_PER_DAY: i64 = 86_400_000_000;
+        let micros = if value == i64::MAX || value == -i64::MAX {
+            // `FromEpoch*PossiblyInfinite` keeps the infinities.
+            value
+        } else {
+            match UNIT {
+                1 => value
+                    .checked_mul(1_000_000)
+                    .ok_or_else(|| Error::conversion("Could not convert Timestamp(S) to Timestamp(US)"))?,
+                1_000 => value
+                    .checked_mul(1_000)
+                    .ok_or_else(|| Error::conversion("Could not convert Timestamp(MS) to Timestamp(US)"))?,
+                1_000_000_000 => value / 1_000,
+                _ => value,
+            }
+        };
+        let days = micros.div_euclid(MICROS_PER_DAY);
+        let time = micros.rem_euclid(MICROS_PER_DAY);
+        let mut bytes = [0u8; 12];
+        bytes[..8].copy_from_slice(&((time as u64).wrapping_mul(1_000)).to_le_bytes());
+        bytes[8..].copy_from_slice(&((days + JULIAN_TO_UNIX_EPOCH_DAYS) as u32).to_le_bytes());
+        Ok(bytes)
+    }
+}
+
+impl<const UNIT: u64> WriteType for TimestampInt96<UNIT> {
+    type Src<'a> = i64;
+    type Key = i64;
+    type Stats = NoStatistics;
+    const PARQUET_TYPE: Type = Type::INT96;
+    const FALLBACK: FallbackEncoding = FallbackEncoding::Plain;
+    const HAS_STATISTICS: bool = false;
+
+    fn new_stats() -> NoStatistics {
+        NoStatistics
+    }
+    type Batch<'a> = &'a [i64];
+    fn batch(vector: &Vector) -> Self::Batch<'_> {
+        vector.values::<i64>()
+    }
+    fn get(batch: Self::Batch<'_>, row: usize) -> Self::Src<'_> {
+        batch[row]
+    }
+    fn key(src: i64) -> i64 {
+        src
+    }
+    fn write_plain(src: i64, out: &mut Vec<u8>) -> Result<()> {
+        out.extend_from_slice(&Self::impala(src)?);
+        Ok(())
+    }
+    fn update_stats(_: &mut NoStatistics, _: i64) -> Result<()> {
+        Ok(())
+    }
+    fn hash(src: i64) -> Result<u64> {
+        Ok(xxhash64(&Self::impala(src)?))
+    }
+    fn row_size(_: i64) -> usize {
+        12
+    }
+}
+
 /// A floating-point value (`FloatingPointOperator` over `float_na_equal`): NaNs compare
 /// equal in the dictionary and do not enter min/max.
 #[derive(Debug)]
@@ -335,6 +412,7 @@ macro_rules! float_type {
             type Stats = NumericStatistics<$ty>;
             const PARQUET_TYPE: Type = Type::$parquet;
             const FALLBACK: FallbackEncoding = FallbackEncoding::ByteStreamSplit;
+            const STATS_PER_OCCURRENCE: bool = true;
 
             fn new_stats() -> Self::Stats {
                 NumericStatistics::new(true, true)

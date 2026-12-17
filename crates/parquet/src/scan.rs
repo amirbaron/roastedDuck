@@ -43,6 +43,7 @@ pub(crate) fn set_file_cache_options(context: &ClientContext, options: &mut Parq
     let disable_prefetch = setting_bool_checked(context, "disable_parquet_prefetching")?;
     options.prefetch = prefetch_all && !disable_prefetch;
     options.disable_prefetch = disable_prefetch;
+    options.use_page_index = setting_bool_checked(context, "parquet_use_page_index")?;
     options.file_cache = context.function_client.external_file_cache();
     options.cache_validation = roastedduck_function::external_file_cache::CacheValidationMode::of_client(
         Some(&context.function_client),
@@ -404,6 +405,13 @@ fn parse_options(
                 let cache = context.function_client.object_cache();
                 options.encryption = Some(crate::crypto::parse_encryption_config(value, cache.as_deref())?);
             }
+            b"prefetch_strategy" => {
+                options.prefetch_strategy = crate::schema::PrefetchStrategy::parse(&value.to_varchar()?)?;
+            }
+            b"utf8_validation" => {
+                options.utf8_validation = crate::schema::Utf8Validation::parse(&value.to_varchar()?)?;
+            }
+            b"int96_as" => options.int96_as = crate::schema::Int96As::parse(&value.to_varchar()?)?,
             // `compression` and `debug_use_openssl` are accepted and ignored.
             _ => {}
         }
@@ -1022,13 +1030,24 @@ pub(crate) fn child_projections(column: &ColumnIndex) -> Vec<ChildProjection> {
         .collect()
 }
 
+/// What a scan of `data` needs to skip pages with the page index.
+fn page_index_scan(data: &ParquetBindData) -> crate::reader::PageIndexScan {
+    crate::reader::PageIndexScan {
+        casts: Arc::clone(&data.casts),
+        can_have_nan: data.options.can_have_nan,
+    }
+}
+
 /// Opens file `file_index` and maps its columns onto the requested global columns
 /// (`CreateReader` + `CreateMapping` + `PrepareReader` + `InitializeScan`).
 fn open_file(data: &ParquetBindData, file_index: usize, column_ids: &[u64]) -> Result<FileScan> {
     let file = prepare_file(data, file_index, column_ids, &[])?;
-    let state = file
+    let mut state = file
         .reader
         .initialize_scan(file.row_groups, &file.scan_columns, file.reader_filters)?;
+    if data.options.use_page_index {
+        state.use_page_index(page_index_scan(data));
+    }
     Ok(FileScan {
         state,
         sources: file.sources,
@@ -1328,8 +1347,9 @@ type Morsel = (Arc<PreparedFile>, usize, Option<usize>, u64);
 
 impl Cursor {
     /// Logs the row groups of `file` handed out up to `end` that were not logged yet, as
-    /// `ParquetReader::Scan` does when it starts each: `read` (all of them with
-    /// `all_read`) is read, the others are skipped by their statistics.
+    /// `ParquetReader::Scan` does when it starts each: the ones before `read` are skipped
+    /// by their statistics; `read` itself is logged by its reader once its page index has
+    /// been consulted; with `all_read` (no column is read) all of them are read.
     fn log_row_groups(
         &self,
         file: &PreparedFile,
@@ -1344,11 +1364,10 @@ impl Cursor {
             return Ok(());
         }
         for group in self.claimed_groups..end {
-            let event = if all_read || read == Some(group) {
-                "ReadRowGroup"
-            } else {
-                "SkipRowGroup"
-            };
+            if !all_read && read == Some(group) {
+                continue;
+            }
+            let event = if all_read { "ReadRowGroup" } else { "SkipRowGroup" };
             logger.log_bytes(
                 "ParquetReader",
                 event,
@@ -1522,6 +1541,12 @@ fn read_parquet_parallel_scan(
         let Some((file, file_index, group, batch_index)) = next else {
             return Ok(false);
         };
+        let logger = global
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .logger
+            .clone();
         local.batch_index = batch_index;
         local.file_index = file_index;
         if group.is_some() {
@@ -1540,11 +1565,16 @@ fn read_parquet_parallel_scan(
                 match &mut local.state {
                     Some(state) if same_file => state.restart(vec![group]),
                     _ => {
-                        local.state = Some(file.reader.initialize_scan(
+                        let mut state = file.reader.initialize_scan(
                             vec![group],
                             &file.scan_columns,
                             file.reader_filters.clone(),
-                        )?);
+                        )?;
+                        if data.options.use_page_index {
+                            state.use_page_index(page_index_scan(data));
+                        }
+                        state.set_logger(logger);
+                        local.state = Some(state);
                     }
                 }
             }
@@ -1773,6 +1803,9 @@ fn read_parquet_parameters() -> Vec<(String, LogicalType)> {
             ("encryption_config", LogicalType::ANY),
             ("parquet_version", LogicalType::VARCHAR),
             ("can_have_nan", LogicalType::BOOLEAN),
+            ("prefetch_strategy", LogicalType::VARCHAR),
+            ("utf8_validation", LogicalType::VARCHAR),
+            ("int96_as", LogicalType::VARCHAR),
         ]
         .into_iter()
         .map(|(name, ty)| (name.to_owned(), ty)),

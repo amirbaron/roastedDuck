@@ -115,20 +115,20 @@ pub struct CopyFunctionFileStatistics {
     pub footer_size_bytes: Value,
     /// Per column: statistic name -> value.
     pub column_statistics: Vec<(roastedduck_common::ByteString, Vec<(String, Value)>)>,
+    /// Format-specific statistics in insertion order (e.g. Parquet's `row_group_count`).
+    pub extra_info: Vec<(String, Value)>,
 }
 
 /// `copy_to_get_written_statistics`: the statistics of a finalized file.
 pub type CopyToGetWrittenStatistics =
     Arc<dyn Fn(&dyn FunctionData, &CopyGlobalState) -> Result<CopyFunctionFileStatistics> + Send + Sync>;
-/// The bytes written to a file so far (for `FILE_SIZE_BYTES` rotation).
+/// The bytes written to a file so far (`file_size_bytes`, for `FILE_SIZE_BYTES` rotation).
 pub type CopyToFileSize = Arc<dyn Fn(&CopyGlobalState) -> u64 + Send + Sync>;
-/// `rotate_files`: whether a write with this bind data and `FILE_SIZE_BYTES` limit is
-/// split into several files.
-pub type CopyRotateFiles = Arc<dyn Fn(&dyn FunctionData, Option<u64>) -> bool + Send + Sync>;
-/// `rotate_next_file`: whether the current file is complete and the next chunk goes to
-/// a new one.
-pub type CopyRotateNextFile =
-    Arc<dyn Fn(&CopyGlobalState, &dyn FunctionData, Option<u64>) -> bool + Send + Sync>;
+/// `copy_to_propagate_statistics`: sees, for every copied column, whether its statistics
+/// are known (`Some`) and if so whether it can hold NULLs (DuckDB's
+/// `CopyToPropagateStatsInput`). Returns the bind data to use instead, if it changes.
+pub type CopyToPropagateStatistics =
+    Arc<dyn Fn(&dyn FunctionData, &[Option<bool>]) -> Option<Arc<dyn FunctionData>> + Send + Sync>;
 /// `copy_from_bind`: the bind data of the reader for the target columns.
 pub type CopyFromBind = Arc<
     dyn Fn(
@@ -169,18 +169,7 @@ pub type CopyPrepareBatch =
 /// `flush_batch`: writes a prepared batch (one thread at a time, in batch order).
 pub type CopyFlushBatch =
     Arc<dyn Fn(&dyn FunctionData, &CopyGlobalState, PreparedBatch) -> Result<()> + Send + Sync>;
-/// The state of one thread of a parallel write (DuckDB's `LocalFunctionData`).
-pub type CopyLocalState = Box<dyn Any + Send>;
-/// `copy_to_initialize_local`.
-pub type CopyToInitializeLocal = Arc<dyn Fn(&dyn FunctionData) -> Result<CopyLocalState> + Send + Sync>;
-/// `copy_to_sink` with the thread's local state (parallel writes).
-pub type CopyToSinkLocal = Arc<
-    dyn Fn(&dyn FunctionData, &CopyGlobalState, &mut CopyLocalState, &DataChunk) -> Result<()> + Send + Sync,
->;
-/// `copy_to_combine`: hands a thread's remaining rows to the file.
-pub type CopyToCombine =
-    Arc<dyn Fn(&dyn FunctionData, &CopyGlobalState, CopyLocalState) -> Result<()> + Send + Sync>;
-/// `desired_batch_size`: the rows per prepared batch (0: any).
+/// `desired_batch_size`: the rows per batch when `ROW_GROUP_SIZE` is not given (0: any).
 pub type CopyDesiredBatchSize = Arc<dyn Fn(&dyn FunctionData) -> u64 + Send + Sync>;
 
 /// What a `plan` callback sees (the bound query of `COPY ... TO`).
@@ -223,13 +212,10 @@ pub struct CopyFunction {
     pub copy_to_finalize: Option<CopyToFinalize>,
     /// The statistics of a written file for `RETURN_STATS` (`copy_to_get_written_statistics`).
     pub copy_to_get_written_statistics: Option<CopyToGetWrittenStatistics>,
-    /// Whether the format can split its output by size (`rotate_files`), and the size.
+    /// The bytes written to a file so far (`file_size_bytes`), for `FILE_SIZE_BYTES`.
     pub copy_to_file_size: Option<CopyToFileSize>,
-    /// Splits writes into several files (`rotate_files`); without it, writes rotate on
-    /// `FILE_SIZE_BYTES` alone.
-    pub rotate_files: Option<CopyRotateFiles>,
-    /// When to start the next file (`rotate_next_file`).
-    pub rotate_next_file: Option<CopyRotateNextFile>,
+    /// Learns from the statistics of the copied query (`copy_to_propagate_statistics`).
+    pub copy_to_propagate_statistics: Option<CopyToPropagateStatistics>,
     pub copy_from_bind: Option<CopyFromBind>,
     pub copy_from_function: Option<TableFunction>,
     /// How writes run (`execution_mode`); regular without it.
@@ -238,11 +224,6 @@ pub struct CopyFunction {
     pub prepare_batch: Option<CopyPrepareBatch>,
     pub flush_batch: Option<CopyFlushBatch>,
     pub desired_batch_size: Option<CopyDesiredBatchSize>,
-    /// Parallel writes with thread-local state (`copy_to_initialize_local`,
-    /// `copy_to_sink`, `copy_to_combine`).
-    pub copy_to_initialize_local: Option<CopyToInitializeLocal>,
-    pub copy_to_sink_local: Option<CopyToSinkLocal>,
-    pub copy_to_combine: Option<CopyToCombine>,
     /// Rewrites `COPY ... TO` into another COPY (`plan`); the format then has no option
     /// list of its own.
     pub plan: Option<CopyPlan>,
@@ -271,17 +252,13 @@ impl CopyFunction {
             copy_to_finalize: None,
             copy_to_get_written_statistics: None,
             copy_to_file_size: None,
-            rotate_files: None,
-            rotate_next_file: None,
+            copy_to_propagate_statistics: None,
             copy_from_bind: None,
             copy_from_function: None,
             execution_mode: None,
             prepare_batch: None,
             flush_batch: None,
             desired_batch_size: None,
-            copy_to_initialize_local: None,
-            copy_to_sink_local: None,
-            copy_to_combine: None,
             plan: None,
             serialize: None,
         }

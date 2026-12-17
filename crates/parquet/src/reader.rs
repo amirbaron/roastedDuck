@@ -277,10 +277,27 @@ impl ParquetReader {
                 .get(index)
                 .ok_or_else(|| Error::internal("scanned column index out of range"))?;
             if children[index].is_none() {
-                children[index] = Some(ColumnReader::create(&context, schema, &column.children)?);
+                let mut reader = ColumnReader::create(&context, schema, &column.children)?;
+                if let ColumnReader::Leaf(leaf) = &mut reader {
+                    leaf.set_root();
+                }
+                children[index] = Some(reader);
             }
             column_ids.push(index);
         }
+        // The filter columns whose pages a page index can rule out: plain (non-nested,
+        // non-repeated) columns only.
+        let page_index_schemas = filters
+            .iter()
+            .map(|(position, _)| {
+                let schema = self.root_schema.children.get(*column_ids.get(*position)?)?;
+                let plain = schema.kind == SchemaKind::Column
+                    && schema.children.is_empty()
+                    && schema.max_repeat == 0
+                    && !schema.logical_type.is_nested();
+                plain.then(|| schema.clone())
+            })
+            .collect();
         Ok(ReaderScanState {
             context,
             group_indexes: row_groups,
@@ -293,6 +310,11 @@ impl ParquetReader {
             prefetch: self.options.prefetch,
             read_ahead: crate::file::ReadAheadBuffer::default(),
             filters,
+            page_index_schemas,
+            page_index_scan: None,
+            logger: None,
+            page_index: None,
+            page_index_range: 0,
             columns: Vec::new(),
             defines: vec![0; STANDARD_VECTOR_SIZE],
             repeats: vec![0; STANDARD_VECTOR_SIZE],
@@ -430,10 +452,28 @@ pub struct ReaderScanState {
     /// The filters to apply, by output column (`ScanFilter`s); evaluated first, so the
     /// other columns are skipped when no row passes.
     filters: Vec<(usize, TableFilter)>,
+    /// For each filter, the schema of its column when a page index can prune its pages.
+    page_index_schemas: Vec<Option<ColumnSchema>>,
+    /// How the page index is used, if it is (`use_page_index`).
+    page_index_scan: Option<PageIndexScan>,
+    /// Logs the row groups read and the pages skipped, for the scan's operator.
+    logger: Option<roastedduck_function::logging::OperatorLogger>,
+    /// The page index of the current row group when it rules out pages
+    /// (`page_index_active`), and the range of its rows being read.
+    page_index: Option<Arc<crate::page_index::RowGroupPageIndex>>,
+    page_index_range: usize,
     /// The columns of the chunk being read.
     columns: Vec<Option<Vector>>,
     defines: Vec<u8>,
     repeats: Vec<u8>,
+}
+
+/// What a scan needs to prune pages with the page index (`parquet_use_page_index`).
+#[derive(Debug, Clone)]
+pub struct PageIndexScan {
+    pub casts: Arc<roastedduck_function::cast::CastFunctionSet>,
+    /// `ParquetOptions::can_have_nan`.
+    pub can_have_nan: bool,
 }
 
 impl ReaderScanState {
@@ -444,6 +484,243 @@ impl ReaderScanState {
         self.offset_in_group = 0;
         self.group_rows = 0;
         self.finished = false;
+        self.page_index = None;
+        self.page_index_range = 0;
+    }
+
+    /// Logs the row groups read (`ReadRowGroup`, `SkipRowGroup` when the page index rules
+    /// out all of their rows) and the pages skipped (`SkipPages`).
+    pub fn set_logger(&mut self, logger: Option<roastedduck_function::logging::OperatorLogger>) {
+        self.logger = logger;
+    }
+
+    /// Lets the scan skip the pages the page index rules out (`parquet_use_page_index`).
+    pub fn use_page_index(&mut self, scan: PageIndexScan) {
+        self.page_index_scan = Some(scan);
+    }
+
+    /// `ParquetReader::PreparePageIndex`: a page index that cannot be read or evaluated
+    /// is ignored, the row group is then read as if it had none. Corrupt index bytes
+    /// surface as Thrift protocol errors, invalid input or reads past the end of the file,
+    /// so only the errors that do not come from the file itself are propagated.
+    fn prepare_page_index(&mut self, group_index: usize, group: &crate::thrift::RowGroup) -> Result<()> {
+        self.page_index = None;
+        self.page_index_range = 0;
+        if let Err(error) = self.prepare_page_index_internal(group_index, group) {
+            use roastedduck_common::ErrorKind as K;
+            if matches!(error.kind(), K::Internal | K::Interrupt | K::OutOfMemory | K::Fatal) {
+                return Err(error);
+            }
+            self.page_index = None;
+        }
+        Ok(())
+    }
+
+    /// `ParquetReader::PreparePageIndexInternal`.
+    fn prepare_page_index_internal(&mut self, group_index: usize, group: &crate::thrift::RowGroup) -> Result<()> {
+        use crate::page_index::{
+            IndexBuffer, PageRowRange, RowGroupPageIndex, column_index_is_valid, filter_pages, has_column_index,
+            has_offset_index, intersect_row_ranges, offset_index_is_valid, pages_to_row_ranges, read_column_index,
+            read_offset_index, row_count,
+        };
+        let Some(scan) = self.page_index_scan.clone() else {
+            return Ok(());
+        };
+        if self.filters.is_empty()
+            || self.context.decryption.is_some()
+            || group.num_rows <= 0
+            || self.offset_in_group == self.group_rows
+        {
+            // No filters to prune with, or the row group was skipped already.
+            return Ok(());
+        }
+        let row_group_num_rows = group.num_rows as u64;
+        let file = Arc::clone(&self.context.file);
+        let file_size = file.size();
+        // The filter columns whose column chunks carry a page index.
+        let mut filter_columns = Vec::new();
+        let mut column_index_begin = u64::MAX;
+        let mut column_index_end = 0u64;
+        for (filter_index, schema) in self.page_index_schemas.iter().enumerate() {
+            let Some(schema) = schema else {
+                continue;
+            };
+            let Some(chunk) = group.columns.get(schema.column_index) else {
+                continue;
+            };
+            if !has_column_index(chunk) || !has_offset_index(chunk) {
+                continue;
+            }
+            let begin = chunk.column_index_offset.unwrap_or(0) as u64;
+            column_index_begin = column_index_begin.min(begin);
+            column_index_end =
+                column_index_end.max(begin + u64::from(chunk.column_index_length.unwrap_or(0).unsigned_abs()));
+            filter_columns.push((filter_index, schema.column_index));
+        }
+        if filter_columns.is_empty() {
+            return Ok(());
+        }
+        // The OffsetIndex of every column chunk the scan reads: to turn pages into rows
+        // (filter columns) and to find the pages of those rows (all columns).
+        let mut scanned_column_chunks = Vec::new();
+        for &column in &self.column_ids {
+            self.root.child_mut(column)?.gather_column_chunks(&mut scanned_column_chunks);
+        }
+        scanned_column_chunks.sort_unstable();
+        scanned_column_chunks.dedup();
+        let mut offset_index_begin = u64::MAX;
+        let mut offset_index_end = 0u64;
+        for &chunk_index in &scanned_column_chunks {
+            let Some(chunk) = group.columns.get(chunk_index) else {
+                continue;
+            };
+            if !has_offset_index(chunk) {
+                continue;
+            }
+            let begin = chunk.offset_index_offset.unwrap_or(0) as u64;
+            offset_index_begin = offset_index_begin.min(begin);
+            offset_index_end =
+                offset_index_end.max(begin + u64::from(chunk.offset_index_length.unwrap_or(0).unsigned_abs()));
+        }
+        if column_index_end > file_size || offset_index_end > file_size {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Failed to read file \"{}\": metadata is corrupt. Page index lies outside the file",
+                self.context.file_name
+            )));
+        }
+        // The indexes are stored next to each other: one read covers them.
+        let index_begin = column_index_begin.min(offset_index_begin);
+        let index_end = column_index_end.max(offset_index_end);
+        let buffer = IndexBuffer::read(&file, index_begin, index_end)?;
+        let mut page_may_match = Vec::with_capacity(filter_columns.len());
+        let mut any_page_pruned = false;
+        for &(filter_index, chunk_index) in &filter_columns {
+            let chunk = &group.columns[chunk_index];
+            let column_index = read_column_index(&file, &buffer, chunk)?;
+            if !column_index_is_valid(&column_index, column_index.null_pages.len()) {
+                page_may_match.push(Vec::new());
+                continue;
+            }
+            let schema = self.page_index_schemas[filter_index]
+                .as_ref()
+                .ok_or_else(|| Error::internal("page index filter without its column"))?;
+            let can_have_nan = chunk
+                .meta_data
+                .as_ref()
+                .and_then(|meta| meta.statistics.as_ref())
+                .map_or(scan.can_have_nan, |stats| crate::statistics::can_have_nan(stats, scan.can_have_nan));
+            let pages = filter_pages(
+                schema,
+                &column_index,
+                &self.filters[filter_index].1,
+                can_have_nan,
+                &scan.casts,
+            )?;
+            any_page_pruned = any_page_pruned || pages.iter().any(|may_match| !may_match);
+            page_may_match.push(pages);
+        }
+        if !any_page_pruned {
+            // Every page may match: the OffsetIndex is not needed.
+            return Ok(());
+        }
+        let mut page_index = RowGroupPageIndex {
+            offset_indexes: Vec::new(),
+            chunk_rows: group
+                .columns
+                .iter()
+                .map(|chunk| chunk.meta_data.as_ref().map_or(0, |meta| meta.num_values.max(0) as u64))
+                .collect(),
+            row_ranges: Vec::new(),
+        };
+        page_index.offset_indexes.resize_with(group.columns.len(), || None);
+        for &chunk_index in &scanned_column_chunks {
+            let Some(chunk) = group.columns.get(chunk_index) else {
+                continue;
+            };
+            if !has_offset_index(chunk) {
+                continue;
+            }
+            let offset_index = read_offset_index(&file, &buffer, chunk)?;
+            if !offset_index_is_valid(&offset_index, row_group_num_rows, file_size, chunk) {
+                continue;
+            }
+            page_index.offset_indexes[chunk_index] = Some(offset_index);
+        }
+        // The rows that may match: the rows of the pages that may match, intersected over
+        // the filter columns.
+        let mut row_ranges: Option<Vec<PageRowRange>> = None;
+        for (index, &(_, chunk_index)) in filter_columns.iter().enumerate() {
+            let Some(offset_index) = page_index.offset_index(chunk_index) else {
+                continue;
+            };
+            if page_may_match[index].len() != offset_index.page_locations.len() {
+                continue;
+            }
+            let column_ranges = pages_to_row_ranges(offset_index, &page_may_match[index], row_group_num_rows);
+            row_ranges = Some(match row_ranges {
+                None => column_ranges,
+                Some(ranges) => intersect_row_ranges(&ranges, &column_ranges),
+            });
+        }
+        let Some(row_ranges) = row_ranges else {
+            return Ok(());
+        };
+        let rows_kept = row_count(&row_ranges);
+        if rows_kept == row_group_num_rows {
+            return Ok(());
+        }
+        if let Some(logger) = &self.logger {
+            logger.log_bytes(
+                "ParquetReader",
+                "SkipPages",
+                &[
+                    ("file", self.context.file_name.as_ref().into()),
+                    ("row_group_id", group_index.to_string().into()),
+                    ("rows_skipped", (row_group_num_rows - rows_kept).to_string().into()),
+                    ("rows_total", row_group_num_rows.to_string().into()),
+                ],
+            )?;
+        }
+        if row_ranges.is_empty() {
+            // No page of the row group can hold a match: skip the row group.
+            self.offset_in_group = self.group_rows;
+            return Ok(());
+        }
+        page_index.row_ranges = row_ranges;
+        let page_index = Arc::new(page_index);
+        for &column in &self.column_ids {
+            self.root.child_mut(column)?.initialize_page_index(&page_index);
+        }
+        self.page_index = Some(page_index);
+        Ok(())
+    }
+
+    /// `ParquetReader::SkipToPageIndexRows`: skips to the next rows that may match; returns
+    /// how many rows to read from there (0 once none are left in the row group).
+    fn skip_to_page_index_rows(&mut self) -> Result<usize> {
+        let Some(page_index) = self.page_index.clone() else {
+            return Ok(0);
+        };
+        let ranges = &page_index.row_ranges;
+        while self.page_index_range < ranges.len() && ranges[self.page_index_range].end <= self.offset_in_group {
+            self.page_index_range += 1;
+        }
+        let Some(range) = ranges.get(self.page_index_range) else {
+            // No rows that may match are left: skip the rest of the row group.
+            self.offset_in_group = self.group_rows;
+            return Ok(0);
+        };
+        if range.begin > self.offset_in_group {
+            // Skip the rows in front of the range in every column: with an OffsetIndex this
+            // jumps over the pages.
+            let skip_count = (range.begin - self.offset_in_group) as usize;
+            for &column in &self.column_ids {
+                self.root.child_mut(column)?.skip(skip_count);
+            }
+            self.offset_in_group += skip_count as u64;
+        }
+        // Stay within the range, so that no page that was ruled out is touched.
+        Ok((STANDARD_VECTOR_SIZE as u64).min(range.end - self.offset_in_group) as usize)
     }
 
     /// Reads the next chunk of the scanned columns into `output` (one vector per scan
@@ -467,19 +744,47 @@ impl ReaderScanState {
                     .get(group_index)
                     .ok_or_else(|| Error::internal("row group index out of range"))?;
                 self.read_ahead.clear();
-                self.group_rows = group.num_rows.max(0) as u64;
+                if group.num_rows < 0 {
+                    return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                        "Failed to read file \"{}\": metadata is corrupt. Row group has invalid number of rows ({})",
+                        self.context.file_name,
+                        group.num_rows
+                    )));
+                }
+                self.group_rows = group.num_rows as u64;
                 let mut to_scan = 0;
                 for &column in &self.column_ids {
                     let reader = self.root.child_mut(column)?;
                     reader.initialize_read(group_index, group, &self.context)?;
                     to_scan += reader.total_compressed_size();
                 }
-                if self.prefetch && self.group_rows > 0 {
+                // The row group statistics could not rule the row group out: the page index
+                // may still rule out pages.
+                self.prepare_page_index(group_index, group)?;
+                if let Some(logger) = &self.logger {
+                    let skipped = self.offset_in_group == self.group_rows;
+                    logger.log_bytes(
+                        "ParquetReader",
+                        if skipped { "SkipRowGroup" } else { "ReadRowGroup" },
+                        &[
+                            ("file", self.context.file_name.as_ref().into()),
+                            ("row_group_id", group_index.to_string().into()),
+                        ],
+                    )?;
+                }
+                if self.prefetch && self.group_rows > 0 && self.offset_in_group < self.group_rows {
                     self.prefetch_row_group(group, to_scan)?;
                 }
                 continue;
             }
-            let count = (STANDARD_VECTOR_SIZE as u64).min(self.group_rows - self.offset_in_group) as usize;
+            let mut count = (STANDARD_VECTOR_SIZE as u64).min(self.group_rows - self.offset_in_group) as usize;
+            if self.page_index.is_some() {
+                // Read only the rows of pages that may match according to the page index.
+                count = self.skip_to_page_index_rows()?;
+                if count == 0 {
+                    continue;
+                }
+            }
             self.offset_in_group += count as u64;
             self.columns.clear();
             self.columns.resize(self.column_ids.len(), None);

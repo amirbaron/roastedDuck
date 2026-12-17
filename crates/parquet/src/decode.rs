@@ -402,8 +402,8 @@ impl RleBpDecoder {
         let width = usize::from(self.bit_width);
         let bits = self.bit_position + count * width;
         let remaining = self.cursor.remaining();
-        // `src.available(count * width / BITPACK_DLEN)`: only whole bytes are checked.
-        if count * width / 8 > remaining.len() {
+        // `src.available(...)`: every byte touched from the current bit position.
+        if bits.div_ceil(8) > remaining.len() {
             return Err(out_of_buffer());
         }
         if let Some(out) = out {
@@ -496,7 +496,10 @@ impl DbpDecoder {
         let previous_value = zigzag_to_int(buffer.read_varint()?);
         let consumed = before - buffer.len();
         cursor.consume(consumed);
-        if !(block_size % miniblocks_per_block == 0 && values_per_miniblock % GROUP_SIZE as u64 == 0) {
+        if !(block_size % miniblocks_per_block == 0
+            && values_per_miniblock > 0
+            && values_per_miniblock % GROUP_SIZE as u64 == 0)
+        {
             return Err(Error::invalid_input(
                 "Parquet file has invalid block sizes for DELTA_BINARY_PACKED",
             ));
@@ -552,6 +555,11 @@ impl DbpDecoder {
     pub fn finalize(&mut self) -> Result<()> {
         if self.miniblock_offset == self.values_per_miniblock {
             return Ok(());
+        }
+        if self.miniblock_offset > self.values_per_miniblock {
+            return Err(Error::invalid_input(
+                "Parquet file has invalid miniblocks for DELTA_BINARY_PACKED",
+            ));
         }
         let remaining = self.values_per_miniblock - self.miniblock_offset;
         self.decode::<i64>(None, remaining)
