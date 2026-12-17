@@ -252,6 +252,7 @@ pub fn push_collation_with(
     match ty.id() {
         LogicalTypeId::Varchar => push_varchar_collation(context, source, ty, kind),
         LogicalTypeId::TimeTz => Ok((wrap(context, "timetz_byte_comparable", source)?, true)),
+        LogicalTypeId::Bit => Ok((wrap(context, "bitstring_byte_comparable", source)?, true)),
         LogicalTypeId::Interval => Ok((wrap(context, "normalized_interval", source)?, true)),
         LogicalTypeId::Variant => {
             // 2.0.1 `GetVariantCollationFunctions`: VARIANT compares, sorts, groups and hashes

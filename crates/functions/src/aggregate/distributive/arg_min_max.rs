@@ -307,8 +307,8 @@ fn bind_decimal<const MAX: bool>(
 fn add_arg_min_max<const MAX: bool>(set: &mut AggregateFunctionSet, null_handling: NullHandling) {
     let first = set.functions.len();
     add_arg_min_max_overloads::<MAX>(set, null_handling);
-    // `ArgMinMaxBase::Bind` / `VectorArgMinMaxBase::Bind`: a VARCHAR ordering argument is
-    // compared collated.
+    // `ArgMinMaxBase::Bind` / `VectorArgMinMaxBase::Bind`: the ordering argument is compared
+    // collated.
     for function in &mut set.functions[first..] {
         function.collation = roastedduck_function::AggregateCollation::Argument(1);
     }
@@ -575,7 +575,9 @@ fn arg_set<const MAX: bool>(name: &str, null_handling: NullHandling, top_n: bool
     let mut set = AggregateFunctionSet::new(name);
     add_arg_min_max::<MAX>(&mut set, null_handling);
     if top_n {
-        set.add(arg_min_max_n::<MAX>(null_handling));
+        let mut function = arg_min_max_n::<MAX>(null_handling);
+        function.collation = roastedduck_function::AggregateCollation::Argument(1);
+        set.add(function);
     }
     set.renamed(name)
 }

@@ -435,11 +435,13 @@ fn min_max_set<const MAX: bool>(name: &str) -> AggregateFunctionSet {
         AggregateFunction::unbound(vec![LogicalType::ANY], LogicalType::ANY, bind_min_max::<MAX>);
     function.collation = roastedduck_function::AggregateCollation::MinMax;
     set.add(function);
-    set.add(AggregateFunction::unbound(
+    let mut top_n = AggregateFunction::unbound(
         vec![LogicalType::ANY, LogicalType::BIGINT],
         LogicalType::list(LogicalType::ANY),
         bind_min_max_n::<MAX>,
-    ));
+    );
+    top_n.collation = roastedduck_function::AggregateCollation::MinMax;
+    set.add(top_n);
     set.renamed(name)
 }
 

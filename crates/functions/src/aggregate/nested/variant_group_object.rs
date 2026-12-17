@@ -42,6 +42,7 @@ fn pack_pair(keys: &Vector, values: &Vector, count: usize) -> Result<Vector> {
 /// The VARIANT OBJECT of the collected pairs (`VariantObjSource::Emit`), in insertion order.
 fn build_object(pairs: &Vector, count: usize) -> Result<Value> {
     let mut fields: Vec<(ByteString, Value)> = Vec::with_capacity(count);
+    let mut seen: std::collections::HashSet<ByteString> = std::collections::HashSet::with_capacity(count);
     for row in 0..count {
         let pair = pairs.get_value(row);
         let children = pair.children().unwrap_or_default();
@@ -53,7 +54,7 @@ fn build_object(pairs: &Vector, count: usize) -> Result<Value> {
         }
         let key = key.to_varchar_bytes()?;
         // The VARIANT type does not support duplicate keys.
-        if fields.iter().any(|(existing, _)| *existing == key) {
+        if !seen.insert(key.clone()) {
             return Err(Error::invalid_input(format!(
                 "variant_group_object contains duplicate key \"{}\"",
                 String::from_utf8_lossy(key.as_bytes())
@@ -61,19 +62,7 @@ fn build_object(pairs: &Vector, count: usize) -> Result<Value> {
         }
         fields.push((key, value.clone()));
     }
-    let object_type = LogicalType::struct_type(
-        fields
-            .iter()
-            .map(|(key, _)| (key.clone(), LogicalType::variant()))
-            .collect(),
-    );
-    let object = Value::struct_value(fields).reinterpret(object_type.clone());
-    let encoded = roastedduck_types::variant::encode(&[object], &object_type)?;
-    encoded
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or_else(|| Error::internal("variant_group_object produced no VARIANT"))
+    roastedduck_types::variant::encode_object(fields)
 }
 
 struct VariantGroupObject;

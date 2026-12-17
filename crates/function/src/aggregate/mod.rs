@@ -528,10 +528,10 @@ pub enum AggregateCollation {
     /// Arguments are used as they are.
     #[default]
     None,
-    /// A VARCHAR argument at this index is compared collated (`arg_min`/`arg_max`).
+    /// The argument at this index is compared collated (`arg_min`/`arg_max`).
     Argument(usize),
-    /// `BindMinMax`: a collated VARCHAR input turns `min(x)`/`max(x)` into
-    /// `arg_min(x, collated x)`/`arg_max(x, collated x)`.
+    /// `BindMinMax` / `MinMaxNBind`: an input with a collation (`MinMaxUsesCollation`) turns
+    /// `min(x[, n])`/`max(x[, n])` into `arg_min(x, collated x[, n])`/`arg_max(...)`.
     MinMax,
 }
 

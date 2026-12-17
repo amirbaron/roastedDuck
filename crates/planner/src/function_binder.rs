@@ -899,9 +899,9 @@ impl<'a> FunctionBinder<'a> {
         match function.collation {
             roastedduck_function::AggregateCollation::None => {}
             roastedduck_function::AggregateCollation::Argument(index) => {
-                if let Some(child) = children.get_mut(index)
-                    && child.return_type.physical_type() == roastedduck_types::PhysicalType::Varchar
-                {
+                // 2.0.1 `ArgMinMaxBase::Bind` / `ArgMinMaxNBind` push the ordering argument's
+                // collation whatever its type (TIMETZ, BIT and VARIANT order by their keys).
+                if let Some(child) = children.get_mut(index) {
                     let ty = child.return_type.clone();
                     let original =
                         std::mem::replace(child, Expression::constant(Value::null(LogicalType::SQLNULL)));
@@ -958,7 +958,9 @@ impl<'a> FunctionBinder<'a> {
                         function.name
                     )));
                 };
-                let types = [ty.clone(), collated.return_type.clone()];
+                // `min(x, n)` binds the top-N `arg_min(x, collated, n)` (`MinMaxNBind`).
+                let mut types = vec![ty.clone(), collated.return_type.clone()];
+                types.extend(children.get(1).map(|n| n.return_type.clone()));
                 let mut replacement = self
                     .bind_aggregate_overload(functions, &types)?
                     .map_err(|error| {
@@ -967,9 +969,11 @@ impl<'a> FunctionBinder<'a> {
                             error.raw_message()
                         ))
                     })?;
-                children.push(collated);
-                replacement.arguments[0] = ty.clone();
-                replacement.return_type = ty;
+                children.insert(1, collated);
+                if children.len() == 2 {
+                    replacement.arguments[0] = ty.clone();
+                    replacement.return_type = ty;
+                }
                 *function = replacement;
             }
         }

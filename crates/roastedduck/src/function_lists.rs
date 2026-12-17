@@ -265,6 +265,7 @@ pub(super) const CORE_FUNCTIONS: &[(FunctionKind, &str)] = &[
     (FunctionKind::Aggregate, "bit_xor"),
     (FunctionKind::Scalar, "bitstring"),
     (FunctionKind::Aggregate, "bitstring_agg"),
+    (FunctionKind::Scalar, "bitstring_byte_comparable"),
     (FunctionKind::Aggregate, "bool_and"),
     (FunctionKind::Aggregate, "bool_or"),
     (FunctionKind::Scalar, "can_cast_implicitly"),

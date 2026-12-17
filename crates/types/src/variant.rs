@@ -1013,6 +1013,26 @@ pub fn encode_value(value: &Value) -> Result<Option<Value>> {
 /// Converts a batch of values of type `ty` to VARIANT values (DuckDB's `CastToVARIANT`);
 /// NULL values give `None`.
 pub fn encode(values: &[Value], ty: &LogicalType) -> Result<Vec<Option<Value>>> {
+    encode_with(values, ty, false)
+}
+
+/// The VARIANT OBJECT of `fields` (VARIANT values), in their order; unlike a STRUCT cast an
+/// empty first key is a key (2.0.1 `variant_group_object` emits objects directly).
+pub fn encode_object(fields: Vec<(ByteString, Value)>) -> Result<Value> {
+    let ty = LogicalType::struct_type(
+        fields
+            .iter()
+            .map(|(key, _)| (key.clone(), LogicalType::variant()))
+            .collect(),
+    );
+    let object = Value::struct_value(fields).reinterpret(ty.clone());
+    encode_with(std::slice::from_ref(&object), &ty, true)?
+        .pop()
+        .flatten()
+        .ok_or_else(|| Error::internal("a VARIANT OBJECT is never NULL"))
+}
+
+fn encode_with(values: &[Value], ty: &LogicalType, root_object: bool) -> Result<Vec<Option<Value>>> {
     let mut rows: Vec<RowBuilder> = (0..values.len()).map(|_| RowBuilder::default()).collect();
     let items: Vec<Item<'_>> = values
         .iter()
@@ -1023,7 +1043,10 @@ pub fn encode(values: &[Value], ty: &LogicalType) -> Result<Vec<Option<Value>>> 
             slot: None,
         })
         .collect();
-    let mut encoder = Encoder { rows: &mut rows };
+    let mut encoder = Encoder {
+        rows: &mut rows,
+        root_object,
+    };
     encoder.convert(&items, ty, true, false)?;
     let layout = Layout::new();
     Ok(rows
@@ -1078,6 +1101,8 @@ struct Item<'a> {
 
 struct Encoder<'r> {
     rows: &'r mut [RowBuilder],
+    /// The root STRUCT is an object whatever its field names ([`encode_object`]).
+    root_object: bool,
 }
 
 impl Encoder<'_> {
@@ -1168,7 +1193,7 @@ impl Encoder<'_> {
             self.metadata(item, VariantLogicalType::Object)?;
             self.container(item.row, fields.len());
             if !checked_names {
-                if ty.is_unnamed_struct() {
+                if ty.is_unnamed_struct() && !(is_root && self.root_object) {
                     return Err(Error::conversion("Can't cast unnamed struct to VARIANT"));
                 }
                 checked_names = true;
