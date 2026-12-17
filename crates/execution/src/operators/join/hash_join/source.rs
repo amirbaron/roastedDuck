@@ -4,11 +4,13 @@
 //! round by round, probing each round's spilled probe rows.
 //!
 //! The work of each stage (`BUILD`, `PROBE`, `SCAN_HT`) is split into tasks that threads claim;
-//! the thread that sees a stage complete prepares the next one, and threads without work
-//! wait for that.
+//! the thread that sees a stage complete prepares the next one, and tasks without work block
+//! until that (`BlockSource` / `UnblockTasks`): the task is parked, not its thread, so a query
+//! that fails meanwhile drops it instead of waiting for it.
 
 use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_row::{ParallelScanState, PinProperties, ScanState, TupleDataCollection};
@@ -20,6 +22,7 @@ use crate::join_hashtable::{
     FullOuterScanState, JoinHashTable, ProbeState, ScanStructure, flatten_sequences,
 };
 use crate::operator::SinkState;
+use crate::parallel::InterruptState;
 use crate::{ExecutionContext, ExpressionExecutor, Source, SourceResult};
 
 /// Build chunks one task inserts (DuckDB's `HashJoinFinalizeEvent::CHUNKS_PER_TASK`).
@@ -58,14 +61,20 @@ struct Progress {
     full_outer_count: usize,
     full_outer_done: usize,
     full_outer_per_task: usize,
+    /// The tasks that found no work in the current stage (`StateWithBlockableTasks`).
+    blocked: Vec<InterruptState>,
 }
+
+/// How long a thread that cannot park its task waits before it checks for interruption.
+const WAIT_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The shared source state (DuckDB's `HashJoinGlobalSourceState`).
 #[derive(Debug)]
 pub struct HashJoinGlobalSourceState {
     sink: SinkState,
     progress: Mutex<Progress>,
-    /// Signalled when a stage's progress changes, waking threads without work.
+    /// Signalled when a stage's progress changes, waking threads without work that run
+    /// the source outside a task (which cannot block).
     changed: Condvar,
     threads: usize,
     /// `verify_parallelism`: one chunk per build task and per probe thread.
@@ -100,6 +109,16 @@ fn lock(progress: &Mutex<Progress>) -> MutexGuard<'_, Progress> {
     progress.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Wakes every thread and task waiting for the stage to change (`UnblockTasks`).
+fn unblock_tasks(global: &HashJoinGlobalSourceState, mut progress: MutexGuard<'_, Progress>) {
+    let blocked = std::mem::take(&mut progress.blocked);
+    drop(progress);
+    global.changed.notify_all();
+    for task in blocked {
+        task.callback();
+    }
+}
+
 impl HashJoinGlobalSourceState {
     fn sink(&self) -> Result<&HashJoinGlobalSinkState> {
         super::super::sink_state::<HashJoinGlobalSinkState>(&self.sink, "hash join")
@@ -123,7 +142,7 @@ impl PhysicalHashJoin {
         progress.probe_count = 0;
         progress.probe_done = 0;
         self.try_prepare_next_stage(ctx, global, &mut progress)?;
-        global.changed.notify_all();
+        unblock_tasks(global, progress);
         Ok(())
     }
 
@@ -440,6 +459,7 @@ impl Source for PhysicalHashJoin {
                 full_outer_count: 0,
                 full_outer_done: 0,
                 full_outer_per_task: 1,
+                blocked: Vec::new(),
             }),
             changed: Condvar::new(),
             threads: ctx.env.threads().max(1),
@@ -481,15 +501,27 @@ impl Source for PhysicalHashJoin {
             if progress.stage == Stage::Done {
                 break;
             }
-            if self.try_prepare_next_stage(ctx, global, &mut progress)? {
-                global.changed.notify_all();
+            if self.try_prepare_next_stage(ctx, global, &mut progress)? || progress.stage == Stage::Done {
+                unblock_tasks(global, progress);
                 continue;
             }
-            // Other threads still work on this stage: wait for them.
+            if !sink.external.load(std::sync::atomic::Ordering::Acquire) && progress.stage == Stage::ScanHt {
+                // Without spilling, the scan of the table is the last stage and all its work
+                // is assigned: this task has nothing left to do. It must not wait for the
+                // others, as its output may be what their sink waits for.
+                return Ok(SourceResult::Finished);
+            }
+            // Other tasks still work on this stage: park this one until the stage changes
+            // (`BlockSource`). A failing query drops parked tasks.
+            if ctx.interrupt_state.can_block() {
+                progress.blocked.push(ctx.interrupt_state.clone());
+                return Ok(SourceResult::Blocked);
+            }
+            // Run outside a task: wait on the thread, checking for interruption.
             drop(
                 global
                     .changed
-                    .wait(progress)
+                    .wait_timeout(progress, WAIT_INTERVAL)
                     .unwrap_or_else(PoisonError::into_inner),
             );
         }

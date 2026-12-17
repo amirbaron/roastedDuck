@@ -17,6 +17,10 @@ pub type PhysicalRef = Arc<dyn PhysicalOperator>;
 pub enum SourceResult {
     HaveMoreOutput,
     Finished,
+    /// The source has nothing to do until other tasks progress: the task is parked until
+    /// the source reschedules it through its interrupt state (DuckDB's `BLOCKED`). Only
+    /// returned when the context's interrupt state can block, with an empty chunk.
+    Blocked,
 }
 
 /// Outcome of [`Operator::execute`].
