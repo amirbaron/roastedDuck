@@ -948,6 +948,7 @@ impl FsstDecoder {
     /// DuckDB, every symbol is written as a whole 8-byte word and the end advanced by its
     /// length, so no per-symbol copy of a variable length is needed. Fails with 2.0.1's
     /// `FSSTPrimitives::ThrowInvalidCompressedString` on an escape without its byte.
+    #[inline]
     pub(crate) fn decompress_into(&self, input: &[u8], out: &mut Vec<u8>) -> roastedduck_common::Result<()> {
         let start = out.len();
         // A code decodes to at most 8 bytes; the last word written may extend 8 bytes past

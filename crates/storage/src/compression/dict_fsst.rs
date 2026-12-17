@@ -241,14 +241,12 @@ impl DictFsstScanState {
 
     /// `FetchStringFromDict`: decodes entry `index` (stored at `offset` of the dictionary)
     /// onto `out`.
-    fn fetch_string(&self, offset: usize, index: usize, out: &mut Vec<u8>) -> Result<()> {
+    fn fetch_string(&self, dictionary: &SegmentReader<'_>, offset: usize, index: usize, out: &mut Vec<u8>) -> Result<()> {
         if index == 0 {
             return Ok(());
         }
         let length = self.string_lengths[index] as usize;
-        let (start, size) = self.dictionary_range;
-        let raw = SegmentReader::new(&self.data.bytes()[start..start + size], "DICT_FSST dictionary")
-            .get_bytes(offset, length)?;
+        let raw = dictionary.get_bytes(offset, length)?;
         let Some(decoder) = &self.decoder else {
             out.extend_from_slice(raw);
             return Ok(());
@@ -264,14 +262,21 @@ impl DictFsstScanState {
         Ok(())
     }
 
+    /// The dictionary's bytes, read bounds-checked.
+    fn dictionary_reader(&self) -> SegmentReader<'_> {
+        let (start, size) = self.dictionary_range;
+        SegmentReader::new(&self.data.bytes()[start..start + size], "DICT_FSST dictionary")
+    }
+
     /// Decodes every dictionary entry (index 0 is NULL and stays empty).
     fn decode_dictionary(&mut self) -> Result<()> {
+        let reader = self.dictionary_reader();
         let mut dictionary = Vec::new();
         let mut entries = Vec::with_capacity(self.dict_count);
         let mut offset = 0;
         for index in 0..self.dict_count {
             let begin = dictionary.len();
-            self.fetch_string(offset, index, &mut dictionary)?;
+            self.fetch_string(&reader, offset, index, &mut dictionary)?;
             offset += self.string_lengths[index] as usize;
             entries.push(begin..dictionary.len());
         }
@@ -314,29 +319,40 @@ impl DictFsstScanState {
             let ranges: Vec<_> = self.selection.iter().map(|&index| entries[index as usize].clone()).collect();
             write_string_ranges(result, result_offset, dictionary, ranges)?;
         } else {
-            let mut decoded = Vec::new();
+            // Room for every selected string decoded (at most 8 bytes per code, plus the
+            // last word), so that `decoded` grows once.
+            let encoded: usize = self.selection[..count]
+                .iter()
+                .map(|&number| self.string_lengths.get(number as usize).map_or(0, |&length| length as usize))
+                .sum();
+            let mut decoded = Vec::with_capacity(encoded * 8 + 8);
             let mut ranges = Vec::with_capacity(count);
+            let (mut position, mut offset) = (self.decompress_position, self.decompress_offset);
+            let reader = self.dictionary_reader();
             for row in 0..count {
                 let number = self.selection[row] as usize;
                 let begin = decoded.len();
                 if number != 0 {
-                    if self.decompress_position > number {
+                    if position > number {
                         // A scan that restarts (DuckDB's scans only move forward).
-                        self.decompress_position = 0;
-                        self.decompress_offset = 0;
+                        (position, offset) = (0, 0);
                     }
-                    while self.decompress_position < number {
-                        self.decompress_offset += self.string_lengths[self.decompress_position] as usize;
-                        self.decompress_position += 1;
+                    while position < number {
+                        offset += self.string_lengths[position] as usize;
+                        position += 1;
                     }
-                    self.fetch_string(self.decompress_offset, number, &mut decoded)?;
+                    self.fetch_string(&reader, offset, number, &mut decoded)?;
                 }
                 ranges.push(begin..decoded.len());
             }
+            (self.decompress_position, self.decompress_offset) = (position, offset);
             write_string_ranges(result, result_offset, &Arc::new(decoded), ranges)?;
         }
-        let selection = &self.selection;
-        set_invalid_where(result, result_offset, count, |row| selection[row] != 0);
+        // Index 0 is NULL; an FSST-only segment has no NULL entry.
+        if self.mode != DictFsstMode::FsstOnly {
+            let selection = &self.selection;
+            set_invalid_where(result, result_offset, count, |row| selection[row] != 0);
+        }
         Ok(())
     }
 }

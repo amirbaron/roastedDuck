@@ -164,16 +164,29 @@ impl SegmentBuffer {
 /// through this view.
 #[derive(Clone, Debug)]
 pub(crate) struct PersistentData {
-    buffer: SegmentBuffer,
+    /// Keeps the block pinned.
+    _pin: SegmentBuffer,
+    /// The bytes from the start of the segment to the end of its block, located once: a
+    /// pinned block stays where it is, and `bytes` lends them for no longer than `self`,
+    /// which holds the pin. Scans read them per group of values.
+    bytes: &'static [u8],
 }
 
 impl PersistentData {
+    fn new(buffer: SegmentBuffer) -> Self {
+        let len = buffer.len();
+        // SAFETY: persistent blocks are immutable (only transient segments are appended
+        // to), and the pin held by `buffer` keeps the memory in place while it lives.
+        let bytes = unsafe { buffer.bytes(0, len) }.unwrap_or(&[]);
+        // SAFETY: the slice is only handed out by `bytes(&self)`, bounded by `self`, which
+        // owns `buffer` and so the pin keeping the memory alive.
+        let bytes = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+        Self { _pin: buffer, bytes }
+    }
+
     /// The bytes from the start of the segment to the end of its block.
     pub(crate) fn bytes(&self) -> &[u8] {
-        let len = self.buffer.len();
-        // SAFETY: persistent blocks are immutable (only transient segments are appended
-        // to), and the pin held by `self.buffer` keeps the memory alive for `&self`.
-        unsafe { self.buffer.bytes(0, len) }.unwrap_or(&[])
+        self.bytes
     }
 }
 
@@ -641,7 +654,7 @@ impl ColumnSegment {
         if self.segment_type != SegmentType::Persistent {
             return Err(Error::internal("reading a compressed transient segment"));
         }
-        Ok(PersistentData { buffer: self.pin()? })
+        Ok(PersistentData::new(self.pin()?))
     }
 
     /// Pins the segment's block.

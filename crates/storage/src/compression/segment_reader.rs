@@ -125,6 +125,7 @@ impl<'a> SegmentReader<'a> {
     }
 
     /// `CheckRange`.
+    #[inline]
     pub(crate) fn check_range(&self, offset: usize, length: usize) -> Result<()> {
         if offset > self.data.len() {
             return Err(self.offset_error());
@@ -218,6 +219,7 @@ impl<'a> SegmentReader<'a> {
     }
 
     /// `GetBytes`: `length` bytes at `offset`.
+    #[inline]
     pub(crate) fn get_bytes(&self, offset: usize, length: usize) -> Result<&'a [u8]> {
         self.check_range(offset, length)?;
         Ok(&self.data[offset..offset + length])

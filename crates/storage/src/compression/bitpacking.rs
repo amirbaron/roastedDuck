@@ -634,21 +634,29 @@ impl<T: PackInt> CodecScan for BitpackingScanState<T> {
                 BitpackingMode::For | BitpackingMode::DeltaFor => {
                     let offset_in_group = group.offset % GROUP_SIZE;
                     let to_scan = remaining.min(GROUP_SIZE - offset_in_group).min(group.remaining());
+                    let out = &mut out[..to_scan * T::SIZE];
                     if to_scan == GROUP_SIZE
-                        && group.mode == BitpackingMode::For
                         && group.width > 0
                         && T::Wide::unpack_group_for::<T>(
                             &self.data.bytes()[..group.payload_start + group.payload_len],
                             group.payload_start + group.offset / GROUP_SIZE * group.algorithm_group_size,
                             group.width,
                             group.frame_of_reference,
-                            &mut out[..GROUP_SIZE * T::SIZE],
+                            out,
                         )
                     {
-                        // A whole group decoded straight into the result.
+                        // A whole group decoded straight into the result; DELTA_FOR then
+                        // sums the deltas in place (`DeltaDecode`).
+                        if group.mode == BitpackingMode::DeltaFor {
+                            let delta_offset = delta_decode_in_place::<T>(out, group.delta_offset);
+                            if self.is_bool {
+                                verify_boolean_values(out)?;
+                            }
+                            self.current()?.delta_offset = delta_offset;
+                        }
                         self.current()?.offset += to_scan;
                     } else {
-                        self.decode_packed(to_scan, Some(&mut out[..to_scan * T::SIZE]))?;
+                        self.decode_packed(to_scan, Some(out))?;
                     }
                     scanned += to_scan;
                 }
@@ -658,6 +666,24 @@ impl<T: PackInt> CodecScan for BitpackingScanState<T> {
         self.finish_if_at_end();
         Ok(())
     }
+}
+
+/// `DeltaDecode` of the values in `bytes` (frame of reference applied) in place, starting
+/// from `previous`; returns the running sum. Only the low `T` bits of the sum are stored, and
+/// those do not depend on the bits narrowed away.
+fn delta_decode_in_place<T: BitpackingValue>(bytes: &mut [u8], mut previous: T::Wide) -> T::Wide {
+    if let Some(typed) = typed_slots::<T>(bytes) {
+        for slot in typed {
+            previous = slot.to_wide().wrapping_add(previous);
+            *slot = T::from_wide(previous);
+        }
+    } else {
+        for slot in bytes.chunks_exact_mut(T::SIZE) {
+            previous = T::load(slot).to_wide().wrapping_add(previous);
+            T::from_wide(previous).store(slot);
+        }
+    }
+    previous
 }
 
 /// `bytes` as `T` slots when they are aligned for `T` and `T`'s in-memory layout is the
