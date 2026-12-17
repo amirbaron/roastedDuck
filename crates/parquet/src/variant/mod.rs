@@ -176,11 +176,8 @@ fn decode_primitive(primitive_type: u8, data: &[u8], offset: usize) -> Result<Va
             }
         }
         17 => Value::time(Time(i64::from_le_bytes(fixed(data, offset)?))),
-        18 => {
-            // Nanoseconds are cut to microseconds (`Timestamp::FromEpochNanoSeconds`).
-            let nanos = i64::from_le_bytes(fixed(data, offset)?);
-            Value::timestamp_tz(Timestamp(nanos / 1000))
-        }
+        // 2.0.1 keeps the nanoseconds (`TIMESTAMP_NANOS_TZ`).
+        18 => Value::timestamp_tz_ns(i64::from_le_bytes(fixed(data, offset)?)),
         19 => Value::timestamp_ns(i64::from_le_bytes(fixed(data, offset)?)),
         20 => {
             let bytes: [u8; 16] = fixed(data, offset)?;

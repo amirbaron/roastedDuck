@@ -444,5 +444,34 @@ pub(crate) fn time_bucket_functions() -> ScalarFunctionSet {
         )
         .with_bind(icu_datefunc::bind),
     );
+    let tstz_ns = || LogicalType::TIMESTAMP_TZ_NS;
+    for (arguments, kernel) in [
+        (
+            vec![LogicalType::INTERVAL, tstz_ns()],
+            time_bucket_rows_ns as ScalarKernel,
+        ),
+        (
+            vec![LogicalType::INTERVAL, tstz_ns(), LogicalType::INTERVAL],
+            time_bucket_offset_rows_ns,
+        ),
+        (
+            vec![LogicalType::INTERVAL, tstz_ns(), tstz()],
+            time_bucket_origin_rows_ns,
+        ),
+        (
+            vec![LogicalType::INTERVAL, tstz_ns(), LogicalType::VARCHAR],
+            time_bucket_time_zone_rows_ns,
+        ),
+    ] {
+        set.add(ScalarFunction::new("time_bucket", arguments, tstz(), kernel).with_bind(icu_datefunc::bind));
+    }
     set.fallible()
 }
+
+/// A scalar kernel.
+type ScalarKernel = fn(&DataChunk, &mut FunctionState, &mut Vector) -> Result<()>;
+
+icu_datefunc::ns_kernel!(time_bucket_rows_ns, time_bucket_rows, [1]);
+icu_datefunc::ns_kernel!(time_bucket_offset_rows_ns, time_bucket_offset_rows, [1]);
+icu_datefunc::ns_kernel!(time_bucket_origin_rows_ns, time_bucket_origin_rows, [1]);
+icu_datefunc::ns_kernel!(time_bucket_time_zone_rows_ns, time_bucket_time_zone_rows, [1]);

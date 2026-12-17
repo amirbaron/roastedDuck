@@ -75,21 +75,40 @@ pub fn from_magnitude(magnitude: &[u8], negative: bool) -> Vec<u8> {
     result
 }
 
-/// `Bignum::VarcharFormatting` followed by `Bignum::EncodeBignum`: `None` if the text is
-/// not a number (a fraction is truncated).
+/// `Bignum::VarcharFormatting` followed by `Bignum::EncodeVarcharBignum`: `None` if the text
+/// is not a number. A fraction rounds half away from zero (2.0.1).
 pub fn from_text(text: &[u8]) -> Option<Vec<u8>> {
-    let (start, end, negative, is_zero) = varchar_formatting(text)?;
-    if is_zero {
+    let (start, end, negative, is_zero, round_up) = varchar_formatting(text)?;
+    if round_up {
+        let mut digits = text[start..end].to_vec();
+        increment_decimal(&mut digits);
+        return Some(encode(&digits, negative));
+    }
+    if is_zero || start == end {
         return Some(zero());
     }
     Some(encode(&text[start..end], negative))
 }
 
-/// `Bignum::VarcharFormatting`: the digit range, the sign and whether the value is zero.
-fn varchar_formatting(text: &[u8]) -> Option<(usize, usize, bool, bool)> {
+/// `IncrementDecimalString`: adds one to a decimal digit string.
+fn increment_decimal(digits: &mut Vec<u8>) {
+    for digit in digits.iter_mut().rev() {
+        if *digit == b'9' {
+            *digit = b'0';
+        } else {
+            *digit += 1;
+            return;
+        }
+    }
+    digits.insert(0, b'1');
+}
+
+/// `Bignum::VarcharFormatting`: the digit range, the sign, whether the value is zero and
+/// whether the fraction rounds it up (its first digit is at least 5).
+fn varchar_formatting(text: &[u8]) -> Option<(usize, usize, bool, bool, bool)> {
     let first = *text.first()?;
     let mut start = 0;
-    let mut end = text.len();
+    let end = text.len();
     let negative = first == b'-';
     if negative || first == b'+' {
         start += 1;
@@ -100,7 +119,7 @@ fn varchar_formatting(text: &[u8]) -> Option<(usize, usize, bool, bool)> {
         at_least_one_zero = true;
     }
     if start == end {
-        return at_least_one_zero.then_some((start, end, negative, true));
+        return at_least_one_zero.then_some((start, end, negative, true, false));
     }
     let mut position = start;
     while position < end && text[position].is_ascii_digit() {
@@ -113,6 +132,7 @@ fn varchar_formatting(text: &[u8]) -> Option<(usize, usize, bool, bool)> {
         }
         position += 1;
         let mut digit_after_point = false;
+        let decimal_start = position;
         while position < end {
             if !text[position].is_ascii_digit() {
                 return None;
@@ -120,15 +140,17 @@ fn varchar_formatting(text: &[u8]) -> Option<(usize, usize, bool, bool)> {
             digit_after_point = true;
             position += 1;
         }
+        // `ShouldRoundDecimalDigits`: the fraction is at least 0.5.
+        let round_up = decimal_start < end && text[decimal_start] >= b'5';
         if possible_end == start {
             if !at_least_one_zero && !digit_after_point {
                 return None;
             }
-            return Some((start, end, negative, true));
+            return Some((start, start, negative, !round_up, round_up));
         }
-        end = possible_end;
+        return Some((start, possible_end, negative, false, round_up));
     }
-    Some((start, end, negative, false))
+    Some((start, end, negative, false, false))
 }
 
 /// `Bignum::EncodeBignum` of a digit string without leading zeros.

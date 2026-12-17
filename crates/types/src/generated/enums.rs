@@ -43,6 +43,7 @@ pub enum LogicalTypeId {
     UInteger = 30,
     UBigInt = 31,
     TimestampTz = 32,
+    TimestampTzNs = 33,
     TimeTz = 34,
     TimeNs = 35,
     Bit = 36,
@@ -62,16 +63,18 @@ pub enum LogicalTypeId {
     Map = 102,
     Table = 103,
     Enum = 104,
-    AggregateState = 105,
+    LegacyAggregateState = 105,
     Lambda = 106,
     Union = 107,
     Array = 108,
     Variant = 109,
+    /// unnamed struct - shares the physical representation of STRUCT
+    Tuple = 110,
 }
 
 impl LogicalTypeId {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 54] = [
         Self::Invalid,
         Self::SqlNull,
         Self::Unknown,
@@ -102,6 +105,7 @@ impl LogicalTypeId {
         Self::UInteger,
         Self::UBigInt,
         Self::TimestampTz,
+        Self::TimestampTzNs,
         Self::TimeTz,
         Self::TimeNs,
         Self::Bit,
@@ -119,11 +123,12 @@ impl LogicalTypeId {
         Self::Map,
         Self::Table,
         Self::Enum,
-        Self::AggregateState,
+        Self::LegacyAggregateState,
         Self::Lambda,
         Self::Union,
         Self::Array,
         Self::Variant,
+        Self::Tuple,
     ];
 
     /// The name `EnumUtil::ToChars` prints.
@@ -159,6 +164,7 @@ impl LogicalTypeId {
             Self::UInteger => "UINTEGER",
             Self::UBigInt => "UBIGINT",
             Self::TimestampTz => "TIMESTAMP WITH TIME ZONE",
+            Self::TimestampTzNs => "TIMESTAMPTZ_NS",
             Self::TimeTz => "TIME WITH TIME ZONE",
             Self::TimeNs => "TIME_NS",
             Self::Bit => "BIT",
@@ -176,11 +182,12 @@ impl LogicalTypeId {
             Self::Map => "MAP",
             Self::Table => "TABLE",
             Self::Enum => "ENUM",
-            Self::AggregateState => "AGGREGATE_STATE",
+            Self::LegacyAggregateState => "LEGACY_AGGREGATE_STATE",
             Self::Lambda => "LAMBDA",
             Self::Union => "UNION",
             Self::Array => "ARRAY",
             Self::Variant => "VARIANT",
+            Self::Tuple => "TUPLE",
         }
     }
 
@@ -217,6 +224,7 @@ impl LogicalTypeId {
             ("UINTEGER", LogicalTypeId::UInteger),
             ("UBIGINT", LogicalTypeId::UBigInt),
             ("TIMESTAMP WITH TIME ZONE", LogicalTypeId::TimestampTz),
+            ("TIMESTAMPTZ_NS", LogicalTypeId::TimestampTzNs),
             ("TIME WITH TIME ZONE", LogicalTypeId::TimeTz),
             ("TIME_NS", LogicalTypeId::TimeNs),
             ("BIT", LogicalTypeId::Bit),
@@ -234,11 +242,12 @@ impl LogicalTypeId {
             ("MAP", LogicalTypeId::Map),
             ("TABLE", LogicalTypeId::Table),
             ("ENUM", LogicalTypeId::Enum),
-            ("AGGREGATE_STATE", LogicalTypeId::AggregateState),
+            ("LEGACY_AGGREGATE_STATE", LogicalTypeId::LegacyAggregateState),
             ("LAMBDA", LogicalTypeId::Lambda),
             ("UNION", LogicalTypeId::Union),
             ("ARRAY", LogicalTypeId::Array),
             ("VARIANT", LogicalTypeId::Variant),
+            ("TUPLE", LogicalTypeId::Tuple),
         ];
         NAMES
             .iter()
@@ -279,6 +288,7 @@ impl LogicalTypeId {
             30 => Some(Self::UInteger),
             31 => Some(Self::UBigInt),
             32 => Some(Self::TimestampTz),
+            33 => Some(Self::TimestampTzNs),
             34 => Some(Self::TimeTz),
             35 => Some(Self::TimeNs),
             36 => Some(Self::Bit),
@@ -296,11 +306,12 @@ impl LogicalTypeId {
             102 => Some(Self::Map),
             103 => Some(Self::Table),
             104 => Some(Self::Enum),
-            105 => Some(Self::AggregateState),
+            105 => Some(Self::LegacyAggregateState),
             106 => Some(Self::Lambda),
             107 => Some(Self::Union),
             108 => Some(Self::Array),
             109 => Some(Self::Variant),
+            110 => Some(Self::Tuple),
             _ => None,
         }
     }

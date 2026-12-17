@@ -63,6 +63,7 @@ fn is_nested(ty: &LogicalType) -> bool {
     matches!(
         ty.id(),
         LogicalTypeId::Struct
+            | LogicalTypeId::Tuple
             | LogicalTypeId::List
             | LogicalTypeId::Map
             | LogicalTypeId::Array

@@ -297,7 +297,7 @@ fn type_pattern_matches(pattern: &LogicalType, ty: &LogicalType) -> bool {
             }
             _ => false,
         },
-        LogicalTypeId::Struct | LogicalTypeId::Union => pattern
+        LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Union => pattern
             .struct_children()
             .is_some_and(|children| children.iter().any(|(_, child)| child.id() == LogicalTypeId::Any)),
         _ => false,
@@ -416,7 +416,8 @@ impl CastFunctionSet {
         if target.id() == L::Union && !matches!(source.id(), L::Union | L::SqlNull | L::Variant) {
             return structs::to_union(self, source, target).map(Some);
         }
-        if target.id() == L::Bignum && source.id() != L::Bignum {
+        // A VARIANT source converts through `VariantCastSwitch`, like every other target.
+        if target.id() == L::Bignum && !matches!(source.id(), L::Bignum | L::Variant) {
             return Ok(bignum::to_bignum(source));
         }
         Ok(match source.id() {
@@ -443,17 +444,18 @@ impl CastFunctionSet {
             | L::TimeTz
             | L::Timestamp
             | L::TimestampTz
+            | L::TimestampTzNs
             | L::TimestampNs
             | L::TimestampMs
             | L::TimestampSec
             | L::Interval => temporal::cast_switch(source, target),
             L::Enum => enums::cast_switch(self, source, target)?,
             L::List | L::Array | L::Map => nested::cast_switch(self, source, target)?,
-            L::Struct | L::Union => structs::cast_switch(self, source, target)?,
+            L::Struct | L::Tuple | L::Union => structs::cast_switch(self, source, target)?,
             L::SqlNull => Some(BoundCastInfo::null_source()),
             L::Geometry => geometry::cast_switch(source, target)?,
             L::Variant => variant::cast_switch(target),
-            L::AggregateState => Some(aggregate_state_to_blob(source, target)),
+            L::LegacyAggregateState => Some(aggregate_state_to_blob(source, target)),
             L::Type => binary::from_type(target),
             _ => None,
         })

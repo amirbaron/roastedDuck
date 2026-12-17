@@ -164,6 +164,7 @@ fn switch_varchar_comparison(ty: &LogicalType) -> bool {
             | L::TimestampNs
             | L::Interval
             | L::TimestampTz
+            | L::TimestampTzNs
             | L::TimeTz
             | L::IntegerLiteral
     )
@@ -370,6 +371,26 @@ impl FunctionSignature for roastedduck_function::PragmaFunction {
             }
         }
     }
+}
+
+thread_local! {
+    /// Whether the expression being bound is an index key (2.0.1 `Binder::IsBindingIndexKey`,
+    /// set by the `IndexBinder` while it binds).
+    static BINDING_INDEX_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `bind` as the binding of an index key: argument collations are then only the
+/// explicit ones, as comparison keys and the default collation would change the keys
+/// (`IndexKeyScope` of 2.0.1's `IndexBinder::BindExpression`).
+pub fn bind_index_key<T>(bind: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BINDING_INDEX_KEY.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(BINDING_INDEX_KEY.with(|flag| flag.replace(true)));
+    bind()
 }
 
 /// Binds calls against function sets (DuckDB's `FunctionBinder`).
@@ -685,23 +706,50 @@ impl<'a> FunctionBinder<'a> {
                 return Err(Error::binder("Cannot combine types with different collation!"));
             }
         }
-        if collation.is_empty() {
-            return Ok(children);
-        }
-        let collation_type = LogicalType::with_info(
-            LogicalTypeId::Varchar,
-            roastedduck_types::TypeInfo::String(roastedduck_types::StringTypeInfo { collation }),
-        );
-        if requires_collation_propagation(&function.return_type) {
-            function.return_type = collation_type.clone();
-        }
         if function.collation_handling == CollationHandling::PropagateCollations {
+            if !collation.is_empty() && requires_collation_propagation(&function.return_type) {
+                function.return_type = LogicalType::with_info(
+                    LogicalTypeId::Varchar,
+                    roastedduck_types::TypeInfo::String(roastedduck_types::StringTypeInfo { collation }),
+                );
+            }
             return Ok(children);
+        }
+        // 2.0.1 `PushCollations`: the collations are pushed into every argument, also without an
+        // explicit VARCHAR collation (the default collation, and the collations of TIMETZ,
+        // INTERVAL and VARIANT) - except into index keys, which use explicit collations only.
+        if collation.is_empty() && BINDING_INDEX_KEY.with(std::cell::Cell::get) {
+            return Ok(children);
+        }
+        let collation_type = (!collation.is_empty()).then(|| {
+            LogicalType::with_info(
+                LogicalTypeId::Varchar,
+                roastedduck_types::TypeInfo::String(roastedduck_types::StringTypeInfo { collation }),
+            )
+        });
+        if let Some(collation_type) = &collation_type
+            && requires_collation_propagation(&function.return_type)
+        {
+            function.return_type = collation_type.clone();
         }
         children
             .into_iter()
-            .map(|mut child| {
-                if requires_collation_propagation(&child.return_type) {
+            .enumerate()
+            .map(|(index, mut child)| {
+                // The argument is first cast to the function's (complete) argument type, so the
+                // collation of that type applies (`target_type` of `PushCollations`).
+                let argument = function
+                    .arguments
+                    .get(index)
+                    .or(function.varargs.as_ref())
+                    .filter(|argument| argument.is_complete() && **argument != child.return_type)
+                    .cloned();
+                if let Some(argument) = argument {
+                    child = add_cast_to_type(self.context, child, &argument, false)?;
+                }
+                if let Some(collation_type) = &collation_type
+                    && requires_collation_propagation(&child.return_type)
+                {
                     child.return_type = collation_type.clone();
                 }
                 let ty = child.return_type.clone();
@@ -784,7 +832,14 @@ impl<'a> FunctionBinder<'a> {
         function.arguments = arguments;
         function.varargs = varargs;
         let rewrite = function.rewrite_expression.clone();
-        let bound = Expression::function(function, children, bind_info, is_operator);
+        let derived_lambda = function.derived_lambda.take();
+        let mut bound = Expression::function(function, children, bind_info, is_operator);
+        if let Some(derived) = derived_lambda
+            && let Some(body) = derived.downcast_ref::<Expression>()
+            && let ExpressionKind::Function(function) = &mut bound.kind
+        {
+            function.lambda = Some(Box::new(body.clone()));
+        }
         match rewrite
             .as_deref()
             .and_then(|rewrite| rewrite.downcast_ref::<RewriteExpression>())
@@ -874,9 +929,9 @@ impl<'a> FunctionBinder<'a> {
         match function.collation {
             roastedduck_function::AggregateCollation::None => {}
             roastedduck_function::AggregateCollation::Argument(index) => {
-                if let Some(child) = children.get_mut(index)
-                    && child.return_type.physical_type() == roastedduck_types::PhysicalType::Varchar
-                {
+                // 2.0.1 `ArgMinMaxBase::Bind` / `ArgMinMaxNBind` push the ordering argument's
+                // collation whatever its type (TIMETZ, BIT and VARIANT order by their keys).
+                if let Some(child) = children.get_mut(index) {
                     let ty = child.return_type.clone();
                     let original =
                         std::mem::replace(child, Expression::constant(Value::null(LogicalType::SQLNULL)));
@@ -888,10 +943,21 @@ impl<'a> FunctionBinder<'a> {
                 let Some(first) = children.first() else {
                     return Ok(());
                 };
-                // Only VARCHAR is collated here (DuckDB's internal #8704).
-                if first.return_type.id() != LogicalTypeId::Varchar
-                    || (collation_of(&first.return_type).is_empty()
-                        && self.context.config.default_collation.is_empty())
+                // 2.0.1 `MinMaxUsesCollation`: BIT, TIMETZ and VARIANT use their byte-comparable keys,
+                // so min/max follows the order of comparisons and ORDER BY; VARCHAR when collated
+                // (the generic non-VARCHAR path is DuckDB's internal #8704). Nested types would push
+                // their fields' collations, which is not ported, so `pushed` stays false for them.
+                let id = first.return_type.id();
+                let varchar_collation = id == LogicalTypeId::Varchar
+                    && (!collation_of(&first.return_type).is_empty()
+                        || !self.context.config.default_collation.is_empty());
+                let nested = matches!(
+                    id,
+                    LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::List | LogicalTypeId::Array
+                );
+                if !(matches!(id, LogicalTypeId::Bit | LogicalTypeId::TimeTz | LogicalTypeId::Variant)
+                    || varchar_collation
+                    || nested)
                 {
                     return Ok(());
                 }
@@ -922,7 +988,9 @@ impl<'a> FunctionBinder<'a> {
                         function.name
                     )));
                 };
-                let types = [ty.clone(), collated.return_type.clone()];
+                // `min(x, n)` binds the top-N `arg_min(x, collated, n)` (`MinMaxNBind`).
+                let mut types = vec![ty.clone(), collated.return_type.clone()];
+                types.extend(children.get(1).map(|n| n.return_type.clone()));
                 let mut replacement = self
                     .bind_aggregate_overload(functions, &types)?
                     .map_err(|error| {
@@ -931,9 +999,11 @@ impl<'a> FunctionBinder<'a> {
                             error.raw_message()
                         ))
                     })?;
-                children.push(collated);
-                replacement.arguments[0] = ty.clone();
-                replacement.return_type = ty;
+                children.insert(1, collated);
+                if children.len() == 2 {
+                    replacement.arguments[0] = ty.clone();
+                    replacement.return_type = ty;
+                }
                 *function = replacement;
             }
         }
@@ -1127,11 +1197,11 @@ fn infer_template(
         }
         return Ok(());
     }
-    if source.id() == LogicalTypeId::Struct
-        && actual.id() == LogicalTypeId::Struct
+    // Structs only implicitly cast to structs: an unnamed source infers positionally.
+    if source.is_unnamed_struct()
+        && actual.is_struct()
         && let (Some(source_children), Some(actual_children)) =
             (source.struct_children(), actual.struct_children())
-        && source_children.iter().all(|(name, _)| name.is_empty())
     {
         for ((_, source_child), (_, actual_child)) in source_children.iter().zip(actual_children) {
             infer_template(source_child, actual_child, bindings, context)?;
@@ -1163,7 +1233,7 @@ fn substitute_template(ty: &LogicalType, bindings: &TemplateBindings) -> Result<
             ),
             None => ty.clone(),
         },
-        LogicalTypeId::Struct => match ty.struct_children() {
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => match ty.struct_children() {
             Some(children) => LogicalType::struct_type(
                 children
                     .iter()
@@ -1313,8 +1383,29 @@ impl roastedduck_function::AggregateResolver for ClientContext {
             return Err(Error::internal("aggregate binding did not produce an aggregate"));
         };
         let aggregate = (**aggregate).clone();
+        // Arguments the bind added after the given ones are derived from the aggregated input
+        // (2.0.1 `ListAggregatesLocalState::derived_executor`).
+        let mut derived = aggregate
+            .children
+            .iter()
+            .enumerate()
+            .skip(arguments.len())
+            .filter(|(_, child)| child.as_constant().is_none());
+        let derived_argument = match (derived.next(), derived.next()) {
+            (None, _) => None,
+            (Some((index, child)), None) => {
+                Some((index, Arc::new(child.clone()) as Arc<dyn std::any::Any + Send + Sync>))
+            }
+            (Some(_), Some(_)) => {
+                return Err(Error::not_implemented(format!(
+                    "Aggregate function {display} derives more than one argument"
+                )));
+            }
+        };
+        drop(derived);
         Ok(roastedduck_function::BoundAggregateFunction {
             argument_count: aggregate.children.len(),
+            derived_argument,
             display,
             function: aggregate.function,
             bind_data: aggregate.bind_info,
@@ -1441,6 +1532,7 @@ impl roastedduck_function::AggregateResolver for ClientContext {
         }
         Ok(roastedduck_function::BoundAggregateFunction {
             argument_count: aggregate.children.len(),
+            derived_argument: None,
             display,
             function: aggregate.function,
             bind_data: aggregate.bind_info,

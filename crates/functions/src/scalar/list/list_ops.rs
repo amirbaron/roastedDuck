@@ -241,7 +241,13 @@ fn bind_list_resize(function: &mut ScalarFunction, input: &BindInput<'_>) -> Bin
             function.return_type = list;
             return Ok(None);
         }
-        _ => {}
+        LogicalTypeId::List => {}
+        _ => {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "\"{}\" can only operate on LISTs",
+                function.name
+            )));
+        }
     }
     function.arguments[0] = list.clone();
     if function.arguments.len() == 3 {

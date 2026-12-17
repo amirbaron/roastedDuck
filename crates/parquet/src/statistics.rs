@@ -139,7 +139,7 @@ pub fn convert_value_internal(ty: &LogicalType, schema: &ColumnSchema, bytes: &[
                 Value::timestamp(Timestamp(micros))
             }
         }
-        L::TimestampNs => {
+        L::TimestampNs | L::TimestampTzNs => {
             let nanos = if schema.type_info == ExtraTypeInfo::ImpalaTimestamp {
                 ImpalaToNs::convert(&fixed::<12>(bytes, "TIMESTAMP_NS")?)?
             } else {
@@ -150,7 +150,11 @@ pub fn convert_value_internal(ty: &LogicalType, schema: &ColumnSchema, bytes: &[
                     _ => TimestampUsToNs::convert(&raw)?,
                 }
             };
-            Value::timestamp_ns(nanos)
+            if ty.id() == L::TimestampTzNs {
+                Value::timestamp_tz_ns(nanos)
+            } else {
+                Value::timestamp_ns(nanos)
+            }
         }
         L::Uuid => {
             let raw = fixed::<16>(bytes, "UUID")?;
@@ -240,7 +244,7 @@ pub fn transform_column_statistics(
             }
             return Ok(Some(stats));
         }
-        LogicalTypeId::Struct => {
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => {
             let mut stats = BaseStatistics::create_unknown(ty.clone());
             for (index, child) in schema.children.iter().enumerate() {
                 let child_stats = transform_column_statistics(child, columns, can_have_nan, casts)?;
@@ -284,6 +288,7 @@ pub fn transform_column_statistics(
         | L::TimestampSec
         | L::TimestampMs
         | L::TimestampNs
+        | L::TimestampTzNs
         | L::Decimal => numeric_stats(ty, schema, parquet_stats, false, casts)?,
         L::Float | L::Double => numeric_stats(ty, schema, parquet_stats, can_have_nan, casts)?,
         L::Blob | L::Varchar => {

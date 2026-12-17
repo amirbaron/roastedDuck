@@ -108,6 +108,7 @@ fn convert_leaf(
         | L::Date
         | L::Time
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::Timestamp
         | L::TimestampNs
         | L::Blob

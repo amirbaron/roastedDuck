@@ -150,7 +150,7 @@ fn bind_create_secret(
             for item in value.children().unwrap_or_default() {
                 scope_strings.push(item.to_varchar()?);
             }
-        } else if ty.id() == LogicalTypeId::Struct {
+        } else if ty.is_struct() {
             for child in value.children().unwrap_or_default() {
                 if *child.logical_type() != LogicalType::VARCHAR {
                     return Err(Error::invalid_input(

@@ -60,10 +60,12 @@ pub enum VariantLogicalType {
     Bignum = 31,
     Bitstring = 32,
     Geometry = 33,
+    /// 2.0.1: `TIMESTAMPTZ_NS`.
+    TimestampNanosTz = 34,
 }
 
 impl VariantLogicalType {
-    const ALL: [Self; 34] = [
+    const ALL: [Self; 35] = [
         Self::VariantNull,
         Self::BoolTrue,
         Self::BoolFalse,
@@ -98,6 +100,7 @@ impl VariantLogicalType {
         Self::Bignum,
         Self::Bitstring,
         Self::Geometry,
+        Self::TimestampNanosTz,
     ];
 
     /// The tag stored in `values.type_id`.
@@ -145,6 +148,7 @@ impl VariantLogicalType {
             Self::Bignum => "BIGNUM",
             Self::Bitstring => "BITSTRING",
             Self::Geometry => "GEOMETRY",
+            Self::TimestampNanosTz => "TIMESTAMP_NANOS_TZ",
         }
     }
 
@@ -170,7 +174,8 @@ impl VariantLogicalType {
             | Self::TimestampMilis
             | Self::TimestampMicros
             | Self::TimestampNanos
-            | Self::TimestampMicrosTz => 8,
+            | Self::TimestampMicrosTz
+            | Self::TimestampNanosTz => 8,
             Self::Int128 | Self::Uint128 | Self::Uuid | Self::Interval => 16,
             _ => return None,
         })
@@ -537,6 +542,11 @@ impl VariantData {
             .ok_or_else(|| Error::internal("VARIANT data too short"))
     }
 
+    /// The first `N` payload bytes of a fixed-width value (`VariantNode::GetData<T>`).
+    pub fn fixed_payload<const N: usize>(&self, value_index: u32) -> Result<[u8; N]> {
+        self.fixed(value_index)
+    }
+
     /// The count and first child of an OBJECT or ARRAY (`DecodeNestedData`).
     pub fn nested(&self, value_index: u32) -> Result<VariantNested> {
         let data = self.payload(value_index)?;
@@ -594,6 +604,21 @@ impl VariantData {
             .keys_index
             .and_then(|index| self.keys.get(index as usize))
             .ok_or_else(|| Error::internal("VARIANT key index out of range"))
+    }
+
+    /// The children of an OBJECT in key order (2.0.1's `VariantVisitor::VisitObjectItems`, a
+    /// stable sort by the key's bytes): rendering, JSON and conversion to SQL values see the
+    /// keys sorted, whatever order they were stored in.
+    pub fn sorted_object_children(&self, nested: VariantNested) -> Result<Vec<VariantChild>> {
+        let mut children = (0..nested.child_count)
+            .map(|index| self.child(nested, index))
+            .collect::<Result<Vec<_>>>()?;
+        let mut keyed = children
+            .drain(..)
+            .map(|child| Ok((self.child_key(child)?.as_bytes(), child)))
+            .collect::<Result<Vec<_>>>()?;
+        keyed.sort_by_key(|&(key, _)| key);
+        Ok(keyed.into_iter().map(|(_, child)| child).collect())
     }
 
     /// The keys of an OBJECT (`VariantUtils::GetObjectKeys`).
@@ -670,6 +695,7 @@ impl VariantData {
             V::TimestampMicrosTz => {
                 Value::timestamp_tz(Timestamp(i64::from_le_bytes(self.fixed(value_index)?)))
             }
+            V::TimestampNanosTz => Value::timestamp_tz_ns(i64::from_le_bytes(self.fixed(value_index)?)),
             V::Varchar => Value::bytes(LogicalType::VARCHAR, self.string(value_index)?),
             V::Blob => Value::blob(self.string(value_index)?),
             V::Bignum => Value::bytes(LogicalType::BIGNUM, self.string(value_index)?),
@@ -707,9 +733,10 @@ impl VariantData {
             }
             V::Object => {
                 let nested = self.nested(value_index)?;
-                let fields = (0..nested.child_count)
-                    .map(|index| {
-                        let child = self.child(nested, index)?;
+                let fields = self
+                    .sorted_object_children(nested)?
+                    .into_iter()
+                    .map(|child| {
                         Ok((
                             self.child_key(child)?.to_owned(),
                             self.to_sql_value(child.values_index)?,
@@ -723,24 +750,44 @@ impl VariantData {
 
     /// `variant_typeof` of value `value_index`.
     pub fn type_name(&self, value_index: u32) -> Result<ByteString> {
+        let mut name = Vec::new();
+        self.write_type_name(value_index, &mut name)?;
+        Ok(ByteString::from(name))
+    }
+
+    /// Appends the `variant_typeof` name of value `value_index` to `out` (2.0.1
+    /// `VariantTypeofFunction`, which sorts the keys of an OBJECT).
+    pub fn write_type_name(&self, value_index: u32, out: &mut Vec<u8>) -> Result<()> {
+        use std::io::Write as _;
         let type_id = self.type_id(value_index)?;
-        Ok(match type_id {
+        let written = match type_id {
             VariantLogicalType::Decimal => {
                 let (width, scale, _) = self.decimal(value_index)?;
-                roastedduck_common::byte_format!("DECIMAL({width}, {scale})")
+                write!(out, "DECIMAL({width}, {scale})")
             }
             VariantLogicalType::Object => {
                 let nested = self.nested(value_index)?;
-                roastedduck_common::byte_format!(
-                    "OBJECT({})",
-                    ByteString::join(&self.object_keys(nested)?, ", ")
-                )
+                let mut keys = (0..nested.child_count)
+                    .map(|index| Ok(self.child_key(self.child(nested, index)?)?.as_bytes()))
+                    .collect::<Result<Vec<&[u8]>>>()?;
+                keys.sort_unstable();
+                out.extend_from_slice(b"OBJECT(");
+                for (index, key) in keys.iter().enumerate() {
+                    if index > 0 {
+                        out.extend_from_slice(b", ");
+                    }
+                    out.extend_from_slice(key);
+                }
+                out.push(b')');
+                Ok(())
             }
-            VariantLogicalType::Array => {
-                roastedduck_common::byte_format!("ARRAY({})", self.nested(value_index)?.child_count)
+            VariantLogicalType::Array => write!(out, "ARRAY({})", self.nested(value_index)?.child_count),
+            other => {
+                out.extend_from_slice(other.name().as_bytes());
+                Ok(())
             }
-            other => other.name().into(),
-        })
+        };
+        written.map_err(|error| Error::internal(error.to_string()))
     }
 
     /// The same VARIANT rooted at value `value_index` (`VariantUtils::VariantExtract`
@@ -986,6 +1033,26 @@ pub fn encode_value(value: &Value) -> Result<Option<Value>> {
 /// Converts a batch of values of type `ty` to VARIANT values (DuckDB's `CastToVARIANT`);
 /// NULL values give `None`.
 pub fn encode(values: &[Value], ty: &LogicalType) -> Result<Vec<Option<Value>>> {
+    encode_with(values, ty, false)
+}
+
+/// The VARIANT OBJECT of `fields` (VARIANT values), in their order; unlike a STRUCT cast an
+/// empty first key is a key (2.0.1 `variant_group_object` emits objects directly).
+pub fn encode_object(fields: Vec<(ByteString, Value)>) -> Result<Value> {
+    let ty = LogicalType::struct_type(
+        fields
+            .iter()
+            .map(|(key, _)| (key.clone(), LogicalType::variant()))
+            .collect(),
+    );
+    let object = Value::struct_value(fields).reinterpret(ty.clone());
+    encode_with(std::slice::from_ref(&object), &ty, true)?
+        .pop()
+        .flatten()
+        .ok_or_else(|| Error::internal("a VARIANT OBJECT is never NULL"))
+}
+
+fn encode_with(values: &[Value], ty: &LogicalType, root_object: bool) -> Result<Vec<Option<Value>>> {
     let mut rows: Vec<RowBuilder> = (0..values.len()).map(|_| RowBuilder::default()).collect();
     let items: Vec<Item<'_>> = values
         .iter()
@@ -996,7 +1063,10 @@ pub fn encode(values: &[Value], ty: &LogicalType) -> Result<Vec<Option<Value>>> 
             slot: None,
         })
         .collect();
-    let mut encoder = Encoder { rows: &mut rows };
+    let mut encoder = Encoder {
+        rows: &mut rows,
+        root_object,
+    };
     encoder.convert(&items, ty, true, false)?;
     let layout = Layout::new();
     Ok(rows
@@ -1051,6 +1121,8 @@ struct Item<'a> {
 
 struct Encoder<'r> {
     rows: &'r mut [RowBuilder],
+    /// The root STRUCT is an object whatever its field names ([`encode_object`]).
+    root_object: bool,
 }
 
 impl Encoder<'_> {
@@ -1114,6 +1186,7 @@ impl Encoder<'_> {
                 self.convert_list(items, child, is_root, ignore_nulls)
             }
             L::Struct => self.convert_struct(items, ty, is_root, ignore_nulls),
+            L::Tuple => self.convert_tuple(items, ty, is_root, ignore_nulls),
             L::Union => self.convert_union(items, ty, is_root, ignore_nulls),
             L::Variant => self.convert_variant(items, is_root, ignore_nulls),
             _ => self.convert_primitive(items, ty, is_root, ignore_nulls),
@@ -1141,7 +1214,7 @@ impl Encoder<'_> {
             self.metadata(item, VariantLogicalType::Object)?;
             self.container(item.row, fields.len());
             if !checked_names {
-                if ty.is_unnamed_struct() {
+                if ty.is_unnamed_struct() && !(is_root && self.root_object) {
                     return Err(Error::conversion("Can't cast unnamed struct to VARIANT"));
                 }
                 checked_names = true;
@@ -1202,6 +1275,48 @@ impl Encoder<'_> {
             }
         }
         self.convert(&element_items, child, false, false)
+    }
+
+    /// `ConvertTupleToVariant`: a TUPLE is an ARRAY of its members (no keys, like its JSON),
+    /// converted member by member like a STRUCT.
+    fn convert_tuple(
+        &mut self,
+        items: &[Item<'_>],
+        ty: &LogicalType,
+        is_root: bool,
+        ignore_nulls: bool,
+    ) -> Result<()> {
+        let fields = ty.struct_children().unwrap_or_default();
+        let mut child_items: Vec<Vec<Item<'_>>> = vec![Vec::new(); fields.len()];
+        for &item in items {
+            if item.value.is_null() {
+                if !ignore_nulls {
+                    self.null(item, is_root)?;
+                }
+                continue;
+            }
+            self.metadata(item, VariantLogicalType::Array)?;
+            self.container(item.row, fields.len());
+            let row = &mut self.rows[item.row];
+            let base = row.children.len();
+            for (index, member_items) in child_items.iter_mut().enumerate() {
+                row.children.push(VariantChild::default());
+                let value = item
+                    .value
+                    .children()
+                    .and_then(|children| children.get(index))
+                    .ok_or_else(|| Error::internal("TUPLE value without its members"))?;
+                member_items.push(Item {
+                    row: item.row,
+                    value,
+                    slot: Some(base + index),
+                });
+            }
+        }
+        for ((_, field_type), child_items) in fields.iter().zip(&child_items) {
+            self.convert(child_items, field_type, false, false)?;
+        }
+        Ok(())
     }
 
     /// `ConvertUnionToVariant`: each member converts its non-NULL rows.
@@ -1382,6 +1497,7 @@ fn primitive_payload(value: &Value, ty: &LogicalType) -> Result<(VariantLogicalT
         L::TimestampNs => (V::TimestampNanos, i64_of(value)?.to_le_bytes().to_vec()),
         L::TimestampMs => (V::TimestampMilis, i64_of(value)?.to_le_bytes().to_vec()),
         L::TimestampTz => (V::TimestampMicrosTz, i64_of(value)?.to_le_bytes().to_vec()),
+        L::TimestampTzNs => (V::TimestampNanosTz, i64_of(value)?.to_le_bytes().to_vec()),
         L::Uuid => (
             V::Uuid,
             value.as_uuid().ok_or_else(missing)?.0.to_le_bytes().to_vec(),

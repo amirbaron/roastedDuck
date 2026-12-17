@@ -294,7 +294,7 @@ pub fn contains_type(ty: &LogicalType, target: LogicalTypeId) -> bool {
         return true;
     }
     match ty.id() {
-        LogicalTypeId::Struct | LogicalTypeId::Union => ty
+        LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Union => ty
             .struct_children()
             .unwrap_or_default()
             .iter()
@@ -318,6 +318,13 @@ pub fn exchange_type(ty: &LogicalType, target: LogicalTypeId, new_type: &Logical
                 .unwrap_or_default()
                 .iter()
                 .map(|(name, child)| (name.clone(), exchange_type(child, target, new_type)))
+                .collect(),
+        ),
+        LogicalTypeId::Tuple => LogicalType::tuple(
+            ty.struct_children()
+                .unwrap_or_default()
+                .iter()
+                .map(|(_, child)| exchange_type(child, target, new_type))
                 .collect(),
         ),
         LogicalTypeId::Union => LogicalType::union_type(

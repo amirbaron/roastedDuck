@@ -319,6 +319,9 @@ pub fn hash_functions() -> ScalarFunctionSet {
     );
     function.varargs = Some(LogicalType::ANY);
     function.null_handling = NullHandling::Special;
+    // 2.0.1: hash the arguments after their combinable collations (a VARIANT hashes its
+    // `variant_comparator` key, so objects that differ only in key order hash equal).
+    function.collation_handling = roastedduck_function::CollationHandling::PushCombinableCollations;
     set("hash", vec![function])
 }
 
@@ -511,10 +514,10 @@ fn replace_type(ty: &LogicalType, from: &LogicalType, to: &LogicalType) -> Logic
             || ty.clone(),
             |(key, value)| LogicalType::map(replace(key), replace(value)),
         ),
-        LogicalTypeId::Struct => ty.struct_children().map_or_else(
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => ty.struct_children().map_or_else(
             || ty.clone(),
             |children| {
-                LogicalType::struct_type(
+                ty.with_struct_children(
                     children
                         .iter()
                         .map(|(name, child)| (name.clone(), replace(child)))

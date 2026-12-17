@@ -160,12 +160,8 @@ pub(crate) fn sub_interval(
     timestamp: Timestamp,
     interval: Interval,
 ) -> Result<Timestamp> {
-    let negated = Interval::new(
-        interval.months.wrapping_neg(),
-        interval.days.wrapping_neg(),
-        interval.micros.wrapping_neg(),
-    );
-    add(calendar, timestamp, negated)
+    // 2.0.1 `ICUCalendarSub` negates with `Interval::Invert`, which refuses a minimum field.
+    add(calendar, timestamp, interval.try_invert()?)
 }
 
 /// The borrow of `ICUCalendarSub` / `ICUCalendarAge`: sets the calendar to `start_date`
@@ -369,6 +365,47 @@ fn sub_timestamp_interval(args: &DataChunk, state: &mut FunctionState, result: &
     })
 }
 
+/// `ICUCalendarAdd::Operation<timestamp_tz_ns_t, interval_t>`: the microsecond part
+/// (`Timestamp::SplitTime`, a floor division) is moved by the interval, then the nanoseconds are
+/// put back (`Timestamp::TryCombineUnits`).
+fn add_ns(calendar: &mut TzCalendar, ns: i64, interval: Interval) -> Result<i64> {
+    if !Timestamp::is_finite_raw(ns) {
+        return Ok(ns);
+    }
+    let precision = Interval::NANOS_PER_MICRO;
+    let us = Timestamp(ns.div_euclid(precision));
+    let nanos = ns.rem_euclid(precision);
+    let us = add(calendar, us, interval)?;
+    us.0.checked_mul(precision)
+        .and_then(|value| value.checked_add(nanos))
+        .ok_or_else(|| Error::out_of_range("Cannot add interval to timestamp_tz_ns"))
+}
+
+fn add_ns_interval(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
+    let (mut calendar, _) = tz_calendar(state)?;
+    binary::<i64, Interval, i64>(args, result, |left, right, out| {
+        *out = add_ns(&mut calendar, left, right)?;
+        Ok(true)
+    })
+}
+
+fn add_interval_ns(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
+    let (mut calendar, _) = tz_calendar(state)?;
+    binary::<Interval, i64, i64>(args, result, |left, right, out| {
+        *out = add_ns(&mut calendar, right, left)?;
+        Ok(true)
+    })
+}
+
+/// `ICUCalendarSub::Operation<timestamp_tz_ns_t, interval_t>`: adds the inverted interval.
+fn sub_ns_interval(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
+    let (mut calendar, _) = tz_calendar(state)?;
+    binary::<i64, Interval, i64>(args, result, |left, right, out| {
+        *out = add_ns(&mut calendar, left, right.try_invert()?)?;
+        Ok(true)
+    })
+}
+
 fn sub_timestamp_timestamp(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
     let (mut calendar, _) = tz_calendar(state)?;
     binary::<Timestamp, Timestamp, Interval>(args, result, |left, right, out| {
@@ -415,6 +452,21 @@ pub(crate) fn date_add_functions() -> Vec<ScalarFunctionSet> {
         tstz(),
         add_interval_timestamp,
     ));
+    let tstz_ns = || LogicalType::TIMESTAMP_TZ_NS;
+    plus.add(binary_function(
+        "+",
+        tstz_ns(),
+        LogicalType::INTERVAL,
+        tstz_ns(),
+        add_ns_interval,
+    ));
+    plus.add(binary_function(
+        "+",
+        LogicalType::INTERVAL,
+        tstz_ns(),
+        tstz_ns(),
+        add_interval_ns,
+    ));
 
     let mut minus = ScalarFunctionSet::new("-");
     minus.add(binary_function(
@@ -423,6 +475,13 @@ pub(crate) fn date_add_functions() -> Vec<ScalarFunctionSet> {
         LogicalType::INTERVAL,
         tstz(),
         sub_timestamp_interval,
+    ));
+    minus.add(binary_function(
+        "-",
+        tstz_ns(),
+        LogicalType::INTERVAL,
+        tstz_ns(),
+        sub_ns_interval,
     ));
     minus.add(binary_function(
         "-",

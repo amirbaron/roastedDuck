@@ -63,6 +63,7 @@ fn has_comparator(ty: &LogicalType) -> bool {
                 | LogicalTypeId::Time
                 | LogicalTypeId::Timestamp
                 | LogicalTypeId::TimestampTz
+                | LogicalTypeId::TimestampTzNs
                 | LogicalTypeId::TimestampSec
                 | LogicalTypeId::TimestampMs
                 | LogicalTypeId::TimestampNs

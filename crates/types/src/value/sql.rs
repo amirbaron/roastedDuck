@@ -25,6 +25,7 @@ impl Value {
             | LogicalTypeId::Timestamp
             | LogicalTypeId::TimeTz
             | LogicalTypeId::TimestampTz
+            | LogicalTypeId::TimestampTzNs
             | LogicalTypeId::TimestampSec
             | LogicalTypeId::TimestampMs
             | LogicalTypeId::TimestampNs
@@ -37,7 +38,7 @@ impl Value {
                 }
                 format!("'{}'", text.replace_byte(b'\'', b"''"))
             }
-            LogicalTypeId::Struct => {
+            LogicalTypeId::Struct | LogicalTypeId::Tuple => {
                 let children = self.children().unwrap_or_default();
                 let names = ty.struct_children().unwrap_or_default();
                 let unnamed = ty.is_unnamed_struct();
@@ -54,7 +55,10 @@ impl Value {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 if unnamed {
-                    format!("({})", ByteString::join(&fields, ", "))
+                    // A single-element tuple needs a trailing comma to round-trip: `(1,)`;
+                    // otherwise `(1)` is just grouping (`NestedToSQLString`).
+                    let comma = if fields.len() == 1 { "," } else { "" };
+                    format!("({}{comma})", ByteString::join(&fields, ", "))
                 } else {
                     format!("{{{}}}", ByteString::join(&fields, ", "))
                 }

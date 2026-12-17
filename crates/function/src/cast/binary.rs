@@ -9,14 +9,14 @@ use super::BoundCastInfo;
 use super::executor::{RowError, try_map_strings, try_map_strings_to_string, values_to_string};
 use super::string::could_not_convert;
 
-/// BIT -> number. A bit string that is too long for the target raises an error even
-/// under `TRY_CAST`, like DuckDB.
+/// BIT -> number. A bit string that is too long for the target is a conversion error, NULL
+/// under `TRY_CAST` (2.0.1 `CastFromBitToNumeric` assigns the error).
 fn bit_to_numeric<T: BitNumeric + NativeType>() -> BoundCastInfo {
     BoundCastInfo::new(|source, result, count, params| {
         let location = params.query_location;
         try_map_strings::<T>(source, result, count, params, |bits| {
             bit::to_numeric::<T>(bits)
-                .map_err(|message| RowError::Fatal(Error::conversion(message).with_position(location)))
+                .map_err(|message| RowError::Error(Error::conversion(message).with_position(location)))
         })
     })
 }
@@ -71,11 +71,11 @@ fn from_blob(target: &LogicalType) -> Option<BoundCastInfo> {
         // An empty BLOB raises an error even under `TRY_CAST`.
         LogicalTypeId::Bit => BoundCastInfo::new(|source, result, count, params| {
             try_map_strings_to_string(source, result, count, params, |bytes, out| {
-                bit::from_blob(bytes, out).map_err(|message| RowError::Fatal(Error::conversion(message)))
+                bit::from_blob(bytes, out).map_err(RowError::Invalid)
             })
         }),
         // An exported aggregate state read back from its bytes.
-        LogicalTypeId::AggregateState => BoundCastInfo::reinterpret(),
+        LogicalTypeId::LegacyAggregateState => BoundCastInfo::reinterpret(),
         _ => return None,
     })
 }

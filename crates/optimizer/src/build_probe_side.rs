@@ -427,7 +427,7 @@ fn tuple_row_width(types: &[LogicalType], top_level: bool) -> usize {
 /// `TypeVisitor::VisitReplace`).
 fn visit_type(ty: &LogicalType, f: &mut impl FnMut(&LogicalType)) {
     match ty.id() {
-        LogicalTypeId::Struct => {
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => {
             for (_, child) in ty.struct_children().unwrap_or_default() {
                 visit_type(child, f);
             }

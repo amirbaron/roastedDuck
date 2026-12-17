@@ -468,6 +468,27 @@ impl Interval {
         )
     }
 
+    /// The interval with every field negated, or 2.0.1's error when a field is its type's
+    /// minimum (`Interval::Invert`).
+    pub fn try_invert(self) -> roastedduck_common::Result<Self> {
+        if self.days == i32::MIN {
+            return Err(roastedduck_common::Error::out_of_range(
+                "Interval days value out of range",
+            ));
+        }
+        if self.micros == i64::MIN {
+            return Err(roastedduck_common::Error::out_of_range(
+                "Interval micros value out of range",
+            ));
+        }
+        if self.months == i32::MIN {
+            return Err(roastedduck_common::Error::out_of_range(
+                "Interval months value out of range",
+            ));
+        }
+        Ok(Self::new(-self.months, -self.days, -self.micros))
+    }
+
     /// An interval of `micros` microseconds split into whole days and the remainder
     /// (`Interval::FromMicro`).
     pub const fn from_micros(micros: i64) -> Self {

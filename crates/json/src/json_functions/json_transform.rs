@@ -300,7 +300,7 @@ fn transform_to_json(doc: &Doc<'_>, vals: &Vals, target: &LogicalType) -> Result
 pub(crate) fn type_id_string(ty: LogicalTypeId) -> String {
     use LogicalTypeId as L;
     let name = match ty {
-        L::AggregateState => "AGGREGATE_STATE",
+        L::LegacyAggregateState => "AGGREGATE_STATE",
         L::Enum => "ENUM",
         L::Date => "DATE",
         L::Interval => "INTERVAL",
@@ -616,6 +616,69 @@ fn transform_struct(
         if is_null(doc, obj) {
             result.set_null(row);
         }
+    }
+    Ok((result, success))
+}
+
+/// `TransformArrayToTuple`: a TUPLE is a JSON array read positionally; missing elements are
+/// NULL, extra elements are ignored.
+fn transform_tuple(
+    doc: &Doc<'_>,
+    arrays: &Vals,
+    target: &LogicalType,
+    options: &mut TransformOptions,
+) -> Result<(Vector, bool)> {
+    let count = arrays.len();
+    let members: Vec<LogicalType> = target
+        .struct_children()
+        .unwrap_or_default()
+        .iter()
+        .map(|(_, ty)| ty.clone())
+        .collect();
+    let mut success = true;
+    let mut nulls = Vec::new();
+    // `member_vals[member][row]`.
+    let mut member_vals: Vec<Vec<Option<ValId>>> = vec![vec![None; count]; members.len()];
+    for (i, &arr) in arrays.iter().enumerate() {
+        let Some(arr) = arr.filter(|&arr| !doc.is_null(arr)) else {
+            nulls.push(i);
+            continue;
+        };
+        if !doc.is_arr(arr) {
+            nulls.push(i);
+            options.fail(&mut success, i, || {
+                format!(
+                    "Expected ARRAY, but got {}: {}",
+                    val_type_to_string(doc, arr),
+                    val_to_string(doc, arr, Some(50))
+                )
+            });
+            continue;
+        }
+        for (member, val) in doc.arr_iter(arr).take(members.len()).enumerate() {
+            member_vals[member][i] = Some(val);
+        }
+    }
+    let mut result = Vector::flat(target.clone(), count.max(1));
+    let mut children = Vec::with_capacity(members.len());
+    for (member_type, vals) in members.iter().zip(&member_vals) {
+        let (child, child_ok) = transform(doc, vals, member_type, options)?;
+        success &= child_ok;
+        children.push(child);
+    }
+    if let Some(slots) = result.struct_children_mut() {
+        for (slot, child) in slots.iter_mut().zip(children) {
+            *slot = child;
+        }
+    }
+    for row in nulls {
+        result.set_null(row);
+    }
+    if !options.delay_error && !success {
+        return Err(Error::new_bytes(
+            roastedduck_common::ErrorKind::InvalidInput,
+            options.error_message.clone(),
+        ));
     }
     Ok((result, success))
 }
@@ -970,7 +1033,7 @@ fn transform_level(
             transform_scalar(doc, vals, target, options, "Failed to cast value to numerical")
         }
         L::Decimal => transform_scalar(doc, vals, target, options, "Failed to cast value to decimal"),
-        L::AggregateState
+        L::LegacyAggregateState
         | L::Enum
         | L::Date
         | L::Interval
@@ -986,6 +1049,7 @@ fn transform_level(
         | L::Geometry => transform_from_string(doc, vals, target, options),
         L::Varchar | L::Blob => Ok((transform_to_string(doc, vals, target, options)?, true)),
         L::Struct => transform_struct(doc, vals, target, options),
+        L::Tuple => transform_tuple(doc, vals, target, options),
         L::List => transform_list(doc, vals, target, options),
         L::Map => transform_map(doc, vals, target, options),
         L::Union => transform_union(doc, vals, target, options),

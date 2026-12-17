@@ -333,21 +333,17 @@ impl ColumnScanState {
 }
 
 /// Follows the field path `path` through the shredded column `shredded`, adding the
-/// child indexes of the shredded data it reads to `out` (DuckDB's
-/// `FindShreddedColumnInternal`); `stats` and `path` end at the leaf.
-///
-/// Like DuckDB's, the field named by the last path element is not looked up: the column
-/// reached through the elements before it is the result.
-fn find_shredded_column<'a>(
+/// child indexes of the shredded data it reads to `out` (2.0.1 `FindShreddedColumnInternal`);
+/// `stats` ends at the leaf, `root_type` is the type the last path element casts to.
+fn find_shredded_column(
     shredded: &ColumnData,
-    stats: &mut &'a BaseStatistics,
-    path: &mut &'a StorageIndex,
+    stats: &mut &BaseStatistics,
+    path: Option<&StorageIndex>,
     out: &mut ColumnIndex,
+    root_type: &mut Option<LogicalType>,
 ) -> bool {
-    let current = *path;
-    let field_name = current.field_name();
-    let Some(next) = current.children.first() else {
-        // The end of the path.
+    let Some(path) = path else {
+        // The end of the path: the field the path names.
         if !is_fully_shredded(stats) {
             return false;
         }
@@ -364,6 +360,7 @@ fn find_shredded_column<'a>(
         }
         return true;
     };
+    let field_name = path.field_name();
     let ColumnKind::Struct { fields, .. } = &shredded.kind else {
         // A sub-field of a primitive.
         return false;
@@ -386,11 +383,12 @@ fn find_shredded_column<'a>(
     if !is_fully_shredded(parent_stats) {
         return false;
     }
-    let Some(index) = typed_value.ty.struct_children().and_then(|children| {
-        children
-            .iter()
-            .position(|(name, _)| name.eq_ignore_ascii_case(field_name))
-    }) else {
+    // Field names match exactly (`field_name == GetIdentifierName()`).
+    let Some(index) = typed_value
+        .ty
+        .struct_children()
+        .and_then(|children| children.iter().position(|(name, _)| name.as_bytes() == field_name))
+    else {
         // The OBJECT has no such field.
         return false;
     };
@@ -414,9 +412,62 @@ fn find_shredded_column<'a>(
         .child_indexes
         .push(ColumnIndex::new(index as u64));
     out.child_indexes.push(typed_value_index);
-    *path = next;
+    let next = path.children.first();
     let child_column = &mut out.child_indexes[0].child_indexes[0];
-    find_shredded_column(object_field, stats, path, child_column)
+    if !find_shredded_column(object_field, stats, next, child_column, root_type) {
+        return false;
+    }
+    if next.is_none() && path.has_type() {
+        *root_type = Some(path.ty.clone());
+    }
+    true
+}
+
+/// 2.0.1 `VariantUtils::ShreddedCastMatchesVariantCast`: whether casting the shredded values
+/// gives what casting the VARIANT would.
+fn shredded_cast_matches_variant_cast(shredded_type: &LogicalType, target: &LogicalType) -> bool {
+    use LogicalTypeId as L;
+    if target.id() == L::Variant || shredded_type == target {
+        return true;
+    }
+    // Casts to JSON serialize the VARIANT, and the VARIANT cast has no conversion to, e.g.,
+    // ENUM or UNION (`VariantSupportsType`).
+    if target.alias().is_some_and(|alias| alias.as_bytes().eq_ignore_ascii_case(b"JSON")) {
+        return false;
+    }
+    matches!(
+        target.id(),
+        L::Boolean
+            | L::TinyInt
+            | L::SmallInt
+            | L::Integer
+            | L::BigInt
+            | L::HugeInt
+            | L::UTinyInt
+            | L::USmallInt
+            | L::UInteger
+            | L::UBigInt
+            | L::UHugeInt
+            | L::Float
+            | L::Double
+            | L::Varchar
+            | L::Blob
+            | L::Uuid
+            | L::Date
+            | L::Time
+            | L::TimeNs
+            | L::TimestampSec
+            | L::TimestampMs
+            | L::Timestamp
+            | L::TimestampNs
+            | L::TimeTz
+            | L::TimestampTz
+            | L::TimestampTzNs
+            | L::Interval
+            | L::Bit
+            | L::Geometry
+            | L::Decimal
+    )
 }
 
 /// A field a scan of a STRUCT column reads (DuckDB's `StructColumnDataChild`).
@@ -1239,8 +1290,14 @@ impl ColumnData {
         // shredded.typed_value
         let mut column_index = ColumnIndex::new(0);
         let mut field_stats = variant_stats.shredded_stats()?;
-        let mut path = variant_extract;
-        if !find_shredded_column(shredded, &mut field_stats, &mut path, &mut column_index) {
+        let mut root_type = None;
+        if !find_shredded_column(
+            shredded,
+            &mut field_stats,
+            Some(variant_extract),
+            &mut column_index,
+            &mut root_type,
+        ) {
             return None;
         }
         if field_stats.logical_type().is_nested() {
@@ -1248,7 +1305,13 @@ impl ColumnData {
             // `untyped_value_index` fields.
             return None;
         }
-        column_index.set_pushdown_extract_type(&shredded.ty, Some(&path.ty));
+        if let Some(root_type) = &root_type {
+            if !shredded_cast_matches_variant_cast(field_stats.logical_type(), root_type) {
+                // The cast has to be applied to the VARIANT.
+                return None;
+            }
+            column_index.set_pushdown_extract_type(&shredded.ty, Some(root_type));
+        }
         Some(StorageIndex::from_column_index(&column_index, 0))
     }
 

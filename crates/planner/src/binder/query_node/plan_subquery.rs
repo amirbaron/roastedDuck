@@ -251,7 +251,7 @@ fn plan_extremum_rewrite(
 }
 
 fn is_multi_column_tuple(ty: &LogicalType) -> bool {
-    ty.id() == LogicalTypeId::Struct && ty.struct_children().is_some_and(|children| children.len() > 1)
+    ty.id() == LogicalTypeId::Tuple && ty.struct_children().is_some_and(|children| children.len() > 1)
 }
 
 /// DuckDB 2.0.1's `IsMultiColumnComparison`.

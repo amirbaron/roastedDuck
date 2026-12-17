@@ -768,17 +768,28 @@ fn structure_to_type_object(
     let map_inference = options.map_inference_threshold != u64::MAX;
     if desc.children.is_empty() {
         if map_inference {
-            return LogicalType::map(LogicalType::VARCHAR, null_type.clone());
+            // An empty struct: MAP(VARCHAR, JSON) as a generic container (JSON is safe for
+            // every output format and is not affected by `ExchangeNullType`).
+            return LogicalType::map(LogicalType::VARCHAR, json_type());
         }
         return json_type();
     }
-    if map_inference
-        && is_structure_inconsistent(
-            desc,
-            node.count,
-            node.null_count,
-            options.field_appearance_threshold,
-        )
+    // An empty key can't be a STRUCT member name: such objects can only be a MAP or JSON.
+    let has_empty_key = desc
+        .children
+        .iter()
+        .any(|child| child.key.as_deref().is_some_and(str::is_empty));
+    if has_empty_key && !map_inference {
+        return json_type();
+    }
+    if has_empty_key
+        || (map_inference
+            && is_structure_inconsistent(
+                desc,
+                node.count,
+                node.null_count,
+                options.field_appearance_threshold,
+            ))
     {
         return LogicalType::map(
             LogicalType::VARCHAR,

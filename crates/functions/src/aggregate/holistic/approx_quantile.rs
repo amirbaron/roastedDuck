@@ -529,7 +529,7 @@ pub fn approx_quantile_functions() -> Result<AggregateFunctionSet> {
         LogicalType::TIMESTAMP,
         LogicalType::TIMESTAMP_NS,
         LogicalType::TIMESTAMP_TZ,
-        // TIMESTAMP_TZ_NS: a 2.0.1 type of M4 part 2.
+        LogicalType::TIMESTAMP_TZ_NS,
     ] {
         set.add(overload(&ty, false)?);
     }

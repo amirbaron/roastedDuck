@@ -363,7 +363,7 @@ fn set_arrow_format(child: &mut SchemaField, ty: &LogicalType, options: &ClientP
             set_arrow_format(&mut element, child_type, options)?;
             child.children.push(element);
         }
-        LogicalTypeId::Struct => set_arrow_struct_format(child, ty, options, false)?,
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => set_arrow_struct_format(child, ty, options, false)?,
         LogicalTypeId::Array => {
             let (child_type, size) = ty
                 .array_child()

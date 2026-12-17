@@ -492,7 +492,7 @@ fn supports_regular_update(ty: &LogicalType) -> bool {
     use roastedduck_types::LogicalTypeId as Id;
     match ty.id() {
         Id::List | Id::Array | Id::Map | Id::Union | Id::Variant | Id::Geometry => false,
-        Id::Struct => ty
+        Id::Struct | Id::Tuple => ty
             .struct_children()
             .unwrap_or_default()
             .iter()

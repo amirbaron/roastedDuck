@@ -106,7 +106,7 @@ fn contains_unbound(ty: &LogicalType) -> bool {
         LogicalTypeId::Map => ty
             .map_key_value()
             .is_some_and(|(key, value)| contains_unbound(key) || contains_unbound(value)),
-        LogicalTypeId::Struct => ty
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => ty
             .struct_children()
             .is_some_and(|children| children.iter().any(|(_, child)| contains_unbound(child))),
         LogicalTypeId::Union => ty
@@ -146,6 +146,12 @@ impl TypeBinder<'_> {
                 None => ty.clone(),
             },
             LogicalTypeId::Struct => LogicalType::struct_type(self.bind_children(ty.struct_children())?),
+            LogicalTypeId::Tuple => LogicalType::tuple(
+                self.bind_children(ty.struct_children())?
+                    .into_iter()
+                    .map(|(_, child)| child)
+                    .collect(),
+            ),
             LogicalTypeId::Union => LogicalType::union_type(self.bind_children(ty.union_members())?),
             _ => ty.clone(),
         };
@@ -189,13 +195,10 @@ impl TypeBinder<'_> {
             && roastedduck_types::builtin_type_has_bind_function(&info.name) == Some(false)
         {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Type '{}' does not take any type parameters",
+                "Type \"{}\" does not take any type parameters",
                 info.name
             ))
             .with_position(info.query_location));
-        }
-        if info.name.eq_ignore_ascii_case("enum") {
-            return bind_enum_parameters(info);
         }
         if roastedduck_types::builtin_type_id(&info.name) == Some(LogicalTypeId::Varchar)
             && let Some(collation) = varchar_collation(info)
@@ -287,39 +290,6 @@ fn bind_geometry_crs(crs: &str, ignore_unknown_crs: bool) -> Result<LogicalType>
     LogicalType::geometry_with_crs(identified.definition)
 }
 
-/// `ENUM(...)` through the binder (`BindEnumType` with the modifiers named by their
-/// aliases, as `BindExpression(TypeExpression &)` passes them).
-fn bind_enum_parameters(info: &UnboundTypeInfo) -> Result<LogicalType> {
-    use roastedduck_types::TypeParameterValue;
-    if info.parameters.is_empty() {
-        return Err(Error::binder("ENUM type requires at least one argument"));
-    }
-    let mut values = Vec::with_capacity(info.parameters.len());
-    for (index, parameter) in info.parameters.iter().enumerate() {
-        if !parameter.name.is_empty() {
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "ENUM type arguments cannot have names (argument {} has name \"{}\")",
-                index + 1,
-                parameter.name
-            )));
-        }
-        let TypeParameterValue::Constant(value) = &parameter.value else {
-            return Err(Error::binder("ENUM type requires a set of VARCHAR arguments"));
-        };
-        if value.logical_type().id() != LogicalTypeId::Varchar {
-            return Err(Error::binder("ENUM type requires a set of VARCHAR arguments"));
-        }
-        let Some(text) = value.as_str() else {
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "ENUM type arguments cannot be NULL (argument {} is NULL)",
-                index + 1
-            )));
-        };
-        values.push(text.to_owned());
-    }
-    Ok(LogicalType::enum_type(values))
-}
-
 /// The type of a user type entry; user types take no modifiers.
 fn user_type(info: &UnboundTypeInfo, entry: &roastedduck_catalog::CatalogEntry) -> Result<LogicalType> {
     let EntryKind::Type(ty) = &entry.kind else {
@@ -327,7 +297,7 @@ fn user_type(info: &UnboundTypeInfo, entry: &roastedduck_catalog::CatalogEntry) 
     };
     if !info.parameters.is_empty() {
         return Err(Error::binder(roastedduck_common::byte_format!(
-            "Type '{}' does not take any type parameters",
+            "Type \"{}\" does not take any type parameters",
             info.name
         ))
         .with_position(info.query_location));
@@ -335,22 +305,21 @@ fn user_type(info: &UnboundTypeInfo, entry: &roastedduck_catalog::CatalogEntry) 
     Ok(ty.user_type.clone())
 }
 
-/// The collation of `VARCHAR COLLATE name`: a named, non-NULL VARCHAR `collation`
-/// modifier among at most two (`BindVarcharType`).
+/// The collation of `VARCHAR COLLATE name` or `VARCHAR('name')` (`BindCollatedVarcharType`).
 fn varchar_collation(info: &UnboundTypeInfo) -> Option<roastedduck_common::ByteString> {
-    if info.parameters.is_empty() || info.parameters.len() > 2 {
+    // 2.0.1 `RegisterVarcharConstructors`: one VARCHAR modifier, by position or named
+    // `collation`, selects the collation constructor.
+    let [parameter] = info.parameters.as_slice() else {
         return None;
+    };
+    match &parameter.value {
+        roastedduck_types::TypeParameterValue::Constant(value)
+            if (parameter.name.is_empty() || parameter.name.eq_ignore_ascii_case("collation"))
+                && value.logical_type().id() == LogicalTypeId::Varchar
+                && !value.is_null() =>
+        {
+            value.to_varchar_bytes().ok()
+        }
+        _ => None,
     }
-    info.parameters
-        .iter()
-        .find_map(|parameter| match &parameter.value {
-            roastedduck_types::TypeParameterValue::Constant(value)
-                if parameter.name.eq_ignore_ascii_case("collation")
-                    && value.logical_type().id() == LogicalTypeId::Varchar
-                    && !value.is_null() =>
-            {
-                value.to_varchar_bytes().ok()
-            }
-            _ => None,
-        })
 }

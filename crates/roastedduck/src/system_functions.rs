@@ -2850,7 +2850,8 @@ fn type_category(id: LogicalTypeId) -> Option<&'static str> {
         | L::TimestampNs
         | L::Interval
         | L::TimeTz
-        | L::TimestampTz => "DATETIME",
+        | L::TimestampTz
+        | L::TimestampTzNs => "DATETIME",
         L::Char | L::Varchar => "STRING",
         L::Boolean => "BOOLEAN",
         L::Struct | L::List | L::Array | L::Map | L::Union => "COMPOSITE",
@@ -3574,7 +3575,10 @@ pub(crate) fn pragma_query(name: impl AsRef<[u8]>, parameters: &[Value]) -> Resu
         b"show_tables_expanded" => roastedduck_planner::SHOW_TABLES_EXPANDED.to_owned(),
         // `PragmaShowTables`: the statement itself (2.0.1 filters by schema object ids).
         b"show_tables" => "SHOW TABLES".to_owned(),
-        b"show_databases" => "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY database_name;".to_owned(),
+        b"show_databases" => {
+            "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY database_name;"
+                .to_owned()
+        }
         b"database_list" => "SELECT * FROM pragma_database_list;".to_owned(),
         b"database_size" => "SELECT * FROM pragma_database_size();".to_owned(),
         b"metadata_info" => "SELECT * FROM pragma_metadata_info();".to_owned(),
@@ -3583,14 +3587,18 @@ pub(crate) fn pragma_query(name: impl AsRef<[u8]>, parameters: &[Value]) -> Resu
         b"json_execute_serialized_sql" => roastedduck_json::execute_serialized_sql_pragma(&first()?)?,
         b"version" => "SELECT * FROM pragma_version();".to_owned(),
         b"platform" => "SELECT * FROM pragma_platform();".to_owned(),
-        b"extension_versions" => "select extension_name, extension_version, install_mode, installed_from from \
+        b"extension_versions" => {
+            "select extension_name, extension_version, install_mode, installed_from from \
                                  duckdb_extensions() where installed"
-            .to_owned(),
+                .to_owned()
+        }
         b"user_agent" => "SELECT * FROM pragma_user_agent()".to_owned(),
-        b"functions" => "SELECT function_name AS name, upper(function_type) AS type, parameter_types AS parameters, \
+        b"functions" => {
+            "SELECT function_name AS name, upper(function_type) AS type, parameter_types AS parameters, \
                         varargs, return_type, has_side_effects AS side_effects FROM duckdb_functions() WHERE \
                         function_type IN ('scalar', 'aggregate') ORDER BY 1;"
-            .to_owned(),
+                .to_owned()
+        }
         b"copy_database" => {
             let second = parameters
                 .get(1)

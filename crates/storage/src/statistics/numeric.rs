@@ -341,7 +341,7 @@ pub fn minimum_value(ty: &LogicalType) -> Option<NumericValue> {
         L::Timestamp | L::TimestampTz => NumericValue::I64(timestamp_min()?),
         L::TimestampSec => NumericValue::I64(timestamp_min()? / MICROS_PER_SEC),
         L::TimestampMs => NumericValue::I64(timestamp_min()? / 1000),
-        L::TimestampNs => NumericValue::I64(i64::MIN / NANOS_PER_DAY * NANOS_PER_DAY),
+        L::TimestampNs | L::TimestampTzNs => NumericValue::I64(i64::MIN / NANOS_PER_DAY * NANOS_PER_DAY),
         // `NumericLimits<T>::Minimum`: -infinity for types that have it.
         L::Float => NumericValue::F32(f32::NEG_INFINITY),
         L::Double => NumericValue::F64(f64::NEG_INFINITY),
@@ -379,7 +379,7 @@ pub fn maximum_value(ty: &LogicalType) -> Option<NumericValue> {
         L::Date => NumericValue::I32(Date::from_ymd(5_881_580, 7, 10)?.0),
         L::Time => NumericValue::I64(MICROS_PER_DAY),
         L::TimeNs => NumericValue::I64(NANOS_PER_DAY),
-        L::Timestamp | L::TimestampTz | L::TimestampNs => NumericValue::I64(timestamp_max),
+        L::Timestamp | L::TimestampTz | L::TimestampNs | L::TimestampTzNs => NumericValue::I64(timestamp_max),
         L::TimestampSec => NumericValue::I64(timestamp_max / MICROS_PER_SEC),
         L::TimestampMs => NumericValue::I64(timestamp_max / 1000),
         // dtime_tz_t(24:00:00, -15:59:59).

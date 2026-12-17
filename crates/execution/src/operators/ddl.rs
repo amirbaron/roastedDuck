@@ -277,7 +277,9 @@ const VARIANT_VERSION_ADDED: StorageVersion = StorageVersion::V1_5_0;
 
 /// `CheckTypeIsSupported` (`DuckTableEntry`): a table cannot hold TYPE values, nor, in a
 /// database file written with a storage version before v1.5.0, VARIANT values or, before
-/// v2.0.0, empty STRUCTs (in-memory databases use the latest version).
+/// v2.0.0, empty STRUCTs or TUPLEs (in-memory databases use the latest version). TUPLEs are
+/// stored as unnamed STRUCTs, which older engines reject; tables loaded from an older file
+/// keep theirs (this check only runs for new columns).
 pub(crate) fn check_type_is_supported(ty: &LogicalType, catalog: &Catalog) -> Result<()> {
     let unsupported = |what: &str, required: StorageVersion, current: StorageVersion| {
         Error::invalid_input(roastedduck_common::byte_format!(
@@ -303,6 +305,13 @@ pub(crate) fn check_type_is_supported(ty: &LogicalType, catalog: &Catalog) -> Re
                     return Err(unsupported("Empty STRUCT", StorageVersion::V2_0_0, version));
                 }
             }
+            LogicalTypeId::Tuple => {
+                if let Some(version) = catalog.storage_version()
+                    && version < StorageVersion::V2_0_0
+                {
+                    return Err(unsupported("TUPLE", StorageVersion::V2_0_0, version));
+                }
+            }
             LogicalTypeId::Variant => {
                 if let Some(version) = catalog.storage_version()
                     && version < VARIANT_VERSION_ADDED
@@ -314,31 +323,6 @@ pub(crate) fn check_type_is_supported(ty: &LogicalType, catalog: &Catalog) -> Re
         }
         Ok(())
     })
-}
-
-/// The check of the `StructColumnData` constructor: stored structs (but not UNIONs or
-/// VARIANTs, which have their own column data) need field names.
-pub(crate) fn check_struct_columns(ty: &LogicalType) -> Result<()> {
-    fn check(ty: &LogicalType) -> Result<()> {
-        if ty.id() == LogicalTypeId::Variant {
-            return Ok(());
-        }
-        if ty.id() != LogicalTypeId::Union && ty.is_unnamed_struct() {
-            return Err(Error::invalid_input(
-                "A table cannot be created from an unnamed struct",
-            ));
-        }
-        if let Some(child) = ty.child_type() {
-            check(child)?;
-        }
-        if let Some(children) = ty.struct_children() {
-            for (_, child) in children {
-                check(child)?;
-            }
-        }
-        Ok(())
-    }
-    check(ty)
 }
 
 /// Creates a table's storage and catalog entry (DuckDB's `DuckSchemaEntry::CreateTable`
@@ -384,9 +368,6 @@ impl TableCreator for CatalogTableCreator {
         };
         for column in physical() {
             check_type_is_supported(&column.logical_type, &self.catalog)?;
-        }
-        for column in physical() {
-            check_struct_columns(&column.logical_type)?;
         }
         let columns: Vec<ColumnDefinition> = physical()
             .map(|c| {

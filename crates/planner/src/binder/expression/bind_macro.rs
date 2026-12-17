@@ -406,15 +406,8 @@ pub fn unfold_macro_expression(
         return Err(Error::internal("expected a scalar macro"));
     };
     let binding = create_dummy_binding(definition, name, arguments)?;
-    if let ParsedExpressionKind::Window(window) = &mut expr.kind {
-        let ParsedExpressionKind::Function(body) = &scalar.expression.kind else {
-            return Err(Error::binder("Window function macros must be functions"));
-        };
-        let body = body.clone();
-        window.qualified_name = body.qualified_name;
-        window.arguments = body.arguments;
-        window.distinct = body.distinct;
-        window.filter_expr = body.filter;
+    if matches!(expr.kind, ParsedExpressionKind::Window(_)) {
+        unfold_window_macro_expression(binder, expr, &scalar.expression)?;
     } else {
         *expr = (*scalar.expression).clone();
     }
@@ -423,6 +416,99 @@ pub fn unfold_macro_expression(
     dummy_binder.macro_binding = Some(binding.clone());
     qualify_column_names(&dummy_binder, expr)?;
     replace_macro_parameters(expr, &binding)
+}
+
+/// Whether `expr` calls an aggregate function of the catalog (the lookup of DuckDB's
+/// `ExpressionBinder::FindAggregateExprs`).
+fn is_aggregate_call(binder: &Binder, expr: &ParsedExpression) -> Result<bool> {
+    let ParsedExpressionKind::Function(function) = &expr.kind else {
+        return Ok(false);
+    };
+    let entry = binder.context.get_entry(
+        function.qualified_name.catalog(),
+        &function.qualified_name.schema_key(),
+        roastedduck_catalog::CatalogType::AggregateFunction,
+        function.function_name().clone(),
+        true,
+    )?;
+    Ok(entry.is_some_and(|found| {
+        matches!(found.entry.kind, roastedduck_catalog::EntryKind::AggregateFunction(_))
+    }))
+}
+
+/// DuckDB's `ExpressionBinder::FindAggregateExprs`: the number of aggregate calls in `expr`,
+/// not looking inside them.
+fn count_aggregate_exprs(binder: &Binder, expr: &mut ParsedExpression) -> Result<usize> {
+    if is_aggregate_call(binder, expr)? {
+        return Ok(1);
+    }
+    let mut count = 0;
+    crate::expression_binder::for_each_child(expr, &mut |child| {
+        count += count_aggregate_exprs(binder, child)?;
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+/// Replaces the aggregate call of `expr` (found in the order of [`count_aggregate_exprs`]) by
+/// what `replace` makes of it; returns whether one was found.
+fn replace_aggregate_expr(
+    binder: &Binder,
+    expr: &mut ParsedExpression,
+    replace: &mut Option<impl FnOnce(ParsedExpression) -> ParsedExpression>,
+) -> Result<()> {
+    if replace.is_none() {
+        return Ok(());
+    }
+    if is_aggregate_call(binder, expr)? {
+        if let Some(replace) = replace.take() {
+            let aggregate = std::mem::replace(expr, ParsedExpression::constant(roastedduck_types::Value::default()));
+            *expr = replace(aggregate);
+        }
+        return Ok(());
+    }
+    crate::expression_binder::for_each_child(expr, &mut |child| replace_aggregate_expr(binder, child, replace))
+}
+
+/// DuckDB's `ExpressionBinder::UnfoldWindowMacroExpression`: a macro used as a windowed
+/// aggregate pushes the window down onto the only aggregate call of its body, which then
+/// takes the window's place.
+fn unfold_window_macro_expression(binder: &Binder, expr: &mut ParsedExpression, body: &ParsedExpression) -> Result<()> {
+    let mut body = body.clone();
+    if count_aggregate_exprs(binder, &mut body)? != 1 {
+        return Err(Error::binder(
+            "Window function macro bodies must contain exactly one aggregate function",
+        ));
+    }
+    let window_expr = std::mem::replace(expr, ParsedExpression::constant(roastedduck_types::Value::default()));
+    let mut replace = Some(move |aggregate: ParsedExpression| {
+        let mut window_expr = window_expr;
+        let (ParsedExpressionKind::Window(window), ParsedExpressionKind::Function(function)) =
+            (&mut window_expr.kind, aggregate.kind)
+        else {
+            unreachable!("a window call and an aggregate call");
+        };
+        let function = *function;
+        // Transfer the macro function attributes.
+        window.qualified_name = function.qualified_name;
+        window.arguments = function.arguments;
+        if !window.distinct {
+            window.distinct = function.distinct;
+        }
+        window.filter_expr = match (window.filter_expr.take(), function.filter) {
+            // Two FILTER clauses: combine them.
+            (Some(window_filter), Some(macro_filter)) => {
+                Some(Box::new(ParsedExpression::and(*window_filter, *macro_filter)))
+            }
+            (window_filter, macro_filter) => macro_filter.or(window_filter),
+        };
+        // The argument ORDER BYs.
+        window.arg_orders = function.order_bys.orders;
+        window_expr
+    });
+    replace_aggregate_expr(binder, &mut body, &mut replace)?;
+    *expr = body;
+    Ok(())
 }
 
 /// A call of a scalar macro (DuckDB's `ExpressionBinder::BindMacro`): unfolds the macro

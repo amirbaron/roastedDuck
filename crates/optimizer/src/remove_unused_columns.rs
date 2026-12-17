@@ -601,7 +601,7 @@ impl<'a> RemoveUnusedColumns<'a> {
             };
             if column.child_columns.is_empty()
                 || !matches!(expression.kind, ExpressionKind::ColumnRef(_))
-                || expression.return_type.id() != LogicalTypeId::Struct
+                || !expression.return_type.is_struct()
                 || column.supports_pushdown_extract == PushdownExtractSupport::Disabled
             {
                 continue;
@@ -1158,7 +1158,7 @@ fn supports_pushdown_extract(get: &LogicalGet, column: u64) -> bool {
     column.generated.is_none()
         && matches!(
             column.logical_type.id(),
-            LogicalTypeId::Struct | LogicalTypeId::Variant
+            LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Variant
         )
 }
 
@@ -1272,7 +1272,7 @@ fn extract_chain(expression: &Expression) -> Option<(ColumnBinding, Vec<ColumnIn
     let child = function.children.first()?;
     let element = match child.return_type.id() {
         // `HandleStructExtract`: the field index of the bind data.
-        LogicalTypeId::Struct => ColumnIndex::new(struct_extract_index(
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => ColumnIndex::new(struct_extract_index(
             &function.function.name,
             child,
             function.children.get(1)?,

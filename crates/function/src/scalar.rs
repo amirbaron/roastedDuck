@@ -160,6 +160,10 @@ pub struct BoundAggregateFunction {
     pub bind_data: Option<Arc<dyn FunctionData>>,
     /// The number of arguments left after the bind (it may consume constant ones).
     pub argument_count: usize,
+    /// The non-constant argument the bind added after the given ones, by position, with
+    /// the planner expression computing it from the aggregated input (column 0), e.g. the
+    /// collation `BindMinMax` pushes.
+    pub derived_argument: Option<(usize, Arc<dyn Any + Send + Sync>)>,
     /// The bound call as SQL text, e.g. `arg_max(NULL, 1)`.
     pub display: String,
     /// Writes the bound call as the binder's aggregate expression (a nullable value), for
@@ -319,6 +323,11 @@ pub struct ScalarFunction {
     /// typed NULL argument folds the call to a NULL, to type it, and its errors are raised;
     /// other binds (DuckDB's `bind`) do not run then.
     pub resolves_types: bool,
+    /// Set by a bind: an expression over the first column of a chunk the kernel evaluates
+    /// through [`FunctionState::lambda`] (2.0.1 `list_aggregate` evaluates the aggregate
+    /// arguments its bind derived, such as a collation, over the list elements). The planner
+    /// downcasts this to its expression type.
+    pub derived_lambda: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 /// See [`ScalarFunction::serialize`] (DuckDB's `scalar_serialize_t`).
@@ -359,6 +368,7 @@ impl ScalarFunction {
             schema_name: Arc::from(b"".as_slice()),
             serialize: None,
             resolves_types: false,
+            derived_lambda: None,
         }
     }
 

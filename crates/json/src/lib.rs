@@ -23,6 +23,7 @@ pub mod yyjson;
 use roastedduck_types::LogicalType;
 
 pub use json_casts::register_json_casts;
+pub use variant_to_json::variant_extract_string_functions;
 pub use json_functions::json_serialize_sql::execute_serialized_sql_pragma;
 pub use json_functions::{json_copy_functions, json_scalar_functions, json_table_functions};
 

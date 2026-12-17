@@ -522,6 +522,16 @@ fn test_types(use_large_enum: bool, use_large_bignum: bool) -> Result<Vec<TestTy
             &roastedduck_types::geometry::from_text(MAX_GEOMETRY_WKT.as_bytes())?,
         ),
     ));
+    // The unnamed tuple: added last so the earlier column positions are unchanged.
+    result.push(TestType::new(
+        LogicalType::tuple(vec![LogicalType::INTEGER, LogicalType::VARCHAR]),
+        "tuple",
+        Value::tuple(vec![
+            Value::null(LogicalType::INTEGER),
+            Value::null(LogicalType::VARCHAR),
+        ]),
+        Value::tuple(vec![Value::integer(42), Value::varchar(DUCKS)]),
+    ));
     Ok(result)
 }
 

@@ -74,9 +74,11 @@ pub(super) fn cast_switch(target: &LogicalType) -> Option<BoundCastInfo> {
         | L::Time
         | L::List
         | L::Struct
+        | L::Tuple
         | L::TimeTz
         | L::TimeNs
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::Map
         | L::Union
         | L::Uuid
@@ -108,7 +110,7 @@ fn cast_from_variant(
     }
     let rows = if source.is_constant() { count.min(1) } else { count };
     let data = (0..rows)
-        .map(|row| VariantData::from_value(&source.get_value(row)))
+        .map(|row| VariantData::from_vector(source, row))
         .collect::<Result<Vec<_>>>()?;
     let items: Vec<Item<'_>> = data
         .iter()
@@ -174,6 +176,7 @@ fn payload_type(type_id: VariantLogicalType, payload: &[u8]) -> Result<Option<Lo
         V::TimestampMicros => LogicalType::TIMESTAMP,
         V::TimestampNanos => LogicalType::TIMESTAMP_NS,
         V::TimestampMicrosTz => LogicalType::TIMESTAMP_TZ,
+        V::TimestampNanosTz => LogicalType::TIMESTAMP_TZ_NS,
         V::Varchar => LogicalType::VARCHAR,
         V::Blob => LogicalType::BLOB,
         V::Decimal => {
@@ -213,7 +216,8 @@ fn write_payload(vector: &mut Vector, row: usize, type_id: VariantLogicalType, p
         | V::TimestampMilis
         | V::TimestampMicros
         | V::TimestampNanos
-        | V::TimestampMicrosTz => vector.values_mut::<i64>()[row] = i64::from_le_bytes(fixed(payload)?),
+        | V::TimestampMicrosTz
+        | V::TimestampNanosTz => vector.values_mut::<i64>()[row] = i64::from_le_bytes(fixed(payload)?),
         V::Int128 => vector.values_mut::<i128>()[row] = i128::from_le_bytes(fixed(payload)?),
         V::Uint8 => vector.values_mut::<u8>()[row] = u8::from_le_bytes(fixed(payload)?),
         V::Uint16 => vector.values_mut::<u16>()[row] = u16::from_le_bytes(fixed(payload)?),
@@ -404,6 +408,7 @@ fn direct_type(target: &LogicalType) -> Option<VariantLogicalType> {
         L::TimeNs => V::TimeNanos,
         L::TimeTz => V::TimeMicrosTz,
         L::TimestampTz => V::TimestampMicrosTz,
+        L::TimestampTzNs => V::TimestampNanosTz,
         L::Uuid => V::Uuid,
         L::Bit => V::Bitstring,
         L::Bignum => V::Bignum,
@@ -452,6 +457,7 @@ impl Converter {
         }
         let converted = match target.id() {
             L::Struct => self.convert_struct(items, target)?,
+            L::Tuple => self.convert_tuple(items, target)?,
             L::List | L::Map => self.convert_list(items, target)?,
             L::Array => self.convert_array(items, target)?,
             L::Union => {
@@ -570,7 +576,9 @@ impl Converter {
                     continue;
                 };
                 let Some(child) = data.find_child(*nested, &component)? else {
-                    let keys = data.object_keys(*nested)?;
+                    // 2.0.1 `ConvertVariantToStruct` sorts the keys of the message.
+                    let mut keys = data.object_keys(*nested)?;
+                    keys.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
                     self.error = format!(
                         "VARIANT(OBJECT({})) is missing key '{name}'",
                         ByteString::join(&keys, ",")
@@ -589,6 +597,48 @@ impl Converter {
             .iter()
             .enumerate()
             .map(|(row, nested)| match nested {
+                Some(_) => Value::from_children(
+                    target.clone(),
+                    columns.iter().map(|column| column[row].clone()).collect(),
+                ),
+                None => Value::null(target.clone()),
+            })
+            .collect();
+        Ok(Some(values))
+    }
+
+    /// `ConvertVariantToTuple`: a TUPLE reads an ARRAY positionally; `None` if the items do not
+    /// have the shape of `target`.
+    fn convert_tuple(&mut self, items: &[Item<'_>], target: &LogicalType) -> Result<Option<Vec<Value>>> {
+        let Some(children) = self.array_children(items)? else {
+            return Ok(None);
+        };
+        let fields = target.struct_children().unwrap_or_default();
+        let mut columns = Vec::with_capacity(fields.len());
+        for (index, (_, field_type)) in fields.iter().enumerate() {
+            let mut child_items = Vec::with_capacity(items.len());
+            for elements in &children {
+                let Some(elements) = elements else {
+                    child_items.push(None);
+                    continue;
+                };
+                let Some(element) = elements.get(index) else {
+                    self.error =
+                        format!("VARIANT(ARRAY) is missing element at index {index}, can't convert to TUPLE");
+                    return Ok(None);
+                };
+                child_items.push(*element);
+            }
+            let (values, success) = self.cast(&child_items, field_type)?;
+            if !success {
+                return Ok(None);
+            }
+            columns.push(values);
+        }
+        let values = children
+            .iter()
+            .enumerate()
+            .map(|(row, elements)| match elements {
                 Some(_) => Value::from_children(
                     target.clone(),
                     columns.iter().map(|column| column[row].clone()).collect(),

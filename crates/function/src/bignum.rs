@@ -36,20 +36,15 @@ pub fn magnitude(bignum: &[u8]) -> Result<(Vec<u8>, bool)> {
     Ok((bytes, negative))
 }
 
-/// `ceil(log2(value) / 8)` computed in floating point like DuckDB.
-fn float_byte_count(value: u64) -> usize {
-    ((value as f64).log2() / 8.0).ceil() as usize
+/// The bytes needed to hold `value` (2.0.1 counts its bits; 1.5.6 took a floating point
+/// `log2`, which over-counted near powers of 256).
+fn byte_count(value: u64) -> usize {
+    (64 - value.leading_zeros() as usize).div_ceil(8)
 }
 
 /// DuckDB's `IntToBignum` for a value given as a sign and a 64-bit magnitude.
 pub fn from_u64(negative: bool, magnitude: u64) -> Vec<u8> {
-    let size = if magnitude == u64::MAX {
-        float_byte_count(magnitude)
-    } else if magnitude == 0 {
-        1
-    } else {
-        float_byte_count(magnitude + 1)
-    };
+    let size = byte_count(magnitude).max(1);
     let bytes: Vec<u8> = (0..size)
         .rev()
         .map(|i| if i < 8 { (magnitude >> (i * 8)) as u8 } else { 0 })
@@ -66,20 +61,13 @@ pub fn from_i64(value: i64) -> Vec<u8> {
 fn u128_magnitude(magnitude: u128) -> Vec<u8> {
     let upper = (magnitude >> 64) as u64;
     let lower = magnitude as u64;
-    let upper_size = if upper == u64::MAX {
-        float_byte_count(upper)
-    } else if upper == 0 {
-        0
-    } else {
-        float_byte_count(upper + 1)
-    };
+    let upper_size = byte_count(upper);
     let mut size = upper_size;
     if size > 0 {
+        // With a byte in the upper half, the lower half is complete.
         size += 8;
-    } else if lower == u64::MAX {
-        size += float_byte_count(lower);
     } else {
-        size += float_byte_count(lower + 1);
+        size += byte_count(lower);
     }
     let size = size.max(1);
     let mut bytes = Vec::with_capacity(size);
@@ -107,6 +95,9 @@ pub fn from_f64(value: f64) -> Option<Vec<u8>> {
     if !value.is_finite() {
         return None;
     }
+    // 2.0.1: round half to even like the casts to BIGINT and HUGEINT (`std::nearbyint`); the
+    // byte loop below is only exact for whole numbers.
+    let value = value.round_ties_even();
     let negative = value < 0.0;
     let mut magnitude = value.abs();
     if magnitude == 0.0 {
@@ -129,8 +120,8 @@ pub fn to_text(bignum: &[u8]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// `Bignum::BignumToDouble`.
-pub fn to_f64(bignum: &[u8]) -> Result<f64> {
+/// `Bignum::BignumToDouble`: `None` when the value does not fit in a double.
+pub fn to_f64(bignum: &[u8]) -> Result<Option<f64>> {
     if bignum.len() < 4 {
         return Err(Error::invalid_input("Invalid blob size."));
     }
@@ -143,34 +134,38 @@ pub fn to_f64(bignum: &[u8]) -> Result<f64> {
     if negative {
         result *= -1.0;
     }
-    if !result.is_finite() {
-        return Err(Error::conversion(format!(
-            "Could not convert bignum '{}' to Double",
-            to_text(bignum)?
-        )));
-    }
-    Ok(result)
+    Ok(result.is_finite().then_some(result))
 }
 
-/// `Bignum::BignumToInt`: the sign and magnitude, checked against a target whose largest
-/// value is `max` (negative values may reach `max + 1`). The magnitude accumulates in 128
-/// bits like DuckDB's `uhugeint_t`.
-pub fn to_integer(bignum: &[u8], max: u128) -> Result<(bool, u128)> {
+/// 2.0.1 `Bignum::BignumToInt`: the sign and magnitude if the value fits a target whose
+/// largest value is `max` (a signed target also holds `-(max + 1)`); `None` otherwise.
+pub fn to_integer(bignum: &[u8], max: u128, signed: bool) -> Result<Option<(bool, u128)>> {
+    if bignum.len() < HEADER_SIZE + 1 {
+        return Err(Error::new(
+            roastedduck_common::ErrorKind::DataCorruption,
+            format!(
+                "Invalid BIGNUM blob: size {} is smaller than the minimum of {} bytes",
+                bignum.len(),
+                HEADER_SIZE + 1
+            ),
+        ));
+    }
     let negative = is_negative(bignum);
     let mut magnitude: u128 = 0;
-    for &byte in bignum.get(HEADER_SIZE..).unwrap_or_default() {
+    for &byte in &bignum[HEADER_SIZE..] {
         let byte = if negative { !byte } else { byte };
+        if magnitude > u128::MAX >> 8 {
+            // The magnitude does not fit in 128 bits.
+            return Ok(None);
+        }
         magnitude = (magnitude << 8) | u128::from(byte);
     }
-    if negative {
-        // `max + 1` wraps to 0 for UHUGEINT, like DuckDB's `uhugeint_t`.
-        if magnitude > max.wrapping_add(1) {
-            return Err(Error::out_of_range("Negative bignum too small for type"));
-        }
-    } else if magnitude > max {
-        return Err(Error::out_of_range("Positive bignum too large for type"));
-    }
-    Ok((negative, magnitude))
+    let fits = if !negative || magnitude == 0 {
+        magnitude <= max
+    } else {
+        signed && magnitude <= max + 1
+    };
+    Ok(fits.then_some((negative, magnitude)))
 }
 
 /// A bignum being computed on (DuckDB's `BignumIntermediate`): the sign and the stored
@@ -469,7 +464,9 @@ mod tests {
         ] {
             assert_eq!(text(value), value);
         }
-        assert_eq!(text("+0012.75"), "12");
+        // 2.0.1 rounds a fraction half away from zero.
+        assert_eq!(text("+0012.75"), "13");
+        assert_eq!(text("12.4"), "12");
         assert_eq!(text("-0"), "0");
         assert!(from_text(b"1e5").is_none());
         assert!(from_text(b"-").is_none());
@@ -479,8 +476,8 @@ mod tests {
     fn integer_casts_match_duckdb() {
         assert_eq!(to_text(&from_i64(-1)).unwrap(), "-1");
         assert_eq!(to_text(&from_i64(i64::MIN)).unwrap(), "-9223372036854775808");
-        // DuckDB's floating-point byte count loses the top byte of 2^56.
-        assert_eq!(to_text(&from_i64(1 << 56)).unwrap(), "0");
+        // 1.5.6's floating-point byte count lost the top byte of 2^56; 2.0.1 counts bits.
+        assert_eq!(to_text(&from_i64(1 << 56)).unwrap(), "72057594037927936");
         assert_eq!(to_text(&from_i128(i128::MIN)).unwrap(), i128::MIN.to_string());
         assert_eq!(to_text(&from_u128(u128::MAX)).unwrap(), u128::MAX.to_string());
     }

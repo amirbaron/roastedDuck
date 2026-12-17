@@ -942,6 +942,7 @@ fn is_fill_type(ty: &LogicalType) -> bool {
             | L::Timestamp
             | L::TimeTz
             | L::TimestampTz
+            | L::TimestampTzNs
             | L::TimestampSec
             | L::TimestampMs
             | L::TimestampNs
@@ -1490,7 +1491,7 @@ pub(crate) fn bind_unnest<B: UnnestTarget + ?Sized>(
     let child_type = child.return_type.clone();
     match child_type.id() {
         LogicalTypeId::Unknown => return Err(super::parameter_not_resolved()),
-        LogicalTypeId::List | LogicalTypeId::Struct | LogicalTypeId::SqlNull => {}
+        LogicalTypeId::List | LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::SqlNull => {}
         _ => {
             return Ok(positioned(roastedduck_common::byte_format!(
                 "UNNEST() can only be applied to lists, structs and NULL, not {child_type}"
@@ -1510,7 +1511,7 @@ pub(crate) fn bind_unnest<B: UnnestTarget + ?Sized>(
                 break;
             }
         }
-        if ty.id() == LogicalTypeId::Struct {
+        if ty.is_struct() {
             struct_unnests = max_depth - list_unnests;
         }
     }
@@ -1571,7 +1572,9 @@ pub(crate) fn bind_unnest<B: UnnestTarget + ?Sized>(
             let mut expanded = Vec::new();
             let mut has_structs = false;
             for expression in struct_expressions {
-                let Some(fields) = (expression.return_type.id() == LogicalTypeId::Struct)
+                let Some(fields) = expression
+                    .return_type
+                    .is_struct()
                     .then(|| expression.return_type.struct_children().map(<[_]>::to_vec))
                     .flatten()
                 else {
@@ -1579,7 +1582,7 @@ pub(crate) fn bind_unnest<B: UnnestTarget + ?Sized>(
                     continue;
                 };
                 has_structs = true;
-                if fields.iter().all(|(name, _)| name.is_empty()) {
+                if expression.return_type.is_unnamed_struct() {
                     for index in 0..fields.len() {
                         let key = Value::bigint(index as i64 + 1);
                         let mut field = bind_struct_extract(binder, expression.clone(), key, depth)?;

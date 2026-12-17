@@ -24,6 +24,8 @@ pub mod structs;
 pub mod system;
 pub mod union;
 pub mod variant;
+pub mod variant_comparator;
+pub mod variant_path;
 
 use roastedduck_function::ScalarFunctionSet;
 
@@ -314,6 +316,7 @@ fn string_functions(sets: &mut Vec<ScalarFunctionSet>) {
     sets.push(blob::encode::encode_functions());
     sets.push(blob::encode::decode_functions());
     sets.push(bit::bitstring_functions());
+    sets.push(bit::bitstring_byte_comparable_functions());
     sets.push(bit::get_bit_functions());
     sets.push(bit::set_bit_functions());
     sets.push(bit::bit_position_functions());

@@ -1,0 +1,136 @@
+# name: conformance/regressions/cross/types_2_0.read.test
+# description: Opens the files types_2_0.write.test wrote (with either engine): the checkpointed
+#              TIMESTAMPTZ_NS, TUPLE, empty STRUCT and VARIANT columns, and the same tables
+#              with the changes replayed from the WAL, read alike (M4 part 2).
+#              Run by scripts/regressions.sh with REGRESSION_CROSS_DIR set.
+# group: [regressions]
+
+require skip_reload
+
+require icu
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+SET TimeZone = 'UTC';
+
+# checkpointed
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/types_2_0.db' AS db;
+
+statement ok
+USE db;
+
+query TTTTTT
+SELECT count(*), count(t), min(t), max(t), sum(epoch_ns(t)::HUGEINT) FILTER (WHERE i >= 0), typeof(any_value(t)) FROM tz;
+----
+3003	3002	1677-09-21 00:12:43.145224192+00	infinity	5112206098513495503000	TIMESTAMPTZ_NS
+
+query TT
+SELECT i, t FROM tz WHERE i < 2 OR i IS NULL ORDER BY i NULLS FIRST;
+----
+NULL	NULL
+-2	1677-09-21 00:12:43.145224192+00
+-1	infinity
+0	2024-01-01 00:00:00.000000001+00
+1	2024-01-01 00:00:01.000003001+00
+
+query TTTTTTTTT
+SELECT count(*), count(r), sum(r[1]), count(DISTINCT r[2]), typeof(any_value(r)), typeof(any_value(e)), typeof(any_value(l)), min(r)::VARCHAR, max(r)::VARCHAR FROM tup;
+----
+3002	3001	4498500	3000	TUPLE(INTEGER, VARCHAR)	STRUCT	TUPLE(INTEGER)[]	(0, x0)	(NULL, NULL)
+
+query TTTT
+SELECT i, r, e, l FROM tup WHERE i < 2 OR i IS NULL ORDER BY i NULLS FIRST;
+----
+NULL	NULL	NULL	NULL
+-1	(NULL, NULL)	{}	[]
+0	(0, x0)	{}	[(0,), (1,)]
+1	(1, x1)	{}	[(1,), (2,)]
+
+query TT
+SELECT count(*), count(v) FROM var;
+----
+3000	2250
+
+query TT
+SELECT variant_typeof(v) AS t, count(*) FROM var GROUP BY t ORDER BY t NULLS FIRST;
+----
+ARRAY(2)	750
+OBJECT(a, z)	750
+TIMESTAMP_NANOS_TZ	750
+VARIANT_NULL	750
+
+query TT
+SELECT i, v::VARCHAR FROM var WHERE i < 4 ORDER BY i;
+----
+0	{'a': v0, 'z': 0}
+1	2024-01-01 00:00:00.000001001+00
+2	[2, w]
+3	NULL
+
+statement ok
+USE memory;
+
+statement ok
+DETACH db;
+
+# with the WAL replayed
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/types_2_0_wal.db' AS db;
+
+statement ok
+USE db;
+
+query TTTTTT
+SELECT count(*), count(t), min(t), max(t), sum(epoch_ns(t)::HUGEINT) FILTER (WHERE i >= 0), typeof(any_value(t)) FROM tz;
+----
+3003	3002	1677-09-21 00:12:43.145224192+00	infinity	5112206099513495503000	TIMESTAMPTZ_NS
+
+query TT
+SELECT i, t FROM tz WHERE i < 2 OR i IS NULL ORDER BY i NULLS FIRST;
+----
+NULL	NULL
+-2	1677-09-21 00:12:43.145224192+00
+-1	infinity
+0	2024-01-01 00:00:01.000000001+00
+1	2024-01-01 00:00:01.000003001+00
+
+query TTTTTTTTT
+SELECT count(*), count(r), sum(r[1]), count(DISTINCT r[2]), typeof(any_value(r)), typeof(any_value(e)), typeof(any_value(l)), min(r)::VARCHAR, max(r)::VARCHAR FROM tup;
+----
+3002	3001	3681684	2728	TUPLE(INTEGER, VARCHAR)	STRUCT	TUPLE(INTEGER)[]	(-2992, y)	(NULL, NULL)
+
+query TTTT
+SELECT i, r, e, l FROM tup WHERE i < 2 OR i IS NULL ORDER BY i NULLS FIRST;
+----
+NULL	NULL	NULL	NULL
+-1	(NULL, NULL)	{}	[]
+0	(0, y)	{}	[(0,), (1,)]
+1	(1, x1)	{}	[(1,), (2,)]
+
+query TT
+SELECT count(*), count(v) FROM var;
+----
+2571	1928
+
+query TT
+SELECT variant_typeof(v) AS t, count(*) FROM var GROUP BY t ORDER BY t NULLS FIRST;
+----
+ARRAY(2)	643
+OBJECT(a, z)	642
+TIMESTAMP_NANOS_TZ	643
+VARIANT_NULL	643
+
+query TT
+SELECT i, v::VARCHAR FROM var WHERE i < 4 ORDER BY i;
+----
+1	2024-01-01 00:00:00.000001001+00
+2	[2, w]
+3	NULL
+
+statement ok
+USE memory;
+
+statement ok
+DETACH db;

@@ -259,8 +259,8 @@ fn bind_decimal_multiply(
         if ty.id() == LogicalTypeId::Unknown {
             continue;
         }
-        let (width, scale) = decimal_properties(ty)
-            .map_err(|_| Error::internal(format!("Could not convert type {ty} to a decimal?")))?;
+        // 2.0.1 `DecimalMultiplyResultType` raises the arithmetic operator's Binder Error.
+        let (width, scale) = decimal_properties(ty)?;
         max_width = max_width.max(width);
         result_width = result_width.saturating_add(width);
         result_scale = result_scale.saturating_add(scale);
@@ -513,6 +513,19 @@ pub fn add_functions() -> ScalarFunctionSet {
         T::TIME,
         |i: Interval, t: Time| Ok(temporal::time_add_interval(t, i).0),
     ));
+    // 2.0.1: TIMESTAMP_S and TIMESTAMP_MS add as TIMESTAMPs (`AddOperator<timestamp_sec_t,
+    // interval_t, timestamp_t>`), rather than through TIMESTAMP_NS.
+    for (ty, precision) in [
+        (T::TIMESTAMP_S, roastedduck_types::timestamp::SEC_PRECISION),
+        (T::TIMESTAMP_MS, roastedduck_types::timestamp::MS_PRECISION),
+    ] {
+        set.add(typed("+", ty.clone(), T::INTERVAL, T::TIMESTAMP, move |t: i64, i: Interval| {
+            temporal::timestamp_add_interval(temporal::timestamp_from_precision(t, precision)?, i)
+        }));
+        set.add(typed("+", T::INTERVAL, ty, T::TIMESTAMP, move |i: Interval, t: i64| {
+            temporal::timestamp_add_interval(temporal::timestamp_from_precision(t, precision)?, i)
+        }));
+    }
     set.add(typed(
         "+",
         T::TIMESTAMP,
@@ -526,6 +539,21 @@ pub fn add_functions() -> ScalarFunctionSet {
         T::TIMESTAMP,
         T::TIMESTAMP,
         |i: Interval, t: Timestamp| temporal::timestamp_add_interval(t, i),
+    ));
+    // 2.0.1: TIMESTAMP_NS keeps its nanoseconds.
+    set.add(typed(
+        "+",
+        T::TIMESTAMP_NS,
+        T::INTERVAL,
+        T::TIMESTAMP_NS,
+        temporal::timestamp_ns_add_interval,
+    ));
+    set.add(typed(
+        "+",
+        T::INTERVAL,
+        T::TIMESTAMP_NS,
+        T::TIMESTAMP_NS,
+        |i: Interval, t: i64| temporal::timestamp_ns_add_interval(t, i),
     ));
     set.add(typed(
         "+",
@@ -669,7 +697,7 @@ pub fn subtract_functions() -> ScalarFunctionSet {
         T::DATE,
         T::INTERVAL,
         T::TIMESTAMP,
-        |d: Date, i: Interval| temporal::date_add_interval_timestamp(d, temporal::interval_invert(i)),
+        |d: Date, i: Interval| temporal::date_add_interval_timestamp(d, i.try_invert()?),
     ));
     set.add(typed(
         "-",
@@ -681,12 +709,28 @@ pub fn subtract_functions() -> ScalarFunctionSet {
             Ok(temporal::time_add_interval(t, i).0)
         },
     ));
+    // 2.0.1 `Interval::Invert` refuses an interval whose negation overflows.
     set.add(typed(
         "-",
         T::TIMESTAMP,
         T::INTERVAL,
         T::TIMESTAMP,
-        |t: Timestamp, i: Interval| temporal::timestamp_add_interval(t, temporal::interval_invert(i)),
+        |t: Timestamp, i: Interval| temporal::timestamp_add_interval(t, i.try_invert()?),
+    ));
+    for (ty, precision) in [
+        (T::TIMESTAMP_S, roastedduck_types::timestamp::SEC_PRECISION),
+        (T::TIMESTAMP_MS, roastedduck_types::timestamp::MS_PRECISION),
+    ] {
+        set.add(typed("-", ty, T::INTERVAL, T::TIMESTAMP, move |t: i64, i: Interval| {
+            temporal::timestamp_add_interval(temporal::timestamp_from_precision(t, precision)?, i.try_invert()?)
+        }));
+    }
+    set.add(typed(
+        "-",
+        T::TIMESTAMP_NS,
+        T::INTERVAL,
+        T::TIMESTAMP_NS,
+        |t: i64, i: Interval| temporal::timestamp_ns_add_interval(t, i.try_invert()?),
     ));
     set.add(typed(
         "-",

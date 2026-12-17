@@ -29,8 +29,10 @@ fn typed_placeholders_are_replaced_by_real_core_and_icu_implementations() -> Res
         // duckdb_external_resource_types, create/destroy/register/deregister_external_resource,
         // duckdb_external_resources) and duckdb_extension_repositories. M4 part 1 added 69
         // rows: 2.0.1's new functions (lttb, setval, comparison functions, json_set & co,
-        // round_even, fmod, vertex_extract, duckdb_dialects, ...) and new overloads.
-        Value::bigint(3028)
+        // round_even, fmod, vertex_extract, duckdb_dialects, ...) and new overloads. M4 part 2
+        // added 109: the TIMESTAMPTZ_NS overloads, the variant_* functions,
+        // variant_comparator, variant_group_object/array and bitstring_byte_comparable.
+        Value::bigint(3137)
     );
     Ok(())
 }
@@ -84,8 +86,9 @@ fn independently_initialized_main_identities_are_the_same() -> Result<()> {
                 .value(0, 0),
             // 2.0.1's pragma and table function changes (see above) took 12 off;
             // duckdb_triggers added 2, __internal_barrier 2, M3 part 3's eight functions 16,
-            // M4 part 1's 21 new function entries 42.
-            Value::bigint(20674)
+            // M4 part 1's 21 new function entries 42, M4 part 2's (variant_* functions,
+            // variant_comparator, bitstring_byte_comparable) 14.
+            Value::bigint(20688)
         );
     }
     Ok(())

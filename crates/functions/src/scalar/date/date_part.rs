@@ -379,6 +379,61 @@ pub(crate) fn interval_micros(interval: Interval) -> Result<i64> {
         .ok_or_else(|| Error::conversion("Could not convert Interval to Microseconds"))
 }
 
+/// A `TIMESTAMP_NS` value (`timestamp_ns_t`). 2.0.1's part operators read it through the
+/// microsecond timestamp it truncates to (`GetDateNS`, `Truncate`: floor division), except
+/// the nanosecond and `epoch_ns` parts, which see every nanosecond.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct TimestampNanos(pub(crate) i64);
+
+// SAFETY: a transparent `i64`, POD.
+unsafe impl NativeType for TimestampNanos {
+    const PHYSICAL: roastedduck_types::PhysicalType = roastedduck_types::PhysicalType::Int64;
+}
+
+impl TimestampNanos {
+    /// `Truncate<timestamp_ns_t, timestamp_t>`: towards negative infinity; infinities kept.
+    const fn micros(self) -> Timestamp {
+        if Timestamp::is_finite_raw(self.0) {
+            Timestamp(self.0.div_euclid(Interval::NANOS_PER_MICRO))
+        } else {
+            Timestamp(self.0)
+        }
+    }
+}
+
+impl Temporal for TimestampNanos {
+    fn is_finite_value(self) -> bool {
+        Timestamp::is_finite_raw(self.0)
+    }
+    fn bigint_part(self, part: Part) -> Result<i64> {
+        self.micros().bigint_part(part)
+    }
+    fn to_epoch(self) -> Result<f64> {
+        self.micros().to_epoch()
+    }
+    fn to_julian(self) -> Result<f64> {
+        self.micros().to_julian()
+    }
+    fn to_epoch_us(self) -> Result<i64> {
+        self.micros().to_epoch_us()
+    }
+    fn to_epoch_ms(self) -> Result<i64> {
+        self.micros().to_epoch_ms()
+    }
+    fn to_epoch_ns(self) -> Result<i64> {
+        Ok(self.0)
+    }
+    /// `NanosecondsOperator::Operation(timestamp_ns_t)`.
+    fn to_nanosecond(self) -> Result<i64> {
+        if !Timestamp::is_finite_raw(self.0) {
+            return Err(Error::conversion("Can't get nanoseconds of infinite TIMESTAMP"));
+        }
+        let time_nanos = self.0.rem_euclid(Interval::MICROS_PER_DAY * Interval::NANOS_PER_MICRO);
+        Ok(time_nanos % (Interval::MICROS_PER_MINUTE * Interval::NANOS_PER_MICRO))
+    }
+}
+
 impl Temporal for Interval {
     fn bigint_part(self, part: Part) -> Result<i64> {
         let months = i64::from(self.months);
@@ -584,6 +639,13 @@ fn time_part_set<R: NativeType>(name: &str, return_type: LogicalType, op: TimeOp
         return_type.clone(),
         op.timestamp,
     ));
+    // 2.0.1's `GetTimePartFunction` has a `timestamp_ns_t` overload.
+    set.add(overload::<TimestampNanos, R>(
+        name,
+        LogicalType::TIMESTAMP_NS,
+        return_type.clone(),
+        op.timestamp_ns,
+    ));
     set.add(overload::<Interval, R>(
         name,
         LogicalType::INTERVAL,
@@ -616,6 +678,7 @@ fn time_part_set<R: NativeType>(name: &str, return_type: LogicalType, op: TimeOp
 struct TimeOps<R> {
     date: fn(Date) -> Result<R>,
     timestamp: fn(Timestamp) -> Result<R>,
+    timestamp_ns: fn(TimestampNanos) -> Result<R>,
     interval: fn(Interval) -> Result<R>,
     time: fn(Time) -> Result<R>,
     time_ns: fn(TimeNs) -> Result<R>,
@@ -627,6 +690,7 @@ macro_rules! time_ops {
         TimeOps {
             date: |value| value.$method($($arg)?),
             timestamp: |value| value.$method($($arg)?),
+            timestamp_ns: |value| value.$method($($arg)?),
             interval: |value| value.$method($($arg)?),
             time: |value| value.$method($($arg)?),
             time_ns: |value| value.$method($($arg)?),
@@ -673,11 +737,12 @@ fn bind_date_part<T: Temporal>(function: &mut ScalarFunction, input: &BindInput<
         Part::JulianDay => {
             function.return_type = LogicalType::DOUBLE;
             function.kernel = match ty {
-                LogicalTypeId::Timestamp
-                | LogicalTypeId::TimestampSec
-                | LogicalTypeId::TimestampMs
-                | LogicalTypeId::TimestampNs => {
+                LogicalTypeId::Timestamp | LogicalTypeId::TimestampSec | LogicalTypeId::TimestampMs => {
                     let kernel = part_kernel::<Timestamp, f64>(<Timestamp as Temporal>::to_julian);
+                    Arc::new(move |args, state, result| kernel(&second_column(args), state, result))
+                }
+                LogicalTypeId::TimestampNs => {
+                    let kernel = part_kernel::<TimestampNanos, f64>(<TimestampNanos as Temporal>::to_julian);
                     Arc::new(move |args, state, result| kernel(&second_column(args), state, result))
                 }
                 LogicalTypeId::Date => {
@@ -690,12 +755,12 @@ fn bind_date_part<T: Temporal>(function: &mut ScalarFunction, input: &BindInput<
         Part::Epoch => {
             function.return_type = LogicalType::DOUBLE;
             let kernel: roastedduck_function::ScalarKernel = match ty {
-                LogicalTypeId::Timestamp
-                | LogicalTypeId::TimestampSec
-                | LogicalTypeId::TimestampMs
-                | LogicalTypeId::TimestampNs => {
+                LogicalTypeId::Timestamp | LogicalTypeId::TimestampSec | LogicalTypeId::TimestampMs => {
                     Arc::new(part_kernel::<Timestamp, f64>(<Timestamp as Temporal>::to_epoch))
                 }
+                LogicalTypeId::TimestampNs => Arc::new(part_kernel::<TimestampNanos, f64>(
+                    <TimestampNanos as Temporal>::to_epoch,
+                )),
                 LogicalTypeId::Date => Arc::new(part_kernel::<Date, f64>(<Date as Temporal>::to_epoch)),
                 LogicalTypeId::Interval => {
                     Arc::new(part_kernel::<Interval, f64>(<Interval as Temporal>::to_epoch))
@@ -941,6 +1006,7 @@ fn bind_struct_date_part(function: &mut ScalarFunction, input: &BindInput<'_>) -
     function.kernel = match ty {
         LogicalTypeId::Date => Arc::new(struct_kernel::<Date>),
         LogicalTypeId::Timestamp => Arc::new(struct_kernel::<Timestamp>),
+        LogicalTypeId::TimestampNs => Arc::new(struct_kernel::<TimestampNanos>),
         LogicalTypeId::Time => Arc::new(struct_kernel::<Time>),
         LogicalTypeId::TimeNs => Arc::new(struct_kernel::<TimeNs>),
         LogicalTypeId::Interval => Arc::new(struct_kernel::<Interval>),
@@ -1056,6 +1122,7 @@ pub fn date_part_functions() -> ScalarFunctionSet {
     }
     add!(Date, LogicalType::DATE);
     add!(Timestamp, LogicalType::TIMESTAMP);
+    add!(TimestampNanos, LogicalType::TIMESTAMP_NS);
     add!(Time, LogicalType::TIME);
     add!(TimeNs, LogicalType::TIME_NS);
     add!(Interval, LogicalType::INTERVAL);
@@ -1064,6 +1131,7 @@ pub fn date_part_functions() -> ScalarFunctionSet {
     for ty in [
         LogicalType::DATE,
         LogicalType::TIMESTAMP,
+        LogicalType::TIMESTAMP_NS,
         LogicalType::TIME,
         LogicalType::TIME_NS,
         LogicalType::INTERVAL,
@@ -1260,16 +1328,12 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         LogicalType::BIGINT,
         <Timestamp as Temporal>::to_epoch_ns,
     ));
-    epoch_ns.add(ScalarFunction::new(
+    // TIMESTAMP(NS) WITH TIME ZONE has the same representation as TIMESTAMP(NS) (2.0.1).
+    epoch_ns.add(overload::<TimestampNanos, i64>(
         "epoch_ns",
-        vec![LogicalType::TIMESTAMP_NS],
+        LogicalType::TIMESTAMP_TZ_NS,
         LogicalType::BIGINT,
-        |args, _, result| {
-            unary::<i64, i64>(args, result, |nanos, out| {
-                *out = nanos;
-                Ok(true)
-            })
-        },
+        <TimestampNanos as Temporal>::to_epoch_ns,
     ));
     sets.push((epoch_ns.fallible(), &[]));
     let mut epoch_us = time_part_set("epoch_us", LogicalType::BIGINT, time_ops!(to_epoch_us));
@@ -1294,22 +1358,12 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
     sets.push((make_timestamp_ms.fallible(), &[]));
 
     let mut nanosecond = time_part_set("nanosecond", LogicalType::BIGINT, time_ops!(to_nanosecond));
-    nanosecond.add(ScalarFunction::new(
+    // 2.0.1 adds TIMESTAMPTZ_NS, which has TIMESTAMP_NS's representation.
+    nanosecond.add(overload::<TimestampNanos, i64>(
         "nanosecond",
-        vec![LogicalType::TIMESTAMP_NS],
+        LogicalType::TIMESTAMP_TZ_NS,
         LogicalType::BIGINT,
-        |args, _, result| {
-            unary::<i64, i64>(args, result, |nanos, out| {
-                if !Timestamp(nanos).is_finite() {
-                    return Err(Error::conversion("Can't get nanoseconds of infinite TIMESTAMP"));
-                }
-                let micros = nanos.div_euclid(Interval::NANOS_PER_MICRO);
-                let rest = nanos.rem_euclid(Interval::NANOS_PER_MICRO);
-                let time = Timestamp(micros).to_time();
-                *out = (time.0 % Interval::MICROS_PER_MINUTE) * Interval::NANOS_PER_MICRO + rest;
-                Ok(true)
-            })
-        },
+        <TimestampNanos as Temporal>::to_nanosecond,
     ));
     nanosecond.add(overload::<Timestamp, i64>(
         "nanosecond",

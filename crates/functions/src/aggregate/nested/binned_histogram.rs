@@ -199,6 +199,7 @@ fn supports_other_bucket(ty: &LogicalType) -> bool {
                 | L::Date
                 | L::Timestamp
                 | L::TimestampTz
+                | L::TimestampTzNs
                 | L::TimestampSec
                 | L::TimestampMs
                 | L::TimestampNs
@@ -216,6 +217,7 @@ fn other_bucket_value(ty: &LogicalType) -> Result<Value> {
         L::Date
         | L::Timestamp
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::TimestampSec
         | L::TimestampMs
         | L::TimestampNs

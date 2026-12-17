@@ -10,7 +10,9 @@ use roastedduck_function::cast::numeric::{CastNumber, TryCastTo};
 use roastedduck_function::cast::{BoundCastInfo, CastFunctionSet};
 use roastedduck_function::{FunctionState, ScalarFunction, ScalarFunctionSet};
 use roastedduck_functions::scalar::executor::{str_at, unary};
-use roastedduck_types::{DataChunk, Date, LogicalType, StringT, Timestamp, Vector, VectorKind};
+use roastedduck_types::{
+    DataChunk, Date, Interval, LogicalType, LogicalTypeId, StringT, Timestamp, Vector, VectorKind,
+};
 
 use crate::icu_datefunc::{
     self, BindData, CalendarPtr, MICROS_PER_MSEC, extract_field, get_time, set_time, set_time_zone,
@@ -43,7 +45,7 @@ pub(crate) fn to_date(client: &roastedduck_function::FunctionClient, instant: Ti
 /// `ICUMakeDate::BindCastToDate`.
 fn bind_cast_to_date(
     casts: &CastFunctionSet,
-    _source: &LogicalType,
+    source: &LogicalType,
     _target: &LogicalType,
 ) -> Result<Option<BoundCastInfo>> {
     let Some(client) = casts.client() else {
@@ -61,6 +63,23 @@ fn bind_cast_to_date(
         ));
     }
     let info = BindData::from_client(client);
+    if source.id() == LogicalTypeId::TimestampTzNs {
+        // `ICUMakeDate::CastNsToDate`: the date only needs the microsecond instant; the
+        // nanoseconds are floored so no instant moves past midnight.
+        return Ok(Some(BoundCastInfo::new(move |source, result, count, params| {
+            let mut calendar: CalendarPtr = info.calendar.clone();
+            let source = addressable(source, count);
+            let values = source.values::<i64>();
+            cast_rows::<Date>(&source, result, count, params, |slot| {
+                let nanos = values[slot];
+                if !Timestamp::is_finite_raw(nanos) {
+                    return Ok(Timestamp(nanos).to_date());
+                }
+                let micros = Timestamp(nanos.div_euclid(Interval::NANOS_PER_MICRO));
+                make_date(&mut calendar, micros).map_err(RowError::Fatal)
+            })
+        })));
+    }
     Ok(Some(BoundCastInfo::new(move |source, result, count, params| {
         let mut calendar: CalendarPtr = info.calendar.clone();
         let source = addressable(source, count);
@@ -75,6 +94,12 @@ fn bind_cast_to_date(
 pub(crate) fn add_casts(casts: &mut CastFunctionSet) {
     casts.register_bind_function(
         LogicalType::TIMESTAMP_TZ,
+        LogicalType::DATE,
+        Arc::new(bind_cast_to_date),
+        -1,
+    );
+    casts.register_bind_function(
+        LogicalType::TIMESTAMP_TZ_NS,
         LogicalType::DATE,
         Arc::new(bind_cast_to_date),
         -1,

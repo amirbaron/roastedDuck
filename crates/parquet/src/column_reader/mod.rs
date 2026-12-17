@@ -227,7 +227,7 @@ impl ColumnReader {
                             .ok_or_else(|| Error::internal("LIST reader without a child"))?;
                         Ok(Self::List(Box::new(ListReader::new(schema, child))))
                     }
-                    roastedduck_types::LogicalTypeId::Struct => {
+                    roastedduck_types::LogicalTypeId::Struct | roastedduck_types::LogicalTypeId::Tuple => {
                         Ok(Self::Struct(StructReader::new(schema, children)))
                     }
                     _ => Err(Error::internal(

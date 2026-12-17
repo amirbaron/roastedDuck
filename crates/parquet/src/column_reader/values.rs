@@ -940,7 +940,7 @@ pub fn create_decoder(schema: &ColumnSchema, file_name: &Arc<[u8]>) -> Result<Bo
             ExtraTypeInfo::UnitNs => fixed::<TimestampNsToUs>(),
             _ => return Err(type_info_error("TIMESTAMP")),
         },
-        L::TimestampNs => match info {
+        L::TimestampNs | L::TimestampTzNs => match info {
             ExtraTypeInfo::ImpalaTimestamp => fixed::<ImpalaToNs>(),
             ExtraTypeInfo::UnitMs => fixed::<TimestampMsToNs>(),
             ExtraTypeInfo::UnitMicros => fixed::<TimestampUsToNs>(),

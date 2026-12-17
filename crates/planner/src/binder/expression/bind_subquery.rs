@@ -24,7 +24,7 @@ pub struct PendingSubquery {
 }
 
 fn is_unnamed_struct(ty: &LogicalType) -> bool {
-    ty.id() == LogicalTypeId::Struct && ty.is_unnamed_struct()
+    ty.is_unnamed_struct()
 }
 
 /// `(a, b) = ANY(...)`: the row's elements compared one by one (DuckDB's

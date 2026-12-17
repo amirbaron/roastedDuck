@@ -32,11 +32,6 @@ fn hex(bytes: &[u8]) -> String {
 /// Records C++ DuckDB 2.0.1 does not agree with yet, by kind and name (hex), and why. The
 /// test fails when the differing records are not exactly these, so a fix shows up here.
 const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[
-    // 2.0's TUPLE type: a STRUCT whose members are all unnamed is a TUPLE (M4).
-    ("0", "", "TUPLE type"),
-    ("2", "", "TUPLE type"),
-    ("3", "", "TUPLE type"),
-    ("4", "", "TUPLE type"),
     // 2.0 binds a UNION cast it cannot do to an error raised when a value is cast, and tries
     // the target's members first (`UnionImpossibleCast`, `BindToUnionMemberCast`; M4).
     ("1", "", "deferred UNION cast error"),

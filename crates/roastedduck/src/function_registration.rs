@@ -141,6 +141,8 @@ impl StartupFunctions {
             .into_iter()
             .chain(crate::sequence::sequence_functions())
             .chain([crate::switch::switch_functions()])
+            // A core function in 2.0.1; it renders values as JSON, which roastedDuck's JSON crate does.
+            .chain([roastedduck_json::variant_extract_string_functions()])
             .chain(crate::system_functions::context_scalar_functions())
         {
             let name = set.name.clone();

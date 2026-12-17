@@ -359,13 +359,19 @@ fn create_writer(
         path: path.clone(),
     };
     match ty.id() {
-        LogicalTypeId::Struct | LogicalTypeId::Union => {
-            let children = ty
-                .struct_children()
-                .or_else(|| ty.union_members())
-                .ok_or_else(|| Error::internal("STRUCT type without children"))?;
+        LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Union => {
+            // TUPLE members have empty names: `TupleType::NamedChildren` makes positional
+            // ones for a valid Parquet schema.
+            let children = if ty.id() == LogicalTypeId::Tuple {
+                ty.named_struct_children()
+            } else {
+                ty.struct_children()
+                    .or_else(|| ty.union_members())
+                    .ok_or_else(|| Error::internal("STRUCT type without children"))?
+                    .to_vec()
+            };
             let mut writers = Vec::with_capacity(children.len());
-            for (child_name, child_type) in children {
+            for (child_name, child_type) in &children {
                 writers.push(create_writer(
                     &path,
                     child_type,
@@ -628,9 +634,14 @@ fn primitive_values(ty: &LogicalType) -> Result<Box<dyn ValueWriter>> {
         L::TinyInt => standard::<Numeric<TinyInt>>(false),
         L::SmallInt => standard::<Numeric<SmallInt>>(false),
         L::Integer | L::Date => standard::<Numeric<Integer>>(false),
-        L::BigInt | L::Time | L::TimeNs | L::Timestamp | L::TimestampTz | L::TimestampMs | L::TimestampNs => {
-            standard::<Numeric<BigInt>>(false)
-        }
+        L::BigInt
+        | L::Time
+        | L::TimeNs
+        | L::Timestamp
+        | L::TimestampTz
+        | L::TimestampMs
+        | L::TimestampNs
+        | L::TimestampTzNs => standard::<Numeric<BigInt>>(false),
         L::TimeTz => standard::<Numeric<TimeTz>>(false),
         L::HugeInt => standard::<HugeIntAsDouble<i128>>(false),
         L::UHugeInt => standard::<HugeIntAsDouble<u128>>(false),

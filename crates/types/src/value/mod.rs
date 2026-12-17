@@ -214,6 +214,14 @@ impl Value {
         }
     }
 
+    /// A `TIMESTAMPTZ_NS` of `nanos` nanoseconds since the epoch (`Value::TIMESTAMPTZNS`).
+    pub fn timestamp_tz_ns(nanos: i64) -> Self {
+        Self {
+            ty: LogicalType::TIMESTAMP_TZ_NS,
+            payload: Payload::I64(nanos),
+        }
+    }
+
     pub fn uuid(value: Uuid) -> Self {
         Self {
             ty: LogicalType::UUID,
@@ -305,6 +313,12 @@ impl Value {
                 .collect(),
         );
         Self::from_children(ty, fields.into_iter().map(|(_, value)| value).collect())
+    }
+
+    /// A TUPLE value of `values` (`Value::TUPLE`).
+    pub fn tuple(values: Vec<Value>) -> Self {
+        let ty = LogicalType::tuple(values.iter().map(|value| value.ty.clone()).collect());
+        Self::from_children(ty, values)
     }
 
     /// A MAP value from key/value pairs.
@@ -625,6 +639,7 @@ impl Value {
             (Payload::I64(v), L::Timestamp) => Timestamp(*v).write_to(out)?,
             (Payload::I64(v), L::TimestampTz) => Timestamp(*v).write_tz_to(out)?,
             (Payload::I64(v), L::TimestampNs) => Timestamp::write_ns_to(*v, out)?,
+            (Payload::I64(v), L::TimestampTzNs) => Timestamp::write_tz_ns_to(*v, out)?,
             (Payload::I64(v), L::TimestampMs) => crate::timestamp::write_ms_to(*v, out)?,
             (Payload::I64(v), L::TimestampSec) => crate::timestamp::write_sec_to(*v, out)?,
             (Payload::Interval(v), L::Interval) => v.write_to(out),
@@ -650,7 +665,7 @@ impl Value {
                 out.push(b']');
             }
             (Payload::Nested(entries), L::Map) => self.write_map(entries, out)?,
-            (Payload::Nested(fields), L::Struct) => self.write_struct(fields, out)?,
+            (Payload::Nested(fields), L::Struct | L::Tuple) => self.write_struct(fields, out)?,
             (Payload::Nested(_), L::Variant) => {
                 // VARIANT -> VARCHAR: the converted value's text (`CastFromVARIANT`).
                 let data = crate::variant::VariantData::from_value(self)?
@@ -718,6 +733,11 @@ impl Value {
                 out.extend_from_slice(b": ");
             }
             field.write_element(Self::child_quoting(Some(field_type)), out)?;
+        }
+        // A single-element tuple gets a trailing comma so it round-trips: `(x,)`
+        // (`TupleToVarcharCast`).
+        if unnamed && fields.len() == 1 {
+            out.push(b',');
         }
         out.push(if unnamed { b')' } else { b'}' });
         Ok(())

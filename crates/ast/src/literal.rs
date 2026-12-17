@@ -527,7 +527,7 @@ impl ParsedExpression {
         }
         if matches!(
             ty.id(),
-            LogicalTypeId::AggregateState | LogicalTypeId::Variant | LogicalTypeId::Geometry
+            LogicalTypeId::LegacyAggregateState | LogicalTypeId::Variant | LogicalTypeId::Geometry
         ) {
             return Err(Error::not_implemented(format!(
                 "The value type {ty} has no SQL constructor yet"
@@ -607,7 +607,7 @@ impl ParsedExpression {
                 literal_or_cast(Literal::hex(hex)?, value)
             }
             LogicalTypeId::Bit => literal_or_cast(Literal::bit(value.to_varchar()?)?, value),
-            LogicalTypeId::Struct => struct_expression(value),
+            LogicalTypeId::Struct | LogicalTypeId::Tuple => struct_expression(value),
             LogicalTypeId::Pointer => Ok(Self::literal(Literal::pointer(
                 value.as_u64().unwrap_or_default(),
             ))),
@@ -825,6 +825,11 @@ impl TypeExpression {
                     children.push(type_child(child, name)?);
                 }
             }
+            LogicalTypeId::Tuple => {
+                for (_, child) in ty.struct_children().unwrap_or_default() {
+                    children.push(type_child(child, &ByteString::new())?);
+                }
+            }
             LogicalTypeId::Map => {
                 if let Some((key, value)) = ty.map_key_value() {
                     children.push(type_child(key, &ByteString::new())?);
@@ -992,6 +997,7 @@ const fn builtin_type_name(id: LogicalTypeId) -> Option<&'static str> {
         LogicalTypeId::TimestampMs => "TIMESTAMP_MS",
         LogicalTypeId::TimestampNs => "TIMESTAMP_NS",
         LogicalTypeId::TimestampTz => "TIMESTAMPTZ",
+        LogicalTypeId::TimestampTzNs => "TIMESTAMPTZ_NS",
         LogicalTypeId::Interval => "INTERVAL",
         LogicalTypeId::Varchar => "VARCHAR",
         LogicalTypeId::Blob => "BLOB",
@@ -1006,6 +1012,7 @@ const fn builtin_type_name(id: LogicalTypeId) -> Option<&'static str> {
         LogicalTypeId::List => "LIST",
         LogicalTypeId::Array => "ARRAY",
         LogicalTypeId::Struct => "STRUCT",
+        LogicalTypeId::Tuple => "TUPLE",
         LogicalTypeId::Map => "MAP",
         LogicalTypeId::Union => "UNION",
         _ => return None,

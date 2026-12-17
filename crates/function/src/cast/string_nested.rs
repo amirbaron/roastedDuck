@@ -334,7 +334,7 @@ pub(super) fn cast_switch(set: &CastFunctionSet, target: &LogicalType) -> Result
                 string_to_array(&child_cast, source, result, count, params)
             })
         }
-        L::Struct => {
+        L::Struct | L::Tuple => {
             let fields = target.struct_children().ok_or_else(|| missing_child(target))?;
             let text_type = LogicalType::struct_type(
                 fields

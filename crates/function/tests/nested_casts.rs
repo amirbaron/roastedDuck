@@ -171,7 +171,8 @@ fn struct_and_map_casts() {
     let unrelated = LogicalType::struct_type(vec![("c".into(), LogicalType::BIGINT)]);
     assert_eq!(
         cast(&row, &unrelated, false),
-        "Binder Error: STRUCT to STRUCT cast must have at least one matching member"
+        "Binder Error: STRUCT to STRUCT cast must have at least one matching member, inputs are (STRUCT(a \
+         INTEGER, b VARCHAR)) and (STRUCT(c BIGINT))"
     );
     let unnamed_type = LogicalType::struct_type(vec![
         (roastedduck_common::ByteString::new(), LogicalType::INTEGER),
@@ -198,7 +199,7 @@ fn struct_and_map_casts() {
     );
     assert_eq!(
         cast(&unnamed_numbers, &map, false),
-        "Mismatch Type Error: Type STRUCT(INTEGER, INTEGER) does not match with MAP(VARCHAR, BIGINT). Cannot cast unnamed STRUCTs to MAP"
+        "Mismatch Type Error: Type TUPLE(INTEGER, INTEGER) does not match with MAP(VARCHAR, BIGINT). Cannot cast unnamed STRUCTs to MAP"
     );
     let source_map = Value::map(
         LogicalType::VARCHAR,
@@ -291,19 +292,18 @@ fn blob_bit_uuid_casts() {
         cast(&empty, &LogicalType::BIT, false),
         "Conversion Error: Cannot cast empty BLOB to BIT"
     );
-    assert_eq!(
-        cast(&empty, &LogicalType::BIT, true),
-        "Conversion Error: Cannot cast empty BLOB to BIT"
-    );
+    // 2.0.1 assigns the error: TRY_CAST gives NULL.
+    assert_eq!(cast(&empty, &LogicalType::BIT, true), "NULL");
     assert_eq!(
         cast(&typed("0101", &LogicalType::BIT), &LogicalType::INTEGER, false),
         "5"
     );
     let long_bits = typed("010101010101010101", &LogicalType::BIT);
     assert_eq!(
-        cast(&long_bits, &LogicalType::TINYINT, true),
+        cast(&long_bits, &LogicalType::TINYINT, false),
         "Conversion Error: Bitstring doesn't fit inside of INT8"
     );
+    assert_eq!(cast(&long_bits, &LogicalType::TINYINT, true), "NULL");
     let uuid = typed("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", &LogicalType::UUID);
     assert_eq!(
         cast(&uuid, &LogicalType::BLOB, false),

@@ -628,6 +628,14 @@ pub(crate) const DEFAULT_MACROS: &[DefaultMacro] = &[
         named_parameters: &[],
         body: "weighted_avg(value, weight)",
     },
+    // 2.0.1
+    DefaultMacro {
+        schema: "main",
+        name: "variant_group_array",
+        parameters: &["x"],
+        named_parameters: &[],
+        body: "list(x)::VARIANT",
+    },
     DefaultMacro {
         schema: "main",
         name: "list_reverse",
