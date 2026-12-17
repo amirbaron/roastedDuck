@@ -4,7 +4,7 @@ use std::alloc::Layout;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use roastedduck_common::{Error, Result};
@@ -105,7 +105,16 @@ pub(crate) struct ManagerShared {
     /// its object cache (`EncryptionKeyManager`): the keys of encrypted database files
     /// and of encrypted temporary files.
     encryption: Arc<TemporaryFileEncryption>,
+    /// `initial_column_segment_size` of the database instance: the bytes of the first
+    /// transient segment of a column (`ColumnData::AppendTransientSegment`).
+    initial_column_segment_size: AtomicU64,
+    /// `enable_fsst_vectors` of the database instance: scans of FSST segments produce
+    /// FSST vectors, decoded into buffers of the string block limit.
+    enable_fsst_vectors: AtomicBool,
 }
+
+/// The default `initial_column_segment_size`.
+pub const DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE: u64 = 2048;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -468,8 +477,33 @@ impl BufferManager {
                 temporary_id: AtomicI64::new(MAXIMUM_BLOCK),
                 evicted_data_per_tag: std::array::from_fn(|_| AtomicU64::new(0)),
                 encryption: Arc::default(),
+                initial_column_segment_size: AtomicU64::new(DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE),
+                enable_fsst_vectors: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// `initial_column_segment_size`: the bytes of the first transient segment of a
+    /// column, which the following ones double.
+    pub fn initial_column_segment_size(&self) -> u64 {
+        self.shared.initial_column_segment_size.load(Ordering::Relaxed)
+    }
+
+    /// Sets `initial_column_segment_size` (validated by the setting).
+    pub fn set_initial_column_segment_size(&self, size: u64) {
+        self.shared
+            .initial_column_segment_size
+            .store(size, Ordering::Relaxed);
+    }
+
+    /// `enable_fsst_vectors`.
+    pub fn enable_fsst_vectors(&self) -> bool {
+        self.shared.enable_fsst_vectors.load(Ordering::Relaxed)
+    }
+
+    /// Sets `enable_fsst_vectors`.
+    pub fn set_enable_fsst_vectors(&self, enable: bool) {
+        self.shared.enable_fsst_vectors.store(enable, Ordering::Relaxed);
     }
 
     pub fn pool(&self) -> &Arc<BufferPool> {

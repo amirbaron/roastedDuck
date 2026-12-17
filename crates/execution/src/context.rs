@@ -55,6 +55,9 @@ pub struct QueryClient {
     /// `PRAGMA verify_parallelism`: parallel work is split as finely as it can be
     /// (`ClientConfig::verify_parallelism`).
     pub verify_parallelism: bool,
+    /// `debug_force_fetch_row`: table scans fetch every row on its own
+    /// (`TableScanOptions::force_fetch_row`).
+    pub force_fetch_row: bool,
     /// The connection's loggers (`Logger::Get(context)`).
     pub logger: Option<Arc<dyn roastedduck_function::logging::ClientLogger>>,
     /// The estimated cardinality of the plan's operators.
@@ -163,6 +166,11 @@ impl ExecutionContext {
     /// `ClientConfig::verify_parallelism` (`PRAGMA verify_parallelism`).
     pub fn verify_parallelism(&self) -> bool {
         self.client.verify_parallelism
+    }
+
+    /// `debug_force_fetch_row` (`TableScanOptions::force_fetch_row`).
+    pub fn force_fetch_row(&self) -> bool {
+        self.client.force_fetch_row
     }
 
     /// The logger of `PhysicalOperator` entries about `op`, if the query writes them

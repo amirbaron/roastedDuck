@@ -49,12 +49,19 @@ version, v2.0.0 and v1.5.0 (no TUPLE: both engines refuse it), into a checkpoint
 the WAL: the checkpointed files are compared byte for byte, each engine reads each
 engine's checkpoint and replays each engine's WAL with the same answers, and the answers
 over the two engines' files agree.
+The compression cases (`compression_cases`) have both engines write one table per codec and
+data shape (each codec forced, then the codecs the analysis picks), single-threaded, at v2.0.0
+and v1.5.0: the files are compared byte for byte, and each engine reads each file through a
+checksum of every column and the codec of every segment, with the same answers. The same data
+is then appended to a checkpointed file and left in its WAL, and each engine replays each
+engine's WAL.
 Results go to OUT/report.json; OUT must not exist. File names have the same length for both engines, so that the query locations
 stored in the catalog (offsets in the script, which starts with the file's path) agree.
 """
 import argparse
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -514,6 +521,45 @@ TYPES_TUPLE_QUERIES = [
 ]
 TYPES_VERSIONS = [None, 'v2.0.0', 'v1.5.0']
 
+# One table per codec and data shape (M5 part 1): (forced codec or 'auto', columns AS
+# expressions over i, row count).
+COMPRESSION_SHAPES = {
+    'bitpacking': ('bitpacking', "i::INT AS a, (hash(i) % 1000)::INT AS b, CASE WHEN i % 3 = 0 THEN NULL ELSE i END::BIGINT "
+                   "AS c, (i * 7 + 3)::BIGINT AS d, (i * 1000000000000)::HUGEINT AS e, (i % 7)::TINYINT AS f, "
+                   "(i % 3 = 0) AS g, [i, NULL] AS h", 300000),
+    'rle': ('rle', "(i // 1000)::INT AS a, (i // 7)::BIGINT AS b, CASE WHEN i % 100 < 50 THEN NULL ELSE i // 100 END::INT "
+            "AS c, (i // 1000)::DOUBLE AS d", 300000),
+    'alp': ('alp', "(i / 100)::DOUBLE AS a, CASE WHEN i % 9 = 0 THEN NULL ELSE i * 0.5 END::FLOAT AS b, CASE i % 6 WHEN 0 "
+            "THEN 'inf'::DOUBLE WHEN 1 THEN -0.0 WHEN 2 THEN 'nan'::DOUBLE WHEN 3 THEN 1e300 ELSE i / 3 END AS c", 300000),
+    'alprd': ('alprd', "sqrt(i::DOUBLE) AS a, (sin(i) * 1e10)::DOUBLE AS b, CASE WHEN i % 11 = 0 THEN NULL ELSE cos(i) "
+              "END::FLOAT AS c", 300000),
+    'dictionary': ('dictionary', "'value_' || (i % 50) AS a, CASE WHEN i % 4 = 0 THEN NULL ELSE 'x' || (i % 7) END AS b",
+                   300000),
+    'dict_fsst': ('dict_fsst', "'https://www.example.com/path/' || (i % 3000) || '/index.html' AS a, CASE WHEN i % 5 = 0 "
+                  "THEN NULL WHEN i % 5 = 1 THEN '' ELSE 'k' || (i % 20) END AS b, 'unique string number ' || i AS c, "
+                  "CASE WHEN i % 1000 = 0 THEN repeat('long', 2000) || i ELSE 'short' || (i % 10) END AS d", 300000),
+    'zstd': ('zstd', "repeat('abcdefgh' || i, 20) AS a, CASE WHEN i % 6 = 0 THEN NULL ELSE 'z' || i END AS b", 100000),
+    'roaring': ('roaring', "CASE WHEN i % 3 = 0 THEN NULL ELSE i END AS a, CASE WHEN i % 5000 < 3 THEN NULL ELSE i END "
+                "AS b, (i % 3 = 0) AS c, (hash(i) % 2 = 0) AS d, CASE WHEN i % 13 = 0 THEN NULL ELSE i % 2 = 1 END AS e",
+                300000),
+    'uncompressed': ('uncompressed', "i::INT AS a, i / 3.0 AS b, CASE WHEN i % 5 = 0 THEN NULL ELSE 's' || i END AS c, "
+                     "CASE WHEN i % 7 = 0 THEN NULL ELSE i % 2 = 0 END AS d, {'k': i} AS e, CASE WHEN i % 100 = 0 THEN "
+                     "repeat('L', 5000) || i ELSE '' END AS f", 100000),
+    'auto': ('auto', "i AS a, (i // 500)::BIGINT AS b, 5::INT AS c, 'value_' || (i % 50) AS d, 'unique ' || i AS e, "
+             "(i / 100)::DOUBLE AS f, sqrt(i::DOUBLE) AS g, CASE WHEN i % 3 = 0 THEN NULL ELSE i END AS h, "
+             "(i % 4)::TINYINT AS k, TIMESTAMP '2020-01-01' + INTERVAL (i) SECOND AS ts, (i / 7)::DECIMAL(18,3) AS dec, "
+             "{'x': i, 'y': 'v' || (i % 10)} AS s, [i, i + 1] AS l", 300000),
+}
+COMPRESSION_VERSIONS = ['v2.0.0', 'v1.5.0']
+
+
+def compression_queries(columns):
+    names = [part.rsplit(' AS ', 1)[1] for part in columns.split(', ') if ' AS ' in part]
+    checks = ', '.join(f'count({n}), bit_xor(hash({n}))' for n in names)
+    return [f"SELECT count(*), {checks} FROM t",
+            "SELECT column_name, segment_type, compression, count(*), sum(count) FROM pragma_storage_info('t') "
+            "GROUP BY ALL ORDER BY ALL"]
+
 # Same-length file name tags of the two engines.
 TAGS = {'rust': 'R', 'cpp': 'C'}
 
@@ -950,6 +996,50 @@ def types_cases(engines, out, env):
     return cases
 
 
+def compression_cases(engines, out, env):
+    """One table per codec and shape, written single-threaded by both engines at each
+    version: the files byte for byte, the answers over both, and each engine's WAL of the
+    same rows replayed by both engines."""
+    cases = []
+    spill = out / 'compression-spill'
+    limits = (f"SET memory_limit = '4GB'; SET temp_directory = '{spill}'; "
+              "SET max_temp_directory_size = '20GB'; SET threads = 1;")
+    for name, (codec, columns, rows) in COMPRESSION_SHAPES.items():
+        force = '' if codec == 'auto' else f"SET force_compression = '{codec}';"
+        create = f"{limits} {force} CREATE TABLE t AS SELECT {columns} FROM range({rows}) r(i);"
+        queries = compression_queries(columns)
+        for version in COMPRESSION_VERSIONS:
+            label = f'compression-{name}-{version}'
+            case = {'version': label, 'write': {}, 'read': {}}
+            files = {}
+            wal_files = {}
+            for writer, cli in engines.items():
+                path = out / f'{label}-{TAGS[writer]}.db'
+                code, _, stderr = run(cli, attach(path, version) + create + 'CHECKPOINT;', out, env)
+                case['write'][writer] = {'exit': code, 'stderr': stderr.strip()[:500]}
+                files[TAGS[writer]] = path
+                wal = out / f'{label}-wal-{TAGS[writer]}.db'
+                run(cli, attach(wal, version) + f'{limits} CREATE TABLE t AS SELECT ' + columns
+                    + ' FROM range(0) r(i); CHECKPOINT;', out, env)
+                script = ("PRAGMA disable_checkpoint_on_shutdown; SET checkpoint_threshold = '1TB';"
+                          + attach(wal, None) + f"{limits} {force} INSERT INTO t SELECT {columns} "
+                          f"FROM range({rows}) r(i);")
+                code, _, stderr = run(cli, script, out, env)
+                case['write'][f'{writer}-wal'] = {'exit': code, 'stderr': stderr.strip()[:500],
+                                                  'wal': Path(f'{wal}.wal').exists()}
+                wal_files[f'wal-{TAGS[writer]}'] = wal
+            case['bytes'] = compare_bytes(files['R'], files['C'])
+            read_queries(engines, out, env, case, label, files, queries)
+            # The replayed rows answer the checksum alike (the WAL keeps no segments).
+            read_queries(engines, out, env, case, label, wal_files, queries[:1])
+            outs = [out / f'{label}-{tag}.out' for tag in ('R', 'C')]
+            case['read'][f'{label}:writers-agree'] = (
+                all(path.exists() for path in outs) and outs[0].read_text() == outs[1].read_text())
+            cases.append(case)
+    shutil.rmtree(spill, ignore_errors=True)
+    return cases
+
+
 def varint(data, position):
     """An unsigned LEB128 value at `position`; returns it and the position after it."""
     result, shift = 0, 0
@@ -1122,7 +1212,8 @@ def main():
     parser.add_argument('out', type=Path)
     parser.add_argument('--entries-tool', type=Path, default=None)
     parser.add_argument('--cases', default=None,
-                        help='comma-separated subset of expression,plain,gap,nested,trigger,secure,sequence,statistics,catalog,types '
+                        help='comma-separated subset of expression,plain,gap,nested,trigger,secure,sequence,statistics,catalog,types,'
+                             'compression '
                              '(default: all; catalog needs --entries-tool)')
     args = parser.parse_args()
     out = args.out.resolve()
@@ -1132,7 +1223,8 @@ def main():
     engines = {'rust': args.rust.resolve(), 'cpp': args.cpp.resolve()}
     tool = args.entries_tool.resolve() if args.entries_tool else None
     selected = (args.cases.split(',') if args.cases
-                else ['expression', 'plain', 'gap', 'nested', 'trigger', 'secure', 'sequence', 'statistics', 'types']
+                else ['expression', 'plain', 'gap', 'nested', 'trigger', 'secure', 'sequence', 'statistics', 'types',
+                      'compression']
                 + (['catalog'] if tool else []))
     cases = []
     if 'expression' in selected:
@@ -1155,6 +1247,8 @@ def main():
         cases += catalog_cases(engines, out, env, tool)
     if 'types' in selected:
         cases += types_cases(engines, out, env)
+    if 'compression' in selected:
+        cases += compression_cases(engines, out, env)
     report = {'cases': cases}
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     for case in report['cases']:

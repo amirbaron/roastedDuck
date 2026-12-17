@@ -4,7 +4,10 @@
 //! cardinality estimates use the count.
 
 use roastedduck_common::Result;
-use roastedduck_row::hash::hash_vector;
+use std::sync::OnceLock;
+
+use roastedduck_function::random::RandomEngine;
+use roastedduck_row::hash::{hash_selected, hash_vector};
 use roastedduck_types::{LogicalType, PhysicalType, STANDARD_VECTOR_SIZE, Vector, VectorKind};
 
 /// Bits of the hash that select a register (`HyperLogLog::P`).
@@ -183,25 +186,47 @@ impl DistinctStatistics {
         self.total_count += other.total_count;
     }
 
-    /// Adds a sample of the first `count` rows of an appended vector: 30% of a standard
-    /// vector for integers, 10% otherwise (`UpdateSample`).
+    /// Adds a sample of an appended vector: 30% of a standard vector for integers, 10%
+    /// otherwise (`UpdateSample`). A full vector is sampled at fixed positions spread over
+    /// it (one drawn at random from each equal stretch, the same for every vector); a
+    /// shorter one at its first rows.
     pub fn update_sample(&mut self, input: &Vector, count: usize) -> Result<()> {
         self.total_count += count as u64;
-        let sample_rate = if input.logical_type().is_integral() {
+        let original_count = count;
+        let integral = input.logical_type().is_integral();
+        let sample_rate = if integral {
             INTEGRAL_SAMPLE_RATE
         } else {
             BASE_SAMPLE_RATE
         };
-        #[allow(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "LossyNumericCast"
-        )]
-        let sample = ((sample_rate * STANDARD_VECTOR_SIZE as f64) as usize)
-            .max(1)
-            .min(count);
-        self.update_internal(input, sample)
+        let count = sample_size(sample_rate).min(original_count);
+        if original_count != STANDARD_VECTOR_SIZE || count == original_count {
+            return self.update_internal(input, count);
+        }
+        let selection = if integral {
+            static INTEGRAL_SAMPLE: OnceLock<Vec<u32>> = OnceLock::new();
+            INTEGRAL_SAMPLE.get_or_init(|| sample_selection(sample_size(INTEGRAL_SAMPLE_RATE)))
+        } else {
+            static OTHER_SAMPLE: OnceLock<Vec<u32>> = OnceLock::new();
+            OTHER_SAMPLE.get_or_init(|| sample_selection(sample_size(BASE_SAMPLE_RATE)))
+        };
+        let selection = &selection[..count];
+        self.sample_count += count as u64;
+        let mut hashes = [0u64; STANDARD_VECTOR_SIZE];
+        let hashes = &mut hashes[..count];
+        hash_selected(input, selection, hashes)?;
+        if input.kind() == VectorKind::Flat && input.validity().is_all_valid() {
+            for &hash in hashes.iter() {
+                self.log.insert_element(hash);
+            }
+        } else {
+            for (&row, &hash) in selection.iter().zip(hashes.iter()) {
+                if !input.is_null(row as usize) {
+                    self.log.insert_element(hash);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Adds all `count` rows (`Update`).
@@ -238,6 +263,34 @@ impl DistinctStatistics {
         let estimate = (u + u1 / s * (n - s)) as u64;
         estimate.min(self.total_count)
     }
+}
+
+/// The rows sampled of a vector at `sample_rate` (at least one).
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "LossyNumericCast"
+)]
+fn sample_size(sample_rate: f64) -> usize {
+    ((sample_rate * STANDARD_VECTOR_SIZE as f64) as usize).max(1)
+}
+
+/// The positions sampled of a full vector (`CreateSampleSelection`): one drawn from each
+/// of `sample_count` equal stretches of the vector by a generator seeded with 0.
+fn sample_selection(sample_count: usize) -> Vec<u32> {
+    let mut random = RandomEngine::new(0);
+    (0..sample_count)
+        .map(|i| {
+            let begin = i * STANDARD_VECTOR_SIZE / sample_count;
+            let end = (i + 1) * STANDARD_VECTOR_SIZE / sample_count;
+            #[allow(clippy::cast_possible_truncation, reason = "below STANDARD_VECTOR_SIZE")]
+            let offset = (random.next_random_integer64() % (end - begin) as u64) as usize;
+            #[allow(clippy::cast_possible_truncation, reason = "below STANDARD_VECTOR_SIZE")]
+            let row = (begin + offset) as u32;
+            row
+        })
+        .collect()
 }
 
 /// The storage formats of a sketch (DuckDB's `HLLStorageType`).
@@ -435,6 +488,12 @@ impl HyperLogLog {
             }
             _ => None,
         }
+    }
+
+    /// A register beyond the largest a hash can produce (`Q + 1`), which DuckDB rejects
+    /// when loading a sketch.
+    pub fn invalid_register(&self) -> Option<u8> {
+        self.k.iter().copied().find(|&register| usize::from(register) > Q + 1)
     }
 
     /// The stored form (DuckDB's `HyperLogLog::Serialize`): the registers from storage

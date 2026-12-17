@@ -198,6 +198,7 @@ impl CheckpointAbort {
 
 /// The settings checkpoints of a database follow (DuckDB's `experimental_metadata_reuse`
 /// and `force_column_metadata_reuse`).
+#[allow(clippy::struct_excessive_bools, reason = "independent settings, as DuckDB's")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointConfig {
     /// Unchanged row groups and tables keep their metadata.
@@ -218,6 +219,9 @@ pub struct CheckpointConfig {
     /// `force_checkpoint` (`PRAGMA force_checkpoint`): a checkpoint is written even when
     /// the WAL is empty.
     pub force: bool,
+    /// `debug_verify_blocks`: after writing its header, a checkpoint verifies that every
+    /// block of the file is accounted for (`SingleFileBlockManager::VerifyBlocks`).
+    pub verify_blocks: bool,
 }
 
 impl Default for CheckpointConfig {
@@ -230,6 +234,7 @@ impl Default for CheckpointConfig {
             sleep_ms: 0,
             geometry_minimum_shredding_size: 30_000,
             force: false,
+            verify_blocks: false,
         }
     }
 }

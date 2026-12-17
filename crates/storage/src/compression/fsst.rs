@@ -16,8 +16,12 @@ use super::bitpacking_primitives::{
     GROUP_SIZE, minimum_bit_width_unsigned, pack_buffer_u64, required_size, round_up_to_group,
     unpack_buffer_u32,
 };
-use super::libfsst::{FSST_DECODER_SIZE, FsstDecoder, FsstEncoder};
-use super::primitive::{corrupt, load, take_string_stats, unified_strings};
+use super::libfsst::{
+    FSST_DECODER_SIZE, FSST_DECOMPRESS_INVALID_INPUT, FsstDecoder, FsstEncoder, FsstImport,
+    invalid_compressed_string,
+};
+use super::segment_reader::{SegmentReader, data_corruption};
+use super::primitive::{take_string_stats, unified_strings};
 use super::uncompressed::string_block_limit;
 use super::{Analyzer, CompressionInfo, CompressionType, Compressor, SegmentScan};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
@@ -30,50 +34,196 @@ use roastedduck_types::compare::CompareOp;
 /// The size of `fsst_compression_header_t`.
 pub(crate) const FSST_HEADER_SIZE: usize = 16;
 
+/// `ThrowInvalidFSSTSegment` of 2.0.1's `fsst.cpp`.
+fn invalid_fsst_segment(reason: &str) -> Error {
+    data_corruption(format!(
+        "Failed to read FSST string segment - {reason}. Database file appears to be corrupted."
+    ))
+}
+
+/// `FSSTPrimitives::DecompressValue`'s check: a string an FSST vector decodes must fit its
+/// buffer.
+fn fsst_vector_buffer_overflow() -> Error {
+    data_corruption("Failed to decompress FSST string - decoded size exceeds the output buffer".to_string())
+}
+
+/// `FSSTPrimitives::DecompressInlinedValue`'s check: a segment whose strings are all inlined
+/// must not decode a longer one.
+pub(crate) fn decoded_string_too_large(size: usize) -> Error {
+    data_corruption(format!(
+        "Corrupt database file: decoded FSST string of >={size} bytes (should be <={} bytes)",
+        StringT::INLINE_LENGTH
+    ))
+}
+
+/// The validated layout of an FSST segment (2.0.1's `FSSTScanState::SegmentLayout`):
+/// byte ranges of the segment.
+#[derive(Clone, Copy, Debug)]
+struct FsstLayout {
+    width: u8,
+    /// The bit-packed string lengths.
+    lengths: (usize, usize),
+    /// The compressed strings (after the imported symbol table, up to `dict_end`).
+    dictionary: (usize, usize),
+}
+
 /// The scan state of an FSST segment (DuckDB's `FSSTScanState`).
 #[derive(Debug)]
 pub(crate) struct FsstScanState {
     data: PersistentData,
-    dict_end: usize,
-    width: u8,
+    layout: FsstLayout,
     /// `None` when the segment holds only empty strings and NULLs.
     decoder: Option<FsstDecoder>,
+    /// The segment's strings are all inlined (`all_values_inlined`).
+    all_values_inlined: bool,
+    /// With `enable_fsst_vectors`, the size of the buffer an FSST vector decodes a string
+    /// into (the string block limit): a scan's strings must fit it.
+    vector_buffer: Option<usize>,
     /// The last row whose dictionary offset is known and that offset
     /// (`last_known_row` / `last_known_index`).
     last_known: Option<(usize, u32)>,
+    /// Unpacked lengths (`bitunpack_buffer`) and decoded offsets (`delta_decode_buffer`).
     lengths: Vec<u32>,
+    offsets: Vec<u32>,
 }
 
 impl FsstScanState {
-    /// `StringInitScan` (`ParseFSSTSegmentHeader`).
+    /// `StringInitScan` (`ParseFSSTSegmentHeader`, `TryImportSymbolTable`).
     pub(crate) fn new(segment: &ColumnSegment) -> Result<Self> {
         let data = segment.pin_persistent()?;
-        let bytes = data.bytes();
-        let dict_end = load::<u32>(bytes, 4)? as usize;
-        let width = load::<u32>(bytes, 8)? as u8;
-        let symbol_table_offset = load::<u32>(bytes, 12)? as usize;
-        if symbol_table_offset > segment.block_size() {
-            return Err(corrupt(
-                "invalid fsst_symbol_table_offset in FSSTStorage::ParseFSSTSegmentHeader",
-            ));
-        }
-        let decoder = bytes
-            .get(symbol_table_offset..)
-            .and_then(FsstDecoder::import)
-            .map(|(decoder, _)| decoder);
+        let (layout, decoder) = Self::parse(data.bytes(), segment)?;
+        let stats = segment.statistics();
+        let all_values_inlined = stats
+            .string()
+            .is_some_and(|string| string.has_max_string_length && string.max_string_length as usize <= StringT::INLINE_LENGTH);
+        drop(stats);
+        let vector_buffer = segment
+            .buffer_manager()
+            .enable_fsst_vectors()
+            .then(|| super::uncompressed::string_block_limit(segment.block_size()));
         Ok(Self {
             data,
-            dict_end,
-            width,
+            layout,
             decoder,
+            all_values_inlined,
+            vector_buffer,
             last_known: None,
             lengths: Vec::new(),
+            offsets: Vec::new(),
         })
+    }
+
+    /// `ParseFSSTSegmentHeader` + `TryImportSymbolTable`.
+    fn parse(bytes: &[u8], segment: &ColumnSegment) -> Result<(FsstLayout, Option<FsstDecoder>)> {
+        let mut reader = SegmentReader::from_segment(bytes, segment, "FSST")?;
+        let _dict_size = reader.read::<u32>()?;
+        let dict_end = reader.read::<u32>()? as usize;
+        let bitpacking_width = reader.read::<u32>()?;
+        let symbol_table_offset = reader.read::<u32>()? as usize;
+        if bitpacking_width > 32 {
+            return Err(invalid_fsst_segment("bitpacking width was invalid"));
+        }
+        let width = bitpacking_width as u8;
+        let segment_count = segment.count() as usize;
+        let group_count = segment_count.div_ceil(GROUP_SIZE);
+        let bytes_per_group = GROUP_SIZE * usize::from(width) / 8;
+        if bytes_per_group > 0 && group_count > reader.remaining() / bytes_per_group {
+            return Err(invalid_fsst_segment("bitpacking buffer was out of range"));
+        }
+        let lengths_start = reader.position();
+        let lengths = reader.read_sub_reader(group_count * bytes_per_group, "FSST lengths")?;
+        if symbol_table_offset != reader.position() {
+            return Err(invalid_fsst_segment("bitpacking width did not match the stored layout"));
+        }
+        if dict_end < reader.position() {
+            return Err(invalid_fsst_segment("dictionary was out of range"));
+        }
+        let table_start = reader.position();
+        let symbol_table = reader.read_sub_reader(dict_end - table_start, "FSST symbol table")?;
+        let mut layout = FsstLayout {
+            width,
+            lengths: (lengths_start, lengths.size()),
+            dictionary: (table_start, symbol_table.size()),
+        };
+        let decoder = match FsstDecoder::import_checked(symbol_table.bytes()) {
+            FsstImport::OutOfBounds => return Err(invalid_fsst_segment("symbol table was out of range")),
+            FsstImport::VersionMismatch => None,
+            FsstImport::Imported(decoder, consumed) => {
+                layout.dictionary = (table_start + consumed, symbol_table.size() - consumed);
+                Some(*decoder)
+            }
+        };
+        Ok((layout, decoder))
+    }
+
+    fn dictionary(&self) -> &[u8] {
+        let (start, len) = self.layout.dictionary;
+        &self.data.bytes()[start..start + len]
+    }
+
+    /// `ValidateRange`: the dictionary offsets of rows `start..start + count` (validated),
+    /// in `self.offsets[first..first + count]`; returns `first` and the offset before them.
+    fn validate_range(&mut self, start: usize, count: usize) -> Result<(usize, u32)> {
+        if start == 0 || self.last_known.is_some_and(|(row, _)| row >= start) {
+            self.last_known = None;
+        }
+        // `CalculateBpDeltaOffsets`.
+        let (delta_decode_start, preceding) = self.last_known.map_or((0, 0), |(row, offset)| (row + 1, offset));
+        let alignment = delta_decode_start % GROUP_SIZE;
+        let bitunpack_start = delta_decode_start - alignment;
+        let unused = start - delta_decode_start;
+        let total_delta = count + unused;
+        let total_bitunpack = round_up_to_group(count + alignment + unused);
+        // `BitUnpackRange`.
+        let width = self.layout.width;
+        let bytes_per_group = GROUP_SIZE * usize::from(width) / 8;
+        let start_group = bitunpack_start / GROUP_SIZE;
+        let group_count = total_bitunpack.div_ceil(GROUP_SIZE);
+        let (lengths_start, lengths_size) = self.layout.lengths;
+        if let Some(available) = lengths_size.checked_div(bytes_per_group)
+            && (start_group > available || group_count > available - start_group)
+        {
+            return Err(invalid_fsst_segment("bitpacking buffer was out of range"));
+        }
+        let bytes = self.data.bytes();
+        let source = SegmentReader::new(&bytes[lengths_start..lengths_start + lengths_size], "FSST lengths")
+            .get_bytes(start_group * bytes_per_group, group_count * bytes_per_group)?;
+        self.lengths.clear();
+        self.lengths.resize(total_bitunpack, 0);
+        unpack_buffer_u32(source, total_bitunpack, width, &mut self.lengths);
+        // `DecodeAndValidateOffsets`.
+        let dictionary_size = self.layout.dictionary.1 as u64;
+        if u64::from(preceding) > dictionary_size {
+            return Err(invalid_fsst_segment("dictionary offset was out of range"));
+        }
+        let mut offset = u64::from(preceding);
+        self.offsets.clear();
+        for &length in &self.lengths[alignment..alignment + total_delta] {
+            if u64::from(length) > dictionary_size - offset {
+                return Err(invalid_fsst_segment("string length exceeded the remaining dictionary bytes"));
+            }
+            offset += u64::from(length);
+            self.offsets.push(offset as u32);
+        }
+        if self.decoder.is_none() && offset != u64::from(preceding) {
+            return Err(invalid_fsst_segment("nonempty string had no symbol table"));
+        }
+        self.last_known = Some((start + count - 1, self.offsets[total_delta - 1]));
+        let previous = if unused > 0 { self.offsets[unused - 1] } else { preceding };
+        Ok((unused, previous))
+    }
+
+    /// `GetCompressedString` of the validated row at `index` of `self.offsets`.
+    fn compressed(&self, index: usize, previous: u32) -> &[u8] {
+        let dictionary = self.dictionary();
+        let current = self.offsets[index] as usize;
+        let start = dictionary.len() - current;
+        &dictionary[start..start + current - previous as usize]
     }
 }
 
 impl SegmentScan for FsstScanState {
-    /// `StringScanPartial` (`StartScan`, `DecompressString`, `EndScan`).
+    /// `StringScanPartial` (`ValidateRange`, `DecompressString`).
     fn scan(
         &mut self,
         _segment: &ColumnSegment,
@@ -82,7 +232,14 @@ impl SegmentScan for FsstScanState {
         result: &mut Vector,
         result_offset: usize,
     ) -> Result<()> {
-        self.scan_rows(start, count, result, result_offset, None)
+        // `StringScanPartial` with FSST vectors: each string is decoded through the
+        // vector's fixed buffer (`FSSTPrimitives::DecompressValue`).
+        let vector_buffer = if result_offset == 0 && self.decoder.is_some() {
+            self.vector_buffer
+        } else {
+            None
+        };
+        self.scan_rows(start, count, result, result_offset, None, vector_buffer)
     }
 
     /// `FSSTStorage::Select`: only the selected strings are decompressed.
@@ -94,7 +251,7 @@ impl SegmentScan for FsstScanState {
         result: &mut Vector,
         sel: &[u32],
     ) -> Result<bool> {
-        self.scan_rows(start, count, result, 0, Some(sel))?;
+        self.scan_rows(start, count, result, 0, Some(sel), None)?;
         Ok(true)
     }
 
@@ -120,31 +277,24 @@ impl SegmentScan for FsstScanState {
             CompareOp::NotEqual => false,
             _ => return Ok(false),
         };
-        if !all_rows || constant.as_bytes() != Some(&b""[..]) {
+        if !all_rows || constant.as_bytes() != Some(&b""[..]) || count == 0 {
             return Ok(false);
         }
-        let alignment = start % GROUP_SIZE;
-        let total = round_up_to_group(alignment + count);
-        let mut lengths = std::mem::take(&mut self.lengths);
-        lengths.resize(total, 0);
-        let src_offset = FSST_HEADER_SIZE + (start - alignment) * self.width as usize / 8;
-        let src = self.data.bytes().get(src_offset..).unwrap_or(&[]);
-        unpack_buffer_u32(src, total, self.width, &mut lengths);
+        let (first, mut previous) = self.validate_range(start, count)?;
         sel.clear();
-        sel.extend(
-            lengths[alignment..alignment + count]
-                .iter()
-                .enumerate()
-                .filter(|&(_, &length)| (length == 0) == want_empty)
-                .map(|(row, _)| row as u32),
-        );
-        self.lengths = lengths;
+        for row in 0..count {
+            let current = self.offsets[first + row];
+            if (current == previous) == want_empty {
+                sel.push(row as u32);
+            }
+            previous = current;
+        }
         if !needs_values {
             // The strings themselves are not needed: nothing to decode.
             return Ok(true);
         }
         let selected = std::mem::take(sel);
-        let scanned = self.scan_rows(start, count, result, 0, Some(&selected));
+        let scanned = self.scan_rows(start, count, result, 0, Some(&selected), None);
         *sel = selected;
         scanned.map(|()| true)
     }
@@ -160,68 +310,57 @@ impl FsstScanState {
         result: &mut Vector,
         result_offset: usize,
         wanted: Option<&[u32]>,
+        vector_buffer: Option<usize>,
     ) -> Result<()> {
         if count == 0 {
             return Ok(());
         }
-        if start == 0 || self.last_known.is_some_and(|(row, _)| row >= start) {
-            self.last_known = None;
+        let (first, preceding) = self.validate_range(start, count)?;
+        let mut previous = preceding;
+        let mut selected_bytes = 0;
+        for row in 0..count {
+            let current = self.offsets[first + row];
+            selected_bytes += (current - previous) as usize;
+            previous = current;
         }
-        // `CalculateBpDeltaOffsets`.
-        let (delta_decode_start, mut offset) =
-            self.last_known.map_or((0, 0), |(row, offset)| (row + 1, offset));
-        let alignment = delta_decode_start % GROUP_SIZE;
-        let bitunpack_start = delta_decode_start - alignment;
-        let total = round_up_to_group(start + count - bitunpack_start);
-        self.lengths.resize(total, 0);
-        let src_offset = FSST_HEADER_SIZE + bitunpack_start * self.width as usize / 8;
-        let src = self.data.bytes().get(src_offset..).unwrap_or(&[]);
-        unpack_buffer_u32(src, total, self.width, &mut self.lengths);
-        // Delta decode the dictionary offsets up to the first scanned row.
-        for &length in &self.lengths[alignment..start - bitunpack_start] {
-            offset = offset.wrapping_add(length);
-        }
-        let scanned = &self.lengths[start - bitunpack_start..start - bitunpack_start + count];
-        let selected_bytes: usize = match wanted {
-            None => scanned.iter().map(|&length| length as usize).sum(),
-            Some(rows) => rows.iter().map(|&row| scanned[row as usize] as usize).sum(),
-        };
         // Each compressed byte decodes to at most 8 bytes, and the last decoded word may
         // reach 8 bytes further: with this capacity `decoded` never reallocates, so the
         // strings pointing into it stay valid.
         let mut decoded: Vec<u8> = Vec::with_capacity(selected_bytes * 8 + 8);
-        let target = result
-            .values_mut::<StringT>()
-            .get_mut(result_offset..result_offset + count)
-            .ok_or_else(|| Error::internal("scan target vector too small"))?;
+        let mut strings = vec![StringT::default(); count];
         let mut wanted = wanted.map(|rows| rows.iter().peekable());
-        for (row, (&length, slot)) in scanned.iter().zip(target.iter_mut()).enumerate() {
-            offset = offset.wrapping_add(length);
+        let mut previous = preceding;
+        for (row, slot) in strings.iter_mut().enumerate() {
+            let current = self.offsets[first + row];
+            let compressed_previous = previous;
+            previous = current;
             let selected = match &mut wanted {
                 None => true,
                 Some(rows) => rows.next_if(|&&next| next as usize == row).is_some(),
             };
-            if length == 0 || !selected {
-                *slot = StringT::default();
+            if current == compressed_previous || !selected {
                 continue;
             }
             let decoder = self
                 .decoder
                 .as_ref()
-                .ok_or_else(|| corrupt("FSST segment with strings but without a symbol table"))?;
-            let position = self
-                .dict_end
-                .checked_sub(offset as usize)
-                .ok_or_else(|| corrupt("FSST string offset out of range - corrupt database file"))?;
-            let compressed = self
-                .data
-                .bytes()
-                .get(position..position + length as usize)
-                .ok_or_else(|| corrupt("FSST string out of range - corrupt database file"))?;
+                .ok_or_else(|| Error::internal("FSST segment with strings but without a symbol table"))?;
+            let compressed = self.compressed(first + row, compressed_previous);
             let begin = decoded.len();
             // SAFETY: `decoded` has room for `compressed.len() * 8 + 8` more bytes: its
             // capacity covers 8 bytes per compressed byte of every selected string, plus 8.
             let length = unsafe { decoder.decompress_to(compressed, decoded.as_mut_ptr().add(begin)) };
+            if length == FSST_DECOMPRESS_INVALID_INPUT {
+                return Err(invalid_compressed_string());
+            }
+            match vector_buffer {
+                // The decoder reports the whole length even past the buffer.
+                Some(buffer) if length > buffer => return Err(fsst_vector_buffer_overflow()),
+                None if self.all_values_inlined && length > StringT::INLINE_LENGTH => {
+                    return Err(decoded_string_too_large(length));
+                }
+                Some(_) | None => {}
+            }
             // SAFETY: `decompress_to` initialised those `length` bytes.
             unsafe { decoded.set_len(begin + length) };
             let string = &decoded[begin..];
@@ -235,7 +374,11 @@ impl FsstScanState {
                 *slot = unsafe { StringT::from_raw(string) };
             }
         }
-        self.last_known = Some((start + count - 1, offset));
+        result
+            .values_mut::<StringT>()
+            .get_mut(result_offset..result_offset + count)
+            .ok_or_else(|| Error::internal("scan target vector too small"))?
+            .copy_from_slice(&strings);
         if !decoded.is_empty() {
             let keep_alive: Arc<dyn std::any::Any + Send + Sync> = Arc::new(decoded);
             result.add_keep_alive(keep_alive);

@@ -31,6 +31,52 @@ pub enum SegmentType {
     Persistent,
 }
 
+/// A block of the temporary block manager that the small transient segments of a row
+/// group's columns (but each column's first, until a column made the block) share, so that
+/// they can be offloaded together (DuckDB's `SuballocationBlock`, owned by the row group
+/// and handed to the next one an append continues into).
+#[derive(Debug, Default)]
+pub struct SuballocationBlock {
+    block: Option<Arc<BlockHandle>>,
+    /// Bytes of `block` given to segments.
+    allocated: usize,
+}
+
+/// A [`SuballocationBlock`] shared by the appends to the columns of a row group.
+pub type SharedSuballocation = Arc<Mutex<SuballocationBlock>>;
+
+impl SuballocationBlock {
+    /// Whether segments are carved from a block already.
+    pub(crate) fn has_block(&self) -> bool {
+        self.block.is_some()
+    }
+
+    /// A transient segment of `segment_size` bytes from the block, or from a new one when
+    /// it is full (`CreateTransientSegment`).
+    pub(crate) fn create_transient_segment(
+        &mut self,
+        buffer_manager: &BufferManager,
+        block_manager: &dyn BlockManager,
+        ty: LogicalType,
+        segment_size: usize,
+    ) -> Result<ColumnSegment> {
+        let block_size = block_manager.block_size();
+        let block = match &self.block {
+            Some(block) if self.allocated + segment_size <= block_size => Arc::clone(block),
+            _ => {
+                let pin = buffer_manager.allocate_for(MemoryTag::InMemoryTable, block_manager, false)?;
+                let block = Arc::clone(pin.block());
+                self.block = Some(Arc::clone(&block));
+                self.allocated = 0;
+                block
+            }
+        };
+        let offset = self.allocated;
+        self.allocated += segment_size;
+        ColumnSegment::create_transient_in(buffer_manager, block_manager, ty, block, offset, segment_size)
+    }
+}
+
 /// A pinned view of a segment's bytes. Cloning shares the pin, so vectors holding strings
 /// that point into the block can keep it loaded.
 #[derive(Clone, Debug)]
@@ -118,16 +164,29 @@ impl SegmentBuffer {
 /// through this view.
 #[derive(Clone, Debug)]
 pub(crate) struct PersistentData {
-    buffer: SegmentBuffer,
+    /// Keeps the block pinned.
+    _pin: SegmentBuffer,
+    /// The bytes from the start of the segment to the end of its block, located once: a
+    /// pinned block stays where it is, and `bytes` lends them for no longer than `self`,
+    /// which holds the pin. Scans read them per group of values.
+    bytes: &'static [u8],
 }
 
 impl PersistentData {
+    fn new(buffer: SegmentBuffer) -> Self {
+        let len = buffer.len();
+        // SAFETY: persistent blocks are immutable (only transient segments are appended
+        // to), and the pin held by `buffer` keeps the memory in place while it lives.
+        let bytes = unsafe { buffer.bytes(0, len) }.unwrap_or(&[]);
+        // SAFETY: the slice is only handed out by `bytes(&self)`, bounded by `self`, which
+        // owns `buffer` and so the pin keeping the memory alive.
+        let bytes = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+        Self { _pin: buffer, bytes }
+    }
+
     /// The bytes from the start of the segment to the end of its block.
     pub(crate) fn bytes(&self) -> &[u8] {
-        let len = self.buffer.len();
-        // SAFETY: persistent blocks are immutable (only transient segments are appended
-        // to), and the pin held by `self.buffer` keeps the memory alive for `&self`.
-        unsafe { self.buffer.bytes(0, len) }.unwrap_or(&[])
+        self.bytes
     }
 }
 
@@ -276,6 +335,12 @@ impl ColumnSegment {
             CompressionType::Auto | CompressionType::PforDelta => Err(Error::not_implemented(format!(
                 "reading {compression} compressed segments"
             ))),
+            // `CreatePersistentSegment`: only the constant and empty-validity functions
+            // (`supports_null_block`) have no block.
+            _ if block_id == INVALID_BLOCK => Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                format!("Persistent {} segment is missing its data block", compression.name()),
+            )),
             _ => {
                 let layout = Layout::of(&ty)?;
                 let block = buffer_manager.register_block(block_manager, block_id);
@@ -289,7 +354,7 @@ impl ColumnSegment {
                         Some(block),
                         block_id,
                         offset,
-                        block_manager.block_size() - offset,
+                        block_manager.block_size().saturating_sub(offset),
                     ),
                     block_size: block_manager.block_size(),
                     count: AtomicU64::new(count),
@@ -413,6 +478,37 @@ impl ColumnSegment {
         self.byte_size = byte_size;
         self
     }
+    /// An empty uncompressed segment of `segment_size` bytes at `offset` of `block`, a block
+    /// shared with other small segments (`SuballocationBlock::CreateTransientSegment`).
+    pub(crate) fn create_transient_in(
+        buffer_manager: &BufferManager,
+        block_manager: &dyn BlockManager,
+        ty: LogicalType,
+        block: Arc<BlockHandle>,
+        offset: usize,
+        segment_size: usize,
+    ) -> Result<Self> {
+        let layout = Layout::of(&ty)?;
+        let stats = BaseStatistics::create_empty(ty.clone());
+        let segment = Self {
+            ty,
+            layout,
+            compression: CompressionType::Uncompressed,
+            segment_type: SegmentType::Transient,
+            location: SegmentLocation::new(Some(block), INVALID_BLOCK, offset, segment_size),
+            block_size: block_manager.block_size(),
+            count: AtomicU64::new(0),
+            stats: Mutex::new(stats),
+            string_state: Mutex::default(),
+            buffer_manager: buffer_manager.clone(),
+            block_manager: None,
+            overflow_blocks: Vec::new(),
+            byte_size: None,
+        };
+        uncompressed::init_segment(&segment)?;
+        Ok(segment)
+    }
+
     /// An empty uncompressed segment of `segment_size` bytes in fresh memory
     /// (`ColumnSegment::CreateTransientSegment`).
     pub fn create_transient(
@@ -558,7 +654,7 @@ impl ColumnSegment {
         if self.segment_type != SegmentType::Persistent {
             return Err(Error::internal("reading a compressed transient segment"));
         }
-        Ok(PersistentData { buffer: self.pin()? })
+        Ok(PersistentData::new(self.pin()?))
     }
 
     /// Pins the segment's block.
@@ -627,7 +723,7 @@ impl ColumnSegment {
             }
             CompressionType::Uncompressed => {
                 let buffer = self.pin()?;
-                uncompressed::scan(self, &buffer, row as usize, 1, result, result_index)
+                uncompressed::fetch_row(self, &buffer, row as usize, result, result_index)
             }
             _ => compression::fetch_row(self, row as usize, result, result_index),
         }
@@ -645,15 +741,20 @@ impl ColumnSegment {
 
     /// Appends rows `offset..offset + count` of `vector`; returns how many fit
     /// (`Append`). The segment statistics are updated.
+    /// Appends up to `count` rows of `vector` from `offset` (`ColumnSegment::Append`); the
+    /// statistics of the rows appended go to `append_stats` (`ColumnAppendState::append_stats`)
+    /// and to the segment's own.
     pub fn append(
         &self,
         state: &mut SegmentAppendState,
         vector: &Vector,
         offset: usize,
         count: usize,
+        append_stats: &mut BaseStatistics,
     ) -> Result<usize> {
-        let mut stats = self.statistics();
-        uncompressed::append(self, &state.buffer, &mut stats, vector, offset, count)
+        let copied = uncompressed::append(self, &state.buffer, append_stats, vector, offset, count)?;
+        self.statistics().merge(append_stats);
+        Ok(copied)
     }
 
     /// Truncates the segment to `new_count` rows (`RevertAppend`).

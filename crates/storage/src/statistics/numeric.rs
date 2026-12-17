@@ -110,6 +110,17 @@ impl NumericValue {
 pub trait StatsNative: NativeType + SqlOrd {
     fn to_numeric(self) -> NumericValue;
     fn from_numeric(value: NumericValue) -> Option<Self>;
+    /// For a floating point zero, whether it is negative (`std::signbit`); `None` for any
+    /// other value.
+    #[inline]
+    fn zero_sign(self) -> Option<bool> {
+        None
+    }
+    /// Whether this is a floating point zero.
+    #[inline]
+    fn is_float_zero(self) -> bool {
+        self.zero_sign().is_some()
+    }
 }
 
 macro_rules! stats_native {
@@ -132,9 +143,33 @@ macro_rules! stats_native {
 
 stats_native! {
     bool => Bool, i8 => I8, i16 => I16, i32 => I32, i64 => I64, i128 => I128,
-    u8 => U8, u16 => U16, u32 => U32, u64 => U64, u128 => U128, f32 => F32, f64 => F64,
+    u8 => U8, u16 => U16, u32 => U32, u64 => U64, u128 => U128,
     Interval => Interval,
 }
+
+macro_rules! stats_native_float {
+    ($($ty:ty => $variant:ident),* $(,)?) => {$(
+        impl StatsNative for $ty {
+            #[inline]
+            fn to_numeric(self) -> NumericValue {
+                NumericValue::$variant(self)
+            }
+            #[inline]
+            fn from_numeric(value: NumericValue) -> Option<Self> {
+                match value {
+                    NumericValue::$variant(v) => Some(v),
+                    _ => None,
+                }
+            }
+            #[inline]
+            fn zero_sign(self) -> Option<bool> {
+                (self == 0.0).then(|| self.is_sign_negative())
+            }
+        }
+    )*};
+}
+
+stats_native_float! { f32 => F32, f64 => F64 }
 
 /// Minimum and maximum of a numeric column; `None` means unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -145,11 +180,36 @@ pub struct NumericStats {
 
 impl NumericStats {
     /// Statistics of no values: `min` is the type's largest value and `max` its smallest,
-    /// so that any update replaces both (DuckDB's `NumericStats::CreateEmpty`).
+    /// so that any update replaces both (DuckDB 2.0.1's `NumericStats::CreateEmpty`):
+    /// floating point types start at NaN and their minimum, ENUMs at the limits of their
+    /// index type.
     pub fn empty(ty: &LogicalType) -> Self {
-        Self {
-            min: maximum_value(ty),
-            max: minimum_value(ty),
+        match ty.physical_type() {
+            PhysicalType::Float => Self {
+                min: Some(NumericValue::F32(f32::NAN)),
+                max: Some(NumericValue::F32(f32::NEG_INFINITY)),
+            },
+            PhysicalType::Double => Self {
+                min: Some(NumericValue::F64(f64::NAN)),
+                max: Some(NumericValue::F64(f64::NEG_INFINITY)),
+            },
+            _ if ty.id() == LogicalTypeId::Enum => {
+                // `GetEmptyStatsLimitType`: an ENUM's dictionary may be empty or hold one
+                // entry, so the limits of the index type keep the min above the max.
+                let (min, max) = match ty.physical_type() {
+                    PhysicalType::UInt8 => (NumericValue::U8(u8::MAX), NumericValue::U8(0)),
+                    PhysicalType::UInt16 => (NumericValue::U16(u16::MAX), NumericValue::U16(0)),
+                    _ => (NumericValue::U32(u32::MAX), NumericValue::U32(0)),
+                };
+                Self {
+                    min: Some(min),
+                    max: Some(max),
+                }
+            }
+            _ => Self {
+                min: maximum_value(ty),
+                max: minimum_value(ty),
+            },
         }
     }
 
@@ -166,10 +226,19 @@ impl NumericStats {
         }
     }
 
-    /// Whether every value equals the single bound.
+    /// Whether every value equals the single bound (2.0.1 `NumericStats::IsConstant`): a
+    /// zero range is only constant if both bounds have the same sign (`ZeroSignsMatch`).
     pub fn is_constant(&self) -> bool {
         match (self.min, self.max) {
-            (Some(min), Some(max)) => max.compare(min) != Some(Ordering::Greater),
+            (Some(min), Some(max)) if max.compare(min) != Some(Ordering::Greater) => match (min, max) {
+                (NumericValue::F32(min), NumericValue::F32(max)) => {
+                    min != 0.0 || min.is_sign_negative() == max.is_sign_negative()
+                }
+                (NumericValue::F64(min), NumericValue::F64(max)) => {
+                    min != 0.0 || min.is_sign_negative() == max.is_sign_negative()
+                }
+                _ => true,
+            },
             _ => false,
         }
     }
@@ -191,13 +260,32 @@ impl NumericStats {
             if value.sql_gt(max) {
                 max = value;
             }
+            // `UpdateValue`: -0.0 == 0.0, so -0.0 is preferred as the min and 0.0 as the
+            // max, which lets `IsConstant` detect mixed zeros.
+            if let Some(negative) = value.zero_sign() {
+                if negative {
+                    if min.is_float_zero() {
+                        min = value;
+                    }
+                } else if max.is_float_zero() {
+                    max = value;
+                }
+            }
         }
         self.min = Some(min.to_numeric());
         self.max = Some(max.to_numeric());
     }
 
-    /// Merges the range of `other` into this one.
+    /// Merges the range of `other` into this one (2.0.1 `NumericStats::Merge`): statistics
+    /// whose min is above their max (empty ones) take the other's bounds.
     pub fn merge(&mut self, other: &Self) {
+        if let (Some(min), Some(max)) = (self.min, self.max)
+            && min.compare(max) == Some(Ordering::Greater)
+        {
+            self.min = other.min;
+            self.max = other.max;
+            return;
+        }
         self.min = match (self.min, other.min) {
             (Some(own), Some(theirs)) if theirs.compare(own) == Some(Ordering::Less) => Some(theirs),
             (Some(own), Some(_)) => Some(own),

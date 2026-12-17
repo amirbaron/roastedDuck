@@ -400,20 +400,15 @@ fn check_external_file_cache_block_size(option: &str, value: &Value) -> Result<(
 
 /// The debug options that switch on a verification roastedDuck does not perform yet, with
 /// the value that leaves it off. Turning one on fails instead of running unverified.
-const UNSUPPORTED_VERIFICATIONS: [(&str, &str); 9] = [
+const UNSUPPORTED_VERIFICATIONS: [(&str, &str); 7] = [
     // The logical plan's binary round trip needs a plan deserializer.
     ("debug_verify_serializer", "false"),
-    // Table scans fetch row by row only in the C++ storage's verification mode.
-    ("debug_force_fetch_row", "false"),
     ("debug_verify_column_bindings", "false"),
     ("debug_verify_stats", "false"),
     ("debug_verify_aggregate_state_export", "false"),
     ("debug_verification_projection", "false"),
     ("debug_verify_progress", "NONE"),
     ("debug_order_verification", "none"),
-    // The checkpoint's block accounting (`SingleFileBlockManager::VerifyBlocks`, the
-    // metadata re-reads of `TableDataWriter` and `RowGroupCollection::Checkpoint`).
-    ("debug_verify_blocks", "false"),
 ];
 
 /// The values of debug options that switch on a verification roastedDuck does not perform
@@ -1108,7 +1103,7 @@ impl Settings {
     }
 
     /// Whether boolean option `option` was set to true.
-    fn enabled(&self, option: &str) -> bool {
+    pub(crate) fn enabled(&self, option: &str) -> bool {
         self.assigned.iter().any(|(name, value)| {
             *name == option
                 && value

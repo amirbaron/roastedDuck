@@ -60,6 +60,10 @@ impl Serializer for BinarySerializer {
         &self.options
     }
 
+    fn take_written(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buffer)
+    }
+
     fn on_property_begin(&mut self, field_id: FieldId, _tag: &'static str) {
         self.write_field_id(field_id);
     }

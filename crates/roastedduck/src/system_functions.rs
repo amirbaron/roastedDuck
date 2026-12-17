@@ -13,7 +13,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use roastedduck_ast::{
-    ColumnDefinition, ColumnList, CompressionType, CreateInfo, CreateInfoKind, CreateTableInfo,
+    ColumnDefinition, ColumnList, CreateInfo, CreateInfoKind, CreateTableInfo,
     CreateViewInfo, LogicalDependencyList, OnCreateConflict, TableColumnType,
 };
 use roastedduck_catalog::{Catalog, CatalogEntry, EntryKind, SchemaEntry, TableEntry};
@@ -365,7 +365,7 @@ fn table_create_info(
                 logical_type: column.logical_type.clone(),
                 expression,
                 category,
-                compression_type: CompressionType::CompressionAuto,
+                compression_type: column.compression_type,
                 comment: column.comment.clone(),
                 tags: roastedduck_common::CaseInsensitiveMap::default(),
             }
@@ -3266,12 +3266,77 @@ const STORAGE_INFO_COLUMNS: Columns = &[
     ("persistent", boolean),
     ("block_id", bigint),
     ("block_offset", bigint),
+    // Only with `include_segment_info` (2.0.1 `PragmaStorageInfoBind`).
     ("segment_info", varchar),
     ("additional_block_ids", bigint_list),
 ];
 
-/// `pragma_storage_info(name)` (`PragmaStorageInfoFunction`): every segment of a table.
-fn storage_info_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Value>>> {
+/// `pragma_storage_info(name, include_segment_info := ..., loaded_segments_only := ...)`
+/// (2.0.1 `PragmaStorageInfoBind` / `PragmaStorageInfoFunction`): every segment of a
+/// table; the `segment_info` column only with `include_segment_info`.
+fn storage_info_function() -> TableFunctionSet {
+    let mut function = TableFunction::new("pragma_storage_info", vec![LogicalType::VARCHAR]).with_bind(|input| {
+        let context = client_context(input)?;
+        let mut options = roastedduck_storage::table::ColumnSegmentInfoScanOptions::default();
+        for (name, value) in input.named_parameters {
+            let flag = if name.eq_ignore_ascii_case("include_segment_info") {
+                &mut options.include_segment_info
+            } else if name.eq_ignore_ascii_case("loaded_segments_only") {
+                &mut options.loaded_segments_only
+            } else {
+                continue;
+            };
+            if value.is_null() {
+                return Err(Error::invalid_input(format!(
+                    "Cannot use NULL as argument for {}",
+                    String::from_utf8_lossy(name.as_ref())
+                )));
+            }
+            *flag = value.as_bool().unwrap_or(false);
+        }
+        let argument = input
+            .inputs
+            .first()
+            .filter(|value| !value.is_null())
+            .map(Value::to_varchar)
+            .transpose()?
+            .unwrap_or_default();
+        let columns: Vec<_> = STORAGE_INFO_COLUMNS
+            .iter()
+            .filter(|(name, _)| options.include_segment_info || *name != "segment_info")
+            .collect();
+        let mut rows = storage_info_rows(context, &argument, options)?;
+        if !options.include_segment_info {
+            let position = STORAGE_INFO_COLUMNS
+                .iter()
+                .position(|(name, _)| *name == "segment_info")
+                .unwrap_or_default();
+            for row in &mut rows {
+                row.remove(position);
+            }
+        }
+        let types: Vec<LogicalType> = columns.iter().map(|(_, ty)| ty()).collect();
+        Ok(TableFunctionBindOutput {
+            return_types: types.clone(),
+            names: columns.iter().map(|(name, _)| (*name).into()).collect(),
+            bind_data: Some(Arc::new(Rows { types, rows })),
+        })
+    });
+    function.named_parameters = vec![
+        ("include_segment_info".to_owned(), LogicalType::BOOLEAN),
+        ("loaded_segments_only".to_owned(), LogicalType::BOOLEAN),
+    ];
+    let mut set = TableFunctionSet::new("pragma_storage_info");
+    set.add(function.with_scan(|bind_data, _, state, chunk| scan_rows(bind_data, state, chunk)));
+    set
+}
+
+/// The rows of `pragma_storage_info(name)`, with every column of [`STORAGE_INFO_COLUMNS`].
+fn storage_info_rows(
+    context: &ClientContext,
+    name: &str,
+    options: roastedduck_storage::table::ColumnSegmentInfoScanOptions,
+) -> Result<Vec<Vec<Value>>> {
     // `QualifiedName::TryParse` (2.0.1 `PragmaStorageInfoBind`).
     let (catalog, schema, table) = crate::sequence::try_parse_qualified_name(name)?;
     let (catalog, schema) = context.bind_schema_or_catalog(&catalog, &schema)?;
@@ -3299,7 +3364,7 @@ fn storage_info_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Valu
     };
     let big = |value: u64| Value::bigint(i64::try_from(value).unwrap_or(i64::MAX));
     let mut rows = Vec::new();
-    for info in storage.row_groups().column_segment_info()? {
+    for info in storage.row_groups().column_segment_info(options)? {
         let column_name = entry
             .physical_to_logical(usize::try_from(info.column_id).unwrap_or(usize::MAX))
             .and_then(|logical| entry.columns.get(logical))
@@ -3421,7 +3486,7 @@ fn metadata_info_functions() -> TableFunctionSet {
 pub(crate) fn pragma_table_functions() -> Vec<TableFunctionSet> {
     vec![
         rows_function_with_name("pragma_table_info", TABLE_INFO_COLUMNS, table_info_rows),
-        rows_function_with_name("pragma_storage_info", STORAGE_INFO_COLUMNS, storage_info_rows),
+        storage_info_function(),
         rows_function("pragma_database_size", DATABASE_SIZE_COLUMNS, database_size_rows),
         metadata_info_functions(),
         rows_function_with_name("pragma_show", SHOW_COLUMNS, show_rows),

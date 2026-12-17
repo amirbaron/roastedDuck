@@ -13,7 +13,8 @@ use roastedduck_serde::StorageVersion;
 use roastedduck_types::{LogicalType, PhysicalType, Vector};
 
 use super::bitpacking_primitives::{pack_buffer_u64, required_size, round_up_to_group, unpack_buffer_u64};
-use super::primitive::{align8, bit, corrupt, load, set_invalid_where, update_numeric_stats, write_values};
+use super::primitive::{align8, bit, set_invalid_where, update_numeric_stats, write_values};
+use super::segment_reader::SegmentReader;
 use super::{Analyzer, CompressionInfo, CompressionType, Compressor, SegmentScan};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
 use crate::statistics::BaseStatistics;
@@ -85,35 +86,44 @@ impl ContainerMetadata {
     }
 }
 
+/// The corruption messages of 2.0.1's `roaring/scan.cpp` and `roaring/metadata.cpp`.
+mod roaring_errors {
+    use super::super::segment_reader::data_corruption;
+    use roastedduck_common::Error;
+
+    pub(super) fn container_count_out_of_bounds() -> Error {
+        data_corruption("Corrupted Roaring segment: container count exceeds available metadata space")
+    }
+    pub(super) fn invalid_run() -> Error {
+        data_corruption("Corrupted Roaring segment: invalid run bounds or ordering")
+    }
+    pub(super) fn invalid_array() -> Error {
+        data_corruption("Corrupted Roaring segment: invalid array position or ordering")
+    }
+}
+
 /// `ContainerMetadataCollection::Deserialize` + `ContainerMetadataCollectionScanner`.
-fn read_metadata(bytes: &[u8], mut offset: usize, container_count: usize) -> Result<Vec<ContainerMetadata>> {
+fn read_metadata(mut reader: SegmentReader<'_>, container_count: usize) -> Result<Vec<ContainerMetadata>> {
+    let group_count = container_count.div_ceil(32);
+    let type_group_size = 32 * usize::from(CONTAINER_TYPE_BITWIDTH) / 8;
+    if group_count > reader.remaining() / type_group_size {
+        return Err(roaring_errors::container_count_out_of_bounds());
+    }
     let mut types = vec![0u64; round_up_to_group(container_count)];
     let types_size = required_size(types.len(), CONTAINER_TYPE_BITWIDTH);
-    unpack_buffer_u64(
-        bytes.get(offset..).unwrap_or(&[]),
-        container_count,
-        CONTAINER_TYPE_BITWIDTH,
-        &mut types,
-    );
-    offset += types_size;
+    let types_bytes = reader.read_bytes(types_size)?;
+    unpack_buffer_u64(types_bytes, container_count, CONTAINER_TYPE_BITWIDTH, &mut types);
     let runs = types[..container_count]
         .iter()
         .filter(|&&t| (t >> 1) & 1 == 1)
         .count();
     let mut run_counts = vec![0u64; round_up_to_group(runs)];
     if runs > 0 {
-        unpack_buffer_u64(
-            bytes.get(offset..).unwrap_or(&[]),
-            runs,
-            RUN_CONTAINER_SIZE_BITWIDTH,
-            &mut run_counts,
-        );
-        offset += required_size(runs, RUN_CONTAINER_SIZE_BITWIDTH);
+        let runs_bytes = reader.read_bytes(required_size(runs, RUN_CONTAINER_SIZE_BITWIDTH))?;
+        unpack_buffer_u64(runs_bytes, runs, RUN_CONTAINER_SIZE_BITWIDTH, &mut run_counts);
     }
     let arrays = container_count - runs;
-    let cardinalities = bytes
-        .get(offset..offset + arrays)
-        .ok_or_else(|| corrupt("invalid metadata offset in RoaringScanState constructor"))?;
+    let cardinalities = if arrays > 0 { reader.read_bytes(arrays)? } else { &[][..] };
     let (mut run_index, mut array_index) = (0, 0);
     let mut result = Vec::with_capacity(container_count);
     for &container_type in &types[..container_count] {
@@ -166,6 +176,16 @@ impl SegmentBases<'_> {
     }
 }
 
+/// A decoded container: its bitmap (bit set = valid / true), and the corruption a C++
+/// scan would raise once it reaches past `row` (2.0.1's container scans validate each run
+/// or array entry when they load it).
+#[derive(Debug)]
+struct DecodedContainer {
+    index: usize,
+    bits: [u64; ROARING_CONTAINER_SIZE / 64],
+    error: Option<(usize, Error)>,
+}
+
 /// The scan state of a Roaring segment (DuckDB's `RoaringScanState`): each container is
 /// decoded into a validity bitmap when first scanned.
 #[derive(Debug)]
@@ -174,102 +194,127 @@ pub(crate) struct RoaringScanState {
     is_bool: bool,
     count: usize,
     containers: Vec<ContainerMetadata>,
+    /// The container data region (`layout.data`) and each container's start in it.
+    data_region: (usize, usize),
     data_start: Vec<usize>,
-    /// The index and bitmap (bit set = valid / true) of the decoded container.
-    current: Option<(usize, [u64; ROARING_CONTAINER_SIZE / 64])>,
+    current: Option<DecodedContainer>,
 }
 
 impl RoaringScanState {
+    /// `RoaringScanState::RoaringScanState` (`ReadLayout`, `Deserialize`).
     pub(crate) fn new(segment: &ColumnSegment, is_bool: bool) -> Result<Self> {
         let data = segment.pin_persistent()?;
-        let bytes = data.bytes();
-        let metadata_offset: u64 = load(bytes, 0)?;
-        let metadata_offset = usize::try_from(metadata_offset)
-            .ok()
-            .filter(|&offset| offset < segment.block_size())
-            .ok_or_else(|| corrupt("invalid metadata offset in RoaringScanState constructor"))?;
         let count = segment.count() as usize;
         let container_count = count.div_ceil(ROARING_CONTAINER_SIZE);
-        let containers = read_metadata(bytes, 8 + metadata_offset, container_count)?;
-        let mut data_start = Vec::with_capacity(container_count);
-        let mut position: usize = 0;
-        for metadata in &containers {
-            match metadata.container_type {
-                ContainerType::Bitset => position = position.next_multiple_of(8),
-                ContainerType::Array if usize::from(metadata.count) < COMPRESSED_ARRAY_THRESHOLD => {
-                    position = position.next_multiple_of(2);
+        let (containers, data_region, data_start) = {
+            let mut reader = SegmentReader::from_segment(data.bytes(), segment, "Roaring segment")?;
+            let metadata_offset = reader.read::<u64>()?;
+            let body_start = reader.position();
+            let mut body = reader.read_sub_reader(reader.remaining(), "Roaring segment body")?;
+            body.set_position(usize::try_from(metadata_offset).unwrap_or(usize::MAX))?;
+            let metadata_offset = body.position();
+            let metadata = body.read_sub_reader(body.remaining(), "Roaring metadata")?;
+            let mut region = body.sub_reader(0, metadata_offset, "Roaring container data")?;
+            let containers = read_metadata(metadata, container_count)?;
+            let mut data_start = Vec::with_capacity(container_count);
+            for (index, metadata) in containers.iter().enumerate() {
+                match metadata.container_type {
+                    ContainerType::Bitset => region.align(8)?,
+                    ContainerType::Array if usize::from(metadata.count) < COMPRESSED_ARRAY_THRESHOLD => {
+                        region.align(2)?;
+                    }
+                    ContainerType::Run if usize::from(metadata.count) < COMPRESSED_RUN_THRESHOLD => {
+                        region.align(4)?;
+                    }
+                    _ => {}
                 }
-                ContainerType::Run if usize::from(metadata.count) < COMPRESSED_RUN_THRESHOLD => {
-                    position = position.next_multiple_of(4);
-                }
-                _ => {}
+                data_start.push(region.position());
+                let container_size = (count - index * ROARING_CONTAINER_SIZE).min(ROARING_CONTAINER_SIZE);
+                region.skip(metadata.data_size(container_size.next_multiple_of(64)))?;
             }
-            data_start.push(8 + position);
-            position += metadata.data_size(ROARING_CONTAINER_SIZE);
-        }
+            (containers, (body_start, metadata_offset), data_start)
+        };
         Ok(Self {
             data,
             is_bool,
             count,
             containers,
+            data_region,
             data_start,
             current: None,
         })
     }
 
     /// Decodes container `index` into a bitmap (`LoadContainer` + the container scans).
-    fn decode(&self, index: usize) -> Result<[u64; ROARING_CONTAINER_SIZE / 64]> {
+    fn decode(&self, index: usize) -> Result<DecodedContainer> {
         let bytes = self.data.bytes();
+        let region = SegmentReader::new(
+            &bytes[self.data_region.0..self.data_region.0 + self.data_region.1],
+            "Roaring container data",
+        );
         let metadata = self.containers[index];
-        let start = self.data_start[index];
         let container_size = (self.count - index * ROARING_CONTAINER_SIZE).min(ROARING_CONTAINER_SIZE);
-        let out_of_range = || corrupt("Roaring container out of range - corrupt database file");
+        let stored_size = container_size.next_multiple_of(64);
+        let mut reader = region.sub_reader(self.data_start[index], metadata.data_size(stored_size), "Roaring container")?;
         let mut bits = [u64::MAX; ROARING_CONTAINER_SIZE / 64];
+        let mut error = None;
         let set = |bits: &mut [u64; 32], row: usize, valid: bool| {
-            if row < ROARING_CONTAINER_SIZE {
-                if valid {
-                    bits[row / 64] |= 1 << (row % 64);
-                } else {
-                    bits[row / 64] &= !(1 << (row % 64));
-                }
+            if valid {
+                bits[row / 64] |= 1 << (row % 64);
+            } else {
+                bits[row / 64] &= !(1 << (row % 64));
             }
         };
         let count = usize::from(metadata.count);
         match metadata.container_type {
             ContainerType::Bitset => {
-                for (word_index, word) in bits.iter_mut().enumerate().take(container_size.div_ceil(64)) {
-                    *word = load::<u64>(bytes, start + word_index * 8)?;
+                let words = reader.get_array::<u64>(0, container_size.div_ceil(64))?;
+                for (word, raw) in bits.iter_mut().zip(words.as_chunks::<8>().0) {
+                    *word = u64::from_le_bytes(*raw);
                 }
             }
             ContainerType::Run => {
-                let mut runs = Vec::with_capacity(count);
+                // `LoadNextRunInternal`: a run is validated when the scan reaches the end of
+                // the run before it.
+                let mut previous_end = 0;
                 if count >= COMPRESSED_RUN_THRESHOLD {
-                    let counts = bytes
-                        .get(start..start + COMPRESSED_SEGMENT_COUNT)
-                        .ok_or_else(out_of_range)?;
-                    let data = bytes
-                        .get(start + COMPRESSED_SEGMENT_COUNT..start + COMPRESSED_SEGMENT_COUNT + 2 * count)
-                        .ok_or_else(out_of_range)?;
+                    let counts = reader.read_bytes(COMPRESSED_SEGMENT_COUNT)?;
+                    let data = reader.read_bytes(count * 2)?;
                     let mut bases = SegmentBases {
                         counts,
                         index: 0,
                         count: 0,
                     };
-                    for run in data.as_chunks::<2>().0 {
-                        let run_start = bases.next_base() + usize::from(run[0]);
-                        let run_end = bases.next_base() + usize::from(run[1]);
-                        runs.push((run_start, run_end));
+                    for (run, pair) in data.as_chunks::<2>().0.iter().enumerate() {
+                        let start = (bases.next_base() as u16).wrapping_add(u16::from(pair[0])) as usize;
+                        let end = (bases.next_base() as u16).wrapping_add(u16::from(pair[1])) as usize;
+                        if end <= start || end > container_size || start < previous_end {
+                            let threshold = if run == 0 { 0 } else { previous_end - 1 };
+                            error = Some((threshold, roaring_errors::invalid_run()));
+                            break;
+                        }
+                        previous_end = end;
+                        for row in start..end {
+                            set(&mut bits, row, false);
+                        }
                     }
                 } else {
-                    for run in 0..count {
-                        let run_start = usize::from(load::<u16>(bytes, start + run * 4)?);
-                        let length = usize::from(load::<u16>(bytes, start + run * 4 + 2)?);
-                        runs.push((run_start, run_start + 1 + length));
-                    }
-                }
-                for (run_start, run_end) in runs {
-                    for row in run_start..run_end.min(ROARING_CONTAINER_SIZE) {
-                        set(&mut bits, row, false);
+                    let data = reader.get_array::<u16>(0, count * 2)?;
+                    for (run, pair) in data.as_chunks::<4>().0.iter().enumerate() {
+                        let start = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
+                        let length = usize::from(u16::from_le_bytes([pair[2], pair[3]]));
+                        let end = start + 1 + length;
+                        // Finalization can make the last run end at `container_size + 1`.
+                        let max_end = container_size + usize::from(run + 1 == count);
+                        if start < previous_end || start >= container_size || end > max_end {
+                            let threshold = if run == 0 { 0 } else { previous_end - 1 };
+                            error = Some((threshold, roaring_errors::invalid_run()));
+                            break;
+                        }
+                        previous_end = end;
+                        for row in start..end.min(container_size) {
+                            set(&mut bits, row, false);
+                        }
                     }
                 }
             }
@@ -277,31 +322,44 @@ impl RoaringScanState {
                 if !metadata.nulls {
                     bits = [0; ROARING_CONTAINER_SIZE / 64];
                 }
+                // `LoadNextValueInternal`: a value is validated when the scan reaches past the
+                // value before it.
+                let mut previous = 0;
+                let mut accept = |entry: usize, value: usize, bits: &mut [u64; 32]| {
+                    if value >= container_size || (entry > 0 && value <= previous) {
+                        let threshold = if entry == 0 { 0 } else { previous };
+                        error = Some((threshold, roaring_errors::invalid_array()));
+                        return false;
+                    }
+                    previous = value;
+                    set(bits, value, !metadata.nulls);
+                    true
+                };
                 if count >= COMPRESSED_ARRAY_THRESHOLD {
-                    let counts = bytes
-                        .get(start..start + COMPRESSED_SEGMENT_COUNT)
-                        .ok_or_else(out_of_range)?;
-                    let data = bytes
-                        .get(start + COMPRESSED_SEGMENT_COUNT..start + COMPRESSED_SEGMENT_COUNT + count)
-                        .ok_or_else(out_of_range)?;
+                    let counts = reader.read_bytes(COMPRESSED_SEGMENT_COUNT)?;
+                    let data = reader.read_bytes(count)?;
                     let mut bases = SegmentBases {
                         counts,
                         index: 0,
                         count: 0,
                     };
-                    for &value in data {
-                        let row = bases.next_base() + usize::from(value);
-                        set(&mut bits, row, !metadata.nulls);
+                    for (entry, &value) in data.iter().enumerate() {
+                        let value = (bases.next_base() as u16).wrapping_add(u16::from(value)) as usize;
+                        if !accept(entry, value, &mut bits) {
+                            break;
+                        }
                     }
                 } else {
-                    for entry in 0..count {
-                        let row = usize::from(load::<u16>(bytes, start + entry * 2)?);
-                        set(&mut bits, row, !metadata.nulls);
+                    let data = reader.get_array::<u16>(0, count)?;
+                    for (entry, raw) in data.as_chunks::<2>().0.iter().enumerate() {
+                        if !accept(entry, usize::from(u16::from_le_bytes(*raw)), &mut bits) {
+                            break;
+                        }
                     }
                 }
             }
         }
-        Ok(bits)
+        Ok(DecodedContainer { index, bits, error })
     }
 }
 
@@ -320,16 +378,22 @@ impl SegmentScan for RoaringScanState {
             let row = start + scanned;
             let container = row / ROARING_CONTAINER_SIZE;
             let offset = row % ROARING_CONTAINER_SIZE;
-            if self.current.is_none_or(|(index, _)| index != container) {
+            if self.current.as_ref().is_none_or(|current| current.index != container) {
                 if container >= self.containers.len() {
-                    return Err(corrupt("Roaring scan out of range - corrupt database file"));
+                    return Err(Error::internal("Roaring scan past the segment"));
                 }
-                self.current = Some((container, self.decode(container)?));
+                self.current = Some(self.decode(container)?);
             }
-            let Some((_, bits)) = &self.current else {
-                return Err(corrupt("Roaring container missing"));
+            let Some(current) = &self.current else {
+                return Err(Error::internal("Roaring container missing"));
             };
             let to_scan = (count - scanned).min(ROARING_CONTAINER_SIZE - offset);
+            if let Some((threshold, error)) = &current.error
+                && offset + to_scan > *threshold
+            {
+                return Err(error.clone());
+            }
+            let bits = &current.bits;
             if self.is_bool {
                 let values: Vec<u8> = (0..to_scan).map(|i| u8::from(bit(bits, offset + i))).collect();
                 write_values(result, result_offset + scanned, &values)?;
@@ -785,14 +849,18 @@ impl RoaringCompressor {
             ContainerType::Run => self.write_runs(start, usize::from(metadata.count)),
             ContainerType::Array => self.write_array(start, usize::from(metadata.count), metadata.nulls),
         }
-        let has_nulls = nulls != 0;
-        let has_non_nulls = nulls != appended;
-        let bitset = metadata.container_type == ContainerType::Bitset;
-        if has_nulls || bitset {
-            self.stats.set_has_null_fast();
-        }
-        if has_non_nulls || bitset {
-            self.stats.set_has_no_null_fast();
+        // The NULL/valid statistics of a validity segment (`stats_writer`); a boolean
+        // segment keeps those `BitPackBooleans` gathered (`bool_stats_writer`).
+        if !self.is_bool {
+            let has_nulls = nulls != 0;
+            let has_non_nulls = nulls != appended;
+            let bitset = metadata.container_type == ContainerType::Bitset;
+            if has_nulls || bitset {
+                self.stats.set_has_null_fast();
+            }
+            if has_non_nulls || bitset {
+                self.stats.set_has_no_null_fast();
+            }
         }
         self.written += appended;
         self.segment_count += appended as u64;

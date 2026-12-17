@@ -15,6 +15,7 @@ use roastedduck_buffer::{
 use roastedduck_common::{Error, ErrorKind, Result};
 
 use crate::single_file_block_manager::SingleFileBlockManager;
+use crate::unordered_map::BlockIdMap;
 
 /// The number of metadata blocks per file block (`METADATA_BLOCK_COUNT`).
 pub const METADATA_BLOCK_COUNT: usize = 64;
@@ -110,7 +111,9 @@ pub struct MetadataBlockInfo {
 pub struct MetadataManager {
     block_manager: Arc<SingleFileBlockManager>,
     buffer_manager: BufferManager,
-    blocks: Mutex<BTreeMap<BlockId, MetadataBlock>>,
+    /// The blocks in DuckDB's (libc++) `unordered_map` order, which decides the block
+    /// `allocate_handle` fills and the order of the written block list.
+    blocks: Mutex<BlockIdMap<MetadataBlock>>,
     /// For every block, the metadata blocks in use at the last checkpoint: freed when
     /// the next checkpoint no longer uses them.
     modified_blocks: Mutex<BTreeMap<BlockId, u64>>,
@@ -126,7 +129,7 @@ impl MetadataManager {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<BlockId, MetadataBlock>> {
+    fn lock(&self) -> MutexGuard<'_, BlockIdMap<MetadataBlock>> {
         self.blocks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -172,14 +175,14 @@ impl MetadataManager {
             .lock()
             .iter()
             .find(|(_, block)| !block.free_blocks.is_empty())
-            .map(|(&id, _)| id);
+            .map(|(id, _)| id);
         let block_id = match existing {
             Some(id) if id <= self.block_manager.peek_free_block_id() => id,
             _ => self.allocate_new_block()?,
         };
         let mut blocks = self.lock();
         let block = blocks
-            .get_mut(&block_id)
+            .get_mut(block_id)
             .ok_or_else(|| Error::internal("metadata block disappeared"))?;
         block.dirty = true;
         let is_persistent = block
@@ -204,7 +207,7 @@ impl MetadataManager {
     pub fn pin(&self, pointer: MetadataPointer) -> Result<MetadataHandle> {
         let block = {
             let blocks = self.lock();
-            let entry = blocks.get(&pointer.block_index).ok_or_else(|| {
+            let entry = blocks.get(pointer.block_index).ok_or_else(|| {
                 Error::internal(format!(
                     "Trying to pin block {} - but the block did not exist",
                     pointer.block_index
@@ -261,7 +264,7 @@ impl MetadataManager {
             dirty: true,
         };
         let mut blocks = self.lock();
-        if blocks.contains_key(&block_id) {
+        if blocks.contains_key(block_id) {
             return Err(Error::internal(format!(
                 "Block id with id {block_id} already exists"
             )));
@@ -273,10 +276,10 @@ impl MetadataManager {
     /// Registers a file block of metadata found on disk (`AddAndRegisterBlock`).
     fn add_and_register_block(
         &self,
-        blocks: &mut BTreeMap<BlockId, MetadataBlock>,
+        blocks: &mut BlockIdMap<MetadataBlock>,
         mut block: MetadataBlock,
     ) {
-        if blocks.contains_key(&block.block_id) {
+        if blocks.contains_key(block.block_id) {
             return;
         }
         let handle = self
@@ -299,7 +302,7 @@ impl MetadataManager {
     /// The in-memory pointer of a disk pointer to a known block (`FromDiskPointer`).
     pub fn from_disk_pointer(&self, pointer: MetaBlockPointer) -> Result<MetadataPointer> {
         let block_id = pointer.block_id();
-        if !self.lock().contains_key(&block_id) {
+        if !self.lock().contains_key(block_id) {
             return Err(Error::internal(format!(
                 "Failed to load metadata pointer (id {block_id}, idx {}, ptr {})\n",
                 pointer.block_index(),
@@ -331,11 +334,11 @@ impl MetadataManager {
     pub fn flush(&self) -> Result<()> {
         let total_metadata_size = self.metadata_block_size() * METADATA_BLOCK_COUNT;
         let block_size = self.block_manager.block_size();
-        let ids: Vec<BlockId> = self.lock().keys().copied().collect();
+        let ids: Vec<BlockId> = self.lock().keys().collect();
         for id in ids {
             let (handle, dirty) = {
                 let blocks = self.lock();
-                let Some(block) = blocks.get(&id) else { continue };
+                let Some(block) = blocks.get(id) else { continue };
                 (block.block.clone(), block.dirty)
             };
             let Some(handle) = handle else { continue };
@@ -364,7 +367,7 @@ impl MetadataManager {
                 handle
             };
             let mut blocks = self.lock();
-            if let Some(block) = blocks.get_mut(&id) {
+            if let Some(block) = blocks.get_mut(id) {
                 block.block = Some(new_handle);
                 block.dirty = false;
             }
@@ -402,7 +405,7 @@ impl MetadataManager {
             let block_id = reader.read_i64()?;
             let free = reader.read_u64()?;
             let mut blocks = self.lock();
-            if let Some(existing) = blocks.get_mut(&block_id) {
+            if let Some(existing) = blocks.get_mut(block_id) {
                 existing.set_free_blocks(free);
             } else {
                 let mut block = MetadataBlock {
@@ -428,12 +431,12 @@ impl MetadataManager {
         let mut blocks = self.lock();
         let mut fully_freed = Vec::new();
         for (&block_id, &modified_list) in modified.iter() {
-            let Some(block) = blocks.get_mut(&block_id) else {
+            let Some(block) = blocks.get_mut(block_id) else {
                 continue;
             };
             let new_free = block.free_blocks_to_integer() | modified_list;
             if new_free == u64::MAX {
-                blocks.remove(&block_id);
+                blocks.remove(block_id);
                 fully_freed.push(block_id);
             } else {
                 block.set_free_blocks(new_free);

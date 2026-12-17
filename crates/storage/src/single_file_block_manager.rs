@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use roastedduck_buffer::{BlockId, BlockManager, BlockRegistry, FileBuffer};
+
+use crate::unordered_map::BlockIdMap;
 use roastedduck_common::profiling::{MetricType, add_to_counter};
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_crypto::{CipherType, EncryptionKeyManager, EncryptionVersion};
@@ -270,7 +272,9 @@ struct BlockState {
     /// Free blocks that still have a live handle; they join the free list on unregister.
     free_blocks_in_use: BTreeSet<BlockId>,
     /// Blocks referenced more than once, with their reference count.
-    multi_use_blocks: BTreeMap<BlockId, u32>,
+    /// Blocks several segments share, with their number of references, in DuckDB's (libc++)
+    /// `unordered_map` order, the order the free list lists them in.
+    multi_use_blocks: BlockIdMap<u32>,
     /// Blocks freed since the last checkpoint: reusable once the next header is written.
     modified_blocks: BTreeSet<BlockId>,
     /// Blocks allocated since the last checkpoint.
@@ -631,6 +635,23 @@ impl SingleFileBlockManager {
 
     /// `Initialize`: adopts the active header.
     fn initialize(&mut self, header: &DatabaseHeader, options: BlockManagerOptions) -> Result<()> {
+        // `Storage::VerifyBlockAllocSize`, failing as corruption.
+        let alloc_size = header.block_alloc_size;
+        if !alloc_size.is_power_of_two()
+            || alloc_size < crate::storage_info::MIN_BLOCK_ALLOC_SIZE as u64
+            || alloc_size > crate::storage_info::MAX_BLOCK_ALLOC_SIZE as u64
+        {
+            return Err(Error::new(
+                ErrorKind::DataCorruption,
+                format!("Corrupt database file: invalid block allocation size {alloc_size}"),
+            ));
+        }
+        if i64::try_from(header.block_count).is_err() {
+            return Err(Error::new(
+                ErrorKind::DataCorruption,
+                format!("Corrupt database file: invalid block count {}", header.block_count),
+            ));
+        }
         let path = &self.handle.path;
         if let Some(requested) = options.storage_version {
             if requested < header.storage_compatibility {
@@ -752,11 +773,11 @@ impl SingleFileBlockManager {
             free_list.insert(reader.read_i64()?);
         }
         let multi_use_count = reader.read_u64()?;
-        let mut multi_use = BTreeMap::new();
+        let mut multi_use = Vec::new();
         for _ in 0..multi_use_count {
             let block = reader.read_i64()?;
             let count = reader.read_u32()?;
-            multi_use.insert(block, count);
+            multi_use.push((block, count));
         }
         metadata.read_block_list(&mut reader)?;
         let metadata_blocks: BTreeSet<BlockId> = metadata
@@ -770,7 +791,10 @@ impl SingleFileBlockManager {
                 .filter(|block| !free_list.contains(block) && !metadata_blocks.contains(block))
                 .collect();
             state.free_list = free_list;
-            state.multi_use_blocks = multi_use;
+            state.multi_use_blocks.clear();
+            for (block, count) in multi_use {
+                state.multi_use_blocks.insert(block, count);
+            }
         }
         metadata.mark_blocks_as_modified();
         Ok(())
@@ -851,7 +875,7 @@ impl SingleFileBlockManager {
     }
 
     fn increase_reference_count(state: &mut BlockState, block_id: BlockId) {
-        *state.multi_use_blocks.entry(block_id).or_insert(1) += 1;
+        *state.multi_use_blocks.entry_or_insert_with(block_id, || 1) += 1;
     }
 
     /// `IncreaseBlockReferenceCount`.
@@ -863,10 +887,10 @@ impl SingleFileBlockManager {
     /// checkpoint are freed at once, blocks on disk after the next checkpoint.
     pub fn mark_block_as_modified(&self, block_id: BlockId) -> Result<()> {
         let mut state = self.lock();
-        if let Some(count) = state.multi_use_blocks.get_mut(&block_id) {
+        if let Some(count) = state.multi_use_blocks.get_mut(block_id) {
             *count -= 1;
             if *count <= 1 {
-                state.multi_use_blocks.remove(&block_id);
+                state.multi_use_blocks.remove(block_id);
             }
             return Ok(());
         }
@@ -899,6 +923,60 @@ impl SingleFileBlockManager {
         }
     }
 
+    /// `VerifyBlocks` (`debug_verify_blocks`): every block of the file is either used by
+    /// the checkpoint (`usage`: how often it is referenced), newly used, free, or free but
+    /// still in use; blocks used more than once are multi-use blocks with that count, and
+    /// blocks used once are not free.
+    pub fn verify_blocks(&self, usage: &BTreeMap<BlockId, u64>) -> Result<()> {
+        let state = self.lock();
+        let mut referenced = BTreeSet::new();
+        for (&block, &count) in usage {
+            if block == roastedduck_buffer::INVALID_BLOCK {
+                continue;
+            }
+            if block >= state.max_block {
+                return Err(Error::internal(format!(
+                    "Block {block} is used, but it is bigger than the max block {}",
+                    state.max_block
+                )));
+            }
+            referenced.insert(block);
+            if count > 1 {
+                match state.multi_use_blocks.get(block) {
+                    None => {
+                        return Err(Error::internal(format!(
+                            "Block {block} was used {count} times, but not present in multi_use_blocks"
+                        )));
+                    }
+                    Some(&uses) if u64::from(uses) != count => {
+                        return Err(Error::internal(format!(
+                            "Block {block} was used {count} times, but multi_use_blocks says it is used {uses} times"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            } else if state.free_list.contains(&block) {
+                return Err(Error::internal(format!(
+                    "Block {block} was used, but it is present in the free list"
+                )));
+            }
+        }
+        referenced.extend(state.newly_used_blocks.iter().copied());
+        referenced.extend(state.free_list.iter().copied());
+        referenced.extend(state.free_blocks_in_use.iter().copied());
+        if referenced.len() as u64 != u64::try_from(state.max_block).unwrap_or(0) {
+            let missing: Vec<String> = (0..state.max_block)
+                .filter(|block| !referenced.contains(block))
+                .map(|block| block.to_string())
+                .collect();
+            return Err(Error::internal(format!(
+                "Missing blocks: {}\nNot all blocks are accounted for",
+                missing.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
     /// Writes the free list and the database header of a checkpoint (`WriteHeader`).
     /// `data_blocks` are the data blocks the new checkpoint references; those of the
     /// previous checkpoint it no longer uses are freed, except blocks commits logged
@@ -908,6 +986,7 @@ impl SingleFileBlockManager {
         metadata: &MetadataManager,
         mut header: DatabaseHeader,
         data_blocks: &BTreeMap<BlockId, u32>,
+        reference_order: &[BlockId],
         abort: crate::storage_manager::CheckpointAbort,
     ) -> Result<()> {
         let released: Vec<BlockId> = {
@@ -916,7 +995,7 @@ impl SingleFileBlockManager {
             new_blocks.extend(state.committed_during_checkpoint.take().unwrap_or_default());
             let previous = std::mem::replace(&mut state.checkpoint_blocks, new_blocks);
             let released: Vec<BlockId> = previous.difference(&state.checkpoint_blocks).copied().collect();
-            for block in &released {
+            for &block in &released {
                 state.multi_use_blocks.remove(block);
             }
             // Blocks optimistic writes added that the checkpoint keeps are in use now
@@ -924,11 +1003,24 @@ impl SingleFileBlockManager {
             for block in data_blocks.keys() {
                 state.newly_used_blocks.remove(block);
             }
-            // Blocks shared by several segments are multi-use blocks (`IncreaseBlockReferenceCount`).
+            // Blocks shared by several segments are multi-use blocks. Those of segments
+            // this checkpoint keeps (or that optimistic writes shared) take their count
+            // now; a block left with one segment is one no longer.
+            let raised: BTreeSet<BlockId> = reference_order.iter().copied().collect();
             for (&block, &uses) in data_blocks {
+                if raised.contains(&block) {
+                    continue;
+                }
                 if uses > 1 {
                     state.multi_use_blocks.insert(block, uses);
+                } else {
+                    state.multi_use_blocks.remove(block);
                 }
+            }
+            // Blocks this checkpoint shared, in the order it shared them
+            // (`IncreaseBlockReferenceCount`).
+            for &block in reference_order {
+                Self::increase_reference_count(&mut state, block);
             }
             released
         };
@@ -937,24 +1029,26 @@ impl SingleFileBlockManager {
         }
         let free_list_blocks = self.free_list_blocks(metadata)?;
         metadata.mark_blocks_as_modified();
-        let (all_free_blocks, written_multi_use) = {
+        // The blocks this checkpoint frees are written as free, but they become usable only
+        // once the new header is durable: the header on disk still points at them, and an
+        // optimistic write that claimed one meanwhile would overwrite it (2.0.1's
+        // `checkpoint_freed_blocks`).
+        let (all_free_blocks, written_multi_use, checkpoint_freed) = {
             let mut state = self.lock();
             state.iteration_count += 1;
             header.iteration = state.iteration_count;
             let mut all_free = state.free_list.clone();
-            let modified: Vec<BlockId> = state.modified_blocks.iter().copied().collect();
-            for block in modified {
-                all_free.insert(block);
-                self.add_free_block(&mut state, block);
-            }
-            let mut written_multi_use = state.multi_use_blocks.clone();
+            all_free.extend(state.free_blocks_in_use.iter().copied());
+            let checkpoint_freed: Vec<BlockId> = state.modified_blocks.iter().copied().collect();
+            all_free.extend(checkpoint_freed.iter().copied());
+            let mut written_multi_use = state.multi_use_blocks.copy();
+            // Newly used blocks are still free for this checkpoint.
             let newly_used: Vec<BlockId> = state.newly_used_blocks.iter().copied().collect();
             for block in newly_used {
                 all_free.insert(block);
-                written_multi_use.remove(&block);
+                written_multi_use.remove(block);
             }
-            state.modified_blocks.clear();
-            (all_free, written_multi_use)
+            (all_free, written_multi_use, checkpoint_freed)
         };
         if free_list_blocks.is_empty() {
             header.free_list = INVALID_BLOCK_INDEX;
@@ -966,9 +1060,9 @@ impl SingleFileBlockManager {
                 writer.write_i64(*block)?;
             }
             writer.write_u64(written_multi_use.len() as u64)?;
-            for (block, count) in &written_multi_use {
-                writer.write_i64(*block)?;
-                writer.write_u32(*count)?;
+            for (block, &count) in written_multi_use.iter() {
+                writer.write_i64(block)?;
+                writer.write_u32(count)?;
             }
             metadata.write_block_list(&mut writer)?;
             writer.flush()?;
@@ -1008,7 +1102,13 @@ impl SingleFileBlockManager {
             state.meta_block = header.meta_block;
             state.free_list_id = header.free_list;
         }
-        self.handle.sync()
+        self.handle.sync()?;
+        let mut state = self.lock();
+        for block in checkpoint_freed {
+            state.modified_blocks.remove(&block);
+            self.add_free_block(&mut state, block);
+        }
+        Ok(())
     }
 
     /// Reserves the metadata blocks the free list is written to (`GetFreeListBlocks`).
@@ -1046,7 +1146,8 @@ impl SingleFileBlockManager {
         self.handle.sync()
     }
 
-    /// Cuts free blocks off the end of the file (`Truncate`).
+    /// Cuts free blocks off the end of the file (`Truncate`), and whatever lies beyond the
+    /// last block, such as the blocks of a checkpoint that was aborted.
     pub fn truncate(&self) -> Result<()> {
         let mut state = self.lock();
         let mut truncated = false;
@@ -1058,12 +1159,12 @@ impl SingleFileBlockManager {
             state.max_block -= 1;
             truncated = true;
         }
-        if !truncated {
-            return Ok(());
-        }
         let size = BLOCK_START + u64::try_from(state.max_block).unwrap_or(0) * self.block_alloc_size as u64;
         drop(state);
-        self.handle.truncate(size)
+        if truncated || self.handle.size()? > size {
+            return self.handle.truncate(size);
+        }
+        Ok(())
     }
 
     /// Writes the data of block `block_id` behind its checksum, encrypted in an encrypted

@@ -624,13 +624,18 @@ impl PegTransformer {
     ) -> Result<CompressionType> {
         let compression_string: String = self.transform_child(parse_result.list()?, 2)?;
         let compression_string = compression_string.to_ascii_lowercase();
-        CompressionType::from_name(&compression_string).ok_or_else(|| {
-            roastedduck_function::logging::enum_error(
-                &compression_string,
-                "CompressionType",
-                &CompressionType::ALL.map(CompressionType::name),
-            )
-        })
+        // 2.0.1's `CompressionType` ends with the `ENUM_SIZE` sentinel, which
+        // `EnumUtil::FromString` does not accept (1.5.6's `COMPRESSION_COUNT` was a name).
+        let names = &CompressionType::ALL[..CompressionType::ALL.len() - 1];
+        CompressionType::from_name(&compression_string)
+            .filter(|compression| *compression != CompressionType::CompressionCount)
+            .ok_or_else(|| {
+                roastedduck_function::logging::enum_error(
+                    &compression_string,
+                    "CompressionType",
+                    &names.iter().map(|compression| compression.name()).collect::<Vec<_>>(),
+                )
+            })
     }
 
     /// `TransformForeignKeyConstraint`: `REFERENCES table [(columns)] [ON ...]`; the

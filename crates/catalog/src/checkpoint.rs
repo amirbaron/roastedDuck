@@ -693,6 +693,7 @@ pub fn write_checkpoint(
         return Ok(());
     }
     let mut persisted = Vec::new();
+    let mut index_blocks = Vec::new();
     // A failure leaves the tables as they were, except for index row ids a vacuum moved:
     // the caller invalidates the database (`StorageManager::CreateCheckpoint`), so they are
     // never used.
@@ -703,14 +704,49 @@ pub fn write_checkpoint(
         on_start,
         (replace_in_memory, vacuum, lowest_active_start),
         &mut persisted,
+        &mut index_blocks,
     )?;
+    let verify_tables: Vec<Arc<DataTable>> = if storage.checkpoint_config().verify_blocks {
+        persisted.iter().map(|(table, _)| Arc::clone(table)).collect()
+    } else {
+        Vec::new()
+    };
     for (table, data) in persisted {
         // Replacing the table's row groups drops the old ones, along its nested columns.
         roastedduck_common::stack::grow_to(table.stack_size(), || {
             finish_table_checkpoint(&table, data, replace_in_memory)
         })?;
     }
+    if storage.checkpoint_config().verify_blocks {
+        verify_checkpoint_blocks(storage, &verify_tables, &index_blocks)?;
+    }
     Ok(())
+}
+
+/// `debug_verify_blocks` (`SingleFileCheckpointWriter::CreateCheckpoint`): every block the
+/// new checkpoint references (its metadata blocks, the segments and overflow blocks of
+/// every table, the buffers of every index) counted, and checked against the free list
+/// (`SingleFileBlockManager::VerifyBlocks`).
+fn verify_checkpoint_blocks(storage: &StorageManager, tables: &[Arc<DataTable>], index_blocks: &[i64]) -> Result<()> {
+    let mut usage: std::collections::BTreeMap<i64, u64> = std::collections::BTreeMap::new();
+    for &block in index_blocks {
+        *usage.entry(block).or_default() += 1;
+    }
+    for info in storage.metadata().metadata_info() {
+        *usage.entry(info.block_id).or_default() += 1;
+    }
+    for table in tables {
+        let segments = table
+            .row_groups()
+            .column_segment_info(roastedduck_storage::table::ColumnSegmentInfoScanOptions::default())?;
+        for segment in segments {
+            *usage.entry(segment.block_id).or_default() += 1;
+            for &block in &segment.additional_blocks {
+                *usage.entry(block).or_default() += 1;
+            }
+        }
+    }
+    storage.block_manager().verify_blocks(&usage)
 }
 
 /// The tables a checkpoint wrote, with what it wrote; the tables take it over once the
@@ -726,6 +762,7 @@ fn write_checkpoint_data(
     on_start: &mut WalStart<'_>,
     modes: (bool, bool, u64),
     persisted: &mut PersistedTables,
+    index_blocks: &mut Vec<i64>,
 ) -> Result<()> {
     let (replace_in_memory, vacuum, lowest_active_start) = modes;
     let metadata = storage.metadata();
@@ -914,6 +951,11 @@ fn write_checkpoint_data(
                             Some(position) => table_locks.get_mut(position).and_then(Option::take),
                             None => Some(storage_table.info().checkpoint_lock().exclusive()),
                         };
+                        // DuckDB's catalog serializer writes into the metadata as it goes:
+                        // the entry's bytes take their metadata blocks before the table's
+                        // data takes its own, and the table pointer before the indexes'
+                        // blocks are allocated.
+                        writer.write_data(&serializer.take_written())?;
                         let mut data = write_table_data(
                             storage_table,
                             metadata,
@@ -929,6 +971,7 @@ fn write_checkpoint_data(
                         let total_rows = data.total_rows;
                         let next_row_id = data.next_row_id;
                         serializer.write_property(102, "total_rows", &total_rows)?;
+                        writer.write_data(&serializer.take_written())?;
                         let index_infos = serialize_indexes(
                             storage_table,
                             data.rebuilt_indexes.as_deref_mut(),
@@ -936,6 +979,12 @@ fn write_checkpoint_data(
                             &options,
                             &mut blocks,
                         )?;
+                        // `debug_verify_blocks` counts the blocks of the index buffers.
+                        for info in &index_infos {
+                            for allocator in &info.allocator_infos {
+                                index_blocks.extend(allocator.block_pointers.iter().map(|pointer| pointer.block_id));
+                            }
+                        }
                         persisted.push((Arc::clone(storage_table), data));
                         drop(table_lock);
                         // Empty block pointers for forwards compatibility.
@@ -1010,7 +1059,7 @@ fn write_checkpoint_data(
         vector_size: STANDARD_VECTOR_SIZE,
         storage_compatibility: block_manager.storage_version(),
     };
-    block_manager.write_header(metadata, header, &blocks.used_blocks, abort)?;
+    block_manager.write_header(metadata, header, &blocks.used_blocks, &blocks.reference_order, abort)?;
     abort.check(CheckpointAbort::BeforeTruncate)?;
     block_manager.truncate()?;
     abort.check(CheckpointAbort::BeforeWalFinish)?;
@@ -1115,6 +1164,7 @@ fn serialize_indexes(
         for (block, count) in index_blocks.used_blocks {
             *blocks.used_blocks.entry(block).or_insert(0) += count;
         }
+        blocks.reference_order.extend(index_blocks.reference_order);
         infos.push(info);
     }
     Ok(infos)

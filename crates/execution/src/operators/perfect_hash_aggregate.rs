@@ -140,10 +140,14 @@ impl PerfectAggregateTable {
         for &slot in &slots {
             let slot = usize::try_from(slot).unwrap_or(usize::MAX);
             if slot >= self.total_groups {
-                return Err(Error::invalid_input(format!(
-                    "Perfect hash aggregate: aggregate group {slot} exceeded total groups {}. This likely means that the statistics in your data source are corrupt.\n* PRAGMA disable_optimizer to disable optimizations that rely on correct statistics",
-                    self.total_groups
-                )));
+                // `CheckGroupInRange` (2.0.1): statistics that do not cover the data.
+                return Err(Error::new(
+                    roastedduck_common::ErrorKind::DataCorruption,
+                    format!(
+                        "Perfect hash aggregate: aggregate group {slot} exceeded total groups {}.",
+                        self.total_groups
+                    ),
+                ));
             }
             self.group_is_set[slot] = true;
         }

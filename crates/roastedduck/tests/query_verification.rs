@@ -111,7 +111,6 @@ fn vector_verification_changes_the_vectors_not_the_rows() -> Result<()> {
 #[test]
 fn unported_verifications_are_refused_on_every_path() -> Result<()> {
     for (name, value) in [
-        ("debug_verify_blocks", "true"),
         ("debug_verify_vector", "variant_vector"),
         ("debug_verify_vector", "shredded_vector"),
     ] {
@@ -131,9 +130,10 @@ fn unported_verifications_are_refused_on_every_path() -> Result<()> {
         let error = Database::open(":memory:", &config).expect_err("refused at start-up");
         assert_eq!(error.kind(), ErrorKind::NotImplemented, "open with {name}");
     }
-    // Their default values are accepted.
+    // Their default values are accepted, and `debug_verify_blocks` is performed (M5).
     let database = Database::open_in_memory()?;
     let mut connection = database.connect()?;
+    connection.query("SET debug_verify_blocks = true")?;
     connection.query("SET debug_verify_blocks = false")?;
     connection.query("SET debug_verify_vector = 'none'")?;
     Ok(())

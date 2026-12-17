@@ -776,7 +776,7 @@ fn parse_entry(
             info.catalog = catalog.into();
             info.dependencies.set =
                 roastedduck_catalog::dependencies::read_dependencies(&info.dependencies.set, catalog);
-            WalEntry::CreateIndex(info, UnboundIndexStorage::Disk(read_index_storage(d, storage)?))
+            WalEntry::CreateIndex(info, read_index_storage(d, storage)?)
         }
         // `ReplayCreateMacro`, `ReplayCreateTableMacro` and `ReplayCreateType`.
         WalType::CreateMacro => {
@@ -872,8 +872,12 @@ fn parse_entry(
             let roastedduck_ast::ParseInfo::Alter(alter) = info else {
                 return Err(Error::serialization("ALTER entry with another statement"));
             };
+            // An index kept in memory (a read-only database) is built from the table again.
             let index = if is_add_primary_key(&alter) {
-                Some(read_index_storage(d, storage)?)
+                match read_index_storage(d, storage)? {
+                    UnboundIndexStorage::Disk(info) => Some(info),
+                    _ => None,
+                }
             } else {
                 None
             };
@@ -1243,21 +1247,23 @@ fn is_add_primary_key(info: &AlterInfo) -> bool {
 }
 
 /// Reads the stored index data of an index entry: its description and the bytes of its
-/// buffers per allocator (`ReplayIndexData`).
-fn read_index_storage(
-    d: &mut dyn Deserializer,
-    storage: Option<&StorageManager>,
-) -> Result<roastedduck_storage::index::art::ArtStorageInfo> {
+/// buffers per allocator (`ReplayIndexData`). The buffers are written to new blocks; a
+/// database opened read-only keeps them in memory instead, as 2.0.1 keeps them in
+/// transient blocks.
+fn read_index_storage(d: &mut dyn Deserializer, storage: Option<&StorageManager>) -> Result<UnboundIndexStorage> {
     let mut info = d.read_object_property(102, "index_storage_info", deserialize_index_storage_info)?;
     d.on_property_begin(103, "index_storage")?;
     let count = d.on_list_begin()?;
     if count != info.allocator_infos.len() {
         return Err(Error::serialization("index WAL allocator count mismatch"));
     }
-    let mut writer = storage.map(|storage| {
+    let read_only = storage.is_some_and(|storage| storage.block_manager().is_read_only());
+    let mut writer = storage.filter(|_| !read_only).map(|storage| {
         roastedduck_storage::checkpoint::table_writer::BlockWriter::new(Arc::clone(storage.block_manager()))
     });
+    let mut buffers = Vec::new();
     for allocator in &mut info.allocator_infos {
+        let mut allocator_buffers = Vec::new();
         for (position, &size) in allocator.allocation_sizes.iter().enumerate() {
             let size = usize::try_from(size).map_err(|_| Error::serialization("index buffer too large"))?;
             let bytes = d.read_data(size)?;
@@ -1267,15 +1273,21 @@ fn read_index_storage(
                     Some(slot) => *slot = pointer,
                     None => allocator.block_pointers.push(pointer),
                 }
+            } else if read_only {
+                allocator_buffers.push(bytes);
             }
         }
+        buffers.push(allocator_buffers);
     }
     d.on_list_end()?;
     d.on_property_end()?;
     if let Some(writer) = &mut writer {
         writer.flush()?;
     }
-    Ok(info)
+    if read_only {
+        return Ok(UnboundIndexStorage::Wal(info, buffers));
+    }
+    Ok(UnboundIndexStorage::Disk(info))
 }
 
 #[cfg(test)]

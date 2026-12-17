@@ -1283,6 +1283,29 @@ impl DatabaseInstance {
         let buffer_manager = &self.env.buffer_manager;
         let name = name.to_ascii_lowercase();
         match name.as_str() {
+            "initial_column_segment_size" => {
+                // Validated by `InitialColumnSegmentSizeSetting::OnSet`; read by every append
+                // (`ColumnData::AppendTransientSegment`).
+                let size = match value {
+                    Some(value) => ValueCast::default_cast_as(value, &LogicalType::UBIGINT)?
+                        .as_u64()
+                        .unwrap_or(roastedduck_buffer::DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE),
+                    None => roastedduck_buffer::DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE,
+                };
+                buffer_manager.set_initial_column_segment_size(size);
+                Ok(())
+            }
+            "enable_fsst_vectors" => {
+                // `EnableFSSTVectorsSetting`, read by FSST scans.
+                let enable = match value {
+                    Some(value) => ValueCast::default_cast_as(value, &LogicalType::BOOLEAN)?
+                        .as_bool()
+                        .unwrap_or(false),
+                    None => false,
+                };
+                buffer_manager.set_enable_fsst_vectors(enable);
+                Ok(())
+            }
             "enable_external_file_cache" => {
                 // `EnableExternalFileCacheSetting::OnSet`.
                 let enable = match value {
@@ -1610,6 +1633,34 @@ impl DatabaseInstance {
                     None => CheckpointConfig::default().geometry_minimum_shredding_size,
                 };
                 Box::new(move |config| config.geometry_minimum_shredding_size = rows)
+            }
+            // `DebugForceCommitFailureSetting` / `DebugForceCommitRevertFailureSetting`.
+            ("debug_force_commit_failure" | "debug_force_commit_revert_failure", value) => {
+                let enabled = match value {
+                    Some(value) => value
+                        .default_cast_as(&roastedduck_types::LogicalType::BOOLEAN)?
+                        .as_bool()
+                        .unwrap_or(false),
+                    None => false,
+                };
+                let (commit, revert) = if lower == "debug_force_commit_failure" {
+                    (Some(enabled), None)
+                } else {
+                    (None, Some(enabled))
+                };
+                self.transactions.set_commit_failure_injection(commit, revert);
+                return Ok(());
+            }
+            // `DebugVerifyBlocksSetting`.
+            ("debug_verify_blocks", value) => {
+                let verify = match value {
+                    Some(value) => value
+                        .default_cast_as(&roastedduck_types::LogicalType::BOOLEAN)?
+                        .as_bool()
+                        .unwrap_or(false),
+                    None => false,
+                };
+                Box::new(move |config| config.verify_blocks = verify)
             }
             // `PRAGMA force_checkpoint` (`DBConfigOptions::force_checkpoint`).
             ("force_checkpoint", value) => {
@@ -2216,7 +2267,7 @@ impl Database {
             let mut connection = database.connect()?;
             connection.transactions.begin(false)?;
             let _scope = connection.query_scope();
-            let options = crate::storage::startup_options(config);
+            let options = crate::storage::startup_options(config, &path);
             // A data file opens as an in-memory database with views on it, as with `ATTACH`
             // (`DatabaseManager::GetDatabaseType` resolving to `__open_file__`).
             let main = if crate::attached::is_open_file(&path)? {
@@ -4760,9 +4811,14 @@ impl Connection {
     /// Lets go of the databases the finished transaction used; one detached meanwhile is
     /// closed now that no transaction uses it (`MetaTransaction::Finalize`).
     fn release_databases(&mut self) -> Result<()> {
-        let checkpoint = self.database.instance().checkpoint_on_shutdown();
+        let used = std::mem::take(&mut self.used_databases);
+        // Only a database detached meanwhile closes here; the setting is read for it alone.
+        let checkpoint = used
+            .iter()
+            .any(|database| Arc::strong_count(database) == 1)
+            && self.checkpoint_on_detach();
         let mut result = Ok(());
-        for database in std::mem::take(&mut self.used_databases) {
+        for database in used {
             if let Err(error) = AttachedDatabase::close_if_last_reference(&database, checkpoint)
                 && result.is_ok()
             {
@@ -4770,6 +4826,21 @@ impl Connection {
             }
         }
         result
+    }
+
+    /// Whether closing a detached database checkpoints it (`InvokeCloseIfLastReference`):
+    /// `checkpoint_on_detach` ENABLED or DISABLED decides, DEFAULT defers to
+    /// `checkpoint_on_shutdown`.
+    fn checkpoint_on_detach(&self) -> bool {
+        let setting = self
+            .current_setting("checkpoint_on_detach")
+            .ok()
+            .and_then(|value| value.to_varchar().ok());
+        match setting.as_deref() {
+            Some(value) if value.eq_ignore_ascii_case("ENABLED") => true,
+            Some(value) if value.eq_ignore_ascii_case("DISABLED") => false,
+            _ => self.database.instance().checkpoint_on_shutdown(),
+        }
     }
 
     /// Ends the explicit transaction's attaches: kept on commit, detached again when the
@@ -4780,6 +4851,7 @@ impl Connection {
             return;
         }
         let instance = self.database.instance();
+        let checkpoint = self.checkpoint_on_detach();
         let mut teardowns = Vec::new();
         for attached in attaches {
             let was_current = instance
@@ -4788,7 +4860,7 @@ impl Connection {
                 .is_some_and(|current| Arc::ptr_eq(&current, &attached));
             instance
                 .databases
-                .detach_if_current(&attached, instance.checkpoint_on_shutdown());
+                .detach_if_current(&attached, checkpoint);
             if was_current && let Some(deleter) = attached.extract_deleter() {
                 teardowns.push(deleter);
             }
@@ -5078,7 +5150,7 @@ impl Connection {
             .and_then(|database| database.extract_deleter());
         match instance
             .databases
-            .detach(&info.name, instance.checkpoint_on_shutdown())
+            .detach(&info.name, self.checkpoint_on_detach())
         {
             Some(result) => {
                 result?;
@@ -5631,7 +5703,9 @@ impl Connection {
             let Some(database) = instance.databases.get(&name) else {
                 continue;
             };
-            if database.read_only {
+            // The replay of a read-only database's WAL applies its ALTERs in memory, as
+            // DuckDB's replay alters the catalog directly.
+            if database.read_only && !self.settings.planner.replaying_wal {
                 let ty = statement_type.name();
                 return Err(Error::invalid_input(roastedduck_common::byte_format!(
                     "Cannot execute statement of type \"{}\" on database \"{}\" which is attached in read-only mode!",
@@ -6388,6 +6462,7 @@ impl Connection {
             streaming_result: streaming,
             force_external: self.settings.force_external(),
             verify_parallelism: self.settings.verify_parallelism,
+            force_fetch_row: self.settings.enabled("debug_force_fetch_row"),
             stack,
             deadline: self.query_deadline,
             debug_verify_vector: self.settings.debug_verify_vector(),

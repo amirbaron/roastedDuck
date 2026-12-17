@@ -126,6 +126,16 @@ fn add_update_to_multi_statement(
     ))));
 }
 
+/// `IsSimpleDefaultValue`: a constant, possibly under a cast that is not a `TRY_CAST`.
+fn is_simple_default_value(value: &ParsedExpression) -> bool {
+    let constant = match &value.kind {
+        ParsedExpressionKind::Cast(cast) if cast.try_cast => return false,
+        ParsedExpressionKind::Cast(cast) => cast.child.as_ref(),
+        _ => value,
+    };
+    constant.expression_class() == ExpressionClass::Constant
+}
+
 /// `PEGTransformerFactory::TransformAndMaterializeAlter`: `ADD COLUMN c DEFAULT
 /// <non-constant>` becomes `ALTER TABLE t ADD COLUMN c DEFAULT NULL; UPDATE t SET c =
 /// <expr>; ALTER TABLE t ALTER c SET DEFAULT <expr>`, so that the values are
@@ -171,17 +181,17 @@ impl PegTransformer {
         let Some(default_value) = default_value else {
             return Ok(alter_statement(info));
         };
-        if default_value.expression_class() == ExpressionClass::Constant {
+        // IF NOT EXISTS keeps the plain ALTER, which fills the column with its default directly.
+        if is_simple_default_value(default_value) || add_column.if_column_not_exists {
             return Ok(alter_statement(info));
         }
         let mut null_column = column_entry.clone();
         null_column.expression = Some(Box::new(ParsedExpression::constant(Value::default())));
         let alter_entry_data = AlterEntryData::of(&info);
-        // DuckDB passes whether the table may be missing as `if_column_not_exists`.
         let null_placeholder = alter_entry_data.alter_info(AlterInfoKind::AlterTable(
             AlterTableInfo::AddColumn(Box::new(AddColumnInfo {
                 new_column: null_column,
-                if_column_not_exists: info.if_not_found == OnEntryNotFound::ReturnNull,
+                if_column_not_exists: false,
                 add_not_null: false,
                 add_unique: false,
             })),

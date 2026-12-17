@@ -23,6 +23,8 @@ pub struct PersistentTableData {
     pub statistics: Vec<BaseStatistics>,
     /// The distinct statistics of each column, if stored.
     pub distinct: Vec<Option<DistinctStatistics>>,
+    /// The table sample (`TableStatistics::table_sample`).
+    pub sample: crate::statistics::TableSample,
     pub row_groups: Vec<RowGroupPointer>,
     pub total_rows: u64,
     /// The row id the next append gets (`next_row_id`, stored from v2.0.0 on; the row
@@ -45,7 +47,7 @@ pub fn read_table_data(
 ) -> Result<PersistentTableData> {
     let mut reader = MetadataReader::new(metadata, table_pointer, true)?;
     reader.track_read_pointers();
-    let (statistics, distinct) = {
+    let (statistics, distinct, sample) = {
         let mut deserializer = StreamDeserializer::new(&mut reader);
         deserializer.begin()?;
         let statistics = deserialize_table_statistics(&mut deserializer, types)?;
@@ -63,6 +65,7 @@ pub fn read_table_data(
     Ok(PersistentTableData {
         statistics,
         distinct,
+        sample,
         row_groups,
         total_rows,
         next_row_id,
@@ -217,6 +220,7 @@ pub fn load_row_groups(
     collection.set_statistics(TableStatistics {
         columns: data.statistics,
         distinct,
+        sample: data.sample,
     });
     collection.set_metadata_pointer(Some(data.metadata_pointer));
     if !collection.is_empty() {

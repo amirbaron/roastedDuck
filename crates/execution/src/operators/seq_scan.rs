@@ -413,9 +413,11 @@ impl Source for PhysicalSeqScan {
         })
     }
 
-    fn local_source_state(&self, _: &ExecutionContext, global: &Self::Global) -> Result<Self::Local> {
+    fn local_source_state(&self, ctx: &ExecutionContext, global: &Self::Global) -> Result<Self::Local> {
         let mut state = TableScanState::default();
         state.initialize(self.column_ids.clone(), global.filters.as_ref());
+        // `TableScanInitLocal`: `debug_force_fetch_row`.
+        state.set_force_fetch_row(ctx.force_fetch_row());
         state.set_projection(&self.projection);
         if let Some(casts) = &self.casts {
             state.set_casts(ScanCasts(Arc::clone(casts)));

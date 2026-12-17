@@ -288,6 +288,8 @@ pub struct CollectionScanState {
     pub sampling: Option<ScanSampling>,
     /// The client's casts, for the casts of extracts pushed into the scan.
     pub casts: Option<ScanCasts>,
+    /// `TableScanOptions::force_fetch_row`: the column scans fetch every row on its own.
+    pub force_fetch_row: bool,
 }
 
 /// A source of random numbers in `[0, 1)` for scan sampling (DuckDB's `RandomEngine`,
@@ -333,6 +335,14 @@ impl TableScanState {
     /// See [`ScanFilterInfo::set_projection`].
     pub fn set_projection(&mut self, projection: &[usize]) {
         self.filters.set_projection(projection);
+    }
+
+    /// `TableScanOptions::force_fetch_row` (`debug_force_fetch_row`): the column scans
+    /// read every row through the segments' `FetchRow`.
+    pub fn set_force_fetch_row(&mut self, force_fetch_row: bool) {
+        self.options.force_fetch_row = force_fetch_row;
+        self.table_state.force_fetch_row = force_fetch_row;
+        self.local_state.force_fetch_row = force_fetch_row;
     }
 
     /// Sets the client's casts, which bind the casts of extracts pushed into the scan.

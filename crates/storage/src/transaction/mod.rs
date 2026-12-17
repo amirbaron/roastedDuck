@@ -20,7 +20,7 @@ pub use undo::{CatalogUndo, UndoProperties};
 pub(crate) use undo::{SequenceValue, UndoBuffer, UndoEntry};
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_common::profiling::{MetricType, start_timer};
@@ -434,6 +434,12 @@ pub struct TransactionManager {
     /// keeps a transaction, and with it its locks, until it is cleaned up; here its
     /// versions (update chains) are still in place while this is non-zero.
     cleanups: AtomicUsize,
+    /// `debug_force_commit_failure`: commits fail after their changes were applied and
+    /// logged, and are reverted (`DuckTransaction::Commit`).
+    force_commit_failure: AtomicBool,
+    /// `debug_force_commit_revert_failure`: reverting a failed commit fails too, which
+    /// invalidates the database.
+    force_commit_revert_failure: AtomicBool,
 }
 
 /// The start time and id of the oldest running transaction, shared with the
@@ -459,6 +465,8 @@ impl Default for TransactionManager {
             }),
             last_commit: AtomicU64::new(0),
             cleanups: AtomicUsize::new(0),
+            force_commit_failure: AtomicBool::new(false),
+            force_commit_revert_failure: AtomicBool::new(false),
         }
     }
 }
@@ -493,6 +501,9 @@ impl TransactionManager {
             let undo = transaction.undo();
             undo.verify_commit(transaction.start_time)?;
             undo.commit(commit_id, transaction.transaction_id, others_active)?;
+            if !undo.is_empty() && self.forces_commit_failure(transaction) {
+                return Err(forced_commit_failure());
+            }
             self.last_commit.store(commit_id, Ordering::Release);
             return Ok(());
         };
@@ -523,9 +534,34 @@ impl TransactionManager {
                 let _ = guard.truncate(initial_size);
                 return Err(error);
             }
+            // `DuckTransaction::Commit`: the forced failure comes after the changes were
+            // applied and logged; reverting truncates the WAL again.
+            if self.forces_commit_failure(transaction) {
+                let _ = guard.truncate(initial_size);
+                return Err(forced_commit_failure());
+            }
         }
         self.last_commit.store(commit_id, Ordering::Release);
         Ok(())
+    }
+
+    /// `debug_force_commit_failure` and `debug_force_commit_revert_failure`.
+    pub fn set_commit_failure_injection(&self, commit: Option<bool>, revert: Option<bool>) {
+        if let Some(commit) = commit {
+            self.force_commit_failure.store(commit, Ordering::Release);
+        }
+        if let Some(revert) = revert {
+            self.force_commit_revert_failure.store(revert, Ordering::Release);
+        }
+    }
+
+    /// Whether `debug_force_commit_failure` fails the commit of `transaction`: one that
+    /// changed a database other than the system and temporary ones.
+    fn forces_commit_failure(&self, transaction: &Transaction) -> bool {
+        self.force_commit_failure.load(Ordering::Acquire)
+            && transaction.modified_database().is_none_or(|database| {
+                !database.as_bytes().eq_ignore_ascii_case(b"temp") && !database.as_bytes().eq_ignore_ascii_case(b"system")
+            })
     }
 
     /// Starts a transaction (`StartTransaction`).
@@ -684,6 +720,19 @@ impl TransactionManager {
                         ),
                     ));
                 }
+                // `debug_force_commit_revert_failure`: a failing `RevertCommit` leaves the
+                // database in an undefined state, which invalidates it.
+                if self.force_commit_revert_failure.load(Ordering::Acquire) && transaction.modified_database().is_some() {
+                    return Err(Error::new(
+                        roastedduck_common::ErrorKind::Fatal,
+                        format!(
+                            "Failed to revert transaction commit, database is in an undefined state. Original commit \
+                             error: {}. RevertCommit error: Forced RevertCommit failure \
+                             (debug_force_commit_revert_failure)",
+                            error.raw_message()
+                        ),
+                    ));
+                }
                 Err(error)
             }
         };
@@ -759,6 +808,11 @@ impl TransactionManager {
         }
         cleanup
     }
+}
+
+/// `debug_force_commit_failure`'s error.
+fn forced_commit_failure() -> Error {
+    Error::invalid_input("Forced commit failure (debug_force_commit_failure)")
 }
 
 /// An undo log to clean up with the lowest start time of the running transactions.

@@ -22,6 +22,9 @@ pub(crate) trait Primitive: Copy + Default + PartialEq + Send + Sync + fmt::Debu
     fn load(bytes: &[u8]) -> Self;
     /// Writes the value to the first `SIZE` bytes of `out`.
     fn store(self, out: &mut [u8]);
+    /// Whether the two values have the same bits (2.0.1's `RLEValueEqual`: floats are not
+    /// compared with IEEE `==`, which merges +0 and -0 and never NaN).
+    fn bit_eq(self, other: Self) -> bool;
 }
 
 macro_rules! primitive {
@@ -40,6 +43,11 @@ macro_rules! primitive {
             #[inline]
             fn store(self, out: &mut [u8]) {
                 out[..size_of::<$ty>()].copy_from_slice(&self.to_le_bytes());
+            }
+
+            #[inline]
+            fn bit_eq(self, other: Self) -> bool {
+                self.to_le_bytes() == other.to_le_bytes()
             }
         }
     )*};
@@ -65,18 +73,6 @@ pub(crate) fn load<T: Primitive>(data: &[u8], offset: usize) -> Result<T> {
             corrupt(format!(
                 "read of {} bytes at offset {offset} is out of the segment",
                 T::SIZE
-            ))
-        })
-}
-
-/// `data[offset..offset + len]`, failing on reads past the end of the segment's block.
-#[inline]
-pub(crate) fn slice(data: &[u8], offset: usize, len: usize) -> Result<&[u8]> {
-    data.get(offset..offset.saturating_add(len))
-        .filter(|bytes| bytes.len() == len)
-        .ok_or_else(|| {
-            corrupt(format!(
-                "read of {len} bytes at offset {offset} is out of the segment"
             ))
         })
 }

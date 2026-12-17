@@ -258,6 +258,30 @@ impl<K> UnorderedOrder<K> {
         self.buckets.len()
     }
 
+    /// The number of keys (`size()`).
+    pub fn len(&self) -> usize {
+        self.size
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    /// Removes every key (`clear`); the table keeps its bucket count, so later insertions
+    /// land where they would in the cleared libc++ table.
+    pub fn clear(&mut self) {
+        if self.size == 0 {
+            return;
+        }
+        self.keys.clear();
+        self.hashes.clear();
+        self.next.clear();
+        self.free.clear();
+        self.head = None;
+        self.buckets.fill(None);
+        self.size = 0;
+    }
+
     /// The hash stored with the key in slot `index`.
     pub fn hash_at(&self, index: usize) -> u64 {
         self.hashes[index]

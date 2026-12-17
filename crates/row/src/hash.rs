@@ -386,6 +386,17 @@ pub fn hash_selected(input: &Vector, rows: &[u32], out: &mut [u64]) -> Result<()
             };
         }
     }
+    fn strings(input: &Vector, rows: &[u32], out: &mut [u64]) {
+        let data = input.unified::<StringT>();
+        for (target, &row) in out.iter_mut().zip(rows) {
+            let slot = data.slot(row as usize);
+            *target = if data.validity.is_valid(slot) {
+                hash_string(input, &data.values[slot])
+            } else {
+                NULL_HASH
+            };
+        }
+    }
     let out = &mut out[..rows.len()];
     if input.storage_dictionary_parts().is_none()
         && matches!(input.kind(), VectorKind::Flat | VectorKind::Dictionary)
@@ -402,6 +413,9 @@ pub fn hash_selected(input: &Vector, rows: &[u32], out: &mut [u64]) -> Result<()
             PhysicalType::UInt64 => Some(native::<u64>),
             PhysicalType::Int128 => Some(native::<i128>),
             PhysicalType::UInt128 => Some(native::<u128>),
+            PhysicalType::Float => Some(native::<f32>),
+            PhysicalType::Double => Some(native::<f64>),
+            PhysicalType::Varchar => Some(strings),
             _ => None,
         };
         if let Some(typed) = typed {

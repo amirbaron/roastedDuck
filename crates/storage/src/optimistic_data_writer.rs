@@ -103,9 +103,13 @@ impl OptimisticWriteCollection {
         &self.collection
     }
 
-    /// Replaces the row groups (after an ALTER TABLE rewrote them).
+    /// Replaces the row groups (after an ALTER TABLE rewrote them). The buffered size is
+    /// counted afresh, the new row groups' allocation being unrelated to the old one's
+    /// (`ResetCollectionAccounting`; which row groups were written is kept).
     pub(crate) fn set_collection(&mut self, collection: Arc<RowGroupCollection>) {
         self.collection = collection;
+        self.prev_allocated_size = 0;
+        self.unflushed_data_size = 0;
     }
 
     /// The row groups no append changes any more.

@@ -244,7 +244,11 @@ fn tables_spill_under_a_small_memory_limit() {
         .map(|i| vec![Value::bigint(i), Value::varchar(format!("string value {i:08}"))])
         .collect();
     insert_rows(&manager, &table, &rows);
-    assert!(io.buffer_manager().used_memory() <= 8 << 20);
+    // DuckDB's eviction hands a block's buffer to the next allocation of the same size
+    // without checking the limit again (`EvictBlocksInternal`'s reuse), so the small first
+    // segments of a row group (`RegisterSmallMemory`) can stay over it by a few KiB.
+    let used = io.buffer_manager().used_memory();
+    assert!(used <= (8 << 20) + (16 << 10), "used {used}");
     assert!(io.buffer_manager().used_swap() > 0, "blocks were spilled");
     let reader = manager.begin();
     let scanned = scan_all(&table, &reader);

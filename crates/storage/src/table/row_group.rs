@@ -8,6 +8,7 @@ use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
 use super::PerColumnMetadataBlocks;
 use super::chunk_info::{DeletedRows, DeletedScanType, InsertedScanType, ScanOptions, UpdateScanType};
+use super::column_segment::{SharedSuballocation, SuballocationBlock};
 use super::column_data::{
     ColumnAppendState, ColumnData, ColumnDataType, ColumnScanState, ScanCasts, UpdateRegistration,
 };
@@ -187,6 +188,17 @@ pub struct RowGroup {
     /// Set when the row group was copied for an ALTER TABLE or moved to another
     /// collection: it has to be written again (`has_changes`).
     has_changes: AtomicBool,
+    /// The block the row group's small transient segments are carved from (`transient`).
+    transient: Mutex<Option<SharedSuballocation>>,
+}
+
+/// Where a column of a row group derived by an ALTER comes from.
+#[derive(Debug)]
+pub enum ColumnSource {
+    /// Column `index` of the original row group.
+    Kept(usize),
+    /// A column the ALTER built.
+    New(Arc<ColumnData>),
 }
 
 /// The stored segments of a row group's columns, until each column is first used.
@@ -206,6 +218,12 @@ struct UnloadedColumns {
     /// Per column, its segments as just written by a checkpoint; taken when the column is
     /// built.
     data: Vec<Mutex<Option<Box<PersistentColumnData>>>>,
+    /// Per column, the statistics DuckDB's in-memory column has after the checkpoint that
+    /// wrote it (`RowGroup::CheckpointColumn` merges the checkpoint's statistics into the
+    /// column it keeps), which the column takes when built; `None` for a column read
+    /// from the file, whose statistics are its segments'. A column with them counts as
+    /// loaded for the next checkpoint's statistics.
+    statistics: Vec<Option<BaseStatistics>>,
 }
 
 impl Segment for RowGroup {
@@ -234,6 +252,7 @@ impl RowGroup {
             version_info: Mutex::default(),
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(false),
+            transient: Mutex::default(),
         }
     }
 
@@ -247,8 +266,12 @@ impl RowGroup {
         types: Arc<[LogicalType]>,
         data: Vec<PersistentColumnData>,
         metadata: RowGroupMetadata,
+        statistics: Vec<Option<BaseStatistics>>,
     ) -> Self {
-        let row_group = Self::from_persistent(io, types, data, self.count());
+        let mut row_group = Self::from_persistent(io, types, data, self.count());
+        if let Some(unloaded) = &mut row_group.unloaded {
+            unloaded.statistics = statistics;
+        }
         row_group
             .version_info_lock()
             .clone_from(&self.version_info_lock());
@@ -329,10 +352,12 @@ impl RowGroup {
                     .into_iter()
                     .map(|column| Mutex::new(Some(Box::new(column))))
                     .collect(),
+                statistics: Vec::new(),
             })),
             version_info: Mutex::default(),
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(false),
+            transient: Mutex::default(),
         }
     }
 
@@ -357,11 +382,72 @@ impl RowGroup {
                 metadata: Some(metadata),
                 data: (0..pointers.len()).map(|_| Mutex::new(None)).collect(),
                 pointers,
+                statistics: Vec::new(),
             })),
             version_info: Mutex::default(),
             metadata: Mutex::new(stored),
             has_changes: AtomicBool::new(false),
+            transient: Mutex::default(),
         }
+    }
+
+    /// A row group sharing this one's versions whose columns are `sources` (ALTER TABLE's
+    /// `AddColumn`, `RemoveColumn` and `AlterType`): kept columns stay as they are, built or
+    /// not, so that an ALTER loads only the column it changes (`is_loaded`); it has changes.
+    pub fn with_column_sources(&self, types: &[LogicalType], sources: Vec<ColumnSource>) -> Result<Self> {
+        let Some(unloaded) = &self.unloaded else {
+            let columns = sources
+                .into_iter()
+                .map(|source| match source {
+                    ColumnSource::Kept(index) => self.column(index).map(Arc::clone),
+                    ColumnSource::New(column) => Ok(column),
+                })
+                .collect::<Result<_>>()?;
+            return Ok(self.with_columns(columns));
+        };
+        let mut columns = Vec::with_capacity(sources.len());
+        let mut pointers = Vec::with_capacity(sources.len());
+        let mut data = Vec::with_capacity(sources.len());
+        let mut statistics = Vec::with_capacity(sources.len());
+        for source in sources {
+            match source {
+                ColumnSource::Kept(index) => {
+                    columns.push(self.columns[index].get().map_or_else(OnceLock::new, |column| {
+                        OnceLock::from(Arc::clone(column))
+                    }));
+                    pointers.push(unloaded.pointers.get(index).copied().unwrap_or_else(MetaBlockPointer::invalid));
+                    data.push(Mutex::new(
+                        unloaded.data[index]
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone(),
+                    ));
+                    statistics.push(unloaded.statistics.get(index).cloned().flatten());
+                }
+                ColumnSource::New(column) => {
+                    columns.push(OnceLock::from(column));
+                    pointers.push(MetaBlockPointer::invalid());
+                    data.push(Mutex::new(None));
+                    statistics.push(None);
+                }
+            }
+        }
+        Ok(Self {
+            count: AtomicU64::new(self.count()),
+            columns,
+            unloaded: Some(Box::new(UnloadedColumns {
+                io: Arc::clone(&unloaded.io),
+                types: types.iter().cloned().collect(),
+                metadata: unloaded.metadata.clone(),
+                pointers: pointers.into(),
+                data,
+                statistics,
+            })),
+            version_info: Mutex::new(self.version_info_lock().clone()),
+            metadata: Mutex::default(),
+            has_changes: AtomicBool::new(true),
+            transient: Mutex::default(),
+        })
     }
 
     /// A row group sharing this one's columns and versions, with `columns` replaced
@@ -375,6 +461,7 @@ impl RowGroup {
             version_info: Mutex::new(self.version_info_lock().clone()),
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(true),
+            transient: Mutex::default(),
         }
     }
 
@@ -405,6 +492,29 @@ impl RowGroup {
     /// Whether column `index` was built (`ColumnIsLoaded`).
     pub fn column_is_loaded(&self, index: usize) -> bool {
         self.columns.get(index).is_some_and(|slot| slot.get().is_some())
+    }
+
+    /// Whether DuckDB would have column `index` loaded (`ColumnIsLoaded`): built here, or
+    /// left by a checkpoint, whose result row group keeps the column objects it wrote or
+    /// kept loaded (they are built again here only when first used).
+    pub fn column_object_exists(&self, index: usize) -> bool {
+        self.column_is_loaded(index)
+            || self
+                .unloaded
+                .as_ref()
+                .is_some_and(|unloaded| matches!(unloaded.statistics.get(index), Some(Some(_))))
+    }
+
+    /// The statistics of column `index` if DuckDB would have the column loaded: a built
+    /// column's, or those a checkpoint left for it (`ColumnIsLoaded` and `GetStatistics`).
+    pub fn loaded_column_statistics(&self, index: usize) -> Result<Option<BaseStatistics>> {
+        if self.column_is_loaded(index) {
+            return self.column(index)?.statistics().map(Some);
+        }
+        Ok(self
+            .unloaded
+            .as_ref()
+            .and_then(|unloaded| unloaded.statistics.get(index).cloned().flatten()))
     }
 
     /// Whether anything must be written again: the row group was copied or moved,
@@ -484,22 +594,37 @@ impl RowGroup {
         }
         let ty = &unloaded.types[index];
         let read;
-        let stored = match (
+        let (stored, from_file) = match (
             data.as_ref(),
             unloaded.metadata.as_ref(),
             unloaded.pointers.get(index),
         ) {
-            (Some(stored), _, _) => stored,
+            (Some(stored), _, _) => (&**stored, false),
             (None, Some(metadata), Some(pointer)) => {
                 read = read_column(metadata, *pointer, ty)?;
-                &read
+                (&read, true)
             }
             (None, _, _) => return Err(Error::internal("row group column stored data already taken")),
         };
         let column = ColumnData::from_persistent(Arc::clone(&unloaded.io), index, ty.clone(), stored)?;
+        if let Some(Some(statistics)) = unloaded.statistics.get(index) {
+            column.replace_statistics(statistics.clone())?;
+        }
+        let column_count = column.count();
         let _ = slot.set(Arc::new(column));
         *data = None;
         drop(data);
+        // `RowGroup::GetColumn` of a lazily loaded column: the column stays loaded.
+        if from_file && column_count != self.count() {
+            return Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                format!(
+                    "Corrupted database - loaded column with index {index}, count {column_count} did not match \
+                     count of row group {}",
+                    self.count()
+                ),
+            ));
+        }
         slot.get()
             .ok_or_else(|| Error::internal("row group column was not built"))
     }
@@ -942,26 +1067,51 @@ impl RowGroup {
 
     /// Prepares appending to every column (`InitializeAppend`).
     pub fn initialize_append(&self) -> Result<RowGroupAppendState> {
+        let transient = Arc::clone(
+            self.transient
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert_with(SharedSuballocation::default),
+        );
         Ok(RowGroupAppendState {
             states: self
                 .columns()?
                 .iter()
-                .map(|column| column.initialize_append())
+                .map(|column| column.initialize_append_in(Some(Arc::clone(&transient))))
                 .collect::<Result<_>>()?,
             offset_in_row_group: self.count(),
         })
     }
 
+    /// Hands the block of small transient segments to the row group the append continues
+    /// into (`InitializeNextAppend`), so that its segments fill the rest of the block.
+    pub fn pass_transient_to(&self, next: &Self) {
+        let transient = self
+            .transient
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        *next.transient.lock().unwrap_or_else(PoisonError::into_inner) = transient;
+    }
+
     /// Appends the first `count` rows of `chunk` (`Append`). The rows only become part of
     /// the row group with [`RowGroup::append_version_info`].
-    pub fn append(&self, state: &mut RowGroupAppendState, chunk: &DataChunk, count: usize) -> Result<()> {
+    /// Appends `count` rows of `chunk`; returns the statistics of the appended rows of each
+    /// column.
+    pub fn append(
+        &self,
+        state: &mut RowGroupAppendState,
+        chunk: &DataChunk,
+        count: usize,
+    ) -> Result<Vec<BaseStatistics>> {
+        let mut append_stats = Vec::with_capacity(chunk.columns().len());
         for ((column, column_state), vector) in
             self.columns()?.iter().zip(&mut state.states).zip(chunk.columns())
         {
-            column.append(column_state, vector, count)?;
+            append_stats.push(column.append(column_state, vector, count)?);
         }
         state.offset_in_row_group += count as u64;
-        Ok(())
+        Ok(append_stats)
     }
 
     /// Publishes `count` appended rows as inserted by the transaction, up to the row group
@@ -987,6 +1137,10 @@ impl RowGroup {
         self.get_or_create_version_info().revert_append(new_count);
         for column in self.loaded_columns() {
             column.revert_append(new_count)?;
+        }
+        // `*transient = SuballocationBlock()`: segments after the revert start a new block.
+        if let Some(transient) = &*self.transient.lock().unwrap_or_else(PoisonError::into_inner) {
+            *transient.lock().unwrap_or_else(PoisonError::into_inner) = SuballocationBlock::default();
         }
         self.set_count(new_count);
         Ok(())

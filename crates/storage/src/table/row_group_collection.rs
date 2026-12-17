@@ -8,8 +8,8 @@ use roastedduck_common::{Error, Result};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
 use super::chunk_info::ScanOptions;
-use super::column_data::{ColumnData, ColumnDataType};
-use super::row_group::{DeleteRecord, RowGroup, RowGroupAppendState, TableScanType, UpdateRecord};
+use super::column_data::{ColumnData, ColumnDataType, ColumnScanState};
+use super::row_group::{ColumnSource, DeleteRecord, RowGroup, RowGroupAppendState, TableScanType, UpdateRecord};
 use super::row_group_reorderer::{RowGroupOrderOptions, order_row_groups};
 use super::scan_state::{CollectionScanState, ParallelCollectionScanState, ScanFilterInfo, StorageIndex};
 use super::segment_tree::{SegmentNode, SegmentTree};
@@ -79,6 +79,8 @@ pub struct TableStatistics {
     /// Per column, the distinct statistics, for types that keep them (DuckDB's
     /// `ColumnStatistics::distinct_stats`).
     pub distinct: Vec<Option<DistinctStatistics>>,
+    /// The table sample (`table_sample`), always empty.
+    pub sample: crate::statistics::TableSample,
 }
 
 impl TableStatistics {
@@ -86,6 +88,7 @@ impl TableStatistics {
         Self {
             columns: types.iter().cloned().map(BaseStatistics::create_empty).collect(),
             distinct: types.iter().map(empty_distinct).collect(),
+            sample: crate::statistics::TableSample::default(),
         }
     }
 
@@ -262,13 +265,21 @@ impl RowGroupCollection {
 
     /// The current row groups.
     /// Every segment of every column (DuckDB's `RowGroupCollection::GetColumnSegmentInfo`).
-    pub fn column_segment_info(&self) -> Result<Vec<crate::table::column_data::ColumnSegmentInfo>> {
+    pub fn column_segment_info(
+        &self,
+        options: crate::table::column_data::ColumnSegmentInfoScanOptions,
+    ) -> Result<Vec<crate::table::column_data::ColumnSegmentInfo>> {
         let mut result = Vec::new();
         for (index, node) in self.row_groups().tree().nodes().iter().enumerate() {
             for column_index in 0..node.node.column_count() {
+                // `RowGroup::GetColumnSegmentInfo`: `loaded_segments_only` skips columns
+                // that are not loaded yet.
+                if options.loaded_segments_only && !node.node.column_object_exists(column_index) {
+                    continue;
+                }
                 let column = node.node.column(column_index)?;
                 let mut path = vec![column_index as u64];
-                column.column_segment_info(index as u64, &mut path, &mut result);
+                column.column_segment_info(index as u64, &mut path, &mut result, options)?;
             }
         }
         Ok(result)
@@ -437,6 +448,7 @@ impl RowGroupCollection {
         let row_groups = self.row_groups();
         state.max_row = row_groups.base_row_id + self.next_row_id();
         state.column_scans = RowGroup::column_scan_states(&self.types, column_ids, state.casts.as_ref())?;
+        ColumnScanState::set_force_fetch_row_all(&mut state.column_scans, state.force_fetch_row);
         state.row_group = None;
         let mut position = 0;
         while let Some(node) = row_groups.tree.get(position) {
@@ -465,6 +477,7 @@ impl RowGroupCollection {
         let row_groups = self.row_groups();
         state.max_row = end_row;
         state.column_scans = RowGroup::column_scan_states(&self.types, column_ids, state.casts.as_ref())?;
+        ColumnScanState::set_force_fetch_row_all(&mut state.column_scans, state.force_fetch_row);
         let (position, node) = row_groups
             .tree
             .find(start_row)
@@ -614,6 +627,7 @@ impl RowGroupCollection {
             if scan_state.column_scans.is_empty() {
                 scan_state.column_scans =
                     RowGroup::column_scan_states(&self.types, column_ids, scan_state.casts.as_ref())?;
+                ColumnScanState::set_force_fetch_row_all(&mut scan_state.column_scans, scan_state.force_fetch_row);
             }
             scan_state.row_groups = Some(row_groups);
             if node
@@ -781,7 +795,7 @@ impl RowGroupCollection {
                     )
                 };
                 let previous_allocation_size = state.current.node.allocation_size();
-                state
+                let append_stats = state
                     .current
                     .node
                     .append(&mut state.row_group_append, &piece, append_count)?;
@@ -794,7 +808,9 @@ impl RowGroupCollection {
                     Ordering::AcqRel,
                 );
                 let mut stats = self.stats();
-                state.current.node.merge_into_statistics(&mut stats.columns)?;
+                for (column_stats, appended) in stats.columns.iter_mut().zip(&append_stats) {
+                    column_stats.merge(appended);
+                }
             }
             remaining -= append_count;
             offset += append_count;
@@ -809,6 +825,7 @@ impl RowGroupCollection {
             // it initializes the new ones: the full row group's segments are unpinned
             // before the new row group's are allocated.
             state.row_group_append.states.clear();
+            state.current.node.pass_transient_to(&node.node);
             state.row_group_append = node.node.initialize_append()?;
             state.current = node;
         }
@@ -1182,6 +1199,8 @@ impl RowGroupCollection {
         let mut stats = self.stats().clone();
         stats.columns.push(BaseStatistics::create_empty(ty.clone()));
         stats.distinct.push(empty_distinct(ty));
+        // `InitializeAddColumn`: the sample is destroyed.
+        stats.sample.destroyed = true;
         let result = self.derived(types, stats);
         let target = result.row_groups();
         let column_index = self.types.len();
@@ -1198,12 +1217,16 @@ impl RowGroupCollection {
             while written < count {
                 let rows = (count - written).min(VECTOR_SIZE) as usize;
                 let values = default(rows)?;
+                // `RowGroup::AddColumn`: `UpdateDistinctStatistics` of the default values.
+                if let Some(Some(distinct)) = result.stats().distinct.get_mut(column_index) {
+                    distinct.update_sample(&values, rows)?;
+                }
                 column.append(&mut append, &values, rows)?;
                 written += rows as u64;
             }
-            let mut columns = node.node.columns()?;
-            columns.push(Arc::clone(&column));
-            let row_group = Arc::new(node.node.with_columns(columns));
+            let mut sources: Vec<ColumnSource> = (0..node.node.column_count()).map(ColumnSource::Kept).collect();
+            sources.push(ColumnSource::New(Arc::clone(&column)));
+            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources)?);
             row_group.set_metadata(node.node.metadata().with_added_column());
             if let Some(column_stats) = result.stats().columns.get_mut(column_index) {
                 column.merge_into_statistics(column_stats)?;
@@ -1218,6 +1241,8 @@ impl RowGroupCollection {
         let mut types = self.types.clone();
         types.remove(column);
         let mut stats = self.stats().clone();
+        // `InitializeRemoveColumn`: the sample is destroyed.
+        stats.sample.destroyed = true;
         stats.columns.remove(column);
         if column < stats.distinct.len() {
             stats.distinct.remove(column);
@@ -1225,9 +1250,11 @@ impl RowGroupCollection {
         let result = self.derived(types, stats);
         let target = result.row_groups();
         for node in self.row_groups().tree.nodes() {
-            let mut columns = node.node.columns()?;
-            columns.remove(column);
-            let row_group = Arc::new(node.node.with_columns(columns));
+            let sources = (0..node.node.column_count())
+                .filter(|&index| index != column)
+                .map(ColumnSource::Kept)
+                .collect();
+            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources)?);
             row_group.set_metadata(node.node.metadata().without_column(column));
             target.tree.push(node.row_start, row_group);
         }
@@ -1247,6 +1274,8 @@ impl RowGroupCollection {
         let mut types = self.types.clone();
         types[changed] = target.clone();
         let mut stats = self.stats().clone();
+        // `InitializeAlterType`: the sample is destroyed.
+        stats.sample.destroyed = true;
         stats.columns[changed] = BaseStatistics::create_empty(target.clone());
         if let Some(distinct) = stats.distinct.get_mut(changed) {
             *distinct = empty_distinct(target);
@@ -1297,15 +1326,26 @@ impl RowGroupCollection {
                         break;
                     }
                     let values = cast(&chunk)?;
+                    // `UpdateDistinctStatistics` of the converted values.
+                    if let Some(Some(distinct)) = result.stats().distinct.get_mut(changed) {
+                        distinct.update_sample(&values, chunk.len())?;
+                    }
                     column.append(&mut append, &values, chunk.len())?;
                 }
             }
-            let mut columns = node.node.columns()?;
-            columns[changed] = Arc::clone(&column);
+            let sources = (0..node.node.column_count())
+                .map(|index| {
+                    if index == changed {
+                        ColumnSource::New(Arc::clone(&column))
+                    } else {
+                        ColumnSource::Kept(index)
+                    }
+                })
+                .collect();
             if let Some(column_stats) = result.stats().columns.get_mut(changed) {
                 column.merge_into_statistics(column_stats)?;
             }
-            let row_group = Arc::new(node.node.with_columns(columns));
+            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources)?);
             row_group.set_metadata(node.node.metadata().with_changed_column(changed));
             target_tree.tree.push(node.row_start, row_group);
         }
