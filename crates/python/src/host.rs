@@ -83,7 +83,8 @@ fn dtype(kind: &LogicalType) -> roastedduck_common::Result<&'static str> {
         L::Float => "float32",
         L::Double | L::HugeInt | L::Decimal => "float64",
         L::Timestamp | L::TimestampTz | L::Date => "datetime64[us]",
-        L::TimestampNs => "datetime64[ns]",
+        // duckdb-python 2.0.1 `raw_array_wrapper.cpp`: TIMESTAMPTZ_NS is a naive `datetime64[ns]`.
+        L::TimestampNs | L::TimestampTzNs => "datetime64[ns]",
         L::TimestampMs => "datetime64[ms]",
         L::TimestampSec => "datetime64[s]",
         L::Interval => "timedelta64[us]",
@@ -219,6 +220,7 @@ impl Column {
                 | L::Timestamp
                 | L::TimestampTz
                 | L::TimestampNs
+                | L::TimestampTzNs
                 | L::TimestampMs
                 | L::TimestampSec
         );
@@ -274,7 +276,12 @@ impl Column {
                 let (_, scale) = self.kind.decimal_properties().unwrap_or_default();
                 append!(integer as f64 / 10_f64.powi(i32::from(scale)));
             }
-            L::Timestamp | L::TimestampTz | L::TimestampNs | L::TimestampMs | L::TimestampSec => {
+            L::Timestamp
+            | L::TimestampTz
+            | L::TimestampNs
+            | L::TimestampTzNs
+            | L::TimestampMs
+            | L::TimestampSec => {
                 append!(value.as_i64().unwrap_or_default());
             }
             L::Date => {

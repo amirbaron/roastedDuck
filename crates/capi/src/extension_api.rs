@@ -1,8 +1,8 @@
-// DuckDB1.5.6 public C extension API table, in duckdb_extension.h field order.
+// DuckDB 2.0.1 public C extension API table, in duckdb_extension.h field order.
 use std::ffi::c_void;
 #[derive(Debug)]
 #[repr(C)]
-pub(crate) struct ExtensionApiV1(pub [*const c_void; 546]);
+pub(crate) struct ExtensionApiV1(pub [*const c_void; 548]);
 // SAFETY: immutable process-lifetime C function addresses only.
 unsafe impl Sync for ExtensionApiV1 {}
 pub(crate) static EXTENSION_API_V1: ExtensionApiV1 = ExtensionApiV1([
@@ -552,4 +552,6 @@ pub(crate) static EXTENSION_API_V1: ExtensionApiV1 = ExtensionApiV1([
     (crate::duckdb_selection_vector_get_data_ptr as *const ()).cast::<c_void>(),
     (crate::duckdb_vector_copy_sel as *const ()).cast::<c_void>(),
     (crate::duckdb_unsafe_vector_assign_string_element_len as *const ()).cast::<c_void>(),
+    (crate::duckdb_create_timestamp_tz_ns as *const ()).cast::<c_void>(),
+    (crate::duckdb_get_timestamp_tz_ns as *const ()).cast::<c_void>(),
 ]);

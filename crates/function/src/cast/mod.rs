@@ -454,7 +454,7 @@ impl CastFunctionSet {
             L::Struct | L::Tuple | L::Union => structs::cast_switch(self, source, target)?,
             L::SqlNull => Some(BoundCastInfo::null_source()),
             L::Geometry => geometry::cast_switch(source, target)?,
-            L::Variant => variant::cast_switch(target),
+            L::Variant => variant::cast_switch(self, target),
             L::LegacyAggregateState => Some(aggregate_state_to_blob(source, target)),
             L::Type => binary::from_type(target),
             _ => None,

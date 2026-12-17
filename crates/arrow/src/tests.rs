@@ -636,6 +636,39 @@ fn schema_names_formats_and_flags() {
 }
 
 #[test]
+fn timestamptz_ns_exports_and_imports_as_tsn_with_zone() {
+    // 2.0.1 `arrow_converter.cpp`: TIMESTAMP_TZ_NS is `tsn:<time zone>`; `arrow_duck_schema.cpp`
+    // reads `tsn:<zone>` back as TIMESTAMP_TZ_NS.
+    let options = ClientProperties {
+        time_zone: "Asia/Jerusalem".to_owned(),
+        ..ClientProperties::default()
+    };
+    let mut schema = ArrowSchemaWrapper::default();
+    to_arrow_schema(
+        &mut schema.arrow_schema,
+        &[LogicalType::TIMESTAMP_TZ_NS],
+        &["t".into()],
+        &options,
+    )
+    .unwrap();
+    // SAFETY: the schema was just exported; its strings live as long as it does.
+    let format = unsafe {
+        schema
+            .arrow_schema
+            .child_schemas()
+            .next()
+            .unwrap()
+            .format_str()
+            .to_owned()
+    };
+    assert_eq!(format, "tsn:Asia/Jerusalem");
+    let imported = crate::duck_schema::ArrowType::from_primitive_format(&format)
+        .unwrap()
+        .unwrap();
+    assert_eq!(imported.duck_type(true), LogicalType::TIMESTAMP_TZ_NS);
+}
+
+#[test]
 fn unsupported_types_are_errors() {
     let mut schema = ArrowSchema::empty();
     let error = to_arrow_schema(

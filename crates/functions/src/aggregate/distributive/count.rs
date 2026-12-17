@@ -249,11 +249,15 @@ pub fn count_star_function() -> AggregateFunction {
         .order_independent()
 }
 
-/// `count(ANY) -> BIGINT` (DuckDB's `CountFunctionBase::GetFunction`).
+/// `count(ANY) -> BIGINT` (DuckDB's `CountFunctionBase::GetFunction`); `count(DISTINCT x)`
+/// counts the comparison keys of `x` (`PUSH_DISTINCT_COLLATIONS`).
 pub fn count_function() -> AggregateFunction {
-    AggregateFunction::new("count", vec![LogicalType::ANY], LogicalType::BIGINT, Typed(Count))
-        .with_null_handling(NullHandling::Special)
-        .order_independent()
+    let mut function =
+        AggregateFunction::new("count", vec![LogicalType::ANY], LogicalType::BIGINT, Typed(Count))
+            .with_null_handling(NullHandling::Special)
+            .order_independent();
+    function.collation = roastedduck_function::AggregateCollation::PushDistinct;
+    function
 }
 
 /// The `count` set: `count(ANY)` and `count()`, which takes the set's name like every

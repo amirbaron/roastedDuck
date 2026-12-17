@@ -1,0 +1,33 @@
+# name: conformance/regressions/test_all_types_2_0.test
+# description: test_all_types() has 2.0.1's columns (timestamp_tz_ns, empty_struct), and an empty
+#              STRUCT hashes to 2.0.1's constant (StructLoopHash) (review M4 part 2, backlog 9;
+#              expectations from C++ 2.0.1).
+# group: [regressions]
+
+require icu
+
+statement ok
+SET TimeZone = 'UTC';
+
+query I
+SELECT count(*) FROM (DESCRIBE SELECT * FROM test_all_types());
+----
+59
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM test_all_types()) WHERE column_name IN ('timestamp_tz_ns', 'empty_struct') ORDER BY ALL;
+----
+empty_struct	STRUCT
+timestamp_tz_ns	TIMESTAMPTZ_NS
+
+query TT
+SELECT timestamp_tz_ns, empty_struct FROM test_all_types();
+----
+1677-09-22 00:00:00+00	{}
+2262-04-11 23:47:16.854775806+00	{}
+NULL	NULL
+
+query IIII
+SELECT hash(row()), hash({}), hash([row()]), hash(NULL::STRUCT);
+----
+11400714819323198485	11400714819323198485	11400714819323198485	11400714819323198485

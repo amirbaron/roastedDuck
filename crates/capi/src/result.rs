@@ -416,9 +416,11 @@ fn translate_column(
             LogicalTypeId::Float => writer.copy(&vector, chunk.len(), |value: f32| value),
             LogicalTypeId::Double => writer.copy(&vector, chunk.len(), |value: f64| value),
             // `CTimestamp*Converter`: finite values become microseconds.
-            LogicalTypeId::TimestampNs => writer.copy(&vector, chunk.len(), |nanos: i64| {
-                finite_or(nanos, || Timestamp::from_epoch_nanoseconds(nanos).0)
-            }),
+            LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs => {
+                writer.copy(&vector, chunk.len(), |nanos: i64| {
+                    finite_or(nanos, || Timestamp::from_epoch_nanoseconds(nanos).0)
+                })
+            }
             LogicalTypeId::TimestampMs => writer.copy(&vector, chunk.len(), |millis: i64| {
                 finite_or(millis, || {
                     Timestamp::try_from_epoch_ms(millis).map_or(millis, |timestamp| timestamp.0)

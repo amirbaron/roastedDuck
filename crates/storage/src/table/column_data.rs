@@ -1256,10 +1256,7 @@ impl ColumnData {
         let Some(shredded) = shredded else {
             return;
         };
-        let is_pushed_down_cast =
-            state.storage_index.has_type() && state.storage_index.scan_type().id() != LogicalTypeId::Variant;
         if state.storage_index.pushdown_extract
-            && is_pushed_down_cast
             && let Some(extract) = state.storage_index.children.first()
             && let Some(struct_extract) = self.pushdown_shredded_field_extract(shredded, extract)
             && let Ok(shredded_state) =
@@ -1305,12 +1302,24 @@ impl ColumnData {
             // `untyped_value_index` fields.
             return None;
         }
-        if let Some(root_type) = &root_type {
-            if !shredded_cast_matches_variant_cast(field_stats.logical_type(), root_type) {
-                // The cast has to be applied to the VARIANT.
-                return None;
+        match &root_type {
+            Some(root_type) if root_type.id() != LogicalTypeId::Variant => {
+                if !shredded_cast_matches_variant_cast(field_stats.logical_type(), root_type) {
+                    // The cast has to be applied to the VARIANT.
+                    return None;
+                }
+                column_index.set_pushdown_extract_type(&shredded.ty, Some(root_type));
             }
-            column_index.set_pushdown_extract_type(&shredded.ty, Some(root_type));
+            _ => {
+                // The extract reads VARIANTs: the field is read as its shredded type and
+                // `scan_variant_extract` turns the values into VARIANTs the way unshredding
+                // does, instead of putting every value back together or casting each
+                // through a `Value`.
+                if !super::variant_column_data::reads_as_variant(field_stats.logical_type()) {
+                    return None;
+                }
+                column_index.set_pushdown_extract_type(&shredded.ty, None);
+            }
         }
         Some(StorageIndex::from_column_index(&column_index, 0))
     }
@@ -1721,8 +1730,26 @@ impl ColumnData {
             && shredded_state.storage_index.pushdown_extract
         {
             // `CreateScanStates` found the field fully shredded in this row group: a
-            // pushed-down `struct_extract` of the shredded data reads it.
-            let scanned = shredded.scan_into(None, shredded_state, result, count, result_offset)?;
+            // pushed-down `struct_extract` of the shredded data reads it, cast if a cast was
+            // pushed down, else as its shredded type, which becomes VARIANTs.
+            let field_type = shredded_state.storage_index.scan_type().clone();
+            if result.logical_type().id() != LogicalTypeId::Variant
+                || field_type.id() == LogicalTypeId::Variant
+            {
+                let scanned = shredded.scan_into(None, shredded_state, result, count, result_offset)?;
+                state.offset_in_column += count as u64;
+                return Ok(scanned);
+            }
+            let mut values = Vector::flat(field_type, count.max(1));
+            let scanned = shredded.scan_into(None, shredded_state, &mut values, count, 0)?;
+            let variants = super::variant_column_data::primitive_to_variant(&values, scanned, &self.ty)?;
+            if result_offset == 0 {
+                *result = variants;
+            } else {
+                for row in 0..scanned {
+                    result.set_value(result_offset + row, &variants.get_value(row))?;
+                }
+            }
             state.offset_in_column += count as u64;
             return Ok(scanned);
         }

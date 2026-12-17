@@ -1,0 +1,46 @@
+# name: conformance/regressions/variant_distinct_collation.test
+# description: count(DISTINCT x) counts the comparison keys of x (2.0.1 count's
+#              PUSH_DISTINCT_COLLATIONS), in plain, grouped and windowed aggregates: VARIANTs that compare
+#              equal count once, as do collated strings (review M4 part 2, backlog 5; expectations from
+#              C++ 2.0.1).
+# group: [regressions]
+
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1, 21::VARIANT), (2, 21.0::VARIANT), (3, 21::HUGEINT::VARIANT),
+    (4, 21.00::VARIANT), (5, 21.0::DOUBLE::VARIANT)) t(i, v);
+
+query II
+SELECT count(DISTINCT v), count(DISTINCT v) FILTER (WHERE true) FROM t;
+----
+2	2
+
+query I
+SELECT count(DISTINCT v) OVER (ORDER BY i) FROM t ORDER BY i;
+----
+1
+1
+1
+1
+2
+
+query II
+SELECT i % 2 AS g, count(DISTINCT v) FROM t GROUP BY g ORDER BY g;
+----
+0	1
+1	2
+
+query II
+SELECT count(DISTINCT v), count(v) FROM t WHERE i > 1;
+----
+2	4
+
+query I
+SELECT count(DISTINCT x COLLATE NOCASE) FROM (VALUES ('a'), ('A'), ('b')) t(x);
+----
+2
+
+# the plain count keeps its argument
+query I
+SELECT count(v) FROM t;
+----
+5

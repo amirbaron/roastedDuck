@@ -510,6 +510,7 @@ fn arrow_type_can_filter(ty: &ArrowType) -> bool {
         | L::TimestampNs
         | L::TimestampSec
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::UTinyInt
         | L::USmallInt
         | L::UInteger

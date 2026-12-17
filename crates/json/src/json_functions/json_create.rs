@@ -73,6 +73,7 @@ pub(crate) fn get_json_type(ty: &LogicalType) -> Result<LogicalType> {
         | L::TimeTz
         | L::Timestamp
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::TimestampNs
         | L::TimestampMs
         | L::TimestampSec

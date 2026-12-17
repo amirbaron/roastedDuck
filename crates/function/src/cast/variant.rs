@@ -2,7 +2,8 @@
 //!
 //! Any type converts to VARIANT ([`roastedduck_types::variant::encode`]). VARIANT converts to
 //! a type by reading values of the matching variant type directly, and otherwise by
-//! converting the stored value back to a SQL value and casting that (strictly). Nested
+//! converting the stored value back to a SQL value and casting that with the connection's casts
+//! (2.0.1 `FromVariantConversionData::TryCastAs`: `Value::TryCastAs(client, ...)`). Nested
 //! targets walk OBJECTs and ARRAYs, falling back to the value cast when the shape does
 //! not match.
 
@@ -44,8 +45,11 @@ pub(super) fn to_variant() -> BoundCastInfo {
     })
 }
 
-/// `DefaultCasts::VariantCastSwitch`: the targets VARIANT converts to.
-pub(super) fn cast_switch(target: &LogicalType) -> Option<BoundCastInfo> {
+/// `DefaultCasts::VariantCastSwitch`: the targets VARIANT converts to. Values that are not
+/// read directly are cast with `casts` when they are bound for a connection (its ICU casts
+/// and session time zone, `Value::TryCastAs(client, ...)`), else with the default casts
+/// (`Value::DefaultTryCastAs`).
+pub(super) fn cast_switch(casts: &CastFunctionSet, target: &LogicalType) -> Option<BoundCastInfo> {
     use LogicalTypeId as L;
     match target.id() {
         L::Boolean
@@ -84,7 +88,16 @@ pub(super) fn cast_switch(target: &LogicalType) -> Option<BoundCastInfo> {
         | L::Uuid
         | L::Array
         | L::Geometry
-        | L::Varchar => Some(BoundCastInfo::new(cast_from_variant)),
+        | L::Varchar => {
+            let casts = if casts.client().is_some() {
+                casts.clone()
+            } else {
+                CastFunctionSet::new()
+            };
+            Some(BoundCastInfo::new(move |source, result, count, params| {
+                cast_from_variant(&casts, source, result, count, params)
+            }))
+        }
         _ => None,
     }
 }
@@ -95,6 +108,7 @@ type Item<'a> = Option<(&'a VariantData, u32)>;
 
 /// `CastFromVARIANT`.
 fn cast_from_variant(
+    casts: &CastFunctionSet,
     source: &Vector,
     result: &mut Vector,
     count: usize,
@@ -103,7 +117,7 @@ fn cast_from_variant(
     let target = result.logical_type().clone();
     if !target.is_nested()
         && let Some(view) = VariantVectorView::new(source)
-        && let Some(converted) = cast_primitive_in_place(&view, source, &target, count)?
+        && let Some(converted) = cast_primitive_in_place(casts, &view, source, &target, count)?
     {
         *result = converted;
         return Ok(true);
@@ -116,7 +130,7 @@ fn cast_from_variant(
         .iter()
         .map(|data| data.as_ref().map(|data| (data, 0)))
         .collect();
-    let mut converter = Converter::default();
+    let mut converter = Converter::new(casts);
     let (values, success) = converter.cast(&items, &target)?;
     let mut out = if source.is_constant() {
         match values.first() {
@@ -297,6 +311,7 @@ fn copy_row(from: &Vector, from_row: usize, to: &mut Vector, to_row: usize) -> R
 /// each row like the value cast does). `None` when a row needs the general path (a value
 /// type not read in place, or a failing cast, whose error the general path reports).
 fn cast_primitive_in_place(
+    casts: &CastFunctionSet,
     view: &VariantVectorView<'_>,
     source: &Vector,
     target: &LogicalType,
@@ -347,7 +362,6 @@ fn cast_primitive_in_place(
             None => gathers.push((value_type, vec![row])),
         }
     }
-    let casts = CastFunctionSet::new();
     for (value_type, gathered) in gathers {
         let mut values = Vector::flat(value_type, gathered.len());
         for (index, &row) in gathered.iter().enumerate() {
@@ -355,8 +369,7 @@ fn cast_primitive_in_place(
             write_payload(&mut values, index, view.type_id(slot, 0)?, view.payload(slot, 0)?)?;
         }
         let mut params = CastParameters::try_cast();
-        params.strict = true;
-        let casted = super::value::cast_vector(&casts, &values, target, gathered.len(), &mut params)?;
+        let casted = super::value::cast_vector(casts, &values, target, gathered.len(), &mut params)?;
         if params.error_message().is_some() {
             return Ok(None);
         }
@@ -370,9 +383,22 @@ fn cast_primitive_in_place(
     Ok(Some(out))
 }
 
+/// `Value::TryCastAs`: the value cast to `target`, or `None` if the cast fails. Like 2.0.1's
+/// (which only turns a false `TryCast` into `nullopt`), errors other than a failed conversion,
+/// such as binding the cast of an OBJECT with keys that differ only by case to a STRUCT
+/// (Not implemented), are raised.
+fn try_cast_value(value: &Value, casts: &CastFunctionSet, target: &LogicalType) -> Result<Option<Value>> {
+    match value.try_cast_as(casts, target, false) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == ErrorKind::Conversion => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// The conversion state shared by all rows (`FromVariantConversionData`).
-#[derive(Default)]
-struct Converter {
+struct Converter<'c> {
+    /// The casts values are cast with (`TryCastAs`).
+    casts: &'c CastFunctionSet,
     /// The error of the conversion, if unsuccessful.
     error: ByteString,
 }
@@ -447,7 +473,14 @@ fn collect_nested(
     })
 }
 
-impl Converter {
+impl<'c> Converter<'c> {
+    fn new(casts: &'c CastFunctionSet) -> Self {
+        Self {
+            casts,
+            error: ByteString::default(),
+        }
+    }
+
     /// `CastVariant`: converts the items to `target`, returning one value per item and
     /// whether every item converted.
     fn cast(&mut self, items: &[Item<'_>], target: &LogicalType) -> Result<(Vec<Value>, bool)> {
@@ -472,7 +505,10 @@ impl Converter {
         if let Some(values) = converted {
             return Ok((values, true));
         }
-        // Fall back to converting each value and casting it.
+        // Fall back to converting each value and casting it. Unlike the primitive path, every
+        // failure here is a failed conversion: the nested converters (`ConvertVariantToStruct`,
+        // ...) report shapes that do not match, so a cast that cannot bind (a STRUCT without a
+        // matching member) gives their error, not the binder's.
         let mut all_valid = true;
         let mut values = Vec::with_capacity(items.len());
         for item in items {
@@ -480,7 +516,7 @@ impl Converter {
                 Some((data, index)) => data.to_sql_value(*index)?,
                 None => Value::null(LogicalType::SQLNULL),
             };
-            if let Ok(value) = value.try_cast_as(&CastFunctionSet::new(), target, true) {
+            if let Ok(value) = value.try_cast_as(self.casts, target, false) {
                 values.push(value);
             } else {
                 values.push(Value::null(target.clone()));
@@ -535,7 +571,7 @@ impl Converter {
                 }
             }
             let value = data.to_sql_value(index)?;
-            if let Ok(converted) = value.try_cast_as(&CastFunctionSet::new(), target, true) {
+            if let Some(converted) = try_cast_value(&value, self.casts, target)? {
                 values.push(converted);
             } else {
                 let text = value.to_varchar()?;

@@ -79,6 +79,53 @@ pub(super) fn child_quoting(child: &LogicalType) -> Option<NestedQuoting> {
     (!child.is_nested()).then_some(NestedQuoting::Value)
 }
 
+/// 2.0.1 `NestedToVarcharCast::WrapChildCast` (`QuotedChildCast`): the cast of a VARIANT child
+/// of a nested value to VARCHAR quotes each value's text like a string, unless the value is
+/// NULL, an OBJECT or an ARRAY, whose text is nested already. Other child casts are kept.
+pub(super) fn wrap_child_cast(child_cast: BoundCastInfo, child_type: &LogicalType) -> BoundCastInfo {
+    if child_type.id() != LogicalTypeId::Variant {
+        return child_cast;
+    }
+    BoundCastInfo::new(move |source, result, count, params| {
+        let mut text = Vector::flat(LogicalType::VARCHAR, count.max(1));
+        let all_converted = child_cast.execute(source, &mut text, count, params)?;
+        let text = text.flattened(count);
+        let unquoted = variant_unquoted_rows(source, count)?;
+        let written = cast_rows_to_string(&text, result, count, params, |row, out| {
+            let bytes = text.string_bytes(row);
+            if unquoted[row] {
+                out.extend_from_slice(bytes);
+            } else {
+                write_nested_string(bytes, NestedQuoting::Value, out);
+            }
+            Ok(())
+        })?;
+        Ok(all_converted && written)
+    })
+}
+
+/// `GetUnquotedRows` of a VARIANT vector: the rows written as they are (NULLs, VARIANT NULLs,
+/// OBJECTs and ARRAYs).
+fn variant_unquoted_rows(source: &Vector, count: usize) -> Result<Vec<bool>> {
+    use roastedduck_types::variant::VariantLogicalType as V;
+    let nested_or_null = |type_id: V| matches!(type_id, V::VariantNull | V::Object | V::Array);
+    let mut unquoted = vec![true; count];
+    if let Some(view) = roastedduck_types::variant_vector::VariantVectorView::new(source) {
+        for (row, flag) in unquoted.iter_mut().enumerate() {
+            if view.is_valid(row) {
+                *flag = nested_or_null(view.type_id(view.slot(row), 0)?);
+            }
+        }
+    } else {
+        for (row, flag) in unquoted.iter_mut().enumerate() {
+            if let Some(data) = roastedduck_types::variant::VariantData::from_vector(source, row)? {
+                *flag = nested_or_null(data.type_id(0)?);
+            }
+        }
+    }
+    Ok(unquoted)
+}
+
 /// Appends row `row` of the VARCHAR vector `text` as an element of a nested value's text.
 pub(super) fn write_element(text: &Vector, row: usize, quoting: Option<NestedQuoting>, out: &mut Vec<u8>) {
     if text.is_null(row) {
@@ -217,7 +264,10 @@ fn from_list(
             })
         }
         LogicalTypeId::Varchar => {
-            let child_cast = set.get_cast_function(source_child, &LogicalType::VARCHAR)?;
+            let child_cast = wrap_child_cast(
+                set.get_cast_function(source_child, &LogicalType::VARCHAR)?,
+                source_child,
+            );
             BoundCastInfo::new(move |source, result, count, params| {
                 list_to_varchar(&child_cast, source, result, count, params)
             })
@@ -343,7 +393,10 @@ fn from_array(
     let (source_child, _) = source.array_child().ok_or_else(|| missing_child(source))?;
     Ok(Some(match target.id() {
         LogicalTypeId::Varchar => {
-            let child_cast = set.get_cast_function(source_child, &LogicalType::VARCHAR)?;
+            let child_cast = wrap_child_cast(
+                set.get_cast_function(source_child, &LogicalType::VARCHAR)?,
+                source_child,
+            );
             BoundCastInfo::new(move |source, result, count, params| {
                 array_to_varchar(&child_cast, source, result, count, params)
             })
@@ -431,7 +484,12 @@ fn from_map(
         LogicalTypeId::Varchar => {
             let text_type = LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR);
             let text_entry = text_type.child_type().ok_or_else(|| missing_child(&text_type))?;
-            let entry_cast = set.get_cast_function(source_entry, text_entry)?;
+            // The key and value casts quote VARIANT text (`WrapChildCast` on the entry fields).
+            let plan = super::structs::StructCastPlan::bind(set, source_entry, text_entry)?
+                .wrap_child_casts_for_varchar(source_entry);
+            let entry_cast = BoundCastInfo::new(move |source, result, count, params| {
+                plan.execute(source, result, count, params)
+            });
             BoundCastInfo::new(move |source, result, count, params| {
                 map_to_varchar(&entry_cast, source, result, count, params)
             })

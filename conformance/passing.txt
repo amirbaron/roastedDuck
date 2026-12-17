@@ -39,6 +39,7 @@ test/fuzzer/afl/window_type_mismatch.test
 test/fuzzer/duckfuzz/arg_minmax_by_decimal.test
 test/fuzzer/duckfuzz/array_const_columndatacopy.test
 test/fuzzer/duckfuzz/array_const_null_cast.test
+test/fuzzer/duckfuzz/array_distance.test
 test/fuzzer/duckfuzz/array_group_by_sample.test
 test/fuzzer/duckfuzz/array_hash.test
 test/fuzzer/duckfuzz/array_list_gather_cast.test
@@ -103,6 +104,7 @@ test/fuzzer/duckfuzz/vector_size_out_of_range.test
 test/fuzzer/duckfuzz/vector_type.test
 test/fuzzer/duckfuzz/visit_operator_expressions_in_column_lifetime_analyzer.test
 test/fuzzer/duckfuzz/window_expression_equality.test
+test/fuzzer/duckfuzz/window_negate_stats.test
 test/fuzzer/duckfuzz/window_null_range.test
 test/fuzzer/duckfuzz/window_order_bind_failure.test
 test/fuzzer/fuzz_not_operator.test
@@ -2019,6 +2021,7 @@ test/sql/copy/parquet/union_by_name_struct_projection.test
 test/sql/copy/parquet/variant_binary_as_string_stats.test
 test/sql/copy/parquet/writer/list_of_bools.test_slow
 test/sql/copy/parquet/writer/parquet_large_blobs.test_slow
+test/sql/copy/parquet/writer/parquet_test_all_types.test
 test/sql/copy/parquet/writer/parquet_timetz_roundtrip.test
 test/sql/copy/parquet/writer/parquet_write_booleans.test
 test/sql/copy/parquet/writer/parquet_write_compression_level.test
@@ -2677,6 +2680,7 @@ test/sql/function/timestamp/test_icu_datepart_ns.test
 test/sql/function/timestamp/test_icu_datetrunc.test
 test/sql/function/timestamp/test_icu_makedate.test
 test/sql/function/timestamp/test_icu_strftime.test
+test/sql/function/timestamp/test_icu_strptime.test
 test/sql/function/timestamp/test_last_modified.test
 test/sql/function/timestamp/test_now.test
 test/sql/function/timestamp/test_now_prepared.test
@@ -2698,11 +2702,14 @@ test/sql/function/variant/variant_array_length.test
 test/sql/function/variant/variant_cast_roundtrip.test
 test/sql/function/variant/variant_contains.test
 test/sql/function/variant/variant_exists.test
+test/sql/function/variant/variant_extract_string.test
 test/sql/function/variant/variant_extract_try_cast.test
 test/sql/function/variant/variant_group_array.test
 test/sql/function/variant/variant_keys.test
 test/sql/function/variant/variant_normalize.test
 test/sql/function/variant/variant_shredded_extract_nested.test
+test/sql/function/variant/variant_type.test
+test/sql/function/variant/variant_typeof.test
 test/sql/generated_columns/stored/basic.test
 test/sql/generated_columns/virtual/alter_table.test
 test/sql/generated_columns/virtual/ambiguity.test
@@ -3273,6 +3280,7 @@ test/sql/optimizer/predicate_factoring.test
 test/sql/optimizer/projection_placement/lift_through_left_join_filter.test
 test/sql/optimizer/projection_placement/lift_through_nested_joins.test
 test/sql/optimizer/pushdown_extract_multiple_filters.test
+test/sql/optimizer/remove_unused_columns_nested_struct_cast.test
 test/sql/optimizer/secure_view_build_side.test_slow
 test/sql/optimizer/secure_view_fallible_functions.test
 test/sql/optimizer/secure_view_join_order.test
@@ -3280,6 +3288,7 @@ test/sql/optimizer/secure_view_pushdown.test
 test/sql/optimizer/secure_view_pushdown_compression.test
 test/sql/optimizer/secure_view_statistics.test
 test/sql/optimizer/string_stats_merge_truncated_prefix.test
+test/sql/optimizer/struct_extract_cast_filter.test
 test/sql/optimizer/struct_extract_struct_pack_collation.test
 test/sql/optimizer/test_common_subplan_cte_binding_order.test
 test/sql/optimizer/test_common_subplan_nested_bindings.test
@@ -3298,6 +3307,7 @@ test/sql/optimizer/topn_window_elimination_max_n.test
 test/sql/optimizer/topn_window_elimination_multiplicity.test
 test/sql/optimizer/topn_window_elimination_nullable_order.test
 test/sql/optimizer/topn_window_set_elimination.test
+test/sql/optimizer/try_struct_extract_cast.test
 test/sql/optimizer/tuple_cast_pushdown.test
 test/sql/optimizer/window_self_join_optimizer_csv.test
 test/sql/order/hugeint_order_by_extremes.test
@@ -3746,6 +3756,7 @@ test/sql/returning/returning_insert.test
 test/sql/returning/returning_large.test
 test/sql/returning/returning_update.test
 test/sql/sample/bernoulli_sampling.test_slow
+test/sql/sample/can_sample_from_ingested_files.test
 test/sql/sample/get_multiple_samples_small.test_slow
 test/sql/sample/large_reservoir_sample.test_slow
 test/sql/sample/large_sample.test_slow
@@ -4441,11 +4452,13 @@ test/sql/storage/types/variant/null_tests.test_slow
 test/sql/storage/types/variant/struct_of_variant.test
 test/sql/storage/types/variant/test_all_types.test
 test/sql/storage/types/variant/test_all_types_single_object.test
+test/sql/storage/types/variant/test_all_types_single_table.test
 test/sql/storage/types/variant/test_all_types_variant.test
 test/sql/storage/types/variant/update.test
 test/sql/storage/types/variant/variant_comparator_shredded.test
 test/sql/storage/types/variant/variant_extract_filter_pushdown.test
 test/sql/storage/types/variant/variant_extract_pushdown_zonemap.test_slow
+test/sql/storage/types/variant/variant_extract_stats.test
 test/sql/storage/types/variant/variant_index.test
 test/sql/storage/types/variant/variant_null_missing.test
 test/sql/storage/types/variant/variant_null_shredding_inconsistency_issue.test
@@ -5232,6 +5245,7 @@ test/sql/types/struct/remap_struct_size.test
 test/sql/types/struct/struct_case.test
 test/sql/types/struct/struct_case_insensitivity.test
 test/sql/types/struct/struct_cast.test
+test/sql/types/struct/struct_cast_parent_path_order.test
 test/sql/types/struct/struct_cast_superset.test
 test/sql/types/struct/struct_comparison.test
 test/sql/types/struct/struct_concat.test
@@ -5268,6 +5282,7 @@ test/sql/types/struct/unnest_big_struct.test_slow
 test/sql/types/struct/unnest_struct.test
 test/sql/types/struct/unnest_struct_mix.test
 test/sql/types/struct/update_empty_row.test
+test/sql/types/test_all_types.test_slow
 test/sql/types/test_date_cast.test
 test/sql/types/test_null_type.test
 test/sql/types/test_qualified_type_cast.test
@@ -5349,15 +5364,19 @@ test/sql/types/variant/tpch_test_through_json.test
 test/sql/types/variant/try_cast_from_variant.test
 test/sql/types/variant/try_cast_nested_list_writer.test
 test/sql/types/variant/variant_cast_parameter_stats.test
+test/sql/types/variant/variant_cast_parent_path_order.test
 test/sql/types/variant/variant_cast_tz_from_string.test
 test/sql/types/variant/variant_casts.test
 test/sql/types/variant/variant_decimal_arithmetic.test
 test/sql/types/variant/variant_distinct.test
 test/sql/types/variant/variant_extract_json_cast_shredded.test
+test/sql/types/variant/variant_icu_casts.test
 test/sql/types/variant/variant_map_to_variant_filter.test
 test/sql/types/variant/variant_object_key_order.test
 test/sql/types/variant/variant_object_key_order_json.test
 test/sql/types/variant/variant_stats_merge_decimal.test
+test/sql/types/variant/variant_struct_cast_parent_projection.test
+test/sql/types/variant/variant_struct_field_subquery_cast_parent.test
 test/sql/types/variant/variant_to_array_try_cast.test
 test/sql/types/variant/variant_to_json_null.test
 test/sql/unnest/list_constant_reference.test
@@ -5493,6 +5512,7 @@ test/sql/window/test_rank.test
 test/sql/window/test_scalar_window.test
 test/sql/window/test_single_following_frame.test
 test/sql/window/test_split_partition_heap.test
+test/sql/window/test_streaming_lead_lag.test_slow
 test/sql/window/test_streaming_window_distinct.test
 test/sql/window/test_streaming_window_list.test_slow
 test/sql/window/test_thread_count.test

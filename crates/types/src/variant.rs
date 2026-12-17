@@ -22,134 +22,89 @@ use crate::{
     Timestamp, Uuid, Value, Vector,
 };
 
-/// The type tag of a value inside a VARIANT (DuckDB's `VariantLogicalType`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum VariantLogicalType {
-    VariantNull = 0,
-    BoolTrue = 1,
-    BoolFalse = 2,
-    Int8 = 3,
-    Int16 = 4,
-    Int32 = 5,
-    Int64 = 6,
-    Int128 = 7,
-    Uint8 = 8,
-    Uint16 = 9,
-    Uint32 = 10,
-    Uint64 = 11,
-    Uint128 = 12,
-    Float = 13,
-    Double = 14,
-    Decimal = 15,
-    Varchar = 16,
-    Blob = 17,
-    Uuid = 18,
-    Date = 19,
-    TimeMicros = 20,
-    TimeNanos = 21,
-    TimestampSec = 22,
-    TimestampMilis = 23,
-    TimestampMicros = 24,
-    TimestampNanos = 25,
-    TimeMicrosTz = 26,
-    TimestampMicrosTz = 27,
-    Interval = 28,
-    Object = 29,
-    Array = 30,
-    Bignum = 31,
-    Bitstring = 32,
-    Geometry = 33,
-    /// 2.0.1: `TIMESTAMPTZ_NS`.
-    TimestampNanosTz = 34,
+/// Defines [`VariantLogicalType`] with its tags, its names and [`VariantLogicalType::ALL`] from one
+/// list, so that the tag count ([`VariantLogicalType::ENUM_SIZE`]) can't fall behind a new tag.
+macro_rules! variant_logical_types {
+    ($($(#[$meta:meta])* $variant:ident = $tag:literal => $name:literal,)+) => {
+        /// The type tag of a value inside a VARIANT (DuckDB's `VariantLogicalType`).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum VariantLogicalType {
+            $($(#[$meta])* $variant = $tag,)+
+        }
+
+        impl VariantLogicalType {
+            /// Every tag, in tag order.
+            pub const ALL: [Self; [$($tag),+].len()] = [$(Self::$variant),+];
+
+            /// `VariantLogicalType::ENUM_SIZE`: the number of tags, for tables indexed by tag.
+            pub const ENUM_SIZE: usize = Self::ALL.len();
+
+            /// DuckDB's `EnumUtil::ToString(VariantLogicalType)`.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+        }
+    };
 }
 
-impl VariantLogicalType {
-    const ALL: [Self; 35] = [
-        Self::VariantNull,
-        Self::BoolTrue,
-        Self::BoolFalse,
-        Self::Int8,
-        Self::Int16,
-        Self::Int32,
-        Self::Int64,
-        Self::Int128,
-        Self::Uint8,
-        Self::Uint16,
-        Self::Uint32,
-        Self::Uint64,
-        Self::Uint128,
-        Self::Float,
-        Self::Double,
-        Self::Decimal,
-        Self::Varchar,
-        Self::Blob,
-        Self::Uuid,
-        Self::Date,
-        Self::TimeMicros,
-        Self::TimeNanos,
-        Self::TimestampSec,
-        Self::TimestampMilis,
-        Self::TimestampMicros,
-        Self::TimestampNanos,
-        Self::TimeMicrosTz,
-        Self::TimestampMicrosTz,
-        Self::Interval,
-        Self::Object,
-        Self::Array,
-        Self::Bignum,
-        Self::Bitstring,
-        Self::Geometry,
-        Self::TimestampNanosTz,
-    ];
+variant_logical_types! {
+    VariantNull = 0 => "VARIANT_NULL",
+    BoolTrue = 1 => "BOOL_TRUE",
+    BoolFalse = 2 => "BOOL_FALSE",
+    Int8 = 3 => "INT8",
+    Int16 = 4 => "INT16",
+    Int32 = 5 => "INT32",
+    Int64 = 6 => "INT64",
+    Int128 = 7 => "INT128",
+    Uint8 = 8 => "UINT8",
+    Uint16 = 9 => "UINT16",
+    Uint32 = 10 => "UINT32",
+    Uint64 = 11 => "UINT64",
+    Uint128 = 12 => "UINT128",
+    Float = 13 => "FLOAT",
+    Double = 14 => "DOUBLE",
+    Decimal = 15 => "DECIMAL",
+    Varchar = 16 => "VARCHAR",
+    Blob = 17 => "BLOB",
+    Uuid = 18 => "UUID",
+    Date = 19 => "DATE",
+    TimeMicros = 20 => "TIME_MICROS",
+    TimeNanos = 21 => "TIME_NANOS",
+    TimestampSec = 22 => "TIMESTAMP_SEC",
+    TimestampMilis = 23 => "TIMESTAMP_MILIS",
+    TimestampMicros = 24 => "TIMESTAMP_MICROS",
+    TimestampNanos = 25 => "TIMESTAMP_NANOS",
+    TimeMicrosTz = 26 => "TIME_MICROS_TZ",
+    TimestampMicrosTz = 27 => "TIMESTAMP_MICROS_TZ",
+    Interval = 28 => "INTERVAL",
+    Object = 29 => "OBJECT",
+    Array = 30 => "ARRAY",
+    Bignum = 31 => "BIGNUM",
+    Bitstring = 32 => "BITSTRING",
+    Geometry = 33 => "GEOMETRY",
+    /// 2.0.1: `TIMESTAMPTZ_NS`.
+    TimestampNanosTz = 34 => "TIMESTAMP_NANOS_TZ",
+}
 
+// The tags are dense and in order: `from_u8` and the tables sized by `ENUM_SIZE` index by tag.
+const _: () = {
+    let mut index = 0;
+    while index < VariantLogicalType::ENUM_SIZE {
+        assert!(VariantLogicalType::ALL[index] as usize == index);
+        index += 1;
+    }
+};
+
+impl VariantLogicalType {
     /// The tag stored in `values.type_id`.
     pub fn from_u8(tag: u8) -> Result<Self> {
         Self::ALL
             .get(usize::from(tag))
             .copied()
             .ok_or_else(|| Error::internal(format!("Unrecognized VariantLogicalType: {tag}")))
-    }
-
-    /// DuckDB's `EnumUtil::ToString(VariantLogicalType)`.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::VariantNull => "VARIANT_NULL",
-            Self::BoolTrue => "BOOL_TRUE",
-            Self::BoolFalse => "BOOL_FALSE",
-            Self::Int8 => "INT8",
-            Self::Int16 => "INT16",
-            Self::Int32 => "INT32",
-            Self::Int64 => "INT64",
-            Self::Int128 => "INT128",
-            Self::Uint8 => "UINT8",
-            Self::Uint16 => "UINT16",
-            Self::Uint32 => "UINT32",
-            Self::Uint64 => "UINT64",
-            Self::Uint128 => "UINT128",
-            Self::Float => "FLOAT",
-            Self::Double => "DOUBLE",
-            Self::Decimal => "DECIMAL",
-            Self::Varchar => "VARCHAR",
-            Self::Blob => "BLOB",
-            Self::Uuid => "UUID",
-            Self::Date => "DATE",
-            Self::TimeMicros => "TIME_MICROS",
-            Self::TimeNanos => "TIME_NANOS",
-            Self::TimestampSec => "TIMESTAMP_SEC",
-            Self::TimestampMilis => "TIMESTAMP_MILIS",
-            Self::TimestampMicros => "TIMESTAMP_MICROS",
-            Self::TimestampNanos => "TIMESTAMP_NANOS",
-            Self::TimeMicrosTz => "TIME_MICROS_TZ",
-            Self::TimestampMicrosTz => "TIMESTAMP_MICROS_TZ",
-            Self::Interval => "INTERVAL",
-            Self::Object => "OBJECT",
-            Self::Array => "ARRAY",
-            Self::Bignum => "BIGNUM",
-            Self::Bitstring => "BITSTRING",
-            Self::Geometry => "GEOMETRY",
-            Self::TimestampNanosTz => "TIMESTAMP_NANOS_TZ",
-        }
     }
 
     /// Whether the value is an OBJECT or ARRAY (`VariantUtils::IsNestedType`).
@@ -743,6 +698,18 @@ impl VariantData {
                         ))
                     })
                     .collect::<Result<Vec<_>>>()?;
+                if let [(key, child)] = fields.as_slice()
+                    && key.is_empty()
+                {
+                    // 2.0.1 `ValueConverter::VisitObject`: an empty key can't be a STRUCT member
+                    // name (it would become a TUPLE), so the object is a MAP (`{''=1}`).
+                    let child_type = child.logical_type().clone();
+                    return Ok(Value::map(
+                        LogicalType::VARCHAR,
+                        child_type,
+                        vec![(Value::varchar(""), child.clone())],
+                    ));
+                }
                 Value::struct_value(fields)
             }
         })

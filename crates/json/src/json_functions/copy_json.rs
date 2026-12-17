@@ -108,7 +108,10 @@ fn copy_to_json_plan(input: &CopyPlanInput<'_>) -> Result<CopyPlanRewrite> {
         let format = if !date_format.is_empty() && ty.id() == LogicalTypeId::Date {
             Some(&date_format)
         } else if !timestamp_format.is_empty()
-            && matches!(ty.id(), LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz)
+            && matches!(
+                ty.id(),
+                LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs
+            )
         {
             Some(&timestamp_format)
         } else {

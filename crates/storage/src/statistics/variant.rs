@@ -483,6 +483,25 @@ impl BaseStatistics {
         if let Some(variant) = result.variant_mut() {
             variant.shredded = Some(field.clone());
         }
+        // The extraction can produce NULL when the field's typed value is NULL, even if the
+        // input variant is not: descend through the shredding STRUCTs to the typed value.
+        let mut effective = field;
+        let mut can_have_null = false;
+        loop {
+            can_have_null |= effective.can_have_null();
+            if effective.logical_type().id() != LogicalTypeId::Struct {
+                break;
+            }
+            let typed = typed_stats(effective);
+            if std::ptr::eq(typed, effective) {
+                // A STRUCT without children (not a shredded level).
+                break;
+            }
+            effective = typed;
+        }
+        if can_have_null {
+            result.set_has_null_fast();
+        }
         result
     }
 

@@ -144,12 +144,16 @@ impl ColumnIndex {
     }
 
     /// Whether this path, which has 0 or 1 children at every level, continues `path`
-    /// (`IsChildPathOf`): `path` is a strict prefix of it.
+    /// (`IsChildPathOf`): `path` is a strict prefix of it, with the same types.
     pub fn is_child_path_of(&self, path: &Self) -> bool {
         let mut a = self;
         let mut b = path;
         loop {
             if !a.same_element_as(b) {
+                return false;
+            }
+            if a.ty != b.ty {
+                // A cast parent cannot replace a path through the uncast value.
                 return false;
             }
             match (a.child_indexes.first(), b.child_indexes.first()) {

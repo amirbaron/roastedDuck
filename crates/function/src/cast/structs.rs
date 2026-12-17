@@ -104,6 +104,23 @@ impl StructCastPlan {
         })
     }
 
+    /// Wraps the casts of the VARIANT fields of `source` for a cast to text (2.0.1
+    /// `NestedToVarcharCast::WrapChildCast`, called by the STRUCT and MAP to VARCHAR binds).
+    pub(super) fn wrap_child_casts_for_varchar(mut self, source: &LogicalType) -> Self {
+        let fields = source.struct_children().unwrap_or_default();
+        self.children = std::mem::take(&mut self.children)
+            .into_iter()
+            .map(|(source_index, target_index, cast)| {
+                let cast = match fields.get(source_index) {
+                    Some((_, field_type)) => super::nested::wrap_child_cast(cast, field_type),
+                    None => cast,
+                };
+                (source_index, target_index, cast)
+            })
+            .collect();
+        self
+    }
+
     /// DuckDB's `StructToStructCast`.
     pub(super) fn execute(
         &self,
@@ -285,7 +302,7 @@ fn from_struct(
                     .map(|(name, _)| (name.clone(), LogicalType::VARCHAR))
                     .collect(),
             );
-            let plan = StructCastPlan::bind(set, source, &text_type)?;
+            let plan = StructCastPlan::bind(set, source, &text_type)?.wrap_child_casts_for_varchar(source);
             BoundCastInfo::new(move |source, result, count, params| {
                 struct_to_varchar(&plan, &text_type, source, result, count, params)
             })

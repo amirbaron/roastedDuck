@@ -598,11 +598,16 @@ pub fn to_python(py: Python<'_>, value: &Value, timezone: &str) -> PyResult<Py<P
                 ))?
                 .unbind())
         }
-        L::Timestamp | L::TimestampMs | L::TimestampNs | L::TimestampSec | L::TimestampTz => {
+        L::Timestamp
+        | L::TimestampMs
+        | L::TimestampNs
+        | L::TimestampSec
+        | L::TimestampTz
+        | L::TimestampTzNs => {
             let raw = value.as_i64().unwrap_or_default();
             let micros = match kind.id() {
                 L::TimestampMs => raw.saturating_mul(1000),
-                L::TimestampNs => raw / 1000,
+                L::TimestampNs | L::TimestampTzNs => raw / 1000,
                 L::TimestampSec => raw.saturating_mul(1_000_000),
                 _ => raw,
             };
@@ -629,7 +634,7 @@ pub fn to_python(py: Python<'_>, value: &Value, timezone: &str) -> PyResult<Py<P
                 (t / 1_000_000) % 60,
                 t % 1_000_000,
             ))?;
-            if kind.id() == L::TimestampTz {
+            if matches!(kind.id(), L::TimestampTz | L::TimestampTzNs) {
                 let kwargs = PyDict::new(py);
                 kwargs.set_item("tzinfo", datetime.getattr("timezone")?.getattr("utc")?)?;
                 let result = result.call_method("replace", (), Some(&kwargs))?;

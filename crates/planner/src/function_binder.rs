@@ -868,7 +868,7 @@ impl<'a> FunctionBinder<'a> {
         )?;
         let mut bind_info = None;
         let mut children = children;
-        self.push_aggregate_collations(&mut function, &mut children)?;
+        self.push_aggregate_collations(&mut function, &mut children, aggr_type)?;
         if let Some(bind) = function.bind.clone() {
             let (argument_types, constants) = self.bind_input(&children);
             let aliases: Vec<roastedduck_common::ByteString> =
@@ -918,16 +918,30 @@ impl<'a> FunctionBinder<'a> {
         ))
     }
 
-    /// The collation handling of DuckDB's aggregate binds (`BindMinMax` and
-    /// `ArgMinMaxBase::Bind`): see [`roastedduck_function::AggregateCollation`].
+    /// The collation handling of DuckDB's aggregate binds (`BindMinMax`,
+    /// `ArgMinMaxBase::Bind`, and `BindAggregateFunction`'s `PUSH_DISTINCT_COLLATIONS`): see
+    /// [`roastedduck_function::AggregateCollation`].
     fn push_aggregate_collations(
         &self,
         function: &mut AggregateFunction,
         children: &mut Vec<Expression>,
+        aggr_type: AggregateType,
     ) -> Result<()> {
         use crate::collation_binding::{CollationType, push_collation_with};
         match function.collation {
             roastedduck_function::AggregateCollation::None => {}
+            roastedduck_function::AggregateCollation::PushDistinct => {
+                // A DISTINCT call takes the arguments' comparison keys.
+                if aggr_type == AggregateType::Distinct {
+                    for child in children.iter_mut() {
+                        let ty = child.return_type.clone();
+                        let original =
+                            std::mem::replace(child, Expression::constant(Value::null(LogicalType::SQLNULL)));
+                        *child =
+                            push_collation_with(self.context, original, &ty, CollationType::AllCollations)?.0;
+                    }
+                }
+            }
             roastedduck_function::AggregateCollation::Argument(index) => {
                 // 2.0.1 `ArgMinMaxBase::Bind` / `ArgMinMaxNBind` push the ordering argument's
                 // collation whatever its type (TIMETZ, BIT and VARIANT order by their keys).

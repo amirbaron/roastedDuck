@@ -11,6 +11,9 @@ pub use roastedduck_common::hash::{hash_bytes, murmur_hash64};
 
 /// Hash of NULL.
 pub const NULL_HASH: u64 = 0xbf58_476d_1ce4_e5b9;
+/// Hash of every row of an empty STRUCT or TUPLE, NULL rows included (2.0.1
+/// `StructLoopHash`: "some (arbitrary) constant").
+pub const EMPTY_STRUCT_HASH: u64 = 0x9e37_79b9_7f4a_7c15;
 const MULTIPLIER: u64 = 0xd6e8_feb8_6659_fd93;
 
 /// Combines a running hash with the next one (`CombineHashScalar`).
@@ -100,10 +103,13 @@ fn hash_row(format: &VectorFormat<'_>, row: usize) -> u64 {
                 NULL_HASH
             }
         }
-        // Structs hash their fields only; the struct's own validity is ignored.
+        // Structs hash their fields only; the struct's own validity is ignored. A struct
+        // without fields hashes to a constant.
         FormatKind::Struct => {
             let mut children = format.children.iter();
-            let first = children.next().map_or(NULL_HASH, |child| hash_row(child, row));
+            let first = children
+                .next()
+                .map_or(EMPTY_STRUCT_HASH, |child| hash_row(child, row));
             children.fold(first, |hash, child| combine_row(child, row, hash))
         }
         FormatKind::List => {

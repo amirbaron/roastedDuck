@@ -50,8 +50,8 @@ impl VariantShreddingConfig {
     }
 }
 
-/// The number of [`V`] tags (`VariantLogicalType::ENUM_SIZE`).
-const TYPE_COUNT: usize = V::Geometry as usize + 1;
+/// The number of [`V`] tags (`VariantLogicalType::ENUM_SIZE`, `variant_shredding.hpp`).
+const TYPE_COUNT: usize = V::ENUM_SIZE;
 
 /// The type statistics of one position of the values (`VariantColumnStatsData`): the root,
 /// a field of OBJECTs or the elements of ARRAYs.
@@ -844,8 +844,8 @@ pub(crate) fn shred_rows(
 /// values of `count` rows of an unshredded and a shredded vector.
 ///
 /// Rows of an OBJECT shredded on primitive fields with no unshredded values are written
-/// straight into the VARIANT layout ([`ShreddedObject`]); the others go through
-/// [`VariantValue`]s as in DuckDB (`Unshred` + `VariantValue::ToVARIANT`).
+/// straight into the VARIANT layout ([`ShreddedObject`]); the others are resolved like 2.0.1's
+/// `VariantIterator` (see [`unshred`]) into [`VariantValue`]s and encoded (`ToVariant`).
 pub(crate) fn unshred_rows(
     unshredded: &Vector,
     shredded: &Vector,
@@ -856,7 +856,7 @@ pub(crate) fn unshred_rows(
         let mut values = Vec::with_capacity(count);
         for row in 0..count {
             let variant = VariantData::from_vector(unshredded, row)?;
-            values.push(unshred(variant.as_ref(), shredded, row)?);
+            values.push(unshred_root(variant.as_ref(), shredded, row)?);
         }
         return VariantData::write_vector(&to_variant_data(&values)?, ty);
     };
@@ -866,7 +866,7 @@ pub(crate) fn unshred_rows(
             continue;
         }
         let variant = VariantData::from_vector(unshredded, row)?;
-        let value = unshred(variant.as_ref(), shredded, row)?;
+        let value = unshred_root(variant.as_ref(), shredded, row)?;
         let data = to_variant_data(std::slice::from_ref(&value))?;
         builder.push_data(data.first().and_then(Option::as_ref));
     }
@@ -916,6 +916,11 @@ impl<'a> ShreddedObject<'a> {
 
     /// Writes row `row` if it has no unshredded value; `false` otherwise.
     fn write_row(&self, builder: &mut VariantVectorBuilder, row: usize) -> Result<bool> {
+        if self.level.is_null(row) {
+            // A NULL shredded row: SQL NULL (`VariantIterator::Root`).
+            builder.push_null();
+            return Ok(true);
+        }
         let slot = self.level.sel().slot(row);
         if self.untyped.is_some_and(|untyped| !untyped.is_null(slot)) {
             return Ok(false);
@@ -946,6 +951,31 @@ impl<'a> ShreddedObject<'a> {
         builder.finish_row();
         Ok(true)
     }
+}
+
+/// Whether the values of a shredded primitive field of type `ty` can be read back as
+/// VARIANTs by [`primitive_to_variant`].
+pub(crate) fn reads_as_variant(ty: &LogicalType) -> bool {
+    primitive_variant_type(ty).is_some()
+}
+
+/// The VARIANTs of `count` values of a fully shredded primitive field (the
+/// `VariantNode`s of a flattened primitive level): each value as itself, a NULL as SQL NULL
+/// (what extracting a VARIANT NULL or a missing field gives).
+pub(crate) fn primitive_to_variant(values: &Vector, count: usize, ty: &LogicalType) -> Result<Vector> {
+    let type_id = primitive_variant_type(values.logical_type())
+        .ok_or_else(|| Error::internal("shredded field of a type without a VARIANT reading"))?;
+    let mut builder = VariantVectorBuilder::with_capacity(count);
+    for row in 0..count {
+        if values.is_null(row) {
+            builder.push_null();
+            continue;
+        }
+        builder.start_row();
+        write_primitive(&mut builder, values, row, type_id)?;
+        builder.finish_row();
+    }
+    Ok(builder.finish(ty))
 }
 
 /// The variant type of the values of a primitive column of type `ty` that
@@ -1068,76 +1098,94 @@ pub(crate) fn extract_path<S: AsRef<[u8]>>(input: &Vector, path: &[S], count: us
     roastedduck_types::variant_vector::extract(input, &components, count)
 }
 
-/// `Unshred` for row `row` of a shredded level.
+/// `VariantNode::ResolveShredded` (2.0.1 `variant_iterator.cpp`) for row `row` of a shredded
+/// level, materialized as a [`VariantValue`].
+///
+/// A flattened (fully consistent) primitive level holds the value, a NULL being a VARIANT NULL.
+/// A `STRUCT(typed_value, [untyped_value_index])` wrapper holds a typed value, or else the
+/// 1-based index of the value in the row's unshredded VARIANT, 0 marking a field missing from
+/// its OBJECT; without either it is a VARIANT NULL. Only an OBJECT reads the index next to a
+/// typed value: it points at the OBJECT of its fields that were not shredded.
 fn unshred(variant: Option<&VariantData>, level: &Vector, row: usize) -> Result<VariantValue> {
-    let (typed, typed_row, untyped) = if level.logical_type().id() == LogicalTypeId::Struct {
-        // "typed_value", "untyped_value_index": the fields of the level's row.
-        let slot = level.sel().slot(row);
-        let fields = level
-            .struct_children()
-            .ok_or_else(|| Error::internal("shredded level without its fields"))?;
-        (
-            &fields[TYPED_VALUE_INDEX],
-            slot,
-            fields.get(UNTYPED_VALUE_INDEX).map(|untyped| (untyped, slot)),
-        )
-    } else {
-        (level, row, None)
+    if level.logical_type().id() != LogicalTypeId::Struct {
+        return unshred_typed_value(variant, level, row, 0);
+    }
+    // "typed_value", "untyped_value_index": the fields of the level's row.
+    let slot = level.sel().slot(row);
+    let fields = level
+        .struct_children()
+        .ok_or_else(|| Error::internal("shredded level without its fields"))?;
+    let typed = &fields[TYPED_VALUE_INDEX];
+    let untyped = fields.get(UNTYPED_VALUE_INDEX);
+    let untyped_index = || {
+        untyped
+            .filter(|untyped| !untyped.is_null(slot))
+            .map(|untyped| untyped.values::<u32>()[untyped.sel().slot(slot)])
     };
-    let mut result = unshred_typed_value(variant, typed, typed_row)?;
-    let Some((untyped, untyped_row)) =
-        untyped.filter(|(untyped, untyped_row)| !untyped.is_null(*untyped_row))
-    else {
-        // A NULL `untyped_value_index`: fully shredded.
-        return Ok(result);
-    };
-    let index = untyped.values::<u32>()[untyped.sel().slot(untyped_row)];
-    if index == 0 {
-        return Ok(VariantValue::Missing);
+    if !typed.is_null(slot) {
+        // (At least partially) shredded: only an OBJECT merges the fields left unshredded.
+        let overlay = if typed.logical_type().id() == LogicalTypeId::Struct {
+            untyped_index().unwrap_or(0)
+        } else {
+            0
+        };
+        return unshred_typed_value(variant, typed, slot, overlay);
     }
-    let unshredded = unshredded_value(variant, index)?;
-    if result.is_null() {
-        // Not shredded.
-        return Ok(unshredded);
+    // The typed value is absent: the value, if any, is entirely in the unshredded VARIANT.
+    match untyped_index() {
+        // No unshredded value: a VARIANT NULL.
+        None => Ok(VariantValue::null()),
+        // 0 is reserved for a missing value.
+        Some(0) => Ok(VariantValue::Missing),
+        Some(index) => unshredded_value(variant, index),
     }
-    // A partially shredded OBJECT: its unshredded fields join the shredded ones (an OBJECT
-    // all of whose shredded fields are missing stays missing, like DuckDB's).
-    if let (VariantValue::Object(fields), VariantValue::Object(children)) = (&mut result, unshredded) {
-        for (key, value) in children {
-            VariantValue::add_child(fields, &key, value);
-        }
-    }
-    Ok(result)
 }
 
-/// `UnshredTypedValue` for row `row` of a typed vector.
-fn unshred_typed_value(variant: Option<&VariantData>, typed: &Vector, row: usize) -> Result<VariantValue> {
+/// The root value of row `row` (`VariantIterator::Root`): a NULL shredded row, a missing root
+/// and a VARIANT NULL root are all SQL NULL (which [`to_variant_data`] makes of the last two).
+fn unshred_root(variant: Option<&VariantData>, shredded: &Vector, row: usize) -> Result<VariantValue> {
+    if shredded.logical_type().id() == LogicalTypeId::Struct && shredded.is_null(row) {
+        return Ok(VariantValue::Missing);
+    }
+    unshred(variant, shredded, row)
+}
+
+/// The shredded value at `row` of a typed vector (a `VariantNode` of kind `SHREDDED`); for an
+/// OBJECT, `overlay` is the 1-based index of the OBJECT of its unshredded fields (0: none).
+fn unshred_typed_value(
+    variant: Option<&VariantData>,
+    typed: &Vector,
+    row: usize,
+    overlay: u32,
+) -> Result<VariantValue> {
     if typed.is_null(row) {
+        // A flattened primitive's NULL: a VARIANT NULL.
         return Ok(VariantValue::null());
     }
     let slot = typed.sel().slot(row);
     match typed.logical_type().id() {
         LogicalTypeId::Struct => {
-            // `UnshredTypedObject`: an OBJECT of the fields that are not missing.
+            // `VariantObjectIterator`: the typed fields that are not missing, then the fields
+            // left unshredded. A shredded OBJECT is never missing itself, even when all of its
+            // fields are (`{}`).
             let names = typed.logical_type().struct_children().unwrap_or_default();
             let fields = typed.struct_children().unwrap_or_default();
-            let mut result = VariantValue::Missing;
+            let mut object = BTreeMap::new();
             for ((name, _), field) in names.iter().zip(fields) {
                 let value = unshred(variant, field, slot)?;
-                if matches!(value, VariantValue::Missing) {
-                    continue;
-                }
-                if matches!(result, VariantValue::Missing) {
-                    result = VariantValue::Object(BTreeMap::new());
-                }
-                if let VariantValue::Object(object) = &mut result {
-                    VariantValue::add_child(object, name, value);
+                VariantValue::add_child(&mut object, name, value);
+            }
+            if overlay != 0
+                && let VariantValue::Object(leftover) = unshredded_value(variant, overlay)?
+            {
+                for (key, value) in leftover {
+                    VariantValue::add_child(&mut object, &key, value);
                 }
             }
-            Ok(result)
+            Ok(VariantValue::Object(object))
         }
         LogicalTypeId::List => {
-            // `UnshredTypedArray`.
+            // `VariantArrayIterator`.
             let (elements, _) = typed
                 .list_child()
                 .ok_or_else(|| Error::internal("shredded ARRAY without its elements"))?;
@@ -1261,19 +1309,104 @@ mod tests {
     }
 
     #[test]
-    fn objects_without_shredded_fields_are_lost_like_in_duckdb() {
-        // {'b': 1} shredded on STRUCT(a INTEGER) has unshredded fields only; DuckDB's
-        // unshredding returns NULL for it.
+    fn objects_without_shredded_fields_keep_their_fields() {
+        // {'b': 1} shredded on STRUCT(a INTEGER) has unshredded fields only, and {} has no
+        // fields at all: 2.0.1's `VariantIterator` reads them back as they were (a shredded
+        // OBJECT is never missing).
         let rows = vec![
             variant(&object(vec![("a", Value::integer(2))])),
             variant(&object(vec![("b", Value::integer(1))])),
+            variant(&object(vec![])),
+            variant(&object(vec![("a", Value::null(LogicalType::INTEGER))])),
         ];
         let shredding = crate::statistics::wrap_shredded_levels(&LogicalType::struct_type(vec![(
             "a".into(),
             LogicalType::INTEGER,
         )]));
         let values = roundtrip_on(&rows, &shredding);
-        assert_eq!(values[0], rows[0]);
-        assert_eq!(values[1], None);
+        for (row, value) in rows.iter().zip(&values) {
+            let normalized = row.as_ref().map(|data| data.normalize().unwrap());
+            assert_eq!(value, &normalized);
+        }
+    }
+
+    #[test]
+    fn timestamptz_ns_values_shred_on_timestamptz_ns() {
+        // The last tag (2.0.1's TIMESTAMP_NANOS_TZ) is counted like every other one; the type
+        // table used to end one tag short (review M4 part 2, B1).
+        assert_eq!(TYPE_COUNT, V::TimestampNanosTz as usize + 1);
+        let rows: Vec<_> = (0..4)
+            .map(|nanos| variant(&Value::timestamp_tz_ns(1_700_000_000_000_000_007 + nanos)))
+            .collect();
+        let (shredded_type, values) = roundtrip(&rows);
+        assert_eq!(shredded_type, LogicalType::TIMESTAMP_TZ_NS);
+        assert_eq!(values, rows);
+    }
+
+    #[test]
+    fn shredded_primitives_read_as_the_variants_they_were() {
+        // An extract pushed into a fully shredded field reads its values as VARIANTs without
+        // unshredding: each must be the VARIANT the value was, and a NULL SQL NULL.
+        use roastedduck_types::{Date, Timestamp};
+        let columns: Vec<Vec<Value>> = vec![
+            vec![Value::boolean(true), Value::boolean(false)],
+            vec![Value::tinyint(-3), Value::tinyint(i8::MAX)],
+            vec![Value::integer(7), Value::integer(i32::MIN)],
+            vec![Value::bigint(-1), Value::bigint(i64::MAX)],
+            vec![Value::hugeint(i128::MIN + 1), Value::hugeint(12)],
+            vec![Value::ubigint(u64::MAX), Value::ubigint(0)],
+            vec![Value::float(1.5), Value::float(-0.0)],
+            vec![Value::double(2.25), Value::double(f64::INFINITY)],
+            vec![Value::date(Date(19_000)), Value::date(Date(-1))],
+            vec![
+                Value::timestamp(Timestamp(1_700_000_000_123_456)),
+                Value::timestamp(Timestamp(-7)),
+            ],
+            vec![
+                Value::timestamp_ns(1_700_000_000_123_456_789),
+                Value::timestamp_ns(-7),
+            ],
+            vec![
+                Value::timestamp_tz(Timestamp(1_700_000_000_123_456)),
+                Value::timestamp_tz(Timestamp(3)),
+            ],
+            vec![
+                Value::timestamp_tz_ns(1_700_000_000_123_456_789),
+                Value::timestamp_tz_ns(3),
+            ],
+            vec![Value::decimal(-123, 4, 1), Value::decimal(999, 4, 1)],
+            vec![Value::decimal(123_456_789_012, 18, 3), Value::decimal(-1, 18, 3)],
+            vec![
+                Value::decimal(-(10_i128.pow(37)), 38, 2),
+                Value::decimal(5, 38, 2),
+            ],
+            vec![
+                Value::varchar("short"),
+                Value::varchar("a string longer than twelve bytes"),
+            ],
+            vec![Value::blob(b"\x00\xff"), Value::blob(&[7; 40])],
+        ];
+        for values in columns {
+            let ty = values[0].logical_type().clone();
+            let mut vector = Vector::flat(ty.clone(), values.len() + 1);
+            for (row, value) in values.iter().enumerate() {
+                vector.set_value(row, value).unwrap();
+            }
+            vector.set_null(values.len());
+            assert!(reads_as_variant(&ty), "{ty}");
+            let result = primitive_to_variant(&vector, values.len() + 1, &LogicalType::variant()).unwrap();
+            for (row, value) in values.iter().enumerate() {
+                let expected = variant(value);
+                assert_eq!(
+                    VariantData::from_vector(&result, row).unwrap(),
+                    expected,
+                    "{ty} row {row}"
+                );
+            }
+            assert!(result.is_null(values.len()), "{ty}");
+        }
+        // Types a shredded field is not read back from directly.
+        assert!(!reads_as_variant(&LogicalType::UUID));
+        assert!(!reads_as_variant(&LogicalType::VARCHAR.with_alias("JSON")));
     }
 }

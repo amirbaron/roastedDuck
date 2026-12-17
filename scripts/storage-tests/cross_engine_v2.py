@@ -473,6 +473,9 @@ INSERT INTO var SELECT i, CASE i % 5 WHEN 0 THEN i::VARIANT WHEN 1 THEN ('s' || 
 CREATE TABLE shredded (i INTEGER, v VARIANT);
 INSERT INTO shredded SELECT i, {'id': i, 'name': 'n' || (i % 7), 'ts': TIMESTAMPTZ_NS '2024-01-01 00:00:00+00'
     + to_microseconds(i)}::VARIANT FROM range(5000) r(i);
+CREATE TABLE shredded_ns (i INTEGER, v VARIANT);
+INSERT INTO shredded_ns SELECT i, (TIMESTAMPTZ_NS '2020-01-01 00:00:00.000000001+00' + to_microseconds(i))::VARIANT
+    FROM range(40000) r(i);
 """
 TYPES_TUPLE = r"""
 CREATE TABLE tup (i INTEGER, r TUPLE(INTEGER, VARCHAR), e STRUCT, s STRUCT(a INTEGER, b TUPLE(BIGINT)),
@@ -485,6 +488,8 @@ TYPES_CHANGES = r"""
 UPDATE tz SET t = t + INTERVAL 1 SECOND WHERE i % 3 = 0;
 DELETE FROM var WHERE i % 7 = 0;
 INSERT INTO shredded VALUES (5000, {'id': 5000, 'name': NULL, 'ts': NULL}::VARIANT), (5001, NULL);
+INSERT INTO shredded_ns SELECT 40000 + i, (TIMESTAMPTZ_NS '2021-01-01 00:00:00.000000009+00' + to_microseconds(i))::VARIANT
+    FROM range(35000) r(i);
 """
 TYPES_TUPLE_CHANGES = r"""
 UPDATE tup SET r = row(-i, 'y') WHERE i % 11 = 0;
@@ -497,6 +502,10 @@ TYPES_QUERIES = [
     "SELECT i, v::VARCHAR FROM var WHERE i < 10 ORDER BY i",
     "SELECT count(*), sum(v.id::BIGINT), count(DISTINCT v.name::VARCHAR), max(v.ts::TIMESTAMPTZ_NS) FROM shredded",
     "SELECT i, v::VARCHAR FROM shredded WHERE v.id::INTEGER BETWEEN 100 AND 103 OR i > 4999 ORDER BY i",
+    # 30,000 rows or more of VARIANT TIMESTAMPTZ_NS shred on TIMESTAMPTZ_NS (review M4 part 2, B1)
+    "SELECT count(*), min(v::TIMESTAMPTZ_NS), max(v::TIMESTAMPTZ_NS), sum(epoch_ns(v::TIMESTAMPTZ_NS)::HUGEINT) "
+    "FROM shredded_ns",
+    "SELECT stats(v) FROM shredded_ns LIMIT 1",
 ]
 TYPES_TUPLE_QUERIES = [
     "SELECT count(*), count(r), min(r), max(r), typeof(r), typeof(e), typeof(s), typeof(l) FROM tup GROUP BY ALL",

@@ -417,6 +417,7 @@ fn append_kind(ty: &LogicalType, options: &ClientProperties) -> Result<AppendKin
         | LogicalTypeId::Timestamp
         | LogicalTypeId::TimestampNs
         | LogicalTypeId::TimestampTz
+        | LogicalTypeId::TimestampTzNs
         | LogicalTypeId::BigInt
         | LogicalTypeId::HugeInt
         | LogicalTypeId::UHugeInt

@@ -204,6 +204,32 @@ pub(crate) fn get_time(calendar: &mut Calendar, micros: u64) -> Result<Timestamp
     try_get_time(calendar, micros).ok_or_else(|| Error::conversion("ICU date overflows timestamp range"))
 }
 
+/// `ICUDateFunc::TryGetTimeNS`: the calendar's time plus `nanos`, in nanoseconds, or `None`
+/// if it is out of range.
+pub(crate) fn try_get_time_ns(calendar: &mut Calendar, nanos: u64) -> Option<i64> {
+    let micros = try_get_time(calendar, nanos / Interval::NANOS_PER_MICRO as u64)?;
+    micros.to_timestamp_ns((nanos % Interval::NANOS_PER_MICRO as u64) as i32)
+}
+
+/// `ICUDateFunc::GetTimeNS`.
+pub(crate) fn get_time_ns(calendar: &mut Calendar, nanos: u64) -> Result<i64> {
+    try_get_time_ns(calendar, nanos).ok_or_else(|| Error::conversion("ICU date overflows timestamp_ns range"))
+}
+
+/// `ICUDateFunc::SetTimeNS`: sets the calendar to the nanosecond instant `date` and returns
+/// the ns below the ms.
+pub(crate) fn set_time_ns(calendar: &mut Calendar, date: i64) -> u64 {
+    let mut millis = date / Interval::NANOS_PER_MSEC;
+    let mut nanos = date % Interval::NANOS_PER_MSEC;
+    if nanos < 0 {
+        millis -= 1;
+        nanos += Interval::NANOS_PER_MSEC;
+    }
+    let mut status = Status::ok();
+    calendar.set_time_in_millis(millis as f64, &mut status);
+    nanos as u64
+}
+
 /// `ICUDateFunc::SetTime`: sets the calendar to `date` and returns the µs below the ms.
 pub(crate) fn set_time(calendar: &mut Calendar, date: Timestamp) -> u64 {
     let mut millis = date.0 / MICROS_PER_MSEC;
