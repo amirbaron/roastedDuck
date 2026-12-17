@@ -373,6 +373,27 @@ impl FunctionSignature for roastedduck_function::PragmaFunction {
     }
 }
 
+thread_local! {
+    /// Whether the expression being bound is an index key (2.0.1 `Binder::IsBindingIndexKey`,
+    /// set by the `IndexBinder` while it binds).
+    static BINDING_INDEX_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `bind` as the binding of an index key: argument collations are then only the
+/// explicit ones, as comparison keys and the default collation would change the keys
+/// (`IndexKeyScope` of 2.0.1's `IndexBinder::BindExpression`).
+pub fn bind_index_key<T>(bind: impl FnOnce() -> T) -> T {
+    let previous = BINDING_INDEX_KEY.with(|flag| flag.replace(true));
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BINDING_INDEX_KEY.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(previous);
+    bind()
+}
+
 /// Binds calls against function sets (DuckDB's `FunctionBinder`).
 #[derive(Debug)]
 pub struct FunctionBinder<'a> {
@@ -697,7 +718,10 @@ impl<'a> FunctionBinder<'a> {
         }
         // 2.0.1 `PushCollations`: the collations are pushed into every argument, also without an
         // explicit VARCHAR collation (the default collation, and the collations of TIMETZ,
-        // INTERVAL and VARIANT).
+        // INTERVAL and VARIANT) - except into index keys, which use explicit collations only.
+        if collation.is_empty() && BINDING_INDEX_KEY.with(std::cell::Cell::get) {
+            return Ok(children);
+        }
         let collation_type = (!collation.is_empty()).then(|| {
             LogicalType::with_info(
                 LogicalTypeId::Varchar,

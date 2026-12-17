@@ -132,6 +132,15 @@ pub fn timestamp_add_interval(timestamp: Timestamp, interval: Interval) -> Resul
     timestamp_from_datetime(Date(date.0 + carry), time)
 }
 
+/// A TIMESTAMP_S or TIMESTAMP_MS value (in units of `precision`) as a TIMESTAMP
+/// (`Cast::Operation<timestamp_sec_t/timestamp_ms_t, timestamp_t>`).
+pub fn timestamp_from_precision(value: i64, precision: i64) -> Result<Timestamp> {
+    use roastedduck_types::timestamp::{US_PRECISION, cast_precision};
+    cast_precision(value, precision, US_PRECISION)
+        .map(Timestamp)
+        .ok_or_else(|| Error::conversion("Could not convert Timestamp to higher precision."))
+}
+
 /// `timestamp_ns + interval` (2.0.1 `Interval::Add(timestamp_ns_t, interval_t)`): the
 /// microseconds move by the interval, the nanoseconds stay.
 pub fn timestamp_ns_add_interval(nanos: i64, interval: Interval) -> Result<i64> {
