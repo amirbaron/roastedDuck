@@ -1275,10 +1275,10 @@ pub fn set_schema_properties(ty: &LogicalType, element: &mut SchemaElement, opti
                 ..ParquetLogicalType::default()
             });
         }
-        LogicalTypeId::TimestampNs => {
+        LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs => {
             element.logical_type = Some(ParquetLogicalType {
                 timestamp: Some(TimestampType {
-                    is_adjusted_to_utc: false,
+                    is_adjusted_to_utc: ty.id() == LogicalTypeId::TimestampTzNs,
                     unit: TimeUnit {
                         nanos: Some(NanoSeconds {}),
                         ..TimeUnit::default()
@@ -1352,6 +1352,7 @@ pub fn try_parquet_type(ty: &LogicalType) -> Option<Type> {
         | L::TimestampTz
         | L::TimestampMs
         | L::TimestampNs
+        | L::TimestampTzNs
         | L::TimestampSec => Type::INT64,
         L::Interval | L::Uuid => Type::FIXED_LEN_BYTE_ARRAY,
         L::Decimal => match ty.physical_type() {

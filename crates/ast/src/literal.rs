@@ -527,7 +527,7 @@ impl ParsedExpression {
         }
         if matches!(
             ty.id(),
-            LogicalTypeId::AggregateState | LogicalTypeId::Variant | LogicalTypeId::Geometry
+            LogicalTypeId::LegacyAggregateState | LogicalTypeId::Variant | LogicalTypeId::Geometry
         ) {
             return Err(Error::not_implemented(format!(
                 "The value type {ty} has no SQL constructor yet"

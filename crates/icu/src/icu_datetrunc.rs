@@ -216,6 +216,8 @@ fn date_trunc_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vec
     }
 }
 
+icu_datefunc::ns_kernel!(date_trunc_rows_ns, date_trunc_rows, [1]);
+
 /// `date_trunc` / `datetrunc` (`ICUDateTrunc::AddBinaryTimestampFunction`).
 pub(crate) fn date_trunc_functions() -> Vec<ScalarFunctionSet> {
     ["date_trunc", "datetrunc"]
@@ -228,6 +230,15 @@ pub(crate) fn date_trunc_functions() -> Vec<ScalarFunctionSet> {
                     vec![LogicalType::VARCHAR, LogicalType::TIMESTAMP_TZ],
                     LogicalType::TIMESTAMP_TZ,
                     date_trunc_rows,
+                )
+                .with_bind(icu_datefunc::bind),
+            );
+            set.add(
+                ScalarFunction::new(
+                    name,
+                    vec![LogicalType::VARCHAR, LogicalType::TIMESTAMP_TZ_NS],
+                    LogicalType::TIMESTAMP_TZ,
+                    date_trunc_rows_ns,
                 )
                 .with_bind(icu_datefunc::bind),
             );

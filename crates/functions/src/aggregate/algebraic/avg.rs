@@ -13,8 +13,8 @@ use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, F
 use roastedduck_types::{Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, TimeTz, Value};
 
 use crate::aggregate::distributive::sum::{
-    RepeatedValue, repeated_overflow,
-    hugeint_add, hugeint_multiply, kahan_add, kahan_finalize, wrapping_sum_i64, wrapping_sum_i128,
+    RepeatedValue, hugeint_add, hugeint_multiply, kahan_add, kahan_finalize, repeated_overflow,
+    wrapping_sum_i64, wrapping_sum_i128,
 };
 use crate::operator::{interval_add, interval_multiply};
 use crate::temporal::time_tz_normalized_micros;
@@ -495,10 +495,15 @@ impl UnaryAggregate for IntervalAverage {
     }
 }
 
-/// TIMESTAMP/TIME averages: the rounded integer mean (DuckDB's `DiscreteAverageOperation`).
-struct DiscreteAverage;
+/// TIME averages: the rounded integer mean (DuckDB's `DiscreteAverageOperation`); an exported
+/// state imports only when its mean is a time of day, in units of `UNITS_PER_DAY`
+/// (`ValidateTimeAverageStates`, 2.0.1's `ValidateTimeNSAverageStates` for `TIME_NS`).
+struct DiscreteAverage<const UNITS_PER_DAY: i64>;
 
-impl UnaryAggregate for DiscreteAverage {
+/// The microsecond `DiscreteAverageOperation` (TIME, and the TIMESTAMP and TIMETZ averages built on it).
+type MicrosAverage = DiscreteAverage<{ Interval::MICROS_PER_DAY }>;
+
+impl<const UNITS_PER_DAY: i64> UnaryAggregate for DiscreteAverage<UNITS_PER_DAY> {
     type Input = i64;
     type State = AvgState<i128>;
     type Output = i64;
@@ -550,10 +555,9 @@ impl UnaryAggregate for DiscreteAverage {
         Some(repeated_average(source, target, count))
     }
 
-
     fn import_state(state: &mut AvgState<i128>, value: &Value, ty: &LogicalType) -> Result<()> {
         state.import(value, ty)?;
-        validate_time_average(state, i128::from(Interval::MICROS_PER_DAY))
+        validate_time_average(state, i128::from(UNITS_PER_DAY))
     }
 }
 
@@ -599,7 +603,7 @@ impl UnaryAggregate for TimestampAverage {
         if !Self::is_finite(value) {
             Self::add_infinities(state, Self::infinity(value));
         } else if state.count != Self::INFINITE_COUNT {
-            DiscreteAverage::update(state, value)?;
+            MicrosAverage::update(state, value)?;
         }
         Ok(())
     }
@@ -608,7 +612,7 @@ impl UnaryAggregate for TimestampAverage {
         if !Self::is_finite(value) {
             Self::add_infinities(state, Self::infinity(value));
         } else if state.count != Self::INFINITE_COUNT {
-            DiscreteAverage::update_repeated(state, value, count)?;
+            MicrosAverage::update_repeated(state, value, count)?;
         }
         Ok(())
     }
@@ -652,7 +656,7 @@ impl UnaryAggregate for TimestampAverage {
 
     fn finalize(state: &AvgState<i128>) -> Result<Option<i64>> {
         if state.count != Self::INFINITE_COUNT {
-            return DiscreteAverage::finalize(state);
+            return MicrosAverage::finalize(state);
         }
         Ok(match state.value {
             Self::POSITIVE_INFINITY => Some(i64::MAX),
@@ -696,37 +700,36 @@ impl UnaryAggregate for TimeTzAverage {
 
     #[inline]
     fn update(state: &mut AvgState<i128>, value: TimeTz) -> Result<()> {
-        DiscreteAverage::update(state, time_tz_normalized_micros(value))
+        MicrosAverage::update(state, time_tz_normalized_micros(value))
     }
 
     fn update_repeated(state: &mut AvgState<i128>, value: TimeTz, count: usize) -> Result<()> {
-        DiscreteAverage::update_repeated(state, time_tz_normalized_micros(value), count)
+        MicrosAverage::update_repeated(state, time_tz_normalized_micros(value), count)
     }
 
     fn combine(source: &AvgState<i128>, target: &mut AvgState<i128>) -> Result<()> {
-        DiscreteAverage::combine(source, target)
+        MicrosAverage::combine(source, target)
     }
 
     fn finalize(state: &AvgState<i128>) -> Result<Option<TimeTz>> {
-        Ok(DiscreteAverage::finalize(state)?.map(|micros| TimeTz::new(roastedduck_types::Time(micros), 0)))
+        Ok(MicrosAverage::finalize(state)?.map(|micros| TimeTz::new(roastedduck_types::Time(micros), 0)))
     }
 
     // 2.0.1 `TimeAverageStateLayout`.
     fn state_type(input: &StateTypeInput<'_>) -> Option<LogicalType> {
-        DiscreteAverage::state_type(input)
+        MicrosAverage::state_type(input)
     }
 
     fn export_state(state: &AvgState<i128>, ty: &LogicalType) -> Result<Value> {
-        DiscreteAverage::export_state(state, ty)
+        MicrosAverage::export_state(state, ty)
     }
 
     fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
         Some(repeated_average(source, target, count))
     }
 
-
     fn import_state(state: &mut AvgState<i128>, value: &Value, ty: &LogicalType) -> Result<()> {
-        DiscreteAverage::import_state(state, value, ty)
+        MicrosAverage::import_state(state, value, ty)
     }
 }
 
@@ -783,11 +786,25 @@ pub fn avg_functions() -> Result<AggregateFunctionSet> {
         LogicalType::TIMESTAMP_TZ,
         LogicalType::TIMESTAMP_TZ,
     ));
-    set.add(average::<DiscreteAverage>(LogicalType::TIME, LogicalType::TIME));
+    set.add(average::<MicrosAverage>(LogicalType::TIME, LogicalType::TIME));
     set.add(average::<TimeTzAverage>(
         LogicalType::TIME_TZ,
         LogicalType::TIME_TZ,
     ));
+    // 2.0.1's `TimestampNSAverageOperation<timestamp_ns_t>` / `<timestamp_tz_ns_t>`: the
+    // nanosecond timestamps share the microsecond ones' infinities, so the operation is
+    // `TimestampAverageOperation` reading the state as nanoseconds.
+    set.add(average::<TimestampAverage>(
+        LogicalType::TIMESTAMP_NS,
+        LogicalType::TIMESTAMP_NS,
+    ));
+    set.add(average::<TimestampAverage>(
+        LogicalType::TIMESTAMP_TZ_NS,
+        LogicalType::TIMESTAMP_TZ_NS,
+    ));
+    set.add(average::<
+        DiscreteAverage<{ Interval::MICROS_PER_DAY * Interval::NANOS_PER_MICRO }>,
+    >(LogicalType::TIME_NS, LogicalType::TIME_NS));
     Ok(set.renamed("avg"))
 }
 

@@ -628,9 +628,14 @@ fn primitive_values(ty: &LogicalType) -> Result<Box<dyn ValueWriter>> {
         L::TinyInt => standard::<Numeric<TinyInt>>(false),
         L::SmallInt => standard::<Numeric<SmallInt>>(false),
         L::Integer | L::Date => standard::<Numeric<Integer>>(false),
-        L::BigInt | L::Time | L::TimeNs | L::Timestamp | L::TimestampTz | L::TimestampMs | L::TimestampNs => {
-            standard::<Numeric<BigInt>>(false)
-        }
+        L::BigInt
+        | L::Time
+        | L::TimeNs
+        | L::Timestamp
+        | L::TimestampTz
+        | L::TimestampMs
+        | L::TimestampNs
+        | L::TimestampTzNs => standard::<Numeric<BigInt>>(false),
         L::TimeTz => standard::<Numeric<TimeTz>>(false),
         L::HugeInt => standard::<HugeIntAsDouble<i128>>(false),
         L::UHugeInt => standard::<HugeIntAsDouble<u128>>(false),

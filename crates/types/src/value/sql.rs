@@ -25,6 +25,7 @@ impl Value {
             | LogicalTypeId::Timestamp
             | LogicalTypeId::TimeTz
             | LogicalTypeId::TimestampTz
+            | LogicalTypeId::TimestampTzNs
             | LogicalTypeId::TimestampSec
             | LogicalTypeId::TimestampMs
             | LogicalTypeId::TimestampNs

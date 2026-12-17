@@ -412,8 +412,14 @@ fn bind_binary_date_part(
         let part = Part::parse(&part_name)?;
         if !part.is_bigint() {
             function.return_type = LogicalType::DOUBLE;
-            function.kernel =
-                Arc::new(|args, state, result| unary_double(&second_column(args), state, result));
+            function.kernel = if input.argument_types[1].id() == LogicalTypeId::TimestampTzNs {
+                Arc::new(|args, state, result| {
+                    let args = icu_datefunc::trunc_ns_args(&second_column(args), &[0])?;
+                    unary_double(&args, state, result)
+                })
+            } else {
+                Arc::new(|args, state, result| unary_double(&second_column(args), state, result))
+            };
             let adapter = Adapter::Double(part_code_double_factory(part)?);
             return Ok(Some(Arc::new(BindAdapterData {
                 data: BindData::from_client(input.client),
@@ -617,20 +623,37 @@ fn bind_adapter(
     }
 }
 
+use crate::icu_datefunc::ns_kernel;
+
+ns_kernel!(unary_double_ns, unary_double, [0]);
+ns_kernel!(unary_bigint_ns, unary_bigint, [0]);
+ns_kernel!(binary_timestamp_function_ns, binary_timestamp_function, [1]);
+// The struct bind drops the constant part list, so the timestamp is the only column.
+ns_kernel!(struct_function_ns, struct_function, [0]);
+ns_kernel!(unary_date_ns, unary_date, [0]);
+ns_kernel!(unary_text_ns, unary_text, [0]);
+
 /// `ICUDatePart::AddUnaryPartCodeFunctions`.
 fn unary_part_set(name: &str, result_type: LogicalType) -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new(name);
-    let kernel = if result_type == LogicalType::DOUBLE {
-        unary_double
+    let (kernel, kernel_ns): (ScalarKernel, ScalarKernel) = if result_type == LogicalType::DOUBLE {
+        (unary_double, unary_double_ns)
     } else {
-        unary_bigint
+        (unary_bigint, unary_bigint_ns)
     };
     set.add(
-        ScalarFunction::new(name, vec![LogicalType::TIMESTAMP_TZ], result_type, kernel)
+        ScalarFunction::new(name, vec![LogicalType::TIMESTAMP_TZ], result_type.clone(), kernel)
+            .with_bind(bind_unary_date_part),
+    );
+    set.add(
+        ScalarFunction::new(name, vec![LogicalType::TIMESTAMP_TZ_NS], result_type, kernel_ns)
             .with_bind(bind_unary_date_part),
     );
     set.fallible()
 }
+
+/// A scalar kernel.
+type ScalarKernel = fn(&DataChunk, &mut FunctionState, &mut Vector) -> Result<()>;
 
 /// `ICUDatePart::AddDatePartFunctions`.
 fn date_part_set(name: &str) -> ScalarFunctionSet {
@@ -654,6 +677,28 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
         .with_bind(bind_struct)
         .with_serialize(serialize_struct),
     );
+    set.add(
+        ScalarFunction::new(
+            name,
+            vec![LogicalType::VARCHAR, LogicalType::TIMESTAMP_TZ_NS],
+            LogicalType::BIGINT,
+            binary_timestamp_function_ns,
+        )
+        .with_bind(bind_binary_date_part),
+    );
+    set.add(
+        ScalarFunction::new(
+            name,
+            vec![
+                LogicalType::list(LogicalType::VARCHAR),
+                LogicalType::TIMESTAMP_TZ_NS,
+            ],
+            LogicalType::struct_type(Vec::new()),
+            struct_function_ns,
+        )
+        .with_bind(bind_struct)
+        .with_serialize(serialize_struct),
+    );
     set.fallible()
 }
 
@@ -661,12 +706,17 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
 fn adapter_set(
     name: &str,
     result_type: LogicalType,
-    kernel: fn(&DataChunk, &mut FunctionState, &mut Vector) -> Result<()>,
+    kernel: ScalarKernel,
+    kernel_ns: ScalarKernel,
     adapter: Adapter,
 ) -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new(name);
     set.add(
-        ScalarFunction::new(name, vec![LogicalType::TIMESTAMP_TZ], result_type, kernel)
+        ScalarFunction::new(name, vec![LogicalType::TIMESTAMP_TZ], result_type.clone(), kernel)
+            .with_bind(bind_adapter(adapter)),
+    );
+    set.add(
+        ScalarFunction::new(name, vec![LogicalType::TIMESTAMP_TZ_NS], result_type, kernel_ns)
             .with_bind(bind_adapter(adapter)),
     );
     set.fallible()
@@ -715,6 +765,7 @@ pub(crate) fn date_part_functions() -> Vec<ScalarFunctionSet> {
         "last_day",
         LogicalType::DATE,
         unary_date,
+        unary_date_ns,
         Adapter::Date(make_last_day),
     ));
     // register the dayname/monthname functions
@@ -722,12 +773,14 @@ pub(crate) fn date_part_functions() -> Vec<ScalarFunctionSet> {
         "monthname",
         LogicalType::VARCHAR,
         unary_text,
+        unary_text_ns,
         Adapter::Text(month_name),
     ));
     sets.push(adapter_set(
         "dayname",
         LogicalType::VARCHAR,
         unary_text,
+        unary_text_ns,
         Adapter::Text(day_name),
     ));
     // finally the actual date_part function

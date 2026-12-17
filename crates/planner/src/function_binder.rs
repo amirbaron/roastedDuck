@@ -164,6 +164,7 @@ fn switch_varchar_comparison(ty: &LogicalType) -> bool {
             | L::TimestampNs
             | L::Interval
             | L::TimestampTz
+            | L::TimestampTzNs
             | L::TimeTz
             | L::IntegerLiteral
     )

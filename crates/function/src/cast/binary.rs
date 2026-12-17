@@ -75,7 +75,7 @@ fn from_blob(target: &LogicalType) -> Option<BoundCastInfo> {
             })
         }),
         // An exported aggregate state read back from its bytes.
-        LogicalTypeId::AggregateState => BoundCastInfo::reinterpret(),
+        LogicalTypeId::LegacyAggregateState => BoundCastInfo::reinterpret(),
         _ => return None,
     })
 }

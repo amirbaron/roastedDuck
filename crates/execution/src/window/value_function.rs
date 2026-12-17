@@ -858,6 +858,7 @@ fn fill_value_ok(column: &Vector, row: usize) -> bool {
         }
         LogicalTypeId::Timestamp
         | LogicalTypeId::TimestampTz
+        | LogicalTypeId::TimestampTzNs
         | LogicalTypeId::TimestampSec
         | LogicalTypeId::TimestampMs
         | LogicalTypeId::TimestampNs => {

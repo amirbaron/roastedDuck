@@ -393,7 +393,7 @@ pub fn lttb_functions() -> AggregateFunctionSet {
         LogicalType::TIMESTAMP_MS,
         LogicalType::TIMESTAMP_NS,
         LogicalType::TIMESTAMP_TZ,
-        // TIMESTAMP_TZ_NS: a 2.0.1 type of M4 part 2.
+        LogicalType::TIMESTAMP_TZ_NS,
     ] {
         set.add(overload::<i64, f32>(&x_type, &float));
         set.add(overload::<i64, f64>(&x_type, &double));

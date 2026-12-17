@@ -129,15 +129,10 @@ impl Timestamp {
     }
 
     /// The timestamp at `time` on `date`, or `None` if it is out of range
-    /// (`Timestamp::TryFromDatetime`).
-    ///
-    /// The day is scaled to microseconds before the time is added, so the last partial day
-    /// before the minimum timestamp is rejected even though its values would fit.
+    /// (`Timestamp::TryFromDatetime`, 2.0.1's `TryCombineUnits`: the last partial day before
+    /// the minimum timestamp, whose midnight does not fit, is reachable from the next day).
     pub const fn from_datetime(date: Date, time: Time) -> Option<Self> {
-        let Some(day_start) = (date.0 as i64).checked_mul(MICROS_PER_DAY) else {
-            return None;
-        };
-        match day_start.checked_add(time.0) {
+        match combine_units(date.0 as i64, time.0, MICROS_PER_DAY) {
             Some(value) if Self(value).is_finite() => Some(Self(value)),
             _ => None,
         }
@@ -198,16 +193,13 @@ impl Timestamp {
         }
     }
 
-    /// The date and time parts, or `None` for infinities and the few values whose day does
-    /// not fit in microseconds (`Timestamp::Convert`, which raises
-    /// `Date out of range in timestamp conversion`).
+    /// The date and time parts (2.0.1's `Timestamp::Convert`: the date rounded towards
+    /// negative infinity and the time of day, so every value has them); `None` for infinities.
     pub const fn to_datetime(self) -> Option<(Date, Time)> {
-        let date = self.to_date();
-        match (date.0 as i64).checked_mul(MICROS_PER_DAY) {
-            // `day_start <= self.0 < day_start + MICROS_PER_DAY`, so this cannot overflow.
-            Some(day_start) => Some((date, Time(self.0 - day_start))),
-            None => None,
+        if !self.is_finite() {
+            return None;
         }
+        Some((self.to_date(), self.to_time()))
     }
 
     /// Parses a timestamp string into its parts (`Timestamp::TryConvertTimestampTZ`).
@@ -364,22 +356,29 @@ impl Timestamp {
     }
 
     /// Appends DuckDB's text form of a `TIMESTAMP_NS` value,
-    /// `<date> HH:MM:SS[.fffffffff]` or `infinity`/`-infinity` (`StringFromTimestamp<true>`).
-    ///
-    /// Fails like DuckDB for the values in the last partial day before the minimum, whose
-    /// day does not fit in nanoseconds.
+    /// `<date> HH:MM:SS[.fffffffff]` or `infinity`/`-infinity` (`StringFromTimestamp<true>`,
+    /// with 2.0.1's `Timestamp::Convert`: `GetDateNS` and `GetTimeNs`, so every value renders).
+    #[allow(clippy::unnecessary_wraps, reason = "the signature of the other timestamp writers")]
     pub fn write_ns_to(nanos: i64, out: &mut Vec<u8>) -> Result<()> {
         if Self(nanos).write_infinity(out) {
             return Ok(());
         }
-        let date = Self(nanos.div_euclid(NANOS_PER_MICRO)).to_date();
-        let day_start = i64::from(date.0)
-            .checked_mul(NANOS_PER_DAY)
-            .ok_or_else(|| Error::conversion("Date out of range in timestamp_ns conversion"))?;
+        // |i64| / NANOS_PER_DAY < 2^17, so the cast is lossless.
+        let date = Date(nanos.div_euclid(NANOS_PER_DAY) as i32);
         date.write_ymd(out);
         out.push(b' ');
-        // `day_start <= nanos < day_start + NANOS_PER_DAY`, so this cannot overflow.
-        push_time_of_day(out, (nanos - day_start).unsigned_abs(), 9);
+        push_time_of_day(out, nanos.rem_euclid(NANOS_PER_DAY).unsigned_abs(), 9);
+        Ok(())
+    }
+
+    /// Appends DuckDB's text form of a `TIMESTAMPTZ_NS` value in UTC,
+    /// `<date> HH:MM:SS[.fffffffff]+00` (`StringFromTimestamp<timestamp_tz_ns_t>`).
+    pub fn write_tz_ns_to(nanos: i64, out: &mut Vec<u8>) -> Result<()> {
+        if Self(nanos).write_infinity(out) {
+            return Ok(());
+        }
+        Self::write_ns_to(nanos, out)?;
+        out.extend_from_slice(b"+00");
         Ok(())
     }
 
@@ -469,12 +468,16 @@ impl Timestamp {
         if !self.is_finite() {
             return Some(self.0);
         }
-        let Some(scaled) = self.0.checked_mul(NANOS_PER_MICRO) else {
+        // 2.0.1 computes in 128 bits, so `-infinity`'s neighbour i64::MIN is reachable.
+        let value = self.0 as i128 * NANOS_PER_MICRO as i128 + nanos as i128;
+        if value < i64::MIN as i128 || value > i64::MAX as i128 {
             return None;
-        };
-        match scaled.checked_add(nanos as i64) {
-            Some(value) if Self(value).is_finite() => Some(value),
-            _ => None,
+        }
+        let value = value as i64;
+        if Self(value).is_finite() {
+            Some(value)
+        } else {
+            None
         }
     }
 
@@ -545,6 +548,67 @@ pub(crate) fn parse_utc_offset(input: &[u8], pos: usize) -> Option<(i32, i32, i3
         Some(seconds) => Some((hours, minutes, sign * seconds, cur + 2)),
         None => Some((hours, minutes, 0, cur)),
     }
+}
+
+/// 2.0.1 `Timestamp::TryCombineUnits`: `whole * unit + part`, also when only the sum fits
+/// (a negative `whole` is moved one unit towards zero first).
+pub const fn combine_units(whole: i64, part: i64, unit: i64) -> Option<i64> {
+    if let Some(whole_units) = whole.checked_mul(unit) {
+        return whole_units.checked_add(part);
+    }
+    if whole >= 0 {
+        return None;
+    }
+    // start from the next whole unit, which still fits when the sum does
+    match (whole + 1).checked_mul(unit) {
+        Some(whole_units) => whole_units.checked_add(part - unit),
+        None => None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// 2.0.1's precision casts (`TryCastTimestampBase` in `cast_operators.cpp`): every timestamp
+// type is an `i64` count of units since the epoch, `PRECISION` units per second.
+// ---------------------------------------------------------------------------------------
+
+/// Units per second of `TIMESTAMP_S` (`timestamp_sec_t::PRECISION`).
+pub const SEC_PRECISION: i64 = 1;
+/// Units per second of `TIMESTAMP_MS` (`timestamp_ms_t::PRECISION`).
+pub const MS_PRECISION: i64 = 1_000;
+/// Units per second of `TIMESTAMP` and `TIMESTAMPTZ` (`timestamp_t::PRECISION`).
+pub const US_PRECISION: i64 = 1_000_000;
+/// Units per second of `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` (`timestamp_ns_t::PRECISION`).
+pub const NS_PRECISION: i64 = 1_000_000_000;
+
+/// Converts a raw timestamp value from `src` to `dst` units per second (2.0.1's
+/// `TryCastTimestampBase`): infinities pass through, scaling up fails on overflow, and scaling
+/// down rounds half away from the epoch and fails when the rounded value is no finite
+/// timestamp in microseconds.
+pub const fn cast_precision(value: i64, src: i64, dst: i64) -> Option<i64> {
+    if src == dst || !Timestamp::is_finite_raw(value) {
+        return Some(value);
+    }
+    if src < dst {
+        return value.checked_mul(dst / src);
+    }
+    // Round away from the epoch; scale first so we don't overflow.
+    let scaling = src / dst / 2;
+    let mut result = value / scaling;
+    if result < 0 {
+        result -= 1;
+    } else {
+        result += 1;
+    }
+    result /= 2;
+    // Rounding can go past the largest (or smallest) timestamp: the result must still be a
+    // valid timestamp.
+    if dst < US_PRECISION {
+        match result.checked_mul(US_PRECISION / dst) {
+            Some(micros) if Timestamp::is_finite_raw(micros) => {}
+            _ => return None,
+        }
+    }
+    Some(result)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -818,9 +882,7 @@ mod tests {
             "2021-01-02 25:00:00",
             "2021-02-29 00:00:00",
             "294247-01-10 04:00:54.775807",
-            "290309-12-21 (BC) 23:59:59.999999",
             "290309-12-21 (BC) 00:00:00",
-            "-290308-12-21 23:59:59",
             "5881580-07-10",
         ] {
             assert_eq!(cast(input, false), range_error(input), "{input:?}");
@@ -839,7 +901,7 @@ mod tests {
         }
     }
 
-    /// `CAST(<input> AS TIMESTAMPTZ)::VARCHAR` in DuckDB 1.5.6 with `TimeZone='UTC'`.
+    /// `CAST(<input> AS TIMESTAMPTZ)::VARCHAR` in DuckDB 2.0.1 with `TimeZone='UTC'`.
     #[test]
     fn cast_timestamptz_applies_offsets() {
         let tz = |input: &str| {
@@ -854,10 +916,8 @@ mod tests {
         assert_eq!(tz("2021-01-02 12:34:56-15:59:59"), "2021-01-03 04:34:55+00");
         assert_eq!(tz("2021-01-02 12:34:56 utc"), "2021-01-02 12:34:56+00");
         assert_eq!(tz("0044-03-15 (BC) 12:00:00"), "0044-03-15 (BC) 12:00:00+00");
-        // The instant parses, but core DuckDB cannot print it (ICU's TIMESTAMPTZ cast can).
-        let (low, _) = Timestamp::parse(b"290309-12-22 (BC) 00:00:00+01", true).unwrap();
-        assert_eq!(low.to_string(), "290309-12-21 (BC) 23:00:00");
-        assert!(low.write_tz_to(&mut Vec::new()).is_err());
+        // 2.0.1 prints every instant, also in the last partial day before the minimum.
+        assert_eq!(tz("290309-12-22 (BC) 00:00:00+01"), "290309-12-21 (BC) 23:00:00+00");
         assert_eq!(tz("infinity"), "infinity");
         assert_eq!(
             cast("294247-01-10 04:00:54.775806-01", true),
@@ -877,7 +937,7 @@ mod tests {
         assert!(Timestamp::parse_parts(b"epoch", true).unwrap().has_offset);
     }
 
-    /// Expected values from DuckDB 1.5.6: `SELECT CAST(<input> AS TIMESTAMP_NS)::VARCHAR`.
+    /// Expected values from DuckDB 2.0.1: `SELECT CAST(<input> AS TIMESTAMP_NS)::VARCHAR`.
     #[test]
     fn cast_timestamp_ns_matches_duckdb() {
         let cast_ns = |input: &str| Timestamp::parse_ns(input.as_bytes()).map(|n| ns_text(n).unwrap());
@@ -898,6 +958,8 @@ mod tests {
             ("1960-01-01 00:00:00.000000001", "1960-01-01 00:00:00.000000001"),
             ("1700-01-01 00:00:00.000000001", "1700-01-01 00:00:00.000000001"),
             ("1969-12-31 23:59:59.999999999", "1969-12-31 23:59:59.999999999"),
+            // 2.0.1 combines the nanoseconds in 128 bits: the minimum is reachable.
+            ("1677-09-21 00:12:43.145224192", "1677-09-21 00:12:43.145224192"),
         ];
         for (input, expected) in ok {
             assert_eq!(cast_ns(input).as_deref(), Ok(expected), "{input:?}");
@@ -910,8 +972,7 @@ mod tests {
             "2021-01-02 12:34:56+5",
             "2262-04-11 23:47:16.854775807",
             "2262-04-11 23:47:16.854775808",
-            "1677-09-21 00:12:43.145224193",
-            "1677-09-21 00:12:43.145224192",
+            "1677-09-21 00:12:43.145224191",
             "0044-03-15 (BC) 12:34:56.100000001",
             "294247-01-10 04:00:54.775806-01",
         ] {
@@ -919,7 +980,7 @@ mod tests {
         }
     }
 
-    /// `make_timestamp_ns(<n>)::VARCHAR` in DuckDB 1.5.6.
+    /// `make_timestamp_ns(<n>)::VARCHAR` in DuckDB 2.0.1.
     #[test]
     fn write_ns_matches_duckdb() {
         assert_eq!(ns_text(-1).unwrap(), "1969-12-31 23:59:59.999999999");
@@ -933,15 +994,19 @@ mod tests {
             ns_text(-9_223_286_400_000_000_000).unwrap(),
             "1677-09-22 00:00:00"
         );
-        for nanos in [-9_223_286_400_000_000_001, -9_223_372_036_854_775_806, i64::MIN] {
-            assert_eq!(
-                ns_text(nanos).unwrap_err().to_string(),
-                "Conversion Error: Date out of range in timestamp_ns conversion"
-            );
-        }
+        // 2.0.1's `GetDateNS` / `GetTimeNs` render the last partial day too.
+        assert_eq!(
+            ns_text(-9_223_286_400_000_000_001).unwrap(),
+            "1677-09-21 23:59:59.999999999"
+        );
+        assert_eq!(
+            ns_text(-9_223_372_036_854_775_806).unwrap(),
+            "1677-09-21 00:12:43.145224194"
+        );
+        assert_eq!(ns_text(i64::MIN).unwrap(), "1677-09-21 00:12:43.145224192");
     }
 
-    /// `make_timestamp(<n>)` in DuckDB 1.5.6.
+    /// `make_timestamp(<n>)` in DuckDB 2.0.1.
     #[test]
     fn write_extremes_match_duckdb() {
         assert_eq!(
@@ -949,11 +1014,7 @@ mod tests {
             "294247-01-10 04:00:54.775806"
         );
         let low = Timestamp(-9_223_372_036_854_775_806);
-        let mut out = Vec::new();
-        assert_eq!(
-            low.write_to(&mut out).unwrap_err().to_string(),
-            "Conversion Error: Date out of range in timestamp conversion"
-        );
+        assert_eq!(text(low), "290309-12-21 (BC) 19:59:05.224194");
         assert_eq!(low.to_date().to_string(), "290309-12-21 (BC)");
         assert_eq!(low.to_time().to_string(), "19:59:05.224194");
         assert_eq!(low.to_string(), "290309-12-21 (BC) 19:59:05.224194");

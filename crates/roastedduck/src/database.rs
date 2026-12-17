@@ -678,6 +678,7 @@ fn check_shredding_type(ty: &LogicalType) -> Result<()> {
         | L::Time
         | L::TimeTz
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::Timestamp
         | L::TimestampSec
         | L::TimestampMs
@@ -3116,13 +3117,14 @@ impl Connection {
     }
 
     /// Whether the cast of `ty` to VARCHAR depends on the connection (an extension
-    /// registered casts for it): TIMESTAMP WITH TIME ZONE with ICU loaded.
+    /// registered casts for it): TIMESTAMP WITH TIME ZONE and TIMESTAMPTZ_NS with ICU loaded.
     pub fn has_extension_cast(&self, ty: &roastedduck_types::LogicalType) -> bool {
         self.database
             .instance()
             .client_casts
             .load(std::sync::atomic::Ordering::Acquire)
-            && contains_type(ty, roastedduck_types::LogicalTypeId::TimestampTz)
+            && (contains_type(ty, roastedduck_types::LogicalTypeId::TimestampTz)
+                || contains_type(ty, roastedduck_types::LogicalTypeId::TimestampTzNs))
     }
 
     /// The options set on this connection (and not reset since), by canonical name,

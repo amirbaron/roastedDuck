@@ -84,6 +84,7 @@ pub(super) fn cast_switch(
         | L::TimeTz
         | L::Timestamp
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::TimestampNs
         | L::TimestampMs
         | L::TimestampSec

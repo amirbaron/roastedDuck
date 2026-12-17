@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{BindInput, FunctionClient, FunctionData, ScalarFunction};
-use roastedduck_types::{Interval, Timestamp};
+use roastedduck_types::{DataChunk, Interval, LogicalType, Timestamp, Vector};
 
 use crate::icu_helpers;
 use crate::icu4c::calendar::{Calendar, Status, field};
@@ -264,3 +264,43 @@ impl TzCalendar {
         }
     }
 }
+
+/// `TruncCast<timestamp_tz_ns_t, timestamp_tz_t>` of the `TIMESTAMPTZ_NS` arguments at `columns`:
+/// the nanosecond instants floored to microseconds (`Timestamp::SplitTime`, infinities kept),
+/// so the 2.0.1 `TIMESTAMPTZ_NS` overloads of the ICU functions run their `TIMESTAMPTZ` kernels.
+pub(crate) fn trunc_ns_args(args: &DataChunk, columns: &[usize]) -> Result<DataChunk> {
+    let count = args.len();
+    let mut out: Vec<Vector> = (0..args.column_count()).map(|i| args.column(i).clone()).collect();
+    for &index in columns {
+        let column = &out[index];
+        let mut column = if column.is_constant() {
+            column.clone()
+        } else {
+            column.flattened(count)
+        };
+        let rows = if column.is_constant() { 1 } else { count };
+        for value in column.values_mut::<i64>().iter_mut().take(rows) {
+            if Timestamp::is_finite_raw(*value) {
+                *value = value.div_euclid(Interval::NANOS_PER_MICRO);
+            }
+        }
+        out[index] = column.reinterpret(LogicalType::TIMESTAMP_TZ)?;
+    }
+    Ok(DataChunk::new(out, count))
+}
+
+/// Defines a kernel over `TIMESTAMPTZ_NS` arguments at the given columns that runs `$inner` on
+/// their truncated microseconds (see [`trunc_ns_args`]).
+macro_rules! ns_kernel {
+    ($name:ident, $inner:path, [$($column:expr),+]) => {
+        fn $name(
+            args: &roastedduck_types::DataChunk,
+            state: &mut roastedduck_function::FunctionState,
+            result: &mut roastedduck_types::Vector,
+        ) -> roastedduck_common::Result<()> {
+            let args = $crate::icu_datefunc::trunc_ns_args(args, &[$($column),+])?;
+            $inner(&args, state, result)
+        }
+    };
+}
+pub(crate) use ns_kernel;

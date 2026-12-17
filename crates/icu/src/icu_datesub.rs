@@ -232,12 +232,33 @@ fn part_set(
     set.fallible()
 }
 
+icu_datefunc::ns_kernel!(date_diff_rows_ns, date_diff_rows, [1, 2]);
+
+/// The `date_diff` set: 2.0.1 adds the `TIMESTAMPTZ_NS` overload (`ICUCalendarDiff::AddFunctions`).
+fn diff_set(name: &str) -> ScalarFunctionSet {
+    let mut set = part_set(name, date_diff_rows);
+    set.add(
+        ScalarFunction::new(
+            name,
+            vec![
+                LogicalType::VARCHAR,
+                LogicalType::TIMESTAMP_TZ_NS,
+                LogicalType::TIMESTAMP_TZ_NS,
+            ],
+            LogicalType::BIGINT,
+            date_diff_rows_ns,
+        )
+        .with_bind(icu_datefunc::bind),
+    );
+    set.fallible()
+}
+
 /// `RegisterICUDateSubFunctions`.
 pub(crate) fn date_sub_functions() -> Vec<ScalarFunctionSet> {
     vec![
         part_set("date_sub", date_sub_rows),
         part_set("datesub", date_sub_rows),
-        part_set("date_diff", date_diff_rows),
-        part_set("datediff", date_diff_rows),
+        diff_set("date_diff"),
+        diff_set("datediff"),
     ]
 }

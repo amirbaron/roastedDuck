@@ -300,7 +300,7 @@ fn transform_to_json(doc: &Doc<'_>, vals: &Vals, target: &LogicalType) -> Result
 pub(crate) fn type_id_string(ty: LogicalTypeId) -> String {
     use LogicalTypeId as L;
     let name = match ty {
-        L::AggregateState => "AGGREGATE_STATE",
+        L::LegacyAggregateState => "AGGREGATE_STATE",
         L::Enum => "ENUM",
         L::Date => "DATE",
         L::Interval => "INTERVAL",
@@ -970,7 +970,7 @@ fn transform_level(
             transform_scalar(doc, vals, target, options, "Failed to cast value to numerical")
         }
         L::Decimal => transform_scalar(doc, vals, target, options, "Failed to cast value to decimal"),
-        L::AggregateState
+        L::LegacyAggregateState
         | L::Enum
         | L::Date
         | L::Interval

@@ -214,6 +214,14 @@ impl Value {
         }
     }
 
+    /// A `TIMESTAMPTZ_NS` of `nanos` nanoseconds since the epoch (`Value::TIMESTAMPTZNS`).
+    pub fn timestamp_tz_ns(nanos: i64) -> Self {
+        Self {
+            ty: LogicalType::TIMESTAMP_TZ_NS,
+            payload: Payload::I64(nanos),
+        }
+    }
+
     pub fn uuid(value: Uuid) -> Self {
         Self {
             ty: LogicalType::UUID,
@@ -625,6 +633,7 @@ impl Value {
             (Payload::I64(v), L::Timestamp) => Timestamp(*v).write_to(out)?,
             (Payload::I64(v), L::TimestampTz) => Timestamp(*v).write_tz_to(out)?,
             (Payload::I64(v), L::TimestampNs) => Timestamp::write_ns_to(*v, out)?,
+            (Payload::I64(v), L::TimestampTzNs) => Timestamp::write_tz_ns_to(*v, out)?,
             (Payload::I64(v), L::TimestampMs) => crate::timestamp::write_ms_to(*v, out)?,
             (Payload::I64(v), L::TimestampSec) => crate::timestamp::write_sec_to(*v, out)?,
             (Payload::Interval(v), L::Interval) => v.write_to(out),

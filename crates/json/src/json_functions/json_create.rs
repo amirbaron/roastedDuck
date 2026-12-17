@@ -65,7 +65,7 @@ pub(crate) fn get_json_type(ty: &LogicalType) -> Result<LogicalType> {
         | L::Bit
         | L::Blob
         | L::Varchar
-        | L::AggregateState
+        | L::LegacyAggregateState
         | L::Enum
         | L::Date
         | L::Interval

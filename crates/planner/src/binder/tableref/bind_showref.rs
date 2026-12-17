@@ -248,7 +248,10 @@ fn find_schema(
 fn bind_show_table(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundStatement> {
     let lname = show.table_name().clone().to_ascii_lowercase();
     let sql = match lname.as_bytes() {
-        b"\"databases\"" => "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY database_name;".to_owned(),
+        b"\"databases\"" => {
+            "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY database_name;"
+                .to_owned()
+        }
         b"\"schemas\"" => {
             // The current schema by its object ids, as nested schemas share names.
             let catalog = scope.context.default_catalog();
@@ -430,6 +433,7 @@ fn is_temporal(ty: &LogicalType) -> bool {
             | L::Timestamp
             | L::TimeTz
             | L::TimestampTz
+            | L::TimestampTzNs
             | L::TimestampSec
             | L::TimestampMs
             | L::TimestampNs
@@ -459,7 +463,14 @@ fn bind_summarize(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundStat
     let mut lists: [Vec<ParsedExpression>; 12] = Default::default();
     for (name, ty) in names.iter().zip(&types) {
         let null = || ParsedExpression::constant(Value::null(LogicalType::SQLNULL));
-        let numeric_or_temporal = ty.is_numeric() || is_temporal(ty);
+        // TIME_NS and TIMESTAMPTZ_NS have no avg or approx_quantile overload in SUMMARIZE (2.0.1).
+        let numeric_or_temporal = ty.is_numeric()
+            || (is_temporal(ty)
+                && !matches!(
+                    ty.id(),
+                    roastedduck_types::LogicalTypeId::TimeNs
+                        | roastedduck_types::LogicalTypeId::TimestampTzNs
+                ));
         lists[0].push(ParsedExpression::constant(Value::try_varchar(name.as_bytes())?));
         lists[1].push(ParsedExpression::constant(Value::try_varchar(
             ty.to_bytes().as_bytes(),

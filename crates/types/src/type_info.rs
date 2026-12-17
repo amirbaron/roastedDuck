@@ -144,7 +144,7 @@ impl DeserializeObject for LogicalType {
         let info = deserializer
             .read_optional::<TypeInfoProperty>(101, "type_info")?
             .and_then(|property| property.0);
-        if id == LogicalTypeId::AggregateState {
+        if id == LogicalTypeId::LegacyAggregateState {
             // DuckDB 2.0.1's `LogicalType::Deserialize`: a `LEGACY_AGGREGATE_STATE` (the
             // pre-2.0 exported state, its raw bytes) reads as a BLOB.
             return Ok(Self::BLOB);

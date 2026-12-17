@@ -188,7 +188,11 @@ pub fn derive_logical_type(
             }
         } else if let Some(timestamp) = &logical.timestamp {
             schema.type_info = time_unit(&timestamp.unit, "TIMESTAMP")?;
+            // 2.0.1 `ParquetTimestampTzLogicalType`: nanoseconds adjusted to UTC are TIMESTAMPTZ_NS.
             if timestamp.is_adjusted_to_utc {
+                if timestamp.unit.nanos.is_some() {
+                    return Ok(LogicalType::TIMESTAMP_TZ_NS);
+                }
                 return Ok(LogicalType::TIMESTAMP_TZ);
             } else if timestamp.unit.nanos.is_some() {
                 return Ok(LogicalType::TIMESTAMP_NS);

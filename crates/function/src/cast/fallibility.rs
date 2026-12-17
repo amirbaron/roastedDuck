@@ -69,7 +69,7 @@ pub fn cast_can_throw(source_type: &LogicalType, target_type: &LogicalType, try_
     }
     // Values outside the timestamp range overflow, even when widening (a DATE far in the
     // future does not fit in a TIMESTAMP).
-    if is_timestamp(target_type.id()) {
+    if is_timestamp(target_type.id()) || target_type.id() == LogicalTypeId::TimestampTzNs {
         return true;
     }
     // Only a cast to the maximum of both types succeeds for every input.
@@ -312,17 +312,24 @@ pub fn cast_is_invertible(source_type: &LogicalType, target_type: &LogicalType) 
         return source_digits <= target_digits;
     }
     match source_id {
-        L::Timestamp | L::TimestampTz | L::TimestampSec | L::TimestampMs | L::TimestampNs => {
-            match target_id {
-                L::Timestamp => return (source_id as u8) <= (L::Timestamp as u8),
-                L::TimestampSec => return (source_id as u8) <= (L::TimestampSec as u8),
-                L::TimestampMs => return (source_id as u8) <= (L::TimestampMs as u8),
-                L::TimestampNs => return (source_id as u8) <= (L::TimestampNs as u8),
-                L::Date | L::Time | L::TimeTz => return false,
-                L::TimestampTz => return source_id == L::TimestampTz,
-                _ => {}
+        L::Timestamp
+        | L::TimestampTz
+        | L::TimestampTzNs
+        | L::TimestampSec
+        | L::TimestampMs
+        | L::TimestampNs => match target_id {
+            L::Timestamp => return (source_id as u8) <= (L::Timestamp as u8),
+            L::TimestampSec => return (source_id as u8) <= (L::TimestampSec as u8),
+            L::TimestampMs => return (source_id as u8) <= (L::TimestampMs as u8),
+            L::TimestampNs => return (source_id as u8) <= (L::TimestampNs as u8),
+            L::Date | L::Time | L::TimeTz => return false,
+            L::TimestampTz => return source_id == L::TimestampTz,
+            L::TimestampTzNs => {
+                return (L::TimestampTz as u8) <= (source_id as u8)
+                    && (source_id as u8) <= (L::TimestampTzNs as u8);
             }
-        }
+            _ => {}
+        },
         // A cast to microseconds rounds the nanoseconds.
         L::TimeNs if target_id == L::Time => return false,
         L::Varchar | L::Bit | L::TimeTz => return false,
@@ -340,6 +347,7 @@ pub fn cast_is_invertible(source_type: &LogicalType, target_type: &LogicalType) 
                 | L::TimestampSec
                 | L::TimeTz
                 | L::TimestampTz
+                | L::TimestampTzNs
         );
     }
     if is_signed(source_id) && is_unsigned(target_id) {

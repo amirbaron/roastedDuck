@@ -168,6 +168,8 @@ pub fn strftime_functions() -> ScalarFunctionSet {
     add_reversed!(i64, LogicalType::TIMESTAMP_NS);
     add!(Timestamp, LogicalType::TIMESTAMP_TZ);
     add_reversed!(Timestamp, LogicalType::TIMESTAMP_TZ);
+    add!(i64, LogicalType::TIMESTAMP_TZ_NS);
+    add_reversed!(i64, LogicalType::TIMESTAMP_TZ_NS);
     set.fallible()
 }
 
@@ -220,12 +222,17 @@ fn bind_strptime(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRe
     let has_nanos = formats
         .iter()
         .any(|format| format.has_specifier(Spec::NanosecondPadded));
+    // 2.0.1: nanoseconds take precedence and keep an offset as TIMESTAMPTZ_NS.
     let mut nanos = false;
-    if has_offset {
-        function.return_type = LogicalType::TIMESTAMP_TZ;
-    } else if has_nanos {
-        function.return_type = LogicalType::TIMESTAMP_NS;
+    if has_nanos {
+        function.return_type = if has_offset {
+            LogicalType::TIMESTAMP_TZ_NS
+        } else {
+            LogicalType::TIMESTAMP_NS
+        };
         nanos = true;
+    } else if has_offset {
+        function.return_type = LogicalType::TIMESTAMP_TZ;
     }
     Ok(Some(Arc::new(StrpTimeBindData { formats, nanos })))
 }

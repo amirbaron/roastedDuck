@@ -665,7 +665,6 @@ pub const TARGETS: &[Target] = &[
 /// type infos, compression, settings), or they are not `enum class`es in 2.0.1 headers.
 pub const LEGACY_ENUMS: &[&str] = &[
     "ExpressionClass",
-    "LogicalTypeId",
     "ExtraTypeInfoType",
     "TableFilterType",
     "CompressionType",

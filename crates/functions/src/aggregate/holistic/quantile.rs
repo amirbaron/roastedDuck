@@ -636,7 +636,13 @@ fn quantile_parameter_value(bind: &QuantileBindData, parameter_type: &LogicalTyp
     let quantiles: Vec<Value> = bind
         .quantiles
         .iter()
-        .map(|q| if bind.desc { quantile_neg(&q.val) } else { q.val.clone() })
+        .map(|q| {
+            if bind.desc {
+                quantile_neg(&q.val)
+            } else {
+                q.val.clone()
+            }
+        })
         .collect();
     if !matches!(parameter_type.id(), LogicalTypeId::List | LogicalTypeId::Array) {
         return quantiles.into_iter().next().unwrap_or_default();
@@ -795,6 +801,7 @@ fn continuous_function(ty: &LogicalType, list: bool) -> Result<AggregateFunction
         ),
         L::Timestamp
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::TimestampSec
         | L::TimestampMs
         | L::TimestampNs
@@ -907,6 +914,7 @@ fn can_interpolate(ty: &LogicalType) -> bool {
                 | L::Date
                 | L::Timestamp
                 | L::TimestampTz
+                | L::TimestampTzNs
                 | L::TimestampSec
                 | L::TimestampMs
                 | L::TimestampNs
@@ -1223,11 +1231,21 @@ impl<M: MadKind> Aggregate for Mad<M> {
     }
 
     fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        export_buffered(state, ty, |value, child| crate::aggregate::stored::export_native(*value, child))
+        export_buffered(state, ty, |value, child| {
+            crate::aggregate::stored::export_native(*value, child)
+        })
     }
 
-    fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
-        import_buffered(state, value, ty, |value, _| crate::aggregate::stored::import_native(value))
+    fn import_state(
+        &self,
+        state: &mut Self::State,
+        _: AggregateInput<'_>,
+        value: &Value,
+        ty: &LogicalType,
+    ) -> Result<()> {
+        import_buffered(state, value, ty, |value, _| {
+            crate::aggregate::stored::import_native(value)
+        })
     }
 }
 

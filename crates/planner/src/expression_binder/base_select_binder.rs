@@ -942,6 +942,7 @@ fn is_fill_type(ty: &LogicalType) -> bool {
             | L::Timestamp
             | L::TimeTz
             | L::TimestampTz
+            | L::TimestampTzNs
             | L::TimestampSec
             | L::TimestampMs
             | L::TimestampNs

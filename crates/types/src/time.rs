@@ -215,10 +215,12 @@ impl TimeNs {
     /// keeping nine fraction digits.
     pub fn parse(input: &[u8], strict: bool) -> Option<Self> {
         let (time, nanos) = Time::parse_with_nanos(input, strict)?;
-        time.0
+        let value = time
+            .0
             .checked_mul(NANOS_PER_MICRO)?
-            .checked_add(i64::from(nanos))
-            .map(Self)
+            .checked_add(i64::from(nanos))?;
+        // 2.0.1: the nanoseconds can push e.g. 24:00:00 past the end of the day.
+        (value <= MICROS_PER_DAY * NANOS_PER_MICRO).then_some(Self(value))
     }
 
     /// The `TIME` rounded to the nearest microsecond, halves up (`TryCast` `dtime_ns_t` to

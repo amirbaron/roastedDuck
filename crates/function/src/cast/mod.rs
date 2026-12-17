@@ -443,6 +443,7 @@ impl CastFunctionSet {
             | L::TimeTz
             | L::Timestamp
             | L::TimestampTz
+            | L::TimestampTzNs
             | L::TimestampNs
             | L::TimestampMs
             | L::TimestampSec
@@ -453,7 +454,7 @@ impl CastFunctionSet {
             L::SqlNull => Some(BoundCastInfo::null_source()),
             L::Geometry => geometry::cast_switch(source, target)?,
             L::Variant => variant::cast_switch(target),
-            L::AggregateState => Some(aggregate_state_to_blob(source, target)),
+            L::LegacyAggregateState => Some(aggregate_state_to_blob(source, target)),
             L::Type => binary::from_type(target),
             _ => None,
         })

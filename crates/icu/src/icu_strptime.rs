@@ -14,7 +14,7 @@ use roastedduck_function::{
 use roastedduck_functions::scalar::date::strftime_format::{ParseResult, Spec, StrTimeFormat};
 use roastedduck_functions::scalar::executor::{Str, StrOut, binary, str_at, unary};
 use roastedduck_types::{
-    DataChunk, Date, LogicalType, LogicalTypeId, StringT, Time, TimeTz, Timestamp, Value, Vector,
+    DataChunk, Date, Interval, LogicalType, LogicalTypeId, StringT, Time, TimeTz, Timestamp, Value, Vector,
 };
 
 use crate::icu_datefunc::{
@@ -22,7 +22,7 @@ use crate::icu_datefunc::{
     set_time_zone, set_time_zone_message, try_get_time, try_set_time_zone,
 };
 use crate::icu_helpers::get_components;
-use crate::icu_timezone::from_naive;
+use crate::icu_timezone::try_from_naive;
 use crate::icu4c::calendar::{Calendar, field};
 
 // ---------------------------------------------------------------------- strptime
@@ -256,6 +256,39 @@ pub fn tail_patch_strptime(set: &mut ScalarFunctionSet) -> Result<()> {
 
 // ---------------------------------------------------------------------- VARCHAR casts
 
+/// `ICUStrptime::VarcharToTimestampTZUS`: the instant of a timestamp text, in microseconds,
+/// and its nanoseconds beyond the microsecond; a row error carries 2.0.1's message.
+fn varchar_to_timestamp_tz_us(calendar: &mut Calendar, input: &[u8]) -> Result<(Timestamp, i32), RowError> {
+    let parsed = match Timestamp::parse_parts(input, true) {
+        Ok(parsed) => parsed,
+        Err(roastedduck_types::TimestampParseError::Range) => {
+            return Err(RowError::Invalid(Timestamp::range_error(input)));
+        }
+        Err(_) => return Err(RowError::Invalid(Timestamp::format_error(input))),
+    };
+    if parsed.has_offset {
+        return Ok((parsed.timestamp, parsed.nanos));
+    }
+    // Convert parts to a TZ (default or parsed) if no offset was provided; use the calendar of
+    // the time zone if one was provided (the shared calendar keeps the session zone).
+    let mut zone_calendar;
+    let calendar = if parsed.time_zone.is_empty() {
+        calendar
+    } else {
+        zone_calendar = calendar.clone();
+        let tz = String::from_utf8_lossy(parsed.time_zone);
+        if let Some(message) = set_time_zone_message(&mut zone_calendar, &tz) {
+            return Err(RowError::Invalid(message));
+        }
+        &mut zone_calendar
+    };
+    // Now get the parts in the given time zone
+    let value = try_from_naive(calendar, parsed.timestamp)
+        .map_err(RowError::Fatal)?
+        .map_err(RowError::Invalid)?;
+    Ok((value, parsed.nanos))
+}
+
 /// `ICUStrptime::VarcharToTimestampTZ`.
 fn varchar_to_timestamp_tz(info: &BindData) -> BoundCastInfo {
     let info = info.clone();
@@ -265,29 +298,24 @@ fn varchar_to_timestamp_tz(info: &BindData) -> BoundCastInfo {
         let strings = source.values::<StringT>();
         cast_rows::<Timestamp>(&source, result, count, params, |slot| {
             let input = source.string_value(&strings[slot]);
-            let parsed = match Timestamp::parse_parts(input, true) {
-                Ok(parsed) => parsed,
-                Err(roastedduck_types::TimestampParseError::Range) => {
-                    return Err(RowError::Invalid(Timestamp::range_error(input)));
-                }
-                Err(_) => return Err(RowError::Invalid(Timestamp::format_error(input))),
-            };
-            if parsed.has_offset {
-                return Ok(parsed.timestamp);
-            }
-            // Convert parts to a TZ (default or parsed) if no offset was provided. Change
-            // TZ if one was provided.
-            let mut error = None;
-            if !parsed.time_zone.is_empty() {
-                let tz = String::from_utf8_lossy(parsed.time_zone);
-                error = set_time_zone_message(&mut calendar, &tz);
-            }
-            // Now get the parts in the given time zone
-            let value = from_naive(&mut calendar, parsed.timestamp).map_err(RowError::Fatal)?;
-            match error {
-                Some(message) => Err(RowError::Invalid(message)),
-                None => Ok(value),
-            }
+            varchar_to_timestamp_tz_us(&mut calendar, input).map(|(value, _)| value)
+        })
+    })
+}
+
+/// `ICUStrptime::VarcharToTimestampTZNS`.
+fn varchar_to_timestamp_tz_ns(info: &BindData) -> BoundCastInfo {
+    let info = info.clone();
+    BoundCastInfo::new(move |source, result, count, params| {
+        let mut calendar: CalendarPtr = info.calendar.clone();
+        let source = addressable(source, count);
+        let strings = source.values::<StringT>();
+        cast_rows::<i64>(&source, result, count, params, |slot| {
+            let input = source.string_value(&strings[slot]);
+            let (micros, nanos) = varchar_to_timestamp_tz_us(&mut calendar, input)?;
+            micros
+                .to_timestamp_ns(nanos)
+                .ok_or_else(|| RowError::Invalid(Timestamp::range_error(input)))
         })
     })
 }
@@ -327,6 +355,7 @@ fn bind_cast_from_varchar(
     let info = BindData::from_client(client);
     match target.id() {
         LogicalTypeId::TimestampTz => Ok(Some(varchar_to_timestamp_tz(&info))),
+        LogicalTypeId::TimestampTzNs => Ok(Some(varchar_to_timestamp_tz_ns(&info))),
         LogicalTypeId::TimeTz => Ok(Some(varchar_to_time_tz(&info))),
         _ => Err(Error::internal(
             "Unsupported type for VARCHAR to TIME/TIMESTAMPTZ cast.",
@@ -336,8 +365,9 @@ fn bind_cast_from_varchar(
 
 // ---------------------------------------------------------------------- strftime
 
-/// `TimeToStringCast::Format`: `HH:MM:SS[.ffffff]` without trailing zeros.
-fn write_time(out: &mut Vec<u8>, hour: i32, minute: i32, second: i32, micros: i32) {
+/// `TimeToStringCast::Format` with `MicrosLength`: `HH:MM:SS[.fffffffff]` without trailing
+/// zeros (nine digits when there are nanoseconds).
+fn write_time(out: &mut Vec<u8>, hour: i32, minute: i32, second: i32, micros: i32, nanos: i32) {
     let two = |out: &mut Vec<u8>, value: i32| {
         out.push(b'0' + (value / 10) as u8);
         out.push(b'0' + (value % 10) as u8);
@@ -347,9 +377,13 @@ fn write_time(out: &mut Vec<u8>, hour: i32, minute: i32, second: i32, micros: i3
     two(out, minute);
     out.push(b':');
     two(out, second);
-    if micros != 0 {
+    if micros != 0 || nanos != 0 {
         out.push(b'.');
-        let digits = format!("{micros:06}");
+        let digits = if nanos != 0 {
+            format!("{micros:06}{nanos:03}")
+        } else {
+            format!("{micros:06}")
+        };
         out.extend_from_slice(digits.trim_end_matches('0').as_bytes());
     }
 }
@@ -365,30 +399,31 @@ fn write_date(out: &mut Vec<u8>, year: i32, month: i32, day: i32) {
     }
 }
 
-/// `Time::ToUTCOffset`: `±HH[:MM]`.
-fn write_utc_offset(out: &mut Vec<u8>, hour_offset: i32, minute_offset: i32) {
-    let micros = i64::from(hour_offset * 60 + minute_offset) * 60_000_000;
-    out.push(if micros < 0 { b'-' } else { b'+' });
-    let minutes = micros.abs() / 60_000_000;
-    let (hour, min) = (minutes / 60, minutes % 60);
+/// 2.0.1 `Time::ToUTCOffset`: `±HH[:MM[:SS]]`.
+fn write_utc_offset(out: &mut Vec<u8>, offset_seconds: i32) {
+    out.push(if offset_seconds < 0 { b'-' } else { b'+' });
+    let seconds = offset_seconds.unsigned_abs();
+    let (hour, min, sec) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     out.extend_from_slice(format!("{hour:02}").as_bytes());
-    if min != 0 {
+    if min != 0 || sec != 0 {
         out.extend_from_slice(format!(":{min:02}").as_bytes());
+    }
+    if sec != 0 {
+        out.extend_from_slice(format!(":{sec:02}").as_bytes());
     }
 }
 
-/// `ICUStrftime::CastOperation`: DuckDB's TIMESTAMPTZ text in the calendar's time zone.
-pub(crate) fn cast_operation(calendar: &mut Calendar, input: Timestamp, out: &mut Vec<u8>) -> Result<()> {
-    // Infinity is always formatted the same way
-    if !input.is_finite() {
-        out.extend_from_slice(input.to_string().as_bytes());
-        return Ok(());
-    }
+/// `ICUStrftime::CastOperation`: DuckDB's TIMESTAMPTZ text in the calendar's time zone, with
+/// the nanoseconds of a `TIMESTAMPTZ_NS` (`nanos`, 0 for microsecond values).
+fn cast_operation_parts(
+    calendar: &mut Calendar,
+    input: Timestamp,
+    nanos: i32,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     // decompose the timestamp
     let ts_data = get_components(input, calendar)?;
-    let offset = extract_offset_seconds(calendar)? / 60;
-    let hour_offset = offset / 60;
-    let minute_offset = offset % 60;
+    let offset = extract_offset_seconds(calendar)?;
 
     write_date(out, ts_data.year, ts_data.month, ts_data.day);
     out.push(b' ');
@@ -398,22 +433,55 @@ pub(crate) fn cast_operation(calendar: &mut Calendar, input: Timestamp, out: &mu
         ts_data.minute,
         ts_data.second,
         ts_data.microsecond,
+        nanos,
     );
-    write_utc_offset(out, hour_offset, minute_offset);
+    write_utc_offset(out, offset);
     Ok(())
+}
+
+/// `ICUStrftime::CastOperation<timestamp_tz_t>`.
+pub(crate) fn cast_operation(calendar: &mut Calendar, input: Timestamp, out: &mut Vec<u8>) -> Result<()> {
+    // Infinity is always formatted the same way
+    if !input.is_finite() {
+        out.extend_from_slice(input.to_string().as_bytes());
+        return Ok(());
+    }
+    cast_operation_parts(calendar, input, 0, out)
+}
+
+/// `ICUStrftime::CastOperation<timestamp_tz_ns_t>`: the microseconds and nanoseconds come from
+/// `Timestamp::SplitTime` (a floor division).
+pub(crate) fn cast_operation_ns(calendar: &mut Calendar, input: i64, out: &mut Vec<u8>) -> Result<()> {
+    if !Timestamp::is_finite_raw(input) {
+        out.extend_from_slice(Timestamp(input).to_string().as_bytes());
+        return Ok(());
+    }
+    let micros = input.div_euclid(Interval::NANOS_PER_MICRO);
+    let nanos = input.rem_euclid(Interval::NANOS_PER_MICRO) as i32;
+    cast_operation_parts(calendar, Timestamp(micros), nanos, out)
 }
 
 /// `ICUStrftime::BindCastToVarchar`.
 #[allow(clippy::unnecessary_wraps)] // a cast bind callback
 fn bind_cast_to_varchar(
     casts: &CastFunctionSet,
-    _source: &LogicalType,
+    source: &LogicalType,
     _target: &LogicalType,
 ) -> Result<Option<BoundCastInfo>> {
     let Some(client) = casts.client() else {
         return Ok(None);
     };
     let info = BindData::from_client(client);
+    if source.id() == LogicalTypeId::TimestampTzNs {
+        return Ok(Some(BoundCastInfo::new(move |source, result, count, params| {
+            let mut calendar: CalendarPtr = info.calendar.clone();
+            let source = addressable(source, count);
+            let values = source.values::<i64>();
+            cast_rows_to_string(&source, result, count, params, |slot, out| {
+                cast_operation_ns(&mut calendar, values[slot], out).map_err(RowError::Fatal)
+            })
+        })));
+    }
     Ok(Some(BoundCastInfo::new(move |source, result, count, params| {
         let mut calendar: CalendarPtr = info.calendar.clone();
         let source = addressable(source, count);
@@ -435,12 +503,24 @@ pub(crate) fn add_casts(casts: &mut CastFunctionSet) {
     );
     casts.register_bind_function(
         LogicalType::VARCHAR,
+        LogicalType::TIMESTAMP_TZ_NS,
+        Arc::new(bind_cast_from_varchar),
+        -1,
+    );
+    casts.register_bind_function(
+        LogicalType::VARCHAR,
         LogicalType::TIME_TZ,
         Arc::new(bind_cast_from_varchar),
         -1,
     );
     casts.register_bind_function(
         LogicalType::TIMESTAMP_TZ,
+        LogicalType::VARCHAR,
+        Arc::new(bind_cast_to_varchar),
+        -1,
+    );
+    casts.register_bind_function(
+        LogicalType::TIMESTAMP_TZ_NS,
         LogicalType::VARCHAR,
         Arc::new(bind_cast_to_varchar),
         -1,

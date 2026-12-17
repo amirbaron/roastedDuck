@@ -120,6 +120,7 @@ impl LogicalType {
     pub const TIMESTAMP_MS: Self = Self::simple(LogicalTypeId::TimestampMs);
     pub const TIMESTAMP_NS: Self = Self::simple(LogicalTypeId::TimestampNs);
     pub const TIMESTAMP_TZ: Self = Self::simple(LogicalTypeId::TimestampTz);
+    pub const TIMESTAMP_TZ_NS: Self = Self::simple(LogicalTypeId::TimestampTzNs);
     pub const UUID: Self = Self::simple(LogicalTypeId::Uuid);
     pub const BIT: Self = Self::simple(LogicalTypeId::Bit);
     pub const BIGNUM: Self = Self::simple(LogicalTypeId::Bignum);
@@ -178,7 +179,7 @@ impl LogicalType {
         bound_argument_types: Vec<Self>,
     ) -> Self {
         Self::with_info(
-            LogicalTypeId::AggregateState,
+            LogicalTypeId::LegacyAggregateState,
             TypeInfo::AggregateState(crate::AggregateStateTypeInfo {
                 function_name: function_name.into(),
                 return_type,
@@ -366,9 +367,9 @@ impl LogicalType {
             L::Union => self.struct_children().is_some_and(|children| {
                 !children.is_empty() && children.iter().all(|(_, child)| child.is_complete())
             }),
-            L::Decimal => self
-                .decimal_properties()
-                .is_some_and(|(width, scale)| (1..=Self::MAX_DECIMAL_WIDTH).contains(&width) && scale <= width),
+            L::Decimal => self.decimal_properties().is_some_and(|(width, scale)| {
+                (1..=Self::MAX_DECIMAL_WIDTH).contains(&width) && scale <= width
+            }),
             L::Enum => self.info().is_some(),
             _ => true,
         }
@@ -551,7 +552,8 @@ impl LogicalType {
             | L::TimestampNs
             | L::TimestampMs
             | L::TimeTz
-            | L::TimestampTz => PhysicalType::Int64,
+            | L::TimestampTz
+            | L::TimestampTzNs => PhysicalType::Int64,
             L::UBigInt | L::Pointer => PhysicalType::UInt64,
             L::UHugeInt => PhysicalType::UInt128,
             L::HugeInt | L::Uuid => PhysicalType::Int128,
@@ -571,9 +573,9 @@ impl LogicalType {
             | L::Bit
             | L::Type
             | L::Geometry
-            | L::AggregateState => PhysicalType::Varchar,
+            | L::LegacyAggregateState => PhysicalType::Varchar,
             L::Interval => PhysicalType::Interval,
-            L::Union | L::Variant | L::Struct => PhysicalType::Struct,
+            L::Union | L::Variant | L::Struct | L::Tuple => PhysicalType::Struct,
             L::List | L::Map => PhysicalType::List,
             L::Array => PhysicalType::Array,
             L::Validity => PhysicalType::Bit,
@@ -625,6 +627,7 @@ impl LogicalType {
                 | L::Timestamp
                 | L::TimeTz
                 | L::TimestampTz
+                | L::TimestampTzNs
                 | L::TimestampSec
                 | L::TimestampMs
                 | L::TimestampNs
@@ -773,7 +776,7 @@ impl LogicalType {
             (L::Template, Some(TypeInfo::Template(info))) => f.write_bytes(&info.name),
             (L::Template, None) => f.write_bytes("T"),
             // `AggregateStateType::GetTypeName`.
-            (L::AggregateState, Some(TypeInfo::AggregateState(info))) => {
+            (L::LegacyAggregateState, Some(TypeInfo::AggregateState(info))) => {
                 write!(f, "AGGREGATE_STATE<{}(", info.function_name)?;
                 for (i, argument) in info.bound_argument_types.iter().enumerate() {
                     if i > 0 {
@@ -783,7 +786,7 @@ impl LogicalType {
                 }
                 write!(f, ")::{}>", info.return_type)
             }
-            (L::AggregateState, None) => f.write_bytes("AGGREGATE_STATE<?>"),
+            (L::LegacyAggregateState, None) => f.write_bytes("AGGREGATE_STATE<?>"),
             (L::Geometry, Some(TypeInfo::Geo(info))) if !info.crs.definition.is_empty() => {
                 write!(f, "GEOMETRY({})", write_quoted(&info.crs.definition, '\''))
             }

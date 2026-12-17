@@ -21,8 +21,9 @@ fn target_type_cost(ty: &LogicalType) -> i64 {
         L::TimestampMs => 121,
         L::TimestampSec => 122,
         L::TimestampTz => 123,
+        L::TimestampTzNs => 124,
         L::Varchar => 149,
-        L::Struct | L::Map | L::List | L::Union | L::Array => 160,
+        L::Struct | L::Tuple | L::Map | L::List | L::Union | L::Array => 160,
         // `AnyType::GetCastScore`: 5 unless the type carries a custom score.
         L::Any => match ty.info() {
             Some(TypeInfo::Any(info)) => i64::try_from(info.cast_score).unwrap_or(i64::MAX),
@@ -110,15 +111,25 @@ fn implicit_targets(from: LogicalTypeId) -> &'static [LogicalTypeId] {
         L::Date => &[
             L::Timestamp,
             L::TimestampTz,
+            L::TimestampTzNs,
             L::TimestampMs,
             L::TimestampNs,
             L::TimestampSec,
         ],
         L::Enum => &[L::Varchar],
-        L::TimestampSec => &[L::Timestamp, L::TimestampMs, L::TimestampNs],
-        L::TimestampMs => &[L::Timestamp, L::TimestampNs],
+        L::TimestampSec => &[
+            L::Timestamp,
+            L::TimestampMs,
+            L::TimestampNs,
+            L::TimestampTz,
+            L::TimestampTzNs,
+        ],
+        L::TimestampMs => &[L::Timestamp, L::TimestampNs, L::TimestampTz, L::TimestampTzNs],
         L::TimestampNs => &[L::Timestamp],
-        L::Timestamp => &[L::TimestampNs, L::TimestampTz],
+        L::Timestamp => &[L::TimestampNs, L::TimestampTz, L::TimestampTzNs],
+        // Like TIMESTAMP to TIMESTAMP_NS: a TIMESTAMPTZ combines with a TIMESTAMPTZ_NS at nanosecond
+        // precision (2.0.1 `ImplicitCastTimestampTz`).
+        L::TimestampTz => &[L::TimestampTzNs],
         L::Bignum => &[L::Double],
         _ => &[],
     }
@@ -633,7 +644,7 @@ fn logical_type_score(ty: &LogicalType) -> u32 {
         L::TimestampSec => 53,
         L::TimestampMs => 54,
         L::Timestamp | L::TimestampTz => 55,
-        L::TimestampNs => 56,
+        L::TimestampNs | L::TimestampTzNs => 56,
         L::Interval => 58,
         L::Char => 75,
         L::Varchar => 77,
@@ -643,11 +654,11 @@ fn logical_type_score(ty: &LogicalType) -> u32 {
         L::Uuid => 102,
         L::Bignum => 103,
         L::Geometry => 104,
-        L::Struct => 125,
+        L::Struct | L::Tuple => 125,
         L::List | L::Array => 126,
         L::Map => 127,
         L::Variant | L::Union | L::Table => 150,
-        L::Lambda | L::AggregateState | L::Pointer | L::Validity | L::Unbound | L::Type => 1000,
+        L::Lambda | L::LegacyAggregateState | L::Pointer | L::Validity | L::Unbound | L::Type => 1000,
     }
 }
 

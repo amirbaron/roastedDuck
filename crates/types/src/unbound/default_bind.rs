@@ -52,6 +52,7 @@ const BUILTIN_TYPES: &[(&str, LogicalTypeId, Option<BindFunction>)] = &[
     ("timestamp_s", LogicalTypeId::TimestampSec, None),
     ("timestamptz", LogicalTypeId::TimestampTz, None),
     ("timestamp with time zone", LogicalTypeId::TimestampTz, None),
+    ("timestamptz_ns", LogicalTypeId::TimestampTzNs, None),
     ("timetz", LogicalTypeId::TimeTz, None),
     ("time with time zone", LogicalTypeId::TimeTz, None),
     ("interval", LogicalTypeId::Interval, Some(bind_interval)),
