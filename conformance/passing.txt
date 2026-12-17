@@ -2483,7 +2483,9 @@ test/sql/function/list/list_position_null_needle.test
 test/sql/function/list/list_resize.test
 test/sql/function/list/list_resize.test_slow
 test/sql/function/list/list_resize_error.test
+test/sql/function/list/list_resize_non_list.test
 test/sql/function/list/list_resize_types.test_slow
+test/sql/function/list/list_resize_variant.test
 test/sql/function/list/list_resize_vector_types.test
 test/sql/function/list/list_reverse.test
 test/sql/function/list/list_reverse.test_slow
@@ -3122,6 +3124,7 @@ test/sql/json/issues/test_json_temp_8062.test
 test/sql/json/scalar/test_json_array_length.test
 test/sql/json/scalar/test_json_arrow_expr.test
 test/sql/json/scalar/test_json_contains.test
+test/sql/json/scalar/test_json_create.test
 test/sql/json/scalar/test_json_deep_merge.test
 test/sql/json/scalar/test_json_dot_syntax.test
 test/sql/json/scalar/test_json_exists.test

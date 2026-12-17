@@ -1,8 +1,8 @@
 # roastedduck conformance dashboard
 
-Rust passing: **5545 / 7027 files**. "Passing" means the Rust run passed, or both engines skipped the file for the same reason; only a pass on both engines matches the C++ verdict:
+Rust passing: **5548 / 7027 files**. "Passing" means the Rust run passed, or both engines skipped the file for the same reason; only a pass on both engines matches the C++ verdict:
 
-- 5450 pass on both engines;
+- 5453 pass on both engines;
 - 43 pass on Rust where C++ skipped the file;
 - 0 pass on Rust where C++ failed or has no verdict;
 - 52 are skipped by both engines for the same reason.
@@ -69,12 +69,12 @@ Rust passing: **5545 / 7027 files**. "Passing" means the Rust run passed, or bot
 | test/sql/export | 27 | 27 | 0 | 0 | 22 | 22 | 0 | 0 | 5 | 0 | 0 | 81.5% |
 | test/sql/extensions | 18 | 14 | 4 | 0 | 14 | 10 | 1 | 3 | 4 | 0 | 0 | 77.8% |
 | test/sql/filter | 24 | 24 | 0 | 0 | 19 | 19 | 0 | 0 | 4 | 1 | 0 | 79.2% |
-| test/sql/function | 505 | 503 | 2 | 0 | 419 | 417 | 0 | 2 | 86 | 0 | 0 | 83.0% |
+| test/sql/function | 505 | 503 | 2 | 0 | 421 | 419 | 0 | 2 | 84 | 0 | 0 | 83.4% |
 | test/sql/generated_columns | 40 | 40 | 0 | 0 | 37 | 37 | 0 | 0 | 3 | 0 | 0 | 92.5% |
 | test/sql/index | 169 | 169 | 0 | 0 | 157 | 157 | 0 | 0 | 12 | 0 | 0 | 92.9% |
 | test/sql/insert | 19 | 19 | 0 | 0 | 18 | 18 | 0 | 0 | 1 | 0 | 0 | 94.7% |
 | test/sql/join | 204 | 204 | 0 | 0 | 166 | 166 | 0 | 0 | 38 | 0 | 0 | 81.4% |
-| test/sql/json | 157 | 156 | 1 | 0 | 97 | 96 | 1 | 0 | 59 | 1 | 0 | 61.8% |
+| test/sql/json | 157 | 156 | 1 | 0 | 98 | 97 | 1 | 0 | 58 | 1 | 0 | 62.4% |
 | test/sql/keywords | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/limit | 12 | 12 | 0 | 0 | 12 | 12 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/logging | 26 | 24 | 2 | 0 | 9 | 9 | 0 | 0 | 17 | 0 | 0 | 34.6% |
@@ -127,4 +127,4 @@ Rust passing: **5545 / 7027 files**. "Passing" means the Rust run passed, or bot
 | test/sqlite | 4 | 4 | 0 | 0 | 4 | 4 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sqlite/tags | 4 | 0 | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 | 0 | 100.0% |
 | test/sqlserver | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| **total** | 7027 | 6919 | 105 | 3 | 5545 | 5450 | 43 | 52 | 1472 | 8 | 2 | 78.9% |
+| **total** | 7027 | 6919 | 105 | 3 | 5548 | 5453 | 43 | 52 | 1469 | 8 | 2 | 79.0% |
