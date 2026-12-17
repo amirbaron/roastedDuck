@@ -1288,6 +1288,14 @@ fn read_index_storage(d: &mut dyn Deserializer, storage: Option<&StorageManager>
     d.on_property_end()?;
     if let Some(writer) = &mut writer {
         writer.flush()?;
+        // The blocks hold the index's data as the checkpoint on disk holds its own: once
+        // a checkpoint writes the index elsewhere (it was bound and changed), they are
+        // freed, as DuckDB's allocator marks the blocks of rewritten buffers modified.
+        if let Some(storage) = storage {
+            for &block in writer.used_blocks.keys() {
+                storage.block_manager().mark_block_as_checkpointed(block);
+            }
+        }
     }
     if read_only {
         return Ok(UnboundIndexStorage::Wal(info, buffers));
