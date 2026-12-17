@@ -45,8 +45,8 @@ fn map_rows(
     Ok(out)
 }
 
-/// `VariantExtractBind`: the path must be a constant VARCHAR (field) or UINTEGER
-/// (1-based index).
+/// `VariantExtractBind`: the path must be a constant VARCHAR (field) or integer of any type
+/// (1-based index; 2.0.1 accepts every integral type, so `variant_extract(v, 1)` binds).
 fn bind_extract(_: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> {
     if input.argument_types.len() != 2 {
         return Err(Error::binder(
@@ -54,9 +54,9 @@ fn bind_extract(_: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<
         ));
     }
     let path_type = &input.argument_types[1];
-    if !matches!(path_type.id(), LogicalTypeId::Varchar | LogicalTypeId::UInteger) {
+    if path_type.id() != LogicalTypeId::Varchar && !path_type.is_integral() {
         return Err(Error::binder(format!(
-            "'variant_extract' expects the second argument to be of type VARCHAR or UINTEGER, not {path_type}"
+            "'variant_extract' expects the second argument to be of type VARCHAR or any integer type, not {path_type}"
         )));
     }
     let Some(constant) = input.constants[1].as_ref().filter(|value| !value.is_null()) else {
@@ -67,7 +67,16 @@ fn bind_extract(_: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<
     let component = if path_type.id() == LogicalTypeId::Varchar {
         VariantPathComponent::Key(constant.to_varchar_bytes()?)
     } else {
-        let index = constant.as_u32().unwrap_or_default();
+        // `GetValue<uint32_t>`: the overload casts the index to UINTEGER, so it fits.
+        let index = constant
+            .as_i128()
+            .and_then(|index| u32::try_from(index).ok())
+            .ok_or_else(|| {
+                Error::conversion(format!(
+                    "Type {path_type} with value {} can't be cast to UINTEGER",
+                    constant.to_varchar().unwrap_or_default()
+                ))
+            })?;
         if index == 0 {
             return Err(Error::binder(
                 "Extracting index 0 from VARIANT(ARRAY) is invalid, indexes are 1-based",
