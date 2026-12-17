@@ -720,6 +720,13 @@ pub fn write_checkpoint(
     if storage.checkpoint_config().verify_blocks {
         verify_checkpoint_blocks(storage, &verify_tables, &index_blocks)?;
     }
+    // The file is cut once the replaced row groups let go of the blocks the header freed:
+    // DuckDB drops them before `WriteHeader`, so `AddFreeBlock` finds no handle and the
+    // free blocks at the end of the file go in the same checkpoint (`Truncate`).
+    let abort = storage.checkpoint_config().abort;
+    abort.check(CheckpointAbort::BeforeTruncate)?;
+    storage.block_manager().truncate()?;
+    abort.check(CheckpointAbort::BeforeWalFinish)?;
     Ok(())
 }
 
@@ -1059,10 +1066,13 @@ fn write_checkpoint_data(
         vector_size: STANDARD_VECTOR_SIZE,
         storage_compatibility: block_manager.storage_version(),
     };
-    block_manager.write_header(metadata, header, &blocks.used_blocks, &blocks.reference_order, abort)?;
-    abort.check(CheckpointAbort::BeforeTruncate)?;
-    block_manager.truncate()?;
-    abort.check(CheckpointAbort::BeforeWalFinish)?;
+    block_manager.write_header(
+        metadata,
+        header,
+        &blocks.used_blocks,
+        &blocks.reference_order,
+        abort,
+    )?;
     Ok(())
 }
 
@@ -1262,7 +1272,10 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
     // The stored index data per table, taken by the index entries that follow
     // (`DataTableInfo::ExtractIndexStorageInfo`).
     let mut index_storage: Vec<(SchemaKey, roastedduck_common::ByteString, Vec<ArtStorageInfo>)> = Vec::new();
-    let mut reader = MetadataReader::new(metadata, meta_block, true)?;
+    // `CheckpointReader::LoadFromStorage` reads the metadata blocks the free list
+    // registered (`EXISTING_BLOCKS`): a catalog pointer to another block is corruption
+    // ("Failed to load metadata pointer").
+    let mut reader = MetadataReader::new(metadata, meta_block, false)?;
     let mut deserializer =
         StreamDeserializer::new(&mut reader).with_storage_version(storage.block_manager().storage_version());
     deserializer.begin()?;

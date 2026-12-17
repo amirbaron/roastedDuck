@@ -1,0 +1,200 @@
+# name: conformance/regressions/detach_in_use.test
+# description: A transaction keeps the attached database it bound to until it ends
+#              (DatabaseManager::GetDatabase(context, name) pins it in the MetaTransaction): another
+#              connection's DETACH or ATTACH OR REPLACE closes it only then, its file stays reserved until
+#              then, and the transaction's commits reach the file. Before, a commit into a database
+#              detached meanwhile reported success and was lost (M5 part 1 review, B1). Expectations are
+#              C++ DuckDB 2.0.1's; run on both engines by scripts/regressions.sh.
+# group: [regressions]
+
+require skip_reload
+
+statement ok
+ATTACH '__TEST_DIR__/detach_in_use_f.db' AS a
+
+statement ok
+CREATE TABLE a.t (k BIGINT)
+
+statement ok
+ATTACH '__TEST_DIR__/detach_in_use_g.db' AS b
+
+statement ok
+CREATE TABLE b.u (k BIGINT)
+
+statement ok
+DETACH b
+
+# The transaction keeps writing to a database another connection detached meanwhile.
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO a.t SELECT range FROM range(1000)
+
+statement ok con2
+DETACH a
+
+statement error con2
+SELECT count(*) FROM a.t
+----
+Table with name "a.t" does not exist because schema "a" does not exist
+
+statement ok con1
+INSERT INTO a.t SELECT range FROM range(1000)
+
+query I con1
+SELECT count(*) FROM a.t
+----
+2000
+
+query I con1
+SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY ALL
+----
+memory
+
+# The file is reserved until the transaction ends.
+statement error con2
+ATTACH IF NOT EXISTS '__TEST_DIR__/detach_in_use_f.db' AS a
+----
+is in the process of being detached
+
+statement ok con1
+COMMIT
+
+statement ok con2
+ATTACH '__TEST_DIR__/detach_in_use_f.db' AS a
+
+query I con2
+SELECT count(*) FROM a.t
+----
+2000
+
+# Another database takes the name: the transaction keeps finding its own by the name.
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM a.t
+----
+2000
+
+statement ok con2
+DETACH a
+
+statement ok con2
+ATTACH '__TEST_DIR__/detach_in_use_g.db' AS a
+
+query I con2
+SELECT count(*) FROM a.u
+----
+0
+
+query I con1
+SELECT count(*) FROM a.t
+----
+2000
+
+# Looking through every database for a missing table meets the other database of the name.
+statement error con1
+SELECT count(*) FROM a.u
+----
+Database name "a" was already used by a different database in this transaction
+
+statement error con1
+INSERT INTO a.t VALUES (7)
+----
+Current transaction is aborted
+
+statement ok con1
+COMMIT
+
+statement ok con2
+DETACH a
+
+statement ok con2
+ATTACH '__TEST_DIR__/detach_in_use_f.db' AS a
+
+# The transaction detaches the database it wrote to: its commit still reaches the file.
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO a.t VALUES (8)
+
+statement ok con1
+DETACH a
+
+statement ok con1
+COMMIT
+
+statement ok con2
+ATTACH IF NOT EXISTS '__TEST_DIR__/detach_in_use_f.db' AS a
+
+query I con2
+SELECT count(*) FROM a.t
+----
+2001
+
+# ATTACH OR REPLACE with the same file keeps the attached database.
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO a.t SELECT range FROM range(500)
+
+statement ok con2
+ATTACH OR REPLACE '__TEST_DIR__/detach_in_use_f.db' AS a
+
+query I con2
+SELECT count(*) FROM a.t
+----
+2001
+
+statement ok con1
+COMMIT
+
+query I con2
+SELECT count(*) FROM a.t
+----
+2501
+
+# ATTACH OR REPLACE with another file: the replaced database stays the transaction's, and its file
+# stays reserved, until the transaction ends.
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO a.t SELECT range FROM range(300)
+
+statement ok con2
+ATTACH OR REPLACE '__TEST_DIR__/detach_in_use_g.db' AS a
+
+statement ok con1
+INSERT INTO a.t SELECT range FROM range(300)
+
+query I con2
+SELECT count(*) FROM a.u
+----
+0
+
+statement error con2
+ATTACH '__TEST_DIR__/detach_in_use_f.db' AS c
+----
+is already attached by database "a"
+
+statement ok con1
+COMMIT
+
+statement ok con2
+DETACH a
+
+statement ok con2
+ATTACH '__TEST_DIR__/detach_in_use_f.db' AS a
+
+query I con2
+SELECT count(*) FROM a.t
+----
+3101
+
+statement ok con2
+DETACH a

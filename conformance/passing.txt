@@ -57,6 +57,7 @@ test/fuzzer/duckfuzz/compressed_materialization_json.test
 test/fuzzer/duckfuzz/correlated_subqueries.test
 test/fuzzer/duckfuzz/create_sort_key_strings.test
 test/fuzzer/duckfuzz/duck_fuzz_column_binding_tests.test
+test/fuzzer/duckfuzz/duckdb_fuzzer_4430.test
 test/fuzzer/duckfuzz/empty_result_pullup_delim_joins.test
 test/fuzzer/duckfuzz/enum_const_cast.test
 test/fuzzer/duckfuzz/filter_combiner_assert.test
@@ -1115,7 +1116,9 @@ test/sql/attach/attach_default_table.test
 test/sql/attach/attach_defaults.test
 test/sql/attach/attach_dependencies.test
 test/sql/attach/attach_detach_catalog_scan.test_slow
+test/sql/attach/attach_detach_in_transaction.test
 test/sql/attach/attach_detach_reattach_transaction.test
+test/sql/attach/attach_detach_same_name_transaction.test
 test/sql/attach/attach_did_you_mean.test
 test/sql/attach/attach_different_alias.test
 test/sql/attach/attach_duckdb_type.test
@@ -1175,6 +1178,7 @@ test/sql/attach/attach_table_constraints.test
 test/sql/attach/attach_table_ddl.test
 test/sql/attach/attach_table_info.test
 test/sql/attach/attach_to_external_resource.test
+test/sql/attach/attach_transactionality.test
 test/sql/attach/attach_use_rollback.test
 test/sql/attach/attach_view_search_path.test
 test/sql/attach/attach_views.test
@@ -1767,6 +1771,7 @@ test/sql/copy/csv/test_greek_utf8.test
 test/sql/copy/csv/test_header_only.test
 test/sql/copy/csv/test_headers_12089.test
 test/sql/copy/csv/test_hits_problematic.test
+test/sql/copy/csv/test_ignore_errors.test
 test/sql/copy/csv/test_ignore_errors_end_of_chunk.test
 test/sql/copy/csv/test_ignore_mid_null_line.test
 test/sql/copy/csv/test_imdb.test
@@ -2243,6 +2248,7 @@ test/sql/export/empty_export.test
 test/sql/export/export_compression_level.test
 test/sql/export/export_external_access.test
 test/sql/export/export_functions.test
+test/sql/export/export_generated_columns.test
 test/sql/export/export_hive_path.test
 test/sql/export/export_indexes.test
 test/sql/export/export_legacy_options.test
@@ -2736,6 +2742,7 @@ test/sql/generated_columns/virtual/foreign_key_extensive.test
 test/sql/generated_columns/virtual/from_generated_column.test
 test/sql/generated_columns/virtual/group_by.test
 test/sql/generated_columns/virtual/implicit_type.test
+test/sql/generated_columns/virtual/insert.test
 test/sql/generated_columns/virtual/natural_join.test_slow
 test/sql/generated_columns/virtual/not_referencing_columns.test
 test/sql/generated_columns/virtual/null.test
@@ -2928,6 +2935,7 @@ test/sql/insert/parallel_insert_index.test_slow
 test/sql/insert/test_big_insert.test
 test/sql/insert/test_insert.test
 test/sql/insert/test_insert_ignored_syntax.test
+test/sql/insert/test_insert_invalid.test
 test/sql/insert/test_insert_query.test
 test/sql/insert/test_insert_type.test
 test/sql/insert/unaligned_interleaved_appends.test
@@ -3757,6 +3765,7 @@ test/sql/projection/test_row_id_expression.test
 test/sql/projection/test_scalar_projection.test
 test/sql/projection/test_simple_projection.test
 test/sql/projection/test_table_star.test
+test/sql/projection/test_value_list.test
 test/sql/returning/no_crash_when_no_returning_columns.test
 test/sql/returning/returning_delete.test
 test/sql/returning/returning_delete_list.test

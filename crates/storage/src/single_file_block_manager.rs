@@ -85,11 +85,29 @@ impl FileHandle {
                 return Ok(());
             }
         };
+        // `LocalFileSystem::Read`: a read that ends before the buffer is full is DuckDB's
+        // short-read error, naming the bytes and location left.
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            file.read_exact_at(buffer, location)
-                .map_err(|error| self.error("read from", location, &error))
+            let mut done = 0;
+            while done < buffer.len() {
+                let position = location + done as u64;
+                let read = match file.read_at(&mut buffer[done..], position) {
+                    Ok(read) => read,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(self.error("read from", position, &error)),
+                };
+                if read == 0 {
+                    return Err(io_error(roastedduck_common::byte_format!(
+                        "Could not read enough bytes from file \"{}\": attempted to read {} bytes from location {position}",
+                        self.path,
+                        buffer.len() - done
+                    )));
+                }
+                done += read;
+            }
+            Ok(())
         }
         #[cfg(windows)]
         {
@@ -760,10 +778,15 @@ impl SingleFileBlockManager {
     /// Reads the free list and the metadata block list (`LoadFreeList`). Every other block
     /// of the file holds data the checkpoint on disk references.
     pub fn load_free_list(&self, metadata: &MetadataManager) -> Result<()> {
+        // The data blocks of the checkpoint lie in the file: a block count beyond its end (a
+        // corrupt header) adds none, and costs no memory, as DuckDB keeps no list of them.
+        let blocks_in_file =
+            BlockId::try_from(self.handle.size()?.saturating_sub(BLOCK_START) / self.block_alloc_size as u64)
+                .unwrap_or(BlockId::MAX);
         let free_pointer = MetaBlockPointer::new(self.lock().free_list_id, 0);
         if !free_pointer.is_valid() {
             let mut state = self.lock();
-            state.checkpoint_blocks = (0..state.max_block).collect();
+            state.checkpoint_blocks = (0..state.max_block.min(blocks_in_file)).collect();
             return Ok(());
         }
         let mut reader = MetadataReader::new(metadata, free_pointer, true)?;
@@ -787,7 +810,7 @@ impl SingleFileBlockManager {
             .collect();
         {
             let mut state = self.lock();
-            state.checkpoint_blocks = (0..state.max_block)
+            state.checkpoint_blocks = (0..state.max_block.min(blocks_in_file))
                 .filter(|block| !free_list.contains(block) && !metadata_blocks.contains(block))
                 .collect();
             state.free_list = free_list;
@@ -965,13 +988,21 @@ impl SingleFileBlockManager {
         referenced.extend(state.free_list.iter().copied());
         referenced.extend(state.free_blocks_in_use.iter().copied());
         if referenced.len() as u64 != u64::try_from(state.max_block).unwrap_or(0) {
-            let missing: Vec<String> = (0..state.max_block)
-                .filter(|block| !referenced.contains(block))
-                .map(|block| block.to_string())
-                .collect();
+            let list = |blocks: &mut dyn Iterator<Item = BlockId>| {
+                blocks
+                    .map(|block| block.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let missing = list(&mut (0..state.max_block).filter(|block| !referenced.contains(block)));
             return Err(Error::internal(format!(
-                "Missing blocks: {}\nNot all blocks are accounted for",
-                missing.join(", ")
+                "Block verification failed - blocks \"{missing}\" were not found as being used OR marked as free\nMax \
+                 block: {}\nBlock usage: {}\nFree list: {}\nMulti-use blocks: {}\nNewly used blocks: {}",
+                state.max_block,
+                list(&mut usage.keys().copied()),
+                list(&mut state.free_list.iter().copied()),
+                list(&mut state.multi_use_blocks.keys()),
+                list(&mut state.newly_used_blocks.iter().copied()),
             )));
         }
         Ok(())
@@ -1160,10 +1191,13 @@ impl SingleFileBlockManager {
             truncated = true;
         }
         let size = BLOCK_START + u64::try_from(state.max_block).unwrap_or(0) * self.block_alloc_size as u64;
-        drop(state);
+        // The lock is held until the file is cut (`single_file_block_lock` in `Truncate`): a
+        // block allocated meanwhile would lie past `size`, and its optimistic write could be
+        // cut off.
         if truncated || self.handle.size()? > size {
-            return self.handle.truncate(size);
+            self.handle.truncate(size)?;
         }
+        drop(state);
         Ok(())
     }
 
@@ -1204,10 +1238,14 @@ fn verify_checksum(block: &[u8], delta: usize, location: u64) -> Result<()> {
     let stored = u64::from_le_bytes(stored);
     let computed = checksum(&block[delta + DEFAULT_BLOCK_HEADER_SIZE..]);
     if stored != computed {
-        return Err(io_error(roastedduck_common::byte_format!(
-            "Corrupt database file: computed checksum {computed} does not match stored checksum {stored} in block \
-             at location {location}"
-        )));
+        // 2.0.1 raises a `DataCorruptionException` (1.5.6 an `IOException`).
+        return Err(Error::new_bytes(
+            ErrorKind::DataCorruption,
+            roastedduck_common::byte_format!(
+                "Corrupt database file: computed checksum {computed} does not match stored checksum {stored} in \
+                 block at location {location}"
+            ),
+        ));
     }
     Ok(())
 }

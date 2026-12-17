@@ -139,6 +139,25 @@ pub(crate) struct DatabaseInstance {
 pub(crate) struct InstanceState {
     pub(crate) secrets: Arc<crate::secrets::SecretManager>,
     instance: std::sync::Weak<DatabaseInstance>,
+    /// The connection's transaction state its catalog lookups use (none for the
+    /// instance's own extension loader).
+    transaction: Option<TransactionDatabases>,
+}
+
+/// The databases of the connection's transaction a client context resolves names with.
+#[derive(Debug)]
+struct TransactionDatabases {
+    /// The databases the transaction uses, which binding adds to.
+    used: Arc<crate::attached::UsedDatabases>,
+    /// The catalogs their names found when the context was made.
+    referenced: Vec<Arc<Catalog>>,
+    /// The catalogs of the databases attached when the context was made.
+    attached: Vec<Arc<Catalog>>,
+    /// Whether the connection replays a WAL, and so finds the database still loading.
+    replaying: bool,
+    /// The catalogs of databases attached under a listed catalog's name since the list
+    /// was made, which names find instead (append-only, so lookups can lend them out).
+    renamed: [std::sync::OnceLock<Arc<Catalog>>; 8],
 }
 
 impl InstanceState {
@@ -162,6 +181,62 @@ impl roastedduck_planner::DatabaseState for InstanceState {
             .ok_or_else(|| Error::internal("Extension autoload after database shutdown"))?
             .load_static_extension(extension)?;
         Ok(true)
+    }
+
+    fn referenced_catalogs(&self) -> &[Arc<Catalog>] {
+        self.transaction
+            .as_ref()
+            .map_or(&[], |transaction| &transaction.referenced)
+    }
+
+    fn use_catalog<'a>(&'a self, catalog: &'a Arc<Catalog>) -> Option<&'a Arc<Catalog>> {
+        // Names find the database the transaction uses first, so they meet no other
+        // database of the name.
+        if self.transaction_uses(catalog).unwrap_or(false) {
+            return Some(catalog);
+        }
+        // The listed database was detached or replaced since: the name finds what is
+        // attached under it now, as DuckDB looks it up when binding.
+        let transaction = self.transaction.as_ref()?;
+        let instance = self.instance.upgrade()?;
+        let (used, replaying) = (&transaction.used, transaction.replaying);
+        let current = instance.databases.get_used(catalog.name(), used, replaying)?;
+        for slot in &transaction.renamed {
+            let stored = slot.get_or_init(|| Arc::clone(&current.catalog));
+            if Arc::ptr_eq(stored, &current.catalog) {
+                return Some(stored);
+            }
+        }
+        None
+    }
+
+    fn start_transaction(&self, catalog: &Arc<Catalog>) -> Result<()> {
+        self.transaction_uses(catalog).map(|_| ())
+    }
+}
+
+impl InstanceState {
+    /// Makes the transaction use the attached database of `catalog`: `Ok(true)` if it does
+    /// (or `catalog` is no attached database), `Ok(false)` if the database was detached since
+    /// the context was made, an error if its name finds another database in the transaction.
+    fn transaction_uses(&self, catalog: &Arc<Catalog>) -> Result<bool> {
+        let Some(transaction) = &self.transaction else {
+            return Ok(true);
+        };
+        // The system and temporary catalogs are no attached databases.
+        if !transaction
+            .attached
+            .iter()
+            .any(|attached| Arc::ptr_eq(attached, catalog))
+            || transaction.used.with_catalog(catalog).is_some()
+        {
+            return Ok(true);
+        }
+        let (used, replaying) = (&transaction.used, transaction.replaying);
+        match self.instance.upgrade() {
+            Some(instance) => instance.databases.use_catalog(catalog, used, replaying),
+            None => Ok(false),
+        }
     }
 }
 
@@ -878,6 +953,8 @@ impl Drop for DatabaseInstance {
         for database in self.databases.all() {
             let _ = database.close(checkpoint, crate::attached::CloseAction::TryCheckpoint);
         }
+        // Detached databases whose close waited for a reference that is gone by now.
+        self.databases.close_detached();
     }
 }
 
@@ -1831,31 +1908,24 @@ impl DatabaseInstance {
             .unwrap_or_else(|| "memory".into())
     }
 
-    /// The attached database called `name`.
+    /// The attached database called `name` (not one still loading).
     pub(crate) fn database(&self, name: impl AsRef<[u8]>) -> Result<Arc<AttachedDatabase>> {
         let name = name.as_ref();
-        self.databases.get(name).ok_or_else(|| {
-            Error::binder(roastedduck_common::byte_format!(
-                "Catalog \"{name}\" does not exist!"
-            ))
-        })
+        self.databases
+            .get(name)
+            .filter(|database| !database.is_loading())
+            .ok_or_else(|| {
+                Error::binder(roastedduck_common::byte_format!(
+                    "Catalog \"{name}\" does not exist!"
+                ))
+            })
     }
 
     /// The catalogs the binder sees: `default` first, the other attached databases,
-    /// then `system`.
-    pub(crate) fn catalogs(&self, default: &[u8]) -> Vec<Arc<Catalog>> {
-        let databases = self.databases.all();
-        let mut catalogs: Vec<Arc<Catalog>> = databases
-            .iter()
-            .filter(|database| database.name().eq_ignore_ascii_case(default))
-            .map(|database| Arc::clone(&database.catalog))
-            .collect();
-        catalogs.extend(
-            databases
-                .iter()
-                .filter(|database| !database.name().eq_ignore_ascii_case(default))
-                .map(|database| Arc::clone(&database.catalog)),
-        );
+    /// then `system`. Databases still loading are seen only with `loading` (the
+    /// connection replaying a WAL).
+    pub(crate) fn catalogs(&self, default: &[u8], loading: bool) -> Vec<Arc<Catalog>> {
+        let mut catalogs = self.databases.catalogs(default, loading);
         catalogs.push(Arc::clone(&self.system_catalog));
         catalogs
     }
@@ -1877,7 +1947,7 @@ impl DatabaseInstance {
     /// either).
     fn auto_checkpoint(
         &self,
-        name: &[u8],
+        database: &Arc<AttachedDatabase>,
         blocks_concurrent: bool,
         estimated_size: u64,
         skip_checkpoint: bool,
@@ -1885,9 +1955,6 @@ impl DatabaseInstance {
         let threshold = self
             .checkpoint_wal_size
             .load(std::sync::atomic::Ordering::Relaxed);
-        let Some(database) = self.databases.get(name) else {
-            return Ok(());
-        };
         let storage = match &database.storage {
             crate::attached::DatabaseStorage::Postgres(_) => return Ok(()),
             crate::attached::DatabaseStorage::File(storage) => storage,
@@ -1981,6 +2048,7 @@ impl DatabaseInstance {
     fn skip_wal_checkpoint(
         &self,
         transaction: &Transaction,
+        database: Arc<AttachedDatabase>,
         changes: &CommittedChanges,
         skip_checkpoint: bool,
         skip_wal_threshold: u64,
@@ -1988,7 +2056,6 @@ impl DatabaseInstance {
         if skip_checkpoint || changes.properties.estimated_size < skip_wal_threshold {
             return None;
         }
-        let database = self.databases.get(&changes.database)?;
         if roastedduck_catalog::checkpoint::has_pending_index_replays(&database.catalog) {
             return None;
         }
@@ -2251,6 +2318,7 @@ impl Database {
                 InstanceState {
                     secrets: Arc::clone(&database.instance.secrets),
                     instance: Arc::downgrade(&database.instance),
+                    transaction: None,
                 },
             ))),
         );
@@ -2448,6 +2516,22 @@ impl Database {
         else {
             return Ok(None);
         };
+        // `AttachedDatabase::Initialize`: other connections find the database once it is
+        // loaded, or never if loading fails.
+        match self.initialize_attached(&attached, options) {
+            Ok(()) => {
+                self.instance.databases.finish_attach(&attached);
+                Ok(Some(attached))
+            }
+            Err(error) => {
+                self.instance.databases.remove_loading(&attached);
+                Err(error)
+            }
+        }
+    }
+
+    /// Configures a newly attached database's storage and replays its WAL.
+    fn initialize_attached(&self, attached: &Arc<AttachedDatabase>, options: &AttachOptions) -> Result<()> {
         attached
             .storage
             .set_compression_config(self.instance.compression_config());
@@ -2468,17 +2552,14 @@ impl Database {
         attached
             .storage
             .set_variant_shredding_config(self.instance.variant_shredding_config());
-        if let Err(error) = crate::wal::replay(self, &attached) {
-            self.instance.databases.remove(attached.name());
-            return Err(error);
-        }
+        crate::wal::replay(self, attached)?;
         // `RecoveryMode::NO_WAL_WRITES`: the WAL is replayed, but not written to again.
         if options.no_wal_writes
             && let Some(wal) = attached.storage.file().and_then(|storage| storage.wal())
         {
             wal.lock().set_no_writes();
         }
-        Ok(Some(attached))
+        Ok(())
     }
 
     /// Attaches the Parquet, CSV or JSON file at `path` as an in-memory database whose
@@ -2724,7 +2805,7 @@ impl Database {
             search_path: Vec::new(),
             search_path_set: Vec::new(),
             transaction_attaches: Vec::new(),
-            used_databases: Vec::new(),
+            used_databases: Arc::default(),
             prepared_statements: CaseInsensitiveMap::default(),
             function_client,
             user_variables: CaseInsensitiveMap::default(),
@@ -2996,8 +3077,9 @@ pub struct Connection {
     /// them (the `ATTACHED_DATABASE` undo entries).
     transaction_attaches: Vec<Arc<AttachedDatabase>>,
     /// The databases the current transaction uses (`MetaTransaction::UseDatabase`): a
-    /// database detached meanwhile is closed when the transaction ends.
-    used_databases: Vec<Arc<AttachedDatabase>>,
+    /// database detached meanwhile is closed when the transaction ends. Binding adds the
+    /// databases its names find (`DatabaseManager::GetDatabase(context, name)`).
+    used_databases: Arc<crate::attached::UsedDatabases>,
     /// `SET VARIABLE` values (DuckDB's `ClientConfig::user_variables`).
     user_variables: CaseInsensitiveMap<roastedduck_types::Value, roastedduck_common::ByteString>,
     /// The connection's loggers.
@@ -3064,6 +3146,11 @@ impl Drop for Connection {
     fn drop(&mut self) {
         // `ClientContext::Destroy`: a query still running is ended first.
         self.cleanup_active_query();
+        // Without an open transaction (which rolls back when its context drops), the
+        // databases it used are let go of now (`MetaTransaction::Finalize`).
+        if !self.transactions.has_current() {
+            let _ = self.release_databases();
+        }
         self.database
             .instance
             .connections
@@ -3572,7 +3659,14 @@ impl Connection {
     /// Binding outside query execution leaves an aborted synthetic transaction for
     /// its query owner to roll back, matching the client-context transaction helper.
     fn end_client_statement(&mut self, success: bool, invalidates: bool) -> Result<()> {
-        self.transactions.end_statement(success, invalidates)
+        let ended = self.transactions.end_statement(success, invalidates);
+        // `MetaTransaction::Finalize`: an ended transaction lets go of its databases.
+        let released = if self.transactions.has_current() {
+            Ok(())
+        } else {
+            self.release_databases()
+        };
+        ended.and(released)
     }
 
     /// `ClientContext::EndQueryInternal`: applies the configuration changes functions made,
@@ -3629,9 +3723,7 @@ impl Connection {
         // A transaction that used an invalidated database cannot commit
         // (`MetaTransaction::Commit`); it is rolled back.
         let invalid_use = if self.transactions.is_auto_commit() && outcome.is_ok() {
-            self.used_databases
-                .iter()
-                .find_map(|database| database.validity.invalidated())
+            self.used_databases.invalidated()
         } else {
             None
         };
@@ -3681,8 +3773,9 @@ impl Connection {
         if result.is_ok()
             && !self.transactions.has_current()
             && let Some(committed) = committed
+            && let Some(database) = self.transaction_database(&committed.database)
             && let Err(error) = self.database.instance().auto_checkpoint(
-                &committed.database,
+                &database,
                 committed.properties.has_updates || committed.properties.has_dropped_entries,
                 committed.properties.estimated_size,
                 self.settings.skip_checkpoint_on_commit(),
@@ -3718,9 +3811,11 @@ impl Connection {
         changes: Option<&CommittedChanges>,
     ) -> Option<roastedduck_storage::transaction::CommitCheckpoint<'static>> {
         let changes = changes?;
+        let database = self.transaction_database(&changes.database)?;
         let current = self.transactions.current();
         self.database.instance().skip_wal_checkpoint(
             &current,
+            database,
             changes,
             self.settings.skip_checkpoint_on_commit(),
             self.settings.auto_checkpoint_skip_wal_threshold(),
@@ -3773,12 +3868,12 @@ impl Connection {
     ) -> Result<()> {
         let instance = self.database.instance();
         let name = database.unwrap_or_else(|| self.default_catalog());
-        let attached = instance.database(&name)?;
-        let started = !self.transactions.is_auto_commit()
-            && self
-                .used_databases
-                .iter()
-                .any(|database| Arc::ptr_eq(database, &attached));
+        let attached = match self.used_databases.get(&name) {
+            Some(used) => used,
+            None => instance.database(&name)?,
+        };
+        let started = !self.transactions.is_auto_commit() && self.used_databases.is_started(&attached);
+        self.use_database(&attached)?;
         let transaction = self.transactions.current();
         if let crate::attached::DatabaseStorage::Postgres(catalog) = &attached.storage {
             return catalog
@@ -4233,9 +4328,31 @@ impl Connection {
     /// The catalogs this connection sees: the attached databases with `default` first,
     /// its `temp` catalog, then `system`.
     fn catalogs(&self, default: &[u8]) -> Vec<Arc<Catalog>> {
-        let mut catalogs = self.database.instance().catalogs(default);
+        let mut catalogs = self
+            .database
+            .instance()
+            .catalogs(default, self.settings.planner.replaying_wal);
         let system = catalogs.len().saturating_sub(1);
         catalogs.insert(system, Arc::clone(&self.temp_catalog));
+        catalogs
+    }
+
+    /// The catalogs names find in the current transaction (`GetDatabase(context, name)`):
+    /// [`Connection::catalogs`], with the databases the transaction uses in place of the
+    /// attached ones of their names, also after another connection detached them.
+    fn resolved_catalogs(&self, default: &[u8]) -> Vec<Arc<Catalog>> {
+        let mut catalogs = self.catalogs(default);
+        for referenced in self.used_databases.referenced_catalogs() {
+            if let Some(catalog) = catalogs
+                .iter_mut()
+                .find(|catalog| catalog.name().eq_ignore_ascii_case(&referenced.name()))
+            {
+                *catalog = referenced;
+            } else {
+                let temp = catalogs.len().saturating_sub(2);
+                catalogs.insert(temp, referenced);
+            }
+        }
         catalogs
     }
 
@@ -4269,8 +4386,23 @@ impl Connection {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some();
+        let catalogs = self.catalogs(&instance.default_database_name());
+        let transaction_databases = TransactionDatabases {
+            used: Arc::clone(&self.used_databases),
+            referenced: self.used_databases.referenced_catalogs(),
+            attached: catalogs
+                .iter()
+                .filter(|catalog| {
+                    !Arc::ptr_eq(catalog, &self.temp_catalog)
+                        && !Arc::ptr_eq(catalog, &instance.system_catalog)
+                })
+                .cloned()
+                .collect(),
+            replaying: self.settings.planner.replaying_wal,
+            renamed: Default::default(),
+        };
         let context = Arc::new(ClientContext {
-            catalogs: self.catalogs(&instance.default_database_name()),
+            catalogs,
             search_path: self.search_path.clone(),
             raw_search_path: self.search_path_set.clone(),
             has_default_database,
@@ -4307,6 +4439,7 @@ impl Connection {
             database_state: Some(Arc::new(InstanceState {
                 secrets: Arc::clone(&instance.secrets),
                 instance: Arc::downgrade(&self.database.instance),
+                transaction: Some(transaction_databases),
             }) as Arc<dyn roastedduck_planner::DatabaseState>),
         });
         let any: Arc<dyn std::any::Any + Send + Sync> = Arc::clone(&context) as _;
@@ -4795,36 +4928,47 @@ impl Connection {
     }
 
     /// Records that the transaction uses `database` (`MetaTransaction::UseDatabase`).
-    fn use_database(&mut self, database: &Arc<AttachedDatabase>) {
-        if !self.used_databases.iter().any(|used| Arc::ptr_eq(used, database)) {
-            self.used_databases.push(Arc::clone(database));
-        }
+    fn use_database(&self, database: &Arc<AttachedDatabase>) -> Result<()> {
+        self.used_databases.use_database(database)
+    }
+
+    /// The database `name` finds in the current transaction, which then uses it
+    /// (`DatabaseManager::GetDatabase(context, name)`): the one the statement was bound
+    /// to, even if another connection detached it since.
+    fn transaction_database(&self, name: impl AsRef<[u8]>) -> Option<Arc<AttachedDatabase>> {
+        self.database.instance().databases.get_used(
+            name,
+            &self.used_databases,
+            self.settings.planner.replaying_wal,
+        )
     }
 
     /// The reason a database the transaction used was invalidated, if one was.
     fn invalidated_used_database(&self) -> Option<roastedduck_common::ByteString> {
-        self.used_databases
-            .iter()
-            .find_map(|database| database.validity.invalidated())
+        self.used_databases.invalidated()
     }
 
     /// Lets go of the databases the finished transaction used; one detached meanwhile is
     /// closed now that no transaction uses it (`MetaTransaction::Finalize`).
     fn release_databases(&mut self) -> Result<()> {
-        let used = std::mem::take(&mut self.used_databases);
+        let used = self.used_databases.take();
         // Only a database detached meanwhile closes here; the setting is read for it alone.
+        let instance = self.database.instance();
         let checkpoint = used
             .iter()
-            .any(|database| Arc::strong_count(database) == 1)
+            .any(|database| !instance.databases.is_attached(database))
             && self.checkpoint_on_detach();
         let mut result = Ok(());
         for database in used {
-            if let Err(error) = AttachedDatabase::close_if_last_reference(&database, checkpoint)
+            if let Err(error) = AttachedDatabase::close_if_last_reference(database, checkpoint)
                 && result.is_ok()
             {
                 result = Err(error);
             }
         }
+        // A detached database whose last other reference was a passing one (a lookup that
+        // overlapped the detach) closes now, as DuckDB's last reference closes it.
+        instance.databases.close_detached();
         result
     }
 
@@ -4971,9 +5115,12 @@ impl Connection {
                 .is_some_and(|attached| !Arc::ptr_eq(&replaced, attached))
         {
             let deleter = replaced.extract_deleter();
+            // `MetaTransaction::DetachDatabase`: the name now finds the new database.
+            self.used_databases.detach(replaced.name());
             // `detached_db.reset()`: the replaced database closes, if this was its last
             // reference, before its resource is torn down.
             drop(replaced);
+            self.database.instance.databases.close_detached();
             if let Some(deleter) = deleter {
                 deleter.try_delete();
             }
@@ -5119,19 +5266,8 @@ impl Connection {
 
     /// `DETACH name` (`DatabaseManager::DetachDatabase`).
     fn detach(&mut self, info: &roastedduck_ast::DetachInfo) -> Result<()> {
-        // `PhysicalDetach`: not while this transaction has work on the database.
-        if !self.transactions.is_auto_commit()
-            && self.transactions.current().has_accessed_database(&info.name)
-        {
-            return Err(Error::new_bytes(
-                ErrorKind::Transaction,
-                roastedduck_common::byte_format!(
-                    "Cannot detach database \"{}\" because the current transaction has outstanding work on it - \
-                     commit or rollback first",
-                    info.name
-                ),
-            ));
-        }
+        // A transaction may detach a database it has work on (2.0.1's `PhysicalDetach` no
+        // longer refuses it): it keeps the database until it ends.
         if self.default_catalog().eq_ignore_ascii_case(&info.name) {
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Cannot detach database \"{}\" because it is the default database. Select a different database \
@@ -5148,11 +5284,11 @@ impl Connection {
             .databases
             .get(&info.name)
             .and_then(|database| database.extract_deleter());
-        match instance
-            .databases
-            .detach(&info.name, self.checkpoint_on_detach())
-        {
+        match instance.databases.detach(&info.name, self.checkpoint_on_detach()) {
             Some(result) => {
+                // `MetaTransaction::DetachDatabase`: the transaction keeps a database it uses
+                // until it ends, but the name no longer finds it.
+                self.used_databases.detach(&info.name);
                 result?;
                 match deleter {
                     Some(deleter) => deleter.delete(),
@@ -5670,20 +5806,25 @@ impl Connection {
         // which its bind registered earlier.
         let mut modified: Vec<roastedduck_common::ByteString> =
             function_modified.iter().rev().cloned().collect();
-        collect_modified_databases(plan, instance, &self.default_catalog(), &mut modified);
+        collect_modified_databases(
+            plan,
+            instance,
+            &self.used_databases,
+            &self.default_catalog(),
+            &mut modified,
+        );
         // The databases the statement reads or writes join the transaction
-        // (`MetaTransaction::GetTransaction`), unless they were invalidated.
+        // (`MetaTransaction::GetTransaction`), unless they were invalidated. Binding found
+        // them already: a database another connection detached since stays the one the
+        // statement writes through.
         let mut used = modified.clone();
         collect_read_databases(plan, &mut used);
-        let used: Vec<Arc<AttachedDatabase>> = used
-            .iter()
-            .filter_map(|name| instance.databases.get(name))
-            .collect();
-        for database in &used {
-            database.check_valid()?;
-            self.use_database(database);
+        for name in &used {
+            if let Some(database) = self.transaction_database(name) {
+                database.check_valid()?;
+                self.used_databases.start(&database)?;
+            }
         }
-        let instance = self.database.instance();
         if modified.is_empty() {
             return Ok(false);
         }
@@ -5700,7 +5841,7 @@ impl Connection {
                     ),
                 ));
             }
-            let Some(database) = instance.databases.get(&name) else {
+            let Some(database) = self.transaction_database(&name) else {
                 continue;
             };
             // The replay of a read-only database's WAL applies its ALTERs in memory, as
@@ -5820,9 +5961,9 @@ impl Connection {
                         {
                             let transaction = self.transactions.current();
                             for database in self.database.instance().databases.all() {
-                                if database.validity.invalidated().is_none() {
+                                if database.validity.invalidated().is_none() && !database.is_loading() {
                                     transaction.access_database(database.name());
-                                    self.use_database(&database);
+                                    self.used_databases.start(&database)?;
                                 }
                             }
                         }
@@ -6396,7 +6537,7 @@ impl Connection {
         seed_samples(&mut plan, &self.function_client);
         let context = PlanContext {
             transaction: self.transactions.current(),
-            catalogs: self.catalogs(&self.default_catalog()),
+            catalogs: self.resolved_catalogs(&self.default_catalog()),
             join_settings: self.settings.join_plan_settings(),
             explain_output: self.settings.explain_output(),
             query: self.function_client.query(),
@@ -6648,6 +6789,7 @@ fn collect_read_databases(plan: &LogicalOperator, out: &mut Vec<roastedduck_comm
 fn collect_modified_databases(
     plan: &LogicalOperator,
     instance: &DatabaseInstance,
+    used: &crate::attached::UsedDatabases,
     default_catalog: &[u8],
     out: &mut Vec<roastedduck_common::ByteString>,
 ) {
@@ -6656,23 +6798,18 @@ fn collect_modified_databases(
             out.push(name.into());
         }
     };
+    // The database whose catalog holds the table: one the transaction uses (the statement
+    // was bound to it), else an attached one.
     let table_database =
         |entry: &roastedduck_catalog::CatalogEntry| -> Option<roastedduck_common::ByteString> {
             let roastedduck_catalog::EntryKind::Table(table) = &entry.kind else {
                 return None;
             };
             let storage = table.storage.as_ref()?;
-            instance
-                .databases
-                .all()
-                .into_iter()
-                .find(|database| {
-                    database
-                        .catalog
-                        .io()
-                        .is_ok_and(|io| Arc::ptr_eq(io, storage.io()))
-                })
-                .map(|database| (&*database.name()).into())
+            match used.with_io(storage.io()) {
+                Some(database) => Some((&*database.name()).into()),
+                None => instance.databases.name_with_io(storage.io()),
+            }
         };
     match &plan.kind {
         LogicalKind::Insert(insert) => {
@@ -6722,7 +6859,7 @@ fn collect_modified_databases(
         _ => {}
     }
     for child in &plan.children {
-        collect_modified_databases(child, instance, default_catalog, out);
+        collect_modified_databases(child, instance, used, default_catalog, out);
     }
 }
 

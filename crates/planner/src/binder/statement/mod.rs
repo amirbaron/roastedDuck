@@ -333,9 +333,9 @@ fn bind_set(scope: &mut BindScope<'_>, set: &mut SetStatement) -> Result<BoundSt
 /// `ATTACH path AS name (options)` (DuckDB's `Binder::Bind(AttachStatement &)`): the
 /// options are evaluated; a bare identifier is its own name as a string.
 fn bind_attach(scope: &mut BindScope<'_>, info: &mut roastedduck_ast::AttachInfo) -> Result<BoundStatement> {
+    // Not in an aborted transaction (`requires_valid_transaction` stays set).
     scope.with_properties(|properties| {
         properties.return_type = StatementReturnType::Nothing;
-        properties.requires_valid_transaction = false;
     });
     let mut bound_info = info.clone();
     // Resolve the path expression, if the parser set one.
@@ -387,9 +387,9 @@ fn bind_attach(scope: &mut BindScope<'_>, info: &mut roastedduck_ast::AttachInfo
 
 /// `DETACH name` (DuckDB's `Binder::Bind(DetachStatement &)`).
 fn bind_detach(scope: &BindScope<'_>, info: &roastedduck_ast::DetachInfo) -> BoundStatement {
+    // Not in an aborted transaction (`requires_valid_transaction` stays set).
     scope.with_properties(|properties| {
         properties.return_type = StatementReturnType::Nothing;
-        properties.requires_valid_transaction = false;
     });
     success(LogicalOperator::new(LogicalKind::Detach(info.clone())))
 }

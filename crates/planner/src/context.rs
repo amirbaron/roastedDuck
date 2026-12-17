@@ -150,6 +150,30 @@ pub trait DatabaseState: std::fmt::Debug + Send + Sync {
     fn autoload_extension(&self, _extension: &str) -> Result<bool> {
         Ok(false)
     }
+
+    /// The catalogs of the databases the transaction already uses, which their names find
+    /// before any attached database (`MetaTransaction::GetReferencedDatabase`): a database
+    /// another connection detached or replaced stays the one this transaction sees.
+    fn referenced_catalogs(&self) -> &[Arc<Catalog>] {
+        &[]
+    }
+
+    /// Makes the transaction use the attached database of `catalog` until it ends
+    /// (`MetaTransaction::UseDatabase` in `DatabaseManager::GetDatabase(context, name)`),
+    /// so that no other connection closes it under the statement, and returns the catalog
+    /// its name finds now: `catalog`, or the one of the database attached under the name
+    /// since the catalogs were listed (`None` if there is none any more).
+    fn use_catalog<'a>(&'a self, catalog: &'a Arc<Catalog>) -> Option<&'a Arc<Catalog>> {
+        Some(catalog)
+    }
+
+    /// `MetaTransaction::GetTransaction` for a catalog met while looking through every
+    /// attached database (`Catalog::GetSchemas` with the client's transaction): the
+    /// transaction uses its database from then on. An error if the database's name already
+    /// finds another database in this transaction.
+    fn start_transaction(&self, _catalog: &Arc<Catalog>) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// What a replacement scan is asked about (DuckDB's `ReplacementScanInput`): a table
@@ -260,12 +284,28 @@ impl ClientContext {
         recorded
     }
 
-    /// The catalog called `name` (case-insensitive).
+    /// The catalog called `name` (case-insensitive), which the transaction then uses
+    /// (`DatabaseManager::GetDatabase(context, name)`): one it already uses first, else
+    /// the attached one.
     pub fn catalog(&self, name: impl AsRef<[u8]>) -> Option<&Arc<Catalog>> {
         let name = name.as_ref();
-        self.catalogs
+        let state = self.database_state.as_deref();
+        if let Some(referenced) = state.and_then(|state| {
+            state
+                .referenced_catalogs()
+                .iter()
+                .find(|catalog| catalog.name().eq_ignore_ascii_case(name))
+        }) {
+            return Some(referenced);
+        }
+        let found = self
+            .catalogs
             .iter()
-            .find(|catalog| catalog.name().eq_ignore_ascii_case(name))
+            .find(|catalog| catalog.name().eq_ignore_ascii_case(name))?;
+        match state {
+            Some(state) => state.use_catalog(found),
+            None => Some(found),
+        }
     }
 
     /// Whether catalog `catalog` has the schema `schema`.
@@ -1039,6 +1079,13 @@ impl ClientContext {
         let (seen_score, seen) = self.similar_entries(searched, ty, name)?;
         let mut unseen_schemas = Vec::new();
         for catalog in &self.catalogs {
+            if unseen_schemas.len() >= self.config.catalog_error_max_schemas {
+                break;
+            }
+            // `GetSchemas` scans the catalog in the client's transaction.
+            if let Some(state) = &self.database_state {
+                state.start_transaction(catalog)?;
+            }
             for (schema, _) in catalog.scan_schemas(&self.function_client, &self.transaction)? {
                 let key = (ByteString::from(catalog.name().as_ref()), schema);
                 if unseen_schemas.len() < self.config.catalog_error_max_schemas {

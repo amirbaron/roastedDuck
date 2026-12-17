@@ -175,7 +175,7 @@ fn update_numeric_stats(stats: &mut BaseStatistics, vector: &Vector, offset: usi
         ($ty:ty) => {{
             let data = vector.unified::<$ty>();
             if matches!(data.sel, Sel::Identity) && data.validity.is_all_valid() {
-                numeric.update(data.values[offset..offset + count].iter().copied());
+                numeric.update_slice(&data.values[offset..offset + count]);
             } else {
                 numeric.update((offset..offset + count).filter_map(|row| data.get(row)));
             }

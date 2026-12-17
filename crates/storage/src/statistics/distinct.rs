@@ -215,9 +215,20 @@ impl DistinctStatistics {
         let mut hashes = [0u64; STANDARD_VECTOR_SIZE];
         let hashes = &mut hashes[..count];
         hash_selected(input, selection, hashes)?;
-        if input.kind() == VectorKind::Flat && input.validity().is_all_valid() {
-            for &hash in hashes.iter() {
-                self.log.insert_element(hash);
+        if input.kind() == VectorKind::Flat {
+            // The flat vector's own mask, not a per-row `is_null` (which dispatches on the
+            // vector's kind for every row).
+            let validity = input.validity();
+            if validity.is_all_valid() {
+                for &hash in hashes.iter() {
+                    self.log.insert_element(hash);
+                }
+            } else {
+                for (&row, &hash) in selection.iter().zip(hashes.iter()) {
+                    if validity.is_valid(row as usize) {
+                        self.log.insert_element(hash);
+                    }
+                }
             }
         } else {
             for (&row, &hash) in selection.iter().zip(hashes.iter()) {
