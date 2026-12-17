@@ -251,27 +251,43 @@ fn storage_to_f32(value: i128, storage: PhysicalType) -> f32 {
     }
 }
 
+/// The slow path of DuckDB 2.0.1's `TryCastDecimalToFloatingPoint`: the decimal's digits
+/// rounded correctly to the nearest float (`compute_float` of fast_float; Rust's parser
+/// rounds correctly too).
+fn correctly_rounded<T: std::str::FromStr>(unscaled: i128, scale: u8, fallback: impl FnOnce() -> T) -> T {
+    format!("{unscaled}e-{scale}").parse().unwrap_or_else(|_| fallback())
+}
+
 impl FromDecimal for f64 {
+    /// DuckDB 2.0.1's `TryCastDecimalToFloatingPoint<SRC, double>`: a value that is exact
+    /// in a double with a scale of at most 22 is divided by the exact power of ten; any
+    /// other is rounded correctly from its digits.
     fn from_decimal(unscaled: i128, storage: PhysicalType, scale: u8) -> RowResult<Self> {
         let power = double_pow10(scale);
-        if scale == 0 || representable_exactly(unscaled, storage, 1 << 53, PhysicalType::Int32) {
+        if scale == 0 || (scale <= 22 && representable_exactly(unscaled, storage, 1 << 53, PhysicalType::Int32)) {
             return Ok(storage_to_f64(unscaled, storage) / power);
         }
-        let divisor = pow10(scale);
-        let (div, rem) = (unscaled / divisor, unscaled % divisor);
-        Ok(storage_to_f64(div, storage) + storage_to_f64(rem, storage) / power)
+        Ok(correctly_rounded(unscaled, scale, || {
+            let divisor = pow10(scale);
+            let (div, rem) = (unscaled / divisor, unscaled % divisor);
+            storage_to_f64(div, storage) + storage_to_f64(rem, storage) / power
+        }))
     }
 }
 
 impl FromDecimal for f32 {
+    /// DuckDB 2.0.1's `TryCastDecimalToFloatingPoint<SRC, float>` (fast path up to a scale
+    /// of 10).
     fn from_decimal(unscaled: i128, storage: PhysicalType, scale: u8) -> RowResult<Self> {
         let power = double_pow10(scale) as f32;
-        if scale == 0 || representable_exactly(unscaled, storage, 1 << 24, PhysicalType::Int16) {
+        if scale == 0 || (scale <= 10 && representable_exactly(unscaled, storage, 1 << 24, PhysicalType::Int16)) {
             return Ok(storage_to_f32(unscaled, storage) / power);
         }
-        let divisor = pow10(scale);
-        let (div, rem) = (unscaled / divisor, unscaled % divisor);
-        Ok(storage_to_f32(div, storage) + storage_to_f32(rem, storage) / power)
+        Ok(correctly_rounded(unscaled, scale, || {
+            let divisor = pow10(scale);
+            let (div, rem) = (unscaled / divisor, unscaled % divisor);
+            storage_to_f32(div, storage) + storage_to_f32(rem, storage) / power
+        }))
     }
 }
 
