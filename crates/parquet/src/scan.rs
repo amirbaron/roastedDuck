@@ -140,10 +140,11 @@ impl roastedduck_function::PartitionRowGroup for ParquetPartitionRowGroup {
         }
         let schema = self.reader.root_schema.children.get(column)?;
         let group = self.reader.context.metadata.row_groups.get(self.row_group)?;
-        crate::statistics::transform_column_statistics(
+        crate::statistics::transform_column_statistics_with(
             schema,
             &group.columns,
             self.reader.options.can_have_nan,
+            self.reader.options.utf8_validation != crate::schema::Utf8Validation::Strict,
             &self.casts,
         )
         .ok()

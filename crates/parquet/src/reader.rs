@@ -124,6 +124,7 @@ impl ParquetReader {
                 metadata,
                 decryption: None,
                 prefetch: options.prefetch,
+                utf8_validation: options.utf8_validation,
             },
             options,
             root_schema,
@@ -158,10 +159,11 @@ impl ParquetReader {
         let schema = self.root_schema.children.get(index)?;
         let mut result: Option<roastedduck_storage::statistics::BaseStatistics> = None;
         for group in &self.context.metadata.row_groups {
-            let stats = crate::statistics::transform_column_statistics(
+            let stats = crate::statistics::transform_column_statistics_with(
                 schema,
                 &group.columns,
                 self.options.can_have_nan,
+                self.options.utf8_validation != crate::schema::Utf8Validation::Strict,
                 casts,
             )
             .ok()??;
@@ -613,6 +615,7 @@ impl ReaderScanState {
                 schema,
                 &column_index,
                 &self.filters[filter_index].1,
+                self.context.utf8_validation != crate::schema::Utf8Validation::Strict,
                 can_have_nan,
                 &scan.casts,
             )?;

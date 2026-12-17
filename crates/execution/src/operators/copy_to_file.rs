@@ -1298,6 +1298,12 @@ impl PhysicalOperator for PhysicalCopyToFile {
     fn children(&self) -> &[PhysicalRef] {
         &self.children
     }
+    /// `ParamsToString`: the format.
+    fn params_to_string(&self, _: u64) -> roastedduck_common::tree_renderer::RenderParams {
+        let mut result = roastedduck_common::tree_renderer::RenderParams::new();
+        result.insert("FORMAT".to_owned(), self.function.name.to_ascii_uppercase());
+        result
+    }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         Some(self)
     }

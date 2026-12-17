@@ -191,6 +191,18 @@ pub fn compute_bit_width(value: u64) -> u8 {
     (64 - value.leading_zeros()) as u8
 }
 
+/// `RleBpDecoder::ComputeBitWidthFromValueCount`: the width of the indexes of a dictionary
+/// of `value_count` entries.
+pub fn bit_width_from_value_count(value_count: u64) -> u8 {
+    match value_count {
+        0 => 0,
+        // A singleton dictionary only emits index 0. In theory that needs 0 bits, but the
+        // writer still assumes dictionary bit widths are non-zero when it flushes pages.
+        1 => 1,
+        _ => compute_bit_width(value_count - 1),
+    }
+}
+
 /// The widest bit-packed value (`BITPACK_MASKS_SIZE - 1`).
 const MAX_BIT_WIDTH: u8 = 64;
 

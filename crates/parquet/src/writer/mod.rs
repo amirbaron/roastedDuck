@@ -542,11 +542,13 @@ fn build_variant_children(writer: &mut VariantWriter, shredding: Option<&Logical
     let parent_path = &path[..path.len().saturating_sub(1)];
     let column_path: Vec<roastedduck_common::ByteString> = path.clone();
     let _ = parent_path;
-    let typed = shredding
-        .filter(|ty| !matches!(ty.id(), LogicalTypeId::Any | LogicalTypeId::Variant))
+    // A NULL or ANY shredding type leaves the column unshredded.
+    let shredded_on =
+        shredding.filter(|ty| !matches!(ty.id(), LogicalTypeId::Any | LogicalTypeId::Variant | LogicalTypeId::SqlNull));
+    let typed = shredded_on
         .map(crate::variant::write::transform_typed_value)
         .transpose()?;
-    let is_shredded = shredding.is_some();
+    let is_shredded = shredded_on.is_some();
     let child_define = schema.max_define + 1;
     let mut children = vec![
         create_writer(
@@ -661,6 +663,8 @@ fn apply_shredding(
                 ty.clone()
             };
             build_variant_children(writer, Some(&shredding), options.write_timestamp_as_int96)?;
+            // An explicit shredding type is never replaced by one found in the data.
+            writer.analyzed = true;
         }
     }
     Ok(())
@@ -725,6 +729,8 @@ fn primitive_values(ty: &LogicalType, write_timestamp_as_int96: bool) -> Result<
         L::Uuid => standard::<Uuid>(false),
         L::Interval => standard::<IntervalType>(false),
         L::Enum => Box::new(EnumWriter::new(ty.enum_values().unwrap_or_default().to_vec())),
+        // All values are NULL: INT32 as physical type, only the definition levels matter.
+        L::SqlNull => standard::<Numeric<Integer>>(false),
         _ => {
             return Err(Error::internal(roastedduck_common::byte_format!(
                 "Unsupported type \"{ty}\" in Parquet writer"
@@ -763,16 +769,28 @@ impl ParquetWriter {
             )?);
         }
         apply_shredding(&mut columns, names, &options)?;
-        let key_value_metadata = (!options.kv_metadata.is_empty()).then(|| {
-            options
-                .kv_metadata
-                .iter()
-                .map(|(key, value)| KeyValue {
-                    key: crate::thrift::Binary(key.clone().into_bytes()),
-                    value: Some(crate::thrift::Binary(value.clone())),
-                })
-                .collect()
-        });
+        let mut key_value: Vec<KeyValue> = options
+            .kv_metadata
+            .iter()
+            .map(|(key, value)| KeyValue {
+                key: crate::thrift::Binary(key.clone().into_bytes()),
+                value: Some(crate::thrift::Binary(value.clone())),
+            })
+            .collect();
+        if options.enable_bloom_filters
+            && types.iter().any(|ty| {
+                crate::copy::type_contains(ty, &|ty: &LogicalType| ty.id() == LogicalTypeId::Interval)
+            })
+        {
+            // Readers require this capability before probing the additional normalized hashes.
+            key_value.push(KeyValue {
+                key: crate::thrift::Binary(crate::filter::INTERVAL_BLOOM_FILTER_KEY.as_bytes().to_vec()),
+                value: Some(crate::thrift::Binary(
+                    crate::filter::INTERVAL_BLOOM_FILTER_VALUE.as_bytes().to_vec(),
+                )),
+            });
+        }
+        let key_value_metadata = (!key_value.is_empty()).then_some(key_value);
         let metadata = FileMetaData {
             version: match options.version {
                 ParquetVersion::V1 => 1,

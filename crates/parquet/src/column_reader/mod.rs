@@ -30,6 +30,8 @@ pub struct ReaderContext {
     /// read whole through the external file cache; else each page header is read through
     /// it (`ParquetReaderScanState::prefetch_mode`).
     pub prefetch: bool,
+    /// What happens to invalid UTF-8 in VARCHAR columns (`utf8_validation`).
+    pub utf8_validation: crate::schema::Utf8Validation,
 }
 
 /// A node of the reader tree.

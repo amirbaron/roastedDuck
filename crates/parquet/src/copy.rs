@@ -19,6 +19,19 @@ use crate::schema::ParquetOptions;
 use crate::thrift::CompressionCodec;
 use crate::writer::{FieldId, ParquetVersion, ParquetWriter, WriterOptions};
 
+/// An identifier as DuckDB 2.0.1 formats one into a message: always in double quotes.
+pub fn quoted_identifier(name: &[u8]) -> roastedduck_common::ByteString {
+    let mut out = roastedduck_common::ByteString::from("\"");
+    for &byte in name {
+        if byte == b'"' {
+            out.push(b'"');
+        }
+        out.push(byte);
+    }
+    out.push(b'"');
+    out
+}
+
 /// The name of the field id entry of a nested `FIELD_IDS` struct (`FieldID::DUCKDB_FIELD_ID`).
 const DUCKDB_FIELD_ID: &str = "__duckdb_field_id";
 
@@ -324,6 +337,7 @@ fn parse_field_ids(
         let mut field = FieldId::default();
         if let Some(id_value) = field_id_value {
             use roastedduck_function::cast::ValueCast as _;
+            let field_id_value_text = id_value.to_varchar()?;
             // `Value::DefaultCastAs`.
             let id_value = id_value
                 .try_cast_as(&context.casts, &LogicalType::INTEGER, false)
@@ -333,7 +347,14 @@ fn parse_field_ids(
                         error.raw_message()
                     ))
                 })?;
-            let id = id_value.as_i32().unwrap_or(0);
+            let id = match id_value.as_i32() {
+                Some(id) if id >= 0 => id,
+                _ => {
+                    return Err(Error::binder(roastedduck_common::byte_format!(
+                        "Invalid field_id {field_id_value_text} found in FIELD_IDS: field ids must be non-negative integers"
+                    )));
+                }
+            };
             if !unique.insert(id) {
                 return Err(Error::binder(roastedduck_common::byte_format!(
                     "Duplicate field_id {id} found in FIELD_IDS"
@@ -427,6 +448,11 @@ fn parquet_write_bind(
                         "The 'auto' option is not yet implemented for 'shredding'",
                     ));
                 }
+                if value.logical_type().id() != LogicalTypeId::Struct {
+                    return Err(Error::binder(
+                        "SHREDDING value should be a STRUCT of column names to types, i.e: {col1: 'INTEGER[]', col2: 'BOOLEAN'}",
+                    ));
+                }
                 let variant_names: Vec<roastedduck_common::ByteString> = names
                     .iter()
                     .zip(types)
@@ -480,7 +506,8 @@ fn parquet_write_bind(
                 for ((key, _), child) in keys.iter().zip(value.children().unwrap_or_default()) {
                     if child.is_null() {
                         return Err(Error::binder(roastedduck_common::byte_format!(
-                            "kv_metadata value for key {key} cannot be NULL"
+                            "kv_metadata value for key {} cannot be NULL",
+                            quoted_identifier(key)
                         )));
                     }
                     let bytes = if child.logical_type().id() == LogicalTypeId::Blob {

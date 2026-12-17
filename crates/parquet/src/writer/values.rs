@@ -12,7 +12,7 @@ use super::stats::{
 };
 use super::types::{FallbackEncoding, WriteType, xxhash64};
 use super::{ParquetVersion, WriterOptions};
-use crate::decode::compute_bit_width;
+use crate::decode::bit_width_from_value_count;
 use crate::thrift::{Encoding, Type};
 
 /// A finished dictionary page.
@@ -206,6 +206,9 @@ where
         }
         self.dictionary.indexes.insert(key, size as u32);
         self.dictionary.hashes.push(T::hash(src)?);
+        if let Some(extra) = T::extra_hash(src) {
+            self.dictionary.hashes.push(extra);
+        }
         if let Some(stats) = &mut self.dictionary_stats {
             T::update_stats(stats, src)?;
         }
@@ -291,7 +294,7 @@ where
                 },
             };
         } else {
-            self.key_bit_width = compute_bit_width(self.dictionary.len() as u64);
+            self.key_bit_width = bit_width_from_value_count(self.dictionary.len() as u64);
         }
     }
 
@@ -322,7 +325,7 @@ where
     fn begin_page(&mut self, value_count: usize) {
         self.page = match self.encoding {
             Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY => {
-                let bit_width = compute_bit_width(self.dictionary.len() as u64);
+                let bit_width = bit_width_from_value_count(self.dictionary.len() as u64);
                 PageEncoder::Dictionary {
                     encoder: Box::new(RleBpEncoder::new(bit_width)),
                     bit_width,
@@ -497,8 +500,10 @@ where
 
     fn flush_dictionary(&mut self, options: &WriterOptions) -> Result<DictionaryPage> {
         let bloom_filter = options.enable_bloom_filters.then(|| {
-            let mut filter =
-                BloomFilter::new(self.dictionary.len(), options.bloom_filter_false_positive_ratio);
+            let mut filter = BloomFilter::new(
+                self.dictionary.len() * T::BLOOM_ENTRIES_PER_VALUE,
+                options.bloom_filter_false_positive_ratio,
+            );
             for &hash in &self.dictionary.hashes {
                 filter.insert(hash);
             }
@@ -621,6 +626,8 @@ impl ValueWriter for FixedDecimalWriter {
 #[derive(Debug)]
 pub struct EnumWriter {
     values: Vec<roastedduck_common::ByteString>,
+    /// Which enum values the row group holds (`EnumColumnWriterState::seen_enum`).
+    seen: Vec<bool>,
     bit_width: u8,
     stats: StringStatistics,
     encoder: RleBpEncoder,
@@ -629,8 +636,9 @@ pub struct EnumWriter {
 
 impl EnumWriter {
     pub fn new(values: Vec<roastedduck_common::ByteString>) -> Self {
-        let bit_width = compute_bit_width(values.len() as u64);
+        let bit_width = bit_width_from_value_count(values.len() as u64);
         Self {
+            seen: vec![false; values.len()],
             values,
             bit_width,
             stats: StringStatistics::default(),
@@ -654,7 +662,9 @@ impl ValueWriter for EnumWriter {
     fn parquet_type(&self) -> Type {
         Type::BYTE_ARRAY
     }
-    fn begin_row_group(&mut self, _: usize, _: &WriterOptions) {}
+    fn begin_row_group(&mut self, _: usize, _: &WriterOptions) {
+        self.seen.fill(false);
+    }
     fn encoding(&self) -> Encoding {
         Encoding::RLE_DICTIONARY
     }
@@ -683,7 +693,11 @@ impl ValueWriter for EnumWriter {
                 self.encoder.begin_write();
                 self.written_value = true;
             }
-            self.encoder.write_value(out, Self::index(vector, row)?);
+            let index = Self::index(vector, row)?;
+            if let Some(seen) = self.seen.get_mut(index as usize) {
+                *seen = true;
+            }
+            self.encoder.write_value(out, index);
         }
         Ok(())
     }
@@ -699,14 +713,21 @@ impl ValueWriter for EnumWriter {
         true
     }
     fn dictionary_size(&self) -> usize {
-        self.values.len()
+        // The distinct values written (`EnumColumnWriter::DictionarySize`).
+        self.seen.iter().filter(|&&seen| seen).count()
     }
     fn flush_dictionary(&mut self, _: &WriterOptions) -> Result<DictionaryPage> {
+        // Only the values the row group holds count for the statistics; the others are
+        // written as empty strings, keeping the indexes.
         let mut page = Vec::new();
-        for value in &self.values {
-            self.stats.update(value.as_bytes());
-            page.extend_from_slice(&(value.len() as u32).to_le_bytes());
-            page.extend_from_slice(value.as_bytes());
+        for (value, &seen) in self.values.iter().zip(&self.seen) {
+            if seen {
+                self.stats.update(value.as_bytes());
+                page.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                page.extend_from_slice(value.as_bytes());
+            } else {
+                page.extend_from_slice(&0u32.to_le_bytes());
+            }
         }
         Ok(DictionaryPage {
             page,

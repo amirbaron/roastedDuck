@@ -279,7 +279,14 @@ pub fn parse_encryption_config(
     let children = value.children().unwrap_or_default();
     let mut footer_key = Vec::new();
     for ((name, _), child) in names.iter().zip(children) {
-        match name.to_ascii_lowercase().as_bytes() {
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_bytes(), b"footer_key" | b"footer_key_value") && child.is_null() {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "Parquet encryption_config {} cannot be NULL",
+                crate::copy::quoted_identifier(name)
+            )));
+        }
+        match lower.as_bytes() {
             b"footer_key" => {
                 let key_name = child.to_varchar()?;
                 let key = cache

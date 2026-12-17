@@ -233,6 +233,7 @@ pub fn filter_pages(
     schema: &ColumnSchema,
     column_index: &ColumnIndex,
     filter: &TableFilter,
+    repairs_invalid_utf8: bool,
     can_have_nan: bool,
     casts: &CastFunctionSet,
 ) -> Result<Vec<bool>> {
@@ -258,7 +259,7 @@ pub fn filter_pages(
                 &schema.logical_type,
                 schema,
                 &page_stats,
-                false,
+                repairs_invalid_utf8,
                 can_have_nan,
                 None,
                 casts,

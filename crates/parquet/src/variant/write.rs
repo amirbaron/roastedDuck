@@ -284,7 +284,7 @@ pub fn encode_value(
 pub fn transform_typed_value(ty: &LogicalType) -> Result<LogicalType> {
     let group = |child: &LogicalType| -> Result<LogicalType> {
         let mut fields = vec![("value".into(), LogicalType::BLOB)];
-        if child.id() != LogicalTypeId::Variant {
+        if !matches!(child.id(), LogicalTypeId::Variant | LogicalTypeId::SqlNull) {
             fields.push(("typed_value".into(), transform_typed_value(child)?));
         }
         Ok(LogicalType::struct_type(fields))
@@ -711,6 +711,13 @@ pub fn check_shredding_type(ty: &LogicalType) -> Result<()> {
             .iter()
             .try_for_each(|(_, child)| check_shredding_type(child)),
         LogicalTypeId::List => check_shredding_type(ty.child_type().unwrap_or(&LogicalType::INVALID)),
+        // The values are written without further conversion or validation, so types with an
+        // alias (e.g. JSON) and types without a Parquet typed_value cannot be shredded on.
+        _ if !ty.is_nested()
+            && (ty.alias().is_some() || matches!(ty.id(), LogicalTypeId::Bit | LogicalTypeId::Bignum)) =>
+        {
+            Err(Error::binder(format!("VARIANT cannot be shredded on type {ty} in Parquet")))
+        }
         _ if !ty.is_nested() => Ok(()),
         _ => Err(Error::binder(format!(
             "VARIANT can only be shredded on LIST/STRUCT/ANY/non-nested type, not {ty}"

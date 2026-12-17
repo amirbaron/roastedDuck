@@ -655,15 +655,25 @@ fn bloom_probe_rows(reader: &ParquetReader, data: &MetadataBindData) -> Result<V
                 error.raw_message()
             ))
         })?;
+    let schema = reader
+        .root_schema
+        .children
+        .get(column_index)
+        .ok_or_else(|| Error::internal("parquet_bloom_probe column without a schema"))?;
+    let strategy = crate::filter::bloom_hash_strategy(
+        schema,
+        crate::filter::normalized_interval_blooms(reader.metadata()),
+    );
     let mut rows = Vec::new();
     for (group_index, group) in reader.metadata().row_groups.iter().enumerate() {
+        // The column chunk at the column's position, as DuckDB looks it up.
         let meta = group
             .columns
             .get(column_index)
             .and_then(|chunk| chunk.meta_data.as_ref());
-        let excludes = match meta {
-            Some(meta) => bloom_filter_excludes(reader, meta, &constant)?,
-            None => false,
+        let excludes = match (meta, strategy) {
+            (Some(meta), Some(strategy)) => bloom_filter_excludes(reader, meta, &constant, schema, strategy)?,
+            _ => false,
         };
         rows.push(vec![
             Value::try_varchar(reader.file_name())?,
@@ -794,31 +804,6 @@ fn page_index_rows(reader: &ParquetReader, data: &MetadataBindData) -> Result<Ve
     Ok(rows)
 }
 
-/// `ValueXXH64`: the hash of a constant as its Parquet plain encoding (0 when unsupported).
-pub fn value_hash(constant: &Value) -> u64 {
-    use crate::writer::types::xxhash64;
-    use roastedduck_types::PhysicalType as P;
-    let ty = constant.logical_type();
-    let integer = || constant.as_i128().unwrap_or(0);
-    match ty.physical_type() {
-        P::UInt8 | P::Int8 | P::UInt16 | P::Int16 | P::Int32 => xxhash64(&(integer() as i32).to_le_bytes()),
-        P::UInt32 => xxhash64(&(integer() as u32).to_le_bytes()),
-        P::UInt64 => xxhash64(&(integer() as u64).to_le_bytes()),
-        P::Int64 => xxhash64(&(integer() as i64).to_le_bytes()),
-        P::Float => xxhash64(&(constant.as_f64().unwrap_or(0.0) as f32).to_le_bytes()),
-        P::Double => xxhash64(&constant.as_f64().unwrap_or(0.0).to_le_bytes()),
-        P::Varchar => {
-            let bytes = constant
-                .as_bytes()
-                .map(<[u8]>::to_vec)
-                .or_else(|| constant.to_varchar().ok().map(String::into_bytes))
-                .unwrap_or_default();
-            xxhash64(&bytes)
-        }
-        _ => 0,
-    }
-}
-
 /// Reads the bloom filter of a column chunk, if it has a usable one: offsets, lengths and
 /// the header are validated as in `ParquetStatisticsUtils::BloomFilterExcludes`, and a
 /// filter that fails a check is not used.
@@ -887,6 +872,8 @@ fn bloom_filter_excludes(
     reader: &ParquetReader,
     meta: &crate::thrift::ColumnMetaData,
     constant: &Value,
+    schema: &ColumnSchema,
+    strategy: crate::filter::BloomHashStrategy,
 ) -> Result<bool> {
     if constant.is_null() {
         return Ok(false);
@@ -894,8 +881,7 @@ fn bloom_filter_excludes(
     let Some(filter) = read_bloom_filter(reader, meta)? else {
         return Ok(false);
     };
-    let hash = value_hash(constant);
-    Ok(hash > 0 && !filter.check(hash))
+    Ok(crate::filter::bloom_excludes_constant(constant, &filter, schema, strategy))
 }
 
 /// Packs `rows` as a LIST of STRUCTs (`PopulateMetadata`).

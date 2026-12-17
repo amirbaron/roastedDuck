@@ -285,9 +285,9 @@ fn read_failure(file_name: &[u8], what: &str) -> Error {
 
 impl LeafReader {
     pub fn new(context: &ReaderContext, schema: &ColumnSchema) -> Result<Self> {
-        let decoder = create_decoder(schema, &context.file_name)?;
+        let decoder = create_decoder(schema, &context.file_name, context.utf8_validation)?;
         let strings = (schema.logical_type.physical_type() == roastedduck_types::PhysicalType::Varchar)
-            .then(|| StringDecoder::new(schema, Arc::clone(&context.file_name)));
+            .then(|| StringDecoder::new(schema, Arc::clone(&context.file_name), context.utf8_validation));
         Ok(Self {
             logical_type: schema.logical_type.clone(),
             column_name: schema.name.clone(),
@@ -1486,7 +1486,8 @@ fn read_delta_length_byte_array(
     }
     result.add_keep_alive(Arc::clone(block) as Arc<dyn std::any::Any + Send + Sync>);
     let start = *position;
-    let validate_each = strings.kind == super::values::StringKind::Json;
+    // JSON and repairing modes check every string; else the strings are checked at once.
+    let validate_each = strings.validates_each();
     let capacity = result.capacity().max(offset + count);
     for row in offset..offset + count {
         if let Some(defines) = defines {
@@ -1504,12 +1505,20 @@ fn read_delta_length_byte_array(
             .get(*position..*position + len)
             .filter(|_| *position + len <= end)
             .ok_or_else(|| runtime_error("Out of buffer"))?;
+        *position += len;
         if validate_each {
+            if let Some(repaired) = strings.verify_or_repair(bytes)? {
+                let stored = result.add_string(&repaired);
+                result.values_mut::<StringT>()[row] = stored;
+                continue;
+            }
+        } else if bytes.first().is_some_and(|&byte| byte & 0xC0 == 0x80) {
+            // Within a valid batch, a character can only cross a string boundary if the
+            // next string starts with a continuation byte.
             strings.verify(bytes)?;
         }
         // SAFETY: the bytes live in `block`, which `result` keeps alive (above).
         result.values_mut::<StringT>()[row] = unsafe { StringT::from_raw(bytes) };
-        *position += len;
     }
     if !validate_each {
         strings.verify(&block[start..*position])?;

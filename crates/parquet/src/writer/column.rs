@@ -1513,6 +1513,12 @@ pub fn set_schema_properties(ty: &LogicalType, element: &mut SchemaElement, opti
         ..TimeUnit::default()
     };
     match ty.id() {
+        LogicalTypeId::SqlNull => {
+            element.logical_type = Some(ParquetLogicalType {
+                unknown: Some(crate::thrift::NullType {}),
+                ..ParquetLogicalType::default()
+            });
+        }
         LogicalTypeId::TinyInt => element.converted_type = Some(ConvertedType::INT_8),
         LogicalTypeId::SmallInt => element.converted_type = Some(ConvertedType::INT_16),
         LogicalTypeId::Integer => element.converted_type = Some(ConvertedType::INT_32),
@@ -1642,6 +1648,7 @@ pub fn try_parquet_type(ty: &LogicalType) -> Option<Type> {
         | L::TimestampTzNs
         | L::TimestampSec => Type::INT64,
         L::Interval | L::Uuid => Type::FIXED_LEN_BYTE_ARRAY,
+        L::SqlNull => Type::INT32,
         L::Decimal => match ty.physical_type() {
             roastedduck_types::PhysicalType::Int16 | roastedduck_types::PhysicalType::Int32 => Type::INT32,
             roastedduck_types::PhysicalType::Int64 => Type::INT64,

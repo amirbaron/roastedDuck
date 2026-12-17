@@ -56,6 +56,13 @@ pub trait WriteType: Send + std::fmt::Debug + 'static {
     fn update_stats(stats: &mut Self::Stats, src: Self::Src<'_>) -> Result<()>;
     /// The xxHash64 of the Parquet value for bloom filters (`XXHash64`).
     fn hash(src: Self::Src<'_>) -> Result<u64>;
+    /// How many hashes a value adds to the bloom filter (`BloomFilterEntriesPerValue`).
+    const BLOOM_ENTRIES_PER_VALUE: usize = 1;
+    /// A second hash of the value for the bloom filter (`GetExtraBloomFilterHash`).
+    fn extra_hash(src: Self::Src<'_>) -> Option<u64> {
+        let _ = src;
+        None
+    }
     /// The estimated plain size of a value (`GetRowSize`).
     fn row_size(src: Self::Src<'_>) -> usize;
     /// The bytes of a string value (`DlbaEncoder::GetStringSize` uses their length).
@@ -664,11 +671,33 @@ pub struct IntervalType;
 /// An interval read from a vector slot: months, days, micros.
 pub type IntervalParts = (i32, i32, i64);
 
-fn interval_bytes((months, days, micros): IntervalParts) -> Result<[u8; 12]> {
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+fn interval_bytes((months, input_days, input_micros): IntervalParts) -> Result<[u8; 12]> {
+    let (days, micros) = (input_days, input_micros);
     if days < 0 || months < 0 || micros < 0 {
         return Err(Error::new(
             ErrorKind::Io,
             "Parquet files do not support negative intervals",
+        ));
+    }
+    // `ParquetIntervalUtils::Encode`: milliseconds that do not fit in 32 bits move their
+    // whole days into the days field.
+    let mut days = i64::from(days);
+    let mut micros = micros;
+    if micros / 1000 > i64::from(u32::MAX) {
+        days += micros / MICROS_PER_DAY;
+        micros %= MICROS_PER_DAY;
+    }
+    // The reader loads the days as a signed 32-bit integer.
+    if days > i64::from(i32::MAX) {
+        return Err(Error::new(
+            ErrorKind::OutOfRange,
+            format!(
+                "Cannot write the interval {} to Parquet, as its days plus the whole days of its time exceed {}",
+                roastedduck_types::Interval::new(months, input_days, input_micros),
+                i32::MAX
+            ),
         ));
     }
     let mut bytes = [0; 12];
@@ -676,6 +705,23 @@ fn interval_bytes((months, days, micros): IntervalParts) -> Result<[u8; 12]> {
     bytes[4..8].copy_from_slice(&(days as u32).to_le_bytes());
     bytes[8..].copy_from_slice(&((micros / 1000) as u32).to_le_bytes());
     Ok(bytes)
+}
+
+/// `ParquetIntervalUtils::TryHashNormalized`: the hash DuckDB adds to the bloom filters of
+/// intervals (normalized-v1), of the normalized interval with its whole days in the days
+/// field; none for a negative part.
+pub fn normalized_interval_hash(interval: roastedduck_types::Interval) -> Option<u64> {
+    let normalized = interval.normalize();
+    let days = i64::from(normalized.days) + normalized.micros / MICROS_PER_DAY;
+    let micros = normalized.micros % MICROS_PER_DAY;
+    if normalized.months < 0 || days < 0 || micros < 0 {
+        return None;
+    }
+    let mut bytes = [0u8; 12];
+    bytes[..4].copy_from_slice(&(normalized.months as u32).to_le_bytes());
+    bytes[4..8].copy_from_slice(&(days as u32).to_le_bytes());
+    bytes[8..].copy_from_slice(&((micros / 1000) as u32).to_le_bytes());
+    Some(xxhash64(&bytes))
 }
 
 impl WriteType for IntervalType {
@@ -714,6 +760,11 @@ impl WriteType for IntervalType {
     }
     fn hash(src: IntervalParts) -> Result<u64> {
         Ok(xxhash64(&interval_bytes(src)?))
+    }
+    // The Parquet plain-encoding hash and the hash DuckDB comparisons use.
+    const BLOOM_ENTRIES_PER_VALUE: usize = 2;
+    fn extra_hash((months, days, micros): IntervalParts) -> Option<u64> {
+        normalized_interval_hash(roastedduck_types::Interval::new(months, days, micros))
     }
     fn row_size(_: IntervalParts) -> usize {
         12

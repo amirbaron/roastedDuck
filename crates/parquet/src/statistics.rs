@@ -404,13 +404,26 @@ pub fn transform_column_statistics(
     can_have_nan: bool,
     casts: &CastFunctionSet,
 ) -> Result<Option<BaseStatistics>> {
+    transform_column_statistics_with(schema, columns, can_have_nan, false, casts)
+}
+
+/// [`transform_column_statistics`] of a reader that repairs invalid UTF-8
+/// (`utf8_validation` other than strict): its VARCHAR bounds are unknown.
+pub fn transform_column_statistics_with(
+    schema: &ColumnSchema,
+    columns: &[ColumnChunk],
+    can_have_nan: bool,
+    repairs_invalid_utf8: bool,
+    casts: &CastFunctionSet,
+) -> Result<Option<BaseStatistics>> {
     let ty = &schema.logical_type;
     match ty.id() {
         LogicalTypeId::Array => return Ok(None),
         LogicalTypeId::List | LogicalTypeId::Map => {
             let mut stats = BaseStatistics::create_unknown(ty.clone());
             if let Some(child) = schema.children.first()
-                && let Some(child_stats) = transform_column_statistics(child, columns, can_have_nan, casts)?
+                && let Some(child_stats) =
+                    transform_column_statistics_with(child, columns, can_have_nan, repairs_invalid_utf8, casts)?
                 && let Some(slot) = stats.child_mut()
             {
                 *slot = child_stats;
@@ -420,7 +433,8 @@ pub fn transform_column_statistics(
         LogicalTypeId::Struct | LogicalTypeId::Tuple => {
             let mut stats = BaseStatistics::create_unknown(ty.clone());
             for (index, child) in schema.children.iter().enumerate() {
-                let child_stats = transform_column_statistics(child, columns, can_have_nan, casts)?;
+                let child_stats =
+                    transform_column_statistics_with(child, columns, can_have_nan, repairs_invalid_utf8, casts)?;
                 if let (Some(child_stats), Some(slots)) = (child_stats, stats.struct_children_mut()) {
                     slots[index] = child_stats;
                 }
@@ -430,7 +444,7 @@ pub fn transform_column_statistics(
         _ => {}
     }
     if schema.kind == SchemaKind::Variant {
-        return variant_statistics(schema, columns, can_have_nan, casts);
+        return variant_statistics(schema, columns, can_have_nan, repairs_invalid_utf8, casts);
     }
     if !matches!(schema.kind, SchemaKind::Column | SchemaKind::Geometry) {
         return Ok(None);
@@ -448,7 +462,7 @@ pub fn transform_column_statistics(
         ty,
         schema,
         parquet_stats,
-        false,
+        repairs_invalid_utf8,
         can_have_nan,
         Some(chunk),
         casts,
@@ -471,6 +485,7 @@ fn variant_statistics(
     schema: &ColumnSchema,
     columns: &[ColumnChunk],
     can_have_nan: bool,
+    repairs_invalid_utf8: bool,
     casts: &CastFunctionSet,
 ) -> Result<Option<BaseStatistics>> {
     let [_, value, typed_value] = schema.children.as_slice() else {
@@ -481,8 +496,9 @@ fn variant_statistics(
         return Ok(None);
     };
     let mut stats = BaseStatistics::create_shredded_variant(wrap_shredded_levels(&structured));
-    let value_stats = transform_column_statistics(value, columns, can_have_nan, casts)?;
-    let typed_value_stats = transform_column_statistics(typed_value, columns, can_have_nan, casts)?;
+    let value_stats = transform_column_statistics_with(value, columns, can_have_nan, repairs_invalid_utf8, casts)?;
+    let typed_value_stats =
+        transform_column_statistics_with(typed_value, columns, can_have_nan, repairs_invalid_utf8, casts)?;
     let Some(shredded) = stats.variant_mut().and_then(|variant| variant.shredded.as_mut()) else {
         return Ok(None);
     };
