@@ -306,7 +306,8 @@ impl Constructor {
             .map(|parameter| {
                 let mut part = format!("{} {}", parameter.name, parameter.ty);
                 if let Some(default) = &parameter.default {
-                    part.push_str(&format!(" := {}", default.to_varchar().unwrap_or_default()));
+                    use std::fmt::Write as _;
+                    let _ = write!(part, " := {}", default.to_varchar().unwrap_or_default());
                 }
                 part
             })

@@ -254,6 +254,10 @@ fn is_array_equal(haystack: &VariantData, h: u32, needle: &VariantData, n: u32) 
 }
 
 /// `IsEqual` of `variant_contains`: equality within a comparison rank.
+#[allow(
+    clippy::match_same_arms,
+    reason = "one arm per comparison category, as in the C++ switch"
+)]
 fn is_equal(haystack: &VariantData, h: u32, needle: &VariantData, n: u32) -> Result<bool> {
     use VariantComparisonType as C;
     let (h_type, n_type) = (haystack.type_id(h)?, needle.type_id(n)?);

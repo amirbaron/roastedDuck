@@ -127,7 +127,7 @@ fn parse_hex(hex: &[u8], out: &mut Vec<u8>) -> Result<(), ByteString> {
             .ok_or_else(|| invalid_character(c))
     };
     let mut bytes = Vec::with_capacity(hex.len() / 2 + 2);
-    let rest = if hex.len() % 2 == 0 {
+    let rest = if hex.len().is_multiple_of(2) {
         bytes.push(0);
         hex
     } else {

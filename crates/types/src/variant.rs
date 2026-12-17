@@ -617,7 +617,7 @@ impl VariantData {
             .drain(..)
             .map(|child| Ok((self.child_key(child)?.as_bytes(), child)))
             .collect::<Result<Vec<_>>>()?;
-        keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
+        keyed.sort_by_key(|&(key, _)| key);
         Ok(keyed.into_iter().map(|(_, child)| child).collect())
     }
 
@@ -1279,14 +1279,14 @@ impl Encoder<'_> {
             self.container(item.row, fields.len());
             let row = &mut self.rows[item.row];
             let base = row.children.len();
-            for index in 0..fields.len() {
+            for (index, member_items) in child_items.iter_mut().enumerate() {
                 row.children.push(VariantChild::default());
                 let value = item
                     .value
                     .children()
                     .and_then(|children| children.get(index))
                     .ok_or_else(|| Error::internal("TUPLE value without its members"))?;
-                child_items[index].push(Item {
+                member_items.push(Item {
                     row: item.row,
                     value,
                     slot: Some(base + index),

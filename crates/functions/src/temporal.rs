@@ -132,7 +132,7 @@ pub fn timestamp_add_interval(timestamp: Timestamp, interval: Interval) -> Resul
     timestamp_from_datetime(Date(date.0 + carry), time)
 }
 
-/// A TIMESTAMP_S or TIMESTAMP_MS value (in units of `precision`) as a TIMESTAMP
+/// A `TIMESTAMP_S` or `TIMESTAMP_MS` value (in units of `precision`) as a TIMESTAMP
 /// (`Cast::Operation<timestamp_sec_t/timestamp_ms_t, timestamp_t>`).
 pub fn timestamp_from_precision(value: i64, precision: i64) -> Result<Timestamp> {
     use roastedduck_types::timestamp::{US_PRECISION, cast_precision};

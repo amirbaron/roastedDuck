@@ -383,14 +383,13 @@ thread_local! {
 /// explicit ones, as comparison keys and the default collation would change the keys
 /// (`IndexKeyScope` of 2.0.1's `IndexBinder::BindExpression`).
 pub fn bind_index_key<T>(bind: impl FnOnce() -> T) -> T {
-    let previous = BINDING_INDEX_KEY.with(|flag| flag.replace(true));
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             BINDING_INDEX_KEY.with(|flag| flag.set(self.0));
         }
     }
-    let _restore = Restore(previous);
+    let _restore = Restore(BINDING_INDEX_KEY.with(|flag| flag.replace(true)));
     bind()
 }
 

@@ -618,18 +618,16 @@ impl Converter {
         for (index, (_, field_type)) in fields.iter().enumerate() {
             let mut child_items = Vec::with_capacity(items.len());
             for elements in &children {
-                match elements {
-                    None => child_items.push(None),
-                    Some(elements) => match elements.get(index) {
-                        Some(element) => child_items.push(*element),
-                        None => {
-                            self.error = format!(
-                                "VARIANT(ARRAY) is missing element at index {index}, can't convert to TUPLE"
-                            );
-                            return Ok(None);
-                        }
-                    },
-                }
+                let Some(elements) = elements else {
+                    child_items.push(None);
+                    continue;
+                };
+                let Some(element) = elements.get(index) else {
+                    self.error =
+                        format!("VARIANT(ARRAY) is missing element at index {index}, can't convert to TUPLE");
+                    return Ok(None);
+                };
+                child_items.push(*element);
             }
             let (values, success) = self.cast(&child_items, field_type)?;
             if !success {

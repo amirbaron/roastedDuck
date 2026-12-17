@@ -268,6 +268,10 @@ fn time_cast(source: &LogicalType, target: &LogicalType) -> Option<BoundCastInfo
 
 /// DuckDB 2.0.1's `TimestampCastSwitch`, `TimestampTzCastSwitch`, `TimestampTzNsCastSwitch`,
 /// `TimestampNsCastSwitch`, `TimestampMsCastSwitch` and `TimestampSecCastSwitch`.
+#[allow(
+    clippy::match_same_arms,
+    reason = "one arm per case of the C++ timestamp cast switches"
+)]
 fn timestamp_cast(source: &LogicalType, target: &LogicalType) -> Option<BoundCastInfo> {
     use LogicalTypeId as L;
     let from = Temporal::of(source)?;

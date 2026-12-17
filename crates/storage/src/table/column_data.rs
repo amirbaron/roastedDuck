@@ -335,9 +335,9 @@ impl ColumnScanState {
 /// Follows the field path `path` through the shredded column `shredded`, adding the
 /// child indexes of the shredded data it reads to `out` (2.0.1 `FindShreddedColumnInternal`);
 /// `stats` ends at the leaf, `root_type` is the type the last path element casts to.
-fn find_shredded_column<'a>(
+fn find_shredded_column(
     shredded: &ColumnData,
-    stats: &mut &'a BaseStatistics,
+    stats: &mut &BaseStatistics,
     path: Option<&StorageIndex>,
     out: &mut ColumnIndex,
     root_type: &mut Option<LogicalType>,

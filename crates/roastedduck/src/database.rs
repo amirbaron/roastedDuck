@@ -3112,7 +3112,7 @@ impl Connection {
     }
 
     /// Whether the cast of `ty` to VARCHAR depends on the connection (an extension
-    /// registered casts for it): TIMESTAMP WITH TIME ZONE and TIMESTAMPTZ_NS with ICU loaded.
+    /// registered casts for it): TIMESTAMP WITH TIME ZONE and `TIMESTAMPTZ_NS` with ICU loaded.
     pub fn has_extension_cast(&self, ty: &roastedduck_types::LogicalType) -> bool {
         self.database
             .instance()

@@ -533,7 +533,7 @@ pub fn list_aggregate_functions() -> ScalarFunctionSet {
         "list_aggregate",
         vec![LogicalType::list(LogicalType::ANY), LogicalType::VARCHAR],
         LogicalType::ANY,
-        |args, state, result| list_aggregate(args, state, result),
+        list_aggregate,
     )
     .with_bind(bind_list_aggregate_function)
     .with_serialize(serialize_list_aggregate);
