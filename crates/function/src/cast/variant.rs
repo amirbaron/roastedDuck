@@ -505,7 +505,10 @@ impl<'c> Converter<'c> {
         if let Some(values) = converted {
             return Ok((values, true));
         }
-        // Fall back to converting each value and casting it.
+        // Fall back to converting each value and casting it. Unlike the primitive path, every
+        // failure here is a failed conversion: the nested converters (`ConvertVariantToStruct`,
+        // ...) report shapes that do not match, so a cast that cannot bind (a STRUCT without a
+        // matching member) gives their error, not the binder's.
         let mut all_valid = true;
         let mut values = Vec::with_capacity(items.len());
         for item in items {
@@ -513,7 +516,7 @@ impl<'c> Converter<'c> {
                 Some((data, index)) => data.to_sql_value(*index)?,
                 None => Value::null(LogicalType::SQLNULL),
             };
-            if let Some(value) = try_cast_value(&value, self.casts, target)? {
+            if let Ok(value) = value.try_cast_as(self.casts, target, false) {
                 values.push(value);
             } else {
                 values.push(Value::null(target.clone()));
