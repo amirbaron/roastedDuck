@@ -1349,18 +1349,30 @@ impl DatabaseManager {
         };
         // `DatabaseFilePathManager::InsertDatabasePath`: a file is attached once, unless
         // every attach is read-only.
-        if !path.is_empty()
-            && let Some(existing) = self
-                .read()
+        // The match is taken out of the list first: the lock is not held while closing
+        // detached databases or looking the name up again (a writer may be waiting).
+        let detached = if path.is_empty() {
+            Vec::new()
+        } else {
+            self.detached_open()
+        };
+        let conflict = || {
+            let attached = self.read();
+            attached
                 .iter()
-                .chain(self.detached_open().iter())
+                .chain(detached.iter())
                 .find(|database| {
                     canonical_path(&database.path) == canonical_path(&path)
                         && !(database.read_only && options.read_only())
                         && !(on_conflict == OnCreateConflict::ReplaceOnConflict
                             && database.name().eq_ignore_ascii_case(name.as_bytes()))
                 })
+                .cloned()
+        };
+        if !path.is_empty()
+            && let Some(existing) = conflict()
         {
+            let existing = &existing;
             // `DatabaseFilePathManager::InsertDatabasePath`: the same name with IF NOT
             // EXISTS finds the file still held by the detached database.
             if on_conflict == OnCreateConflict::IgnoreOnConflict
@@ -1489,6 +1501,8 @@ impl DatabaseManager {
     /// place of the database of its name it replaces (`ATTACH OR REPLACE`), which closes
     /// once no transaction uses it, as its last reference goes away in DuckDB.
     pub fn finish_attach(&self, database: &Arc<AttachedDatabase>) {
+        // Serialized with attaches and detaches, which read the list while they hold it.
+        let _guard = self.attach_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut databases = self.write();
         let name = database.name();
         let mut index = 0;
@@ -1506,6 +1520,7 @@ impl DatabaseManager {
 
     /// Removes `database`, whose loading failed: the database it would have replaced stays.
     pub fn remove_loading(&self, database: &Arc<AttachedDatabase>) {
+        let _guard = self.attach_lock.lock().unwrap_or_else(PoisonError::into_inner);
         self.write().retain(|other| !Arc::ptr_eq(other, database));
         database.finish_loading();
     }
