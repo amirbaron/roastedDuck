@@ -10,37 +10,67 @@ use roastedduck_common::Result;
 use roastedduck_types::kernels::scatter;
 use roastedduck_types::{SelectionVector, Vector};
 
+type Segment = (Arc<Vector>, Vec<u32>);
+
 /// The rows a state collected, in insertion order.
+///
+/// The methods that add rows return the bytes they allocated, for the state memory
+/// ([`roastedduck_function::aggregate::AggregateInput::charge`]); the collected vectors
+/// themselves are charged by the caller, once per input chunk.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RowCollection {
-    segments: Vec<(Arc<Vector>, Vec<u32>)>,
+    segments: Vec<Segment>,
     len: usize,
 }
 
 impl RowCollection {
+    /// Bytes `segments` grew by since it had `before` capacity.
+    fn segments_grown(&self, before: usize) -> usize {
+        (self.segments.capacity() - before) * size_of::<Segment>()
+    }
+
     /// Appends row `row` of `vector` (logical row numbering of that vector).
-    pub(crate) fn push(&mut self, vector: &Arc<Vector>, row: usize) {
-        match self.segments.last_mut() {
-            Some((last, rows)) if Arc::ptr_eq(last, vector) => rows.push(row as u32),
-            _ => self.segments.push((Arc::clone(vector), vec![row as u32])),
-        }
+    pub(crate) fn push(&mut self, vector: &Arc<Vector>, row: usize) -> usize {
+        let segments = self.segments.capacity();
+        let rows_grown = match self.segments.last_mut() {
+            Some((last, rows)) if Arc::ptr_eq(last, vector) => {
+                let before = rows.capacity();
+                rows.push(row as u32);
+                rows.capacity() - before
+            }
+            _ => {
+                self.segments.push((Arc::clone(vector), vec![row as u32]));
+                1
+            }
+        };
         self.len += 1;
+        rows_grown * size_of::<u32>() + self.segments_grown(segments)
     }
 
     /// Appends rows `0..count` of `vector`.
-    pub(crate) fn push_all(&mut self, vector: &Arc<Vector>, count: usize) {
+    pub(crate) fn push_all(&mut self, vector: &Arc<Vector>, count: usize) -> usize {
         if count == 0 {
-            return;
+            return 0;
         }
-        let rows = (0..count as u32).collect();
+        let segments = self.segments.capacity();
+        let rows: Vec<u32> = (0..count as u32).collect();
+        let rows_bytes = rows.capacity() * size_of::<u32>();
         self.segments.push((Arc::clone(vector), rows));
         self.len += count;
+        rows_bytes + self.segments_grown(segments)
     }
 
     /// Appends every row of `other`.
-    pub(crate) fn extend(&mut self, other: &Self) {
-        self.segments.extend(other.segments.iter().cloned());
+    pub(crate) fn extend(&mut self, other: &Self) -> usize {
+        let segments = self.segments.capacity();
+        let mut rows_bytes = 0;
+        self.segments.extend(other.segments.iter().map(|(vector, rows)| {
+            let rows = rows.clone();
+            rows_bytes += rows.capacity() * size_of::<u32>();
+            (Arc::clone(vector), rows)
+        }));
         self.len += other.len;
+        rows_bytes + self.segments_grown(segments)
     }
 
     pub(crate) fn len(&self) -> usize {

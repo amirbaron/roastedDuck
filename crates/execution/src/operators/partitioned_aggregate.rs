@@ -116,6 +116,7 @@ impl PhysicalPartitionedAggregate {
     /// (DuckDB's `PartitionedAggregateGlobalSinkState::Combine`).
     fn combine_partition(
         &self,
+        ctx: &ExecutionContext,
         global: &PartitionedAggregateGlobal,
         local: &mut PartitionedAggregateLocal,
     ) -> Result<()> {
@@ -125,7 +126,7 @@ impl PhysicalPartitionedAggregate {
         let mut states = global.aggregate_states.lock().map_err(|_| poisoned())?;
         let global_state = states
             .entry(local.current_partition.clone())
-            .or_insert_with(|| AggregateStates::new(&self.aggregates));
+            .or_insert_with(|| AggregateStates::new(&self.aggregates, Some(&ctx.env.buffer_manager)));
         state.combine_into(&self.aggregates, global_state)
     }
 }
@@ -151,7 +152,7 @@ impl Sink for PhysicalPartitionedAggregate {
 
     fn sink(
         &self,
-        _: &ExecutionContext,
+        ctx: &ExecutionContext,
         chunk: &DataChunk,
         _: &Self::Global,
         local: &mut Self::Local,
@@ -163,7 +164,7 @@ impl Sink for PhysicalPartitionedAggregate {
         }
         let state = local
             .state
-            .get_or_insert_with(|| AggregateStates::new(&self.aggregates));
+            .get_or_insert_with(|| AggregateStates::new(&self.aggregates, Some(&ctx.env.buffer_manager)));
         local.execute_state.sink(&self.aggregates, state, chunk)?;
         Ok(SinkResult::NeedMoreInput)
     }
@@ -172,18 +173,18 @@ impl Sink for PhysicalPartitionedAggregate {
     /// and the partition set-up of `Sink`).
     fn next_batch(
         &self,
-        _: &ExecutionContext,
+        ctx: &ExecutionContext,
         global: &Self::Global,
         local: &mut Self::Local,
         partition: &PartitionInfo,
     ) -> Result<()> {
-        self.combine_partition(global, local)?;
+        self.combine_partition(ctx, global, local)?;
         local.current_partition.clone_from(&partition.partition_data);
         Ok(())
     }
 
-    fn combine(&self, _: &ExecutionContext, global: &Self::Global, mut local: Self::Local) -> Result<()> {
-        self.combine_partition(global, &mut local)
+    fn combine(&self, ctx: &ExecutionContext, global: &Self::Global, mut local: Self::Local) -> Result<()> {
+        self.combine_partition(ctx, global, &mut local)
     }
 
     /// Finalizes each partition into a row of its group values and aggregate results.

@@ -454,9 +454,7 @@ fn list_aggregate(args: &DataChunk, state: &FunctionState, result: &mut Vector) 
         .and_then(|data| data.as_any().downcast_ref::<ListAggregateData>())
         .ok_or_else(|| Error::internal("list_aggregate without bind data"))?;
     let ops = &data.function.ops;
-    let aggregate_input = AggregateInput {
-        bind_data: data.bind_data.as_deref(),
-    };
+    let aggregate_input = AggregateInput::with_bind_data(data.bind_data.as_deref());
     let count = args.len();
     let lists = addressable(args.column(0), count);
     let input = ListInput::new(&lists)?;

@@ -406,9 +406,7 @@ impl AggregateState {
             .aggregate
             .as_ref()
             .ok_or_else(|| Error::internal("window aggregate without a function"))?;
-        let bind = roastedduck_function::aggregate::AggregateInput {
-            bind_data: wexpr.window.bind_info.as_deref(),
-        };
+        let bind = roastedduck_function::aggregate::AggregateInput::with_bind_data(wexpr.window.bind_info.as_deref());
         // The FILTER mask.
         let mut passes = vec![true; count];
         let mut filtered: Vec<u32> = (0..count as u32).collect();

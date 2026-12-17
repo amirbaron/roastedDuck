@@ -234,7 +234,8 @@ pub fn mode_functions() -> AggregateFunctionSet {
 pub fn entropy_functions() -> AggregateFunctionSet {
     AggregateFunctionSet::single(
         "entropy",
-        AggregateFunction::unbound(vec![LogicalType::ANY], LogicalType::DOUBLE, bind_entropy),
+        // 2.0.1 `GetEntropyFunction`: `NOT_ORDER_DEPENDENT`, so an ORDER BY is dropped.
+        AggregateFunction::unbound(vec![LogicalType::ANY], LogicalType::DOUBLE, bind_entropy).order_independent(),
     )
     .renamed("entropy")
 }

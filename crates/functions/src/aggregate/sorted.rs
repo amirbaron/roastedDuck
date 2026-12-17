@@ -11,7 +11,7 @@ use std::sync::Arc;
 use roastedduck_buffer::{BufferManager, BufferManagerConfig};
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, AggregateState, StateLayout, StateTypeInput, States, Typed,
+    Aggregate, AggregateInput, AggregateState, StateLayout, StateMemory, StateTypeInput, States, Typed,
 };
 use roastedduck_function::{AggregateFunction, FunctionData};
 pub use roastedduck_row::sort::{NullOrder, OrderModifiers, OrderType};
@@ -67,28 +67,57 @@ impl FunctionData for SortedAggregateData {
 }
 
 impl SortedAggregateData {
-    fn inner_input(&self) -> AggregateInput<'_> {
+    /// The input of the wrapped aggregate's calls, charging its growth to `memory`.
+    fn inner_input<'a>(&'a self, memory: Option<&'a StateMemory>) -> AggregateInput<'a> {
         AggregateInput {
             bind_data: self.bind_info.as_deref(),
+            memory,
         }
     }
 }
+
+type Segment = (Arc<Vec<Vector>>, Vec<u32>);
 
 /// The rows buffered by one state: shared input columns and the selected rows.
 #[derive(Debug, Default)]
 struct SortedState {
-    segments: Vec<(Arc<Vec<Vector>>, Vec<u32>)>,
+    segments: Vec<Segment>,
     count: usize,
 }
 
 impl SortedState {
-    fn push(&mut self, columns: &Arc<Vec<Vector>>, row: usize) {
-        match self.segments.last_mut() {
-            Some((last, rows)) if Arc::ptr_eq(last, columns) => rows.push(row as u32),
-            _ => self.segments.push((Arc::clone(columns), vec![row as u32])),
-        }
+    /// Buffers row `row` of `columns`; returns the bytes the state allocated (for the state
+    /// memory; 2.0.1 buffers the rows in a `LinkedList` in the owner's arena).
+    fn push(&mut self, columns: &Arc<Vec<Vector>>, row: usize) -> usize {
+        let segments = self.segments.capacity();
+        let rows_grown = match self.segments.last_mut() {
+            Some((last, rows)) if Arc::ptr_eq(last, columns) => {
+                let before = rows.capacity();
+                rows.push(row as u32);
+                rows.capacity() - before
+            }
+            _ => {
+                self.segments.push((Arc::clone(columns), vec![row as u32]));
+                1
+            }
+        };
         self.count += 1;
+        rows_grown * size_of::<u32>() + (self.segments.capacity() - segments) * size_of::<Segment>()
     }
+
+    /// Buffers a segment of rows; returns the bytes the state allocated.
+    fn push_segment(&mut self, columns: Arc<Vec<Vector>>, rows: Vec<u32>) -> usize {
+        let segments = self.segments.capacity();
+        let rows_bytes = rows.capacity() * size_of::<u32>();
+        self.count += rows.len();
+        self.segments.push((columns, rows));
+        rows_bytes + (self.segments.capacity() - segments) * size_of::<Segment>()
+    }
+}
+
+/// The bytes `count` rows of the buffered `columns` occupy.
+fn columns_size(columns: &[Vector], count: usize) -> usize {
+    columns.iter().map(|column| column.allocation_size(count)).sum()
 }
 
 struct SortedAggregate;
@@ -114,23 +143,26 @@ impl Aggregate for SortedAggregate {
                 .map(|&column| inputs[column].clone())
                 .collect::<Vec<_>>(),
         );
+        // The states keep the chunk's buffered columns.
+        let mut grown = columns_size(&columns, count);
         if let Some(state) = states.as_single() {
             if count > 0 {
-                state.segments.push((columns, (0..count as u32).collect()));
-                state.count += count;
+                grown += state.push_segment(columns, (0..count as u32).collect());
             }
-            return Ok(());
+            return input.charge(grown);
         }
         for row in 0..count {
-            states.get(row).push(&columns, row);
+            grown += states.get(row).push(&columns, row);
         }
-        Ok(())
+        input.charge(grown)
     }
 
-    fn combine(&self, source: &SortedState, target: &mut SortedState, _: AggregateInput<'_>) -> Result<()> {
-        target.segments.extend(source.segments.iter().cloned());
-        target.count += source.count;
-        Ok(())
+    fn combine(&self, source: &SortedState, target: &mut SortedState, input: AggregateInput<'_>) -> Result<()> {
+        let mut grown = 0;
+        for (columns, rows) in &source.segments {
+            grown += target.push_segment(Arc::clone(columns), rows.clone());
+        }
+        input.charge(grown)
     }
 
     // 2.0.1 `SortedAggregateGetStateType`: the buffer of values, `LIST(STRUCT(v0, v1, ...))`
@@ -163,7 +195,7 @@ impl Aggregate for SortedAggregate {
     // `SinkState` streams a group of more than `STANDARD_VECTOR_SIZE` rows into the sort a
     // vector at a time (`sorted_aggregate_function.cpp:340`): the buffer is loaded as
     // segments of at most one vector each.
-    fn import_state(&self, state: &mut SortedState, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
+    fn import_state(&self, state: &mut SortedState, input: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
         let rows = value.children().unwrap_or_default();
         if rows.is_empty() {
             return Ok(());
@@ -190,8 +222,9 @@ impl Aggregate for SortedAggregate {
                     vector.set_value(index, &value)?;
                 }
             }
-            state.segments.push((Arc::new(columns), (0..piece.len() as u32).collect()));
-            state.count += piece.len();
+            let grown = columns_size(&columns, piece.len())
+                + state.push_segment(Arc::new(columns), (0..piece.len() as u32).collect());
+            input.charge(grown)?;
         }
         Ok(())
     }
@@ -266,6 +299,8 @@ fn finalize_batch(
     };
     let mut chunks = chunks.into_iter();
     let mut current: Option<(DataChunk, usize)> = None;
+    // The wrapped aggregate's state of one group lives only while the group is finalized
+    // (its rows were charged when they were buffered): it is not charged again.
     for (index, &rows) in counts.iter().enumerate() {
         let mut state = AggregateState::new(&data.function);
         let mut remaining = rows;
@@ -288,13 +323,13 @@ fn finalize_batch(
                 .take(data.arguments)
                 .map(|column| column.slice(&selection))
                 .collect();
-            state.update(&arguments, data.inner_input(), take)?;
+            state.update(&arguments, data.inner_input(None), take)?;
             remaining -= take;
             if consumed + take < chunk.len() {
                 current = Some((chunk, consumed + take));
             }
         }
-        state.finalize(data.inner_input(), result, offset + first + index)?;
+        state.finalize(data.inner_input(None), result, offset + first + index)?;
     }
     Ok(())
 }

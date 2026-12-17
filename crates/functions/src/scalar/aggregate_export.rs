@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_function::aggregate::{
-    AggregateFunction, AggregateFunctionSet, AggregateInput, AggregateOps, OwnedStates, StateLayout, StatePtr,
-    StateTypeInput, aggregate_state_type,
+    AggregateFunction, AggregateFunctionSet, AggregateInput, AggregateOps, OwnedStates, StateLayout, StateMemory,
+    StatePtr, StateTypeInput, aggregate_state_type,
 };
 use roastedduck_function::{
     AggregateResolver, BindInput, FunctionData, FunctionState, NullHandling, ScalarFunction, ScalarFunctionSet,
@@ -40,8 +40,15 @@ impl FunctionData for ExportAggregateBindData {
 
 impl ExportAggregateBindData {
     fn input(&self) -> AggregateInput<'_> {
+        AggregateInput::with_bind_data(self.bind_data.as_deref())
+    }
+
+    /// The input of the aggregate's calls on states owned by the caller of `combine_aggr`,
+    /// charging their growth to the caller's `memory`.
+    fn input_with<'a>(&'a self, memory: Option<&'a StateMemory>) -> AggregateInput<'a> {
         AggregateInput {
             bind_data: self.bind_data.as_deref(),
+            memory,
         }
     }
 }
@@ -623,12 +630,13 @@ impl CombineAggrOps {
     }
 
     /// `CombineAggrUpdate`: combines the states of rows `0..count` of `inputs[0]` into
-    /// `targets`, each `inputs[1]` times if given.
-    unsafe fn update_from(&self, inputs: &[Vector], targets: &[StatePtr]) -> Result<()> {
+    /// `targets`, each `inputs[1]` times if given; the targets' growth is charged to
+    /// `memory` (the imported sources are transient).
+    unsafe fn update_from(&self, inputs: &[Vector], targets: &[StatePtr], memory: Option<&StateMemory>) -> Result<()> {
         let count = targets.len();
         let sources = load_states(&self.data, &inputs[0], count)?;
         let sources = sources.pointers();
-        let input = self.data.input();
+        let input = self.data.input_with(memory);
         match inputs.get(1) {
             // SAFETY: distinct initialised states of the aggregate.
             None => unsafe { self.inner().combine(&sources, targets, input) },
@@ -644,7 +652,7 @@ impl CombineAggrOps {
                         ));
                     }
                     // SAFETY: as above.
-                    unsafe { self.repeated_combine(source, target, multiplicity as u64)? };
+                    unsafe { self.repeated_combine(source, target, multiplicity as u64, memory)? };
                 }
                 Ok(())
             }
@@ -652,9 +660,17 @@ impl CombineAggrOps {
     }
 
     /// `AggregateExecutor::RepeatedCombine` (`GenericRepeatedCombine`): combines `source`
-    /// into `target` `multiplicity` times by doubling.
-    unsafe fn repeated_combine(&self, source: StatePtr, target: StatePtr, mut multiplicity: u64) -> Result<()> {
-        let input = self.data.input();
+    /// into `target` `multiplicity` times by doubling. The scratch states grow in the
+    /// caller's `memory` too (2.0.1 combines them with the caller's allocator), so a
+    /// multiplicity that does not fit stops with the buffer manager's out-of-memory error.
+    unsafe fn repeated_combine(
+        &self,
+        source: StatePtr,
+        target: StatePtr,
+        mut multiplicity: u64,
+        memory: Option<&StateMemory>,
+    ) -> Result<()> {
+        let input = self.data.input_with(memory);
         let ops = self.inner();
         if multiplicity == 0 {
             return Ok(());
@@ -707,12 +723,12 @@ impl AggregateOps for CombineAggrOps {
         unsafe { self.inner().initialize(state) }
     }
 
-    unsafe fn update(&self, inputs: &[Vector], _: AggregateInput<'_>, states: &[StatePtr], count: usize) -> Result<()> {
+    unsafe fn update(&self, inputs: &[Vector], input: AggregateInput<'_>, states: &[StatePtr], count: usize) -> Result<()> {
         // SAFETY: forwarded under the caller's contract.
-        unsafe { self.update_from(inputs, &states[..count]) }
+        unsafe { self.update_from(inputs, &states[..count], input.memory) }
     }
 
-    unsafe fn simple_update(&self, inputs: &[Vector], _: AggregateInput<'_>, state: StatePtr, count: usize) -> Result<()> {
+    unsafe fn simple_update(&self, inputs: &[Vector], input: AggregateInput<'_>, state: StatePtr, count: usize) -> Result<()> {
         // Every row combines into the same state, one row at a time.
         for row in 0..count {
             let sliced: Vec<Vector> = inputs
@@ -720,26 +736,34 @@ impl AggregateOps for CombineAggrOps {
                 .map(|vector| vector.reference_row(row, 1))
                 .collect::<Result<_>>()?;
             // SAFETY: forwarded under the caller's contract.
-            unsafe { self.update_from(&sliced, &[state])? };
+            unsafe { self.update_from(&sliced, &[state], input.memory)? };
         }
         Ok(())
     }
 
-    unsafe fn combine(&self, source: &[StatePtr], target: &[StatePtr], _: AggregateInput<'_>) -> Result<()> {
+    fn charges_hash_table_memory(&self) -> bool {
+        // A repeated combine grows one state within a call.
+        true
+    }
+
+    unsafe fn combine(&self, source: &[StatePtr], target: &[StatePtr], input: AggregateInput<'_>) -> Result<()> {
         // `CombineAggrStateCombine`: the underlying combine with its own bind data.
         // SAFETY: forwarded under the caller's contract.
-        unsafe { self.inner().combine(source, target, self.data.input()) }
+        unsafe { self.inner().combine(source, target, self.data.input_with(input.memory)) }
     }
 
     unsafe fn combine_repeated(
         &self,
         source: StatePtr,
         target: StatePtr,
-        _: AggregateInput<'_>,
+        input: AggregateInput<'_>,
         count: u64,
     ) -> Option<Result<()>> {
         // SAFETY: forwarded under the caller's contract.
-        unsafe { self.inner().combine_repeated(source, target, self.data.input(), count) }
+        unsafe {
+            self.inner()
+                .combine_repeated(source, target, self.data.input_with(input.memory), count)
+        }
     }
 
     unsafe fn finalize(&self, states: &[StatePtr], _: AggregateInput<'_>, result: &mut Vector, offset: usize) -> Result<()> {
@@ -773,9 +797,12 @@ impl AggregateOps for CombineAggrOps {
         unsafe { self.inner().export_states(states, self.data.input(), ty, result, offset) }
     }
 
-    unsafe fn import_states(&self, values: &Vector, states: &[StatePtr], _: AggregateInput<'_>, ty: &LogicalType) -> Result<()> {
+    unsafe fn import_states(&self, values: &Vector, states: &[StatePtr], input: AggregateInput<'_>, ty: &LogicalType) -> Result<()> {
         // SAFETY: forwarded under the caller's contract.
-        unsafe { self.inner().import_states(values, states, self.data.input(), ty) }
+        unsafe {
+            self.inner()
+                .import_states(values, states, self.data.input_with(input.memory), ty)
+        }
     }
 }
 

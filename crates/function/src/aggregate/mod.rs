@@ -15,6 +15,7 @@
 
 mod binary;
 pub mod export;
+mod memory;
 mod owned;
 pub mod state_export;
 mod typed;
@@ -36,6 +37,7 @@ pub use export::{
     AGGREGATE_STATE_ALIAS, aggregate_state_type, export_aggregate, sorted_aggregate_state_type,
 };
 pub use state_export::{ExportableState, StateLayout, StateScalar, StateTypeInput};
+pub use memory::StateMemory;
 pub use owned::AggregateState;
 pub use typed::{Aggregate, States, Typed};
 pub use unary::{Unary, UnaryAggregate};
@@ -70,9 +72,30 @@ unsafe impl Sync for StatePtr {}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AggregateInput<'a> {
     pub bind_data: Option<&'a dyn FunctionData>,
+    /// The memory of the states' owner (DuckDB's `allocator`); `None` leaves growth
+    /// uncharged.
+    pub memory: Option<&'a StateMemory>,
 }
 
 impl<'a> AggregateInput<'a> {
+    /// The input of an aggregate called with `bind_data` and no state memory.
+    pub const fn with_bind_data(bind_data: Option<&'a dyn FunctionData>) -> Self {
+        Self {
+            bind_data,
+            memory: None,
+        }
+    }
+
+    /// Charges `bytes` a state allocated to the owner's memory (DuckDB allocates them from
+    /// the owner's arena); fails when they do not fit in `memory_limit`.
+    #[inline]
+    pub fn charge(&self, bytes: usize) -> Result<()> {
+        match self.memory {
+            Some(memory) => memory.charge(bytes),
+            None => Ok(()),
+        }
+    }
+
     /// The bind data downcast to `T`, or an internal error if it is missing or of
     /// another type.
     pub fn bind_data<T: FunctionData>(&self) -> Result<&'a T> {
@@ -212,6 +235,31 @@ pub trait AggregateOps: Send + Sync + 'static {
         target: &[StatePtr],
         input: AggregateInput<'_>,
     ) -> Result<()>;
+
+    /// [`AggregateOps::combine`] where the sources are not used again but to be destroyed,
+    /// so a state may take over a source's memory instead of copying it (DuckDB's
+    /// `AggregateCombineType::ALLOW_DESTRUCTIVE`).
+    ///
+    /// # Safety
+    /// As [`AggregateOps::combine`].
+    unsafe fn combine_destructive(
+        &self,
+        source: &[StatePtr],
+        target: &[StatePtr],
+        input: AggregateInput<'_>,
+    ) -> Result<()> {
+        // SAFETY: forwarded under the caller's contract.
+        unsafe { self.combine(source, target, input) }
+    }
+
+    /// Whether the states charge their growth to a hash table's state memory. DuckDB 2.0.1
+    /// exports a hash table's arena-backed states into spillable storage when memory runs
+    /// short; the port does not spill states yet, so in a hash table only states that grow
+    /// within one call charge it: a repeated combine (`combine_aggr` with multiplicities),
+    /// which 2.0.1 cannot spill either.
+    fn charges_hash_table_memory(&self) -> bool {
+        false
+    }
 
     /// Writes the result of `states[i]` into row `offset + i` of `result`.
     ///

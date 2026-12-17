@@ -122,6 +122,17 @@ pub trait Aggregate: Send + Sync + 'static {
         input: AggregateInput<'_>,
     ) -> Result<()>;
 
+    /// [`Aggregate::combine`] of a source that is destroyed afterwards: it may give its
+    /// memory to `target` instead of having it copied (`ALLOW_DESTRUCTIVE`).
+    fn combine_owned(
+        &self,
+        source: &mut Self::State,
+        target: &mut Self::State,
+        input: AggregateInput<'_>,
+    ) -> Result<()> {
+        self.combine(source, target, input)
+    }
+
     /// Writes the result of `state` into row `row` of `result`.
     fn finalize(
         &self,
@@ -262,6 +273,20 @@ impl<A: Aggregate> AggregateOps for Typed<A> {
             // SAFETY: per the trait contract; source and target are distinct states.
             self.0
                 .combine(unsafe { state_mut(source) }, unsafe { state_mut(target) }, input)?;
+        }
+        Ok(())
+    }
+
+    unsafe fn combine_destructive(
+        &self,
+        source: &[StatePtr],
+        target: &[StatePtr],
+        input: AggregateInput<'_>,
+    ) -> Result<()> {
+        for (&source, &target) in source.iter().zip(target) {
+            // SAFETY: per the trait contract; source and target are distinct states.
+            self.0
+                .combine_owned(unsafe { state_mut(source) }, unsafe { state_mut(target) }, input)?;
         }
         Ok(())
     }

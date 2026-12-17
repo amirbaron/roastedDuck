@@ -24,29 +24,32 @@ impl Aggregate for List {
     fn update(
         &self,
         inputs: &[Vector],
-        _: AggregateInput<'_>,
+        aggregate_input: AggregateInput<'_>,
         states: &mut States<'_, RowCollection>,
         count: usize,
     ) -> Result<()> {
         let input = Arc::new(inputs[0].clone());
+        // The states keep the chunk's values (DuckDB copies them into the states' segments
+        // in the owner's arena).
+        let mut grown = inputs[0].allocation_size(count);
         if let Some(state) = states.as_single() {
-            state.push_all(&input, count);
-            return Ok(());
+            grown += state.push_all(&input, count);
+            return aggregate_input.charge(grown);
         }
         for row in 0..count {
-            states.get(row).push(&input, row);
+            grown += states.get(row).push(&input, row);
         }
-        Ok(())
+        aggregate_input.charge(grown)
     }
 
     fn combine(
         &self,
         source: &RowCollection,
         target: &mut RowCollection,
-        _: AggregateInput<'_>,
+        input: AggregateInput<'_>,
     ) -> Result<()> {
-        target.extend(source);
-        Ok(())
+        let grown = target.extend(source);
+        input.charge(grown)
     }
 
     fn finalize(
@@ -88,15 +91,15 @@ impl Aggregate for List {
         Ok(vector.get_value(0))
     }
 
-    fn import_state(&self, state: &mut RowCollection, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
+    fn import_state(&self, state: &mut RowCollection, input: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
         let elements = value.children().unwrap_or_default();
         let child_type = ty.child_type().cloned().unwrap_or_default();
         let mut vector = Vector::flat(child_type, elements.len().max(1));
         for (row, element) in elements.iter().enumerate() {
             vector.set_value(row, element)?;
         }
-        state.push_all(&Arc::new(vector), elements.len());
-        Ok(())
+        let grown = vector.allocation_size(elements.len()) + state.push_all(&Arc::new(vector), elements.len());
+        input.charge(grown)
     }
 }
 

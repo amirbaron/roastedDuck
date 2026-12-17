@@ -1,0 +1,54 @@
+# name: conformance/regressions/aggregate_state_memory_limit.test
+# description: Aggregate states that grow with their input (list, string_agg, the quantiles,
+#              ordered aggregates) charge their memory to the buffer manager, as 2.0.1's states
+#              do through their owner's arena: under memory_limit they stop with an out-of-memory
+#              error. roastedDuck left them untracked, so combine_aggr with a multiplicity grew a
+#              small state to gigabytes under a 256 MB limit (review of M4 part 1, backlog 1).
+# group: [regressions]
+
+statement ok
+SET memory_limit = '256MB';
+
+statement ok
+SET threads = 4;
+
+statement error
+SELECT length(finalize(combine_aggr(st, 1000000))::VARCHAR) FROM (SELECT list(x) EXPORT_STATE st FROM range(100) t(x));
+----
+Out of Memory Error: failed to allocate data of size
+
+statement error
+SELECT length(finalize(combine_aggr(st, 1000000))::VARCHAR) FROM (SELECT quantile_cont(x, 0.5) EXPORT_STATE st FROM range(100) t(x));
+----
+Out of Memory Error: failed to allocate data of size
+
+statement error
+SELECT length(finalize(combine_aggr(st, 1000000))::VARCHAR) FROM (SELECT string_agg(x::VARCHAR, ',') EXPORT_STATE st FROM range(100) t(x));
+----
+Out of Memory Error: failed to allocate data of size
+
+statement error
+SELECT length(finalize(combine_aggr(st, 1000000))::VARCHAR) FROM (SELECT list(x ORDER BY x DESC) EXPORT_STATE st FROM range(100) t(x));
+----
+Out of Memory Error: failed to allocate data of size
+
+statement error
+SELECT g, length(finalize(combine_aggr(st, 1000000))::VARCHAR) FROM (SELECT x % 2 AS g, list(x) EXPORT_STATE st FROM range(200) t(x) GROUP BY g) GROUP BY g;
+----
+Out of Memory Error: failed to allocate data of size
+
+statement error
+SELECT len(list(x)) FROM range(20000000) t(x);
+----
+Out of Memory Error: failed to allocate data of size
+
+# what fits still works
+query I
+SELECT length(finalize(combine_aggr(st, 1000000))::VARCHAR) FROM (SELECT string_agg(x::VARCHAR, ',') EXPORT_STATE st FROM (VALUES (1), (2), (2), (7)) v(x));
+----
+7999999
+
+query I
+SELECT len(list(x)) FROM range(1000000) t(x);
+----
+1000000

@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::AggregateInput;
+use roastedduck_buffer::BufferManager;
+use roastedduck_function::aggregate::{AggregateInput, StateMemory};
 use roastedduck_function::{AggregateOps, StatePtr};
 use roastedduck_planner::expression::BoundAggregateExpression as BoundAggregate;
 use roastedduck_row::hash::hash_columns;
@@ -28,6 +29,12 @@ pub struct AggregateStates {
     layout: Layout,
     offsets: Vec<usize>,
     ops: Vec<std::sync::Arc<dyn AggregateOps>>,
+    /// The memory the states allocate as they grow (DuckDB's `ArenaAllocator` of the
+    /// states), released after the states are destroyed.
+    state_memory: Option<StateMemory>,
+    /// The memory of states combined into these, which may now own it (DuckDB's
+    /// `stored_allocators`).
+    stored_memory: Vec<StateMemory>,
 }
 
 // SAFETY: the buffer is uniquely owned; states are only touched through `&mut self` or
@@ -44,7 +51,8 @@ impl std::fmt::Debug for AggregateStates {
 }
 
 impl AggregateStates {
-    pub(crate) fn new(aggregates: &[BoundAggregate]) -> Self {
+    /// The initialised states of `aggregates`, whose growth is charged to `buffer_manager`.
+    pub(crate) fn new(aggregates: &[BoundAggregate], buffer_manager: Option<&BufferManager>) -> Self {
         let mut layout = Layout::new::<()>();
         let mut offsets = Vec::with_capacity(aggregates.len());
         for aggregate in aggregates {
@@ -66,6 +74,8 @@ impl AggregateStates {
             layout,
             offsets,
             ops: aggregates.iter().map(|a| a.function.ops.clone()).collect(),
+            state_memory: buffer_manager.map(|manager| StateMemory::new(manager.clone())),
+            stored_memory: Vec::new(),
         };
         for (index, ops) in states.ops.iter().enumerate() {
             // SAFETY: each offset is within the buffer and aligned for that state.
@@ -79,6 +89,14 @@ impl AggregateStates {
         unsafe { StatePtr::new(self.memory.add(self.offsets[index])) }
     }
 
+    /// The input of `aggregate`'s calls on these states.
+    fn input<'a>(&'a self, aggregate: &'a BoundAggregate) -> AggregateInput<'a> {
+        AggregateInput {
+            bind_data: aggregate.bind_info.as_deref().map(|d| d as _),
+            memory: self.state_memory.as_ref(),
+        }
+    }
+
     /// Adds `count` rows of the arguments of aggregate `index` to its state.
     fn simple_update(
         &self,
@@ -87,9 +105,7 @@ impl AggregateStates {
         arguments: &[Vector],
         count: usize,
     ) -> Result<()> {
-        let data = AggregateInput {
-            bind_data: aggregate.bind_info.as_deref().map(|d| d as _),
-        };
+        let data = self.input(aggregate);
         // SAFETY: the state was initialised for this aggregate; its owner is the only one
         // updating it.
         unsafe {
@@ -100,24 +116,27 @@ impl AggregateStates {
         }
     }
 
-    /// Combines these states of the non-DISTINCT `aggregates` into `target` (DuckDB's
-    /// `GlobalUngroupedAggregateState::Combine`).
-    pub(crate) fn combine_into(&self, aggregates: &[BoundAggregate], target: &Self) -> Result<()> {
+    /// Combines these states of the non-DISTINCT `aggregates` into `target` and destroys them
+    /// (DuckDB's `GlobalUngroupedAggregateState::Combine`): the combine may take over their
+    /// memory (`ALLOW_DESTRUCTIVE`), whose charge `target` keeps (`stored_allocators`).
+    pub(crate) fn combine_into(mut self, aggregates: &[BoundAggregate], target: &mut Self) -> Result<()> {
         for (index, aggregate) in aggregates.iter().enumerate() {
             if aggregate.is_distinct() {
                 continue;
             }
-            let data = AggregateInput {
-                bind_data: aggregate.bind_info.as_deref().map(|d| d as _),
-            };
-            // SAFETY: both states are initialised; the caller holds `target` exclusively.
+            // The target's growth is charged to the target's memory.
+            let data = target.input(aggregate);
+            // SAFETY: both states are initialised; the caller holds `target` exclusively, and
+            // these states are destroyed right after.
             unsafe {
                 aggregate
                     .function
                     .ops
-                    .combine(&[self.state(index)], &[target.state(index)], data)?;
+                    .combine_destructive(&[self.state(index)], &[target.state(index)], data)?;
             }
         }
+        target.stored_memory.extend(self.state_memory.take());
+        target.stored_memory.append(&mut self.stored_memory);
         Ok(())
     }
 
@@ -127,9 +146,7 @@ impl AggregateStates {
         let mut columns = Vec::with_capacity(aggregates.len());
         for (index, aggregate) in aggregates.iter().enumerate() {
             let mut result = Vector::flat(aggregate.function.return_type.clone(), 1);
-            let data = AggregateInput {
-                bind_data: aggregate.bind_info.as_deref().map(|d| d as _),
-            };
+            let data = self.input(aggregate);
             // SAFETY: the state is initialised and not updated concurrently.
             unsafe {
                 aggregate
@@ -363,7 +380,7 @@ impl Sink for PhysicalUngroupedAggregate {
             .into_iter()
             .unzip();
         Ok(UngroupedGlobal {
-            states: Mutex::new(AggregateStates::new(&self.aggregates)),
+            states: Mutex::new(AggregateStates::new(&self.aggregates, Some(&ctx.env.buffer_manager))),
             distinct: self
                 .aggregates
                 .iter()
@@ -395,7 +412,7 @@ impl Sink for PhysicalUngroupedAggregate {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(UngroupedLocal {
-            states: AggregateStates::new(&self.aggregates),
+            states: AggregateStates::new(&self.aggregates, Some(&ctx.env.buffer_manager)),
             abandoned: self.aggregates.iter().map(|_| None).collect(),
             distinct,
             execute_state: UngroupedAggregateExecuteState::new(&self.aggregates),
@@ -466,8 +483,8 @@ impl Sink for PhysicalUngroupedAggregate {
                 collected.lock().map_err(|_| poisoned())?.push((data, distinct));
             }
         }
-        let global = global.states.lock().map_err(|_| poisoned())?;
-        local.states.combine_into(&self.aggregates, &global)
+        let mut global = global.states.lock().map_err(|_| poisoned())?;
+        local.states.combine_into(&self.aggregates, &mut global)
     }
 
     /// Splits the threads' distinct tuples into one unit per DISTINCT aggregate and radix
@@ -575,10 +592,8 @@ impl PhysicalUngroupedAggregate {
         let index = partition.aggregate;
         let aggregate = &self.aggregates[index];
         let data = std::mem::take(&mut *partition.data.lock().map_err(|_| poisoned())?);
-        let states = AggregateStates::new(&self.aggregates);
-        let input = || AggregateInput {
-            bind_data: aggregate.bind_info.as_deref().map(|d| d as _),
-        };
+        let states = AggregateStates::new(&self.aggregates, Some(&ctx.env.buffer_manager));
+        let input = || states.input(aggregate);
         let mut update = |tuples: DataChunk| {
             // SAFETY: the state is initialised and owned by this task.
             unsafe {
