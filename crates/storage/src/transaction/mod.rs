@@ -81,9 +81,10 @@ pub struct Transaction {
     commit_id: AtomicU64,
     undo: Mutex<UndoBuffer>,
     local_storage: Arc<LocalStorage>,
-    /// The attached database the transaction writes to, and its WAL
+    /// The attached database the transaction writes to, its WAL and the address of its
+    /// locks, which tells it apart from a database attached under its name since
     /// (`MetaTransaction::modified_database`).
-    modified_database: Mutex<Option<(roastedduck_common::ByteString, Option<Arc<WriteAheadLog>>)>>,
+    modified_database: Mutex<Option<(roastedduck_common::ByteString, Option<Arc<WriteAheadLog>>, usize)>>,
     /// The attached databases the transaction looked into (DuckDB's `MetaTransaction`
     /// has a transaction of each), by lower-cased name; shared with the manager's list of
     /// running transactions.
@@ -175,16 +176,19 @@ impl Transaction {
         vacuum_lock: bool,
     ) -> Result<()> {
         let name = name.as_ref();
+        // The database is told apart by its locks, not its name: another database may have
+        // taken the name of the one the transaction writes to.
+        let identity = std::ptr::from_ref(locks) as usize;
         let mut modified = self
             .modified_database
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match &*modified {
             None => {
-                *modified = Some((name.into(), wal.cloned()));
+                *modified = Some((name.into(), wal.cloned(), identity));
             }
-            Some((current, _)) if current.eq_ignore_ascii_case(name) => {}
-            Some((current, _)) => Err(Error::new_bytes(
+            Some((_, _, current)) if *current == identity => {}
+            Some((current, _, _)) => Err(Error::new_bytes(
                 roastedduck_common::ErrorKind::Transaction,
                 roastedduck_common::byte_format!(
                     "Attempting to write to database \"{name}\" in a transaction that has already modified database \"{current}\" - a single transaction can only write to a single attached database."
@@ -247,7 +251,7 @@ impl Transaction {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|(name, _)| name.clone())
+            .map(|(name, _, _)| name.clone())
     }
 
     /// The WAL the transaction's commit is logged to.
@@ -256,7 +260,7 @@ impl Transaction {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .and_then(|(_, wal)| wal.clone())
+            .and_then(|(_, wal, _)| wal.clone())
     }
 
     /// A read-only view used for internal lookups: sees every committed version.

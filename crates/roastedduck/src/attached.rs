@@ -146,6 +146,13 @@ pub(crate) struct AttachedDatabase {
     closing: std::sync::atomic::AtomicBool,
     /// Set once the database is closed: its file is free for another attach.
     closed: std::sync::atomic::AtomicBool,
+    /// Serializes letting go of references in `close_if_last_reference` (`close_lock`).
+    close_lock: Arc<Mutex<()>>,
+    /// Set while the file is opened and its WAL replayed: no other connection finds the
+    /// database yet, as DuckDB adds it to the attached databases only after `Initialize`.
+    loading: Mutex<bool>,
+    /// Signalled when loading ends.
+    loaded: std::sync::Condvar,
     /// The instance's log manager, which records a failed checkpoint on close.
     log_manager: Arc<crate::logging::LogManager>,
     /// The external resource behind the attachment, if any.
@@ -200,6 +207,28 @@ impl AttachedDatabase {
     /// Whether the database was closed.
     pub fn is_closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether the database is still being loaded (see [`AttachedDatabase::finish_loading`]).
+    pub fn is_loading(&self) -> bool {
+        *self.loading.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ends loading: the database is usable by every connection, or was removed again.
+    pub fn finish_loading(&self) {
+        *self.loading.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        self.loaded.notify_all();
+    }
+
+    /// Waits until loading ends.
+    fn wait_loaded(&self) {
+        let mut loading = self.loading.lock().unwrap_or_else(PoisonError::into_inner);
+        while *loading {
+            loading = self
+                .loaded
+                .wait(loading)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// Whether this is the database opened at start-up.
@@ -371,13 +400,146 @@ impl AttachedDatabase {
         }
     }
 
-    /// `InvokeCloseIfLastReference`: closes a detached database once `database` is the
-    /// last reference to it.
-    pub fn close_if_last_reference(database: &Arc<Self>, checkpoint: bool) -> Result<()> {
-        if Arc::strong_count(database) == 1 {
-            database.close(checkpoint, CloseAction::Checkpoint)?;
+    /// `InvokeCloseIfLastReference`: lets go of `database`, closing it if this was the last
+    /// reference to it. The check and the release happen under the database's close lock,
+    /// so of several holders letting go at once exactly the last one closes it. Returns
+    /// whether it closed it.
+    pub fn close_if_last_reference(database: Arc<Self>, checkpoint: bool) -> Result<bool> {
+        let close_lock = Arc::clone(&database.close_lock);
+        {
+            let _guard = close_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if Arc::strong_count(&database) != 1 {
+                drop(database);
+                return Ok(false);
+            }
         }
+        database.close(checkpoint, CloseAction::Checkpoint)?;
+        Ok(true)
+    }
+}
+
+/// The databases a connection's transaction uses (DuckDB's `MetaTransaction`
+/// `referenced_databases` and `used_databases`): each is held until the transaction ends,
+/// so a `DETACH` by another connection only closes it then, and its name keeps finding it
+/// for the rest of the transaction. Shared with the planner's view of the connection, whose
+/// catalog lookups add to it while binding (`DatabaseManager::GetDatabase(context, name)`).
+#[derive(Debug, Default)]
+pub(crate) struct UsedDatabases {
+    used: Mutex<Vec<UsedDatabase>>,
+}
+
+#[derive(Debug)]
+struct UsedDatabase {
+    database: Arc<AttachedDatabase>,
+    /// Whether the name still finds it: not after the transaction detached it itself
+    /// (`MetaTransaction::DetachDatabase` erases it from `used_databases`).
+    by_name: bool,
+}
+
+impl UsedDatabases {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<UsedDatabase>> {
+        self.used.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `MetaTransaction::UseDatabase`: holds `database` until the transaction ends. An
+    /// error if its name already finds another database in this transaction (one detached
+    /// and replaced by another connection meanwhile).
+    pub fn use_database(&self, database: &Arc<AttachedDatabase>) -> Result<()> {
+        let mut used = self.lock();
+        if used.iter().any(|used| Arc::ptr_eq(&used.database, database)) {
+            return Ok(());
+        }
+        let name = database.name();
+        if used
+            .iter()
+            .any(|used| used.by_name && used.database.name().eq_ignore_ascii_case(&name))
+        {
+            return Err(Error::new_bytes(
+                ErrorKind::Transaction,
+                byte_format!(
+                    "Database name \"{name}\" was already used by a different database in this transaction - commit or \
+                     roll back the transaction before using the name for another database"
+                ),
+            ));
+        }
+        used.push(UsedDatabase {
+            database: Arc::clone(database),
+            by_name: true,
+        });
         Ok(())
+    }
+
+    /// `MetaTransaction::GetReferencedDatabase`: the database `name` finds in this
+    /// transaction.
+    pub fn get(&self, name: impl AsRef<[u8]>) -> Option<Arc<AttachedDatabase>> {
+        let name = name.as_ref();
+        self.lock()
+            .iter()
+            .find(|used| used.by_name && used.database.name().eq_ignore_ascii_case(name))
+            .map(|used| Arc::clone(&used.database))
+    }
+
+    /// Whether the transaction uses `database`.
+    pub fn contains(&self, database: &Arc<AttachedDatabase>) -> bool {
+        self.lock()
+            .iter()
+            .any(|used| Arc::ptr_eq(&used.database, database))
+    }
+
+    /// The used database whose catalog is `catalog`.
+    pub fn with_catalog(&self, catalog: &Arc<Catalog>) -> Option<Arc<AttachedDatabase>> {
+        self.lock()
+            .iter()
+            .find(|used| Arc::ptr_eq(&used.database.catalog, catalog))
+            .map(|used| Arc::clone(&used.database))
+    }
+
+    /// The used database whose tables are stored through `io`.
+    pub fn with_io(&self, io: &Arc<roastedduck_storage::TableIoManager>) -> Option<Arc<AttachedDatabase>> {
+        self.lock()
+            .iter()
+            .find(|used| {
+                used.database
+                    .catalog
+                    .io()
+                    .is_ok_and(|own| Arc::ptr_eq(own, io))
+            })
+            .map(|used| Arc::clone(&used.database))
+    }
+
+    /// The catalogs the transaction's names find (see [`UsedDatabases::get`]).
+    pub fn referenced_catalogs(&self) -> Vec<Arc<Catalog>> {
+        self.lock()
+            .iter()
+            .filter(|used| used.by_name)
+            .map(|used| Arc::clone(&used.database.catalog))
+            .collect()
+    }
+
+    /// `MetaTransaction::DetachDatabase`: the transaction detached the database `name`;
+    /// it keeps holding it, but the name now looks among the attached databases.
+    pub fn detach(&self, name: impl AsRef<[u8]>) {
+        let name = name.as_ref();
+        for used in self.lock().iter_mut() {
+            if used.database.name().eq_ignore_ascii_case(name) {
+                used.by_name = false;
+            }
+        }
+    }
+
+    /// The reason a used database was invalidated, if one was.
+    pub fn invalidated(&self) -> Option<ByteString> {
+        self.lock()
+            .iter()
+            .find_map(|used| used.database.validity.invalidated())
+    }
+
+    /// Lets go of every database (the transaction ended).
+    pub fn take(&self) -> Vec<Arc<AttachedDatabase>> {
+        std::mem::take(&mut *self.lock())
+            .into_iter()
+            .map(|used| used.database)
+            .collect()
     }
 }
 
@@ -733,20 +895,120 @@ impl DatabaseManager {
         self.read().clone()
     }
 
+    /// The catalogs of the attached databases, `default` first, then in attach order; those
+    /// still loading only with `loading`.
+    pub fn catalogs(&self, default: &[u8], loading: bool) -> Vec<Arc<Catalog>> {
+        let databases = self.read();
+        let visible = || {
+            databases
+                .iter()
+                .filter(|database| loading || !database.is_loading())
+        };
+        let mut catalogs: Vec<Arc<Catalog>> = visible()
+            .filter(|database| database.name().eq_ignore_ascii_case(default))
+            .map(|database| Arc::clone(&database.catalog))
+            .collect();
+        catalogs.extend(
+            visible()
+                .filter(|database| !database.name().eq_ignore_ascii_case(default))
+                .map(|database| Arc::clone(&database.catalog)),
+        );
+        catalogs
+    }
+
+    /// `DatabaseManager::GetDatabase(context, name)`: the database `name` finds in the
+    /// transaction that uses `used` (one it already uses, else the attached one), which the
+    /// transaction then uses. Looked up and added under the lock a detach removes the
+    /// database with, so the detach sees the reference and leaves closing it to the
+    /// transaction.
+    /// A database still loading is found only by the connection replaying its WAL
+    /// (`loading`).
+    pub fn get_used(
+        &self,
+        name: impl AsRef<[u8]>,
+        used: &UsedDatabases,
+        loading: bool,
+    ) -> Option<Arc<AttachedDatabase>> {
+        let name = name.as_ref();
+        if let Some(database) = used.get(name) {
+            return Some(database);
+        }
+        let databases = self.read();
+        let database = databases
+            .iter()
+            .find(|database| database.name().eq_ignore_ascii_case(name))
+            .filter(|database| loading || !database.is_loading())?;
+        // The name finds no other database in the transaction (checked above).
+        used.use_database(database).ok()?;
+        Some(Arc::clone(database))
+    }
+
+    /// The transaction that uses `used` uses the attached database of `catalog`
+    /// (`MetaTransaction::GetTransaction`); `false` if it is no longer attached (see
+    /// [`DatabaseManager::get_used`]).
+    pub fn use_catalog(&self, catalog: &Arc<Catalog>, used: &UsedDatabases, loading: bool) -> Result<bool> {
+        let databases = self.read();
+        let Some(database) = databases
+            .iter()
+            .find(|database| Arc::ptr_eq(&database.catalog, catalog))
+            .filter(|database| loading || !database.is_loading())
+        else {
+            return Ok(false);
+        };
+        used.use_database(database)?;
+        Ok(true)
+    }
+
+    /// Lets go of a database that is no longer attached (`InvokeCloseIfLastReference`, or
+    /// DuckDB's destructor of the last reference): closed now unless a transaction still uses
+    /// it, else when the last one ends. Its file stays reserved until then.
+    fn retire(&self, database: Arc<AttachedDatabase>, checkpoint: bool) -> Result<()> {
+        // Listed first: once this reference is gone, a transaction may close it any time.
+        self.detached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((Arc::downgrade(&database), checkpoint));
+        AttachedDatabase::close_if_last_reference(database, checkpoint).map(|_| ())
+    }
+
+    /// The name of the attached database whose tables are stored through `io`.
+    pub fn name_with_io(&self, io: &Arc<roastedduck_storage::TableIoManager>) -> Option<ByteString> {
+        self.read()
+            .iter()
+            .find(|database| database.catalog.io().is_ok_and(|own| Arc::ptr_eq(own, io)))
+            .map(|database| (&*database.name()).into())
+    }
+
+    /// Whether `database` is attached.
+    pub fn is_attached(&self, database: &Arc<AttachedDatabase>) -> bool {
+        self.read().iter().any(|attached| Arc::ptr_eq(attached, database))
+    }
+
+    /// Closes the detached databases no transaction uses any more, as the last reference
+    /// would in DuckDB.
+    pub fn close_detached(&self) {
+        if self
+            .detached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
+            return;
+        }
+        drop(self.detached_open());
+    }
+
     /// Detaches the database called `name`: removes it and closes it once no transaction
     /// uses it any more, writing a checkpoint if `checkpoint` (`checkpoint_on_shutdown`) is
     /// on (`DatabaseManager::DetachDatabase`). `None` if there is no such database.
     pub fn detach(&self, name: impl AsRef<[u8]>, checkpoint: bool) -> Option<Result<()>> {
         let _guard = self.attach_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let database = self.remove(name)?;
-        let result = AttachedDatabase::close_if_last_reference(&database, checkpoint);
-        if !database.is_closed() {
-            self.detached
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((Arc::downgrade(&database), checkpoint));
+        // A database still loading is not attached yet in DuckDB.
+        if self.get(&name).is_none_or(|database| database.is_loading()) {
+            return None;
         }
-        Some(result)
+        let database = self.remove(name)?;
+        Some(self.retire(database, checkpoint))
     }
 
     /// The detached databases that are not closed yet. One whose other references are
@@ -755,19 +1017,26 @@ impl DatabaseManager {
     fn detached_open(&self) -> Vec<Arc<AttachedDatabase>> {
         let mut detached = self.detached.lock().unwrap_or_else(PoisonError::into_inner);
         let mut open = Vec::new();
-        detached.retain(|(database, checkpoint)| {
-            let Some(database) = database.upgrade() else {
+        detached.retain(|(weak, checkpoint)| {
+            let Some(database) = weak.upgrade() else {
                 return false;
             };
             if database.is_closed() {
                 return false;
             }
-            if Arc::strong_count(&database) == 1 {
-                let _ = AttachedDatabase::close_if_last_reference(&database, *checkpoint);
+            if !matches!(
+                AttachedDatabase::close_if_last_reference(database, *checkpoint),
+                Ok(false)
+            ) {
                 return false;
             }
-            open.push(database);
-            true
+            match weak.upgrade() {
+                Some(database) if !database.is_closed() => {
+                    open.push(database);
+                    true
+                }
+                _ => false,
+            }
         });
         open
     }
@@ -912,6 +1181,9 @@ impl DatabaseManager {
             instance_validity: instance_validity.clone(),
             closing: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
+            close_lock: Arc::default(),
+            loading: Mutex::new(false),
+            loaded: std::sync::Condvar::new(),
             log_manager: self.log_manager.clone(),
             external_resource: Mutex::default(),
         });
@@ -937,6 +1209,11 @@ impl DatabaseManager {
         Ok(Some(database))
     }
 
+    /// Opens the database at `path` (`""` or `:memory:` for an in-memory one) as `name`
+    /// and registers it (`DatabaseManager::AttachDatabase`); a file database is loading
+    /// until the caller ends it. Returns `None` when `IF NOT EXISTS` found the name taken,
+    /// or `OR REPLACE` the file attached already. Either waits for a database of the name
+    /// that is still loading (DuckDB's `InsertDatabasePath` loop).
     pub fn attach(
         &self,
         name: &[u8],
@@ -946,6 +1223,23 @@ impl DatabaseManager {
         buffer_manager: &roastedduck_buffer::BufferManager,
         instance_validity: &Arc<ValidChecker>,
     ) -> Result<Option<Arc<AttachedDatabase>>> {
+        loop {
+            match self.attach_once(name, path, options, on_conflict, buffer_manager, instance_validity)? {
+                AttachStep::Done(database) => return Ok(database),
+                AttachStep::Loading(existing) => existing.wait_loaded(),
+            }
+        }
+    }
+
+    fn attach_once(
+        &self,
+        name: &[u8],
+        path: &[u8],
+        options: &AttachOptions,
+        on_conflict: OnCreateConflict,
+        buffer_manager: &roastedduck_buffer::BufferManager,
+        instance_validity: &Arc<ValidChecker>,
+    ) -> Result<AttachStep> {
         // `storage.waiting_to_attach_latency`: the time a file attach waits until no other
         // attach or detach is under way (DuckDB's ATTACH-delay step around
         // `InsertDatabasePath`).
@@ -984,6 +1278,9 @@ impl DatabaseManager {
                 on_conflict,
                 OnCreateConflict::IgnoreOnConflict | OnCreateConflict::ReplaceOnConflict
             ) {
+                if existing.is_loading() {
+                    return Ok(AttachStep::Loading(existing));
+                }
                 let conflicting = match options.access {
                     AccessMode::ReadOnly => !existing.read_only,
                     AccessMode::ReadWrite => existing.read_only,
@@ -1012,8 +1309,18 @@ impl DatabaseManager {
                     )));
                 }
             }
+            // `Catalog::HasConflictingAttachOptions`: replacing a database file by itself
+            // keeps the attached database (and the transactions using it).
+            if on_conflict == OnCreateConflict::ReplaceOnConflict
+                && !path.is_empty()
+                && options.db_type.is_none()
+                && existing.storage.file().is_some()
+                && canonical_path(&existing.path) == canonical_path(&path)
+            {
+                return Ok(AttachStep::Done(None));
+            }
             if on_conflict == OnCreateConflict::IgnoreOnConflict {
-                return Ok(None);
+                return Ok(AttachStep::Done(None));
             }
         }
         // A plain ATTACH registers the file path before the name, so a file conflict is
@@ -1115,6 +1422,7 @@ impl DatabaseManager {
                 .as_ref()
                 .map(|_| roastedduck_crypto::CipherType::Invalid.name().to_owned()),
         };
+        let loading = storage.file().is_some();
         catalog.set_attach_info(roastedduck_catalog::AttachedInfo {
             path: path.clone(),
             read_only: options.read_only(),
@@ -1138,6 +1446,10 @@ impl DatabaseManager {
             instance_validity: Arc::clone(instance_validity),
             closing: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
+            close_lock: Arc::default(),
+            // The caller replays the file's WAL, then ends loading.
+            loading: Mutex::new(loading),
+            loaded: std::sync::Condvar::new(),
             log_manager: Arc::clone(&self.log_manager),
             external_resource: Mutex::default(),
         });
@@ -1146,13 +1458,21 @@ impl DatabaseManager {
             .iter()
             .position(|existing| existing.name().eq_ignore_ascii_case(name.as_bytes()))
         {
-            // `ATTACH OR REPLACE`.
+            // `ATTACH OR REPLACE` (`FinalizeAttach`): the replaced database closes once no
+            // transaction uses it, as its last reference goes away in DuckDB.
             let old = databases.remove(position);
-            let _ = old.close(true, CloseAction::TryCheckpoint);
+            let _ = self.retire(old, true);
         }
         databases.push(Arc::clone(&database));
-        Ok(Some(database))
+        Ok(AttachStep::Done(Some(database)))
     }
+}
+
+/// What one attempt of [`DatabaseManager::attach`] came to.
+enum AttachStep {
+    Done(Option<Arc<AttachedDatabase>>),
+    /// A database of the name is still loading: wait for it, then try again.
+    Loading(Arc<AttachedDatabase>),
 }
 
 /// The absolute form of a database path, for recognising the same file under different
