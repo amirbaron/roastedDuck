@@ -252,7 +252,7 @@ fn storage_to_f32(value: i128, storage: PhysicalType) -> f32 {
 }
 
 /// The slow path of DuckDB 2.0.1's `TryCastDecimalToFloatingPoint`: the decimal's digits
-/// rounded correctly to the nearest float (`compute_float` of fast_float; Rust's parser
+/// rounded correctly to the nearest float (`compute_float` of `fast_float`; Rust's parser
 /// rounds correctly too).
 fn correctly_rounded<T: std::str::FromStr>(unscaled: i128, scale: u8, fallback: impl FnOnce() -> T) -> T {
     format!("{unscaled}e-{scale}").parse().unwrap_or_else(|_| fallback())
