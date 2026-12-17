@@ -183,7 +183,10 @@ impl LogicalType {
         Self::with_info(
             LogicalTypeId::Tuple,
             TypeInfo::Struct(StructTypeInfo {
-                child_types: children.into_iter().map(|child| (ByteString::new(), child)).collect(),
+                child_types: children
+                    .into_iter()
+                    .map(|child| (ByteString::new(), child))
+                    .collect(),
             }),
         )
     }
@@ -388,14 +391,14 @@ impl LogicalType {
 
     /// The extension metadata, if any (`LogicalType::GetExtensionInfo`).
     pub fn extension_info(&self) -> Option<&crate::ExtensionTypeInfo> {
-        self.extra_info()
-            .and_then(|info| info.extension_info.as_deref())
+        self.extra_info().and_then(|info| info.extension_info.as_deref())
     }
 
     /// Whether this is a DuckDB 2.0.1 aggregate state type: any type aliased
     /// `AGGREGATE_STATE` (`LogicalType::IsAggregateState`).
     pub fn is_aggregate_state(&self) -> bool {
-        self.alias().is_some_and(|alias| alias.as_bytes() == b"AGGREGATE_STATE")
+        self.alias()
+            .is_some_and(|alias| alias.as_bytes() == b"AGGREGATE_STATE")
     }
 
     /// Whether the type contains no incomplete type: no INVALID, UNKNOWN, ANY or
@@ -457,6 +460,11 @@ impl LogicalType {
         self.extra_info()
             .map(|info| &info.alias)
             .filter(|alias| !alias.is_empty())
+    }
+
+    /// Whether this is the JSON type: VARCHAR with the `JSON` alias (`LogicalType::IsJSONType`).
+    pub fn is_json_type(&self) -> bool {
+        self.id() == LogicalTypeId::Varchar && self.alias().is_some_and(|alias| alias == "JSON")
     }
 
     /// `(width, scale)` of a DECIMAL type.

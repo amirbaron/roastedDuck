@@ -40,6 +40,7 @@ use roastedduck_storage::table_filter::TableFilter;
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use crate::column_binding_replacer::{ColumnBindingReplacer, ReplacementBinding};
+use crate::expression_util::can_throw;
 use crate::optimizer::{Optimizer, bind_aggregate_function};
 
 /// References to `from` above an inner join that now read `to` (the other side of an
@@ -1243,14 +1244,35 @@ fn merge_child_columns(current: &mut Vec<ColumnIndex>, new_child: ColumnIndex) {
     current.push(new_child);
 }
 
-/// The child of a cast (not a `TRY_CAST`) (DuckDB's `TryGetCastChild`).
+/// The child of a cast that may be pushed into the scan with the extract chain below it
+/// (DuckDB's `TryGetCastChild` with `ExtractCastCanBePushedDown`).
+///
+/// A pushed-down cast runs on every row the scan reads, including rows a filter removes
+/// later, so neither a `TRY_CAST` nor a cast that can throw (the cast or the chain below it,
+/// `CanThrow`) is pushed. A cast to JSON of a VARIANT column's extract stays on top: a VARIANT
+/// serializes to JSON, while the shredded VARCHAR value would be parsed as JSON. Both the
+/// registration and the rewrite of pushed-down extracts use this, so they see the same chains.
 fn cast_child(expression: &Expression) -> Option<&Expression> {
+    let ExpressionKind::Cast(cast) = &expression.kind else {
+        return None;
+    };
+    if expression.expression_type != ExpressionType::OperatorCast || cast.try_cast || can_throw(expression) {
+        return None;
+    }
+    if expression.return_type.is_json_type()
+        && extract_chain_root(&cast.child).is_some_and(|root| root.return_type.id() == LogicalTypeId::Variant)
+    {
+        return None;
+    }
+    Some(&cast.child)
+}
+
+/// The column reference at the bottom of a chain of extract calls (`HandleExtractRecursive`'s
+/// `colref`).
+fn extract_chain_root(expression: &Expression) -> Option<&Expression> {
     match &expression.kind {
-        ExpressionKind::Cast(cast)
-            if expression.expression_type == ExpressionType::OperatorCast && !cast.try_cast =>
-        {
-            Some(&cast.child)
-        }
+        ExpressionKind::ColumnRef(_) => Some(expression),
+        ExpressionKind::Function(function) => extract_chain_root(function.children.first()?),
         _ => None,
     }
 }

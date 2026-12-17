@@ -1,0 +1,51 @@
+# name: conformance/regressions/variant_extract_cast_pushdown.test
+# description: Casts that can throw are not pushed into the scan of a shredded VARIANT column
+#              (2.0.1 TryGetCastChild): they run after the filter, on the rows it keeps, and fail
+#              with the VARIANT cast's error; casts to JSON stay on top of the extract (review M4
+#              part 2, B3 and backlog 2; expectations from C++ 2.0.1).
+# group: [regressions]
+
+require json
+
+statement ok
+CREATE TABLE t AS SELECT i, {'s': CASE WHEN i % 8 = 1 THEN (i)::VARCHAR ELSE 'x' || i END, 'n': i,
+    'j': '{"a": ' || i || '}'}::VARIANT AS v FROM range(40000) r(i);
+
+statement ok
+CHECKPOINT;
+
+query II
+SELECT count(*), sum(v.s::INTEGER) FROM t WHERE i % 8 = 1;
+----
+5000	99985000
+
+query I
+SELECT v.s::INTEGER FROM t WHERE i % 8 = 1 ORDER BY i LIMIT 3;
+----
+1
+9
+17
+
+statement error
+SELECT v.s::BIGINT FROM t ORDER BY i LIMIT 3;
+----
+Conversion Error: Can't convert VARIANT(VARCHAR) value 'x
+
+query I
+SELECT TRY_CAST(v.s AS INTEGER) FROM t ORDER BY i LIMIT 3;
+----
+NULL
+1
+NULL
+
+query IIT
+SELECT sum(v.n::BIGINT), sum(TRY_CAST(v.s AS BIGINT)), max(v.s::VARCHAR) FROM t;
+----
+799980000	99985000	x9999
+
+# a VARIANT serializes to JSON: the shredded VARCHAR is not parsed as JSON
+query TT
+SELECT v.j::JSON, (v.j::JSON).a FROM t ORDER BY i LIMIT 2;
+----
+"{\"a\": 0}"	NULL
+"{\"a\": 1}"	NULL
