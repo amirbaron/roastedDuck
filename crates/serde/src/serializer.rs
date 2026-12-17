@@ -14,6 +14,13 @@ pub trait Serializer {
     /// The options in effect; enum and default-value handling depend on them.
     fn options(&self) -> &SerializationOptions;
 
+    /// Takes the bytes written so far, for a caller that streams them to their
+    /// destination as DuckDB's serializer writes into its `WriteStream` (nothing for
+    /// serializers that do not buffer bytes).
+    fn take_written(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
     /// Starts a property that is always written.
     fn on_property_begin(&mut self, field_id: FieldId, tag: &'static str);
     /// Ends a property started by `on_property_begin`.

@@ -951,6 +951,11 @@ fn write_checkpoint_data(
                             Some(position) => table_locks.get_mut(position).and_then(Option::take),
                             None => Some(storage_table.info().checkpoint_lock().exclusive()),
                         };
+                        // DuckDB's catalog serializer writes into the metadata as it goes:
+                        // the entry's bytes take their metadata blocks before the table's
+                        // data takes its own, and the table pointer before the indexes'
+                        // blocks are allocated.
+                        writer.write_data(&serializer.take_written())?;
                         let mut data = write_table_data(
                             storage_table,
                             metadata,
@@ -966,6 +971,7 @@ fn write_checkpoint_data(
                         let total_rows = data.total_rows;
                         let next_row_id = data.next_row_id;
                         serializer.write_property(102, "total_rows", &total_rows)?;
+                        writer.write_data(&serializer.take_written())?;
                         let index_infos = serialize_indexes(
                             storage_table,
                             data.rebuilt_indexes.as_deref_mut(),

@@ -61,7 +61,8 @@ pub(crate) fn init_segment(segment: &ColumnSegment) -> Result<()> {
 /// `NullValue<T>()`: the bytes DuckDB writes for NULL rows of a fixed-size type.
 fn null_bytes(physical: PhysicalType, width: usize) -> Vec<u8> {
     match physical {
-        PhysicalType::Int8 => i8::MIN.to_le_bytes().to_vec(),
+        // BOOLEAN segments store `int8_t` (`FixedSizeGetFunction<int8_t>`).
+        PhysicalType::Bool | PhysicalType::Int8 => i8::MIN.to_le_bytes().to_vec(),
         PhysicalType::Int16 => i16::MIN.to_le_bytes().to_vec(),
         PhysicalType::Int32 => i32::MIN.to_le_bytes().to_vec(),
         PhysicalType::Int64 => i64::MIN.to_le_bytes().to_vec(),
@@ -604,6 +605,19 @@ impl<'a> StringSegmentLayout<'a> {
     }
 }
 
+/// Copies fixed-size values of `segment` into a vector's data. A BOOLEAN segment holds
+/// `int8_t` values whose NULL rows are `NullValue<int8_t>()` (0x80), which a `bool`
+/// vector cannot hold: its bytes are read as `value != 0`.
+fn copy_fixed(segment: &ColumnSegment, target: &mut [u8], source: &[u8]) {
+    if segment.logical_type().physical_type() == PhysicalType::Bool {
+        for (target, &byte) in target.iter_mut().zip(source) {
+            *target = u8::from(byte != 0);
+        }
+    } else {
+        target.copy_from_slice(source);
+    }
+}
+
 /// The bytes of a persistent segment (`CompressionSegmentReader::FromSegment`'s input).
 fn persistent_bytes(buffer: &SegmentBuffer) -> Result<&[u8]> {
     // SAFETY: persistent segments are immutable; the pin of `buffer` keeps them alive.
@@ -630,10 +644,13 @@ pub(crate) fn scan(
             let source = reader.get_array_slice_sized(0, start, count, width)?;
             let target = result.data_bytes_mut();
             let target_start = result_offset * width;
-            target
-                .get_mut(target_start..target_start + count * width)
-                .ok_or_else(|| Error::internal("scan target vector too small"))?
-                .copy_from_slice(source);
+            copy_fixed(
+                segment,
+                target
+                    .get_mut(target_start..target_start + count * width)
+                    .ok_or_else(|| Error::internal("scan target vector too small"))?,
+                source,
+            );
             Ok(())
         }
         Layout::Validity if persistent => {
@@ -649,10 +666,13 @@ pub(crate) fn scan(
             let source = unsafe { buffer.bytes(start * width, count * width)? };
             let target = result.data_bytes_mut();
             let target_start = result_offset * width;
-            target
-                .get_mut(target_start..target_start + count * width)
-                .ok_or_else(|| Error::internal("scan target vector too small"))?
-                .copy_from_slice(source);
+            copy_fixed(
+                segment,
+                target
+                    .get_mut(target_start..target_start + count * width)
+                    .ok_or_else(|| Error::internal("scan target vector too small"))?,
+                source,
+            );
             Ok(())
         }
         Layout::Validity => scan_validity(buffer, start, count, result, result_offset),
@@ -855,10 +875,13 @@ pub(crate) fn fetch_row(
             let reader = SegmentReader::from_segment(persistent_bytes(buffer)?, segment, "fixed-size segment")?;
             let value = reader.get_array_element_sized(0, segment.count() as usize, row, width)?;
             let target = result.data_bytes_mut();
-            target
-                .get_mut(result_index * width..(result_index + 1) * width)
-                .ok_or_else(|| Error::internal("fetch target vector too small"))?
-                .copy_from_slice(value);
+            copy_fixed(
+                segment,
+                target
+                    .get_mut(result_index * width..(result_index + 1) * width)
+                    .ok_or_else(|| Error::internal("fetch target vector too small"))?,
+                value,
+            );
             Ok(())
         }
         Layout::Validity => {
