@@ -11,8 +11,8 @@ fn write_optionally_quoted(text: impl AsRef<[u8]>) -> ByteString {
     write_optionally_quoted_bytes(text.as_ref())
 }
 use crate::{
-    ColumnList, Constraint, CreateIndexInfo, CreateInfo, CreateInfoKind, CreateSequenceInfo, CreateTableInfo,
-    ForeignKeyType, IndexConstraintType, OnCreateConflict, ParsedExpression, ParsedExpressionKind,
+    ColumnList, CompressionType, Constraint, CreateIndexInfo, CreateInfo, CreateInfoKind, CreateSequenceInfo,
+    CreateTableInfo, ForeignKeyType, IndexConstraintType, OnCreateConflict, ParsedExpression, ParsedExpressionKind,
     TableColumnType,
 };
 use roastedduck_common::ByteString;
@@ -95,6 +95,28 @@ impl Constraint {
     }
 }
 
+/// `CompressionTypeToString`.
+pub const fn compression_type_to_string(compression: CompressionType) -> &'static str {
+    match compression {
+        CompressionType::CompressionAuto | CompressionType::CompressionCount => "Auto",
+        CompressionType::CompressionUncompressed => "Uncompressed",
+        CompressionType::CompressionConstant => "Constant",
+        CompressionType::CompressionRle => "RLE",
+        CompressionType::CompressionDictionary => "Dictionary",
+        CompressionType::CompressionPforDelta => "PFOR",
+        CompressionType::CompressionBitpacking => "BitPacking",
+        CompressionType::CompressionFsst => "FSST",
+        CompressionType::CompressionChimp => "Chimp",
+        CompressionType::CompressionPatas => "Patas",
+        CompressionType::CompressionZstd => "ZSTD",
+        CompressionType::CompressionAlp => "ALP",
+        CompressionType::CompressionAlprd => "ALPRD",
+        CompressionType::CompressionRoaring => "Roaring",
+        CompressionType::CompressionDictFsst => "DICT_FSST",
+        CompressionType::CompressionEmpty => "Empty Validity",
+    }
+}
+
 /// `TableCatalogEntry::ColumnsToSQL`: the parenthesised column list with inline
 /// single-column constraints and the remaining constraints at the end.
 pub fn columns_to_sql(columns: &ColumnList, constraints: &[Constraint]) -> ByteString {
@@ -156,6 +178,10 @@ pub fn columns_to_sql(columns: &ColumnList, constraints: &[Constraint]) -> ByteS
             }
         } else if let Some(default) = &column.expression {
             let _ = write!(out, " DEFAULT({default})");
+        }
+        if column.compression_type != CompressionType::CompressionAuto {
+            out.push_bytes(" USING COMPRESSION ");
+            out.push_bytes(compression_type_to_string(column.compression_type));
         }
         let single_key_pk = pk_columns.contains(&logical);
         let multi_key_pk = multi_key_pks.contains(column.name.as_bytes());

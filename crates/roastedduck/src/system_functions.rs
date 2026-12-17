@@ -13,7 +13,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use roastedduck_ast::{
-    ColumnDefinition, ColumnList, CompressionType, CreateInfo, CreateInfoKind, CreateTableInfo,
+    ColumnDefinition, ColumnList, CreateInfo, CreateInfoKind, CreateTableInfo,
     CreateViewInfo, LogicalDependencyList, OnCreateConflict, TableColumnType,
 };
 use roastedduck_catalog::{Catalog, CatalogEntry, EntryKind, SchemaEntry, TableEntry};
@@ -365,7 +365,7 @@ fn table_create_info(
                 logical_type: column.logical_type.clone(),
                 expression,
                 category,
-                compression_type: CompressionType::CompressionAuto,
+                compression_type: column.compression_type,
                 comment: column.comment.clone(),
                 tags: roastedduck_common::CaseInsensitiveMap::default(),
             }

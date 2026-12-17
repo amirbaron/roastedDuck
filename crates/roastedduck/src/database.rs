@@ -4811,9 +4811,14 @@ impl Connection {
     /// Lets go of the databases the finished transaction used; one detached meanwhile is
     /// closed now that no transaction uses it (`MetaTransaction::Finalize`).
     fn release_databases(&mut self) -> Result<()> {
-        let checkpoint = self.database.instance().checkpoint_on_shutdown();
+        let used = std::mem::take(&mut self.used_databases);
+        // Only a database detached meanwhile closes here; the setting is read for it alone.
+        let checkpoint = used
+            .iter()
+            .any(|database| Arc::strong_count(database) == 1)
+            && self.checkpoint_on_detach();
         let mut result = Ok(());
-        for database in std::mem::take(&mut self.used_databases) {
+        for database in used {
             if let Err(error) = AttachedDatabase::close_if_last_reference(&database, checkpoint)
                 && result.is_ok()
             {
@@ -4821,6 +4826,21 @@ impl Connection {
             }
         }
         result
+    }
+
+    /// Whether closing a detached database checkpoints it (`InvokeCloseIfLastReference`):
+    /// `checkpoint_on_detach` ENABLED or DISABLED decides, DEFAULT defers to
+    /// `checkpoint_on_shutdown`.
+    fn checkpoint_on_detach(&self) -> bool {
+        let setting = self
+            .current_setting("checkpoint_on_detach")
+            .ok()
+            .and_then(|value| value.to_varchar().ok());
+        match setting.as_deref() {
+            Some(value) if value.eq_ignore_ascii_case("ENABLED") => true,
+            Some(value) if value.eq_ignore_ascii_case("DISABLED") => false,
+            _ => self.database.instance().checkpoint_on_shutdown(),
+        }
     }
 
     /// Ends the explicit transaction's attaches: kept on commit, detached again when the
@@ -4831,6 +4851,7 @@ impl Connection {
             return;
         }
         let instance = self.database.instance();
+        let checkpoint = self.checkpoint_on_detach();
         let mut teardowns = Vec::new();
         for attached in attaches {
             let was_current = instance
@@ -4839,7 +4860,7 @@ impl Connection {
                 .is_some_and(|current| Arc::ptr_eq(&current, &attached));
             instance
                 .databases
-                .detach_if_current(&attached, instance.checkpoint_on_shutdown());
+                .detach_if_current(&attached, checkpoint);
             if was_current && let Some(deleter) = attached.extract_deleter() {
                 teardowns.push(deleter);
             }
@@ -5129,7 +5150,7 @@ impl Connection {
             .and_then(|database| database.extract_deleter());
         match instance
             .databases
-            .detach(&info.name, instance.checkpoint_on_shutdown())
+            .detach(&info.name, self.checkpoint_on_detach())
         {
             Some(result) => {
                 result?;
