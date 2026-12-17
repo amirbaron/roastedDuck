@@ -85,11 +85,29 @@ impl FileHandle {
                 return Ok(());
             }
         };
+        // `LocalFileSystem::Read`: a read that ends before the buffer is full is DuckDB's
+        // short-read error, naming the bytes and location left.
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            file.read_exact_at(buffer, location)
-                .map_err(|error| self.error("read from", location, &error))
+            let mut done = 0;
+            while done < buffer.len() {
+                let position = location + done as u64;
+                let read = match file.read_at(&mut buffer[done..], position) {
+                    Ok(read) => read,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(self.error("read from", position, &error)),
+                };
+                if read == 0 {
+                    return Err(io_error(roastedduck_common::byte_format!(
+                        "Could not read enough bytes from file \"{}\": attempted to read {} bytes from location {position}",
+                        self.path,
+                        buffer.len() - done
+                    )));
+                }
+                done += read;
+            }
+            Ok(())
         }
         #[cfg(windows)]
         {
@@ -971,13 +989,18 @@ impl SingleFileBlockManager {
         referenced.extend(state.free_list.iter().copied());
         referenced.extend(state.free_blocks_in_use.iter().copied());
         if referenced.len() as u64 != u64::try_from(state.max_block).unwrap_or(0) {
-            let missing: Vec<String> = (0..state.max_block)
-                .filter(|block| !referenced.contains(block))
-                .map(|block| block.to_string())
-                .collect();
+            let list = |blocks: &mut dyn Iterator<Item = BlockId>| {
+                blocks.map(|block| block.to_string()).collect::<Vec<_>>().join(", ")
+            };
+            let missing = list(&mut (0..state.max_block).filter(|block| !referenced.contains(block)));
             return Err(Error::internal(format!(
-                "Missing blocks: {}\nNot all blocks are accounted for",
-                missing.join(", ")
+                "Block verification failed - blocks \"{missing}\" were not found as being used OR marked as free\nMax \
+                 block: {}\nBlock usage: {}\nFree list: {}\nMulti-use blocks: {}\nNewly used blocks: {}",
+                state.max_block,
+                list(&mut usage.keys().copied()),
+                list(&mut state.free_list.iter().copied()),
+                list(&mut state.multi_use_blocks.keys()),
+                list(&mut state.newly_used_blocks.iter().copied()),
             )));
         }
         Ok(())

@@ -39,10 +39,11 @@ pub(super) fn check_column_count(
     columns_provided: bool,
     table: impl AsRef<[u8]>,
 ) -> Result<()> {
-    let table = table.as_ref();
     if expected == result {
         return Ok(());
     }
+    // The table's `Identifier` prints quoted, inner quotes doubled.
+    let table = roastedduck_types::identifier::write_quoted_bytes(table.as_ref(), b'"');
     Err(Error::binder(if columns_provided {
         roastedduck_common::byte_format!(
             "Column name/value mismatch for insert on {table}: expected {expected} columns but {result} values were supplied"
