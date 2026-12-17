@@ -611,8 +611,10 @@ impl<'a> FunctionBinder<'a> {
         };
         let function = functions.functions[index].clone();
         if function.null_handling == NullHandling::Default {
-            // DuckDB's `IsComplete`: templates count as incomplete too.
-            let null_type = if function.return_type.is_valid() && !is_templated(&function.return_type) {
+            // DuckDB's `NullReturnType`: the return type if it is complete (`IsComplete`: a
+            // DECIMAL without width and scale, a template or ANY is not), else SQLNULL.
+            let complete = function.return_type.is_complete() && !is_templated(&function.return_type);
+            let null_type = if complete {
                 function.return_type.clone()
             } else {
                 LogicalType::SQLNULL
@@ -632,18 +634,27 @@ impl<'a> FunctionBinder<'a> {
                         .is_ok_and(|value| value.is_null())
             });
             if has_null_constant {
-                if null_type.id() != LogicalTypeId::SqlNull {
+                if complete {
                     return Ok(Ok(Expression::constant(Value::null(null_type))));
                 }
                 // DuckDB 2.0.1: a typed NULL argument keeps the return type the function
                 // resolves to (`ResolveScalarFunctionTypes`), e.g. `NULL::VARCHAR || 'z'`
-                // is a VARCHAR NULL.
-                let resolved = self
-                    .bind_scalar_overload(function, children, is_operator)
-                    .map(|bound| bound.return_type)
-                    .ok()
-                    .filter(|ty| ty.is_valid() && !is_templated(ty))
-                    .unwrap_or(LogicalType::SQLNULL);
+                // is a VARCHAR NULL and `NULL::DECIMAL(18,3) + 1.5` a DECIMAL(19,3) NULL. The
+                // errors of a `resolve_types` callback are raised (`round(x, NULL::INTEGER)`:
+                // the precision must not be NULL); DuckDB does not run other binds here, so
+                // their errors are not.
+                let resolves_types = function.resolves_types;
+                let bound = self.bind_scalar_overload(function, children, is_operator);
+                let resolved = if resolves_types {
+                    bound?.return_type
+                } else {
+                    bound.map_or(LogicalType::SQLNULL, |bound| bound.return_type)
+                };
+                let resolved = if resolved.is_complete() && !is_templated(&resolved) {
+                    resolved
+                } else {
+                    LogicalType::SQLNULL
+                };
                 return Ok(Ok(Expression::constant(Value::null(resolved))));
             }
         }

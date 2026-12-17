@@ -194,7 +194,8 @@ pub fn decimal_division_functions() -> ScalarFunctionSet {
         vec![decimal.clone(), decimal.clone(), LogicalType::INTEGER],
     ] {
         let mut function = ScalarFunction::new("decimal_division", arguments, decimal.clone(), division_kernel)
-            .with_bind(bind_division);
+            .with_bind(bind_division)
+            .resolving_types();
         function.set_fallible();
         set.add(function);
     }

@@ -160,8 +160,12 @@ fn decimal_properties(ty: &LogicalType) -> Result<(u8, u8)> {
     if ty.id() == LogicalTypeId::SqlNull {
         return Ok((0, 0));
     }
-    ty.numeric_decimal_properties()
-        .ok_or_else(|| Error::internal(format!("Could not convert type {ty} to a decimal.")))
+    // 2.0.1's `DecimalArithmeticResultType` / `DecimalMultiplyResultType`.
+    ty.numeric_decimal_properties().ok_or_else(|| {
+        Error::binder(format!(
+            "Could not convert type {ty} to a decimal for the arithmetic operator - add an explicit cast"
+        ))
+    })
 }
 
 /// DuckDB's `BindDecimalArithmetic`: the result width and scale of `+`, `-` and `%`.
@@ -183,11 +187,10 @@ fn bind_decimal_arithmetic(
     }
     let mut required_width = (max_scale + max_width_over_scale).max(max_width);
     if !is_modulo {
+        // For addition and subtraction one more digit holds the carry. 2.0.1
+        // (`DecimalArithmeticResultType`) no longer caps the result at 18 digits when the
+        // inputs fit in 64 bits: DECIMAL(18,3) + DECIMAL(2,1) is DECIMAL(19,3).
         required_width += 1;
-        if required_width > 18 && max_width <= 18 {
-            check_overflow = true;
-            required_width = 18;
-        }
     }
     if required_width > LogicalType::MAX_DECIMAL_WIDTH {
         check_overflow = true;
@@ -422,8 +425,9 @@ fn numeric_binary(op: Arith, ty: &LogicalType) -> ScalarFunction {
             Arith::Subtract => Box::new(bind_decimal_add_subtract(DecimalOp::Subtract)),
             Arith::Multiply => Box::new(bind_decimal_multiply),
         };
-        let mut function =
-            function(name, args, ty.clone(), |_, _| Err(unbound())).with_bind(move |f, i| bind(f, i));
+        let mut function = function(name, args, ty.clone(), |_, _| Err(unbound()))
+            .with_bind(move |f, i| bind(f, i))
+            .resolving_types();
         function.serialize = Some(Arc::new(serialize_decimal_arithmetic));
         return function;
     }
@@ -1061,7 +1065,11 @@ pub fn modulo_functions() -> ScalarFunctionSet {
     for ty in numeric_types() {
         let args = vec![ty.clone(), ty.clone()];
         if ty.id() == LogicalTypeId::Decimal {
-            set.add(function("%", args, ty, |_, _| Err(unbound())).with_bind(bind_decimal_modulo));
+            set.add(
+                function("%", args, ty, |_, _| Err(unbound()))
+                    .with_bind(bind_decimal_modulo)
+                    .resolving_types(),
+            );
             continue;
         }
         let float = matches!(ty.id(), LogicalTypeId::Float | LogicalTypeId::Double);

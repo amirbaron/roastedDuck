@@ -914,14 +914,16 @@ fn rounding_overloads(
 fn decimal_rounding_overloads(name: &str, ty: &LogicalType, rounding: Rounding) -> [ScalarFunction; 2] {
     [
         function(name, vec![ty.clone()], ty.clone(), unbound_kernel())
-            .with_bind(bind_decimal_rounding(rounding)),
+            .with_bind(bind_decimal_rounding(rounding))
+            .resolving_types(),
         function(
             name,
             vec![ty.clone(), LogicalType::INTEGER],
             ty.clone(),
             unbound_kernel(),
         )
-        .with_bind(bind_decimal_precision(rounding)),
+        .with_bind(bind_decimal_precision(rounding))
+        .resolving_types(),
     ]
 }
 
@@ -1021,6 +1023,7 @@ pub fn round_even_functions() -> ScalarFunctionSet {
             _ if ty.id() == LogicalTypeId::Decimal => {
                 function(NAME, precision_arguments, ty.clone(), unbound_kernel())
                     .with_bind(bind_decimal_precision(Rounding::RoundEven))
+                    .resolving_types()
             }
             PhysicalType::Float => function(
                 NAME,
@@ -1111,7 +1114,8 @@ fn ceil_floor_functions(name: &str, rounding: Rounding) -> ScalarFunctionSet {
     let decimal = crate::signature::type_id(LogicalTypeId::Decimal);
     set.add(
         function(name, vec![decimal.clone()], decimal, unbound_kernel())
-            .with_bind(bind_decimal_rounding(rounding)),
+            .with_bind(bind_decimal_rounding(rounding))
+            .resolving_types(),
     );
     set
 }
