@@ -50,8 +50,8 @@ impl VariantShreddingConfig {
     }
 }
 
-/// The number of [`V`] tags (`VariantLogicalType::ENUM_SIZE`).
-const TYPE_COUNT: usize = V::Geometry as usize + 1;
+/// The number of [`V`] tags (`VariantLogicalType::ENUM_SIZE`, `variant_shredding.hpp`).
+const TYPE_COUNT: usize = V::ENUM_SIZE;
 
 /// The type statistics of one position of the values (`VariantColumnStatsData`): the root,
 /// a field of OBJECTs or the elements of ARRAYs.
@@ -1275,5 +1275,18 @@ mod tests {
         let values = roundtrip_on(&rows, &shredding);
         assert_eq!(values[0], rows[0]);
         assert_eq!(values[1], None);
+    }
+
+    #[test]
+    fn timestamptz_ns_values_shred_on_timestamptz_ns() {
+        // The last tag (2.0.1's TIMESTAMP_NANOS_TZ) is counted like every other one; the type
+        // table used to end one tag short (review M4 part 2, B1).
+        assert_eq!(TYPE_COUNT, V::TimestampNanosTz as usize + 1);
+        let rows: Vec<_> = (0..4)
+            .map(|nanos| variant(&Value::timestamp_tz_ns(1_700_000_000_000_000_007 + nanos)))
+            .collect();
+        let (shredded_type, values) = roundtrip(&rows);
+        assert_eq!(shredded_type, LogicalType::TIMESTAMP_TZ_NS);
+        assert_eq!(values, rows);
     }
 }
