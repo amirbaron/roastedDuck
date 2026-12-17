@@ -859,6 +859,22 @@ pub(crate) struct FsstDecoder {
     symbol: [u64; 256],
 }
 
+/// `DUCKDB_FSST_DECOMPRESS_INVALID_INPUT`: an escape code without its literal byte.
+pub(crate) const FSST_DECOMPRESS_INVALID_INPUT: usize = usize::MAX;
+
+/// What `duckdb_fsst_import` found (2.0.1's `DUCKDB_FSST_IMPORT_*` results).
+#[derive(Debug)]
+pub(crate) enum FsstImport {
+    Imported(FsstDecoder, usize),
+    VersionMismatch,
+    OutOfBounds,
+}
+
+/// `FSSTPrimitives::ThrowInvalidCompressedString`.
+pub(crate) fn invalid_compressed_string() -> roastedduck_common::Error {
+    super::segment_reader::data_corruption("Failed to decompress FSST string - escape code has no following byte")
+}
+
 /// `FSST_CORRUPT`: "corrupt" in little endian, the symbol of unused codes.
 const FSST_CORRUPT: u64 = 32_774_747_032_022_883;
 
@@ -867,10 +883,31 @@ impl FsstDecoder {
     /// symbol table (a version mismatch, e.g. the zeroed table of an all-empty segment).
     /// Returns the decoder and the number of bytes read.
     pub(crate) fn import(buf: &[u8]) -> Option<(Self, usize)> {
-        let version = u64::from_le_bytes(buf.get(..8)?.try_into().ok()?);
-        if version >> 32 != FSST_VERSION {
-            return None;
+        match Self::import_checked(buf) {
+            FsstImport::Imported(decoder, consumed) => Some((decoder, consumed)),
+            FsstImport::VersionMismatch | FsstImport::OutOfBounds => None,
         }
+    }
+
+    /// `duckdb_fsst_import` with DuckDB 2.0.1's outcomes: a buffer too short for the header
+    /// or the symbols the histogram describes is `DUCKDB_FSST_IMPORT_OUT_OF_BOUNDS`, a
+    /// version mismatch (no symbol table) `DUCKDB_FSST_IMPORT_VERSION_MISMATCH`.
+    pub(crate) fn import_checked(buf: &[u8]) -> FsstImport {
+        if buf.len() < 17 {
+            return FsstImport::OutOfBounds;
+        }
+        let version = u64::from_le_bytes(buf[..8].try_into().unwrap_or_default());
+        if version >> 32 != FSST_VERSION {
+            return FsstImport::VersionMismatch;
+        }
+        match Self::import_symbols(buf) {
+            Some((decoder, consumed)) => FsstImport::Imported(decoder, consumed),
+            None => FsstImport::OutOfBounds,
+        }
+    }
+
+    /// The symbols of a serialized table whose header was checked.
+    fn import_symbols(buf: &[u8]) -> Option<(Self, usize)> {
         let zero_terminated = buf.get(8)? & 1 == 1;
         let mut len_histo = [0u8; 8];
         len_histo.copy_from_slice(buf.get(9..17)?);
@@ -910,20 +947,26 @@ impl FsstDecoder {
 
     /// `duckdb_fsst_decompress` into `out` (appending the whole decoded string). Like
     /// DuckDB, every symbol is written as a whole 8-byte word and the end advanced by its
-    /// length, so no per-symbol copy of a variable length is needed.
-    pub(crate) fn decompress_into(&self, input: &[u8], out: &mut Vec<u8>) {
+    /// length, so no per-symbol copy of a variable length is needed. Fails with 2.0.1's
+    /// `FSSTPrimitives::ThrowInvalidCompressedString` on an escape without its byte.
+    pub(crate) fn decompress_into(&self, input: &[u8], out: &mut Vec<u8>) -> roastedduck_common::Result<()> {
         let start = out.len();
         // A code decodes to at most 8 bytes; the last word written may extend 8 bytes past
         // the decoded end.
         out.reserve(input.len() * 8 + 8);
         // SAFETY: the reserve above leaves `input.len() * 8 + 8` spare bytes at `start`.
         let written = unsafe { self.decompress_to(input, out.as_mut_ptr().add(start)) };
+        if written == FSST_DECOMPRESS_INVALID_INPUT {
+            return Err(invalid_compressed_string());
+        }
         // SAFETY: `decompress_to` initialised `written` bytes after `start`.
         unsafe { out.set_len(start + written) };
+        Ok(())
     }
 
     /// [`FsstDecoder::decompress_into`] without the capacity check: decodes `input` to
-    /// `out` and returns the decoded length.
+    /// `out` and returns the decoded length, or [`FSST_DECOMPRESS_INVALID_INPUT`] when an
+    /// escape has no byte after it.
     ///
     /// # Safety
     /// `out` must be valid for writes of `input.len() * 8 + 8` bytes.
@@ -964,12 +1007,14 @@ impl FsstDecoder {
                 store(written, self.symbol[index]);
                 written += usize::from(self.len[index]);
             } else {
-                // An escaped literal byte (a truncated escape decodes to nothing).
-                if let Some(&byte) = input.get(pos) {
-                    // SAFETY: as in `store`, `written < input.len() * 8 + 8`.
-                    unsafe { out.add(written).write(byte) };
-                    written += 1;
-                }
+                // An escaped literal byte; an escape without one is invalid input
+                // (`DUCKDB_FSST_DECOMPRESS_INVALID_INPUT`).
+                let Some(&byte) = input.get(pos) else {
+                    return FSST_DECOMPRESS_INVALID_INPUT;
+                };
+                // SAFETY: as in `store`, `written < input.len() * 8 + 8`.
+                unsafe { out.add(written).write(byte) };
+                written += 1;
                 pos += 1;
             }
         }
@@ -981,7 +1026,7 @@ impl FsstDecoder {
     #[cfg(test)]
     pub(crate) fn decompress(&self, input: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len() * 3);
-        self.decompress_into(input, &mut out);
+        self.decompress_into(input, &mut out).expect("valid FSST input");
         out
     }
 }

@@ -21,7 +21,8 @@ pub use chunk_info::{
     ChunkVectorInfo, DeletedRows, DeletedScanType, InsertedScanType, ScanOptions, UpdateScanType,
 };
 pub use column_data::{
-    ColumnAppendState, ColumnData, ColumnDataType, ColumnKind, ColumnScanState, ColumnSegmentInfo, ScanCasts,
+    ColumnAppendState, ColumnData, ColumnDataType, ColumnKind, ColumnScanState, ColumnSegmentInfo,
+    ColumnSegmentInfoScanOptions, ScanCasts,
     UpdateRegistration,
 };
 pub use column_segment::{ColumnSegment, SegmentScanState, SegmentType};

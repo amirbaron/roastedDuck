@@ -896,6 +896,10 @@ pub(crate) fn segment_bytes(
                 // SAFETY: as above.
                 result = unsafe { buffer.bytes(0, dictionary_end)? }.to_vec();
                 result[dictionary_end - dictionary_size..].copy_from_slice(&dictionary);
+                // 2.0.1 `FinalizeAppend`: the whole segment is persisted, so the gap between
+                // the offsets and the dictionary is cleared (segments are not zeroed when
+                // created, and their memory may hold an earlier buffer's bytes).
+                result[offset_size..dictionary_end - dictionary_size].fill(0);
             } else {
                 result = Vec::with_capacity(total_size);
                 result.extend_from_slice(&(dictionary_size as u32).to_le_bytes());

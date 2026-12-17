@@ -390,7 +390,7 @@ impl<T: Primitive> RleState<T> {
                 self.seen_count += 1;
                 self.last_seen_count += 1;
                 self.all_null = false;
-            } else if self.last_value == value {
+            } else if self.last_value.bit_eq(value) {
                 self.last_seen_count += 1;
             } else {
                 if self.last_seen_count > 0 {

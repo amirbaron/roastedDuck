@@ -295,7 +295,7 @@ impl ColumnSegment {
                         Some(block),
                         block_id,
                         offset,
-                        block_manager.block_size() - offset,
+                        block_manager.block_size().saturating_sub(offset),
                     ),
                     block_size: block_manager.block_size(),
                     count: AtomicU64::new(count),
@@ -633,7 +633,7 @@ impl ColumnSegment {
             }
             CompressionType::Uncompressed => {
                 let buffer = self.pin()?;
-                uncompressed::scan(self, &buffer, row as usize, 1, result, result_index)
+                uncompressed::fetch_row(self, &buffer, row as usize, result, result_index)
             }
             _ => compression::fetch_row(self, row as usize, result, result_index),
         }

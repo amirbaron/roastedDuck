@@ -44,13 +44,24 @@ fn option<'a>(config: &'a Config, name: &str) -> Option<&'a Value> {
 }
 
 /// The attach options of the database opened at start-up.
-pub(crate) fn startup_options(config: &Config) -> AttachOptions {
+pub(crate) fn startup_options(config: &Config, path: &[u8]) -> AttachOptions {
+    // `default_block_size` only applies to a new file (`SingleFileStorageManager::
+    // LoadDatabase`): an existing file keeps its own block size.
+    let new_file = path.is_empty()
+        || path == b":memory:"
+        || !roastedduck_storage::file_system::DatabaseFileSystem::for_path(path)
+            .exists(path)
+            .unwrap_or(true);
     AttachOptions {
         access: config.access_mode,
         hidden: false,
         storage_version: None,
         default_storage_version: option(config, "storage_compatibility_version").cloned(),
-        block_size: option(config, "default_block_size").cloned(),
+        block_size: if new_file {
+            option(config, "default_block_size").cloned()
+        } else {
+            None
+        },
         row_group_size: None,
         kept: Vec::new(),
         default_table: None,

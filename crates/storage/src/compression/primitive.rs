@@ -22,6 +22,9 @@ pub(crate) trait Primitive: Copy + Default + PartialEq + Send + Sync + fmt::Debu
     fn load(bytes: &[u8]) -> Self;
     /// Writes the value to the first `SIZE` bytes of `out`.
     fn store(self, out: &mut [u8]);
+    /// Whether the two values have the same bits (2.0.1's `RLEValueEqual`: floats are not
+    /// compared with IEEE `==`, which merges +0 and -0 and never NaN).
+    fn bit_eq(self, other: Self) -> bool;
 }
 
 macro_rules! primitive {
@@ -40,6 +43,11 @@ macro_rules! primitive {
             #[inline]
             fn store(self, out: &mut [u8]) {
                 out[..size_of::<$ty>()].copy_from_slice(&self.to_le_bytes());
+            }
+
+            #[inline]
+            fn bit_eq(self, other: Self) -> bool {
+                self.to_le_bytes() == other.to_le_bytes()
             }
         }
     )*};

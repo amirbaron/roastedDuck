@@ -2216,7 +2216,7 @@ impl Database {
             let mut connection = database.connect()?;
             connection.transactions.begin(false)?;
             let _scope = connection.query_scope();
-            let options = crate::storage::startup_options(config);
+            let options = crate::storage::startup_options(config, &path);
             // A data file opens as an in-memory database with views on it, as with `ATTACH`
             // (`DatabaseManager::GetDatabaseType` resolving to `__open_file__`).
             let main = if crate::attached::is_open_file(&path)? {

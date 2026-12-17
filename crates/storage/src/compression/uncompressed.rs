@@ -16,6 +16,8 @@ use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_types::{Interval, LogicalType, PhysicalType, Sel, StringT, ValidityMask, Vector};
 
 use super::{Analyzer, CompressionInfo, CompressionType, Compressor};
+use super::segment_reader::{SegmentReader, data_corruption};
+use crate::table::column_segment::SegmentType;
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
 use crate::checkpoint::table_writer::segment_bytes;
 use crate::data_table::TableIoManager;
@@ -357,30 +359,58 @@ fn write_overflow_string(segment: &ColumnSegment, bytes: &[u8]) -> Result<(i64, 
     Ok(location)
 }
 
-/// Reads a big string written by [`write_overflow_string`]; returns a pin of its block
-/// and its byte range.
+/// `ThrowInvalidOverflowStringBlock`, `ThrowOverflowStringOffsetOutOfBounds` and the
+/// ownership check of `UncompressedStringSegmentState::GetHandle` / `FindOverflowBlock`.
+fn invalid_overflow_block() -> Error {
+    data_corruption("Corrupted uncompressed string segment: invalid overflow string block ID")
+}
+
+fn overflow_offset_out_of_bounds() -> Error {
+    data_corruption("Corrupted uncompressed string segment: overflow string offset is outside its block")
+}
+
+fn overflow_block_not_owned() -> Error {
+    data_corruption("Corrupted uncompressed string segment: overflow string block is not owned by the segment")
+}
+
+/// Reads a big string written by [`write_overflow_string`] or a checkpoint; returns a pin
+/// of its bytes and their range (`UncompressedStringStorage::ReadOverflowString`).
 fn read_overflow_string(
     segment: &ColumnSegment,
     block_id: i64,
     offset: i32,
 ) -> Result<(SegmentBuffer, usize, usize)> {
+    if block_id < 0 {
+        return Err(invalid_overflow_block());
+    }
+    if offset < 0 {
+        return Err(overflow_offset_out_of_bounds());
+    }
     if block_id < MAXIMUM_BLOCK {
         return read_disk_overflow_string(segment, block_id, offset);
     }
-    let handle = {
+    let (handle, size) = {
         let state = segment.string_state();
         let block = state
             .memory_blocks
             .iter()
             .find(|block| block.block.block_id() == block_id)
-            .ok_or_else(|| Error::internal(format!("overflow string block {block_id} not found")))?;
-        Arc::clone(&block.block)
+            .ok_or_else(overflow_block_not_owned)?;
+        (Arc::clone(&block.block), block.size)
     };
     let pin = SegmentBuffer::new(segment.buffer_manager().pin(&handle)?, 0);
-    let offset = offset as usize;
-    // SAFETY: published overflow strings are immutable.
-    let length = unsafe { pin.read_u32(offset)? } as usize;
-    Ok((pin, offset + 4, length))
+    // `ReadStringWithLength` over the block.
+    // SAFETY: published overflow strings are immutable; the reader only reads a length and
+    // the string's bytes, which were written before the string was published.
+    let length = {
+        let header = unsafe { pin.bytes(0, size.min(pin.len()))? };
+        let mut reader = SegmentReader::new(header, "in-memory overflow string block");
+        reader.set_position(offset as usize)?;
+        let length = reader.read::<u32>()? as usize;
+        reader.check_forward_read(length)?;
+        length
+    };
+    Ok((pin, offset as usize + 4, length))
 }
 
 /// The bytes of a big string stored at `block_id`/`offset`, in memory or on disk.
@@ -392,6 +422,19 @@ pub(crate) fn read_overflow_string_bytes(
     let (pin, start, length) = read_overflow_string(segment, block_id, offset)?;
     // SAFETY: published overflow strings are immutable.
     Ok(unsafe { pin.bytes(start, length)? }.to_vec())
+}
+
+/// The handle of on-disk overflow block `block_id` of `segment`, which must be one of the
+/// segment's overflow blocks (`UncompressedStringSegmentState::GetHandle`).
+fn overflow_block_handle(
+    segment: &ColumnSegment,
+    block_manager: &Arc<dyn roastedduck_buffer::BlockManager>,
+    block_id: i64,
+) -> Result<Arc<roastedduck_buffer::BlockHandle>> {
+    if !segment.overflow_blocks().contains(&block_id) {
+        return Err(overflow_block_not_owned());
+    }
+    Ok(segment.buffer_manager().register_block(block_manager, block_id))
 }
 
 /// Reads a big string from on-disk overflow blocks (`ReadOverflowString` for persistent
@@ -406,37 +449,165 @@ fn read_disk_overflow_string(
         .persistent_block_manager()
         .ok_or_else(|| Error::internal("on-disk overflow string of a transient segment"))?;
     let buffer_manager = segment.buffer_manager();
-    let string_space = segment.block_size() - 8;
-    let mut handle = buffer_manager.register_block(block_manager, block_id);
+    let block_size = segment.block_size();
+    let string_space = block_size - 8;
+    let mut handle = overflow_block_handle(segment, block_manager, block_id)?;
     let mut pin = SegmentBuffer::new(buffer_manager.pin(&handle)?, 0);
-    let mut offset = usize::try_from(offset).map_err(|_| Error::internal("negative overflow offset"))?;
     // SAFETY: on-disk blocks are immutable.
-    let length = unsafe { pin.read_u32(offset)? } as usize;
-    offset += 4;
+    let block = unsafe { pin.bytes(0, block_size.min(pin.len()))? };
+    let mut reader = SegmentReader::new(block, "overflow string block").sub_reader(0, string_space, "overflow string data")?;
+    reader.set_position(offset as usize)?;
+    let length = reader.read::<u32>()? as usize;
+    let mut position = reader.position();
     let target = buffer_manager.allocate(MemoryTag::OverflowStrings, length.max(1), false)?;
     let target = SegmentBuffer::new(target, 0);
     let mut written = 0;
     while written < length {
-        let to_copy = (length - written).min(string_space.saturating_sub(offset));
+        let to_copy = (length - written).min(string_space - position);
         if to_copy > 0 {
             // SAFETY: on-disk blocks are immutable; the target buffer is not shared yet.
             unsafe {
-                let bytes = pin.bytes(offset, to_copy)?.to_vec();
+                let bytes = pin.bytes(position, to_copy)?.to_vec();
                 target.write(written, &bytes)?;
             }
             written += to_copy;
-            offset += to_copy;
+            position += to_copy;
         }
         if written < length {
             // SAFETY: as above.
-            let next = unsafe { pin.bytes(string_space, 8)? };
-            let next = i64::from_le_bytes(next.try_into().unwrap_or_default());
-            handle = buffer_manager.register_block(block_manager, next);
+            let block = unsafe { pin.bytes(0, block_size.min(pin.len()))? };
+            let next = SegmentReader::new(block, "overflow string block").get::<i64>(string_space)?;
+            handle = overflow_block_handle(segment, block_manager, next)?;
             pin = SegmentBuffer::new(buffer_manager.pin(&handle)?, 0);
-            offset = 0;
+            position = 0;
         }
     }
     Ok((target, 0, length))
+}
+
+/// The corruption messages of 2.0.1's `string_uncompressed.cpp`.
+mod string_errors {
+    use super::data_corruption;
+    use roastedduck_common::Error;
+
+    pub(super) fn invalid_dictionary() -> Error {
+        data_corruption("Corrupted uncompressed string segment: dictionary is outside the segment")
+    }
+    pub(super) fn offset_table_out_of_bounds() -> Error {
+        data_corruption("Corrupted uncompressed string segment: offset table overlaps the dictionary")
+    }
+    pub(super) fn offset_minimum_value() -> Error {
+        data_corruption("Corrupted uncompressed string segment: dictionary offset is INT32_MIN")
+    }
+    pub(super) fn offset_out_of_bounds(offset: u32, dictionary_size: u32) -> Error {
+        data_corruption(format!(
+            "Corrupted uncompressed string segment: dictionary offset {offset} exceeds dictionary size {dictionary_size}"
+        ))
+    }
+    pub(super) fn decreasing_offset(offset: u32, previous: u32) -> Error {
+        data_corruption(format!(
+            "Corrupted uncompressed string segment: dictionary offset {offset} is smaller than preceding offset {previous}"
+        ))
+    }
+    pub(super) fn invalid_entry_marker() -> Error {
+        data_corruption(
+            "Corrupted uncompressed string segment: negative dictionary offset does not describe an overflow marker",
+        )
+    }
+}
+
+/// The validated layout of a persistent uncompressed string segment (2.0.1's
+/// `StringSegmentLayout`): the dictionary bytes and the offset table.
+struct StringSegmentLayout<'a> {
+    /// Dictionary bytes `[DICTIONARY_HEADER_SIZE + count * 4, dictionary end)`.
+    dictionary: &'a [u8],
+    /// The `i32` offsets of the segment's rows.
+    offsets: &'a [u8],
+}
+
+impl<'a> StringSegmentLayout<'a> {
+    /// `StringSegmentLayout::Read`.
+    fn read(bytes: &'a [u8], segment: &ColumnSegment) -> Result<Self> {
+        let reader = SegmentReader::from_segment(bytes, segment, "uncompressed string segment")?;
+        let dictionary_end = reader.get::<u32>(4)? as usize;
+        if dictionary_end > reader.size() {
+            return Err(string_errors::invalid_dictionary());
+        }
+        let offset_count = segment.count() as usize;
+        if dictionary_end < DICTIONARY_HEADER_SIZE || offset_count > (dictionary_end - DICTIONARY_HEADER_SIZE) / 4 {
+            return Err(string_errors::offset_table_out_of_bounds());
+        }
+        let dictionary_start = DICTIONARY_HEADER_SIZE + offset_count * 4;
+        let dictionary = reader.get_bytes(dictionary_start, dictionary_end - dictionary_start)?;
+        let offsets = reader.get_array::<i32>(DICTIONARY_HEADER_SIZE, offset_count)?;
+        Ok(Self { dictionary, offsets })
+    }
+
+    fn offset(&self, row: usize) -> i32 {
+        i32::from_le_bytes(self.offsets[row * 4..row * 4 + 4].try_into().unwrap_or_default())
+    }
+
+    fn dictionary_size(&self) -> u32 {
+        self.dictionary.len() as u32
+    }
+
+    /// `ValidateAndGetDictionaryOffset`.
+    fn validate_offset(encoded: i32, dictionary_size: u32) -> Result<u32> {
+        if encoded == i32::MIN {
+            return Err(string_errors::offset_minimum_value());
+        }
+        let offset = encoded.unsigned_abs();
+        if offset > dictionary_size {
+            return Err(string_errors::offset_out_of_bounds(offset, dictionary_size));
+        }
+        Ok(offset)
+    }
+
+    /// `ValidateDictionaryEntry`.
+    fn validate_entry(current: i32, previous: i32, dictionary_size: u32) -> Result<()> {
+        let previous_offset = Self::validate_offset(previous, dictionary_size)?;
+        let current_offset = Self::validate_offset(current, dictionary_size)?;
+        if current_offset < previous_offset {
+            return Err(string_errors::decreasing_offset(current_offset, previous_offset));
+        }
+        let length = current_offset - previous_offset;
+        if current < 0
+            && ((length == 0 && current != previous) || (length > 0 && length as usize != BIG_STRING_MARKER_SIZE))
+        {
+            return Err(string_errors::invalid_entry_marker());
+        }
+        Ok(())
+    }
+
+    /// `ValidateRange`: validates rows `start..start + count`.
+    fn validate_range(&self, start: usize, count: usize) -> Result<()> {
+        let dictionary_size = self.dictionary_size();
+        let mut previous = if start > 0 { self.offset(start - 1) } else { 0 };
+        Self::validate_offset(previous, dictionary_size)?;
+        for row in start..start + count {
+            let current = self.offset(row);
+            Self::validate_entry(current, previous, dictionary_size)?;
+            previous = current;
+        }
+        Ok(())
+    }
+
+    /// `ValidatedStringRange::GetEntry` of row `row` (validated): the string's dictionary
+    /// bytes and whether they are an overflow marker.
+    fn entry(&self, row: usize) -> (&'a [u8], bool) {
+        let current = self.offset(row);
+        let previous = if row > 0 { self.offset(row - 1).unsigned_abs() } else { 0 };
+        let offset = current.unsigned_abs() as usize;
+        let length = offset - previous as usize;
+        let start = self.dictionary.len() - offset;
+        (&self.dictionary[start..start + length], current < 0 && length > 0)
+    }
+}
+
+/// The bytes of a persistent segment (`CompressionSegmentReader::FromSegment`'s input).
+fn persistent_bytes(buffer: &SegmentBuffer) -> Result<&[u8]> {
+    // SAFETY: persistent segments are immutable; the pin of `buffer` keeps them alive.
+    unsafe { buffer.bytes(0, buffer.len()) }
 }
 
 /// Scans rows `start..start + count` into `result` at `result_offset`.
@@ -451,7 +622,28 @@ pub(crate) fn scan(
     if count == 0 {
         return Ok(());
     }
+    let persistent = segment.segment_type() == SegmentType::Persistent;
     match segment.layout() {
+        Layout::Fixed(width) if persistent => {
+            // `FixedSizeScanPartial`: `GetArraySlice<T>(0, start, scan_count)`.
+            let reader = SegmentReader::from_segment(persistent_bytes(buffer)?, segment, "fixed-size segment")?;
+            let source = reader.get_array_slice_sized(0, start, count, width)?;
+            let target = result.data_bytes_mut();
+            let target_start = result_offset * width;
+            target
+                .get_mut(target_start..target_start + count * width)
+                .ok_or_else(|| Error::internal("scan target vector too small"))?
+                .copy_from_slice(source);
+            Ok(())
+        }
+        Layout::Validity if persistent => {
+            // `ValidityScanData`: the words covering the rows.
+            let reader = SegmentReader::from_segment(persistent_bytes(buffer)?, segment, "validity segment")?;
+            let entry_start = start / 64;
+            let entry_end = (start + count - 1) / 64;
+            reader.get_array_slice::<u64>(0, entry_start, entry_end - entry_start + 1)?;
+            scan_validity(buffer, start, count, result, result_offset)
+        }
         Layout::Fixed(width) => {
             // SAFETY: rows below the published count are immutable.
             let source = unsafe { buffer.bytes(start * width, count * width)? };
@@ -534,6 +726,9 @@ fn scan_strings(
     result: &mut Vector,
     result_offset: usize,
 ) -> Result<()> {
+    if segment.segment_type() == SegmentType::Persistent {
+        return scan_persistent_strings(segment, buffer, start, count, result, result_offset);
+    }
     // SAFETY: the dictionary end never changes after a segment is published.
     let dictionary_end = unsafe { buffer.read_u32(4)? } as usize;
     let first = start.saturating_sub(1);
@@ -587,6 +782,108 @@ fn scan_strings(
         pin.keep_alive_in(result);
     }
     Ok(())
+}
+
+/// `StringScanPartial` of a persistent segment: the layout and the scanned range are
+/// validated first (2.0.1's `StringSegmentLayout`).
+fn scan_persistent_strings(
+    segment: &ColumnSegment,
+    buffer: &SegmentBuffer,
+    start: usize,
+    count: usize,
+    result: &mut Vector,
+    result_offset: usize,
+) -> Result<()> {
+    let layout = StringSegmentLayout::read(persistent_bytes(buffer)?, segment)?;
+    layout.validate_range(start, count)?;
+    let mut overflow_pins = Vec::new();
+    let mut strings = Vec::with_capacity(count);
+    for row in start..start + count {
+        strings.push(persistent_string(segment, &layout, row, &mut overflow_pins)?);
+    }
+    let values = result.values_mut::<StringT>();
+    values
+        .get_mut(result_offset..result_offset + count)
+        .ok_or_else(|| Error::internal("scan target vector too small"))?
+        .copy_from_slice(&strings);
+    buffer.keep_alive_in(result);
+    for pin in &overflow_pins {
+        pin.keep_alive_in(result);
+    }
+    Ok(())
+}
+
+/// `FetchStringFromEntry` of validated row `row`.
+fn persistent_string(
+    segment: &ColumnSegment,
+    layout: &StringSegmentLayout<'_>,
+    row: usize,
+    overflow_pins: &mut Vec<SegmentBuffer>,
+) -> Result<StringT> {
+    let (bytes, overflow) = layout.entry(row);
+    if !overflow {
+        // SAFETY: the bytes live in the pinned block kept alive by the result.
+        return Ok(unsafe { StringT::from_raw(bytes) });
+    }
+    let block_id = i64::from_le_bytes(bytes[..8].try_into().unwrap_or_default());
+    let block_offset = i32::from_le_bytes(bytes[8..12].try_into().unwrap_or_default());
+    let (pin, string_start, string_length) = read_overflow_string(segment, block_id, block_offset)?;
+    // SAFETY: published overflow strings are immutable and `pin` is kept alive in the
+    // result vector.
+    let bytes = unsafe { pin.bytes(string_start, string_length)? };
+    // SAFETY: as above.
+    let string = unsafe { StringT::from_raw(bytes) };
+    overflow_pins.push(pin);
+    Ok(string)
+}
+
+/// `FetchRow` of an uncompressed segment: reads row `row` into `result[result_index]`.
+/// Persistent segments are validated as 2.0.1's `FixedSizeFetchRow`, `ValidityFetchRow`
+/// and `StringFetchRow` do.
+pub(crate) fn fetch_row(
+    segment: &ColumnSegment,
+    buffer: &SegmentBuffer,
+    row: usize,
+    result: &mut Vector,
+    result_index: usize,
+) -> Result<()> {
+    if segment.segment_type() != SegmentType::Persistent {
+        return scan(segment, buffer, row, 1, result, result_index);
+    }
+    match segment.layout() {
+        Layout::Fixed(width) => {
+            let reader = SegmentReader::from_segment(persistent_bytes(buffer)?, segment, "fixed-size segment")?;
+            let value = reader.get_array_element_sized(0, segment.count() as usize, row, width)?;
+            let target = result.data_bytes_mut();
+            target
+                .get_mut(result_index * width..(result_index + 1) * width)
+                .ok_or_else(|| Error::internal("fetch target vector too small"))?
+                .copy_from_slice(value);
+            Ok(())
+        }
+        Layout::Validity => {
+            let reader = SegmentReader::from_segment(persistent_bytes(buffer)?, segment, "validity segment")?;
+            let entry = reader.get::<u64>(row / 64 * 8)?;
+            if entry & (1 << (row % 64)) == 0 {
+                result.set_null(result_index);
+            }
+            Ok(())
+        }
+        Layout::Strings => {
+            let layout = StringSegmentLayout::read(persistent_bytes(buffer)?, segment)?;
+            let current = layout.offset(row);
+            let previous = if row > 0 { layout.offset(row - 1) } else { 0 };
+            StringSegmentLayout::validate_entry(current, previous, layout.dictionary_size())?;
+            let mut overflow_pins = Vec::new();
+            let string = persistent_string(segment, &layout, row, &mut overflow_pins)?;
+            result.values_mut::<StringT>()[result_index] = string;
+            buffer.keep_alive_in(result);
+            for pin in &overflow_pins {
+                pin.keep_alive_in(result);
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Truncates the segment's contents to `new_count` rows (`RevertAppend`).

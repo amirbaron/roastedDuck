@@ -14,7 +14,8 @@ use roastedduck_buffer::{BlockId, INVALID_BLOCK};
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{LogicalType, Vector};
 
-use super::primitive::{corrupt, load, take_string_stats, unified_strings, write_string_ranges};
+use super::primitive::{Primitive, take_string_stats, unified_strings, write_string_ranges};
+use super::segment_reader::SegmentReader;
 use super::{Analyzer, CompressionInfo, CompressionType, Compressor, SegmentScan};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
 use crate::statistics::StringStatsWriter;
@@ -42,145 +43,390 @@ fn metadata_offsets(vector_count: usize) -> [usize; 4] {
     [page_ids, page_offsets, uncompressed, compressed]
 }
 
-/// The bytes of an extra page, or of the segment's own page (`segment`).
-fn page_bytes<'a>(page: Option<&'a SegmentBuffer>, segment: &'a [u8]) -> &'a [u8] {
-    match page {
-        // SAFETY: on-disk pages are immutable; the pin lives as long as the borrow.
-        Some(buffer) => unsafe { buffer.bytes(0, buffer.len()) }.unwrap_or(&[]),
-        None => segment,
+/// The corruption messages of 2.0.1's `zstd.cpp`.
+mod zstd_errors {
+    use super::super::segment_reader::data_corruption;
+    use roastedduck_common::Error;
+
+    pub(super) fn page_too_small() -> Error {
+        data_corruption("Corrupted ZSTD vector: no space for compressed data and the next page ID")
+    }
+    pub(super) fn compressed_data_exhausted() -> Error {
+        data_corruption("Corrupted ZSTD vector: compressed data ended before decompression finished")
+    }
+    pub(super) fn page_cycle() -> Error {
+        data_corruption("Corrupted ZSTD vector: cycle in overflow page chain")
+    }
+    pub(super) fn frame_ended_early() -> Error {
+        data_corruption("Corrupted ZSTD vector: frame ended before producing the requested bytes")
+    }
+    pub(super) fn no_progress() -> Error {
+        data_corruption("Corrupted ZSTD vector: decompression made no progress")
+    }
+    pub(super) fn decompression_failed(error: roastedduck_zstd::Error) -> Error {
+        data_corruption(format!("ZSTD Decompression failed: {}", error.name()))
+    }
+    pub(super) fn page_not_owned() -> Error {
+        data_corruption("Corrupted uncompressed string segment: overflow string block is not owned by the segment")
     }
 }
 
-/// A decoded vector: its strings back to back and the range of each.
-#[derive(Debug)]
-struct DecodedVector {
-    index: usize,
-    strings: Arc<Vec<u8>>,
-    ranges: Vec<std::ops::Range<usize>>,
+/// `ZSTD_DStreamOutSize()`: the skip buffer size.
+const ZSTD_STREAM_OUT_SIZE: usize = 128 * 1024;
+/// `ArenaAllocator::ARENA_ALLOCATOR_MAX_CAPACITY`.
+const ARENA_ALLOCATOR_MAX_CAPACITY: u64 = 1 << 24;
+
+/// The validated layout of a ZSTD segment (2.0.1's `ZSTDScanState::SegmentLayout`): the
+/// offsets of the four vector metadata arrays and the data region.
+#[derive(Clone, Copy, Debug)]
+struct ZstdLayout {
+    offsets: [usize; 4],
+    data_offset: usize,
+    data_size: usize,
 }
 
-/// The scan state of a ZSTD segment (DuckDB's `ZSTDScanState`); the current vector is
-/// decompressed as a whole.
+/// The pinned page a vector's reader is on: the segment's data, or an overflow page.
+#[derive(Debug)]
+struct VectorScan {
+    index: usize,
+    count: usize,
+    compressed_size: usize,
+    /// The string lengths of the vector.
+    lengths: Vec<u32>,
+    /// The page the reader is on (`None`: the segment's data region) and the region the
+    /// reader covers in that page's bytes, with its position.
+    page: Option<SegmentBuffer>,
+    region: (usize, usize),
+    position: usize,
+    /// The input window of the decompressor in the page's bytes (`in_buffer`).
+    input: (usize, usize),
+    input_pos: usize,
+    /// Pages visited by this vector (`visited_blocks`).
+    visited: std::collections::HashSet<BlockId>,
+    /// Values consumed and compressed bytes read (`scanned_count`, `compressed_scan_count`).
+    scanned_count: usize,
+    compressed_scan_count: usize,
+}
+
+/// The scan state of a ZSTD segment (DuckDB's `ZSTDScanState`).
 #[derive(Debug)]
 pub(crate) struct ZstdScanState {
     data: PersistentData,
     count: usize,
-    offsets: [usize; 4],
-    current: Option<DecodedVector>,
+    layout: ZstdLayout,
+    current: Option<VectorScan>,
     /// `decompression_context`, created at the first vector.
-    decompressor: Option<Box<roastedduck_zstd::Decompressor>>,
+    decompressor: Box<roastedduck_zstd::Decompressor>,
+    /// `skip_buffer`.
+    skip_buffer: Vec<u8>,
+}
+
+/// A buffer charged to the buffer manager (`StringVector::AllocateShrinkableBuffer` from
+/// the result's string arena), holding decompressed strings for result vectors.
+struct ChargedBytes {
+    bytes: Vec<u8>,
+    _reservation: roastedduck_buffer::MemoryReservation,
+}
+
+impl AsRef<[u8]> for ChargedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 impl ZstdScanState {
+    /// `StringInitScan` / `ReadLayout`.
     pub(crate) fn new(segment: &ColumnSegment) -> Result<Self> {
         let count = segment.count() as usize;
+        let data = segment.pin_persistent()?;
+        let layout = {
+            let mut reader = SegmentReader::from_segment(data.bytes(), segment, "ZSTD segment")?;
+            let vectors = vector_count(count);
+            reader.align(8)?;
+            let page_ids = reader.position();
+            reader.read_array::<i64>(vectors)?;
+            reader.align(4)?;
+            let page_offsets = reader.position();
+            reader.read_array::<u32>(vectors)?;
+            reader.align(8)?;
+            let uncompressed_sizes = reader.position();
+            reader.read_array::<u64>(vectors)?;
+            reader.align(8)?;
+            let compressed_sizes = reader.position();
+            reader.read_array::<u64>(vectors)?;
+            let data_offset = reader.position();
+            let data_size = reader.read_sub_reader(reader.remaining(), "ZSTD segment data")?.size();
+            ZstdLayout {
+                offsets: [page_ids, page_offsets, uncompressed_sizes, compressed_sizes],
+                data_offset,
+                data_size,
+            }
+        };
         Ok(Self {
-            data: segment.pin_persistent()?,
+            data,
             count,
-            offsets: metadata_offsets(count.div_ceil(ZSTD_VECTOR_SIZE)),
+            layout,
             current: None,
-            decompressor: None,
+            decompressor: Box::default(),
+            skip_buffer: Vec::new(),
         })
     }
 
-    /// Pins page `block_id` of the segment's block manager.
+    /// `LoadPage`: an overflow page of the segment (`UncompressedStringSegmentState::GetHandle`).
     fn pin_page(segment: &ColumnSegment, block_id: BlockId) -> Result<SegmentBuffer> {
+        if !segment.overflow_blocks().contains(&block_id) {
+            return Err(zstd_errors::page_not_owned());
+        }
         let block_manager = segment
             .persistent_block_manager()
-            .ok_or_else(|| corrupt("ZSTD page of a transient segment"))?;
+            .ok_or_else(|| Error::internal("ZSTD page of a transient segment"))?;
         let handle = segment.buffer_manager().register_block(block_manager, block_id);
         Ok(SegmentBuffer::new(segment.buffer_manager().pin(&handle)?, 0))
     }
 
-    /// `LoadVector` + `DecompressString` for the whole vector.
-    fn load_vector(&mut self, segment: &ColumnSegment, index: usize) -> Result<DecodedVector> {
-        let bytes = self.data.bytes();
-        let [page_ids, page_offsets, uncompressed_sizes, compressed_sizes] = self.offsets;
-        let page_id: i64 = load(bytes, page_ids + 8 * index)?;
-        let page_offset = load::<u32>(bytes, page_offsets + 4 * index)? as usize;
-        let uncompressed_size = load::<u64>(bytes, uncompressed_sizes + 8 * index)? as usize;
-        let compressed_size = load::<u64>(bytes, compressed_sizes + 8 * index)? as usize;
-        let vector_size = (self.count - index * ZSTD_VECTOR_SIZE).min(ZSTD_VECTOR_SIZE);
-        let block_size = segment.block_size();
-        let lengths_size = 4 * vector_size;
+    /// The bytes of `page` (an overflow page) or of the segment.
+    fn page_bytes<'a>(data: &'a PersistentData, page: Option<&'a SegmentBuffer>, block_size: usize) -> &'a [u8] {
+        match page {
+            // SAFETY: on-disk pages are immutable; the pin lives as long as the borrow.
+            Some(buffer) => unsafe { buffer.bytes(0, block_size.min(buffer.len())) }.unwrap_or(&[]),
+            None => data.bytes(),
+        }
+    }
 
-        // The first page: the segment's own or an extra page.
-        let (page, page_start) = if page_id == INVALID_BLOCK {
-            (None, segment.block_offset())
-        } else {
-            (Some(Self::pin_page(segment, page_id)?), 0)
-        };
-        let lengths_offset = (page_start + page_offset).next_multiple_of(4);
-        // `bytes` starts at the segment's offset in its block.
-        let local = |offset: usize| {
-            if page.is_none() {
-                offset - page_start
-            } else {
-                offset
-            }
-        };
-        let mut lengths = Vec::with_capacity(vector_size);
+    /// `LoadVector`: reads the vector's metadata and string lengths and points the
+    /// decompressor at its data; skips to `internal_offset`.
+    fn load_vector(&mut self, segment: &ColumnSegment, index: usize, internal_offset: usize) -> Result<()> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.index == index && current.scanned_count == internal_offset)
         {
-            let current = page_bytes(page.as_ref(), bytes);
-            for row in 0..vector_size {
-                lengths.push(load::<u32>(current, local(lengths_offset) + 4 * row)? as usize);
-            }
+            return Ok(());
         }
-        let data_offset = lengths_offset + lengths_size;
-        let first_size = if page_offset + lengths_size + compressed_size > block_size - 8 {
-            compressed_size.min((block_size - 8).saturating_sub(data_offset))
-        } else {
-            compressed_size.min(block_size.saturating_sub(data_offset))
-        };
-        let mut compressed = Vec::with_capacity(compressed_size);
-        let mut next_id_offset = local(data_offset) + first_size;
-        {
-            let current = page_bytes(page.as_ref(), bytes);
-            compressed.extend_from_slice(
-                current
-                    .get(local(data_offset)..next_id_offset)
-                    .ok_or_else(|| corrupt("ZSTD vector out of range - corrupt database file"))?,
+        let bytes = self.data.bytes();
+        let [page_ids, page_offsets, _, compressed_sizes] = self.layout.offsets;
+        let block_id = i64::load(&bytes[page_ids + 8 * index..]);
+        let block_offset = u32::load(&bytes[page_offsets + 4 * index..]) as usize;
+        let compressed_size = u64::load(&bytes[compressed_sizes + 8 * index..]) as usize;
+        let count = (self.count - index * ZSTD_VECTOR_SIZE).min(ZSTD_VECTOR_SIZE);
+        let block_size = segment.block_size();
+        // The next page id sits at the physical page end, which can exceed the recorded
+        // segment size.
+        let mut page_end = (block_size - segment.block_offset()).wrapping_sub(self.layout.data_offset);
+        let (page, region, position) = if block_id == INVALID_BLOCK {
+            let reader = SegmentReader::new(
+                &bytes[self.layout.data_offset..self.layout.data_offset + self.layout.data_size],
+                "ZSTD segment data",
             );
-        }
-        let mut current_page = page;
-        while compressed.len() < compressed_size {
-            // `LoadNextPageForVector`: the next page id ends the consumed part of the page.
-            let next_id: i64 = load(page_bytes(current_page.as_ref(), bytes), next_id_offset)?;
-            let next = Self::pin_page(segment, next_id)?;
-            let take = (block_size - 8).min(compressed_size - compressed.len());
-            {
-                let next_bytes = page_bytes(Some(&next), bytes);
-                compressed.extend_from_slice(
-                    next_bytes
-                        .get(..take)
-                        .ok_or_else(|| corrupt("ZSTD page out of range - corrupt database file"))?,
-                );
+            let mut reader = reader;
+            reader.set_position(block_offset.wrapping_sub(self.layout.data_offset))?;
+            (None, (self.layout.data_offset, self.layout.data_size), reader.position())
+        } else {
+            let page = Self::pin_page(segment, block_id)?;
+            page_end = block_size;
+            let page_len = Self::page_bytes(&self.data, Some(&page), block_size).len();
+            if block_offset > page_len {
+                // `SetPosition` past the page.
+                SegmentReader::new(&[], "ZSTD overflow page").set_position(1)?;
             }
-            next_id_offset = take;
-            current_page = Some(next);
+            (Some(page), (0, page_len), block_offset)
+        };
+        let page_bytes = Self::page_bytes(&self.data, page.as_ref(), block_size);
+        let mut reader = SegmentReader::new(&page_bytes[region.0..region.0 + region.1], if page.is_some() {
+            "ZSTD overflow page"
+        } else {
+            "ZSTD segment data"
+        });
+        reader.set_position(position)?;
+        reader.align(4)?;
+        let lengths: Vec<u32> = reader
+            .read_array::<u32>(count)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|raw| u32::from_le_bytes(*raw))
+            .collect();
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(if block_id == INVALID_BLOCK { segment.block_id() } else { block_id });
+        let input_size = if block_id != INVALID_BLOCK || segment.block_offset() == 0 {
+            let page_remaining = page_end.wrapping_sub(reader.position());
+            // The next page id is not passed to the decompressor.
+            let data_remaining = if page_remaining > 8 { page_remaining - 8 } else { 0 };
+            if compressed_size > data_remaining && data_remaining == 0 {
+                return Err(zstd_errors::page_too_small());
+            }
+            compressed_size.min(data_remaining)
+        } else {
+            // A packed primary segment cannot hold a vector that continues on another page.
+            compressed_size.min(reader.remaining())
+        };
+        let input_start = region.0 + reader.position();
+        reader.read_bytes(input_size)?;
+        let position = reader.position();
+        self.decompressor.reset();
+        self.current = Some(VectorScan {
+            index,
+            count,
+            compressed_size,
+            lengths,
+            page,
+            region,
+            position,
+            input: (input_start, input_size),
+            input_pos: 0,
+            visited,
+            scanned_count: 0,
+            compressed_scan_count: 0,
+        });
+        if internal_offset > 0 {
+            self.skip_in_vector(segment, internal_offset)?;
         }
-        let mut strings = vec![0u8; uncompressed_size];
-        let decompressor = self.decompressor.get_or_insert_with(Box::default);
-        let size = decompressor
-            .decompress(&mut strings, &compressed)
-            .map_err(|error| corrupt(format!("ZSTD Decompression failed: {error}")))?;
-        strings.truncate(size);
-        let mut ranges = Vec::with_capacity(vector_size);
-        let mut offset = 0;
-        for length in lengths {
-            ranges.push(offset..offset + length);
-            offset += length;
-        }
-        if offset > strings.len() {
-            return Err(corrupt(
-                "ZSTD vector shorter than its strings - corrupt database file",
+        Ok(())
+    }
+
+    /// `LoadNextPageForVector`.
+    fn load_next_page(segment: &ColumnSegment, data: &PersistentData, vector: &mut VectorScan) -> Result<()> {
+        if vector.input_pos != vector.input.1 {
+            return Err(Error::internal(
+                "(ZSTDScanState::LoadNextPageForVector) Trying to load the next page before consuming the current one",
             ));
         }
-        Ok(DecodedVector {
-            index,
-            strings: Arc::new(strings),
-            ranges,
-        })
+        if vector.compressed_scan_count >= vector.compressed_size {
+            return Err(zstd_errors::compressed_data_exhausted());
+        }
+        let block_size = segment.block_size();
+        let next_id = {
+            let page_bytes = Self::page_bytes(data, vector.page.as_ref(), block_size);
+            let context = if vector.page.is_some() {
+                "ZSTD overflow page"
+            } else {
+                "ZSTD segment data"
+            };
+            let mut reader = SegmentReader::new(&page_bytes[vector.region.0..vector.region.0 + vector.region.1], context);
+            reader.set_position(vector.position)?;
+            reader.read::<i64>()?
+        };
+        if !vector.visited.insert(next_id) {
+            return Err(zstd_errors::page_cycle());
+        }
+        let page = Self::pin_page(segment, next_id)?;
+        let page_bytes = Self::page_bytes(data, Some(&page), block_size);
+        let mut reader = SegmentReader::new(page_bytes, "ZSTD overflow page");
+        let page_size = reader.remaining() - 8;
+        let remaining = vector.compressed_size - vector.compressed_scan_count;
+        let size = page_size.min(remaining);
+        reader.read_bytes(size)?;
+        vector.region = (0, page_bytes.len());
+        vector.position = reader.position();
+        vector.input = (0, size);
+        vector.input_pos = 0;
+        vector.page = Some(page);
+        Ok(())
+    }
+
+    /// `DecompressString`: fills `destination` from the vector's stream.
+    fn decompress(
+        segment: &ColumnSegment,
+        data: &PersistentData,
+        decompressor: &mut roastedduck_zstd::Decompressor,
+        vector: &mut VectorScan,
+        destination: &mut [u8],
+    ) -> Result<()> {
+        if destination.is_empty() {
+            return Ok(());
+        }
+        let block_size = segment.block_size();
+        let mut out_pos = 0;
+        loop {
+            let old_pos = vector.input_pos;
+            let old_out = out_pos;
+            let result = {
+                let page_bytes = Self::page_bytes(data, vector.page.as_ref(), block_size);
+                let input = &page_bytes[vector.input.0..vector.input.0 + vector.input.1];
+                decompressor.decompress_stream(destination, &mut out_pos, input, &mut vector.input_pos)
+            };
+            vector.compressed_scan_count += vector.input_pos - old_pos;
+            let hint = result.map_err(zstd_errors::decompression_failed)?;
+            if out_pos == destination.len() {
+                return Ok(());
+            }
+            if hint == 0 {
+                return Err(zstd_errors::frame_ended_early());
+            }
+            if vector.input_pos == vector.input.1 {
+                Self::load_next_page(segment, data, vector)?;
+            } else if vector.input_pos == old_pos && out_pos == old_out {
+                return Err(zstd_errors::no_progress());
+            }
+        }
+    }
+
+    /// `Skip` within the current vector.
+    fn skip_in_vector(&mut self, segment: &ColumnSegment, count: usize) -> Result<()> {
+        let Some(vector) = self.current.as_mut() else {
+            return Err(Error::internal("ZSTD skip without a vector"));
+        };
+        if self.skip_buffer.is_empty() {
+            self.skip_buffer = vec![0; ZSTD_STREAM_OUT_SIZE];
+        }
+        let mut remaining: usize = vector.lengths[vector.scanned_count..vector.scanned_count + count]
+            .iter()
+            .map(|&length| length as usize)
+            .sum();
+        while remaining > 0 {
+            let to_scan = remaining.min(self.skip_buffer.len());
+            Self::decompress(
+                segment,
+                &self.data,
+                &mut self.decompressor,
+                vector,
+                &mut self.skip_buffer[..to_scan],
+            )?;
+            remaining -= to_scan;
+        }
+        vector.scanned_count += count;
+        Ok(())
+    }
+
+    /// `ScanInternal`: decompresses the next `count` strings of the current vector into
+    /// `result` at `result_offset`.
+    fn scan_internal(
+        &mut self,
+        segment: &ColumnSegment,
+        count: usize,
+        result: &mut Vector,
+        result_offset: usize,
+    ) -> Result<()> {
+        let Some(vector) = self.current.as_mut() else {
+            return Err(Error::internal("ZSTD scan without a vector"));
+        };
+        let lengths = &vector.lengths[vector.scanned_count..vector.scanned_count + count];
+        let uncompressed_length: u64 = lengths.iter().map(|&length| u64::from(length)).sum();
+        // `StringVector::AllocateShrinkableBuffer`: the result's string arena grows a new
+        // chunk by doubling (`ArenaAllocator::AllocateNewBlock`), so a buffer beyond the
+        // arena's 16 MiB chunks takes the next power of two.
+        let charge = if uncompressed_length > ARENA_ALLOCATOR_MAX_CAPACITY {
+            uncompressed_length.checked_next_power_of_two().unwrap_or(u64::MAX)
+        } else {
+            uncompressed_length
+        };
+        let reservation = segment
+            .buffer_manager()
+            .reserve_tagged(roastedduck_buffer::MemoryTag::Allocator, charge)?;
+        let mut bytes = vec![0u8; uncompressed_length as usize];
+        Self::decompress(segment, &self.data, &mut self.decompressor, vector, &mut bytes)?;
+        let mut ranges = Vec::with_capacity(count);
+        let mut offset = 0;
+        for &length in &vector.lengths[vector.scanned_count..vector.scanned_count + count] {
+            ranges.push(offset..offset + length as usize);
+            offset += length as usize;
+        }
+        vector.scanned_count += count;
+        let owner = Arc::new(ChargedBytes {
+            bytes,
+            _reservation: reservation,
+        });
+        write_string_ranges(result, result_offset, &owner, ranges)
     }
 }
 
@@ -197,28 +443,15 @@ impl SegmentScan for ZstdScanState {
         let mut scanned = 0;
         while scanned < count {
             let row = start + scanned;
-            let vector = row / ZSTD_VECTOR_SIZE;
-            let offset = row % ZSTD_VECTOR_SIZE;
-            if self
+            let index = row / ZSTD_VECTOR_SIZE;
+            let internal_offset = row % ZSTD_VECTOR_SIZE;
+            self.load_vector(segment, index, internal_offset)?;
+            let remaining_in_vector = self
                 .current
                 .as_ref()
-                .is_none_or(|current| current.index != vector)
-            {
-                self.current = Some(self.load_vector(segment, vector)?);
-            }
-            let Some(current) = &self.current else {
-                return Err(corrupt("ZSTD vector missing"));
-            };
-            let to_scan = (count - scanned).min(current.ranges.len().saturating_sub(offset));
-            if to_scan == 0 {
-                return Err(corrupt("ZSTD scan out of range - corrupt database file"));
-            }
-            write_string_ranges(
-                result,
-                result_offset + scanned,
-                &current.strings,
-                current.ranges[offset..offset + to_scan].iter().cloned(),
-            )?;
+                .map_or(0, |vector| vector.count - vector.scanned_count);
+            let to_scan = (count - scanned).min(remaining_in_vector);
+            self.scan_internal(segment, to_scan, result, result_offset + scanned)?;
             scanned += to_scan;
         }
         Ok(())

@@ -445,8 +445,20 @@ pub(crate) fn fetch_row(
     result: &mut Vector,
     result_index: usize,
 ) -> Result<()> {
-    let mut state = init_scan(segment)?;
-    state.scan(segment, row, 1, result, result_index)
+    match segment.compression() {
+        // `StringFetchRow` reads the layout without validating the whole index buffer.
+        CompressionType::Dictionary if physical_type(segment) == PhysicalType::Varchar => {
+            dictionary::fetch_row(segment, row, result, result_index)
+        }
+        // `StringFetchRow` does not build the dictionary.
+        CompressionType::DictFsst if physical_type(segment) == PhysicalType::Varchar => {
+            dict_fsst::fetch_row(segment, row, result, result_index)
+        }
+        _ => {
+            let mut state = init_scan(segment)?;
+            state.scan(segment, row, 1, result, result_index)
+        }
+    }
 }
 
 impl CompressionType {

@@ -254,6 +254,39 @@ impl<'a> SegmentReader<'a> {
         Ok(&self.data[begin..begin + count * T::SIZE])
     }
 
+    /// [`Self::get_array_slice`] for elements of `size` bytes (a fixed-size type chosen at
+    /// run time); they are aligned like the C++ type (at most 8).
+    pub(crate) fn get_array_slice_sized(&self, offset: usize, start: usize, count: usize, size: usize) -> Result<&'a [u8]> {
+        self.check_range(offset, 0)?;
+        self.check_alignment(offset, size.min(8))?;
+        if start > (self.data.len() - offset) / size {
+            return Err(self.array_error());
+        }
+        let capacity = (self.data.len() - offset) / size;
+        if count > capacity - start {
+            return Err(self.array_error());
+        }
+        let begin = offset + start * size;
+        Ok(&self.data[begin..begin + count * size])
+    }
+
+    /// [`Self::get_array_element`] for elements of `size` bytes.
+    pub(crate) fn get_array_element_sized(
+        &self,
+        offset: usize,
+        array_count: usize,
+        index: usize,
+        size: usize,
+    ) -> Result<&'a [u8]> {
+        self.check_range(offset, 0)?;
+        self.check_alignment(offset, size.min(8))?;
+        if array_count > (self.data.len() - offset) / size || index >= array_count {
+            return Err(self.array_error());
+        }
+        let begin = offset + index * size;
+        Ok(&self.data[begin..begin + size])
+    }
+
     /// `ReadArray<T>`: the next `count` aligned elements.
     pub(crate) fn read_array<T: Primitive>(&mut self, count: usize) -> Result<&'a [u8]> {
         let result = self.get_array::<T>(self.position, count)?;

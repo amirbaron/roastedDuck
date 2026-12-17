@@ -262,13 +262,21 @@ impl RowGroupCollection {
 
     /// The current row groups.
     /// Every segment of every column (DuckDB's `RowGroupCollection::GetColumnSegmentInfo`).
-    pub fn column_segment_info(&self) -> Result<Vec<crate::table::column_data::ColumnSegmentInfo>> {
+    pub fn column_segment_info(
+        &self,
+        options: crate::table::column_data::ColumnSegmentInfoScanOptions,
+    ) -> Result<Vec<crate::table::column_data::ColumnSegmentInfo>> {
         let mut result = Vec::new();
         for (index, node) in self.row_groups().tree().nodes().iter().enumerate() {
             for column_index in 0..node.node.column_count() {
+                // `RowGroup::GetColumnSegmentInfo`: `loaded_segments_only` skips columns
+                // that are not loaded yet.
+                if options.loaded_segments_only && !node.node.column_is_loaded(column_index) {
+                    continue;
+                }
                 let column = node.node.column(column_index)?;
                 let mut path = vec![column_index as u64];
-                column.column_segment_info(index as u64, &mut path, &mut result);
+                column.column_segment_info(index as u64, &mut path, &mut result, options)?;
             }
         }
         Ok(result)

@@ -534,6 +534,17 @@ pub struct ColumnAppendState {
     child_appends: Vec<ColumnAppendState>,
 }
 
+/// How `pragma_storage_info` gathers segment information (DuckDB's
+/// `ColumnSegmentInfoScanOptions`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ColumnSegmentInfoScanOptions {
+    /// Fill in `segment_info` with the codec's details (`get_segment_info`), which reads
+    /// the segments.
+    pub include_segment_info: bool,
+    /// Skip the columns whose data was not loaded yet.
+    pub loaded_segments_only: bool,
+}
+
 /// One segment of a column as `pragma_storage_info` shows it (DuckDB's
 /// `ColumnSegmentInfo`).
 #[derive(Clone, Debug, Default)]
@@ -873,7 +884,8 @@ impl ColumnData {
         row_group_index: u64,
         col_path: &mut Vec<u64>,
         out: &mut Vec<ColumnSegmentInfo>,
-    ) {
+        options: ColumnSegmentInfoScanOptions,
+    ) -> Result<()> {
         if !matches!(
             self.kind,
             ColumnKind::Struct { .. }
@@ -881,34 +893,34 @@ impl ColumnData {
                 | ColumnKind::Geometry { .. }
                 | ColumnKind::Variant { .. }
         ) {
-            self.own_segment_info(row_group_index, col_path, out);
+            self.own_segment_info(row_group_index, col_path, out, options)?;
         }
         match &self.kind {
             ColumnKind::Validity => {}
             // `GeoColumnData::GetColumnSegmentInfo`: the base column's, at the same path.
-            ColumnKind::Geometry { base, .. } => base.column_segment_info(row_group_index, col_path, out),
+            ColumnKind::Geometry { base, .. } => base.column_segment_info(row_group_index, col_path, out, options)?,
             ColumnKind::Standard { validity } => {
                 col_path.push(0);
-                validity.column_segment_info(row_group_index, col_path, out);
+                validity.column_segment_info(row_group_index, col_path, out, options)?;
                 col_path.pop();
             }
             ColumnKind::List { validity, child } | ColumnKind::Array { validity, child } => {
                 col_path.push(0);
-                validity.column_segment_info(row_group_index, col_path, out);
+                validity.column_segment_info(row_group_index, col_path, out, options)?;
                 if let Some(last) = col_path.last_mut() {
                     *last = 1;
                 }
-                child.column_segment_info(row_group_index, col_path, out);
+                child.column_segment_info(row_group_index, col_path, out, options)?;
                 col_path.pop();
             }
             ColumnKind::Struct { validity, fields } => {
                 col_path.push(0);
-                validity.column_segment_info(row_group_index, col_path, out);
+                validity.column_segment_info(row_group_index, col_path, out, options)?;
                 for (index, field) in fields.iter().enumerate() {
                     if let Some(last) = col_path.last_mut() {
                         *last = index as u64 + 1;
                     }
-                    field.column_segment_info(row_group_index, col_path, out);
+                    field.column_segment_info(row_group_index, col_path, out, options)?;
                 }
                 col_path.pop();
             }
@@ -916,18 +928,29 @@ impl ColumnData {
                 // `VariantColumnData::GetColumnSegmentInfo`: validity at 0, then the
                 // unshredded and shredded sub-columns.
                 let mut index = 0;
+                let mut result = Ok(());
                 self.for_each_child(|child| {
                     col_path.push(index);
-                    child.column_segment_info(row_group_index, col_path, out);
+                    if result.is_ok() {
+                        result = child.column_segment_info(row_group_index, col_path, out, options);
+                    }
                     col_path.pop();
                     index += 1;
                 });
+                result?;
             }
         }
+        Ok(())
     }
 
     /// The segments of this column itself.
-    fn own_segment_info(&self, row_group_index: u64, col_path: &[u64], out: &mut Vec<ColumnSegmentInfo>) {
+    fn own_segment_info(
+        &self,
+        row_group_index: u64,
+        col_path: &[u64],
+        out: &mut Vec<ColumnSegmentInfo>,
+        options: ColumnSegmentInfoScanOptions,
+    ) -> Result<()> {
         let path = format!(
             "[{}]",
             col_path.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
@@ -952,7 +975,11 @@ impl ColumnData {
                     overflow.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")
                 )
             };
-            if persistent && let Ok(Some(info)) = crate::compression::segment_info(segment) {
+            // `get_segment_info` reads the segment: only with `include_segment_info`.
+            if options.include_segment_info
+                && persistent
+                && let Some(info) = crate::compression::segment_info(segment)?
+            {
                 segment_info = info
                     .iter()
                     .map(|(key, value)| format!("{key}: {value}"))
@@ -981,6 +1008,7 @@ impl ColumnData {
                 additional_blocks: overflow,
             });
         }
+        Ok(())
     }
 
     /// Whether this column (not its children) has updates.
