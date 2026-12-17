@@ -1,0 +1,81 @@
+# name: conformance/regressions/cross/variant_shredded_reads.write.test
+# description: Shredded VARIANT columns whose rows lack fields: a LIST-typed field missing from half
+#              the rows, objects with and without a nested parent field, top-level empty objects,
+#              and a forced shredding that leaves objects with unshredded fields only, for
+#              variant_shredded_reads.read.test to read with either engine (review M4 part 2,
+#              backlog 1). Run by scripts/regressions.sh with REGRESSION_CROSS_DIR set.
+# group: [regressions]
+
+require skip_reload
+
+require json
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/variant_reads.db' AS db;
+
+statement ok
+USE db;
+
+# a LIST-typed field present in half of the rows
+statement ok
+CREATE TABLE small AS SELECT i AS id, {'a': i, 'b': [i]}::VARIANT AS v FROM range(20000) r(i);
+
+statement ok
+INSERT INTO small SELECT 50000 + i, {'a': 'x'}::VARIANT FROM range(20000) r(i);
+
+# two-level paths over rows without the parent field
+statement ok
+CREATE TABLE nested AS SELECT i AS id, CASE WHEN i % 100 = 0 THEN {'other': i}::VARIANT
+    ELSE {'id': i, 'nested': {'x': i % 10, 'y': [i]}}::VARIANT END AS v FROM range(40000) r(i);
+
+# top-level empty objects and arrays next to shredded objects
+statement ok
+CREATE TABLE arrays AS SELECT i AS id, CASE WHEN i % 50 = 0 THEN []::VARIANT WHEN i % 50 = 1 THEN '{}'::JSON::VARIANT
+    ELSE {'items': [{'k': i + j, 'v': 'x' || j} for j in range(i % 4)], 'n': [[i], [i, i]], 'e': '{}'::JSON}::VARIANT END AS v
+FROM range(40000) r(i);
+
+statement ok
+CHECKPOINT db;
+
+# objects whose fields are all left unshredded, and an empty object
+statement ok
+SET variant_minimum_shredding_size = 0;
+
+statement ok
+SET force_variant_shredding = 'STRUCT(a INTEGER)';
+
+statement ok
+CREATE TABLE forced AS SELECT * FROM (VALUES (1, {'a': 2}::VARIANT), (2, {'b': 1}::VARIANT), (3, '{}'::JSON::VARIANT),
+    (4, NULL), (5, {'a': NULL}::VARIANT), (6, 7::VARIANT), (7, {'a': 3, 'c': [1]}::VARIANT)) t(i, v);
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+RESET force_variant_shredding;
+
+statement ok
+RESET variant_minimum_shredding_size;
+
+# a checkpointed table changed and checkpointed again (the statistics stay those of the first
+# checkpoint, in both engines)
+statement ok
+CREATE TABLE objects AS SELECT i AS id, {'id': i, 'name': 'n' || (i % 97), 'nested': {'x': i % 10, 'y': [i % 2 = 0]}}::VARIANT AS v
+FROM range(70000) r(i);
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+UPDATE objects SET v = {'id': 'str' || id, 'name': NULL}::VARIANT WHERE id % 997 = 0;
+
+statement ok
+DELETE FROM objects WHERE id BETWEEN 1000 AND 1999;
+
+statement ok
+INSERT INTO objects SELECT 300000 + i, {'other': i}::VARIANT FROM range(100) r(i);
+
+statement ok
+CHECKPOINT db;

@@ -518,17 +518,17 @@ pub(crate) fn pushdown_extract_statistics(
             if !is_fully_shredded(result) {
                 return None;
             }
-            // Like DuckDB's, the path does not advance: a path of several fields looks the
-            // first one up repeatedly.
-            let current = index;
+            // Each field of the path, down to the last one (2.0.1 advances `index_iter`).
+            let mut current = index;
             loop {
                 let component = VariantPathComponent::Key(current.field_name().into());
                 result = find_child_stats(result, &component)?;
                 if !is_fully_shredded(result) {
                     return None;
                 }
-                if current.child_indexes.is_empty() {
-                    break;
+                match current.child_indexes.first() {
+                    Some(child) => current = child,
+                    None => break,
                 }
             }
             let shredded_child_stats = result;

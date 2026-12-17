@@ -113,8 +113,13 @@ impl ReferencedColumn {
         if find_shortest_matching_path(&self.unique_paths, path).is_some() {
             return;
         }
-        self.unique_paths
-            .retain(|unique_path| !unique_path.is_child_path_of(path));
+        // Child paths the new path covers are dropped; a child is only covered if the new
+        // path matches it, types included (2.0.1 `ReferencedColumn::AddPath`).
+        let new_path_set = std::slice::from_ref(path);
+        self.unique_paths.retain(|unique_path| {
+            !(unique_path.is_child_path_of(path)
+                && find_shortest_matching_path(new_path_set, unique_path).is_some())
+        });
         self.unique_paths.push(path.clone());
     }
 }

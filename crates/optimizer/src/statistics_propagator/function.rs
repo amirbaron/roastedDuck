@@ -306,7 +306,11 @@ fn propagate_variant_extract(
         _ => VariantPathComponent::Index(path.as_u32()?.checked_sub(1)?),
     };
     let variant_stats = child_stats.first()?;
-    let shredded = variant_stats.variant()?.shredded_stats()?;
+    let variant = variant_stats.variant()?;
+    if !variant.is_shredded() {
+        return None;
+    }
+    let shredded = variant.shredded_stats()?;
     if !is_fully_shredded(shredded) {
         return None;
     }
@@ -314,7 +318,12 @@ fn propagate_variant_extract(
     if !is_fully_shredded(field) {
         return None;
     }
-    Some(variant_stats.wrap_extracted_field_as_variant(field))
+    let mut result = variant_stats.wrap_extracted_field_as_variant(field);
+    if matches!(component, VariantPathComponent::Index(_)) {
+        // Element statistics do not account for NULLs from out-of-bounds array indexes.
+        result.set_has_null();
+    }
+    Some(result)
 }
 
 /// DuckDB's `DateTruncStatistics`: `date_trunc(part, x)` over a DATE or TIMESTAMP with a
