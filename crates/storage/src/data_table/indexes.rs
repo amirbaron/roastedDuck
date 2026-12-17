@@ -286,7 +286,8 @@ impl DataTable {
         let Some(manager) = self.io().file_block_manager() else {
             return Ok(false);
         };
-        if info.allocator_infos.is_empty() {
+        // A read-only database cannot write the buffers: the index is built from the table.
+        if info.allocator_infos.is_empty() || manager.is_read_only() {
             return Ok(false);
         }
         let mut writer = crate::checkpoint::table_writer::BlockWriter::new(Arc::clone(manager));
@@ -303,6 +304,9 @@ impl DataTable {
         let Some(manager) = self.io().file_block_manager() else {
             return Ok(false);
         };
+        if manager.is_read_only() && unbound.has_wal_buffers() {
+            return Ok(false);
+        }
         let mut writer = crate::checkpoint::table_writer::BlockWriter::new(Arc::clone(manager));
         let Some(info) = unbound.storage_for_binding(&mut writer)? else {
             return Ok(false);

@@ -1029,24 +1029,26 @@ impl SingleFileBlockManager {
         }
         let free_list_blocks = self.free_list_blocks(metadata)?;
         metadata.mark_blocks_as_modified();
-        let (all_free_blocks, written_multi_use) = {
+        // The blocks this checkpoint frees are written as free, but they become usable only
+        // once the new header is durable: the header on disk still points at them, and an
+        // optimistic write that claimed one meanwhile would overwrite it (2.0.1's
+        // `checkpoint_freed_blocks`).
+        let (all_free_blocks, written_multi_use, checkpoint_freed) = {
             let mut state = self.lock();
             state.iteration_count += 1;
             header.iteration = state.iteration_count;
             let mut all_free = state.free_list.clone();
-            let modified: Vec<BlockId> = state.modified_blocks.iter().copied().collect();
-            for block in modified {
-                all_free.insert(block);
-                self.add_free_block(&mut state, block);
-            }
+            all_free.extend(state.free_blocks_in_use.iter().copied());
+            let checkpoint_freed: Vec<BlockId> = state.modified_blocks.iter().copied().collect();
+            all_free.extend(checkpoint_freed.iter().copied());
             let mut written_multi_use = state.multi_use_blocks.copy();
+            // Newly used blocks are still free for this checkpoint.
             let newly_used: Vec<BlockId> = state.newly_used_blocks.iter().copied().collect();
             for block in newly_used {
                 all_free.insert(block);
                 written_multi_use.remove(block);
             }
-            state.modified_blocks.clear();
-            (all_free, written_multi_use)
+            (all_free, written_multi_use, checkpoint_freed)
         };
         if free_list_blocks.is_empty() {
             header.free_list = INVALID_BLOCK_INDEX;
@@ -1100,7 +1102,13 @@ impl SingleFileBlockManager {
             state.meta_block = header.meta_block;
             state.free_list_id = header.free_list;
         }
-        self.handle.sync()
+        self.handle.sync()?;
+        let mut state = self.lock();
+        for block in checkpoint_freed {
+            state.modified_blocks.remove(&block);
+            self.add_free_block(&mut state, block);
+        }
+        Ok(())
     }
 
     /// Reserves the metadata blocks the free list is written to (`GetFreeListBlocks`).
@@ -1138,7 +1146,8 @@ impl SingleFileBlockManager {
         self.handle.sync()
     }
 
-    /// Cuts free blocks off the end of the file (`Truncate`).
+    /// Cuts free blocks off the end of the file (`Truncate`), and whatever lies beyond the
+    /// last block, such as the blocks of a checkpoint that was aborted.
     pub fn truncate(&self) -> Result<()> {
         let mut state = self.lock();
         let mut truncated = false;
@@ -1150,12 +1159,12 @@ impl SingleFileBlockManager {
             state.max_block -= 1;
             truncated = true;
         }
-        if !truncated {
-            return Ok(());
-        }
         let size = BLOCK_START + u64::try_from(state.max_block).unwrap_or(0) * self.block_alloc_size as u64;
         drop(state);
-        self.handle.truncate(size)
+        if truncated || self.handle.size()? > size {
+            return self.handle.truncate(size);
+        }
+        Ok(())
     }
 
     /// Writes the data of block `block_id` behind its checksum, encrypted in an encrypted

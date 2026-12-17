@@ -227,6 +227,11 @@ impl UnboundIndex {
         Ok(())
     }
 
+    /// Whether the buffers are the WAL's, not written to the database file yet.
+    pub fn has_wal_buffers(&self) -> bool {
+        matches!(&*self.storage(), UnboundIndexStorage::Wal(..))
+    }
+
     /// Native allocator metadata, rewriting WAL buffers to file blocks before use.
     /// An unsupported/missing representation remains eligible for table rebuild.
     pub fn storage_for_binding(&self, writer: &mut dyn IndexBufferWriter) -> Result<Option<ArtStorageInfo>> {

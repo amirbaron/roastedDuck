@@ -5703,7 +5703,9 @@ impl Connection {
             let Some(database) = instance.databases.get(&name) else {
                 continue;
             };
-            if database.read_only {
+            // The replay of a read-only database's WAL applies its ALTERs in memory, as
+            // DuckDB's replay alters the catalog directly.
+            if database.read_only && !self.settings.planner.replaying_wal {
                 let ty = statement_type.name();
                 return Err(Error::invalid_input(roastedduck_common::byte_format!(
                     "Cannot execute statement of type \"{}\" on database \"{}\" which is attached in read-only mode!",
