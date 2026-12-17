@@ -829,6 +829,16 @@ impl DictFsstCompressor {
         let symbol_table_dest = align8(DICTIONARY_START + self.dictionary_offset);
         let lengths_dest = align8(symbol_table_dest + symbol_table_size);
         let indices_dest = align8(lengths_dest + self.string_lengths_space);
+        // 2.0.1 zeroes the header and the alignment gaps: the plain dictionary an
+        // encoding replaced leaves bytes behind the shorter encoded one.
+        for (start, end) in [
+            (0, DICTIONARY_START),
+            (DICTIONARY_START + self.dictionary_offset, symbol_table_dest),
+            (symbol_table_dest + symbol_table_size, lengths_dest),
+            (lengths_dest + self.string_lengths_space, indices_dest),
+        ] {
+            self.buffer[start..end].fill(0);
+        }
         self.buffer[0..4].copy_from_slice(&(self.dictionary_offset as u32).to_le_bytes());
         self.buffer[4..8].copy_from_slice(&self.dict_count.to_le_bytes());
         self.buffer[8] = self.append_state.mode() as u8;

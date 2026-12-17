@@ -849,14 +849,18 @@ impl RoaringCompressor {
             ContainerType::Run => self.write_runs(start, usize::from(metadata.count)),
             ContainerType::Array => self.write_array(start, usize::from(metadata.count), metadata.nulls),
         }
-        let has_nulls = nulls != 0;
-        let has_non_nulls = nulls != appended;
-        let bitset = metadata.container_type == ContainerType::Bitset;
-        if has_nulls || bitset {
-            self.stats.set_has_null_fast();
-        }
-        if has_non_nulls || bitset {
-            self.stats.set_has_no_null_fast();
+        // The NULL/valid statistics of a validity segment (`stats_writer`); a boolean
+        // segment keeps those `BitPackBooleans` gathered (`bool_stats_writer`).
+        if !self.is_bool {
+            let has_nulls = nulls != 0;
+            let has_non_nulls = nulls != appended;
+            let bitset = metadata.container_type == ContainerType::Bitset;
+            if has_nulls || bitset {
+                self.stats.set_has_null_fast();
+            }
+            if has_non_nulls || bitset {
+                self.stats.set_has_no_null_fast();
+            }
         }
         self.written += appended;
         self.segment_count += appended as u64;
