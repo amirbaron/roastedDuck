@@ -62,6 +62,7 @@ fn load_u64(bytes: &[u8], offset: usize) -> u64 {
 }
 
 /// `fsst_unaligned_load` of the 8 bytes at `offset`, which `bytes` holds.
+#[allow(clippy::inline_always, reason = "per-byte hot loop of FSST training")]
 #[inline(always)]
 fn load_u64_exact(bytes: &[u8], offset: usize) -> u64 {
     let word: [u8; 8] = bytes[offset..offset + 8].try_into().unwrap_or([0; 8]);
@@ -817,6 +818,10 @@ impl FsstEncoder {
 /// `compressVariant` of `compressBulk`: compresses `data[..end]` (appending to `out`) and
 /// returns where it stopped (at most 7 bytes past `end`). Every position reads the 8 bytes
 /// from it, so `data` holds at least `end + 7` bytes.
+#[allow(
+    clippy::inline_always,
+    reason = "monomorphized per variant like compressBulk's lambdas; the hot loop of FSST encoding"
+)]
 #[inline(always)]
 fn compress_range<const NO_SUFFIX_OPT: bool, const AVOID_BRANCH: bool>(
     st: &SymbolTable,
@@ -828,12 +833,12 @@ fn compress_range<const NO_SUFFIX_OPT: bool, const AVOID_BRANCH: bool>(
         return 0;
     }
     assert!(end + 7 <= data.len(), "FSST compression reads past its input");
-    let short_codes: &[u16; 65_536] = st
-        .short_codes
-        .as_slice()
-        .try_into()
-        .expect("FSST short code table");
-    let hash_tab: &[Symbol; HASH_TAB_SIZE] = st.hash_tab.as_slice().try_into().expect("FSST hash table");
+    // Fixed-size views, so that the masked indexes below need no bounds checks.
+    #[allow(clippy::expect_used, reason = "both tables are created at these sizes")]
+    let (short_codes, hash_tab): (&[u16; 65_536], &[Symbol; HASH_TAB_SIZE]) = (
+        st.short_codes.as_slice().try_into().expect("FSST short code table"),
+        st.hash_tab.as_slice().try_into().expect("FSST hash table"),
+    );
     let suffix_lim = st.suffix_lim;
     let byte_lim = (u32::from(st.n_symbols) + u32::from(st.zero_terminated))
         .wrapping_sub(u32::from(st.len_histo[0])) as u8;

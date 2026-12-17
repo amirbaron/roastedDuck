@@ -70,6 +70,9 @@ impl TransactionData {
     }
 }
 
+/// The database a transaction writes to: its name, its WAL and the address of its locks.
+type ModifiedDatabase = (roastedduck_common::ByteString, Option<Arc<WriteAheadLog>>, usize);
+
 /// A running transaction: its identity, undo log and transaction-local storage.
 #[derive(Debug)]
 pub struct Transaction {
@@ -84,7 +87,7 @@ pub struct Transaction {
     /// The attached database the transaction writes to, its WAL and the address of its
     /// locks, which tells it apart from a database attached under its name since
     /// (`MetaTransaction::modified_database`).
-    modified_database: Mutex<Option<(roastedduck_common::ByteString, Option<Arc<WriteAheadLog>>, usize)>>,
+    modified_database: Mutex<Option<ModifiedDatabase>>,
     /// The attached databases the transaction looked into (DuckDB's `MetaTransaction`
     /// has a transaction of each), by lower-cased name; shared with the manager's list of
     /// running transactions.

@@ -1543,7 +1543,9 @@ fn is_visible(databases: &[Arc<AttachedDatabase>], database: &AttachedDatabase, 
     }
     !loading
         || !databases.iter().any(|other| {
-            other.is_loading() && !std::ptr::eq(&**other, database) && other.name().eq_ignore_ascii_case(&database.name())
+            other.is_loading()
+                && !std::ptr::eq(Arc::as_ptr(other), std::ptr::from_ref(database))
+                && other.name().eq_ignore_ascii_case(&database.name())
         })
 }
 

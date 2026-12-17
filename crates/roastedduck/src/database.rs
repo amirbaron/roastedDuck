@@ -4345,15 +4345,14 @@ impl Connection {
     fn resolved_catalogs(&self, default: &[u8]) -> Vec<Arc<Catalog>> {
         let mut catalogs = self.catalogs(default);
         for referenced in self.used_databases.referenced_catalogs() {
-            match catalogs
+            if let Some(catalog) = catalogs
                 .iter_mut()
                 .find(|catalog| catalog.name().eq_ignore_ascii_case(&referenced.name()))
             {
-                Some(catalog) => *catalog = referenced,
-                None => {
-                    let temp = catalogs.len().saturating_sub(2);
-                    catalogs.insert(temp, referenced);
-                }
+                *catalog = referenced;
+            } else {
+                let temp = catalogs.len().saturating_sub(2);
+                catalogs.insert(temp, referenced);
             }
         }
         catalogs

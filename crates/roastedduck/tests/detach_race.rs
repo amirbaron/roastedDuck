@@ -30,7 +30,7 @@ fn race(setting: &str) {
     {
         let mut setup = database.connect().unwrap();
         setup.query("SET threads = 2").unwrap();
-        setup.query(&format!("ATTACH '{file}' AS a")).unwrap();
+        setup.query(format!("ATTACH '{file}' AS a")).unwrap();
         setup.query("CREATE TABLE a.t (n BIGINT, i BIGINT)").unwrap();
     }
     let committed = Arc::new(AtomicU64::new(0));
@@ -45,7 +45,7 @@ fn race(setting: &str) {
             let mut n = 0;
             while !stop.load(Ordering::Relaxed) {
                 if connection
-                    .query(&format!("INSERT INTO a.t SELECT {n}, i FROM range(100) r(i)"))
+                    .query(format!("INSERT INTO a.t SELECT {n}, i FROM range(100) r(i)"))
                     .is_ok()
                 {
                     committed.fetch_add(100, Ordering::Relaxed);
@@ -62,11 +62,11 @@ fn race(setting: &str) {
         std::thread::spawn(move || {
             let mut connection = database.connect().unwrap();
             connection
-                .query(&format!("SET checkpoint_on_detach = '{setting}'"))
+                .query(format!("SET checkpoint_on_detach = '{setting}'"))
                 .unwrap();
             while !stop.load(Ordering::Relaxed) {
                 let _ = connection.query("DETACH a");
-                let _ = connection.query(&format!("ATTACH IF NOT EXISTS '{file}' AS a"));
+                let _ = connection.query(format!("ATTACH IF NOT EXISTS '{file}' AS a"));
             }
         })
     };
