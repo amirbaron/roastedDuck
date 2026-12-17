@@ -64,25 +64,17 @@ fn bitstring_from_bits(input: &[u8], n: i32, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-/// The 1-based position of `substring` in `bits`, or 0 (DuckDB's `Bit::BitPosition`).
-/// Like DuckDB the scan does not backtrack after a partial match.
+/// The 1-based position of the first occurrence of `substring` in `bits`, or 0 (2.0.1
+/// `Bit::BitPosition`).
 fn bit_position(substring: &[u8], bits: &[u8]) -> i32 {
-    if substring.len() > bits.len() {
+    let substring_length = bit_length(substring);
+    let bits_length = bit_length(bits);
+    if substring_length > bits_length {
         return 0;
     }
-    let substring_length = bit_length(substring);
-    let mut matched = 0;
-    for i in 0..bit_length(bits) {
-        if get_bit(bits, i) == get_bit(substring, matched) {
-            matched += 1;
-            if matched == substring_length {
-                return i32::try_from(i + 2 - substring_length).unwrap_or(i32::MAX);
-            }
-        } else {
-            matched = 0;
-        }
-    }
-    0
+    (0..=bits_length - substring_length)
+        .find(|&start| (0..substring_length).all(|i| get_bit(bits, start + i) == get_bit(substring, i)))
+        .map_or(0, |start| i32::try_from(start + 1).unwrap_or(i32::MAX))
 }
 
 /// `bitstring(VARCHAR|BIT, INTEGER) -> BIT`.
@@ -221,9 +213,12 @@ mod tests {
     }
 
     #[test]
-    fn bit_position_does_not_backtrack() {
+    fn bit_position_finds_the_first_occurrence() {
         assert_eq!(bit_position(&parse("0"), &parse("10")), 2);
         assert_eq!(bit_position(&parse("11"), &parse("0111")), 2);
         assert_eq!(bit_position(&parse("011"), &parse("0010110")), 4);
+        // 2.0.1 backtracks after a partial match.
+        assert_eq!(bit_position(&parse("0011"), &parse("000011")), 3);
+        assert_eq!(bit_position(&parse("0001"), &parse("1")), 0);
     }
 }

@@ -76,13 +76,32 @@ pub fn text_stored_len(input: &[u8]) -> Result<usize, ByteString> {
     Ok(stored_len(input.len()))
 }
 
-/// Appends the stored form of the bit string written as `input`, a non-empty sequence of
-/// `0`/`1` characters (`CAST(text AS BIT)`, DuckDB's `TryCastToBit`).
+fn invalid_character(c: u8) -> ByteString {
+    roastedduck_common::byte_format!(
+        "Invalid character encountered in string -> bit conversion: '{}'",
+        &[c][..]
+    )
+}
+
+/// Appends the stored form of the bit string written as `input` (`CAST(text AS BIT)`, 2.0.1
+/// `Bit::ToBit`): `0`/`1` characters, `x` followed by hexadecimal digits, or the empty
+/// string, which is the single bit `0`.
 ///
 /// On failure `out` is left unchanged and the error is DuckDB's conversion message, e.g.
 /// `Invalid character encountered in string -> bit conversion: 'a'`.
 pub fn parse_text(input: &[u8], out: &mut Vec<u8>) -> Result<(), ByteString> {
-    out.reserve(text_stored_len(input)?);
+    if input.is_empty() {
+        // `SetEmptyBitString(output, 1)`.
+        out.extend_from_slice(&[7, 0xFE]);
+        return Ok(());
+    }
+    if let Some(hex) = input.strip_prefix(b"x") {
+        return parse_hex(hex, out);
+    }
+    if let Some(&bad) = input.iter().find(|&&c| c != b'0' && c != b'1') {
+        return Err(invalid_character(bad));
+    }
+    out.reserve(stored_len(input.len()));
     let padding = padding_for(input.len());
     out.push(padding);
     // Left-pad the first chunk with `1`s so every chunk is a full byte.
@@ -92,6 +111,35 @@ pub fn parse_text(input: &[u8], out: &mut Vec<u8>) -> Result<(), ByteString> {
         out.push(pack(0xFF, head));
     }
     out.extend(tail.chunks(8).map(|chunk| pack(0, chunk)));
+    Ok(())
+}
+
+/// `Bit::HexToBit`: four bits per hexadecimal digit, an odd count padded with four zero
+/// bits.
+fn parse_hex(hex: &[u8], out: &mut Vec<u8>) -> Result<(), ByteString> {
+    if hex.is_empty() {
+        return Err("Cannot cast empty string to BIT".into());
+    }
+    let digit = |c: u8| {
+        char::from(c)
+            .to_digit(16)
+            .map(|value| value as u8)
+            .ok_or_else(|| invalid_character(c))
+    };
+    let mut bytes = Vec::with_capacity(hex.len() / 2 + 2);
+    let rest = if hex.len() % 2 == 0 {
+        bytes.push(0);
+        hex
+    } else {
+        // The padding bits of the first byte are set (`Bit::Finalize`).
+        bytes.push(4);
+        bytes.push(0xF0 | digit(hex[0])?);
+        &hex[1..]
+    };
+    for pair in rest.chunks(2) {
+        bytes.push(digit(pair[0])? << 4 | digit(pair[1])?);
+    }
+    out.extend_from_slice(&bytes);
     Ok(())
 }
 
@@ -214,8 +262,8 @@ pub fn from_numeric<T: BitNumeric>(value: T, out: &mut Vec<u8>) {
 /// `CastFromBitToNumeric`): the bits are right-aligned and zero-extended.
 ///
 /// Fails with DuckDB's `Bitstring doesn't fit inside of INT8` (etc.) when the bit string
-/// has more data bytes than the target type. DuckDB raises this as a hard conversion error
-/// that `TRY_CAST` does not suppress.
+/// has more data bytes than the target type (a conversion error, NULL under `TRY_CAST` in
+/// 2.0.1).
 pub fn to_numeric<T: BitNumeric>(bits: &[u8]) -> Result<T, String> {
     if octet_length(bits) > T::SIZE {
         return Err(format!("Bitstring doesn't fit inside of {}", T::PHYSICAL.name()));
@@ -276,9 +324,15 @@ mod tests {
         let invalid = "Invalid character encountered in string -> bit conversion: ";
         assert_eq!(parse("01a1").unwrap_err(), format!("{invalid}'a'"));
         assert_eq!(parse(" 1").unwrap_err(), format!("{invalid}' '"));
-        assert_eq!(parse("x1").unwrap_err(), format!("{invalid}'x'"));
         assert_eq!(parse("2").unwrap_err(), format!("{invalid}'2'"));
-        assert_eq!(parse("").unwrap_err(), "Cannot cast empty string to BIT");
+        // 2.0.1: `x` starts hexadecimal digits; the empty string is the bit 0.
+        assert_eq!(text(&bit("x1")), "0001");
+        assert_eq!(text(&bit("xA")), "1010");
+        assert_eq!(text(&bit("xAB")), "10101011");
+        assert_eq!(text(&bit("x0f1")), "000011110001");
+        assert_eq!(parse("xG").unwrap_err(), format!("{invalid}'G'"));
+        assert_eq!(parse("x").unwrap_err(), "Cannot cast empty string to BIT");
+        assert_eq!(text(&bit("")), "0");
         // DuckDB embeds the lone byte 0xC3, rather than a Unicode replacement.
         assert_eq!(
             parse("é").unwrap_err().as_bytes(),
