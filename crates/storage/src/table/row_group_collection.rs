@@ -79,6 +79,8 @@ pub struct TableStatistics {
     /// Per column, the distinct statistics, for types that keep them (DuckDB's
     /// `ColumnStatistics::distinct_stats`).
     pub distinct: Vec<Option<DistinctStatistics>>,
+    /// The table sample (`table_sample`), always empty.
+    pub sample: crate::statistics::TableSample,
 }
 
 impl TableStatistics {
@@ -86,6 +88,7 @@ impl TableStatistics {
         Self {
             columns: types.iter().cloned().map(BaseStatistics::create_empty).collect(),
             distinct: types.iter().map(empty_distinct).collect(),
+            sample: crate::statistics::TableSample::default(),
         }
     }
 
@@ -1193,6 +1196,8 @@ impl RowGroupCollection {
         let mut stats = self.stats().clone();
         stats.columns.push(BaseStatistics::create_empty(ty.clone()));
         stats.distinct.push(empty_distinct(ty));
+        // `InitializeAddColumn`: the sample is destroyed.
+        stats.sample.destroyed = true;
         let result = self.derived(types, stats);
         let target = result.row_groups();
         let column_index = self.types.len();
@@ -1209,6 +1214,10 @@ impl RowGroupCollection {
             while written < count {
                 let rows = (count - written).min(VECTOR_SIZE) as usize;
                 let values = default(rows)?;
+                // `RowGroup::AddColumn`: `UpdateDistinctStatistics` of the default values.
+                if let Some(Some(distinct)) = result.stats().distinct.get_mut(column_index) {
+                    distinct.update_sample(&values, rows)?;
+                }
                 column.append(&mut append, &values, rows)?;
                 written += rows as u64;
             }
@@ -1229,6 +1238,8 @@ impl RowGroupCollection {
         let mut types = self.types.clone();
         types.remove(column);
         let mut stats = self.stats().clone();
+        // `InitializeRemoveColumn`: the sample is destroyed.
+        stats.sample.destroyed = true;
         stats.columns.remove(column);
         if column < stats.distinct.len() {
             stats.distinct.remove(column);
@@ -1258,6 +1269,8 @@ impl RowGroupCollection {
         let mut types = self.types.clone();
         types[changed] = target.clone();
         let mut stats = self.stats().clone();
+        // `InitializeAlterType`: the sample is destroyed.
+        stats.sample.destroyed = true;
         stats.columns[changed] = BaseStatistics::create_empty(target.clone());
         if let Some(distinct) = stats.distinct.get_mut(changed) {
             *distinct = empty_distinct(target);

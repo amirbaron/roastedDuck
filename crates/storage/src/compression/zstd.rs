@@ -404,15 +404,21 @@ impl ZstdScanState {
         let uncompressed_length: u64 = lengths.iter().map(|&length| u64::from(length)).sum();
         // `StringVector::AllocateShrinkableBuffer`: the result's string arena grows a new
         // chunk by doubling (`ArenaAllocator::AllocateNewBlock`), so a buffer beyond the
-        // arena's 16 MiB chunks takes the next power of two.
-        let charge = if uncompressed_length > ARENA_ALLOCATOR_MAX_CAPACITY {
-            uncompressed_length.checked_next_power_of_two().unwrap_or(u64::MAX)
-        } else {
-            uncompressed_length
+        // arena's 16 MiB chunks asks for the next power of two. Only the bytes needed are
+        // charged; when even those do not fit, the error names the arena's request.
+        let buffer_manager = segment.buffer_manager();
+        let reservation = match buffer_manager.reserve_tagged(roastedduck_buffer::MemoryTag::Allocator, uncompressed_length)
+        {
+            Ok(reservation) => reservation,
+            Err(error) if uncompressed_length > ARENA_ALLOCATOR_MAX_CAPACITY => {
+                let request = uncompressed_length.checked_next_power_of_two().unwrap_or(u64::MAX);
+                return Err(buffer_manager
+                    .reserve_tagged(roastedduck_buffer::MemoryTag::Allocator, request)
+                    .err()
+                    .unwrap_or(error));
+            }
+            Err(error) => return Err(error),
         };
-        let reservation = segment
-            .buffer_manager()
-            .reserve_tagged(roastedduck_buffer::MemoryTag::Allocator, charge)?;
         let mut bytes = vec![0u8; uncompressed_length as usize];
         Self::decompress(segment, &self.data, &mut self.decompressor, vector, &mut bytes)?;
         let mut ranges = Vec::with_capacity(count);

@@ -218,6 +218,9 @@ pub struct CheckpointConfig {
     /// `force_checkpoint` (`PRAGMA force_checkpoint`): a checkpoint is written even when
     /// the WAL is empty.
     pub force: bool,
+    /// `debug_verify_blocks`: after writing its header, a checkpoint verifies that every
+    /// block of the file is accounted for (`SingleFileBlockManager::VerifyBlocks`).
+    pub verify_blocks: bool,
 }
 
 impl Default for CheckpointConfig {
@@ -230,6 +233,7 @@ impl Default for CheckpointConfig {
             sleep_ms: 0,
             geometry_minimum_shredding_size: 30_000,
             force: false,
+            verify_blocks: false,
         }
     }
 }

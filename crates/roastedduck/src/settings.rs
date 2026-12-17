@@ -400,7 +400,7 @@ fn check_external_file_cache_block_size(option: &str, value: &Value) -> Result<(
 
 /// The debug options that switch on a verification roastedDuck does not perform yet, with
 /// the value that leaves it off. Turning one on fails instead of running unverified.
-const UNSUPPORTED_VERIFICATIONS: [(&str, &str); 8] = [
+const UNSUPPORTED_VERIFICATIONS: [(&str, &str); 7] = [
     // The logical plan's binary round trip needs a plan deserializer.
     ("debug_verify_serializer", "false"),
     ("debug_verify_column_bindings", "false"),
@@ -409,9 +409,6 @@ const UNSUPPORTED_VERIFICATIONS: [(&str, &str); 8] = [
     ("debug_verification_projection", "false"),
     ("debug_verify_progress", "NONE"),
     ("debug_order_verification", "none"),
-    // The checkpoint's block accounting (`SingleFileBlockManager::VerifyBlocks`, the
-    // metadata re-reads of `TableDataWriter` and `RowGroupCollection::Checkpoint`).
-    ("debug_verify_blocks", "false"),
 ];
 
 /// The values of debug options that switch on a verification roastedDuck does not perform

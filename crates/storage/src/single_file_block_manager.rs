@@ -899,6 +899,60 @@ impl SingleFileBlockManager {
         }
     }
 
+    /// `VerifyBlocks` (`debug_verify_blocks`): every block of the file is either used by
+    /// the checkpoint (`usage`: how often it is referenced), newly used, free, or free but
+    /// still in use; blocks used more than once are multi-use blocks with that count, and
+    /// blocks used once are not free.
+    pub fn verify_blocks(&self, usage: &BTreeMap<BlockId, u64>) -> Result<()> {
+        let state = self.lock();
+        let mut referenced = BTreeSet::new();
+        for (&block, &count) in usage {
+            if block == roastedduck_buffer::INVALID_BLOCK {
+                continue;
+            }
+            if block >= state.max_block {
+                return Err(Error::internal(format!(
+                    "Block {block} is used, but it is bigger than the max block {}",
+                    state.max_block
+                )));
+            }
+            referenced.insert(block);
+            if count > 1 {
+                match state.multi_use_blocks.get(&block) {
+                    None => {
+                        return Err(Error::internal(format!(
+                            "Block {block} was used {count} times, but not present in multi_use_blocks"
+                        )));
+                    }
+                    Some(&uses) if u64::from(uses) != count => {
+                        return Err(Error::internal(format!(
+                            "Block {block} was used {count} times, but multi_use_blocks says it is used {uses} times"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            } else if state.free_list.contains(&block) {
+                return Err(Error::internal(format!(
+                    "Block {block} was used, but it is present in the free list"
+                )));
+            }
+        }
+        referenced.extend(state.newly_used_blocks.iter().copied());
+        referenced.extend(state.free_list.iter().copied());
+        referenced.extend(state.free_blocks_in_use.iter().copied());
+        if referenced.len() as u64 != u64::try_from(state.max_block).unwrap_or(0) {
+            let missing: Vec<String> = (0..state.max_block)
+                .filter(|block| !referenced.contains(block))
+                .map(|block| block.to_string())
+                .collect();
+            return Err(Error::internal(format!(
+                "Missing blocks: {}\nNot all blocks are accounted for",
+                missing.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
     /// Writes the free list and the database header of a checkpoint (`WriteHeader`).
     /// `data_blocks` are the data blocks the new checkpoint references; those of the
     /// previous checkpoint it no longer uses are freed, except blocks commits logged

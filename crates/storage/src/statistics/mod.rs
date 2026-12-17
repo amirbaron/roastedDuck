@@ -12,7 +12,7 @@ mod variant;
 pub use distinct::{DistinctStatistics, HLL_REGISTERS, HyperLogLog};
 pub use geometry::{GeometryStats, GeometryStatsFlags, GeometryTypeSet};
 pub use numeric::{NumericStats, NumericValue, StatsNative, maximum_value, minimum_value};
-pub use serialize::{deserialize_table_statistics, serialize_table_statistics};
+pub use serialize::{TableSample, deserialize_table_statistics, serialize_table_statistics};
 pub use string::{
     LEGACY_MAX_STRING_MINMAX_SIZE, MAX_STRING_MINMAX_SIZE, MAXIMUM_MIN_STRING_LENGTH, StringStats, StringStatsType,
     StringStatsWriter, compare_string_stats,

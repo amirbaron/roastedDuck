@@ -1611,6 +1611,34 @@ impl DatabaseInstance {
                 };
                 Box::new(move |config| config.geometry_minimum_shredding_size = rows)
             }
+            // `DebugForceCommitFailureSetting` / `DebugForceCommitRevertFailureSetting`.
+            ("debug_force_commit_failure" | "debug_force_commit_revert_failure", value) => {
+                let enabled = match value {
+                    Some(value) => value
+                        .default_cast_as(&roastedduck_types::LogicalType::BOOLEAN)?
+                        .as_bool()
+                        .unwrap_or(false),
+                    None => false,
+                };
+                let (commit, revert) = if lower == "debug_force_commit_failure" {
+                    (Some(enabled), None)
+                } else {
+                    (None, Some(enabled))
+                };
+                self.transactions.set_commit_failure_injection(commit, revert);
+                return Ok(());
+            }
+            // `DebugVerifyBlocksSetting`.
+            ("debug_verify_blocks", value) => {
+                let verify = match value {
+                    Some(value) => value
+                        .default_cast_as(&roastedduck_types::LogicalType::BOOLEAN)?
+                        .as_bool()
+                        .unwrap_or(false),
+                    None => false,
+                };
+                Box::new(move |config| config.verify_blocks = verify)
+            }
             // `PRAGMA force_checkpoint` (`DBConfigOptions::force_checkpoint`).
             ("force_checkpoint", value) => {
                 let force = value.and_then(roastedduck_types::Value::as_bool).unwrap_or(false);

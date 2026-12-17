@@ -1838,7 +1838,7 @@ fn finalize_table(
     let table_pointer = table_writer.meta_block_pointer()?;
     table_writer.track_written_pointers();
     write_unit(table_writer, options, |s| {
-        serialize_table_statistics(s, &table_stats, &previous.distinct)
+        serialize_table_statistics(s, &table_stats, &previous.distinct, &previous.sample)
     })?;
     table_writer.write_u64(row_group_pointers.len() as u64)?;
     let mut total_rows = 0;
