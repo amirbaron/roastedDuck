@@ -76,6 +76,8 @@ pub const DUCKDB_TYPE_INTEGER_LITERAL: DuckdbType = 38;
 pub const DUCKDB_TYPE_TIME_NS: DuckdbType = 39;
 pub const DUCKDB_TYPE_GEOMETRY: DuckdbType = 40;
 pub const DUCKDB_TYPE_VARIANT: DuckdbType = 41;
+/// duckdb_timestamp (nanoseconds), 2.0.1.
+pub const DUCKDB_TYPE_TIMESTAMP_TZ_NS: DuckdbType = 42;
 
 /// `duckdb_pending_state`
 pub type DuckdbPendingState = u32;

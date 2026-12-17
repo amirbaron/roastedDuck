@@ -307,9 +307,10 @@ impl ArrowType {
                 )
             }
             _ if bytes.starts_with(b"ts") => {
-                // A timestamp with a time zone; the values are read as UTC.
+                // A timestamp with a time zone; the values are read as UTC. Nanoseconds are
+                // a TIMESTAMPTZ_NS (2.0.1).
                 let unit = match bytes.get(2) {
-                    Some(b'n') => T::Nanoseconds,
+                    Some(b'n') => return Ok(Some(date_time(LogicalType::TIMESTAMP_TZ_NS, T::Nanoseconds))),
                     Some(b'u') => T::Microseconds,
                     Some(b'm') => T::Milliseconds,
                     Some(b's') => T::Seconds,

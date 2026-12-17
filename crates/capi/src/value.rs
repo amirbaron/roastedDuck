@@ -206,6 +206,11 @@ scalar_values! {
         |input| Value::timestamp_ns(input.nanos),
         |value| value.as_i64().map(|nanos| DuckdbTimestampNs { nanos }),
         DuckdbTimestampNs::default();
+    /// `duckdb_create_timestamp_tz_ns` / `duckdb_get_timestamp_tz_ns` (capi/duckdb_value-c.cpp, 2.0.1)
+    duckdb_create_timestamp_tz_ns, duckdb_get_timestamp_tz_ns: DuckdbTimestampNs, LogicalType::TIMESTAMP_TZ_NS,
+        |input| Value::timestamp_tz_ns(input.nanos),
+        |value| value.as_i64().map(|nanos| DuckdbTimestampNs { nanos }),
+        DuckdbTimestampNs::default();
     /// `duckdb_create_interval` / `duckdb_get_interval` (capi/duckdb_value-c.cpp)
     duckdb_create_interval, duckdb_get_interval: DuckdbInterval, LogicalType::INTERVAL,
         |input| Value::interval(Interval { months: input.months, days: input.days, micros: input.micros }),

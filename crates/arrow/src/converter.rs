@@ -316,6 +316,7 @@ fn set_arrow_format(child: &mut SchemaField, ty: &LogicalType, options: &ClientP
         LogicalTypeId::TimeNs => child.set_format(c"ttn"),
         LogicalTypeId::Timestamp => child.set_format(c"tsu:"),
         LogicalTypeId::TimestampTz => child.set_owned_format(&format!("tsu:{}", options.time_zone)),
+        LogicalTypeId::TimestampTzNs => child.set_owned_format(&format!("tsn:{}", options.time_zone)),
         LogicalTypeId::TimestampSec => child.set_format(c"tss:"),
         LogicalTypeId::TimestampNs => child.set_format(c"tsn:"),
         LogicalTypeId::TimestampMs => child.set_format(c"tsm:"),

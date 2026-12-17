@@ -47,6 +47,7 @@ pub(crate) fn logical_type_id_from_c(ty: DuckdbType) -> LogicalTypeId {
         DUCKDB_TYPE_BIT => L::Bit,
         DUCKDB_TYPE_TIME_TZ => L::TimeTz,
         DUCKDB_TYPE_TIMESTAMP_TZ => L::TimestampTz,
+        DUCKDB_TYPE_TIMESTAMP_TZ_NS => L::TimestampTzNs,
         DUCKDB_TYPE_ANY => L::Any,
         DUCKDB_TYPE_BIGNUM => L::Bignum,
         DUCKDB_TYPE_SQLNULL => L::SqlNull,
@@ -78,6 +79,7 @@ pub(crate) fn logical_type_id_to_c(id: LogicalTypeId) -> DuckdbType {
         L::Double => DUCKDB_TYPE_DOUBLE,
         L::Timestamp => DUCKDB_TYPE_TIMESTAMP,
         L::TimestampTz => DUCKDB_TYPE_TIMESTAMP_TZ,
+        L::TimestampTzNs => DUCKDB_TYPE_TIMESTAMP_TZ_NS,
         L::TimestampSec => DUCKDB_TYPE_TIMESTAMP_S,
         L::TimestampMs => DUCKDB_TYPE_TIMESTAMP_MS,
         L::TimestampNs => DUCKDB_TYPE_TIMESTAMP_NS,
@@ -115,7 +117,8 @@ pub(crate) fn c_type_size(ty: DuckdbType) -> usize {
     match ty {
         DUCKDB_TYPE_BOOLEAN | DUCKDB_TYPE_TINYINT | DUCKDB_TYPE_UTINYINT => 1,
         DUCKDB_TYPE_SMALLINT | DUCKDB_TYPE_USMALLINT => 2,
-        DUCKDB_TYPE_INTEGER | DUCKDB_TYPE_UINTEGER | DUCKDB_TYPE_FLOAT | DUCKDB_TYPE_DATE => 4,
+        DUCKDB_TYPE_INTEGER | DUCKDB_TYPE_SQLNULL | DUCKDB_TYPE_UINTEGER | DUCKDB_TYPE_FLOAT
+        | DUCKDB_TYPE_DATE => 4,
         DUCKDB_TYPE_BIGINT
         | DUCKDB_TYPE_UBIGINT
         | DUCKDB_TYPE_DOUBLE
@@ -125,7 +128,8 @@ pub(crate) fn c_type_size(ty: DuckdbType) -> usize {
         | DUCKDB_TYPE_TIMESTAMP_TZ
         | DUCKDB_TYPE_TIMESTAMP_S
         | DUCKDB_TYPE_TIMESTAMP_MS
-        | DUCKDB_TYPE_TIMESTAMP_NS => 8,
+        | DUCKDB_TYPE_TIMESTAMP_NS
+        | DUCKDB_TYPE_TIMESTAMP_TZ_NS => 8,
         DUCKDB_TYPE_VARCHAR => size_of::<*const c_char>(),
         DUCKDB_TYPE_UHUGEINT | DUCKDB_TYPE_HUGEINT | DUCKDB_TYPE_UUID | DUCKDB_TYPE_BLOB
         | DUCKDB_TYPE_INTERVAL | DUCKDB_TYPE_DECIMAL => 16,
@@ -385,5 +389,25 @@ pub unsafe extern "C" fn duckdb_valid_utf8_check(str: *const c_char, len: Idx) -
             DUCKDB_ERROR_INVALID_INPUT,
             c"invalid Unicode detected, str must be valid UTF-8".as_ptr(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every C type id maps to a logical type id and back (`LogicalTypeIdFromC` /
+    /// `LogicalTypeIdToC`), including 2.0.1's `DUCKDB_TYPE_TIMESTAMP_TZ_NS` (42).
+    #[test]
+    fn c_type_ids_round_trip() {
+        for ty in DUCKDB_TYPE_BOOLEAN..=DUCKDB_TYPE_TIMESTAMP_TZ_NS {
+            let id = logical_type_id_from_c(ty);
+            assert_ne!(id, LogicalTypeId::Invalid, "C type {ty}");
+            assert_eq!(logical_type_id_to_c(id), ty, "C type {ty}");
+        }
+        assert_eq!(logical_type_id_to_c(LogicalTypeId::TimestampTzNs), 42);
+        assert_eq!(logical_type_id_to_c(LogicalTypeId::Tuple), DUCKDB_TYPE_STRUCT);
+        assert_eq!(c_type_size(DUCKDB_TYPE_TIMESTAMP_TZ_NS), 8);
+        assert_eq!(c_type_size(DUCKDB_TYPE_SQLNULL), 4);
     }
 }
