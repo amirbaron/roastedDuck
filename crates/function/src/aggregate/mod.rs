@@ -882,15 +882,18 @@ pub(crate) fn set_nulls(result: &mut Vector, rows: &[usize]) {
     }
 }
 
-/// The aggregate inputs with sequence vectors flattened over their first `count` rows:
+/// The aggregate inputs with sequence vectors flattened over their first `count()` rows:
 /// DuckDB's `ToUnifiedFormat` reads a sequence vector as its values, while roastedDuck's
 /// unified access needs them materialized (e.g. `range` columns of a decorrelated
-/// subquery).
-pub(crate) fn flat_inputs(inputs: &[Vector], count: usize) -> std::borrow::Cow<'_, [Vector]> {
+/// subquery). `count` is only evaluated when there is a sequence vector, so that the
+/// common case costs one check per input.
+#[inline]
+pub(crate) fn flat_inputs(inputs: &[Vector], count: impl FnOnce() -> usize) -> std::borrow::Cow<'_, [Vector]> {
     use roastedduck_types::VectorKind;
     if inputs.iter().all(|input| input.kind() != VectorKind::Sequence) {
         return std::borrow::Cow::Borrowed(inputs);
     }
+    let count = count();
     std::borrow::Cow::Owned(
         inputs
             .iter()

@@ -175,7 +175,7 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
         states: &[StatePtr],
         count: usize,
     ) -> Result<()> {
-        let flat = super::flat_inputs(inputs, count);
+        let flat = super::flat_inputs(inputs, || count);
         let inputs: &[Vector] = &flat;
         let values = inputs[0].unified::<A::Input>();
         let states = &states[..count];
@@ -246,7 +246,7 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
         state: StatePtr,
         sel: &[u32],
     ) -> Result<()> {
-        let flat = super::flat_inputs(inputs, sel.iter().max().map_or(0, |&row| row as usize + 1));
+        let flat = super::flat_inputs(inputs, || sel.iter().max().map_or(0, |&row| row as usize + 1));
         let inputs: &[Vector] = &flat;
         // SAFETY: per the trait contract the state is initialised and exclusive.
         let state = unsafe { state_mut::<A::State>(state) };
@@ -299,7 +299,7 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
         state: StatePtr,
         count: usize,
     ) -> Result<()> {
-        let flat = super::flat_inputs(inputs, count);
+        let flat = super::flat_inputs(inputs, || count);
         let inputs: &[Vector] = &flat;
         // SAFETY: per the trait contract the state is initialised and exclusive.
         let state = unsafe { state_mut::<A::State>(state) };
