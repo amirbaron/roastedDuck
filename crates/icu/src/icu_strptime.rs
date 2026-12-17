@@ -1,6 +1,6 @@
 //! DuckDB's `icu-strptime.cpp`: `strptime` / `try_strptime` with time zone names (patched
-//! into the core functions; TIMESTAMPTZ_NS for formats with `%n`), `strftime` of TIMESTAMPTZ
-//! and TIMESTAMPTZ_NS, and the casts between VARCHAR and TIMESTAMP WITH TIME ZONE / TIME WITH
+//! into the core functions; `TIMESTAMPTZ_NS` for formats with `%n`), `strftime` of TIMESTAMPTZ
+//! and `TIMESTAMPTZ_NS`, and the casts between VARCHAR and TIMESTAMP WITH TIME ZONE / TIME WITH
 //! TIME ZONE.
 
 use std::any::Any;
@@ -103,7 +103,7 @@ fn to_nanos(calendar: &mut Calendar, parsed: &ParseResult, format: &StrTimeForma
 }
 
 /// The instant of a parsed (not special) row: TIMESTAMPTZ microseconds (`GetTime` of
-/// `ToMicros`) or, with `NS`, TIMESTAMPTZ_NS nanoseconds (`GetTimeNS` of `ToNanos`).
+/// `ToMicros`) or, with `NS`, `TIMESTAMPTZ_NS` nanoseconds (`GetTimeNS` of `ToNanos`).
 fn parsed_instant<const NS: bool>(
     calendar: &mut Calendar,
     parsed: &ParseResult,
@@ -133,7 +133,7 @@ fn try_parsed_instant<const NS: bool>(
     }
 }
 
-/// The result type of the ICU `strptime`: TIMESTAMPTZ, or TIMESTAMPTZ_NS when a format has
+/// The result type of the ICU `strptime`: TIMESTAMPTZ, or `TIMESTAMPTZ_NS` when a format has
 /// `%n`.
 fn strptime_type(ns: bool) -> LogicalType {
     if ns {
