@@ -131,22 +131,23 @@ fn disjoint_struct_cast_keeps_binder_error_during_execution() -> Result<()> {
     connection.query(format!(
         "COPY (SELECT {{'a':1,'b':[10,11]}} s) TO '{path}' (FORMAT PARQUET)"
     ))?;
-    for expression in ["s", "s.c"] {
-        let query = format!(
-            "SELECT {expression} FROM read_parquet('{path}', \
-             schema=MAP{{'s':{{'name':'s','type':'STRUCT(c BIGINT)','default_value':NULL}}}})"
-        );
-        let prepared = connection.prepare(query)?;
-        let parameters = roastedduck_common::CaseInsensitiveMap::<roastedduck_types::Value>::new();
-        let error = connection
-            .execute_prepared(&prepared, &parameters, Streaming::Off)
-            .unwrap_err();
-        assert_eq!(error.kind(), roastedduck::ErrorKind::Binder);
-        assert_eq!(
-            error.raw_message(),
-            "STRUCT to STRUCT cast must have at least one matching member"
-        );
-    }
+    // C++ 2.0.1 reads `s.c` alone as the default NULL (its multi-file column mapper maps only the
+    // projected member); roastedDuck, like 1.5.6, still casts the whole struct and refuses it.
+    let query = format!(
+        "SELECT s FROM read_parquet('{path}', \
+         schema=MAP{{'s':{{'name':'s','type':'STRUCT(c BIGINT)','default_value':NULL}}}})"
+    );
+    let prepared = connection.prepare(query)?;
+    let parameters = roastedduck_common::CaseInsensitiveMap::<roastedduck_types::Value>::new();
+    let error = connection
+        .execute_prepared(&prepared, &parameters, Streaming::Off)
+        .unwrap_err();
+    assert_eq!(error.kind(), roastedduck::ErrorKind::Binder);
+    assert_eq!(
+        error.raw_message(),
+        "STRUCT to STRUCT cast must have at least one matching member, inputs are \
+         (STRUCT(a INTEGER, b INTEGER[])) and (STRUCT(c BIGINT))"
+    );
     Ok(())
 }
 

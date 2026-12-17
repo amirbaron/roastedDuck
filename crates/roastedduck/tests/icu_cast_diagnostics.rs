@@ -1,4 +1,6 @@
-//! Exact ICU/core cast diagnostics captured from DuckDB 1.5.6.
+//! Exact ICU/core cast diagnostics, first captured from DuckDB 1.5.6 and updated to 2.0.1, where
+//! cast failures in the ICU casts and BIT casts are reported with the query context and `TRY_CAST`
+//! gives NULL. The carets are one wide here: C++ 2.0.1 underlines the whole expression.
 #![allow(clippy::unwrap_used)]
 
 use roastedduck::{Connection, Database};
@@ -9,69 +11,49 @@ fn connection() -> Connection {
     connection
 }
 
+/// A failing cast reports `message` with the query context; the same cast under `TRY_CAST` is NULL.
+fn assert_reported_and_try_null(connection: &mut Connection, cast: &str, message: &str) {
+    let sql = format!("SELECT hex(CAST(CAST({cast}) AS VARCHAR))");
+    let error = connection.query(&sql).unwrap_err().to_string();
+    assert!(error.starts_with(&format!("{message}\n\nLINE 1: SELECT hex(")), "{sql}: {error}");
+    let sql = format!("SELECT hex(CAST(TRY_CAST({cast}) AS VARCHAR))");
+    assert!(connection.query(&sql).unwrap().value(0, 0).is_null(), "{sql}");
+}
+
+/// TIMESTAMPTZ -> TIMESTAMP_NS out of range (2.0.1 `TryCastTimestampBase`). C++ 2.0.1 also casts
+/// `'294247-01-10 04:00:54.775806'` to TIMESTAMPTZ, which roastedDuck's ICU calendar still refuses
+/// (2.0.1's ICU extension has its own calendar: M8).
 #[test]
-fn icu_thrown_conversion_errors_do_not_acquire_query_context() {
+fn timestamp_tz_to_ns_failures_are_reported_and_try_cast_null() {
     let mut connection = connection();
-    let cases = [
-        (
-            "'294247-01-10 04:00:54.775806' AS VARCHAR",
-            "TIMESTAMPTZ",
-            "Conversion Error: ICU date overflows timestamp range",
-        ),
-        (
-            "'294247-01-10 04:00:54.775806' AS TIMESTAMP",
-            "TIMESTAMPTZ",
-            "Conversion Error: ICU date overflows timestamp range",
-        ),
-        (
-            "'0001-01-01 00:00:00' AS TIMESTAMPTZ",
-            "TIMESTAMP_NS",
-            "Conversion Error: Could not convert Timestamp(US) to Timestamp(NS)",
-        ),
-        (
-            "'290309-12-22 (BC) 00:00:00' AS TIMESTAMPTZ",
-            "TIMESTAMP_NS",
-            "Conversion Error: Could not convert Timestamp(US) to Timestamp(NS)",
-        ),
-        (
-            "'1677-09-21 00:12:43.145225' AS TIMESTAMPTZ",
-            "TIMESTAMP_NS",
-            "Conversion Error: Date out of range in timestamp_ns conversion",
-        ),
-        (
-            "'1677-09-21 00:12:43.145224' AS TIMESTAMPTZ",
-            "TIMESTAMP_NS",
-            "Conversion Error: Could not convert Timestamp(US) to Timestamp(NS)",
-        ),
-        (
-            "'2262-04-11 23:47:16.854776' AS TIMESTAMPTZ",
-            "TIMESTAMP_NS",
-            "Conversion Error: Could not convert Timestamp(US) to Timestamp(NS)",
-        ),
-    ];
-    for (source, target, expected) in cases {
-        for operation in ["CAST", "TRY_CAST"] {
-            let sql = format!("SELECT hex(CAST({operation}(CAST({source}) AS {target}) AS VARCHAR))");
-            assert_eq!(connection.query(&sql).unwrap_err().to_string(), expected, "{sql}");
-        }
+    for timestamp in [
+        "0001-01-01 00:00:00",
+        "290309-12-22 (BC) 00:00:00",
+        "1677-09-21 00:12:43.145224",
+        "2262-04-11 23:47:16.854776",
+    ] {
+        assert_reported_and_try_null(
+            &mut connection,
+            &format!("CAST('{timestamp}' AS TIMESTAMPTZ) AS TIMESTAMP_NS"),
+            "Conversion Error: Could not convert Timestamp to higher precision.",
+        );
     }
+    let sql = "SELECT CAST(CAST('1677-09-21 00:12:43.145225' AS TIMESTAMPTZ) AS TIMESTAMP_NS)::VARCHAR";
+    assert_eq!(
+        connection.query(sql).unwrap().value(0, 0).to_varchar().unwrap(),
+        "1677-09-21 00:12:43.145225"
+    );
 }
 
 #[test]
 fn icu_date_overflow_uses_physical_storage_type_names() {
     let mut connection = connection();
     for date in ["5877641-06-25 (BC)", "5877642-06-25 (BC)", "5881580-07-10"] {
-        for operation in ["CAST", "TRY_CAST"] {
-            let sql =
-                format!("SELECT hex(CAST({operation}(CAST('{date}' AS DATE) AS TIMESTAMPTZ) AS VARCHAR))");
-            assert_eq!(
-                connection.query(&sql).unwrap_err().to_string(),
-                format!(
-                    "Invalid Input Error: Type INT32 with value {date} can't be cast to the destination type INT64"
-                ),
-                "{sql}"
-            );
-        }
+        assert_reported_and_try_null(
+            &mut connection,
+            &format!("CAST('{date}' AS DATE) AS TIMESTAMPTZ"),
+            &format!("Conversion Error: Type INT32 with value {date} can't be cast to the destination type INT64"),
+        );
     }
 }
 
@@ -121,34 +103,31 @@ fn interval_reported_failures_retain_query_context() {
     }
 }
 
+/// 2.0.1's BIT -> number casts report their failures through the cast (`TRY_CAST` gives NULL).
 #[test]
-fn bit_numeric_overflow_retains_context_even_under_try_cast() {
+fn bit_numeric_overflow_retains_context_and_try_cast_null() {
     let mut connection = connection();
-    let cases: &[(&str, &[u8])] = &[
-        ("SELECT hex(CAST(CAST(CAST('111111111' AS BIT) AS BOOLEAN) AS VARCHAR))", b"Conversion Error: Bitstring doesn't fit inside of UINT8\n\nLINE 1: SELECT hex(CAST(CAST(CAST('111111111' AS BIT) AS BOOLEAN) AS VARCHAR))\n                        ^"),
-        ("SELECT hex(CAST(TRY_CAST(CAST('111111111' AS BIT) AS BOOLEAN) AS VARCHAR))", b"Conversion Error: Bitstring doesn't fit inside of UINT8\n\nLINE 1: SELECT hex(CAST(TRY_CAST(CAST('111111111' AS BIT) AS BOOLEAN) AS VARCHAR))\n                        ^"),
-    ];
-    for (sql, expected) in cases {
-        assert_eq!(connection.query(sql).unwrap_err().to_bytes(), *expected, "{sql}");
-    }
+    let sql = "SELECT hex(CAST(CAST(CAST('111111111' AS BIT) AS BOOLEAN) AS VARCHAR))";
+    assert_eq!(
+        connection.query(sql).unwrap_err().to_bytes(),
+        b"Conversion Error: Bitstring doesn't fit inside of UINT8\n\nLINE 1: SELECT hex(CAST(CAST(CAST('111111111' AS BIT) AS BOOLEAN) AS VARCHAR))\n                        ^"
+    );
+    let sql = "SELECT hex(CAST(TRY_CAST(CAST('111111111' AS BIT) AS BOOLEAN) AS VARCHAR))";
+    assert!(connection.query(sql).unwrap().value(0, 0).is_null());
 }
 
+/// The empty string is the BIT `0` in 2.0.1 (its padding byte and one data byte); an invalid
+/// character from an ENUM fails during execution, without query context.
 #[test]
 fn string_bit_failures_do_not_acquire_query_context() {
     let mut connection = connection();
-    let cases: &[(&str, &[u8])] = &[
-        (
-            "SELECT hex(CAST(CAST(CAST('' AS VARCHAR) AS BIT) AS VARCHAR))",
-            b"Conversion Error: Cannot cast empty string to BIT",
-        ),
-        (
-            "SELECT hex(CAST(CAST(CAST('a' AS ENUM('a', 'b', 'c')) AS BIT) AS VARCHAR))",
-            b"Conversion Error: Invalid character encountered in string -> bit conversion: 'a'",
-        ),
-    ];
-    for (sql, expected) in cases {
-        assert_eq!(connection.query(sql).unwrap_err().to_bytes(), *expected, "{sql}");
-    }
+    let sql = "SELECT hex(CAST(CAST(CAST('' AS VARCHAR) AS BIT) AS VARCHAR))";
+    assert_eq!(connection.query(sql).unwrap().value(0, 0).to_varchar().unwrap(), "30");
+    let sql = "SELECT hex(CAST(CAST(CAST('a' AS ENUM('a', 'b', 'c')) AS BIT) AS VARCHAR))";
+    assert_eq!(
+        connection.query(sql).unwrap_err().to_bytes(),
+        b"Conversion Error: Invalid character encountered in string -> bit conversion: 'a'"
+    );
 }
 
 #[test]
