@@ -456,8 +456,13 @@ impl<T: PackInt> BitpackingScanState<T> {
             return Err(Error::internal("Bitpacking algorithm group has no payload"));
         }
         let start = group.payload_start + group.offset / GROUP_SIZE * group.algorithm_group_size;
-        let src = &self.data.bytes()[start..start + group.algorithm_group_size];
-        T::Wide::unpack_group(src, group.width, &mut self.decompression_buffer);
+        let bytes = self.data.bytes();
+        if start + group.algorithm_group_size > bytes.len() {
+            return Err(bitpacking_errors::read_past_end());
+        }
+        // The rest of the segment after the group lets the unpacker read whole 8-byte words
+        // (its fast kernels need 8 bytes of slack); it reads the group's bytes only.
+        T::Wide::unpack_group(&bytes[start..], group.width, &mut self.decompression_buffer);
         Ok(())
     }
 

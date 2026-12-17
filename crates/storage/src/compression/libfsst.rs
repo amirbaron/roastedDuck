@@ -61,6 +61,13 @@ fn load_u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(raw)
 }
 
+/// `fsst_unaligned_load` of the 8 bytes at `offset`, which `bytes` holds.
+#[inline(always)]
+fn load_u64_exact(bytes: &[u8], offset: usize) -> u64 {
+    let word: [u8; 8] = bytes[offset..offset + 8].try_into().unwrap_or([0; 8]);
+    u64::from_le_bytes(word)
+}
+
 /// A symbol of up to 8 bytes with its code and length (`Symbol`): `icl` holds
 /// `length:4 << 28 | code:12 << 16 | ignored bits`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -524,7 +531,7 @@ fn compress_count(st: &SymbolTable, counters: &mut Counters, lines: &[&[u8]], sa
             start = cur;
             let code2;
             if cur + 7 < end {
-                let mut word = load_u64(line, cur);
+                let mut word = load_u64_exact(line, cur);
                 let code = word & 0xFF_FFFF;
                 let index = (fsst_hash(code) & (HASH_TAB_SIZE as u64 - 1)) as usize;
                 let symbol = st.hash_tab[index];
@@ -788,19 +795,18 @@ impl FsstEncoder {
                 break;
             }
             let mut out = Vec::with_capacity(2 * length + 7);
-            let stopped = compress_range(
-                st,
-                string,
-                0,
-                length.saturating_sub(8),
-                no_suffix_opt,
-                avoid_branch,
-                &mut out,
-            );
+            // `compress`: the variant chosen by the symbol table's statistics, with its
+            // choices fixed at compile time.
+            let compress = match (no_suffix_opt, avoid_branch) {
+                (true, _) => compress_range::<true, false>,
+                (false, true) => compress_range::<false, true>,
+                (false, false) => compress_range::<false, false>,
+            };
+            let stopped = compress(st, string, length.saturating_sub(8), &mut out);
             let tail = length - stopped;
             buf[..tail].copy_from_slice(&string[stopped..]);
             buf[tail] = st.terminator as u8;
-            compress_range(st, &buf, 0, tail, no_suffix_opt, avoid_branch, &mut out);
+            compress(st, &buf, tail, &mut out);
             used += out.len();
             result.push(out);
         }
@@ -808,53 +814,76 @@ impl FsstEncoder {
     }
 }
 
-/// `compressVariant` of `compressBulk`: compresses `data[cur..end]` and returns where it
-/// stopped (at most 7 bytes past `end`). Every position reads the 8 bytes from it, which
-/// `data` must hold.
-fn compress_range(
+/// `compressVariant` of `compressBulk`: compresses `data[..end]` (appending to `out`) and
+/// returns where it stopped (at most 7 bytes past `end`). Every position reads the 8 bytes
+/// from it, so `data` holds at least `end + 7` bytes.
+#[inline(always)]
+fn compress_range<const NO_SUFFIX_OPT: bool, const AVOID_BRANCH: bool>(
     st: &SymbolTable,
     data: &[u8],
-    mut cur: usize,
     end: usize,
-    no_suffix_opt: bool,
-    avoid_branch: bool,
     out: &mut Vec<u8>,
 ) -> usize {
+    if end == 0 {
+        return 0;
+    }
+    assert!(end + 7 <= data.len(), "FSST compression reads past its input");
+    let short_codes: &[u16; 65_536] = st
+        .short_codes
+        .as_slice()
+        .try_into()
+        .expect("FSST short code table");
+    let hash_tab: &[Symbol; HASH_TAB_SIZE] = st.hash_tab.as_slice().try_into().expect("FSST hash table");
     let suffix_lim = st.suffix_lim;
     let byte_lim = (u32::from(st.n_symbols) + u32::from(st.zero_terminated))
         .wrapping_sub(u32::from(st.len_histo[0])) as u8;
+    // Each step consumes at least one byte and writes at most two (the escaped literal is
+    // written speculatively, as in DuckDB): `2 * end + 1` bytes suffice.
+    out.reserve(2 * end + 1);
+    let start = out.len();
+    let base = out.as_mut_ptr();
+    let mut written = start;
+    let mut cur = 0;
     while cur < end {
-        let mut word = load_u64(data, cur);
-        let code = u32::from(st.short_codes[(word & 0xFFFF) as usize]);
-        if no_suffix_opt && u16::from(code as u8) < suffix_lim {
-            out.push(code as u8);
+        // SAFETY: `cur < end` and `end + 7 <= data.len()`, so the 8 bytes at `cur` are in
+        // `data`.
+        let mut word = u64::from_le(unsafe { data.as_ptr().add(cur).cast::<u64>().read_unaligned() });
+        let code = u32::from(short_codes[(word & 0xFFFF) as usize]);
+        // SAFETY (every write below): at most two bytes per step, `end` steps at most, into
+        // the `2 * end + 1` bytes reserved after `start`.
+        if NO_SUFFIX_OPT && u16::from(code as u8) < suffix_lim {
+            unsafe { base.add(written).write(code as u8) };
+            written += 1;
             cur += 2;
             continue;
         }
         let index = (fsst_hash(word & 0xFF_FFFF) & (HASH_TAB_SIZE as u64 - 1)) as usize;
-        let symbol = st.hash_tab[index];
-        let literal = word as u8;
+        let symbol = hash_tab[index];
+        // Speculatively write out the escaped byte.
+        unsafe { base.add(written + 1).write(word as u8) };
         word &= keep_mask(symbol.ignored_bits());
         if symbol.icl < FSST_ICL_FREE && symbol.val == word {
-            out.push(symbol.code() as u8);
+            unsafe { base.add(written).write(symbol.code() as u8) };
+            written += 1;
             cur += symbol.length() as usize;
-        } else if avoid_branch {
-            out.push(code as u8);
-            if code & FSST_CODE_BASE != 0 {
-                out.push(literal);
-            }
-            cur += (code >> FSST_LEN_BITS) as usize;
-        } else if (code as u8) < byte_lim {
-            out.push(code as u8);
-            cur += 2;
+        } else if AVOID_BRANCH || (code as u8) >= byte_lim {
+            // A 1-byte code, or an escape followed by its literal; with `AVOID_BRANCH` also
+            // a 2-byte code, which consumes two bytes.
+            unsafe { base.add(written).write(code as u8) };
+            written += 1 + ((code & FSST_CODE_BASE) >> 8) as usize;
+            cur += if AVOID_BRANCH {
+                (code >> FSST_LEN_BITS) as usize
+            } else {
+                1
+            };
         } else {
-            out.push(code as u8);
-            if code & FSST_CODE_BASE != 0 {
-                out.push(literal);
-            }
-            cur += 1;
+            unsafe { base.add(written).write(code as u8) };
+            written += 1;
+            cur += 2;
         }
     }
+    // SAFETY: the bytes up to `written` were written above (or were there before `start`).
+    unsafe { out.set_len(written) };
     cur
 }
 
