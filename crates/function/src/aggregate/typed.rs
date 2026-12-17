@@ -122,6 +122,17 @@ pub trait Aggregate: Send + Sync + 'static {
         input: AggregateInput<'_>,
     ) -> Result<()>;
 
+    /// [`Aggregate::combine`] of a source that is destroyed afterwards: it may give its
+    /// memory to `target` instead of having it copied (`ALLOW_DESTRUCTIVE`).
+    fn combine_owned(
+        &self,
+        source: &mut Self::State,
+        target: &mut Self::State,
+        input: AggregateInput<'_>,
+    ) -> Result<()> {
+        self.combine(source, target, input)
+    }
+
     /// Writes the result of `state` into row `row` of `result`.
     fn finalize(
         &self,
@@ -130,6 +141,19 @@ pub trait Aggregate: Send + Sync + 'static {
         result: &mut Vector,
         row: usize,
     ) -> Result<()>;
+
+    /// DuckDB 2.0.1's specialized `RepeatedCombine` (`combine_aggr` with multiplicities):
+    /// merges `source` into `target` `count` times; `None` makes the caller combine by
+    /// doubling (`GenericRepeatedCombine`).
+    fn combine_repeated(
+        &self,
+        _source: &Self::State,
+        _target: &mut Self::State,
+        _input: AggregateInput<'_>,
+        _count: u64,
+    ) -> Option<Result<()>> {
+        None
+    }
 
     /// DuckDB 2.0.1's state layout (`get_state_type`); `None` when the state cannot be
     /// exported. See [`crate::aggregate::state_export`].
@@ -253,6 +277,20 @@ impl<A: Aggregate> AggregateOps for Typed<A> {
         Ok(())
     }
 
+    unsafe fn combine_destructive(
+        &self,
+        source: &[StatePtr],
+        target: &[StatePtr],
+        input: AggregateInput<'_>,
+    ) -> Result<()> {
+        for (&source, &target) in source.iter().zip(target) {
+            // SAFETY: per the trait contract; source and target are distinct states.
+            self.0
+                .combine_owned(unsafe { state_mut(source) }, unsafe { state_mut(target) }, input)?;
+        }
+        Ok(())
+    }
+
     unsafe fn finalize(
         &self,
         states: &[StatePtr],
@@ -271,6 +309,18 @@ impl<A: Aggregate> AggregateOps for Typed<A> {
             // SAFETY: per the trait contract the state is initialised and not used again.
             unsafe { std::ptr::drop_in_place(state.as_ptr().cast::<A::State>()) };
         }
+    }
+
+    unsafe fn combine_repeated(
+        &self,
+        source: StatePtr,
+        target: StatePtr,
+        input: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
+        // SAFETY: per the trait contract; source and target are distinct states.
+        let (source, target) = unsafe { (state_mut::<A::State>(source), state_mut::<A::State>(target)) };
+        self.0.combine_repeated(source, target, input, count)
     }
 
     fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {

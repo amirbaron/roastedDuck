@@ -447,6 +447,9 @@ impl Source for PhysicalMergeInto {
             };
             let mut scan = DataChunk::default();
             let result = source.get_data(ctx, &mut scan, state.as_ref(), op_local.as_mut())?;
+            if result == SourceResult::Blocked {
+                return Ok(SourceResult::Blocked);
+            }
             if result == SourceResult::Finished {
                 local.index += 1;
             }

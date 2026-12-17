@@ -1,0 +1,86 @@
+# name: conformance/regressions/list_contains_constant_list.test
+# description: list_contains (contains, list_has, array_contains, array_has) of a constant list
+#              (2.0.1's ContainsToInClauseRule): a NULL list is NULL whatever the needle, even one
+#              that cannot be cast or evaluated; list_position is not rewritten and still raises.
+#              roastedDuck raised the needle's cast error (review of M4 part 1, B3).
+# group: [regressions]
+
+query T
+SELECT list_contains(NULL::INTEGER[], 'B');
+----
+NULL
+
+query T
+SELECT array_contains(NULL::INTEGER[3], 'B');
+----
+NULL
+
+query TTT
+SELECT contains(NULL::INTEGER[], 'B'), list_has(NULL::INTEGER[], 'B'), array_has(NULL::INTEGER[], 'B');
+----
+NULL	NULL	NULL
+
+query T
+SELECT list_contains(NULL::INTEGER[], 1 // 0);
+----
+NULL
+
+statement error
+SELECT list_position(NULL::INTEGER[], 'B');
+----
+Could not convert string 'B' to INT32
+
+statement error
+SELECT array_position(NULL::INTEGER[3], 'B');
+----
+Could not convert string 'B' to INT32
+
+statement error
+SELECT map_contains(NULL::MAP(INTEGER, INTEGER), 'B');
+----
+Could not convert string 'B' to INT32
+
+statement error
+SELECT list_contains([1, 2], 'B');
+----
+Could not convert string 'B' to INT32
+
+statement error
+SELECT list_contains(x, 'B') FROM (VALUES (NULL::INTEGER[])) t(x);
+----
+Could not convert string 'B' to INT32
+
+# an empty list keeps a needle that can throw
+statement error
+SELECT list_contains([]::INTEGER[], 1 // 0);
+----
+Division by zero in expression (1 // 0)
+
+query T
+SELECT list_contains([]::INTEGER[], x) FROM range(2) t(x);
+----
+false
+false
+
+query IT
+SELECT x, list_contains([NULL, NULL]::INTEGER[], x) FROM (VALUES (1), (NULL)) t(x) ORDER BY x;
+----
+1	false
+NULL	NULL
+
+query IT
+SELECT x, list_contains([1, NULL, 3], x) FROM (VALUES (1), (2), (NULL)) t(x) ORDER BY x;
+----
+1	true
+2	false
+NULL	NULL
+
+query I
+SELECT count(*) FROM range(10) t(x) WHERE list_contains([1, 3, 5], x);
+----
+3
+
+query T
+SELECT list_contains(NULL::VARCHAR[], x) FROM (VALUES ('a')) t(x);
+----
+NULL

@@ -133,9 +133,7 @@ impl WindowAggregator {
 
     /// The input passed to every aggregate callback.
     pub(crate) fn input(&self) -> AggregateInput<'_> {
-        AggregateInput {
-            bind_data: self.bind_info.as_deref(),
-        }
+        AggregateInput::with_bind_data(self.bind_info.as_deref())
     }
 }
 

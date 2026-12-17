@@ -525,6 +525,7 @@ test/issues/rigger/timestamp_overflow.test
 test/issues/rigger/zonemap_column_out_of_range.test
 test/ldbc/ldbc-empty.test
 test/optimizer/case_simplification.test
+test/optimizer/case_simplification_errors.test
 test/optimizer/column_binding_error.test
 test/optimizer/column_lifetime_analyzer/must_visit_operator_expressions_first.test
 test/optimizer/column_lifetime_analyzer/no_unnecessary_projections.test
@@ -534,10 +535,12 @@ test/optimizer/comparison_simplification.test
 test/optimizer/comparison_simplification_narrowing_casts.test
 test/optimizer/compressed_materialization_many_aggregates.test
 test/optimizer/conjunction_simplification.test
+test/optimizer/constant_argument_errors_case.test
 test/optimizer/constant_argument_errors_like_regex.test
 test/optimizer/constant_folding.test
 test/optimizer/constant_or_null_value_arg.test
 test/optimizer/constant_order_normalization.test
+test/optimizer/contains_to_in_clause.test
 test/optimizer/csv_pushdown.test
 test/optimizer/cte_inlining.test
 test/optimizer/deliminator.test
@@ -813,6 +816,7 @@ test/sql/aggregate/aggregates/lttb.test
 test/sql/aggregate/aggregates/max_n_all_types_grouped.test
 test/sql/aggregate/aggregates/mode_rewrite_memory.test
 test/sql/aggregate/aggregates/mode_test_all_types.test_slow
+test/sql/aggregate/aggregates/quantile_memory_limit.test
 test/sql/aggregate/aggregates/quantile_test_all_types.test_slow
 test/sql/aggregate/aggregates/string_agg_union.test
 test/sql/aggregate/aggregates/test_aggr_string.test
@@ -4869,6 +4873,9 @@ test/sql/types/decimal/decimal_average.test
 test/sql/types/decimal/decimal_decimal_overflow_cast.test
 test/sql/types/decimal/decimal_division.test
 test/sql/types/decimal/decimal_exception.test
+test/sql/types/decimal/decimal_overflow.test
+test/sql/types/decimal/decimal_overflow_table.test
+test/sql/types/decimal/decimal_promotion.test
 test/sql/types/decimal/decimal_try_cast.test
 test/sql/types/decimal/decimal_zero_to_float.test
 test/sql/types/decimal/large_decimal_constants.test

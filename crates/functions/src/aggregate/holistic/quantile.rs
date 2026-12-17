@@ -522,6 +522,22 @@ impl Continuous for DateQuantile {
     }
 }
 
+/// Pushes `value`; returns the bytes the buffer allocated (for the state memory: 2.0.1's
+/// `QuantileState` is a `ListAggState` in the owner's arena).
+#[inline]
+fn push_charged<T>(buffer: &mut Vec<T>, value: T) -> usize {
+    let before = buffer.capacity();
+    buffer.push(value);
+    (buffer.capacity() - before) * size_of::<T>()
+}
+
+/// Appends `values`; returns the bytes the buffer allocated.
+fn extend_charged<T: Clone>(buffer: &mut Vec<T>, values: &[T]) -> usize {
+    let before = buffer.capacity();
+    buffer.extend_from_slice(values);
+    (buffer.capacity() - before) * size_of::<T>()
+}
+
 /// The collected values of a quantile aggregate (DuckDB's `QuantileState::v`).
 struct Quantile<Q, const LIST: bool>(PhantomData<fn() -> Q>);
 
@@ -535,22 +551,22 @@ impl<Q: QuantileKind, const LIST: bool> Aggregate for Quantile<Q, LIST> {
     fn update(
         &self,
         inputs: &[Vector],
-        _: AggregateInput<'_>,
+        input: AggregateInput<'_>,
         states: &mut States<'_, Self::State>,
         count: usize,
     ) -> Result<()> {
         let values = Q::Stored::prepare(&inputs[0], count)?;
+        let mut grown = 0;
         for row in 0..count {
             if let Some(value) = Q::Stored::get(&values, row) {
-                states.get(row).push(Q::Stored::to_owned(value));
+                grown += push_charged(states.get(row), Q::Stored::to_owned(value));
             }
         }
-        Ok(())
+        input.charge(grown)
     }
 
-    fn combine(&self, source: &Self::State, target: &mut Self::State, _: AggregateInput<'_>) -> Result<()> {
-        target.extend_from_slice(source);
-        Ok(())
+    fn combine(&self, source: &Self::State, target: &mut Self::State, input: AggregateInput<'_>) -> Result<()> {
+        input.charge(extend_charged(target, source))
     }
 
     fn finalize(
@@ -1151,22 +1167,22 @@ impl<M: MadKind> Aggregate for Mad<M> {
     fn update(
         &self,
         inputs: &[Vector],
-        _: AggregateInput<'_>,
+        input: AggregateInput<'_>,
         states: &mut States<'_, Self::State>,
         count: usize,
     ) -> Result<()> {
         let values = inputs[0].unified::<M::Input>();
+        let mut grown = 0;
         for row in 0..count {
             if let Some(value) = values.get(row) {
-                states.get(row).push(value);
+                grown += push_charged(states.get(row), value);
             }
         }
-        Ok(())
+        input.charge(grown)
     }
 
-    fn combine(&self, source: &Self::State, target: &mut Self::State, _: AggregateInput<'_>) -> Result<()> {
-        target.extend_from_slice(source);
-        Ok(())
+    fn combine(&self, source: &Self::State, target: &mut Self::State, input: AggregateInput<'_>) -> Result<()> {
+        input.charge(extend_charged(target, source))
     }
 
     fn finalize(

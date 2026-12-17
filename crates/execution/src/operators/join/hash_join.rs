@@ -280,8 +280,9 @@ pub struct HashJoinGlobalSinkState {
     /// The range of the build keys, for the perfect hash join decision.
     key_range: Mutex<KeyRange>,
     /// The perfect hash table, used instead of the hash table's pointer table when the
-    /// build keys allow it (`perfect_join_executor`).
-    perfect_join_executor: Option<PerfectHashJoinExecutor>,
+    /// build keys allow it (`perfect_join_executor`); released with the table once the
+    /// probe is done.
+    perfect_join_executor: RwLock<Option<PerfectHashJoinExecutor>>,
     /// The range of the build keys of each join filter.
     filter_ranges: Mutex<Vec<KeyMinMax>>,
     /// The parallel finalize of the pointer table, after `finalize`.
@@ -384,7 +385,7 @@ impl Sink for PhysicalHashJoin {
             hash_table: RwLock::new(hash_table),
             local_hash_tables: Mutex::default(),
             key_range: Mutex::default(),
-            perfect_join_executor: None,
+            perfect_join_executor: RwLock::new(None),
             filter_ranges: Mutex::new(vec![KeyMinMax::default(); self.join_filters.len()]),
             table_finalize: TableFinalize::default(),
             external: AtomicBool::new(false),
@@ -506,7 +507,10 @@ impl Sink for PhysicalHashJoin {
         if table.count() > 0 && self.perfect_hash_candidate {
             let range = *global.key_range.get_mut().unwrap_or_else(PoisonError::into_inner);
             let rhs_types = &self.types[self.lhs_output_columns.len()..];
-            global.perfect_join_executor = PerfectHashJoinExecutor::try_build(table, range, rhs_types)?;
+            *global
+                .perfect_join_executor
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner) = PerfectHashJoinExecutor::try_build(table, range, rhs_types)?;
         }
         let mut bloom_targets = Vec::new();
         if !self.join_filters.is_empty() && table.count() > 0 {
@@ -534,12 +538,22 @@ impl Sink for PhysicalHashJoin {
                 table,
                 in_filter_threshold: self.dynamic_or_filter_threshold,
                 probe_cardinality: self.probe_cardinality,
-                is_perfect_hashtable: global.perfect_join_executor.is_some(),
+                is_perfect_hashtable: global
+                    .perfect_join_executor
+                    .get_mut()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some(),
             })?;
             table.set_build_bloom_filter(!bloom_targets.is_empty());
         }
         let count = table.count();
-        if count > 0 && global.perfect_join_executor.is_none() {
+        if count > 0
+            && global
+                .perfect_join_executor
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        {
             // The pointer table is cleared and filled by finalize tasks
             // (`ScheduleFinalize`).
             table.allocate_pointer_table()?;
@@ -718,7 +732,10 @@ impl PhysicalHashJoin {
         locals: Vec<JoinHashTable>,
     ) -> Result<SinkFinalize> {
         global.external.store(true, Ordering::Release);
-        global.perfect_join_executor = None;
+        *global
+            .perfect_join_executor
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         let table = global
             .hash_table
             .get_mut()
@@ -941,7 +958,11 @@ impl Operator for PhysicalHashJoin {
             construct_empty_join_result(self.join_type, table.has_null, &lhs_output, right_types, output)?;
             return Ok(OperatorResult::NeedMoreInput);
         }
-        if let Some(perfect) = &global.perfect_join_executor {
+        let perfect = global
+            .perfect_join_executor
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(perfect) = perfect.as_ref() {
             state.probe_executor.execute(input, &mut state.join_keys)?;
             flatten_sequences(&mut state.join_keys);
             let lhs_output = self.lhs_output(input);

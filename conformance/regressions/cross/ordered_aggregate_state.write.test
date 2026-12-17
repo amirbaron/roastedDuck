@@ -1,0 +1,45 @@
+# name: conformance/regressions/cross/ordered_aggregate_state.write.test
+# description: Stores exported states of ordered aggregates whose buffers hold 0, 1, 2,048,
+#              2,049 and 10,000 rows (per group of g = x % 3 and over all rows), checkpointed,
+#              for ordered_aggregate_state.read.test to finalize and combine with either
+#              engine. roastedDuck could not finalize or combine a buffer of more than 2,048 rows
+#              that either engine wrote (review of M4 part 1, B1).
+#              Run by scripts/regressions.sh with REGRESSION_CROSS_DIR set.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/ordered_aggregate_state.db' AS db;
+
+statement ok
+USE db;
+
+statement ok
+CREATE TABLE src AS SELECT n, r AS x, r % 3 AS g, (r * 7919) % 10007 AS y,
+    CASE WHEN r % 7 = 3 THEN NULL ELSE 'v' || r END AS s
+FROM (VALUES (0), (1), (2048), (2049), (10000)) sizes(n), LATERAL (SELECT * FROM range(n) t(r));
+
+statement ok
+CREATE TABLE st AS
+SELECT n, g, list(x ORDER BY y DESC) EXPORT_STATE AS l, string_agg(s, ',' ORDER BY y) EXPORT_STATE AS sa,
+    array_agg(s ORDER BY x DESC NULLS LAST) EXPORT_STATE AS aa, last(s ORDER BY y) EXPORT_STATE AS la,
+    max_by(x, y ORDER BY x DESC) EXPORT_STATE AS mb
+FROM src GROUP BY n, g
+UNION ALL
+SELECT n, -1, list(x ORDER BY y DESC) EXPORT_STATE, string_agg(s, ',' ORDER BY y) EXPORT_STATE,
+    array_agg(s ORDER BY x DESC NULLS LAST) EXPORT_STATE, last(s ORDER BY y) EXPORT_STATE,
+    max_by(x, y ORDER BY x DESC) EXPORT_STATE
+FROM src GROUP BY n;
+
+# the empty buffer
+statement ok
+INSERT INTO st SELECT 0, -1, list(x ORDER BY y DESC) EXPORT_STATE, string_agg(s, ',' ORDER BY y) EXPORT_STATE,
+    array_agg(s ORDER BY x DESC NULLS LAST) EXPORT_STATE, last(s ORDER BY y) EXPORT_STATE,
+    max_by(x, y ORDER BY x DESC) EXPORT_STATE
+FROM src WHERE n = 0;
+
+statement ok
+CHECKPOINT db;

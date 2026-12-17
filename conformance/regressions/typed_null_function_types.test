@@ -1,0 +1,61 @@
+# name: conformance/regressions/typed_null_function_types.test
+# description: A function call with a typed NULL argument folds to a NULL of the type the call
+#              resolves to (2.0.1's ResolveScalarFunctionTypes), and the resolution's errors are
+#              raised. roastedDuck folded to the overload's pre-bind return type
+#              (DECIMAL(18,3) for a DECIMAL addition) and dropped bind errors (review of M4 part 1,
+#              backlog 6). 2.0.1 also no longer caps DECIMAL addition at 18 digits.
+# group: [regressions]
+
+query TT
+SELECT typeof(NULL::DECIMAL(18,3) + 1.5), typeof(1.0::DECIMAL(18,3) + 1.5);
+----
+DECIMAL(19,3)	DECIMAL(19,3)
+
+query TT
+SELECT typeof(NULL::DECIMAL(18,3) - 1.5), typeof(add(NULL::DECIMAL(18,3), 1.5));
+----
+DECIMAL(19,3)	DECIMAL(19,3)
+
+query TTT
+SELECT typeof(NULL::VARCHAR || 'z'), typeof(round(NULL::DECIMAL(10,2), 1)), typeof(NULL::INTEGER + 1);
+----
+VARCHAR	DECIMAL(10,1)	INTEGER
+
+statement ok
+CREATE TABLE t AS SELECT NULL::DECIMAL(18,3) + 1.5 AS d, 999999999999999.999::DECIMAL(18,3) + 1.5 AS e;
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE t);
+----
+d	DECIMAL(19,3)
+e	DECIMAL(19,3)
+
+query I
+SELECT e FROM t;
+----
+1000000000000001.499
+
+statement error
+SELECT round_even(1.5, NULL::INTEGER);
+----
+The "precision" argument in function "round_even" must not be NULL
+
+statement error
+SELECT roundbankers(NULL::DECIMAL(10,2), NULL::INTEGER);
+----
+The "precision" argument in function "roundbankers" must not be NULL
+
+statement error
+SELECT round(1.5, NULL::INTEGER);
+----
+The "precision" argument in function "round" must not be NULL
+
+statement error
+SELECT decimal_division(NULL::DECIMAL, NULL::DECIMAL, NULL::INTEGER);
+----
+The "scale" argument in function "decimal_division" must not be NULL
+
+statement error
+SELECT NULL::DECIMAL(10,2) * 0::DECIMAL(38,38);
+----
+Needed scale 40 to accurately represent the multiplication result

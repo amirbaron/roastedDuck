@@ -17,6 +17,7 @@ mod case;
 mod comparison;
 mod conjunction;
 mod constant_folding;
+mod contains_to_in_clause;
 mod date_part;
 mod date_trunc;
 mod distributivity;
@@ -71,4 +72,6 @@ pub const RULES: &[Rule] = &[
     join_dependent_filter::join_dependent_filter,
     timestamp_comparison::timestamp_comparison,
     predicate_factoring::predicate_factoring,
+    // 2.0.1 registers `ListComprehensionRewriteRule` in between (not ported yet).
+    contains_to_in_clause::contains_to_in_clause,
 ];

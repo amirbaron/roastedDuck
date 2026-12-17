@@ -12,6 +12,7 @@ use std::sync::Arc;
 use roastedduck_buffer::{AllocatedData, BufferManager, MemoryTag};
 use roastedduck_common::{Error, Result};
 use roastedduck_function::AggregateFunction;
+use roastedduck_function::aggregate::StateMemory;
 use roastedduck_function::FunctionData;
 use roastedduck_row::{
     ChunkFormat, GroupedUpdate, MatchPredicate, PartitionedAppendState, PartitionedTupleData, PinProperties,
@@ -283,6 +284,8 @@ impl GroupedAggregateHashTable {
             group_validity,
         )?);
         let hash_column = group_types.len();
+        // The memory the table's states grow in (DuckDB's `aggregate_allocator`).
+        let state_memory = Arc::new(StateMemory::new(buffer_manager.clone()));
         let mut partitioned = PartitionedTupleData::new(
             buffer_manager,
             Arc::clone(&layout),
@@ -307,7 +310,7 @@ impl GroupedAggregateHashTable {
             bitmask: 0,
             count: 0,
             matcher,
-            row_state: RowOperationsState::default(),
+            row_state: RowOperationsState::with_memory(Some(state_memory)),
             selection_update,
             grouped_update: GroupedUpdate::default(),
             addresses: Vec::new(),
@@ -695,8 +698,12 @@ impl GroupedAggregateHashTable {
         if self.selection_update && selections.iter().all(Option::is_none) {
             // SAFETY: the addresses are pinned rows of this layout with live states.
             let added = unsafe {
-                self.grouped_update
-                    .update(&self.layout, &self.addresses[..groups.len()], inputs)?
+                self.grouped_update.update(
+                    &self.layout,
+                    &self.addresses[..groups.len()],
+                    inputs,
+                    self.row_state.memory.as_deref(),
+                )?
             };
             if added {
                 return Ok(new_groups);

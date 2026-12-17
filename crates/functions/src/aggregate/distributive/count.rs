@@ -1,6 +1,6 @@
 //! `count(x)`, `count()` and `count_star()` (DuckDB's `count.cpp`).
 
-use roastedduck_common::Result;
+use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{Aggregate, AggregateInput, States, Typed};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, NullHandling};
 use roastedduck_types::{LogicalType, Sel, Vector, VectorKind};
@@ -79,6 +79,10 @@ impl Aggregate for Count {
         Ok(())
     }
 
+    fn combine_repeated(&self, source: &i64, target: &mut i64, _: AggregateInput<'_>, count: u64) -> Option<Result<()>> {
+        Some(repeated_count_combine(*source, target, count))
+    }
+
     fn finalize(
         &self,
         state: &mut i64,
@@ -150,6 +154,17 @@ fn count_valid(input: &Vector, count: usize) -> usize {
     }
 }
 
+/// `BaseCountFunction::RepeatedCombine` (`count.cpp`): adds `source * count` to `target`,
+/// raising instead of wrapping when either step overflows.
+fn repeated_count_combine(source: i64, target: &mut i64, count: u64) -> Result<()> {
+    let overflow = || Error::out_of_range("Overflow in repeated aggregate state combine");
+    // `static_cast<STATE>(count)`: a multiplicity is a non-negative BIGINT.
+    let count = i64::try_from(count).map_err(|_| overflow())?;
+    let repeated = source.checked_mul(count).ok_or_else(overflow)?;
+    *target = target.checked_add(repeated).ok_or_else(overflow)?;
+    Ok(())
+}
+
 /// Counts rows (`count_star`, `count()`).
 #[derive(Debug)]
 struct CountStar;
@@ -194,6 +209,10 @@ impl Aggregate for CountStar {
     fn combine(&self, source: &i64, target: &mut i64, _: AggregateInput<'_>) -> Result<()> {
         *target += *source;
         Ok(())
+    }
+
+    fn combine_repeated(&self, source: &i64, target: &mut i64, _: AggregateInput<'_>, count: u64) -> Option<Result<()>> {
+        Some(repeated_count_combine(*source, target, count))
     }
 
     fn finalize(

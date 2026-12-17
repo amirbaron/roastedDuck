@@ -11,7 +11,7 @@ use super::{
     StatisticsPropagator, function, greater, greater_equal, has_min_max, numeric_max, numeric_min,
     numeric_value, set_max, set_min,
 };
-use crate::expression_util::{boolean_value, constant_or_null, evaluate_scalar};
+use crate::expression_util::{boolean_value, constant_or_null, try_evaluate_scalar};
 
 /// Whether the comparison treats NULLs as values.
 pub(super) const fn is_compare_distinct(comparison: ExpressionType) -> bool {
@@ -226,7 +226,12 @@ impl StatisticsPropagator<'_> {
                 index += 1;
                 continue;
             }
-            let constant = evaluate_scalar(self.optimizer.context(), child)?;
+            // `TryEvaluateScalar`: a child that fails to evaluate (e.g. a constant division
+            // by zero) is left to execution, which may never evaluate it.
+            let Some(constant) = try_evaluate_scalar(self.optimizer.context(), child) else {
+                index += 1;
+                continue;
+            };
             let Some(value) = boolean_value(&constant)? else {
                 index += 1;
                 continue;

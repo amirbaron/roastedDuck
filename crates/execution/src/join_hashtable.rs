@@ -21,7 +21,7 @@ use roastedduck_row::{
     PinProperties, RadixPartitioning, RowMatcher, RowPtr, ScanState, TupleDataCollection, TupleDataLayout,
     ValidityType,
 };
-use roastedduck_types::{DataChunk, LogicalType, PhysicalType, Sel, ValidityMask, Value, Vector, VectorKind};
+use roastedduck_types::{DataChunk, LogicalType, PhysicalType, Sel, StringT, ValidityMask, Value, Vector, VectorKind};
 
 use crate::aggregate_hashtable::{AggregateObject, GroupedAggregateHashTable, initial_capacity};
 use crate::operators::join::{self, propagates_build_side};
@@ -438,6 +438,11 @@ pub struct JoinHashTable {
     /// A zeroed row that ends chains (`dead_end`).
     dead_end: Box<[u64]>,
     heap_keep_alive: Option<HeapKeepAlive>,
+    /// Whether gathered strings are copied into the output instead of referencing the
+    /// table's heap: an external join builds its partitions in rounds, and a reference that
+    /// outlives its round would keep the round's heap pinned while the next round is built
+    /// (DuckDB's vectors borrow the heap, so a round frees it when it ends).
+    own_gathered_strings: bool,
     radix_bits: usize,
     /// Pointer table entries per row (`load_factor`).
     pub(crate) load_factor: f64,
@@ -564,6 +569,7 @@ impl JoinHashTable {
             pointer_table: None,
             dead_end,
             heap_keep_alive: None,
+            own_gathered_strings: false,
             radix_bits: Self::INITIAL_RADIX_BITS,
             load_factor: Self::DEFAULT_LOAD_FACTOR,
             current_partitions: vec![false; partitions],
@@ -1326,6 +1332,23 @@ impl JoinHashTable {
         target_sel: &[u32],
     ) -> Result<()> {
         let column = self.output_columns[index];
+        if self.owns_strings_of(target) {
+            // SAFETY: forwarded from the caller; the rows' heap blocks stay pinned by the
+            // table for this call, and the strings are copied before it returns.
+            unsafe {
+                self.data_collection.gather(
+                    rows,
+                    None,
+                    count,
+                    &[column],
+                    std::slice::from_mut(target),
+                    Some(target_sel),
+                    None,
+                )?;
+            }
+            own_strings(target, target_sel.iter().map(|&row| row as usize));
+            return Ok(());
+        }
         // Strings point into the table's heap blocks: the gathered vector keeps their pins
         // (the table may not be finalized yet, so its own keep-alive may be unset).
         let keep_alive = self
@@ -1344,6 +1367,12 @@ impl JoinHashTable {
                 Some(&keep_alive),
             )
         }
+    }
+
+    /// Whether strings gathered into `target` are copied (see `own_gathered_strings`); only
+    /// top-level strings are, nested values keep referencing the heap.
+    fn owns_strings_of(&self, target: &Vector) -> bool {
+        self.own_gathered_strings && target.logical_type().physical_type() == PhysicalType::Varchar
     }
 
     /// A scan of data collection chunks `chunks` for [`Self::scan_full_outer`].
@@ -1371,6 +1400,26 @@ impl JoinHashTable {
         target: &mut Vector,
         target_sel: Option<&[u32]>,
     ) -> Result<()> {
+        if self.owns_strings_of(target) {
+            // SAFETY: forwarded from the caller; the rows' heap blocks stay pinned by the
+            // table for this call, and the strings are copied before it returns.
+            unsafe {
+                self.data_collection.gather(
+                    rows,
+                    scan_sel,
+                    count,
+                    &[column],
+                    std::slice::from_mut(target),
+                    target_sel,
+                    None,
+                )?;
+            }
+            match target_sel {
+                Some(sel) => own_strings(target, sel[..count].iter().map(|&row| row as usize)),
+                None => own_strings(target, 0..count),
+            }
+            return Ok(());
+        }
         // SAFETY: forwarded from the caller; the heap keep-alive owns the heap pins.
         unsafe {
             self.data_collection.gather(
@@ -1521,6 +1570,7 @@ impl JoinHashTable {
         if self.finalized {
             self.reset();
         }
+        self.own_gathered_strings = true;
         if self.completed_partitions.iter().all(|&completed| completed) {
             return Ok(false);
         }
@@ -2396,5 +2446,24 @@ impl ScanStructure {
             self.count = 0;
         }
         Ok(())
+    }
+}
+
+/// Copies the non-inlined strings at `rows` of `target` into its own heap, so that they stop
+/// referencing the memory they were gathered from.
+fn own_strings(target: &mut Vector, rows: impl Iterator<Item = usize>) {
+    let mut bytes = Vec::new();
+    for row in rows {
+        if target.is_null(row) {
+            continue;
+        }
+        let value = target.values::<StringT>()[row];
+        if value.is_inlined() {
+            continue;
+        }
+        bytes.clear();
+        bytes.extend_from_slice(target.string_value(&value));
+        let owned = target.add_string(&bytes);
+        target.values_mut::<StringT>()[row] = owned;
     }
 }

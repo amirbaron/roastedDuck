@@ -8,7 +8,7 @@ use roastedduck_types::{LogicalType, PhysicalType, Value};
 
 use super::RuleOutcome;
 use crate::expression_rewriter::RuleContext;
-use crate::expression_util::{constant_or_null, evaluate_scalar};
+use crate::expression_util::{constant_or_null, try_evaluate_scalar};
 use crate::optimizer::bind_scalar_function;
 
 /// A pattern without wildcards (`PatternIsConstant`).
@@ -63,7 +63,9 @@ pub fn like_optimization(
             return_type,
         ))));
     }
-    let value = evaluate_scalar(context.client, &function.children[1])?;
+    let Some(value) = try_evaluate_scalar(context.client, &function.children[1]) else {
+        return Ok(RuleOutcome::Unchanged);
+    };
     let Some(pattern) = value.as_bytes().map(<[u8]>::to_vec) else {
         return Ok(RuleOutcome::Unchanged);
     };
@@ -125,7 +127,9 @@ pub fn empty_needle_removal(
     if !needle.is_foldable() {
         return Ok(RuleOutcome::Unchanged);
     }
-    let value = evaluate_scalar(context.client, needle)?;
+    let Some(value) = try_evaluate_scalar(context.client, needle) else {
+        return Ok(RuleOutcome::Unchanged);
+    };
     if value.is_null() {
         return Ok(RuleOutcome::Replaced(Expression::constant(Value::null(
             LogicalType::BOOLEAN,

@@ -134,23 +134,42 @@ impl TDigest {
         self.unprocessed_weight += other.unprocessed_weight;
     }
 
-    /// `mergeProcessed`: a k-way merge of sorted centroid lists.
+    /// `mergeProcessed`: a k-way merge of sorted centroid lists, here `other`'s and this
+    /// digest's, through libc++'s `priority_queue` (`other`'s list pushed first). The list on
+    /// top stays there only while its next centroid is strictly smaller than the other list's
+    /// head, so centroids of equal means alternate between the lists; the order decides how
+    /// `process` groups them (a repeated `combine_aggr` merges a digest with itself).
     fn merge_processed(&mut self, other: &Self) {
         if other.processed.is_empty() {
             return;
         }
         self.processed_weight += other.processed_weight;
+        let lists = [&other.processed, &self.processed];
         let mut sorted = Vec::with_capacity(other.processed.len() + self.processed.len());
-        let (mut i, mut j) = (0, 0);
-        let (left, right) = (&other.processed, &self.processed);
-        while i < left.len() || j < right.len() {
-            let take_left = j >= right.len() || (i < left.len() && left[i].mean <= right[j].mean);
-            if take_left {
-                sorted.push(left[i]);
-                i += 1;
-            } else {
-                sorted.push(right[j]);
-                j += 1;
+        if self.processed.is_empty() {
+            sorted.extend_from_slice(&other.processed);
+        } else {
+            let mut next = [0usize, 0usize];
+            // `push` of this digest's list sifts it above `other`'s if its head is smaller.
+            let mut top = usize::from(lists[1][0].mean < lists[0][0].mean);
+            loop {
+                sorted.push(lists[top][next[top]]);
+                next[top] += 1;
+                let rest = 1 - top;
+                if next[rest] == lists[rest].len() {
+                    sorted.extend_from_slice(&lists[top][next[top]..]);
+                    break;
+                }
+                if next[top] == lists[top].len() {
+                    sorted.extend_from_slice(&lists[rest][next[rest]..]);
+                    break;
+                }
+                // `pop` leaves the other list at the root; `push` of the advanced list sifts
+                // it up only past a strictly greater mean.
+                let stays_on_top = lists[top][next[top]].mean < lists[rest][next[rest]].mean;
+                if !stays_on_top {
+                    top = rest;
+                }
             }
         }
         self.processed = sorted;

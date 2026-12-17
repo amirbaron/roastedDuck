@@ -1,0 +1,61 @@
+# name: conformance/regressions/combine_aggr_multiplicity.test
+# description: combine_aggr with a multiplicity combines a state that many times. count and
+#              count(*) raise when the repeated count overflows (2.0.1's
+#              BaseCountFunction::RepeatedCombine); roastedDuck wrapped silently (review of M4
+#              part 1, B2). min/max combine once; approx_quantile's digests merge like C++'s
+#              (equal centroid means alternate between the two digests).
+# group: [regressions]
+
+statement ok
+CREATE TABLE st AS SELECT count(x) EXPORT_STATE AS c, count(*) EXPORT_STATE AS cs, min(x) EXPORT_STATE AS mn,
+    max('v' || x) EXPORT_STATE AS mx, approx_quantile(x::DECIMAL(10, 2), 0.25) EXPORT_STATE AS aq
+FROM (VALUES (1), (2), (2), (7)) v(x);
+
+query IIII
+SELECT finalize(combine_aggr(c, 2147483648)), finalize(combine_aggr(cs, 1000)), finalize(combine_aggr(c, 0)),
+    finalize(combine_aggr(cs, NULL)) FROM st;
+----
+8589934592	4000	0	0
+
+query I
+SELECT finalize(combine_aggr(c, 2305843009213693951)) FROM st;
+----
+9223372036854775804
+
+statement error
+SELECT finalize(combine_aggr(c, 2305843009213693952)) FROM st;
+----
+Out of Range Error: Overflow in repeated aggregate state combine
+
+statement error
+SELECT finalize(combine_aggr(c, 9223372036854775807)) FROM st;
+----
+Out of Range Error: Overflow in repeated aggregate state combine
+
+statement error
+SELECT finalize(combine_aggr(cs, 4611686018427387904)) FROM st;
+----
+Out of Range Error: Overflow in repeated aggregate state combine
+
+# the repeated count is added to the target's count: the sum overflows too
+statement error
+SELECT finalize(combine_aggr(c, m)) FROM st, (VALUES (1), (2305843009213693951)) t(m);
+----
+Out of Range Error: Overflow in repeated aggregate state combine
+
+statement error
+SELECT finalize(combine_aggr(c, -1)) FROM st;
+----
+combine_aggr multiplicity must be non-negative
+
+query II
+SELECT finalize(combine_aggr(mn, 9223372036854775807)), finalize(combine_aggr(mx, 9223372036854775807)) FROM st;
+----
+1	v7
+
+query IIIIIIII
+SELECT finalize(combine_aggr(aq, 2)), finalize(combine_aggr(aq, 3)), finalize(combine_aggr(aq, 8)),
+    finalize(combine_aggr(aq, 50)), finalize(combine_aggr(aq, 100)), finalize(combine_aggr(aq, 200)),
+    finalize(combine_aggr(aq, 1000)), finalize(combine_aggr(aq, 2147483648)) FROM st;
+----
+1.50	1.50	1.50	1.50	1.56	1.56	1.55	1.56

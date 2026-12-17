@@ -314,6 +314,11 @@ pub struct ScalarFunction {
     /// Writes the bind data, so that a serialized plan can bind the function again
     /// (DuckDB's `serialize` callback).
     pub serialize: Option<ScalarSerialize>,
+    /// Whether the bind resolves the call's types the way DuckDB 2.0.1's `resolve_types`
+    /// callback does (e.g. the width of a DECIMAL result). That callback also runs when a
+    /// typed NULL argument folds the call to a NULL, to type it, and its errors are raised;
+    /// other binds (DuckDB's `bind`) do not run then.
+    pub resolves_types: bool,
 }
 
 /// See [`ScalarFunction::serialize`] (DuckDB's `scalar_serialize_t`).
@@ -353,6 +358,7 @@ impl ScalarFunction {
             catalog_name: Arc::from(b"".as_slice()),
             schema_name: Arc::from(b"".as_slice()),
             serialize: None,
+            resolves_types: false,
         }
     }
 
@@ -451,6 +457,13 @@ impl ScalarFunction {
         + 'static,
     ) -> Self {
         self.serialize = Some(Arc::new(serialize));
+        self
+    }
+
+    /// Marks the bind as DuckDB's `resolve_types` (see [`ScalarFunction::resolves_types`]).
+    #[must_use]
+    pub fn resolving_types(mut self) -> Self {
+        self.resolves_types = true;
         self
     }
 

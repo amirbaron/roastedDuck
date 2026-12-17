@@ -150,7 +150,10 @@ impl PerfectAggregateTable {
         let rows: Vec<RowPtr> = slots.iter().map(|&slot| self.row(slot as usize)).collect();
         if self.selection_update && selections.iter().all(Option::is_none) {
             // SAFETY: the rows are initialised state rows of this table.
-            if unsafe { self.grouped_update.update(&self.layout, &rows, inputs)? } {
+            if unsafe {
+                self.grouped_update
+                    .update(&self.layout, &rows, inputs, self.row_state.memory.as_deref())?
+            } {
                 return Ok(());
             }
         }

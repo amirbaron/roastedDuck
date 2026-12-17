@@ -27,7 +27,8 @@ pub(crate) enum PipelineExecuteResult {
     NotFinished,
     /// The pipeline is exhausted and the thread's sink state was combined.
     Finished,
-    /// The sink blocked (`INTERRUPTED`): call again once the task is rescheduled.
+    /// The source or the sink blocked (`INTERRUPTED`): call again once the task is
+    /// rescheduled.
     Interrupted,
 }
 
@@ -323,6 +324,10 @@ impl PipelineExecutor {
             } else {
                 self.chunks[0].reset();
                 let source_result = self.fetch_from_source()?;
+                if source_result == SourceResult::Blocked {
+                    // `SOURCE INTERRUPT`: fetch again once the task is rescheduled.
+                    return Ok(PipelineExecuteResult::Interrupted);
+                }
                 if source_result == SourceResult::Finished {
                     self.exhausted_pipeline = true;
                     self.exhausted_source = true;

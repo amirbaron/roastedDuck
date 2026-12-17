@@ -7,9 +7,11 @@
 
 use std::ptr::NonNull;
 
+use std::sync::Arc;
+
 use roastedduck_common::Result;
 use roastedduck_function::StatePtr;
-use roastedduck_function::aggregate::AggregateInput;
+use roastedduck_function::aggregate::{AggregateInput, StateMemory};
 use roastedduck_types::Vector;
 
 use crate::layout::{RowAggregate, TupleDataLayout};
@@ -20,11 +22,28 @@ use crate::row::RowPtr;
 pub struct RowOperationsState {
     states: Vec<StatePtr>,
     targets: Vec<StatePtr>,
+    /// The memory the states grow in (DuckDB's `RowOperationsState::allocator`); `None`
+    /// leaves their growth uncharged.
+    pub memory: Option<Arc<StateMemory>>,
 }
 
-fn input(aggregate: &RowAggregate) -> AggregateInput<'_> {
+impl RowOperationsState {
+    /// Scratch space whose states grow in `memory`.
+    pub fn with_memory(memory: Option<Arc<StateMemory>>) -> Self {
+        Self {
+            memory,
+            ..Self::default()
+        }
+    }
+}
+
+/// The input of `aggregate`'s calls on rows of a hash table whose states grow in `memory`;
+/// only aggregates that charge a hash table's memory get it
+/// ([`AggregateOps::charges_hash_table_memory`](roastedduck_function::aggregate::AggregateOps)).
+fn input<'a>(aggregate: &'a RowAggregate, memory: Option<&'a StateMemory>) -> AggregateInput<'a> {
     AggregateInput {
         bind_data: aggregate.bind_data.as_deref(),
+        memory: memory.filter(|_| aggregate.function.ops.charges_hash_table_memory()),
     }
 }
 
@@ -95,7 +114,7 @@ pub unsafe fn update_states(
         aggregate
             .function
             .ops
-            .update(inputs, input(aggregate), &state.states, count)
+            .update(inputs, input(aggregate, state.memory.as_deref()), &state.states, count)
     }
 }
 
@@ -120,6 +139,7 @@ pub unsafe fn update_state_selection(
     row: RowPtr,
     inputs: &[Vector],
     sel: &[u32],
+    memory: Option<&StateMemory>,
 ) -> Result<()> {
     let aggregate = &layout.aggregates()[index];
     let offset = layout.offsets()[layout.column_count() + index];
@@ -130,7 +150,7 @@ pub unsafe fn update_state_selection(
         aggregate
             .function
             .ops
-            .update_selection(inputs, input(aggregate), state, sel)
+            .update_selection(inputs, input(aggregate, memory), state, sel)
     }
 }
 
@@ -193,6 +213,7 @@ impl GroupedUpdate {
         layout: &TupleDataLayout,
         addresses: &[RowPtr],
         inputs: &[Vec<Vector>],
+        memory: Option<&StateMemory>,
     ) -> Result<bool> {
         if !self.few_groups(addresses) {
             return Ok(false);
@@ -211,7 +232,7 @@ impl GroupedUpdate {
             self.rows.truncate(kept);
             for (index, columns) in inputs.iter().enumerate() {
                 // SAFETY: forwarded from the caller; the rows are rows of the inputs.
-                unsafe { update_state_selection(layout, index, target, columns, &self.rows)? };
+                unsafe { update_state_selection(layout, index, target, columns, &self.rows, memory)? };
             }
         }
         Ok(true)
@@ -244,7 +265,7 @@ pub unsafe fn combine_states(
             aggregate
                 .function
                 .ops
-                .combine(&state.states, &state.targets, input(aggregate))?;
+                .combine(&state.states, &state.targets, input(aggregate, state.memory.as_deref()))?;
         }
     }
     Ok(())
@@ -270,7 +291,7 @@ pub unsafe fn finalize_states(
             aggregate
                 .function
                 .ops
-                .finalize(&state.states, input(aggregate), result, offset)?;
+                .finalize(&state.states, input(aggregate, state.memory.as_deref()), result, offset)?;
         }
     }
     Ok(())

@@ -46,6 +46,10 @@ impl AggregateOps for ExportOps {
         self.inner.has_simple_update()
     }
 
+    fn charges_hash_table_memory(&self) -> bool {
+        self.inner.charges_hash_table_memory()
+    }
+
     fn verify_state_layout(&self) -> Result<()> {
         self.inner.verify_state_layout()
     }

@@ -39,12 +39,20 @@ impl FunctionData for Separator {
 struct StringAgg;
 
 impl StringAgg {
-    fn append(state: &mut Option<Vec<u8>>, value: &[u8], separator: &[u8]) {
+    /// Appends `value`; returns the bytes the state allocated (for the state memory).
+    fn append(state: &mut Option<Vec<u8>>, value: &[u8], separator: &[u8]) -> usize {
         match state {
-            None => *state = Some(value.to_vec()),
+            None => {
+                let buffer = value.to_vec();
+                let grown = buffer.capacity();
+                *state = Some(buffer);
+                grown
+            }
             Some(buffer) => {
+                let before = buffer.capacity();
                 buffer.extend_from_slice(separator);
                 buffer.extend_from_slice(value);
+                buffer.capacity() - before
             }
         }
     }
@@ -69,12 +77,13 @@ impl Aggregate for StringAgg {
         };
         let vector = &inputs[0];
         let values = vector.unified::<StringT>();
+        let mut grown = 0;
         for row in 0..count {
             if let Some(value) = values.get(row) {
-                Self::append(states.get(row), vector.string_value(&value), separator.as_bytes());
+                grown += Self::append(states.get(row), vector.string_value(&value), separator.as_bytes());
             }
         }
-        Ok(())
+        input.charge(grown)
     }
 
     fn combine(
@@ -84,9 +93,20 @@ impl Aggregate for StringAgg {
         input: AggregateInput<'_>,
     ) -> Result<()> {
         if let (Some(value), Some(separator)) = (source, &input.bind_data::<Separator>()?.0) {
-            Self::append(target, value, separator.as_bytes());
+            let grown = Self::append(target, value, separator.as_bytes());
+            input.charge(grown)?;
         }
         Ok(())
+    }
+
+    // 2.0.1 `StringAggFunction::Combine` with `ALLOW_DESTRUCTIVE`: an empty target takes the
+    // source's buffer (and the memory charged for it) instead of a copy.
+    fn combine_owned(&self, source: &mut Self::State, target: &mut Self::State, input: AggregateInput<'_>) -> Result<()> {
+        if target.is_none() {
+            *target = source.take();
+            return Ok(());
+        }
+        self.combine(source, target, input)
     }
 
     fn finalize(
