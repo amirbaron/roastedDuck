@@ -6388,6 +6388,7 @@ impl Connection {
             streaming_result: streaming,
             force_external: self.settings.force_external(),
             verify_parallelism: self.settings.verify_parallelism,
+            force_fetch_row: self.settings.enabled("debug_force_fetch_row"),
             stack,
             deadline: self.query_deadline,
             debug_verify_vector: self.settings.debug_verify_vector(),

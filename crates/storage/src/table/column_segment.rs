@@ -276,6 +276,12 @@ impl ColumnSegment {
             CompressionType::Auto | CompressionType::PforDelta => Err(Error::not_implemented(format!(
                 "reading {compression} compressed segments"
             ))),
+            // `CreatePersistentSegment`: only the constant and empty-validity functions
+            // (`supports_null_block`) have no block.
+            _ if block_id == INVALID_BLOCK => Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                format!("Persistent {} segment is missing its data block", compression.name()),
+            )),
             _ => {
                 let layout = Layout::of(&ty)?;
                 let block = buffer_manager.register_block(block_manager, block_id);

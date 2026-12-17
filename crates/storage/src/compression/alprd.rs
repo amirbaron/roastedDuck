@@ -13,16 +13,15 @@ use std::marker::PhantomData;
 
 use std::collections::HashMap;
 
-use roastedduck_common::Result;
+use roastedduck_common::{Error, Result};
 use roastedduck_types::{LogicalType, PhysicalType, Vector};
 
 use super::alp::{
     ALP_VECTOR_SIZE, COMPACT_BLOCK_THRESHOLD, must_skip_sampling, replace_nulls, sampling_parameters,
 };
 use super::bitpacking_primitives::{pack_buffer_u64, required_size, unpack_buffer_u64};
-use super::primitive::{
-    Primitive, align8, corrupt, load, slice, unified_values, update_numeric_stats, write_values,
-};
+use super::primitive::{Primitive, align8, unified_values, update_numeric_stats, write_values};
+use super::segment_reader::SegmentReader;
 use super::{Analyzer, CodecScan, CompressionInfo, CompressionType, Compressor, SegmentScan, Sequential};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
 use crate::statistics::BaseStatistics;
@@ -68,15 +67,68 @@ impl RdFloat for f64 {
     }
 }
 
+/// `ThrowAlpRD*` of 2.0.1's `alprd.cpp`: the corruption messages of ALPRD segments.
+mod alprd_errors {
+    use super::super::segment_reader::data_corruption;
+    use roastedduck_common::Error;
+
+    pub(super) fn metadata_before_header() -> Error {
+        data_corruption("Corrupted ALPRD segment: metadata ends before the segment header")
+    }
+    pub(super) fn right_bit_width_out_of_range(bit_width: u8, max_bit_width: u8) -> Error {
+        data_corruption(format!(
+            "Corrupted ALPRD segment: right bit width {bit_width} exceeds {max_bit_width}"
+        ))
+    }
+    pub(super) fn left_bit_width_out_of_range(bit_width: u8) -> Error {
+        data_corruption(format!("Corrupted ALPRD segment: left bit width {bit_width} exceeds 3"))
+    }
+    pub(super) fn dictionary_size_exceeds_maximum() -> Error {
+        data_corruption("Corrupt database file: ALPRD dictionary size exceeds maximum")
+    }
+    pub(super) fn metadata_table_out_of_bounds() -> Error {
+        data_corruption("Corrupted ALPRD segment: metadata offset table exceeds the segment")
+    }
+    pub(super) fn vector_offset_out_of_bounds() -> Error {
+        data_corruption("Corrupted ALPRD segment: vector offset is outside the data region")
+    }
+    pub(super) fn vector_offsets_invalid() -> Error {
+        data_corruption("Corrupted ALPRD segment: vector offsets do not describe a data range")
+    }
+    pub(super) fn exception_count_out_of_range(count: u16, vector_size: usize) -> Error {
+        data_corruption(format!(
+            "Corrupted ALPRD segment: exception count {count} exceeds vector size {vector_size}"
+        ))
+    }
+    pub(super) fn exception_position_out_of_range(position: u16, vector_size: usize) -> Error {
+        data_corruption(format!(
+            "Corrupted ALPRD segment: exception position {position} is outside vector size {vector_size}"
+        ))
+    }
+}
+
+/// `AlpRDConstants::METADATA_POINTER_SIZE`.
+const METADATA_POINTER_SIZE: usize = 4;
+/// `AlpRDConstants::MAX_DICTIONARY_BIT_WIDTH`.
+const MAX_DICTIONARY_BIT_WIDTH: u8 = 3;
+
 /// The scan state of an ALPRD segment (DuckDB's `AlpRDScanState`).
 #[derive(Debug)]
 pub(crate) struct AlpRdScanState<T> {
     data: PersistentData,
     count: usize,
-    metadata: usize,
+    /// The segment's readable size (`byte_size`, or the rest of the block).
+    segment_size: usize,
+    /// `SegmentLayout`: the data region `[data_start, data_start + data_size)` between the
+    /// dictionary and the reverse vector offset table at `offsets_start`.
+    data_start: usize,
+    data_size: usize,
+    offsets_start: usize,
+    vector_count: usize,
     total_value_count: usize,
     right_bit_width: u8,
     left_bit_width: u8,
+    /// The dictionary; entries past the stored ones are zero.
     dictionary: [u16; MAX_DICTIONARY_SIZE],
     decoded: Vec<T>,
     index: usize,
@@ -86,6 +138,9 @@ pub(crate) struct AlpRdScanState<T> {
 }
 
 impl<T: RdFloat> AlpRdScanState<T> {
+    /// `MAX_RIGHT_BIT_WIDTH`: a left part is shifted by the right width.
+    const MAX_RIGHT_BIT_WIDTH: u8 = (T::BITS - 1) as u8;
+
     fn left_in_vector(&self) -> usize {
         ALP_VECTOR_SIZE - self.total_value_count % ALP_VECTOR_SIZE
     }
@@ -96,126 +151,123 @@ impl<T: RdFloat> AlpRdScanState<T> {
 
     /// `SkipVector`.
     fn skip_vector(&mut self) {
-        self.metadata = self.metadata.wrapping_sub(4);
         self.total_value_count += ALP_VECTOR_SIZE.min(self.count - self.total_value_count);
     }
 
-    /// `LoadVector` + `AlpRDDecompression::Decompress`.
-    fn load_vector(&mut self, block_size: usize) -> Result<()> {
-        self.index = 0;
-        self.metadata = self.metadata.wrapping_sub(4);
-        let bytes = self.data.bytes();
-        let data_offset = load::<u32>(bytes, self.metadata)? as usize;
-        if data_offset >= block_size {
-            return Err(corrupt(format!(
-                "Corrupted ALPRD segment: stored data_byte_offset ({data_offset}) exceeds the segments block size \
-                 ({block_size})"
-            )));
+    /// `GetVectorOffset`.
+    fn vector_offset(&self, bytes: &[u8], vector_index: usize) -> usize {
+        let entry = self.offsets_start + (self.vector_count - 1 - vector_index) * METADATA_POINTER_SIZE;
+        u32::load(&bytes[entry..]) as usize
+    }
+
+    /// `GetVectorReader`.
+    fn vector_reader<'a>(&self, bytes: &'a [u8], vector_index: usize) -> Result<SegmentReader<'a>> {
+        let vector_start = self.vector_offset(bytes, vector_index);
+        if vector_start < self.data_start {
+            return Err(alprd_errors::vector_offset_out_of_bounds());
         }
+        let data_start = vector_start - self.data_start;
+        let mut data_end = self.data_size;
+        if vector_index + 1 < self.vector_count {
+            let vector_end = self.vector_offset(bytes, vector_index + 1);
+            if vector_end < self.data_start {
+                return Err(alprd_errors::vector_offset_out_of_bounds());
+            }
+            data_end = vector_end - self.data_start;
+        }
+        if data_start > data_end || data_end > self.data_size {
+            return Err(alprd_errors::vector_offsets_invalid());
+        }
+        let data = SegmentReader::new(&bytes[self.data_start..self.data_start + self.data_size], "ALPRD data");
+        data.sub_reader(data_start, data_end - data_start, "ALPRD vector")
+    }
+
+    /// `LoadVector` + `AlpRDDecompression::Decompress` (`skip` only reads and validates).
+    fn load_vector(&mut self, skip: bool) -> Result<()> {
+        self.index = 0;
+        let vector_index = self.total_value_count / ALP_VECTOR_SIZE;
+        let bytes = &self.data.bytes()[..self.segment_size];
+        let mut reader = self.vector_reader(bytes, vector_index)?;
         let vector_size = ALP_VECTOR_SIZE.min(self.count - self.total_value_count);
-        let mut pointer = data_offset;
-        let exceptions_count = load::<u16>(bytes, pointer)?;
-        pointer += 2;
+        let exceptions_count = reader.read::<u16>()?;
         self.decoded.clear();
         if exceptions_count == UNCOMPRESSED_MODE_SENTINEL {
             let copy_size = vector_size * T::SIZE;
-            if pointer + copy_size > block_size {
-                return Err(corrupt(format!(
-                    "Corrupted ALPRD segment: stored vector_size is invalid, to-copy bytes ({copy_size}) would exceed \
-                     bytes remaining in the block ({})",
-                    block_size as i64 - pointer as i64
-                )));
+            if skip {
+                reader.skip(copy_size)?;
+            } else {
+                let raw = reader.read_bytes(copy_size)?;
+                self.decoded.extend(raw.chunks_exact(T::SIZE).map(T::load));
             }
-            let raw = slice(bytes, pointer, copy_size)?;
-            self.decoded.extend(raw.chunks_exact(T::SIZE).map(T::load));
             return Ok(());
         }
-        let exceptions_count = usize::from(exceptions_count);
+        if usize::from(exceptions_count) > vector_size {
+            return Err(alprd_errors::exception_count_out_of_range(exceptions_count, vector_size));
+        }
         let left_size = required_size(vector_size, self.left_bit_width);
         let right_size = required_size(vector_size, self.right_bit_width);
+        // The vector state's `left_encoded` (1024 `u16`) and `right_encoded` (1024 `T`).
+        let left = reader.read_bytes_into_capacity(left_size, ALP_VECTOR_SIZE * 2)?;
+        let right = reader.read_bytes_into_capacity(right_size, ALP_VECTOR_SIZE * T::SIZE)?;
+        let exceptions_count = usize::from(exceptions_count);
+        let (exceptions, positions) = if exceptions_count > 0 {
+            let exceptions = reader.read_into_array::<u16>(exceptions_count, ALP_VECTOR_SIZE)?;
+            let positions = reader.read_into_array::<u16>(exceptions_count, ALP_VECTOR_SIZE)?;
+            for position in positions.as_chunks::<2>().0 {
+                let position = u16::from_le_bytes(*position);
+                if usize::from(position) >= vector_size {
+                    return Err(alprd_errors::exception_position_out_of_range(position, vector_size));
+                }
+            }
+            (exceptions, positions)
+        } else {
+            (&[][..], &[][..])
+        };
+        if skip {
+            return Ok(());
+        }
         let padded = vector_size.next_multiple_of(32);
         self.left.clear();
         self.left.resize(padded, 0);
         self.right.clear();
         self.right.resize(padded, 0);
-        // The payload checks of `LoadVector`, against the sizes of DuckDB's vector state
-        // buffers and the block (the right parts reuse the left parts' message).
-        let mut read_bytes = 0;
-        let mut check = |size: usize, max: usize, what: &str| {
-            if size > max || data_offset + read_bytes + size > block_size {
-                return Err(corrupt(format!(
-                    "Corrupted ALPRD segment: {what} payload too large"
-                )));
-            }
-            read_bytes += size;
-            Ok(())
-        };
-        check(left_size, ALP_VECTOR_SIZE * 8, "left_encoded")?;
-        check(right_size, ALP_VECTOR_SIZE * 8, "left_encoded")?;
-        if exceptions_count > 0 {
-            check(exceptions_count * 2, ALP_VECTOR_SIZE * 2, "exceptions")?;
-            check(exceptions_count * 2, ALP_VECTOR_SIZE * 2, "exceptions_positions")?;
-        }
-        let left = slice(bytes, pointer, left_size)?;
         unpack_buffer_u64(left, vector_size, self.left_bit_width, &mut self.left);
-        pointer += left_size;
-        let right = slice(bytes, pointer, right_size)?;
         unpack_buffer_u64(right, vector_size, self.right_bit_width, &mut self.right);
-        pointer += right_size;
         let right_bit_width = u32::from(self.right_bit_width);
         let mask = if T::BITS == 64 {
             u64::MAX
         } else {
             (1u64 << T::BITS) - 1
         };
-        let combine = |left: u16, right: u64| {
-            T::from_bits_u64((u64::from(left).checked_shl(right_bit_width).unwrap_or(0) | right) & mask)
-        };
+        let combine = |left: u16, right: u64| T::from_bits_u64(((u64::from(left) << right_bit_width) | right) & mask);
         for row in 0..vector_size {
-            let left = self
-                .dictionary
-                .get(self.left[row] as usize)
-                .copied()
-                .unwrap_or_default();
+            // Left parts are at most 3 bits wide: always an index into the 8 entries.
+            let left = self.dictionary[(self.left[row] as usize) & (MAX_DICTIONARY_SIZE - 1)];
             self.decoded.push(combine(left, self.right[row]));
         }
-        if exceptions_count > 0 {
-            let exceptions = slice(bytes, pointer, exceptions_count * 2)?;
-            let positions = slice(bytes, pointer + exceptions_count * 2, exceptions_count * 2)?;
-            for (exception, position) in exceptions
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .zip(positions.as_chunks::<2>().0)
-            {
-                let left = u16::from_le_bytes([exception[0], exception[1]]);
-                let position = usize::from(u16::from_le_bytes([position[0], position[1]]));
-                if position >= vector_size {
-                    return Err(corrupt(format!(
-                        "Corrupted ALPRD segment: exception position ({position}) exceeds vector_size ({vector_size})"
-                    )));
-                }
-                self.decoded[position] = combine(left, self.right[position]);
-            }
+        for (exception, position) in exceptions.as_chunks::<2>().0.iter().zip(positions.as_chunks::<2>().0) {
+            let left = u16::from_le_bytes(*exception);
+            let position = usize::from(u16::from_le_bytes(*position));
+            self.decoded[position] = combine(left, self.right[position]);
         }
         Ok(())
     }
 
     /// `ScanVector`.
-    fn scan_vector(
-        &mut self,
-        segment: &ColumnSegment,
-        count: usize,
-        out: Option<(&mut Vector, usize)>,
-    ) -> Result<()> {
+    fn scan_vector(&mut self, count: usize, out: Option<(&mut Vector, usize)>) -> Result<()> {
         if self.vector_finished() && self.total_value_count < self.count {
-            self.load_vector(segment.block_size())?;
+            if count == ALP_VECTOR_SIZE && out.is_none() {
+                self.load_vector(true)?;
+                self.total_value_count += count;
+                return Ok(());
+            }
+            self.load_vector(false)?;
         }
         if let Some((result, offset)) = out {
             let values = self
                 .decoded
                 .get(self.index..self.index + count)
-                .ok_or_else(|| corrupt("Corrupted ALPRD segment: vector shorter than its count"))?;
+                .ok_or_else(|| Error::internal("ALPRD vector shorter than its count"))?;
             write_values(result, offset, values)?;
         }
         self.index += count;
@@ -224,47 +276,24 @@ impl<T: RdFloat> AlpRdScanState<T> {
     }
 }
 
-impl<T: RdFloat> CodecScan for AlpRdScanState<T> {
-    fn init(segment: &ColumnSegment) -> Result<Self> {
+impl<T: RdFloat> AlpRdScanState<T> {
+    /// `AlpRDInitScan`.
+    fn init_state(segment: &ColumnSegment) -> Result<Self> {
         let data = segment.pin_persistent()?;
-        let bytes = data.bytes();
-        let block_size = segment.block_size();
-        let metadata = load::<u32>(bytes, 0)? as usize;
-        if segment.block_offset() + metadata > block_size {
-            return Err(corrupt(
-                "Corrupted ALPRD segment: metadata_offset value is corrupted",
-            ));
-        }
-        if segment.block_offset() + 4 + HEADER_SIZE > block_size {
-            return Err(corrupt(
-                "Corrupted ALPRD segment: reading header bytes would exceed block space",
-            ));
-        }
-        let right_bit_width: u8 = load(bytes, 4)?;
-        let left_bit_width: u8 = load(bytes, 5)?;
-        let dictionary_size = usize::from(load::<u8>(bytes, 6)?);
-        if dictionary_size > MAX_DICTIONARY_SIZE {
-            return Err(corrupt(
-                "Corrupt database file: ALPRD dictionary size exceeds maximum",
-            ));
-        }
-        if 4 + HEADER_SIZE + dictionary_size * 2 > metadata {
-            return Err(corrupt(
-                "Corrupted ALPRD segment: actual_dictionary_size is corrupted",
-            ));
-        }
-        let mut dictionary = [0u16; MAX_DICTIONARY_SIZE];
-        for (index, entry) in dictionary.iter_mut().enumerate().take(dictionary_size) {
-            *entry = load(bytes, HEADER_SIZE + index * 2)?;
-        }
+        let count = segment.count() as usize;
+        let layout = Self::read_segment_layout(data.bytes(), segment, count)?;
         Ok(Self {
             data,
-            count: segment.count() as usize,
-            metadata,
+            count,
+            segment_size: layout.segment_size,
+            data_start: layout.data_start,
+            data_size: layout.data_size,
+            offsets_start: layout.offsets_start,
+            vector_count: layout.vector_count,
             total_value_count: 0,
-            right_bit_width,
-            left_bit_width,
-            dictionary,
+            right_bit_width: layout.right_bit_width,
+            left_bit_width: layout.left_bit_width,
+            dictionary: layout.dictionary,
             decoded: Vec::with_capacity(ALP_VECTOR_SIZE),
             index: 0,
             left: Vec::new(),
@@ -272,12 +301,82 @@ impl<T: RdFloat> CodecScan for AlpRdScanState<T> {
             _marker: PhantomData,
         })
     }
+}
+
+/// What `ReadSegmentLayout` reads from an ALPRD segment.
+struct AlpRdLayout {
+    segment_size: usize,
+    right_bit_width: u8,
+    left_bit_width: u8,
+    dictionary: [u16; MAX_DICTIONARY_SIZE],
+    data_start: usize,
+    data_size: usize,
+    offsets_start: usize,
+    vector_count: usize,
+}
+
+impl<T: RdFloat> AlpRdScanState<T> {
+    /// `AlpRDScanState::ReadSegmentLayout`.
+    fn read_segment_layout(bytes: &[u8], segment: &ColumnSegment, count: usize) -> Result<AlpRdLayout> {
+        let mut reader = SegmentReader::from_segment(bytes, segment, "ALPRD segment")?;
+        let segment_size = reader.size();
+        let metadata_end = reader.read::<u32>()? as usize;
+        if metadata_end < HEADER_SIZE {
+            return Err(alprd_errors::metadata_before_header());
+        }
+        let mut reader = reader.sub_reader(0, metadata_end, "ALPRD segment")?;
+        reader.skip(METADATA_POINTER_SIZE)?;
+        let right_bit_width = reader.read::<u8>()?;
+        if right_bit_width > Self::MAX_RIGHT_BIT_WIDTH {
+            return Err(alprd_errors::right_bit_width_out_of_range(
+                right_bit_width,
+                Self::MAX_RIGHT_BIT_WIDTH,
+            ));
+        }
+        let left_bit_width = reader.read::<u8>()?;
+        if left_bit_width > MAX_DICTIONARY_BIT_WIDTH {
+            return Err(alprd_errors::left_bit_width_out_of_range(left_bit_width));
+        }
+        let dictionary_count = usize::from(reader.read::<u8>()?);
+        if dictionary_count > MAX_DICTIONARY_SIZE {
+            return Err(alprd_errors::dictionary_size_exceeds_maximum());
+        }
+        let stored = reader.read_into_array::<u16>(dictionary_count, MAX_DICTIONARY_SIZE)?;
+        let mut dictionary = [0u16; MAX_DICTIONARY_SIZE];
+        for (entry, bytes) in dictionary.iter_mut().zip(stored.as_chunks::<2>().0) {
+            *entry = u16::from_le_bytes(*bytes);
+        }
+        let data_start = reader.position();
+        let vector_count = count.div_ceil(ALP_VECTOR_SIZE);
+        if vector_count > (metadata_end - data_start) / METADATA_POINTER_SIZE {
+            return Err(alprd_errors::metadata_table_out_of_bounds());
+        }
+        let metadata_start = metadata_end - vector_count * METADATA_POINTER_SIZE;
+        let data_region = reader.sub_reader(data_start, metadata_start - data_start, "ALPRD data")?;
+        reader.get_array::<u32>(metadata_start, vector_count)?;
+        Ok(AlpRdLayout {
+            segment_size,
+            right_bit_width,
+            left_bit_width,
+            dictionary,
+            data_start,
+            data_size: data_region.size(),
+            offsets_start: metadata_start,
+            vector_count,
+        })
+    }
+}
+
+impl<T: RdFloat> CodecScan for AlpRdScanState<T> {
+    fn init(segment: &ColumnSegment) -> Result<Self> {
+        Self::init_state(segment)
+    }
 
     /// `AlpRDScanState::Skip`.
-    fn skip(&mut self, segment: &ColumnSegment, mut skip_count: usize) -> Result<()> {
+    fn skip(&mut self, _segment: &ColumnSegment, mut skip_count: usize) -> Result<()> {
         if self.total_value_count != 0 && !self.vector_finished() {
             let to_skip = skip_count.min(self.left_in_vector());
-            self.scan_vector(segment, to_skip, None)?;
+            self.scan_vector(to_skip, None)?;
             skip_count -= to_skip;
         }
         for _ in 0..skip_count / ALP_VECTOR_SIZE {
@@ -285,7 +384,7 @@ impl<T: RdFloat> CodecScan for AlpRdScanState<T> {
         }
         skip_count %= ALP_VECTOR_SIZE;
         if skip_count > 0 {
-            self.scan_vector(segment, skip_count, None)?;
+            self.scan_vector(skip_count, None)?;
         }
         Ok(())
     }
@@ -293,7 +392,7 @@ impl<T: RdFloat> CodecScan for AlpRdScanState<T> {
     /// `AlpRDScanPartial`.
     fn scan_partial(
         &mut self,
-        segment: &ColumnSegment,
+        _segment: &ColumnSegment,
         count: usize,
         result: &mut Vector,
         result_offset: usize,
@@ -301,7 +400,7 @@ impl<T: RdFloat> CodecScan for AlpRdScanState<T> {
         let mut scanned = 0;
         while scanned < count {
             let to_scan = (count - scanned).min(self.left_in_vector());
-            self.scan_vector(segment, to_scan, Some((&mut *result, result_offset + scanned)))?;
+            self.scan_vector(to_scan, Some((&mut *result, result_offset + scanned)))?;
             scanned += to_scan;
         }
         Ok(())

@@ -190,6 +190,9 @@ pub struct ColumnScanState {
     pushed_down_cast: Option<Box<PushedDownCast>>,
     /// The client's casts, for casts pushed into the scan.
     casts: Option<ScanCasts>,
+    /// `TableScanOptions::force_fetch_row` (DuckDB's `scan_options`): every row is read
+    /// through its segment's `FetchRow` instead of a scan.
+    pub force_fetch_row: bool,
 }
 
 impl ColumnScanState {
@@ -321,6 +324,24 @@ impl ColumnScanState {
             cast,
         }));
         Ok(())
+    }
+
+    /// Sets `force_fetch_row` on this state and its children (the `scan_options` pointer
+    /// DuckDB hands down to every child state).
+    pub fn set_force_fetch_row(&mut self, force_fetch_row: bool) {
+        self.force_fetch_row = force_fetch_row;
+        for child in &mut self.child_states {
+            child.set_force_fetch_row(force_fetch_row);
+        }
+    }
+
+    /// [`Self::set_force_fetch_row`] on each of `states`.
+    pub fn set_force_fetch_row_all(states: &mut [Self], force_fetch_row: bool) {
+        if force_fetch_row {
+            for state in states {
+                state.set_force_fetch_row(true);
+            }
+        }
     }
 
     /// Moves the scan forward by `count` rows without reading (`Next`).
@@ -1187,6 +1208,7 @@ impl ColumnData {
             // `GeoColumnData::InitializeScan`: the child state is shaped for the base.
             state.offset_in_column = 0;
             state.child_states = vec![ColumnScanState::for_type(&base.ty)];
+            state.child_states[0].set_force_fetch_row(state.force_fetch_row);
             base.initialize_scan(&mut state.child_states[0]);
             return;
         }
@@ -1213,6 +1235,7 @@ impl ColumnData {
         if let ColumnKind::Geometry { base, .. } = &self.kind {
             state.offset_in_column = row;
             state.child_states = vec![ColumnScanState::for_type(&base.ty)];
+            state.child_states[0].set_force_fetch_row(state.force_fetch_row);
             return base.initialize_scan_with_offset(&mut state.child_states[0], row);
         }
         state.current = self.segments.find(row);
@@ -1254,6 +1277,10 @@ impl ColumnData {
             ColumnScanState::for_type(&unshredded.ty),
         ];
         let Some(shredded) = shredded else {
+            let force_fetch_row = state.force_fetch_row;
+            for child in &mut state.child_states {
+                child.set_force_fetch_row(force_fetch_row);
+            }
             return;
         };
         if state.storage_index.pushdown_extract
@@ -1265,9 +1292,13 @@ impl ColumnData {
             // The field exists and is fully shredded: a pushed-down `struct_extract` of the
             // shredded data reads it.
             state.child_states.push(shredded_state);
-            return;
+        } else {
+            state.child_states.push(ColumnScanState::for_type(&shredded.ty));
         }
-        state.child_states.push(ColumnScanState::for_type(&shredded.ty));
+        let force_fetch_row = state.force_fetch_row;
+        for child in &mut state.child_states {
+            child.set_force_fetch_row(force_fetch_row);
+        }
     }
 
     /// The `struct_extract` of the shredded data of this VARIANT column that reads the
@@ -1413,13 +1444,18 @@ impl ColumnData {
                 .segment_state
                 .as_mut()
                 .ok_or_else(|| Error::internal("segment scan state missing"))?;
-            node.node.scan(
-                segment_state,
-                state.offset_in_column - node.row_start,
-                scan_count,
-                result,
-                result_offset + count - remaining,
-            )?;
+            let segment_row = state.offset_in_column - node.row_start;
+            let target_offset = result_offset + count - remaining;
+            if state.force_fetch_row {
+                // `ScanVector` under `force_fetch_row`: every row through `FetchRow`.
+                for row in 0..scan_count {
+                    node.node
+                        .fetch_row(segment_row + row as u64, result, target_offset + row)?;
+                }
+            } else {
+                node.node
+                    .scan(segment_state, segment_row, scan_count, result, target_offset)?;
+            }
             state.offset_in_column += scan_count as u64;
             remaining -= scan_count;
         }
@@ -2080,7 +2116,9 @@ impl ColumnData {
         let ColumnKind::Standard { validity } = &self.kind else {
             return Ok(None);
         };
-        if self.has_updates() || validity.has_updates() {
+        // `force_fetch_row` reads every row through `FetchRow` (`StandardColumnData::Filter`
+        // and `Select` fall back to the generic paths, whose vector scans fetch row by row).
+        if state.force_fetch_row || self.has_updates() || validity.has_updates() {
             return Ok(None);
         }
         while let Some((index, node)) = &state.current {

@@ -49,6 +49,9 @@ pub struct QueryOptions {
     pub force_external: bool,
     /// `PRAGMA verify_parallelism` (`ClientConfig::verify_parallelism`).
     pub verify_parallelism: bool,
+    /// `debug_force_fetch_row`: table scans fetch every row on its own
+    /// (`TableScanOptions::force_fetch_row`).
+    pub force_fetch_row: bool,
     /// The stack the plan's measure asks for: every task of the query, on whichever thread
     /// runs it, has at least that much (`task_scheduler::on_task_stack`).
     pub stack: usize,
@@ -72,6 +75,7 @@ impl Default for QueryOptions {
             stack: 0,
             force_external: false,
             verify_parallelism: false,
+            force_fetch_row: false,
             deadline: None,
             debug_verify_vector: crate::operators::DebugVectorVerification::None,
         }
@@ -151,6 +155,7 @@ impl QueryExecution {
         let client = Arc::new(QueryClient {
             force_external: options.force_external,
             verify_parallelism: options.verify_parallelism,
+            force_fetch_row: options.force_fetch_row,
             logger: opener.as_ref().and_then(|opener| opener.logger()),
             estimates: options.estimates.clone(),
             deadline: options.deadline,

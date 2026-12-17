@@ -8,7 +8,7 @@ use roastedduck_common::{Error, Result};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
 use super::chunk_info::ScanOptions;
-use super::column_data::{ColumnData, ColumnDataType};
+use super::column_data::{ColumnData, ColumnDataType, ColumnScanState};
 use super::row_group::{DeleteRecord, RowGroup, RowGroupAppendState, TableScanType, UpdateRecord};
 use super::row_group_reorderer::{RowGroupOrderOptions, order_row_groups};
 use super::scan_state::{CollectionScanState, ParallelCollectionScanState, ScanFilterInfo, StorageIndex};
@@ -437,6 +437,7 @@ impl RowGroupCollection {
         let row_groups = self.row_groups();
         state.max_row = row_groups.base_row_id + self.next_row_id();
         state.column_scans = RowGroup::column_scan_states(&self.types, column_ids, state.casts.as_ref())?;
+        ColumnScanState::set_force_fetch_row_all(&mut state.column_scans, state.force_fetch_row);
         state.row_group = None;
         let mut position = 0;
         while let Some(node) = row_groups.tree.get(position) {
@@ -465,6 +466,7 @@ impl RowGroupCollection {
         let row_groups = self.row_groups();
         state.max_row = end_row;
         state.column_scans = RowGroup::column_scan_states(&self.types, column_ids, state.casts.as_ref())?;
+        ColumnScanState::set_force_fetch_row_all(&mut state.column_scans, state.force_fetch_row);
         let (position, node) = row_groups
             .tree
             .find(start_row)
@@ -614,6 +616,7 @@ impl RowGroupCollection {
             if scan_state.column_scans.is_empty() {
                 scan_state.column_scans =
                     RowGroup::column_scan_states(&self.types, column_ids, scan_state.casts.as_ref())?;
+                ColumnScanState::set_force_fetch_row_all(&mut scan_state.column_scans, scan_state.force_fetch_row);
             }
             scan_state.row_groups = Some(row_groups);
             if node

@@ -23,6 +23,7 @@ pub(crate) mod libfsst;
 pub(crate) mod patas;
 pub(crate) mod primitive;
 pub(crate) mod rle;
+pub(crate) mod segment_reader;
 pub(crate) mod roaring;
 pub(crate) mod uncompressed;
 pub(crate) mod zstd;
