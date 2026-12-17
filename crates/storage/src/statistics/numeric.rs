@@ -122,7 +122,11 @@ pub trait StatsNative: NativeType + SqlOrd {
         self.zero_sign().is_some()
     }
     /// Widens `min..=max` by one value (`NumericStats::UpdateValue`).
-    #[inline]
+    #[allow(
+        clippy::inline_always,
+        reason = "compressors update statistics value by value; this must stay in their loops"
+    )]
+    #[inline(always)]
     fn update_value(value: Self, min: &mut Self, max: &mut Self) {
         if min.sql_gt(value) {
             *min = value;
