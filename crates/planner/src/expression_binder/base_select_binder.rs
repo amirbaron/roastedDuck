@@ -1182,11 +1182,17 @@ impl SelectBinder<'_> {
             let overload = function_binder
                 .bind_aggregate_overload(&functions, &types)?
                 .map_err(|error| error.with_position(location))?;
+            // 2.0.1 binds a windowed aggregate with its DISTINCT flag, so `count(DISTINCT x)
+            // OVER (...)` takes the comparison keys of `x` like the plain aggregate.
             let bound = function_binder.bind_aggregate_function(
                 overload,
                 std::mem::take(&mut children),
                 None,
-                AggregateType::NonDistinct,
+                if window.distinct {
+                    AggregateType::Distinct
+                } else {
+                    AggregateType::NonDistinct
+                },
                 None,
             )?;
             let return_type = bound.return_type.clone();

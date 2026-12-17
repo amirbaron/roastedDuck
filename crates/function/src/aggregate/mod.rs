@@ -533,6 +533,10 @@ pub enum AggregateCollation {
     /// `BindMinMax` / `MinMaxNBind`: an input with a collation (`MinMaxUsesCollation`) turns
     /// `min(x[, n])`/`max(x[, n])` into `arg_min(x, collated x[, n])`/`arg_max(...)`.
     MinMax,
+    /// 2.0.1 `FunctionCollationHandling::PUSH_DISTINCT_COLLATIONS` (`count`): a DISTINCT call
+    /// takes its arguments' comparison keys instead of the values, so values that compare
+    /// equal (collated strings, VARIANTs) count once; other calls keep their arguments.
+    PushDistinct,
 }
 
 /// One overload of an aggregate function.
