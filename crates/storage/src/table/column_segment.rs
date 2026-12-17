@@ -651,15 +651,20 @@ impl ColumnSegment {
 
     /// Appends rows `offset..offset + count` of `vector`; returns how many fit
     /// (`Append`). The segment statistics are updated.
+    /// Appends up to `count` rows of `vector` from `offset` (`ColumnSegment::Append`); the
+    /// statistics of the rows appended go to `append_stats` (`ColumnAppendState::append_stats`)
+    /// and to the segment's own.
     pub fn append(
         &self,
         state: &mut SegmentAppendState,
         vector: &Vector,
         offset: usize,
         count: usize,
+        append_stats: &mut BaseStatistics,
     ) -> Result<usize> {
-        let mut stats = self.statistics();
-        uncompressed::append(self, &state.buffer, &mut stats, vector, offset, count)
+        let copied = uncompressed::append(self, &state.buffer, append_stats, vector, offset, count)?;
+        self.statistics().merge(append_stats);
+        Ok(copied)
     }
 
     /// Truncates the segment to `new_count` rows (`RevertAppend`).

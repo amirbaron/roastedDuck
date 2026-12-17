@@ -1047,7 +1047,8 @@ impl Compressor for UncompressedCompressor {
             let Some((segment, state)) = &mut self.current else {
                 return Err(Error::internal("uncompressed segment missing"));
             };
-            let appended = segment.append(state, input, offset, count - offset)?;
+            let mut append_stats = BaseStatistics::create_empty(segment.logical_type().clone());
+            let appended = segment.append(state, input, offset, count - offset, &mut append_stats)?;
             offset += appended;
             if offset < count {
                 self.flush_segment(sink)?;

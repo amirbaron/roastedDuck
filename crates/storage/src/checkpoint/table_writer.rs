@@ -1009,6 +1009,9 @@ struct RowGroupWriteData {
     action: RowGroupWriteAction,
     /// Per column, its written segments, or `None` when its metadata is reused.
     columns: Vec<Option<PersistentColumnData>>,
+    /// Per column, the statistics of DuckDB's result column (see
+    /// [`checkpointed_column_statistics`]), `None` for a column left unloaded.
+    statistics: Vec<Option<BaseStatistics>>,
     /// The extra metadata blocks of the reused columns (partial reuse).
     reused_extras: PerColumnMetadataBlocks,
 }
@@ -1051,6 +1054,8 @@ pub struct PersistedRowGroup {
     pub row_group: Arc<RowGroup>,
     pub count: u64,
     pub columns: Vec<PersistentColumnData>,
+    /// Per column, the statistics the in-memory column has after the checkpoint.
+    pub statistics: Vec<Option<BaseStatistics>>,
     /// Where the columns' metadata now is.
     pub metadata: RowGroupMetadata,
 }
@@ -1115,7 +1120,17 @@ pub(crate) fn write_row_groups_to_disk(
             let types = column_types(collection, &data);
             Ok(Arc::new(match &append_blocks {
                 Some(append_blocks) => row_group.with_optimistic_write(io, &types, &data, append_blocks)?,
-                None => row_group.with_persistent(Arc::clone(io), types, data, RowGroupMetadata::default()),
+                None => {
+                    let statistics = data
+                        .iter()
+                        .map(|column| {
+                            let mut stats = BaseStatistics::create_empty(column.logical_type.clone());
+                            merge_persistent_statistics(column, &mut stats);
+                            Some(stats)
+                        })
+                        .collect();
+                    row_group.with_persistent(Arc::clone(io), types, data, RowGroupMetadata::default(), statistics)
+                }
             }))
         })
         .collect()
@@ -1180,6 +1195,7 @@ pub fn finish_table_checkpoint(
                         types,
                         w.columns,
                         w.metadata,
+                        w.statistics,
                     ))
                 }
                 None => row_group,
@@ -1223,6 +1239,7 @@ pub fn finish_table_checkpoint(
             types,
             written.columns,
             written.metadata,
+            written.statistics,
         ));
     }
     row_groups.tree().replace(nodes);
@@ -1306,6 +1323,7 @@ fn write_row_group_data(
     let reuse = |reused_extras| RowGroupWriteData {
         action: RowGroupWriteAction::ReuseExistingRowGroupMetadata,
         columns: Vec::new(),
+        statistics: Vec::new(),
         reused_extras,
     };
     if can_reuse_metadata && !row_group.has_changes() {
@@ -1343,16 +1361,20 @@ fn write_row_group_data(
         RowGroupWriteAction::FullyCheckpointRowGroup
     };
     let mut columns = Vec::with_capacity(row_group.column_count());
+    let mut statistics = Vec::with_capacity(row_group.column_count());
     let mut reused_columns = Vec::new();
     for index in 0..row_group.column_count() {
         let reused = partial_reuse
             && (!row_group.column_is_loaded(index) || !row_group.column(index)?.has_any_changes());
         if reused {
+            // The column object and its statistics carry over (or it stays unloaded).
             reused_columns.push(index);
             columns.push(None);
+            statistics.push(row_group.loaded_column_statistics(index)?);
             continue;
         }
         let column = row_group.column(index)?;
+        let keeps_segments = !column.has_any_changes();
         let mut context = CheckpointContext {
             info: blocks.compression_info(),
             writer: &mut *blocks,
@@ -1365,12 +1387,9 @@ fn write_row_group_data(
             storage_version: settings.storage_version,
             geometry_minimum_shredding_size: settings.geometry_minimum_shredding_size,
         };
-        columns.push(Some(checkpoint_column(
-            column,
-            count,
-            row_group_start,
-            &mut context,
-        )?));
+        let data = checkpoint_column(column, count, row_group_start, &mut context)?;
+        statistics.push(Some(checkpointed_column_statistics(column, &data, keeps_segments)?));
+        columns.push(Some(data));
     }
     let mut reused_extras = PerColumnMetadataBlocks::default();
     if partial_reuse {
@@ -1384,8 +1403,29 @@ fn write_row_group_data(
     Ok(RowGroupWriteData {
         action,
         columns,
+        statistics,
         reused_extras,
     })
+}
+
+/// The statistics DuckDB's in-memory column has once a checkpoint wrote it
+/// (`RowGroup::CheckpointColumn`: `result_col->MergeStatistics(checkpoint statistics)`). A
+/// column whose segments were all kept is its own result column, so the checkpoint's
+/// statistics are merged into the ones it has: sums such as `total_string_length` count
+/// its rows twice from then on, as in DuckDB. A rewritten column is a new one with the
+/// checkpoint's statistics.
+fn checkpointed_column_statistics(
+    column: &ColumnData,
+    data: &PersistentColumnData,
+    keeps_segments: bool,
+) -> Result<BaseStatistics> {
+    let mut checkpoint = BaseStatistics::create_empty(column.logical_type().clone());
+    merge_persistent_statistics(data, &mut checkpoint);
+    if keeps_segments {
+        column.merge_statistics(&checkpoint)?;
+        return column.statistics();
+    }
+    Ok(checkpoint)
 }
 
 /// The types of the columns of a written row group: the table's, as the stored data of a
@@ -1402,7 +1442,7 @@ fn column_types(
 }
 
 /// Merges the statistics of the columns of a row group whose data is not written again
-/// into `stats`: built columns contribute their statistics, the others are recorded in
+/// into `stats`: loaded columns contribute their statistics, the others are recorded in
 /// `incomplete` (`SetHasUnloadedColumn`), their statistics are the table's.
 fn merge_kept_column_statistics(
     row_group: &RowGroup,
@@ -1412,14 +1452,16 @@ fn merge_kept_column_statistics(
 ) -> Result<()> {
     // VARIANT columns are loaded for their statistics, whose shredding cannot be merged
     // with the previous table statistics.
-    if row_group.column_is_loaded(index)
-        || stats.logical_type().id() == roastedduck_types::LogicalTypeId::Variant
-    {
-        row_group.column(index)?.merge_into_statistics(stats)
-    } else {
-        incomplete.insert(index);
-        Ok(())
+    if stats.logical_type().id() == roastedduck_types::LogicalTypeId::Variant {
+        return row_group.column(index)?.merge_into_statistics(stats);
     }
+    match row_group.loaded_column_statistics(index)? {
+        Some(column) => stats.merge(&column),
+        None => {
+            incomplete.insert(index);
+        }
+    }
+    Ok(())
 }
 
 /// A row group of a table checkpoint once the vacuum ran: the row group (a merged one is
@@ -1822,6 +1864,7 @@ fn finalize_table(
             row_group: Arc::clone(row_group),
             count,
             columns,
+            statistics: data.statistics,
             metadata: RowGroupMetadata {
                 column_pointers: pointer.data_pointers.as_slice().into(),
                 has_metadata_blocks: pointer.has_metadata_blocks,

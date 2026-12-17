@@ -1170,6 +1170,13 @@ impl ColumnData {
         Ok(())
     }
 
+    /// Replaces the column statistics: a column built from a checkpoint's segments takes
+    /// the statistics DuckDB's column had after it.
+    pub(crate) fn replace_statistics(&self, statistics: BaseStatistics) -> Result<()> {
+        *self.stats_lock()? = statistics;
+        Ok(())
+    }
+
     /// Merges the column statistics into `other` (`MergeIntoStatistics`).
     pub fn merge_into_statistics(&self, other: &mut BaseStatistics) -> Result<()> {
         let stats = self.stats_lock()?;
@@ -2612,13 +2619,21 @@ impl ColumnData {
         Ok(state)
     }
 
-    /// Appends `count` rows of `vector` to a top-level column, updating its statistics.
-    pub fn append(&self, state: &mut ColumnAppendState, vector: &Vector, count: usize) -> Result<()> {
+    /// Appends `count` rows of `vector` to a top-level column and merges their statistics
+    /// into the column's, returning them for the table's (`Append` with `FinalizeAppend`:
+    /// each append's statistics are merged once, so that sums such as
+    /// `total_string_length` count every row once).
+    pub fn append(&self, state: &mut ColumnAppendState, vector: &Vector, count: usize) -> Result<BaseStatistics> {
         let stats = self.stats.as_ref().ok_or_else(|| {
             Error::internal("ColumnData::Append called on a column with a parent or without stats")
         })?;
-        let mut stats = stats.lock().unwrap_or_else(PoisonError::into_inner);
-        self.append_with_stats(&mut stats, state, vector, count)
+        let mut append_stats = BaseStatistics::create_empty(self.ty.clone());
+        self.append_with_stats(&mut append_stats, state, vector, count)?;
+        stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .merge(&append_stats);
+        Ok(append_stats)
     }
 
     /// Appends `count` rows of `vector`, merging into `stats` (the parent's statistics
@@ -2736,9 +2751,14 @@ impl ColumnData {
                 .segment_state
                 .as_mut()
                 .ok_or_else(|| Error::internal("append without a segment append state"))?;
-            let copied = current.node.append(segment_state, vector, offset, remaining)?;
+            // The statistics of only these rows (`append_stats`): merging the segment's whole
+            // statistics again would count sums such as `total_string_length` twice.
+            let mut append_stats = BaseStatistics::create_empty(self.ty.clone());
+            let copied = current
+                .node
+                .append(segment_state, vector, offset, remaining, &mut append_stats)?;
             self.count.fetch_add(copied as u64, Ordering::AcqRel);
-            stats.merge(&current.node.statistics());
+            stats.merge(&append_stats);
             if copied == remaining {
                 return Ok(());
             }

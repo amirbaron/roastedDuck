@@ -760,8 +760,8 @@ impl FsstEncoder {
     }
 
     /// `duckdb_fsst_compress` into an output buffer of `size` bytes: compression stops at the
-    /// first string whose next 511-byte chunk may not fit (`2 * chunk + 7` bytes); only the
-    /// strings compressed completely are returned.
+    /// first string that may not fit (`2 * length + 7` bytes); only the strings compressed
+    /// completely are returned.
     pub(crate) fn compress_with_limit(&self, strings: &[&[u8]], size: usize) -> Vec<Vec<u8>> {
         let st = &self.table;
         let mut no_suffix_opt = false;
@@ -776,25 +776,31 @@ impl FsstEncoder {
         {
             avoid_branch = true;
         }
-        let mut buf = [0u8; 512 + 8];
+        // `compressBulk` (2.0.1): each string is compressed in place up to 8 bytes before
+        // its end, so that every 8-byte load stays inside it; the rest (at most 8 bytes) is
+        // staged in `buf`, followed by the terminator, which no multibyte symbol contains.
+        let mut buf = [0u8; 8 + 1 + 8];
         let mut used = 0usize;
         let mut result = Vec::with_capacity(strings.len());
-        'lines: for string in strings {
-            let mut out = Vec::with_capacity(string.len() * 2 + 7);
-            let mut offset = 0;
-            loop {
-                let chunk = (string.len() - offset).min(511);
-                if 2 * chunk + 7 > size.saturating_sub(used + out.len()) {
-                    break 'lines;
-                }
-                buf[..chunk].copy_from_slice(&string[offset..offset + chunk]);
-                buf[chunk] = st.terminator as u8;
-                compress_chunk(st, &buf, chunk, no_suffix_opt, avoid_branch, &mut out);
-                offset += chunk;
-                if offset >= string.len() {
-                    break;
-                }
+        for string in strings {
+            let length = string.len();
+            if 2 * length + 7 > size.saturating_sub(used) {
+                break;
             }
+            let mut out = Vec::with_capacity(2 * length + 7);
+            let stopped = compress_range(
+                st,
+                string,
+                0,
+                length.saturating_sub(8),
+                no_suffix_opt,
+                avoid_branch,
+                &mut out,
+            );
+            let tail = length - stopped;
+            buf[..tail].copy_from_slice(&string[stopped..]);
+            buf[tail] = st.terminator as u8;
+            compress_range(st, &buf, 0, tail, no_suffix_opt, avoid_branch, &mut out);
             used += out.len();
             result.push(out);
         }
@@ -802,21 +808,23 @@ impl FsstEncoder {
     }
 }
 
-/// `compressVariant` of `compressBulk` over `buf[..end]` (followed by the terminator).
-fn compress_chunk(
+/// `compressVariant` of `compressBulk`: compresses `data[cur..end]` and returns where it
+/// stopped (at most 7 bytes past `end`). Every position reads the 8 bytes from it, which
+/// `data` must hold.
+fn compress_range(
     st: &SymbolTable,
-    buf: &[u8; 520],
+    data: &[u8],
+    mut cur: usize,
     end: usize,
     no_suffix_opt: bool,
     avoid_branch: bool,
     out: &mut Vec<u8>,
-) {
+) -> usize {
     let suffix_lim = st.suffix_lim;
     let byte_lim = (u32::from(st.n_symbols) + u32::from(st.zero_terminated))
         .wrapping_sub(u32::from(st.len_histo[0])) as u8;
-    let mut cur = 0;
     while cur < end {
-        let mut word = load_u64(buf, cur);
+        let mut word = load_u64(data, cur);
         let code = u32::from(st.short_codes[(word & 0xFFFF) as usize]);
         if no_suffix_opt && u16::from(code as u8) < suffix_lim {
             out.push(code as u8);
@@ -847,6 +855,7 @@ fn compress_chunk(
             cur += 1;
         }
     }
+    cur
 }
 
 /// An FSST decoder (`duckdb_fsst_decoder_t`).
@@ -1063,9 +1072,11 @@ mod tests {
 
     #[test]
     fn nul_length_candidates_match_frozen_fsst_table_and_records() {
-        // DuckDB 1.5.6's independently compiled vendored encoder. This was a
-        // real counterexample: sorting equal-priority lengths produced 8 symbols
-        // instead of 7 and different compressed rows (cross-decodes still passed).
+        // DuckDB's independently compiled vendored encoder (the symbol table of 1.5.6 and
+        // 2.0.1; the rows of 2.0.1, whose compressBulk no longer restarts every 511 bytes,
+        // from its libfsst.cpp compiled natively). This was a real counterexample:
+        // sorting equal-priority lengths produced 8 symbols instead of 7 and different
+        // compressed rows (cross-decodes still passed).
         let strings: Vec<Vec<u8>> = (1..1000)
             .map(|i| {
                 let mut value = b"a\0".repeat(i);
@@ -1098,7 +1109,7 @@ mod tests {
         {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         }
-        assert_eq!(hash, 0xabf2_5866_aef9_48ffu64);
+        assert_eq!(hash, 0x200a_9879_d633_d34cu64);
         let FsstImport::Imported(decoder, _) = FsstDecoder::import_checked(&header) else {
             panic!("symbol table");
         };

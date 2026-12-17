@@ -206,6 +206,12 @@ struct UnloadedColumns {
     /// Per column, its segments as just written by a checkpoint; taken when the column is
     /// built.
     data: Vec<Mutex<Option<Box<PersistentColumnData>>>>,
+    /// Per column, the statistics DuckDB's in-memory column has after the checkpoint that
+    /// wrote it (`RowGroup::CheckpointColumn` merges the checkpoint's statistics into the
+    /// column it keeps), which the column takes when built; `None` for a column read
+    /// from the file, whose statistics are its segments'. A column with them counts as
+    /// loaded for the next checkpoint's statistics.
+    statistics: Vec<Option<BaseStatistics>>,
 }
 
 impl Segment for RowGroup {
@@ -247,8 +253,12 @@ impl RowGroup {
         types: Arc<[LogicalType]>,
         data: Vec<PersistentColumnData>,
         metadata: RowGroupMetadata,
+        statistics: Vec<Option<BaseStatistics>>,
     ) -> Self {
-        let row_group = Self::from_persistent(io, types, data, self.count());
+        let mut row_group = Self::from_persistent(io, types, data, self.count());
+        if let Some(unloaded) = &mut row_group.unloaded {
+            unloaded.statistics = statistics;
+        }
         row_group
             .version_info_lock()
             .clone_from(&self.version_info_lock());
@@ -329,6 +339,7 @@ impl RowGroup {
                     .into_iter()
                     .map(|column| Mutex::new(Some(Box::new(column))))
                     .collect(),
+                statistics: Vec::new(),
             })),
             version_info: Mutex::default(),
             metadata: Mutex::default(),
@@ -357,6 +368,7 @@ impl RowGroup {
                 metadata: Some(metadata),
                 data: (0..pointers.len()).map(|_| Mutex::new(None)).collect(),
                 pointers,
+                statistics: Vec::new(),
             })),
             version_info: Mutex::default(),
             metadata: Mutex::new(stored),
@@ -405,6 +417,18 @@ impl RowGroup {
     /// Whether column `index` was built (`ColumnIsLoaded`).
     pub fn column_is_loaded(&self, index: usize) -> bool {
         self.columns.get(index).is_some_and(|slot| slot.get().is_some())
+    }
+
+    /// The statistics of column `index` if DuckDB would have the column loaded: a built
+    /// column's, or those a checkpoint left for it (`ColumnIsLoaded` and `GetStatistics`).
+    pub fn loaded_column_statistics(&self, index: usize) -> Result<Option<BaseStatistics>> {
+        if self.column_is_loaded(index) {
+            return self.column(index)?.statistics().map(Some);
+        }
+        Ok(self
+            .unloaded
+            .as_ref()
+            .and_then(|unloaded| unloaded.statistics.get(index).cloned().flatten()))
     }
 
     /// Whether anything must be written again: the row group was copied or moved,
@@ -497,6 +521,9 @@ impl RowGroup {
             (None, _, _) => return Err(Error::internal("row group column stored data already taken")),
         };
         let column = ColumnData::from_persistent(Arc::clone(&unloaded.io), index, ty.clone(), stored)?;
+        if let Some(Some(statistics)) = unloaded.statistics.get(index) {
+            column.replace_statistics(statistics.clone())?;
+        }
         let _ = slot.set(Arc::new(column));
         *data = None;
         drop(data);
@@ -954,14 +981,22 @@ impl RowGroup {
 
     /// Appends the first `count` rows of `chunk` (`Append`). The rows only become part of
     /// the row group with [`RowGroup::append_version_info`].
-    pub fn append(&self, state: &mut RowGroupAppendState, chunk: &DataChunk, count: usize) -> Result<()> {
+    /// Appends `count` rows of `chunk`; returns the statistics of the appended rows of each
+    /// column.
+    pub fn append(
+        &self,
+        state: &mut RowGroupAppendState,
+        chunk: &DataChunk,
+        count: usize,
+    ) -> Result<Vec<BaseStatistics>> {
+        let mut append_stats = Vec::with_capacity(chunk.columns().len());
         for ((column, column_state), vector) in
             self.columns()?.iter().zip(&mut state.states).zip(chunk.columns())
         {
-            column.append(column_state, vector, count)?;
+            append_stats.push(column.append(column_state, vector, count)?);
         }
         state.offset_in_row_group += count as u64;
-        Ok(())
+        Ok(append_stats)
     }
 
     /// Publishes `count` appended rows as inserted by the transaction, up to the row group

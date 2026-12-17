@@ -219,7 +219,8 @@ fn write_shredded_data(
     scan_variant_rows(column, count, |rows| {
         let (unshredded_vector, shredded_vector) = shred_rows(rows, shredded_type)?;
         unshredded.append(&mut unshredded_append, &unshredded_vector, rows.len())?;
-        shredded.append(&mut shredded_append, &shredded_vector, rows.len())
+        shredded.append(&mut shredded_append, &shredded_vector, rows.len())?;
+        Ok(())
     })?;
     Ok((unshredded, shredded))
 }

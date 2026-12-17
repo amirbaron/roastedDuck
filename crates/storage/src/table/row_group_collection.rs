@@ -795,7 +795,7 @@ impl RowGroupCollection {
                     )
                 };
                 let previous_allocation_size = state.current.node.allocation_size();
-                state
+                let append_stats = state
                     .current
                     .node
                     .append(&mut state.row_group_append, &piece, append_count)?;
@@ -808,7 +808,9 @@ impl RowGroupCollection {
                     Ordering::AcqRel,
                 );
                 let mut stats = self.stats();
-                state.current.node.merge_into_statistics(&mut stats.columns)?;
+                for (column_stats, appended) in stats.columns.iter_mut().zip(&append_stats) {
+                    column_stats.merge(appended);
+                }
             }
             remaining -= append_count;
             offset += append_count;
