@@ -603,8 +603,9 @@ pub(crate) fn must_skip_sampling(vectors_count: usize, vectors_sampled: usize, c
     count < SAMPLES_PER_VECTOR && vectors_sampled != 0
 }
 
-/// `AlpUtils::FindAndReplaceNullsInVector`: NULL slots get the first value whose index is
-/// not in `positions` (which, like DuckDB's buffer, may hold stale entries past `nulls`).
+/// `AlpUtils::FindAndReplaceNullsInVector`: the NULL slots (`positions[..nulls]`,
+/// ascending) get the first valid value of the vector, or 0 if there is none
+/// (`FindFirstValueNotInPositionsArray`).
 pub(crate) fn replace_nulls<T: Copy + Default>(
     values: &mut [T],
     positions: &[u16],
@@ -614,10 +615,19 @@ pub(crate) fn replace_nulls<T: Copy + Default>(
     if nulls == 0 {
         return;
     }
+    let null_positions = &positions[..nulls];
+    let mut next_null = 0;
     let replacement = (0..count)
-        .find(|&i| usize::from(positions[i]) != i)
+        .find(|&i| {
+            if next_null < nulls && usize::from(null_positions[next_null]) == i {
+                next_null += 1;
+                false
+            } else {
+                true
+            }
+        })
         .map_or_else(T::default, |i| values[i]);
-    for &position in &positions[..nulls] {
+    for &position in null_positions {
         values[usize::from(position)] = replacement;
     }
 }
@@ -656,7 +666,12 @@ fn encode_value<T: AlpFloat>(value: T, exponent: u8, factor: u8) -> i64 {
     if impossible_to_encode(encoded) {
         return ENCODING_UPPER_LIMIT as i64;
     }
-    encoded.add(T::MAGIC_NUMBER).sub(T::MAGIC_NUMBER).to_i64()
+    // 2.0.1 checks the rounded value again: rounding can carry it past the limit.
+    let rounded = encoded.add(T::MAGIC_NUMBER).sub(T::MAGIC_NUMBER);
+    if impossible_to_encode(rounded) {
+        return ENCODING_UPPER_LIMIT as i64;
+    }
+    rounded.to_i64()
 }
 
 /// `DryCompressToEstimateSize`: the estimated bits of `values` with the combination.

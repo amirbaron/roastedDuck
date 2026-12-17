@@ -105,7 +105,13 @@ pub(crate) struct ManagerShared {
     /// its object cache (`EncryptionKeyManager`): the keys of encrypted database files
     /// and of encrypted temporary files.
     encryption: Arc<TemporaryFileEncryption>,
+    /// `initial_column_segment_size` of the database instance: the bytes of the first
+    /// transient segment of a column (`ColumnData::AppendTransientSegment`).
+    initial_column_segment_size: AtomicU64,
 }
+
+/// The default `initial_column_segment_size`.
+pub const DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE: u64 = 2048;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -468,8 +474,22 @@ impl BufferManager {
                 temporary_id: AtomicI64::new(MAXIMUM_BLOCK),
                 evicted_data_per_tag: std::array::from_fn(|_| AtomicU64::new(0)),
                 encryption: Arc::default(),
+                initial_column_segment_size: AtomicU64::new(DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE),
             }),
         }
+    }
+
+    /// `initial_column_segment_size`: the bytes of the first transient segment of a
+    /// column, which the following ones double.
+    pub fn initial_column_segment_size(&self) -> u64 {
+        self.shared.initial_column_segment_size.load(Ordering::Relaxed)
+    }
+
+    /// Sets `initial_column_segment_size` (validated by the setting).
+    pub fn set_initial_column_segment_size(&self, size: u64) {
+        self.shared
+            .initial_column_segment_size
+            .store(size, Ordering::Relaxed);
     }
 
     pub fn pool(&self) -> &Arc<BufferPool> {

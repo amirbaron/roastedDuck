@@ -2251,18 +2251,41 @@ impl ColumnData {
     // Appends
     // ----------------------------------------------------------------------------------
 
-    /// Adds a fresh transient segment starting at row `start_row` (`AppendTransientSegment`).
-    fn append_transient_segment(&self, start_row: u64) -> Result<SegmentNode<ColumnSegment>> {
+    /// Adds a fresh transient segment starting at row `start_row` after `previous`, the
+    /// column's last segment (`AppendTransientSegment`). The first transient segment of a
+    /// column (none before it, or a persistent one) has `initial_column_segment_size` bytes,
+    /// each next one twice its predecessor's, up to a block; sizes from 1 KiB on are a power
+    /// of two less the block header, so that segments group into temporary blocks.
+    fn append_transient_segment(
+        &self,
+        start_row: u64,
+        previous: Option<&ColumnSegment>,
+    ) -> Result<SegmentNode<ColumnSegment>> {
         let block_manager = self.io.block_manager();
         let block_size = block_manager.block_size();
         let type_size = match self.ty.physical_type() {
             PhysicalType::Bit | PhysicalType::Bool => 1,
             other => other.size(),
         };
-        let mut segment_size = block_size;
-        if self.data_type() == ColumnDataType::InitialTransactionLocal && start_row == 0 {
-            segment_size = (STANDARD_VECTOR_SIZE * type_size).min(block_size);
+        let initial_bytes =
+            usize::try_from(self.io.buffer_manager().initial_column_segment_size()).unwrap_or(usize::MAX);
+        let mut segment_size = match previous {
+            Some(previous) if previous.segment_type() != super::column_segment::SegmentType::Persistent => {
+                previous.segment_size().saturating_mul(2)
+            }
+            _ => type_size.max(initial_bytes),
+        };
+        // Validity segments hold whole vectors of rows.
+        if self.ty.physical_type() == PhysicalType::Bit {
+            segment_size = segment_size.max(STANDARD_VECTOR_SIZE / 8);
         }
+        if segment_size >= 1024 {
+            segment_size = segment_size
+                .checked_next_power_of_two()
+                .unwrap_or(usize::MAX)
+                .saturating_sub(block_manager.block_header_size());
+        }
+        let segment_size = segment_size.min(block_size);
         let segment = ColumnSegment::create_transient(
             self.io.buffer_manager(),
             block_manager.as_ref(),
@@ -2553,8 +2576,8 @@ impl ColumnData {
                 {
                     node
                 }
-                Some(node) => self.append_transient_segment(node.row_end())?,
-                None => self.append_transient_segment(0)?,
+                Some(node) => self.append_transient_segment(node.row_end(), Some(&node.node))?,
+                None => self.append_transient_segment(0, None)?,
             };
             state.segment_state = Some(current.node.init_append()?);
             state.current = Some(current);
@@ -2719,7 +2742,7 @@ impl ColumnData {
             if copied == remaining {
                 return Ok(());
             }
-            let next = self.append_transient_segment(current.row_end())?;
+            let next = self.append_transient_segment(current.row_end(), Some(&current.node))?;
             state.segment_state = Some(next.node.init_append()?);
             state.current = Some(next);
             offset += copied;

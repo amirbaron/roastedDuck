@@ -13,7 +13,8 @@ use std::marker::PhantomData;
 
 use std::collections::HashMap;
 
-use roastedduck_common::{Error, Result};
+use roastedduck_common::libcxx::UnorderedOrder;
+use roastedduck_common::{Error, Result, libcxx_sort};
 use roastedduck_types::{LogicalType, PhysicalType, Vector};
 
 use super::alp::{
@@ -437,12 +438,25 @@ struct Dictionary {
 /// `right_bit_width`, and the dictionary (left parts by descending frequency; DuckDB's
 /// unstable sort orders equal frequencies arbitrarily, here by ascending left part).
 fn build_left_parts_dictionary(values: &[u64], right_bit_width: u8, persist: Option<&mut Dictionary>) -> f64 {
-    let mut counts: HashMap<u64, i32> = HashMap::new();
+    // `left_parts_hash`, an `unordered_map`: the left parts with the same count keep its
+    // (libc++) iteration order through the unstable (libc++) sort by count, which decides
+    // their dictionary slots.
+    let mut left_parts = UnorderedOrder::default();
+    let mut counts: Vec<i32> = Vec::new();
     for &value in values {
-        *counts.entry(value >> right_bit_width).or_insert(0) += 1;
+        let left = value >> right_bit_width;
+        let (inserted, slot) = left_parts.insert(left, left, |a: &u64, b: &u64| a == b);
+        if inserted {
+            counts.resize(counts.len().max(slot + 1), 0);
+        }
+        counts[slot] += 1;
     }
-    let mut sorted: Vec<(i32, u64)> = counts.into_iter().map(|(left, count)| (count, left)).collect();
-    sorted.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut sorted: Vec<(i32, u64)> = left_parts
+        .order()
+        .into_iter()
+        .map(|slot| (counts[slot], left_parts.keys()[slot]))
+        .collect();
+    libcxx_sort::sort(&mut sorted, &mut |a, b| a.0 > b.0);
     let exceptions: u32 = sorted
         .iter()
         .skip(MAX_DICTIONARY_SIZE)

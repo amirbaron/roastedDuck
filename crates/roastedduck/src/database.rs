@@ -1283,6 +1283,18 @@ impl DatabaseInstance {
         let buffer_manager = &self.env.buffer_manager;
         let name = name.to_ascii_lowercase();
         match name.as_str() {
+            "initial_column_segment_size" => {
+                // Validated by `InitialColumnSegmentSizeSetting::OnSet`; read by every append
+                // (`ColumnData::AppendTransientSegment`).
+                let size = match value {
+                    Some(value) => ValueCast::default_cast_as(value, &LogicalType::UBIGINT)?
+                        .as_u64()
+                        .unwrap_or(roastedduck_buffer::DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE),
+                    None => roastedduck_buffer::DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE,
+                };
+                buffer_manager.set_initial_column_segment_size(size);
+                Ok(())
+            }
             "enable_external_file_cache" => {
                 // `EnableExternalFileCacheSetting::OnSet`.
                 let enable = match value {
