@@ -1166,10 +1166,13 @@ impl SingleFileBlockManager {
             truncated = true;
         }
         let size = BLOCK_START + u64::try_from(state.max_block).unwrap_or(0) * self.block_alloc_size as u64;
-        drop(state);
+        // The lock is held until the file is cut (`single_file_block_lock` in `Truncate`): a
+        // block allocated meanwhile would lie past `size`, and its optimistic write could be
+        // cut off.
         if truncated || self.handle.size()? > size {
-            return self.handle.truncate(size);
+            self.handle.truncate(size)?;
         }
+        drop(state);
         Ok(())
     }
 
