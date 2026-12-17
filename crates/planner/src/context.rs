@@ -160,10 +160,11 @@ pub trait DatabaseState: std::fmt::Debug + Send + Sync {
 
     /// Makes the transaction use the attached database of `catalog` until it ends
     /// (`MetaTransaction::UseDatabase` in `DatabaseManager::GetDatabase(context, name)`),
-    /// so that no other connection closes it under the statement. `false` when it was
-    /// detached since the catalogs were listed: the name no longer finds it.
-    fn use_catalog(&self, _catalog: &Arc<Catalog>) -> bool {
-        true
+    /// so that no other connection closes it under the statement, and returns the catalog
+    /// its name finds now: `catalog`, or the one of the database attached under the name
+    /// since the catalogs were listed (`None` if there is none any more).
+    fn use_catalog<'a>(&'a self, catalog: &'a Arc<Catalog>) -> Option<&'a Arc<Catalog>> {
+        Some(catalog)
     }
 
     /// `MetaTransaction::GetTransaction` for a catalog met while looking through every
@@ -301,12 +302,10 @@ impl ClientContext {
             .catalogs
             .iter()
             .find(|catalog| catalog.name().eq_ignore_ascii_case(name))?;
-        if let Some(state) = state
-            && !state.use_catalog(found)
-        {
-            return None;
+        match state {
+            Some(state) => state.use_catalog(found),
+            None => Some(found),
         }
-        Some(found)
     }
 
     /// Whether catalog `catalog` has the schema `schema`.

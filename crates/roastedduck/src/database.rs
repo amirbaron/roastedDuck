@@ -155,6 +155,9 @@ struct TransactionDatabases {
     attached: Vec<Arc<Catalog>>,
     /// Whether the connection replays a WAL, and so finds the database still loading.
     replaying: bool,
+    /// The catalogs of databases attached under a listed catalog's name since the list
+    /// was made, which names find instead (append-only, so lookups can lend them out).
+    renamed: [std::sync::OnceLock<Arc<Catalog>>; 8],
 }
 
 impl InstanceState {
@@ -186,10 +189,26 @@ impl roastedduck_planner::DatabaseState for InstanceState {
             .map_or(&[], |transaction| &transaction.referenced)
     }
 
-    fn use_catalog(&self, catalog: &Arc<Catalog>) -> bool {
+    fn use_catalog<'a>(&'a self, catalog: &'a Arc<Catalog>) -> Option<&'a Arc<Catalog>> {
         // Names find the database the transaction uses first, so they meet no other
         // database of the name.
-        self.transaction_uses(catalog).unwrap_or(false)
+        if self.transaction_uses(catalog).unwrap_or(false) {
+            return Some(catalog);
+        }
+        // The listed database was detached or replaced since: the name finds what is
+        // attached under it now, as DuckDB looks it up when binding.
+        let transaction = self.transaction.as_ref()?;
+        let instance = self.instance.upgrade()?;
+        let current = instance
+            .databases
+            .get_used(catalog.name(), &transaction.used, transaction.replaying)?;
+        for slot in &transaction.renamed {
+            let stored = slot.get_or_init(|| Arc::clone(&current.catalog));
+            if Arc::ptr_eq(stored, &current.catalog) {
+                return Some(stored);
+            }
+        }
+        None
     }
 
     fn start_transaction(&self, catalog: &Arc<Catalog>) -> Result<()> {
@@ -2501,12 +2520,16 @@ impl Database {
         };
         // `AttachedDatabase::Initialize`: other connections find the database once it is
         // loaded, or never if loading fails.
-        let loaded = self.initialize_attached(&attached, options);
-        if loaded.is_err() {
-            self.instance.databases.remove(attached.name());
+        match self.initialize_attached(&attached, options) {
+            Ok(()) => {
+                self.instance.databases.finish_attach(&attached);
+                Ok(Some(attached))
+            }
+            Err(error) => {
+                self.instance.databases.remove_loading(&attached);
+                Err(error)
+            }
         }
-        attached.finish_loading();
-        loaded.map(|()| Some(attached))
     }
 
     /// Configures a newly attached database's storage and replays its WAL.
@@ -3851,7 +3874,7 @@ impl Connection {
             Some(used) => used,
             None => instance.database(&name)?,
         };
-        let started = !self.transactions.is_auto_commit() && self.used_databases.contains(&attached);
+        let started = !self.transactions.is_auto_commit() && self.used_databases.is_started(&attached);
         self.use_database(&attached)?;
         let transaction = self.transactions.current();
         if let crate::attached::DatabaseStorage::Postgres(catalog) = &attached.storage {
@@ -4378,6 +4401,7 @@ impl Connection {
                 .cloned()
                 .collect(),
             replaying: self.settings.planner.replaying_wal,
+            renamed: Default::default(),
         };
         let context = Arc::new(ClientContext {
             catalogs,
@@ -5802,6 +5826,7 @@ impl Connection {
         for name in &used {
             if let Some(database) = self.transaction_database(name) {
                 database.check_valid()?;
+                self.used_databases.start(&database)?;
             }
         }
         if modified.is_empty() {
@@ -5942,7 +5967,7 @@ impl Connection {
                             for database in self.database.instance().databases.all() {
                                 if database.validity.invalidated().is_none() && !database.is_loading() {
                                     transaction.access_database(database.name());
-                                    self.use_database(&database)?;
+                                    self.used_databases.start(&database)?;
                                 }
                             }
                         }

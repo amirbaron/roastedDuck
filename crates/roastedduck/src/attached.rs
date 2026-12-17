@@ -434,6 +434,10 @@ struct UsedDatabase {
     /// Whether the name still finds it: not after the transaction detached it itself
     /// (`MetaTransaction::DetachDatabase` erases it from `used_databases`).
     by_name: bool,
+    /// Whether the transaction runs in it (`MetaTransaction::GetTransaction`, its
+    /// `all_transactions`), not only names it: an invalidated database fails the commit
+    /// or rollback only then.
+    started: bool,
 }
 
 impl UsedDatabases {
@@ -465,8 +469,30 @@ impl UsedDatabases {
         used.push(UsedDatabase {
             database: Arc::clone(database),
             by_name: true,
+            started: false,
         });
         Ok(())
+    }
+
+    /// `MetaTransaction::GetTransaction`: the transaction runs in `database`, which it
+    /// then uses (see [`UsedDatabases::use_database`]).
+    pub fn start(&self, database: &Arc<AttachedDatabase>) -> Result<()> {
+        self.use_database(database)?;
+        if let Some(used) = self
+            .lock()
+            .iter_mut()
+            .find(|used| Arc::ptr_eq(&used.database, database))
+        {
+            used.started = true;
+        }
+        Ok(())
+    }
+
+    /// `MetaTransaction::TryGetTransaction`: whether the transaction runs in `database`.
+    pub fn is_started(&self, database: &Arc<AttachedDatabase>) -> bool {
+        self.lock()
+            .iter()
+            .any(|used| used.started && Arc::ptr_eq(&used.database, database))
     }
 
     /// `MetaTransaction::GetReferencedDatabase`: the database `name` finds in this
@@ -477,13 +503,6 @@ impl UsedDatabases {
             .iter()
             .find(|used| used.by_name && used.database.name().eq_ignore_ascii_case(name))
             .map(|used| Arc::clone(&used.database))
-    }
-
-    /// Whether the transaction uses `database`.
-    pub fn contains(&self, database: &Arc<AttachedDatabase>) -> bool {
-        self.lock()
-            .iter()
-            .any(|used| Arc::ptr_eq(&used.database, database))
     }
 
     /// The used database whose catalog is `catalog`.
@@ -527,10 +546,12 @@ impl UsedDatabases {
         }
     }
 
-    /// The reason a used database was invalidated, if one was.
+    /// The reason a database the transaction runs in was invalidated, if one was
+    /// (`MetaTransaction::Commit` / `Rollback` over `all_transactions`).
     pub fn invalidated(&self) -> Option<ByteString> {
         self.lock()
             .iter()
+            .filter(|used| used.started)
             .find_map(|used| used.database.validity.invalidated())
     }
 
@@ -902,7 +923,7 @@ impl DatabaseManager {
         let visible = || {
             databases
                 .iter()
-                .filter(|database| loading || !database.is_loading())
+                .filter(|database| is_visible(&databases, database, loading))
         };
         let mut catalogs: Vec<Arc<Catalog>> = visible()
             .filter(|database| database.name().eq_ignore_ascii_case(default))
@@ -934,10 +955,9 @@ impl DatabaseManager {
             return Some(database);
         }
         let databases = self.read();
-        let database = databases
-            .iter()
-            .find(|database| database.name().eq_ignore_ascii_case(name))
-            .filter(|database| loading || !database.is_loading())?;
+        let database = databases.iter().find(|database| {
+            database.name().eq_ignore_ascii_case(name) && is_visible(&databases, database, loading)
+        })?;
         // The name finds no other database in the transaction (checked above).
         used.use_database(database).ok()?;
         Some(Arc::clone(database))
@@ -951,7 +971,7 @@ impl DatabaseManager {
         let Some(database) = databases
             .iter()
             .find(|database| Arc::ptr_eq(&database.catalog, catalog))
-            .filter(|database| loading || !database.is_loading())
+            .filter(|database| is_visible(&databases, database, loading))
         else {
             return Ok(false);
         };
@@ -1003,10 +1023,7 @@ impl DatabaseManager {
     /// on (`DatabaseManager::DetachDatabase`). `None` if there is no such database.
     pub fn detach(&self, name: impl AsRef<[u8]>, checkpoint: bool) -> Option<Result<()>> {
         let _guard = self.attach_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        // A database still loading is not attached yet in DuckDB.
-        if self.get(&name).is_none_or(|database| database.is_loading()) {
-            return None;
-        }
+        // A database still loading is not attached yet in DuckDB (`remove` skips it).
         let database = self.remove(name)?;
         Some(self.retire(database, checkpoint))
     }
@@ -1076,9 +1093,9 @@ impl DatabaseManager {
     /// Removes the database called `name`.
     pub fn remove(&self, name: impl AsRef<[u8]>) -> Option<Arc<AttachedDatabase>> {
         let mut databases = self.write();
-        let position = databases
-            .iter()
-            .position(|database| database.name().eq_ignore_ascii_case(name.as_ref()))?;
+        let position = databases.iter().position(|database| {
+            database.name().eq_ignore_ascii_case(name.as_ref()) && !database.is_loading()
+        })?;
         Some(databases.remove(position))
     }
 
@@ -1454,17 +1471,43 @@ impl DatabaseManager {
             external_resource: Mutex::default(),
         });
         let mut databases = self.write();
-        if let Some(position) = databases
-            .iter()
-            .position(|existing| existing.name().eq_ignore_ascii_case(name.as_bytes()))
+        // `ATTACH OR REPLACE` (`FinalizeAttach`): a database file replaces the attached one
+        // once it is loaded (`finish_attach`); an in-memory one at once.
+        if !database.is_loading()
+            && let Some(position) = databases
+                .iter()
+                .position(|existing| existing.name().eq_ignore_ascii_case(name.as_bytes()))
         {
-            // `ATTACH OR REPLACE` (`FinalizeAttach`): the replaced database closes once no
-            // transaction uses it, as its last reference goes away in DuckDB.
             let old = databases.remove(position);
             let _ = self.retire(old, true);
         }
         databases.push(Arc::clone(&database));
         Ok(AttachStep::Done(Some(database)))
+    }
+
+    /// Ends the loading of `database` (`FinalizeAttach`): every connection finds it now, in
+    /// place of the database of its name it replaces (`ATTACH OR REPLACE`), which closes
+    /// once no transaction uses it, as its last reference goes away in DuckDB.
+    pub fn finish_attach(&self, database: &Arc<AttachedDatabase>) {
+        let mut databases = self.write();
+        let name = database.name();
+        let mut index = 0;
+        while index < databases.len() {
+            let other = &databases[index];
+            if !Arc::ptr_eq(other, database) && !other.is_loading() && other.name().eq_ignore_ascii_case(&name) {
+                let old = databases.remove(index);
+                let _ = self.retire(old, true);
+            } else {
+                index += 1;
+            }
+        }
+        database.finish_loading();
+    }
+
+    /// Removes `database`, whose loading failed: the database it would have replaced stays.
+    pub fn remove_loading(&self, database: &Arc<AttachedDatabase>) {
+        self.write().retain(|other| !Arc::ptr_eq(other, database));
+        database.finish_loading();
     }
 }
 
@@ -1473,6 +1516,20 @@ enum AttachStep {
     Done(Option<Arc<AttachedDatabase>>),
     /// A database of the name is still loading: wait for it, then try again.
     Loading(Arc<AttachedDatabase>),
+}
+
+/// Whether `database` is attached as far as a connection sees: a database still loading
+/// only to the connection replaying its WAL (`loading`), for which it also hides the
+/// database it replaces under the same name (`ATTACH OR REPLACE`, which DuckDB swaps in
+/// only after `Initialize`).
+fn is_visible(databases: &[Arc<AttachedDatabase>], database: &AttachedDatabase, loading: bool) -> bool {
+    if database.is_loading() {
+        return loading;
+    }
+    !loading
+        || !databases.iter().any(|other| {
+            other.is_loading() && !std::ptr::eq(&**other, database) && other.name().eq_ignore_ascii_case(&database.name())
+        })
 }
 
 /// The absolute form of a database path, for recognising the same file under different
