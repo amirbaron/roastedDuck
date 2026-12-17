@@ -216,6 +216,11 @@ impl MultiFileOptions {
                     .struct_children()
                     .map(|children| children.iter().map(|(name, _)| name.clone()).collect())
                     .unwrap_or_default();
+                if value.children().unwrap_or_default().is_empty() {
+                    return Err(Error::invalid_input(
+                        "'hive_types' must specify the type of at least one column",
+                    ));
+                }
                 for (name, child) in names.iter().zip(value.children().unwrap_or_default()) {
                     if child.logical_type().id() != LogicalTypeId::Varchar {
                         return Err(Error::invalid_input(roastedduck_common::byte_format!(

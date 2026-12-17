@@ -284,6 +284,49 @@ fn transform_to_string(
     builder.finish(target)
 }
 
+/// `TransformToBlob`: JSON strings go through the VARCHAR -> BLOB cast so their `\xNN`
+/// escapes decode into bytes; other values are their VARCHAR rendering as bytes (the cast
+/// would misread ordinary JSON escapes).
+fn transform_to_blob(
+    doc: &Doc<'_>,
+    vals: &Vals,
+    target: &LogicalType,
+    options: &mut TransformOptions,
+) -> Result<(Vector, bool)> {
+    let mut builder = StrBuilder::default();
+    let mut success = true;
+    let mut blob = Vec::new();
+    for (row, &val) in vals.iter().enumerate() {
+        let Some(val) = val.filter(|&val| !doc.is_null(val)) else {
+            builder.push_null();
+            continue;
+        };
+        match doc.tag(val) {
+            tag::STR | tag::STR_NOESC => {
+                blob.clear();
+                match roastedduck_types::blob::parse_text(doc.str(val), &mut blob) {
+                    Ok(()) => builder.push(&blob),
+                    Err(message) => {
+                        builder.push_null();
+                        options.fail(&mut success, row, || message);
+                    }
+                }
+            }
+            tag::RAW => builder.push(doc.str(val)),
+            tag::ARR | tag::OBJ => builder.push_with(|buf| write_val(buf, doc, val)),
+            tag::TRUE => builder.push(b"true"),
+            tag::FALSE => builder.push(b"false"),
+            tag::UINT => builder.push_with(|buf| crate::yyjson::write_u64(buf, doc.get_uint(val))),
+            tag::SINT => builder.push_with(|buf| crate::yyjson::write_i64(buf, doc.get_sint(val))),
+            _ => {
+                let text = Value::double(doc.get_real(val)).to_varchar().unwrap_or_default();
+                builder.push(text.as_bytes());
+            }
+        }
+    }
+    Ok((builder.finish(target)?, success))
+}
+
 /// `TransformToJSON`: the values as JSON text.
 fn transform_to_json(doc: &Doc<'_>, vals: &Vals, target: &LogicalType) -> Result<Vector> {
     let mut builder = StrBuilder::default();
@@ -1052,7 +1095,8 @@ fn transform_level(
         | L::TimestampSec
         | L::Uuid
         | L::Geometry => transform_from_string(doc, vals, target, options),
-        L::Varchar | L::Blob => Ok((transform_to_string(doc, vals, target, options)?, true)),
+        L::Varchar => Ok((transform_to_string(doc, vals, target, options)?, true)),
+        L::Blob => transform_to_blob(doc, vals, target, options),
         L::Struct => transform_struct(doc, vals, target, options),
         L::Tuple => transform_tuple(doc, vals, target, options),
         L::List => transform_list(doc, vals, target, options),

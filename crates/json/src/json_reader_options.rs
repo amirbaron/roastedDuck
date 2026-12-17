@@ -245,8 +245,33 @@ impl JsonReaderOptions {
                 }
                 self.timestamp_format = format;
             }
+            b"array" => {
+                // A shorthand for the format: a JSON array of values, or newline-delimited.
+                self.format = if as_bool(value) {
+                    JsonFormat::Array
+                } else {
+                    JsonFormat::NewlineDelimited
+                };
+            }
             b"records" => {
-                self.record_type = match as_text(value)?.as_str() {
+                // Tri-state; a boolean is accepted for 'true' and 'false'.
+                let arg = match value.logical_type().id() {
+                    LogicalTypeId::Boolean => {
+                        if as_bool(value) {
+                            "true".to_owned()
+                        } else {
+                            "false".to_owned()
+                        }
+                    }
+                    LogicalTypeId::Varchar => as_text(value)?,
+                    _ => {
+                        return Err(Error::binder(format!(
+                            "read_json \"records\" parameter must be a string ('auto', 'true' or 'false') or a boolean, not {}",
+                            value.logical_type()
+                        )));
+                    }
+                };
+                self.record_type = match arg.as_str() {
                     "auto" => JsonRecordType::AutoDetect,
                     "true" => JsonRecordType::Records,
                     "false" => JsonRecordType::Values,

@@ -39,6 +39,85 @@ pub(crate) struct StructureDescription {
     pub(crate) candidate_types: Vec<LogicalTypeId>,
     /// Whether an unsigned integer above `i64::MAX` was seen.
     pub(crate) has_large_ubigint: bool,
+    /// Whether the timestamp strings seen carry a UTC offset (TIMESTAMPTZ inference).
+    pub(crate) timestamp_offset_state: TimestampOffsetState,
+}
+
+/// Whether the timestamp strings of a position carry a UTC offset (`TimestampOffsetState`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TimestampOffsetState {
+    #[default]
+    Unknown,
+    WithOffset,
+    WithoutOffset,
+    /// Both were seen: neither TIMESTAMPTZ nor TIMESTAMP is safe, so VARCHAR.
+    Mixed,
+}
+
+/// `MergeTimestampOffsetState`: one commutative transition for refinement and merges, so
+/// thread scheduling cannot change the detected type. `Unknown` is the identity, `Mixed`
+/// is sticky.
+fn merge_timestamp_offset_state(a: TimestampOffsetState, b: TimestampOffsetState) -> TimestampOffsetState {
+    if a == TimestampOffsetState::Unknown {
+        return b;
+    }
+    if b == TimestampOffsetState::Unknown {
+        return a;
+    }
+    if a != b {
+        return TimestampOffsetState::Mixed;
+    }
+    a
+}
+
+/// `TimestampStringHasUtcOffset`: `Date::TryConvertDate` also reports an offset for the
+/// specials; only `Z` or `±HH[:MM]` after the time is a real one.
+fn timestamp_string_has_utc_offset(text: &[u8]) -> bool {
+    let Some(separator) = text.iter().position(|&c| c == b'T' || c == b' ') else {
+        return false;
+    };
+    let time_start = separator + 1;
+    if time_start >= text.len() {
+        return false;
+    }
+    for (i, &c) in text.iter().enumerate().skip(time_start) {
+        if c == b'Z' {
+            return true;
+        }
+        if c == b'+' || c == b'-' {
+            return roastedduck_types::timestamp::parse_utc_offset(text, i).is_some();
+        }
+    }
+    false
+}
+
+/// `UpdateTimestampOffsetState`: folds the offsets of this vector's timestamp strings into
+/// the sticky state of `description`.
+fn update_timestamp_offset_state(description: &mut StructureDescription, strings: &Vector, count: usize) {
+    let input = crate::json_executors::StrInput::new(strings);
+    for row in 0..count {
+        let Some(text) = input.get(row) else {
+            continue;
+        };
+        let Ok(parsed) = roastedduck_types::Timestamp::parse_parts(text, true) else {
+            continue;
+        };
+        if !parsed.timestamp.is_finite() {
+            continue;
+        }
+        if parsed.has_offset && !timestamp_string_has_utc_offset(text) {
+            continue;
+        }
+        let state = if parsed.has_offset {
+            TimestampOffsetState::WithOffset
+        } else {
+            TimestampOffsetState::WithoutOffset
+        };
+        description.timestamp_offset_state = merge_timestamp_offset_state(description.timestamp_offset_state, state);
+        if description.timestamp_offset_state == TimestampOffsetState::Mixed {
+            return;
+        }
+    }
 }
 
 impl StructureDescription {
@@ -49,6 +128,7 @@ impl StructureDescription {
             children: Vec::new(),
             candidate_types: Vec::new(),
             has_large_ubigint: false,
+            timestamp_offset_state: TimestampOffsetState::Unknown,
         }
     }
 
@@ -149,12 +229,17 @@ impl StructureNode {
     }
 
     /// `InitializeCandidateTypes`.
+    ///
+    /// TIMESTAMPTZ is a candidate only when the user gave no `timestamp_format`; it is tried
+    /// before TIMESTAMP (the candidates are tried from the back).
     pub(crate) fn initialize_candidate_types(
         &mut self,
         max_depth: u64,
         convert_strings_to_integers: bool,
+        user_specified_timestamp_format: bool,
         depth: u64,
     ) {
+        use LogicalTypeId as L;
         if depth >= max_depth {
             return;
         }
@@ -162,27 +247,22 @@ impl StructureNode {
         let [description] = self.descriptions.as_mut_slice() else {
             return;
         };
-        if description.ty == LogicalTypeId::Varchar && !initialized {
-            description.candidate_types = if convert_strings_to_integers {
-                vec![
-                    LogicalTypeId::Uuid,
-                    LogicalTypeId::BigInt,
-                    LogicalTypeId::Timestamp,
-                    LogicalTypeId::Date,
-                    LogicalTypeId::Time,
-                ]
-            } else {
-                vec![
-                    LogicalTypeId::Uuid,
-                    LogicalTypeId::Timestamp,
-                    LogicalTypeId::Date,
-                    LogicalTypeId::Time,
-                ]
+        if description.ty == L::Varchar && !initialized {
+            description.candidate_types = match (convert_strings_to_integers, user_specified_timestamp_format) {
+                (true, true) => vec![L::Uuid, L::BigInt, L::Timestamp, L::Date, L::Time],
+                (true, false) => vec![L::Uuid, L::BigInt, L::Timestamp, L::TimestampTz, L::Date, L::Time],
+                (false, true) => vec![L::Uuid, L::Timestamp, L::Date, L::Time],
+                (false, false) => vec![L::Uuid, L::Timestamp, L::TimestampTz, L::Date, L::Time],
             };
             self.initialized = true;
         } else {
             for child in &mut description.children {
-                child.initialize_candidate_types(max_depth, convert_strings_to_integers, depth + 1);
+                child.initialize_candidate_types(
+                    max_depth,
+                    convert_strings_to_integers,
+                    user_specified_timestamp_format,
+                    depth + 1,
+                );
             }
         }
     }
@@ -236,7 +316,21 @@ impl StructureNode {
                     return Ok(());
                 }
                 let strings = CandidateRefiner::string_vector(doc, vals)?;
-                refiner.eliminate_candidate_types(&mut description.candidate_types, &strings, vals.len())?;
+                // Monotonic across vectors: once mixed, refuse to guess.
+                if !refiner.user_specified_timestamp_format {
+                    update_timestamp_offset_state(description, &strings, vals.len());
+                    if description.timestamp_offset_state == TimestampOffsetState::Mixed {
+                        description.candidate_types.clear();
+                        return Ok(());
+                    }
+                }
+                let offset_state = description.timestamp_offset_state;
+                refiner.eliminate_candidate_types(
+                    &mut description.candidate_types,
+                    &strings,
+                    vals.len(),
+                    offset_state,
+                )?;
             }
             _ => {}
         }
@@ -250,6 +344,8 @@ impl StructureNode {
 pub(crate) struct CandidateRefiner<'a> {
     pub(crate) casts: &'a roastedduck_function::cast::CastFunctionSet,
     pub(crate) date_formats: &'a super::json_transform::DateFormatMap,
+    /// Whether the user gave a `timestamp_format` (TIMESTAMPTZ is then never inferred).
+    pub(crate) user_specified_timestamp_format: bool,
 }
 
 impl CandidateRefiner<'_> {
@@ -272,10 +368,20 @@ impl CandidateRefiner<'_> {
         candidates: &mut Vec<LogicalTypeId>,
         strings: &Vector,
         count: usize,
+        offset_state: TimestampOffsetState,
     ) -> Result<()> {
         use roastedduck_function::cast::{CastParameters, cast_vector};
         while let Some(&ty) = candidates.last() {
-            if let Some(formats) = self.date_formats.formats(ty) {
+            if ty == LogicalTypeId::TimestampTz
+                && (self.user_specified_timestamp_format || offset_state != TimestampOffsetState::WithOffset)
+            {
+                // TIMESTAMPTZ only when every non-null value seen carries an offset or Z.
+                candidates.pop();
+                continue;
+            }
+            if ty != LogicalTypeId::TimestampTz
+                && let Some(formats) = self.date_formats.formats(ty)
+            {
                 if eliminate_candidate_formats(formats, ty, strings, count) {
                     return Ok(());
                 }
@@ -578,6 +684,14 @@ fn merge_node_val(merged: &mut StructureNode, child: &StructureDescription, node
     }
     let was_initialized = merged.initialized;
     let merged_desc = &mut merged.descriptions[0];
+    // The offset state is sticky across parallel auto-detect tasks.
+    merged_desc.timestamp_offset_state =
+        merge_timestamp_offset_state(merged_desc.timestamp_offset_state, child.timestamp_offset_state);
+    if merged_desc.timestamp_offset_state == TimestampOffsetState::Mixed {
+        merged_desc.candidate_types.clear();
+        merged.initialized = true;
+        return;
+    }
     if !was_initialized {
         merged_desc.candidate_types.clone_from(&child.candidate_types);
     } else if merged_desc.candidate_types.is_empty() != child.candidate_types.is_empty()
@@ -838,6 +952,7 @@ pub(crate) fn candidate_logical_type(ty: LogicalTypeId) -> LogicalType {
         LogicalTypeId::Uuid => LogicalType::UUID,
         LogicalTypeId::BigInt => LogicalType::BIGINT,
         LogicalTypeId::Timestamp => LogicalType::TIMESTAMP,
+        LogicalTypeId::TimestampTz => LogicalType::TIMESTAMP_TZ,
         LogicalTypeId::Date => LogicalType::DATE,
         LogicalTypeId::Time => LogicalType::TIME,
         _ => LogicalType::VARCHAR,
@@ -866,9 +981,7 @@ fn structure_to_type_level(
         return json_type();
     }
     let [desc] = node.descriptions.as_slice() else {
-        if node.descriptions.is_empty() {
-            return null_type.clone();
-        }
+        // No data observed, or inconsistent types: the generic JSON type.
         return json_type();
     };
     match desc.ty {
@@ -891,7 +1004,7 @@ fn structure_to_type_level(
                 LogicalType::BIGINT
             }
         }
-        LogicalTypeId::SqlNull => null_type.clone(),
+        LogicalTypeId::SqlNull => LogicalType::SQLNULL,
         LogicalTypeId::Boolean => LogicalType::BOOLEAN,
         LogicalTypeId::BigInt => LogicalType::BIGINT,
         LogicalTypeId::HugeInt => LogicalType::HUGEINT,
