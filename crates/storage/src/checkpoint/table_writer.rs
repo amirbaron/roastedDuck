@@ -53,6 +53,10 @@ pub struct BlockWriter {
     next_order: u64,
     /// Every data block this checkpoint references, with the number of references.
     pub used_blocks: BTreeMap<BlockId, u32>,
+    /// The blocks whose reference count a segment sharing them raised, in the order it
+    /// happened (`IncreaseBlockReferenceCount` of a `FULL_CHECKPOINT` allocation), which
+    /// decides the order of the file's multi-use block list.
+    pub reference_order: Vec<BlockId>,
 }
 
 impl crate::index::IndexBufferWriter for BlockWriter {
@@ -419,6 +423,7 @@ impl BlockWriter {
             partial: BTreeMap::new(),
             next_order: 0,
             used_blocks: BTreeMap::new(),
+            reference_order: Vec::new(),
         }
     }
 
@@ -609,6 +614,7 @@ impl BlockWriter {
             block.use_count += 1;
             if !matches!(self.target, BlockTarget::AppendToTable(_)) {
                 *self.used_blocks.entry(block.block_id).or_insert(0) += 1;
+                self.reference_order.push(block.block_id);
             }
             return Ok(block);
         }

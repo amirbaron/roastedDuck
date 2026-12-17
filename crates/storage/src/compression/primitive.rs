@@ -77,18 +77,6 @@ pub(crate) fn load<T: Primitive>(data: &[u8], offset: usize) -> Result<T> {
         })
 }
 
-/// `data[offset..offset + len]`, failing on reads past the end of the segment's block.
-#[inline]
-pub(crate) fn slice(data: &[u8], offset: usize, len: usize) -> Result<&[u8]> {
-    data.get(offset..offset.saturating_add(len))
-        .filter(|bytes| bytes.len() == len)
-        .ok_or_else(|| {
-            corrupt(format!(
-                "read of {len} bytes at offset {offset} is out of the segment"
-            ))
-        })
-}
-
 /// Rounds `value` up to a multiple of 8 (`AlignValue`).
 #[inline]
 pub(crate) const fn align8(value: usize) -> usize {

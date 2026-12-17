@@ -525,7 +525,12 @@ impl<T: Primitive> RleCompressor<T> {
 impl<T: Primitive> Compressor for RleCompressor<T> {
     fn compress(&mut self, sink: &mut SegmentSink<'_>, input: &Vector, count: usize) -> Result<()> {
         let mut state = std::mem::replace(&mut self.state, RleState::new());
+        // `Append`: a NULL row marks the segment being written as having NULLs before the
+        // run it ends (if any) is written, as 2.0.1 does.
         let result = unified_values::<T>(input, count).try_for_each(|(value, valid)| {
+            if self.write_statistics && !valid {
+                self.stats.set_has_null_fast();
+            }
             state.update(value, valid, |v, c, n| self.write_value(sink, v, c, n))
         });
         self.state = state;

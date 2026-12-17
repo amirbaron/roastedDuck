@@ -367,7 +367,13 @@ fn read_distinct(d: &mut dyn Deserializer) -> Result<Option<DistinctStatistics>>
                 let data = d.read_data(len)?;
                 d.on_property_end()?;
                 d.on_object_end()?;
-                log = HyperLogLog::from_storage(storage_type, &data);
+                let sketch = HyperLogLog::from_storage(storage_type, &data);
+                if let Some(register) = sketch.as_ref().and_then(HyperLogLog::invalid_register) {
+                    return Err(Error::serialization(format!(
+                        "Invalid HyperLogLog register value {register}"
+                    )));
+                }
+                log = sketch;
             }
             d.on_nullable_end()?;
             d.on_optional_property_end(true)?;

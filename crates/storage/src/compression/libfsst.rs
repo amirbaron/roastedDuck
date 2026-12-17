@@ -879,16 +879,6 @@ pub(crate) fn invalid_compressed_string() -> roastedduck_common::Error {
 const FSST_CORRUPT: u64 = 32_774_747_032_022_883;
 
 impl FsstDecoder {
-    /// `duckdb_fsst_import`: reads a serialized symbol table; `None` when `buf` holds no
-    /// symbol table (a version mismatch, e.g. the zeroed table of an all-empty segment).
-    /// Returns the decoder and the number of bytes read.
-    pub(crate) fn import(buf: &[u8]) -> Option<(Self, usize)> {
-        match Self::import_checked(buf) {
-            FsstImport::Imported(decoder, consumed) => Some((decoder, consumed)),
-            FsstImport::VersionMismatch | FsstImport::OutOfBounds => None,
-        }
-    }
-
     /// `duckdb_fsst_import` with DuckDB 2.0.1's outcomes: a buffer too short for the header
     /// or the symbols the histogram describes is `DUCKDB_FSST_IMPORT_OUT_OF_BOUNDS`, a
     /// version mismatch (no symbol table) `DUCKDB_FSST_IMPORT_VERSION_MISMATCH`.
@@ -1039,7 +1029,9 @@ mod tests {
         let encoder = FsstEncoder::create(strings);
         let table = encoder.export();
         assert!(table.len() <= FSST_DECODER_SIZE);
-        let (decoder, read) = FsstDecoder::import(&table).expect("symbol table");
+        let FsstImport::Imported(decoder, read) = FsstDecoder::import_checked(&table) else {
+            panic!("symbol table");
+        };
         assert_eq!(read, table.len());
         let compressed = encoder.compress(strings);
         for (original, packed) in strings.iter().zip(&compressed) {
@@ -1107,7 +1099,9 @@ mod tests {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         }
         assert_eq!(hash, 0xabf2_5866_aef9_48ffu64);
-        let (decoder, _) = FsstDecoder::import(&header).unwrap();
+        let FsstImport::Imported(decoder, _) = FsstDecoder::import_checked(&header) else {
+            panic!("symbol table");
+        };
         for (original, packed) in strings.iter().zip(compressed) {
             assert_eq!(decoder.decompress(&packed), *original);
         }

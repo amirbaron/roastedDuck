@@ -71,17 +71,9 @@ impl<'a> SegmentReader<'a> {
         self.data.len() - self.position
     }
 
-    pub(crate) fn finished(&self) -> bool {
-        self.position == self.data.len()
-    }
-
     /// The whole range the reader covers.
     pub(crate) fn bytes(&self) -> &'a [u8] {
         self.data
-    }
-
-    pub(crate) fn context(&self) -> &'static str {
-        self.context
     }
 
     fn error(&self, what: &str) -> Error {
@@ -208,13 +200,6 @@ impl<'a> SegmentReader<'a> {
         Ok(result)
     }
 
-    /// `ReadBytesInto`: copies the next `destination.len()` bytes.
-    pub(crate) fn read_bytes_into(&mut self, destination: &mut [u8]) -> Result<()> {
-        let source = self.read_bytes(destination.len())?;
-        destination.copy_from_slice(source);
-        Ok(())
-    }
-
     /// `ReadBytesIntoArray`: copies `length` bytes into a fixed-size buffer of `capacity`
     /// bytes (a codec's vector state).
     pub(crate) fn read_bytes_into_capacity(&mut self, length: usize, capacity: usize) -> Result<&'a [u8]> {
@@ -305,15 +290,6 @@ impl<'a> SegmentReader<'a> {
         Ok(result)
     }
 
-    /// `GetArrayElement<T>`: element `index` of the `array_count` elements at byte `offset`.
-    pub(crate) fn get_array_element<T: Primitive>(&self, offset: usize, array_count: usize, index: usize) -> Result<T> {
-        self.check_array::<T>(offset, array_count)?;
-        if index >= array_count {
-            return Err(self.array_error());
-        }
-        Ok(T::load(&self.data[offset + index * T::SIZE..]))
-    }
-
     /// `ReadSubReader`: a reader over the next `length` bytes; this one moves past them.
     pub(crate) fn read_sub_reader(&mut self, length: usize, context: &'static str) -> Result<Self> {
         self.check_forward_read(length)?;
@@ -326,12 +302,6 @@ impl<'a> SegmentReader<'a> {
     pub(crate) fn sub_reader(&self, offset: usize, length: usize, context: &'static str) -> Result<Self> {
         self.check_range(offset, length)?;
         Ok(Self::new(&self.data[offset..offset + length], context))
-    }
-
-    /// `GetArraySubReader<T>`: a reader over `count` elements of `T` at byte `offset`.
-    pub(crate) fn array_sub_reader<T: Primitive>(&self, offset: usize, count: usize, context: &'static str) -> Result<Self> {
-        self.check_array::<T>(offset, count)?;
-        self.sub_reader(offset, count * T::SIZE, context)
     }
 
     /// `Skip`.
@@ -369,11 +339,6 @@ impl<'a> SegmentReader<'a> {
 /// `alignof(T)` of the C++ type stored: at most 8 (`hugeint_t` is two 64-bit words).
 pub(crate) const fn align_of_stored<T: Primitive>() -> usize {
     if T::SIZE < 8 { T::SIZE } else { 8 }
-}
-
-/// Little-endian elements of `T` in `bytes` (an array the reader validated).
-pub(crate) fn array_get<T: Primitive>(bytes: &[u8], index: usize) -> T {
-    T::load(&bytes[index * T::SIZE..])
 }
 
 #[cfg(test)]

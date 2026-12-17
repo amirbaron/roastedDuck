@@ -1053,7 +1053,7 @@ fn write_checkpoint_data(
         vector_size: STANDARD_VECTOR_SIZE,
         storage_compatibility: block_manager.storage_version(),
     };
-    block_manager.write_header(metadata, header, &blocks.used_blocks, abort)?;
+    block_manager.write_header(metadata, header, &blocks.used_blocks, &blocks.reference_order, abort)?;
     abort.check(CheckpointAbort::BeforeTruncate)?;
     block_manager.truncate()?;
     abort.check(CheckpointAbort::BeforeWalFinish)?;
@@ -1158,6 +1158,7 @@ fn serialize_indexes(
         for (block, count) in index_blocks.used_blocks {
             *blocks.used_blocks.entry(block).or_insert(0) += count;
         }
+        blocks.reference_order.extend(index_blocks.reference_order);
         infos.push(info);
     }
     Ok(infos)
