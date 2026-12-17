@@ -1217,6 +1217,7 @@ test/sql/cast/boolean_autocast.test
 test/sql/cast/cast_error_location.test
 test/sql/cast/decimal_cast.test
 test/sql/cast/decimal_constexpr_limits.test
+test/sql/cast/decimal_float_cast.test
 test/sql/cast/decimal_hugeint_zero_to_double.test
 test/sql/cast/decimal_integer_cast.test
 test/sql/cast/dot_function_missing_error.test
@@ -2502,6 +2503,7 @@ test/sql/function/numeric/test_pg_math.test
 test/sql/function/numeric/test_pow.test
 test/sql/function/numeric/test_random.test
 test/sql/function/numeric/test_round.test
+test/sql/function/numeric/test_round_double_exact_midpoint.test
 test/sql/function/numeric/test_round_even.test
 test/sql/function/numeric/test_round_integers.test
 test/sql/function/numeric/test_sign_bit.test
