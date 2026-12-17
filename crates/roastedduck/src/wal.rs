@@ -130,7 +130,32 @@ fn check_header(
     file: WalFile,
     state: &mut ScanState,
 ) -> Result<u64> {
-    let header = reader.read_header()?;
+    // The header is checked before the end of its entry is read (`ReplayVersion` within
+    // `ReplayEntry`): a WAL of another file or checkpoint iteration is that error, never a
+    // torn entry the replay would cut off.
+    let header = reader.read_header_checked(|header| {
+        let (Some(identifier), Some(iteration)) = (header.db_identifier, header.checkpoint_iteration) else {
+            return Ok(());
+        };
+        let block_manager = storage.block_manager();
+        if identifier != block_manager.db_identifier() {
+            return Err(io_error("WAL does not match database file."));
+        }
+        let expected = block_manager.checkpoint_iteration();
+        if expected != iteration {
+            if iteration.wrapping_add(1) == expected {
+                // The WAL was checkpointed, but not removed before the process stopped.
+                state.expected_checkpoint = Some(expected);
+                return Ok(());
+            }
+            // The checkpoint WAL of a checkpoint that did not write its header yet.
+            if file == WalFile::Checkpoint && iteration == expected.wrapping_add(1) {
+                return Ok(());
+            }
+            return Err(version_error(iteration, expected));
+        }
+        Ok(())
+    })?;
     if !matches!(
         header.version,
         1 | WAL_VERSION_NUMBER | WAL_ENCRYPTED_VERSION_NUMBER
@@ -139,26 +164,6 @@ fn check_header(
             "Failed to read WAL of version {} - can only read version 1, 2 and 3 (encrypted)",
             header.version
         )));
-    }
-    let (Some(identifier), Some(iteration)) = (header.db_identifier, header.checkpoint_iteration) else {
-        return Ok(header.version);
-    };
-    let block_manager = storage.block_manager();
-    if identifier != block_manager.db_identifier() {
-        return Err(io_error("WAL does not match database file."));
-    }
-    let expected = block_manager.checkpoint_iteration();
-    if expected != iteration {
-        if iteration + 1 == expected {
-            // The WAL was checkpointed, but not removed before the process stopped.
-            state.expected_checkpoint = Some(expected);
-            return Ok(header.version);
-        }
-        // The checkpoint WAL of a checkpoint that did not write its header yet.
-        if file == WalFile::Checkpoint && iteration == expected + 1 {
-            return Ok(header.version);
-        }
-        return Err(version_error(iteration, expected));
     }
     Ok(header.version)
 }

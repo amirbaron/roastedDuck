@@ -970,6 +970,13 @@ impl WalReader {
 
     /// Reads the header object (the first, unframed entry).
     pub fn read_header(&mut self) -> Result<WalHeader> {
+        self.read_header_checked(|_| Ok(()))
+    }
+
+    /// [`WalReader::read_header`] that runs `check` on the header's fields before the end
+    /// of the entry is read, as `ReplayVersion` checks them inside `ReplayEntry`: a header
+    /// that does not belong to the database is that error, not a torn entry.
+    pub fn read_header_checked(&mut self, check: impl FnOnce(&WalHeader) -> Result<()>) -> Result<WalHeader> {
         let mut deserializer = StreamDeserializer::new(self);
         deserializer.begin()?;
         let d: &mut dyn Deserializer = &mut deserializer;
@@ -990,23 +997,28 @@ impl WalReader {
         if d.on_optional_property_begin(102, "db_identifier")? {
             let count = d.on_list_begin()?;
             for index in 0..count {
-                let byte = d.read_u8()?;
-                if let Some(slot) = identifier.get_mut(index) {
-                    *slot = byte;
-                }
+                let Some(slot) = identifier.get_mut(index) else {
+                    return Err(Error::new(
+                        ErrorKind::DataCorruption,
+                        "Corrupt file - database identifier in header out of range",
+                    ));
+                };
+                *slot = d.read_u8()?;
+                has_identifier = true;
             }
             d.on_list_end()?;
             d.on_optional_property_end(true)?;
-            has_identifier = true;
         }
         let checkpoint_iteration: Option<u64> = d.read_optional(103, "checkpoint_iteration")?;
-        deserializer.end()?;
-        self.version = version;
-        Ok(WalHeader {
+        let header = WalHeader {
             version,
             db_identifier: has_identifier.then_some(identifier),
             checkpoint_iteration,
-        })
+        };
+        check(&header)?;
+        deserializer.end()?;
+        self.version = version;
+        Ok(header)
     }
 
     /// The WAL's version (1 for WALs written before v0.10).
