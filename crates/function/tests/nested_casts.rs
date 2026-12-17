@@ -292,19 +292,18 @@ fn blob_bit_uuid_casts() {
         cast(&empty, &LogicalType::BIT, false),
         "Conversion Error: Cannot cast empty BLOB to BIT"
     );
-    assert_eq!(
-        cast(&empty, &LogicalType::BIT, true),
-        "Conversion Error: Cannot cast empty BLOB to BIT"
-    );
+    // 2.0.1 assigns the error: TRY_CAST gives NULL.
+    assert_eq!(cast(&empty, &LogicalType::BIT, true), "NULL");
     assert_eq!(
         cast(&typed("0101", &LogicalType::BIT), &LogicalType::INTEGER, false),
         "5"
     );
     let long_bits = typed("010101010101010101", &LogicalType::BIT);
     assert_eq!(
-        cast(&long_bits, &LogicalType::TINYINT, true),
+        cast(&long_bits, &LogicalType::TINYINT, false),
         "Conversion Error: Bitstring doesn't fit inside of INT8"
     );
+    assert_eq!(cast(&long_bits, &LogicalType::TINYINT, true), "NULL");
     let uuid = typed("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", &LogicalType::UUID);
     assert_eq!(
         cast(&uuid, &LogicalType::BLOB, false),
