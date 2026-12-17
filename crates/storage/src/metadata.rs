@@ -303,11 +303,14 @@ impl MetadataManager {
     pub fn from_disk_pointer(&self, pointer: MetaBlockPointer) -> Result<MetadataPointer> {
         let block_id = pointer.block_id();
         if !self.lock().contains_key(block_id) {
-            return Err(Error::internal(format!(
-                "Failed to load metadata pointer (id {block_id}, idx {}, ptr {})\n",
-                pointer.block_index(),
-                pointer.block_pointer
-            )));
+            return Err(Error::new(
+                ErrorKind::DataCorruption,
+                format!(
+                    "Failed to load metadata pointer (id {block_id}, idx {}, ptr {})\n",
+                    pointer.block_index(),
+                    pointer.block_pointer
+                ),
+            ));
         }
         Ok(MetadataPointer {
             block_index: block_id,

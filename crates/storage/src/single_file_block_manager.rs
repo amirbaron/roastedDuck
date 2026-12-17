@@ -1213,10 +1213,14 @@ fn verify_checksum(block: &[u8], delta: usize, location: u64) -> Result<()> {
     let stored = u64::from_le_bytes(stored);
     let computed = checksum(&block[delta + DEFAULT_BLOCK_HEADER_SIZE..]);
     if stored != computed {
-        return Err(io_error(roastedduck_common::byte_format!(
-            "Corrupt database file: computed checksum {computed} does not match stored checksum {stored} in block \
-             at location {location}"
-        )));
+        // 2.0.1 raises a `DataCorruptionException` (1.5.6 an `IOException`).
+        return Err(Error::new_bytes(
+            ErrorKind::DataCorruption,
+            roastedduck_common::byte_format!(
+                "Corrupt database file: computed checksum {computed} does not match stored checksum {stored} in \
+                 block at location {location}"
+            ),
+        ));
     }
     Ok(())
 }

@@ -1266,7 +1266,10 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
     // The stored index data per table, taken by the index entries that follow
     // (`DataTableInfo::ExtractIndexStorageInfo`).
     let mut index_storage: Vec<(SchemaKey, roastedduck_common::ByteString, Vec<ArtStorageInfo>)> = Vec::new();
-    let mut reader = MetadataReader::new(metadata, meta_block, true)?;
+    // `CheckpointReader::LoadFromStorage` reads the metadata blocks the free list
+    // registered (`EXISTING_BLOCKS`): a catalog pointer to another block is corruption
+    // ("Failed to load metadata pointer").
+    let mut reader = MetadataReader::new(metadata, meta_block, false)?;
     let mut deserializer =
         StreamDeserializer::new(&mut reader).with_storage_version(storage.block_manager().storage_version());
     deserializer.begin()?;
