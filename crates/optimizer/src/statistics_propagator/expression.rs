@@ -627,6 +627,9 @@ pub(super) fn try_propagate_cast(
     if source.id() == LogicalTypeId::Variant {
         return propagate_variant_cast(stats, target);
     }
+    if target.id() == LogicalTypeId::Variant {
+        return roastedduck_storage::statistics::statistics_propagate_to_variant(source, stats);
+    }
     if !can_propagate_cast(source, target) {
         return None;
     }

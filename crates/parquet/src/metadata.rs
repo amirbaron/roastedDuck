@@ -536,7 +536,11 @@ fn schema_rows(reader: &ParquetReader) -> Result<Vec<Vec<Value>>> {
         collect_element_types(column, &mut element_types);
     }
     for (index, element) in metadata.schema.iter().enumerate() {
-        let duckdb_type = optional(element_types[index].clone(), Value::varchar, &LogicalType::VARCHAR);
+        // A name that is not UTF-8 makes the type text invalid as a VARCHAR, as in C++.
+        let duckdb_type = match &element_types[index] {
+            Some(text) => Value::try_varchar(text)?,
+            None => Value::null(LogicalType::VARCHAR),
+        };
         rows.push(vec![
             Value::try_varchar(reader.file_name())?,
             Value::try_varchar(&element.name)?,
@@ -558,12 +562,12 @@ fn schema_rows(reader: &ParquetReader) -> Result<Vec<Vec<Value>>> {
 
 /// `CollectElementTypes`: a group collapsed into its only child has the type of that
 /// child.
-fn collect_element_types(schema: &ColumnSchema, element_types: &mut [Option<String>]) {
+fn collect_element_types(schema: &ColumnSchema, element_types: &mut [Option<roastedduck_common::ByteString>]) {
     for index in [schema.parent_schema_index, schema.schema_index].into_iter().flatten() {
         if let Some(slot) = element_types.get_mut(index)
             && slot.is_none()
         {
-            *slot = Some(schema.logical_type.to_string());
+            *slot = Some(schema.logical_type.to_bytes());
         }
     }
     for child in &schema.children {

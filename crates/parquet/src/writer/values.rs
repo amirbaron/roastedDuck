@@ -509,11 +509,15 @@ where
             }
             filter
         });
-        // The dictionary values make the statistics, unless every row updated them.
+        // The dictionary values make the statistics, unless every row updated them or the
+        // chunk statistics are the merged page statistics (page index).
         let dictionary_stats = self.dictionary_stats.take();
-        if let (Some(dictionary_stats), true, false) =
-            (dictionary_stats, self.stats.is_some(), self.stats_per_occurrence)
-        {
+        if let (Some(dictionary_stats), true, false, false) = (
+            dictionary_stats,
+            self.stats.is_some(),
+            self.stats_per_occurrence,
+            options.write_page_index,
+        ) {
             self.stats = Some(dictionary_stats);
         }
         Ok(DictionaryPage {

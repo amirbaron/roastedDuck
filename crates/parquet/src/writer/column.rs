@@ -1361,6 +1361,13 @@ impl PrimitiveWriter {
             // The distinct count is part of the statistics written below.
             meta.dictionary_page_offset = Some(start_offset as i64);
             let dictionary = self.values.flush_dictionary(options)?;
+            // `FlushDictionary` updates the chunk's statistics (an ENUM's come from its
+            // dictionary): with the page index those are the merged page statistics.
+            if self.write_page_index
+                && let (Some(chunk), Some(stats)) = (&mut self.chunk_stats, self.values.stats())
+            {
+                chunk.merge(stats);
+            }
             bloom_filter = dictionary.bloom_filter;
             let mut compressed = Vec::new();
             compress(

@@ -87,9 +87,11 @@ pub(super) fn propagate_scalar_function(
             }
             Ok(None)
         }
-        // `StructPackStats`: the fields have the statistics of the arguments.
+        // `StructPackStats`: the fields have the statistics of the arguments; the struct
+        // itself is never NULL.
         b"struct_pack" | b"row" => {
             let mut stats = BaseStatistics::create_unknown(expression.return_type.clone());
+            stats.set_validity(false, true);
             if let Some(children) = stats.struct_children_mut() {
                 for (child, argument) in children.iter_mut().zip(child_stats) {
                     child.clone_from(argument);

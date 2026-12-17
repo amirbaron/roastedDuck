@@ -882,8 +882,11 @@ impl roastedduck_common::byte_format::NativeByteFormat for LogicalType {
 }
 impl fmt::Display for LogicalType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A name read from a file can be any bytes: shown lossily rather than failing (a
+        // `Display` error makes `to_string` and `format!` panic). Byte-exact text comes
+        // from `to_bytes`.
         let bytes = self.to_bytes();
-        f.write_str(bytes.to_str().map_err(|_| fmt::Error)?)
+        f.write_str(&String::from_utf8_lossy(bytes.as_bytes()))
     }
 }
 

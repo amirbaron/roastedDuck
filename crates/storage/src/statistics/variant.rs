@@ -345,6 +345,73 @@ pub fn find_child_stats<'a>(
     }
 }
 
+/// `TryBuildShreddingStats`: the shredding statistics of values of `ty` with statistics
+/// `input`, or `None` when the type has no single consistent shredding (an empty STRUCT, a
+/// MAP, UNION, ENUM or JSON).
+fn try_build_shredding_stats(ty: &LogicalType, input: &BaseStatistics) -> Option<BaseStatistics> {
+    match ty.id() {
+        LogicalTypeId::Struct => {
+            let fields = ty.struct_children()?;
+            if fields.is_empty() {
+                return None;
+            }
+            let inputs = input.struct_children()?;
+            let mut typed_children = Vec::with_capacity(fields.len());
+            let mut child_stats = Vec::with_capacity(fields.len());
+            for ((name, field_type), field_input) in fields.iter().zip(inputs) {
+                let child = try_build_shredding_stats(field_type, field_input)?;
+                typed_children.push((name.clone(), child.logical_type().clone()));
+                child_stats.push(child);
+            }
+            let mut typed = BaseStatistics::create_empty(LogicalType::struct_type(typed_children));
+            if let Some(children) = typed.struct_children_mut() {
+                for (slot, child) in children.iter_mut().zip(child_stats) {
+                    *slot = child;
+                }
+            }
+            typed.set_validity(input.can_have_null(), input.can_have_no_null());
+            Some(wrap_typed_value(typed, None))
+        }
+        LogicalTypeId::List | LogicalTypeId::Array => {
+            let child_type = ty.child_type()?;
+            let child = try_build_shredding_stats(child_type, input.child()?)?;
+            // A variant stores LISTs and fixed-size ARRAYs alike as (variable length) arrays.
+            let mut typed = BaseStatistics::create_empty(LogicalType::list(child.logical_type().clone()));
+            if let Some(slot) = typed.child_mut() {
+                *slot = child;
+            }
+            typed.set_validity(input.can_have_null(), input.can_have_no_null());
+            Some(wrap_typed_value(typed, None))
+        }
+        _ => {
+            if ty.is_nested() || ty.id() == LogicalTypeId::Enum || ty.is_json_type() {
+                // MAP, UNION, ENUM, ... are not stored in their source representation.
+                return None;
+            }
+            Some(input.clone())
+        }
+    }
+}
+
+/// `VariantStats::StatisticsPropagateToVariant`: a cast to VARIANT shreds every value into
+/// one bucket, so its statistics mirror the (possibly nested) source as typed statistics.
+pub fn statistics_propagate_to_variant(
+    source_type: &LogicalType,
+    child_stats: &BaseStatistics,
+) -> Option<BaseStatistics> {
+    if source_type.id() == LogicalTypeId::Variant {
+        return None;
+    }
+    let shredding = try_build_shredding_stats(source_type, child_stats)?;
+    let mut result = BaseStatistics::create_shredded_variant(shredding.logical_type().clone());
+    if let Some(variant) = result.variant_mut() {
+        variant.set_shredded_stats(shredding);
+    }
+    // The cast keeps NULLs as they are: the variant's validity is the input's.
+    result.copy_base(child_stats);
+    Some(result)
+}
+
 /// `WrapTypedValue`: a shredded level of `typed` values with `untyped` statistics; a
 /// primitive level without untyped values is the typed statistics themselves.
 fn wrap_typed_value(typed: BaseStatistics, untyped: Option<BaseStatistics>) -> BaseStatistics {

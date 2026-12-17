@@ -37,7 +37,7 @@ fn group_of(vector: &Vector) -> Result<Group<'_>> {
             b"typed_value" => typed_value = Some(child),
             other => {
                 return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                    "Variant group can only contain 'value'/'typed_value', not: {other}"
+                    "Variant group can only contain 'value'/'typed_value', not: \"{other}\""
                 )));
             }
         }
