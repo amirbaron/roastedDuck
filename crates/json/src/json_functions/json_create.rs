@@ -117,6 +117,8 @@ pub(crate) fn get_json_type(ty: &LogicalType) -> Result<LogicalType> {
                 })
                 .collect::<Result<_>>()?,
         ),
+        // 2.0.1: a VARIANT is cast to its JSON form.
+        L::Variant => crate::json_type(),
         _ => LogicalType::VARCHAR,
     })
 }
