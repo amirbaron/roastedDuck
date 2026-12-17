@@ -354,18 +354,23 @@ impl<'a> CsvSniffer<'a> {
         scanner.base.error_handler.set_ignore_errors(true);
         scanner.parse_chunk()?;
         let data_chunk = scanner.parsed_chunk()?;
-        let start_row = usize::from(count_scanner.result_position == 2);
+        // Skip the potential header when detecting types.
+        let header = &self.options.dialect_options.header;
+        let should_skip_header = !header.is_set_by_user() || header.value();
+        let start_row = usize::from(count_scanner.result_position > 1 && should_skip_header);
         self.best_sql_types_candidates_per_column_idx =
             vec![state_machine.options.auto_type_candidates.clone(); num_cols as usize];
         let mut candidates = std::mem::take(&mut self.best_sql_types_candidates_per_column_idx);
         self.sniff_types(&data_chunk, &mut state_machine, &mut candidates, start_row)?;
         let mut potential_header = Vec::with_capacity(data_chunk.column_count());
-        for column in data_chunk.columns() {
-            potential_header.push(if column.is_null(0) {
-                None
-            } else {
-                Some(String::from_utf8_lossy(column.string_bytes(0)).into_owned())
-            });
+        if data_chunk.len() > 0 {
+            for column in data_chunk.columns() {
+                potential_header.push(if column.is_null(0) {
+                    None
+                } else {
+                    Some(String::from_utf8_lossy(column.string_bytes(0)).into_owned())
+                });
+            }
         }
         let names = header::detect_header_internal(
             &self.casts,
@@ -399,7 +404,7 @@ impl<'a> CsvSniffer<'a> {
     pub fn adaptive_sniff(&mut self, file_schema: &CsvSchema) -> Result<SnifferResult> {
         let mut min_sniff_res = self.minimal_sniff()?;
         let mut run_full = self.error_handler.any_errors() || self.detection_error_handler.any_errors();
-        if !run_full && !self.set_columns.is_set() && !self.file_options.any_set() {
+        if !run_full && !self.set_columns.is_set() {
             let mut error = ByteString::new();
             run_full = !file_schema.schemas_match(
                 &mut error,

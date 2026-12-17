@@ -68,14 +68,29 @@ impl CsvSchema {
             L::SqlNull => true,
             L::TinyInt => matches!(
                 destination,
-                L::SmallInt | L::Integer | L::BigInt | L::Decimal | L::Float | L::Double
+                L::SmallInt
+                    | L::Integer
+                    | L::BigInt
+                    | L::Decimal
+                    | L::HugeInt
+                    | L::Bignum
+                    | L::Float
+                    | L::Double
             ),
             L::SmallInt => matches!(
                 destination,
-                L::Integer | L::BigInt | L::Decimal | L::Float | L::Double
+                L::Integer | L::BigInt | L::Decimal | L::HugeInt | L::Bignum | L::Float | L::Double
             ),
-            L::Integer => matches!(destination, L::BigInt | L::Decimal | L::Float | L::Double),
-            L::BigInt => matches!(destination, L::Decimal | L::Float | L::Double),
+            L::Integer => matches!(
+                destination,
+                L::BigInt | L::Decimal | L::HugeInt | L::Bignum | L::Float | L::Double
+            ),
+            L::BigInt => matches!(
+                destination,
+                L::Decimal | L::HugeInt | L::Bignum | L::Float | L::Double
+            ),
+            L::HugeInt | L::UHugeInt => matches!(destination, L::Bignum | L::Double),
+            L::Bignum => destination == L::Double,
             L::Float => destination == L::Double,
             _ => false,
         }
@@ -86,6 +101,8 @@ impl CsvSchema {
         let candidates_by_specificity = [
             LogicalType::BOOLEAN,
             LogicalType::BIGINT,
+            LogicalType::HUGEINT,
+            LogicalType::BIGNUM,
             LogicalType::DOUBLE,
             LogicalType::VARCHAR,
         ];

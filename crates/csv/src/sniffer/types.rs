@@ -72,6 +72,33 @@ fn set_date_format(candidate: &mut CsvStateMachine, format_specifier: &str, ty: 
     candidate.dialect_options.date_format_mut(ty).set(format, false);
 }
 
+/// `CSVSniffer::CanYouCastBignum`: an integer, possibly surrounded by spaces, without a
+/// plus sign or leading zeros.
+fn can_you_cast_bignum(value: &[u8]) -> bool {
+    let trimmed = value.trim_ascii_start();
+    if trimmed.first().is_none_or(|&byte| byte == b'+') {
+        return false;
+    }
+    let trimmed = trimmed.trim_ascii_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let digits = trimmed.strip_prefix(b"-").unwrap_or(trimmed);
+    let Some(&first) = digits.first() else {
+        return false;
+    };
+    if !first.is_ascii_digit() {
+        return false;
+    }
+    if first == b'0' && digits.get(1).is_some_and(u8::is_ascii_digit) {
+        return false;
+    }
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    roastedduck_types::bignum::from_text(trimmed).is_some()
+}
+
 /// `CSVSniffer::CanYouCastIt`: whether a value parses as the type.
 pub fn can_you_cast_it(
     casts: &CastFunctionSet,
@@ -86,7 +113,7 @@ pub fn can_you_cast_it(
         return Ok(true);
     }
     let stripped;
-    let value = if ty.is_numeric() && thousands_separator != 0 {
+    let value = if (ty.is_numeric() || ty.id() == LogicalTypeId::Bignum) && thousands_separator != 0 {
         stripped = BaseScanner::remove_separator(value, thousands_separator);
         &stripped[..]
     } else {
@@ -98,6 +125,9 @@ pub fn can_you_cast_it(
         LogicalTypeId::SmallInt => i16::parse_integer_with(value, true).is_some(),
         LogicalTypeId::Integer => i32::parse_integer_with(value, true).is_some(),
         LogicalTypeId::BigInt => i64::parse_integer_with(value, true).is_some(),
+        LogicalTypeId::HugeInt => i128::parse_integer_with(value, true).is_some(),
+        LogicalTypeId::UHugeInt => u128::parse_integer_with(value, true).is_some(),
+        LogicalTypeId::Bignum => can_you_cast_bignum(value),
         LogicalTypeId::UTinyInt => u8::parse_integer_with(value, true).is_some(),
         LogicalTypeId::USmallInt => u16::parse_integer_with(value, true).is_some(),
         LogicalTypeId::UInteger => u32::parse_integer_with(value, true).is_some(),
@@ -154,6 +184,16 @@ fn try_cast_vector(
     let all_rows = |check: &dyn Fn(&[u8]) -> bool| {
         (0..size).all(|row| parse_chunk_col.is_null(row) || check(parse_chunk_col.string_bytes(row)))
     };
+    if sql_type.id() == LogicalTypeId::Bignum {
+        let thousands = state_machine.options.thousands_separator;
+        return Ok(all_rows(&|value| {
+            if thousands == 0 {
+                can_you_cast_bignum(value)
+            } else {
+                can_you_cast_bignum(&BaseScanner::remove_separator(value, thousands))
+            }
+        }));
+    }
     let dialect = &state_machine.dialect_options;
     let date_format = dialect.date_format(FormatType::Date).get();
     if !date_format.is_empty() && sql_type.id() == LogicalTypeId::Date {

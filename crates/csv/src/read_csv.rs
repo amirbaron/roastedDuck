@@ -21,7 +21,7 @@ use crate::error::CsvError;
 use crate::file_scan::{CsvFileScan, ValidatorLine};
 use crate::multi_file::{
     FileExpandResult, FileList, MultiFileBindData, MultiFileOptions, bind_options, combine_union_types,
-    create_file_list, hive_parse, multi_file_parameters, parse_paths,
+    create_file_list_with, hive_parse, multi_file_parameters, parse_paths,
 };
 use crate::options::{CsvReaderOptions, MultiFileOptionsView, SNIFF_SIZE};
 use crate::scanner::boundary::CsvIterator;
@@ -520,14 +520,44 @@ fn read_csv_bind(function_name: &str, input: &TableFunctionBindInput<'_>) -> Res
         .first()
         .ok_or_else(|| Error::internal("read_csv without a file argument"))?;
     let paths = parse_paths(function_name, first)?;
-    let files = create_file_list(function_name, &paths, "csv")?;
+    // `allow_empty` decides how the file list is expanded, so it is parsed first.
     let mut file_options = MultiFileOptions::default();
+    if let Some((key, value)) = input
+        .named_parameters
+        .iter()
+        .find(|(key, _)| key.as_bytes().eq_ignore_ascii_case(b"allow_empty"))
+    {
+        file_options.parse_option(key, value, &parse_type)?;
+    }
+    let files = create_file_list_with(function_name, &paths, "csv", file_options.allow_empty)?;
     let mut options = CsvReaderOptions::default();
     for (key, value) in input.named_parameters {
         if file_options.parse_option(key, value, &parse_type)? {
             continue;
         }
         options.parse_option(key, value, &parse_type)?;
+    }
+    if file_options.allow_empty && files.files.is_empty() {
+        // `MultiFileFunction::IsEmptyResult`: one BOOLEAN column named "empty", no rows.
+        let data = ReadCsvData {
+            files,
+            options,
+            file_options,
+            names: vec!["empty".into()],
+            types: vec![LogicalType::BOOLEAN],
+            reader_bind: MultiFileBindData::default(),
+            csv_schema: CsvSchema::default(),
+            union_readers: Vec::new(),
+            buffer_manager: Mutex::new(None),
+            casts: Arc::clone(&context.casts),
+            threads: 1,
+            client: None,
+        };
+        return Ok(TableFunctionBindOutput {
+            return_types: data.types.clone(),
+            names: data.names.clone(),
+            bind_data: Some(Arc::new(data)),
+        });
     }
     let data = bind_csv_files(&context.casts, files, file_options, options, None)?;
     Ok(TableFunctionBindOutput {
@@ -1010,6 +1040,11 @@ pub fn read_csv_parameters() -> Vec<(String, LogicalType)> {
     let mut parameters: Vec<(String, LogicalType)> = [
         ("sep", varchar.clone()),
         ("delim", varchar.clone()),
+        ("separator", varchar.clone()),
+        ("delimiter", varchar.clone()),
+        ("null", any.clone()),
+        ("date_format", varchar.clone()),
+        ("timestamp_format", varchar.clone()),
         ("quote", varchar.clone()),
         ("new_line", varchar.clone()),
         ("escape", varchar.clone()),
@@ -1025,15 +1060,16 @@ pub fn read_csv_parameters() -> Vec<(String, LogicalType)> {
         ("normalize_names", boolean.clone()),
         ("compression", varchar.clone()),
         ("skip", bigint.clone()),
-        ("max_line_size", varchar.clone()),
-        ("maximum_line_size", varchar.clone()),
+        ("max_line_size", bigint.clone()),
+        ("maximum_line_size", bigint.clone()),
         ("ignore_errors", boolean.clone()),
         ("store_rejects", boolean.clone()),
         ("rejects_table", varchar.clone()),
         ("rejects_scan", varchar.clone()),
         ("rejects_limit", bigint.clone()),
+        ("rejects_line_size_limit", bigint.clone()),
         ("force_not_null", varchar_list.clone()),
-        ("buffer_size", LogicalType::UBIGINT),
+        ("buffer_size", bigint.clone()),
         ("decimal_separator", varchar.clone()),
         ("parallel", boolean.clone()),
         ("null_padding", boolean.clone()),
