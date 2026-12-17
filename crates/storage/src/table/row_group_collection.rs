@@ -1324,6 +1324,10 @@ impl RowGroupCollection {
                         break;
                     }
                     let values = cast(&chunk)?;
+                    // `UpdateDistinctStatistics` of the converted values.
+                    if let Some(Some(distinct)) = result.stats().distinct.get_mut(changed) {
+                        distinct.update_sample(&values, chunk.len())?;
+                    }
                     column.append(&mut append, &values, chunk.len())?;
                 }
             }
