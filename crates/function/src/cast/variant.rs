@@ -383,6 +383,18 @@ fn cast_primitive_in_place(
     Ok(Some(out))
 }
 
+/// `Value::TryCastAs`: the value cast to `target`, or `None` if the cast fails. Like 2.0.1's
+/// (which only turns a false `TryCast` into `nullopt`), errors other than a failed conversion,
+/// such as binding the cast of an OBJECT with keys that differ only by case to a STRUCT
+/// (Not implemented), are raised.
+fn try_cast_value(value: &Value, casts: &CastFunctionSet, target: &LogicalType) -> Result<Option<Value>> {
+    match value.try_cast_as(casts, target, false) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == ErrorKind::Conversion => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// The conversion state shared by all rows (`FromVariantConversionData`).
 struct Converter<'c> {
     /// The casts values are cast with (`TryCastAs`).
@@ -501,7 +513,7 @@ impl<'c> Converter<'c> {
                 Some((data, index)) => data.to_sql_value(*index)?,
                 None => Value::null(LogicalType::SQLNULL),
             };
-            if let Ok(value) = value.try_cast_as(self.casts, target, false) {
+            if let Some(value) = try_cast_value(&value, self.casts, target)? {
                 values.push(value);
             } else {
                 values.push(Value::null(target.clone()));
@@ -556,7 +568,7 @@ impl<'c> Converter<'c> {
                 }
             }
             let value = data.to_sql_value(index)?;
-            if let Ok(converted) = value.try_cast_as(self.casts, target, false) {
+            if let Some(converted) = try_cast_value(&value, self.casts, target)? {
                 values.push(converted);
             } else {
                 let text = value.to_varchar()?;

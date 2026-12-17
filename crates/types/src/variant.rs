@@ -698,6 +698,18 @@ impl VariantData {
                         ))
                     })
                     .collect::<Result<Vec<_>>>()?;
+                if let [(key, child)] = fields.as_slice()
+                    && key.is_empty()
+                {
+                    // 2.0.1 `ValueConverter::VisitObject`: an empty key can't be a STRUCT member
+                    // name (it would become a TUPLE), so the object is a MAP (`{''=1}`).
+                    let child_type = child.logical_type().clone();
+                    return Ok(Value::map(
+                        LogicalType::VARCHAR,
+                        child_type,
+                        vec![(Value::varchar(""), child.clone())],
+                    ));
+                }
                 Value::struct_value(fields)
             }
         })
