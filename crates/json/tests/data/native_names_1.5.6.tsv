@@ -1,6 +1,6 @@
-struct		ok	7b22223a317d
-list		ok	5b7b22223a317d5d
-cast		ok	7b22223a317d
+struct		ok	5b315d
+list		ok	5b5b315d5d
+cast		ok	5b315d
 struct	00	ok	7b225c7530303030223a317d
 list	00	ok	5b7b225c7530303030223a317d5d
 cast	00	ok	7b225c7530303030223a317d
