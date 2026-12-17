@@ -319,6 +319,9 @@ pub fn hash_functions() -> ScalarFunctionSet {
     );
     function.varargs = Some(LogicalType::ANY);
     function.null_handling = NullHandling::Special;
+    // 2.0.1: hash the arguments after their combinable collations (a VARIANT hashes its
+    // `variant_comparator` key, so objects that differ only in key order hash equal).
+    function.collation_handling = roastedduck_function::CollationHandling::PushCombinableCollations;
     set("hash", vec![function])
 }
 

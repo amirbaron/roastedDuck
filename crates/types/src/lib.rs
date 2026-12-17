@@ -40,6 +40,7 @@ pub mod uuid;
 mod validity;
 mod value;
 pub mod variant;
+pub mod variant_comparison;
 pub mod variant_value;
 pub mod variant_vector;
 mod vector;

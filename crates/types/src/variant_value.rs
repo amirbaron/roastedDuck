@@ -192,6 +192,7 @@ fn convert_primitive(value: &Value, data: &mut VariantData) -> Result<()> {
         L::TimestampSec => push(V::TimestampSec, &(int()? as i64).to_le_bytes()),
         L::TimestampMs => push(V::TimestampMilis, &(int()? as i64).to_le_bytes()),
         L::TimestampNs => push(V::TimestampNanos, &(int()? as i64).to_le_bytes()),
+        L::TimestampTzNs => push(V::TimestampNanosTz, &(int()? as i64).to_le_bytes()),
         L::Time => push(
             V::TimeMicros,
             &value.as_time().ok_or_else(missing)?.0.to_le_bytes(),

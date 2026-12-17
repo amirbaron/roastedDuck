@@ -278,6 +278,7 @@ fn produce_shredded_type(type_id: V) -> Result<LogicalType> {
         V::TimestampNanos => LogicalType::TIMESTAMP_NS,
         V::TimeMicrosTz => LogicalType::simple(LogicalTypeId::TimeTz),
         V::TimestampMicrosTz => LogicalType::TIMESTAMP_TZ,
+        V::TimestampNanosTz => LogicalType::TIMESTAMP_TZ_NS,
         V::Interval => LogicalType::INTERVAL,
         V::Bignum => LogicalType::BIGNUM,
         V::Bitstring => LogicalType::BIT,
@@ -331,6 +332,7 @@ fn variant_types(ty: &LogicalType) -> Result<Vec<V>> {
         L::Time => vec![V::TimeMicros],
         L::TimeTz => vec![V::TimeMicrosTz],
         L::TimestampTz => vec![V::TimestampMicrosTz],
+        L::TimestampTzNs => vec![V::TimestampNanosTz],
         L::Timestamp => vec![V::TimestampMicros],
         L::TimestampSec => vec![V::TimestampSec],
         L::TimestampMs => vec![V::TimestampMilis],
@@ -972,6 +974,7 @@ fn primitive_variant_type(ty: &LogicalType) -> Option<V> {
         L::TimestampMs => V::TimestampMilis,
         L::TimestampNs => V::TimestampNanos,
         L::TimestampTz => V::TimestampMicrosTz,
+        L::TimestampTzNs => V::TimestampNanosTz,
         L::Decimal => V::Decimal,
         L::Varchar if ty.alias().is_none() => V::Varchar,
         L::Blob => V::Blob,
@@ -1003,7 +1006,8 @@ fn write_primitive(
         | V::TimestampSec
         | V::TimestampMilis
         | V::TimestampNanos
-        | V::TimestampMicrosTz => push_fixed(builder, type_id, &vector.values::<i64>()[slot].to_le_bytes())?,
+        | V::TimestampMicrosTz
+        | V::TimestampNanosTz => push_fixed(builder, type_id, &vector.values::<i64>()[slot].to_le_bytes())?,
         V::Int128 => push_fixed(builder, type_id, &vector.values::<i128>()[slot].to_le_bytes())?,
         V::Uint8 => push_fixed(builder, type_id, &vector.values::<u8>()[slot].to_le_bytes())?,
         V::Uint16 => push_fixed(builder, type_id, &vector.values::<u16>()[slot].to_le_bytes())?,

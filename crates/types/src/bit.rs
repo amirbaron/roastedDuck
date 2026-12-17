@@ -48,6 +48,13 @@ pub fn bit_length(bits: &[u8]) -> usize {
     (data(bits).len() * 8).saturating_sub(padding(bits))
 }
 
+/// Bit `n` of a stored bit string, counted from the first logical bit (DuckDB's
+/// `Bit::GetBit`: bit 7 of a byte is the first).
+pub fn get_bit(bits: &[u8], n: usize) -> bool {
+    let n = n + padding(bits);
+    bits.get(n / 8 + 1).is_some_and(|byte| byte >> (7 - n % 8) & 1 == 1)
+}
+
 /// Number of data bytes in a stored bit string (`octet_length`, DuckDB's
 /// `Bit::OctetLength`).
 pub fn octet_length(bits: &[u8]) -> usize {

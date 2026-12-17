@@ -153,11 +153,18 @@ pub fn variant_normalize_functions() -> ScalarFunctionSet {
     set
 }
 
-/// Every VARIANT function.
+/// Every VARIANT function (`variant_extract_string` is registered by the JSON crate, which
+/// renders values as JSON).
 pub fn variant_functions() -> Vec<ScalarFunctionSet> {
     vec![
         variant_extract_functions(),
         variant_typeof_functions(),
         variant_normalize_functions(),
+        super::variant_comparator::variant_comparator_functions(),
+        super::variant_comparator::variant_contains_functions(),
+        super::variant_path::variant_type_functions(),
+        super::variant_path::variant_keys_functions(),
+        super::variant_path::variant_array_length_functions(),
+        super::variant_path::variant_exists_functions(),
     ]
 }

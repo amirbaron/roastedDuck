@@ -254,9 +254,11 @@ pub fn push_collation_with(
         LogicalTypeId::TimeTz => Ok((wrap(context, "timetz_byte_comparable", source)?, true)),
         LogicalTypeId::Interval => Ok((wrap(context, "normalized_interval", source)?, true)),
         LogicalTypeId::Variant => {
-            // `PushVariantCollation` keeps the alias of the source.
+            // 2.0.1 `GetVariantCollationFunctions`: VARIANT compares, sorts, groups and hashes
+            // through the byte-comparable `variant_comparator` key; `ApplyCollationFunction`
+            // keeps the alias of the source.
             let alias = source.alias.clone();
-            let mut wrapped = wrap(context, "variant_normalize", source)?;
+            let mut wrapped = wrap(context, "variant_comparator", source)?;
             wrapped.alias = alias;
             Ok((wrapped, true))
         }

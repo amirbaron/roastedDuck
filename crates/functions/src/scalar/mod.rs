@@ -24,6 +24,8 @@ pub mod structs;
 pub mod system;
 pub mod union;
 pub mod variant;
+pub mod variant_comparator;
+pub mod variant_path;
 
 use roastedduck_function::ScalarFunctionSet;
 

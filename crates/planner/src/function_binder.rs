@@ -686,23 +686,47 @@ impl<'a> FunctionBinder<'a> {
                 return Err(Error::binder("Cannot combine types with different collation!"));
             }
         }
-        if collation.is_empty() {
-            return Ok(children);
-        }
-        let collation_type = LogicalType::with_info(
-            LogicalTypeId::Varchar,
-            roastedduck_types::TypeInfo::String(roastedduck_types::StringTypeInfo { collation }),
-        );
-        if requires_collation_propagation(&function.return_type) {
-            function.return_type = collation_type.clone();
-        }
         if function.collation_handling == CollationHandling::PropagateCollations {
+            if !collation.is_empty() && requires_collation_propagation(&function.return_type) {
+                function.return_type = LogicalType::with_info(
+                    LogicalTypeId::Varchar,
+                    roastedduck_types::TypeInfo::String(roastedduck_types::StringTypeInfo { collation }),
+                );
+            }
             return Ok(children);
+        }
+        // 2.0.1 `PushCollations`: the collations are pushed into every argument, also without an
+        // explicit VARCHAR collation (the default collation, and the collations of TIMETZ,
+        // INTERVAL and VARIANT).
+        let collation_type = (!collation.is_empty()).then(|| {
+            LogicalType::with_info(
+                LogicalTypeId::Varchar,
+                roastedduck_types::TypeInfo::String(roastedduck_types::StringTypeInfo { collation }),
+            )
+        });
+        if let Some(collation_type) = &collation_type
+            && requires_collation_propagation(&function.return_type)
+        {
+            function.return_type = collation_type.clone();
         }
         children
             .into_iter()
-            .map(|mut child| {
-                if requires_collation_propagation(&child.return_type) {
+            .enumerate()
+            .map(|(index, mut child)| {
+                // The argument is first cast to the function's (complete) argument type, so the
+                // collation of that type applies (`target_type` of `PushCollations`).
+                let argument = function
+                    .arguments
+                    .get(index)
+                    .or(function.varargs.as_ref())
+                    .filter(|argument| argument.is_complete() && **argument != child.return_type)
+                    .cloned();
+                if let Some(argument) = argument {
+                    child = add_cast_to_type(self.context, child, &argument, false)?;
+                }
+                if let Some(collation_type) = &collation_type
+                    && requires_collation_propagation(&child.return_type)
+                {
                     child.return_type = collation_type.clone();
                 }
                 let ty = child.return_type.clone();

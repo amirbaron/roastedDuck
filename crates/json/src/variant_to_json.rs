@@ -29,13 +29,13 @@ pub(crate) fn write_variant(data: &VariantData, index: u32, out: &mut Vec<u8>) -
             out.push(b']');
         }
         V::Object => {
+            // 2.0.1 visits the object items sorted by key (`VisitObjectItems`).
             let nested = data.nested(index)?;
             out.push(b'{');
-            for i in 0..nested.child_count {
+            for (i, child) in data.sorted_object_children(nested)?.into_iter().enumerate() {
                 if i > 0 {
                     out.push(b',');
                 }
-                let child = data.child(nested, i)?;
                 write_string(out, data.child_key(child)?.as_bytes());
                 out.push(b':');
                 write_variant(data, child.values_index, out)?;
@@ -59,10 +59,81 @@ fn write_scalar(type_id: V, value: &Value, out: &mut Vec<u8>) -> Result<()> {
         }
         V::Uint64 => write_u64(out, value.as_i128().unwrap_or_default() as u64),
         V::Float | V::Double => write_f64(out, value.as_f64().unwrap_or_default()),
-        V::Int128 | V::Uint128 | V::Decimal | V::Bignum => write_raw(out, value.to_varchar()?.as_bytes()),
+        V::Decimal => {
+            // `VisitDecimal`: `Decimal::ToString` omits the zero before the point when every
+            // digit is fractional; a JSON number needs it.
+            let text = value.to_varchar()?;
+            let bytes = text.as_bytes();
+            let negative = bytes.first() == Some(&b'-');
+            if bytes.get(usize::from(negative)) == Some(&b'.') {
+                let mut fixed = bytes.to_vec();
+                fixed.insert(usize::from(negative), b'0');
+                write_raw(out, &fixed);
+            } else {
+                write_raw(out, bytes);
+            }
+        }
+        V::Int128 | V::Uint128 | V::Bignum => write_raw(out, value.to_varchar()?.as_bytes()),
         _ => write_string(out, value.to_varchar()?.as_bytes()),
     }
     Ok(())
+}
+
+/// Whether `JSONConverter` writes a value of this type as a JSON string.
+fn is_json_string(type_id: V) -> bool {
+    !matches!(
+        type_id,
+        V::VariantNull
+            | V::BoolTrue
+            | V::BoolFalse
+            | V::Int8
+            | V::Int16
+            | V::Int32
+            | V::Int64
+            | V::Int128
+            | V::Uint8
+            | V::Uint16
+            | V::Uint32
+            | V::Uint64
+            | V::Uint128
+            | V::Float
+            | V::Double
+            | V::Decimal
+            | V::Bignum
+            | V::Array
+            | V::Object
+    )
+}
+
+/// `variant_extract_string(variant, path)` (2.0.1 `variant_extract_string.cpp`,
+/// `VariantStringWriter`): a VARCHAR as is, a value JSON writes as a string as that string, any
+/// other value as its JSON text; missing paths and `VARIANT_NULL` are NULL.
+pub fn variant_extract_string_functions() -> roastedduck_function::ScalarFunctionSet {
+    roastedduck_functions::scalar::variant_path::path_function_set(
+        "variant_extract_string",
+        roastedduck_types::LogicalType::VARCHAR,
+        false,
+        std::sync::Arc::new(|node| {
+            let null = || Value::null(roastedduck_types::LogicalType::VARCHAR);
+            let Some((data, index)) = node else {
+                return Ok(null());
+            };
+            let type_id = data.type_id(index)?;
+            if type_id == V::VariantNull {
+                return Ok(null());
+            }
+            if type_id == V::Varchar {
+                return Ok(Value::bytes(roastedduck_types::LogicalType::VARCHAR, data.string(index)?));
+            }
+            if is_json_string(type_id) {
+                let text = data.to_sql_value(index)?.to_varchar()?;
+                return Ok(Value::bytes(roastedduck_types::LogicalType::VARCHAR, text.as_bytes()));
+            }
+            let mut out = Vec::new();
+            write_variant(data, index, &mut out)?;
+            Ok(Value::bytes(roastedduck_types::LogicalType::VARCHAR, &out))
+        }),
+    )
 }
 
 /// The JSON text of every row of a VARIANT vector (NULL rows stay NULL).

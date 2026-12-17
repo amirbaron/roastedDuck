@@ -60,10 +60,12 @@ pub enum VariantLogicalType {
     Bignum = 31,
     Bitstring = 32,
     Geometry = 33,
+    /// 2.0.1: `TIMESTAMPTZ_NS`.
+    TimestampNanosTz = 34,
 }
 
 impl VariantLogicalType {
-    const ALL: [Self; 34] = [
+    const ALL: [Self; 35] = [
         Self::VariantNull,
         Self::BoolTrue,
         Self::BoolFalse,
@@ -98,6 +100,7 @@ impl VariantLogicalType {
         Self::Bignum,
         Self::Bitstring,
         Self::Geometry,
+        Self::TimestampNanosTz,
     ];
 
     /// The tag stored in `values.type_id`.
@@ -145,6 +148,7 @@ impl VariantLogicalType {
             Self::Bignum => "BIGNUM",
             Self::Bitstring => "BITSTRING",
             Self::Geometry => "GEOMETRY",
+            Self::TimestampNanosTz => "TIMESTAMP_NANOS_TZ",
         }
     }
 
@@ -170,7 +174,8 @@ impl VariantLogicalType {
             | Self::TimestampMilis
             | Self::TimestampMicros
             | Self::TimestampNanos
-            | Self::TimestampMicrosTz => 8,
+            | Self::TimestampMicrosTz
+            | Self::TimestampNanosTz => 8,
             Self::Int128 | Self::Uint128 | Self::Uuid | Self::Interval => 16,
             _ => return None,
         })
@@ -537,6 +542,11 @@ impl VariantData {
             .ok_or_else(|| Error::internal("VARIANT data too short"))
     }
 
+    /// The first `N` payload bytes of a fixed-width value (`VariantNode::GetData<T>`).
+    pub fn fixed_payload<const N: usize>(&self, value_index: u32) -> Result<[u8; N]> {
+        self.fixed(value_index)
+    }
+
     /// The count and first child of an OBJECT or ARRAY (`DecodeNestedData`).
     pub fn nested(&self, value_index: u32) -> Result<VariantNested> {
         let data = self.payload(value_index)?;
@@ -594,6 +604,21 @@ impl VariantData {
             .keys_index
             .and_then(|index| self.keys.get(index as usize))
             .ok_or_else(|| Error::internal("VARIANT key index out of range"))
+    }
+
+    /// The children of an OBJECT in key order (2.0.1's `VariantVisitor::VisitObjectItems`, a
+    /// stable sort by the key's bytes): rendering, JSON and conversion to SQL values see the
+    /// keys sorted, whatever order they were stored in.
+    pub fn sorted_object_children(&self, nested: VariantNested) -> Result<Vec<VariantChild>> {
+        let mut children = (0..nested.child_count)
+            .map(|index| self.child(nested, index))
+            .collect::<Result<Vec<_>>>()?;
+        let mut keyed = children
+            .drain(..)
+            .map(|child| Ok((self.child_key(child)?.as_bytes(), child)))
+            .collect::<Result<Vec<_>>>()?;
+        keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
+        Ok(keyed.into_iter().map(|(_, child)| child).collect())
     }
 
     /// The keys of an OBJECT (`VariantUtils::GetObjectKeys`).
@@ -670,6 +695,7 @@ impl VariantData {
             V::TimestampMicrosTz => {
                 Value::timestamp_tz(Timestamp(i64::from_le_bytes(self.fixed(value_index)?)))
             }
+            V::TimestampNanosTz => Value::timestamp_tz_ns(i64::from_le_bytes(self.fixed(value_index)?)),
             V::Varchar => Value::bytes(LogicalType::VARCHAR, self.string(value_index)?),
             V::Blob => Value::blob(self.string(value_index)?),
             V::Bignum => Value::bytes(LogicalType::BIGNUM, self.string(value_index)?),
@@ -707,9 +733,10 @@ impl VariantData {
             }
             V::Object => {
                 let nested = self.nested(value_index)?;
-                let fields = (0..nested.child_count)
-                    .map(|index| {
-                        let child = self.child(nested, index)?;
+                let fields = self
+                    .sorted_object_children(nested)?
+                    .into_iter()
+                    .map(|child| {
                         Ok((
                             self.child_key(child)?.to_owned(),
                             self.to_sql_value(child.values_index)?,
@@ -730,11 +757,11 @@ impl VariantData {
                 roastedduck_common::byte_format!("DECIMAL({width}, {scale})")
             }
             VariantLogicalType::Object => {
+                // 2.0.1 `VariantTypeofFunction` sorts the keys.
                 let nested = self.nested(value_index)?;
-                roastedduck_common::byte_format!(
-                    "OBJECT({})",
-                    ByteString::join(&self.object_keys(nested)?, ", ")
-                )
+                let mut keys = self.object_keys(nested)?;
+                keys.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+                roastedduck_common::byte_format!("OBJECT({})", ByteString::join(&keys, ", "))
             }
             VariantLogicalType::Array => {
                 roastedduck_common::byte_format!("ARRAY({})", self.nested(value_index)?.child_count)
@@ -1382,6 +1409,7 @@ fn primitive_payload(value: &Value, ty: &LogicalType) -> Result<(VariantLogicalT
         L::TimestampNs => (V::TimestampNanos, i64_of(value)?.to_le_bytes().to_vec()),
         L::TimestampMs => (V::TimestampMilis, i64_of(value)?.to_le_bytes().to_vec()),
         L::TimestampTz => (V::TimestampMicrosTz, i64_of(value)?.to_le_bytes().to_vec()),
+        L::TimestampTzNs => (V::TimestampNanosTz, i64_of(value)?.to_le_bytes().to_vec()),
         L::Uuid => (
             V::Uuid,
             value.as_uuid().ok_or_else(missing)?.0.to_le_bytes().to_vec(),

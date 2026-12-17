@@ -77,6 +77,7 @@ pub(super) fn cast_switch(target: &LogicalType) -> Option<BoundCastInfo> {
         | L::TimeTz
         | L::TimeNs
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::Map
         | L::Union
         | L::Uuid
@@ -174,6 +175,7 @@ fn payload_type(type_id: VariantLogicalType, payload: &[u8]) -> Result<Option<Lo
         V::TimestampMicros => LogicalType::TIMESTAMP,
         V::TimestampNanos => LogicalType::TIMESTAMP_NS,
         V::TimestampMicrosTz => LogicalType::TIMESTAMP_TZ,
+        V::TimestampNanosTz => LogicalType::TIMESTAMP_TZ_NS,
         V::Varchar => LogicalType::VARCHAR,
         V::Blob => LogicalType::BLOB,
         V::Decimal => {
@@ -213,7 +215,8 @@ fn write_payload(vector: &mut Vector, row: usize, type_id: VariantLogicalType, p
         | V::TimestampMilis
         | V::TimestampMicros
         | V::TimestampNanos
-        | V::TimestampMicrosTz => vector.values_mut::<i64>()[row] = i64::from_le_bytes(fixed(payload)?),
+        | V::TimestampMicrosTz
+        | V::TimestampNanosTz => vector.values_mut::<i64>()[row] = i64::from_le_bytes(fixed(payload)?),
         V::Int128 => vector.values_mut::<i128>()[row] = i128::from_le_bytes(fixed(payload)?),
         V::Uint8 => vector.values_mut::<u8>()[row] = u8::from_le_bytes(fixed(payload)?),
         V::Uint16 => vector.values_mut::<u16>()[row] = u16::from_le_bytes(fixed(payload)?),
@@ -404,6 +407,7 @@ fn direct_type(target: &LogicalType) -> Option<VariantLogicalType> {
         L::TimeNs => V::TimeNanos,
         L::TimeTz => V::TimeMicrosTz,
         L::TimestampTz => V::TimestampMicrosTz,
+        L::TimestampTzNs => V::TimestampNanosTz,
         L::Uuid => V::Uuid,
         L::Bit => V::Bitstring,
         L::Bignum => V::Bignum,
