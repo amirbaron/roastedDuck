@@ -16,7 +16,7 @@ use roastedduck_function::aggregate::{
 use roastedduck_function::{AggregateFunction, FunctionData};
 pub use roastedduck_row::sort::{NullOrder, OrderModifiers, OrderType};
 use roastedduck_row::sort::{Sort, SortColumn, SortConfig};
-use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Value, Vector};
+use roastedduck_types::{DataChunk, LogicalType, STANDARD_VECTOR_SIZE, SelectionVector, Value, Vector};
 
 /// Rows per sort batch before the batch is sorted (DuckDB's `ordered_aggregate_threshold`).
 const DEFAULT_THRESHOLD: usize = 262_144;
@@ -159,6 +159,10 @@ impl Aggregate for SortedAggregate {
         Ok(Value::list(struct_type, rows))
     }
 
+    // 2.0.1 `SortedAggregateImportState` appends the buffer through the list update, and
+    // `SinkState` streams a group of more than `STANDARD_VECTOR_SIZE` rows into the sort a
+    // vector at a time (`sorted_aggregate_function.cpp:340`): the buffer is loaded as
+    // segments of at most one vector each.
     fn import_state(&self, state: &mut SortedState, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
         let rows = value.children().unwrap_or_default();
         if rows.is_empty() {
@@ -171,22 +175,24 @@ impl Aggregate for SortedAggregate {
             .iter()
             .map(|(_, child)| child.clone())
             .collect();
-        let mut columns: Vec<Vector> = field_types
-            .iter()
-            .map(|ty| Vector::flat(ty.clone(), rows.len()))
-            .collect();
-        for (index, row) in rows.iter().enumerate() {
-            let fields = row.children().filter(|_| !row.is_null()).unwrap_or_default();
-            for (position, (vector, field_type)) in columns.iter_mut().zip(&field_types).enumerate() {
-                let value = fields
-                    .get(position)
-                    .cloned()
-                    .unwrap_or_else(|| Value::null(field_type.clone()));
-                vector.set_value(index, &value)?;
+        for piece in rows.chunks(STANDARD_VECTOR_SIZE) {
+            let mut columns: Vec<Vector> = field_types
+                .iter()
+                .map(|ty| Vector::flat(ty.clone(), piece.len()))
+                .collect();
+            for (index, row) in piece.iter().enumerate() {
+                let fields = row.children().filter(|_| !row.is_null()).unwrap_or_default();
+                for (position, (vector, field_type)) in columns.iter_mut().zip(&field_types).enumerate() {
+                    let value = fields
+                        .get(position)
+                        .cloned()
+                        .unwrap_or_else(|| Value::null(field_type.clone()));
+                    vector.set_value(index, &value)?;
+                }
             }
+            state.segments.push((Arc::new(columns), (0..piece.len() as u32).collect()));
+            state.count += piece.len();
         }
-        state.segments.push((Arc::new(columns), (0..rows.len() as u32).collect()));
-        state.count += rows.len();
         Ok(())
     }
 
@@ -242,12 +248,15 @@ fn finalize_batch(
         counts.push(state.count);
         let prefix = Vector::constant(&Value::usmallint((index - first) as u16))?;
         for (columns, rows) in &state.segments {
-            let selection = SelectionVector::new(rows.clone());
-            let mut sliced = Vec::with_capacity(columns.len() + 1);
-            sliced.push(prefix.clone());
-            sliced.extend(columns.iter().map(|column| column.slice(&selection)));
-            data.sort
-                .sink(&DataChunk::new(sliced, rows.len()), &global, &mut local)?;
+            // The sort sinks at most one vector at a time (`SinkState`).
+            for piece in rows.chunks(STANDARD_VECTOR_SIZE) {
+                let selection = SelectionVector::new(piece.to_vec());
+                let mut sliced = Vec::with_capacity(columns.len() + 1);
+                sliced.push(prefix.clone());
+                sliced.extend(columns.iter().map(|column| column.slice(&selection)));
+                data.sort
+                    .sink(&DataChunk::new(sliced, piece.len()), &global, &mut local)?;
+            }
         }
     }
     data.sort.combine(&global, local)?;

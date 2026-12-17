@@ -1,0 +1,65 @@
+# name: conformance/regressions/ordered_aggregate_state_sizes.test
+# description: Exported states of ordered aggregates buffer their rows; a buffer of more than
+#              one vector (2,048 rows) is finalized, combined and re-aggregated like a small
+#              one. roastedDuck loaded an imported buffer as one segment and panicked in the
+#              sort sink beyond 2,048 rows (review of M4 part 1, B1), and bound
+#              combine_aggr(s ORDER BY g) over ordered states as if it exported its own buffer.
+# group: [regressions]
+
+foreach n 0 1 2048 2049 10000
+
+statement ok
+CREATE OR REPLACE TABLE src AS SELECT r AS x, r % 3 AS g, (r * 7919) % 10007 AS y,
+    CASE WHEN r % 7 = 3 THEN NULL ELSE 'v' || r END AS s FROM range(${n}) t(r);
+
+statement ok
+CREATE OR REPLACE TABLE st AS
+SELECT g, list(x ORDER BY y DESC) EXPORT_STATE AS l, string_agg(s, ',' ORDER BY y) EXPORT_STATE AS sa,
+    first(x ORDER BY y DESC) EXPORT_STATE AS f, arg_min(s, x ORDER BY y) EXPORT_STATE AS am
+FROM src GROUP BY g
+UNION ALL
+SELECT -1, list(x ORDER BY y DESC) EXPORT_STATE, string_agg(s, ',' ORDER BY y) EXPORT_STATE,
+    first(x ORDER BY y DESC) EXPORT_STATE, arg_min(s, x ORDER BY y) EXPORT_STATE
+FROM src;
+
+statement ok
+CREATE OR REPLACE TABLE ex AS
+SELECT g, list(x ORDER BY y DESC) AS l, string_agg(s, ',' ORDER BY y) AS sa, first(x ORDER BY y DESC) AS f,
+    arg_min(s, x ORDER BY y) AS am
+FROM src GROUP BY g
+UNION ALL
+SELECT -1, list(x ORDER BY y DESC), string_agg(s, ',' ORDER BY y), first(x ORDER BY y DESC), arg_min(s, x ORDER BY y)
+FROM src;
+
+# finalize of every stored state is the aggregate's result
+query I
+SELECT count(*) FROM st JOIN ex USING (g)
+WHERE finalize(st.l) IS DISTINCT FROM ex.l OR finalize(st.sa) IS DISTINCT FROM ex.sa
+    OR finalize(st.f) IS DISTINCT FROM ex.f OR finalize(st.am) IS DISTINCT FROM ex.am;
+----
+0
+
+# combine_aggr over the groups is the aggregate over all rows, with and without an ORDER BY of its own
+query IIII
+SELECT finalize(combine_aggr(l)) IS NOT DISTINCT FROM (SELECT l FROM ex WHERE g = -1),
+    finalize(combine_aggr(sa)) IS NOT DISTINCT FROM (SELECT sa FROM ex WHERE g = -1),
+    finalize(combine_aggr(l ORDER BY g DESC)) IS NOT DISTINCT FROM (SELECT l FROM ex WHERE g = -1),
+    finalize(combine_aggr(sa ORDER BY g)) IS NOT DISTINCT FROM (SELECT sa FROM ex WHERE g = -1)
+FROM st WHERE g >= 0;
+----
+true	true	true	true
+
+# combine and combine_aggr with a multiplicity repeat the buffered rows
+query I
+SELECT coalesce(len(finalize(combine(l, l))), 0) = 2 * ${n} FROM st WHERE g = -1;
+----
+true
+
+query II
+SELECT coalesce(len(finalize(combine_aggr(l, 3))), 0) = 3 * ${n},
+    coalesce(len(finalize(combine_aggr(l, 2 ORDER BY g))), 0) = 2 * ${n}
+FROM st WHERE g = -1;
+----
+true	true
+
+endloop

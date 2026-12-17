@@ -2315,8 +2315,12 @@ fn bind_sorted_aggregate(
         return Ok(aggregate);
     }
     // 2.0.1: an exported state is the buffer of values, whose layout was fixed at bind
-    // time and is part of its type.
-    if let Some(export_layout) = ordered_export_layout(&aggregate.function.return_type) {
+    // time and is part of its type. Only an aggregate in `STATE_EXPORT` mode exports it:
+    // `combine_aggr(s ORDER BY g)` also returns an ordered state type, but it is an
+    // ordinary sorted aggregate over the states.
+    if aggregate.function.ops.is_state_export()
+        && let Some(export_layout) = ordered_export_layout(&aggregate.function.return_type)
+    {
         return bind_sorted_export(aggregate, order_bys.orders, &export_layout, client);
     }
     // `BoundOrderModifier::Simplify`: each ordering is only needed once.
