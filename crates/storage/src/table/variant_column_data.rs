@@ -953,6 +953,31 @@ impl<'a> ShreddedObject<'a> {
     }
 }
 
+/// Whether the values of a shredded primitive field of type `ty` can be read back as
+/// VARIANTs by [`primitive_to_variant`].
+pub(crate) fn reads_as_variant(ty: &LogicalType) -> bool {
+    primitive_variant_type(ty).is_some()
+}
+
+/// The VARIANTs of `count` values of a fully shredded primitive field (the
+/// `VariantNode`s of a flattened primitive level): each value as itself, a NULL as SQL NULL
+/// (what extracting a VARIANT NULL or a missing field gives).
+pub(crate) fn primitive_to_variant(values: &Vector, count: usize, ty: &LogicalType) -> Result<Vector> {
+    let type_id = primitive_variant_type(values.logical_type())
+        .ok_or_else(|| Error::internal("shredded field of a type without a VARIANT reading"))?;
+    let mut builder = VariantVectorBuilder::with_capacity(count);
+    for row in 0..count {
+        if values.is_null(row) {
+            builder.push_null();
+            continue;
+        }
+        builder.start_row();
+        write_primitive(&mut builder, values, row, type_id)?;
+        builder.finish_row();
+    }
+    Ok(builder.finish(ty))
+}
+
 /// The variant type of the values of a primitive column of type `ty` that
 /// [`write_primitive`] writes (`ConvertPrimitive`'s type tags); `None` for the others.
 fn primitive_variant_type(ty: &LogicalType) -> Option<V> {
@@ -1316,5 +1341,72 @@ mod tests {
         let (shredded_type, values) = roundtrip(&rows);
         assert_eq!(shredded_type, LogicalType::TIMESTAMP_TZ_NS);
         assert_eq!(values, rows);
+    }
+
+    #[test]
+    fn shredded_primitives_read_as_the_variants_they_were() {
+        // An extract pushed into a fully shredded field reads its values as VARIANTs without
+        // unshredding: each must be the VARIANT the value was, and a NULL SQL NULL.
+        use roastedduck_types::{Date, Timestamp};
+        let columns: Vec<Vec<Value>> = vec![
+            vec![Value::boolean(true), Value::boolean(false)],
+            vec![Value::tinyint(-3), Value::tinyint(i8::MAX)],
+            vec![Value::integer(7), Value::integer(i32::MIN)],
+            vec![Value::bigint(-1), Value::bigint(i64::MAX)],
+            vec![Value::hugeint(i128::MIN + 1), Value::hugeint(12)],
+            vec![Value::ubigint(u64::MAX), Value::ubigint(0)],
+            vec![Value::float(1.5), Value::float(-0.0)],
+            vec![Value::double(2.25), Value::double(f64::INFINITY)],
+            vec![Value::date(Date(19_000)), Value::date(Date(-1))],
+            vec![
+                Value::timestamp(Timestamp(1_700_000_000_123_456)),
+                Value::timestamp(Timestamp(-7)),
+            ],
+            vec![
+                Value::timestamp_ns(1_700_000_000_123_456_789),
+                Value::timestamp_ns(-7),
+            ],
+            vec![
+                Value::timestamp_tz(Timestamp(1_700_000_000_123_456)),
+                Value::timestamp_tz(Timestamp(3)),
+            ],
+            vec![
+                Value::timestamp_tz_ns(1_700_000_000_123_456_789),
+                Value::timestamp_tz_ns(3),
+            ],
+            vec![Value::decimal(-123, 4, 1), Value::decimal(999, 4, 1)],
+            vec![Value::decimal(123_456_789_012, 18, 3), Value::decimal(-1, 18, 3)],
+            vec![
+                Value::decimal(-(10_i128.pow(37)), 38, 2),
+                Value::decimal(5, 38, 2),
+            ],
+            vec![
+                Value::varchar("short"),
+                Value::varchar("a string longer than twelve bytes"),
+            ],
+            vec![Value::blob(b"\x00\xff"), Value::blob(&[7; 40])],
+        ];
+        for values in columns {
+            let ty = values[0].logical_type().clone();
+            let mut vector = Vector::flat(ty.clone(), values.len() + 1);
+            for (row, value) in values.iter().enumerate() {
+                vector.set_value(row, value).unwrap();
+            }
+            vector.set_null(values.len());
+            assert!(reads_as_variant(&ty), "{ty}");
+            let result = primitive_to_variant(&vector, values.len() + 1, &LogicalType::variant()).unwrap();
+            for (row, value) in values.iter().enumerate() {
+                let expected = variant(value);
+                assert_eq!(
+                    VariantData::from_vector(&result, row).unwrap(),
+                    expected,
+                    "{ty} row {row}"
+                );
+            }
+            assert!(result.is_null(values.len()), "{ty}");
+        }
+        // Types a shredded field is not read back from directly.
+        assert!(!reads_as_variant(&LogicalType::UUID));
+        assert!(!reads_as_variant(&LogicalType::VARCHAR.with_alias("JSON")));
     }
 }
