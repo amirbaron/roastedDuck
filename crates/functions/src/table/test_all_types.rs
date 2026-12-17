@@ -127,6 +127,7 @@ fn test_types(use_large_enum: bool, use_large_bignum: bool) -> Result<Vec<TestTy
         (LogicalType::TIMESTAMP_NS, "timestamp_ns"),
         (LogicalType::TIME_TZ, "time_tz"),
         (LogicalType::TIMESTAMP_TZ, "timestamp_tz"),
+        (LogicalType::TIMESTAMP_TZ_NS, "timestamp_tz_ns"),
     ] {
         result.push(TestType::limits(ty, name)?);
     }
@@ -320,6 +321,14 @@ fn test_types(use_large_enum: bool, use_large_bignum: bool) -> Result<Vec<TestTy
         "struct",
         min_struct.clone(),
         max_struct.clone(),
+    ));
+    // 2.0.1: the empty STRUCT.
+    let empty_struct = Value::struct_value(Vec::new());
+    result.push(TestType::new(
+        LogicalType::struct_type(Vec::new()),
+        "empty_struct",
+        empty_struct.clone(),
+        empty_struct,
     ));
     result.push(TestType::new(
         LogicalType::struct_type(vec![
