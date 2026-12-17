@@ -97,6 +97,7 @@ const BUILTIN_TYPES: &[(&str, LogicalTypeId, Option<BindFunction>)] = &[
     ("uint8", LogicalTypeId::UTinyInt, None),
     ("struct", LogicalTypeId::Struct, Some(bind_struct)),
     ("row", LogicalTypeId::Struct, Some(bind_struct)),
+    ("tuple", LogicalTypeId::Tuple, Some(bind_tuple)),
     ("list", LogicalTypeId::List, Some(bind_list)),
     ("array", LogicalTypeId::Array, Some(bind_array)),
     ("map", LogicalTypeId::Map, Some(bind_map)),
@@ -442,8 +443,9 @@ fn named_children(
 }
 
 fn bind_struct(arguments: &[TypeArgument]) -> Result<LogicalType> {
+    // A bare STRUCT is the empty struct (2.0.1).
     if arguments.is_empty() {
-        return Err(Error::binder("STRUCT type requires at least one child type"));
+        return Ok(LogicalType::struct_type(Vec::new()));
     }
     for argument in arguments {
         if argument.value.logical_type().id() != LogicalTypeId::Type {
@@ -462,6 +464,18 @@ fn bind_struct(arguments: &[TypeArgument]) -> Result<LogicalType> {
     }
     let children = named_children(arguments, "Duplicate STRUCT type argument name", all_anonymous)?;
     Ok(LogicalType::struct_type(children))
+}
+
+/// `TUPLE(type, ...)` (2.0.1 `BindTupleType`): positional member types, names are ignored.
+fn bind_tuple(arguments: &[TypeArgument]) -> Result<LogicalType> {
+    let mut children = Vec::with_capacity(arguments.len());
+    for argument in arguments {
+        let ty = argument
+            .type_value()
+            .ok_or_else(|| Error::binder("TUPLE type arguments must be types"))?;
+        children.push(ty.clone());
+    }
+    Ok(LogicalType::tuple(children))
 }
 
 fn bind_map(arguments: &[TypeArgument]) -> Result<LogicalType> {

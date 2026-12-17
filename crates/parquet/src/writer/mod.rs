@@ -359,13 +359,19 @@ fn create_writer(
         path: path.clone(),
     };
     match ty.id() {
-        LogicalTypeId::Struct | LogicalTypeId::Union => {
-            let children = ty
-                .struct_children()
-                .or_else(|| ty.union_members())
-                .ok_or_else(|| Error::internal("STRUCT type without children"))?;
+        LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Union => {
+            // TUPLE members have empty names: `TupleType::NamedChildren` makes positional
+            // ones for a valid Parquet schema.
+            let children = if ty.id() == LogicalTypeId::Tuple {
+                ty.named_struct_children()
+            } else {
+                ty.struct_children()
+                    .or_else(|| ty.union_members())
+                    .ok_or_else(|| Error::internal("STRUCT type without children"))?
+                    .to_vec()
+            };
             let mut writers = Vec::with_capacity(children.len());
-            for (child_name, child_type) in children {
+            for (child_name, child_type) in &children {
                 writers.push(create_writer(
                     &path,
                     child_type,

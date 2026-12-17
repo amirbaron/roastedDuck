@@ -809,7 +809,14 @@ impl<'a> FunctionBinder<'a> {
         function.arguments = arguments;
         function.varargs = varargs;
         let rewrite = function.rewrite_expression.clone();
-        let bound = Expression::function(function, children, bind_info, is_operator);
+        let derived_lambda = function.derived_lambda.take();
+        let mut bound = Expression::function(function, children, bind_info, is_operator);
+        if let Some(derived) = derived_lambda
+            && let Some(body) = derived.downcast_ref::<Expression>()
+            && let ExpressionKind::Function(function) = &mut bound.kind
+        {
+            function.lambda = Some(Box::new(body.clone()));
+        }
         match rewrite
             .as_deref()
             .and_then(|rewrite| rewrite.downcast_ref::<RewriteExpression>())
@@ -1167,11 +1174,11 @@ fn infer_template(
         }
         return Ok(());
     }
-    if source.id() == LogicalTypeId::Struct
-        && actual.id() == LogicalTypeId::Struct
+    // Structs only implicitly cast to structs: an unnamed source infers positionally.
+    if source.is_unnamed_struct()
+        && actual.is_struct()
         && let (Some(source_children), Some(actual_children)) =
             (source.struct_children(), actual.struct_children())
-        && source_children.iter().all(|(name, _)| name.is_empty())
     {
         for ((_, source_child), (_, actual_child)) in source_children.iter().zip(actual_children) {
             infer_template(source_child, actual_child, bindings, context)?;
@@ -1203,7 +1210,7 @@ fn substitute_template(ty: &LogicalType, bindings: &TemplateBindings) -> Result<
             ),
             None => ty.clone(),
         },
-        LogicalTypeId::Struct => match ty.struct_children() {
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => match ty.struct_children() {
             Some(children) => LogicalType::struct_type(
                 children
                     .iter()
@@ -1353,8 +1360,29 @@ impl roastedduck_function::AggregateResolver for ClientContext {
             return Err(Error::internal("aggregate binding did not produce an aggregate"));
         };
         let aggregate = (**aggregate).clone();
+        // Arguments the bind added after the given ones are derived from the aggregated input
+        // (2.0.1 `ListAggregatesLocalState::derived_executor`).
+        let mut derived = aggregate
+            .children
+            .iter()
+            .enumerate()
+            .skip(arguments.len())
+            .filter(|(_, child)| child.as_constant().is_none());
+        let derived_argument = match (derived.next(), derived.next()) {
+            (None, _) => None,
+            (Some((index, child)), None) => {
+                Some((index, Arc::new(child.clone()) as Arc<dyn std::any::Any + Send + Sync>))
+            }
+            (Some(_), Some(_)) => {
+                return Err(Error::not_implemented(format!(
+                    "Aggregate function {display} derives more than one argument"
+                )));
+            }
+        };
+        drop(derived);
         Ok(roastedduck_function::BoundAggregateFunction {
             argument_count: aggregate.children.len(),
+            derived_argument,
             display,
             function: aggregate.function,
             bind_data: aggregate.bind_info,
@@ -1481,6 +1509,7 @@ impl roastedduck_function::AggregateResolver for ClientContext {
         }
         Ok(roastedduck_function::BoundAggregateFunction {
             argument_count: aggregate.children.len(),
+            derived_argument: None,
             display,
             function: aggregate.function,
             bind_data: aggregate.bind_info,

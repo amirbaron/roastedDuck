@@ -171,7 +171,8 @@ fn struct_and_map_casts() {
     let unrelated = LogicalType::struct_type(vec![("c".into(), LogicalType::BIGINT)]);
     assert_eq!(
         cast(&row, &unrelated, false),
-        "Binder Error: STRUCT to STRUCT cast must have at least one matching member"
+        "Binder Error: STRUCT to STRUCT cast must have at least one matching member, inputs are (STRUCT(a \
+         INTEGER, b VARCHAR)) and (STRUCT(c BIGINT))"
     );
     let unnamed_type = LogicalType::struct_type(vec![
         (roastedduck_common::ByteString::new(), LogicalType::INTEGER),
@@ -198,7 +199,7 @@ fn struct_and_map_casts() {
     );
     assert_eq!(
         cast(&unnamed_numbers, &map, false),
-        "Mismatch Type Error: Type STRUCT(INTEGER, INTEGER) does not match with MAP(VARCHAR, BIGINT). Cannot cast unnamed STRUCTs to MAP"
+        "Mismatch Type Error: Type TUPLE(INTEGER, INTEGER) does not match with MAP(VARCHAR, BIGINT). Cannot cast unnamed STRUCTs to MAP"
     );
     let source_map = Value::map(
         LogicalType::VARCHAR,

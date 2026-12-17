@@ -514,10 +514,10 @@ fn replace_type(ty: &LogicalType, from: &LogicalType, to: &LogicalType) -> Logic
             || ty.clone(),
             |(key, value)| LogicalType::map(replace(key), replace(value)),
         ),
-        LogicalTypeId::Struct => ty.struct_children().map_or_else(
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => ty.struct_children().map_or_else(
             || ty.clone(),
             |children| {
-                LogicalType::struct_type(
+                ty.with_struct_children(
                     children
                         .iter()
                         .map(|(name, child)| (name.clone(), replace(child)))

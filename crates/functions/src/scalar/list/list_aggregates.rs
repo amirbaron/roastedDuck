@@ -318,8 +318,10 @@ struct ListAggregateData {
     function: AggregateFunction,
     bind_data: Option<Arc<dyn FunctionData>>,
     /// The aggregate's trailing arguments (e.g. the separator of `string_agg`), constants
-    /// passed along as constant vectors (DuckDB 2.0.1 keeps them in the argument list).
-    extra: Vec<roastedduck_types::Value>,
+    /// passed along as constant vectors (DuckDB 2.0.1 keeps them in the argument list);
+    /// `None` for the argument the aggregate's bind derived from its input, evaluated over
+    /// the list elements by the call's lambda.
+    extra: Vec<Option<roastedduck_types::Value>>,
     /// The aggregate as the binder bound it (`aggr_expr`), for serialized plans.
     expression: BoundAggregateFunction,
 }
@@ -359,12 +361,8 @@ fn bind_list_aggregate_function(function: &mut ScalarFunction, input: &BindInput
     let resolver = input
         .aggregates
         .ok_or_else(|| Error::internal("list_aggregate bound without an aggregate resolver"))?;
-    // The aggregated input is a NULL constant of the element type
-    // (`ListAggregatesBindFunction`).
-    let mut arguments = vec![(
-        child_type.clone(),
-        Some(roastedduck_types::Value::null(child_type)),
-    )];
+    // The aggregated input refers to the list elements (`BindListAggregate`).
+    let mut arguments = vec![(child_type, None)];
     for index in 2..input.argument_types.len() {
         arguments.push((
             input.argument_types[index].clone(),
@@ -385,6 +383,14 @@ fn bind_list_aggregate_function(function: &mut ScalarFunction, input: &BindInput
     // they have to be constant.
     let mut extra = Vec::new();
     for index in 1..bound.argument_count {
+        if let Some((derived_index, derived)) = &bound.derived_argument
+            && *derived_index == index
+        {
+            // Derived from the list elements (`ListAggregatesLocalState::derived_executor`).
+            function.derived_lambda = Some(Arc::clone(derived));
+            extra.push(None);
+            continue;
+        }
         let Some((_, Some(value))) = arguments.get(index) else {
             return Err(Error::invalid_input(format!(
                 "Aggregate function {} is not supported for list_aggr: extra arguments must be constant",
@@ -397,7 +403,9 @@ fn bind_list_aggregate_function(function: &mut ScalarFunction, input: &BindInput
             .get(index)
             .cloned()
             .unwrap_or_else(|| value.logical_type().clone());
-        extra.push(roastedduck_function::cast::ValueCast::default_cast_as(value, &target)?);
+        extra.push(Some(roastedduck_function::cast::ValueCast::default_cast_as(
+            value, &target,
+        )?));
     }
     let element = bound
         .function
@@ -443,7 +451,7 @@ fn serialize_list_aggregate(
 
 /// DuckDB's `ListAggregatesFunction<AggregateFunctor, true>`: one aggregate state per
 /// list, updated with the list's elements in order.
-fn list_aggregate(args: &DataChunk, state: &FunctionState, result: &mut Vector) -> Result<()> {
+fn list_aggregate(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
     if args.column(0).logical_type().id() == LogicalTypeId::SqlNull {
         *result = Vector::constant_null(result.logical_type().clone());
         return Ok(());
@@ -459,6 +467,15 @@ fn list_aggregate(args: &DataChunk, state: &FunctionState, result: &mut Vector) 
     let lists = addressable(args.column(0), count);
     let input = ListInput::new(&lists)?;
     let child = input.child.flattened(input.child_size);
+    // The derived argument, computed over every list element.
+    let derived = match &mut state.lambda {
+        Some(lambda) if data.extra.iter().any(Option::is_none) => Some(
+            lambda
+                .execute(&DataChunk::new(vec![child.clone()], input.child_size))?
+                .flattened(input.child_size),
+        ),
+        _ => None,
+    };
     let states = OwnedStates::new(Arc::clone(ops), count);
     let pointers = states.pointers();
     let mut nulls = Vec::new();
@@ -468,10 +485,14 @@ fn list_aggregate(args: &DataChunk, state: &FunctionState, result: &mut Vector) 
         if selection.is_empty() {
             return Ok(());
         }
-        let slice = child.slice(&SelectionVector::new(std::mem::take(selection)));
-        let mut inputs = vec![slice];
+        let rows = SelectionVector::new(std::mem::take(selection));
+        let mut inputs = vec![child.slice(&rows)];
         for value in &data.extra {
-            inputs.push(Vector::constant(value)?);
+            inputs.push(match (value, &derived) {
+                (Some(value), _) => Vector::constant(value)?,
+                (None, Some(derived)) => derived.slice(&rows),
+                (None, None) => return Err(Error::internal("list_aggregate without its derived argument")),
+            });
         }
         // SAFETY: every target is a state of `states`, initialised and not yet destroyed.
         unsafe { ops.update(&inputs, aggregate_input, targets, targets.len())? };

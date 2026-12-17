@@ -92,7 +92,8 @@ pub(crate) fn logical_type_id_to_c(id: LogicalTypeId) -> DuckdbType {
         L::Decimal => DUCKDB_TYPE_DECIMAL,
         L::Enum => DUCKDB_TYPE_ENUM,
         L::List => DUCKDB_TYPE_LIST,
-        L::Struct => DUCKDB_TYPE_STRUCT,
+        // A TUPLE is an unnamed struct: a STRUCT over the C API (its child names are empty).
+        L::Struct | L::Tuple => DUCKDB_TYPE_STRUCT,
         L::Map => DUCKDB_TYPE_MAP,
         L::Union => DUCKDB_TYPE_UNION,
         L::Uuid => DUCKDB_TYPE_UUID,

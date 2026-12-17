@@ -315,6 +315,12 @@ impl Value {
         Self::from_children(ty, fields.into_iter().map(|(_, value)| value).collect())
     }
 
+    /// A TUPLE value of `values` (`Value::TUPLE`).
+    pub fn tuple(values: Vec<Value>) -> Self {
+        let ty = LogicalType::tuple(values.iter().map(|value| value.ty.clone()).collect());
+        Self::from_children(ty, values)
+    }
+
     /// A MAP value from key/value pairs.
     pub fn map(key_type: LogicalType, value_type: LogicalType, entries: Vec<(Value, Value)>) -> Self {
         let ty = LogicalType::map(key_type, value_type);
@@ -659,7 +665,7 @@ impl Value {
                 out.push(b']');
             }
             (Payload::Nested(entries), L::Map) => self.write_map(entries, out)?,
-            (Payload::Nested(fields), L::Struct) => self.write_struct(fields, out)?,
+            (Payload::Nested(fields), L::Struct | L::Tuple) => self.write_struct(fields, out)?,
             (Payload::Nested(_), L::Variant) => {
                 // VARIANT -> VARCHAR: the converted value's text (`CastFromVARIANT`).
                 let data = crate::variant::VariantData::from_value(self)?
@@ -727,6 +733,11 @@ impl Value {
                 out.extend_from_slice(b": ");
             }
             field.write_element(Self::child_quoting(Some(field_type)), out)?;
+        }
+        // A single-element tuple gets a trailing comma so it round-trips: `(x,)`
+        // (`TupleToVarcharCast`).
+        if unnamed && fields.len() == 1 {
+            out.push(b',');
         }
         out.push(if unnamed { b')' } else { b'}' });
         Ok(())

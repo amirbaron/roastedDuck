@@ -95,6 +95,14 @@ pub(crate) fn get_json_type(ty: &LogicalType) -> Result<LogicalType> {
                 })
                 .collect::<Result<_>>()?,
         ),
+        // A TUPLE is an unnamed struct: it is a JSON array (as Python serializes tuples).
+        L::Tuple => LogicalType::tuple(
+            ty.struct_children()
+                .unwrap_or_default()
+                .iter()
+                .map(|(_, child)| get_json_type(child))
+                .collect::<Result<_>>()?,
+        ),
         L::Map => match ty.map_key_value() {
             Some((_, value)) => LogicalType::map(LogicalType::VARCHAR, get_json_type(value)?),
             None => ty.clone(),
@@ -172,6 +180,8 @@ enum Node {
     /// JSON text, parsed and written minified.
     Json(Vector),
     Struct(Vector, Vec<(Vec<u8>, Node)>),
+    /// A TUPLE: a JSON array of its members.
+    Tuple(Vector, Vec<Node>),
     List(Vector, Box<Node>),
     Array(Vector, u32, Box<Node>),
     /// Map entries whose keys are VARCHAR.
@@ -256,6 +266,17 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize) -> Result<Nod
             }
             Node::Struct(vector, fields)
         }
+        L::Tuple => {
+            // `CreateValuesTuple`: member vectors are indexed by the parent's slots.
+            let vector = flat_parent(vector, count);
+            let members = vector
+                .struct_children()
+                .unwrap_or_default()
+                .iter()
+                .map(|child| convert(casts, child, count))
+                .collect::<Result<Vec<_>>>()?;
+            Node::Tuple(vector, members)
+        }
         L::List => {
             let child = match vector.list_child() {
                 Some((child, size)) => convert(casts, child, size)?,
@@ -319,6 +340,7 @@ enum Prepared<'a> {
     Raw(&'a Vector, Unified<'a, StringT>),
     Json(&'a Vector, Unified<'a, StringT>),
     Struct(Sel<'a>, &'a ValidityMask, Vec<(&'a [u8], Prepared<'a>)>),
+    Tuple(Sel<'a>, &'a ValidityMask, Vec<Prepared<'a>>),
     List(Unified<'a, ListEntry>, Box<Prepared<'a>>),
     Array(Sel<'a>, &'a ValidityMask, usize, Box<Prepared<'a>>),
     Map(Unified<'a, ListEntry>, Box<Prepared<'a>>, Box<Prepared<'a>>),
@@ -349,6 +371,7 @@ impl<'a> Prepared<'a> {
                     .map(|(key, child)| (key.as_slice(), Self::new(child)))
                     .collect(),
             ),
+            Node::Tuple(v, members) => Self::Tuple(v.sel(), v.validity(), members.iter().map(Self::new).collect()),
             Node::List(v, child) => Self::List(v.unified(), Box::new(Self::new(child))),
             Node::Array(v, size, child) => {
                 Self::Array(v.sel(), v.validity(), *size as usize, Box::new(Self::new(child)))
@@ -386,6 +409,7 @@ impl<'a> Prepared<'a> {
             Self::Double(u) => !u.is_valid(row),
             Self::Str(_, u) | Self::Raw(_, u) | Self::Json(_, u) => !u.is_valid(row),
             Self::Struct(sel, validity, _)
+            | Self::Tuple(sel, validity, _)
             | Self::Array(sel, validity, _, _)
             | Self::Union(sel, validity, _, _) => !validity.is_valid(sel.slot(row)),
             Self::List(u, _) | Self::Map(u, _, _) => !u.is_valid(row),
@@ -423,6 +447,17 @@ impl<'a> Prepared<'a> {
                     child.write(slot, out, arena)?;
                 }
                 out.push(b'}');
+            }
+            Self::Tuple(sel, _, members) => {
+                let slot = sel.slot(row);
+                out.push(b'[');
+                for (i, member) in members.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    member.write(slot, out, arena)?;
+                }
+                out.push(b']');
             }
             Self::List(u, child) => {
                 let entry = u.values[u.slot(row)];

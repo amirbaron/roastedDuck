@@ -75,11 +75,8 @@ fn bind_copy_option(
         )));
     }
     let ty = value.logical_type();
-    if ty.id() == LogicalTypeId::Struct
-        && ty
-            .struct_children()
-            .is_some_and(|children| children.iter().all(|(name, _)| name.is_empty()))
-    {
+    // A TUPLE of option values (`(a, b)`) is a list of them.
+    if ty.id() == LogicalTypeId::Tuple {
         return Ok(value.children().unwrap_or_default().to_vec());
     }
     Ok(vec![value])

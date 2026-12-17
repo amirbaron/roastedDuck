@@ -131,8 +131,10 @@ fn nested_cast_can_throw(source_type: &LogicalType, target_type: &LogicalType) -
                 _ => true,
             }
         }
-        L::Struct => {
-            if target_type.id() != L::Struct {
+        // A TUPLE is an unnamed STRUCT: it can throw exactly when a STRUCT of the same
+        // children can.
+        L::Struct | L::Tuple => {
+            if !target_type.is_struct() {
                 return true;
             }
             let (Some(source_children), Some(target_children)) =
@@ -393,7 +395,7 @@ fn nested_cast_is_invertible(source_type: &LogicalType, target_type: &LogicalTyp
             }
             _ => false,
         },
-        L::Struct => {
+        L::Struct | L::Tuple => {
             // Adding or removing fields is not invertible.
             let (Some(source_children), Some(target_children)) =
                 (source_type.struct_children(), target_type.struct_children())

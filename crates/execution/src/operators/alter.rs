@@ -340,7 +340,6 @@ impl AlterEntryAction {
             } => {
                 let storage = storage.ok_or_else(|| Error::internal("ALTER of a table without storage"))?;
                 super::ddl::check_type_is_supported(logical_type, &self.catalog)?;
-                super::ddl::check_struct_columns(logical_type)?;
                 self.check_dependents(transaction, entry)?;
                 let column = ColumnDefinition::new(name.clone(), logical_type.clone());
                 let fill = |count: usize| evaluate(default, &DataChunk::new(Vec::new(), count));

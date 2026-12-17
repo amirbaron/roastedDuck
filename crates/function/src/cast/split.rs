@@ -470,14 +470,14 @@ impl StructFields<'_> {
 
 /// Splits the text form of a STRUCT, calling `on_field(field_index, value)` with each
 /// field's VARCHAR child value (`None` for NULL). Fields that are not mentioned are not
-/// reported (they stay NULL); a repeated key is reported again (the last one wins).
-/// Returns `false` for malformed input (DuckDB's `VectorStringToStruct::SplitStruct`).
+/// reported (they stay NULL). Returns `false` for malformed input (DuckDB's
+/// `VectorStringToStruct::SplitStruct`).
 ///
 /// Two forms are accepted for any struct type:
-/// - named, `{a: 1, 'b': "x"}`: every key must name a field (case-sensitively); keys may
-///   be quoted and must not be empty or an unquoted `NULL`;
+/// - named, `{a: 1, 'b': "x"}`: every key must name a field (case-sensitively) once; keys
+///   may be quoted and must not be empty or an unquoted `NULL`;
 /// - positional, `(1, 'x')`: values fill the fields in order; fewer values than fields is
-///   fine, more is an error.
+///   fine, more is an error; a trailing comma is allowed (the single-element tuple `(1,)`).
 pub(crate) fn split_struct(
     input: &[u8],
     fields: StructFields<'_>,
@@ -499,6 +499,7 @@ pub(crate) fn split_struct(
         Some(_) => {}
     }
     if close == b'}' {
+        let mut seen = vec![false; fields.len()];
         while cur.peek().is_some() {
             let Some(Some(key_span)) = cur.struct_key() else {
                 return false;
@@ -510,6 +511,10 @@ pub(crate) fn split_struct(
             let Some(field) = fields.index_of(unescape(raw_key, false, scratch)) else {
                 return false;
             };
+            if std::mem::replace(&mut seen[field], true) {
+                // A duplicate key.
+                return false;
+            }
             cur.pos += 1;
             cur.skip_whitespace();
             let Some(value) = cur.value(b",}") else {
@@ -538,6 +543,10 @@ pub(crate) fn split_struct(
             field += 1;
             cur.pos += 1;
             cur.skip_whitespace();
+            if cur.peek() == Some(b')') {
+                // A trailing comma, as in the single-element tuple `(1,)`.
+                break;
+            }
         }
     }
     cur.finish()
@@ -545,7 +554,8 @@ pub(crate) fn split_struct(
 
 #[cfg(test)]
 mod tests {
-    //! Expected outputs were produced by DuckDB 1.5.6 through `TRY_CAST(text AS VARCHAR[])`,
+    //! Expected outputs were produced by DuckDB 1.5.6 (2.0.1 for the trailing comma of the
+    //! positional form and duplicate keys) through `TRY_CAST(text AS VARCHAR[])`,
     //! `STRUCT(...)` and `MAP(VARCHAR, VARCHAR)` casts (a NULL result means the split failed).
 
     use super::*;
@@ -846,10 +856,10 @@ mod tests {
         ("(1, 2)", Some(&[(0, "1"), (1, "2")])),
         ("(1)", Some(&[(0, "1")])),
         ("(1, 2, 3)", None),
-        ("(1,)", Some(&[(0, "1"), (1, "")])),
-        ("(,)", Some(&[(0, ""), (1, "")])),
+        ("(1,)", Some(&[(0, "1")])),
+        ("(,)", Some(&[(0, "")])),
         ("{A: 1}", None),
-        ("{a: 1, a: 2}", Some(&[(0, "2")])),
+        ("{a: 1, a: 2}", None),
         ("{c: 1}", None),
         ("{b: 2}", Some(&[(1, "2")])),
         ("{a: NULL, b: 'NULL'}", Some(&[(1, "NULL")])),
@@ -888,7 +898,7 @@ mod tests {
         ("{\"a\\\"\": 1}", None),
         ("{a b: 1}", None),
         ("{\"a b\": 1}", None),
-        ("{a: 1, b: 2, a: 3}", Some(&[(0, "3"), (1, "2")])),
+        ("{a: 1, b: 2, a: 3}", None),
         ("{b: 1, a: 2}", Some(&[(0, "2"), (1, "1")])),
         ("{a: {}, b: ()}", Some(&[(0, "{}"), (1, "()")])),
         ("{a: \\, b: 2}", Some(&[(0, "\\"), (1, "2")])),
@@ -916,10 +926,10 @@ mod tests {
         ("(1, 2)", Some(&[(0, "1"), (1, "2")])),
         ("(1)", Some(&[(0, "1")])),
         ("(1, 2, 3)", Some(&[(0, "1"), (1, "2"), (2, "3")])),
-        ("(1,)", Some(&[(0, "1"), (1, "")])),
-        ("(,)", Some(&[(0, ""), (1, "")])),
+        ("(1,)", Some(&[(0, "1")])),
+        ("(,)", Some(&[(0, "")])),
         ("{A: 1}", None),
-        ("{a: 1, a: 2}", Some(&[(0, "2")])),
+        ("{a: 1, a: 2}", None),
         ("{c: 1}", None),
         ("{b: 2}", Some(&[(1, "2")])),
         ("{a: NULL, b: 'NULL'}", Some(&[(1, "NULL")])),
@@ -958,7 +968,7 @@ mod tests {
         ("{\"a\\\"\": 1}", Some(&[(4, "1")])),
         ("{a b: 1}", Some(&[(2, "1")])),
         ("{\"a b\": 1}", Some(&[(2, "1")])),
-        ("{a: 1, b: 2, a: 3}", Some(&[(0, "3"), (1, "2")])),
+        ("{a: 1, b: 2, a: 3}", None),
         ("{b: 1, a: 2}", Some(&[(0, "2"), (1, "1")])),
         ("{a: {}, b: ()}", Some(&[(0, "{}"), (1, "()")])),
         ("{a: \\, b: 2}", Some(&[(0, "\\"), (1, "2")])),

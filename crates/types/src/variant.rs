@@ -1166,6 +1166,7 @@ impl Encoder<'_> {
                 self.convert_list(items, child, is_root, ignore_nulls)
             }
             L::Struct => self.convert_struct(items, ty, is_root, ignore_nulls),
+            L::Tuple => self.convert_tuple(items, ty, is_root, ignore_nulls),
             L::Union => self.convert_union(items, ty, is_root, ignore_nulls),
             L::Variant => self.convert_variant(items, is_root, ignore_nulls),
             _ => self.convert_primitive(items, ty, is_root, ignore_nulls),
@@ -1254,6 +1255,48 @@ impl Encoder<'_> {
             }
         }
         self.convert(&element_items, child, false, false)
+    }
+
+    /// `ConvertTupleToVariant`: a TUPLE is an ARRAY of its members (no keys, like its JSON),
+    /// converted member by member like a STRUCT.
+    fn convert_tuple(
+        &mut self,
+        items: &[Item<'_>],
+        ty: &LogicalType,
+        is_root: bool,
+        ignore_nulls: bool,
+    ) -> Result<()> {
+        let fields = ty.struct_children().unwrap_or_default();
+        let mut child_items: Vec<Vec<Item<'_>>> = vec![Vec::new(); fields.len()];
+        for &item in items {
+            if item.value.is_null() {
+                if !ignore_nulls {
+                    self.null(item, is_root)?;
+                }
+                continue;
+            }
+            self.metadata(item, VariantLogicalType::Array)?;
+            self.container(item.row, fields.len());
+            let row = &mut self.rows[item.row];
+            let base = row.children.len();
+            for index in 0..fields.len() {
+                row.children.push(VariantChild::default());
+                let value = item
+                    .value
+                    .children()
+                    .and_then(|children| children.get(index))
+                    .ok_or_else(|| Error::internal("TUPLE value without its members"))?;
+                child_items[index].push(Item {
+                    row: item.row,
+                    value,
+                    slot: Some(base + index),
+                });
+            }
+        }
+        for ((_, field_type), child_items) in fields.iter().zip(&child_items) {
+            self.convert(child_items, field_type, false, false)?;
+        }
+        Ok(())
     }
 
     /// `ConvertUnionToVariant`: each member converts its non-NULL rows.

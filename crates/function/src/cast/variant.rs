@@ -74,6 +74,7 @@ pub(super) fn cast_switch(target: &LogicalType) -> Option<BoundCastInfo> {
         | L::Time
         | L::List
         | L::Struct
+        | L::Tuple
         | L::TimeTz
         | L::TimeNs
         | L::TimestampTz
@@ -456,6 +457,7 @@ impl Converter {
         }
         let converted = match target.id() {
             L::Struct => self.convert_struct(items, target)?,
+            L::Tuple => self.convert_tuple(items, target)?,
             L::List | L::Map => self.convert_list(items, target)?,
             L::Array => self.convert_array(items, target)?,
             L::Union => {
@@ -595,6 +597,50 @@ impl Converter {
             .iter()
             .enumerate()
             .map(|(row, nested)| match nested {
+                Some(_) => Value::from_children(
+                    target.clone(),
+                    columns.iter().map(|column| column[row].clone()).collect(),
+                ),
+                None => Value::null(target.clone()),
+            })
+            .collect();
+        Ok(Some(values))
+    }
+
+    /// `ConvertVariantToTuple`: a TUPLE reads an ARRAY positionally; `None` if the items do not
+    /// have the shape of `target`.
+    fn convert_tuple(&mut self, items: &[Item<'_>], target: &LogicalType) -> Result<Option<Vec<Value>>> {
+        let Some(children) = self.array_children(items)? else {
+            return Ok(None);
+        };
+        let fields = target.struct_children().unwrap_or_default();
+        let mut columns = Vec::with_capacity(fields.len());
+        for (index, (_, field_type)) in fields.iter().enumerate() {
+            let mut child_items = Vec::with_capacity(items.len());
+            for elements in &children {
+                match elements {
+                    None => child_items.push(None),
+                    Some(elements) => match elements.get(index) {
+                        Some(element) => child_items.push(*element),
+                        None => {
+                            self.error = format!(
+                                "VARIANT(ARRAY) is missing element at index {index}, can't convert to TUPLE"
+                            );
+                            return Ok(None);
+                        }
+                    },
+                }
+            }
+            let (values, success) = self.cast(&child_items, field_type)?;
+            if !success {
+                return Ok(None);
+            }
+            columns.push(values);
+        }
+        let values = children
+            .iter()
+            .enumerate()
+            .map(|(row, elements)| match elements {
                 Some(_) => Value::from_children(
                     target.clone(),
                     columns.iter().map(|column| column[row].clone()).collect(),

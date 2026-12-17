@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use roastedduck_common::{ByteString, Error, Result};
-use roastedduck_function::{BindInput, FunctionData, NullHandling, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{BindInput, FunctionData, FunctionState, NullHandling, ScalarFunction, ScalarFunctionSet};
 use roastedduck_row::sort::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value, Vector};
 
@@ -39,14 +39,15 @@ fn lower(name: impl AsRef<[u8]>) -> ByteString {
     name.as_ref().to_ascii_lowercase().into()
 }
 
-/// DuckDB's `StructPackBind`: field names from the argument aliases (`struct_pack`) or
-/// unnamed fields (`row`).
+/// DuckDB's `StructPackBind`: a STRUCT whose field names are the argument aliases
+/// (`struct_pack`), or a TUPLE (`row`); both may be empty.
 fn bind_struct_pack(
     named: bool,
 ) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> + Send + Sync {
     move |function, input| {
-        if input.argument_types.is_empty() {
-            return Err(Error::invalid_input("Can't pack nothing into a struct"));
+        if !named {
+            function.return_type = LogicalType::tuple(input.argument_types.to_vec());
+            return Ok(None);
         }
         let mut seen = HashSet::new();
         let mut children = Vec::with_capacity(input.argument_types.len());
@@ -59,7 +60,7 @@ fn bind_struct_pack(
                 }
                 if !seen.insert(lower(alias)) {
                     return Err(Error::binder(roastedduck_common::byte_format!(
-                        "Duplicate struct entry name \"{alias}\""
+                        "Duplicate named argument \"{alias}\" in function call to \"struct_pack\""
                     )));
                 }
                 alias.clone()
@@ -90,7 +91,11 @@ fn struct_pack_set(name: &str, named: bool) -> ScalarFunctionSet {
     let mut function = ScalarFunction::new(
         name,
         Vec::new(),
-        LogicalType::simple(LogicalTypeId::Struct),
+        LogicalType::simple(if named {
+            LogicalTypeId::Struct
+        } else {
+            LogicalTypeId::Tuple
+        }),
         |args, _, result| struct_pack(args, result),
     )
     .with_bind(bind_struct_pack(named));
@@ -107,7 +112,7 @@ pub fn struct_pack_functions() -> ScalarFunctionSet {
     struct_pack_set("struct_pack", true)
 }
 
-/// `row(value, ...)`: an unnamed struct.
+/// `row(value, ...)`: a TUPLE.
 pub fn row_functions() -> ScalarFunctionSet {
     struct_pack_set("row", false)
 }
@@ -129,7 +134,7 @@ fn bind_struct_concat(
         if ty.id() == LogicalTypeId::Unknown {
             return Err(crate::parameter_not_resolved());
         }
-        let Some(children) = ty.struct_children().filter(|_| ty.id() == LogicalTypeId::Struct) else {
+        let Some(children) = ty.struct_children().filter(|_| ty.is_struct()) else {
             return Err(Error::invalid_input(roastedduck_common::byte_format!(
                 "struct_concat: Argument at position \"{}\" is not a STRUCT",
                 index + 1
@@ -160,7 +165,12 @@ fn bind_struct_concat(
             "struct_concat: Cannot mix named and unnamed STRUCTs",
         ));
     }
-    function.return_type = LogicalType::struct_type(combined);
+    // All-unnamed inputs give a TUPLE, otherwise a named STRUCT.
+    function.return_type = if has_unnamed {
+        LogicalType::tuple(combined.into_iter().map(|(_, child)| child).collect())
+    } else {
+        LogicalType::struct_type(combined)
+    };
     Ok(None)
 }
 
@@ -386,14 +396,9 @@ pub fn struct_keys_functions() -> ScalarFunctionSet {
         },
     )
     .with_bind(|_, input| {
-        let ty = &input.argument_types[0];
-        if ty.id() != LogicalTypeId::Struct {
+        // A TUPLE has no keys.
+        if input.argument_types[0].id() != LogicalTypeId::Struct {
             return Err(Error::invalid_input("struct_keys() expects a STRUCT argument"));
-        }
-        if ty.is_unnamed_struct() {
-            return Err(Error::invalid_input(
-                "struct_keys() cannot be applied to an unnamed STRUCT",
-            ));
         }
         Ok(None)
     });
@@ -402,12 +407,12 @@ pub fn struct_keys_functions() -> ScalarFunctionSet {
     set
 }
 
-/// `struct_values(struct)`: the same fields, unnamed.
+/// `struct_values(struct)`: the same fields as a TUPLE.
 pub fn struct_values_functions() -> ScalarFunctionSet {
     let function = ScalarFunction::new(
         "struct_values",
         vec![LogicalType::simple(LogicalTypeId::Struct)],
-        LogicalType::simple(LogicalTypeId::Struct),
+        LogicalType::simple(LogicalTypeId::Tuple),
         |args, _, result| {
             let input = args.column(0);
             let rows = if input.is_constant() { 1 } else { args.len() };
@@ -433,14 +438,14 @@ pub fn struct_values_functions() -> ScalarFunctionSet {
         if ty.id() == LogicalTypeId::Unknown {
             return Err(crate::parameter_not_resolved());
         }
-        let unnamed = ty
+        let members = ty
             .struct_children()
             .unwrap_or_default()
             .iter()
-            .map(|(_, child)| (ByteString::new(), child.clone()))
+            .map(|(_, child)| child.clone())
             .collect();
         function.arguments[0] = ty;
-        function.return_type = LogicalType::struct_type(unnamed);
+        function.return_type = LogicalType::tuple(members);
         Ok(None)
     });
     let mut set = ScalarFunctionSet::new("struct_values");
@@ -448,7 +453,21 @@ pub fn struct_values_functions() -> ScalarFunctionSet {
     set
 }
 
-/// DuckDB's `StructContainsBind`: the target is cast to the common type of the fields.
+/// The members of the searched TUPLE that can match the value (2.0.1 `StructSearchBindData`).
+#[derive(Debug)]
+struct StructSearchData {
+    matching_members: Vec<usize>,
+}
+
+impl FunctionData for StructSearchData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// 2.0.1 `StructContainsResolveTypes` and `StructContainsBind`: the value is cast to the
+/// common type of itself and the members, and so are the members that can be compared with
+/// it; the others never match.
 fn bind_struct_contains(
     function: &mut ScalarFunction,
     input: &BindInput<'_>,
@@ -460,39 +479,68 @@ fn bind_struct_contains(
     if ty.id() == LogicalTypeId::SqlNull {
         function.arguments = vec![LogicalType::UNKNOWN, LogicalType::UNKNOWN];
         function.return_type = LogicalType::SQLNULL;
-        return Ok(None);
+        return Ok(Some(Arc::new(StructSearchData {
+            matching_members: Vec::new(),
+        })));
     }
     let children = ty.struct_children().unwrap_or_default();
     if children.is_empty() {
-        return Err(Error::internal("Can't check for containment in an empty struct"));
+        // An empty struct contains nothing.
+        function.arguments[0] = ty.clone();
+        return Ok(Some(Arc::new(StructSearchData {
+            matching_members: Vec::new(),
+        })));
     }
     if !ty.is_unnamed_struct() {
         return Err(Error::binder(roastedduck_common::byte_format!(
-            "{} can only be used on unnamed structs",
+            "\"{}\" can only be used on unnamed structs",
             function.name
         )));
     }
-    let mut max_type = input.argument_types[1].clone();
-    let mut new_children = Vec::with_capacity(children.len());
-    for (name, child) in children {
-        match LogicalType::try_max_logical_type(child, &max_type) {
-            Some(max) => {
-                max_type = max;
-                new_children.push((name.clone(), max_type.clone()));
-                function.arguments[1] = max_type.clone();
-            }
-            None => new_children.push((name.clone(), child.clone())),
+    let mut target = input.argument_types[1].clone();
+    for (_, child) in children {
+        if let Some(max) = LogicalType::try_max_logical_type(child, &target) {
+            target = max;
         }
     }
-    function.arguments[0] = LogicalType::struct_type(new_children);
-    Ok(None)
+    let members: Vec<LogicalType> = children
+        .iter()
+        .map(|(_, child)| {
+            if LogicalType::try_max_logical_type(child, &target).is_some_and(|max| max == target) {
+                target.clone()
+            } else {
+                child.clone()
+            }
+        })
+        .collect();
+    let matching_members = members
+        .iter()
+        .enumerate()
+        .filter(|(_, member)| **member == target)
+        .map(|(index, _)| index)
+        .collect();
+    function.arguments[1] = target;
+    // The input is an unnamed struct: a TUPLE.
+    function.arguments[0] = LogicalType::tuple(members);
+    Ok(Some(Arc::new(StructSearchData { matching_members })))
 }
 
-/// `struct_contains`/`struct_position` (DuckDB's `StructSearchFunction`), comparing values
-/// through their sort keys.
-fn struct_search(args: &DataChunk, result: &mut Vector, position: bool) -> Result<()> {
+/// `struct_contains`/`struct_position` (2.0.1 `StructSearchFunction`): the first matching
+/// member wins; values compare through their sort keys.
+fn struct_search(args: &DataChunk, state: &FunctionState, result: &mut Vector, position: bool) -> Result<()> {
     if result.logical_type().id() == LogicalTypeId::SqlNull {
         *result = Vector::constant_null(LogicalType::SQLNULL);
+        return Ok(());
+    }
+    let matching = state
+        .bind_data
+        .as_ref()
+        .and_then(|data| data.as_any().downcast_ref::<StructSearchData>())
+        .map(|data| data.matching_members.as_slice())
+        .unwrap_or_default();
+    if position && matching.is_empty() {
+        // No member has the value's type: there is no position.
+        *result = Vector::constant_null(result.logical_type().clone());
         return Ok(());
     }
     let constant = all_constant(args.columns());
@@ -501,25 +549,11 @@ fn struct_search(args: &DataChunk, result: &mut Vector, position: bool) -> Resul
     let target = addressable(args.column(1), rows);
     let modifiers = [OrderModifiers::new(OrderType::Ascending, NullOrder::NullsLast)];
     let target_keys = create_sort_keys(&[&target], &modifiers, rows)?;
-    let target_physical = target.logical_type().physical_type();
-    let children = input
-        .logical_type()
-        .struct_children()
-        .unwrap_or_default()
-        .to_vec();
-    let mut members = Vec::new();
-    for (index, (_, ty)) in children.iter().enumerate() {
-        if ty.physical_type() == target_physical {
-            let field = struct_field(&input, index, rows)?;
-            let keys = create_sort_keys(&[&field], &modifiers, rows)?;
-            members.push(Some((field, keys)));
-        } else {
-            members.push(None);
-        }
-    }
-    if position && members.iter().all(Option::is_none) {
-        *result = Vector::constant_null(result.logical_type().clone());
-        return Ok(());
+    let mut members = Vec::with_capacity(matching.len());
+    for &index in matching {
+        let field = struct_field(&input, index, rows)?;
+        let keys = create_sort_keys(&[&field], &modifiers, rows)?;
+        members.push((index, field, keys));
     }
     let mut out = Vector::flat(result.logical_type().clone(), rows.max(1));
     for row in 0..rows {
@@ -528,24 +562,18 @@ fn struct_search(args: &DataChunk, result: &mut Vector, position: bool) -> Resul
             continue;
         }
         let target_valid = !target.is_null(row);
+        // Without looking for NULLs, a NULL value is never found.
         if !position && !target_valid {
             out.set_null(row);
             continue;
         }
-        let mut found = None;
-        for (index, member) in members.iter().enumerate() {
-            let Some((field, keys)) = member else {
-                continue;
-            };
+        let found = members.iter().find(|(_, field, keys)| {
             let field_valid = !field.is_null(row);
-            let matches = (position && !field_valid && !target_valid)
-                || (field_valid && target_valid && keys.key(row) == target_keys.key(row));
-            if matches {
-                found = Some(index);
-            }
-        }
+            (position && !field_valid && !target_valid)
+                || (field_valid && target_valid && keys.key(row) == target_keys.key(row))
+        });
         match (found, position) {
-            (Some(index), true) => out.values_mut::<i32>()[row] = index as i32 + 1,
+            (Some((index, _, _)), true) => out.values_mut::<i32>()[row] = *index as i32 + 1,
             (Some(_), false) => out.values_mut::<bool>()[row] = true,
             (None, true) => out.validity_mut().set_invalid(row, rows),
             (None, false) => out.values_mut::<bool>()[row] = false,
@@ -564,9 +592,9 @@ pub fn struct_contains_functions() -> ScalarFunctionSet {
     set.add(
         ScalarFunction::new(
             "struct_contains",
-            vec![LogicalType::simple(LogicalTypeId::Struct), LogicalType::ANY],
+            vec![LogicalType::simple(LogicalTypeId::Tuple), LogicalType::ANY],
             LogicalType::BOOLEAN,
-            |args, _, result| struct_search(args, result, false),
+            |args, state, result| struct_search(args, state, result, false),
         )
         .with_bind(bind_struct_contains),
     );
@@ -577,9 +605,9 @@ pub fn struct_contains_functions() -> ScalarFunctionSet {
 pub fn struct_position_functions() -> ScalarFunctionSet {
     let mut function = ScalarFunction::new(
         "struct_position",
-        vec![LogicalType::simple(LogicalTypeId::Struct), LogicalType::ANY],
+        vec![LogicalType::simple(LogicalTypeId::Tuple), LogicalType::ANY],
         LogicalType::INTEGER,
-        |args, _, result| struct_search(args, result, true),
+        |args, state, result| struct_search(args, state, result, true),
     )
     .with_bind(bind_struct_contains);
     function.null_handling = NullHandling::Special;

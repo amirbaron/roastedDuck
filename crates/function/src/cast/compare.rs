@@ -28,7 +28,7 @@ fn contains_variant(ty: &LogicalType) -> bool {
         LogicalTypeId::Variant => true,
         LogicalTypeId::List | LogicalTypeId::Map => ty.child_type().is_some_and(contains_variant),
         LogicalTypeId::Array => ty.array_child().is_some_and(|(child, _)| contains_variant(child)),
-        LogicalTypeId::Struct | LogicalTypeId::Union => ty
+        LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Union => ty
             .struct_children()
             .is_some_and(|fields| fields.iter().any(|(_, field)| contains_variant(field))),
         _ => false,
@@ -52,7 +52,11 @@ fn same_type_order(left: &Value, right: &Value) -> Option<Ordering> {
             };
             null_last_order(&decode(left)?, &decode(right)?)
         }
-        LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Map | LogicalTypeId::Struct => {
+        LogicalTypeId::List
+        | LogicalTypeId::Array
+        | LogicalTypeId::Map
+        | LogicalTypeId::Struct
+        | LogicalTypeId::Tuple => {
             let (left, right) = (left.children()?, right.children()?);
             for (left, right) in left.iter().zip(right) {
                 match null_last_order(left, right)? {

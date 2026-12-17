@@ -457,7 +457,7 @@ fn append_kind(ty: &LogicalType, options: &ClientProperties) -> Result<AppendKin
         },
         LogicalTypeId::Interval => AppendKind::Scalar(ScalarOp::Interval),
         LogicalTypeId::Union => AppendKind::Union,
-        LogicalTypeId::Struct => AppendKind::Struct,
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => AppendKind::Struct,
         LogicalTypeId::Array => AppendKind::FixedSizeList,
         LogicalTypeId::List if options.arrow_use_list_view && views => AppendKind::ListView { large },
         LogicalTypeId::List => AppendKind::List { large },

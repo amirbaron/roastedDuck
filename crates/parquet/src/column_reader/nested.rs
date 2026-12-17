@@ -130,7 +130,7 @@ impl StructReader {
 fn type_has_exact_row_count(ty: &LogicalType) -> bool {
     match ty.id() {
         LogicalTypeId::List | LogicalTypeId::Map => false,
-        LogicalTypeId::Struct => ty
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => ty
             .struct_children()
             .is_some_and(|children| children.iter().any(|(_, child)| type_has_exact_row_count(child))),
         _ => true,

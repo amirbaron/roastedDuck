@@ -107,7 +107,16 @@ impl SerializeObject for LogicalType {
                 return bound.serialize_fields(serializer);
             }
         }
-        serializer.write_property(100, "id", &self.id())?;
+        // TUPLE is new in v2.0.0: older formats get an unnamed STRUCT (its children carry empty
+        // names), which reads back as a TUPLE.
+        let id = if self.id() == LogicalTypeId::Tuple
+            && !serializer.should_serialize(roastedduck_serde::StorageVersion::V2_0_0)
+        {
+            LogicalTypeId::Struct
+        } else {
+            self.id()
+        };
+        serializer.write_property(100, "id", &id)?;
         let info = self.extra_info();
         serializer.write_optional_with(101, "type_info", info.is_none(), |serializer| {
             serializer.on_nullable_begin(info.is_some());
@@ -149,6 +158,16 @@ impl DeserializeObject for LogicalType {
             // pre-2.0 exported state, its raw bytes) reads as a BLOB.
             return Ok(Self::BLOB);
         }
+        // Unnamed (non-empty) STRUCTs are TUPLEs.
+        let id = match &info {
+            Some(ExtraTypeInfo {
+                kind: TypeInfo::Struct(struct_info),
+                ..
+            }) if id == LogicalTypeId::Struct && crate::logical_type::all_unnamed(&struct_info.child_types) => {
+                LogicalTypeId::Tuple
+            }
+            _ => id,
+        };
         let ty = Self::from_parts(id, info);
         if ty.id() == LogicalTypeId::Blob && ty.alias().is_some_and(|alias| alias == "GEOMETRY") {
             return Ok(Self::GEOMETRY);

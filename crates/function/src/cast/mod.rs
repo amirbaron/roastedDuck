@@ -297,7 +297,7 @@ fn type_pattern_matches(pattern: &LogicalType, ty: &LogicalType) -> bool {
             }
             _ => false,
         },
-        LogicalTypeId::Struct | LogicalTypeId::Union => pattern
+        LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Union => pattern
             .struct_children()
             .is_some_and(|children| children.iter().any(|(_, child)| child.id() == LogicalTypeId::Any)),
         _ => false,
@@ -451,7 +451,7 @@ impl CastFunctionSet {
             | L::Interval => temporal::cast_switch(source, target),
             L::Enum => enums::cast_switch(self, source, target)?,
             L::List | L::Array | L::Map => nested::cast_switch(self, source, target)?,
-            L::Struct | L::Union => structs::cast_switch(self, source, target)?,
+            L::Struct | L::Tuple | L::Union => structs::cast_switch(self, source, target)?,
             L::SqlNull => Some(BoundCastInfo::null_source()),
             L::Geometry => geometry::cast_switch(source, target)?,
             L::Variant => variant::cast_switch(target),

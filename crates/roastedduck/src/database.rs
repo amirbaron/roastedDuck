@@ -646,11 +646,6 @@ fn check_shredding_type(ty: &LogicalType) -> Result<()> {
                  Variant values), not {ty}"
             )));
         }
-        if ty.id() == L::Struct && ty.is_unnamed_struct() {
-            return Err(Error::invalid_input(
-                "STRUCT types in the shredding can not be empty",
-            ));
-        }
         if let Some(child) = ty.child_type() {
             check_shredding_type(child)?;
         }
@@ -853,7 +848,7 @@ fn contains_type(ty: &LogicalType, id: roastedduck_types::LogicalTypeId) -> bool
         L::Map => ty
             .map_key_value()
             .is_some_and(|(key, value)| contains_type(key, id) || contains_type(value, id)),
-        L::Struct => ty
+        L::Struct | L::Tuple => ty
             .struct_children()
             .is_some_and(|children| children.iter().any(|(_, child)| contains_type(child, id))),
         L::Union => ty

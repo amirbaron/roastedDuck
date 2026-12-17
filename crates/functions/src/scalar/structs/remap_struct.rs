@@ -129,7 +129,8 @@ fn perform_remap(
 ) -> Result<()> {
     let (remap_source, struct_value) = match remap_value.logical_type().id() {
         LogicalTypeId::Varchar => (remap_value.to_varchar_bytes()?, None),
-        LogicalTypeId::Struct => {
+        // The remap spec is a `(source_name, nested_spec)` pair: a TUPLE.
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => {
             if !remap_value.logical_type().is_unnamed_struct() {
                 return Err(Error::binder(
                     "Remap keys for remap_struct needs to be an unnamed struct",
@@ -142,7 +143,7 @@ fn perform_remap(
                 ));
             };
             if source.logical_type().id() != LogicalTypeId::Varchar
-                || nested.logical_type().id() != LogicalTypeId::Struct
+                || !nested.logical_type().is_struct()
             {
                 return Err(Error::binder(
                     "Remap keys for remap_struct need to be varchar and struct",
@@ -351,17 +352,17 @@ fn bind(function: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<A
                 "Struct remap can only remap nested types, not '{ty}'"
             )));
         }
-        if ty.id() == LogicalTypeId::Struct && ty.is_unnamed_struct() {
+        if ty.is_unnamed_struct() {
             return Err(Error::binder("Struct remap can only remap named structs"));
         }
     }
     let (from_type, to_type, defaults_type) = (&types[0], &types[1], &types[3]);
-    if !matches!(defaults_type.id(), LogicalTypeId::SqlNull | LogicalTypeId::Struct) {
+    if defaults_type.id() != LogicalTypeId::SqlNull && !defaults_type.is_struct() {
         return Err(Error::binder(
             "The defaults provided to 'remap_struct' should be of type STRUCT if they're not NULL",
         ));
     }
-    if defaults_type.id() == LogicalTypeId::Struct && defaults_type.is_unnamed_struct() {
+    if defaults_type.is_unnamed_struct() {
         return Err(Error::binder(
             "The defaults have to be either NULL or a named STRUCT, not an unnamed struct",
         ));

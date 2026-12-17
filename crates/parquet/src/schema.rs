@@ -4,7 +4,7 @@
 //! and repetition levels of every node.
 
 use roastedduck_common::{CaseInsensitiveMap, Error, ErrorKind, Result};
-use roastedduck_types::{LogicalType, LogicalTypeId};
+use roastedduck_types::LogicalType;
 
 use crate::thrift::{ConvertedType, FieldRepetitionType, FileMetaData, SchemaElement, Type};
 
@@ -448,7 +448,7 @@ impl<'a> SchemaParser<'a> {
             )));
         }
         let mut root = self.parse_recursive(0, 0)?;
-        if root.logical_type.id() != LogicalTypeId::Struct {
+        if !root.logical_type.is_struct() {
             return Err(Error::invalid_input(roastedduck_common::byte_format!(
                 "Failed to read Parquet file \"{path}\": Root element of Parquet file must be a struct"
             )));

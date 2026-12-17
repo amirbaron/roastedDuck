@@ -89,7 +89,9 @@ pub(super) fn cast_switch(
         | L::TimestampMs
         | L::TimestampSec
         | L::Interval => return Ok(super::temporal::from_string(target)),
-        L::List | L::Array | L::Struct | L::Map => return super::string_nested::cast_switch(set, target),
+        L::List | L::Array | L::Struct | L::Tuple | L::Map => {
+            return super::string_nested::cast_switch(set, target);
+        }
         _ => return Ok(None),
     }))
 }

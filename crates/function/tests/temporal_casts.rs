@@ -55,15 +55,19 @@ fn dates_to_timestamps() {
 #[test]
 fn timestamps_to_times() {
     let timestamp = LogicalType::TIMESTAMP;
-    let error =
-        "Invalid Input Error: Type INT64 with value infinity can't be cast to the destination type INT64";
+    // 2.0.1 `TimestampCastErrorMessage`: a conversion error, which TRY_CAST makes NULL.
+    let error = "Conversion Error: Can't get TIME of infinite TIMESTAMP";
     assert_eq!(cast("infinity", &timestamp, &LogicalType::TIME, false), error);
-    assert_eq!(cast("infinity", &timestamp, &LogicalType::TIME, true), error);
+    assert_eq!(cast("infinity", &timestamp, &LogicalType::TIME, true), "NULL");
     assert_eq!(cast("infinity", &timestamp, &LogicalType::TIME_TZ, false), error);
     let out_of_ns = "294247-01-10 04:00:54.775806";
     assert_eq!(
+        cast(out_of_ns, &timestamp, &LogicalType::TIMESTAMP_NS, false),
+        "Conversion Error: Could not convert Timestamp to higher precision."
+    );
+    assert_eq!(
         cast(out_of_ns, &timestamp, &LogicalType::TIMESTAMP_NS, true),
-        "Conversion Error: Could not convert Timestamp(US) to Timestamp(NS)"
+        "NULL"
     );
     assert_eq!(
         cast("-infinity", &timestamp, &LogicalType::DATE, false),

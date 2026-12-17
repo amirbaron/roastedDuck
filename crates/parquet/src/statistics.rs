@@ -244,7 +244,7 @@ pub fn transform_column_statistics(
             }
             return Ok(Some(stats));
         }
-        LogicalTypeId::Struct => {
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => {
             let mut stats = BaseStatistics::create_unknown(ty.clone());
             for (index, child) in schema.children.iter().enumerate() {
                 let child_stats = transform_column_statistics(child, columns, can_have_nan, casts)?;

@@ -253,7 +253,7 @@ pub fn implicit_cast_cost(from: &LogicalType, to: &LogicalType) -> i64 {
             return implicit_cast_cost(from_child, to_child);
         }
         (L::Union, L::Union) => return union_to_union_cost(from, to),
-        (L::Struct, L::Struct) => return struct_to_struct_cost(from, to),
+        (L::Struct | L::Tuple, L::Struct | L::Tuple) => return struct_to_struct_cost(from, to),
         _ => {}
     }
     if from.id() == to.id() {
@@ -305,8 +305,8 @@ fn union_to_union_cost(from: &LogicalType, to: &LogicalType) -> i64 {
     cost
 }
 
-/// STRUCT -> STRUCT: fields are matched by name (case-insensitively) when both sides are
-/// named, by position otherwise; the most expensive field cast determines the cost.
+/// STRUCT/TUPLE -> STRUCT/TUPLE: fields are matched by name (case-insensitively) when both
+/// sides are named, by position otherwise; the most expensive field cast determines the cost.
 fn struct_to_struct_cost(from: &LogicalType, to: &LogicalType) -> i64 {
     let Some(target) = to.struct_children() else {
         return 0;
@@ -316,6 +316,10 @@ fn struct_to_struct_cost(from: &LogicalType, to: &LogicalType) -> i64 {
     };
     if source.len() != target.len() {
         return -1;
+    }
+    if source.is_empty() {
+        // An empty STRUCT and an empty TUPLE are trivially inter-castable.
+        return 0;
     }
     let mut cost = -1;
     if !from.is_unnamed_struct() && !to.is_unnamed_struct() {
@@ -436,6 +440,10 @@ fn combine_unequal(left: &LogicalType, right: &LogicalType, mode: Unify) -> Opti
             return Some(normalize(left));
         }
     }
+    // STRUCT and TUPLE are structurally compatible: they combine positionally.
+    if left.is_struct() && right.is_struct() {
+        return combine_structs(left, right, mode);
+    }
     // ENUMs follow the VARCHAR rules.
     if left.id() == L::Enum {
         return unify_child(&LogicalType::VARCHAR, right, mode);
@@ -487,8 +495,9 @@ fn combine_structs(left: &LogicalType, right: &LogicalType, mode: Unify) -> Opti
     let left_children = left.struct_children()?;
     let right_children = right.struct_children()?;
     let left_unnamed = left.is_unnamed_struct();
+    let right_unnamed = right.is_unnamed_struct();
     let mut children = Vec::new();
-    if left_unnamed || right.is_unnamed_struct() {
+    if left_unnamed || right_unnamed {
         // Positional: both sides need the same number of fields.
         if left_children.len() != right_children.len() {
             return None;
@@ -498,31 +507,36 @@ fn combine_structs(left: &LogicalType, right: &LogicalType, mode: Unify) -> Opti
             let name = if left_unnamed { right_name } else { left_name };
             children.push((name.clone(), child));
         }
-        return Some(LogicalType::struct_type(children));
+        // Both sides unnamed: a TUPLE, otherwise a named STRUCT.
+        return Some(if left_unnamed && right_unnamed {
+            LogicalType::tuple(children.into_iter().map(|(_, child)| child).collect())
+        } else {
+            LogicalType::struct_type(children)
+        });
     }
-    // By name (case-insensitively, the last right field of a name wins): the super-set of
-    // both field lists, left fields first.
-    let mut right_used = vec![false; right_children.len()];
-    for (name, left_type) in left_children {
-        match right_children
+    // By name (case-insensitively): the super-set of both field lists, left fields first. A
+    // right name maps to its last field; each right field matches at most one left field.
+    let right_index = |name: &roastedduck_common::ByteString| {
+        right_children
             .iter()
-            .enumerate()
-            .rev()
-            .find(|(index, (right_name, _))| !right_used[*index] && right_name.eq_ignore_ascii_case(name))
-            .map(|(index, _)| index)
-        {
+            .rposition(|(right_name, _)| right_name.eq_ignore_ascii_case(name))
+    };
+    let mut right_matched = vec![false; right_children.len()];
+    for (name, left_type) in left_children {
+        match right_index(name).filter(|&index| !right_matched[index]) {
             Some(index) => {
-                right_used[index] = true;
                 children.push((
                     name.clone(),
                     unify_child(left_type, &right_children[index].1, mode)?,
                 ));
+                right_matched[index] = true;
             }
             None => children.push((name.clone(), left_type.clone())),
         }
     }
-    for (used, child) in right_used.into_iter().zip(right_children) {
-        if !used {
+    // The remaining right fields (the last of each name).
+    for (index, child) in right_children.iter().enumerate() {
+        if !right_matched[index] && right_index(&child.0) == Some(index) {
             children.push(child.clone());
         }
     }
@@ -577,7 +591,7 @@ fn combine_equal(left: &LogicalType, right: &LogicalType, mode: Unify) -> Option
             Some(crate::TypeInfo::String(info)) if !info.collation.is_empty() => right.clone(),
             _ => left.clone(),
         }),
-        L::Struct => combine_structs(left, right, mode),
+        L::Struct | L::Tuple => combine_structs(left, right, mode),
         L::Union => {
             let left_count = left.union_members().map_or(0, <[_]>::len);
             let right_count = right.union_members().map_or(0, <[_]>::len);

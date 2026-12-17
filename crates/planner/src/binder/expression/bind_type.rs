@@ -106,7 +106,7 @@ fn contains_unbound(ty: &LogicalType) -> bool {
         LogicalTypeId::Map => ty
             .map_key_value()
             .is_some_and(|(key, value)| contains_unbound(key) || contains_unbound(value)),
-        LogicalTypeId::Struct => ty
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => ty
             .struct_children()
             .is_some_and(|children| children.iter().any(|(_, child)| contains_unbound(child))),
         LogicalTypeId::Union => ty
@@ -146,6 +146,12 @@ impl TypeBinder<'_> {
                 None => ty.clone(),
             },
             LogicalTypeId::Struct => LogicalType::struct_type(self.bind_children(ty.struct_children())?),
+            LogicalTypeId::Tuple => LogicalType::tuple(
+                self.bind_children(ty.struct_children())?
+                    .into_iter()
+                    .map(|(_, child)| child)
+                    .collect(),
+            ),
             LogicalTypeId::Union => LogicalType::union_type(self.bind_children(ty.union_members())?),
             _ => ty.clone(),
         };

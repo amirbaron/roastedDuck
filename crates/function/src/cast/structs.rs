@@ -1,5 +1,5 @@
-//! Casts from STRUCT and UNION and to UNION (DuckDB's `struct_cast.cpp` and
-//! `union_casts.cpp`).
+//! Casts from STRUCT, TUPLE and UNION and to UNION (DuckDB's `struct_cast.cpp`,
+//! `tuple_cast.cpp` and `union_casts.cpp`).
 
 use std::sync::Arc;
 
@@ -29,8 +29,9 @@ pub(super) struct StructCastPlan {
 }
 
 impl StructCastPlan {
-    /// DuckDB's `BindStructToStructCast`: fields match by name (case-insensitively) unless
-    /// either side is unnamed, in which case they match by position.
+    /// DuckDB's `BindStructToStructCast` over `GetFieldMapping`: fields match by position
+    /// when either side is unnamed (a TUPLE or empty), by name (case-insensitively) otherwise;
+    /// a source name after its first match is skipped.
     pub(super) fn bind(set: &CastFunctionSet, source: &LogicalType, target: &LogicalType) -> Result<Self> {
         let source_fields = source.struct_children().ok_or_else(|| missing_child(source))?;
         let target_fields = target.struct_children().ok_or_else(|| missing_child(target))?;
@@ -38,15 +39,18 @@ impl StructCastPlan {
             || target.is_unnamed_struct()
             || source_fields.is_empty()
             || source.is_unnamed_struct();
-        if unnamed && source_fields.len() != target_fields.len() {
-            return Err(type_mismatch(
-                source,
-                target,
-                "Cannot cast STRUCTs of different size",
-            ));
-        }
-        let mut unmatched: Vec<Option<usize>> = (0..target_fields.len()).map(Some).collect();
-        if !unnamed {
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        let mut null_targets = Vec::new();
+        if unnamed {
+            if source_fields.len() != target_fields.len() {
+                return Err(type_mismatch(
+                    source,
+                    target,
+                    "Cannot cast STRUCTs of different size",
+                ));
+            }
+            pairs.extend((0..source_fields.len()).map(|index| (index, index)));
+        } else {
             for (i, (name, _)) in target_fields.iter().enumerate() {
                 if target_fields[..i]
                     .iter()
@@ -58,34 +62,45 @@ impl StructCastPlan {
                     ));
                 }
             }
-        }
-        let mut children = Vec::new();
-        for (source_index, (name, source_type)) in source_fields.iter().enumerate() {
-            let target_index = if unnamed {
-                source_index
-            } else {
-                let found = unmatched
-                    .iter_mut()
-                    .find(|slot| slot.is_some_and(|index| target_fields[index].0.eq_ignore_ascii_case(name)));
-                match found.and_then(Option::take) {
-                    Some(index) => index,
-                    None => continue,
+            let mut target_matched = vec![false; target_fields.len()];
+            for (source_index, (name, _)) in source_fields.iter().enumerate() {
+                let Some(target_index) = target_fields
+                    .iter()
+                    .position(|(target_name, _)| target_name.eq_ignore_ascii_case(name))
+                else {
+                    // A source field without a target.
+                    continue;
+                };
+                if std::mem::replace(&mut target_matched[target_index], true) {
+                    // A duplicate source name beyond the first match.
+                    continue;
                 }
-            };
-            if unnamed {
-                unmatched[target_index] = None;
+                pairs.push((source_index, target_index));
             }
-            let cast = set.get_cast_function(source_type, &target_fields[target_index].1)?;
-            children.push((source_index, target_index, cast));
+            if pairs.is_empty() {
+                return Err(Error::binder(format!(
+                    "STRUCT to STRUCT cast must have at least one matching member, inputs are ({source}) and \
+                     ({target})"
+                )));
+            }
+            null_targets.extend(
+                target_matched
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, matched)| !**matched)
+                    .map(|(index, _)| index),
+            );
         }
-        if !unnamed && children.is_empty() {
-            return Err(Error::binder(
-                "STRUCT to STRUCT cast must have at least one matching member",
-            ));
-        }
+        let children = pairs
+            .into_iter()
+            .map(|(source_index, target_index)| {
+                let cast = set.get_cast_function(&source_fields[source_index].1, &target_fields[target_index].1)?;
+                Ok((source_index, target_index, cast))
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             children,
-            null_targets: unmatched.into_iter().flatten().collect(),
+            null_targets,
         })
     }
 
@@ -129,7 +144,9 @@ impl StructCastPlan {
     }
 }
 
-/// STRUCT -> VARCHAR: `{'name': value, ...}`, or `(v1, v2)` for unnamed structs.
+/// STRUCT -> VARCHAR: `{'name': value, ...}` (`StructToVarcharCast`); TUPLE -> VARCHAR:
+/// `(v1, v2)`, with a trailing comma for a single element, `(v,)`, so it round-trips
+/// (`TupleToVarcharCast`).
 fn struct_to_varchar(
     plan: &StructCastPlan,
     text_type: &LogicalType,
@@ -158,6 +175,9 @@ fn struct_to_varchar(
                 out.extend_from_slice(b": ");
             }
             write_element(child, slot, quoting[i], out);
+        }
+        if unnamed && fields.len() == 1 {
+            out.push(b',');
         }
         out.push(if unnamed { b')' } else { b'}' });
         Ok(())
@@ -251,7 +271,7 @@ fn from_struct(
     target: &LogicalType,
 ) -> Result<Option<BoundCastInfo>> {
     Ok(Some(match target.id() {
-        LogicalTypeId::Struct => {
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => {
             let plan = StructCastPlan::bind(set, source, target)?;
             BoundCastInfo::new(move |source, result, count, params| {
                 plan.execute(source, result, count, params)
@@ -271,6 +291,8 @@ fn from_struct(
             })
         }
         LogicalTypeId::Map => {
+            // A TUPLE is unnamed, so (unlike a named STRUCT) it cannot be cast to a MAP
+            // (`TupleCastSwitch`).
             if source.is_unnamed_struct() {
                 return Err(type_mismatch(
                     source,
@@ -630,7 +652,9 @@ pub(super) fn cast_switch(
     target: &LogicalType,
 ) -> Result<Option<BoundCastInfo>> {
     match source.id() {
-        LogicalTypeId::Struct => from_struct(set, source, target),
+        // `StructCastSwitch` and `TupleCastSwitch` (a TUPLE casts positionally through the
+        // same operators).
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => from_struct(set, source, target),
         LogicalTypeId::Union => from_union(set, source, target),
         _ => Ok(None),
     }

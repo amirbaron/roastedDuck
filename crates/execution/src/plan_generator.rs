@@ -270,7 +270,7 @@ fn add_projection_names(
         )
     };
     match ty.id() {
-        LogicalTypeId::Struct => {
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => {
             let fields = ty.struct_children().unwrap_or_default();
             for child in &index.child_indexes {
                 if child.has_primary_index() {
