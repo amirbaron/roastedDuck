@@ -224,10 +224,7 @@ impl AttachedDatabase {
     fn wait_loaded(&self) {
         let mut loading = self.loading.lock().unwrap_or_else(PoisonError::into_inner);
         while *loading {
-            loading = self
-                .loaded
-                .wait(loading)
-                .unwrap_or_else(PoisonError::into_inner);
+            loading = self.loaded.wait(loading).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -517,12 +514,7 @@ impl UsedDatabases {
     pub fn with_io(&self, io: &Arc<roastedduck_storage::TableIoManager>) -> Option<Arc<AttachedDatabase>> {
         self.lock()
             .iter()
-            .find(|used| {
-                used.database
-                    .catalog
-                    .io()
-                    .is_ok_and(|own| Arc::ptr_eq(own, io))
-            })
+            .find(|used| used.database.catalog.io().is_ok_and(|own| Arc::ptr_eq(own, io)))
             .map(|used| Arc::clone(&used.database))
     }
 
@@ -1241,7 +1233,14 @@ impl DatabaseManager {
         instance_validity: &Arc<ValidChecker>,
     ) -> Result<Option<Arc<AttachedDatabase>>> {
         loop {
-            match self.attach_once(name, path, options, on_conflict, buffer_manager, instance_validity)? {
+            match self.attach_once(
+                name,
+                path,
+                options,
+                on_conflict,
+                buffer_manager,
+                instance_validity,
+            )? {
                 AttachStep::Done(database) => return Ok(database),
                 AttachStep::Loading(existing) => existing.wait_loaded(),
             }
@@ -1508,7 +1507,10 @@ impl DatabaseManager {
         let mut index = 0;
         while index < databases.len() {
             let other = &databases[index];
-            if !Arc::ptr_eq(other, database) && !other.is_loading() && other.name().eq_ignore_ascii_case(&name) {
+            if !Arc::ptr_eq(other, database)
+                && !other.is_loading()
+                && other.name().eq_ignore_ascii_case(&name)
+            {
                 let old = databases.remove(index);
                 let _ = self.retire(old, true);
             } else {

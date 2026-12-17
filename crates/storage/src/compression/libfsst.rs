@@ -836,7 +836,10 @@ fn compress_range<const NO_SUFFIX_OPT: bool, const AVOID_BRANCH: bool>(
     // Fixed-size views, so that the masked indexes below need no bounds checks.
     #[allow(clippy::expect_used, reason = "both tables are created at these sizes")]
     let (short_codes, hash_tab): (&[u16; 65_536], &[Symbol; HASH_TAB_SIZE]) = (
-        st.short_codes.as_slice().try_into().expect("FSST short code table"),
+        st.short_codes
+            .as_slice()
+            .try_into()
+            .expect("FSST short code table"),
         st.hash_tab.as_slice().try_into().expect("FSST hash table"),
     );
     let suffix_lim = st.suffix_lim;

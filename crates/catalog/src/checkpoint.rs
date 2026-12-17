@@ -1066,7 +1066,13 @@ fn write_checkpoint_data(
         vector_size: STANDARD_VECTOR_SIZE,
         storage_compatibility: block_manager.storage_version(),
     };
-    block_manager.write_header(metadata, header, &blocks.used_blocks, &blocks.reference_order, abort)?;
+    block_manager.write_header(
+        metadata,
+        header,
+        &blocks.used_blocks,
+        &blocks.reference_order,
+        abort,
+    )?;
     Ok(())
 }
 

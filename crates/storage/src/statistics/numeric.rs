@@ -581,14 +581,34 @@ mod tests {
             }
             let (mut b_min, mut b_max) = start;
             T::update_range(values, &mut b_min, &mut b_max);
-            assert_eq!((bits(a_min), bits(a_max)), (bits(b_min), bits(b_max)), "{values:?} from {start:?}");
+            assert_eq!(
+                (bits(a_min), bits(a_max)),
+                (bits(b_min), bits(b_max)),
+                "{values:?} from {start:?}"
+            );
         }
         let negative_nan = f64::from_bits(f64::NAN.to_bits() | (1 << 63));
         let other_nan = f64::from_bits(0x7FF0_0000_0000_0001);
         let samples = [
-            0.0, -0.0, 1.5, -1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, negative_nan, other_nan, 1e-300, -2.0,
+            0.0,
+            -0.0,
+            1.5,
+            -1.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            negative_nan,
+            other_nan,
+            1e-300,
+            -2.0,
         ];
-        let starts = [(f64::NAN, f64::NEG_INFINITY), (0.0, 0.0), (-0.0, -0.0), (1.5, 1.5), (other_nan, -0.0)];
+        let starts = [
+            (f64::NAN, f64::NEG_INFINITY),
+            (0.0, 0.0),
+            (-0.0, -0.0),
+            (1.5, 1.5),
+            (other_nan, -0.0),
+        ];
         // Every sequence of up to four samples, from every start.
         let mut sequence = Vec::new();
         for length in 0..=4u32 {
@@ -602,7 +622,9 @@ mod tests {
                 for &start in &starts {
                     check(&sequence, start, f64::to_bits);
                     let narrow: Vec<f32> = sequence.iter().map(|&value| value as f32).collect();
-                    check(&narrow, (start.0 as f32, start.1 as f32), |value: f32| u64::from(value.to_bits()));
+                    check(&narrow, (start.0 as f32, start.1 as f32), |value: f32| {
+                        u64::from(value.to_bits())
+                    });
                 }
             }
         }

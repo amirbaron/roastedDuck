@@ -4,8 +4,8 @@
 //! before, a commit into a database detached meanwhile succeeded and was lost.
 #![allow(clippy::unwrap_used)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use roastedduck::{Config, Database};
@@ -80,7 +80,11 @@ fn race(setting: &str) {
     let committed = committed.load(Ordering::Relaxed);
     assert!(committed > 0, "no insert succeeded");
     let reopened = Database::open(&file, &Config::default()).unwrap();
-    assert_eq!(count(&reopened, "SELECT count(*) FROM t"), committed, "checkpoint_on_detach {setting}");
+    assert_eq!(
+        count(&reopened, "SELECT count(*) FROM t"),
+        committed,
+        "checkpoint_on_detach {setting}"
+    );
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -199,9 +199,8 @@ impl roastedduck_planner::DatabaseState for InstanceState {
         // attached under it now, as DuckDB looks it up when binding.
         let transaction = self.transaction.as_ref()?;
         let instance = self.instance.upgrade()?;
-        let current = instance
-            .databases
-            .get_used(catalog.name(), &transaction.used, transaction.replaying)?;
+        let (used, replaying) = (&transaction.used, transaction.replaying);
+        let current = instance.databases.get_used(catalog.name(), used, replaying)?;
         for slot in &transaction.renamed {
             let stored = slot.get_or_init(|| Arc::clone(&current.catalog));
             if Arc::ptr_eq(stored, &current.catalog) {
@@ -233,10 +232,9 @@ impl InstanceState {
         {
             return Ok(true);
         }
+        let (used, replaying) = (&transaction.used, transaction.replaying);
         match self.instance.upgrade() {
-            Some(instance) => instance
-                .databases
-                .use_catalog(catalog, &transaction.used, transaction.replaying),
+            Some(instance) => instance.databases.use_catalog(catalog, used, replaying),
             None => Ok(false),
         }
     }
@@ -4395,7 +4393,8 @@ impl Connection {
             attached: catalogs
                 .iter()
                 .filter(|catalog| {
-                    !Arc::ptr_eq(catalog, &self.temp_catalog) && !Arc::ptr_eq(catalog, &instance.system_catalog)
+                    !Arc::ptr_eq(catalog, &self.temp_catalog)
+                        && !Arc::ptr_eq(catalog, &instance.system_catalog)
                 })
                 .cloned()
                 .collect(),
@@ -4937,10 +4936,11 @@ impl Connection {
     /// (`DatabaseManager::GetDatabase(context, name)`): the one the statement was bound
     /// to, even if another connection detached it since.
     fn transaction_database(&self, name: impl AsRef<[u8]>) -> Option<Arc<AttachedDatabase>> {
-        self.database
-            .instance()
-            .databases
-            .get_used(name, &self.used_databases, self.settings.planner.replaying_wal)
+        self.database.instance().databases.get_used(
+            name,
+            &self.used_databases,
+            self.settings.planner.replaying_wal,
+        )
     }
 
     /// The reason a database the transaction used was invalidated, if one was.
@@ -5284,10 +5284,7 @@ impl Connection {
             .databases
             .get(&info.name)
             .and_then(|database| database.extract_deleter());
-        match instance
-            .databases
-            .detach(&info.name, self.checkpoint_on_detach())
-        {
+        match instance.databases.detach(&info.name, self.checkpoint_on_detach()) {
             Some(result) => {
                 // `MetaTransaction::DetachDatabase`: the transaction keeps a database it uses
                 // until it ends, but the name no longer finds it.
