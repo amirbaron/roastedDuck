@@ -470,17 +470,27 @@ fn propagate_variant_cast(
     if target.is_nested() || target.id() == LogicalTypeId::Variant {
         return None;
     }
-    let shredded = stats.variant()?.shredded_stats()?;
+    let variant = stats.variant()?;
+    if !variant.is_shredded() {
+        return None;
+    }
+    let shredded = variant.shredded_stats()?;
     if !is_fully_shredded(shredded) {
         // Partially shredded: no statistics.
         return None;
     }
     let structured = structured_type(shredded.logical_type());
     let typed = typed_stats(shredded);
-    if structured == *target {
-        return Some(typed.clone());
+    let mut result = if structured == *target {
+        typed.clone()
+    } else {
+        try_propagate_cast(typed, &structured, target)?
+    };
+    // A NULL VARIANT (or a missing field of an extracted one) casts to NULL.
+    if stats.can_have_null() {
+        result.set_has_null();
     }
-    try_propagate_cast(typed, &structured, target)
+    Some(result)
 }
 
 /// The statistics of the field a pushed-down extract reads out of a column with `stats`
