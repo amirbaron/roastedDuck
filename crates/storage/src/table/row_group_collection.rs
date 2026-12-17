@@ -825,6 +825,7 @@ impl RowGroupCollection {
             // it initializes the new ones: the full row group's segments are unpinned
             // before the new row group's are allocated.
             state.row_group_append.states.clear();
+            state.current.node.pass_transient_to(&node.node);
             state.row_group_append = node.node.initialize_append()?;
             state.current = node;
         }

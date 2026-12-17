@@ -31,6 +31,52 @@ pub enum SegmentType {
     Persistent,
 }
 
+/// A block of the temporary block manager that the small transient segments of a row
+/// group's columns (but each column's first, until a column made the block) share, so that
+/// they can be offloaded together (DuckDB's `SuballocationBlock`, owned by the row group
+/// and handed to the next one an append continues into).
+#[derive(Debug, Default)]
+pub struct SuballocationBlock {
+    block: Option<Arc<BlockHandle>>,
+    /// Bytes of `block` given to segments.
+    allocated: usize,
+}
+
+/// A [`SuballocationBlock`] shared by the appends to the columns of a row group.
+pub type SharedSuballocation = Arc<Mutex<SuballocationBlock>>;
+
+impl SuballocationBlock {
+    /// Whether segments are carved from a block already.
+    pub(crate) fn has_block(&self) -> bool {
+        self.block.is_some()
+    }
+
+    /// A transient segment of `segment_size` bytes from the block, or from a new one when
+    /// it is full (`CreateTransientSegment`).
+    pub(crate) fn create_transient_segment(
+        &mut self,
+        buffer_manager: &BufferManager,
+        block_manager: &dyn BlockManager,
+        ty: LogicalType,
+        segment_size: usize,
+    ) -> Result<ColumnSegment> {
+        let block_size = block_manager.block_size();
+        let block = match &self.block {
+            Some(block) if self.allocated + segment_size <= block_size => Arc::clone(block),
+            _ => {
+                let pin = buffer_manager.allocate_for(MemoryTag::InMemoryTable, block_manager, false)?;
+                let block = Arc::clone(pin.block());
+                self.block = Some(Arc::clone(&block));
+                self.allocated = 0;
+                block
+            }
+        };
+        let offset = self.allocated;
+        self.allocated += segment_size;
+        ColumnSegment::create_transient_in(buffer_manager, block_manager, ty, block, offset, segment_size)
+    }
+}
+
 /// A pinned view of a segment's bytes. Cloning shares the pin, so vectors holding strings
 /// that point into the block can keep it loaded.
 #[derive(Clone, Debug)]
@@ -419,6 +465,37 @@ impl ColumnSegment {
         self.byte_size = byte_size;
         self
     }
+    /// An empty uncompressed segment of `segment_size` bytes at `offset` of `block`, a block
+    /// shared with other small segments (`SuballocationBlock::CreateTransientSegment`).
+    pub(crate) fn create_transient_in(
+        buffer_manager: &BufferManager,
+        block_manager: &dyn BlockManager,
+        ty: LogicalType,
+        block: Arc<BlockHandle>,
+        offset: usize,
+        segment_size: usize,
+    ) -> Result<Self> {
+        let layout = Layout::of(&ty)?;
+        let stats = BaseStatistics::create_empty(ty.clone());
+        let segment = Self {
+            ty,
+            layout,
+            compression: CompressionType::Uncompressed,
+            segment_type: SegmentType::Transient,
+            location: SegmentLocation::new(Some(block), INVALID_BLOCK, offset, segment_size),
+            block_size: block_manager.block_size(),
+            count: AtomicU64::new(0),
+            stats: Mutex::new(stats),
+            string_state: Mutex::default(),
+            buffer_manager: buffer_manager.clone(),
+            block_manager: None,
+            overflow_blocks: Vec::new(),
+            byte_size: None,
+        };
+        uncompressed::init_segment(&segment)?;
+        Ok(segment)
+    }
+
     /// An empty uncompressed segment of `segment_size` bytes in fresh memory
     /// (`ColumnSegment::CreateTransientSegment`).
     pub fn create_transient(

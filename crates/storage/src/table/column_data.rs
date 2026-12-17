@@ -16,7 +16,7 @@ use roastedduck_types::{
 };
 
 use super::chunk_info::UpdateScanType;
-use super::column_segment::{ColumnSegment, SegmentAppendState, SegmentScanState};
+use super::column_segment::{ColumnSegment, SegmentAppendState, SegmentScanState, SharedSuballocation};
 use super::scan_state::StorageIndex;
 use super::segment_tree::{Segment, SegmentNode, SegmentTree};
 use super::update_segment::{UpdateSegment, UpdateVersion};
@@ -532,6 +532,33 @@ pub struct ColumnAppendState {
     current: Option<SegmentNode<ColumnSegment>>,
     segment_state: Option<SegmentAppendState>,
     child_appends: Vec<ColumnAppendState>,
+    /// The row group's block for small transient segments (`transient`), if the append is
+    /// to a row group.
+    transient: Option<SharedSuballocation>,
+}
+
+/// `ValidateListOffset`: a list offset past the child column's rows is corrupt.
+fn validate_list_offset(offset: u64, child_count: u64) -> Result<()> {
+    if offset > child_count {
+        return Err(Error::new(
+            roastedduck_common::ErrorKind::DataCorruption,
+            "Corrupted LIST column: offset exceeds the child column count",
+        ));
+    }
+    Ok(())
+}
+
+/// `GetListLength`: the length of the list between two stored offsets, which must not
+/// decrease nor pass the child column's rows.
+fn list_length(start_offset: u64, end_offset: u64, child_count: u64) -> Result<u64> {
+    if end_offset < start_offset {
+        return Err(Error::new(
+            roastedduck_common::ErrorKind::DataCorruption,
+            "Corrupted LIST column: later offset is smaller than the preceding offset",
+        ));
+    }
+    validate_list_offset(end_offset, child_count)?;
+    Ok(end_offset - start_offset)
 }
 
 /// How `pragma_storage_info` gathers segment information (DuckDB's
@@ -1870,20 +1897,23 @@ impl ColumnData {
         validity.scan_into(None, validity_state, result, scanned, 0)?;
         let ends = offsets.values::<u64>();
         let base = state.last_offset;
-        let last = ends.get(scanned.wrapping_sub(1)).copied().unwrap_or(base);
-        let child_count = (last - base) as usize;
+        let child_max = child.count();
+        let mut previous = base;
         let mut current = 0u64;
         {
             let entries = result.values_mut::<ListEntry>();
             for (entry, &end) in entries.iter_mut().zip(&ends[..scanned]) {
-                let length = end - current - base;
+                let length = list_length(previous, end, child_max)?;
                 *entry = ListEntry {
                     offset: current,
                     length,
                 };
                 current += length;
+                previous = end;
             }
         }
+        let last = previous;
+        let child_count = current as usize;
         let child_type = child.logical_type().clone();
         let mut child_vector = Vector::flat(child_type, child_count.max(1));
         if child_count > 0 {
@@ -1928,12 +1958,14 @@ impl ColumnData {
                 }
                 let mut offsets = Vector::flat(LogicalType::UBIGINT, count as usize);
                 let scanned = self.scan_segments(state, &mut offsets, count as usize, 0)?;
-                let last = offsets
-                    .values::<u64>()
-                    .get(scanned.wrapping_sub(1))
-                    .copied()
-                    .unwrap_or(state.last_offset);
-                let child_count = last - state.last_offset;
+                if scanned == 0 {
+                    return Ok(());
+                }
+                let last = offsets.values::<u64>()[scanned - 1];
+                let child_count = list_length(state.last_offset, last, child.count())?;
+                if child_count == 0 {
+                    return Ok(());
+                }
                 state.last_offset = last;
                 if let Some(child_state) = state.child_states.get_mut(1) {
                     child.skip(child_state, child_count)?;
@@ -2267,6 +2299,7 @@ impl ColumnData {
         &self,
         start_row: u64,
         previous: Option<&ColumnSegment>,
+        transient: Option<&SharedSuballocation>,
     ) -> Result<SegmentNode<ColumnSegment>> {
         let block_manager = self.io.block_manager();
         let block_size = block_manager.block_size();
@@ -2293,12 +2326,28 @@ impl ColumnData {
                 .saturating_sub(block_manager.block_header_size());
         }
         let segment_size = segment_size.min(block_size);
-        let segment = ColumnSegment::create_transient(
-            self.io.buffer_manager(),
-            block_manager.as_ref(),
-            self.ty.clone(),
-            segment_size,
-        )?;
+        let first_transient = previous
+            .is_none_or(|previous| previous.segment_type() == super::column_segment::SegmentType::Persistent);
+        // A column's first segments stay apart (tiny tables allocate no shared block) until
+        // a column of the row group grew and created the shared block.
+        let shared = transient.filter(|_| segment_size < block_size).and_then(|transient| {
+            let block = transient.lock().unwrap_or_else(PoisonError::into_inner);
+            (!first_transient || block.has_block()).then_some(block)
+        });
+        let segment = match shared {
+            Some(mut block) => block.create_transient_segment(
+                self.io.buffer_manager(),
+                block_manager.as_ref(),
+                self.ty.clone(),
+                segment_size,
+            )?,
+            None => ColumnSegment::create_transient(
+                self.io.buffer_manager(),
+                block_manager.as_ref(),
+                self.ty.clone(),
+                segment_size,
+            )?,
+        };
         self.allocation_size
             .fetch_add(segment_size as u64, Ordering::Relaxed);
         let node = Arc::new(segment);
@@ -2565,12 +2614,21 @@ impl ColumnData {
 
     /// Prepares appending to the column (`InitializeAppend`).
     pub fn initialize_append(&self) -> Result<ColumnAppendState> {
+        self.initialize_append_in(None)
+    }
+
+    /// [`ColumnData::initialize_append`] for an append to a row group, whose small
+    /// transient segments come from `transient`.
+    pub(crate) fn initialize_append_in(&self, transient: Option<SharedSuballocation>) -> Result<ColumnAppendState> {
         if matches!(self.kind, ColumnKind::Geometry { .. }) {
             // Row groups with shredded columns are never appended to
             // (`RowGroupCollection` starts a new row group).
             return Err(Error::internal("appending to a shredded GEOMETRY column"));
         }
-        let mut state = ColumnAppendState::default();
+        let mut state = ColumnAppendState {
+            transient,
+            ..ColumnAppendState::default()
+        };
         if !matches!(
             self.kind,
             ColumnKind::Struct { .. } | ColumnKind::Array { .. } | ColumnKind::Variant { .. }
@@ -2583,14 +2641,17 @@ impl ColumnData {
                 {
                     node
                 }
-                Some(node) => self.append_transient_segment(node.row_end(), Some(&node.node))?,
-                None => self.append_transient_segment(0, None)?,
+                Some(node) => {
+                    self.append_transient_segment(node.row_end(), Some(&node.node), state.transient.as_ref())?
+                }
+                None => self.append_transient_segment(0, None, state.transient.as_ref())?,
             };
             state.segment_state = Some(current.node.init_append()?);
             state.current = Some(current);
         }
+        let transient = state.transient.clone();
         let mut push_child = |child: &Self| -> Result<()> {
-            state.child_appends.push(child.initialize_append()?);
+            state.child_appends.push(child.initialize_append_in(transient.clone())?);
             Ok(())
         };
         match &self.kind {
@@ -2762,7 +2823,8 @@ impl ColumnData {
             if copied == remaining {
                 return Ok(());
             }
-            let next = self.append_transient_segment(current.row_end(), Some(&current.node))?;
+            let next =
+                self.append_transient_segment(current.row_end(), Some(&current.node), state.transient.as_ref())?;
             state.segment_state = Some(next.node.init_append()?);
             state.current = Some(next);
             offset += copied;
@@ -2906,13 +2968,23 @@ impl ColumnData {
 
     /// The cumulative child end offset of list row `row` (`FetchListOffset`).
     fn fetch_list_offset(&self, row: u64) -> Result<u64> {
+        if row >= self.count() {
+            return Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                "Corrupted database: list offset row ID is out of range",
+            ));
+        }
         let (_, node) = self
             .segments
             .find(row)
             .ok_or_else(|| Error::internal("list offset out of range"))?;
         let mut result = Vector::flat(LogicalType::UBIGINT, 1);
         node.node.fetch_row(row - node.row_start, &mut result, 0)?;
-        Ok(result.values::<u64>()[0])
+        let offset = result.values::<u64>()[0];
+        if let ColumnKind::List { child, .. } = &self.kind {
+            validate_list_offset(offset, child.count())?;
+        }
+        Ok(offset)
     }
 
     // ----------------------------------------------------------------------------------

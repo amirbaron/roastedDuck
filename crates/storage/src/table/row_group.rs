@@ -8,6 +8,7 @@ use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
 use super::PerColumnMetadataBlocks;
 use super::chunk_info::{DeletedRows, DeletedScanType, InsertedScanType, ScanOptions, UpdateScanType};
+use super::column_segment::{SharedSuballocation, SuballocationBlock};
 use super::column_data::{
     ColumnAppendState, ColumnData, ColumnDataType, ColumnScanState, ScanCasts, UpdateRegistration,
 };
@@ -187,6 +188,8 @@ pub struct RowGroup {
     /// Set when the row group was copied for an ALTER TABLE or moved to another
     /// collection: it has to be written again (`has_changes`).
     has_changes: AtomicBool,
+    /// The block the row group's small transient segments are carved from (`transient`).
+    transient: Mutex<Option<SharedSuballocation>>,
 }
 
 /// The stored segments of a row group's columns, until each column is first used.
@@ -240,6 +243,7 @@ impl RowGroup {
             version_info: Mutex::default(),
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(false),
+            transient: Mutex::default(),
         }
     }
 
@@ -344,6 +348,7 @@ impl RowGroup {
             version_info: Mutex::default(),
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(false),
+            transient: Mutex::default(),
         }
     }
 
@@ -373,6 +378,7 @@ impl RowGroup {
             version_info: Mutex::default(),
             metadata: Mutex::new(stored),
             has_changes: AtomicBool::new(false),
+            transient: Mutex::default(),
         }
     }
 
@@ -387,6 +393,7 @@ impl RowGroup {
             version_info: Mutex::new(self.version_info_lock().clone()),
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(true),
+            transient: Mutex::default(),
         }
     }
 
@@ -508,15 +515,15 @@ impl RowGroup {
         }
         let ty = &unloaded.types[index];
         let read;
-        let stored = match (
+        let (stored, from_file) = match (
             data.as_ref(),
             unloaded.metadata.as_ref(),
             unloaded.pointers.get(index),
         ) {
-            (Some(stored), _, _) => stored,
+            (Some(stored), _, _) => (&**stored, false),
             (None, Some(metadata), Some(pointer)) => {
                 read = read_column(metadata, *pointer, ty)?;
-                &read
+                (&read, true)
             }
             (None, _, _) => return Err(Error::internal("row group column stored data already taken")),
         };
@@ -524,9 +531,21 @@ impl RowGroup {
         if let Some(Some(statistics)) = unloaded.statistics.get(index) {
             column.replace_statistics(statistics.clone())?;
         }
+        let column_count = column.count();
         let _ = slot.set(Arc::new(column));
         *data = None;
         drop(data);
+        // `RowGroup::GetColumn` of a lazily loaded column: the column stays loaded.
+        if from_file && column_count != self.count() {
+            return Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                format!(
+                    "Corrupted database - loaded column with index {index}, count {column_count} did not match \
+                     count of row group {}",
+                    self.count()
+                ),
+            ));
+        }
         slot.get()
             .ok_or_else(|| Error::internal("row group column was not built"))
     }
@@ -969,14 +988,31 @@ impl RowGroup {
 
     /// Prepares appending to every column (`InitializeAppend`).
     pub fn initialize_append(&self) -> Result<RowGroupAppendState> {
+        let transient = Arc::clone(
+            self.transient
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert_with(SharedSuballocation::default),
+        );
         Ok(RowGroupAppendState {
             states: self
                 .columns()?
                 .iter()
-                .map(|column| column.initialize_append())
+                .map(|column| column.initialize_append_in(Some(Arc::clone(&transient))))
                 .collect::<Result<_>>()?,
             offset_in_row_group: self.count(),
         })
+    }
+
+    /// Hands the block of small transient segments to the row group the append continues
+    /// into (`InitializeNextAppend`), so that its segments fill the rest of the block.
+    pub fn pass_transient_to(&self, next: &Self) {
+        let transient = self
+            .transient
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        *next.transient.lock().unwrap_or_else(PoisonError::into_inner) = transient;
     }
 
     /// Appends the first `count` rows of `chunk` (`Append`). The rows only become part of
@@ -1022,6 +1058,10 @@ impl RowGroup {
         self.get_or_create_version_info().revert_append(new_count);
         for column in self.loaded_columns() {
             column.revert_append(new_count)?;
+        }
+        // `*transient = SuballocationBlock()`: segments after the revert start a new block.
+        if let Some(transient) = &*self.transient.lock().unwrap_or_else(PoisonError::into_inner) {
+            *transient.lock().unwrap_or_else(PoisonError::into_inner) = SuballocationBlock::default();
         }
         self.set_count(new_count);
         Ok(())

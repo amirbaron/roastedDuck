@@ -635,6 +635,23 @@ impl SingleFileBlockManager {
 
     /// `Initialize`: adopts the active header.
     fn initialize(&mut self, header: &DatabaseHeader, options: BlockManagerOptions) -> Result<()> {
+        // `Storage::VerifyBlockAllocSize`, failing as corruption.
+        let alloc_size = header.block_alloc_size;
+        if !alloc_size.is_power_of_two()
+            || alloc_size < crate::storage_info::MIN_BLOCK_ALLOC_SIZE as u64
+            || alloc_size > crate::storage_info::MAX_BLOCK_ALLOC_SIZE as u64
+        {
+            return Err(Error::new(
+                ErrorKind::DataCorruption,
+                format!("Corrupt database file: invalid block allocation size {alloc_size}"),
+            ));
+        }
+        if i64::try_from(header.block_count).is_err() {
+            return Err(Error::new(
+                ErrorKind::DataCorruption,
+                format!("Corrupt database file: invalid block count {}", header.block_count),
+            ));
+        }
         let path = &self.handle.path;
         if let Some(requested) = options.storage_version {
             if requested < header.storage_compatibility {
