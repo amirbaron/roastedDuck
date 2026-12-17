@@ -121,6 +121,35 @@ pub trait StatsNative: NativeType + SqlOrd {
     fn is_float_zero(self) -> bool {
         self.zero_sign().is_some()
     }
+    /// Widens `min..=max` by one value (`NumericStats::UpdateValue`).
+    #[inline]
+    fn update_value(value: Self, min: &mut Self, max: &mut Self) {
+        if min.sql_gt(value) {
+            *min = value;
+        }
+        if value.sql_gt(*max) {
+            *max = value;
+        }
+        // `UpdateValue`: -0.0 == 0.0, so -0.0 is preferred as the min and 0.0 as the
+        // max, which lets `IsConstant` detect mixed zeros.
+        if let Some(negative) = value.zero_sign() {
+            if negative {
+                if min.is_float_zero() {
+                    *min = value;
+                }
+            } else if max.is_float_zero() {
+                *max = value;
+            }
+        }
+    }
+    /// Widens `min..=max` by every value of `values`, as [`StatsNative::update_value`] on
+    /// each in turn.
+    #[inline]
+    fn update_range(values: &[Self], min: &mut Self, max: &mut Self) {
+        for &value in values {
+            Self::update_value(value, min, max);
+        }
+    }
 }
 
 macro_rules! stats_native {
@@ -148,7 +177,7 @@ stats_native! {
 }
 
 macro_rules! stats_native_float {
-    ($($ty:ty => $variant:ident),* $(,)?) => {$(
+    ($($ty:ty => $variant:ident, $key:ty, $ukey:ty),* $(,)?) => {$(
         impl StatsNative for $ty {
             #[inline]
             fn to_numeric(self) -> NumericValue {
@@ -165,11 +194,51 @@ macro_rules! stats_native_float {
             fn zero_sign(self) -> Option<bool> {
                 (self == 0.0).then(|| self.is_sign_negative())
             }
+            /// [`StatsNative::update_value`] on each value is a minimum and maximum
+            /// under one total order: -0.0 below 0.0 (the min prefers -0.0, the max 0.0)
+            /// and every NaN equal and above everything. A value replaces a bound only if
+            /// strictly beyond it, so the first value of the new bound's class is kept,
+            /// as the per-value loop keeps it. The keys are found in one branch-free pass.
+            #[inline]
+            fn update_range(values: &[Self], min: &mut Self, max: &mut Self) {
+                /// The value's place in the total order.
+                #[allow(clippy::inline_always, reason = "the key of every value of a vector")]
+                #[inline(always)]
+                fn total_key(value: $ty) -> $key {
+                    if value.is_nan() {
+                        return <$key>::MAX;
+                    }
+                    #[allow(clippy::cast_possible_wrap, reason = "the sign bit orders the key")]
+                    let bits = value.to_bits() as $key;
+                    #[allow(clippy::cast_sign_loss, clippy::cast_possible_wrap, reason = "bit flipping")]
+                    let flipped = bits ^ ((((bits >> (<$key>::BITS - 1)) as $ukey) >> 1) as $key);
+                    flipped
+                }
+                if values.is_empty() {
+                    return;
+                }
+                let (low, high) = values
+                    .iter()
+                    .fold((<$key>::MAX, <$key>::MIN), |(low, high), &value| {
+                        let key = total_key(value);
+                        (low.min(key), high.max(key))
+                    });
+                if low < total_key(*min)
+                    && let Some(&value) = values.iter().find(|&&value| total_key(value) == low)
+                {
+                    *min = value;
+                }
+                if high > total_key(*max)
+                    && let Some(&value) = values.iter().find(|&&value| total_key(value) == high)
+                {
+                    *max = value;
+                }
+            }
         }
     )*};
 }
 
-stats_native_float! { f32 => F32, f64 => F64 }
+stats_native_float! { f32 => F32, i32, u32, f64 => F64, i64, u64 }
 
 /// Minimum and maximum of a numeric column; `None` means unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -254,24 +323,23 @@ impl NumericStats {
         };
         let (mut min, mut max) = (min, max);
         for value in values {
-            if min.sql_gt(value) {
-                min = value;
-            }
-            if value.sql_gt(max) {
-                max = value;
-            }
-            // `UpdateValue`: -0.0 == 0.0, so -0.0 is preferred as the min and 0.0 as the
-            // max, which lets `IsConstant` detect mixed zeros.
-            if let Some(negative) = value.zero_sign() {
-                if negative {
-                    if min.is_float_zero() {
-                        min = value;
-                    }
-                } else if max.is_float_zero() {
-                    max = value;
-                }
-            }
+            T::update_value(value, &mut min, &mut max);
         }
+        self.min = Some(min.to_numeric());
+        self.max = Some(max.to_numeric());
+    }
+
+    /// [`NumericStats::update`] with the values of a slice, which floats scan in one
+    /// branch-free pass.
+    #[inline]
+    pub fn update_slice<T: StatsNative>(&mut self, values: &[T]) {
+        let (Some(mut min), Some(mut max)) = (
+            self.min.and_then(T::from_numeric),
+            self.max.and_then(T::from_numeric),
+        ) else {
+            return;
+        };
+        T::update_range(values, &mut min, &mut max);
         self.min = Some(min.to_numeric());
         self.max = Some(max.to_numeric());
     }
@@ -499,6 +567,42 @@ pub fn maximum_value(ty: &LogicalType) -> Option<NumericValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn float_slices_update_like_value_by_value() {
+        fn check<T: StatsNative + std::fmt::Debug>(values: &[T], start: (T, T), bits: impl Fn(T) -> u64) {
+            let (mut a_min, mut a_max) = start;
+            for &value in values {
+                T::update_value(value, &mut a_min, &mut a_max);
+            }
+            let (mut b_min, mut b_max) = start;
+            T::update_range(values, &mut b_min, &mut b_max);
+            assert_eq!((bits(a_min), bits(a_max)), (bits(b_min), bits(b_max)), "{values:?} from {start:?}");
+        }
+        let negative_nan = f64::from_bits(f64::NAN.to_bits() | (1 << 63));
+        let other_nan = f64::from_bits(0x7FF0_0000_0000_0001);
+        let samples = [
+            0.0, -0.0, 1.5, -1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, negative_nan, other_nan, 1e-300, -2.0,
+        ];
+        let starts = [(f64::NAN, f64::NEG_INFINITY), (0.0, 0.0), (-0.0, -0.0), (1.5, 1.5), (other_nan, -0.0)];
+        // Every sequence of up to four samples, from every start.
+        let mut sequence = Vec::new();
+        for length in 0..=4u32 {
+            for code in 0..samples.len().pow(length) {
+                sequence.clear();
+                let mut rest = code;
+                for _ in 0..length {
+                    sequence.push(samples[rest % samples.len()]);
+                    rest /= samples.len();
+                }
+                for &start in &starts {
+                    check(&sequence, start, f64::to_bits);
+                    let narrow: Vec<f32> = sequence.iter().map(|&value| value as f32).collect();
+                    check(&narrow, (start.0 as f32, start.1 as f32), |value: f32| u64::from(value.to_bits()));
+                }
+            }
+        }
+    }
 
     #[test]
     fn empty_stats_widen_on_update() {
