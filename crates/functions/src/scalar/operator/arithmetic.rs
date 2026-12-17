@@ -527,6 +527,21 @@ pub fn add_functions() -> ScalarFunctionSet {
         T::TIMESTAMP,
         |i: Interval, t: Timestamp| temporal::timestamp_add_interval(t, i),
     ));
+    // 2.0.1: TIMESTAMP_NS keeps its nanoseconds.
+    set.add(typed(
+        "+",
+        T::TIMESTAMP_NS,
+        T::INTERVAL,
+        T::TIMESTAMP_NS,
+        temporal::timestamp_ns_add_interval,
+    ));
+    set.add(typed(
+        "+",
+        T::INTERVAL,
+        T::TIMESTAMP_NS,
+        T::TIMESTAMP_NS,
+        |i: Interval, t: i64| temporal::timestamp_ns_add_interval(t, i),
+    ));
     set.add(typed(
         "+",
         T::TIME_TZ,
@@ -669,7 +684,7 @@ pub fn subtract_functions() -> ScalarFunctionSet {
         T::DATE,
         T::INTERVAL,
         T::TIMESTAMP,
-        |d: Date, i: Interval| temporal::date_add_interval_timestamp(d, temporal::interval_invert(i)),
+        |d: Date, i: Interval| temporal::date_add_interval_timestamp(d, i.try_invert()?),
     ));
     set.add(typed(
         "-",
@@ -681,12 +696,20 @@ pub fn subtract_functions() -> ScalarFunctionSet {
             Ok(temporal::time_add_interval(t, i).0)
         },
     ));
+    // 2.0.1 `Interval::Invert` refuses an interval whose negation overflows.
     set.add(typed(
         "-",
         T::TIMESTAMP,
         T::INTERVAL,
         T::TIMESTAMP,
-        |t: Timestamp, i: Interval| temporal::timestamp_add_interval(t, temporal::interval_invert(i)),
+        |t: Timestamp, i: Interval| temporal::timestamp_add_interval(t, i.try_invert()?),
+    ));
+    set.add(typed(
+        "-",
+        T::TIMESTAMP_NS,
+        T::INTERVAL,
+        T::TIMESTAMP_NS,
+        |t: i64, i: Interval| temporal::timestamp_ns_add_interval(t, i.try_invert()?),
     ));
     set.add(typed(
         "-",

@@ -618,8 +618,11 @@ enum GroupOutput<'a, T: PackInt> {
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools, reason = "mirrors DuckDB's BitpackingState")]
 struct BitpackingState<T: PackInt> {
-    /// The group's values; slots of NULL rows keep stale values like DuckDB's buffer.
+    /// The group's values; slots of NULL rows keep stale values until the group is flushed
+    /// (`compression_buffer`).
     buffer: Vec<T>,
+    /// Whether each slot of the group is valid (`compression_buffer_validity`).
+    validity: Vec<bool>,
     delta_buffer: Vec<T::Signed>,
     index: usize,
     total_size: u64,
@@ -652,6 +655,7 @@ impl<T: PackInt> BitpackingState<T> {
     fn new() -> Self {
         let mut state = Self {
             buffer: vec![T::default(); BITPACKING_METADATA_GROUP_SIZE],
+            validity: vec![false; BITPACKING_METADATA_GROUP_SIZE],
             delta_buffer: vec![T::SIGNED_ZERO; BITPACKING_METADATA_GROUP_SIZE],
             index: 0,
             total_size: 0,
@@ -763,6 +767,16 @@ impl<T: PackInt> BitpackingState<T> {
             self.total_size += type_size + 4;
             return Ok(true);
         }
+        // 2.0.1: the slots of NULL rows are not overwritten, so they are set to the minimum to
+        // be packed as 0.
+        if self.has_invalid && self.has_valid {
+            let minimum = self.minimum;
+            for (value, &valid) in self.buffer[..count].iter_mut().zip(&self.validity[..count]) {
+                if !valid {
+                    *value = minimum;
+                }
+            }
+        }
         self.calculate_for_stats();
         self.calculate_delta_stats();
         if self.can_do_delta {
@@ -837,6 +851,7 @@ impl<T: PackInt> BitpackingState<T> {
         valid: bool,
         write: impl FnMut(GroupOutput<'_, T>, &Self) -> Result<()>,
     ) -> Result<bool> {
+        self.validity[self.index] = valid;
         self.has_valid |= valid;
         self.has_invalid |= !valid;
         self.all_valid &= valid;

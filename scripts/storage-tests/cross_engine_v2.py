@@ -1,7 +1,7 @@
 """Cross-engine storage checks between roastedDuck and C++ DuckDB 2.0.1.
 
 Usage: cross_engine_v2.py RUST_CLI CPP_CLI OUT [--entries-tool TOOL]
-       [--cases expression,plain,gap,nested,sequence,statistics,catalog]
+       [--cases expression,plain,gap,nested,sequence,statistics,catalog,types]
 
 For every storage version (the default, v2.0.0, v1.5.0, v1.0.0) both engines run the
 same script, a schema whose catalog stores expressions (views, macros, table macros,
@@ -43,6 +43,12 @@ at every storage version that stores dependencies. Compared are the `CreateInfo`
 checkpointed catalog entry, every WAL entry (the foreign key `ALTER`s included), and the
 catalogs each engine checkpoints after loading, and after replaying the WAL of, C++'s files
 attached under another name (the dependencies move to that catalog, which reorders them).
+The types cases (`types_cases`) have both engines write the types 2.0.1 added or changed
+(TIMESTAMPTZ_NS, TUPLE and the empty STRUCT, VARIANT shredded and not) at the default
+version, v2.0.0 and v1.5.0 (no TUPLE: both engines refuse it), into a checkpoint and into
+the WAL: the checkpointed files are compared byte for byte, each engine reads each
+engine's checkpoint and replays each engine's WAL with the same answers, and the answers
+over the two engines' files agree.
 Results go to OUT/report.json; OUT must not exist. File names have the same length for both engines, so that the query locations
 stored in the catalog (offsets in the script, which starts with the file's path) agree.
 """
@@ -450,6 +456,55 @@ CATALOG_VERSIONS = [None, 'v1.5.0', 'v1.0.0']
 # The name the files are loaded under to be checkpointed again.
 CATALOG_RELOAD_ALIAS = 'zz'
 
+# The types of 2.0.1 (`types_cases`): TIMESTAMPTZ_NS next to TIMESTAMP_NS, VARIANT values of
+# mixed kinds, and VARIANT objects of one shape, which checkpoints shred.
+TYPES_BASE = r"""
+SET TimeZone = 'UTC';
+CREATE TABLE tz (i INTEGER, t TIMESTAMPTZ_NS, n TIMESTAMP_NS);
+INSERT INTO tz SELECT i, TIMESTAMPTZ_NS '2024-01-01 00:00:00.123456789+00' + to_microseconds(i * 1000003),
+    TIMESTAMP_NS '1970-01-01 00:00:00.000000001' + to_microseconds(i) FROM range(5000) r(i);
+INSERT INTO tz VALUES (NULL, NULL, NULL), (-1, 'infinity', '-infinity'),
+    (-2, '1677-09-21 00:12:43.145224192+00', '2262-04-11 23:47:16.854775806');
+CREATE TABLE var (i INTEGER, v VARIANT);
+INSERT INTO var SELECT i, CASE i % 5 WHEN 0 THEN i::VARIANT WHEN 1 THEN ('s' || i)::VARIANT
+    WHEN 2 THEN {'b': [i, i + 1], 'a': i}::VARIANT
+    WHEN 3 THEN (TIMESTAMPTZ_NS '2024-01-01 00:00:00.5+00' + to_microseconds(i))::VARIANT
+    ELSE NULL END FROM range(5000) r(i);
+CREATE TABLE shredded (i INTEGER, v VARIANT);
+INSERT INTO shredded SELECT i, {'id': i, 'name': 'n' || (i % 7), 'ts': TIMESTAMPTZ_NS '2024-01-01 00:00:00+00'
+    + to_microseconds(i)}::VARIANT FROM range(5000) r(i);
+"""
+TYPES_TUPLE = r"""
+CREATE TABLE tup (i INTEGER, r TUPLE(INTEGER, VARCHAR), e STRUCT, s STRUCT(a INTEGER, b TUPLE(BIGINT)),
+    l TUPLE(INTEGER)[]);
+INSERT INTO tup SELECT i, row(i, 'x' || i), {}, {'a': i, 'b': row(i::BIGINT)}, [row(i), row(i + 1)]
+    FROM range(5000) r(i);
+INSERT INTO tup VALUES (NULL, NULL, NULL, NULL, NULL), (-1, row(NULL, NULL), {}, {'a': NULL, 'b': NULL}, []);
+"""
+TYPES_CHANGES = r"""
+UPDATE tz SET t = t + INTERVAL 1 SECOND WHERE i % 3 = 0;
+DELETE FROM var WHERE i % 7 = 0;
+INSERT INTO shredded VALUES (5000, {'id': 5000, 'name': NULL, 'ts': NULL}::VARIANT), (5001, NULL);
+"""
+TYPES_TUPLE_CHANGES = r"""
+UPDATE tup SET r = row(-i, 'y') WHERE i % 11 = 0;
+"""
+TYPES_QUERIES = [
+    "SELECT count(*), count(t), min(t), max(t), min(n), max(n), sum(epoch_ns(t)::HUGEINT) FROM tz",
+    "SELECT i, t, n, typeof(t) FROM tz WHERE i < 3 OR i < 0 ORDER BY i NULLS FIRST",
+    "SELECT count(*), count(v), min(v)::VARCHAR, max(v)::VARCHAR FROM var",
+    "SELECT variant_typeof(v), count(*) FROM var GROUP BY ALL ORDER BY ALL",
+    "SELECT i, v::VARCHAR FROM var WHERE i < 10 ORDER BY i",
+    "SELECT count(*), sum(v.id::BIGINT), count(DISTINCT v.name::VARCHAR), max(v.ts::TIMESTAMPTZ_NS) FROM shredded",
+    "SELECT i, v::VARCHAR FROM shredded WHERE v.id::INTEGER BETWEEN 100 AND 103 OR i > 4999 ORDER BY i",
+]
+TYPES_TUPLE_QUERIES = [
+    "SELECT count(*), count(r), min(r), max(r), typeof(r), typeof(e), typeof(s), typeof(l) FROM tup GROUP BY ALL",
+    "SELECT i, r, e, s, l FROM tup WHERE i < 3 OR i IS NULL ORDER BY i NULLS FIRST",
+    "SELECT sum(r[1]), count(DISTINCT r[2]), sum(s.b[1]) FROM tup",
+]
+TYPES_VERSIONS = [None, 'v2.0.0', 'v1.5.0']
+
 # Same-length file name tags of the two engines.
 TAGS = {'rust': 'R', 'cpp': 'C'}
 
@@ -836,6 +891,56 @@ def statistics_cases(engines, out, env):
     return cases
 
 
+def types_cases(engines, out, env):
+    """The 2.0.1 types per storage version: each engine's checkpoint compared byte for byte
+    and read by both engines, then the changes left in the WAL and replayed by both engines.
+    Below v2.0.0 TUPLE columns are refused, alike."""
+    cases = []
+    for version in TYPES_VERSIONS:
+        label = f'types-{version or "default"}'
+        tuples = version != 'v1.5.0'
+        schema = TYPES_BASE + (TYPES_TUPLE if tuples else '')
+        changes = TYPES_CHANGES + (TYPES_TUPLE_CHANGES if tuples else '')
+        queries = TYPES_QUERIES + (TYPES_TUPLE_QUERIES if tuples else [])
+        case = {'version': label, 'write': {}, 'read': {}}
+        files = {}
+        wal_files = {}
+        for writer, cli in engines.items():
+            path = out / f'{label}-{TAGS[writer]}.db'
+            code, _, stderr = run(cli, attach(path, version) + schema + 'CHECKPOINT;', out, env)
+            case['write'][writer] = {'exit': code, 'stderr': stderr.strip()[:500]}
+            files[TAGS[writer]] = path
+            wal = out / f'{label}-wal-{TAGS[writer]}.db'
+            copy_database(path, wal)
+            script = ("PRAGMA disable_checkpoint_on_shutdown; SET checkpoint_threshold = '1TB';"
+                      + attach(wal, None) + changes)
+            code, _, stderr = run(cli, script, out, env)
+            case['write'][f'{writer}-wal'] = {'exit': code, 'stderr': stderr.strip()[:500],
+                                              'wal': Path(f'{wal}.wal').exists()}
+            wal_files[f'wal-{TAGS[writer]}'] = wal
+            if not tuples:
+                refused = out / f'{label}-refused-{TAGS[writer]}.db'
+                code, _, stderr = run(cli, attach(refused, version) + 'CREATE TABLE u (r TUPLE(INTEGER));', out, env)
+                case['write'][f'{writer}-tuple-refused'] = {'refused': code != 0, 'stderr': stderr.strip()[:300]}
+        if not tuples:
+            refusals = [case['write'][f'{writer}-tuple-refused'] for writer in engines]
+            case['read']['tuple-refusal:agree'] = (all(r['refused'] for r in refusals)
+                                                   and refusals[0]['stderr'].replace(
+                                                       f'{label}-refused-R', '').split('\n')[0]
+                                                   == refusals[1]['stderr'].replace(
+                                                       f'{label}-refused-C', '').split('\n')[0])
+        case['bytes'] = compare_bytes(files['R'], files['C'])
+        read_queries(engines, out, env, case, label, files, queries)
+        read_queries(engines, out, env, case, label, wal_files, queries)
+        # The two engines' files hold the same data: the answers over them agree too.
+        for prefix in ('', 'wal-'):
+            outs = [out / f'{label}-{prefix}{tag}.out' for tag in ('R', 'C')]
+            case['read'][f'{label}:{prefix}writers-agree'] = (
+                all(path.exists() for path in outs) and outs[0].read_text() == outs[1].read_text())
+        cases.append(case)
+    return cases
+
+
 def varint(data, position):
     """An unsigned LEB128 value at `position`; returns it and the position after it."""
     result, shift = 0, 0
@@ -1008,7 +1113,7 @@ def main():
     parser.add_argument('out', type=Path)
     parser.add_argument('--entries-tool', type=Path, default=None)
     parser.add_argument('--cases', default=None,
-                        help='comma-separated subset of expression,plain,gap,nested,trigger,secure,sequence,statistics,catalog '
+                        help='comma-separated subset of expression,plain,gap,nested,trigger,secure,sequence,statistics,catalog,types '
                              '(default: all; catalog needs --entries-tool)')
     args = parser.parse_args()
     out = args.out.resolve()
@@ -1018,7 +1123,7 @@ def main():
     engines = {'rust': args.rust.resolve(), 'cpp': args.cpp.resolve()}
     tool = args.entries_tool.resolve() if args.entries_tool else None
     selected = (args.cases.split(',') if args.cases
-                else ['expression', 'plain', 'gap', 'nested', 'trigger', 'secure', 'sequence', 'statistics']
+                else ['expression', 'plain', 'gap', 'nested', 'trigger', 'secure', 'sequence', 'statistics', 'types']
                 + (['catalog'] if tool else []))
     cases = []
     if 'expression' in selected:
@@ -1039,6 +1144,8 @@ def main():
         cases += statistics_cases(engines, out, env)
     if 'catalog' in selected:
         cases += catalog_cases(engines, out, env, tool)
+    if 'types' in selected:
+        cases += types_cases(engines, out, env)
     report = {'cases': cases}
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     for case in report['cases']:

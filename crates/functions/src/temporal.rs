@@ -132,6 +132,22 @@ pub fn timestamp_add_interval(timestamp: Timestamp, interval: Interval) -> Resul
     timestamp_from_datetime(Date(date.0 + carry), time)
 }
 
+/// `timestamp_ns + interval` (2.0.1 `Interval::Add(timestamp_ns_t, interval_t)`): the
+/// microseconds move by the interval, the nanoseconds stay.
+pub fn timestamp_ns_add_interval(nanos: i64, interval: Interval) -> Result<i64> {
+    let overflow = || Error::out_of_range("Cannot add interval to timestamp_ns");
+    if !Timestamp(nanos).is_finite() {
+        return Ok(nanos);
+    }
+    // `Timestamp::SplitTime`: floor division.
+    let (micros, part) = (nanos.div_euclid(1000), nanos.rem_euclid(1000));
+    let micros = timestamp_add_interval(Timestamp(micros), interval).map_err(|_| overflow())?;
+    if !micros.is_finite() {
+        return Err(overflow());
+    }
+    roastedduck_types::timestamp::combine_units(micros.0, part, 1000).ok_or_else(overflow)
+}
+
 /// `date + interval` as a TIMESTAMP (DuckDB's `AddOperator<date_t, interval_t, timestamp_t>`).
 pub fn date_add_interval_timestamp(date: Date, interval: Interval) -> Result<Timestamp> {
     if date == Date::INFINITY {
