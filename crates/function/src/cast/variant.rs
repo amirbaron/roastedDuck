@@ -110,7 +110,7 @@ fn cast_from_variant(
     }
     let rows = if source.is_constant() { count.min(1) } else { count };
     let data = (0..rows)
-        .map(|row| VariantData::from_value(&source.get_value(row)))
+        .map(|row| VariantData::from_vector(source, row))
         .collect::<Result<Vec<_>>>()?;
     let items: Vec<Item<'_>> = data
         .iter()

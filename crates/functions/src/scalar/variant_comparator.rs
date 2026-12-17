@@ -180,7 +180,7 @@ fn comparator_rows(input: &Vector, count: usize) -> Result<Vector> {
     let rows = if input.is_constant() { count.min(1) } else { count };
     let mut out = Vector::flat(LogicalType::BLOB, rows.max(1));
     for row in 0..rows {
-        match VariantData::from_value(&input.get_value(row))? {
+        match VariantData::from_vector(input, row)? {
             Some(data) => out.set_value(row, &Value::blob(&variant_sort_key(&data)?))?,
             None => out.set_null(row),
         }
@@ -315,8 +315,8 @@ pub fn variant_contains_functions() -> ScalarFunctionSet {
             let rows = if constant { count.min(1) } else { count };
             let mut out = Vector::flat(LogicalType::BOOLEAN, rows.max(1));
             for row in 0..rows {
-                let haystack = VariantData::from_value(&haystacks.get_value(row))?;
-                let needle = VariantData::from_value(&needles.get_value(row))?;
+                let haystack = VariantData::from_vector(haystacks, row)?;
+                let needle = VariantData::from_vector(needles, row)?;
                 match (haystack, needle) {
                     (Some(haystack), Some(needle)) => {
                         out.set_value(row, &Value::boolean(haystack_walk(&haystack, 0, &needle)?))?;

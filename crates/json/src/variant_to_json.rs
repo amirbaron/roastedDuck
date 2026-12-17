@@ -141,7 +141,7 @@ pub(crate) fn variant_column_to_json(source: &Vector, rows: usize) -> Result<Str
     let mut builder = StrBuilder::default();
     let mut buf = Vec::new();
     for row in 0..rows {
-        match VariantData::from_value(&source.get_value(row))? {
+        match VariantData::from_vector(source, row)? {
             Some(data) => {
                 buf.clear();
                 write_variant(&data, 0, &mut buf)?;

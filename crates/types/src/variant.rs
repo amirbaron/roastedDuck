@@ -750,24 +750,44 @@ impl VariantData {
 
     /// `variant_typeof` of value `value_index`.
     pub fn type_name(&self, value_index: u32) -> Result<ByteString> {
+        let mut name = Vec::new();
+        self.write_type_name(value_index, &mut name)?;
+        Ok(ByteString::from(name))
+    }
+
+    /// Appends the `variant_typeof` name of value `value_index` to `out` (2.0.1
+    /// `VariantTypeofFunction`, which sorts the keys of an OBJECT).
+    pub fn write_type_name(&self, value_index: u32, out: &mut Vec<u8>) -> Result<()> {
+        use std::io::Write as _;
         let type_id = self.type_id(value_index)?;
-        Ok(match type_id {
+        let written = match type_id {
             VariantLogicalType::Decimal => {
                 let (width, scale, _) = self.decimal(value_index)?;
-                roastedduck_common::byte_format!("DECIMAL({width}, {scale})")
+                write!(out, "DECIMAL({width}, {scale})")
             }
             VariantLogicalType::Object => {
-                // 2.0.1 `VariantTypeofFunction` sorts the keys.
                 let nested = self.nested(value_index)?;
-                let mut keys = self.object_keys(nested)?;
-                keys.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
-                roastedduck_common::byte_format!("OBJECT({})", ByteString::join(&keys, ", "))
+                let mut keys = (0..nested.child_count)
+                    .map(|index| Ok(self.child_key(self.child(nested, index)?)?.as_bytes()))
+                    .collect::<Result<Vec<&[u8]>>>()?;
+                keys.sort_unstable();
+                out.extend_from_slice(b"OBJECT(");
+                for (index, key) in keys.iter().enumerate() {
+                    if index > 0 {
+                        out.extend_from_slice(b", ");
+                    }
+                    out.extend_from_slice(key);
+                }
+                out.push(b')');
+                Ok(())
             }
-            VariantLogicalType::Array => {
-                roastedduck_common::byte_format!("ARRAY({})", self.nested(value_index)?.child_count)
+            VariantLogicalType::Array => write!(out, "ARRAY({})", self.nested(value_index)?.child_count),
+            other => {
+                out.extend_from_slice(other.name().as_bytes());
+                Ok(())
             }
-            other => other.name().into(),
-        })
+        };
+        written.map_err(|error| Error::internal(error.to_string()))
     }
 
     /// The same VARIANT rooted at value `value_index` (`VariantUtils::VariantExtract`

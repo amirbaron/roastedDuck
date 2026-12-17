@@ -15,6 +15,9 @@ use crate::json_common::read_document;
 use crate::json_executors::{StrInput, addressable};
 use crate::yyjson::{Doc, JsonArena, ValId, ValType, tag};
 
+/// Objects of up to this many members deduplicate their keys by a linear scan.
+const SCANNED_KEYS: usize = 16;
+
 /// `u32` of a list position.
 fn index(position: usize) -> Result<u32> {
     u32::try_from(position).map_err(|_| Error::internal("VARIANT too large"))
@@ -89,17 +92,31 @@ impl VariantBuilder {
             ValType::Obj => {
                 self.metadata(VariantLogicalType::Object)?;
                 // 2.0.1 deduplicates the keys of an object: the first occurrence keeps its
-                // position, the last occurrence's value wins (`key_to_entry`).
-                let mut entries: Vec<(&[u8], ValId)> = Vec::with_capacity(doc.len(val));
-                let mut key_to_entry: std::collections::HashMap<&[u8], usize> =
-                    std::collections::HashMap::with_capacity(doc.len(val));
-                for (key, child) in doc.obj_iter(val) {
-                    let key = doc.str(key);
-                    match key_to_entry.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(entry) => entries[*entry.get()].1 = child,
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(entries.len());
-                            entries.push((key, child));
+                // position, the last occurrence's value wins (`key_to_entry`). Small objects
+                // look their keys up by a scan, larger ones through a map.
+                let length = doc.len(val);
+                let mut entries: Vec<(&[u8], ValId)> = Vec::with_capacity(length);
+                if length <= SCANNED_KEYS {
+                    for (key, child) in doc.obj_iter(val) {
+                        let key = doc.str(key);
+                        match entries.iter_mut().find(|(existing, _)| *existing == key) {
+                            Some(entry) => entry.1 = child,
+                            None => entries.push((key, child)),
+                        }
+                    }
+                } else {
+                    let mut key_to_entry: std::collections::HashMap<&[u8], usize> =
+                        std::collections::HashMap::with_capacity(length);
+                    for (key, child) in doc.obj_iter(val) {
+                        let key = doc.str(key);
+                        match key_to_entry.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(entry) => {
+                                entries[*entry.get()].1 = child;
+                            }
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert(entries.len());
+                                entries.push((key, child));
+                            }
                         }
                     }
                 }
@@ -159,33 +176,33 @@ pub(crate) fn json_to_variant_cast() -> BoundCastInfo {
             let rows = if source.is_constant() { count.min(1) } else { count };
             let column = addressable(source, rows);
             let input = StrInput::new(&column);
-            let target = result.logical_type().clone();
-            let mut out = Vector::flat(target, rows.max(1));
+            let mut converted: Vec<Option<VariantData>> = Vec::with_capacity(rows);
             let mut arena = JsonArena::default();
             let mut success = true;
             for row in 0..rows {
                 let Some(json) = input.get(row) else {
-                    out.set_null(row);
+                    converted.push(None);
                     continue;
                 };
                 arena.reset();
                 let doc = read_document(&mut arena, json)?;
                 let view = arena.doc();
                 if view.is_null(doc.root) {
-                    out.set_null(row);
+                    converted.push(None);
                     continue;
                 }
                 let mut builder = VariantBuilder::default();
                 if !builder.convert(&view, doc.root)? {
-                    out.set_null(row);
+                    converted.push(None);
                     if success {
                         params.assign_error("Failed to convert JSON value to VARIANT".to_owned())?;
                         success = false;
                     }
                     continue;
                 }
-                out.set_value(row, &builder.data.to_value())?;
+                converted.push(Some(builder.data));
             }
+            let mut out = VariantData::write_vector(&converted, result.logical_type())?;
             if source.is_constant() {
                 out.make_constant();
             }

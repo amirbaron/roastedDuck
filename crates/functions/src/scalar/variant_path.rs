@@ -133,7 +133,7 @@ fn execute(
     let rows = if input.is_constant() { count.min(1) } else { count };
     let mut out = Vector::flat(result_type.clone(), rows.max(1));
     for row in 0..rows {
-        let Some(data) = VariantData::from_value(&input.get_value(row))? else {
+        let Some(data) = VariantData::from_vector(input, row)? else {
             out.set_null(row);
             continue;
         };

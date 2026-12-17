@@ -29,7 +29,7 @@ fn map_rows(
     let rows = if input.is_constant() { count.min(1) } else { count };
     let mut out = Vector::flat(ty.clone(), rows.max(1));
     for row in 0..rows {
-        match kernel(VariantData::from_value(&input.get_value(row))?)? {
+        match kernel(VariantData::from_vector(input, row)?)? {
             Some(value) if !value.is_null() => out.set_value(row, &value)?,
             _ => out.set_null(row),
         }
@@ -115,15 +115,25 @@ pub fn variant_typeof_functions() -> ScalarFunctionSet {
         vec![LogicalType::variant()],
         LogicalType::VARCHAR,
         |args, _, result| {
-            *result = map_rows(args.column(0), args.len(), &LogicalType::VARCHAR, |data| {
-                let name = match data {
-                    Some(data) => data.type_name(0)?,
-                    None => VariantLogicalType::VariantNull.name().into(),
-                };
+            let input = args.column(0);
+            let rows = if input.is_constant() { args.len().min(1) } else { args.len() };
+            let mut out = Vector::flat(LogicalType::VARCHAR, rows.max(1));
+            let mut name = Vec::new();
+            for row in 0..rows {
+                name.clear();
+                match VariantData::from_vector(input, row)? {
+                    Some(data) => data.write_type_name(0, &mut name)?,
+                    None => name.extend_from_slice(VariantLogicalType::VariantNull.name().as_bytes()),
+                }
                 // The C++ kernel adds type_str.c_str() to its VARCHAR vector.
                 let text = name.split(|byte| *byte == 0).next().unwrap_or_default();
-                Ok(Some(Value::bytes(LogicalType::VARCHAR, text)))
-            })?;
+                let string = out.add_string(text);
+                out.values_mut::<roastedduck_types::StringT>()[row] = string;
+            }
+            if input.is_constant() {
+                out.make_constant();
+            }
+            *result = out;
             Ok(())
         },
     );
