@@ -122,38 +122,44 @@ pub trait StatsNative: NativeType + SqlOrd {
         self.zero_sign().is_some()
     }
     /// Widens `min..=max` by one value (`NumericStats::UpdateValue`).
-    #[allow(
-        clippy::inline_always,
-        reason = "compressors update statistics value by value; this must stay in their loops"
-    )]
-    #[inline(always)]
+    #[inline]
     fn update_value(value: Self, min: &mut Self, max: &mut Self) {
+        (*min, *max) = widen(*min, *max, std::iter::once(value));
+    }
+    /// Widens `min..=max` by every value of `values`, as [`StatsNative::update_value`] on
+    /// each in turn.
+    #[inline]
+    fn update_range(values: &[Self], min: &mut Self, max: &mut Self) {
+        (*min, *max) = widen(*min, *max, values.iter().copied());
+    }
+}
+
+/// `min..=max` widened by each of `values` in turn (`NumericStats::UpdateValue`). The
+/// bounds are carried by value through the loop, which then compiles to vector minima
+/// and maxima (and/or reductions for booleans); updated through `&mut` bounds, the
+/// boolean loop stayed scalar and appends of integers and booleans were 8-20% slower.
+#[inline]
+fn widen<T: StatsNative>(mut min: T, mut max: T, values: impl IntoIterator<Item = T>) -> (T, T) {
+    for value in values {
         if min.sql_gt(value) {
-            *min = value;
+            min = value;
         }
-        if value.sql_gt(*max) {
-            *max = value;
+        if value.sql_gt(max) {
+            max = value;
         }
         // `UpdateValue`: -0.0 == 0.0, so -0.0 is preferred as the min and 0.0 as the
         // max, which lets `IsConstant` detect mixed zeros.
         if let Some(negative) = value.zero_sign() {
             if negative {
                 if min.is_float_zero() {
-                    *min = value;
+                    min = value;
                 }
             } else if max.is_float_zero() {
-                *max = value;
+                max = value;
             }
         }
     }
-    /// Widens `min..=max` by every value of `values`, as [`StatsNative::update_value`] on
-    /// each in turn.
-    #[inline]
-    fn update_range(values: &[Self], min: &mut Self, max: &mut Self) {
-        for &value in values {
-            Self::update_value(value, min, max);
-        }
-    }
+    (min, max)
 }
 
 macro_rules! stats_native {
@@ -325,10 +331,7 @@ impl NumericStats {
         ) else {
             return;
         };
-        let (mut min, mut max) = (min, max);
-        for value in values {
-            T::update_value(value, &mut min, &mut max);
-        }
+        let (min, max) = widen(min, max, values);
         self.min = Some(min.to_numeric());
         self.max = Some(max.to_numeric());
     }
