@@ -9,12 +9,22 @@ use super::executor::{
 use super::string::could_not_convert;
 use crate::bignum;
 
-/// BIGNUM -> integer (`BignumToIntCast`). Out-of-range values raise an error even under
-/// `TRY_CAST`; negative values wrap into unsigned targets like DuckDB.
-fn to_integer<T: NativeType>(max: u128, from_bits: fn(u128) -> T) -> BoundCastInfo {
+/// BIGNUM -> integer (2.0.1 `BignumToIntErrorCast`): a value out of the target's range is a
+/// conversion error, NULL under `TRY_CAST`.
+fn to_integer<T: NativeType>(
+    max: u128,
+    signed: bool,
+    name: &'static str,
+    from_bits: fn(u128) -> T,
+) -> BoundCastInfo {
     BoundCastInfo::new(move |source, result, count, params| {
         try_map_strings::<T>(source, result, count, params, |bytes| {
-            let (negative, magnitude) = bignum::to_integer(bytes, max)?;
+            let Some((negative, magnitude)) = bignum::to_integer(bytes, max, signed)? else {
+                return Err(RowError::Invalid(format!(
+                    "BIGNUM value {} is out of range for type {name}",
+                    bignum::to_text(bytes)?
+                )));
+            };
             let bits = if negative {
                 magnitude.wrapping_neg()
             } else {
@@ -29,27 +39,34 @@ fn to_integer<T: NativeType>(max: u128, from_bits: fn(u128) -> T) -> BoundCastIn
 #[allow(clippy::cast_possible_truncation, reason = "C integer conversions")]
 pub(super) fn from_bignum(target: &LogicalType) -> Option<BoundCastInfo> {
     use LogicalTypeId as L;
-    // `std::numeric_limits` has no specialisation for DuckDB's 128-bit types, so their
-    // maximum is 0 in `BignumToInt`.
+    // The error names the physical type (`TypeIdToString(GetTypeId<DST>())`).
     Some(match target.id() {
-        L::TinyInt => to_integer::<i8>(i8::MAX as u128, |bits| bits as i8),
-        L::UTinyInt => to_integer::<u8>(u128::from(u8::MAX), |bits| bits as u8),
-        L::SmallInt => to_integer::<i16>(i16::MAX as u128, |bits| bits as i16),
-        L::USmallInt => to_integer::<u16>(u128::from(u16::MAX), |bits| bits as u16),
-        L::Integer => to_integer::<i32>(i32::MAX as u128, |bits| bits as i32),
-        L::UInteger => to_integer::<u32>(u128::from(u32::MAX), |bits| bits as u32),
-        L::BigInt => to_integer::<i64>(i64::MAX as u128, |bits| bits as i64),
-        L::UBigInt => to_integer::<u64>(u128::from(u64::MAX), |bits| bits as u64),
-        L::HugeInt => to_integer::<i128>(0, |bits| bits as i128),
-        L::UHugeInt => to_integer::<u128>(0, |bits| bits),
+        L::TinyInt => to_integer::<i8>(i8::MAX as u128, true, "INT8", |bits| bits as i8),
+        L::UTinyInt => to_integer::<u8>(u128::from(u8::MAX), false, "UINT8", |bits| bits as u8),
+        L::SmallInt => to_integer::<i16>(i16::MAX as u128, true, "INT16", |bits| bits as i16),
+        L::USmallInt => to_integer::<u16>(u128::from(u16::MAX), false, "UINT16", |bits| bits as u16),
+        L::Integer => to_integer::<i32>(i32::MAX as u128, true, "INT32", |bits| bits as i32),
+        L::UInteger => to_integer::<u32>(u128::from(u32::MAX), false, "UINT32", |bits| bits as u32),
+        L::BigInt => to_integer::<i64>(i64::MAX as u128, true, "INT64", |bits| bits as i64),
+        L::UBigInt => to_integer::<u64>(u128::from(u64::MAX), false, "UINT64", |bits| bits as u64),
+        L::HugeInt => to_integer::<i128>(i128::MAX as u128, true, "INT128", |bits| bits as i128),
+        L::UHugeInt => to_integer::<u128>(u128::MAX, false, "UINT128", |bits| bits),
         L::Varchar => BoundCastInfo::new(|source, result, count, params| {
             try_map_strings_to_string(source, result, count, params, |bytes, out| {
                 out.extend_from_slice(bignum::to_text(bytes)?.as_bytes());
                 Ok(())
             })
         }),
+        // 2.0.1 `BignumToDoubleErrorCast`.
         L::Double => BoundCastInfo::new(|source, result, count, params| {
-            try_map_strings::<f64>(source, result, count, params, |bytes| Ok(bignum::to_f64(bytes)?))
+            try_map_strings::<f64>(source, result, count, params, |bytes| {
+                bignum::to_f64(bytes)?.ok_or_else(|| {
+                    RowError::Invalid(format!(
+                        "Could not convert bignum '{}' to Double",
+                        bignum::to_text(bytes).unwrap_or_default()
+                    ))
+                })
+            })
         }),
         _ => return None,
     })
