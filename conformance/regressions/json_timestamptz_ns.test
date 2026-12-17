@@ -1,0 +1,39 @@
+# name: conformance/regressions/json_timestamptz_ns.test
+# description: JSON values convert to TIMESTAMPTZ_NS through the string cast with the session's time
+#              zone (2.0.1 JSONTransform::Transform), in casts and json_transform (review M4 part 2,
+#              backlog 10; expectations from C++ 2.0.1).
+# group: [regressions]
+
+require json
+
+require icu
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+query TTT
+SELECT '"2024-03-10 02:30:00.123456789+05"'::JSON::TIMESTAMPTZ_NS, TRY_CAST('"abc"'::JSON AS TIMESTAMPTZ_NS),
+       '["2024-01-01 00:00:00.5+00", null]'::JSON::TIMESTAMPTZ_NS[];
+----
+2024-03-09 16:30:00.123456789-05	NULL	['2023-12-31 19:00:00.5-05', NULL]
+
+# like every JSON string cast, the default casts (without ICU): no offset is UTC, zone names fail
+query TT
+SELECT '"2024-03-10 02:30:00.123456789"'::JSON::TIMESTAMPTZ_NS, '"2024-03-10 02:30:00.123456"'::JSON::TIMESTAMPTZ;
+----
+2024-03-09 21:30:00.123456789-05	2024-03-09 21:30:00.123456-05
+
+statement error
+SELECT '"2024-03-10 02:30:00 Asia/Tokyo"'::JSON::TIMESTAMPTZ_NS;
+----
+has a timestamp that is not UTC
+
+statement error
+SELECT '1'::JSON::TIMESTAMPTZ_NS;
+----
+Conversion Error: Unable to cast '1' to TIMESTAMPTZ_NS
+
+query TT
+SELECT to_json(TIMESTAMPTZ_NS '2024-01-01 00:00:00.000000001+00'), json_transform('{"t": "2024-01-01 00:00:00.000000001+00"}', '{"t": "TIMESTAMPTZ_NS"}');
+----
+"2023-12-31 19:00:00.000000001-05"	{'t': '2023-12-31 19:00:00.000000001-05'}

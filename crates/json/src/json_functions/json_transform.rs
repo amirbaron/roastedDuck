@@ -309,6 +309,7 @@ pub(crate) fn type_id_string(ty: LogicalTypeId) -> String {
         L::TimeTz => "TIME WITH TIME ZONE",
         L::Timestamp => "TIMESTAMP",
         L::TimestampTz => "TIMESTAMP WITH TIME ZONE",
+        L::TimestampTzNs => "TIMESTAMPTZ_NS",
         L::TimestampNs => "TIMESTAMP_NS",
         L::TimestampMs => "TIMESTAMP_MS",
         L::TimestampSec => "TIMESTAMP_S",
@@ -359,7 +360,10 @@ fn transform_from_string(
 ) -> Result<(Vector, bool)> {
     let (strings, mut success) = get_string_vector(doc, vals, target.id(), options)?;
     let mut params = CastParameters::try_cast();
-    let result = cast_vector(&options.casts, &strings, target, vals.len(), &mut params)?;
+    // `VectorOperations::DefaultTryCast`: the default casts, not the connection's (so a
+    // TIMESTAMPTZ(_NS) string without an offset is UTC and zone names are refused, as without
+    // ICU).
+    let result = cast_vector(&CastFunctionSet::new(), &strings, target, vals.len(), &mut params)?;
     if let Some(message) = params.take_error_message()
         && options.strict_cast
     {
@@ -1042,6 +1046,7 @@ fn transform_level(
         | L::TimeTz
         | L::Timestamp
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::TimestampNs
         | L::TimestampMs
         | L::TimestampSec
