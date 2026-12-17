@@ -951,6 +951,8 @@ test/sql/aggregate/group/group_by_all_having.test
 test/sql/aggregate/group/group_by_all_order.test
 test/sql/aggregate/group/group_by_all_window.test
 test/sql/aggregate/group/group_by_limits.test
+test/sql/aggregate/group/perfect_hash_corrupt_stats_range.test
+test/sql/aggregate/group/perfect_hash_corrupt_stats_wrapped_id.test
 test/sql/aggregate/group/perfect_hash_max_values.test
 test/sql/aggregate/group/perfect_ht_memory_limit.test
 test/sql/aggregate/group/test_group_by.test
@@ -983,9 +985,11 @@ test/sql/aggregate/quantile_fun.test
 test/sql/aggregate/sparse_clustered_aggregation.test
 test/sql/alter/add_col/test_add_col.test
 test/sql/alter/add_col/test_add_col_chain.test
+test/sql/alter/add_col/test_add_col_compression.test
 test/sql/alter/add_col/test_add_col_constraints.test
 test/sql/alter/add_col/test_add_col_default.test
 test/sql/alter/add_col/test_add_col_default_seq.test
+test/sql/alter/add_col/test_add_col_distinct_stats.test
 test/sql/alter/add_col/test_add_col_if_not_exists_default.test
 test/sql/alter/add_col/test_add_col_incorrect.test
 test/sql/alter/add_col/test_add_col_index.test
@@ -1094,6 +1098,7 @@ test/sql/append/test_big_append.test_slow
 test/sql/attach/attach_all_types.test
 test/sql/attach/attach_catalog_error_early_out.test
 test/sql/attach/attach_checkpoint_deadlock.test_slow
+test/sql/attach/attach_checkpoint_on_detach.test
 test/sql/attach/attach_checkpoint_vacuum.test
 test/sql/attach/attach_concurrent_checkpoint.test_slow
 test/sql/attach/attach_concurrent_detach_mix.test_slow
@@ -1868,6 +1873,7 @@ test/sql/copy/parquet/copy_option_non_foldable.test
 test/sql/copy/parquet/copy_option_prepared.test
 test/sql/copy/parquet/copy_option_suggestion.test
 test/sql/copy/parquet/copy_preserve_order.test_slow
+test/sql/copy/parquet/corrupt_stats.test
 test/sql/copy/parquet/crafted_rowgroup_huge_columns.test
 test/sql/copy/parquet/decimal_filter.test
 test/sql/copy/parquet/delta_byte_array_fixed_variable.test_slow
@@ -3974,6 +3980,7 @@ test/sql/storage/checkpoint/indexed_table_delete_insert_fragmentation.test
 test/sql/storage/checkpoint/indexed_table_row_group_growth.test_slow
 test/sql/storage/checkpoint/initial_database_autocheckpoint_failure.test
 test/sql/storage/checkpoint/keep_small_row_groups.test_slow
+test/sql/storage/checkpoint/test_checkpoint_abort_truncate.test
 test/sql/storage/checkpoint/test_checkpoint_failure_delayed_commit.test
 test/sql/storage/checkpoint/test_checkpoint_failure_delayed_rollback.test
 test/sql/storage/checkpoint/test_checkpoint_failure_on_detach.test
@@ -4368,6 +4375,7 @@ test/sql/storage/metadata/partial_column_metadata_reuse_v7.test
 test/sql/storage/metadata/partial_table_metadata_reuse.test
 test/sql/storage/metadata/partial_table_metadata_reuse_nested.test_slow
 test/sql/storage/metadata/unchanged_table_statistics.test
+test/sql/storage/metadata_reuse_optimistic_write.test_slow
 test/sql/storage/min_string_length_too_large.test_slow
 test/sql/storage/mix/large_updates_deletes_persistent_segment.test_slow
 test/sql/storage/mix/test_update_delete_mix.test_slow
@@ -4383,6 +4391,7 @@ test/sql/storage/optimistic_write/concurrent_bulk_append_commits.test_slow
 test/sql/storage/optimistic_write/optimistic_write.test_slow
 test/sql/storage/optimistic_write/optimistic_write_abort.test_slow
 test/sql/storage/optimistic_write/optimistic_write_add_column.test_slow
+test/sql/storage/optimistic_write/optimistic_write_alter_then_append.test
 test/sql/storage/optimistic_write/optimistic_write_alter_type.test_slow
 test/sql/storage/optimistic_write/optimistic_write_batch_insert_sub_rowgroup.test
 test/sql/storage/optimistic_write/optimistic_write_commit_failure.test
@@ -4534,6 +4543,7 @@ test/sql/storage/test_large_interleaved_transactions.test_slow
 test/sql/storage/test_large_interleaved_updates_deletes.test_slow
 test/sql/storage/test_large_parquet_storage.test_slow
 test/sql/storage/test_purge_queue.test_slow
+test/sql/storage/test_read_only_wal_replay.test
 test/sql/storage/test_repeated_checkpoint.test_slow
 test/sql/storage/test_restart_extension.test
 test/sql/storage/test_show_tables_persistent.test
