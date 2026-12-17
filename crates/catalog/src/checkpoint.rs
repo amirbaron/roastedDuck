@@ -720,6 +720,13 @@ pub fn write_checkpoint(
     if storage.checkpoint_config().verify_blocks {
         verify_checkpoint_blocks(storage, &verify_tables, &index_blocks)?;
     }
+    // The file is cut once the replaced row groups let go of the blocks the header freed:
+    // DuckDB drops them before `WriteHeader`, so `AddFreeBlock` finds no handle and the
+    // free blocks at the end of the file go in the same checkpoint (`Truncate`).
+    let abort = storage.checkpoint_config().abort;
+    abort.check(CheckpointAbort::BeforeTruncate)?;
+    storage.block_manager().truncate()?;
+    abort.check(CheckpointAbort::BeforeWalFinish)?;
     Ok(())
 }
 
@@ -1060,9 +1067,6 @@ fn write_checkpoint_data(
         storage_compatibility: block_manager.storage_version(),
     };
     block_manager.write_header(metadata, header, &blocks.used_blocks, &blocks.reference_order, abort)?;
-    abort.check(CheckpointAbort::BeforeTruncate)?;
-    block_manager.truncate()?;
-    abort.check(CheckpointAbort::BeforeWalFinish)?;
     Ok(())
 }
 
