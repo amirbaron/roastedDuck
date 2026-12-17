@@ -9,7 +9,7 @@ use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
 use super::chunk_info::ScanOptions;
 use super::column_data::{ColumnData, ColumnDataType, ColumnScanState};
-use super::row_group::{DeleteRecord, RowGroup, RowGroupAppendState, TableScanType, UpdateRecord};
+use super::row_group::{ColumnSource, DeleteRecord, RowGroup, RowGroupAppendState, TableScanType, UpdateRecord};
 use super::row_group_reorderer::{RowGroupOrderOptions, order_row_groups};
 use super::scan_state::{CollectionScanState, ParallelCollectionScanState, ScanFilterInfo, StorageIndex};
 use super::segment_tree::{SegmentNode, SegmentTree};
@@ -274,7 +274,7 @@ impl RowGroupCollection {
             for column_index in 0..node.node.column_count() {
                 // `RowGroup::GetColumnSegmentInfo`: `loaded_segments_only` skips columns
                 // that are not loaded yet.
-                if options.loaded_segments_only && !node.node.column_is_loaded(column_index) {
+                if options.loaded_segments_only && !node.node.column_object_exists(column_index) {
                     continue;
                 }
                 let column = node.node.column(column_index)?;
@@ -1224,9 +1224,9 @@ impl RowGroupCollection {
                 column.append(&mut append, &values, rows)?;
                 written += rows as u64;
             }
-            let mut columns = node.node.columns()?;
-            columns.push(Arc::clone(&column));
-            let row_group = Arc::new(node.node.with_columns(columns));
+            let mut sources: Vec<ColumnSource> = (0..node.node.column_count()).map(ColumnSource::Kept).collect();
+            sources.push(ColumnSource::New(Arc::clone(&column)));
+            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources));
             row_group.set_metadata(node.node.metadata().with_added_column());
             if let Some(column_stats) = result.stats().columns.get_mut(column_index) {
                 column.merge_into_statistics(column_stats)?;
@@ -1250,9 +1250,11 @@ impl RowGroupCollection {
         let result = self.derived(types, stats);
         let target = result.row_groups();
         for node in self.row_groups().tree.nodes() {
-            let mut columns = node.node.columns()?;
-            columns.remove(column);
-            let row_group = Arc::new(node.node.with_columns(columns));
+            let sources = (0..node.node.column_count())
+                .filter(|&index| index != column)
+                .map(ColumnSource::Kept)
+                .collect();
+            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources));
             row_group.set_metadata(node.node.metadata().without_column(column));
             target.tree.push(node.row_start, row_group);
         }
@@ -1331,12 +1333,19 @@ impl RowGroupCollection {
                     column.append(&mut append, &values, chunk.len())?;
                 }
             }
-            let mut columns = node.node.columns()?;
-            columns[changed] = Arc::clone(&column);
+            let sources = (0..node.node.column_count())
+                .map(|index| {
+                    if index == changed {
+                        ColumnSource::New(Arc::clone(&column))
+                    } else {
+                        ColumnSource::Kept(index)
+                    }
+                })
+                .collect();
             if let Some(column_stats) = result.stats().columns.get_mut(changed) {
                 column.merge_into_statistics(column_stats)?;
             }
-            let row_group = Arc::new(node.node.with_columns(columns));
+            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources));
             row_group.set_metadata(node.node.metadata().with_changed_column(changed));
             target_tree.tree.push(node.row_start, row_group);
         }

@@ -192,6 +192,15 @@ pub struct RowGroup {
     transient: Mutex<Option<SharedSuballocation>>,
 }
 
+/// Where a column of a row group derived by an ALTER comes from.
+#[derive(Debug)]
+pub enum ColumnSource {
+    /// Column `index` of the original row group.
+    Kept(usize),
+    /// A column the ALTER built.
+    New(Arc<ColumnData>),
+}
+
 /// The stored segments of a row group's columns, until each column is first used.
 #[derive(Debug)]
 struct UnloadedColumns {
@@ -382,6 +391,68 @@ impl RowGroup {
         }
     }
 
+    /// A row group sharing this one's versions whose columns are `sources` (ALTER TABLE's
+    /// `AddColumn`, `RemoveColumn` and `AlterType`): kept columns stay as they are, built or
+    /// not, so that an ALTER loads only the column it changes (`is_loaded`); it has changes.
+    #[must_use]
+    pub fn with_column_sources(&self, types: &[LogicalType], sources: Vec<ColumnSource>) -> Self {
+        let Some(unloaded) = &self.unloaded else {
+            let columns = sources
+                .into_iter()
+                .map(|source| match source {
+                    ColumnSource::Kept(index) => {
+                        Arc::clone(self.columns[index].get().expect("a row group without stored columns is built"))
+                    }
+                    ColumnSource::New(column) => column,
+                })
+                .collect();
+            return self.with_columns(columns);
+        };
+        let mut columns = Vec::with_capacity(sources.len());
+        let mut pointers = Vec::with_capacity(sources.len());
+        let mut data = Vec::with_capacity(sources.len());
+        let mut statistics = Vec::with_capacity(sources.len());
+        for source in sources {
+            match source {
+                ColumnSource::Kept(index) => {
+                    columns.push(self.columns[index].get().map_or_else(OnceLock::new, |column| {
+                        OnceLock::from(Arc::clone(column))
+                    }));
+                    pointers.push(unloaded.pointers.get(index).copied().unwrap_or_else(MetaBlockPointer::invalid));
+                    data.push(Mutex::new(
+                        unloaded.data[index]
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone(),
+                    ));
+                    statistics.push(unloaded.statistics.get(index).cloned().flatten());
+                }
+                ColumnSource::New(column) => {
+                    columns.push(OnceLock::from(column));
+                    pointers.push(MetaBlockPointer::invalid());
+                    data.push(Mutex::new(None));
+                    statistics.push(None);
+                }
+            }
+        }
+        Self {
+            count: AtomicU64::new(self.count()),
+            columns,
+            unloaded: Some(Box::new(UnloadedColumns {
+                io: Arc::clone(&unloaded.io),
+                types: types.iter().cloned().collect(),
+                metadata: unloaded.metadata.clone(),
+                pointers: pointers.into(),
+                data,
+                statistics,
+            })),
+            version_info: Mutex::new(self.version_info_lock().clone()),
+            metadata: Mutex::default(),
+            has_changes: AtomicBool::new(true),
+            transient: Mutex::default(),
+        }
+    }
+
     /// A row group sharing this one's columns and versions, with `columns` replaced
     /// (`CreateNewRowGroupCopy`, used by ALTER TABLE): it has changes.
     #[must_use]
@@ -424,6 +495,17 @@ impl RowGroup {
     /// Whether column `index` was built (`ColumnIsLoaded`).
     pub fn column_is_loaded(&self, index: usize) -> bool {
         self.columns.get(index).is_some_and(|slot| slot.get().is_some())
+    }
+
+    /// Whether DuckDB would have column `index` loaded (`ColumnIsLoaded`): built here, or
+    /// left by a checkpoint, whose result row group keeps the column objects it wrote or
+    /// kept loaded (they are built again here only when first used).
+    pub fn column_object_exists(&self, index: usize) -> bool {
+        self.column_is_loaded(index)
+            || self
+                .unloaded
+                .as_ref()
+                .is_some_and(|unloaded| matches!(unloaded.statistics.get(index), Some(Some(_))))
     }
 
     /// The statistics of column `index` if DuckDB would have the column loaded: a built

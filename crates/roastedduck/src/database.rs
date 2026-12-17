@@ -1295,6 +1295,17 @@ impl DatabaseInstance {
                 buffer_manager.set_initial_column_segment_size(size);
                 Ok(())
             }
+            "enable_fsst_vectors" => {
+                // `EnableFSSTVectorsSetting`, read by FSST scans.
+                let enable = match value {
+                    Some(value) => ValueCast::default_cast_as(value, &LogicalType::BOOLEAN)?
+                        .as_bool()
+                        .unwrap_or(false),
+                    None => false,
+                };
+                buffer_manager.set_enable_fsst_vectors(enable);
+                Ok(())
+            }
             "enable_external_file_cache" => {
                 // `EnableExternalFileCacheSetting::OnSet`.
                 let enable = match value {

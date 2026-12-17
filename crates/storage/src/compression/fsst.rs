@@ -41,6 +41,12 @@ fn invalid_fsst_segment(reason: &str) -> Error {
     ))
 }
 
+/// `FSSTPrimitives::DecompressValue`'s check: a string an FSST vector decodes must fit its
+/// buffer.
+fn fsst_vector_buffer_overflow() -> Error {
+    data_corruption("Failed to decompress FSST string - decoded size exceeds the output buffer".to_string())
+}
+
 /// `FSSTPrimitives::DecompressInlinedValue`'s check: a segment whose strings are all inlined
 /// must not decode a longer one.
 pub(crate) fn decoded_string_too_large(size: usize) -> Error {
@@ -70,6 +76,9 @@ pub(crate) struct FsstScanState {
     decoder: Option<FsstDecoder>,
     /// The segment's strings are all inlined (`all_values_inlined`).
     all_values_inlined: bool,
+    /// With `enable_fsst_vectors`, the size of the buffer an FSST vector decodes a string
+    /// into (the string block limit): a scan's strings must fit it.
+    vector_buffer: Option<usize>,
     /// The last row whose dictionary offset is known and that offset
     /// (`last_known_row` / `last_known_index`).
     last_known: Option<(usize, u32)>,
@@ -88,11 +97,16 @@ impl FsstScanState {
             .string()
             .is_some_and(|string| string.has_max_string_length && string.max_string_length as usize <= StringT::INLINE_LENGTH);
         drop(stats);
+        let vector_buffer = segment
+            .buffer_manager()
+            .enable_fsst_vectors()
+            .then(|| super::uncompressed::string_block_limit(segment.block_size()));
         Ok(Self {
             data,
             layout,
             decoder,
             all_values_inlined,
+            vector_buffer,
             last_known: None,
             lengths: Vec::new(),
             offsets: Vec::new(),
@@ -219,7 +233,14 @@ impl SegmentScan for FsstScanState {
         result: &mut Vector,
         result_offset: usize,
     ) -> Result<()> {
-        self.scan_rows(start, count, result, result_offset, None)
+        // `StringScanPartial` with FSST vectors: each string is decoded through the
+        // vector's fixed buffer (`FSSTPrimitives::DecompressValue`).
+        let vector_buffer = if result_offset == 0 && self.decoder.is_some() {
+            self.vector_buffer
+        } else {
+            None
+        };
+        self.scan_rows(start, count, result, result_offset, None, vector_buffer)
     }
 
     /// `FSSTStorage::Select`: only the selected strings are decompressed.
@@ -231,7 +252,7 @@ impl SegmentScan for FsstScanState {
         result: &mut Vector,
         sel: &[u32],
     ) -> Result<bool> {
-        self.scan_rows(start, count, result, 0, Some(sel))?;
+        self.scan_rows(start, count, result, 0, Some(sel), None)?;
         Ok(true)
     }
 
@@ -274,7 +295,7 @@ impl SegmentScan for FsstScanState {
             return Ok(true);
         }
         let selected = std::mem::take(sel);
-        let scanned = self.scan_rows(start, count, result, 0, Some(&selected));
+        let scanned = self.scan_rows(start, count, result, 0, Some(&selected), None);
         *sel = selected;
         scanned.map(|()| true)
     }
@@ -290,6 +311,7 @@ impl FsstScanState {
         result: &mut Vector,
         result_offset: usize,
         wanted: Option<&[u32]>,
+        vector_buffer: Option<usize>,
     ) -> Result<()> {
         if count == 0 {
             return Ok(());
@@ -332,8 +354,14 @@ impl FsstScanState {
             if length == FSST_DECOMPRESS_INVALID_INPUT {
                 return Err(invalid_compressed_string());
             }
-            if self.all_values_inlined && length > StringT::INLINE_LENGTH {
-                return Err(decoded_string_too_large(length));
+            match vector_buffer {
+                // The decoder reports the whole length even past the buffer.
+                Some(buffer) if length > buffer => return Err(fsst_vector_buffer_overflow()),
+                Some(_) => {}
+                None if self.all_values_inlined && length > StringT::INLINE_LENGTH => {
+                    return Err(decoded_string_too_large(length));
+                }
+                None => {}
             }
             // SAFETY: `decompress_to` initialised those `length` bytes.
             unsafe { decoded.set_len(begin + length) };
