@@ -131,11 +131,11 @@ fn ieee_floating_point_ops(input: &BindInput<'_>) -> Result<bool> {
 
 /// DuckDB 2.0.1's `BindIEEEFloatingUnary`: `name(DOUBLE) -> DOUBLE` running `ieee_op` with
 /// `ieee_floating_point_ops` (NaN and infinities instead of errors) and the checking
-/// `error_op` without.
+/// `error_op` without. `ieee_op` is generic so that the default kernel inlines it.
 fn ieee_double_function(
     name: &str,
     error_op: fn(f64) -> Result<f64>,
-    ieee_op: fn(f64) -> f64,
+    ieee_op: impl Fn(f64) -> f64 + Copy + Send + Sync + 'static,
 ) -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new(name);
     set.add(
@@ -159,7 +159,7 @@ fn ieee_double_function(
 fn ieee_double_binary_function(
     name: &str,
     error_op: fn(f64, f64) -> Result<f64>,
-    ieee_op: fn(f64, f64) -> f64,
+    ieee_op: impl Fn(f64, f64) -> f64 + Copy + Send + Sync + 'static,
 ) -> ScalarFunction {
     function(
         name,
@@ -486,33 +486,18 @@ enum Rounding {
     Trunc,
 }
 
-/// DuckDB 2.0.1's `RoundToNearestAwayFromZero`.
+/// DuckDB 2.0.1's `RoundToNearestAwayFromZero` (the fraction `value - trunc(value)` is
+/// exact, so this is IEEE round-half-away-from-zero, one instruction).
+#[inline]
 fn nearest_away_from_zero(value: f64) -> f64 {
-    if !value.is_finite() {
-        return value;
-    }
-    let truncated = value.trunc();
-    if (value - truncated).abs() < 0.5 {
-        return truncated;
-    }
-    if value < 0.0 { truncated - 1.0 } else { truncated + 1.0 }
+    value.round()
 }
 
-/// DuckDB 2.0.1's `RoundToNearestEven`.
+/// DuckDB 2.0.1's `RoundToNearestEven` (IEEE round-half-to-even, one instruction; a tie
+/// keeps the even truncation, `-0.5` gives `-0.0` like DuckDB's).
+#[inline]
 fn nearest_even(value: f64) -> f64 {
-    if !value.is_finite() {
-        return value;
-    }
-    let truncated = value.trunc();
-    let fraction = (value - truncated).abs();
-    if fraction < 0.5 {
-        return truncated;
-    }
-    let next = if value < 0.0 { truncated - 1.0 } else { truncated + 1.0 };
-    if fraction > 0.5 {
-        return next;
-    }
-    if truncated % 2.0 == 0.0 { truncated } else { next }
+    value.round_ties_even()
 }
 
 impl Rounding {
@@ -712,8 +697,24 @@ fn decimal38_overflow_check(inner: ScalarKernel, rounding: Rounding) -> ScalarKe
     })
 }
 
+/// `std::pow(10.0, exponent)`: the powers of ten up to 1e22 are exact doubles, which `pow`
+/// returns too, so they come from a table instead of a `pow` call per row.
+#[inline]
+fn pow10(exponent: f64) -> f64 {
+    const EXACT: [f64; 23] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17,
+        1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
+    if (0.0..=22.0).contains(&exponent) && exponent.fract() == 0.0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "an integer in 0..=22")]
+        return EXACT[exponent as usize];
+    }
+    10f64.powf(exponent)
+}
+
 /// DuckDB 2.0.1's `ProductError`: the error of the rounded product `a * b`, by Dekker's
 /// algorithm.
+#[inline(never)]
 fn product_error(a: f64, b: f64, product: f64) -> f64 {
     const SPLITTER: f64 = 134_217_729.0; // 2^27 + 1
     let a_scaled = SPLITTER * a;
@@ -728,9 +729,10 @@ fn product_error(a: f64, b: f64, product: f64) -> f64 {
 /// DuckDB 2.0.1's `RoundOperatorPrecision`: rounds at a power of ten by the policy; a tie
 /// that only the rounded product shows (2.675 * 100 = 267.5) is decided by the exact
 /// product. `as_input` converts the precision like `TA(precision)` does.
+#[inline]
 fn round_precision_float(input: f64, precision: i32, as_input: fn(f64) -> f64, rounding: Rounding) -> f64 {
     if precision < 0 {
-        let modifier = 10f64.powf(-as_input(f64::from(precision)));
+        let modifier = pow10(-as_input(f64::from(precision)));
         if modifier.is_infinite() {
             // Every finite value rounds to zero.
             return if input.is_finite() { 0.0 } else { input };
@@ -738,7 +740,7 @@ fn round_precision_float(input: f64, precision: i32, as_input: fn(f64) -> f64, r
         let rounded = rounding.nearest(input / modifier) * modifier;
         if rounded.is_finite() { rounded } else { input }
     } else {
-        let modifier = 10f64.powf(as_input(f64::from(precision)));
+        let modifier = pow10(as_input(f64::from(precision)));
         let scaled = input * modifier;
         let error = if precision > 0 && precision <= 22 && (scaled - scaled.trunc()).abs() == 0.5 {
             product_error(input, modifier, scaled)
@@ -762,11 +764,11 @@ fn round_precision_float(input: f64, precision: i32, as_input: fn(f64) -> f64, r
 /// precision like `TA(precision)` does; `truncate` selects `trunc`.
 fn float_precision(input: f64, precision: i32, as_input: fn(f64) -> f64) -> f64 {
     if precision < 0 {
-        let modifier = 10f64.powf(-as_input(f64::from(precision)));
+        let modifier = pow10(-as_input(f64::from(precision)));
         let value = (input / modifier).trunc() * modifier;
         if value.is_finite() { value } else { input }
     } else {
-        let modifier = 10f64.powf(as_input(f64::from(precision)));
+        let modifier = pow10(as_input(f64::from(precision)));
         let value = (input * modifier).trunc() / modifier;
         if value.is_finite() { value } else { input }
     }
