@@ -760,10 +760,16 @@ impl SingleFileBlockManager {
     /// Reads the free list and the metadata block list (`LoadFreeList`). Every other block
     /// of the file holds data the checkpoint on disk references.
     pub fn load_free_list(&self, metadata: &MetadataManager) -> Result<()> {
+        // The data blocks of the checkpoint lie in the file: a block count beyond its end (a
+        // corrupt header) adds none, and costs no memory, as DuckDB keeps no list of them.
+        let blocks_in_file = BlockId::try_from(
+            self.handle.size()?.saturating_sub(BLOCK_START) / self.block_alloc_size as u64,
+        )
+        .unwrap_or(BlockId::MAX);
         let free_pointer = MetaBlockPointer::new(self.lock().free_list_id, 0);
         if !free_pointer.is_valid() {
             let mut state = self.lock();
-            state.checkpoint_blocks = (0..state.max_block).collect();
+            state.checkpoint_blocks = (0..state.max_block.min(blocks_in_file)).collect();
             return Ok(());
         }
         let mut reader = MetadataReader::new(metadata, free_pointer, true)?;
@@ -787,7 +793,7 @@ impl SingleFileBlockManager {
             .collect();
         {
             let mut state = self.lock();
-            state.checkpoint_blocks = (0..state.max_block)
+            state.checkpoint_blocks = (0..state.max_block.min(blocks_in_file))
                 .filter(|block| !free_list.contains(block) && !metadata_blocks.contains(block))
                 .collect();
             state.free_list = free_list;
