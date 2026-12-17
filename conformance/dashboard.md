@@ -1,8 +1,8 @@
 # roastedduck conformance dashboard
 
-Rust passing: **5427 / 7027 files**. "Passing" means the Rust run passed, or both engines skipped the file for the same reason; only a pass on both engines matches the C++ verdict:
+Rust passing: **5434 / 7027 files**. "Passing" means the Rust run passed, or both engines skipped the file for the same reason; only a pass on both engines matches the C++ verdict:
 
-- 5332 pass on both engines;
+- 5339 pass on both engines;
 - 43 pass on Rust where C++ skipped the file;
 - 0 pass on Rust where C++ failed or has no verdict;
 - 52 are skipped by both engines for the same reason.
@@ -28,7 +28,7 @@ Rust passing: **5427 / 7027 files**. "Passing" means the Rust run passed, or bot
 | test/issues/rigger | 96 | 96 | 0 | 0 | 96 | 96 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/ldbc | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/logging | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0.0% |
-| test/optimizer | 119 | 119 | 0 | 0 | 70 | 70 | 0 | 0 | 49 | 0 | 0 | 58.8% |
+| test/optimizer | 119 | 119 | 0 | 0 | 73 | 73 | 0 | 0 | 46 | 0 | 0 | 61.3% |
 | test/optimizer/column_lifetime_analyzer | 3 | 3 | 0 | 0 | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/optimizer/expression_rewriter | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/optimizer/filter_pushdown | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
@@ -45,7 +45,7 @@ Rust passing: **5427 / 7027 files**. "Passing" means the Rust run passed, or bot
 | test/parquet/variant | 46 | 46 | 0 | 0 | 23 | 23 | 0 | 0 | 23 | 0 | 0 | 50.0% |
 | test/planner | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sakila | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| test/sql/aggregate | 247 | 246 | 1 | 0 | 209 | 208 | 0 | 1 | 38 | 0 | 0 | 84.6% |
+| test/sql/aggregate | 247 | 246 | 1 | 0 | 210 | 209 | 0 | 1 | 37 | 0 | 0 | 85.0% |
 | test/sql/alter | 135 | 135 | 0 | 0 | 106 | 106 | 0 | 0 | 29 | 0 | 0 | 78.5% |
 | test/sql/aoc24 | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/append | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
@@ -115,7 +115,7 @@ Rust passing: **5427 / 7027 files**. "Passing" means the Rust run passed, or bot
 | test/sql/tpch | 26 | 26 | 0 | 0 | 12 | 12 | 0 | 0 | 14 | 0 | 0 | 46.2% |
 | test/sql/transactions | 84 | 84 | 0 | 0 | 77 | 77 | 0 | 0 | 7 | 0 | 0 | 91.7% |
 | test/sql/trigger | 30 | 28 | 2 | 0 | 29 | 27 | 0 | 2 | 1 | 0 | 0 | 96.7% |
-| test/sql/types | 572 | 571 | 1 | 0 | 421 | 420 | 0 | 1 | 150 | 1 | 0 | 73.6% |
+| test/sql/types | 572 | 571 | 1 | 0 | 424 | 423 | 0 | 1 | 147 | 1 | 0 | 74.1% |
 | test/sql/unnest | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/update | 42 | 42 | 0 | 0 | 42 | 42 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/upsert | 50 | 50 | 0 | 0 | 48 | 48 | 0 | 0 | 2 | 0 | 0 | 96.0% |
@@ -127,4 +127,4 @@ Rust passing: **5427 / 7027 files**. "Passing" means the Rust run passed, or bot
 | test/sqlite | 4 | 4 | 0 | 0 | 4 | 4 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sqlite/tags | 4 | 0 | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 | 0 | 100.0% |
 | test/sqlserver | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| **total** | 7027 | 6919 | 105 | 3 | 5427 | 5332 | 43 | 52 | 1590 | 8 | 2 | 77.2% |
+| **total** | 7027 | 6919 | 105 | 3 | 5434 | 5339 | 43 | 52 | 1583 | 8 | 2 | 77.3% |
