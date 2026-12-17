@@ -75,6 +75,7 @@ pub fn aggregate_functions() -> Result<Vec<AggregateFunctionSet>> {
     let arg_max = arg_min_max::arg_max_functions();
     let string_agg = string_agg::string_agg_functions();
     let list = list::list_functions();
+    sets.push(nested::variant_group_object::variant_group_object_functions());
     let quantile_disc = quantile::quantile_disc_functions();
     sets.extend([
         arg_min.clone().renamed("argmin"),

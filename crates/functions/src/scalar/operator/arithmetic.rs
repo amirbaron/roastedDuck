@@ -259,8 +259,8 @@ fn bind_decimal_multiply(
         if ty.id() == LogicalTypeId::Unknown {
             continue;
         }
-        let (width, scale) = decimal_properties(ty)
-            .map_err(|_| Error::internal(format!("Could not convert type {ty} to a decimal?")))?;
+        // 2.0.1 `DecimalMultiplyResultType` raises the arithmetic operator's Binder Error.
+        let (width, scale) = decimal_properties(ty)?;
         max_width = max_width.max(width);
         result_width = result_width.saturating_add(width);
         result_scale = result_scale.saturating_add(scale);

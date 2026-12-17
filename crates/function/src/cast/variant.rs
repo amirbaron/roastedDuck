@@ -574,7 +574,9 @@ impl Converter {
                     continue;
                 };
                 let Some(child) = data.find_child(*nested, &component)? else {
-                    let keys = data.object_keys(*nested)?;
+                    // 2.0.1 `ConvertVariantToStruct` sorts the keys of the message.
+                    let mut keys = data.object_keys(*nested)?;
+                    keys.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
                     self.error = format!(
                         "VARIANT(OBJECT({})) is missing key '{name}'",
                         ByteString::join(&keys, ",")

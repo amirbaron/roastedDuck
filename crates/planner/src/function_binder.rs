@@ -913,10 +913,21 @@ impl<'a> FunctionBinder<'a> {
                 let Some(first) = children.first() else {
                     return Ok(());
                 };
-                // Only VARCHAR is collated here (DuckDB's internal #8704).
-                if first.return_type.id() != LogicalTypeId::Varchar
-                    || (collation_of(&first.return_type).is_empty()
-                        && self.context.config.default_collation.is_empty())
+                // 2.0.1 `MinMaxUsesCollation`: BIT, TIMETZ and VARIANT use their byte-comparable keys,
+                // so min/max follows the order of comparisons and ORDER BY; VARCHAR when collated
+                // (the generic non-VARCHAR path is DuckDB's internal #8704). Nested types would push
+                // their fields' collations, which is not ported, so `pushed` stays false for them.
+                let id = first.return_type.id();
+                let varchar_collation = id == LogicalTypeId::Varchar
+                    && (!collation_of(&first.return_type).is_empty()
+                        || !self.context.config.default_collation.is_empty());
+                let nested = matches!(
+                    id,
+                    LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::List | LogicalTypeId::Array
+                );
+                if !(matches!(id, LogicalTypeId::Bit | LogicalTypeId::TimeTz | LogicalTypeId::Variant)
+                    || varchar_collation
+                    || nested)
                 {
                     return Ok(());
                 }

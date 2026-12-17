@@ -416,7 +416,8 @@ impl CastFunctionSet {
         if target.id() == L::Union && !matches!(source.id(), L::Union | L::SqlNull | L::Variant) {
             return structs::to_union(self, source, target).map(Some);
         }
-        if target.id() == L::Bignum && source.id() != L::Bignum {
+        // A VARIANT source converts through `VariantCastSwitch`, like every other target.
+        if target.id() == L::Bignum && !matches!(source.id(), L::Bignum | L::Variant) {
             return Ok(bignum::to_bignum(source));
         }
         Ok(match source.id() {

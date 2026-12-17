@@ -553,6 +553,7 @@ pub(super) const CORE_FUNCTIONS: &[(FunctionKind, &str)] = &[
     (FunctionKind::Aggregate, "var_pop"),
     (FunctionKind::Aggregate, "var_samp"),
     (FunctionKind::Aggregate, "variance"),
+    (FunctionKind::Aggregate, "variant_group_object"),
     (FunctionKind::Scalar, "vector_type"),
     (FunctionKind::Scalar, "version"),
     (FunctionKind::Scalar, "week"),

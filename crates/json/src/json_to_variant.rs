@@ -88,12 +88,27 @@ impl VariantBuilder {
             }
             ValType::Obj => {
                 self.metadata(VariantLogicalType::Object)?;
-                let keys = doc
-                    .obj_iter(val)
-                    .map(|(key, _)| roastedduck_common::ByteString::from(doc.str(key)))
+                // 2.0.1 deduplicates the keys of an object: the first occurrence keeps its
+                // position, the last occurrence's value wins (`key_to_entry`).
+                let mut entries: Vec<(&[u8], ValId)> = Vec::with_capacity(doc.len(val));
+                let mut key_to_entry: std::collections::HashMap<&[u8], usize> =
+                    std::collections::HashMap::with_capacity(doc.len(val));
+                for (key, child) in doc.obj_iter(val) {
+                    let key = doc.str(key);
+                    match key_to_entry.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entries[*entry.get()].1 = child,
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(entries.len());
+                            entries.push((key, child));
+                        }
+                    }
+                }
+                let keys = entries
+                    .iter()
+                    .map(|(key, _)| roastedduck_common::ByteString::from(*key))
                     .collect();
-                let start = self.container(doc.len(val), Some(keys))?;
-                for (i, (_, child)) in doc.obj_iter(val).enumerate() {
+                let start = self.container(entries.len(), Some(keys))?;
+                for (i, (_, child)) in entries.into_iter().enumerate() {
                     self.data.children[start + i].values_index = index(self.data.values.len())?;
                     if !self.convert(doc, child)? {
                         return Ok(false);
