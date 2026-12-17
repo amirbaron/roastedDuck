@@ -6,9 +6,13 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use roastedduck_common::Result;
-use roastedduck_types::{NativeType, Unified, Vector};
+use roastedduck_types::{LogicalType, NativeType, Unified, Value, Vector};
 
-use super::{AggregateInput, AggregateOps, StatePtr, set_nulls, state_mut};
+use super::state_export::no_state_export;
+use super::{
+    AggregateInput, AggregateOps, StateLayout, StatePtr, StateTypeInput, read_imported, set_nulls,
+    state_mut, write_exported,
+};
 
 /// A two-argument aggregate written in safe Rust.
 pub trait BinaryAggregate: Send + Sync + 'static {
@@ -23,6 +27,22 @@ pub trait BinaryAggregate: Send + Sync + 'static {
 
     /// The result, or `None` for NULL.
     fn finalize(state: &Self::State) -> Result<Option<Self::Output>>;
+
+    /// DuckDB 2.0.1's state type (`get_state_type`); `None` when the state cannot be
+    /// exported. See [`crate::aggregate::state_export`].
+    fn state_type(_input: &StateTypeInput<'_>) -> Option<LogicalType> {
+        None
+    }
+
+    /// The state as a value of the state type `ty`.
+    fn export_state(_state: &Self::State, _ty: &LogicalType) -> Result<Value> {
+        Err(no_state_export())
+    }
+
+    /// Loads a non-NULL value of the state type `ty` into an initialised state.
+    fn import_state(_state: &mut Self::State, _value: &Value, _ty: &LogicalType) -> Result<()> {
+        Err(no_state_export())
+    }
 }
 
 /// Adapts a [`BinaryAggregate`] to [`AggregateOps`].
@@ -67,6 +87,8 @@ impl<A: BinaryAggregate> AggregateOps for Binary<A> {
         states: &[StatePtr],
         count: usize,
     ) -> Result<()> {
+        let flat = super::flat_inputs(inputs, || count);
+        let inputs: &[Vector] = &flat;
         let a = inputs[0].unified::<A::A>();
         let b = inputs[1].unified::<A::B>();
         for (row, &state) in states.iter().enumerate().take(count) {
@@ -85,6 +107,8 @@ impl<A: BinaryAggregate> AggregateOps for Binary<A> {
         state: StatePtr,
         count: usize,
     ) -> Result<()> {
+        let flat = super::flat_inputs(inputs, || count);
+        let inputs: &[Vector] = &flat;
         // SAFETY: per the trait contract the state is initialised and exclusive.
         let state = unsafe { state_mut::<A::State>(state) };
         let a = inputs[0].unified::<A::A>();
@@ -132,5 +156,38 @@ impl<A: BinaryAggregate> AggregateOps for Binary<A> {
             // SAFETY: per the trait contract the state is initialised and not used again.
             unsafe { std::ptr::drop_in_place(state.as_ptr().cast::<A::State>()) };
         }
+    }
+
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        A::state_type(input).map(StateLayout::new)
+    }
+
+    unsafe fn export_states(
+        &self,
+        states: &[StatePtr],
+        _: AggregateInput<'_>,
+        ty: &LogicalType,
+        result: &mut Vector,
+        offset: usize,
+    ) -> Result<()> {
+        write_exported(result, offset, states.len(), |i| {
+            // SAFETY: per the trait contract each state is initialised and exclusive.
+            let state = unsafe { state_mut::<A::State>(states[i]) };
+            A::export_state(state, ty)
+        })
+    }
+
+    unsafe fn import_states(
+        &self,
+        values: &Vector,
+        states: &[StatePtr],
+        _: AggregateInput<'_>,
+        ty: &LogicalType,
+    ) -> Result<()> {
+        read_imported(values, states.len(), |row, value| {
+            // SAFETY: per the trait contract each state is initialised and exclusive.
+            let state = unsafe { state_mut::<A::State>(states[row]) };
+            A::import_state(state, value, ty)
+        })
     }
 }

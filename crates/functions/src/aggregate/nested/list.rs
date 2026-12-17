@@ -3,9 +3,11 @@
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, States, Typed};
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, StateLayout, StateTypeInput, States, Typed,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{ListEntry, LogicalType, Vector};
+use roastedduck_types::{ListEntry, LogicalType, Value, Vector};
 
 use crate::aggregate::collect::RowCollection;
 use crate::signature::template;
@@ -64,6 +66,37 @@ impl Aggregate for List {
             |child, offset| state.write_to(child, offset),
             state.len(),
         )
+    }
+
+    // 2.0.1 `ListAggState::STATE_TYPE = StateListType<StateReturnType>`: the list of the
+    // collected values (the return type); an empty state exports as NULL.
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        Some(StateLayout::new(input.return_type.clone()))
+    }
+
+    fn export_state(&self, state: &RowCollection, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
+        if state.is_empty() {
+            return Ok(Value::null(ty.clone()));
+        }
+        let mut vector = Vector::flat(ty.clone(), 1);
+        append_list(
+            &mut vector,
+            0,
+            |child, offset| state.write_to(child, offset),
+            state.len(),
+        )?;
+        Ok(vector.get_value(0))
+    }
+
+    fn import_state(&self, state: &mut RowCollection, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
+        let elements = value.children().unwrap_or_default();
+        let child_type = ty.child_type().cloned().unwrap_or_default();
+        let mut vector = Vector::flat(child_type, elements.len().max(1));
+        for (row, element) in elements.iter().enumerate() {
+            vector.set_value(row, element)?;
+        }
+        state.push_all(&Arc::new(vector), elements.len());
+        Ok(())
     }
 }
 

@@ -15,7 +15,7 @@ mod read;
 mod write;
 
 pub use mutable::{MutVal, merge_patch};
-pub use pointer::ptr_get;
+pub use pointer::{mut_ptr_get, mut_ptr_put, mut_ptr_remove, mut_ptr_replace, obj_put, ptr_get};
 pub use read::{JsonArena, ReadError, ReadErrorCode, ReadResult, read_insitu};
 pub use write::{
     write_f64, write_i64, write_mut_pretty, write_raw, write_string, write_u64, write_val, write_val_pretty,

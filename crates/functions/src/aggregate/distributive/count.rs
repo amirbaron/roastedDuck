@@ -101,6 +101,9 @@ impl Aggregate for Count {
         finalize_counts(states, count, result, offset);
         Ok(())
     }
+
+    // 2.0.1 `GetCountStateType`: the BIGINT count.
+    roastedduck_function::typed_primitive_state!(i64);
 }
 
 /// Writes `count` counts into rows `offset..` of `result`, borrowing its data once
@@ -215,6 +218,9 @@ impl Aggregate for CountStar {
         finalize_counts(states, count, result, offset);
         Ok(())
     }
+
+    // 2.0.1: `NullaryAggregate<int64_t>` exports its primitive state.
+    roastedduck_function::typed_primitive_state!(i64);
 }
 
 /// `count_star() -> BIGINT` (DuckDB's `CountStarFun::GetFunction`).

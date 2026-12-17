@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, AggregateOps, States, Typed, Unary, UnaryAggregate,
+    Aggregate, AggregateInput, AggregateOps, StateLayout, StateTypeInput, States, Typed, Unary,
+    UnaryAggregate,
 };
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, Vector};
+use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, Value, Vector};
 
 use crate::aggregate::heap::{MIN_MAX_N_MAX_VALUE, TopN, comparator};
 use crate::aggregate::stored::{Bytes, Fixed, FixedOrd, SortKey, StoredKind};
@@ -56,6 +57,33 @@ impl<T: FixedOrd, const MAX: bool> UnaryAggregate for NumericMinMax<T, MAX> {
 
     fn finalize(state: &Option<T>) -> Result<Option<T>> {
         Ok(*state)
+    }
+
+    // 2.0.1 `MinMaxState::STATE_TYPE = OptionalStateType<StateTypedValue<T, StateReturnType>>`:
+    // the value with the aggregate's return type, NULL before the first value.
+    fn state_type(input: &StateTypeInput<'_>) -> Option<LogicalType> {
+        Some(input.return_type.clone())
+    }
+
+    fn export_state(state: &Option<T>, ty: &LogicalType) -> Result<Value> {
+        match state {
+            Some(value) => Fixed::<T>::export(value, ty),
+            None => Ok(Value::null(ty.clone())),
+        }
+    }
+
+    fn import_state(state: &mut Option<T>, value: &Value, ty: &LogicalType) -> Result<()> {
+        *state = Some(Fixed::<T>::import(value, ty)?);
+        Ok(())
+    }
+}
+
+/// The export of an optional stored value (`OptionalStateType<StateTypedValue/StateString/
+/// StateSortKey<StateReturnType>>`): the value with type `ty`, NULL when unset.
+pub(crate) fn export_optional<K: StoredKind>(state: Option<&K::Owned>, ty: &LogicalType) -> Result<Value> {
+    match state {
+        Some(value) => K::export(value, ty),
+        None => Ok(Value::null(ty.clone())),
     }
 }
 
@@ -125,6 +153,21 @@ impl<K: StoredKind, const GREATER: bool> Aggregate for StoredMinMax<K, GREATER> 
             result.set_null(row);
             Ok(())
         }
+    }
+
+    // 2.0.1 `MinMaxStringState` / `MinMaxSortKeyState`: the value with the aggregate's
+    // return type, NULL before the first value.
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        Some(StateLayout::new(input.return_type.clone()))
+    }
+
+    fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
+        export_optional::<K>(state.as_ref(), ty)
+    }
+
+    fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
+        *state = Some(K::import(value, ty)?);
+        Ok(())
     }
 }
 

@@ -104,6 +104,11 @@ fn bind_scalar_function<B: ExpressionBinder + ?Sized>(
         children.push(child);
     }
     let context = binder.binder_ref().context.clone();
+    if let Some(comparison_type) = comparison_function_type(functions)
+        && children.len() == 2
+    {
+        return bind_comparison_call(&context, comparison_type, children, location);
+    }
     let result =
         FunctionBinder::new(&context).bind_scalar_function(functions, children, function.is_operator)?;
     let bound = result.map_err(|error| error.with_position(location).error)?;
@@ -129,6 +134,57 @@ fn bind_scalar_function<B: ExpressionBinder + ?Sized>(
         }
     }
     Ok(bound.into())
+}
+
+/// The comparison a built-in comparison function (`"="`, `"<"`, ..., DuckDB 2.0.1's
+/// `OperatorEqualFun` and friends, `(ANY, ANY) -> BOOLEAN`) performs.
+fn comparison_function_type(functions: &ScalarFunctionSet) -> Option<ExpressionType> {
+    let builtin = functions.functions.len() == 1
+        && functions.functions[0].arguments == [LogicalType::ANY, LogicalType::ANY]
+        && functions.functions[0].return_type == LogicalType::BOOLEAN;
+    if !builtin {
+        return None;
+    }
+    Some(match functions.name.as_bytes() {
+        b"=" => ExpressionType::CompareEqual,
+        b"!=" => ExpressionType::CompareNotequal,
+        b"<" => ExpressionType::CompareLessthan,
+        b"<=" => ExpressionType::CompareLessthanorequalto,
+        b">" => ExpressionType::CompareGreaterthan,
+        b">=" => ExpressionType::CompareGreaterthanorequalto,
+        b"IS DISTINCT FROM" => ExpressionType::CompareDistinctFrom,
+        b"IS NOT DISTINCT FROM" => ExpressionType::CompareNotDistinctFrom,
+        _ => return None,
+    })
+}
+
+/// DuckDB 2.0.1's `ComparisonBind` for a call of a comparison function: the arguments are
+/// cast to the comparison's common type (with its collation), like the operator.
+fn bind_comparison_call(
+    context: &std::sync::Arc<crate::ClientContext>,
+    comparison_type: ExpressionType,
+    children: Vec<Expression>,
+    location: Option<u64>,
+) -> Result<BindResult> {
+    let [left, right]: [Expression; 2] = children
+        .try_into()
+        .map_err(|_| Error::internal("comparison call without two arguments"))?;
+    let left_type = crate::expression_binder::expression_return_type(&left);
+    let right_type = crate::expression_binder::expression_return_type(&right);
+    let Some(input_type) =
+        crate::function_binder::try_bind_comparison(context, &left_type, &right_type, comparison_type)?
+    else {
+        return Err(Error::binder(format!(
+            "Cannot compare values of type {left_type} and type {right_type} - an explicit cast is required"
+        ))
+        .with_position(location));
+    };
+    let try_cast = input_type.id() == LogicalTypeId::Enum;
+    let left = add_cast_to_type(context, left, &input_type, try_cast)?;
+    let right = add_cast_to_type(context, right, &input_type, try_cast)?;
+    let left = crate::collation_binding::push_collation(context, left, &input_type)?;
+    let right = crate::collation_binding::push_collation(context, right, &input_type)?;
+    Ok(Expression::comparison(comparison_type, left, right).into())
 }
 
 /// DuckDB's `TryBindLambdaOrJson`: an arrow (`->`) that does not bind as a lambda may

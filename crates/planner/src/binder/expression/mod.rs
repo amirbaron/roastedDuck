@@ -760,10 +760,12 @@ fn bind_operator<B: ExpressionBinder + ?Sized>(
                         Some("variant_extract")
                     }
                     LogicalTypeId::Struct | LogicalTypeId::SqlNull => Some("struct_extract"),
+                    // DuckDB 2.0.1: `geom.x` extracts a coordinate.
+                    LogicalTypeId::Geometry => Some("vertex_extract"),
                     _ => {
                         return Ok(BindResult::error(format!(
                             "Cannot extract field {name} from expression \"{base}\" because it is not a struct, union, \
-                         map, or json"
+                         map, json or geometry"
                         )));
                     }
                 }

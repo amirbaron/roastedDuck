@@ -481,20 +481,6 @@ pub(crate) const DEFAULT_MACROS: &[DefaultMacro] = &[
     },
     DefaultMacro {
         schema: "main",
-        name: "round_even",
-        parameters: &["x", "n"],
-        named_parameters: &[],
-        body: "CASE ((abs(x) * power(10, n+1)) % 10) WHEN 5 THEN round(x/2, n) * 2 ELSE round(x, n) END",
-    },
-    DefaultMacro {
-        schema: "main",
-        name: "roundbankers",
-        parameters: &["x", "n"],
-        named_parameters: &[],
-        body: "round_even(x, n)",
-    },
-    DefaultMacro {
-        schema: "main",
         name: "nullif",
         parameters: &["a", "b"],
         named_parameters: &[],
@@ -507,6 +493,21 @@ pub(crate) const DEFAULT_MACROS: &[DefaultMacro] = &[
         parameters: &["a", "b", "c"],
         named_parameters: &[],
         body: "CASE WHEN a THEN b ELSE c END",
+    },
+    // DuckDB 2.0.1's `assert_true(condition[, message])`.
+    DefaultMacro {
+        schema: "main",
+        name: "assert_true",
+        parameters: &["condition"],
+        named_parameters: &[],
+        body: "CASE WHEN condition THEN NULL ELSE error('Assertion failed') END",
+    },
+    DefaultMacro {
+        schema: "main",
+        name: "assert_true",
+        parameters: &["condition", "message"],
+        named_parameters: &[],
+        body: "CASE WHEN condition THEN NULL ELSE error(COALESCE('Assertion: ' || message, 'Assertion failed')) END",
     },
     DefaultMacro {
         schema: "main",
@@ -591,13 +592,6 @@ pub(crate) const DEFAULT_MACROS: &[DefaultMacro] = &[
         parameters: &["x", "y"],
         named_parameters: &[],
         body: "floor(x/y)",
-    },
-    DefaultMacro {
-        schema: "main",
-        name: "fmod",
-        parameters: &["x", "y"],
-        named_parameters: &[],
-        body: "(x-y*floor(x/y))",
     },
     DefaultMacro {
         schema: "main",

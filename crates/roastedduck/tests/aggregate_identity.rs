@@ -7,40 +7,23 @@
 )]
 use roastedduck::{Database, Result};
 
-/// Queries whose physical plan differs from C++ DuckDB 2.0.1's: 2.0.1 keeps constant aggregate
-/// arguments (quantiles, separators, bounds) as projected inputs instead of bind data, so equal
-/// aggregates with constants are no longer shared. (Since M6 the aggregates show their estimated
-/// cardinality as 2.0.1's do, which made the plans without constants match.) The test fails when
-/// the differing records are not exactly the known ones, so a plan that starts to match shows up
-/// here.
+/// Queries whose physical plan differs from C++ DuckDB 2.0.1's. Since M4 part 1 the quantiles,
+/// `approx_quantile` and `string_agg` keep their constant arguments as projected inputs as
+/// 2.0.1's do, and exported aggregates show `EXPORT_STATE`, so those plans match. Left: 2.0.1's
+/// `avg(DECIMAL)` rewrite into `sum_no_overflow / count_star`, `bitstring_agg` bounds and
+/// `reservoir_quantile`'s defaults as projected constants, the DISTINCT aggregate rewrite and
+/// the compressed materialization casts (M6). The test fails when the differing records are
+/// not exactly the known ones, so a plan that starts to match shows up here.
 const KNOWN_PLAN_DIFFERENCES: &[&str] = &[
-    "int_alias",
-    "double_alias",
-    "decimal_alias",
-    "date_alias",
-    "bind_data_diff",
-    "filter_alias",
-    "filter_diff",
     "distinct_alias",
     "distinct_diff",
     "grouped_alias",
     "window_alias",
-    "export_states",
-    "ordered_string_alias",
     "avg_decimal_alias",
-    "string_alias",
-    "string_separator_diff",
     "bitstring_duplicate",
     "bitstring_bounds_diff",
-    "approx_duplicate",
-    "approx_quantile_diff",
     "reservoir_duplicate",
     "reservoir_size_diff",
-    "quantile_numeric_equivalent",
-    "quantile_desc_diff",
-    "quantile_list_order_diff",
-    "approx_list_duplicate",
-    "approx_list_order_diff",
 ];
 
 /// Queries whose values differ from C++ DuckDB 2.0.1's: the reservoir sample behind

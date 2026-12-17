@@ -18,6 +18,7 @@ pub mod libcxx;
 pub mod libcxx_sort;
 pub mod libstdcxx;
 pub mod libstdcxx_sort;
+pub mod path;
 pub mod platform_order;
 pub mod profiling;
 mod query_context;

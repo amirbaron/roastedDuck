@@ -2,6 +2,7 @@
 //! `list_grade_up`/`array_grade_up`/`grade_up` (DuckDB's `list_sort.cpp`).
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use roastedduck_common::string_util::{candidates_message, top_n_jaro_winkler};
@@ -9,10 +10,37 @@ use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_function::{BindInput, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet};
 use roastedduck_row::sort::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
 use roastedduck_types::kernels::scatter;
-use roastedduck_types::{DataChunk, ListEntry, LogicalType, LogicalTypeId, Vector};
+use roastedduck_types::{DataChunk, Interval, ListEntry, LogicalType, LogicalTypeId, TimeTz, Vector};
 
-use crate::scalar::executor::addressable;
+use crate::scalar::executor::{addressable, unary};
 use crate::scalar::nested::{ListInput, all_constant, list_child_type};
+
+/// The values the elements sort by. 2.0.1's `ListSortBindData` pushes the element type's
+/// collation onto the sort key (`ExpressionBinder::PushCollation`, duckdb#25108): INTERVALs
+/// sort normalized (`normalized_interval`) and TIME WITH TIME ZONE by
+/// `timetz_byte_comparable`, like ORDER BY; the sorted values themselves are unchanged.
+fn collated_sort_input(child: &Vector, size: usize) -> Result<Cow<'_, Vector>> {
+    let chunk = || DataChunk::new(vec![child.clone()], size);
+    match child.logical_type().id() {
+        LogicalTypeId::Interval => {
+            let mut out = Vector::flat(LogicalType::INTERVAL, size.max(1));
+            unary::<Interval, Interval>(&chunk(), &mut out, |interval, value| {
+                *value = interval.normalize();
+                Ok(true)
+            })?;
+            Ok(Cow::Owned(out))
+        }
+        LogicalTypeId::TimeTz => {
+            let mut out = Vector::flat(LogicalType::UBIGINT, size.max(1));
+            unary::<TimeTz, u64>(&chunk(), &mut out, |time, value| {
+                *value = time.sort_key();
+                Ok(true)
+            })?;
+            Ok(Cow::Owned(out))
+        }
+        _ => Ok(Cow::Borrowed(child)),
+    }
+}
 
 type BindResult = Result<Option<Arc<dyn FunctionData>>>;
 
@@ -201,7 +229,8 @@ fn list_sort(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -
     let lists = addressable(args.column(0), count);
     let input = ListInput::new(&lists)?;
     let modifiers = [OrderModifiers::new(data.order, data.nulls)];
-    let keys = create_sort_keys(&[input.child], &modifiers, input.child_size)?;
+    let sort_input = collated_sort_input(input.child, input.child_size)?;
+    let keys = create_sort_keys(&[sort_input.as_ref()], &modifiers, input.child_size)?;
     let mut entries = Vec::with_capacity(rows);
     let mut nulls = Vec::new();
     let mut selection: Vec<Option<u32>> = Vec::new();

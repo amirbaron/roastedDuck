@@ -221,7 +221,7 @@ pub fn write_decimal(unscaled: i128, width: u8, scale: u8, out: &mut Vec<u8>) {
 const fn needs_quotes_char(byte: u8) -> bool {
     matches!(
         byte,
-        b'"' | b'\'' | b'(' | b')' | b',' | b':' | b'=' | b'[' | b']' | b'{' | b'}'
+        b'"' | b'\'' | b'(' | b')' | b',' | b':' | b'=' | b'[' | b'\\' | b']' | b'{' | b'}'
     )
 }
 
@@ -327,7 +327,8 @@ mod tests {
         assert_eq!(value("NuLL"), "'NuLL'");
         assert_eq!(value(" s"), "' s'");
         assert_eq!(value("a'b"), "'a\\'b'");
-        assert_eq!(value("c\\d"), "c\\d");
+        // 2.0.1 quotes and escapes a backslash too.
+        assert_eq!(value("c\\d"), "'c\\\\d'");
         let key = render(|out| write_nested_string(b"it's", NestedQuoting::Key, out));
         assert_eq!(key, "'it\\'s'");
     }

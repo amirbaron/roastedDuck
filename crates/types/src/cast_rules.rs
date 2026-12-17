@@ -581,6 +581,13 @@ fn combine_equal(left: &LogicalType, right: &LogicalType, mode: Unify) -> Option
 }
 
 fn unify(left: &LogicalType, right: &LogicalType, mode: Unify) -> Option<LogicalType> {
+    // 2.0.1 `CombineNoAliasTypes`: a plain value cannot implicitly become an aggregate
+    // state.
+    if (left.alias().is_some() || right.alias().is_some())
+        && left.is_aggregate_state() != right.is_aggregate_state()
+    {
+        return None;
+    }
     // Aliased types are always preferred.
     if left.alias().is_some() {
         return Some(left.clone());

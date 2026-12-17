@@ -232,53 +232,20 @@ impl StrTimeFormat {
 
     /// [`StrTimeFormat::format`] with the text `%Z` writes (DuckDB's `tz_name`).
     pub fn format_with_tz_name(&self, date: Date, data: &[i32; 8], tz_name: Option<&str>, out: &mut Vec<u8>) {
-        if !self.specifiers.contains(&Spec::NanosecondPadded) {
-            for (literal, spec) in self.literals.iter().zip(&self.specifiers) {
-                out.extend_from_slice(literal);
-                if spec.is_date_specifier() {
-                    write_date_specifier(*spec, date, out);
-                } else if *spec == Spec::TzName {
-                    out.extend_from_slice(tz_name.unwrap_or_default().as_bytes());
-                } else {
-                    write_standard_specifier(*spec, data, out);
-                }
-            }
-            if let Some(last) = self.literals.last() {
-                out.extend_from_slice(last);
-            }
-            return;
-        }
-        // DuckDB's `WritePadded` with an odd width writes 9 digits for `%n` but advances only
-        // 6, so what follows overwrites the last 3 and the string ends with whatever was in
-        // the (zeroed) buffer. Reproduce that layout.
-        let mut segments: Vec<(Vec<u8>, usize)> = Vec::new();
+        // 2.0.1's `WritePadded` returns the end of all `padding` digits, so `%n` writes nine
+        // digits (1.5.6 advanced only six).
         for (literal, spec) in self.literals.iter().zip(&self.specifiers) {
-            segments.push((literal.clone(), literal.len()));
-            let mut bytes = Vec::new();
+            out.extend_from_slice(literal);
             if spec.is_date_specifier() {
-                write_date_specifier(*spec, date, &mut bytes);
+                write_date_specifier(*spec, date, out);
             } else if *spec == Spec::TzName {
-                bytes.extend_from_slice(tz_name.unwrap_or_default().as_bytes());
+                out.extend_from_slice(tz_name.unwrap_or_default().as_bytes());
             } else {
-                write_standard_specifier(*spec, data, &mut bytes);
+                write_standard_specifier(*spec, data, out);
             }
-            let advance = if *spec == Spec::NanosecondPadded {
-                6
-            } else {
-                bytes.len()
-            };
-            segments.push((bytes, advance));
         }
         if let Some(last) = self.literals.last() {
-            segments.push((last.clone(), last.len()));
-        }
-        let total: usize = segments.iter().map(|(bytes, _)| bytes.len()).sum();
-        let start = out.len();
-        out.resize(start + total, 0);
-        let mut cursor = start;
-        for (bytes, advance) in segments {
-            out[cursor..cursor + bytes.len()].copy_from_slice(&bytes);
-            cursor += advance;
+            out.extend_from_slice(last);
         }
     }
 
@@ -706,8 +673,15 @@ impl StrTimeFormat {
                 values[2] = d;
             }
             Spec::DayOfYearPadded | Spec::DayOfYearDecimal => {
+                let year = values[0];
                 let yeardate = calendar::days_from_ymd(values[0], 1, 1) + yearday as i64 - 1;
                 let (y, m, d) = Date(yeardate as i32).to_ymd();
+                if y != year {
+                    // DuckDB 2.0.1: day 366 of a year that is not a leap year.
+                    "Year day out of range for the year".clone_into(&mut result.error_message);
+                    result.error_position = Some(0);
+                    return Err(());
+                }
                 values[0] = y;
                 values[1] = m;
                 values[2] = d;
@@ -948,6 +922,16 @@ fn write_padded(out: &mut Vec<u8>, value: u32, width: usize) {
     }
 }
 
+/// 2.0.1's `StrfTimeFormat::WriteYear`: a year in [0, 9999] padded to four digits, any other
+/// year in full with its sign.
+fn write_year(out: &mut Vec<u8>, year: i32) {
+    if (0..=9999).contains(&year) {
+        write_padded(out, year as u32, 4);
+    } else {
+        out.extend_from_slice(year.to_string().as_bytes());
+    }
+}
+
 /// `Write2`: the decimal digits of `value` (one or two for the date parts).
 fn write2(out: &mut Vec<u8>, value: u32) {
     if value < 10 {
@@ -993,7 +977,7 @@ fn write_date_specifier(spec: Spec, date: Date, out: &mut Vec<u8>) {
         Spec::WeekNumberPaddedSunFirst => write_padded(out, week_number_regular(date, false), 2),
         Spec::WeekNumberIso => write_padded(out, calendar::iso_year_week(date).1 as u32, 2),
         Spec::DayOfYearDecimal => out.extend_from_slice(calendar::day_of_year(date).to_string().as_bytes()),
-        Spec::YearIso => write_padded(out, calendar::iso_year_week(date).0 as u32, 4),
+        Spec::YearIso => write_year(out, calendar::iso_year_week(date).0),
         Spec::WeekdayIso => out.push(b'0' + calendar::iso_day_of_week(days) as u8),
         _ => {}
     }
@@ -1012,13 +996,7 @@ fn write_standard_specifier(spec: Spec, data: &[i32; 8], out: &mut Vec<u8>) {
         Spec::FullMonthName => out.extend_from_slice(MONTH_NAMES[(data[1] - 1) as usize].as_bytes()),
         Spec::MonthDecimalPadded => write_padded(out, data[1] as u32, 2),
         Spec::YearWithoutCenturyPadded => write_padded(out, data[0].unsigned_abs() % 100, 2),
-        Spec::YearDecimal => {
-            if (0..=9999).contains(&data[0]) {
-                write_padded(out, data[0] as u32, 4);
-            } else {
-                out.extend_from_slice(data[0].to_string().as_bytes());
-            }
-        }
+        Spec::YearDecimal => write_year(out, data[0]),
         Spec::Hour24Padded => write_padded(out, data[3] as u32, 2),
         Spec::Hour12Padded => write_padded(out, hour12(), 2),
         Spec::AmPm => out.extend_from_slice(if data[3] >= 12 { b"PM" } else { b"AM" }),

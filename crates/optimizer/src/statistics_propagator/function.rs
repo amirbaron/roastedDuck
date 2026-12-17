@@ -110,7 +110,8 @@ pub(super) fn propagate_scalar_function(
             Ok(Some(stats))
         }
         b"stats" => {
-            // DuckDB's `StatsPropagateStats`: record the argument's statistics.
+            // DuckDB 2.0.1's `StatsPropagateStats`: record the argument's statistics as
+            // `ToStruct().CastAs(VARIANT)`.
             if let (Some(data), Some(stats)) = (
                 function.bind_info.as_ref().and_then(|data| {
                     data.as_any()
@@ -121,7 +122,8 @@ pub(super) fn propagate_scalar_function(
                 *data
                     .stats
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = stats.to_string();
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    roastedduck_types::variant::encode_value(&stats.to_struct())?;
             }
             Ok(None)
         }
@@ -393,6 +395,11 @@ pub(super) fn propagate_aggregate_function(
     let ExpressionKind::Aggregate(aggregate) = &mut expression.kind else {
         return Ok(None);
     };
+    // 2.0.1 `SetStateExport`: an exported state has no statistics callback (the count and
+    // sum rewrites below are those callbacks).
+    if aggregate.function.return_type.is_aggregate_state() {
+        return Ok(None);
+    }
     // The aggregate's own statistics callback may update its bind data.
     if let Some(statistics) = aggregate.function.statistics.clone() {
         let bounds: Vec<Option<(Value, Value)>> = child_stats

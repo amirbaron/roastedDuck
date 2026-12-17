@@ -53,6 +53,11 @@ fn with_aliases(sets: &mut Vec<ScalarFunctionSet>, set: ScalarFunctionSet, alias
 pub fn scalar_functions() -> Vec<ScalarFunctionSet> {
     let mut sets = vec![
         arithmetic::divide_functions(),
+        operator::comparison::between_functions(),
+        operator::decimal_division::decimal_division_functions(),
+    ];
+    sets.extend(operator::comparison::comparison_functions());
+    sets.extend([
         crate::aggregate::nested::binned_histogram::is_histogram_other_bin_function_set(),
         list::list_value::unpivot_list_functions(),
         structs::row_functions(),
@@ -88,7 +93,7 @@ pub fn scalar_functions() -> Vec<ScalarFunctionSet> {
         random::uuidv7_functions(),
         random::uuid_extract_version_functions(),
         random::uuid_extract_timestamp_functions(),
-    ];
+    ]);
     with_aliases(&mut sets, random::uuid_functions("uuid"), &["gen_random_uuid"]);
     string_functions(&mut sets);
     with_aliases(&mut sets, arithmetic::add_functions(), &["add"]);
@@ -96,6 +101,7 @@ pub fn scalar_functions() -> Vec<ScalarFunctionSet> {
     with_aliases(&mut sets, arithmetic::multiply_functions(), &["multiply"]);
     with_aliases(&mut sets, arithmetic::integer_divide_functions(), &["divide"]);
     with_aliases(&mut sets, arithmetic::modulo_functions(), &["mod"]);
+    sets.push(arithmetic::fmod_functions());
     with_aliases(
         &mut sets,
         list::list_value::list_value_functions(),
@@ -298,6 +304,9 @@ fn string_functions(sets: &mut Vec<ScalarFunctionSet>) {
     sets.push(encode::parse_formatted_bytes_functions());
     sets.push(encode::bar_functions());
     sets.extend(string::parse_path::parse_path_functions());
+    sets.push(string::path_join::path_join_functions());
+    sets.push(string::path_join::overlay_functions());
+    sets.push(string::path_join::hive_partition_component_functions());
     sets.push(string::printf::printf_functions());
     sets.push(string::printf::format_functions());
     with_aliases(sets, blob::base64::to_base64_functions(), &["base64"]);

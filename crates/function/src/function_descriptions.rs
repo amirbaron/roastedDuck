@@ -4,9 +4,33 @@
 //! them, and which function a name is an alias of.
 
 mod definitions;
+mod parameter_names;
 
 use definitions::FUNCTION_DEFINITIONS;
 use roastedduck_types::{LogicalType, LogicalTypeId};
+
+/// The parameter names DuckDB 2.0.1's signature gives the built-in `kind` ("scalar" or
+/// "aggregate") overload of `name` with `argument_types` (as displayed), if it has one
+/// (`GetParameterNames`: the signature's names win over the description's).
+pub fn signature_parameter_names(name: &str, kind: &str, argument_types: &[String]) -> Option<Vec<String>> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
+    let key = |name: &str, kind: &str, types: &str| format!("{name}\u{2}{kind}\u{2}{types}");
+    let table = TABLE.get_or_init(|| {
+        parameter_names::SIGNATURE_PARAMETER_NAMES
+            .iter()
+            .map(|&(name, kind, types, names)| (key(name, kind, types), names))
+            .collect()
+    });
+    let names = table.get(&key(name, kind, &argument_types.join("\u{1}")))?;
+    let names: Vec<String> = if names.is_empty() {
+        Vec::new()
+    } else {
+        names.split(',').map(str::to_owned).collect()
+    };
+    (names.len() == argument_types.len()).then_some(names)
+}
 
 /// One entry of a function list: the strings of its function struct, with variants
 /// separated by `\u{1}` and examples of a variant by `\u{2}`.

@@ -76,11 +76,21 @@ pub fn try_parse_formatted_bytes(arg: &str) -> std::result::Result<u64, String> 
             ));
         }
     };
-    let max_value = u64::MAX as f64;
-    if limit > max_value / multiplier as f64 {
+    // DuckDB 2.0.1: integer values are multiplied exactly (a double loses precision above
+    // 2^53).
+    if !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit()) {
+        return number
+            .parse::<u64>()
+            .ok()
+            .and_then(|integer| integer.checked_mul(multiplier))
+            .ok_or_else(|| "Memory value out of range: value is too large".to_owned());
+    }
+    // double(u64::MAX) rounds up to 2^64, so the product itself has to be below it.
+    let bytes = multiplier as f64 * limit;
+    if bytes.is_nan() || bytes >= u64::MAX as f64 {
         return Err("Memory value out of range: value is too large".to_owned());
     }
-    Ok((multiplier as f64 * limit) as u64)
+    Ok(bytes as u64)
 }
 
 /// Parses a memory limit setting (`DBConfig::ParseMemoryLimit`).

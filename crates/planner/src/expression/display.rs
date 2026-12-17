@@ -77,6 +77,7 @@ fn function_call(
     distinct: bool,
     filter: Option<&Expression>,
     orders: &[BoundOrderByNode],
+    export_state: bool,
 ) -> ByteString {
     if is_operator {
         match children {
@@ -112,6 +113,10 @@ fn function_call(
         out.push_bytes(order_list(orders));
     }
     out.push(b')');
+    // `BoundAggregateExpression::ToString`: an exported aggregate shows `EXPORT_STATE`
+    if export_state {
+        out.push_bytes(" EXPORT_STATE");
+    }
     if let Some(filter) = filter {
         out.push_bytes(bytes!(" FILTER (WHERE ", filter.to_bytes(), ")"));
     }
@@ -300,6 +305,7 @@ impl Expression {
                     .order_bys
                     .as_ref()
                     .map_or(&[][..], |order| &order.orders),
+                aggregate.function.ops.is_state_export(),
             ),
             ExpressionKind::Between(between) => bytes!(
                 "(",
@@ -364,6 +370,7 @@ impl Expression {
                 false,
                 None,
                 &[],
+                false,
             ),
             ExpressionKind::Lambda(lambda) => lambda.lambda_expr.to_bytes(),
             ExpressionKind::LambdaRef(lambda) => {

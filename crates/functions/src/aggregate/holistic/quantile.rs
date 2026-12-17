@@ -11,7 +11,9 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, AggregateOps, States, Typed};
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, AggregateOps, StateLayout, StateTypeInput, States, Typed,
+};
 use roastedduck_function::cast::numeric::i128_to_f64;
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
 use roastedduck_types::{
@@ -108,7 +110,8 @@ impl QuantileBindData {
         for value in values {
             let raw = as_double(value)?;
             positive += usize::from(raw > 0.0);
-            negative += usize::from(raw < 0.0);
+            // `QuantileDescending`: the sign bit, so that -0.0 is descending (DuckDB 2.0.1).
+            negative += usize::from(raw.is_sign_negative());
             quantiles.push(QuantileValue::from_value(value)?);
         }
         if positive > 0 && negative > 0 {
@@ -149,15 +152,10 @@ pub(crate) fn bind_quantile(
     if input.argument_types.len() < 2 {
         return Err(Error::binder("QUANTILE requires a range argument between [0, 1]"));
     }
-    if input.argument_types[1].id() == LogicalTypeId::Unknown {
-        return Err(crate::parameter_not_resolved());
-    }
-    let Some(value) = &input.constants[1] else {
-        return Err(Error::binder("QUANTILE can only take constant parameters"));
-    };
-    if value.is_null() {
-        return Err(Error::binder("QUANTILE argument must not be NULL"));
-    }
+    // DuckDB 2.0.1: `input.GetNonNullConstant(1)`; the quantile stays an argument of the
+    // call (the update only reads the leading input).
+    let name = String::from_utf8_lossy(function.name.as_bytes()).into_owned();
+    let value = &crate::constant_argument(input, 1, "quantile", &name, false)?;
     let values = match value.logical_type().id() {
         LogicalTypeId::List | LogicalTypeId::Array => value
             .children()
@@ -167,7 +165,6 @@ pub(crate) fn bind_quantile(
             .collect::<Result<Vec<_>>>()?,
         _ => vec![check_quantile(value)?],
     };
-    function.erase_argument(input.argument_types.len() - 1);
     Ok(Arc::new(QuantileBindData::new(&values)?))
 }
 
@@ -426,6 +423,68 @@ impl Continuous for Temporal64 {
     }
 }
 
+/// TIME WITH TIME ZONE quantiles (DuckDB 2.0.1): ordered by the normalized time and
+/// interpolated on it (`InterpolateOperator<dtime_tz_t>`), with a `+00` result.
+struct TimeTzQuantile;
+
+impl Continuous for TimeTzQuantile {
+    type Input = roastedduck_types::TimeTz;
+    type Output = roastedduck_types::TimeTz;
+
+    fn cast(input: roastedduck_types::TimeTz) -> Result<roastedduck_types::TimeTz> {
+        Ok(input)
+    }
+
+    fn interpolate(
+        lo: roastedduck_types::TimeTz,
+        d: f64,
+        hi: roastedduck_types::TimeTz,
+    ) -> roastedduck_types::TimeTz {
+        use roastedduck_types::TimeTz;
+        if lo.sort_key() == hi.sort_key() {
+            return lo;
+        }
+        // The sort key holds the normalized time (biased by the maximum offset) in its
+        // upper bits.
+        #[allow(clippy::cast_precision_loss, reason = "static_cast<double>")]
+        let decode = |key: u64| (key >> TimeTz::OFFSET_BITS) as i64 as f64;
+        #[allow(clippy::cast_possible_truncation, reason = "std::llround")]
+        let mut micros = (decode(lo.sort_key()) * (1.0 - d) + decode(hi.sort_key()) * d).round() as i64;
+        micros -= i64::from(TimeTz::MAX_OFFSET) * 1_000_000;
+        micros %= roastedduck_types::Interval::MICROS_PER_DAY;
+        if micros < 0 {
+            micros += roastedduck_types::Interval::MICROS_PER_DAY;
+        }
+        TimeTz::new(roastedduck_types::Time(micros), 0)
+    }
+}
+
+/// INTERVAL quantiles (DuckDB 2.0.1): interpolated on their length in microseconds
+/// (`InterpolateOperator<interval_t>`: `lo + FromMicro(llround(GetMicro(hi - lo) * d))`).
+struct IntervalQuantile;
+
+impl Continuous for IntervalQuantile {
+    type Input = roastedduck_types::Interval;
+    type Output = roastedduck_types::Interval;
+
+    fn cast(input: roastedduck_types::Interval) -> Result<roastedduck_types::Interval> {
+        Ok(input)
+    }
+
+    fn interpolate(
+        lo: roastedduck_types::Interval,
+        d: f64,
+        hi: roastedduck_types::Interval,
+    ) -> roastedduck_types::Interval {
+        use roastedduck_types::Interval;
+        let lo_micros = lo.total_micros().unwrap_or_default();
+        let delta = hi.total_micros().unwrap_or_default().wrapping_sub(lo_micros);
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "std::llround")]
+        let scaled = (delta as f64 * d).round() as i64;
+        Interval::from_micros(lo_micros.wrapping_add(scaled))
+    }
+}
+
 /// DATE quantiles are computed as TIMESTAMP.
 struct DateQuantile;
 
@@ -523,6 +582,94 @@ impl<Q: QuantileKind, const LIST: bool> Aggregate for Quantile<Q, LIST> {
             bind.quantiles.len(),
         )
     }
+
+    // 2.0.1 `QuantileStateLayout`: the buffered values as `LIST(argument 0)`, with the
+    // quantile parameter as a constant parameter.
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        quantile_state_layout(input)
+    }
+
+    fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
+        export_buffered(state, ty, Q::Stored::export)
+    }
+
+    fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
+        import_buffered(state, value, ty, Q::Stored::import)
+    }
+}
+
+/// `QuantileStateLayout`: `LIST(argument 0)`; a call with a quantile argument records it
+/// as constant parameter 1 (`QuantileParameterValue`).
+fn quantile_state_layout(input: &StateTypeInput<'_>) -> Option<StateLayout> {
+    let mut layout = StateLayout::new(LogicalType::list(input.arguments.first()?.clone()));
+    if let Some(parameter_type) = input.arguments.get(1)
+        && let Some(bind) = input
+            .bind_data
+            .and_then(|data| data.as_any().downcast_ref::<QuantileBindData>())
+    {
+        layout
+            .constant_parameters
+            .insert(1, quantile_parameter_value(bind, parameter_type));
+    }
+    Some(layout)
+}
+
+/// `QuantileParameterValue`: the quantile parameter reconstructed from the bind data (the
+/// sign of descending quantiles restored), a list when the parameter was one.
+fn quantile_parameter_value(bind: &QuantileBindData, parameter_type: &LogicalType) -> Value {
+    let quantiles: Vec<Value> = bind
+        .quantiles
+        .iter()
+        .map(|q| if bind.desc { quantile_neg(&q.val) } else { q.val.clone() })
+        .collect();
+    if !matches!(parameter_type.id(), LogicalTypeId::List | LogicalTypeId::Array) {
+        return quantiles.into_iter().next().unwrap_or_default();
+    }
+    let child = quantiles
+        .first()
+        .map_or(LogicalType::DOUBLE, |q| q.logical_type().clone());
+    Value::list(child, quantiles)
+}
+
+/// `QuantileNeg` of a Value: a DECIMAL stays a DECIMAL.
+fn quantile_neg(value: &Value) -> Value {
+    if let Some((width, scale)) = value.logical_type().decimal_properties() {
+        return Value::decimal(-value.as_i128().unwrap_or_default(), width, scale);
+    }
+    Value::double(-as_double(value).unwrap_or_default())
+}
+
+/// The export of a buffer of values (`StateListType`): the list of the values, NULL when
+/// empty.
+fn export_buffered<T>(state: &[T], ty: &LogicalType, export: impl Fn(&T, &LogicalType) -> Result<Value>) -> Result<Value> {
+    if state.is_empty() {
+        return Ok(Value::null(ty.clone()));
+    }
+    let child = ty.child_type().cloned().unwrap_or_default();
+    let values = state
+        .iter()
+        .map(|value| export(value, &child))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Value::list(child, values))
+}
+
+/// The import of a buffer of values; NULL elements are refused (`reject_null_elements`).
+fn import_buffered<T>(
+    state: &mut Vec<T>,
+    value: &Value,
+    ty: &LogicalType,
+    import: impl Fn(&Value, &LogicalType) -> Result<T>,
+) -> Result<()> {
+    let child = ty.child_type().cloned().unwrap_or_default();
+    for element in value.children().unwrap_or_default() {
+        if element.is_null() {
+            return Err(Error::invalid_input(
+                "Invalid aggregate state - the list cannot contain NULL values",
+            ));
+        }
+        state.push(import(element, &child)?);
+    }
+    Ok(())
 }
 
 fn quantile_ops<Q: QuantileKind>(list: bool) -> Arc<dyn AggregateOps> {
@@ -536,6 +683,10 @@ fn quantile_ops<Q: QuantileKind>(list: bool) -> Arc<dyn AggregateOps> {
 /// DuckDB's `GetDiscreteQuantileTemplated` type dispatch.
 fn discrete_ops(ty: &LogicalType, list: bool) -> Arc<dyn AggregateOps> {
     use PhysicalType as P;
+    if ty.id() == LogicalTypeId::TimeTz {
+        // TIMETZ is ordered by its normalized time, not by its raw bits (DuckDB 2.0.1).
+        return quantile_ops::<Discrete<Fixed<roastedduck_types::TimeTz>>>(list);
+    }
     match ty.physical_type() {
         P::Int8 => quantile_ops::<Discrete<Fixed<i8>>>(list),
         P::Int16 => quantile_ops::<Discrete<Fixed<i16>>>(list),
@@ -631,11 +782,22 @@ fn continuous_function(ty: &LogicalType, list: bool) -> Result<AggregateFunction
         | L::TimestampSec
         | L::TimestampMs
         | L::TimestampNs
-        | L::Time
-        | L::TimeTz => (
+        | L::Time => (
             ty.clone(),
             ty.clone(),
             quantile_ops::<ContinuousQuantile<Temporal64>>(list),
+        ),
+        // INTERVALs interpolate (DuckDB 2.0.1).
+        L::Interval => (
+            ty.clone(),
+            ty.clone(),
+            quantile_ops::<ContinuousQuantile<IntervalQuantile>>(list),
+        ),
+        // TIMETZ is ordered and interpolated by its normalized time (DuckDB 2.0.1).
+        L::TimeTz => (
+            ty.clone(),
+            ty.clone(),
+            quantile_ops::<ContinuousQuantile<TimeTzQuantile>>(list),
         ),
         _ => {
             return Err(Error::not_implemented(
@@ -734,6 +896,7 @@ fn can_interpolate(ty: &LogicalType) -> bool {
                 | L::TimestampNs
                 | L::Time
                 | L::TimeTz
+                | L::Interval
         )
 }
 
@@ -1036,6 +1199,19 @@ impl<M: MadKind> Aggregate for Mad<M> {
         };
         result.values_mut::<M::Output>()[row] = value;
         Ok(())
+    }
+
+    // 2.0.1 `QuantileStateLayout` (mad has no quantile argument).
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        quantile_state_layout(input)
+    }
+
+    fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
+        export_buffered(state, ty, |value, child| crate::aggregate::stored::export_native(*value, child))
+    }
+
+    fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
+        import_buffered(state, value, ty, |value, _| crate::aggregate::stored::import_native(value))
     }
 }
 

@@ -617,16 +617,34 @@ impl<'a> FunctionBinder<'a> {
             } else {
                 LogicalType::SQLNULL
             };
-            for child in &children {
-                if child.return_type.id() == LogicalTypeId::SqlNull {
+            if children
+                .iter()
+                .any(|child| child.return_type.id() == LogicalTypeId::SqlNull)
+            {
+                return Ok(Ok(Expression::constant(Value::null(null_type))));
+            }
+            let has_null_constant = children.iter().any(|child| {
+                child.is_foldable()
+                    && self
+                        .context
+                        .evaluator
+                        .evaluate_scalar(child)
+                        .is_ok_and(|value| value.is_null())
+            });
+            if has_null_constant {
+                if null_type.id() != LogicalTypeId::SqlNull {
                     return Ok(Ok(Expression::constant(Value::null(null_type))));
                 }
-                if child.is_foldable()
-                    && let Ok(value) = self.context.evaluator.evaluate_scalar(child)
-                    && value.is_null()
-                {
-                    return Ok(Ok(Expression::constant(Value::null(null_type))));
-                }
+                // DuckDB 2.0.1: a typed NULL argument keeps the return type the function
+                // resolves to (`ResolveScalarFunctionTypes`), e.g. `NULL::VARCHAR || 'z'`
+                // is a VARCHAR NULL.
+                let resolved = self
+                    .bind_scalar_overload(function, children, is_operator)
+                    .map(|bound| bound.return_type)
+                    .ok()
+                    .filter(|ty| ty.is_valid() && !is_templated(ty))
+                    .unwrap_or(LogicalType::SQLNULL);
+                return Ok(Ok(Expression::constant(Value::null(resolved))));
             }
         }
         self.bind_scalar_overload(function, children, is_operator).map(Ok)
@@ -1293,5 +1311,149 @@ impl roastedduck_function::AggregateResolver for ClientContext {
                 roastedduck_serde::Serialize::serialize(&bound, serializer)
             }),
         })
+    }
+
+    fn bind_exported_aggregate(
+        &self,
+        name: &str,
+        argument_types: &[LogicalType],
+        constant_parameters: &std::collections::BTreeMap<usize, Value>,
+    ) -> Result<roastedduck_function::BoundAggregateFunction> {
+        // DuckDB 2.0.1's `BindExportedAggregate` (`aggregate_export.cpp`).
+        let lookup = self
+            .get_entry(
+                "system",
+                &roastedduck_ast::SchemaKey::main(),
+                roastedduck_catalog::CatalogType::AggregateFunction,
+                name,
+                false,
+            )?
+            .ok_or_else(|| Error::internal("aggregate lookup returned nothing"))?;
+        let roastedduck_catalog::EntryKind::AggregateFunction(functions) = &lookup.entry.kind else {
+            return Err(Error::binder(format!("Could not find aggregate {name}")));
+        };
+        let binder = FunctionBinder::new(self);
+        let index = match binder.bind_function(&*functions.name, &functions.functions, argument_types)? {
+            Ok(index) => index,
+            Err(error) => {
+                return Err(Error::binder(format!(
+                    "Could not re-bind exported aggregate {name}: {}",
+                    error.raw_message()
+                )));
+            }
+        };
+        let function = functions.functions[index].clone();
+        for (index, ty) in argument_types.iter().enumerate() {
+            if ty.id() != LogicalTypeId::Any {
+                continue;
+            }
+            let parameter = function.arguments.get(index).or(function.varargs.as_ref());
+            // ANY must describe a state-capable implementation, not a placeholder for type
+            // specialization.
+            let canonical_any = parameter.is_some_and(|parameter| {
+                parameter.id() == LogicalTypeId::Any
+                    && !matches!(parameter.info(), Some(TypeInfo::Any(info))
+                        if info.target_type.id() != LogicalTypeId::Invalid
+                            && info.target_type.id() != LogicalTypeId::Any)
+            });
+            let state_capable = function
+                .ops
+                .state_type(&roastedduck_function::aggregate::StateTypeInput {
+                    return_type: &function.return_type,
+                    arguments: &function.arguments,
+                    bind_data: None,
+                })
+                .is_some();
+            if !canonical_any || !state_capable {
+                return Err(Error::binder(format!(
+                    "Aggregate {name} requires a concrete type for signature argument {}",
+                    index + 1
+                )));
+            }
+        }
+        // Bind callbacks see NULL placeholders for parameters carried by the state, and
+        // the recorded constants for the parameters the binding itself needs.
+        let children = argument_types
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| match constant_parameters.get(&index) {
+                Some(value) => Expression::constant(value.clone()),
+                None => Expression::constant(Value::null(ty.clone())),
+            })
+            .collect();
+        let bound = binder.bind_aggregate_function(function, children, None, AggregateType::NonDistinct, None)?;
+        let display = bound.to_string();
+        let ExpressionKind::Aggregate(aggregate) = &bound.kind else {
+            return Err(Error::internal("aggregate binding did not produce an aggregate"));
+        };
+        let aggregate = (**aggregate).clone();
+        let bound_arguments = &aggregate.function.signature_arguments();
+        let signature_matches = bound_arguments.len() == argument_types.len()
+            && bound_arguments.iter().zip(argument_types).all(|(bound, requested)| {
+                // An ANY argument of the signature matches any requested type.
+                bound.id() == LogicalTypeId::Any || (bound == requested && collation_of(bound) == collation_of(requested))
+            });
+        if !signature_matches {
+            let render = |types: &[LogicalType]| {
+                types
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(Error::binder(format!(
+                "Type mismatch for exported aggregate {name}: bound=[{}] requested=[{}]",
+                render(bound_arguments),
+                render(argument_types)
+            )));
+        }
+        // The signature can retain ANY, but result and state values need complete types.
+        if !aggregate.function.return_type.is_complete() {
+            return Err(Error::binder(format!(
+                "Aggregate {name} signature does not resolve a complete result type"
+            )));
+        }
+        let layout = aggregate
+            .function
+            .ops
+            .state_type(&roastedduck_function::aggregate::StateTypeInput {
+                return_type: &aggregate.function.return_type,
+                arguments: &aggregate.function.signature_arguments(),
+                bind_data: aggregate.bind_info.as_deref(),
+            });
+        if let Some(layout) = &layout
+            && !layout.ty.is_complete()
+        {
+            return Err(Error::binder(format!(
+                "Aggregate {name} signature does not resolve a complete state type"
+            )));
+        }
+        Ok(roastedduck_function::BoundAggregateFunction {
+            argument_count: aggregate.children.len(),
+            display,
+            function: aggregate.function,
+            bind_data: aggregate.bind_info,
+            serialize: Arc::new(move |serializer| {
+                roastedduck_serde::Serialize::serialize(&bound, serializer)
+            }),
+        })
+    }
+
+    fn parse_type(&self, text: &str) -> Result<LogicalType> {
+        // `TransformStringToLogicalType`: the text as the type of a column definition.
+        if text.eq_ignore_ascii_case("null") {
+            return Ok(LogicalType::SQLNULL);
+        }
+        let definition = roastedduck_common::byte_format!("dummy {text}");
+        let column = roastedduck_parser::parse_column_definition_bytes(
+            &definition,
+            &roastedduck_parser::ParserOptions::default(),
+        )
+        .map_err(|_| {
+            Error::invalid_input(roastedduck_common::byte_format!(
+                "Value \"{text}\" can not be converted to a DuckDB Type."
+            ))
+        })?;
+        crate::bind_logical_type(self, &column.logical_type)
     }
 }

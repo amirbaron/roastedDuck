@@ -14,8 +14,9 @@
 //!   states, for aggregates over strings, nested values or several arguments.
 
 mod binary;
-mod export;
+pub mod export;
 mod owned;
+pub mod state_export;
 mod typed;
 mod unary;
 
@@ -31,7 +32,10 @@ use roastedduck_types::{LogicalType, ValidityMask, Value, Vector};
 use crate::{BindInput, FunctionData, NullHandling};
 
 pub use binary::{Binary, BinaryAggregate};
-pub use export::export_aggregate;
+pub use export::{
+    AGGREGATE_STATE_ALIAS, aggregate_state_type, export_aggregate, sorted_aggregate_state_type,
+};
+pub use state_export::{ExportableState, StateLayout, StateScalar, StateTypeInput};
 pub use owned::AggregateState;
 pub use typed::{Aggregate, States, Typed};
 pub use unary::{Unary, UnaryAggregate};
@@ -126,6 +130,12 @@ pub trait AggregateOps: Send + Sync + 'static {
     /// fallback implementation may exist even when C++ chooses hash aggregation.
     fn has_simple_update(&self) -> bool {
         true
+    }
+
+    /// Whether the aggregate finalizes into its exported state (DuckDB's
+    /// `AggregateStateExportMode::STATE_EXPORT`), which its text shows as `EXPORT_STATE`.
+    fn is_state_export(&self) -> bool {
+        false
     }
 
     /// Size and alignment of one state.
@@ -232,6 +242,98 @@ pub trait AggregateOps: Send + Sync + 'static {
     fn window(&self) -> Option<&dyn WindowAggregate> {
         None
     }
+
+    /// DuckDB 2.0.1's `RepeatedCombine` (`combine_aggr` with multiplicities): merges
+    /// `source` into `target` `count` times, for aggregates that have a specialized one;
+    /// `None` makes the caller combine by doubling (`GenericRepeatedCombine`).
+    ///
+    /// # Safety
+    /// See the trait-level contract; `source` and `target` are distinct states.
+    unsafe fn combine_repeated(
+        &self,
+        source: StatePtr,
+        target: StatePtr,
+        input: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
+        let _ = (source, target, input, count);
+        None
+    }
+
+    /// DuckDB 2.0.1's `get_state_type` callback: the logical shape of an exported state
+    /// for the bound types, or `None` when the aggregate cannot export its state
+    /// (`EXPORT_STATE`, `finalize`, `combine`, `combine_aggr`, `to_aggregate_state`).
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        let _ = input;
+        None
+    }
+
+    /// Writes `states` as values of the state type `ty` into rows `offset..` of `result`
+    /// (`AggregateStateSerialization::SerializeStates`, or the aggregate's
+    /// `export_aggregate_state` callback).
+    ///
+    /// # Safety
+    /// See the trait-level contract.
+    unsafe fn export_states(
+        &self,
+        states: &[StatePtr],
+        input: AggregateInput<'_>,
+        ty: &LogicalType,
+        result: &mut Vector,
+        offset: usize,
+    ) -> Result<()> {
+        let _ = (states, input, ty, result, offset);
+        Err(state_export::no_state_export())
+    }
+
+    /// Loads row `i` of `values` (of the state type `ty`) into the initialised state
+    /// `states[i]`; NULL rows keep the empty state
+    /// (`AggregateStateSerialization::DeserializeStates`, or `import_aggregate_state`).
+    ///
+    /// # Safety
+    /// See the trait-level contract.
+    unsafe fn import_states(
+        &self,
+        values: &Vector,
+        states: &[StatePtr],
+        input: AggregateInput<'_>,
+        ty: &LogicalType,
+    ) -> Result<()> {
+        let _ = (values, states, input, ty);
+        Err(state_export::no_state_export())
+    }
+}
+
+/// Writes one exported state per row into `result` (the generic part of the wrappers'
+/// [`AggregateOps::export_states`]).
+pub(crate) fn write_exported(
+    result: &mut Vector,
+    offset: usize,
+    count: usize,
+    mut export: impl FnMut(usize) -> Result<Value>,
+) -> Result<()> {
+    for i in 0..count {
+        let value = export(i)?;
+        result.set_value(offset + i, &value)?;
+    }
+    Ok(())
+}
+
+/// Reads one state value per row of `values` (the generic part of the wrappers'
+/// [`AggregateOps::import_states`]); NULL rows are skipped.
+pub(crate) fn read_imported(
+    values: &Vector,
+    count: usize,
+    mut import: impl FnMut(usize, &Value) -> Result<()>,
+) -> Result<()> {
+    for row in 0..count {
+        let value = values.get_value(row);
+        if value.is_null() {
+            continue;
+        }
+        import(row, &value)?;
+    }
+    Ok(())
 }
 
 /// One subframe `[start, end)` of the rows of a window partition (DuckDB's `FrameBounds`).
@@ -495,6 +597,29 @@ impl AggregateFunction {
         self.arguments.remove(index);
     }
 
+    /// The bound signature as DuckDB 2.0.1 keeps it: the bound arguments followed by the
+    /// constant arguments the bind consumed (2.0.1 keeps e.g. `string_agg`'s separator in
+    /// the expression, where the Rust binds erase it), an `ANY` with a target type as that
+    /// type. Exported state types record it.
+    pub fn signature_arguments(&self) -> Vec<LogicalType> {
+        let mut arguments = self.arguments.clone();
+        if self.original_arguments.len() > arguments.len() {
+            for ty in &self.original_arguments[arguments.len()..] {
+                let resolved = match ty.info() {
+                    Some(roastedduck_types::TypeInfo::Any(info))
+                        if ty.id() == roastedduck_types::LogicalTypeId::Any
+                            && info.target_type.id() != roastedduck_types::LogicalTypeId::Invalid =>
+                    {
+                        info.target_type.clone()
+                    }
+                    _ => ty.clone(),
+                };
+                arguments.push(resolved);
+            }
+        }
+        arguments
+    }
+
     /// Marks the aggregate as able to raise a runtime error (DuckDB's `SetFallible`).
     #[must_use]
     pub fn fallible(mut self) -> Self {
@@ -755,6 +880,32 @@ pub(crate) fn set_nulls(result: &mut Vector, rows: &[usize]) {
     for &row in rows {
         validity.set_invalid(row, capacity);
     }
+}
+
+/// The aggregate inputs with sequence vectors flattened over their first `count()` rows:
+/// DuckDB's `ToUnifiedFormat` reads a sequence vector as its values, while roastedDuck's
+/// unified access needs them materialized (e.g. `range` columns of a decorrelated
+/// subquery). `count` is only evaluated when there is a sequence vector, so that the
+/// common case costs one check per input.
+#[inline]
+pub(crate) fn flat_inputs(inputs: &[Vector], count: impl FnOnce() -> usize) -> std::borrow::Cow<'_, [Vector]> {
+    use roastedduck_types::VectorKind;
+    if inputs.iter().all(|input| input.kind() != VectorKind::Sequence) {
+        return std::borrow::Cow::Borrowed(inputs);
+    }
+    let count = count();
+    std::borrow::Cow::Owned(
+        inputs
+            .iter()
+            .map(|input| {
+                if input.kind() == VectorKind::Sequence {
+                    input.flattened(count)
+                } else {
+                    input.clone()
+                }
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

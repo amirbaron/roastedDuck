@@ -1080,6 +1080,7 @@ pub(crate) fn catalog_table_functions() -> Vec<TableFunctionSet> {
         rows_function("duckdb_sequences", SEQUENCE_COLUMNS, sequence_rows),
         rows_function("duckdb_columns", COLUMN_COLUMNS, column_rows),
         rows_function("duckdb_memory", MEMORY_COLUMNS, memory_rows),
+        rows_function("duckdb_eviction_queues", EVICTION_QUEUE_COLUMNS, eviction_queue_rows),
         rows_function(
             "duckdb_external_file_cache",
             EXTERNAL_FILE_CACHE_COLUMNS,
@@ -1114,6 +1115,8 @@ pub(crate) fn catalog_table_functions() -> Vec<TableFunctionSet> {
             temporary_file_rows,
         ),
         rows_function("duckdb_dependencies", DEPENDENCY_COLUMNS, dependency_rows),
+        // DuckDB 2.0.1's `duckdb_dialects()`: the installed dialect extensions (none).
+        rows_function("duckdb_dialects", &[("dialect_name", varchar)], |_| Ok(Vec::new())),
         rows_function("duckdb_types", TYPE_COLUMNS, type_rows),
         secrets_function(),
         which_secret_function(),
@@ -1629,7 +1632,8 @@ const TABLE_INFO_COLUMNS: Columns = &[
 
 /// `pragma_table_info(name)` (`PragmaTableInfoFunction`): the columns of a table or view.
 fn table_info_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Value>>> {
-    let (catalog, schema, table) = crate::sequence::parse_qualified_name(name)?;
+    // `QualifiedName::TryParse` (2.0.1 `PragmaTableInfoBind`).
+    let (catalog, schema, table) = crate::sequence::try_parse_qualified_name(name)?;
     let (catalog, schema) = context.bind_schema_or_catalog(&catalog, &schema)?;
     let found = context
         .get_entry(
@@ -1711,7 +1715,8 @@ const SHOW_COLUMNS: Columns = &[
 /// `pragma_show(name)` (`PragmaTableInfoFunction` with `PragmaShowHelper`): the columns of
 /// a table or view in the form of DESCRIBE.
 fn show_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Value>>> {
-    let (catalog, schema, table) = crate::sequence::parse_qualified_name(name)?;
+    // `QualifiedName::TryParse` (2.0.1 `PragmaTableInfoBind`).
+    let (catalog, schema, table) = crate::sequence::try_parse_qualified_name(name)?;
     let (catalog, schema) = context.bind_schema_or_catalog(&catalog, &schema)?;
     let found = context
         .get_entry(
@@ -1981,6 +1986,38 @@ fn memory_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 text(info.tag.name())?,
                 clamp(info.size),
                 clamp(info.evicted_data),
+            ])
+        })
+        .collect::<Result<_>>()
+}
+
+const EVICTION_QUEUE_COLUMNS: Columns = &[
+    ("queue_index", bigint),
+    ("queue_type", varchar),
+    ("approximate_size", bigint),
+    ("dead_nodes", bigint),
+    ("total_insertions", bigint),
+];
+
+/// DuckDB 2.0.1's `duckdb_eviction_queues()` (`DuckDBEvictionQueuesFunction`): per
+/// eviction queue of the buffer pool its type, size, dead nodes and insertions.
+fn eviction_queue_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
+    let Some(io) = context.catalogs.iter().find_map(|catalog| catalog.io().ok()) else {
+        return Ok(Vec::new());
+    };
+    #[allow(clippy::cast_possible_wrap, reason = "UnsafeNumericCast<int64_t>")]
+    let bigint = |value: u64| Value::bigint(value as i64);
+    io.buffer_manager()
+        .pool()
+        .eviction_queue_info()
+        .into_iter()
+        .map(|(index, queue_type, size, dead, insertions)| {
+            Ok(vec![
+                bigint(index),
+                text(queue_type)?,
+                bigint(size),
+                bigint(dead),
+                bigint(insertions),
             ])
         })
         .collect::<Result<_>>()
@@ -2410,6 +2447,7 @@ struct FunctionRow {
 /// overload with `arguments`, and its parameter names (`col<i>` beyond the described ones).
 fn describe_overload(
     info: Option<&roastedduck_function::function_descriptions::FunctionInfo>,
+    signature: Option<(&str, &str)>,
     arguments: &[LogicalType],
 ) -> (
     Vec<ByteString>,
@@ -2419,6 +2457,16 @@ fn describe_overload(
         roastedduck_function::function_descriptions::description_index(&info.descriptions, arguments)
             .map(|index| info.descriptions[index].clone())
     });
+    // DuckDB 2.0.1: the signature's parameter names, when it names every parameter.
+    if let Some((name, kind)) = signature
+        && let Some(names) = roastedduck_function::function_descriptions::signature_parameter_names(
+            name,
+            kind,
+            &arguments.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        )
+    {
+        return (names.into_iter().map(Into::into).collect(), description);
+    }
     let parameters = match &description {
         Some(description) if !description.parameter_names.is_empty() => (0..arguments.len())
             .map(|index| {
@@ -2495,6 +2543,8 @@ fn entry_function_rows(
     entry: &CatalogEntry,
     info: Option<&roastedduck_function::function_descriptions::FunctionInfo>,
 ) -> Result<Vec<FunctionRow>> {
+    let entry_name = String::from_utf8_lossy(entry.name().as_bytes()).into_owned();
+    let builtin = entry.internal;
     let varargs =
         |varargs: Option<&LogicalType>| varargs.map_or_else(|| Ok(null_text()), |ty| text(ty.to_bytes()));
     match &entry.kind {
@@ -2502,7 +2552,8 @@ fn entry_function_rows(
             .functions
             .iter()
             .map(|function| {
-                let (parameters, description) = describe_overload(info, &function.arguments);
+                let signature = builtin.then_some((entry_name.as_str(), "scalar"));
+                let (parameters, description) = describe_overload(info, signature, &function.arguments);
                 Ok(FunctionRow {
                     function_type: "scalar",
                     return_type: text(function.return_type.to_bytes())?,
@@ -2522,7 +2573,8 @@ fn entry_function_rows(
             .functions
             .iter()
             .map(|function| {
-                let (parameters, description) = describe_overload(info, &function.arguments);
+                let signature = builtin.then_some((entry_name.as_str(), "aggregate"));
+                let (parameters, description) = describe_overload(info, signature, &function.arguments);
                 Ok(FunctionRow {
                     function_type: "aggregate",
                     return_type: text(function.return_type.to_bytes())?,
@@ -3208,7 +3260,7 @@ const STORAGE_INFO_COLUMNS: Columns = &[
     ("start", bigint),
     ("count", bigint),
     ("compression", varchar),
-    ("stats", varchar),
+    ("stats", LogicalType::variant),
     ("has_updates", boolean),
     ("persistent", boolean),
     ("block_id", bigint),
@@ -3219,7 +3271,8 @@ const STORAGE_INFO_COLUMNS: Columns = &[
 
 /// `pragma_storage_info(name)` (`PragmaStorageInfoFunction`): every segment of a table.
 fn storage_info_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Value>>> {
-    let (catalog, schema, table) = crate::sequence::parse_qualified_name(name)?;
+    // `QualifiedName::TryParse` (2.0.1 `PragmaStorageInfoBind`).
+    let (catalog, schema, table) = crate::sequence::try_parse_qualified_name(name)?;
     let (catalog, schema) = context.bind_schema_or_catalog(&catalog, &schema)?;
     let found = context
         .get_entry(
@@ -3280,7 +3333,9 @@ fn storage_info_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Valu
             big(info.segment_start),
             big(info.segment_count),
             text(info.compression_type)?,
-            text(info.segment_stats)?,
+            // 2.0.1: the `ToStruct()` statistics as a VARIANT.
+            roastedduck_types::variant::encode_value(&info.segment_stats)?
+                .unwrap_or_else(|| Value::null(LogicalType::variant())),
             Value::boolean(info.has_updates),
             Value::boolean(info.persistent),
             block_id,

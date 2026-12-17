@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use roastedduck_buffer::{BufferManager, BufferManagerConfig};
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, AggregateState, States, Typed};
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, AggregateState, StateLayout, StateTypeInput, States, Typed,
+};
 use roastedduck_function::{AggregateFunction, FunctionData};
 pub use roastedduck_row::sort::{NullOrder, OrderModifiers, OrderType};
 use roastedduck_row::sort::{Sort, SortColumn, SortConfig};
@@ -36,6 +38,8 @@ struct SortedAggregateData {
     bind_info: Option<Arc<dyn FunctionData>>,
     /// Input columns that are buffered: the arguments, then the unmatched orderings.
     buffered: Vec<usize>,
+    /// The types of the buffered columns (the fields of an exported state's buffer).
+    buffer_types: Vec<LogicalType>,
     orders: Vec<SortedOrder>,
     arguments: usize,
     sort: Sort,
@@ -126,6 +130,63 @@ impl Aggregate for SortedAggregate {
     fn combine(&self, source: &SortedState, target: &mut SortedState, _: AggregateInput<'_>) -> Result<()> {
         target.segments.extend(source.segments.iter().cloned());
         target.count += source.count;
+        Ok(())
+    }
+
+    // 2.0.1 `SortedAggregateGetStateType`: the buffer of values, `LIST(STRUCT(v0, v1, ...))`
+    // of the buffered columns; an empty buffer exports as an empty list.
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        let data = input
+            .bind_data
+            .and_then(|data| data.as_any().downcast_ref::<SortedAggregateData>())?;
+        Some(StateLayout::new(LogicalType::list(buffer_struct_type(
+            &data.buffer_types,
+        ))))
+    }
+
+    fn export_state(&self, state: &SortedState, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
+        let struct_type = ty.child_type().cloned().unwrap_or_default();
+        let mut rows = Vec::with_capacity(state.count);
+        for (columns, selected) in &state.segments {
+            for &row in selected {
+                let fields = columns
+                    .iter()
+                    .map(|column| column.get_value(row as usize))
+                    .collect();
+                rows.push(Value::from_children(struct_type.clone(), fields));
+            }
+        }
+        Ok(Value::list(struct_type, rows))
+    }
+
+    fn import_state(&self, state: &mut SortedState, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
+        let rows = value.children().unwrap_or_default();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let struct_type = ty.child_type().cloned().unwrap_or_default();
+        let field_types: Vec<LogicalType> = struct_type
+            .struct_children()
+            .unwrap_or_default()
+            .iter()
+            .map(|(_, child)| child.clone())
+            .collect();
+        let mut columns: Vec<Vector> = field_types
+            .iter()
+            .map(|ty| Vector::flat(ty.clone(), rows.len()))
+            .collect();
+        for (index, row) in rows.iter().enumerate() {
+            let fields = row.children().filter(|_| !row.is_null()).unwrap_or_default();
+            for (position, (vector, field_type)) in columns.iter_mut().zip(&field_types).enumerate() {
+                let value = fields
+                    .get(position)
+                    .cloned()
+                    .unwrap_or_else(|| Value::null(field_type.clone()));
+                vector.set_value(index, &value)?;
+            }
+        }
+        state.segments.push((Arc::new(columns), (0..rows.len() as u32).collect()));
+        state.count += rows.len();
         Ok(())
     }
 
@@ -278,7 +339,7 @@ pub fn bind_sorted_aggregate(
         });
     }
     let mut sort_types = vec![LogicalType::USMALLINT];
-    sort_types.extend(buffered_types);
+    sort_types.extend(buffered_types.iter().cloned());
     let buffer_manager = BufferManager::new(BufferManagerConfig::default())?;
     let sort = Sort::new(
         buffer_manager,
@@ -301,6 +362,7 @@ pub fn bind_sorted_aggregate(
         function,
         bind_info,
         buffered,
+        buffer_types: buffered_types,
         orders: orders.to_vec(),
         arguments,
         sort,
@@ -311,4 +373,164 @@ pub fn bind_sorted_aggregate(
         bind_data: Arc::new(data),
         append_orders: !sorted_on_args,
     })
+}
+
+/// The struct of a buffered row of an ordered aggregate state: the buffered columns named
+/// `v0`, `v1`, ... (2.0.1's `BufferStructType`).
+pub fn buffer_struct_type(types: &[LogicalType]) -> LogicalType {
+    LogicalType::struct_type(
+        types
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| (format!("v{index}").into(), ty.clone()))
+            .collect(),
+    )
+}
+
+/// 2.0.1's `FunctionBinder::BindSortedAggregateState`: the sorted wrapper of `function`
+/// over an exported buffer whose rows are `buffer_types` (the leading `argument_count`
+/// columns are the aggregate's arguments) sorted by `orders` (`(column, modifiers)`). The
+/// wrapper's inputs are the buffered columns.
+pub fn bind_sorted_aggregate_state(
+    function: AggregateFunction,
+    bind_info: Option<Arc<dyn FunctionData>>,
+    buffer_types: &[LogicalType],
+    orders: &[(usize, OrderModifiers)],
+    argument_count: usize,
+) -> Result<SortedBinding> {
+    let inner_arguments = &function.arguments;
+    if argument_count != inner_arguments.len() || argument_count > buffer_types.len() {
+        return Err(Error::binder(format!(
+            "Aggregate state for {} has {} state columns, expected at least {}",
+            function.name,
+            buffer_types.len(),
+            inner_arguments.len()
+        )));
+    }
+    for (index, argument) in inner_arguments.iter().enumerate() {
+        if argument.is_complete() && buffer_types[index] != *argument {
+            return Err(Error::binder(format!(
+                "Aggregate state for {} has state column {index} of type {}, expected {argument}",
+                function.name, buffer_types[index]
+            )));
+        }
+    }
+    let mut sort_columns = vec![SortColumn {
+        column: 0,
+        modifiers: OrderModifiers::new(OrderType::Ascending, NullOrder::NullsFirst),
+        stats: None,
+    }];
+    for &(column, modifiers) in orders {
+        sort_columns.push(SortColumn {
+            column: column + 1,
+            modifiers,
+            stats: None,
+        });
+    }
+    let mut sort_types = vec![LogicalType::USMALLINT];
+    sort_types.extend(buffer_types.iter().cloned());
+    let buffer_manager = BufferManager::new(BufferManagerConfig::default())?;
+    let sort = Sort::new(
+        buffer_manager,
+        sort_columns,
+        &sort_types,
+        Some((1..=argument_count).collect()),
+    )?;
+    let mut wrapper = AggregateFunction::new(
+        Arc::clone(&function.name),
+        buffer_types.to_vec(),
+        function.return_type.clone(),
+        Typed(SortedAggregate),
+    );
+    wrapper.null_handling = function.null_handling;
+    let sorted_orders = orders
+        .iter()
+        .map(|&(column, modifiers)| SortedOrder {
+            ty: buffer_types[column].clone(),
+            modifiers,
+            argument: (column < argument_count).then_some(column),
+        })
+        .collect();
+    let data = SortedAggregateData {
+        function,
+        bind_info,
+        buffered: (0..buffer_types.len()).collect(),
+        buffer_types: buffer_types.to_vec(),
+        orders: sorted_orders,
+        arguments: argument_count,
+        sort,
+        threshold: DEFAULT_THRESHOLD,
+    };
+    Ok(SortedBinding {
+        function: wrapper,
+        bind_data: Arc::new(data),
+        append_orders: false,
+    })
+}
+
+/// The ORDER BY entries of an ordered aggregate state type (2.0.1's `ParseOrderBys` with
+/// `OrderModifiers::Parse`): `(column, modifiers)` per key.
+pub fn parse_state_orders(value: &Value, column_count: usize) -> Result<Vec<(usize, OrderModifiers)>> {
+    let mut orders = Vec::new();
+    if value.is_null() {
+        return Ok(orders);
+    }
+    if value.logical_type().id() != roastedduck_types::LogicalTypeId::List {
+        return Err(Error::binder(
+            "to_aggregate_state: the ORDER BY argument must be a list of {column, order} structs, e.g. \
+             [{'column': 1, 'order': 'DESC NULLS LAST'}]",
+        ));
+    }
+    for entry in value.children().unwrap_or_default() {
+        if entry.is_null() || entry.logical_type().id() != roastedduck_types::LogicalTypeId::Struct {
+            return Err(Error::binder(
+                "to_aggregate_state: each ORDER BY entry must be a {column, order} struct",
+            ));
+        }
+        let names = entry.logical_type().struct_children().unwrap_or_default();
+        let fields = entry.children().unwrap_or_default();
+        let field = |name: &str| {
+            names
+                .iter()
+                .position(|(field, _)| field.as_bytes() == name.as_bytes())
+                .and_then(|index| fields.get(index))
+                .filter(|value| !value.is_null())
+        };
+        let (Some(column), Some(order)) = (field("column"), field("order")) else {
+            return Err(Error::binder(
+                "to_aggregate_state: each ORDER BY entry must have a non-NULL 'column' and 'order'",
+            ));
+        };
+        if order.logical_type().id() != roastedduck_types::LogicalTypeId::Varchar {
+            return Err(Error::binder(
+                "to_aggregate_state: the 'order' of an ORDER BY entry must be a string, e.g. 'DESC NULLS LAST'",
+            ));
+        }
+        let column = roastedduck_function::cast::ValueCast::default_cast_as(column, &LogicalType::UINTEGER)?
+            .as_u32()
+            .unwrap_or_default() as usize;
+        if column >= column_count {
+            return Err(Error::binder(format!(
+                "to_aggregate_state: ORDER BY column {column} is out of range (the state has {column_count} columns)"
+            )));
+        }
+        orders.push((column, OrderModifiers::parse(order.as_str().unwrap_or_default())?));
+    }
+    Ok(orders)
+}
+
+/// The text of an ORDER BY key in an ordered aggregate state type
+/// (`OrderModifierToString`), e.g. `DESCENDING NULLS FIRST`.
+pub fn order_modifier_text(modifiers: OrderModifiers) -> String {
+    let order = if modifiers.order == OrderType::Descending {
+        "DESCENDING"
+    } else {
+        "ASCENDING"
+    };
+    let nulls = if modifiers.nulls == NullOrder::NullsLast {
+        "NULLS LAST"
+    } else {
+        "NULLS FIRST"
+    };
+    format!("{order} {nulls}")
 }

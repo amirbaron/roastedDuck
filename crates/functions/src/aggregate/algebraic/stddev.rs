@@ -4,9 +4,12 @@
 //! multiply-adds the reference build's compiler forms from `a * b + c` expressions).
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::{Binary, BinaryAggregate, Unary, UnaryAggregate};
+use roastedduck_function::aggregate::state_export::fields;
+use roastedduck_function::aggregate::{
+    Binary, BinaryAggregate, ExportableState, StateTypeInput, Unary, UnaryAggregate,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet};
-use roastedduck_types::LogicalType;
+use roastedduck_types::{LogicalType, Value};
 
 /// Count, mean and sum of squared deviations (DuckDB's `StddevState`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -28,12 +31,12 @@ impl StddevState {
         self.mean = new_mean;
     }
 
-    /// DuckDB's `STDDevBaseOperation::Combine`.
-    pub(crate) fn merge(&mut self, source: &Self) {
+    /// DuckDB 2.0.1's `STDDevBaseOperation::Combine`, which refuses counts that overflow.
+    pub(crate) fn merge(&mut self, source: &Self) -> Result<()> {
         if self.count == 0 {
             *self = *source;
         } else if source.count > 0 {
-            let count = self.count + source.count;
+            let count = combined_count(self.count, source.count)?;
             let target_count = self.count as f64;
             let source_count = source.count as f64;
             let total_count = count as f64;
@@ -44,6 +47,7 @@ impl StddevState {
             self.mean = mean;
             self.count = count;
         }
+        Ok(())
     }
 
     /// The population variance, or 0 for a single value (`VarPopOperation`).
@@ -56,12 +60,64 @@ impl StddevState {
     }
 }
 
-/// Fails with `<NAME> is out of range!` unless `value` is finite.
-fn finite(value: f64, name: &str) -> Result<f64> {
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(Error::out_of_range(format!("{name} is out of range!")))
+/// `TryAddOperator` on two state counts: `Overflow in aggregate state combine` (DuckDB
+/// 2.0.1's combines of counted states).
+pub(crate) fn combined_count(target: u64, source: u64) -> Result<u64> {
+    target
+        .checked_add(source)
+        .ok_or_else(|| Error::out_of_range("Overflow in aggregate state combine"))
+}
+
+/// 2.0.1 `StddevState::STATE_TYPE = StructStateType<uint64_t, double, double>` with the
+/// fields `count`, `mean` and `dsquared`.
+impl ExportableState for StddevState {
+    fn state_type(_: &StateTypeInput<'_>) -> LogicalType {
+        LogicalType::struct_type(vec![
+            ("count".into(), LogicalType::UBIGINT),
+            ("mean".into(), LogicalType::DOUBLE),
+            ("dsquared".into(), LogicalType::DOUBLE),
+        ])
+    }
+
+    fn export(&self, ty: &LogicalType) -> Result<Value> {
+        Ok(fields::make(
+            ty,
+            vec![
+                Value::ubigint(self.count),
+                Value::double(self.mean),
+                Value::double(self.dsquared),
+            ],
+        ))
+    }
+
+    fn import(&mut self, value: &Value, _: &LogicalType) -> Result<()> {
+        if let Some(field) = fields::get(value, 0) {
+            self.count = fields::u64_of(field)?;
+        }
+        if let Some(field) = fields::get(value, 1) {
+            self.mean = fields::f64_of(field)?;
+        }
+        if let Some(field) = fields::get(value, 2) {
+            self.dsquared = fields::f64_of(field)?;
+        }
+        Ok(())
+    }
+}
+
+/// The type of a nested state field (`FieldToLogicalType` of a struct state).
+pub(crate) fn nested_type<S: ExportableState>() -> LogicalType {
+    S::state_type(&StateTypeInput {
+        return_type: &LogicalType::DOUBLE,
+        arguments: &[],
+        bind_data: None,
+    })
+}
+
+/// Imports field `index` of `value` into a nested state, unless it is NULL.
+pub(crate) fn import_nested<S: ExportableState>(state: &mut S, value: &Value, index: usize, ty: &LogicalType) -> Result<()> {
+    match fields::get(value, index) {
+        Some(field) => state.import(field, &fields::types(ty)[index]),
+        None => Ok(()),
     }
 }
 
@@ -102,10 +158,10 @@ impl<const TAG: u8> UnaryAggregate for Moment<TAG> {
     }
 
     fn combine(source: &StddevState, target: &mut StddevState) -> Result<()> {
-        target.merge(source);
-        Ok(())
+        target.merge(source)
     }
 
+    // 2.0.1 returns the infinite or NaN moments (the `... is out of range!` checks are gone).
     fn finalize(state: &StddevState) -> Result<Option<f64>> {
         let count = state.count as f64;
         Ok(Some(match Statistic::from_tag(TAG) {
@@ -113,39 +169,40 @@ impl<const TAG: u8> UnaryAggregate for Moment<TAG> {
                 if state.count <= 1 {
                     return Ok(None);
                 }
-                finite(state.dsquared / (count - 1.0), "VARSAMP")?
+                state.dsquared / (count - 1.0)
             }
             Statistic::VarPop => {
                 if state.count == 0 {
                     return Ok(None);
                 }
-                finite(state.var_pop(), "VARPOP")?
+                state.var_pop()
             }
             Statistic::StddevSamp => {
                 if state.count <= 1 {
                     return Ok(None);
                 }
-                finite((state.dsquared / (count - 1.0)).sqrt(), "STDDEV_SAMP")?
+                (state.dsquared / (count - 1.0)).sqrt()
             }
             Statistic::StddevPop => {
                 if state.count == 0 {
                     return Ok(None);
                 }
-                let value = if state.count > 1 {
+                if state.count > 1 {
                     (state.dsquared / count).sqrt()
                 } else {
                     0.0
-                };
-                finite(value, "STDDEV_POP")?
+                }
             }
             Statistic::StandardError => {
                 if state.count == 0 {
                     return Ok(None);
                 }
-                finite((state.dsquared / count).sqrt() / count.sqrt(), "SEM")?
+                (state.dsquared / count).sqrt() / count.sqrt()
             }
         }))
     }
+
+    roastedduck_function::exportable_state!();
 }
 
 fn moment<const TAG: u8>(name: &str) -> AggregateFunctionSet {
@@ -210,12 +267,12 @@ impl CovarState {
         self.co_moment = co_moment;
     }
 
-    /// DuckDB's `CovarOperation::Combine`.
-    pub(crate) fn merge(&mut self, source: &Self) {
+    /// DuckDB 2.0.1's `CovarOperation::Combine`, which refuses counts that overflow.
+    pub(crate) fn merge(&mut self, source: &Self) -> Result<()> {
         if self.count == 0 {
             *self = *source;
         } else if source.count > 0 {
-            let count = self.count + source.count;
+            let count = combined_count(self.count, source.count)?;
             let target_count = self.count as f64;
             let source_count = source.count as f64;
             let total_count = count as f64;
@@ -230,6 +287,7 @@ impl CovarState {
             self.meany = meany;
             self.count = count;
         }
+        Ok(())
     }
 
     /// `covar_pop`, or `None` without input.
@@ -254,8 +312,7 @@ impl<const SAMPLE: bool> BinaryAggregate for Covar<SAMPLE> {
     }
 
     fn combine(source: &CovarState, target: &mut CovarState) -> Result<()> {
-        target.merge(source);
-        Ok(())
+        target.merge(source)
     }
 
     fn finalize(state: &CovarState) -> Result<Option<f64>> {
@@ -264,6 +321,79 @@ impl<const SAMPLE: bool> BinaryAggregate for Covar<SAMPLE> {
         } else {
             Ok(state.covar_pop())
         }
+    }
+
+    roastedduck_function::exportable_state!();
+}
+
+/// 2.0.1 `CovarState::STATE_TYPE = StructStateType<uint64_t, double, double, double>` with
+/// the fields `count`, `meanx`, `meany` and `co_moment`.
+impl ExportableState for CovarState {
+    fn state_type(_: &StateTypeInput<'_>) -> LogicalType {
+        LogicalType::struct_type(vec![
+            ("count".into(), LogicalType::UBIGINT),
+            ("meanx".into(), LogicalType::DOUBLE),
+            ("meany".into(), LogicalType::DOUBLE),
+            ("co_moment".into(), LogicalType::DOUBLE),
+        ])
+    }
+
+    fn export(&self, ty: &LogicalType) -> Result<Value> {
+        Ok(fields::make(
+            ty,
+            vec![
+                Value::ubigint(self.count),
+                Value::double(self.meanx),
+                Value::double(self.meany),
+                Value::double(self.co_moment),
+            ],
+        ))
+    }
+
+    fn import(&mut self, value: &Value, _: &LogicalType) -> Result<()> {
+        if let Some(field) = fields::get(value, 0) {
+            self.count = fields::u64_of(field)?;
+        }
+        if let Some(field) = fields::get(value, 1) {
+            self.meanx = fields::f64_of(field)?;
+        }
+        if let Some(field) = fields::get(value, 2) {
+            self.meany = fields::f64_of(field)?;
+        }
+        if let Some(field) = fields::get(value, 3) {
+            self.co_moment = fields::f64_of(field)?;
+        }
+        Ok(())
+    }
+}
+
+/// 2.0.1 `CorrState::STATE_TYPE = StructStateType<CovarState, StddevState, StddevState>`
+/// with the fields `cov_pop`, `dev_pop_x` and `dev_pop_y`.
+impl ExportableState for CorrState {
+    fn state_type(_: &StateTypeInput<'_>) -> LogicalType {
+        LogicalType::struct_type(vec![
+            ("cov_pop".into(), nested_type::<CovarState>()),
+            ("dev_pop_x".into(), nested_type::<StddevState>()),
+            ("dev_pop_y".into(), nested_type::<StddevState>()),
+        ])
+    }
+
+    fn export(&self, ty: &LogicalType) -> Result<Value> {
+        let types = fields::types(ty);
+        Ok(fields::make(
+            ty,
+            vec![
+                self.cov_pop.export(&types[0])?,
+                self.dev_pop_x.export(&types[1])?,
+                self.dev_pop_y.export(&types[2])?,
+            ],
+        ))
+    }
+
+    fn import(&mut self, value: &Value, ty: &LogicalType) -> Result<()> {
+        import_nested(&mut self.cov_pop, value, 0, ty)?;
+        import_nested(&mut self.dev_pop_x, value, 1, ty)?;
+        import_nested(&mut self.dev_pop_y, value, 2, ty)
     }
 }
 
@@ -283,28 +413,29 @@ impl CorrState {
         self.dev_pop_y.add(y);
     }
 
-    pub(crate) fn merge(&mut self, source: &Self) {
-        self.cov_pop.merge(&source.cov_pop);
-        self.dev_pop_x.merge(&source.dev_pop_x);
-        self.dev_pop_y.merge(&source.dev_pop_y);
+    pub(crate) fn merge(&mut self, source: &Self) -> Result<()> {
+        self.cov_pop.merge(&source.cov_pop)?;
+        self.dev_pop_x.merge(&source.dev_pop_x)?;
+        self.dev_pop_y.merge(&source.dev_pop_y)
     }
 
-    /// DuckDB's `CorrOperation::Finalize`.
+    /// DuckDB 2.0.1's `CorrOperation::Finalize` (without the 1.5 range checks of the
+    /// standard deviations).
+    #[allow(clippy::unnecessary_wraps, reason = "the signature of the finalize operations")]
     pub(crate) fn corr(&self) -> Result<Option<f64>> {
         if self.cov_pop.count == 0 || self.dev_pop_x.count == 0 || self.dev_pop_y.count == 0 {
             return Ok(None);
         }
         let cov = self.cov_pop.co_moment / self.cov_pop.count as f64;
-        let std = |state: &StddevState, name: &str| {
-            let value = if state.count > 1 {
+        let std = |state: &StddevState| {
+            if state.count > 1 {
                 (state.dsquared / state.count as f64).sqrt()
             } else {
                 0.0
-            };
-            finite(value, name)
+            }
         };
-        let std_x = std(&self.dev_pop_x, "STDDEV_POP for X")?;
-        let std_y = std(&self.dev_pop_y, "STDDEV_POP for Y")?;
+        let std_x = std(&self.dev_pop_x);
+        let std_y = std(&self.dev_pop_y);
         Ok(Some(if std_x * std_y == 0.0 {
             f64::NAN
         } else {
@@ -328,13 +459,14 @@ impl BinaryAggregate for Corr {
     }
 
     fn combine(source: &CorrState, target: &mut CorrState) -> Result<()> {
-        target.merge(source);
-        Ok(())
+        target.merge(source)
     }
 
     fn finalize(state: &CorrState) -> Result<Option<f64>> {
         state.corr()
     }
+
+    roastedduck_function::exportable_state!();
 }
 
 pub(crate) fn binary_double<A: BinaryAggregate<A = f64, B = f64>>(

@@ -287,7 +287,7 @@ pub fn to_base_functions() -> ScalarFunctionSet {
 
 /// `StringUtil::URLEncode` (slashes encoded).
 #[allow(clippy::unnecessary_wraps, reason = "the signature of a fallible kernel")]
-fn url_encode(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn url_encode_into(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
     for &c in input {
         if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'~' | b'.') {
             out.push(c);
@@ -336,7 +336,7 @@ pub fn url_functions() -> Vec<ScalarFunctionSet> {
                 "url_encode",
                 &[LogicalType::VARCHAR],
                 &LogicalType::VARCHAR,
-                url_encode,
+                url_encode_into,
             )],
         ),
         set_of(
@@ -450,13 +450,22 @@ fn parse_formatted_bytes(input: &[u8]) -> Result<u64> {
             )));
         }
     };
-    let max_value = u64::MAX as f64;
-    if limit > max_value / multiplier as f64 {
-        return Err(Error::invalid_input(
-            "Memory value out of range: value is too large",
-        ));
+    // DuckDB 2.0.1: integer values are multiplied exactly (a double loses precision above
+    // 2^53).
+    let too_large = || Error::invalid_input("Memory value out of range: value is too large");
+    if !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit()) {
+        return number
+            .parse::<u64>()
+            .ok()
+            .and_then(|integer| integer.checked_mul(multiplier))
+            .ok_or_else(too_large);
     }
-    Ok((multiplier as f64 * limit) as u64)
+    // double(u64::MAX) rounds up to 2^64, so the product itself has to be below it.
+    let bytes = multiplier as f64 * limit;
+    if bytes.is_nan() || bytes >= u64::MAX as f64 {
+        return Err(too_large());
+    }
+    Ok(bytes as u64)
 }
 
 /// `parse_formatted_bytes(string)`.

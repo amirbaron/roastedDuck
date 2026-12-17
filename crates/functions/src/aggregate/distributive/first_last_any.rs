@@ -6,9 +6,12 @@
 use std::marker::PhantomData;
 
 use roastedduck_common::Result;
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, States, Typed};
+use roastedduck_function::aggregate::state_export::fields;
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, StateLayout, StateTypeInput, States, Typed,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{LogicalType, Vector};
+use roastedduck_types::{LogicalType, Value, Vector};
 
 use crate::aggregate::stored::{StoredKind, with_stored_kind};
 
@@ -99,7 +102,14 @@ impl<K: StoredKind, const LAST: bool, const SKIP_NULLS: bool> Aggregate for Firs
     }
 
     fn combine(&self, source: &Self::State, target: &mut Self::State, _: AggregateInput<'_>) -> Result<()> {
-        if source.is_set && (LAST || !target.is_set) {
+        if K::FIXED_SIZE {
+            // DuckDB's `FirstFunction::Combine` (fixed-size values): a target that is set
+            // is kept, for `last` too (`combine_aggr` of `last` states keeps the first).
+            if !target.is_set {
+                target.clone_from(source);
+            }
+        } else if source.is_set && (LAST || !target.is_set) {
+            // `FirstFunctionStringBase::Combine` (strings and sort keys)
             target.clone_from(source);
         }
         Ok(())
@@ -118,6 +128,37 @@ impl<K: StoredKind, const LAST: bool, const SKIP_NULLS: bool> Aggregate for Firs
             result.set_null(row);
             Ok(())
         }
+    }
+
+    // 2.0.1 `FirstState::STATE_TYPE = OptionalStateType<StructStateType<OptionalStateType<
+    // StateTypedValue<T, StateReturnType>>>>`: NULL before the first row, then
+    // `{'value': v}` with a possibly NULL value of the return type.
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        Some(StateLayout::new(LogicalType::struct_type(vec![(
+            "value".into(),
+            input.return_type.clone(),
+        )])))
+    }
+
+    fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
+        if !state.is_set {
+            return Ok(Value::null(ty.clone()));
+        }
+        let value_type = &fields::types(ty)[0];
+        let value = match &state.value {
+            Some(value) => K::export(value, value_type)?,
+            None => Value::null(value_type.clone()),
+        };
+        Ok(fields::make(ty, vec![value]))
+    }
+
+    fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
+        state.is_set = true;
+        state.value = match fields::get(value, 0) {
+            Some(field) => Some(K::import(field, &fields::types(ty)[0])?),
+            None => None,
+        };
+        Ok(())
     }
 }
 

@@ -34,11 +34,13 @@ impl Default for RegexOptions {
     }
 }
 
-/// DuckDB's `ParseRegexOptions`; `global` receives the `g` flag where it is allowed.
+/// DuckDB's `ParseRegexOptions`; `global` receives the `g` flag (`regexp_replace`) and
+/// `keep` 2.0.1's `k` flag (`regexp_extract`: no match returns the input) where allowed.
 pub(crate) fn parse_options(
     options: &[u8],
     target: &mut RegexOptions,
     mut global: Option<&mut bool>,
+    mut keep: Option<&mut bool>,
 ) -> Result<()> {
     for &option in options {
         match option {
@@ -55,6 +57,14 @@ pub(crate) fn parse_options(
                     ));
                 }
             },
+            b'k' => match keep.as_deref_mut() {
+                Some(keep) => *keep = true,
+                None => {
+                    return Err(Error::invalid_input(
+                        "Option 'k' (keep input on no match) is only valid for regexp_extract",
+                    ));
+                }
+            },
             b' ' | b'\t' | b'\n' => {}
             other => {
                 return Err(Error::invalid_input(format!(
@@ -67,26 +77,20 @@ pub(crate) fn parse_options(
     Ok(())
 }
 
-/// The options argument of a call (DuckDB's `ParseRegexOptions(context, expr, ...)`).
-pub(crate) fn parse_options_argument(
-    argument_type: &roastedduck_types::LogicalType,
-    constant: Option<&Option<Value>>,
+/// The options argument's value (2.0.1's `ParseRegexOptions(const Value &, ...)`).
+pub(crate) fn parse_options_value(
+    value: &Value,
     target: &mut RegexOptions,
     global: Option<&mut bool>,
+    keep: Option<&mut bool>,
 ) -> Result<()> {
-    if argument_type.id() == roastedduck_types::LogicalTypeId::Unknown {
-        return Err(crate::parameter_not_resolved());
-    }
-    let Some(Some(value)) = constant else {
-        return Err(Error::invalid_input("Regex options field must be a constant"));
-    };
     if value.is_null() {
         return Err(Error::invalid_input("Regex options field must not be NULL"));
     }
     let Some(options) = value.as_str() else {
         return Err(Error::invalid_input("Regex options field must be a string"));
     };
-    parse_options(options.as_bytes(), target, global)
+    parse_options(options.as_bytes(), target, global, keep)
 }
 
 /// A constant VARCHAR pattern argument (DuckDB's `TryParseConstantPattern`).

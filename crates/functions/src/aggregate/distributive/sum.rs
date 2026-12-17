@@ -5,9 +5,12 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::{Unary, UnaryAggregate};
+use roastedduck_function::aggregate::state_export::fields;
+use roastedduck_function::aggregate::{
+    ExportableState, StateScalar, StateTypeInput, Unary, UnaryAggregate,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
+use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, Value};
 
 /// `Overflow in HUGEINT addition: a + b` (DuckDB's `Hugeint::Add`).
 pub(crate) fn hugeint_add(left: i128, right: i128) -> Result<i128> {
@@ -56,6 +59,91 @@ pub(crate) struct SumState<T> {
     pub(crate) value: T,
 }
 
+/// `Overflow in repeated aggregate state combine`.
+pub(crate) fn repeated_overflow() -> Error {
+    Error::out_of_range("Overflow in repeated aggregate state combine")
+}
+
+/// A summed state value that can be added `count` times (2.0.1's `RepeatedStateValue`).
+pub(crate) trait RepeatedValue: Copy {
+    /// `Multiply(input, count)`.
+    fn multiply(self, count: u64) -> Result<Self>;
+    /// `Add(target, input)`.
+    fn add(self, other: Self) -> Result<Self>;
+}
+
+impl RepeatedValue for f64 {
+    fn multiply(self, count: u64) -> Result<Self> {
+        Ok(self * count as f64)
+    }
+    fn add(self, other: Self) -> Result<Self> {
+        Ok(self + other)
+    }
+}
+
+impl RepeatedValue for i64 {
+    fn multiply(self, count: u64) -> Result<Self> {
+        let count = i64::try_from(count).map_err(|_| repeated_overflow())?;
+        self.checked_mul(count).ok_or_else(repeated_overflow)
+    }
+    fn add(self, other: Self) -> Result<Self> {
+        self.checked_add(other).ok_or_else(repeated_overflow)
+    }
+}
+
+impl RepeatedValue for i128 {
+    fn multiply(self, count: u64) -> Result<Self> {
+        hugeint_multiply(self, i128::from(count))
+    }
+    fn add(self, other: Self) -> Result<Self> {
+        self.checked_add(other).ok_or_else(repeated_overflow)
+    }
+}
+
+impl RepeatedValue for roastedduck_types::Interval {
+    fn multiply(self, count: u64) -> Result<Self> {
+        let count = i64::try_from(count).map_err(|_| repeated_overflow())?;
+        crate::operator::interval_multiply(self, count)
+    }
+    fn add(self, other: Self) -> Result<Self> {
+        crate::operator::interval_add(self, other)
+    }
+}
+
+/// 2.0.1's `RepeatedSumState::Combine`.
+pub(crate) fn repeated_sum<T: RepeatedValue>(source: &SumState<T>, target: &mut SumState<T>, count: u64) -> Result<()> {
+    if !source.is_set {
+        return Ok(());
+    }
+    target.is_set = true;
+    let (value, total) = (source.value, target.value);
+    target.value = total.add(value.multiply(count)?)?;
+    Ok(())
+}
+
+/// 2.0.1 `SumState::STATE_TYPE = OptionalStateType<T>`: the physical sum (HUGEINT, BIGINT
+/// or DOUBLE), NULL before the first value.
+impl<T: StateScalar + Default> ExportableState for SumState<T> {
+    fn state_type(_: &StateTypeInput<'_>) -> LogicalType {
+        T::primitive_type()
+    }
+
+    fn export(&self, ty: &LogicalType) -> Result<Value> {
+        Ok(if self.is_set {
+            let value = self.value;
+            value.to_value(ty)
+        } else {
+            Value::null(ty.clone())
+        })
+    }
+
+    fn import(&mut self, value: &Value, _: &LogicalType) -> Result<()> {
+        self.is_set = true;
+        self.value = T::from_value(value)?;
+        Ok(())
+    }
+}
+
 /// Sums small integers (BOOLEAN, SMALLINT and narrow DECIMALs) into 64 bits
 /// (DuckDB's `IntegerSumOperation`).
 struct IntegerSum<I>(PhantomData<fn() -> I>);
@@ -92,6 +180,12 @@ impl<I: NativeType + Into<i64>> UnaryAggregate for IntegerSum<I> {
 
     fn finalize(state: &SumState<i64>) -> Result<Option<i128>> {
         Ok(state.is_set.then_some(i128::from(state.value)))
+    }
+
+    roastedduck_function::exportable_state!();
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_sum(source, target, count))
     }
 }
 
@@ -132,6 +226,12 @@ impl<I: NativeType + Into<i128>> UnaryAggregate for SumToHugeint<I> {
     fn finalize(state: &SumState<i128>) -> Result<Option<i128>> {
         Ok(state.is_set.then_some(state.value))
     }
+
+    roastedduck_function::exportable_state!();
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_sum(source, target, count))
+    }
 }
 
 /// Sums HUGEINT values with overflow checks (DuckDB's `HugeintSumOperation`).
@@ -165,6 +265,12 @@ impl UnaryAggregate for HugeintSum {
     fn finalize(state: &SumState<i128>) -> Result<Option<i128>> {
         Ok(state.is_set.then_some(state.value))
     }
+
+    roastedduck_function::exportable_state!();
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_sum(source, target, count))
+    }
 }
 
 /// Sums DOUBLE values in input order (DuckDB's `NumericSumOperation`).
@@ -197,15 +303,31 @@ impl UnaryAggregate for DoubleSum {
     fn finalize(state: &SumState<f64>) -> Result<Option<f64>> {
         Ok(state.is_set.then_some(state.value))
     }
+
+    roastedduck_function::exportable_state!();
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_sum(source, target, count))
+    }
 }
 
-/// One step of Kahan summation (DuckDB's `KahanAddInternal`).
+/// One step of compensated summation (DuckDB 2.0.1's `KahanAddInternal`, Neumaier
+/// summation): the exact rounding error of each addition (`TwoSum`) is accumulated in
+/// `error`; the compensated sum is `summed - error` ([`kahan_finalize`]).
 #[inline]
 pub(crate) fn kahan_add(input: f64, summed: &mut f64, error: &mut f64) {
-    let diff = input - *error;
-    let new_value = *summed + diff;
-    *error = (new_value - *summed) - diff;
+    let new_value = *summed + input;
+    let input_part = new_value - *summed;
+    let rounding = (*summed - (new_value - input_part)) + (input - input_part);
+    *error -= rounding;
     *summed = new_value;
+}
+
+/// `KahanFinalize`: the compensated sum; once the sum overflows the error term is
+/// meaningless (inf - inf).
+#[inline]
+pub(crate) fn kahan_finalize(summed: f64, error: f64) -> f64 {
+    if summed.is_finite() { summed - error } else { summed }
 }
 
 /// A compensated sum (DuckDB's `KahanSumState`).
@@ -214,6 +336,41 @@ struct KahanState {
     is_set: bool,
     value: f64,
     error: f64,
+}
+
+/// 2.0.1 `KahanSumState::STATE_TYPE = OptionalStateType<StructStateType<double, double>>`
+/// with the fields `value` and `err`.
+impl ExportableState for KahanState {
+    fn state_type(_: &StateTypeInput<'_>) -> LogicalType {
+        kahan_state_type()
+    }
+
+    fn export(&self, ty: &LogicalType) -> Result<Value> {
+        Ok(if self.is_set {
+            fields::make(ty, vec![Value::double(self.value), Value::double(self.error)])
+        } else {
+            Value::null(ty.clone())
+        })
+    }
+
+    fn import(&mut self, value: &Value, _: &LogicalType) -> Result<()> {
+        self.is_set = true;
+        if let Some(field) = fields::get(value, 0) {
+            self.value = fields::f64_of(field)?;
+        }
+        if let Some(field) = fields::get(value, 1) {
+            self.error = fields::f64_of(field)?;
+        }
+        Ok(())
+    }
+}
+
+/// `STRUCT(value DOUBLE, err DOUBLE)`.
+pub(crate) fn kahan_state_type() -> LogicalType {
+    LogicalType::struct_type(vec![
+        ("value".into(), LogicalType::DOUBLE),
+        ("err".into(), LogicalType::DOUBLE),
+    ])
 }
 
 /// `kahan_sum`/`fsum` (DuckDB's `KahanSumOperation`).
@@ -237,16 +394,19 @@ impl UnaryAggregate for KahanSum {
         Ok(())
     }
 
+    // 2.0.1 `KahanSumState::Combine`.
     fn combine(source: &KahanState, target: &mut KahanState) -> Result<()> {
         target.is_set |= source.is_set;
         kahan_add(source.value, &mut target.value, &mut target.error);
-        kahan_add(source.error, &mut target.value, &mut target.error);
+        target.error += source.error;
         Ok(())
     }
 
     fn finalize(state: &KahanState) -> Result<Option<f64>> {
-        Ok(state.is_set.then_some(state.value))
+        Ok(state.is_set.then(|| kahan_finalize(state.value, state.error)))
     }
+
+    roastedduck_function::exportable_state!();
 }
 
 /// The `sum` aggregate of a physical input type (DuckDB's `GetSumAggregate`), with
@@ -269,6 +429,83 @@ fn sum_aggregate(physical: PhysicalType, input: LogicalType) -> Result<Aggregate
     Ok(function.order_independent())
 }
 
+/// DuckDB 2.0.1's `DecimalSumOperation`: the sum `S` of a DECIMAL, whose result must fit
+/// in a DECIMAL(38) (checked when finalizing, also for imported states).
+struct DecimalSum<S>(PhantomData<fn() -> S>);
+
+impl<S: UnaryAggregate<Output = i128>> UnaryAggregate for DecimalSum<S> {
+    type Input = S::Input;
+    type State = S::State;
+    type Output = i128;
+
+    #[inline]
+    fn update(state: &mut S::State, value: S::Input) -> Result<()> {
+        S::update(state, value)
+    }
+
+    fn update_values(state: &mut S::State, values: &[S::Input]) -> Result<()> {
+        S::update_values(state, values)
+    }
+
+    fn update_repeated(state: &mut S::State, value: S::Input, count: usize) -> Result<()> {
+        S::update_repeated(state, value, count)
+    }
+
+    fn combine(source: &S::State, target: &mut S::State) -> Result<()> {
+        S::combine(source, target)
+    }
+
+    fn finalize(state: &S::State) -> Result<Option<i128>> {
+        let result = S::finalize(state)?;
+        if let Some(value) = result {
+            let max_value = 10i128.pow(u32::from(LogicalType::MAX_DECIMAL_WIDTH));
+            if value >= max_value || value <= -max_value {
+                return Err(Error::out_of_range(format!(
+                    "Overflow in SUM of DECIMAL: the result does not fit in DECIMAL({})",
+                    LogicalType::MAX_DECIMAL_WIDTH
+                )));
+            }
+        }
+        Ok(result)
+    }
+
+    fn combine_repeated(source: &S::State, target: &mut S::State, count: u64) -> Option<Result<()>> {
+        S::combine_repeated(source, target, count)
+    }
+
+    fn state_type(input: &StateTypeInput<'_>) -> Option<LogicalType> {
+        S::state_type(input)
+    }
+
+    fn export_state(state: &S::State, ty: &LogicalType) -> Result<Value> {
+        S::export_state(state, ty)
+    }
+
+    fn import_state(state: &mut S::State, value: &Value, ty: &LogicalType) -> Result<()> {
+        S::import_state(state, value, ty)
+    }
+}
+
+/// DuckDB 2.0.1's `GetDecimalSumAggregate`: the sums of DECIMALs stored in 32 bits or more
+/// are checked against DECIMAL(38); smaller ones always fit.
+fn decimal_sum_aggregate(physical: PhysicalType, input: LogicalType) -> Result<AggregateFunction> {
+    let ret = LogicalType::HUGEINT;
+    let args = vec![input.clone()];
+    let function = match physical {
+        PhysicalType::Int32 => {
+            AggregateFunction::new("sum", args, ret, Unary::<DecimalSum<SumToHugeint<i32>>>::default())
+        }
+        PhysicalType::Int64 => {
+            AggregateFunction::new("sum", args, ret, Unary::<DecimalSum<SumToHugeint<i64>>>::default())
+        }
+        PhysicalType::Int128 => {
+            AggregateFunction::new("sum", args, ret, Unary::<DecimalSum<HugeintSum>>::default())
+        }
+        _ => return sum_aggregate(physical, input),
+    };
+    Ok(function.order_independent())
+}
+
 /// DuckDB's `BindDecimalSum`: sums the unscaled values into `DECIMAL(38, scale)`.
 fn bind_decimal_sum(
     function: &mut AggregateFunction,
@@ -276,7 +513,7 @@ fn bind_decimal_sum(
 ) -> Result<Option<Arc<dyn FunctionData>>> {
     let decimal_type = input.argument_types[0].clone();
     let scale = decimal_type.decimal_properties().map_or(0, |(_, scale)| scale);
-    let mut bound = sum_aggregate(decimal_type.physical_type(), decimal_type)?;
+    let mut bound = decimal_sum_aggregate(decimal_type.physical_type(), decimal_type)?;
     bound.return_type = LogicalType::decimal(LogicalType::MAX_DECIMAL_WIDTH, scale);
     function.replace_with(bound);
     Ok(None)

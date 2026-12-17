@@ -5,7 +5,7 @@ use super::{Doc, ValId, ValType, tag};
 
 /// A JSON value that owns its contents. Objects keep their keys in insertion order and may
 /// hold duplicate keys, like yyjson.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum MutVal {
     Null,
     Bool(bool),
@@ -91,9 +91,46 @@ impl MutVal {
     }
 }
 
+impl Clone for MutVal {
+    /// A deep copy (`yyjson_mut_val_mut_copy`), on a stack that grows as deep as the value
+    /// nests.
+    fn clone(&self) -> Self {
+        self.clone_at(0)
+    }
+}
+
 impl MutVal {
+    fn clone_at(&self, depth: usize) -> Self {
+        roastedduck_common::stack::grow_every(depth, || match self {
+            Self::Null => Self::Null,
+            Self::Bool(b) => Self::Bool(*b),
+            Self::UInt(u) => Self::UInt(*u),
+            Self::SInt(i) => Self::SInt(*i),
+            Self::Real(r) => Self::Real(*r),
+            Self::Raw(raw) => Self::Raw(raw.clone()),
+            Self::Str(s) => Self::Str(s.clone()),
+            Self::Arr(items) => Self::Arr(items.iter().map(|item| item.clone_at(depth + 1)).collect()),
+            Self::Obj(pairs) => Self::Obj(
+                pairs
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone_at(depth + 1)))
+                    .collect(),
+            ),
+        })
+    }
+
     /// A deep copy of value `v` of `doc` (`yyjson_val_mut_copy`).
     pub fn from_doc(doc: &Doc<'_>, v: ValId) -> Self {
+        Self::from_doc_at(doc, v, 0)
+    }
+
+    /// [`MutVal::from_doc`] of a value `depth` levels below the copied one, on a stack that
+    /// grows where it runs low.
+    fn from_doc_at(doc: &Doc<'_>, v: ValId, depth: usize) -> Self {
+        roastedduck_common::stack::grow_every(depth, || Self::from_doc_level(doc, v, depth))
+    }
+
+    fn from_doc_level(doc: &Doc<'_>, v: ValId, depth: usize) -> Self {
         match doc.get_type(v) {
             ValType::Raw => Self::Raw(doc.str(v).to_vec()),
             ValType::Str => Self::Str(doc.str(v).to_vec()),
@@ -104,10 +141,14 @@ impl MutVal {
             },
             ValType::Bool => Self::Bool(doc.get_bool(v)),
             ValType::Null | ValType::None => Self::Null,
-            ValType::Arr => Self::Arr(doc.arr_iter(v).map(|item| Self::from_doc(doc, item)).collect()),
+            ValType::Arr => Self::Arr(
+                doc.arr_iter(v)
+                    .map(|item| Self::from_doc_at(doc, item, depth + 1))
+                    .collect(),
+            ),
             ValType::Obj => Self::Obj(
                 doc.obj_iter(v)
-                    .map(|(key, value)| (doc.str(key).to_vec(), Self::from_doc(doc, value)))
+                    .map(|(key, value)| (doc.str(key).to_vec(), Self::from_doc_at(doc, value, depth + 1)))
                     .collect(),
             ),
         }
@@ -127,8 +168,13 @@ impl MutVal {
     }
 }
 
-/// `yyjson_mut_merge_patch`: applies `patch` to `orig` (RFC 7386).
+/// `yyjson_mut_merge_patch`: applies `patch` to `orig` (RFC 7386). DuckDB 2.0.1's
+/// `MergePatch` walks with an explicit stack; this recursion grows the stack instead.
 pub fn merge_patch(orig: Option<&MutVal>, patch: &MutVal) -> MutVal {
+    roastedduck_common::stack::grow(|| merge_patch_level(orig, patch))
+}
+
+fn merge_patch_level(orig: Option<&MutVal>, patch: &MutVal) -> MutVal {
     let MutVal::Obj(patch_pairs) = patch else {
         return patch.clone();
     };

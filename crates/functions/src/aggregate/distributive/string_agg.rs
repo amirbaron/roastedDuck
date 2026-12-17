@@ -3,16 +3,25 @@
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, States, Typed};
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, StateLayout, StateTypeInput, States, Typed,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
 use roastedduck_serde::Serializer;
-use roastedduck_types::{LogicalType, LogicalTypeId, StringT, Vector};
+use roastedduck_types::{LogicalType, LogicalTypeId, StringT, Value, Vector};
 
 use crate::signature::any_params;
 
-/// The separator, or `None` when it is NULL (the result is then NULL).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Separator(Option<String>);
+/// The separator, or `None` when it is NULL (the result is then NULL); `explicit` when the
+/// call passed it (2.0.1 records it in an exported state's signature).
+#[derive(Debug, Clone)]
+struct Separator(Option<String>, bool);
+
+impl PartialEq for Separator {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
 
 impl FunctionData for Separator {
     fn equals(&self, other: &dyn FunctionData) -> bool {
@@ -95,16 +104,47 @@ impl Aggregate for StringAgg {
         }
         Ok(())
     }
+
+    // 2.0.1 `StringAggStateType`: `OptionalStateType<StateString<StateReturnType>>`, with
+    // the separator as a constant parameter when the call passed one.
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        let mut layout = StateLayout::new(input.return_type.clone());
+        if let Some(Separator(separator, true)) = input
+            .bind_data
+            .and_then(|data| data.as_any().downcast_ref::<Separator>())
+        {
+            let separator = separator.as_deref().unwrap_or(",");
+            layout.constant_parameters.insert(1, Value::varchar(separator));
+        }
+        Some(layout)
+    }
+
+    fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
+        Ok(match state {
+            Some(value) => Value::bytes(ty.clone(), value),
+            None => Value::null(ty.clone()),
+        })
+    }
+
+    fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, _: &LogicalType) -> Result<()> {
+        *state = Some(
+            value
+                .as_bytes()
+                .ok_or_else(|| Error::internal("string_agg state is not a string"))?
+                .to_vec(),
+        );
+        Ok(())
+    }
 }
 
-/// DuckDB's `StringAggBind`: the separator must be a constant and is removed from the
-/// arguments.
+/// DuckDB 2.0.1's `StringAggBind`: the separator must be a constant; it stays an argument
+/// of the call (the update only reads the leading input argument).
 fn bind_string_agg(
-    function: &mut AggregateFunction,
+    _: &mut AggregateFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
     if input.argument_types.len() == 1 {
-        return Ok(Some(Arc::new(Separator(Some(",".to_owned())))));
+        return Ok(Some(Arc::new(Separator(Some(",".to_owned()), false))));
     }
     if input
         .argument_types
@@ -113,9 +153,10 @@ fn bind_string_agg(
     {
         return Err(crate::parameter_not_resolved());
     }
+    // `BindFunctionInput::GetConstant`.
     let Some(separator) = &input.constants[1] else {
         return Err(Error::binder(
-            "Separator argument to StringAgg must be a constant",
+            "The \"arg\" argument in function \"string_agg\" must be a constant expression",
         ));
     };
     let separator = if separator.is_null() {
@@ -123,8 +164,7 @@ fn bind_string_agg(
     } else {
         Some(separator.to_varchar()?)
     };
-    function.erase_argument(1);
-    Ok(Some(Arc::new(Separator(separator))))
+    Ok(Some(Arc::new(Separator(separator, true))))
 }
 
 /// DuckDB's `StringAggSerialize`: the separator (`,` for a NULL one).

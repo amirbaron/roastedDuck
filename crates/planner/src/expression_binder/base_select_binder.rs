@@ -527,6 +527,15 @@ impl<'a> SelectBinder<'a> {
                 "In a DISTINCT aggregate, ORDER BY expressions must appear in the argument list",
             ));
         }
+        // 2.0.1: EXPORT_STATE exports the state of the underlying (non-distinct) aggregate,
+        // which does not carry the set of values seen so far.
+        if function.distinct && function.export_state {
+            return Err(Error::binder(
+                "EXPORT_STATE is not supported for DISTINCT aggregates: the exported state does not retain the \
+                 set of distinct values, so combining states would produce incorrect results",
+            )
+            .with_position(location));
+        }
         let aggr_type = if function.distinct {
             AggregateType::Distinct
         } else {
@@ -537,9 +546,8 @@ impl<'a> SelectBinder<'a> {
         if function.export_state
             && let ExpressionKind::Aggregate(bound) = &mut aggregate.kind
         {
-            // `ExportAggregateFunction::Bind`.
-            bound.function = roastedduck_function::aggregate::export_aggregate(&bound.function)?;
-            bound.bind_info = None;
+            // `ExportAggregateFunction::Bind`; the aggregate keeps its bind data.
+            bound.function = export_bound_aggregate(bound)?;
             aggregate.return_type = bound.function.return_type.clone();
         }
         let index = if let Some(index) = self
@@ -567,6 +575,73 @@ impl<'a> SelectBinder<'a> {
         )
         .into())
     }
+}
+
+/// DuckDB 2.0.1's `ExportAggregateFunction::Bind`: the aggregate returning its state. An
+/// ordered aggregate (with arguments) exports its buffer of values: the buffered columns
+/// are `MapSortedColumns` of the arguments and the ORDER BY keys, recorded with the keys
+/// in the state type; the sorted wrapper itself is built at physical planning.
+fn export_bound_aggregate(
+    bound: &crate::expression::BoundAggregateExpression,
+) -> Result<roastedduck_function::AggregateFunction> {
+    use roastedduck_function::aggregate as aggr;
+    let ordered = bound
+        .order_bys
+        .as_ref()
+        .filter(|order_bys| !order_bys.orders.is_empty() && !bound.children.is_empty());
+    let Some(order_bys) = ordered else {
+        return aggr::export_aggregate(&bound.function, bound.bind_info.as_ref());
+    };
+    let layout = aggr::export::exportable_layout(&bound.function, bound.bind_info.as_ref())?;
+    // `MapSortedColumns`.
+    let mut column_types: Vec<LogicalType> = bound
+        .children
+        .iter()
+        .map(|child| child.return_type.clone())
+        .collect();
+    let mut orders = Vec::with_capacity(order_bys.orders.len());
+    for order in &order_bys.orders {
+        let column = if let Some(column) = bound
+            .children
+            .iter()
+            .position(|child| child.equals(&order.expression))
+        {
+            column
+        } else {
+            column_types.push(order.expression.return_type.clone());
+            column_types.len() - 1
+        };
+        let order_text = if order.order_type == OrderType::Descending {
+            "DESCENDING"
+        } else {
+            "ASCENDING"
+        };
+        let nulls = if order.null_order == roastedduck_ast::OrderByNullType::NullsLast {
+            "NULLS LAST"
+        } else {
+            "NULLS FIRST"
+        };
+        orders.push((column as u32, format!("{order_text} {nulls}")));
+    }
+    let buffer_struct = LogicalType::struct_type(
+        column_types
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| (format!("v{index}").into(), ty.clone()))
+            .collect(),
+    );
+    let state_type = aggr::sorted_aggregate_state_type(
+        &bound.function.name,
+        &bound.function.signature_arguments(),
+        &layout,
+        &buffer_struct,
+        &orders,
+    )?;
+    Ok(aggr::export::set_state_export(
+        &bound.function,
+        &LogicalType::list(buffer_struct),
+        state_type,
+    ))
 }
 
 /// Whether `expression` is determined by `dependencies` (DuckDB's `IsFunctionallyDependent`).
@@ -1587,6 +1662,11 @@ fn negate_percentile_value(value: &Value, descending: bool) -> Result<Value> {
     if !descending {
         return Ok(value.clone());
     }
+    // DuckDB 2.0.1: a zero fraction has no sign to negate, so a negative zero keeps the
+    // descending order.
+    if fraction == 0.0 {
+        return Ok(Value::double(-0.0));
+    }
     if let Some(TypeInfo::Decimal(info)) = value.logical_type().info() {
         let unscaled = value
             .as_i128()
@@ -1610,7 +1690,8 @@ fn negate_percentile_fractions(
         return Ok(());
     }
     let value = context.evaluator.evaluate_scalar(bound)?;
-    let folded = if value.logical_type().id() == LogicalTypeId::List {
+    // DuckDB 2.0.1: a NULL list stays NULL (the quantile bind rejects it).
+    let folded = if value.logical_type().id() == LogicalTypeId::List && !value.is_null() {
         let elements = value
             .children()
             .unwrap_or_default()

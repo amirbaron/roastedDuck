@@ -117,6 +117,72 @@ fn double_binary_function(
     set
 }
 
+/// Whether the connection uses IEEE 754 semantics for floating point functions
+/// (`ieee_floating_point_ops`, default true).
+fn ieee_floating_point_ops(input: &BindInput<'_>) -> Result<bool> {
+    Ok(match input.client.settings() {
+        Some(settings) => settings
+            .current_setting("ieee_floating_point_ops")?
+            .as_bool()
+            .unwrap_or(true),
+        None => true,
+    })
+}
+
+/// DuckDB 2.0.1's `BindIEEEFloatingUnary`: `name(DOUBLE) -> DOUBLE` running `ieee_op` with
+/// `ieee_floating_point_ops` (NaN and infinities instead of errors) and the checking
+/// `error_op` without. `ieee_op` is generic so that the default kernel inlines it.
+fn ieee_double_function(
+    name: &str,
+    error_op: fn(f64) -> Result<f64>,
+    ieee_op: impl Fn(f64) -> f64 + Copy + Send + Sync + 'static,
+) -> ScalarFunctionSet {
+    let mut set = ScalarFunctionSet::new(name);
+    set.add(
+        function(
+            name,
+            vec![LogicalType::DOUBLE],
+            LogicalType::DOUBLE,
+            kernel::<f64, f64>(move |x| Ok(ieee_op(x))),
+        )
+        .with_bind(move |function, input| {
+            if !ieee_floating_point_ops(input)? {
+                function.kernel = kernel::<f64, f64>(error_op);
+            }
+            Ok(None)
+        }),
+    );
+    set
+}
+
+/// DuckDB 2.0.1's `BindIEEEFloatingBinary`: [`ieee_double_function`] of two arguments.
+fn ieee_double_binary_function(
+    name: &str,
+    error_op: fn(f64, f64) -> Result<f64>,
+    ieee_op: impl Fn(f64, f64) -> f64 + Copy + Send + Sync + 'static,
+) -> ScalarFunction {
+    function(
+        name,
+        vec![LogicalType::DOUBLE, LogicalType::DOUBLE],
+        LogicalType::DOUBLE,
+        binary_kernel::<f64, f64, f64>(move |a, b| Ok(ieee_op(a, b))),
+    )
+    .with_bind(move |function, input| {
+        if !ieee_floating_point_ops(input)? {
+            function.kernel = binary_kernel::<f64, f64, f64>(error_op);
+        }
+        Ok(None)
+    })
+}
+
+/// DuckDB 2.0.1's `PowOperator`: zero to a negative power is an error.
+fn pow_checked(base: f64, exponent: f64) -> Result<f64> {
+    if base == 0.0 && exponent < 0.0 {
+        return Err(Error::out_of_range("zero raised to a negative power is undefined"));
+    }
+    Ok(base.powf(exponent))
+}
+
 fn decimal_properties(ty: &LogicalType) -> Result<(u8, u8)> {
     ty.decimal_properties()
         .ok_or_else(|| Error::internal(format!("Could not get the decimal properties of {ty}")))
@@ -212,6 +278,32 @@ fn greatest_common_divisor<T: SignedInt>(left: T, right: T) -> Result<T> {
     }
 }
 
+/// DuckDB 2.0.1's `BinomOperator`: the binomial coefficient `n` over `k` as a HUGEINT,
+/// cancelling common factors before each multiplication.
+fn binomial(n: i32, k: i32) -> Result<i128> {
+    if n < 0 || k < 0 {
+        return Err(Error::out_of_range("binom with negative input is undefined"));
+    }
+    if n < k {
+        return Ok(0);
+    }
+    let mut result: i128 = 1;
+    let k = k.min(n - k);
+    for i in 1..=k {
+        let mut numerator = i128::from(n - k + i);
+        let mut denominator = i128::from(i);
+        let divisor = greatest_common_divisor(numerator, denominator)?;
+        numerator /= divisor;
+        denominator /= divisor;
+        let divisor = greatest_common_divisor(result, denominator)?;
+        result /= divisor;
+        result = result
+            .checked_mul(numerator)
+            .ok_or_else(|| Error::out_of_range("Value out of range"))?;
+    }
+    Ok(result)
+}
+
 /// DuckDB's `LeastCommonMultipleOperator`.
 fn least_common_multiple<T: SignedInt>(left: T, right: T) -> Result<T> {
     if left == T::ZERO || right == T::ZERO {
@@ -286,16 +378,22 @@ fn bit_count<T: SignedInt>(value: T) -> Result<i8> {
 pub fn bit_count_functions() -> ScalarFunctionSet {
     const NAME: &str = "bit_count";
     let mut set = ScalarFunctionSet::new(NAME);
-    let integers: [(LogicalType, ScalarKernel); 5] = [
+    let integers: [(LogicalType, ScalarKernel); 4] = [
         (LogicalType::TINYINT, kernel::<i8, i8>(bit_count)),
         (LogicalType::SMALLINT, kernel::<i16, i8>(bit_count)),
         (LogicalType::INTEGER, kernel::<i32, i8>(bit_count)),
         (LogicalType::BIGINT, kernel::<i64, i8>(bit_count)),
-        (LogicalType::HUGEINT, kernel::<i128, i8>(bit_count)),
     ];
     for (ty, kernel) in integers {
         set.add(function(NAME, vec![ty], LogicalType::TINYINT, kernel));
     }
+    // 2.0.1's `HugeIntBitCntOperator` counts into a SMALLINT (a HUGEINT has up to 128).
+    set.add(function(
+        NAME,
+        vec![LogicalType::HUGEINT],
+        LogicalType::SMALLINT,
+        kernel::<i128, i16>(|value: i128| Ok(value.count_ones() as i16)),
+    ));
     set.add(ScalarFunction::new(
         NAME,
         vec![LogicalType::BIT],
@@ -381,8 +479,62 @@ decimal_int!(i16, i32, i64, i128);
 enum Rounding {
     Ceil,
     Floor,
+    /// Half away from zero (`RoundHalfAwayFromZero`).
     Round,
+    /// Half to even (DuckDB 2.0.1's `RoundHalfToEven`, `round_even`).
+    RoundEven,
     Trunc,
+}
+
+/// DuckDB 2.0.1's `RoundToNearestAwayFromZero` (the fraction `value - trunc(value)` is
+/// exact, so this is IEEE round-half-away-from-zero, one instruction).
+#[inline]
+fn nearest_away_from_zero(value: f64) -> f64 {
+    value.round()
+}
+
+/// DuckDB 2.0.1's `RoundToNearestEven` (IEEE round-half-to-even, one instruction; a tie
+/// keeps the even truncation, `-0.5` gives `-0.0` like DuckDB's).
+#[inline]
+fn nearest_even(value: f64) -> f64 {
+    value.round_ties_even()
+}
+
+impl Rounding {
+    /// `ROUND_POLICY::Name`.
+    fn policy_name(self) -> &'static str {
+        if self == Self::RoundEven { "ROUND_EVEN" } else { "ROUND" }
+    }
+
+    /// `ROUND_POLICY::Nearest`.
+    fn nearest(self, value: f64) -> f64 {
+        if self == Self::RoundEven {
+            nearest_even(value)
+        } else {
+            nearest_away_from_zero(value)
+        }
+    }
+
+    /// `ROUND_POLICY::RoundsAway`: whether a tie moves away from the truncated quotient.
+    fn rounds_away(self, quotient_is_odd: bool) -> bool {
+        self != Self::RoundEven || quotient_is_odd
+    }
+}
+
+/// DuckDB 2.0.1's `RoundDivide`: `input / power_of_ten` rounded by the policy.
+fn round_divide<T: DecimalInt>(input: T, power_of_ten: T, rounding: Rounding) -> T {
+    let quotient = input.div(power_of_ten);
+    let mut remainder = input.sub(quotient.mul(power_of_ten));
+    if remainder < T::ZERO {
+        remainder = T::ZERO.sub(remainder);
+    }
+    let half = power_of_ten.div(T::ONE.add(T::ONE));
+    let odd = quotient.sub(quotient.div(T::ONE.add(T::ONE)).mul(T::ONE.add(T::ONE))) != T::ZERO;
+    if remainder > half || (remainder == half && rounding.rounds_away(odd)) {
+        if input < T::ZERO { quotient.sub(T::ONE) } else { quotient.add(T::ONE) }
+    } else {
+        quotient
+    }
 }
 
 impl Rounding {
@@ -415,6 +567,7 @@ impl Rounding {
                 };
                 value.div(divide).mul(multiply)
             }
+            Self::RoundEven => round_divide(value, divide, self).mul(multiply),
             Self::Trunc => value.div(divide).mul(multiply),
         }
     }
@@ -459,38 +612,51 @@ fn bind_decimal_precision(
 ) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> BindResult + Send + Sync {
     move |function, input| {
         let ty = input.argument_types[0].clone();
-        if input.argument_types[1].id() == LogicalTypeId::Unknown {
-            return Err(crate::parameter_not_resolved());
-        }
-        let unsupported = || {
-            Error::not_implemented(roastedduck_common::byte_format!(
-                "{}(DECIMAL, INTEGER) with non-constant precision is not supported",
-                function.name.to_ascii_uppercase()
-            ))
-        };
-        let Some(value) = input.constants.get(1).cloned().flatten() else {
-            return Err(unsupported());
-        };
-        let value = value.default_cast_as(&LogicalType::INTEGER)?;
-        if value.is_null() {
-            return Err(unsupported());
-        }
+        // `input.GetNonNullConstant(1).DefaultCastAs(INTEGER)`.
+        let name = function.name.clone();
+        let value = crate::constant_argument(input, 1, "precision", &String::from_utf8_lossy(name.as_bytes()), false)?
+            .default_cast_as(&LogicalType::INTEGER)?;
         let round_value = value
             .as_i32()
             .ok_or_else(|| Error::internal("INTEGER cast did not produce an integer"))?;
         let (width, scale) = decimal_properties(&ty)?;
-        let physical = ty.physical_type();
+        // `ResolveDecimalRoundPrecision`: rounding (not truncating) a scale-0 DECIMAL to a
+        // negative precision can carry into a new digit (`CAN_CARRY`).
+        let can_carry = matches!(rounding, Rounding::Round | Rounding::RoundEven);
+        let mut result_width = width;
+        let mut argument_type = ty.clone();
         let (target_scale, kernel) = if round_value < 0 {
-            let kernel = if round_value <= -(i32::from(width) - i32::from(scale)) {
-                // Every digit is dropped: the result is the constant 0.
-                let zero = Value::decimal(0, width, 0);
-                Arc::new(move |_: &DataChunk, _: &mut FunctionState, result: &mut Vector| {
-                    *result = Vector::constant(&zero)?;
-                    Ok(())
-                }) as ScalarKernel
+            let mut check_overflow = false;
+            if can_carry && scale == 0 && round_value >= -i32::from(width) {
+                if result_width < 38 {
+                    result_width += 1;
+                } else {
+                    check_overflow = true;
+                }
+            }
+            let result_type = LogicalType::decimal(result_width, 0);
+            if result_type.physical_type() != ty.physical_type() {
+                argument_type = LogicalType::decimal(result_width, scale);
+            }
+            // `DecimalRoundNegativePrecisionOperator` (the source width is the call's) and
+            // `TruncDecimalNegativePrecisionOperator` (the cast argument's width).
+            let all_zero = if can_carry {
+                round_value < -(i32::from(width) - i32::from(scale))
+            } else {
+                round_value <= -(i32::from(width) - i32::from(scale))
+            };
+            let kernel = if all_zero {
+                // Every digit is dropped: every value becomes 0, NULL stays NULL.
+                with_decimal_storage!(result_type.physical_type(), T => kernel::<T, T>(|_: T| Ok(<T as DecimalInt>::ZERO)))
             } else {
                 let multiply = round_value.unsigned_abs();
-                decimal_rounding_kernel(physical, rounding, multiply + u32::from(scale), multiply)
+                let kernel =
+                    decimal_rounding_kernel(result_type.physical_type(), rounding, multiply + u32::from(scale), multiply);
+                if check_overflow {
+                    decimal38_overflow_check(kernel, rounding)
+                } else {
+                    kernel
+                }
             };
             (0, kernel)
         } else if round_value >= i32::from(scale) {
@@ -499,34 +665,111 @@ fn bind_decimal_precision(
             let target = u8::try_from(round_value).map_err(|_| Error::internal("precision out of range"))?;
             (
                 target,
-                decimal_rounding_kernel(physical, rounding, u32::from(scale - target), 0),
+                decimal_rounding_kernel(ty.physical_type(), rounding, u32::from(scale - target), 0),
             )
         };
         function.kernel = kernel;
-        function.arguments[0] = ty;
-        function.return_type = LogicalType::decimal(width, target_scale);
+        function.arguments[0] = argument_type;
+        function.return_type = LogicalType::decimal(result_width, target_scale);
         Ok(None)
     }
 }
 
-/// `round`/`trunc(float, precision)` computed in double precision (DuckDB's
-/// `RoundOperatorPrecision` and `TruncOperatorPrecision`). `as_input` converts the
-/// precision like `TA(precision)` does; `truncate` selects `trunc`.
-fn float_precision(input: f64, precision: i32, as_input: fn(f64) -> f64, truncate: bool) -> f64 {
-    let op = if truncate { f64::trunc } else { f64::round };
+/// The negative-precision round of a DECIMAL(38, 0) that cannot widen: a result outside
+/// DECIMAL(38) is an error (`check_overflow`).
+fn decimal38_overflow_check(inner: ScalarKernel, rounding: Rounding) -> ScalarKernel {
+    let limit = 10i128.pow(38);
+    Arc::new(move |args: &DataChunk, state: &mut FunctionState, result: &mut Vector| {
+        inner(args, state, result)?;
+        let count = if result.is_constant() { 1 } else { args.len() };
+        let values = result.unified::<i128>();
+        for row in 0..count {
+            if let Some(value) = values.get(row)
+                && (value <= -limit || value >= limit)
+            {
+                return Err(Error::out_of_range(format!(
+                    "Overflow in {} of DECIMAL(38)",
+                    rounding.policy_name()
+                )));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// `std::pow(10.0, exponent)`: the powers of ten up to 1e22 are exact doubles, which `pow`
+/// returns too, so they come from a table instead of a `pow` call per row.
+#[inline]
+fn pow10(exponent: f64) -> f64 {
+    const EXACT: [f64; 23] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17,
+        1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
+    if (0.0..=22.0).contains(&exponent) && exponent.fract() == 0.0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "an integer in 0..=22")]
+        return EXACT[exponent as usize];
+    }
+    10f64.powf(exponent)
+}
+
+/// DuckDB 2.0.1's `ProductError`: the error of the rounded product `a * b`, by Dekker's
+/// algorithm.
+#[inline(never)]
+fn product_error(a: f64, b: f64, product: f64) -> f64 {
+    const SPLITTER: f64 = 134_217_729.0; // 2^27 + 1
+    let a_scaled = SPLITTER * a;
+    let a_high = a_scaled - (a_scaled - a);
+    let a_low = a - a_high;
+    let b_scaled = SPLITTER * b;
+    let b_high = b_scaled - (b_scaled - b);
+    let b_low = b - b_high;
+    ((a_high * b_high - product) + a_high * b_low + a_low * b_high) + a_low * b_low
+}
+
+/// DuckDB 2.0.1's `RoundOperatorPrecision`: rounds at a power of ten by the policy; a tie
+/// that only the rounded product shows (2.675 * 100 = 267.5) is decided by the exact
+/// product. `as_input` converts the precision like `TA(precision)` does.
+#[inline]
+fn round_precision_float(input: f64, precision: i32, as_input: fn(f64) -> f64, rounding: Rounding) -> f64 {
     if precision < 0 {
-        let modifier = 10f64.powf(-as_input(f64::from(precision)));
-        let value = op(input / modifier) * modifier;
-        if value.is_finite() {
-            value
-        } else if truncate {
-            input
+        let modifier = pow10(-as_input(f64::from(precision)));
+        if modifier.is_infinite() {
+            // Every finite value rounds to zero.
+            return if input.is_finite() { 0.0 } else { input };
+        }
+        let rounded = rounding.nearest(input / modifier) * modifier;
+        if rounded.is_finite() { rounded } else { input }
+    } else {
+        let modifier = pow10(as_input(f64::from(precision)));
+        let scaled = input * modifier;
+        let error = if precision > 0 && precision <= 22 && (scaled - scaled.trunc()).abs() == 0.5 {
+            product_error(input, modifier, scaled)
         } else {
             0.0
-        }
+        };
+        let nearest = if error < 0.0 {
+            scaled.floor()
+        } else if error > 0.0 {
+            scaled.ceil()
+        } else {
+            rounding.nearest(scaled)
+        };
+        let rounded = nearest / modifier;
+        if rounded.is_finite() { rounded } else { input }
+    }
+}
+
+/// `trunc(float, precision)` computed in double precision (DuckDB's
+/// `TruncOperatorPrecision`). `as_input` converts the
+/// precision like `TA(precision)` does; `truncate` selects `trunc`.
+fn float_precision(input: f64, precision: i32, as_input: fn(f64) -> f64) -> f64 {
+    if precision < 0 {
+        let modifier = pow10(-as_input(f64::from(precision)));
+        let value = (input / modifier).trunc() * modifier;
+        if value.is_finite() { value } else { input }
     } else {
-        let modifier = 10f64.powf(as_input(f64::from(precision)));
-        let value = op(input * modifier) / modifier;
+        let modifier = pow10(as_input(f64::from(precision)));
+        let value = (input * modifier).trunc() / modifier;
         if value.is_finite() { value } else { input }
     }
 }
@@ -543,33 +786,39 @@ fn as_double(value: f64) -> f64 {
 #[allow(clippy::cast_possible_truncation, reason = "LossyNumericCast<float>")]
 #[allow(clippy::unnecessary_wraps, reason = "the signature of a fallible kernel")]
 fn float_round_precision(input: f32, precision: i32) -> Result<f32> {
-    Ok(float_precision(f64::from(input), precision, as_float, false) as f32)
+    Ok(round_precision_float(f64::from(input), precision, as_float, Rounding::Round) as f32)
+}
+
+#[allow(clippy::cast_possible_truncation, reason = "LossyNumericCast<float>")]
+#[allow(clippy::unnecessary_wraps, reason = "the signature of a fallible kernel")]
+fn float_round_even_precision(input: f32, precision: i32) -> Result<f32> {
+    Ok(round_precision_float(f64::from(input), precision, as_float, Rounding::RoundEven) as f32)
 }
 
 #[allow(clippy::cast_possible_truncation, reason = "LossyNumericCast<float>")]
 #[allow(clippy::unnecessary_wraps, reason = "the signature of a fallible kernel")]
 fn float_trunc_precision(input: f32, precision: i32) -> Result<f32> {
-    Ok(float_precision(f64::from(input), precision, as_float, true) as f32)
+    Ok(float_precision(f64::from(input), precision, as_float) as f32)
 }
 
 #[allow(clippy::unnecessary_wraps, reason = "the signature of a fallible kernel")]
 fn double_round_precision(input: f64, precision: i32) -> Result<f64> {
-    Ok(float_precision(input, precision, as_double, false))
+    Ok(round_precision_float(input, precision, as_double, Rounding::Round))
+}
+
+#[allow(clippy::unnecessary_wraps, reason = "the signature of a fallible kernel")]
+fn double_round_even_precision(input: f64, precision: i32) -> Result<f64> {
+    Ok(round_precision_float(input, precision, as_double, Rounding::RoundEven))
 }
 
 #[allow(clippy::unnecessary_wraps, reason = "the signature of a fallible kernel")]
 fn double_trunc_precision(input: f64, precision: i32) -> Result<f64> {
-    Ok(float_precision(input, precision, as_double, true))
+    Ok(float_precision(input, precision, as_double))
 }
 
 /// `trunc(integer, precision)` (DuckDB's `TruncIntegerOperator`).
 trait TruncPrecision: NativeType {
     fn trunc_precision(self, precision: i32) -> Self;
-}
-
-/// `round(integer, precision)` (DuckDB's `RoundIntegerOperator`).
-trait RoundPrecision: NativeType {
-    fn round_precision(self, precision: i32) -> Self;
 }
 
 /// Implements the integer precision operators; `$wide` is the type of DuckDB's
@@ -603,35 +852,45 @@ integer_precision!(u64, 19; u8, u16, u32, u64);
 integer_precision!(i128, 39; i128);
 integer_precision!(u128, 39; u128);
 
+/// DuckDB 2.0.1's `RoundIntegerOperator`: rounds at a negative power of ten in HUGEINT by
+/// the policy; results that do not fit are an error.
+trait RoundPrecision: NativeType {
+    fn round_precision(self, precision: i32, rounding: Rounding) -> Result<Self>;
+}
+
 macro_rules! round_precision {
-    ($wide:ty, $cached:expr; $($ty:ty),*) => {$(
+    ($($ty:ty),*) => {$(
         impl RoundPrecision for $ty {
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_lossless,
-                reason = "DuckDB computes in the power-of-ten type and casts back unchecked"
-            )]
-            fn round_precision(self, precision: i32) -> Self {
+            fn round_precision(self, precision: i32, rounding: Rounding) -> Result<Self> {
                 if precision >= 0 {
-                    return self;
+                    return Ok(self);
                 }
-                if precision <= -$cached {
-                    return 0;
+                // `Hugeint::CACHED_POWERS_OF_TEN`.
+                if precision <= -39 {
+                    return Ok(0);
                 }
-                let power = <$wide>::pow(10, precision.unsigned_abs());
-                let mut addition = power / 2;
-                if self < 0 {
-                    addition = -addition;
+                let power = 10i128.pow(precision.unsigned_abs());
+                let half = power / 2;
+                let wide = i128::from(self);
+                let mut rounded = wide / power;
+                let remainder = wide % power;
+                let odd = rounded % 2 != 0;
+                if remainder > half || (remainder == half && rounding.rounds_away(odd)) {
+                    rounded += 1;
+                } else if remainder < -half || (remainder == -half && rounding.rounds_away(odd)) {
+                    rounded -= 1;
                 }
-                addition = addition.wrapping_add(self as $wide);
-                addition /= power;
-                if addition == 0 { 0 } else { addition.wrapping_mul(power) as $ty }
+                if rounded == 0 {
+                    return Ok(0);
+                }
+                let overflow = || Error::out_of_range(format!("Overflow in {} of integer", rounding.policy_name()));
+                let value = rounded.checked_mul(power).ok_or_else(overflow)?;
+                <$ty>::try_from(value).map_err(|_| overflow())
             }
         }
     )*};
 }
-round_precision!(i64, 19; i8, i16, i32, i64);
-round_precision!(i128, 39; i128);
+round_precision!(i8, i16, i32, i64, i128);
 
 /// The overloads `name(T)` and `name(T, INTEGER)` of `round`/`trunc`.
 fn rounding_overloads(
@@ -747,9 +1006,83 @@ fn integer_round_overloads<T: RoundPrecision>(name: &str, ty: &LogicalType) -> [
         name,
         ty,
         nop_kernel(),
-        binary_kernel::<T, i32, T>(|value: T, precision| Ok(value.round_precision(precision))),
+        binary_kernel::<T, i32, T>(|value: T, precision| value.round_precision(precision, Rounding::Round)),
     )
 }
+
+/// `round_even` (DuckDB 2.0.1's `RoundEvenFun`, alias `roundbankers`): only
+/// `round_even(x, precision)`, rounding half to even; unsigned integers have no overloads.
+pub fn round_even_functions() -> ScalarFunctionSet {
+    const NAME: &str = "round_even";
+    let mut set = ScalarFunctionSet::new(NAME);
+    for ty in numeric_types() {
+        let precision_arguments = vec![ty.clone(), LogicalType::INTEGER];
+        let mut overload = match ty.physical_type() {
+            _ if ty.id() == LogicalTypeId::Decimal => {
+                function(NAME, precision_arguments, ty.clone(), unbound_kernel())
+                    .with_bind(bind_decimal_precision(Rounding::RoundEven))
+            }
+            PhysicalType::Float => function(
+                NAME,
+                precision_arguments,
+                ty.clone(),
+                binary_kernel::<f32, i32, f32>(float_round_even_precision),
+            ),
+            PhysicalType::Double => function(
+                NAME,
+                precision_arguments,
+                ty.clone(),
+                binary_kernel::<f64, i32, f64>(double_round_even_precision),
+            ),
+            physical @ (PhysicalType::Int8
+            | PhysicalType::Int16
+            | PhysicalType::Int32
+            | PhysicalType::Int64
+            | PhysicalType::Int128) => {
+                let kernel = crate::dispatch::with_integer_type!(
+                    physical,
+                    T => round_even_integer_kernel::<T>(),
+                    _ => unbound_kernel(),
+                );
+                function(NAME, precision_arguments, ty.clone(), kernel)
+            }
+            _ => continue,
+        };
+        if ty.id() == LogicalTypeId::Decimal || ty.is_integral() {
+            // Rounding a DECIMAL, or an integer to a negative precision, can overflow.
+            overload.set_fallible();
+        }
+        set.add(overload);
+    }
+    set
+}
+
+fn round_even_integer_kernel<T: RoundPrecisionDispatch>() -> ScalarKernel {
+    T::round_even_kernel()
+}
+
+/// Selects the `round_even` kernel of the signed integer types (unsigned ones have none).
+trait RoundPrecisionDispatch: NativeType {
+    fn round_even_kernel() -> ScalarKernel;
+}
+
+macro_rules! round_even_dispatch {
+    (signed: $($ty:ty),*; unsigned: $($uty:ty),*) => {
+        $(impl RoundPrecisionDispatch for $ty {
+            fn round_even_kernel() -> ScalarKernel {
+                binary_kernel::<$ty, i32, $ty>(|value: $ty, precision| {
+                    value.round_precision(precision, Rounding::RoundEven)
+                })
+            }
+        })*
+        $(impl RoundPrecisionDispatch for $uty {
+            fn round_even_kernel() -> ScalarKernel {
+                unbound_kernel()
+            }
+        })*
+    };
+}
+round_even_dispatch!(signed: i8, i16, i32, i64, i128; unsigned: u8, u16, u32, u64, u128);
 
 /// `ceil`/`floor` for FLOAT, DOUBLE and DECIMAL (integers have no overloads).
 fn ceil_floor_functions(name: &str, rounding: Rounding) -> ScalarFunctionSet {
@@ -817,7 +1150,7 @@ fn log10(input: f64) -> Result<f64> {
 fn log_base(base: f64, input: f64) -> Result<f64> {
     let divisor = log10(base)?;
     if divisor == 0.0 {
-        return Err(Error::out_of_range("divison by zero in based logarithm"));
+        return Err(Error::out_of_range("division by zero in based logarithm"));
     }
     Ok(log10(input)? / divisor)
 }
@@ -831,15 +1164,11 @@ fn sqrt(input: f64) -> Result<f64> {
     Ok(input.sqrt())
 }
 
-/// `log` (DuckDB's `LogFun`): base 10, or an explicit base.
+/// `log` (DuckDB's `LogFun`): base 10, or an explicit base (`IEEELogBaseOperator`:
+/// `log10(x) / log10(b)`).
 pub fn log_functions() -> ScalarFunctionSet {
-    let mut set = double_function("log", log10);
-    set.add(function(
-        "log",
-        vec![LogicalType::DOUBLE, LogicalType::DOUBLE],
-        LogicalType::DOUBLE,
-        binary_kernel::<f64, f64, f64>(log_base),
-    ));
+    let mut set = ieee_double_function("log", log10, f64::log10);
+    set.add(ieee_double_binary_function("log", log_base, |base, x| x.log10() / base.log10()));
     set
 }
 
@@ -890,13 +1219,16 @@ fn acos(input: f64) -> Result<f64> {
     })
 }
 
-/// `atanh(x)`; DuckDB returns +infinity at both -1 and 1.
+/// `atanh(x)` (DuckDB 2.0.1's `AtanhOperator`): infinities at -1 and 1.
 fn atanh(input: f64) -> Result<f64> {
     if input < -1.0 || input > 1.0 {
         return Err(Error::invalid_input("ATANH is undefined outside [-1,1]"));
     }
-    if input == -1.0 || input == 1.0 {
+    if input == 1.0 {
         return Ok(f64::INFINITY);
+    }
+    if input == -1.0 {
+        return Ok(f64::NEG_INFINITY);
     }
     Ok(input.atanh())
 }
@@ -1096,22 +1428,41 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
     vec![
         (abs_functions(), &["abs"]),
         (
-            double_binary_function("**", |base, exponent| Ok(base.powf(exponent))).fallible(),
+            {
+                // `PowFun`: `BindIEEEFloatingBinary<PowOperator, IEEEPowOperator>`.
+                let mut set = ScalarFunctionSet::new("**");
+                set.add(ieee_double_binary_function("**", pow_checked, f64::powf));
+                set.fallible()
+            },
             &["pow", "power", "^"],
         ),
         (factorial_set.fallible(), &["factorial"]),
-        (double_function("acos", acos).fallible(), &[]),
-        (double_function("asin", asin).fallible(), &[]),
+        (ieee_double_function("acos", acos, f64::acos).fallible(), &[]),
+        (ieee_double_function("asin", asin, f64::asin).fallible(), &[]),
         (double_function("atan", |x| Ok(x.atan())), &[]),
         (double_binary_function("atan2", |y, x| Ok(y.atan2(x))), &[]),
         (bit_count_functions(), &[]),
+        (
+            {
+                // `BinomFun`: binom(n INTEGER, k INTEGER) -> HUGEINT.
+                let mut set = ScalarFunctionSet::new("binom");
+                set.add(function(
+                    "binom",
+                    vec![LogicalType::INTEGER, LogicalType::INTEGER],
+                    LogicalType::HUGEINT,
+                    binary_kernel::<i32, i32, i128>(binomial),
+                ));
+                set.fallible()
+            },
+            &[],
+        ),
         (double_function("cbrt", |x| Ok(x.cbrt())), &[]),
         (ceil_functions(), &["ceiling"]),
         (
-            double_function("cos", |x| no_infinite(x, |x| Ok(x.cos()))).fallible(),
+            ieee_double_function("cos", |x| no_infinite(x, |x| Ok(x.cos())), f64::cos).fallible(),
             &[],
         ),
-        (double_function("cot", cot).fallible(), &[]),
+        (ieee_double_function("cot", cot, |x| 1.0 / x.tan()).fallible(), &[]),
         (double_function("degrees", |x| Ok(x * (180.0 / PI))), &[]),
         (double_function("even", even), &[]),
         (double_function("exp", |x| Ok(x.exp())), &[]),
@@ -1119,7 +1470,7 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
         (finiteness("isfinite", true), &[]),
         (finiteness("isinf", false), &[]),
         (float_predicate("isnan", f32::is_nan, f64::is_nan), &[]),
-        (double_function("gamma", gamma).fallible(), &[]),
+        (ieee_double_function("gamma", gamma, libm::gamma).fallible(), &[]),
         (
             integer_binary(
                 "greatest_common_divisor",
@@ -1138,41 +1489,50 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
             .fallible(),
             &["lcm"],
         ),
-        (double_function("lgamma", log_gamma).fallible(), &[]),
+        (ieee_double_function("lgamma", log_gamma, libm::log_gamma).fallible(), &[]),
         (
-            double_function("ln", |x| {
-                check_logarithm(x)?;
-                Ok(x.ln())
-            })
+            ieee_double_function(
+                "ln",
+                |x| {
+                    check_logarithm(x)?;
+                    Ok(x.ln())
+                },
+                f64::ln,
+            )
             .fallible(),
             &[],
         ),
         (
-            double_function("log2", |x| {
-                check_logarithm(x)?;
-                Ok(x.log2())
-            })
+            ieee_double_function(
+                "log2",
+                |x| {
+                    check_logarithm(x)?;
+                    Ok(x.log2())
+                },
+                f64::log2,
+            )
             .fallible(),
             &[],
         ),
-        (double_function("log10", log10).fallible(), &[]),
+        (ieee_double_function("log10", log10, f64::log10).fallible(), &[]),
         (log_functions().fallible(), &[]),
         (next_after, &[]),
         (pi, &[]),
         (double_function("radians", |x| Ok(x * (PI / 180.0))), &[]),
         (round_functions(), &[]),
+        (round_even_functions(), &["roundbankers"]),
         (sign_functions(), &[]),
         (
             float_predicate("signbit", f32::is_sign_negative, f64::is_sign_negative),
             &[],
         ),
         (
-            double_function("sin", |x| no_infinite(x, |x| Ok(x.sin()))).fallible(),
+            ieee_double_function("sin", |x| no_infinite(x, |x| Ok(x.sin())), f64::sin).fallible(),
             &[],
         ),
-        (double_function("sqrt", sqrt).fallible(), &[]),
+        (ieee_double_function("sqrt", sqrt, f64::sqrt).fallible(), &[]),
         (
-            double_function("tan", |x| no_infinite(x, |x| Ok(x.tan()))).fallible(),
+            ieee_double_function("tan", |x| no_infinite(x, |x| Ok(x.tan())), f64::tan).fallible(),
             &[],
         ),
         (trunc_functions(), &[]),
@@ -1181,7 +1541,7 @@ pub fn numeric_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> 
         (double_function("tanh", |x| Ok(x.tanh())), &[]),
         (double_function("acosh", |x| Ok(x.acosh())), &[]),
         (double_function("asinh", |x| Ok(x.asinh())), &[]),
-        (double_function("atanh", atanh).fallible(), &[]),
+        (ieee_double_function("atanh", atanh, f64::atanh).fallible(), &[]),
     ]
 }
 
@@ -1190,11 +1550,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn integer_round_wraps_like_duckdb() {
-        assert_eq!(125i8.round_precision(-1), -126);
-        assert_eq!((-125i8).round_precision(-1), 126);
-        assert_eq!(i64::MAX.round_precision(-1), -9_223_372_036_854_775_800);
-        assert_eq!(1234i32.round_precision(-20), 0);
+    fn integer_round_matches_duckdb_2_0_1() {
+        // `RoundIntegerOperator`: rounding in HUGEINT, an error when the result does not fit.
+        assert!(125i8.round_precision(-1, Rounding::Round).is_err());
+        assert_eq!(125i8.round_precision(-2, Rounding::Round).ok(), Some(100));
+        assert_eq!(25i8.round_precision(-1, Rounding::RoundEven).ok(), Some(20));
+        assert_eq!((-25i8).round_precision(-1, Rounding::Round).ok(), Some(-30));
+        assert!(i64::MAX.round_precision(-1, Rounding::Round).is_err());
+        assert_eq!(1234i32.round_precision(-20, Rounding::Round).ok(), Some(0));
         assert_eq!(1299u16.trunc_precision(-2), 1200);
     }
 

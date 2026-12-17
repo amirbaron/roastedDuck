@@ -4,6 +4,23 @@
 //! from a [`ScalarFunctionSet`]; the executor calls the kernel once per chunk. Casts are
 //! bound the same way through [`cast::CastFunctionSet`].
 
+/// The message a kernel raises for a division by zero; the expression executor replaces it
+/// with DuckDB 2.0.1's `ThrowDivisionByZero` text, which names the expression.
+pub const DIVISION_BY_ZERO_MARKER: &str = "\u{1}division by zero\u{1}";
+
+/// The error a kernel raises for a division by zero (see [`DIVISION_BY_ZERO_MARKER`]).
+pub fn division_by_zero() -> roastedduck_common::Error {
+    roastedduck_common::Error::invalid_input(DIVISION_BY_ZERO_MARKER)
+}
+
+/// DuckDB 2.0.1's `ThrowDivisionByZero` message for the expression `expression`.
+pub fn division_by_zero_message(expression: &str) -> String {
+    format!(
+        "Division by zero in expression {expression}. Use TRY(...) to return NULL for this expression, or SET \
+         error_on_division_by_zero=false to return NULL for all divisions by zero."
+    )
+}
+
 pub mod aggregate;
 pub mod bignum;
 pub mod caching_file_system;

@@ -91,6 +91,11 @@ pub fn apply_ordered_aggregate(
     let Some(order_bys) = &mut aggregate.order_bys else {
         return Ok(RuleOutcome::Unchanged);
     };
+    // 2.0.1: state-export aggregates keep their ORDER BY (the exported buffer and its keys
+    // are part of the state type).
+    if expression.return_type.is_aggregate_state() {
+        return Ok(RuleOutcome::Unchanged);
+    }
     if aggregate.function.order_dependence == OrderDependence::NotOrderDependent {
         aggregate.order_bys = None;
         return Ok(RuleOutcome::Changed);

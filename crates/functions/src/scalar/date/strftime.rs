@@ -27,12 +27,8 @@ impl FunctionData for StrfTimeBindData {
 /// DuckDB's `StrfTimeBindFunction`.
 fn bind_strftime(format_index: usize) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> BindResult {
     move |_, input| {
-        if input.argument_types[format_index].id() == LogicalTypeId::Unknown {
-            return Err(crate::parameter_not_resolved());
-        }
-        let Some(Some(value)) = input.constants.get(format_index) else {
-            return Err(Error::invalid_input("strftime format must be a constant"));
-        };
+        // DuckDB 2.0.1: `input.GetConstant(format_idx)`.
+        let value = &crate::constant_argument(input, format_index, "format", "strftime", true)?;
         if value.is_null() {
             return Ok(Some(Arc::new(StrfTimeBindData(None))));
         }
@@ -195,12 +191,15 @@ fn parse_strptime_format(text: &str) -> Result<StrTimeFormat> {
 
 /// DuckDB's `StrpTimeFunction::Bind`.
 fn bind_strptime(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
-    if input.argument_types[1].id() == LogicalTypeId::Unknown {
-        return Err(crate::parameter_not_resolved());
-    }
-    let Some(Some(value)) = input.constants.get(1) else {
-        return Err(Error::invalid_input("strptime format must be a constant"));
+    // 2.0.1 reads the format with `GetConstant(1)`; `strptime`'s list parameter is named
+    // `format-list`.
+    let name = String::from_utf8_lossy(function.name.as_ref()).into_owned();
+    let parameter = if input.argument_types[1].id() == LogicalTypeId::List && name == "strptime" {
+        "format-list"
+    } else {
+        "format"
     };
+    let value = &crate::constant_argument(input, 1, parameter, &name, true)?;
     let formats: Vec<StrTimeFormat> = if value.is_null() {
         Vec::new()
     } else if value.logical_type().id() == LogicalTypeId::Varchar {

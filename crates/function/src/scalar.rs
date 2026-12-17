@@ -108,11 +108,13 @@ impl FunctionData for ListLambdaBindData {
     }
 }
 
-/// The bind data of `stats(x)` (DuckDB's `StatsBindData`): the statistics of `x` as
-/// text, filled in by the optimizer's statistics propagation.
+/// The bind data of `stats(x)` (DuckDB 2.0.1's `StatsBindData`, `stats.cpp`): the
+/// statistics of `x` as a VARIANT value (`BaseStatistics::ToStruct` cast to VARIANT),
+/// filled in by the optimizer's statistics propagation; `None` (a NULL VARIANT) when the
+/// optimizer did not run.
 #[derive(Debug, Default)]
 pub struct StatsBindData {
-    pub stats: std::sync::Mutex<String>,
+    pub stats: std::sync::Mutex<Option<roastedduck_types::Value>>,
 }
 
 impl FunctionData for StatsBindData {
@@ -188,6 +190,20 @@ pub trait AggregateResolver {
         name: &str,
         arguments: &[(LogicalType, Option<Value>)],
     ) -> Result<BoundAggregateFunction>;
+
+    /// DuckDB 2.0.1's `BindExportedAggregate` (`aggregate_export.cpp`): binds the system
+    /// aggregate `name` for an exported state's signature, with NULL constants of the
+    /// argument types except for the `constant_parameters`, and checks that the bound
+    /// signature, result type and state type match.
+    fn bind_exported_aggregate(
+        &self,
+        name: &str,
+        arguments: &[LogicalType],
+        constant_parameters: &std::collections::BTreeMap<usize, Value>,
+    ) -> Result<BoundAggregateFunction>;
+
+    /// A type named as in SQL text (`TransformStringToLogicalType`).
+    fn parse_type(&self, text: &str) -> Result<LogicalType>;
 }
 
 impl fmt::Debug for dyn AggregateResolver + '_ {
