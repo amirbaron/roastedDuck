@@ -16,7 +16,7 @@ use roastedduck_types::Value;
 use super::{Filter, FilterPushdown, empty_result, table_references};
 use crate::expression_rewriter::ExpressionRewriter;
 use crate::expression_util::{
-    boolean_value, can_throw, enumerate_expression, evaluate_scalar, replace_column_refs,
+    boolean_value, can_throw, enumerate_expression, replace_column_refs, try_evaluate_scalar,
 };
 use crate::filter_combiner::{FilterCombiner, FilterResult};
 
@@ -272,7 +272,11 @@ impl FilterPushdown<'_> {
             if !expression.is_foldable() {
                 return Ok(false);
             }
-            let value = evaluate_scalar(self.optimizer.context(), expression)?;
+            // An error does not show that the NULL rows are filtered out: the filter may never
+            // be evaluated (`TryEvaluateScalar`).
+            let Some(value) = try_evaluate_scalar(self.optimizer.context(), expression) else {
+                continue;
+            };
             if boolean_value(&value)? != Some(true) {
                 return Ok(true);
             }
