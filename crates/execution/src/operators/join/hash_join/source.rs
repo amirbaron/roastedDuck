@@ -109,6 +109,21 @@ fn lock(progress: &Mutex<Progress>) -> MutexGuard<'_, Progress> {
     progress.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Drops a task's references to the current round: the gathered strings of its last output
+/// keep the round's heap blocks pinned (the vectors own the pins, see
+/// `JoinHashTable::heap_keep_alive`), and its probe scan the round's probe rows. DuckDB's
+/// vectors borrow the table's memory instead, so its rounds free it as soon as they end.
+fn release_round(chunk: &mut DataChunk, local: &mut HashJoinLocalSourceState) {
+    let fresh = chunk
+        .take_columns()
+        .iter()
+        .map(|column| roastedduck_types::Vector::flat(column.logical_type().clone(), STANDARD_VECTOR_SIZE))
+        .collect();
+    chunk.set_columns(fresh, 0);
+    local.round_scan = None;
+    local.round = None;
+}
+
 /// Wakes every thread and task waiting for the stage to change (`UnblockTasks`).
 fn unblock_tasks(global: &HashJoinGlobalSourceState, mut progress: MutexGuard<'_, Progress>) {
     let blocked = std::mem::take(&mut progress.blocked);
@@ -487,6 +502,23 @@ impl Source for PhysicalHashJoin {
         let sink = global.sink()?;
         if !sink.external.load(std::sync::atomic::Ordering::Acquire) && !propagates_build_side(self.join_type)
         {
+            // The probe is done and nothing is left to emit: release the table and the
+            // join's share of memory now rather than with the query, so the operators that
+            // run next can use it (2.0.1's `GetDataInternal`).
+            let mut progress = lock(&global.progress);
+            if progress.stage != Stage::Done {
+                progress.stage = Stage::Done;
+                sink.hash_table
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .reset();
+                // The perfect hash table's build columns reference the table's heap.
+                sink.perfect_join_executor
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                sink.temporary_memory.set_zero();
+            }
             return Ok(SourceResult::Finished);
         }
         self.initialize_source(ctx, global)?;
@@ -497,6 +529,9 @@ impl Source for PhysicalHashJoin {
                 self.execute_task(global, local, chunk)?;
                 continue;
             }
+            // No work for this task in this stage: drop what it still references of the
+            // round, before the stage changes and the next round pins its partitions.
+            release_round(chunk, local);
             let mut progress = lock(&global.progress);
             if progress.stage == Stage::Done {
                 break;
