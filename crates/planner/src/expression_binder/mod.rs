@@ -615,7 +615,7 @@ pub trait ExpressionBinder: ColumnQualifier {
             let context = self.binder_ref().context.clone();
             result = add_cast_to_type(&context, result, &target, false)?;
         } else {
-            if !self.binder_ref().can_contain_nulls
+            if !self.binder_ref().can_contain_nulls()
                 && contains_type(&result.return_type, LogicalTypeId::SqlNull)
             {
                 let exchanged =

@@ -260,6 +260,7 @@ pub(crate) enum CheckpointMode {
 /// commit holds.
 pub(crate) fn create_checkpoint(
     catalog: &Catalog,
+    logger: &crate::logging::LogManager,
     storage: &StorageManager,
     mode: CheckpointMode,
     transactions: Option<&roastedduck_catalog::TransactionManager>,
@@ -341,6 +342,7 @@ pub(crate) fn create_checkpoint(
                 with_wal(wal, &mut held_wal, |guard| {
                     let checkpoint_id =
                         transactions.map_or(u64::MAX, roastedduck_catalog::TransactionManager::last_commit);
+                    logger.log_checkpoint_start(&catalog.name(), checkpoint_id);
                     storage.io().set_active_checkpoint(Some(checkpoint_id));
                     hold_off_commits();
                     has_wal = guard.start_checkpoint(meta_block)?;

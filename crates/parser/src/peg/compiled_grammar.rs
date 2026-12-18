@@ -112,6 +112,23 @@ impl CompiledGrammar {
             .map_err(|error| Error::internal(error.clone()))
     }
 
+    /// The shell grammar has its own matchers. The default grammar and the
+    /// suggestions of other clients are never modified.
+    pub(super) fn for_options(options: &crate::ParserOptions) -> Result<&'static Self> {
+        if !options.shell_grammar {
+            return Self::default_grammar();
+        }
+        static SHELL: OnceLock<std::result::Result<CompiledGrammar, String>> = OnceLock::new();
+        SHELL
+            .get_or_init(|| {
+                ParsedGrammar::create_shell()
+                    .and_then(|grammar| Self::create(&grammar))
+                    .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(|error| Error::internal(error.clone()))
+    }
+
     pub fn matcher(&self, id: MatcherId) -> &Matcher {
         self.matchers.get(id)
     }

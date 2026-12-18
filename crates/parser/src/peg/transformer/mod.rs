@@ -212,7 +212,7 @@ impl PegTransformer {
         let Some(rule) = parse_result.rule else {
             return 0;
         };
-        let Ok(grammar) = crate::peg::compiled_grammar::CompiledGrammar::default_grammar() else {
+        let Ok(grammar) = crate::peg::compiled_grammar::CompiledGrammar::for_options(&self.options) else {
             return 0;
         };
         match grammar.rule(rule).expression_depth {

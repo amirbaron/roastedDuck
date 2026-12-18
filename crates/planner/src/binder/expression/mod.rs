@@ -271,10 +271,18 @@ pub fn bind_column_ref<B: ExpressionBinder + ?Sized>(
                     return binder.bind_expression(&mut function, depth, false);
                 }
             }
-            return Ok(BindResult::Unbound(error.with_position(location)));
+            let mut error = error.with_position(location);
+            if let Some(start) = location && error.missing_column.is_some() {
+                error.error = error.error.with_extra_info(
+                    "location",
+                    format!("[{start},{}]", expr.query_location_length),
+                ).with_extra_info_round_trip();
+            }
+            return Ok(BindResult::Unbound(error));
         }
     };
     qualified.query_location = location;
+    qualified.query_location_length = expr.query_location_length;
     let ParsedExpressionKind::ColumnRef(qualified_column) = &qualified.kind else {
         // A struct extract, struct pack, lambda reference or generated column.
         let alias = qualified.alias.clone();

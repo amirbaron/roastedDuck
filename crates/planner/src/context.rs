@@ -73,6 +73,8 @@ pub struct PlannerConfig {
     /// `old_implicit_casting`: any type casts implicitly to VARCHAR, and types combine
     /// even without a common type.
     pub old_implicit_casting: bool,
+    /// The pre-2.0 binder replaced untyped NULL results with INTEGER.
+    pub legacy_disable_null_type: bool,
     /// `ignore_unknown_crs`: GEOMETRY types with an unrecognized coordinate system drop it
     /// instead of failing to bind.
     pub ignore_unknown_crs: bool,
@@ -144,6 +146,7 @@ impl Default for PlannerConfig {
             delim_join_as_cte: true,
             cte_deliminator: true,
             old_implicit_casting: false,
+            legacy_disable_null_type: false,
             ignore_unknown_crs: false,
             replaying_wal: false,
             verify_column_bindings: false,

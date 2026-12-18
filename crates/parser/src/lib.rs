@@ -159,6 +159,8 @@ pub struct ParserOptions {
     /// `~` and `!~` match the whole string (`regex_match_operator_semantics = 'full'`);
     /// by default they match a part of it.
     pub regex_full_match: bool,
+    /// Enable the optional shell expression-statement grammar.
+    pub shell_grammar: bool,
 }
 
 impl ParserOptions {
@@ -182,6 +184,7 @@ impl Default for ParserOptions {
             integer_division: false,
             max_expression_depth: 1000,
             regex_full_match: false,
+            shell_grammar: false,
         }
     }
 }

@@ -309,6 +309,7 @@ impl AttachedDatabase {
             )),
             DatabaseStorage::File(storage) => crate::storage::create_checkpoint(
                 &self.catalog,
+                &self.log_manager,
                 storage,
                 mode,
                 transactions,
@@ -343,6 +344,7 @@ impl AttachedDatabase {
         };
         crate::storage::create_checkpoint(
             &self.catalog,
+            &self.log_manager,
             storage,
             crate::storage::CheckpointMode::Automatic,
             Some(transactions),

@@ -130,7 +130,7 @@ fn build_union_by_name_info(
                 }
             }
         }
-        if !binder.can_contain_nulls && contains_type(&result_type, LogicalTypeId::SqlNull) {
+        if !binder.can_contain_nulls() && contains_type(&result_type, LogicalTypeId::SqlNull) {
             result_type = exchange_type(&result_type, LogicalTypeId::SqlNull, &LogicalType::INTEGER);
         }
         types.push(result_type);
@@ -308,7 +308,7 @@ pub fn bind_set_operation(scope: &mut BindScope<'_>, node: &mut QueryNode) -> Re
             for child in &bound_children[1..] {
                 result_type = LogicalType::force_max_logical_type(&result_type, &child.types[i]);
             }
-            if !scope.can_contain_nulls && contains_type(&result_type, LogicalTypeId::SqlNull) {
+            if !scope.can_contain_nulls() && contains_type(&result_type, LogicalTypeId::SqlNull) {
                 result_type = exchange_type(&result_type, LogicalTypeId::SqlNull, &LogicalType::INTEGER);
             }
             types.push(result_type);

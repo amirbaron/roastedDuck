@@ -269,8 +269,23 @@ fn success_output(bind_data: LogActionData) -> TableFunctionBindOutput {
     }
 }
 
+fn check_logging_lock(input: &TableFunctionBindInput<'_>, enable: bool) -> Result<()> {
+    let context = input.binder.and_then(|b| b.downcast_ref::<ClientContext>())
+        .ok_or_else(|| Error::internal("logging function without a client context"))?;
+    if let Some(settings) = context.function_client.settings() {
+        settings.check_lock("enable_logging")?;
+        if enable {
+            for option in ["logging_level", "logging_mode", "logging_sink"] {
+                settings.check_lock(option)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `BindEnableLogging`.
 fn bind_enable_logging(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOutput> {
+    check_logging_lock(input, true)?;
     if input.inputs.len() > 1 {
         return Err(Error::invalid_input("EnableLogging: expected 0 or 1 parameter"));
     }
@@ -369,6 +384,9 @@ fn bind_enable_logging(input: &TableFunctionBindInput<'_>) -> Result<TableFuncti
 fn simple_action(name: &'static str, action: fn() -> LogAction) -> TableFunctionSet {
     let function = TableFunction::new(name, Vec::new())
         .with_bind(move |input| {
+            if name == "disable_logging" {
+                check_logging_lock(input, false)?;
+            }
             let (manager, logger) = log_manager(input)?;
             Ok(success_output(LogActionData {
                 manager,

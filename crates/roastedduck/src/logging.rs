@@ -996,6 +996,22 @@ impl LogManager {
         true
     }
 
+    /// TransactionLogType::ConstructLogMessage at WALStartCheckpoint, including
+    /// the final checkpoint when there is no longer a connection logger.
+    pub(crate) fn log_checkpoint_start(&self, database: &[u8], id: u64) {
+        if !self.global_should_log("Transaction", LogLevel::Debug) {
+            return;
+        }
+        let message = Value::struct_value(vec![
+            ("database".into(), Value::bytes(LogicalType::VARCHAR, database)),
+            ("type".into(), Value::varchar("Start Checkpoint")),
+            ("transaction_id".into(), if id == u64::MAX { Value::default() } else { Value::ubigint(id) }),
+        ]);
+        if let Ok(text) = message.to_varchar_bytes() {
+            self.log_global("Transaction", LogLevel::Debug, text);
+        }
+    }
+
     /// Logs `message` with the database's global logger if it logs the type at that
     /// level (DuckDB's `DUCKDB_LOG_INTERNAL` on the database); a failure to log is
     /// ignored, as the `catch (...)` around such calls does.

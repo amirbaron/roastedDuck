@@ -134,6 +134,28 @@ impl ParsedGrammar {
         Ok(grammar)
     }
 
+    /// ShellGrammarExtension::GetChanges. A bare expression is the final
+    /// alternative, so ordinary SQL statements always take priority.
+    pub(super) fn create_shell() -> Result<Self> {
+        use super::peg_parser::{PegExpression, PegExpressionType};
+        let mut grammar = Self::create_default()?;
+        let extra = Self::parse(
+            "ExpressionStatement <- List(ExpressionAlias)\n\
+             ExpressionAlias <- ColIdExpression / ExpressionAsCollabel / Expression\n",
+        )?;
+        for mut rule in extra.rules {
+            rule.suppress_suggestions = rule.name == "ExpressionStatement";
+            grammar.index.insert(rule.name.to_ascii_lowercase(), grammar.rules.len());
+            grammar.rules.push(rule);
+        }
+        let statement = grammar.rule_mut("Statement")
+            .ok_or_else(|| roastedduck_common::Error::internal("Grammar has no Statement rule"))?;
+        statement.recipe.expression.children.push(PegExpression::with_text(
+            PegExpressionType::Reference, "ExpressionStatement",
+        ));
+        Ok(grammar)
+    }
+
     /// `GetRule`.
     pub fn rule(&self, name: &str) -> Option<&ParsedGrammarRule> {
         self.index

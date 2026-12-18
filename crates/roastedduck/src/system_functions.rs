@@ -1836,6 +1836,70 @@ const EXTENSIONS_COLUMNS: Columns = &[
     ("signature_key_fingerprint", varchar),
 ];
 
+const GRAMMAR_COLUMNS: Columns = &[("name", varchar), ("description", varchar), ("active", boolean)];
+
+fn shell_grammar_registered(context: &ClientContext) -> bool {
+    context.function_client.object_cache()
+        .and_then(|cache| cache.get::<crate::database::ClientExtensions>(crate::database::CLIENT_EXTENSIONS_KEY))
+        .is_some_and(|ext| ext.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter().any(|(name, _)| name == "shell"))
+}
+
+fn grammar_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
+    if !shell_grammar_registered(context) {
+        return Ok(Vec::new());
+    }
+    let active = context.function_client.settings()
+        .and_then(|settings| settings.current_setting("active_grammar_extensions").ok())
+        .as_ref().is_some_and(crate::settings::shell_grammar_active);
+    Ok(vec![vec![
+        Value::varchar("shell"),
+        Value::varchar("Run a bare expression list or table name as a statement (CLI shorthand)"),
+        Value::boolean(active),
+    ]])
+}
+
+#[derive(Debug)]
+struct GrammarCall(Arc<roastedduck_function::FunctionClient>);
+
+impl FunctionData for GrammarCall {
+    fn as_any(&self) -> &dyn Any { self }
+}
+
+fn grammar_function(name: &'static str, active: bool) -> TableFunctionSet {
+    let mut set = TableFunctionSet::new(name);
+    let function = TableFunction::new(name, vec![LogicalType::VARCHAR])
+        .with_bind(|input| {
+            let context = client_context(input)?;
+            if let Some(settings) = context.function_client.settings() {
+                settings.check_lock("active_grammar_extensions")?;
+            }
+            let grammar = input.inputs.first().and_then(Value::as_str).ok_or_else(|| {
+                Error::invalid_input("The name of the grammar extension cannot be NULL")
+            })?;
+            if !grammar.eq_ignore_ascii_case("shell") || !shell_grammar_registered(context) {
+                return Err(Error::invalid_input(format!("Grammar extension \"{grammar}\" does not exist")));
+            }
+            Ok(TableFunctionBindOutput {
+                names: vec!["Success".into()],
+                return_types: vec![LogicalType::BOOLEAN],
+                bind_data: Some(Arc::new(GrammarCall(Arc::clone(&context.function_client)))),
+            })
+        })
+        .with_scan(move |data, _, state, chunk| {
+            let call = data.and_then(|data| data.as_any().downcast_ref::<GrammarCall>())
+                .ok_or_else(|| Error::internal("grammar call without client"))?;
+            *chunk = DataChunk::with_types(&[LogicalType::BOOLEAN], 0);
+            if state.position == 0 {
+                state.position = 1;
+                call.0.push_client_request(roastedduck_function::ClientRequest::SetShellGrammar { active });
+            }
+            Ok(false)
+        });
+    set.add(function);
+    set
+}
+
 /// `duckdb_extensions()`.
 fn extensions_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     let cache = context.function_client.object_cache();
@@ -3494,6 +3558,9 @@ pub(crate) fn pragma_table_functions() -> Vec<TableFunctionSet> {
         rows_function("pragma_platform", PLATFORM_COLUMNS, platform_rows),
         rows_function("pragma_user_agent", USER_AGENT_COLUMNS, user_agent_rows),
         init_rows_function("duckdb_extensions", EXTENSIONS_COLUMNS, extensions_rows),
+        init_rows_function("duckdb_grammar_extensions", GRAMMAR_COLUMNS, grammar_rows),
+        grammar_function("add_grammar_extension", true),
+        grammar_function("remove_grammar_extension", false),
     ]
 }
 

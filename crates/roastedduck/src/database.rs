@@ -3956,6 +3956,13 @@ impl Connection {
                     self.settings.check_lock("enable_profiling")?;
                     self.settings.profiler.apply_disable_profiling();
                 }
+                ClientRequest::SetShellGrammar { active } => {
+                    self.settings.check_lock("active_grammar_extensions")?;
+                    let extensions = if active { vec![Value::varchar("shell")] } else { Vec::new() };
+                    let value = Value::list(LogicalType::VARCHAR, extensions);
+                    self.settings.set("active_grammar_extensions", &value)?;
+                    self.record_setting("active_grammar_extensions", Some(&value), SetScope::Session);
+                }
                 ClientRequest::SetGlobalOption { name, value } => {
                     self.settings.set(&name, &value)?;
                     self.record_setting(&name, Some(&value), SetScope::Global);
@@ -6170,6 +6177,12 @@ impl Connection {
                 if crate::logging::is_logging_setting(name) {
                     crate::logging::apply_setting(&self.database.instance().log_manager, name, Some(value))?;
                 }
+                if name.eq_ignore_ascii_case("active_grammar_extensions") {
+                    let registered = self.database.client_extensions().lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .iter().any(|(name, _)| name == "shell");
+                    crate::settings::validate_grammars(value, registered)?;
+                }
                 if name.eq_ignore_ascii_case("default_collation") {
                     self.settings.extension_collations = self.database.instance().extension_collations();
                 }
@@ -6415,6 +6428,7 @@ impl Connection {
                     _ => {}
                 }
                 if lower == "disable_checkpoint_on_shutdown" || lower == "enable_checkpoint_on_shutdown" {
+                    self.settings.check_lock("checkpoint_on_shutdown")?;
                     self.database.instance().shutdown_checkpoint_disabled.store(
                         lower.starts_with(b"disable"),
                         std::sync::atomic::Ordering::Relaxed,
@@ -6423,6 +6437,7 @@ impl Connection {
                 // `PragmaForceCheckpoint`: checkpoints are written even when the WAL is
                 // empty, from now on.
                 if lower == "force_checkpoint" {
+                    self.settings.check_lock("force_checkpoint")?;
                     self.database
                         .instance()
                         .set_checkpoint_setting("force_checkpoint", Some(&roastedduck_types::Value::boolean(true)))?;

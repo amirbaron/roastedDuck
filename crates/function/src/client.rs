@@ -73,6 +73,11 @@ pub trait SettingsSource: Send + Sync + std::fmt::Debug {
     /// The current value of option `name` and where it comes from (the
     /// `SettingLookupResult` of `TryGetCurrentSetting`); `None` for an unknown option.
     fn current_setting_scope(&self, name: &str) -> Option<(Value, SettingScope)>;
+    /// Check a configuration-changing call before performing any side effects.
+    /// Lightweight sources without a database configuration have no lock.
+    fn check_lock(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
     /// Every option with its current value.
     fn settings(&self) -> Vec<SettingInfo>;
 }
@@ -212,6 +217,8 @@ pub enum ClientRequest {
     /// Sets a database-wide option (`DBConfig::SetOptionByName`), e.g. the
     /// `allow_parser_override_extension` of `enable_peg_parser()`.
     SetGlobalOption { name: String, value: Value },
+    /// A grammar extension call updates the parsing connection after execution.
+    SetShellGrammar { active: bool },
     /// Performs a checkpoint requested by the executing table function, before
     /// statement/profile finalization, including prepared/pending execution.
     Checkpoint {

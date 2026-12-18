@@ -294,6 +294,12 @@ pub struct Binder {
 }
 
 impl Binder {
+    /// DuckDB 2.0.1 preserves SQLNULL by default. When legacy mode is
+    /// requested, only a binder that explicitly allows NULL can retain it.
+    pub fn can_contain_nulls(&self) -> bool {
+        !self.context.config.legacy_disable_null_type || self.can_contain_nulls
+    }
+
     pub(crate) fn capture_external_replacements(&self) {
         *self
             .global

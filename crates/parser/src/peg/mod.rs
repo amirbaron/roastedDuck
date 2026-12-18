@@ -117,7 +117,7 @@ pub fn autocomplete_matches(sql: &str) -> Result<AutoCompleteMatch> {
 /// the highlight tokenizer splits them, with the types the grammar gives identifiers
 /// (column, table, function, ... names): `(offset, type name, text)`.
 pub fn sql_tokenize(sql: &str, options: &ParserOptions) -> Result<Vec<(usize, &'static str, String)>> {
-    let grammar = CompiledGrammar::default_grammar()?;
+    let grammar = CompiledGrammar::for_options(options)?;
     let mut behavior = TokenizerBehavior::new(sql, BehaviorKind::Highlight);
     tokenize_input(&grammar.keyword_helper, &mut behavior)?;
     let tokens = TokenIterator::new(std::mem::take(&mut behavior.tokens), &grammar.keyword_helper);
@@ -150,7 +150,7 @@ pub fn check_peg_parser(sql: &str, options: &ParserOptions) -> Result<()> {
     if tokens.is_empty() {
         return Ok(());
     }
-    let grammar = CompiledGrammar::default_grammar()?;
+    let grammar = CompiledGrammar::for_options(options)?;
     let mut ctx = MatchContext::new(
         &tokens.tokens,
         MatchMode::RecognizeOnly,
@@ -313,7 +313,7 @@ pub fn parse_query(query: &str, options: &ParserOptions) -> Result<Vec<SqlStatem
 /// The parse-tree depth of each statement of `query` (diagnostics and tests: a statement
 /// deeper than the caller's stack holds is transformed on a stack of its own).
 pub fn statement_tree_depths(query: &str, options: &ParserOptions) -> Result<Vec<usize>> {
-    let grammar = CompiledGrammar::default_grammar()?;
+    let grammar = CompiledGrammar::for_options(options)?;
     let mut tokens = tokenize_for_parser(query)?;
     let mut depths = Vec::new();
     while tokens.current().is_some() {
@@ -378,7 +378,7 @@ fn parse_tokens(
     options: &ParserOptions,
     inline_levels: Option<usize>,
 ) -> Result<Parsed> {
-    let grammar = CompiledGrammar::default_grammar()?;
+    let grammar = CompiledGrammar::for_options(options)?;
     let mut statements: Vec<SqlStatement> = Vec::new();
     // a statement's text starts where the previous one ended, so the comments and
     // whitespace before its first token belong to it

@@ -284,6 +284,38 @@ fn sample_method_from_string(name: &str) -> Result<SampleMethod> {
 }
 
 impl PegTransformer {
+    /// The CLI grammar extension turns one bare column reference into a
+    /// table scan. All other expressions form a SELECT without a FROM.
+    pub(super) fn transform_expression_statement(&mut self, result: &ParseResult) -> Result<SqlStatement> {
+        let items = self.transform_expressions(result.list()?.child(0)?)?;
+        let column = items.iter().find_map(|item| match &item.kind {
+            ParsedExpressionKind::ColumnRef(column) => Some(column),
+            _ => None,
+        });
+        let select = if let Some(column) = column {
+            if items.len() != 1 {
+                return Err(Error::parser(
+                    "Mix of table names and expressions is not supported. Use SELECT to explicitly specify what you want to query.",
+                ));
+            }
+            let table = match column.column_names.as_slice() {
+                [name] => BaseTableRef::new("", &SchemaKey::default(), name.clone()),
+                [schema, name] => BaseTableRef::new("", &SchemaKey::new(schema), name.clone()),
+                [catalog, schema, name] => BaseTableRef::new(catalog.clone(), &SchemaKey::new(schema), name.clone()),
+                _ => return Err(Error::parser(
+                    "Too many qualifiers encountered. Expected \"catalog.schema.table\" or \"schema.table\"",
+                )),
+            };
+            select_star_from(build::table_ref(TableRefKind::BaseTable(Box::new(table))))
+        } else {
+            let mut select = build::select_node();
+            select.select_list = items;
+            select.from_table = Box::new(build::empty_table_ref());
+            build::select_statement(build::query_node(QueryNodeKind::Select(Box::new(select))))
+        };
+        Ok(SqlStatement::new(SqlStatementKind::Select(select)))
+    }
+
     /// `TransformSelectStatement`.
     pub(super) fn transform_select_statement(&mut self, parse_result: &ParseResult) -> Result<SqlStatement> {
         let select: SelectStatement = self.transform_child(parse_result.list()?, 0)?;

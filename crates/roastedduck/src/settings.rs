@@ -186,6 +186,32 @@ pub(crate) enum ParserOverride {
     Strict,
 }
 
+pub(crate) fn shell_grammar_active(value: &Value) -> bool {
+    value.children().unwrap_or_default().iter().any(|v| {
+        v.as_str().is_some_and(|name| name.eq_ignore_ascii_case("shell"))
+    })
+}
+
+/// Validate the complete list before changing the connection. The only
+/// grammar registered by the built-in clients today is the CLI's shell.
+pub(crate) fn validate_grammars(value: &Value, shell_registered: bool) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    let mut missing = Vec::new();
+    for item in value.children().unwrap_or_default() {
+        let name = item.as_str().ok_or_else(|| Error::invalid_input("Grammar extension name cannot be NULL"))?;
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(Error::invalid_input(format!("list contains duplicate value '{name}'")));
+        }
+        if !shell_registered || !name.eq_ignore_ascii_case("shell") {
+            missing.push(name);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(Error::invalid_input(format!("the following extensions don't exist: {}", missing.join(","))));
+    }
+    Ok(())
+}
+
 /// The connection's option values.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Settings {
@@ -936,6 +962,9 @@ impl Settings {
             preserve_identifier_case: !identifier_case.eq_ignore_ascii_case("lowercase"),
             uppercase_identifiers: identifier_case.eq_ignore_ascii_case("uppercase"),
             integer_division: flag("integer_division", false),
+            shell_grammar: self.assigned.iter().any(|(name, value)| {
+                *name == "active_grammar_extensions" && shell_grammar_active(value)
+            }),
             max_expression_depth: self.planner.max_expression_depth,
             ..roastedduck_parser::ParserOptions::default()
         }
@@ -1247,6 +1276,9 @@ impl Settings {
                 let enabled = value.default_cast_as(&LogicalType::BOOLEAN)?;
                 self.planner.order_by_non_integer_literal = enabled.as_bool().unwrap_or(false);
             }
+            "legacy_disable_null_type" => {
+                self.planner.legacy_disable_null_type = value.as_bool().unwrap_or(false);
+            }
             "old_implicit_casting" => {
                 let enabled = value.default_cast_as(&LogicalType::BOOLEAN)?;
                 self.planner.old_implicit_casting = enabled.as_bool().unwrap_or(false);
@@ -1418,6 +1450,10 @@ impl Settings {
         let name = name.as_ref();
         let option = canonical_name(name).ok_or_else(|| unrecognized(name, |option| self.enabled(option)))?;
         check_user_adjustable(option)?;
+        if option == "allowed_configs" {
+            self.allowed_configs.clear();
+            self.allowed_extension_configs.clear();
+        }
         if option == "allow_extension_repositories" {
             // The reset runs `OnSet` with the default, `hosts`.
             self.check_extension_repository_access("hosts")?;
@@ -1447,6 +1483,9 @@ impl Settings {
             }
             "order_by_non_integer_literal" => {
                 self.planner.order_by_non_integer_literal = defaults.order_by_non_integer_literal;
+            }
+            "legacy_disable_null_type" => {
+                self.planner.legacy_disable_null_type = defaults.legacy_disable_null_type;
             }
             "old_implicit_casting" => self.planner.old_implicit_casting = defaults.old_implicit_casting,
             "ignore_unknown_crs" => self.planner.ignore_unknown_crs = defaults.ignore_unknown_crs,
@@ -1698,6 +1737,12 @@ impl SettingsSnapshot {
         let value = match definition.name {
             // This setting changes the filesystem registry; its getter is write-only.
             "disabled_filesystems" => Value::varchar(""),
+            "allowed_configs" => Value::list(
+                LogicalType::VARCHAR,
+                self.settings.allowed_configs.iter().map(Value::varchar)
+                    .chain(self.settings.allowed_extension_configs.iter().map(Value::varchar))
+                    .collect(),
+            ),
             "access_mode" => Value::varchar(match self.access_mode() {
                 crate::config::AccessMode::Automatic => "automatic",
                 crate::config::AccessMode::ReadOnly => "read_only",
@@ -1735,8 +1780,8 @@ impl SettingsSnapshot {
                 None => Value::bigint(i64::try_from(Self::async_threads()).unwrap_or(i64::MAX)),
             },
             "active_grammar_extensions" => match assigned {
-                Some(value) => value.default_cast_as(&ty)?,
-                None => Value::list(LogicalType::VARCHAR, Vec::new()),
+                Some(value) if !value.is_null() => value.default_cast_as(&ty)?,
+                _ => Value::list(LogicalType::VARCHAR, Vec::new()),
             },
             // `MaxStreamingBufferSizeSetting::GetSetting`: the size, human readable.
             "max_streaming_buffer_size" => Value::varchar(roastedduck_buffer::format_bytes(
@@ -1816,6 +1861,10 @@ impl SettingsSnapshot {
 }
 
 impl roastedduck_function::SettingsSource for SettingsSnapshot {
+    fn check_lock(&self, name: &str) -> Result<()> {
+        self.settings.check_lock(name)
+    }
+
     fn current_setting(&self, name: &str) -> Result<Value> {
         let definition = find_option(name);
         let extensions = if definition.is_none() {
