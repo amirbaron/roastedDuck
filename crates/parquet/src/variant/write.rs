@@ -223,7 +223,7 @@ fn encode_nested(
 pub fn encode_value(
     data: Option<&VariantData>,
     index: u32,
-    excluded: Option<&HashSet<roastedduck_common::ByteString>>,
+    excluded: Option<&HashSet<&roastedduck_common::ByteString>>,
 ) -> Result<Option<Vec<u8>>> {
     let Some(data) = data else {
         return Ok(Some(vec![primitive_header(0)]));
@@ -267,7 +267,7 @@ pub fn encode_value(
                         if let Some(ids) = &mut ids {
                             if current == index
                                 && let Some(excluded) = excluded
-                                && excluded.contains(&data.child_key(child)?.to_ascii_lowercase())
+                                && excluded.contains(data.child_key(child)?)
                             {
                                 continue;
                             }
@@ -453,10 +453,9 @@ fn write_shredded(
         LogicalTypeId::Struct => {
             // Shredded fields leave the `value`; the rest stays there.
             let shredded_fields = shredding.struct_children().unwrap_or_default();
-            let excluded: HashSet<roastedduck_common::ByteString> = shredded_fields
-                .iter()
-                .map(|(name, _)| name.to_ascii_lowercase())
-                .collect();
+            // Only the exact object key copied into typed_value can be
+            // removed from the remainder. SQL column matching is independent.
+            let excluded: HashSet<_> = shredded_fields.iter().map(|(name, _)| name).collect();
             let value = blob(encode_value(Some(data), index, Some(&excluded))?);
             let nested = data.nested(index)?;
             let group_types = typed_type.struct_children().unwrap_or_default();
