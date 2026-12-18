@@ -816,8 +816,14 @@ impl Shell {
     }
 
     fn execute_sql_statements(&mut self, sql: &[u8]) -> Result<SuccessState> {
-        let mut statements = self.conn()?.iterate_statements(sql)?;
-        while let Some(mut statement) = statements.next_statement(self.conn()?)? {
+        // Unlike execution errors, parse errors are rendered by the shell,
+        // independently of the engine setting errors_as_json.
+        let agent = self.state.agent.active;
+        let render = |error: roastedduck::Error| {
+            if agent { error.into_json() } else { error.with_query_context_bytes(sql) }
+        };
+        let mut statements = self.conn()?.iterate_statements(sql).map_err(render)?;
+        while let Some(mut statement) = statements.next_statement(self.conn()?).map_err(render)? {
             if self.state.agent.active
                 && let SqlStatementKind::Explain(explain) = &mut statement.kind
                 && explain.explain_format == roastedduck_ast::ExplainFormat::Default

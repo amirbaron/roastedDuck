@@ -3058,7 +3058,6 @@ impl ParseSource<'_> {
 /// one. The cursor borrows only SQL text so the connection is free between calls.
 #[derive(Debug)]
 pub struct StatementIterator<'a> {
-    sql: &'a [u8],
     source: ParseSource<'a>,
     expanded: std::vec::IntoIter<SqlStatement>,
 }
@@ -3071,17 +3070,15 @@ impl StatementIterator<'_> {
             if let Some(statement) = self.expanded.next() {
                 return Ok(Some(statement));
             }
-            let Some(statement) = self.source.next(connection).map_err(|error| {
-                let error = connection.process_error(error, self.sql).rethrown();
-                connection.apply_invalidation_policy(&error);
-                error
-            })? else {
+            let Some(statement) = self.source.next(connection)
+                .inspect_err(|error| connection.apply_invalidation_policy(error))?
+            else {
                 return Ok(None);
             };
             if !matches!(statement.kind, SqlStatementKind::Pragma(_) | SqlStatementKind::Multi(_)) {
                 return Ok(Some(statement));
             }
-            self.expanded = connection.preprocess_statements(self.sql, vec![statement])?.into_iter();
+            self.expanded = connection.preprocess_parsed_statements(vec![statement])?.into_iter();
         }
     }
 }
@@ -3485,13 +3482,14 @@ impl Connection {
     }
 
     /// `ClientContext::IterateStatements` for callers that execute as they go.
+    /// Errors retain raw source ranges so callers can choose JSON or text rendering.
     pub fn iterate_statements<'a>(&mut self, sql: &'a [u8]) -> Result<StatementIterator<'a>> {
-        let source = self.parse_source(sql).map_err(|error| {
-            let error = self.process_error(error, sql).rethrown();
-            self.apply_invalidation_policy(&error);
-            error
-        })?;
-        Ok(StatementIterator { sql, source, expanded: Vec::new().into_iter() })
+        let source = self.parse_source(sql)
+            .inspect_err(|error| self.apply_invalidation_policy(error))?;
+        Ok(StatementIterator {
+            source,
+            expanded: Vec::new().into_iter(),
+        })
     }
 
     fn parse_source<'a>(&self, sql: &'a [u8]) -> Result<ParseSource<'a>> {
@@ -3608,9 +3606,12 @@ impl Connection {
 
     fn query_bytes_with(&mut self, sql: &[u8], memory_type: QueryResultMemoryType) -> Result<MaterializedResult> {
         self.sync_global_settings();
-        let mut statements = self.iterate_statements(sql)?;
+        let mut statements = self.iterate_statements(sql)
+            .map_err(|error| self.process_error(error, sql).rethrown())?;
         let mut result = MaterializedResult::default();
-        while let Some(statement) = statements.next_statement(self)? {
+        while let Some(statement) = statements.next_statement(self)
+            .map_err(|error| self.process_error(error, sql).rethrown())?
+        {
             let query = statement.query.clone();
             result = self.execute_statement_with(&query, statement, memory_type)?;
         }

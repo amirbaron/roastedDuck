@@ -181,6 +181,7 @@ impl TypeBinder<'_> {
             // missing type, a missing schema of its path) get a caret.
             if error.holds_extra_info("position") {
                 position_missing_entry(error, info.query_location)
+                    .with_source_range(info.query_location, info.query_location_length)
             } else {
                 error
             }
@@ -198,7 +199,7 @@ impl TypeBinder<'_> {
                 "Type \"{}\" does not take any type parameters",
                 info.name
             ))
-            .with_position(info.query_location));
+            .with_source_range(info.query_location, info.query_location_length));
         }
         if roastedduck_types::builtin_type_id(&info.name) == Some(LogicalTypeId::Varchar)
             && let Some(collation) = varchar_collation(info)
@@ -300,7 +301,7 @@ fn user_type(info: &UnboundTypeInfo, entry: &roastedduck_catalog::CatalogEntry) 
             "Type \"{}\" does not take any type parameters",
             info.name
         ))
-        .with_position(info.query_location));
+        .with_source_range(info.query_location, info.query_location_length));
     }
     Ok(ty.user_type.clone())
 }

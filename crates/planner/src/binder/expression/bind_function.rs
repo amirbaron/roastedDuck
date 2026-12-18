@@ -114,7 +114,7 @@ fn bind_scalar_function<B: ExpressionBinder + ?Sized>(
     }
     let result =
         FunctionBinder::new(&context).bind_scalar_function(functions, children, function.is_operator)?;
-    let bound = result.map_err(|error| error.with_position(location).error)?;
+    let bound = result.map_err(|error| error.error.with_source_range(location, expr.query_location_length))?;
     if let crate::expression::ExpressionKind::Function(bound_function) = &bound.kind {
         if bound_function.function.stability == roastedduck_function::Stability::ConsistentWithinQuery {
             binder.binder_ref().set_always_require_rebind();

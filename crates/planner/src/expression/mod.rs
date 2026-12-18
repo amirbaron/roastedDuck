@@ -37,6 +37,8 @@ pub struct Expression {
     pub alias: roastedduck_common::ByteString,
     /// Byte offset in the query text, for error messages.
     pub query_location: Option<u64>,
+    /// Length of the SQL source range in bytes, as on the parsed expression.
+    pub query_location_length: u32,
     /// The type the expression evaluates to.
     pub return_type: LogicalType,
     pub kind: ExpressionKind,
@@ -55,6 +57,7 @@ impl Clone for Expression {
             expression_type: self.expression_type,
             alias: self.alias.clone(),
             query_location: self.query_location,
+            query_location_length: self.query_location_length,
             return_type: self.return_type.clone(),
             kind: self.kind.clone(),
             verification_stats: self.verification_stats.clone(),
@@ -382,6 +385,7 @@ impl Expression {
             expression_type,
             alias: roastedduck_common::ByteString::new(),
             query_location: None,
+            query_location_length: 0,
             return_type,
             kind,
             verification_stats: None,

@@ -547,10 +547,12 @@ pub trait ExpressionBinder: ColumnQualifier {
             return Ok(Some(unsupported(expr, "window expression is not supported here")));
         }
         let query_location = expr.query_location;
+        let query_location_length = expr.query_location_length;
         let alias = expr.alias.clone();
         match self.bind_expression(expr, depth, root_expression)? {
             BindResult::Bound(mut bound) => {
                 bound.query_location = query_location;
+                bound.query_location_length = query_location_length;
                 if !alias.is_empty() {
                     bound.alias.clone_from(&alias);
                 }

@@ -69,6 +69,7 @@ pub fn add_cast_to_type(
     }
     let bound_cast = context.casts.get_cast_function(&expression.return_type, target)?;
     let location = expression.query_location;
+    let length = expression.query_location_length;
     let mut cast = Expression::new(
         ExpressionType::OperatorCast,
         target.clone(),
@@ -79,6 +80,7 @@ pub fn add_cast_to_type(
         })),
     );
     cast.query_location = location;
+    cast.query_location_length = length;
     Ok(cast)
 }
 
@@ -290,6 +292,11 @@ impl FunctionSignature for ScalarFunction {
     }
 
     fn signature(&self) -> roastedduck_common::ByteString {
+        if self.named_varargs && let Some(ty) = &self.varargs {
+            return roastedduck_common::byte_format!(
+                "{}(**kwargs {}) -> {}", self.name.as_bytes(), ty, self.return_type
+            );
+        }
         roastedduck_common::byte_format!(
             "{} -> {}",
             call_to_bytes(self.name.as_bytes(), &self.arguments, self.varargs.as_ref()),
@@ -482,6 +489,35 @@ impl<'a> FunctionBinder<'a> {
         Some(if has_parameter { 0 } else { cost })
     }
 
+    fn no_matching_function<F: FunctionSignature>(name: &[u8], functions: &[F], arguments: &[LogicalType]) -> Error {
+        let call = call_to_bytes(name, arguments, None);
+        let signatures: Vec<roastedduck_common::ByteString> =
+            functions.iter().map(FunctionSignature::signature).collect();
+        let list =
+            signatures
+                .iter()
+                .fold(roastedduck_common::ByteString::new(), |mut list, signature| {
+                    list.push_bytes(roastedduck_common::byte_format!("\t{signature}\n"));
+                    list
+                });
+        // `BinderException::NoMatchingFunction`, caught into the binder's `ErrorData`;
+        // every function set lives in the system catalog's main schema.
+        Error::binder(roastedduck_common::byte_format!(
+            "No function matches the given name and argument types '{call}'. You might need to add \
+             explicit type casts.\n\tCandidate functions:\n{list}"
+        ))
+        .with_subtype("NO_MATCHING_FUNCTION")
+        .with_extra_info("name", name)
+        .with_extra_info("catalog", "system")
+        .with_extra_info("schema", "main")
+        .with_extra_info("call", call)
+        .with_extra_info(
+            "candidates",
+            roastedduck_common::ByteString::join(&signatures, b","),
+        )
+        .with_extra_info_round_trip()
+    }
+
     /// The best overload for `arguments` (DuckDB's `BindFunctionFromArguments`): `Ok(Err)`
     /// is a soft "no function matches"/"could not choose" error.
     pub fn bind_function<F: FunctionSignature>(
@@ -510,32 +546,7 @@ impl<'a> FunctionBinder<'a> {
             best = Some(index);
         }
         let Some(best) = best else {
-            let call = call_to_bytes(name, arguments, None);
-            let signatures: Vec<roastedduck_common::ByteString> =
-                functions.iter().map(FunctionSignature::signature).collect();
-            let list =
-                signatures
-                    .iter()
-                    .fold(roastedduck_common::ByteString::new(), |mut list, signature| {
-                        list.push_bytes(roastedduck_common::byte_format!("\t{signature}\n"));
-                        list
-                    });
-            // `BinderException::NoMatchingFunction`, caught into the binder's `ErrorData`;
-            // every function set lives in the system catalog's main schema.
-            return Ok(Err(Error::binder(roastedduck_common::byte_format!(
-                "No function matches the given name and argument types '{call}'. You might need to add \
-                 explicit type casts.\n\tCandidate functions:\n{list}"
-            ))
-            .with_subtype("NO_MATCHING_FUNCTION")
-            .with_extra_info("name", name)
-            .with_extra_info("catalog", "system")
-            .with_extra_info("schema", "main")
-            .with_extra_info("call", call)
-            .with_extra_info(
-                "candidates",
-                roastedduck_common::ByteString::join(&signatures, b","),
-            )
-            .with_extra_info_round_trip()));
+            return Ok(Err(Self::no_matching_function(name, functions, arguments)));
         };
         candidates.push(best);
         if candidates.len() > 1 {
@@ -631,6 +642,11 @@ impl<'a> FunctionBinder<'a> {
             Err(error) => return Ok(Err(error.into())),
         };
         let function = functions.functions[index].clone();
+        if function.named_varargs && children.iter().any(|child| child.alias.is_empty()) {
+            return Ok(Err(Self::no_matching_function(
+                functions.name.as_bytes(), &functions.functions, &types,
+            ).into()));
+        }
         if function.null_handling == NullHandling::Default {
             // DuckDB's `NullReturnType`: the return type if it is complete (`IsComplete`: a
             // DECIMAL without width and scale, a template or ANY is not), else SQLNULL.

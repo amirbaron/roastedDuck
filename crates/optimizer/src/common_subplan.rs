@@ -823,6 +823,7 @@ fn canonicalize_expression(
     }
     expression.alias.clear();
     expression.query_location = None;
+    expression.query_location_length = 0;
     if expression.is_volatile() {
         *can_materialize = false;
     }

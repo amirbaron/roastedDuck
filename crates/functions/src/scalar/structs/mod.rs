@@ -99,6 +99,7 @@ fn struct_pack_set(name: &str, named: bool) -> ScalarFunctionSet {
         |args, _, result| struct_pack(args, result),
     )
     .with_bind(bind_struct_pack(named));
+    function.named_varargs = named;
     function.varargs = Some(LogicalType::ANY);
     function.null_handling = NullHandling::Special;
     function.serialize = Some(Arc::new(serialize_variable_return));

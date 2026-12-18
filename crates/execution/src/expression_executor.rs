@@ -344,7 +344,8 @@ fn execute_cast(
     parameters.query_location = expression.query_location;
     let mut result = Vector::flat(expression.return_type.clone(), count);
     cast.bound_cast
-        .execute(&child, &mut result, count, &mut parameters)?;
+        .execute(&child, &mut result, count, &mut parameters)
+        .map_err(|error| error.with_source_range(expression.query_location, expression.query_location_length))?;
     Ok(result)
 }
 

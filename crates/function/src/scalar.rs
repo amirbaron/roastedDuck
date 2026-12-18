@@ -290,6 +290,8 @@ pub struct ScalarFunction {
     pub arguments: Vec<LogicalType>,
     /// Type of any additional trailing arguments, for variadic functions.
     pub varargs: Option<LogicalType>,
+    /// A variadic named signature captures aliases as argument names.
+    pub named_varargs: bool,
     pub return_type: LogicalType,
     pub kernel: ScalarKernel,
     pub null_handling: NullHandling,
@@ -368,6 +370,7 @@ impl ScalarFunction {
             name: name.into(),
             arguments,
             varargs: None,
+            named_varargs: false,
             return_type,
             kernel: Arc::new(kernel),
             null_handling: NullHandling::Default,
