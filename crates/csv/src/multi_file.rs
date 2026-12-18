@@ -975,15 +975,17 @@ pub fn url_decode(bytes: &[u8]) -> Result<ByteString> {
     Ok(result)
 }
 
-/// `HivePartitioning::GetValue`: validates when C++ constructs its VARCHAR Value.
+/// `HivePartitioning::GetValue`: validates when C++ constructs its VARCHAR Value. Only
+/// `__HIVE_DEFAULT_PARTITION__` (what a NULL is written as) is NULL for every type; a VARCHAR
+/// column reads `NULL` as the string, the other types read it (in any case) as NULL.
 pub fn hive_value(key: &[u8], value: &[u8], ty: &LogicalType, casts: &CastFunctionSet) -> Result<Value> {
-    if hive_is_null(value) {
+    if value == b"__HIVE_DEFAULT_PARTITION__" {
         return Ok(Value::null(ty.clone()));
     }
     if ty.id() == LogicalTypeId::Varchar {
         return Value::try_varchar(&url_decode(value)?);
     }
-    if value.is_empty() {
+    if hive_is_null(value) || value.is_empty() {
         return Ok(Value::null(ty.clone()));
     }
     let decoded = url_decode(value)?;
