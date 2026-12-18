@@ -13,7 +13,7 @@ use super::column_data::{
     ColumnAppendState, ColumnData, ColumnDataType, ColumnScanState, ScanCasts, UpdateRegistration,
 };
 use super::row_version_manager::RowVersionManager;
-use super::scan_state::{CollectionScanState, ScanFilterInfo, StorageIndex};
+use super::scan_state::{CollectionScanState, ScanFilterInfo, ScanSampling, StorageIndex};
 use super::segment_tree::Segment;
 use crate::VECTOR_SIZE;
 use crate::checkpoint::pointers::{PersistentColumnData, PersistentRowGroupData};
@@ -849,9 +849,8 @@ impl RowGroup {
                 return Ok(());
             }
             let max_count = (state.max_row_group_row - current_row).min(VECTOR_SIZE) as usize;
-            // SYSTEM sampling skips whole vectors.
-            if let Some(sampling) = &mut state.sampling
-                && sampling.random.next_random() > sampling.sample_rate
+            if let Some(ScanSampling::Percentage { rate, random }) = &mut state.sampling
+                && random.next_random() > *rate
             {
                 self.next_vector(state, column_ids)?;
                 continue;
@@ -860,7 +859,23 @@ impl RowGroup {
                 continue;
             }
             let mut valid_sel = std::mem::take(&mut state.valid_sel);
-            let count = self.sel_vector(options, state.vector_index, &mut valid_sel, max_count);
+            let mut count = self.sel_vector(options, state.vector_index, &mut valid_sel, max_count);
+            let row_id_start = row_start + current_row;
+            if let Some(ScanSampling::Rows(sample)) = state.sampling.as_ref()
+                && !sample.includes_all()
+            {
+                // Intersect the systematic selection with MVCC visibility.
+                // Deleted rows still occupy their original sample positions.
+                let selected = |i: &u32| sample.includes(row_id_start + u64::from(*i));
+                if count == max_count {
+                    valid_sel.clear();
+                    valid_sel.extend((0..max_count as u32).filter(selected));
+                } else {
+                    valid_sel.truncate(count);
+                    valid_sel.retain(selected);
+                }
+                count = valid_sel.len();
+            }
             if count == 0 {
                 state.valid_sel = valid_sel;
                 self.next_vector(state, column_ids)?;
@@ -868,7 +883,6 @@ impl RowGroup {
             }
             state.rows_scanned += count as u64;
             let vector_index = state.vector_index;
-            let row_id_start = row_start + current_row;
             let has_filters = filters.has_filters();
             if count == max_count && !has_filters {
                 for (index, column_id) in column_ids.iter().enumerate() {

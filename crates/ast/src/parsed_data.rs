@@ -31,6 +31,30 @@ impl SampleOptions {
     /// DuckDB's upper bound for a reservoir specified in rows.
     pub const MAX_SAMPLE_ROWS: i64 = 1_000_000_000;
 
+    /// Both a pushed-down scan and a streaming SYSTEM sample base their rate on
+    /// the input estimate. The enclosing LIMIT caps overestimates of the rate.
+    pub fn set_system_row_rate(&mut self, input_rows: u64) -> Result<u64> {
+        let rows = self
+            .sample_size
+            .as_i128()
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| Error::invalid_input("Invalid SYSTEM sample row count"))?;
+        self.sample_rate = if input_rows == 0 {
+            1.0
+        } else {
+            rows as f64 / input_rows as f64
+        };
+        Ok(rows)
+    }
+
+    pub fn system_scan_description(&self) -> String {
+        let unit = if self.is_percentage { "%" } else { " rows" };
+        format!(
+            "System: {}{unit}",
+            self.sample_size.to_varchar().unwrap_or_default()
+        )
+    }
+
     // Serialized SELECT trees bypass the SQL parser. Check the numeric domain
     // before an executor can derive any allocation sizes from the sample.
     fn validated_size(size: Value, is_percentage: bool) -> Result<Value> {

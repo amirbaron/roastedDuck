@@ -283,8 +283,7 @@ pub struct CollectionScanState {
     pub(crate) filter_sel: Vec<u32>,
     /// Rows considered before filters were applied.
     pub rows_scanned: u64,
-    /// SYSTEM sampling pushed into the scan (DuckDB's `ScanSamplingInfo` with the
-    /// state's `random`): the vectors to skip.
+    /// SYSTEM sampling pushed into the scan (DuckDB's `ScanSamplingInfo`).
     pub sampling: Option<ScanSampling>,
     /// The client's casts, for the casts of extracts pushed into the scan.
     pub casts: Option<ScanCasts>,
@@ -299,12 +298,40 @@ pub trait ScanRandom: std::fmt::Debug + Send + Sync {
     fn next_random(&mut self) -> f64;
 }
 
-/// SYSTEM sampling of a scan: each vector is kept with probability `sample_rate`
-/// (DuckDB's `ScanSamplingInfo`).
+/// Percentage samples draw once per vector. Row-count samples use a single
+/// seeded phase across the entire relation, independent of scan scheduling.
 #[derive(Debug)]
-pub struct ScanSampling {
-    pub sample_rate: f64,
-    pub random: Box<dyn ScanRandom>,
+pub enum ScanSampling {
+    Percentage { rate: f64, random: Box<dyn ScanRandom> },
+    Rows(SystemRowSample),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SystemRowSample {
+    rate: f64,
+    phase: f64,
+}
+
+impl SystemRowSample {
+    pub fn new(rate: f64, phase: f64) -> Self {
+        Self {
+            rate: rate.clamp(0.0, 1.0),
+            phase,
+        }
+    }
+
+    /// Cross an integer threshold at this row. Computing both products
+    /// directly avoids drift from adding a small rate many times.
+    #[inline]
+    pub fn includes(self, row: u64) -> bool {
+        self.rate >= 1.0
+            || ((row + 1) as f64 * self.rate + self.phase).floor()
+                > (row as f64 * self.rate + self.phase).floor()
+    }
+
+    pub fn includes_all(self) -> bool {
+        self.rate >= 1.0
+    }
 }
 
 /// Options of a table scan (DuckDB's `TableScanOptions`).

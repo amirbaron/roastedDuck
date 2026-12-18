@@ -1,0 +1,38 @@
+# name: conformance/regressions/system_sample_rows.test
+# description: Seeded SYSTEM row samples agree across scan and streaming paths and respect visibility
+# group: [regressions]
+
+statement ok
+SET threads=1;
+
+statement ok
+CREATE TABLE sample_source AS SELECT i FROM range(10000) t(i);
+
+query I
+SELECT list(i ORDER BY i) FROM (SELECT i FROM sample_source USING SAMPLE 7 ROWS (system,42));
+----
+[340, 1769, 3197, 4626, 6054, 7483, 8912]
+
+query I
+SELECT list(i ORDER BY i) FROM (SELECT i FROM range(10000) t(i) USING SAMPLE 7 ROWS (system,42));
+----
+[340, 1769, 3197, 4626, 6054, 7483, 8912]
+
+query I
+SELECT list(i ORDER BY i) FROM (SELECT i FROM sample_source USING SAMPLE 7 ROWS (system,999));
+----
+[1253, 2682, 4110, 5539, 6968, 8396, 9825]
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM sample_source WHERE i % 2 = 0;
+
+query I
+SELECT list(i ORDER BY i) FROM (SELECT i FROM sample_source USING SAMPLE 7 ROWS (system,42));
+----
+[1769, 3197, 7483]
+
+statement ok
+ROLLBACK;

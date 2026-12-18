@@ -508,21 +508,9 @@ impl<'a> ExportContext<'a> {
             } => self.export_distinct(op, distinct_targets, order_by.as_ref().map(|order| &order.orders[..])),
             LogicalKind::Window { .. } | LogicalKind::Unnest { .. } => self.export_context_expressions(op),
             LogicalKind::Sample { sample_options } => {
-                if sample_options.seed.is_some() != sample_options.repeatable {
-                    return Err(unsupported_feature("SQL sampling seeds imply repeatable sampling"));
-                }
-                if sample_options.seed.is_some_and(|seed| seed > i64::MAX as u64) {
-                    return Err(unsupported_feature("The sampling seed has no SQL spelling"));
-                }
                 let fields = Self::create_fields(op)?;
                 let child = self.export_child(&op.children[0])?;
-                let mut select = Self::forward_fields(&child, &fields, false);
-                select.sample = Some(sample_options.clone());
-                select.from_table = Box::new(create_subquery(child));
-                Ok(ExportRelation {
-                    query: select_query(select),
-                    fields,
-                })
+                Self::sample_relation(child, fields, sample_options.clone())
             }
             LogicalKind::SetOperation { operator_type, setop_all, .. } => {
                 let fields = Self::create_fields(op)?;
@@ -646,9 +634,6 @@ impl<'a> ExportContext<'a> {
         let function_name = String::from_utf8_lossy(get.function.name.as_bytes()).into_owned();
         if !op.children.is_empty() {
             return Err(unsupported_source(&function_name, "input_child"));
-        }
-        if get.sample_options.is_some() {
-            return Err(unsupported_source(&function_name, "sample"));
         }
         if !get.file_filters.filters.is_empty() || get.file_filters.total_files.is_some() {
             return Err(unsupported_feature(
@@ -784,6 +769,43 @@ impl<'a> ExportContext<'a> {
         }
         select.where_clause = conjoin(exported).map(Box::new);
         set_child_scope(&mut select, source, plain);
+        let relation = ExportRelation {
+            query: select_query(select),
+            fields,
+        };
+        let Some(mut sample) = get.sample_options.clone() else {
+            return Ok(relation);
+        };
+        // The optimizer can choose a seed and compute a rate for a scan.
+        // Only an explicit REPEATABLE seed belongs in the exported SQL.
+        if !sample.repeatable {
+            sample.seed = None;
+        }
+        sample.sample_rate = -1.0;
+        let fields = relation.fields.clone();
+        let child = ExportedChild {
+            relation,
+            alias: self.next_alias(b""),
+        };
+        Self::sample_relation(child, fields, sample)
+    }
+
+    fn sample_relation(
+        child: ExportedChild,
+        fields: Vec<ExportField>,
+        sample: Box<roastedduck_ast::SampleOptions>,
+    ) -> ExportResult<ExportRelation> {
+        if sample.seed.is_some() != sample.repeatable {
+            return Err(unsupported_feature(
+                "SQL sampling seeds imply repeatable sampling",
+            ));
+        }
+        if sample.seed.is_some_and(|seed| seed > i64::MAX as u64) {
+            return Err(unsupported_feature("The sampling seed has no SQL spelling"));
+        }
+        let mut select = Self::forward_fields(&child, &fields, false);
+        select.sample = Some(sample);
+        select.from_table = Box::new(create_subquery(child));
         Ok(ExportRelation {
             query: select_query(select),
             fields,

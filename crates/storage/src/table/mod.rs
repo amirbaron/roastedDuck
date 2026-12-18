@@ -40,7 +40,7 @@ pub use row_group_reorderer::{
 pub use row_version_manager::RowVersionManager;
 pub use scan_state::{
     CollectionScanState, ParallelCollectionScanState, ParallelTableScanState, ScanFilter, ScanFilterInfo,
-    ScanRandom, ScanSampling, StorageIndex, TableScanOptions, TableScanState,
+    ScanRandom, ScanSampling, StorageIndex, SystemRowSample, TableScanOptions, TableScanState,
 };
 pub use segment_tree::{Segment, SegmentNode, SegmentTree};
 pub use update_segment::{UpdateSegment, UpdateVersion};

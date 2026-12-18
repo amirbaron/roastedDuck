@@ -536,9 +536,9 @@ impl Optimizer {
         let plan = self.run(OptimizerType::RowGroupPruner, plan, |optimizer, plan| {
             Ok(crate::row_group_pruner::optimize(optimizer, plan))
         })?;
-        // SYSTEM samples of table scans skip vectors in the scan.
-        let plan = self.run(OptimizerType::SamplingPushdown, plan, |_, mut plan| {
-            crate::sampling_pushdown::push_down_sampling(&mut plan);
+        // Unfiltered table scans implement SYSTEM sampling directly.
+        let plan = self.run(OptimizerType::SamplingPushdown, plan, |optimizer, mut plan| {
+            crate::sampling_pushdown::push_down_sampling(optimizer, &mut plan)?;
             Ok(plan)
         })?;
         // ORDER BY + LIMIT becomes a Top-N.

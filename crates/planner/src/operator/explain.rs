@@ -210,10 +210,7 @@ impl LogicalOperator {
                 if let Some(sample_options) = &get.sample_options {
                     result.insert(
                         "Sample Method".to_owned(),
-                        format!(
-                            "System: {}%",
-                            sample_options.sample_size.to_varchar().unwrap_or_default()
-                        ),
+                        sample_options.system_scan_description(),
                     );
                 }
                 for (key, value) in get.file_filters.explain_params() {

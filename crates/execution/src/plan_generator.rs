@@ -473,7 +473,7 @@ impl PlanGenerator {
             sample_method: get
                 .sample_options
                 .as_ref()
-                .map(|sample| format!("System: {}%", sample.sample_size.to_varchar().unwrap_or_default())),
+                .map(|sample| sample.system_scan_description()),
             file_filters: get.file_filters.explain_params(),
         };
         let mut scan = PhysicalSeqScan::new(
@@ -490,9 +490,12 @@ impl PlanGenerator {
         .with_row_group_order(get.row_group_order.clone())
         .with_casts(Arc::clone(&context.client.casts));
         if let Some(sample) = &get.sample_options {
-            // DuckDB's `ScanSamplingInfo`: the percentage as a fraction.
-            let percentage = sample.sample_size.as_f64().unwrap_or(100.0);
-            scan = scan.with_sampling(percentage / 100.0, sample.seed);
+            scan = if sample.is_percentage {
+                let percentage = sample.sample_size.as_f64().unwrap_or(100.0);
+                scan.with_sampling(percentage / 100.0, sample.seed)
+            } else {
+                scan.with_row_sampling(sample.sample_rate, sample.seed)
+            };
         }
         Ok(Arc::new(scan))
     }
@@ -1255,6 +1258,20 @@ impl PlanGenerator {
                 prepare(child)?;
             }
         }
+        // Row sampling over a filtered scan or subquery stays above its input.
+        // Calculate the rate before planning consumes the logical child.
+        let system_rows = if let LogicalKind::Sample { sample_options } = &mut op.kind
+            && sample_options.method == roastedduck_ast::SampleMethod::SystemSample
+            && !sample_options.is_percentage
+        {
+            let input_rows = op
+                .children
+                .first_mut()
+                .map_or(0, LogicalOperator::estimate_cardinality);
+            Some(sample_options.set_system_row_rate(input_rows)?)
+        } else {
+            None
+        };
         let operator_type = op.operator_type();
         let LogicalOperator {
             kind,
@@ -2043,19 +2060,30 @@ impl PlanGenerator {
                     roastedduck_ast::SampleMethod::ReservoirSample => {
                         Arc::new(PhysicalReservoirSample::new(types, *sample_options, child))
                     }
-                    method => {
-                        if !sample_options.is_percentage {
-                            let name = if method == roastedduck_ast::SampleMethod::SystemSample {
-                                "System"
-                            } else {
-                                "Bernoulli"
-                            };
-                            return Err(Error::parser(format!(
-                                "Sample method {name} cannot be used with a discrete sample count, either switch \
+                    _ => {
+                        if !sample_options.is_percentage && system_rows.is_none() {
+                            return Err(Error::parser(
+                                "Sample method Bernoulli cannot be used with a discrete sample count, either switch \
                                  to reservoir sampling or use a sample_size"
-                            )));
+                            ));
                         }
-                        Arc::new(PhysicalStreamingSample::new(types, &sample_options, child)?)
+                        let sample: PhysicalRef = Arc::new(PhysicalStreamingSample::new(
+                            types.clone(),
+                            &sample_options,
+                            child,
+                            system_rows,
+                        )?);
+                        if let Some(rows) = system_rows {
+                            self.record_estimate(&sample, estimated_cardinality.unwrap_or(0));
+                            self.plan_limit(
+                                types,
+                                BoundLimitNode::ConstantValue(rows),
+                                BoundLimitNode::Unset,
+                                sample,
+                            )
+                        } else {
+                            sample
+                        }
                     }
                 }
             }

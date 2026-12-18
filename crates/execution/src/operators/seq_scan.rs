@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use roastedduck_common::{Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_function::random::RandomEngine;
-use roastedduck_storage::table::{RowGroupOrderOptions, ScanCasts, ScanRandom, ScanSampling};
+use roastedduck_storage::table::{
+    RowGroupOrderOptions, ScanCasts, ScanRandom, ScanSampling, SystemRowSample,
+};
 use roastedduck_storage::table_filter::DynamicTableFilterSet;
 use roastedduck_storage::{
     DataTable, ParallelTableScanState, StorageIndex, TableFilterSet, TableScanState, Transaction,
@@ -49,14 +51,36 @@ pub struct PhysicalSeqScan {
     is_index_scan: AtomicBool,
     /// What `EXPLAIN` shows about the scan.
     explain: ScanExplainInfo,
-    /// SYSTEM sampling pushed into the scan: the fraction of vectors to keep and the
-    /// `REPEATABLE` seed (DuckDB's `extra_info.sample_options`).
-    sampling: Option<(f64, Option<u64>)>,
+    /// SYSTEM sampling pushed into the scan (DuckDB's `extra_info.sample_options`).
+    sampling: Option<SystemSampling>,
     /// The order to read the row groups in (DuckDB's `TableScanBindData::order_options`).
     row_group_order: Option<RowGroupOrderOptions>,
     /// The client's casts, for the casts of extracts pushed into the scan (the client
     /// context of DuckDB's scan states).
     casts: Option<Arc<CastFunctionSet>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SystemSampling {
+    Percentage { rate: f64, seed: Option<u64> },
+    Rows(SystemRowSample),
+}
+
+impl SystemSampling {
+    fn initialize(self, committed: bool) -> ScanSampling {
+        match self {
+            Self::Rows(sample) => ScanSampling::Rows(sample),
+            Self::Percentage { rate, seed } => {
+                // DuckDB seeds only the committed data's engine.
+                let seed = seed.filter(|_| committed);
+                let random = seed.map_or_else(RandomEngine::default, RandomEngine::new);
+                ScanSampling::Percentage {
+                    rate,
+                    random: Box::new(SamplingRandom(random)),
+                }
+            }
+        }
+    }
 }
 
 /// [`RandomEngine`] as the storage's sampling random source.
@@ -236,7 +260,19 @@ impl PhysicalSeqScan {
     /// `sample_rate`, drawn from an engine seeded with `seed` if given.
     #[must_use]
     pub fn with_sampling(mut self, sample_rate: f64, seed: Option<u64>) -> Self {
-        self.sampling = Some((sample_rate, seed));
+        self.sampling = Some(SystemSampling::Percentage {
+            rate: sample_rate,
+            seed,
+        });
+        self
+    }
+
+    #[must_use]
+    pub fn with_row_sampling(mut self, rate: f64, seed: Option<u64>) -> Self {
+        let phase = seed
+            .map_or_else(RandomEngine::default, RandomEngine::new)
+            .next_random();
+        self.sampling = Some(SystemSampling::Rows(SystemRowSample::new(rate, phase)));
         self
     }
 
@@ -422,17 +458,9 @@ impl Source for PhysicalSeqScan {
         if let Some(casts) = &self.casts {
             state.set_casts(ScanCasts(Arc::clone(casts)));
         }
-        if let Some((sample_rate, seed)) = self.sampling {
-            // DuckDB seeds the committed data's engine only.
-            let table_random = seed.map_or_else(RandomEngine::default, RandomEngine::new);
-            state.table_state.sampling = Some(ScanSampling {
-                sample_rate,
-                random: Box::new(SamplingRandom(table_random)),
-            });
-            state.local_state.sampling = Some(ScanSampling {
-                sample_rate,
-                random: Box::new(SamplingRandom(RandomEngine::default())),
-            });
+        if let Some(sampling) = self.sampling {
+            state.table_state.sampling = Some(sampling.initialize(true));
+            state.local_state.sampling = Some(sampling.initialize(false));
         }
         Ok(SeqScanLocal {
             state,
