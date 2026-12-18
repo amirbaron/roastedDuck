@@ -52,6 +52,18 @@ impl Default for RelationStats {
 /// The statistics of a scanned column of a base table (DuckDB's table scan
 /// `statistics_extended`): none while the transaction has uncommitted changes to the
 /// table, none for the row id and generated columns.
+/// A table function's statistics of `column` (`get.function.statistics(context, bind_data,
+/// column)`), with its error: corrupt statistics in a file fail the query, as C++'s callback
+/// throws.
+pub fn try_table_function_statistics(get: &LogicalGet, column: u64) -> roastedduck_common::Result<Option<BaseStatistics>> {
+    let Some(statistics) = get.function.statistics.as_ref() else {
+        return Ok(None);
+    };
+    Ok(statistics(get.bind_data.as_deref(), column)?
+        .and_then(|stats| stats.downcast::<BaseStatistics>().ok())
+        .map(|stats| *stats))
+}
+
 pub fn table_column_statistics(
     context: &ClientContext,
     get: &LogicalGet,
@@ -62,11 +74,10 @@ pub fn table_column_statistics(
         return None;
     }
     if !get.is_native_table() {
-        // A table function's own statistics (`get.function.statistics`).
-        let statistics = get.function.statistics.as_ref()?;
-        return statistics(get.bind_data.as_deref(), column)
-            .and_then(|stats| stats.downcast::<BaseStatistics>().ok())
-            .map(|stats| *stats);
+        // A table function's own statistics (`get.function.statistics`). Join ordering only
+        // estimates with them; the statistics propagator, which runs on every plan with
+        // such a scan, raises their errors (`try_table_function_statistics`).
+        return try_table_function_statistics(get, column).ok().flatten();
     }
     let entry = get.table.as_ref()?;
     let EntryKind::Table(table) = &entry.kind else {

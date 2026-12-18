@@ -35,7 +35,7 @@ const MAX_RECURSION_DEPTH: u32 = 64;
 
 /// The error thrown by the C++ protocol for malformed input
 /// (`TProtocolException::INVALID_DATA`).
-fn invalid_data() -> Error {
+pub(crate) fn invalid_data() -> Error {
     Error::new(
         roastedduck_common::ErrorKind::Invalid,
         "TProtocolException: Invalid data",
@@ -534,8 +534,10 @@ impl<T: ThriftValue> ThriftValue for Vec<T> {
     }
 }
 
-/// Declares a Thrift enumeration: an `i32` newtype with a constant per value, which keeps
-/// values outside the declared set (as the C++ code does).
+/// Declares a Thrift enumeration: an `i32` newtype with a constant per value. Reading a value
+/// outside the declared set fails, as 2.0.1's generated readers do (`SafeEnumCast` in
+/// `third_party/parquet/parquet_types.cpp` throws `TProtocolException::INVALID_DATA` for
+/// every enum field it reads).
 macro_rules! thrift_enum {
     ($(#[$meta:meta])* $name:ident { $($variant:ident = $value:expr),* $(,)? }) => {
         $(#[$meta])*
@@ -560,7 +562,11 @@ macro_rules! thrift_enum {
             const TYPE: u8 = $crate::thrift::compact_type::I32;
 
             fn read(reader: &mut $crate::thrift::CompactReader<'_>) -> roastedduck_common::Result<Self> {
-                reader.read_i32().map(Self)
+                let value = Self(reader.read_i32()?);
+                if value.name().is_none() {
+                    return Err($crate::thrift::invalid_data());
+                }
+                Ok(value)
             }
 
             fn write(&self, writer: &mut $crate::thrift::CompactWriter) {
@@ -732,6 +738,33 @@ mod tests {
         let (read, len): (SchemaElement, usize) = read_from(&bytes).unwrap();
         assert_eq!(len, bytes.len());
         assert_eq!(read, element);
+    }
+
+    #[test]
+    fn undeclared_enum_values_are_invalid_data() {
+        // `SafeEnumCast`: a page type of 4 (or an encoding of 1, a gap in the enum) fails.
+        for (field, value) in [(1i16, 4), (1, -1)] {
+            let mut writer = CompactWriter::new();
+            writer.write_struct_begin();
+            writer.write_field_begin(field, compact_type::I32);
+            writer.write_i32(value);
+            writer.write_field_begin(2, compact_type::I32);
+            writer.write_i32(0);
+            writer.write_field_begin(3, compact_type::I32);
+            writer.write_i32(0);
+            writer.write_struct_end();
+            let error = read_from::<PageHeader>(&writer.into_bytes()).unwrap_err();
+            assert_eq!(error.to_string(), "Invalid Error: TProtocolException: Invalid data");
+        }
+        let mut writer = CompactWriter::new();
+        writer.write_struct_begin();
+        writer.write_field_begin(1, compact_type::I32);
+        writer.write_i32(10);
+        writer.write_field_begin(2, compact_type::I32);
+        writer.write_i32(1);
+        writer.write_struct_end();
+        let error = read_from::<DictionaryPageHeader>(&writer.into_bytes()).unwrap_err();
+        assert_eq!(error.to_string(), "Invalid Error: TProtocolException: Invalid data");
     }
 
     #[test]

@@ -117,7 +117,14 @@ impl NumericKind {
             Self::TimestampMs => Value::timestamp_ms(int() as i64),
             Self::TimestampNs => Value::timestamp_ns(int() as i64),
             Self::TimestampTzNs => Value::timestamp_tz_ns(int() as i64),
-            Self::TimeTz => Value::time_tz(TimeTz(int() as i64 as u64)),
+            // `TimeTZStatsUnifier`: the statistics hold the normalized microseconds of the
+            // day, rendered as `ParquetIntToTimeTZ` reads them (offset +00).
+            Self::TimeTz => {
+                use crate::column_reader::values::FixedConversion as _;
+                let bits = crate::column_reader::values::TimeTzFromUs::convert(&(int() as i64).to_le_bytes())
+                    .unwrap_or_default();
+                Value::time_tz(TimeTz(bits as u64))
+            }
             Self::U32 => Value::uinteger(int() as u32),
             Self::U64 => Value::ubigint(int() as u64),
             Self::F32 => Value::float(float() as f32),

@@ -207,7 +207,8 @@ fn set_arrow_struct_format(
     map_is_parent: bool,
 ) -> Result<()> {
     child.set_format(c"+s");
-    for (name, child_type) in ty.struct_children().unwrap_or_default() {
+    // `TupleType::NamedChildren`: a TUPLE's members are named `element1`, ...
+    for (name, child_type) in &ty.named_struct_children() {
         let mut field = SchemaField::new(name);
         set_arrow_format(&mut field, child_type, options)?;
         child.children.push(field);

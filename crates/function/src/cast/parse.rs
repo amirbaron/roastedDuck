@@ -740,8 +740,11 @@ fn scan_decimal_digits<S: NumberState, const NEG: bool, const ALLOW_EXPONENT: bo
                 byte = buf[pos];
             }
             if is_space(byte) {
-                // Only whitespace may follow; like DuckDB, a lone sign followed by spaces
-                // counts as a number (zero).
+                // A sign followed only by whitespace is not a number (2.0.1's
+                // `IntegerCastLoop`); otherwise only whitespace may follow.
+                if pos == start {
+                    return false;
+                }
                 return buf[pos..].iter().all(|&b| is_space(b)) && state.finalize::<NEG>() && len > start;
             }
             if ALLOW_EXPONENT && (byte == b'e' || byte == b'E') {
@@ -1235,6 +1238,14 @@ mod tests {
         assert_eq!(i8::parse_text(b"0x80", false), None);
         assert_eq!(i32::parse_text(b"007", true), None);
         assert_eq!(i32::parse_text(b"+7", true), None);
+        // 2.0.1: a sign followed only by whitespace is not a number.
+        assert_eq!(int("- "), None);
+        assert_eq!(int("+ "), None);
+        assert_eq!(int("-1 "), Some(-1));
+        assert_eq!(int("1. "), Some(1));
+        assert_eq!(i128::parse_text(b"- ", false), None);
+        assert_eq!(parse_decimal(b"- ", 10, 2), None);
+        assert_eq!(parse_decimal(b"-.5 ", 4, 1), Some(-5));
     }
 
     #[test]

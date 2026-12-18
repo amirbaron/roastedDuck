@@ -190,12 +190,19 @@ impl ListReader {
         &mut self.child
     }
 
+    /// `InitializeRead`. C++ creates the column readers anew for each row group
+    /// (`ParquetReader::InitializeScan` runs per row group), so a reader starts a row group
+    /// without skips or child values left from the previous one; this reader is reused across
+    /// row groups and drops them here. Skips registered for the rest of the previous row group
+    /// (a filter that ruled out its last vectors) must not apply to the next one.
     pub fn initialize_read(
         &mut self,
         row_group_index: usize,
         row_group: &RowGroup,
         context: &ReaderContext,
     ) -> Result<()> {
+        self.pending_skips = 0;
+        self.overflow_child_count = 0;
         self.child.initialize_read(row_group_index, row_group, context)
     }
 

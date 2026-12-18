@@ -100,9 +100,10 @@ pub type TableFunctionVirtualColumns = Arc<
 >;
 
 /// The statistics of column `column` of a call (DuckDB's `table_statistics_t`):
-/// `roastedduck_storage::statistics::BaseStatistics`, boxed as `Any`.
+/// `roastedduck_storage::statistics::BaseStatistics`, boxed as `Any`. An error (e.g. corrupt
+/// statistics in a file) fails the query, as the exception thrown by C++'s callback does.
 pub type TableFunctionStatistics =
-    Arc<dyn Fn(Option<&dyn FunctionData>, u64) -> Option<Box<dyn std::any::Any + Send>> + Send + Sync>;
+    Arc<dyn Fn(Option<&dyn FunctionData>, u64) -> Result<Option<Box<dyn std::any::Any + Send>>> + Send + Sync>;
 
 /// The statistics of one partition (row group) of a table function's data, for
 /// statistics-based query answering (DuckDB's `PartitionRowGroup`).

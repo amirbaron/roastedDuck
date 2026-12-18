@@ -232,9 +232,33 @@ impl Path {
     }
 }
 
+/// `FileSystem::JoinPath`: `b` joined onto `a` as normalized [`Path`]s. A remote URL's
+/// `?query` suffix (an object version, an SSE-C key, ...) stays at the very end.
+pub fn join_path(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
+    if let Some(scheme) = find(a, b"://")
+        && let Some(query) = a[scheme + 3..].iter().position(|&c| c == b'?')
+    {
+        let query = scheme + 3 + query;
+        let mut joined = Path::from_string(&a[..query])?.join_str(b)?.to_bytes();
+        joined.extend_from_slice(&a[query..]);
+        return Ok(joined);
+    }
+    Ok(Path::from_string(a)?.join_str(b)?.to_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_path_keeps_the_query_last() {
+        assert_eq!(join_path(b"dir/", b"data_0.csv").unwrap(), b"dir/data_0.csv");
+        assert_eq!(join_path(b"./out", b"data_0.csv").unwrap(), b"out/data_0.csv");
+        assert_eq!(
+            join_path(b"s3://bucket/dir?versionId=1", b"f.parquet").unwrap(),
+            b"s3://bucket/dir/f.parquet?versionId=1"
+        );
+    }
 
     fn join(parts: &[&str]) -> String {
         let mut path = Path::from_string(parts[0].as_bytes()).unwrap();

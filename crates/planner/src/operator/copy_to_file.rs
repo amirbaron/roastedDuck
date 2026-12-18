@@ -275,13 +275,14 @@ impl FilenamePattern {
             .any(|segment| matches!(segment, FileNameSegment::UuidV4 | FileNameSegment::UuidV7))
     }
 
-    /// `CreateFilename`: `<path>/<name>.<extension>`.
+    /// `CreateFilename`: `<name>.<extension>` joined onto `path` with `FileSystem::JoinPath`,
+    /// which normalizes the path (no `dir//name` for a `path` ending in `/`).
     pub fn create_filename(
         &self,
         path: &[u8],
         extension: &str,
         offset: u64,
-    ) -> roastedduck_common::ByteString {
+    ) -> roastedduck_common::Result<roastedduck_common::ByteString> {
         let mut result = roastedduck_common::ByteString::new();
         for segment in &self.segments {
             match segment {
@@ -291,8 +292,8 @@ impl FilenamePattern {
                 FileNameSegment::Offset => result += &offset.to_string(),
             }
         }
-        let separator = if path.is_empty() { "" } else { "/" };
-        roastedduck_common::byte_format!("{path}{separator}{result}.{extension}")
+        let name = roastedduck_common::byte_format!("{result}.{extension}");
+        roastedduck_common::path::join_path(path, name.as_bytes()).map(roastedduck_common::ByteString::from)
     }
 }
 

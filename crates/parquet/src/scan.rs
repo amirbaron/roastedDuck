@@ -82,41 +82,56 @@ pub use roastedduck_csv::multi_file::{
 
 /// `MultiFileScanStats`: the statistics of a column from the metadata already read
 /// while binding: of the single file, or merged over all files with `union_by_name`.
-fn read_parquet_statistics(bind_data: Option<&dyn FunctionData>, column: u64) -> Option<Box<dyn Any + Send>> {
-    let data = bind_data?.as_any().downcast_ref::<ParquetBindData>()?;
-    let reader = data
+fn read_parquet_statistics(bind_data: Option<&dyn FunctionData>, column: u64) -> Result<Option<Box<dyn Any + Send>>> {
+    let Some(data) = bind_data.and_then(|data| data.as_any().downcast_ref::<ParquetBindData>()) else {
+        return Ok(None);
+    };
+    let Some(reader) = data
         .initial_reader
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone()?;
-    let index = usize::try_from(column)
+        .clone()
+    else {
+        return Ok(None);
+    };
+    let Some(index) = usize::try_from(column)
         .ok()
-        .filter(|&index| index < data.names.len())?;
+        .filter(|&index| index < data.names.len())
+    else {
+        return Ok(None);
+    };
     let name = &data.names[index];
     let column_statistics = |reader: &ParquetReader| {
         if data.file_row_number_idx == Some(index) {
-            reader.row_number_statistics()
+            Ok(reader.row_number_statistics())
         } else {
             reader.read_statistics(name, &data.casts)
         }
     };
     let stats = if data.files.expand_result() == FileExpandResult::MultipleFiles {
         if !data.file_options.union_by_name {
-            return None;
+            return Ok(None);
         }
-        let mut merged = column_statistics(&reader)?;
+        let Some(mut merged) = column_statistics(&reader)? else {
+            return Ok(None);
+        };
         for union_reader in data.union_readers.iter().skip(1) {
-            let stats = column_statistics(union_reader)?;
+            let Some(stats) = column_statistics(union_reader)? else {
+                return Ok(None);
+            };
             if merged.logical_type() != stats.logical_type() {
-                return None;
+                return Ok(None);
             }
             merged.merge(&stats);
         }
         merged
     } else {
-        column_statistics(&reader)?
+        let Some(stats) = column_statistics(&reader)? else {
+            return Ok(None);
+        };
+        stats
     };
-    Some(Box::new(stats))
+    Ok(Some(Box::new(stats)))
 }
 
 /// A row group of the file of a single-file scan (`ParquetPartitionRowGroup`).

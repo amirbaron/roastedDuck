@@ -689,6 +689,16 @@ impl Vector {
         unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<T>(), len) }
     }
 
+    /// The bytes of the data slots (16-byte aligned), copying the buffer first if it is
+    /// shared: for writers that keep where a vector's values are while filling it (DuckDB's
+    /// `FlatVector::GetDataMutable`).
+    pub fn values_bytes_mut(&mut self) -> &mut [u8] {
+        let buffer = Arc::make_mut(&mut self.storage_mut().data);
+        let len = buffer.len();
+        // SAFETY: `make_mut` guarantees unique access, and the bytes are always initialised.
+        unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr(), len) }
+    }
+
     /// Values, selection and validity in one view (DuckDB's `ToUnifiedFormat`).
     ///
     /// Sequence vectors must be flattened before calling this.
