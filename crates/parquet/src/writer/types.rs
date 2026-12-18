@@ -292,7 +292,10 @@ numeric_cast!(
 numeric_cast!(
     /// `TIMESTAMP_S` as INT64 microseconds (`ParquetTimestampSOperator`).
     TimestampSec, i64 => i64, INT64, DeltaBinaryPacked, true, |value| {
-        // `FromEpochSecondsPossiblyInfinite` scales infinities too (and so rejects them).
+        // `FromEpochSecondsPossiblyInfinite` keeps the infinities and scales the rest.
+        if value == i64::MAX || value == -i64::MAX {
+            return Ok(value);
+        }
         value
             .checked_mul(1_000_000)
             .ok_or_else(|| Error::conversion("Could not convert Timestamp(S) to Timestamp(US)"))
@@ -300,8 +303,9 @@ numeric_cast!(
 );
 numeric_cast!(
     /// TIME WITH TIME ZONE as INT64 UTC microseconds of the day (`ParquetTimeTZOperator`,
-    /// `Time::NormalizeTimeTZ`), without statistics (its operator has none).
-    TimeTz, i64 => i64, INT64, DeltaBinaryPacked, true, false, |value| {
+    /// `Time::NormalizeTimeTZ`), with the minimum and maximum of those values as statistics
+    /// (`NumericStatisticsState<int64_t, int64_t>`).
+    TimeTz, i64 => i64, INT64, DeltaBinaryPacked, true, |value| {
         const MICROS_PER_DAY: i64 = 86_400_000_000;
         let time = roastedduck_types::TimeTz(value as u64);
         let shift = -i64::from(time.offset()) * 1_000_000;
