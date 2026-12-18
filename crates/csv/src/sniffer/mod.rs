@@ -363,7 +363,7 @@ impl<'a> CsvSniffer<'a> {
         let mut candidates = std::mem::take(&mut self.best_sql_types_candidates_per_column_idx);
         self.sniff_types(&data_chunk, &mut state_machine, &mut candidates, start_row)?;
         let mut potential_header = Vec::with_capacity(data_chunk.column_count());
-        if data_chunk.len() > 0 {
+        if !data_chunk.is_empty() {
             for column in data_chunk.columns() {
                 potential_header.push(if column.is_null(0) {
                     None

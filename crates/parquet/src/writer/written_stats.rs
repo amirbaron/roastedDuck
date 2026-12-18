@@ -452,7 +452,6 @@ pub fn gather(
         }
     }
     // `nested_stats`: the LIST and STRUCT columns in schema order.
-    let mut nested_names = nested_names;
     nested_names.sort_by_key(|(index, _)| *index);
     let mut column_statistics: Vec<(roastedduck_common::ByteString, Vec<(String, Value)>)> = nested_names
         .into_iter()

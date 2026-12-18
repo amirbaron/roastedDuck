@@ -257,7 +257,7 @@ pub struct LeafReader {
     /// use; `DictionaryDecoder`'s `filter_result`).
     dictionary_filters: Vec<Option<Vec<bool>>>,
     pending_skips: u64,
-    /// The OffsetIndex of the column chunk and the rows of the row group that may match the
+    /// The `OffsetIndex` of the column chunk and the rows of the row group that may match the
     /// filters, set only when the page index can skip pages of this chunk
     /// (`offset_index`, `page_index_rows`).
     page_index: Option<Arc<crate::page_index::RowGroupPageIndex>>,
@@ -453,7 +453,7 @@ impl LeafReader {
         self.page_index = Some(Arc::clone(page_index));
     }
 
-    /// The OffsetIndex of the chunk when its pages are skipped with it.
+    /// The `OffsetIndex` of the chunk when its pages are skipped with it.
     fn offset_index(&self) -> Option<&crate::thrift::OffsetIndex> {
         self.page_index
             .as_ref()
@@ -509,7 +509,7 @@ impl LeafReader {
         Ok(true)
     }
 
-    /// `ColumnReader::VerifyPageAgainstOffsetIndex`: the row count the OffsetIndex gives for
+    /// `ColumnReader::VerifyPageAgainstOffsetIndex`: the row count the `OffsetIndex` gives for
     /// the page at `header_location` must match the page's value count.
     fn verify_page_against_offset_index(&self, header_location: u64, header: &PageHeader) -> Result<()> {
         let Some(offset_index) = self.offset_index() else {

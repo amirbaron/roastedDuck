@@ -47,7 +47,7 @@ pub enum ColumnReader {
     Geometry(Box<GeometryReader>),
     /// `VariantColumnReader`.
     Variant(Box<VariantReader>),
-    /// An INT96 column read as STRUCT(date DATE, time TIME_NS) (`int96_as='struct'`: an
+    /// An INT96 column read as STRUCT(date DATE, time `TIME_NS`) (`int96_as='struct'`: an
     /// `ExpressionColumnReader` with `__internal_int96_as_struct` over the raw 12 bytes).
     Int96Struct(Box<Int96StructReader>),
 }
@@ -492,7 +492,7 @@ impl ColumnReader {
     }
 
     /// `InitializePageIndex`: the readers of non-repeated column chunks with an
-    /// OffsetIndex skip the pages without rows that may match. Lists skip by reading.
+    /// `OffsetIndex` skip the pages without rows that may match. Lists skip by reading.
     pub fn initialize_page_index(&mut self, page_index: &Arc<crate::page_index::RowGroupPageIndex>) {
         match self {
             Self::Leaf(leaf) => leaf.initialize_page_index(page_index),

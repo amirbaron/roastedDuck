@@ -701,8 +701,7 @@ fn utf8_sequence(input: &[u8], start: usize) -> Utf8Sequence {
     if input.len() - start < extra + 1 {
         return Utf8Sequence::Incomplete;
     }
-    for i in start + 1..=start + extra {
-        let byte = input[i];
+    for (i, &byte) in input.iter().enumerate().take(start + extra + 1).skip(start + 1) {
         if byte & 0xC0 != 0x80 {
             return Utf8Sequence::Mismatch(i);
         }

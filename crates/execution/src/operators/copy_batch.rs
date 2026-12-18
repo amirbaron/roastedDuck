@@ -194,7 +194,7 @@ impl CopyBatchSlicer {
                 return remaining;
             }
             let fixed = self.fixed_row_bytes as u64;
-            let fits = budget / fixed + u64::from(budget % fixed != 0);
+            let fits = budget / fixed + u64::from(!budget.is_multiple_of(fixed));
             return remaining.min(fits as usize).max(1);
         }
         let mut total = 0u64;

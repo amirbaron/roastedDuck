@@ -1153,31 +1153,30 @@ fn claim_scanner(data: &ReadCsvData, global: &ParallelCsvGlobal, local: &mut Par
         return Ok(false);
     }
     loop {
-        let file_idx = match *current {
-            Some(file_idx) => file_idx,
-            None => {
-                if scan.file_idx >= data.files.files.len() {
-                    return Ok(false);
-                }
-                let file_idx = scan.file_idx;
-                scan.file_idx += 1;
-                let file = open_file(data, file_idx, &global.column_ids)?;
-                let output = Arc::new(FileOutput {
-                    sources: file.sources.clone(),
-                    reader_types: file.reader_types.clone(),
-                });
-                files.insert(
-                    file_idx,
-                    ActiveFile {
-                        file,
-                        output,
-                        active_scanners: 0,
-                        exhausted: false,
-                    },
-                );
-                *current = Some(file_idx);
-                file_idx
+        let file_idx = if let Some(file_idx) = *current {
+            file_idx
+        } else {
+            if scan.file_idx >= data.files.files.len() {
+                return Ok(false);
             }
+            let file_idx = scan.file_idx;
+            scan.file_idx += 1;
+            let file = open_file(data, file_idx, &global.column_ids)?;
+            let output = Arc::new(FileOutput {
+                sources: file.sources.clone(),
+                reader_types: file.reader_types.clone(),
+            });
+            files.insert(
+                file_idx,
+                ActiveFile {
+                    file,
+                    output,
+                    active_scanners: 0,
+                    exhausted: false,
+                },
+            );
+            *current = Some(file_idx);
+            file_idx
         };
         let Some(active) = files.get_mut(&file_idx) else {
             return Err(Error::internal("read_csv: the current file is not active"));

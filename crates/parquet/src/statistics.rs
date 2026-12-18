@@ -104,19 +104,16 @@ pub fn convert_value_internal(ty: &LogicalType, schema: &ColumnSchema, bytes: &[
         L::Time => {
             use crate::column_reader::values::time_is_valid;
             let value = int_of_either(bytes, "TIME")?;
-            match schema.type_info {
-                ExtraTypeInfo::UnitMs => {
-                    if !time_is_valid(value, 86_400_000) {
-                        return Ok(Value::default());
-                    }
-                    Value::time(Time(value * 1000))
+            if schema.type_info == ExtraTypeInfo::UnitMs {
+                if !time_is_valid(value, 86_400_000) {
+                    return Ok(Value::default());
                 }
-                _ => {
-                    if !time_is_valid(value, 86_400_000_000) {
-                        return Ok(Value::default());
-                    }
-                    Value::time(Time(value))
+                Value::time(Time(value * 1000))
+            } else {
+                if !time_is_valid(value, 86_400_000_000) {
+                    return Ok(Value::default());
                 }
+                Value::time(Time(value))
             }
         }
         L::TimeNs => {

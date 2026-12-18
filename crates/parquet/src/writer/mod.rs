@@ -75,7 +75,7 @@ pub struct WriterOptions {
     /// The largest uncompressed data page (`DATA_PAGE_SIZE_LIMIT`; with the page index
     /// `DEFAULT_DATA_PAGE_SIZE_LIMIT`, else `MAX_UNCOMPRESSED_PAGE_SIZE`).
     pub data_page_size_limit: usize,
-    /// `WRITE_PAGE_INDEX`: the ColumnIndex and OffsetIndex of every column chunk.
+    /// `WRITE_PAGE_INDEX`: the `ColumnIndex` and `OffsetIndex` of every column chunk.
     pub write_page_index: bool,
     /// `WRITE_TIMESTAMP_AS_INT96`.
     pub write_timestamp_as_int96: bool,

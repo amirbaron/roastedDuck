@@ -75,8 +75,8 @@ pub struct ParquetOptions {
     pub cache_validation: roastedduck_function::external_file_cache::CacheValidationMode,
 }
 
-/// `ParquetInt96AsOption`: INT96 values as TIMESTAMP, TIMESTAMP_NS or the raw
-/// STRUCT(date DATE, time TIME_NS).
+/// `ParquetInt96AsOption`: INT96 values as TIMESTAMP, `TIMESTAMP_NS` or the raw
+/// `STRUCT(date DATE, time TIME_NS)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Int96As {
     #[default]

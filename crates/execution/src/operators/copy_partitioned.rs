@@ -83,7 +83,7 @@ struct Generation {
     rows: RawBatch,
     /// `next_flush_check`.
     next_flush_check: u64,
-    /// The distinct partitions and rows seen (the HyperLogLog's counts).
+    /// The distinct partitions and rows seen (the `HyperLogLog`'s counts).
     partitions: std::collections::HashSet<PartitionKey>,
     total: u64,
 }
@@ -143,6 +143,7 @@ enum FileCreationReason {
 }
 
 impl PartitionedCopy {
+    #[allow(clippy::unnecessary_wraps, reason = "the sink states' constructors are fallible")]
     pub(super) fn new(op: &PhysicalCopyToFile, ctx: &ExecutionContext) -> Result<Self> {
         let options = &op.options;
         let mut write_columns = Vec::new();
@@ -242,6 +243,11 @@ impl PartitionedCopy {
     }
 
     /// `PartitionedCopy::Combine` / `FinishSink`: nothing is left in the thread.
+    #[allow(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the same signature as the other COPY modes' combine"
+    )]
     pub(super) fn combine(
         &self,
         _: &PhysicalCopyToFile,
@@ -331,18 +337,15 @@ impl PartitionedCopy {
                 self.flush_planned_run(op, global, state, &key, &rows)?;
             } else {
                 // `BufferOrTakeReadyPartition`.
-                let ready = match state.delayed.iter().position(|(delayed, _)| *delayed == key) {
-                    Some(index) => {
-                        let buffered = &mut state.delayed[index].1;
-                        Self::append_rows(buffered, &rows)?;
-                        buffered.finish_append();
-                        buffered.count() as u64 >= self.flush_threshold
-                    }
-                    None => {
-                        let ready = count >= self.flush_threshold;
-                        state.delayed.push((key.clone(), rows));
-                        ready
-                    }
+                let ready = if let Some(index) = state.delayed.iter().position(|(delayed, _)| *delayed == key) {
+                    let buffered = &mut state.delayed[index].1;
+                    Self::append_rows(buffered, &rows)?;
+                    buffered.finish_append();
+                    buffered.count() as u64 >= self.flush_threshold
+                } else {
+                    let ready = count >= self.flush_threshold;
+                    state.delayed.push((key.clone(), rows));
+                    ready
                 };
                 if ready && let Some(index) = state.delayed.iter().position(|(delayed, _)| *delayed == key) {
                     let (key, rows) = state.delayed.remove(index);
@@ -357,6 +360,7 @@ impl PartitionedCopy {
     }
 
     /// `TryFinalizePartitionWrite`: at the end, a partition without buffered rows is done.
+    #[allow(clippy::unused_self, reason = "a step of the partitioned copy, as in C++")]
     fn try_finalize_partition_write(
         &self,
         op: &PhysicalCopyToFile,
@@ -407,13 +411,12 @@ impl PartitionedCopy {
             let mut chunk_slots: HashMap<usize, usize> = HashMap::new();
             for row in 0..chunk.len() {
                 let key = Self::partition_key(op, &chunk, row)?;
-                let partition = match index.get(&key) {
-                    Some(&partition) => partition,
-                    None => {
-                        partitions.push((key.clone(), self.new_batch(&self.raw_types)?));
-                        index.insert(key, partitions.len() - 1);
-                        partitions.len() - 1
-                    }
+                let partition = if let Some(&partition) = index.get(&key) {
+                    partition
+                } else {
+                    partitions.push((key.clone(), self.new_batch(&self.raw_types)?));
+                    index.insert(key, partitions.len() - 1);
+                    partitions.len() - 1
                 };
                 let slot = *chunk_slots.entry(partition).or_insert_with(|| {
                     rows_per_key.push((partition, Vec::new()));
@@ -780,13 +783,16 @@ impl PartitionedCopy {
             } else {
                 value.to_varchar()?
             };
-            result.push_str(&format!("{}={text}", String::from_utf8_lossy(&op.options.names[*column])));
+            result.push_str(&String::from_utf8_lossy(&op.options.names[*column]));
+            result.push('=');
+            result.push_str(&text);
         }
         Ok(result)
     }
 
     /// `BuildDirectory`: the partition's directory below the COPY target, its new directories
     /// and its path relative to the target.
+    #[allow(clippy::unused_self, reason = "a step of the partitioned copy, as in C++")]
     fn build_directory(
         &self,
         op: &PhysicalCopyToFile,
@@ -871,12 +877,11 @@ impl PartitionedCopy {
         reason: FileCreationReason,
     ) -> Result<usize> {
         // `PartitionWriteManager::Acquire`.
-        let index = match state.writes.iter().position(|(write, _)| write == key) {
-            Some(index) => index,
-            None => {
-                state.writes.push((key.clone(), PartitionWrite::default()));
-                state.writes.len() - 1
-            }
+        let index = if let Some(index) = state.writes.iter().position(|(write, _)| write == key) {
+            index
+        } else {
+            state.writes.push((key.clone(), PartitionWrite::default()));
+            state.writes.len() - 1
         };
         if state.writes[index].1.file.is_some() {
             return Ok(index);

@@ -229,7 +229,8 @@ impl<T: StatValue> WriterStatistics for NumericStatistics<T> {
             return;
         };
         self.nan_count += other.nan_count;
-        if !(other.min <= other.max) {
+        // No value seen (the initial min is above the max), or NaN bounds.
+        if other.min.partial_cmp(&other.max).is_none_or(std::cmp::Ordering::is_gt) {
             return;
         }
         if other.min < self.min {

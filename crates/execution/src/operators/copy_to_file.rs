@@ -1529,31 +1529,28 @@ impl Sink for PhysicalCopyToFile {
         batch.finish_append();
         let to_flush = {
             let mut last_batch = global.last_batch.lock().unwrap_or_else(PoisonError::into_inner);
-            match last_batch.take() {
-                Some(mut last) => {
-                    let count = (last.count() + batch.count()) as u64;
-                    let bytes = (last.collection.size_in_bytes() + batch.collection.size_in_bytes()) as u64;
-                    if BatchAnalyzer::new(count, bytes, self.options.batch_size, self.options.batch_size_bytes)
-                        .meets_flush_criteria()
-                    {
-                        // Combining overshoots: the larger is written now, the smaller kept.
-                        let (small, large) = if batch.count() < last.count() {
-                            (batch, last)
-                        } else {
-                            (last, batch)
-                        };
-                        *last_batch = Some(small);
-                        Some(large)
+            if let Some(mut last) = last_batch.take() {
+                let count = (last.count() + batch.count()) as u64;
+                let bytes = (last.collection.size_in_bytes() + batch.collection.size_in_bytes()) as u64;
+                if BatchAnalyzer::new(count, bytes, self.options.batch_size, self.options.batch_size_bytes)
+                    .meets_flush_criteria()
+                {
+                    // Combining overshoots: the larger is written now, the smaller kept.
+                    let (small, large) = if batch.count() < last.count() {
+                        (batch, last)
                     } else {
-                        last.combine(batch)?;
-                        *last_batch = Some(last);
-                        None
-                    }
-                }
-                None => {
-                    *last_batch = Some(batch);
+                        (last, batch)
+                    };
+                    *last_batch = Some(small);
+                    Some(large)
+                } else {
+                    last.combine(batch)?;
+                    *last_batch = Some(last);
                     None
                 }
+            } else {
+                *last_batch = Some(batch);
+                None
             }
         };
         if let Some(batch) = to_flush {

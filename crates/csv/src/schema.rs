@@ -90,8 +90,7 @@ impl CsvSchema {
                 L::Decimal | L::HugeInt | L::Bignum | L::Float | L::Double
             ),
             L::HugeInt | L::UHugeInt => matches!(destination, L::Bignum | L::Double),
-            L::Bignum => destination == L::Double,
-            L::Float => destination == L::Double,
+            L::Bignum | L::Float => destination == L::Double,
             _ => false,
         }
     }

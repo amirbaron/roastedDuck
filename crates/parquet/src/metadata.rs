@@ -851,7 +851,7 @@ pub fn read_bloom_filter(
     let header_size = thrift.position() as u64;
     let data_start = start + header_size;
     let data_size = header.num_bytes as u64;
-    if data_size % 32 != 0 {
+    if !data_size.is_multiple_of(32) {
         // Not a whole number of blocks (`sizeof(ParquetBloomBlock)`).
         return Ok(None);
     }

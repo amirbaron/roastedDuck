@@ -24,7 +24,7 @@ pub struct PageRowRange {
 /// (`ParquetRowGroupPageIndex`).
 #[derive(Debug, Default)]
 pub struct RowGroupPageIndex {
-    /// The OffsetIndex per column chunk of the row group (`None` for chunks without one).
+    /// The `OffsetIndex` per column chunk of the row group (`None` for chunks without one).
     pub offset_indexes: Vec<Option<OffsetIndex>>,
     /// The value count of each column chunk (`meta_data.num_values`).
     pub chunk_rows: Vec<u64>,

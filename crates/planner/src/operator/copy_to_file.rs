@@ -40,6 +40,7 @@ impl CopyFunctionReturnType {
     }
 
     /// `GetCopyFunctionBaseReturnType`: without the `columns` column.
+    #[must_use]
     pub fn base(self) -> Self {
         match self {
             Self::ChangedRowsAndColumnTypes => Self::ChangedRows,
@@ -50,6 +51,7 @@ impl CopyFunctionReturnType {
     }
 
     /// `GetCopyFunctionReturnTypeWithColumnTypes`: with the `columns` column.
+    #[must_use]
     pub fn with_column_types(self) -> Self {
         match self {
             Self::ChangedRows => Self::ChangedRowsAndColumnTypes,

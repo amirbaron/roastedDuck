@@ -876,7 +876,7 @@ fn bind_copy_plan(
         let mut names = bound.names.clone();
         deduplicate_columns(&mut names);
         copy.query_names = names;
-        copy.query_types = bound.types.clone();
+        copy.query_types.clone_from(&bound.types);
     }
     Ok(result)
 }

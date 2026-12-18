@@ -807,8 +807,8 @@ impl std::fmt::Debug for PageWrite {
 pub struct PageIndexEntry {
     pub column_index: ColumnIndex,
     pub offset_index: OffsetIndex,
-    /// Whether the ColumnIndex is written (pages without statistics or with NaN values rule it
-    /// out; the OffsetIndex is written regardless).
+    /// Whether the `ColumnIndex` is written (pages without statistics or with NaN values rule it
+    /// out; the `OffsetIndex` is written regardless).
     pub has_column_index: bool,
 }
 
@@ -850,7 +850,7 @@ pub struct PrimitiveWriter {
     /// `DataPageSizeLimit` and `WritePageIndex` of the row group being written.
     page_size_limit: usize,
     write_page_index: bool,
-    /// Whether every page begins at a row boundary, as the OffsetIndex requires
+    /// Whether every page begins at a row boundary, as the `OffsetIndex` requires
     /// (`pages_start_at_rows`).
     pages_start_at_rows: bool,
     /// With the page index: the statistics of the column chunk, merged from its pages.
@@ -1298,7 +1298,7 @@ impl PrimitiveWriter {
             .push(page.null_count as i64);
     }
 
-    /// `FinalizePageIndex`: whether the ColumnIndex can be written, and its boundary order.
+    /// `FinalizePageIndex`: whether the `ColumnIndex` can be written, and its boundary order.
     fn finalize_page_index(&self, index: &mut PageIndexEntry) {
         index.has_column_index = true;
         let mut previous: Option<&dyn WriterStatistics> = None;
