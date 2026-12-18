@@ -134,7 +134,8 @@ fn enable_echo(shell: &mut Shell, _args: &[ByteString]) -> MetadataResult {
 fn set_config_flag(shell: &mut Shell, name: &str) -> MetadataResult {
     if let Err(error) = shell.state.config.set_option_by_name(name, Value::boolean(true)) {
         shell.state.print_err(format!("Exited due to error: {error}"));
-        crate::state::exit(1);
+        shell.state.exit_status.get_or_insert(1);
+        return MetadataResult::Exit;
     }
     MetadataResult::Success
 }
@@ -169,7 +170,8 @@ fn launch_ui(shell: &mut Shell, _args: &[ByteString]) -> MetadataResult {
     let command = shell.state.ui_command.clone();
     let rc = shell.run_initial_command(&command, true);
     if rc != 0 {
-        crate::state::exit(rc);
+        shell.state.exit_status.get_or_insert(rc);
+        return MetadataResult::Exit;
     }
     MetadataResult::Success
 }
@@ -221,11 +223,75 @@ fn set_light_mode(shell: &mut Shell, _args: &[ByteString]) -> MetadataResult {
     set_color_scheme(shell, HighlightMode::LightMode)
 }
 
+/// Read SQL as data and use the same registered formatter as a SQL call.
+/// Binding the parameter keeps quotes, multiple statements and comments intact.
+fn format_sql(shell: &mut Shell, input: &[u8]) -> roastedduck::Result<()> {
+    if input.is_empty() {
+        return Ok(());
+    }
+    let conn = shell.conn()?;
+    let prepared = conn.prepare("SELECT duckdb_format_sql($1)")?;
+    let mut parameters: roastedduck_common::CaseInsensitiveMap<Value> = Default::default();
+    parameters.insert("1".to_owned(), Value::try_varchar(input)?);
+    let result = match conn.execute_prepared(&prepared, &parameters, roastedduck::Streaming::Off)? {
+        roastedduck::QueryResult::Materialized(result) => result,
+        roastedduck::QueryResult::Stream(stream) => conn.materialize(&stream)?,
+    };
+    for row in 0..result.row_count() {
+        let mut text = result.value(0, row).to_varchar_bytes()?;
+        text.push_bytes(b"\n");
+        if shell.state.stdout_is_console && highlight::is_enabled() {
+            shell.state.detect_dark_light_mode();
+            let tokens = crate::linenoise::highlighting::tokenize(&text, false);
+            shell.state.print(crate::linenoise::highlighting::highlight_text(&text, 0, text.len(), &tokens));
+        } else {
+            shell.state.print(text);
+        }
+    }
+    Ok(())
+}
+
+fn format_input(shell: &mut Shell, args: &[ByteString]) -> MetadataResult {
+    use std::io::{IsTerminal, Read};
+    shell.state.read_stdin = false;
+    let mut input = Vec::new();
+    if let Some(filename) = args.get(1) {
+        let file = roastedduck_function::file_system::native_path(filename)
+            .ok()
+            .and_then(|path| std::fs::read(path).ok());
+        let Some(bytes) = file else {
+            shell.state.print_err(roastedduck_common::byte_format!(
+                "{}: Error: cannot open \"{filename}\"\n", shell.state.program_name
+            ));
+            return MetadataResult::Fail;
+        };
+        input = bytes;
+    } else {
+        if std::io::stdin().is_terminal() {
+            shell.state.print_err(roastedduck_common::byte_format!(
+                "{}: Error: -format requires SQL input on stdin (e.g. echo 'SELECT 1' | duckdb -format)\n",
+                shell.state.program_name
+            ));
+            return MetadataResult::Fail;
+        }
+        if let Err(error) = std::io::stdin().read_to_end(&mut input) {
+            shell.state.print_err(format!("{error}\n"));
+            return MetadataResult::Fail;
+        }
+    }
+    if let Err(error) = format_sql(shell, &input) {
+        shell.state.print_err(roastedduck_common::byte_format!("{}: {error}\n", shell.state.program_name));
+        return MetadataResult::Fail;
+    }
+    MetadataResult::Success
+}
+
 /// `-f FILENAME`: runs the file and exits if it fails.
 fn process_file(shell: &mut Shell, args: &[ByteString]) -> MetadataResult {
     shell.state.read_stdin = false;
     if !shell.process_file(&args[1], crate::state::InputMode::File, false) {
-        crate::state::exit(1);
+        shell.state.exit_status.get_or_insert(1);
+        return MetadataResult::Exit;
     }
     MetadataResult::Success
 }
@@ -252,7 +318,8 @@ fn run_command(shell: &mut Shell, args: &[ByteString], exit: bool) -> MetadataRe
     };
     let rc = shell.run_initial_command(&args[1], bail);
     if rc != 0 {
-        crate::state::exit(rc);
+        shell.state.exit_status.get_or_insert(rc);
+        return MetadataResult::Exit;
     }
     MetadataResult::Success
 }
@@ -314,8 +381,17 @@ const fn option(
     }
 }
 
+fn set_agent_mode(shell: &mut Shell, args: &[ByteString]) -> MetadataResult {
+    shell.state.agent.requested = Some(args[0].as_bytes() == b"agent");
+    MetadataResult::Success
+}
+
 /// `command_line_options`, in DuckDB's order.
-pub static COMMAND_LINE_OPTIONS: [CommandLineOption; 39] = [
+pub static COMMAND_LINE_OPTIONS: [CommandLineOption; 45] = [
+    option(
+        "agent", 0, "", Some(set_agent_mode), None,
+        "render output for an AI coding agent (compact markdown tables with a loud row/byte cap and a result hash, JSON errors, compact plans, cost estimates and progress on stderr). Default: on when an agent's environment variable is set, stdout is not a terminal and no output mode is given; DUCKDB_AGENT_MODE=1 / 0 forces it on / off",
+    ),
     option(
         "ascii",
         0,
@@ -365,6 +441,11 @@ pub static COMMAND_LINE_OPTIONS: [CommandLineOption; 39] = [
         "run \"COMMAND\" before reading stdin",
     ),
     option(
+        "connect", 0, "[TYPE[:SECRET]]",
+        Some(crate::connection_command::parse_target), Some(crate::connection_command::run),
+        "connect to a database of the given type, optionally using a named secret. Default: 'quack' (configurable with .connect_command)",
+    ),
+    option(
         "csv",
         0,
         "",
@@ -404,6 +485,8 @@ pub static COMMAND_LINE_OPTIONS: [CommandLineOption; 39] = [
         Some(process_file),
         "read/process named file and exit",
     ),
+    option("format", 0, "", Some(enable_batch), Some(format_input), "format SQL from stdin, writing result to stdout"),
+    option("format-file", 1, "FILENAME", Some(enable_batch), Some(format_input), "format SQL in file, writing result to stdout"),
     option(
         "init",
         1,
@@ -493,6 +576,7 @@ pub static COMMAND_LINE_OPTIONS: [CommandLineOption; 39] = [
         Some(toggle_markdown_mode),
         "set output mode to 'markdown'",
     ),
+    option("no-agent", 0, "", Some(set_agent_mode), None, "never render output for an AI coding agent"),
     option(
         "newline",
         1,
@@ -551,6 +635,11 @@ pub static COMMAND_LINE_OPTIONS: [CommandLineOption; 39] = [
         "run \"COMMAND\" and exit",
     ),
     option("safe", 0, "", Some(enable_safe_mode), None, "enable safe-mode"),
+    option(
+        "serve", 0, "[quack[:SECRET]]",
+        Some(crate::connection_command::parse_target), Some(crate::connection_command::run),
+        "serve this database, optionally using a named secret (configurable with .serve_command)",
+    ),
     option(
         "separator",
         1,

@@ -223,15 +223,15 @@ fn toggle_echo<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<Metadata
     Ok(MetadataResult::Success)
 }
 
-/// `.exit ?CODE?`: a non-zero code exits at once.
-fn exit_process<S: AsRef<[u8]>>(_shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+/// `.exit ?CODE?`: zero ends this input, nonzero ends all enclosing inputs.
+fn exit_process<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
     if args.len() > 2 {
         return Ok(MetadataResult::PrintUsage);
     }
     if let Some(code) = args.get(1) {
         let rc = ShellState::string_to_int(code) as i32;
         if rc != 0 {
-            crate::state::exit(rc);
+            shell.state.exit_status = Some(rc);
         }
     }
     Ok(MetadataResult::Exit)
@@ -326,6 +326,10 @@ fn show_help<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataRe
     let args: Vec<roastedduck_common::ByteString> = args.iter().map(|arg| arg.as_ref().into()).collect();
     let state = &shell.state;
     if let Some(pattern) = args.get(1) {
+        if pattern.eq_ignore_ascii_case("agent") {
+            state.agent_help();
+            return Ok(MetadataResult::Success);
+        }
         if pattern.eq_ignore_ascii_case("shortcuts") {
             let highlighter = ShellHighlight::new(&state.out);
             let mut current_category: Option<&str> = None;
@@ -368,6 +372,24 @@ fn toggle_log<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataR
         log.close();
     }
     shell.state.log = shell.state.open_output_file(&args[1]);
+    Ok(MetadataResult::Success)
+}
+
+fn set_max_bytes<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    match args {
+        [_] => shell.state.print(format!("current max bytes: {}\n", shell.state.agent.max_bytes)),
+        [_, count] => shell.state.agent.max_bytes = ShellState::string_to_int(count) as usize,
+        _ => return Ok(MetadataResult::PrintUsage),
+    }
+    Ok(MetadataResult::Success)
+}
+
+fn set_max_cell<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    match args {
+        [_] => shell.state.print(format!("current max cell width: {}\n", shell.state.agent.max_cell)),
+        [_, count] => shell.state.agent.max_cell = ShellState::string_to_int(count) as usize,
+        _ => return Ok(MetadataResult::PrintUsage),
+    }
     Ok(MetadataResult::Success)
 }
 
@@ -601,6 +623,32 @@ fn show_indexes<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<Metadat
 
 fn show_tables<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
     Ok(shell.display_tables(args))
+}
+
+fn set_connect_command<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    if args.len() < 2 {
+        return Ok(MetadataResult::PrintUsage);
+    }
+    let mut text = roastedduck_common::ByteString::new();
+    for (i, arg) in args[1..].iter().enumerate() {
+        if i != 0 { text.push(b' '); }
+        text.push_bytes(arg.as_ref());
+    }
+    shell.state.connection_commands.connect = text;
+    Ok(MetadataResult::Success)
+}
+
+fn set_serve_command<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    if args.len() < 2 {
+        return Ok(MetadataResult::PrintUsage);
+    }
+    let mut text = roastedduck_common::ByteString::new();
+    for (i, arg) in args[1..].iter().enumerate() {
+        if i != 0 { text.push(b' '); }
+        text.push_bytes(arg.as_ref());
+    }
+    shell.state.connection_commands.serve = text;
+    Ok(MetadataResult::Success)
 }
 
 fn set_ui_command<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
@@ -957,7 +1005,7 @@ const fn command(
 }
 
 /// `metadata_commands`, in DuckDB's order.
-pub static METADATA_COMMANDS: [MetadataCommand; 64] = [
+pub static METADATA_COMMANDS: [MetadataCommand; 68] = [
     command(
         "bail",
         2,
@@ -1287,11 +1335,31 @@ pub static METADATA_COMMANDS: [MetadataCommand; 64] = [
     )
     .with_byte_callback(toggle_log),
     command(
+        "maxbytes",
+        0,
+        Some(set_max_bytes),
+        "COUNT",
+        "Sets the maximum number of bytes of rows for display (0 = all). Only for markdown mode in -agent mode.",
+        0,
+        Some(""),
+    )
+    .with_byte_callback(set_max_bytes),
+    command(
+        "maxcellwidth",
+        0,
+        Some(set_max_cell),
+        "COUNT",
+        "Sets the maximum number of characters per cell (0 = all). Only for markdown mode in -agent mode.",
+        0,
+        Some(""),
+    )
+    .with_byte_callback(set_max_cell),
+    command(
         "maxrows",
         0,
         Some(set_max_rows),
         "COUNT",
-        "Sets the maximum number of rows for display (default: 40). Only for duckbox mode.",
+        "Sets the maximum number of rows for display (default: 40, -1 = all). Only for duckbox mode and for markdown mode in -agent mode.",
         0,
         Some(""),
     )
@@ -1590,6 +1658,14 @@ pub static METADATA_COMMANDS: [MetadataCommand; 64] = [
         Some(""),
     )
     .with_byte_callback(toggle_timer),
+    command(
+        "connect_command", 0, Some(set_connect_command),
+        "COMMAND", "Set the command executed by -connect", 0, Some(""),
+    ).with_byte_callback(set_connect_command),
+    command(
+        "serve_command", 0, Some(set_serve_command),
+        "COMMAND", "Set the command executed by -serve", 0, Some(""),
+    ).with_byte_callback(set_serve_command),
     command(
         "ui_command",
         0,

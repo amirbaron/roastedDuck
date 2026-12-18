@@ -233,6 +233,7 @@ pub struct ProgressDisplay {
     displayed: Option<(i32, u64)>,
     /// The terminal width the status line was printed for.
     previous_terminal_width: Option<usize>,
+    last_agent_line: Option<f64>,
     finished: bool,
 }
 
@@ -245,6 +246,7 @@ impl ProgressDisplay {
             ukf: UnscentedKalmanFilter::new(),
             displayed: None,
             previous_terminal_width: None,
+            last_agent_line: None,
             finished: false,
         }
     }
@@ -310,6 +312,23 @@ impl ProgressDisplay {
         estimated_remaining_seconds: f64,
         is_finished: bool,
     ) {
+        if state.agent.active && !state.stdout_is_console {
+            let elapsed = self.elapsed();
+            if is_finished {
+                if self.last_agent_line.is_some() {
+                    state.print_err(format!("progress: done (elapsed {elapsed:.1}s)\n"));
+                }
+            } else if self.last_agent_line.is_none_or(|last| elapsed - last >= 5.0) {
+                self.last_agent_line = Some(elapsed);
+                let remaining = if (0.0..2_147_483_647.0).contains(&estimated_remaining_seconds) {
+                    format!(", remaining ~{estimated_remaining_seconds:.1}s")
+                } else {
+                    String::new()
+                };
+                state.print_err(format!("progress: {percentage}% (elapsed {elapsed:.1}s{remaining})\n"));
+            }
+            return;
+        }
         let terminal_width = printer::terminal_width();
         let mut result = roastedduck_common::ByteString::new();
         if let Some(previous) = self.previous_terminal_width

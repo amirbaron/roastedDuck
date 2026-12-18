@@ -2476,6 +2476,7 @@ dependencies = [
  "roastedduck-planner",
  "roastedduck-serde",
  "roastedduck-types",
+ "serde_json",
  "unicode-segmentation",
  "unicode-width",
 ]

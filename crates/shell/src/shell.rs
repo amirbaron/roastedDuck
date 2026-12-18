@@ -488,11 +488,15 @@ impl Shell {
         {
             self.state.print_database_error(error.to_bytes());
         }
+        self.execute_query("CALL add_grammar_extension('shell')");
+        if self.state.agent.active {
+            self.execute_query("SET errors_as_json=true");
+        }
         if self.state.safe_mode {
             self.execute_query("SET enable_external_access=false");
             self.execute_query("SET lock_configuration=true");
         }
-        if self.state.stdout_is_console {
+        if self.state.stdout_is_console || self.state.agent.active {
             self.execute_query("PRAGMA enable_progress_bar");
             self.execute_query("PRAGMA enable_print_progress_bar");
         }
@@ -654,6 +658,9 @@ impl Shell {
                 "Attempted to dereference unique_ptr that is NULL!",
             ));
         };
+        if state.agent.active {
+            crate::agent::estimate(state, conn, &statement);
+        }
         let query = statement.query.clone();
         // A materialized result is buffer-managed, a streaming one is not
         // (`ShellState::ExecuteStatement`'s `QueryParameters`).
@@ -668,7 +675,7 @@ impl Shell {
             Streaming::ReadOnly
         };
         let pending = conn.pending_query_with(&query, statement, stream, memory_type)?;
-        if state.stdout_is_console
+        if (state.stdout_is_console || state.agent.active)
             && let Some(wait_time) = progress_bar_wait_time(conn)
             // Direct statements such as SET never start a backend progress bar.
             && conn.client_handle().query_progress().percentage > -1.0
@@ -736,6 +743,9 @@ impl Shell {
             );
             return Ok(SuccessState::Failure);
         }
+        if matches!(self.state.c_mode, RenderMode::Duckbox | RenderMode::Describe) {
+            self.state.detect_dark_light_mode();
+        }
         let mut renderer = renderer_for(&self.state, self.state.c_mode);
         let materialize = renderer.require_materialized_result();
         let result = match self.send_statement(statement, materialize) {
@@ -802,12 +812,19 @@ impl Shell {
 
     fn execute_sql_statements(&mut self, sql: &[u8]) -> Result<SuccessState> {
         let statements = self.conn()?.parse_statements_to_run(sql)?;
-        for statement in statements {
+        for mut statement in statements {
+            if self.state.agent.active
+                && let SqlStatementKind::Explain(explain) = &mut statement.kind
+                && explain.explain_format == roastedduck_ast::ExplainFormat::Default
+            {
+                explain.explain_format = roastedduck_ast::ExplainFormat::Compact;
+            }
             // The statement's text, without leading whitespace.
             let start = usize::try_from(statement.location).unwrap_or(0);
             let length = usize::try_from(statement.length).unwrap_or(0);
-            let text = sql
-                .get(start..(start + length).min(sql.len()))
+            let query = if statement.query.is_empty() { sql } else { statement.query.as_bytes() };
+            let text = query
+                .get(start..start.saturating_add(length).min(query.len()))
                 .unwrap_or_default();
             let text = &text[text.iter().take_while(|byte| is_space(**byte)).count()..];
             if self.state.has_flag(ShellFlag::Echo) {
@@ -827,6 +844,9 @@ impl Shell {
                 self.state.c_mode = RenderMode::Describe;
             }
             let rc = self.execute_statement(statement)?;
+            if self.state.agent.active {
+                crate::printer::flush_stdout();
+            }
             if rc != SuccessState::Success {
                 return Ok(rc);
             }
@@ -934,7 +954,7 @@ impl Shell {
             } else if z == b"-ascii" {
                 self.state
                     .print_err("-ascii mode is no longer supported for .import");
-                exit(1);
+                return Ok(false);
             } else if z == b"-csv" {
                 "read_csv".clone_into(&mut function);
             } else if z == b"-parquet" {
@@ -1671,8 +1691,8 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
                         self.add_history(&line);
                     }
                     let rc = self.do_meta_command_bytes(&line);
-                    if rc == 2 {
-                        // Exit requested.
+                    if rc == 2 || self.state.exit_status.is_some() {
+                        // A nested .read can request an exit across input scopes.
                         break;
                     } else if rc != 0 {
                         err_count += 1;

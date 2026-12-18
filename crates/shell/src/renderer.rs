@@ -207,12 +207,9 @@ impl RenderingQueryResult {
                 Some(chunk) => Some(renderer.convert_chunk(conn, &chunk)?),
                 None => None,
             },
-            // A fetch that fails ends a streaming result: DuckDB's `QueryResult::Fetch` then
-            // returns nothing and keeps the error on the result, which the shell does not
-            // look at.
-            ResultSource::Stream(stream) => match conn.fetch(stream) {
-                Ok(Some(chunk)) => Some(renderer.convert_chunk(conn, &chunk)?),
-                Ok(None) | Err(_) => None,
+            ResultSource::Stream(stream) => match conn.fetch(stream)? {
+                Some(chunk) => Some(renderer.convert_chunk(conn, &chunk)?),
+                None => None,
             },
         };
         let Some(mut chunk) = fetched else {
@@ -812,6 +809,8 @@ column_renderer!(ModeTableRenderer, {
         print_table_separator(out, &self.0.column_width);
     }
 });
+
+mod agent_markdown;
 
 /// `.mode markdown` (`ModeMarkdownRenderer`): pipes in values are escaped.
 #[derive(Debug)]
@@ -2039,6 +2038,7 @@ pub fn renderer_for(state: &ShellState, mode: RenderMode) -> Box<dyn ShellRender
         RenderMode::Pretty => Box::new(ModePrettyRenderer { settings: settings() }),
         RenderMode::Column => Box::new(ModeColumnRenderer(ColumnRendererState::new(state))),
         RenderMode::Table => Box::new(ModeTableRenderer(ColumnRendererState::new(state))),
+        RenderMode::Markdown if state.agent.active => Box::new(agent_markdown::AgentMarkdown::new(state)),
         RenderMode::Markdown => Box::new(ModeMarkdownRenderer(ColumnRendererState::new(state))),
         RenderMode::Box => Box::new(ModeBoxRenderer(ColumnRendererState::new(state))),
         RenderMode::Latex => Box::new(ModeLatexRenderer(ColumnRendererState::new(state))),

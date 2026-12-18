@@ -415,6 +415,26 @@ fn render_line_display(
 impl ShellState {
     /// `RenderTableMetadata`.
     pub fn render_table_metadata(&mut self, tables: Vec<ShellTableInfo>) {
+        if self.agent.active {
+            for table in tables {
+                self.print(roastedduck_common::byte_format!(
+                    "{}.{}.{} ({}",
+                    table.database_name, table.schema_name, table.table_name,
+                    if table.is_view { "view" } else { "table" }
+                ));
+                if let Some(rows) = table.estimated_size {
+                    self.print(format!(", ~{rows} rows"));
+                }
+                self.print("):");
+                for (i, column) in table.columns.iter().enumerate() {
+                    self.print(if i == 0 { " " } else { ", " });
+                    self.print(roastedduck_common::byte_format!("{} {}", column.column_name, column.column_type));
+                    if column.is_primary_key { self.print(" PK"); }
+                }
+                self.print("\n");
+            }
+            return;
+        }
         const SPLIT_THRESHOLD: usize = 20;
         let max_render_width = self.max_render_width();
         let mut table_list: Vec<ShellTableRenderInfo> = tables

@@ -430,7 +430,22 @@ pub fn buffer_available_input() {
 /// `Terminal::TryGetBackgroundColor`: asks the terminal for its background color (OSC
 /// 11) followed by its device attributes (DA1), which every terminal answers, so that a
 /// terminal without OSC 11 does not leave us waiting.
-pub fn try_get_background_color() -> Option<TerminalColor> {
+pub fn try_get_background_color(allow_probe: bool) -> Option<TerminalColor> {
+    if let Ok(setting) = std::env::var("COLORFGBG")
+        && let Some((_, background)) = setting.rsplit_once(';')
+        && let Ok(index @ 0..=15) = background.trim_start().parse::<u8>()
+    {
+        let level = if index == 7 || index >= 9 { 255 } else { 0 };
+        return Some(TerminalColor { r: level, g: level, b: level });
+    }
+    let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    if !allow_probe || raw_mode() || ci || is_unsupported_term()
+        || std::env::var_os("TERM").is_none_or(|term| term.is_empty())
+    {
+        return None;
+    }
+    // A probe may read terminal input only on behalf of the line editor.
+    buffer_available_input();
     let mut ifd = STDIN_FILENO;
     let mut ofd = STDOUT_FILENO;
     if !is_tty(ifd) {

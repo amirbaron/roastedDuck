@@ -260,6 +260,8 @@ pub struct ShellState {
     pub out: Output,
     /// The number of errors seen.
     pub n_err: usize,
+    /// A nonzero exit from any input scope must unwind through shell cleanup.
+    pub exit_status: Option<i32>,
     pub mode: RenderMode,
     pub mode_prior: RenderMode,
     /// The mode of the current statement.
@@ -287,6 +289,7 @@ pub struct ShellState {
     /// The file of `.log`.
     pub log: Option<OutputTarget>,
     /// The rows of a duckbox result.
+    pub agent: crate::agent::AgentMode,
     pub max_rows: usize,
     /// The width of a duckbox result; 0 is the terminal width.
     pub max_width: usize,
@@ -297,6 +300,7 @@ pub struct ShellState {
     pub large_number_rendering: LargeNumberRendering,
     /// The command `-ui` runs.
     pub ui_command: ByteString,
+    pub connection_commands: crate::connection_command::ConnectionCommands,
     pub last_changes: u64,
     pub total_changes: u64,
     /// Whether commands are read from stdin after the command line.
@@ -346,6 +350,7 @@ impl ShellState {
             input: Input::Interactive,
             out: Output::default(),
             n_err: 0,
+            exit_status: None,
             mode: RenderMode::Duckbox,
             mode_prior: RenderMode::Line,
             c_mode: RenderMode::Duckbox,
@@ -364,6 +369,7 @@ impl ShellState {
             outfile: ByteString::new(),
             db_filename: ByteString::new(),
             log: None,
+            agent: crate::agent::AgentMode::default(),
             max_rows: 40,
             max_width: 0,
             max_analyze_rows: 0,
@@ -371,6 +377,7 @@ impl ShellState {
             thousand_separator: None,
             large_number_rendering: LargeNumberRendering::Default,
             ui_command: "CALL start_ui()".into(),
+            connection_commands: crate::connection_command::ConnectionCommands::default(),
             last_changes: 0,
             total_changes: 0,
             read_stdin: true,
@@ -715,11 +722,17 @@ impl ShellState {
         self.print(format!("{:>12.12}: ", "filename"));
         self.print(&self.db_filename);
         self.print("\n");
+        self.print(format!("{:>12.12}: {}\n", "agent", self.agent.display_name()));
     }
 
     /// `PrintDatabaseError`: an error to stderr, highlighted when errors are.
     pub fn print_database_error(&mut self, error: impl AsRef<[u8]>) {
         let error = error.as_ref();
+        if self.agent.active {
+            self.print_err(crate::agent::json_error(error));
+            self.print_err("\n");
+            return;
+        }
         if !self.highlight_errors() {
             self.print_err(error);
             self.print_err(b"\n");
@@ -737,10 +750,12 @@ impl ShellState {
 
     /// `DetectDarkLightMode`: on a terminal, the color scheme follows its background.
     pub fn detect_dark_light_mode(&mut self) {
-        if self.highlight_mode != HighlightMode::Automatic || !self.stdout_is_console {
+        if !highlight::is_enabled() || self.highlight_mode != HighlightMode::Automatic || !self.stdout_is_console {
             return;
         }
-        self.highlight_mode = match crate::linenoise::terminal_color_mode() {
+        let allow_probe = self.rl_version == ReadLineVersion::Linenoise
+            && (self.stdin_is_interactive || !self.read_stdin);
+        self.highlight_mode = match crate::linenoise::terminal_color_mode(allow_probe) {
             crate::linenoise::TerminalColorMode::Dark => {
                 highlight::toggle_mode(HighlightMode::DarkMode);
                 HighlightMode::DarkMode
@@ -843,10 +858,9 @@ impl ShellState {
         }
     }
 
-    /// `ClearTempFile`. As in DuckDB, this keeps the temporary file: it only acts on an
-    /// empty name.
+    /// Remove a temporary file once it is no longer waiting for a viewer.
     pub fn clear_temp_file(&mut self) {
-        if !self.temp_file.is_empty() || self.do_xdg_open {
+        if self.temp_file.is_empty() || self.do_xdg_open {
             return;
         }
         if std::fs::remove_file(&self.temp_file).is_err() {

@@ -3,7 +3,7 @@
 //! multi-line editing with continuation markers, syntax and error highlighting, and
 //! `.edit` with an external editor.
 
-mod highlighting;
+pub(crate) mod highlighting;
 pub mod history;
 mod rendering;
 pub mod terminal;
@@ -271,10 +271,8 @@ pub enum TerminalColorMode {
 }
 
 /// `linenoiseGetTerminalColorMode`: dark or light by the brightness of the background.
-pub fn terminal_color_mode() -> TerminalColorMode {
-    // The terminal's answer comes after any input already typed.
-    terminal::buffer_available_input();
-    let Some(color) = terminal::try_get_background_color() else {
+pub fn terminal_color_mode(allow_probe: bool) -> TerminalColorMode {
+    let Some(color) = terminal::try_get_background_color(allow_probe) else {
         return TerminalColorMode::Unknown;
     };
     let brightness = 0.2126 * f64::from(color.r) + 0.7152 * f64::from(color.g) + 0.0722 * f64::from(color.b);
