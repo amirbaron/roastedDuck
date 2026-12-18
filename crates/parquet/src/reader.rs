@@ -146,33 +146,41 @@ impl ParquetReader {
     }
 
     /// The statistics of column `name` over all row groups (`ParquetReader::ReadStatistics`);
-    /// `None` when a row group has none for it.
+    /// `None` when a row group has none for it. Invalid statistics (e.g. an out-of-range
+    /// geometry type) are an error, as `TransformColumnStatistics` throws.
     pub fn read_statistics(
         &self,
         name: &[u8],
         casts: &roastedduck_function::cast::CastFunctionSet,
-    ) -> Option<roastedduck_storage::statistics::BaseStatistics> {
-        let index = self
+    ) -> Result<Option<roastedduck_storage::statistics::BaseStatistics>> {
+        let Some(index) = self
             .columns
             .iter()
-            .position(|column| column.name.as_bytes() == name)?;
-        let schema = self.root_schema.children.get(index)?;
+            .position(|column| column.name.as_bytes() == name)
+        else {
+            return Ok(None);
+        };
+        let Some(schema) = self.root_schema.children.get(index) else {
+            return Ok(None);
+        };
         let mut result: Option<roastedduck_storage::statistics::BaseStatistics> = None;
         for group in &self.context.metadata.row_groups {
-            let stats = crate::statistics::transform_column_statistics_with(
+            let Some(stats) = crate::statistics::transform_column_statistics_with(
                 schema,
                 &group.columns,
                 self.options.can_have_nan,
                 self.options.utf8_validation != crate::schema::Utf8Validation::Strict,
                 casts,
-            )
-            .ok()??;
+            )?
+            else {
+                return Ok(None);
+            };
             match &mut result {
                 None => result = Some(stats),
                 Some(merged) => merged.merge(&stats),
             }
         }
-        result
+        Ok(result)
     }
 
     /// The `file_row_number` statistics of row group `row_group` alone.

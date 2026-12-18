@@ -23,7 +23,7 @@ use roastedduck_planner::binding_rewrite::promote_join_side;
 
 use crate::expression_util::{flip_comparison, try_evaluate_scalar};
 use crate::filter_pushdown::{FilterPushdown, empty_result};
-use crate::join_order::relation_statistics::table_column_statistics;
+use crate::join_order::relation_statistics::{table_column_statistics, try_table_function_statistics};
 
 /// A placeholder while an operator is moved out of the plan.
 fn placeholder() -> LogicalOperator {
@@ -364,7 +364,15 @@ impl StatisticsPropagator<'_> {
             return Ok(self.node_stats.take());
         }
         for (index, column) in get.column_ids.iter().enumerate() {
-            if let Some(stats) = table_column_statistics(self.optimizer.context(), get, column) {
+            // A table function's statistics callback can fail (corrupt file statistics); the
+            // error fails the query, as in C++.
+            let stats = if get.is_native_table() || column.index == roastedduck_planner::operator::COLUMN_IDENTIFIER_ROW_ID
+            {
+                table_column_statistics(self.optimizer.context(), get, column)
+            } else {
+                try_table_function_statistics(get, column.index)?
+            };
+            if let Some(stats) = stats {
                 self.statistics_map
                     .insert(ColumnBinding::new(get.table_index, index as u64), stats);
             }
