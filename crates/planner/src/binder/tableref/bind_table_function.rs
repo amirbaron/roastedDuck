@@ -642,16 +642,19 @@ pub fn bind_table_function(
                 })?;
         }
     }
-    if let Some(bind_replace) = table_function.bind_replace.clone() {
-        let replacement = bind_replace(&TableFunctionBindInput {
+    if table_function.bind_replace_select.is_some() || table_function.bind_replace.is_some() {
+        let bind_input = TableFunctionBindInput {
             inputs: &parameters,
             named_parameters: &named.0,
             input_table_types: &input_table.types,
             input_table_names: &input_table.names,
             binder: Some(context.as_ref() as &dyn std::any::Any),
-        })
-        .map_err(|error| error.caught().with_position(location))?;
-        if let Some(replacement) = replacement {
+        };
+        let select = if let Some(replace) = &table_function.bind_replace_select {
+            replace(&bind_input).map_err(|error| error.caught().with_position(location))?
+        } else if let Some(replace) = &table_function.bind_replace
+            && let Some(replacement) = replace(&bind_input).map_err(|error| error.caught().with_position(location))?
+        {
             // The query replaces the call, keeping the reference's aliases.
             // `ParseSubquery` parses with the client's parser options.
             let mut statements =
@@ -670,13 +673,19 @@ pub fn bind_table_function(
                 }
                 _ => return Err(Error::parser(replacement.error)),
             };
+            Some(select)
+        } else {
+            None
+        };
+        if let Some(select) = select {
             let mut subquery = roastedduck_ast::SubqueryRef {
                 subquery: Box::new(select),
                 column_name_alias: function_ref.column_name_alias.clone(),
             };
-            // Errors in the replacement point at the call (`error.AddQueryLocation(ref)`).
+            // A failing replacement already points into the inner query. Add
+            // the call site only when the inner error has no source location.
             return super::bind_subquery_ref(scope, &mut subquery, alias)
-                .map_err(|error| error.caught().with_position_override(location));
+                .map_err(|error| error.caught().with_position(location));
         }
     }
     let alias = function_alias(alias, function);

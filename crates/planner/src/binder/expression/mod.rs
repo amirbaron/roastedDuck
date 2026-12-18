@@ -271,16 +271,8 @@ pub fn bind_column_ref<B: ExpressionBinder + ?Sized>(
                     return binder.bind_expression(&mut function, depth, false);
                 }
             }
-            let mut error = error.with_position(location);
-            if let Some(start) = location
-                && error.missing_column.is_some()
-            {
-                // AddQueryLocation mutates the existing ErrorData in place.
-                error.error = error.error.with_extra_info(
-                    "location",
-                    format!("[{start},{}]", expr.query_location_length),
-                );
-            }
+            let mut error = error;
+            error.error = error.error.with_source_range(location, expr.query_location_length);
             return Ok(BindResult::Unbound(error));
         }
     };

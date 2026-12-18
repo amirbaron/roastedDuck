@@ -95,7 +95,7 @@ impl BindError {
         location: Option<u64>,
     ) -> Self {
         let name = name.as_ref();
-        let error = column_not_found_error(name, &candidates, None).with_position(location);
+        let error = column_not_found_error(name, &candidates, None, 0).with_position(location);
         Self {
             error,
             missing_column: Some(MissingColumn {
@@ -143,17 +143,24 @@ impl BindError {
             seen.push(candidate.clone());
             scores.push((candidate.clone(), score));
         }
-        let location = self.error.position().or(new.error.position());
+        let source = if self.error.position().is_some() { &self.error } else { &new.error };
+        let location = source.position();
+        let length = source.source_length().unwrap_or(0);
         let candidates = top_n_strings(scores, 5, 0.5);
         Self {
-            error: column_not_found_error(&name, &candidates, location),
+            error: column_not_found_error(&name, &candidates, location, length),
             missing_column: Some(MissingColumn { name, candidates }),
         }
     }
 }
 
 /// DuckDB's `BinderException::ColumnNotFound`, caught into an `ErrorData`.
-fn column_not_found_error(name: impl AsRef<[u8]>, candidates: &[ByteString], location: Option<u64>) -> Error {
+fn column_not_found_error(
+    name: impl AsRef<[u8]>,
+    candidates: &[ByteString],
+    location: Option<u64>,
+    length: u32,
+) -> Error {
     let name = name.as_ref();
     let message = if candidates.is_empty() {
         byte_format!("Referenced column \"{name}\" was not found because the FROM clause is missing")
@@ -166,7 +173,7 @@ fn column_not_found_error(name: impl AsRef<[u8]>, candidates: &[ByteString], loc
     };
     let error = Error::new_bytes(ErrorKind::Binder, message.into_bytes())
         .with_subtype("COLUMN_NOT_FOUND")
-        .with_position(location)
+        .with_source_range(location, length)
         .with_extra_info("name", name);
     let error = if candidates.is_empty() {
         error

@@ -56,6 +56,7 @@ fn bind_table_ref_here(scope: &mut BindScope<'_>, table_ref: &mut TableRef) -> R
             base,
             &table_ref.alias,
             table_ref.query_location,
+            table_ref.query_location_length,
             &mut external_replacement,
         ),
         TableRefKind::Join(join) => bind_joinref::bind_join(scope, join, table_ref.query_location),
@@ -551,6 +552,7 @@ fn bind_base_table(
     base: &mut BaseTableRef,
     alias: &[u8],
     location: Option<u64>,
+    location_length: u32,
     external_replacement: &mut Option<TableRef>,
 ) -> Result<BoundStatement> {
     let cte_alias = BindingAlias::qualified("", base.schema_name(), base.table_name().clone());
@@ -659,7 +661,7 @@ fn bind_base_table(
             .unwrap_or_else(|| Error::internal("table lookup"));
         // Missing entries point at the table name; a missing catalog has no position.
         return Err(if error.kind() == roastedduck_common::ErrorKind::Catalog {
-            error.with_position(location)
+            error.with_source_range(location, location_length)
         } else {
             error
         });

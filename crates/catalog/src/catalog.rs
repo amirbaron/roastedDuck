@@ -2208,6 +2208,7 @@ fn missing_entry(ty: CatalogType, name: impl AsRef<[u8]>) -> Error {
     ))
     .with_subtype("MISSING_ENTRY")
     .with_extra_info_slot("position")
+    .with_extra_info_slot("location")
     .with_extra_info("name", name)
     .with_extra_info("type", ty.display_name())
     .with_extra_info_round_trip()

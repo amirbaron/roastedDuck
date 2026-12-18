@@ -4,11 +4,12 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use roastedduck_ast::SelectStatement;
 use roastedduck_ast::json::{JsonSerializeOptions, deserialize_statements};
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_function::{
     BindInput, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet, TableFunction,
-    TableFunctionBindInput, TableFunctionReplacement, TableFunctionSet,
+    TableFunctionBindInput, TableFunctionSet,
 };
 use roastedduck_serde::StorageCompatibility;
 use roastedduck_serde::json::JsonOptions;
@@ -139,7 +140,7 @@ pub(crate) fn serialize_sql_function() -> ScalarFunctionSet {
 }
 
 /// `DeserializeSelectStatement`: the SQL of each serialized statement.
-fn deserialize_select_statements(json: &[u8]) -> Result<Vec<String>> {
+fn deserialize_select_statements(json: &[u8]) -> Result<Vec<SelectStatement>> {
     // DuckDB reads the document with its JSON reader first (malformed input errors).
     let mut arena = JsonArena::default();
     read_document(&mut arena, json)?;
@@ -155,7 +156,7 @@ fn deserialize_select_statements(json: &[u8]) -> Result<Vec<String>> {
             error
         }
     })?;
-    Ok(statements.iter().map(ToString::to_string).collect())
+    Ok(statements)
 }
 
 /// `JsonDeserializeFunction`: the statements as SQL, separated by `; `.
@@ -167,7 +168,14 @@ fn deserialize_rows(args: &DataChunk, _: &mut FunctionState, result: &mut Vector
     let mut builder = StrBuilder::default();
     for row in 0..rows {
         match input.get(row) {
-            Some(json) => builder.push(deserialize_select_statements(json)?.join("; ").as_bytes()),
+            Some(json) => {
+                let sql = deserialize_select_statements(json)?
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                builder.push(sql.as_bytes());
+            }
             None => builder.push_null(),
         }
     }
@@ -199,11 +207,11 @@ pub fn execute_serialized_sql_pragma(json: &str) -> Result<String> {
             "json_execute_serialized_sql pragma expects exactly one statement",
         ));
     };
-    Ok(statement.clone())
+    Ok(statement.to_string())
 }
 
 /// `ExecuteSqlTableFunction::Bind`: the call is replaced by the deserialized query.
-fn execute_bind_replace(input: &TableFunctionBindInput<'_>) -> Result<Option<TableFunctionReplacement>> {
+fn execute_bind_replace(input: &TableFunctionBindInput<'_>) -> Result<Option<SelectStatement>> {
     let Some(serialized) = input.inputs.first() else {
         return Err(Error::internal("json_execute_serialized_sql without an argument"));
     };
@@ -212,22 +220,19 @@ fn execute_bind_replace(input: &TableFunctionBindInput<'_>) -> Result<Option<Tab
             "json_execute_serialized_sql cannot execute NULL plan",
         ));
     }
-    let statements = deserialize_select_statements(serialized.to_varchar()?.as_bytes())?;
-    let [statement] = statements.as_slice() else {
+    let mut statements = deserialize_select_statements(serialized.to_varchar()?.as_bytes())?;
+    if statements.len() != 1 {
         return Err(Error::binder(
             "json_execute_serialized_sql expects exactly one statement",
         ));
-    };
-    Ok(Some(TableFunctionReplacement {
-        query: statement.clone(),
-        error: "json_execute_serialized_sql expects exactly one statement".to_owned(),
-    }))
+    }
+    Ok(statements.pop())
 }
 
 /// `JSONFunctions::GetExecuteJsonSerializedSqlFunction`.
 pub(crate) fn execute_serialized_sql_function() -> TableFunctionSet {
     let mut function = TableFunction::new("json_execute_serialized_sql", vec![LogicalType::VARCHAR]);
-    function.bind_replace = Some(Arc::new(execute_bind_replace));
+    function.bind_replace_select = Some(Arc::new(execute_bind_replace));
     let mut set = TableFunctionSet::new("json_execute_serialized_sql");
     set.add(function);
     set

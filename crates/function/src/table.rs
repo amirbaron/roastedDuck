@@ -53,8 +53,8 @@ pub struct TableFunctionReplacement {
 }
 
 /// A table function's `bind_replace` callback: `Some` replaces the call by a subquery.
-pub type TableFunctionBindReplace =
-    Arc<dyn Fn(&TableFunctionBindInput<'_>) -> Result<Option<TableFunctionReplacement>> + Send + Sync>;
+pub type TableFunctionBindReplace<T = TableFunctionReplacement> =
+    Arc<dyn Fn(&TableFunctionBindInput<'_>) -> Result<Option<T>> + Send + Sync>;
 
 /// The estimated row count of a call from its bind data (DuckDB's
 /// `table_function_cardinality_t`, whose estimate and maximum are the same here).
@@ -326,6 +326,9 @@ pub struct TableFunction {
     pub bind: Option<TableFunctionBind>,
     /// Replaces the call by a subquery before `bind` (DuckDB's `bind_replace`).
     pub bind_replace: Option<TableFunctionBindReplace>,
+    /// A function that already has a parsed SELECT can preserve source locations,
+    /// identifiers and expression types without formatting and reparsing SQL.
+    pub bind_replace_select: Option<TableFunctionBindReplace<roastedduck_ast::SelectStatement>>,
     pub scan: Option<TableFunctionScan>,
     /// Whether the scan can produce only the requested columns.
     pub projection_pushdown: bool,
@@ -404,6 +407,7 @@ impl TableFunction {
             named_parameters: Vec::new(),
             bind: None,
             bind_replace: None,
+            bind_replace_select: None,
             scan: None,
             projection_pushdown: false,
             filter_pushdown: false,

@@ -427,6 +427,26 @@ impl Error {
         }
     }
 
+    /// Attach DuckDB 2.0's byte range alongside its backwards-compatible position.
+    /// The inner error wins when an outer expression reports a different position.
+    #[must_use]
+    pub fn with_source_range(self, position: Option<u64>, length: u32) -> Self {
+        let Some(start) = position else {
+            return self;
+        };
+        if self.position().is_some_and(|current| current != start) || self.extra_info.get("location").is_some() {
+            return self;
+        }
+        self.with_position(position)
+            .with_extra_info("location", format!("[{start},{length}]"))
+    }
+
+    pub fn source_length(&self) -> Option<u32> {
+        let location = std::str::from_utf8(self.extra_info.get("location")?).ok()?;
+        let (_, length) = location.split_once(',')?;
+        length.strip_suffix(']')?.parse().ok()
+    }
+
     /// Replaces the query position with `position`, if any (DuckDB's
     /// `ErrorData::AddQueryLocation`, which overwrites the `position` extra info).
     #[must_use]
@@ -468,15 +488,7 @@ impl Error {
             && let Some(position) = self.position()
         {
             // The `location` (`[start,length]`) carries the length the carets underline.
-            let length = self
-                .extra_info
-                .get("location")
-                .and_then(|location| {
-                    let location = std::str::from_utf8(location).ok()?;
-                    let (_, length) = location.split_once(',')?;
-                    length.trim_end_matches(']').parse::<usize>().ok()
-                })
-                .unwrap_or(0);
+            let length = self.source_length().unwrap_or(0) as usize;
             if self.extra_info.get("location").is_some() {
                 self.extra_info.set("location", None);
             }
