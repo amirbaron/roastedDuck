@@ -400,7 +400,8 @@ impl<const UNIT: u64> WriteType for TimestampInt96<UNIT> {
 #[derive(Debug)]
 pub struct Float<T>(PhantomData<T>);
 
-/// The dictionary key of a float: NaNs are one key, and `0.0 == -0.0`.
+/// The dictionary key of a float (2.0.1's `double_na_equal` / `float_na_equal`): NaNs are one
+/// key, and `0.0` and `-0.0` are two, since the comparison checks the sign bit as well.
 #[derive(Clone, Copy, Debug)]
 pub struct FloatKey(u64, bool);
 
@@ -443,8 +444,6 @@ macro_rules! float_type {
             fn key(src: $ty) -> FloatKey {
                 if src.is_nan() {
                     FloatKey(0, true)
-                } else if src == 0.0 {
-                    FloatKey(0, false)
                 } else {
                     FloatKey(src.to_bits() as u64, false)
                 }
@@ -802,5 +801,14 @@ mod tests {
         let bytes = TimestampInt96::<1_000_000>::impala(-315_615_476_544_000).unwrap();
         assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()), 3_723_456_000_000);
         assert_eq!(u32::from_le_bytes(bytes[8..].try_into().unwrap()), 2_436_935);
+    }
+
+    #[test]
+    fn float_dictionary_keys_keep_the_zero_sign() {
+        // `double_na_equal::operator==`: NaNs are equal, zeros compare their sign bit too.
+        assert_ne!(<Float<f64>>::key(-0.0), <Float<f64>>::key(0.0));
+        assert_ne!(<Float<f32>>::key(-0.0), <Float<f32>>::key(0.0));
+        assert_eq!(<Float<f64>>::key(f64::NAN), <Float<f64>>::key(-f64::NAN));
+        assert_eq!(<Float<f64>>::key(1.5), <Float<f64>>::key(1.5));
     }
 }

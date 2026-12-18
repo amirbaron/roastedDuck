@@ -16,6 +16,19 @@ use super::{ColumnSource, OutputColumn, SortLayouts};
 use crate::format::ChunkFormat;
 use crate::layout::{SortKeyColumn, TupleDataLayout, ValidityType};
 
+/// `TypeVisitor::Contains(type, FLOAT) || TypeVisitor::Contains(type, DOUBLE)`.
+fn contains_float(ty: &LogicalType) -> bool {
+    match ty.id() {
+        LogicalTypeId::Float | LogicalTypeId::Double => true,
+        LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Union => ty
+            .struct_children()
+            .is_some_and(|children| children.iter().any(|(_, child)| contains_float(child))),
+        LogicalTypeId::List | LogicalTypeId::Map => ty.child_type().is_some_and(contains_float),
+        LogicalTypeId::Array => ty.array_child().is_some_and(|(child, _)| contains_float(child)),
+        _ => false,
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -99,7 +112,14 @@ impl Sort {
                 .get(input)
                 .cloned()
                 .ok_or_else(|| Error::internal("projected column out of range"))?;
-            let source = if let Some(&key) = input_to_key.get(&input) {
+            // 2.0.1 `Sort::Sort`: the key encoding of FLOAT/DOUBLE is not injective around
+            // zero (-0.0 and 0.0 encode alike, since they compare equal), so decoding the key
+            // would turn -0.0 into 0.0; such columns go through the payload, which keeps the
+            // bits.
+            let key_encoding_is_lossy = contains_float(&ty);
+            let source = if let Some(&key) = input_to_key.get(&input)
+                && !key_encoding_is_lossy
+            {
                 ColumnSource::Key(key)
             } else {
                 payload_types.push(ty.clone());
