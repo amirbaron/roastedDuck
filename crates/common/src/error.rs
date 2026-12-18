@@ -226,8 +226,9 @@ impl ExtraInfo {
 
 /// Rebuilds a map of `entries` (in iteration order) as `ErrorData` does from the
 /// exception's JSON: the JSON object, with `exception_type` and `exception_message`
-/// first, is parsed into a map (`ComplexJSON`), that one is flattened into another, whose
-/// entries but the type and message make the new extra info.
+/// first, is parsed directly into one map in DuckDB 2.0's `ParseJSONMap`. Its
+/// entries except the type and message make the new extra info. The intermediate
+/// ComplexJSON map used by 1.5 changed the observable key order.
 fn round_trip<'a>(
     entries: &[(&'a str, &'a [u8])],
 ) -> (
@@ -253,7 +254,7 @@ fn round_trip<'a>(
         .copied()
         .chain(entries.iter().copied())
         .collect();
-    let flattened = rebuild(&rebuild(&json));
+    let flattened = rebuild(&json);
     let mut table = crate::platform_order::UnorderedOrder::default();
     let mut order = Vec::with_capacity(entries.len());
     for entry in flattened {
@@ -819,7 +820,7 @@ mod tests {
 
     #[test]
     fn extra_info_json_order_matches_duckdb() {
-        // The key orders of DuckDB 1.5.6's `errors_as_json` objects.
+        // The key orders of DuckDB 2.0.1's `errors_as_json` objects.
         let column = |candidates: bool| {
             let error = Error::binder("m").with_subtype("COLUMN_NOT_FOUND");
             if candidates {
@@ -840,12 +841,24 @@ mod tests {
             if cfg!(target_os = "linux") {
                 vec!["candidates", "name", "error_subtype", "position"]
             } else {
-                vec!["candidates", "position", "error_subtype", "name"]
+                vec!["name", "candidates", "position", "error_subtype"]
             }
         );
         assert_eq!(
             json_keys(column(false)),
-            vec!["error_subtype", "position", "name"]
+            if cfg!(target_os = "linux") {
+                vec!["position", "name", "error_subtype"]
+            } else {
+                vec!["name", "position", "error_subtype"]
+            }
+        );
+        assert_eq!(
+            json_keys(column(false).with_extra_info("location", "[7,3]")),
+            if cfg!(target_os = "linux") {
+                vec!["location", "position", "error_subtype", "name"]
+            } else {
+                vec!["name", "location", "position", "error_subtype"]
+            }
         );
         let missing = |position: Option<u64>| {
             Error::catalog("m")
@@ -860,14 +873,18 @@ mod tests {
         assert_eq!(
             json_keys(missing(Some(14))),
             if cfg!(target_os = "linux") {
-                vec!["candidates", "type", "name", "error_subtype", "position"]
+                vec!["candidates", "type", "position", "name", "error_subtype"]
             } else {
-                vec!["candidates", "position", "type", "error_subtype", "name"]
+                vec!["name", "candidates", "position", "type", "error_subtype"]
             }
         );
         assert_eq!(
             json_keys(missing(None)),
-            vec!["candidates", "type", "error_subtype", "name"]
+            if cfg!(target_os = "linux") {
+                vec!["error_subtype", "name", "candidates", "type"]
+            } else {
+                vec!["name", "candidates", "type", "error_subtype"]
+            }
         );
         let function = Error::binder("m")
             .with_subtype("NO_MATCHING_FUNCTION")
@@ -881,38 +898,15 @@ mod tests {
         assert_eq!(
             json_keys(function),
             if cfg!(target_os = "linux") {
-                vec![
-                    "candidates",
-                    "call",
-                    "schema",
-                    "error_subtype",
-                    "catalog",
-                    "name",
-                    "position",
-                ]
+                vec!["catalog", "call", "schema", "candidates", "position", "name", "error_subtype"]
             } else {
-                vec![
-                    "catalog",
-                    "candidates",
-                    "call",
-                    "error_subtype",
-                    "position",
-                    "schema",
-                    "name",
-                ]
+                vec!["schema", "name", "position", "candidates", "call", "catalog", "error_subtype"]
             }
         );
         let syntax = Error::parser("m")
             .with_subtype("SYNTAX_ERROR")
             .with_query_location(14);
-        assert_eq!(
-            json_keys(syntax),
-            if cfg!(target_os = "linux") {
-                vec!["position", "error_subtype"]
-            } else {
-                vec!["error_subtype", "position"]
-            }
-        );
+        assert_eq!(json_keys(syntax), vec!["position", "error_subtype"]);
     }
 
     #[test]

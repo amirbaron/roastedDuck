@@ -272,11 +272,14 @@ pub fn bind_column_ref<B: ExpressionBinder + ?Sized>(
                 }
             }
             let mut error = error.with_position(location);
-            if let Some(start) = location && error.missing_column.is_some() {
+            if let Some(start) = location
+                && error.missing_column.is_some()
+            {
+                // AddQueryLocation mutates the existing ErrorData in place.
                 error.error = error.error.with_extra_info(
                     "location",
                     format!("[{start},{}]", expr.query_location_length),
-                ).with_extra_info_round_trip();
+                );
             }
             return Ok(BindResult::Unbound(error));
         }
