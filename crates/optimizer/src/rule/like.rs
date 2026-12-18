@@ -148,3 +148,40 @@ pub fn empty_needle_removal(
     }
     Ok(RuleOutcome::Unchanged)
 }
+
+/// `NoopReplaceRemovalRule`: replace(s, x, x) is s for identical, non-null
+/// constant strings. Compare bytes even if the expressions have a collation.
+pub fn noop_replace_removal(
+    context: &RuleContext<'_>,
+    expression: &mut Expression,
+    _: bool,
+) -> Result<RuleOutcome> {
+    let ExpressionKind::Function(function) = &mut expression.kind else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    if &*function.function.name != b"replace" {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    let [_, needle, replacement] = function.children.as_slice() else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    if !needle.is_foldable() || !replacement.is_foldable() {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    let (Some(needle), Some(replacement)) = (
+        try_evaluate_scalar(context.client, needle),
+        try_evaluate_scalar(context.client, replacement),
+    ) else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    if needle.logical_type().id() != roastedduck_types::LogicalTypeId::Varchar
+        || replacement.logical_type().id() != roastedduck_types::LogicalTypeId::Varchar
+        || needle.as_bytes().is_none()
+        || needle.as_bytes() != replacement.as_bytes()
+    {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    let mut result = function.children.swap_remove(0);
+    result.return_type = expression.return_type.clone();
+    Ok(RuleOutcome::Replaced(result))
+}

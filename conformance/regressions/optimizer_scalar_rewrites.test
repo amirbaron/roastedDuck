@@ -1,0 +1,52 @@
+# name: conformance/regressions/optimizer_scalar_rewrites.test
+# description: DuckDB 2.0.1 scalar rewrites preserve NULLs, collations, NaN ordering and enum domains.
+# group: [regressions]
+
+statement ok
+CREATE TYPE mood AS ENUM ('low', 'high', 'mid');
+
+statement ok
+CREATE TABLE inputs(id INTEGER, s VARCHAR, m mood, x DOUBLE, d DECIMAL(12,2));
+
+statement ok
+INSERT INTO inputs VALUES (1, 'a', 'low', 'NaN', -2.50), (2, 'b', 'high', 1.5, 3.75), (3, NULL, NULL, NULL, NULL);
+
+foreach optimizer enable disable
+
+statement ok
+PRAGMA {optimizer}_optimizer;
+
+query IIII
+SELECT ({k: s, other: id}).k COLLATE nocase = 'A', ({k: s})['k'] = 'A',
+       replace(s, lower('A'), 'a'), replace(s, 'a', NULL) FROM inputs ORDER BY id;
+----
+true	false	a	NULL
+false	false	b	NULL
+NULL	NULL	NULL	NULL
+
+query IIIII
+SELECT -x > 1, -x <= 1, 1 < -x, 1 >= -x, -d = 2.50 FROM inputs ORDER BY id;
+----
+true	false	true	false	true
+false	true	false	true	false
+NULL	NULL	NULL	NULL	NULL
+
+query IIIII
+SELECT m::VARCHAR IN ('low', 'missing', NULL), m NOT IN ('low', 'high', 'mid'),
+       m::VARCHAR <> 'unknown', 'unknown' IS DISTINCT FROM m::VARCHAR,
+       'high' IS NOT DISTINCT FROM m::VARCHAR FROM inputs ORDER BY id;
+----
+true	false	true	true	false
+NULL	false	true	true	true
+NULL	NULL	NULL	true	false
+
+endloop
+
+# Whole-text backreferences keep non-matches, and inner anchors do not become LIKE.
+query TTTI
+SELECT regexp_replace(s, '^(A)$', '\1', 'i'), regexp_replace(s, '^(a)$', 'x\1'),
+       regexp_replace(s, '^(a)$', '\1', 'g'), regexp_matches(s || 'a', 'a^a') FROM inputs ORDER BY id;
+----
+a	xa	a	false
+b	b	b	false
+NULL	NULL	NULL	NULL

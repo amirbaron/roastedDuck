@@ -10,15 +10,7 @@ use roastedduck_types::{LogicalType, LogicalTypeId};
 use crate::scalar::nested::struct_field;
 use crate::values::as_bigint;
 
-/// The extracted field (DuckDB's `StructExtractBindData`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FieldIndex(pub(crate) usize);
-
-impl FunctionData for FieldIndex {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
+pub(crate) use roastedduck_function::StructExtractBindData as FieldIndex;
 
 /// The field types of a STRUCT argument, with DuckDB's checks.
 fn struct_children<'a>(input: &'a BindInput<'_>) -> Result<&'a [(ByteString, LogicalType)]> {

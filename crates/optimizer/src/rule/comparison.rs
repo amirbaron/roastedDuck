@@ -243,3 +243,49 @@ pub fn in_clause_simplification(
     // DuckDB changes the expression in place without reporting it.
     Ok(RuleOutcome::Unchanged)
 }
+
+/// DuckDB's `RowComparisonSimplificationRule`. In a filter, equal rows can
+/// be split into null-safe predicates on same-typed scalar columns.
+pub fn row_comparison_simplification(
+    context: &RuleContext<'_>,
+    expression: &mut Expression,
+    is_root: bool,
+) -> Result<RuleOutcome> {
+    if !is_root
+        || context.op_type != roastedduck_planner::LogicalOperatorType::LogicalFilter
+        || expression.expression_type != ExpressionType::CompareEqual
+    {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    let ExpressionKind::Comparison(cmp) = &mut expression.kind else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    let (ExpressionKind::Function(left), ExpressionKind::Function(right)) =
+        (&mut cmp.left.kind, &mut cmp.right.kind)
+    else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    if &*left.function.name != b"row"
+        || &*right.function.name != b"row"
+        || left.children.is_empty()
+        || left.children.len() != right.children.len()
+        || left.children.iter().zip(&right.children).any(|(a, b)| {
+            a.as_column_ref().is_none()
+                || b.as_column_ref().is_none()
+                || a.return_type.is_nested()
+                || a.return_type != b.return_type
+        })
+    {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    let conditions = left
+        .children
+        .drain(..)
+        .zip(right.children.drain(..))
+        .map(|(a, b)| Expression::comparison(ExpressionType::CompareNotDistinctFrom, a, b))
+        .collect();
+    Ok(RuleOutcome::Replaced(Expression::conjunction(
+        ExpressionType::ConjunctionAnd,
+        conditions,
+    )))
+}

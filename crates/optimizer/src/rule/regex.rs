@@ -11,7 +11,7 @@ use regex_syntax::ParserBuilder;
 use regex_syntax::hir::{Class, Hir, HirKind, Look};
 use roastedduck_common::Result;
 use roastedduck_planner::{Expression, ExpressionKind};
-use roastedduck_types::Value;
+use roastedduck_types::{TypeInfo, Value};
 
 use super::RuleOutcome;
 use crate::expression_rewriter::RuleContext;
@@ -88,7 +88,9 @@ fn like_match_from_concat(subs: &[Hir]) -> LikeString {
                     result.like_string.push('%');
                 }
             }
-            HirKind::Look(Look::Start | Look::End) | HirKind::Empty => {}
+            HirKind::Look(Look::Start) if index == 0 => {}
+            HirKind::Look(Look::End) if index + 1 == count => {}
+            HirKind::Empty => {}
             _ => {
                 result.exists = false;
                 return result;
@@ -126,6 +128,12 @@ pub fn regex_optimization(
         return Ok(RuleOutcome::Unchanged);
     };
     if &*function.function.name != b"regexp_matches" || !(2..=3).contains(&function.children.len()) {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    // LIKE and contains can apply a collation that the regular expression ignores.
+    if function.children[..2].iter().any(
+        |arg| matches!(arg.return_type.info(), Some(TypeInfo::String(info)) if !info.collation.is_empty()),
+    ) {
         return Ok(RuleOutcome::Unchanged);
     }
     let Some(pattern) = function.children[1].as_constant().cloned() else {
@@ -196,4 +204,70 @@ pub fn regex_optimization(
         function.function.clear_catalog_entry();
     }
     Ok(RuleOutcome::Replaced(replacement))
+}
+
+/// A single backreference replaces the entire input when both text anchors
+/// are present. The extract option 'k' retains the input on a failed match.
+pub fn regexp_replace_extract(
+    context: &RuleContext<'_>,
+    expression: &mut Expression,
+    _: bool,
+) -> Result<RuleOutcome> {
+    let ExpressionKind::Function(function) = &expression.kind else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    if &*function.function.name != b"regexp_replace" || function.bind_info.is_none() {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    let [input, pattern, replacement, rest @ ..] = function.children.as_slice() else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    let Some(pattern) = pattern.as_constant().and_then(Value::as_str) else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    let Some([b'\\', digit @ b'0'..=b'9']) = replacement.as_constant().and_then(Value::as_bytes) else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    let group = digit - b'0';
+    let options = match rest {
+        [] => "",
+        [options] => match options.as_constant().and_then(Value::as_str) {
+            Some(opts) => opts,
+            None => return Ok(RuleOutcome::Unchanged),
+        },
+        _ => return Ok(RuleOutcome::Unchanged),
+    };
+    // Global replacement ('g') and literal mode ('l') do not qualify.
+    let Some((case_sensitive, dot_nl, false)) = parse_options(options) else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    let Ok(hir) = ParserBuilder::new()
+        .case_insensitive(!case_sensitive)
+        .dot_matches_new_line(dot_nl)
+        .build()
+        .parse(pattern)
+    else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    let HirKind::Concat(parts) = hir.kind() else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    if !matches!(parts.first().map(Hir::kind), Some(HirKind::Look(Look::Start)))
+        || !matches!(parts.last().map(Hir::kind), Some(HirKind::Look(Look::End)))
+        || usize::from(group) > hir.properties().explicit_captures_len()
+    {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    let args = vec![
+        input.clone(),
+        Expression::constant(Value::varchar(pattern)),
+        Expression::constant(Value::integer(i32::from(group))),
+        Expression::constant(Value::varchar(format!("{options}k"))),
+    ];
+    Ok(
+        match bind_scalar_function(context.client, "regexp_extract", args, false) {
+            Ok(result) => RuleOutcome::Replaced(result),
+            Err(_) => RuleOutcome::Unchanged,
+        },
+    )
 }

@@ -419,10 +419,10 @@ impl Optimizer {
         {
             return Ok(plan);
         }
-        // Expression rewrites simplify the expression trees without changing the plan.
+        // Simplify expressions, then discharge proven non-null checks before CTE inlining.
         let plan = self.run(OptimizerType::ExpressionRewriter, plan, |optimizer, mut plan| {
             ExpressionRewriter::new(optimizer).visit_operator(&mut plan)?;
-            Ok(plan)
+            crate::constant_or_null_simplification::optimize(optimizer.context(), plan)
         })?;
         // Try to inline CTEs instead of materializing them.
         let plan = self.run(OptimizerType::CteInlining, plan, |optimizer, plan| {

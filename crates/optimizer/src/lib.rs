@@ -21,6 +21,7 @@ pub mod column_binding_replacer;
 pub mod column_lifetime_analyzer;
 pub mod common_aggregate;
 pub mod common_subplan;
+mod constant_or_null_simplification;
 pub mod cse_optimizer;
 pub mod cte_filter_pusher;
 pub mod cte_inlining;

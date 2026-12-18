@@ -70,6 +70,16 @@ pub trait FunctionData: Any + Send + Sync + fmt::Debug {
     }
 }
 
+/// The zero-based field selected at bind time by a struct extract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StructExtractBindData(pub usize);
+
+impl FunctionData for StructExtractBindData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// The bind data of DECIMAL `+`, `-`, `*` and `%` (DuckDB's `DecimalArithmeticBindData`):
 /// whether the kernel checks for overflow. Statistics propagation clears it when the
 /// operands' ranges rule an overflow out.
