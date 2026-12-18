@@ -168,6 +168,42 @@ impl DeserializeObject for LogicalType {
             }
             _ => id,
         };
+        if let Some(extra) = &info {
+            use LogicalTypeId as Id;
+            if let TypeInfo::Decimal(decimal) = &extra.kind
+                && (!(1..=Self::MAX_DECIMAL_WIDTH).contains(&decimal.width)
+                    || decimal.scale > decimal.width)
+            {
+                return Err(Error::serialization(format!(
+                    "Failed to deserialize type: invalid DECIMAL({}, {})",
+                    decimal.width, decimal.scale
+                )));
+            }
+            // LogicalType::HasParameters. Generic metadata carries aliases
+            // independently of the type-specific payload.
+            let compatible = matches!(
+                (id, &extra.kind),
+                (_, TypeInfo::Generic)
+                    | (Id::List | Id::Map, TypeInfo::List(_))
+                    | (Id::Struct | Id::Tuple | Id::Union | Id::Variant, TypeInfo::Struct(_))
+                    | (Id::Array, TypeInfo::Array(_))
+                    | (Id::Decimal, TypeInfo::Decimal(_))
+                    | (Id::Enum, TypeInfo::Enum(_))
+                    | (Id::Varchar, TypeInfo::String(_))
+                    | (Id::Any, TypeInfo::Any(_))
+                    | (Id::IntegerLiteral, TypeInfo::IntegerLiteral(_))
+                    | (Id::Template, TypeInfo::Template(_))
+                    | (Id::Geometry, TypeInfo::Geo(_))
+                    | (Id::Unbound, TypeInfo::Unbound(_))
+            );
+            if !compatible {
+                return Err(Error::serialization(format!(
+                    "Failed to deserialize type {}: type info {} does not match the type",
+                    id.name(),
+                    extra.extra_type_info_type().name()
+                )));
+            }
+        }
         let ty = Self::from_parts(id, info);
         if ty.id() == LogicalTypeId::Blob && ty.alias().is_some_and(|alias| alias == "GEOMETRY") {
             return Ok(Self::GEOMETRY);
@@ -209,6 +245,21 @@ mod tests {
             enum_type,
         ] {
             assert_eq!(round_trip(&ty, SerializationOptions::default()), ty);
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_logical_type_payloads() {
+        for (id, width, scale, expected) in [
+            (LogicalTypeId::Integer, 10, 2, "does not match the type"),
+            (LogicalTypeId::Decimal, 0, 0, "invalid DECIMAL(0, 0)"),
+            (LogicalTypeId::Decimal, 39, 2, "invalid DECIMAL(39, 2)"),
+            (LogicalTypeId::Decimal, 3, 4, "invalid DECIMAL(3, 4)"),
+        ] {
+            let ty = LogicalType::with_info(id, TypeInfo::Decimal(crate::DecimalTypeInfo { width, scale }));
+            let bytes = BinarySerializer::serialize(&ty, SerializationOptions::default()).unwrap();
+            let error = BinaryDeserializer::deserialize::<LogicalType>(&bytes).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 

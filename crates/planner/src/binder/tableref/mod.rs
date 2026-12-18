@@ -8,7 +8,7 @@ use roastedduck_ast::{BaseTableRef, ColumnDataRef, ExpressionListRef, SubqueryRe
 use roastedduck_catalog::{CatalogType, EntryKind};
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_function::TableFunction;
-use roastedduck_types::LogicalType;
+use roastedduck_types::{LogicalType, LogicalTypeId};
 
 pub(crate) mod bind_joinref;
 mod bind_pivot;
@@ -118,6 +118,31 @@ fn bind_expression_list(
     list: &mut ExpressionListRef,
     alias: &[u8],
 ) -> Result<BoundStatement> {
+    // Deserialized VALUES can bypass the syntax checks of the SQL parser.
+    // Validate before indexing the inferred types or binding any row.
+    if let Some(first) = list.values.first() {
+        let columns = first.len();
+        if list.values.iter().any(|row| row.len() != columns) {
+            return Err(Error::binder("VALUES lists must all be the same length"));
+        }
+        for (what, count) in [
+            ("types", list.expected_types.len()),
+            ("names", list.expected_names.len()),
+        ] {
+            if count != 0 && count != columns {
+                return Err(Error::binder(format!(
+                    "VALUES list has {columns} columns but {count} expected {what}"
+                )));
+            }
+        }
+        for ty in &list.expected_types {
+            // LogicalType::IsValid checks the ID only. The stricter recursive
+            // validation helper would also skip a LIST with no element type.
+            if !matches!(ty.id(), LogicalTypeId::Invalid | LogicalTypeId::Unknown) && !ty.is_complete() {
+                return Err(Error::binder(format!("VALUES list has an incomplete expected type {ty}")));
+            }
+        }
+    }
     let mut types = list.expected_types.clone();
     let mut names = list.expected_names.clone();
     let previous_can_contain_nulls = scope.binder.can_contain_nulls;

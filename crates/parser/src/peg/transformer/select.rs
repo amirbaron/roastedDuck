@@ -7,9 +7,6 @@ use super::create_view::to_recursive_cte;
 use super::expression::expression_is_empty_star;
 use super::prelude::*;
 
-/// `SampleOptions::MAX_SAMPLE_ROWS`.
-const MAX_SAMPLE_ROWS: u64 = 1_000_000_000;
-
 /// `MAX_GROUPING_SETS`.
 const MAX_GROUPING_SETS: usize = 65535;
 
@@ -2128,9 +2125,10 @@ impl PegTransformer {
             result.method = SampleMethod::SystemSample;
         } else {
             let rows = crate::get_value_i64(value)?;
-            if rows < 0 || rows.unsigned_abs() > MAX_SAMPLE_ROWS {
+            let max_rows = SampleOptions::MAX_SAMPLE_ROWS;
+            if !(0..=max_rows).contains(&rows) {
                 return Err(Error::parser(byte_format!(
-                    "Sample rows {rows} out of range, must be between 0 and {MAX_SAMPLE_ROWS}"
+                    "Sample rows {rows} out of range, must be between 0 and {max_rows}"
                 )));
             }
             result.sample_size = Value::bigint(rows);

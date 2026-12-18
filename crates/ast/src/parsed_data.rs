@@ -27,6 +27,54 @@ pub struct SampleOptions {
     pub sample_rate: f64,
 }
 
+impl SampleOptions {
+    /// DuckDB's upper bound for a reservoir specified in rows.
+    pub const MAX_SAMPLE_ROWS: i64 = 1_000_000_000;
+
+    // Serialized SELECT trees bypass the SQL parser. Check the numeric domain
+    // before an executor can derive any allocation sizes from the sample.
+    fn validated_size(size: Value, is_percentage: bool) -> Result<Value> {
+        if size.is_null() {
+            return Err(Error::serialization("Sample size cannot be NULL"));
+        }
+        let invalid = || Error::serialization("Sample size must be a number");
+        let number = || -> Result<f64> {
+            if let Some(n) = size.as_f64() {
+                return Ok(n);
+            }
+            if let Some(b) = size.as_bool() {
+                return Ok(f64::from(u8::from(b)));
+            }
+            size.to_varchar()?.trim().parse::<f64>().map_err(|_| invalid())
+        };
+        if is_percentage {
+            let percentage = number()?;
+            if !(0.0..=100.0).contains(&percentage) {
+                return Err(Error::serialization(format!(
+                    "Sample percentage {percentage:.6} out of range, must be between 0 and 100"
+                )));
+            }
+            return Ok(Value::double(percentage));
+        }
+        let rows = if size.logical_type().is_integral() {
+            i64::try_from(size.as_i128().ok_or_else(invalid)?).map_err(|_| invalid())?
+        } else {
+            let rows = number()?.round();
+            if !(i64::MIN as f64..-(i64::MIN as f64)).contains(&rows) {
+                return Err(invalid());
+            }
+            rows as i64
+        };
+        if !(0..=Self::MAX_SAMPLE_ROWS).contains(&rows) {
+            return Err(Error::serialization(format!(
+                "Sample rows {rows} out of range, must be between 0 and {}",
+                Self::MAX_SAMPLE_ROWS
+            )));
+        }
+        Ok(Value::bigint(rows))
+    }
+}
+
 impl SerializeObject for SampleOptions {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_property(100, "sample_size", &self.sample_size)?;
@@ -52,9 +100,7 @@ impl DeserializeObject for SampleOptions {
         let repeatable =
             deserializer.read_property_with_explicit_default(104, "repeatable", seed.is_some())?;
         let sample_rate = deserializer.read_property_with_explicit_default(105, "sample_rate", -1.0)?;
-        if sample_size.is_null() {
-            return Err(Error::serialization("Sample size cannot be NULL"));
-        }
+        let sample_size = Self::validated_size(sample_size, is_percentage)?;
         Ok(Self {
             sample_size,
             is_percentage,
@@ -477,3 +523,26 @@ impl DeserializeObject for ExternalResourceOptions {
 }
 
 roastedduck_serde::impl_pointee_serde!(ExternalResourceOptions);
+
+#[cfg(test)]
+mod sample_options_tests {
+    use super::*;
+
+    #[test]
+    fn validates_samples_before_allocating() {
+        for invalid in [f64::NEG_INFINITY, -1.0, 100.1, 1e20, f64::INFINITY, f64::NAN] {
+            assert!(SampleOptions::validated_size(Value::double(invalid), true).is_err());
+        }
+        for valid in [0.0, 0.5, 100.0] {
+            assert!(SampleOptions::validated_size(Value::double(valid), true).is_ok());
+        }
+        for count in [-1, SampleOptions::MAX_SAMPLE_ROWS + 1] {
+            assert!(SampleOptions::validated_size(Value::bigint(count), false).is_err());
+        }
+        for count in [0, SampleOptions::MAX_SAMPLE_ROWS] {
+            assert!(SampleOptions::validated_size(Value::bigint(count), false).is_ok());
+        }
+        assert!(SampleOptions::validated_size(Value::null(LogicalType::BIGINT), false).is_err());
+        assert!(SampleOptions::validated_size(Value::varchar("oops"), true).is_err());
+    }
+}
