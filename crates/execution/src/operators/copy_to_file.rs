@@ -179,7 +179,7 @@ impl PhysicalCopyToFile {
             &self.options.file_path,
             &self.options.file_extension,
             offset,
-        );
+        )?;
         self.open_file(inner, output_path, Value::default())
     }
 
@@ -265,12 +265,19 @@ impl PhysicalCopyToFile {
         if path.is_dir() {
             check_directory(&self.options.file_path, self.options.overwrite_mode)
         } else {
-            std::fs::create_dir_all(&path).map_err(|error| {
-                io_error(roastedduck_common::byte_format!(
-                    "Failed to create directory \"{}\": {error}",
-                    self.options.file_path
-                ))
-            })
+            // `CreateDirectoryExtended(directory, SINGLE)`: one `mkdir`, so a missing parent
+            // is an error, with `strerror`'s text.
+            match std::fs::create_dir(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {
+                    check_directory(&self.options.file_path, self.options.overwrite_mode)
+                }
+                Err(error) => Err(io_error(roastedduck_common::byte_format!(
+                    "Failed to create directory \"{}\": {}",
+                    self.options.file_path,
+                    roastedduck_common::os_error_text(&error)
+                ))),
+            }
         }
     }
 

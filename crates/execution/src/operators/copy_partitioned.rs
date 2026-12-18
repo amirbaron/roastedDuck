@@ -939,7 +939,7 @@ impl PartitionedCopy {
         let mut full_path = op
             .options
             .filename_pattern
-            .create_filename(&directory, &op.options.file_extension, offset);
+            .create_filename(&directory, &op.options.file_extension, offset)?;
         if op.options.overwrite_mode == CopyOverwriteMode::Append {
             while roastedduck_function::file_system::native_path(&full_path)?.exists() {
                 if !op.options.filename_pattern.has_uuid() {
@@ -950,7 +950,7 @@ impl PartitionedCopy {
                 full_path = op
                     .options
                     .filename_pattern
-                    .create_filename(&directory, &op.options.file_extension, offset);
+                    .create_filename(&directory, &op.options.file_extension, offset)?;
             }
         }
         // The partition's values as text (`partition_keys`).
