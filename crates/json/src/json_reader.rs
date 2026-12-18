@@ -524,6 +524,9 @@ pub(crate) struct JsonReader {
     range: Option<ByteRange>,
     /// The file offset of the first byte of the buffer (partial reads).
     buffer_file_offset: u64,
+    /// Absolute start of the line containing the first byte of this buffer.
+    /// It may precede the buffer when a line starts with a long whitespace run.
+    first_line_offset: u64,
     /// A partial reader skips to the first line that starts in its range.
     skip_to_line_start: bool,
     /// The contents of the file if it is a pipe, read when binding.
@@ -564,6 +567,7 @@ impl JsonReader {
             values_seen: 0,
             range,
             buffer_file_offset: 0,
+            first_line_offset: 0,
             skip_to_line_start: range.is_some_and(|range| range.start > 0),
             pipe_contents: options.pipe_contents.get(path),
         }
@@ -689,6 +693,12 @@ impl JsonReader {
         if self.is_last {
             return Ok(false);
         }
+        if self.range.is_some() {
+            let consumed = self.remainder.unwrap_or(self.buffer_size);
+            if let Some(newline) = self.buffer[..consumed].iter().rposition(|&c| c == b'\n') {
+                self.first_line_offset = self.buffer_file_offset + newline as u64 + 1;
+            }
+        }
         let remainder = if let Some(offset) = self.remainder.take() {
             let len = self.buffer_size - offset;
             self.buffer.copy_within(offset..self.buffer_size, 0);
@@ -706,16 +716,17 @@ impl JsonReader {
             let Some(handle) = self.handle.as_mut() else {
                 return Ok(false);
             };
+            // Request fresh bytes, excluding the retained prefix exactly once.
+            // A partial reader can extend a long line in full blocks even when
+            // its prefix is already larger than the normal 8 MiB read size.
+            let available = self.buffer_capacity.saturating_sub(remainder + PADDING_SIZE);
             let request = if self.range.is_some() {
-                // Partial reads use smaller buffers; lines may extend them.
-                (8 << 20usize)
-                    .max(remainder + 1)
-                    .min(self.buffer_capacity.saturating_sub(PADDING_SIZE))
+                available.min(8 << 20)
             } else {
-                self.buffer_capacity.saturating_sub(remainder + PADDING_SIZE)
+                available
             };
             self.buffer.truncate(remainder);
-            let read = append_up_to(handle, &mut self.buffer, request.saturating_sub(remainder).max(1))?;
+            let read = append_up_to(handle, &mut self.buffer, request.max(1))?;
             if read == 0 {
                 self.handle = None;
             }
@@ -790,8 +801,10 @@ impl JsonReader {
         let line_start = self.buffer[..offset]
             .iter()
             .rposition(|&c| c == b'\n')
-            .map_or(0, |newline| newline + 1);
-        self.buffer_file_offset + line_start as u64 >= range.end
+            .map_or(self.first_line_offset, |newline| {
+                self.buffer_file_offset + newline as u64 + 1
+            });
+        line_start >= range.end
     }
 
     /// `Scan`: the next values (up to `STANDARD_VECTOR_SIZE`); 0 at the end.
@@ -1038,6 +1051,37 @@ mod memory_file_tests {
     use super::*;
     use roastedduck_function::{FunctionClient, ObjectCache, object_store::ObjectStore};
     use std::io::Write;
+
+    #[test]
+    fn range_owns_a_line_that_starts_with_multiple_buffers_of_spaces() -> Result<()> {
+        let cache = Arc::new(ObjectCache::default());
+        let client = Arc::new(FunctionClient::default());
+        client.set_object_cache(Arc::clone(&cache));
+        let _scope = roastedduck_function::file_system::activate_opener(client);
+        let path = b"DUCKDB_INTERNAL_OBJECTSTORE://json-spaces";
+        let input = format!("{{}}\n{}{{}}\n{{}}", " ".repeat(512));
+        let _owner = ObjectStore::register(&cache, path.as_slice().into(), Arc::from(input.as_bytes()));
+        let options = JsonReaderOptions {
+            format: JsonFormat::NewlineDelimited,
+            record_type: JsonRecordType::Records,
+            maximum_object_size: 64,
+            ..JsonReaderOptions::default()
+        };
+        for (start, end, expected) in [(0, 200, 2), (200, 400, 0), (400, 600, 1)] {
+            let mut reader = JsonReader::new(path, &options, Some(ByteRange { start, end }));
+            let mut batch = ScanBatch::default();
+            let mut count = 0;
+            loop {
+                let n = reader.scan(&mut batch)?;
+                if n == 0 {
+                    break;
+                }
+                count += n;
+            }
+            assert_eq!(count, expected, "range {start}..{end}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn snapshot_reader_retains_bytes_after_name_release() -> Result<()> {
