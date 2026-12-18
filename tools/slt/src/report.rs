@@ -225,13 +225,7 @@ pub fn comparison_dashboard(cpp: &[FileResult], rust: &[FileResult]) -> String {
         total.rust_fail,
         rust_by_file
             .values()
-            .filter(|row| {
-                row.status == Status::Fail
-                    && row
-                        .failure
-                        .as_ref()
-                        .is_some_and(|failure| failure.message.contains("INTERNAL Error: task panicked:"))
-            })
+            .filter(|row| row.caught_task_panic())
             .count(),
         rust_by_file
             .values()

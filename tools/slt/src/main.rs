@@ -424,7 +424,7 @@ fn ratchet_update(args: &RatchetArgs) -> Result<ExitCode, String> {
             println!("REGRESSION {file}: {verdict}");
         }
         return Err(format!(
-            "refusing to update {}: {} listed files no longer pass",
+            "refusing to update {}: {} regressions or engine failures",
             args.list.display(),
             report.regressions.len()
         ));

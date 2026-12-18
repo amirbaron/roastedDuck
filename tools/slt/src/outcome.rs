@@ -105,6 +105,14 @@ pub struct FileResult {
 }
 
 impl FileResult {
+    /// The executor can turn a worker panic into an ordinary SQL failure.
+    /// Count it separately even if the file already failed for another reason.
+    pub fn caught_task_panic(&self) -> bool {
+        self.status == Status::Fail && self.failure.as_ref().is_some_and(|failure| {
+            failure.message.contains("INTERNAL Error: task panicked:")
+        })
+    }
+
     /// Builds the record for an in-process run.
     pub fn from_run(
         file: String,

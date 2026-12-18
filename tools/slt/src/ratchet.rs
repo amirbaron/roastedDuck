@@ -103,7 +103,7 @@ pub fn check_run(
 ) -> RatchetReport {
     let passing = passing_files(rust, cpp);
     let rust_by_file: HashMap<&str, &FileResult> = rust.iter().map(|r| (r.file.as_str(), r)).collect();
-    let regressions = listed
+    let mut regressions: Vec<_> = listed
         .iter()
         .filter(|file| (!partial || rust_by_file.contains_key(file.as_str())) && !passing.contains(*file))
         .map(|file| {
@@ -114,6 +114,19 @@ pub fn check_run(
             (file.clone(), verdict)
         })
         .collect();
+    // The previous result for an unlisted file may have been a routine
+    // mismatch. A crash, timeout or caught task panic always needs attention.
+    for row in rust.iter().filter(|row| !listed.contains(&row.file)) {
+        let verdict = if row.caught_task_panic() {
+            "caught task panic".to_owned()
+        } else if matches!(row.status, Status::Crash | Status::Timeout) {
+            row.status.to_string()
+        } else {
+            continue;
+        };
+        regressions.push((row.file.clone(), verdict));
+    }
+    regressions.sort();
     let newly_passing = passing.difference(listed).cloned().collect();
     RatchetReport {
         regressions,
@@ -163,6 +176,28 @@ mod tests {
         let report = check(&listed, &rust, &[]);
         assert_eq!(report.regressions, [("b".to_owned(), "fail".to_owned())]);
         assert_eq!(report.newly_passing, ["c"]);
+    }
+
+    #[test]
+    fn engine_failures_block_updates_even_when_a_test_never_passed() {
+        let mut rows = [
+            result("ordinary", Status::Fail, None),
+            result("panic", Status::Fail, None),
+            result("crash", Status::Crash, None),
+            result("timeout", Status::Timeout, None),
+        ];
+        rows[1].failure = Some(crate::outcome::Failure::new(
+            "Query failed with an internal error:\nINTERNAL Error: task panicked: capacity overflow",
+        ));
+        for partial in [false, true] {
+            for listed in [BTreeSet::new(), BTreeSet::from(["crash".to_owned()])] {
+                let report = check_run(&listed, &rows, &[], partial);
+                assert_eq!(report.regressions.len(), 3);
+                assert_eq!(report.regressions[0].0, "crash");
+                assert_eq!(report.regressions[1].1, "caught task panic");
+                assert_eq!(report.regressions[2].0, "timeout");
+            }
+        }
     }
 
     #[test]
