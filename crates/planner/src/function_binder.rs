@@ -679,7 +679,15 @@ impl<'a> FunctionBinder<'a> {
             });
             if has_null_constant {
                 if complete {
-                    return Ok(Ok(Expression::constant(Value::null(null_type))));
+                    // A typed NULL retains the result collation. Skip argument
+                    // casts and catalog-dependent bind callbacks on this path.
+                    let mut function = function;
+                    if requires_collation_propagation(&function.return_type)
+                        && function.collation_handling == roastedduck_function::CollationHandling::PropagateCollations
+                    {
+                        self.handle_collations(&mut function, children)?;
+                    }
+                    return Ok(Ok(Expression::constant(Value::null(function.return_type))));
                 }
                 // DuckDB 2.0.1: a typed NULL argument keeps the return type the function
                 // resolves to (`ResolveScalarFunctionTypes`), e.g. `NULL::VARCHAR || 'z'`

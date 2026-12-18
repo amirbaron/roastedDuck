@@ -68,6 +68,11 @@ pub trait FunctionData: Any + Send + Sync + fmt::Debug {
     fn modified_database(&self) -> Option<roastedduck_common::ByteString> {
         None
     }
+
+    /// The binding depends on catalog state even without a table scan.
+    fn requires_rebind(&self) -> bool {
+        false
+    }
 }
 
 /// The zero-based field selected at bind time by a struct extract.
@@ -89,6 +94,23 @@ pub struct DecimalArithmeticBindData {
 }
 
 impl FunctionData for DecimalArithmeticBindData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn equals(&self, other: &dyn FunctionData) -> bool {
+        other.as_any().downcast_ref::<Self>() == Some(self)
+    }
+}
+
+/// The number of explicit inputs to an `invoke` lambda. The expression
+/// owns the body and its remaining children supply the captured values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvokeBindData {
+    pub parameter_count: usize,
+}
+
+impl FunctionData for InvokeBindData {
     fn as_any(&self) -> &dyn Any {
         self
     }

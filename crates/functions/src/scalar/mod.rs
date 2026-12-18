@@ -11,6 +11,7 @@ pub mod date;
 pub mod enums;
 pub mod executor;
 pub mod generic;
+mod invoke;
 pub mod geometry;
 pub mod list;
 pub mod log;
@@ -55,6 +56,7 @@ fn with_aliases(sets: &mut Vec<ScalarFunctionSet>, set: ScalarFunctionSet, alias
 pub fn scalar_functions() -> Vec<ScalarFunctionSet> {
     let mut sets = vec![
         arithmetic::divide_functions(),
+        invoke::functions(),
         operator::comparison::between_functions(),
         operator::decimal_division::decimal_division_functions(),
     ];

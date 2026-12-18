@@ -142,7 +142,7 @@ impl StartupFunctions {
         for set in roastedduck_functions::builtin_scalar_functions()
             .into_iter()
             .chain(crate::sequence::sequence_functions())
-            .chain([crate::switch::switch_functions()])
+            .chain([crate::switch::switch_functions(), crate::index_key::functions()])
             // A core function in 2.0.1; it renders values as JSON, which roastedDuck's JSON crate does.
             .chain([roastedduck_json::variant_extract_string_functions()])
             .chain(crate::system_functions::context_scalar_functions())
@@ -225,8 +225,6 @@ const PENDING_SCALARS: &[&str] = &[
     "__internal_tablefilter_optional",
     "__internal_tablefilter_prefix_range",
     "__internal_tablefilter_selectivity_optional",
-    "index_key",
-    "invoke",
 ];
 
 fn take_functions(

@@ -135,6 +135,31 @@ fn serialize_function(
     serializer: &mut dyn Serializer,
 ) -> Result<()> {
     serializer.write_property(200, "return_type", &expression.return_type)?;
+    // The executor keeps invoke's body separately from its vector inputs.
+    // DuckDB retains a lambda in argument zero and serializes that same
+    // bound lambda, including its arity, in the function data.
+    if let Some(invoke) = function.bind_info.as_deref()
+        .and_then(|data| data.as_any().downcast_ref::<roastedduck_function::InvokeBindData>())
+    {
+        let body = function.lambda.as_deref()
+            .ok_or_else(|| Error::serialization("Cannot serialize invoke without its lambda"))?;
+        let lambda = Expression::new(
+            roastedduck_ast::ExpressionType::Lambda,
+            roastedduck_types::LogicalType::simple(roastedduck_types::LogicalTypeId::Lambda),
+            ExpressionKind::Lambda(Box::new(super::BoundLambdaExpression {
+                lambda_expr: body.clone(),
+                captures: Vec::new(),
+                parameter_count: invoke.parameter_count as u64,
+            })),
+        );
+        let children: Vec<_> = std::iter::once(&lambda).chain(&function.children).collect();
+        serializer.write_property(201, "children", &children)?;
+        let write = |serializer: &mut dyn Serializer| {
+            serializer.write_property_with_default(101, "lambda_expr", &Some(&lambda))
+        };
+        serialize_scalar_function_with(serializer, &function.function, &write)?;
+        return serializer.write_property(202, "is_operator", &function.is_operator);
+    }
     serializer.write_property(201, "children", &function.children)?;
     let lambda_data = function
         .bind_info

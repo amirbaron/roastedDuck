@@ -31,6 +31,7 @@ mod external_resources;
 mod fts;
 mod function_lists;
 mod function_registration;
+mod index_key;
 mod log_functions;
 mod logging;
 mod platform;

@@ -54,7 +54,7 @@ pub use pragma::{PragmaFunction, PragmaFunctionSet, PragmaType};
 pub use scalar::{
     AggregateResolver, AliasName, BindInput, BindLambda, BoundAggregateFunction, CollationHandling,
     DecimalArithmeticBindData, ExpressionWriter, FunctionData, FunctionErrors, FunctionState, LambdaExecutor,
-    LambdaInput, ListLambdaBindData, Monotonicity, NullHandling, ScalarBind, ScalarFunction,
+    InvokeBindData, LambdaInput, ListLambdaBindData, Monotonicity, NullHandling, ScalarBind, ScalarFunction,
     ScalarFunctionSet, ScalarKernel, ScalarSerialize, Stability, StatsBindData, StructExtractBindData,
 };
 pub use table::{

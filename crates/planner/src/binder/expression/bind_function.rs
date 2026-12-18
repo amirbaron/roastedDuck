@@ -116,7 +116,9 @@ fn bind_scalar_function<B: ExpressionBinder + ?Sized>(
         FunctionBinder::new(&context).bind_scalar_function(functions, children, function.is_operator)?;
     let bound = result.map_err(|error| error.error.with_source_range(location, expr.query_location_length))?;
     if let crate::expression::ExpressionKind::Function(bound_function) = &bound.kind {
-        if bound_function.function.stability == roastedduck_function::Stability::ConsistentWithinQuery {
+        if bound_function.function.stability == roastedduck_function::Stability::ConsistentWithinQuery
+            || bound_function.bind_info.as_deref().is_some_and(roastedduck_function::FunctionData::requires_rebind)
+        {
             binder.binder_ref().set_always_require_rebind();
         }
         // `get_modified_databases`: e.g. `nextval` writes to the sequence's database.
@@ -284,7 +286,7 @@ const DEPRECATED_LAMBDA_ARROW: &str = "Deprecated lambda arrow (->) detected. Pl
 const INVALID_LAMBDA_PARAMETERS: &str =
     "Invalid lambda parameters! Parameters must be unqualified comma-separated names like x or (x, y).";
 
-/// DuckDB's `ExpressionBinder::BindLambdaFunction`: binds the list and other arguments,
+/// DuckDB's `ExpressionBinder::BindLambdaFunction`: binds the ordinary arguments,
 /// then the lambda body with its parameters in scope; the body is attached to the bound
 /// function and the columns it captures become extra arguments.
 fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
@@ -293,15 +295,13 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
     functions: &ScalarFunctionSet,
     depth: u64,
 ) -> Result<BindResult> {
-    const LAMBDA_INDEX: usize = 1;
-    let Some(bind_lambda) = functions
-        .functions
-        .first()
-        .and_then(|function| function.bind_lambda)
-    else {
-        return Ok(BindResult::error(
-            "This scalar function does not support lambdas!",
-        ));
+    // Derive the position from the overload. List functions take their
+    // lambda after the list, while invoke takes the lambda first.
+    let Some((lambda_index, bind_lambda)) = functions.functions.iter().find_map(|function| {
+        let position = function.arguments.iter().position(|arg| arg.id() == LogicalTypeId::Lambda)?;
+        Some((position, function.bind_lambda?))
+    }) else {
+        return Ok(BindResult::error("This scalar function does not support lambdas!"));
     };
     let location = expr.query_location;
     let call_text = expr.to_string();
@@ -317,7 +317,7 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
     };
     if function
         .arguments
-        .get(LAMBDA_INDEX)
+        .get(lambda_index)
         .map(|argument| argument.expression.expression_class())
         != Some(ExpressionClass::Lambda)
     {
@@ -326,7 +326,7 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
     let mut child_types = Vec::with_capacity(function.arguments.len());
     let mut error = None;
     for (index, child) in function.children_mut().enumerate() {
-        if index == LAMBDA_INDEX {
+        if index == lambda_index {
             child_types.push(LogicalType::simple(LogicalTypeId::Lambda));
             continue;
         }
@@ -340,7 +340,7 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
         let bound = peek_bound(child).ok_or_else(|| Error::internal("lambda function argument not bound"))?;
         child_types.push(bound.return_type.clone());
     }
-    if !matches!(
+    if lambda_index == 1 && !matches!(
         child_types[0].id(),
         LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::SqlNull | LogicalTypeId::Unknown
     ) {
@@ -350,7 +350,7 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
     }
 
     // Bind the lambda body with a dummy binding for its parameters.
-    let ParsedExpressionKind::Lambda(lambda) = &mut function.arguments[LAMBDA_INDEX].expression.kind else {
+    let ParsedExpressionKind::Lambda(lambda) = &mut function.arguments[lambda_index].expression.kind else {
         return Err(Error::internal("expected a lambda"));
     };
     let parameters = lambda_parameters(lambda).ok_or_else(|| Error::binder(INVALID_LAMBDA_PARAMETERS))?;
@@ -391,7 +391,7 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
         BindResult::Unbound(error) => return Err(error.error),
     };
 
-    // Collect the arguments, with the lambda (and its captures) in second position.
+    // Collect the arguments, preserving the lambda position until binding completes.
     let mut bound_lambda = BoundLambdaExpression {
         lambda_expr: body,
         captures: Vec::new(),
@@ -425,7 +425,7 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
         ExpressionKind::Lambda(Box::new(bound_lambda)),
     ));
     for (index, child) in function.children_mut().enumerate() {
-        if index == LAMBDA_INDEX {
+        if index == lambda_index {
             children.push(
                 lambda_node
                     .take()
@@ -444,10 +444,10 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
     let ExpressionKind::Function(bound_function) = &mut bound.kind else {
         return Ok(bound.into());
     };
-    if bound_function.children.len() <= LAMBDA_INDEX {
+    if bound_function.children.len() <= lambda_index {
         return Err(Error::internal("lambda function lost its lambda argument"));
     }
-    let lambda_child = bound_function.children.remove(LAMBDA_INDEX);
+    let lambda_child = bound_function.children.remove(lambda_index);
     let ExpressionKind::Lambda(bound_lambda) = lambda_child.kind else {
         return Err(Error::internal("lambda argument was rewritten"));
     };
@@ -482,6 +482,12 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
         })
         .is_none_or(|data| data.has_lambda);
     if keeps_lambda {
+        if lambda_expr.is_volatile() {
+            bound_function.function.stability = roastedduck_function::Stability::Volatile;
+        } else if !lambda_expr.is_consistent() {
+            bound_function.function.stability = roastedduck_function::Stability::ConsistentWithinQuery;
+            binder.binder_ref().set_always_require_rebind();
+        }
         bound_function.lambda = Some(Box::new(lambda_expr));
     }
     Ok(bound.into())
