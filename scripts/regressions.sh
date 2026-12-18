@@ -92,7 +92,8 @@ for line in open(path):
     print(f"{label:4} {status:5} {row['file']}")
     if status != "pass":
         bad += 1
-        print("     " + (row.get("failure") or {}).get("message", "").replace("\n", "\n     "))
+        detail = (row.get("failure") or {}).get("message") or row.get("reason") or "no diagnostic"
+        print("     " + detail.replace("\n", "\n     "))
 sys.exit(1 if bad else 0)
 PY
 }

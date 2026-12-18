@@ -28,6 +28,26 @@ pub fn passing_files(rust: &[FileResult], cpp: &[FileResult]) -> BTreeSet<String
         .collect()
 }
 
+/// Validate a fresh corpus run before checking or updating the tracked list.
+/// A missing test must not be supplied by an older run, even if it never passed.
+pub fn validate_corpus(rust: &[FileResult], cpp: &[FileResult], partial: bool) -> Result<(), String> {
+    let reference: BTreeSet<_> = cpp.iter().map(|r| r.file.as_str()).collect();
+    let observed: BTreeSet<_> = rust.iter().map(|r| r.file.as_str()).collect();
+    if reference.is_empty() || observed.is_empty() {
+        return Err("empty conformance run or reference".into());
+    }
+    if observed.len() != rust.len() || reference.len() != cpp.len() {
+        return Err("duplicate test file in conformance run or reference".into());
+    }
+    if let Some(file) = observed.difference(&reference).next() {
+        return Err(format!("test absent from C++ reference: {file}"));
+    }
+    if !partial && let Some(file) = reference.difference(&observed).next() {
+        return Err(format!("incomplete full run, missing {file}"));
+    }
+    Ok(())
+}
+
 /// Reads a ratchet list (one file per line; `#` comments and blank lines ignored). A missing file
 /// is an empty list.
 pub fn read_list(path: &Path) -> io::Result<BTreeSet<String>> {
@@ -70,11 +90,22 @@ pub struct RatchetReport {
 
 /// Compares the current passing set against the ratchet list.
 pub fn check(listed: &BTreeSet<String>, rust: &[FileResult], cpp: &[FileResult]) -> RatchetReport {
+    check_run(listed, rust, cpp, false)
+}
+
+/// For a targeted check, the verdicts of unselected tests are unknown. Keep them
+/// on the list and check only the selected files, including matching skip reasons.
+pub fn check_run(
+    listed: &BTreeSet<String>,
+    rust: &[FileResult],
+    cpp: &[FileResult],
+    partial: bool,
+) -> RatchetReport {
     let passing = passing_files(rust, cpp);
     let rust_by_file: HashMap<&str, &FileResult> = rust.iter().map(|r| (r.file.as_str(), r)).collect();
     let regressions = listed
         .iter()
-        .filter(|file| !passing.contains(*file))
+        .filter(|file| (!partial || rust_by_file.contains_key(file.as_str())) && !passing.contains(*file))
         .map(|file| {
             let verdict = rust_by_file.get(file.as_str()).map_or_else(
                 || "missing from results".to_owned(),
@@ -132,6 +163,29 @@ mod tests {
         let report = check(&listed, &rust, &[]);
         assert_eq!(report.regressions, [("b".to_owned(), "fail".to_owned())]);
         assert_eq!(report.newly_passing, ["c"]);
+    }
+
+    #[test]
+    fn full_runs_require_the_exact_corpus_even_for_previous_failures() {
+        let cpp = [result("a", Status::Pass, None), result("b", Status::Pass, None)];
+        assert!(validate_corpus(&cpp, &cpp, false).is_ok());
+        assert!(validate_corpus(&cpp[..1], &cpp, false).is_err());
+        assert!(validate_corpus(&cpp[..1], &cpp, true).is_ok());
+        assert!(validate_corpus(&[], &cpp, true).is_err());
+        assert!(validate_corpus(&cpp, &cpp[..1], true).is_err());
+        let duplicates = [result("a", Status::Fail, None), result("a", Status::Pass, None)];
+        assert!(validate_corpus(&duplicates, &cpp, true).is_err());
+        assert!(validate_corpus(&cpp[..1], &duplicates, false).is_err());
+    }
+
+    #[test]
+    fn partial_run_checks_only_selected_files() {
+        let listed = ["a", "b"].map(str::to_owned).into();
+        let rust = [result("b", Status::Crash, None), result("c", Status::Pass, None)];
+        let report = check_run(&listed, &rust, &[], true);
+        assert_eq!(report.regressions, [("b".into(), "crash".into())]);
+        assert_eq!(report.newly_passing, ["c"]);
+        assert_eq!(check(&listed, &rust, &[]).regressions.len(), 2);
     }
 
     #[test]

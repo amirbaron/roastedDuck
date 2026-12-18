@@ -1,13 +1,21 @@
 # roastedduck conformance dashboard
 
-Rust passing: **5869 / 7024 files**. "Passing" means the Rust run passed, or both engines skipped the file for the same reason; only a pass on both engines matches the C++ verdict:
+**5774 of 6919 C++ passes also pass on Rust.**
 
-- 5774 pass on both engines;
-- 43 pass on Rust where C++ skipped the file;
-- 0 pass on Rust where C++ failed or has no verdict;
-- 52 are skipped by both engines for the same reason.
+| Measure | Files |
+|---|---:|
+| C++ passes without a Rust pass | 1145 |
+| Rust passes | 5817 |
+| Rust passes where C++ skipped | 43 |
+| Rust passes where C++ failed or had no verdict | 0 |
+| Both engines skipped for the same reason | 52 |
+| Rust crashes | 2 |
+| Rust timeouts | 3 |
+| Missing Rust results | 0 |
 
-| group | files | C++ pass | C++ skip | C++ fail | Rust passing | both pass | Rust pass, C++ skip | both skip | Rust fail | Rust crash/timeout | Rust skip (C++ pass) | Rust % |
+The regression check counts Rust passes and matching skips together (5869 of 7024). The last column below uses this count.
+
+| group | files | C++ pass | C++ skip | C++ fail | Rust passes + matching skips | both pass | Rust pass, C++ skip | both skip | Rust fail | Rust crash/timeout | Rust skip (C++ pass) | Passes + matching skips % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | test/common | 3 | 3 | 0 | 0 | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/db-benchmark | 2 | 0 | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 100.0% |

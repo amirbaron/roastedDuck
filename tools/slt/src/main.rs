@@ -60,6 +60,12 @@ struct RatchetArgs {
     /// C++ reference results (skips only count as passing when C++ skips for the same reason).
     #[arg(long, default_value = "conformance/reference-cpp.jsonl")]
     cpp: PathBuf,
+    /// Require exactly the C++ reference file set, including previously failing files.
+    #[arg(long, conflicts_with = "partial")]
+    full: bool,
+    /// Check only the selected reference files. Keep all other listed files on update.
+    #[arg(long)]
+    partial: bool,
     /// The ratchet list.
     #[arg(long, default_value = "conformance/passing.txt")]
     list: PathBuf,
@@ -196,6 +202,10 @@ fn run(args: &RunArgs) -> Result<ExitCode, String> {
             ];
             if args.engine == EngineKind::Cpp {
                 let shim = absolute(&args.engine_args.shim.clone().unwrap_or_else(default_shim))?;
+                // A stale shim is a setup error. Fail once before spawning workers
+                // instead of recording a crash for every file in the reference run.
+                CppEngine::load(&shim)
+                    .map_err(|error| format!("{error} (rebuild with tools/oracle-shim/build.sh)"))?;
                 worker_args.extend(["--shim".to_owned(), shim.to_string_lossy().into_owned()]);
             }
             if let Some(build_dir) = &args.engine_args.build_dir {
@@ -293,7 +303,13 @@ fn exec(args: &ExecArgs) -> Result<ExitCode, String> {
         }
         (EngineKind::Rust, _) => {
             let build_dir = build_dir.to_string_lossy().into_owned();
-            run_in_test_directory(&RustEngine::new(build_dir.clone()), &build_dir, &run_id, requires, &file)?
+            run_in_test_directory(
+                &RustEngine::new(build_dir.clone()),
+                &build_dir,
+                &run_id,
+                requires,
+                &file,
+            )?
         }
         _ => return Err("exec supports --engine rust and --engine cpp".to_owned()),
     };
@@ -372,21 +388,25 @@ fn load_ratchet_inputs(args: &RatchetArgs) -> Result<(Vec<FileResult>, Vec<FileR
         );
         Vec::new()
     };
+    if args.full || args.partial {
+        ratchet::validate_corpus(&rust, &cpp, args.partial)?;
+    }
     Ok((rust, cpp))
 }
 
 fn ratchet_check(args: &RatchetArgs) -> Result<ExitCode, String> {
     let (rust, cpp) = load_ratchet_inputs(args)?;
     let listed = ratchet::read_list(&args.list).map_err(|error| error.to_string())?;
-    let report = ratchet::check(&listed, &rust, &cpp);
+    let report = ratchet::check_run(&listed, &rust, &cpp, args.partial);
     for (file, verdict) in &report.regressions {
         println!("REGRESSION {file}: {verdict}");
     }
     eprintln!(
-        "{} listed, {} regressions, {} newly passing (run `slt ratchet update` to record them)",
+        "{} listed, {} regressions, {} newly passing across {} results",
         listed.len(),
         report.regressions.len(),
-        report.newly_passing.len()
+        report.newly_passing.len(),
+        rust.len()
     );
     Ok(if report.regressions.is_empty() {
         ExitCode::SUCCESS
@@ -398,7 +418,7 @@ fn ratchet_check(args: &RatchetArgs) -> Result<ExitCode, String> {
 fn ratchet_update(args: &RatchetArgs) -> Result<ExitCode, String> {
     let (rust, cpp) = load_ratchet_inputs(args)?;
     let listed = ratchet::read_list(&args.list).map_err(|error| error.to_string())?;
-    let report = ratchet::check(&listed, &rust, &cpp);
+    let report = ratchet::check_run(&listed, &rust, &cpp, args.partial);
     if !report.regressions.is_empty() {
         for (file, verdict) in &report.regressions {
             println!("REGRESSION {file}: {verdict}");
@@ -409,7 +429,8 @@ fn ratchet_update(args: &RatchetArgs) -> Result<ExitCode, String> {
             report.regressions.len()
         ));
     }
-    let passing = ratchet::passing_files(&rust, &cpp);
+    let mut passing = listed;
+    passing.extend(report.newly_passing.iter().cloned());
     ratchet::write_list(&args.list, &passing).map_err(|error| error.to_string())?;
     eprintln!(
         "{}: {} files ({} new)",

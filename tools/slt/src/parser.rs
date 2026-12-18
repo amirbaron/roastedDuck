@@ -758,12 +758,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let included = dir.join("setup.test_template");
         std::fs::write(&included, "statement ok\nCREATE TABLE t(i INT)\n\nquery I\nSELECT 1\n----\n1\n").unwrap();
-        let included = included.to_string_lossy().into_owned();
-        let mut p = parser(&format!("include {included}\n\nstatement ok\nSELECT 2\n"));
+        // The directive takes one whitespace-delimited token. Resolve it against
+        // the fixture directory after tokenization, even when TMPDIR has spaces.
+        let mut p = parser("include setup.test_template\n\nstatement ok\nSELECT 2\n");
         assert!(p.next_statement());
         let token = p.tokenize().unwrap();
         assert_eq!(token.kind, TokenKind::Include);
-        p.include_file(&token.params[0]).unwrap();
+        assert_eq!(token.params, ["setup.test_template"]);
+        p.include_file(&dir.join(&token.params[0]).to_string_lossy()).unwrap();
         assert!(p.next_statement());
         assert_eq!(p.tokenize().unwrap().kind, TokenKind::Statement);
         // record lines stay on the including file's `include` line

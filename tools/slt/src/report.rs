@@ -201,18 +201,36 @@ pub fn comparison_dashboard(cpp: &[FileResult], rust: &[FileResult]) -> String {
     let mut out = String::from("# roastedduck conformance dashboard\n\n");
     let _ = writeln!(
         out,
-        "Rust passing: **{} / {} files**. \"Passing\" means the Rust run passed, or both engines skipped the \
-         file for the same reason; only a pass on both engines matches the C++ verdict:\n\n\
-         - {} pass on both engines;\n\
-         - {} pass on Rust where C++ skipped the file;\n\
-         - {} pass on Rust where C++ failed or has no verdict;\n\
-         - {} are skipped by both engines for the same reason.\n",
-        total.rust_passing,
-        total.files,
+        "**{} of {} C++ passes also pass on Rust.**\n\n\
+         | Measure | Files |\n|---|---:|\n\
+         | C++ passes without a Rust pass | {} |\n\
+         | Rust passes | {} |\n\
+         | Rust passes where C++ skipped | {} |\n\
+         | Rust passes where C++ failed or had no verdict | {} |\n\
+         | Both engines skipped for the same reason | {} |\n\
+         | Rust crashes | {} |\n\
+         | Rust timeouts | {} |\n\
+         | Missing Rust results | {} |\n\n\
+         The regression check counts Rust passes and matching skips together ({} of {}). \
+         The last column below uses this count.\n",
         total.both_pass,
+        total.cpp_pass,
+        total.cpp_pass - total.both_pass,
+        total.rust_passing - total.both_skip,
         total.rust_pass_cpp_skip,
         total.rust_pass_cpp_other,
-        total.both_skip
+        total.both_skip,
+        rust_by_file
+            .values()
+            .filter(|r| r.status == Status::Crash)
+            .count(),
+        rust_by_file
+            .values()
+            .filter(|r| r.status == Status::Timeout)
+            .count(),
+        files.len() - rust_by_file.len(),
+        total.rust_passing,
+        total.files
     );
     if total.rust_unset_options > 0 {
         let mut options: Vec<&str> = rust
@@ -229,8 +247,8 @@ pub fn comparison_dashboard(cpp: &[FileResult], rust: &[FileResult]) -> String {
         );
     }
     out.push_str(
-        "| group | files | C++ pass | C++ skip | C++ fail | Rust passing | both pass | Rust pass, C++ skip | both \
-         skip | Rust fail | Rust crash/timeout | Rust skip (C++ pass) | Rust % |\n\
+        "| group | files | C++ pass | C++ skip | C++ fail | Rust passes + matching skips | both pass | Rust pass, C++ skip | both \
+         skip | Rust fail | Rust crash/timeout | Rust skip (C++ pass) | Passes + matching skips % |\n\
          |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
     for (group, row) in &groups {
@@ -336,14 +354,25 @@ mod tests {
         ];
         rust[0].unset_options = vec!["allow_extension_repositories=allowed".to_owned()];
         let dashboard = comparison_dashboard(&cpp, &rust);
-        assert!(dashboard.contains("Rust passing: **3 / 4 files**"), "{dashboard}");
-        assert!(dashboard.contains("- 1 pass on both engines;"), "{dashboard}");
         assert!(
-            dashboard.contains("- 1 pass on Rust where C++ skipped the file;"),
+            dashboard.contains("1 of 2 C++ passes also pass on Rust."),
             "{dashboard}"
         );
         assert!(
-            dashboard.contains("- 1 are skipped by both engines for the same reason."),
+            dashboard.contains("| C++ passes without a Rust pass | 1 |"),
+            "{dashboard}"
+        );
+        assert!(
+            dashboard.contains("matching skips together (3 of 4)"),
+            "{dashboard}"
+        );
+        assert!(dashboard.contains("| Rust passes | 2 |"), "{dashboard}");
+        assert!(
+            dashboard.contains("| Rust passes where C++ skipped | 1 |"),
+            "{dashboard}"
+        );
+        assert!(
+            dashboard.contains("| Both engines skipped for the same reason | 1 |"),
             "{dashboard}"
         );
         assert!(
