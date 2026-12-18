@@ -230,17 +230,27 @@ impl ColumnReader {
                 })))
             }
             SchemaKind::Variant => {
-                let child = |name: &str| schema.children.iter().position(|child| child.name == name);
-                let (Some(metadata_index), Some(value_index)) = (child("metadata"), child("value")) else {
+                // `CreateReaderRecursive` and the `VariantColumnReader` constructor: the first
+                // two children are 'metadata' and 'value', in either order.
+                if schema.children.len() < 2 {
                     return Err(Error::internal(
-                        "The Variant column must have 'metadata' and 'value' as the first two columns",
-                    ));
-                };
-                if metadata_index > 1 || value_index > 1 {
-                    return Err(Error::internal(
-                        "The Variant column must have 'metadata' and 'value' as the first two columns",
+                        "VARIANT schema type used for a non-variant type column",
                     ));
                 }
+                let (metadata_index, value_index) =
+                    match (schema.children[0].name.as_bytes(), schema.children[1].name.as_bytes()) {
+                        (b"metadata", b"value") => (0, 1),
+                        (b"value", b"metadata") => (1, 0),
+                        _ => {
+                            return Err(Error::new_bytes(
+                                roastedduck_common::ErrorKind::DataCorruption,
+                                roastedduck_common::byte_format!(
+                                    "Failed to read file \"{}\": the Variant column must have 'metadata' and 'value' as the first two columns",
+                                    context.file_name
+                                ),
+                            ));
+                        }
+                    };
                 let children = schema
                     .children
                     .iter()

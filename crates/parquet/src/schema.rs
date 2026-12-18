@@ -723,6 +723,35 @@ impl<'a> SchemaParser<'a> {
             if !is_variant && self.options.variant_legacy_encoding && is_variant_type(&children)? {
                 is_variant = true;
             }
+            if is_variant {
+                // The VARIANT reader reads the 'metadata' and 'value' columns as binary; a
+                // logical type annotation (e.g. GEOMETRY) would make the column reader produce
+                // another type (`ParseSchemaRecursive`).
+                for child in &children {
+                    if child.name != "metadata" && child.name != "value" {
+                        continue;
+                    }
+                    let is_binary = matches!(
+                        child.logical_type.id(),
+                        roastedduck_types::LogicalTypeId::Blob | roastedduck_types::LogicalTypeId::Varchar
+                    );
+                    if !child.children.is_empty()
+                        || child.parquet_type != Type::BYTE_ARRAY
+                        || !is_binary
+                        || child.kind != SchemaKind::Column
+                    {
+                        return Err(Error::new_bytes(
+                            ErrorKind::DataCorruption,
+                            roastedduck_common::byte_format!(
+                                "Failed to read Parquet file \"{}\": the '{}' column of VARIANT column \"{}\" must be a binary BYTE_ARRAY column",
+                                self.file_path,
+                                child.name,
+                                element.name
+                            ),
+                        ));
+                    }
+                }
+            }
             if !is_map_kv && this_index > 0 {
                 let parent = &metadata.schema[this_index - 1];
                 is_map_kv =
