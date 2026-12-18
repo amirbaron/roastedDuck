@@ -19,7 +19,8 @@ pub use string::{
 };
 pub use variant::{
     TYPED_VALUE_INDEX, UNTYPED_VALUE_INDEX, VariantShreddingState, VariantStats, find_child_stats,
-    is_fully_shredded, structured_type, typed_stats, wrap_shredded_levels,
+    is_fully_shredded, statistics_propagate_to_variant, structured_type, typed_stats,
+    wrap_shredded_levels,
 };
 
 use std::fmt;

@@ -12,7 +12,7 @@ use super::stats::{
 };
 use super::types::{FallbackEncoding, WriteType, xxhash64};
 use super::{ParquetVersion, WriterOptions};
-use crate::decode::compute_bit_width;
+use crate::decode::bit_width_from_value_count;
 use crate::thrift::{Encoding, Type};
 
 /// A finished dictionary page.
@@ -52,6 +52,13 @@ pub trait ValueWriter: Send + std::fmt::Debug {
     fn init_stats(&mut self);
     /// The statistics, `None` when the column has none.
     fn stats(&self) -> Option<&dyn WriterStatistics>;
+    /// The statistics so far, with fresh ones in their place: those of a finished page when
+    /// the page index is written.
+    fn take_stats(&mut self) -> Option<Box<dyn WriterStatistics>> {
+        let stats = self.stats().map(WriterStatistics::boxed);
+        self.init_stats();
+        stats
+    }
     /// Whether every plain value has the same size (`TypeIsConstantSize`).
     fn is_constant_size(&self) -> bool {
         true
@@ -151,6 +158,9 @@ pub struct StandardWriter<T: WriteType> {
     stats: Option<T::Stats>,
     page: PageEncoder,
     is_string: bool,
+    /// Whether dictionary pages update the statistics per row (`STATS_PER_OCCURRENCE`, or the
+    /// page index, which needs the bounds of every page).
+    stats_per_occurrence: bool,
 }
 
 impl<T: WriteType> StandardWriter<T>
@@ -169,6 +179,7 @@ where
             stats: None,
             page: PageEncoder::Plain,
             is_string,
+            stats_per_occurrence: T::STATS_PER_OCCURRENCE,
         }
     }
 
@@ -195,6 +206,9 @@ where
         }
         self.dictionary.indexes.insert(key, size as u32);
         self.dictionary.hashes.push(T::hash(src)?);
+        if let Some(extra) = T::extra_hash(src) {
+            self.dictionary.hashes.push(extra);
+        }
         if let Some(stats) = &mut self.dictionary_stats {
             T::update_stats(stats, src)?;
         }
@@ -229,6 +243,7 @@ where
         self.total_value_count = 0;
         self.total_string_size = 0;
         self.key_bit_width = 0;
+        self.stats_per_occurrence = T::STATS_PER_OCCURRENCE || options.write_page_index;
     }
 
     fn has_analyze(&self) -> bool {
@@ -279,7 +294,7 @@ where
                 },
             };
         } else {
-            self.key_bit_width = compute_bit_width(self.dictionary.len() as u64);
+            self.key_bit_width = bit_width_from_value_count(self.dictionary.len() as u64);
         }
     }
 
@@ -310,7 +325,7 @@ where
     fn begin_page(&mut self, value_count: usize) {
         self.page = match self.encoding {
             Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY => {
-                let bit_width = compute_bit_width(self.dictionary.len() as u64);
+                let bit_width = bit_width_from_value_count(self.dictionary.len() as u64);
                 PageEncoder::Dictionary {
                     encoder: Box::new(RleBpEncoder::new(bit_width)),
                     bit_width,
@@ -359,8 +374,12 @@ where
                             encoder.begin_write();
                             *written_value = true;
                         }
-                        let index = T::lookup(&self.dictionary.indexes, T::get(batch, row))
+                        let src = T::get(batch, row);
+                        let index = T::lookup(&self.dictionary.indexes, src)
                             .ok_or_else(|| Error::internal("value missing from the Parquet dictionary"))?;
+                        if self.stats_per_occurrence {
+                            self.update_stats(src)?;
+                        }
                         encoder.write_value(out, index);
                     }
                 }
@@ -481,15 +500,24 @@ where
 
     fn flush_dictionary(&mut self, options: &WriterOptions) -> Result<DictionaryPage> {
         let bloom_filter = options.enable_bloom_filters.then(|| {
-            let mut filter =
-                BloomFilter::new(self.dictionary.len(), options.bloom_filter_false_positive_ratio);
+            let mut filter = BloomFilter::new(
+                self.dictionary.len() * T::BLOOM_ENTRIES_PER_VALUE,
+                options.bloom_filter_false_positive_ratio,
+            );
             for &hash in &self.dictionary.hashes {
                 filter.insert(hash);
             }
             filter
         });
-        // The dictionary values contribute to the statistics.
-        if let (Some(dictionary_stats), true) = (self.dictionary_stats.take(), self.stats.is_some()) {
+        // The dictionary values make the statistics, unless every row updated them or the
+        // chunk statistics are the merged page statistics (page index).
+        let dictionary_stats = self.dictionary_stats.take();
+        if let (Some(dictionary_stats), true, false, false) = (
+            dictionary_stats,
+            self.stats.is_some(),
+            self.stats_per_occurrence,
+            options.write_page_index,
+        ) {
             self.stats = Some(dictionary_stats);
         }
         Ok(DictionaryPage {
@@ -602,6 +630,8 @@ impl ValueWriter for FixedDecimalWriter {
 #[derive(Debug)]
 pub struct EnumWriter {
     values: Vec<roastedduck_common::ByteString>,
+    /// Which enum values the row group holds (`EnumColumnWriterState::seen_enum`).
+    seen: Vec<bool>,
     bit_width: u8,
     stats: StringStatistics,
     encoder: RleBpEncoder,
@@ -610,8 +640,9 @@ pub struct EnumWriter {
 
 impl EnumWriter {
     pub fn new(values: Vec<roastedduck_common::ByteString>) -> Self {
-        let bit_width = compute_bit_width(values.len() as u64);
+        let bit_width = bit_width_from_value_count(values.len() as u64);
         Self {
+            seen: vec![false; values.len()],
             values,
             bit_width,
             stats: StringStatistics::default(),
@@ -635,7 +666,9 @@ impl ValueWriter for EnumWriter {
     fn parquet_type(&self) -> Type {
         Type::BYTE_ARRAY
     }
-    fn begin_row_group(&mut self, _: usize, _: &WriterOptions) {}
+    fn begin_row_group(&mut self, _: usize, _: &WriterOptions) {
+        self.seen.fill(false);
+    }
     fn encoding(&self) -> Encoding {
         Encoding::RLE_DICTIONARY
     }
@@ -664,7 +697,11 @@ impl ValueWriter for EnumWriter {
                 self.encoder.begin_write();
                 self.written_value = true;
             }
-            self.encoder.write_value(out, Self::index(vector, row)?);
+            let index = Self::index(vector, row)?;
+            if let Some(seen) = self.seen.get_mut(index as usize) {
+                *seen = true;
+            }
+            self.encoder.write_value(out, index);
         }
         Ok(())
     }
@@ -680,14 +717,21 @@ impl ValueWriter for EnumWriter {
         true
     }
     fn dictionary_size(&self) -> usize {
-        self.values.len()
+        // The distinct values written (`EnumColumnWriter::DictionarySize`).
+        self.seen.iter().filter(|&&seen| seen).count()
     }
     fn flush_dictionary(&mut self, _: &WriterOptions) -> Result<DictionaryPage> {
+        // Only the values the row group holds count for the statistics; the others are
+        // written as empty strings, keeping the indexes.
         let mut page = Vec::new();
-        for value in &self.values {
-            self.stats.update(value.as_bytes());
-            page.extend_from_slice(&(value.len() as u32).to_le_bytes());
-            page.extend_from_slice(value.as_bytes());
+        for (value, &seen) in self.values.iter().zip(&self.seen) {
+            if seen {
+                self.stats.update(value.as_bytes());
+                page.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                page.extend_from_slice(value.as_bytes());
+            } else {
+                page.extend_from_slice(&0u32.to_le_bytes());
+            }
         }
         Ok(DictionaryPage {
             page,

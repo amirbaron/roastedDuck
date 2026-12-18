@@ -86,6 +86,11 @@ pub fn convert_value_internal(ty: &LogicalType, schema: &ColumnSchema, bytes: &[
                 },
                 _ => return Err(Error::not_implemented("Unrecognized Parquet type for Decimal")),
             };
+            // `ParquetDecimalStatsValue`: values that do not fit the width are ignored.
+            let limit = 10i128.checked_pow(u32::from(width)).unwrap_or(i128::MAX);
+            if unscaled >= limit || unscaled <= -limit {
+                return Ok(Value::default());
+            }
             Value::decimal(unscaled, width, scale)
         }
         L::Varchar | L::Blob => {
@@ -97,21 +102,29 @@ pub fn convert_value_internal(ty: &LogicalType, schema: &ColumnSchema, bytes: &[
         }
         L::Date => Value::date(Date(i32::from_le_bytes(fixed(bytes, "DATE")?))),
         L::Time => {
+            use crate::column_reader::values::time_is_valid;
             let value = int_of_either(bytes, "TIME")?;
-            Value::time(Time(match schema.type_info {
-                ExtraTypeInfo::UnitMs => value
-                    .checked_mul(1000)
-                    .ok_or_else(|| Error::conversion("Could not convert Time(MS) to Time(US)"))?,
-                ExtraTypeInfo::UnitNs => value / 1000,
-                _ => value,
-            }))
+            if schema.type_info == ExtraTypeInfo::UnitMs {
+                if !time_is_valid(value, 86_400_000) {
+                    return Ok(Value::default());
+                }
+                Value::time(Time(value * 1000))
+            } else {
+                if !time_is_valid(value, 86_400_000_000) {
+                    return Ok(Value::default());
+                }
+                Value::time(Time(value))
+            }
         }
         L::TimeNs => {
-            let value = int_of_either(bytes, "TIME")?;
-            Value::time_ns(TimeNs(match schema.type_info {
-                ExtraTypeInfo::UnitMs => value.wrapping_mul(1_000_000),
-                _ => value,
-            }))
+            let value = i64::from_le_bytes(fixed(bytes, "TIME_NS")?);
+            if schema.type_info != ExtraTypeInfo::UnitNs {
+                return Err(Error::internal("TIME_NS requires nanosecond type info"));
+            }
+            if !crate::column_reader::values::time_is_valid(value, 86_400_000_000_000) {
+                return Ok(Value::default());
+            }
+            Value::time_ns(TimeNs(value))
         }
         L::TimeTz => {
             let value = int_of_either(bytes, "TIMETZ")?;
@@ -222,57 +235,33 @@ fn string_is_valid(bytes: &[u8], is_varchar: bool) -> bool {
     !is_varchar || std::str::from_utf8(bytes).is_ok()
 }
 
-/// `ParquetStatisticsUtils::TransformColumnStatistics`: the statistics of a column in a
-/// row group, `None` when the file has none.
-pub fn transform_column_statistics(
+/// `ParquetStatisticsUtils::CanHaveNaN`: the file's NaN count decides, when it has one.
+pub fn can_have_nan(parquet_stats: &Statistics, can_have_nan: bool) -> bool {
+    parquet_stats.nan_count.map_or(can_have_nan, |count| count != 0)
+}
+
+/// `ParquetStatisticsUtils::TransformParquetStatistics`: the statistics of a column chunk
+/// (or of a page, from the column index) without their validity. `column_chunk` gives the
+/// geometry statistics; `repairs_invalid_utf8` is `ParquetOptions::RepairsInvalidUTF8`.
+#[allow(clippy::too_many_arguments, reason = "the parameters of TransformParquetStatistics")]
+pub fn transform_parquet_statistics(
+    ty: &LogicalType,
     schema: &ColumnSchema,
-    columns: &[ColumnChunk],
+    parquet_stats: &Statistics,
+    repairs_invalid_utf8: bool,
     can_have_nan: bool,
+    column_chunk: Option<&ColumnChunk>,
     casts: &CastFunctionSet,
-) -> Result<Option<BaseStatistics>> {
+) -> Result<BaseStatistics> {
     use LogicalTypeId as L;
-    let ty = &schema.logical_type;
-    match ty.id() {
-        LogicalTypeId::Array | LogicalTypeId::Map => return Ok(None),
-        LogicalTypeId::List => {
-            let mut stats = BaseStatistics::create_unknown(ty.clone());
-            if let Some(child) = schema.children.first()
-                && let Some(child_stats) = transform_column_statistics(child, columns, can_have_nan, casts)?
-                && let Some(slot) = stats.child_mut()
-            {
-                *slot = child_stats;
-            }
-            return Ok(Some(stats));
-        }
-        LogicalTypeId::Struct | LogicalTypeId::Tuple => {
-            let mut stats = BaseStatistics::create_unknown(ty.clone());
-            for (index, child) in schema.children.iter().enumerate() {
-                let child_stats = transform_column_statistics(child, columns, can_have_nan, casts)?;
-                if let (Some(child_stats), Some(slots)) = (child_stats, stats.struct_children_mut()) {
-                    slots[index] = child_stats;
-                }
-            }
-            return Ok(Some(stats));
-        }
-        _ => {}
+    // INT96 has no defined sort order: under the default TYPE_ORDER the statistics bound
+    // the values by byte comparison, so a reader must ignore them.
+    if schema.parquet_type == crate::thrift::Type::INT96 {
+        return Ok(BaseStatistics::create_unknown(ty.clone()));
     }
-    if schema.kind == SchemaKind::Variant {
-        return variant_statistics(schema, columns, can_have_nan, casts);
-    }
-    if !matches!(schema.kind, SchemaKind::Column | SchemaKind::Geometry) {
-        return Ok(None);
-    }
-    let Some(chunk) = columns.get(schema.column_index) else {
-        return Ok(None);
-    };
-    let Some(meta) = &chunk.meta_data else {
-        return Ok(None);
-    };
-    let Some(parquet_stats) = &meta.statistics else {
-        return Ok(None);
-    };
-    let mut stats = match ty.id() {
-        L::UTinyInt
+    Ok(match ty.id() {
+        L::Boolean
+        | L::UTinyInt
         | L::USmallInt
         | L::UInteger
         | L::UBigInt
@@ -282,15 +271,28 @@ pub fn transform_column_statistics(
         | L::BigInt
         | L::Date
         | L::Time
+        | L::TimeNs
         | L::TimeTz
         | L::Timestamp
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::TimestampSec
         | L::TimestampMs
         | L::TimestampNs
-        | L::TimestampTzNs
-        | L::Decimal => numeric_stats(ty, schema, parquet_stats, false, casts)?,
-        L::Float | L::Double => numeric_stats(ty, schema, parquet_stats, can_have_nan, casts)?,
+        | L::Decimal
+        | L::Uuid => numeric_stats(ty, schema, parquet_stats, false, casts)?,
+        L::Float | L::Double => numeric_stats(
+            ty,
+            schema,
+            parquet_stats,
+            self::can_have_nan(parquet_stats, can_have_nan),
+            casts,
+        )?,
+        L::Varchar if repairs_invalid_utf8 => {
+            // A repaired value can lie below the minimum or above the maximum of the
+            // stored bytes.
+            BaseStatistics::create_unknown(ty.clone())
+        }
         L::Blob | L::Varchar => {
             let is_varchar = ty.id() == L::Varchar;
             // Bounds are prefixes unless the file says they are exact values.
@@ -339,9 +341,12 @@ pub fn transform_column_statistics(
                 }
             }
         }
-        L::Geometry => {
+        L::Geometry if column_chunk.is_some() => {
             let mut stats = BaseStatistics::create_unknown(ty.clone());
-            if let (Some(geo), Some(data)) = (&meta.geospatial_statistics, stats.geometry_mut()) {
+            let geospatial = column_chunk
+                .and_then(|chunk| chunk.meta_data.as_ref())
+                .and_then(|meta| meta.geospatial_statistics.as_ref());
+            if let (Some(geo), Some(data)) = (geospatial, stats.geometry_mut()) {
                 if let Some(bbox) = &geo.bbox {
                     let extent = &mut data.extent;
                     // xmin > xmax is allowed for geometries crossing the antimeridian, which
@@ -373,14 +378,92 @@ pub fn transform_column_statistics(
                 {
                     data.types.clear();
                     for &wkb_type in types {
-                        data.types.add_wkb_type(wkb_type);
+                        if !data.types.try_add_wkb_type(wkb_type) {
+                            return Err(Error::new(
+                                roastedduck_common::ErrorKind::DataCorruption,
+                                "Invalid geometry type in Parquet file",
+                            ));
+                        }
                     }
                 }
             }
             stats
         }
         _ => BaseStatistics::create_unknown(ty.clone()),
+    })
+}
+
+/// `ParquetStatisticsUtils::TransformColumnStatistics`: the statistics of a column in a
+/// row group, `None` when the file has none.
+pub fn transform_column_statistics(
+    schema: &ColumnSchema,
+    columns: &[ColumnChunk],
+    can_have_nan: bool,
+    casts: &CastFunctionSet,
+) -> Result<Option<BaseStatistics>> {
+    transform_column_statistics_with(schema, columns, can_have_nan, false, casts)
+}
+
+/// [`transform_column_statistics`] of a reader that repairs invalid UTF-8
+/// (`utf8_validation` other than strict): its VARCHAR bounds are unknown.
+pub fn transform_column_statistics_with(
+    schema: &ColumnSchema,
+    columns: &[ColumnChunk],
+    can_have_nan: bool,
+    repairs_invalid_utf8: bool,
+    casts: &CastFunctionSet,
+) -> Result<Option<BaseStatistics>> {
+    let ty = &schema.logical_type;
+    match ty.id() {
+        LogicalTypeId::Array => return Ok(None),
+        LogicalTypeId::List | LogicalTypeId::Map => {
+            let mut stats = BaseStatistics::create_unknown(ty.clone());
+            if let Some(child) = schema.children.first()
+                && let Some(child_stats) =
+                    transform_column_statistics_with(child, columns, can_have_nan, repairs_invalid_utf8, casts)?
+                && let Some(slot) = stats.child_mut()
+            {
+                *slot = child_stats;
+            }
+            return Ok(Some(stats));
+        }
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => {
+            let mut stats = BaseStatistics::create_unknown(ty.clone());
+            for (index, child) in schema.children.iter().enumerate() {
+                let child_stats =
+                    transform_column_statistics_with(child, columns, can_have_nan, repairs_invalid_utf8, casts)?;
+                if let (Some(child_stats), Some(slots)) = (child_stats, stats.struct_children_mut()) {
+                    slots[index] = child_stats;
+                }
+            }
+            return Ok(Some(stats));
+        }
+        _ => {}
+    }
+    if schema.kind == SchemaKind::Variant {
+        return variant_statistics(schema, columns, can_have_nan, repairs_invalid_utf8, casts);
+    }
+    if !matches!(schema.kind, SchemaKind::Column | SchemaKind::Geometry) {
+        return Ok(None);
+    }
+    let Some(chunk) = columns.get(schema.column_index) else {
+        return Ok(None);
     };
+    let Some(meta) = &chunk.meta_data else {
+        return Ok(None);
+    };
+    let Some(parquet_stats) = &meta.statistics else {
+        return Ok(None);
+    };
+    let mut stats = transform_parquet_statistics(
+        ty,
+        schema,
+        parquet_stats,
+        repairs_invalid_utf8,
+        can_have_nan,
+        Some(chunk),
+        casts,
+    )?;
     // Validity: `CAN_HAVE_NULL_AND_VALID_VALUES`, narrowed by the null count.
     stats.set_validity(true, true);
     if parquet_stats.null_count == Some(0) {
@@ -399,6 +482,7 @@ fn variant_statistics(
     schema: &ColumnSchema,
     columns: &[ColumnChunk],
     can_have_nan: bool,
+    repairs_invalid_utf8: bool,
     casts: &CastFunctionSet,
 ) -> Result<Option<BaseStatistics>> {
     let [_, value, typed_value] = schema.children.as_slice() else {
@@ -409,8 +493,9 @@ fn variant_statistics(
         return Ok(None);
     };
     let mut stats = BaseStatistics::create_shredded_variant(wrap_shredded_levels(&structured));
-    let value_stats = transform_column_statistics(value, columns, can_have_nan, casts)?;
-    let typed_value_stats = transform_column_statistics(typed_value, columns, can_have_nan, casts)?;
+    let value_stats = transform_column_statistics_with(value, columns, can_have_nan, repairs_invalid_utf8, casts)?;
+    let typed_value_stats =
+        transform_column_statistics_with(typed_value, columns, can_have_nan, repairs_invalid_utf8, casts)?;
     let Some(shredded) = stats.variant_mut().and_then(|variant| variant.shredded.as_mut()) else {
         return Ok(None);
     };

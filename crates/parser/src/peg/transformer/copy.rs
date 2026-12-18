@@ -377,17 +377,30 @@ impl PegTransformer {
         })
     }
 
-    /// `TransformPartitionByOption`: `PARTITION BY * | (columns)`.
+    /// `TransformPartitionByOption`: `PARTITION BY * | (columns) | column`
+    /// (`Star`/`Parenthesized`/`SinglePartitionByColumnList`).
     pub(super) fn transform_partition_by_option(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<GenericCopyOption> {
-        let star_or_column_list = parse_result.list()?.list(2)?.choice(0)?;
+        // `PartitionByColumnList` is a choice of the three column list forms.
+        let alternative = parse_result.list()?.list(2)?.choice(0)?;
         let mut result = GenericCopyOption {
             name: "partition_by".to_owned(),
             ..GenericCopyOption::default()
         };
-        self.set_star_or_column_list(&mut result, star_or_column_list)?;
+        match alternative.name {
+            "StarPartitionByColumnList" => result.expression = Some(ParsedExpression::star()),
+            "ParenthesizedPartitionByColumnList" => {
+                let column_list: Vec<String> = self.transform(alternative.list()?.child(0)?.parens_content()?)?;
+                result.children.extend(column_list.into_iter().map(Value::varchar));
+            }
+            "SinglePartitionByColumnList" => {
+                let name = super::names::name_text(alternative.list()?.child(0)?)?;
+                result.children.push(Value::varchar(name));
+            }
+            _ => self.set_star_or_column_list(&mut result, alternative)?,
+        }
         Ok(result)
     }
 

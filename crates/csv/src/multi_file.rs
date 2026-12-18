@@ -24,6 +24,8 @@ pub struct MultiFileOptions {
     /// The partition types, given or detected (DuckDB's `case_insensitive_map_t`), in the
     /// order they were added.
     pub hive_types_schema: Vec<(roastedduck_common::ByteString, LogicalType)>,
+    /// `allow_empty`: a pattern matching no file reads as an empty result.
+    pub allow_empty: bool,
 }
 
 impl Default for MultiFileOptions {
@@ -36,6 +38,7 @@ impl Default for MultiFileOptions {
             union_by_name: false,
             hive_types_autocast: true,
             hive_types_schema: Vec::new(),
+            allow_empty: false,
         }
     }
 }
@@ -116,6 +119,7 @@ pub fn multi_file_parameters() -> Vec<(String, LogicalType)> {
         ("union_by_name".to_owned(), LogicalType::BOOLEAN),
         ("hive_types".to_owned(), LogicalType::ANY),
         ("hive_types_autocast".to_owned(), LogicalType::BOOLEAN),
+        ("allow_empty".to_owned(), LogicalType::BOOLEAN),
     ]
 }
 
@@ -186,6 +190,12 @@ impl MultiFileOptions {
                 }
                 self.union_by_name = value.as_bool().unwrap_or(false);
             }
+            "allow_empty" => {
+                if value.is_null() {
+                    return Err(null_argument(key));
+                }
+                self.allow_empty = value.as_bool().unwrap_or(false);
+            }
             "hive_types_autocast" | "hive_type_autocast" => {
                 if value.is_null() {
                     return Err(null_argument(key));
@@ -206,6 +216,11 @@ impl MultiFileOptions {
                     .struct_children()
                     .map(|children| children.iter().map(|(name, _)| name.clone()).collect())
                     .unwrap_or_default();
+                if value.children().unwrap_or_default().is_empty() {
+                    return Err(Error::invalid_input(
+                        "'hive_types' must specify the type of at least one column",
+                    ));
+                }
                 for (name, child) in names.iter().zip(value.children().unwrap_or_default()) {
                     if child.logical_type().id() != LogicalTypeId::Varchar {
                         return Err(Error::invalid_input(roastedduck_common::byte_format!(
@@ -434,7 +449,7 @@ impl FileList {
 pub fn parse_paths(function_name: &str, input: &Value) -> Result<Vec<ByteString>> {
     if input.is_null() {
         return Err(Error::parser(roastedduck_common::byte_format!(
-            "{function_name} cannot take NULL list as parameter"
+            "\"{function_name}\" cannot take NULL list as parameter"
         )));
     }
     match input.logical_type().id() {
@@ -444,12 +459,12 @@ pub fn parse_paths(function_name: &str, input: &Value) -> Result<Vec<ByteString>
             for value in input.children().unwrap_or_default() {
                 if value.is_null() {
                     return Err(Error::parser(roastedduck_common::byte_format!(
-                        "{function_name} reader cannot take NULL input as parameter"
+                        "\"{function_name}\" reader cannot take NULL input as parameter"
                     )));
                 }
                 if value.logical_type().id() != LogicalTypeId::Varchar {
                     return Err(Error::parser(roastedduck_common::byte_format!(
-                        "{function_name} reader can only take a list of strings as a parameter"
+                        "\"{function_name}\" reader can only take a list of strings, structs or variants as a parameter"
                     )));
                 }
                 paths.push(ByteString::from(value.as_bytes().unwrap_or_default()));
@@ -465,16 +480,26 @@ pub fn parse_paths(function_name: &str, input: &Value) -> Result<Vec<ByteString>
 /// `MultiFileReader::CreateFileList`: expands the paths and globs (falling back to
 /// `<path>/**/*.<extension>` for a path without glob that matches no file).
 pub fn create_file_list(function_name: &str, paths: &[ByteString], extension: &str) -> Result<FileList> {
+    create_file_list_with(function_name, paths, extension, false)
+}
+
+/// `CreateFileList` with `FileGlobInput::allow_empty`: patterns may match no file.
+pub fn create_file_list_with(
+    function_name: &str,
+    paths: &[ByteString],
+    extension: &str,
+    allow_empty: bool,
+) -> Result<FileList> {
     let mut files = Vec::new();
     for path in paths {
-        let mut expanded = glob_file_list(path, Some(extension))?;
+        let mut expanded = glob_file_list_with(path, Some(extension), allow_empty)?;
         expanded.sort();
         files.extend(expanded);
     }
     let list = FileList { files };
-    if list.expand_result() == FileExpandResult::NoFiles {
+    if list.expand_result() == FileExpandResult::NoFiles && !allow_empty {
         return Err(io_error(roastedduck_common::byte_format!(
-            "{function_name} needs at least one file to read"
+            "\"{function_name}\" needs at least one file to read"
         )));
     }
     Ok(list)
@@ -596,6 +621,15 @@ pub fn has_glob(path: &[u8]) -> bool {
 
 /// `FileSystem::GlobFileList`: the files matching a pattern; an error when none match.
 pub fn glob_file_list(pattern: &[u8], fallback_extension: Option<&str>) -> Result<Vec<ByteString>> {
+    glob_file_list_with(pattern, fallback_extension, false)
+}
+
+/// `FileSystem::GlobFileList`; with `allow_empty` a pattern matching nothing is no error.
+pub fn glob_file_list_with(
+    pattern: &[u8],
+    fallback_extension: Option<&str>,
+    allow_empty: bool,
+) -> Result<Vec<ByteString>> {
     let result = local_glob(pattern)?;
     if result.is_empty() {
         if let Some(extension) = fallback_extension
@@ -609,6 +643,9 @@ pub fn glob_file_list(pattern: &[u8], fallback_extension: Option<&str>) -> Resul
             if !fallback.is_empty() {
                 return Ok(fallback);
             }
+        }
+        if allow_empty {
+            return Ok(result);
         }
         return Err(io_error(roastedduck_common::byte_format!(
             "No files found that match the pattern \"{pattern}\""

@@ -211,6 +211,13 @@ enum PageDecoding {
 /// Reads one leaf column chunk after another.
 pub struct LeafReader {
     logical_type: LogicalType,
+    /// The name of the column's schema element.
+    column_name: roastedduck_common::ByteString,
+    /// The column's schema, for validating its column chunks.
+    schema: Arc<ColumnSchema>,
+    /// Whether the reader is a top-level column (no parent reader): its column chunks hold
+    /// a value per row (`IsRoot`).
+    is_root: bool,
     max_define: u8,
     max_repeat: u8,
     column_index: usize,
@@ -250,6 +257,10 @@ pub struct LeafReader {
     /// use; `DictionaryDecoder`'s `filter_result`).
     dictionary_filters: Vec<Option<Vec<bool>>>,
     pending_skips: u64,
+    /// The `OffsetIndex` of the column chunk and the rows of the row group that may match the
+    /// filters, set only when the page index can skip pages of this chunk
+    /// (`offset_index`, `page_index_rows`).
+    page_index: Option<Arc<crate::page_index::RowGroupPageIndex>>,
     /// The AAD state of an encrypted file (`aad_crypto_metadata`).
     crypto: PageCrypto,
     /// Scratch space for decoded values and dictionary indices.
@@ -274,11 +285,14 @@ fn read_failure(file_name: &[u8], what: &str) -> Error {
 
 impl LeafReader {
     pub fn new(context: &ReaderContext, schema: &ColumnSchema) -> Result<Self> {
-        let decoder = create_decoder(schema, &context.file_name)?;
+        let decoder = create_decoder(schema, &context.file_name, context.utf8_validation)?;
         let strings = (schema.logical_type.physical_type() == roastedduck_types::PhysicalType::Varchar)
-            .then(|| StringDecoder::new(schema, Arc::clone(&context.file_name)));
+            .then(|| StringDecoder::new(schema, Arc::clone(&context.file_name), context.utf8_validation));
         Ok(Self {
             logical_type: schema.logical_type.clone(),
+            column_name: schema.name.clone(),
+            schema: Arc::new(schema.clone()),
+            is_root: false,
             max_define: schema.max_define,
             max_repeat: schema.max_repeat,
             column_index: schema.column_index,
@@ -305,6 +319,7 @@ impl LeafReader {
             dictionary_size: 0,
             dictionary_filters: Vec::new(),
             pending_skips: 0,
+            page_index: None,
             crypto: PageCrypto::default(),
             scratch: Vec::new(),
             indices: Vec::new(),
@@ -335,19 +350,53 @@ impl LeafReader {
         self.total_compressed_size
     }
 
+    /// The index of the column chunk in each row group.
+    pub fn column_index(&self) -> usize {
+        self.column_index
+    }
+
+    /// Marks the reader as a top-level column (`IsRoot`).
+    pub fn set_root(&mut self) {
+        self.is_root = true;
+    }
+
     /// `ColumnReader::InitializeRead`.
     pub fn initialize_read(&mut self, row_group: &RowGroup) -> Result<()> {
         let chunk: &ColumnChunk = row_group
             .columns
             .get(self.column_index)
             .ok_or_else(|| Error::internal("column chunk index out of range"))?;
+        if chunk.crypto_metadata.is_some() && self.context.decryption.is_none() {
+            return Err(Error::invalid_input(
+                "File is encrypted but no file crypto metadata is set",
+            ));
+        }
+        let Some(meta) = chunk.meta_data.clone() else {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Failed to read file \"{}\": column chunk is missing its metadata",
+                self.file_name()
+            )));
+        };
         if chunk.file_path.is_some() {
             return Err(Error::invalid_input(roastedduck_common::byte_format!(
                 "Failed to read file \"{}\": Only inlined data files are supported (no references)",
                 self.file_name()
             )));
         }
-        let meta = chunk.meta_data.clone().unwrap_or_default();
+        if meta.data_page_offset < 0 {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Failed to read file \"{}\": metadata is corrupt. Column has invalid data page offset ({})",
+                self.file_name(),
+                meta.data_page_offset
+            )));
+        }
+        crate::schema::validate_column_metadata(
+            &self.schema,
+            chunk,
+            row_group.num_rows,
+            self.is_root,
+            Some(self.file_name()),
+        )?;
         // `InitializeCryptoMetadata`: the row group's ordinal and the column's.
         self.crypto = PageCrypto {
             row_group: row_group.ordinal.unwrap_or(0),
@@ -384,6 +433,7 @@ impl LeafReader {
             .saturating_add(self.chunk_read_offset.saturating_sub(start))
             .min(available);
         self.pending_skips = 0;
+        self.page_index = None;
         self.page_rows_available = 0;
         self.dictionary = None;
         self.dictionary_info = None;
@@ -393,10 +443,108 @@ impl LeafReader {
         Ok(())
     }
 
+    /// `ColumnReader::InitializePageIndex`: pages of a repeated column hold several values
+    /// per row (lists are skipped by reading them), so only other columns skip pages.
+    pub fn initialize_page_index(&mut self, page_index: &Arc<crate::page_index::RowGroupPageIndex>) {
+        if self.has_repeats() || self.context.decryption.is_some() || !page_index.has_offset_index(self.column_index)
+        {
+            return;
+        }
+        self.page_index = Some(Arc::clone(page_index));
+    }
+
+    /// The `OffsetIndex` of the chunk when its pages are skipped with it.
+    fn offset_index(&self) -> Option<&crate::thrift::OffsetIndex> {
+        self.page_index
+            .as_ref()
+            .and_then(|page_index| page_index.offset_index(self.column_index))
+    }
+
+    /// `ColumnReader::TrySkipPagesWithOffsetIndex`: jumps over whole pages without reading
+    /// them; false when no page can be skipped.
+    fn try_skip_pages_with_offset_index(&mut self, skipped_so_far: u64, to_skip: &mut u64) -> Result<bool> {
+        if self.page_rows_available != 0 {
+            // Still inside a page.
+            return Ok(false);
+        }
+        let Some(page_index) = self.page_index.clone() else {
+            return Ok(false);
+        };
+        let Some(offset_index) = page_index.offset_index(self.column_index) else {
+            return Ok(false);
+        };
+        let locations = &offset_index.page_locations;
+        let first_page = locations[0].offset as u64;
+        while self.chunk_read_offset < first_page {
+            // Read the dictionary page (and anything else in front of the first data page)
+            // before jumping.
+            self.prepare_page()?;
+            if self.page_rows_available != 0 {
+                // A data page where the OffsetIndex has none: leave the page index alone.
+                return Ok(false);
+            }
+        }
+        // A non-repeated column has one value per row: the value count tells the row the
+        // next page starts at.
+        let chunk_rows = page_index.chunk_rows(self.column_index);
+        let current_row = chunk_rows - self.group_rows_available + skipped_so_far;
+        let target_row = current_row + *to_skip;
+        if target_row >= chunk_rows {
+            // Everything that is left is skipped: move past the last page.
+            let last = &locations[locations.len() - 1];
+            self.chunk_read_offset = last.offset as u64 + last.compressed_page_size as u64;
+            *to_skip = 0;
+            return Ok(true);
+        }
+        // The last page that starts at or before the target row.
+        let next = locations.partition_point(|location| location.first_row_index as u64 <= target_row);
+        let target_page = &locations[next - 1];
+        let target_page_row = target_page.first_row_index as u64;
+        if target_page_row <= current_row {
+            // The target lies in the page that starts here: read its header as usual.
+            return Ok(false);
+        }
+        self.chunk_read_offset = target_page.offset as u64;
+        *to_skip -= target_page_row - current_row;
+        Ok(true)
+    }
+
+    /// `ColumnReader::VerifyPageAgainstOffsetIndex`: the row count the `OffsetIndex` gives for
+    /// the page at `header_location` must match the page's value count.
+    fn verify_page_against_offset_index(&self, header_location: u64, header: &PageHeader) -> Result<()> {
+        let Some(offset_index) = self.offset_index() else {
+            return Ok(());
+        };
+        let locations = &offset_index.page_locations;
+        let index = locations.partition_point(|location| (location.offset as u64) < header_location);
+        if locations.get(index).is_none_or(|location| location.offset as u64 != header_location) {
+            return Ok(());
+        }
+        let chunk_rows = self.page_index.as_ref().map_or(0, |index| index.chunk_rows(self.column_index));
+        let index_rows = crate::page_index::page_row_count(offset_index, index, chunk_rows);
+        let page_values = if header.type_ == PageType::DATA_PAGE {
+            header.data_page_header.as_ref().map_or(0, |page| page.num_values)
+        } else {
+            header.data_page_header_v2.as_ref().map_or(0, |page| page.num_values)
+        };
+        if page_values as u64 != index_rows {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Failed to read file \"{}\": the OffsetIndex of column \"{}\" is corrupt. Page {index} should hold {index_rows} rows according to the index, but holds {page_values} values. The file can be read without its page index: SET parquet_use_page_index = false",
+                self.file_name(),
+                self.column_name
+            )));
+        }
+        Ok(())
+    }
+
     /// Loads the chunk bytes on the first page read, unless a prefetched range holds
-    /// them.
+    /// them. With a page index the pages are loaded as they are read, so that the
+    /// skipped ones are not.
     fn ensure_chunk_loaded(&mut self) -> Result<()> {
-        if !self.chunk.data.is_empty() || self.chunk.head_holds(self.chunk.start, self.chunk_len) {
+        if !self.chunk.data.is_empty()
+            || self.chunk.head_holds(self.chunk.start, self.chunk_len)
+            || self.page_index.is_some()
+        {
             return Ok(());
         }
         let start = self.chunk.start;
@@ -455,6 +603,7 @@ impl LeafReader {
         self.ensure_chunk_loaded()?;
         self.cache_page_header_range(self.chunk_read_offset)?;
         let file = Arc::clone(&self.context.file);
+        let header_location = self.chunk_read_offset;
         let (header, header_len) = match self.context.decryption.clone() {
             Some(decryption) => self.encrypted_page_header(&decryption)?,
             None => self.chunk.page_header(&file, self.chunk_read_offset)?,
@@ -462,6 +611,9 @@ impl LeafReader {
         self.chunk_read_offset += header_len as u64;
         if header.compressed_page_size < 0 || header.uncompressed_page_size < 0 {
             return Err(read_failure(self.file_name(), "Page sizes must be >= 0"));
+        }
+        if self.page_index.is_some() && matches!(header.type_, PageType::DATA_PAGE | PageType::DATA_PAGE_V2) {
+            self.verify_page_against_offset_index(header_location, &header)?;
         }
         match header.type_ {
             PageType::DATA_PAGE_V2 => {
@@ -580,7 +732,7 @@ impl LeafReader {
         let mut block = self.take_block(uncompressed + 1);
         if codec == CompressionCodec::UNCOMPRESSED {
             if compressed != uncompressed {
-                return Err(runtime_error("Page size mismatch"));
+                return Err(self.page_size_mismatch(uncompressed, compressed));
             }
             let bytes = self.read_page_payload(header)?;
             block[..compressed].copy_from_slice(&bytes);
@@ -593,20 +745,25 @@ impl LeafReader {
         Ok(())
     }
 
+    /// The error of an uncompressed page whose size disagrees with its header.
+    fn page_size_mismatch(&self, expected: usize, actual: usize) -> Error {
+        Error::invalid_input(roastedduck_common::byte_format!(
+            "Parquet file ({}) corrupted: uncompressed page size mismatch (expected {expected}, actual: {actual})",
+            self.file_name()
+        ))
+    }
+
     /// `PreparePageV2`: levels are stored uncompressed in front of the values.
     fn prepare_page_v2(&mut self, header: &PageHeader) -> Result<()> {
         let v2 = header.data_page_header_v2.clone().unwrap_or_default();
         let uncompressed_size = header.uncompressed_page_size as usize;
         let compressed_size = self.payload_size(header);
         let mut block = self.take_block(uncompressed_size + 1);
-        let mut is_uncompressed = v2.is_compressed == Some(false);
-        if self.codec == CompressionCodec::UNCOMPRESSED {
-            if compressed_size != uncompressed_size {
-                return Err(read_failure(self.file_name(), "Page size mismatch"));
-            }
-            is_uncompressed = true;
-        }
+        let is_uncompressed = v2.is_compressed == Some(false) || self.codec == CompressionCodec::UNCOMPRESSED;
         if is_uncompressed {
+            if compressed_size != uncompressed_size {
+                return Err(self.page_size_mismatch(uncompressed_size, compressed_size));
+            }
             let bytes = self.read_page_payload(header)?;
             let len = bytes.len().min(uncompressed_size);
             block[..len].copy_from_slice(&bytes[..len]);
@@ -672,8 +829,10 @@ impl LeafReader {
         block
     }
 
+    /// Makes `block` the current page. Its last byte is a zeroed guard for lookahead and
+    /// not part of the payload (`AllocateBlock`).
     fn set_block(&mut self, block: Vec<u8>) {
-        self.block_end = block.len();
+        self.block_end = block.len().saturating_sub(1);
         self.block = Arc::new(block);
         self.block_position = 0;
     }
@@ -782,7 +941,7 @@ impl LeafReader {
             Encoding::DELTA_BYTE_ARRAY => self.initialize_delta_byte_array()?,
             Encoding::BYTE_STREAM_SPLIT => {
                 // The padding byte is not part of the streams.
-                let cursor = self.cursor(self.block_position, self.block_end - self.block_position - 1);
+                let cursor = self.cursor(self.block_position, self.block_end - self.block_position);
                 self.block_position = self.block_end;
                 PageDecoding::ByteStreamSplit(BssDecoder::new(cursor))
             }
@@ -832,6 +991,12 @@ impl LeafReader {
 
     /// `DeltaByteArrayDecoder::InitializePage`: rebuilds the values as plain values.
     fn initialize_delta_byte_array(&mut self) -> Result<PageDecoding> {
+        if !matches!(self.parquet_type, Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY) {
+            return Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                "DELTA_BYTE_ARRAY encoding is only supported for BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY data",
+            ));
+        }
         let prefixes = self.read_dbp_lengths()?;
         let suffixes = self.read_dbp_lengths()?;
         if prefixes.len() != suffixes.len() {
@@ -841,20 +1006,31 @@ impl LeafReader {
         }
         let is_fixed = self.parquet_type == Type::FIXED_LEN_BYTE_ARRAY;
         let fixed_len = if is_fixed { self.type_length } else { 0 };
+        let too_large = || Error::invalid_input("DELTA_BYTE_ARRAY - total length is too large - corrupt file?");
         let mut total = 0usize;
         for (&prefix, &suffix) in prefixes.iter().zip(&suffixes) {
-            let len = prefix as usize + suffix as usize;
+            // The lengths are read from the file: their sum must not wrap around.
+            let len = u64::from(prefix) + u64::from(suffix);
+            if len >= u64::from(u32::MAX) {
+                return Err(Error::invalid_input(
+                    "DELTA_BYTE_ARRAY - value length is out of range - corrupt file?",
+                ));
+            }
+            let len = len as usize;
             if is_fixed && len != fixed_len {
                 return Err(runtime_error(
                     "DELTA_BYTE_ARRAY on FIXED_LEN_BYTE_ARRAY: decoded length does not match type length",
                 ));
             }
-            total += len;
+            total = total.checked_add(len).ok_or_else(too_large)?;
         }
         if !is_fixed {
-            total += prefixes.len() * 4;
+            total = total.checked_add(prefixes.len() * 4).ok_or_else(too_large)?;
         }
-        let mut output = Vec::with_capacity(total);
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(total)
+            .map_err(|_| Error::new(roastedduck_common::ErrorKind::OutOfMemory, format!("Failed to allocate block of {total} bytes")))?;
         let mut previous: Vec<u8> = Vec::new();
         let data = &self.block[..self.block_end];
         let mut position = self.block_position;
@@ -990,6 +1166,10 @@ impl LeafReader {
         let mut skip_repeats = vec![0u8; STANDARD_VECTOR_SIZE];
         let mut to_skip = total;
         while to_skip > 0 {
+            if self.try_skip_pages_with_offset_index(total - to_skip, &mut to_skip)? {
+                // Jumped over whole pages without reading them.
+                continue;
+            }
             let skip_now = self.read_page_headers(to_skip)?;
             let all_valid = self.read_levels(skip_now, &mut skip_defines, &mut skip_repeats, 0)?;
             let defines = (!all_valid).then_some(&skip_defines[..]);
@@ -1275,10 +1455,10 @@ fn valid_defines(defines: Option<&[u8]>, max_define: u8, offset: usize, count: u
 /// The value width of a `BYTE_STREAM_SPLIT` column.
 fn bss_width(parquet_type: Type) -> Result<usize> {
     match parquet_type {
-        Type::FLOAT => Ok(4),
-        Type::DOUBLE => Ok(8),
+        Type::FLOAT | Type::INT32 => Ok(4),
+        Type::DOUBLE | Type::INT64 => Ok(8),
         _ => Err(runtime_error(
-            "BYTE_STREAM_SPLIT encoding is only supported for FLOAT or DOUBLE data",
+            "BYTE_STREAM_SPLIT encoding is only supported for FLOAT, DOUBLE, INT32 or INT64 data",
         )),
     }
 }
@@ -1306,7 +1486,8 @@ fn read_delta_length_byte_array(
     }
     result.add_keep_alive(Arc::clone(block) as Arc<dyn std::any::Any + Send + Sync>);
     let start = *position;
-    let validate_each = strings.kind == super::values::StringKind::Json;
+    // JSON and repairing modes check every string; else the strings are checked at once.
+    let validate_each = strings.validates_each();
     let capacity = result.capacity().max(offset + count);
     for row in offset..offset + count {
         if let Some(defines) = defines {
@@ -1324,12 +1505,20 @@ fn read_delta_length_byte_array(
             .get(*position..*position + len)
             .filter(|_| *position + len <= end)
             .ok_or_else(|| runtime_error("Out of buffer"))?;
+        *position += len;
         if validate_each {
+            if let Some(repaired) = strings.verify_or_repair(bytes)? {
+                let stored = result.add_string(&repaired);
+                result.values_mut::<StringT>()[row] = stored;
+                continue;
+            }
+        } else if bytes.first().is_some_and(|&byte| byte & 0xC0 == 0x80) {
+            // Within a valid batch, a character can only cross a string boundary if the
+            // next string starts with a continuation byte.
             strings.verify(bytes)?;
         }
         // SAFETY: the bytes live in `block`, which `result` keeps alive (above).
         result.values_mut::<StringT>()[row] = unsafe { StringT::from_raw(bytes) };
-        *position += len;
     }
     if !validate_each {
         strings.verify(&block[start..*position])?;

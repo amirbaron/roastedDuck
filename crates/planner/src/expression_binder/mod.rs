@@ -51,7 +51,8 @@ pub use qualify::{
     is_lambda_function, qualify_column_names,
 };
 pub use simple_binders::{
-    AggregateBinder, BaseBinder, ConstantBinder, InsertBinder, TableFunctionBinder, WhereBinder,
+    AggregateBinder, BaseBinder, ConstantBinder, InsertBinder, PartitionPathBinder, RelationBinder,
+    TableFunctionBinder, WhereBinder,
 };
 
 /// A column-not-found error, kept apart so that errors of several query levels can be
@@ -453,6 +454,12 @@ pub trait ExpressionBinder: ColumnQualifier {
     }
 
     /// `GROUPING(...)` (DuckDB's `BindGroupingFunction`).
+    /// The error of a lambda function where the binder does not allow one (an override of
+    /// DuckDB's `BindLambdaFunction`), or `None`.
+    fn lambda_function_error(&self) -> Option<ByteString> {
+        None
+    }
+
     fn bind_grouping_function(&mut self, _expr: &mut ParsedExpression, _depth: u64) -> Result<BindResult> {
         Ok(BindResult::error("GROUPING function is not supported here"))
     }

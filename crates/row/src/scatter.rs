@@ -15,6 +15,15 @@ pub(crate) fn input_row(sel: Option<&[u32]>, i: usize) -> usize {
     sel.map_or(i, |sel| sel[i] as usize)
 }
 
+/// The heap bytes each row of `chunk` needs in rows of `layout` (`ToUnifiedFormat` and
+/// `ComputeHeapSizes` over a whole chunk), as `CopyBatchSlicer` sizes COPY batches.
+pub fn chunk_heap_sizes(layout: &TupleDataLayout, chunk: &roastedduck_types::DataChunk) -> Result<Vec<usize>> {
+    let formats = ChunkFormat::new(chunk)?;
+    let mut sizes = vec![0; chunk.len()];
+    compute_heap_sizes(layout, &formats, None, chunk.len(), &mut sizes)?;
+    Ok(sizes)
+}
+
 /// Computes the heap bytes each appended row needs (`ComputeHeapSizes`).
 pub(crate) fn compute_heap_sizes(
     layout: &TupleDataLayout,

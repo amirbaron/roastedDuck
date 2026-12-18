@@ -203,11 +203,16 @@ mod tests {
 
     #[test]
     fn native_render_width_retains_cpp_malformed_sequence_behavior() {
-        assert_eq!(native_terminal_render_width(b"caf\xe9").unwrap(), 5);
+        // 2.0.1's `UTF8ToCodepoint` checks the lead byte and that the sequence is complete.
+        let error = native_terminal_render_width(b"caf\xe9").unwrap_err();
+        assert_eq!(
+            error.raw_message_bytes(),
+            b"truncated UTF-8 sequence detected in Utf8Proc::UTF8ToCodepoint"
+        );
         let error = native_terminal_render_width(b"a\xffb").unwrap_err();
         assert_eq!(
             error.raw_message_bytes(),
-            b"invalid code point detected in Utf8Proc::UTF8ToCodepoint, likely due to invalid UTF-8"
+            b"invalid lead byte detected in Utf8Proc::UTF8ToCodepoint, likely due to invalid UTF-8"
         );
         assert_eq!(native_terminal_render_width("雪".as_bytes()).unwrap(), 2);
     }

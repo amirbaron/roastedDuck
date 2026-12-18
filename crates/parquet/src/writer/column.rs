@@ -16,15 +16,13 @@ use super::{FileSink, WriterOptions};
 use crate::compression::compress;
 use crate::decode::compute_bit_width;
 use crate::thrift::{
-    ColumnChunk, ColumnMetaData, ConvertedType, DataPageHeader, DictionaryPageHeader, Encoding,
-    FieldRepetitionType, PageHeader, PageType, SchemaElement, Type,
+    BoundaryOrder, ColumnChunk, ColumnIndex, ColumnMetaData, ConvertedType, DataPageHeader, DictionaryPageHeader,
+    Encoding, FieldRepetitionType, OffsetIndex, PageHeader, PageLocation, PageType, SchemaElement, Type,
 };
 
 /// A definition level of a value that is defined at every level (`PARQUET_DEFINE_VALID`).
 pub const DEFINE_VALID: u16 = u16::MAX;
 
-/// The largest uncompressed data page (`MAX_UNCOMPRESSED_PAGE_SIZE`).
-const MAX_UNCOMPRESSED_PAGE_SIZE: usize = 104_857_600;
 
 /// The schema of a column being written (the writer's `ParquetColumnSchema`).
 #[derive(Clone, Debug)]
@@ -268,6 +266,7 @@ impl ColumnWriter {
                 Ok(1)
             }
             Self::List(writer) => {
+                writer.schema_index = schemas.len();
                 let schema = &writer.schema;
                 let is_map = schema.logical_type.id() == LogicalTypeId::Map;
                 schemas.push(SchemaElement {
@@ -293,6 +292,7 @@ impl ColumnWriter {
                 writer.child.finalize_schema(schemas, options)
             }
             Self::Struct(writer) => {
+                writer.schema_index = schemas.len();
                 let schema = &writer.schema;
                 schemas.push(SchemaElement {
                     repetition_type: Some(schema.repetition),
@@ -354,10 +354,13 @@ impl ColumnWriter {
             Self::List(writer) => {
                 writer.levels = Levels::default();
                 writer.parent_index = 0;
+                writer.own_null_count = 0;
+                writer.num_values = 0;
                 writer.child.initialize_write(columns, num_rows, options);
             }
             Self::Struct(writer) => {
                 writer.levels = Levels::default();
+                writer.own_null_count = 0;
                 for child in &mut writer.children {
                     child.initialize_write(columns, num_rows, options);
                 }
@@ -457,6 +460,7 @@ impl ColumnWriter {
                     writer.schema.max_define - 1,
                     writer.schema.repetition == FieldRepetitionType::OPTIONAL,
                 )?;
+                writer.own_null_count = writer.levels.null_count;
                 let children = vector
                     .struct_children()
                     .ok_or_else(|| Error::internal("STRUCT vector without children"))?;
@@ -513,38 +517,43 @@ impl ColumnWriter {
         }
     }
 
-    /// `FinalizeWrite`: writes the pages and completes the column chunks.
+    /// `FinalizeWrite`: writes the pages and completes the column chunks; the LIST and STRUCT
+    /// columns report their NULLs and values (`FlushNestedColumnStats`).
     pub fn finalize_write(
         &mut self,
         columns: &mut [ColumnChunk],
         total_byte_size: &mut i64,
         sink: &mut FileSink,
         options: &WriterOptions,
-        extra_null_count: u64,
         output: &mut Vec<FinishedColumn>,
+        nested: &mut Vec<NestedStats>,
     ) -> Result<()> {
         match self {
-            Self::Primitive(writer) => {
-                writer.levels.null_count += extra_null_count;
-                writer.finalize_write(columns, total_byte_size, sink, options, output)
-            }
+            Self::Primitive(writer) => writer.finalize_write(columns, total_byte_size, sink, options, output),
             Self::List(writer) => {
+                nested.push(NestedStats {
+                    schema_index: writer.schema_index,
+                    null_count: writer.own_null_count,
+                    num_values: writer.num_values,
+                });
                 writer
                     .child
-                    .finalize_write(columns, total_byte_size, sink, options, 0, output)
+                    .finalize_write(columns, total_byte_size, sink, options, output, nested)
             }
             Self::Struct(writer) => {
-                let null_count = writer.levels.null_count + extra_null_count;
+                nested.push(NestedStats {
+                    schema_index: writer.schema_index,
+                    null_count: writer.own_null_count,
+                    num_values: (writer.levels.definition.len() as u64).saturating_sub(writer.levels.parent_null_count),
+                });
                 for child in &mut writer.children {
-                    child.finalize_write(columns, total_byte_size, sink, options, null_count, output)?;
+                    child.finalize_write(columns, total_byte_size, sink, options, output, nested)?;
                 }
                 Ok(())
             }
-            Self::Variant(writer) => {
-                writer
-                    .inner
-                    .finalize_write(columns, total_byte_size, sink, options, extra_null_count, output)
-            }
+            Self::Variant(writer) => writer
+                .inner
+                .finalize_write(columns, total_byte_size, sink, options, output, nested),
         }
     }
 }
@@ -598,6 +607,11 @@ pub struct ListWriter {
     pub is_array: bool,
     levels: Levels,
     parent_index: usize,
+    /// The index of the column's schema element (`SchemaIndex`).
+    pub schema_index: usize,
+    /// The NULL lists and the lists of the row group (`own_null_count`, `num_values`).
+    own_null_count: u64,
+    num_values: u64,
 }
 
 impl ListWriter {
@@ -608,6 +622,9 @@ impl ListWriter {
             is_array,
             levels: Levels::default(),
             parent_index: 0,
+            schema_index: 0,
+            own_null_count: 0,
+            num_values: 0,
         }
     }
 
@@ -678,6 +695,7 @@ impl ListWriter {
                     self.levels.is_empty.push(1);
                 }
             } else if validity.is_valid(vector_index) {
+                self.num_values += 1;
                 if self.is_array {
                     self.push_array(size, first_repeat, DEFINE_VALID, false);
                 } else {
@@ -697,11 +715,15 @@ impl ListWriter {
                     }
                 }
             } else if self.is_array {
+                self.own_null_count += 1;
+                self.num_values += 1;
                 self.push_array(size, first_repeat, max_define - 1, false);
             } else {
                 if !self.can_have_nulls() {
                     return Err(map_key_null_error());
                 }
+                self.own_null_count += 1;
+                self.num_values += 1;
                 self.levels.definition.push(max_define - 1);
                 self.levels.repetition.push(first_repeat);
                 self.levels.is_empty.push(1);
@@ -727,6 +749,10 @@ pub struct StructWriter {
     pub schema: WriterSchema,
     pub children: Vec<ColumnWriter>,
     levels: Levels,
+    /// The index of the column's schema element (`SchemaIndex`).
+    pub schema_index: usize,
+    /// The NULL structs of the row group before ancestors' NULLs are added (`own_null_count`).
+    own_null_count: u64,
 }
 
 impl StructWriter {
@@ -735,6 +761,8 @@ impl StructWriter {
             schema,
             children,
             levels: Levels::default(),
+            schema_index: 0,
+            own_null_count: 0,
         }
     }
 }
@@ -750,7 +778,6 @@ struct PageInformation {
 }
 
 /// `PageWriteInformation`.
-#[derive(Debug)]
 struct PageWrite {
     header: PageHeader,
     /// The uncompressed page while it is written.
@@ -759,6 +786,30 @@ struct PageWrite {
     compressed: Vec<u8>,
     write_count: usize,
     max_write_count: usize,
+    /// With the page index: the rows the page holds (`num_rows`), its NULLs (`null_count`)
+    /// and its statistics (`page_stats`).
+    num_rows: usize,
+    null_count: usize,
+    page_stats: Option<Box<dyn WriterStatistics>>,
+}
+
+impl std::fmt::Debug for PageWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageWrite")
+            .field("header", &self.header)
+            .field("num_rows", &self.num_rows)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The page index of a column chunk (`ParquetPageIndexEntry`): written in front of the footer.
+#[derive(Debug, Clone, Default)]
+pub struct PageIndexEntry {
+    pub column_index: ColumnIndex,
+    pub offset_index: OffsetIndex,
+    /// Whether the `ColumnIndex` is written (pages without statistics or with NaN values rule it
+    /// out; the `OffsetIndex` is written regardless).
+    pub has_column_index: bool,
 }
 
 /// A written column chunk with what `RETURN_STATS` reports about it.
@@ -767,11 +818,22 @@ pub struct FinishedColumn {
     pub column_index: usize,
     pub has_nan: bool,
     pub can_have_nan: bool,
-    /// The min/max of the values when NaNs kept them out of the file.
-    pub nan_min_max: Option<(Vec<u8>, Vec<u8>)>,
+    pub nan_count: u64,
+    /// The min/max of the values when NaNs kept them out of the file, and their exactness.
+    pub nan_min_max: Option<(Vec<u8>, Vec<u8>, bool, bool)>,
     /// The geometry statistics of a GEOMETRY column: its name, type and statistics.
     pub geo: Option<(roastedduck_common::ByteString, LogicalType, crate::geo::GeoStats)>,
     pub bloom_filter: Option<super::bloom::BloomFilter>,
+    pub page_index: Option<PageIndexEntry>,
+}
+
+/// The NULLs and values of a LIST or STRUCT column for `RETURN_STATS` (`FlushNestedColumnStats`),
+/// by schema index.
+#[derive(Debug, Clone, Copy)]
+pub struct NestedStats {
+    pub schema_index: usize,
+    pub null_count: u64,
+    pub num_values: u64,
 }
 
 /// The writer of a leaf column (`PrimitiveColumnWriter`).
@@ -785,6 +847,14 @@ pub struct PrimitiveWriter {
     page_info: Vec<PageInformation>,
     pages: Vec<PageWrite>,
     current_page: usize,
+    /// `DataPageSizeLimit` and `WritePageIndex` of the row group being written.
+    page_size_limit: usize,
+    write_page_index: bool,
+    /// Whether every page begins at a row boundary, as the `OffsetIndex` requires
+    /// (`pages_start_at_rows`).
+    pages_start_at_rows: bool,
+    /// With the page index: the statistics of the column chunk, merged from its pages.
+    chunk_stats: Option<Box<dyn WriterStatistics>>,
     /// Page buffers of earlier row groups, reused so each row group does not allocate
     /// (and fragment) its large buffers anew.
     spare_buffers: Vec<Vec<u8>>,
@@ -816,6 +886,10 @@ impl PrimitiveWriter {
             page_info: Vec::new(),
             pages: Vec::new(),
             current_page: 0,
+            page_size_limit: super::MAX_UNCOMPRESSED_PAGE_SIZE,
+            write_page_index: false,
+            pages_start_at_rows: true,
+            chunk_stats: None,
             spare_buffers: Vec::new(),
         }
     }
@@ -832,6 +906,10 @@ impl PrimitiveWriter {
         self.page_info = vec![PageInformation::default()];
         self.pages.clear();
         self.current_page = 0;
+        self.page_size_limit = options.data_page_size_limit;
+        self.write_page_index = options.write_page_index;
+        self.pages_start_at_rows = true;
+        self.chunk_stats = None;
         self.values.begin_row_group(num_rows, options);
         columns.push(ColumnChunk {
             meta_data: Some(ColumnMetaData {
@@ -842,6 +920,17 @@ impl PrimitiveWriter {
             }),
             ..ColumnChunk::default()
         });
+    }
+
+    /// Starts a new page after the current one.
+    fn push_page(&mut self, page: &mut usize) {
+        let info = &self.page_info[*page];
+        let offset = info.offset + info.row_count;
+        self.page_info.push(PageInformation {
+            offset,
+            ..PageInformation::default()
+        });
+        *page += 1;
     }
 
     /// `PrimitiveColumnWriter::Prepare`.
@@ -869,6 +958,7 @@ impl PrimitiveWriter {
             can_have_nulls,
         )?;
         self.num_values += vcount as i64;
+        let page_size_limit = self.page_size_limit;
         let check_parent_empty = parent.is_some_and(|parent| !parent.is_empty.is_empty());
         let validity = vector.validity();
         let mut page = self.page_info.len() - 1;
@@ -876,8 +966,9 @@ impl PrimitiveWriter {
             && validity.is_all_valid()
             && self.values.is_constant_size()
             && self.page_info[page].estimated_page_size + self.values.row_size(vector, 0) * vcount
-                < MAX_UNCOMPRESSED_PAGE_SIZE
+                < page_size_limit
         {
+            // Fast path: fixed-size values, all valid, and they fit on the current page.
             let row_size = self.values.row_size(vector, 0);
             let info = &mut self.page_info[page];
             info.row_count += vcount;
@@ -886,6 +977,14 @@ impl PrimitiveWriter {
         }
         let mut vector_index = 0;
         for i in 0..vcount {
+            if i == 0 && !can_span_pages && self.write_page_index {
+                // A vector that cannot span pages (the values of lists) starts on a new page when
+                // the current one is full, so that every page begins at a row boundary.
+                let info = &self.page_info[page];
+                if info.row_count > 0 && info.estimated_page_size >= page_size_limit {
+                    self.push_page(&mut page);
+                }
+            }
             self.page_info[page].row_count += 1;
             if check_parent_empty && parent.is_some_and(|parent| parent.is_empty[parent_index + i] != 0) {
                 self.page_info[page].empty_count += 1;
@@ -895,13 +994,12 @@ impl PrimitiveWriter {
                 let row_size = self.values.row_size(vector, vector_index);
                 let info = &mut self.page_info[page];
                 info.estimated_page_size += row_size;
-                if info.estimated_page_size >= MAX_UNCOMPRESSED_PAGE_SIZE && (can_span_pages || i == 0) {
-                    let offset = info.offset + info.row_count;
-                    self.page_info.push(PageInformation {
-                        offset,
-                        ..PageInformation::default()
-                    });
-                    page += 1;
+                // A vector that cannot span pages splits after its first value, unless the page
+                // index made it start on a fresh page above.
+                if info.estimated_page_size >= page_size_limit
+                    && (can_span_pages || (i == 0 && !self.write_page_index))
+                {
+                    self.push_page(&mut page);
                 }
             } else {
                 self.page_info[page].null_count += 1;
@@ -922,11 +1020,36 @@ impl PrimitiveWriter {
         let encoding = self.values.encoding();
         for index in 0..self.page_info.len() {
             let info = &self.page_info[index];
-            let (row_count, empty_count, capacity) = (
+            let (offset, row_count, empty_count, capacity) = (
+                info.offset,
                 info.row_count,
                 info.empty_count,
                 info.estimated_page_size.next_power_of_two().max(512),
             );
+            let mut num_rows = 0;
+            let mut null_count = 0;
+            if self.write_page_index {
+                // The page index needs the rows and NULLs of every page.
+                num_rows = row_count;
+                if self.schema.max_repeat > 0 {
+                    // A repeated column has several values per row: a row starts at every
+                    // repetition level of zero.
+                    let levels = &self.levels.repetition[offset..offset + row_count];
+                    num_rows = levels.iter().filter(|&&level| level == 0).count();
+                    if self.levels.repetition.get(offset).is_some_and(|&level| level != 0) {
+                        self.pages_start_at_rows = false;
+                    }
+                }
+                if self.schema.max_define > 0 {
+                    // Every value below the maximum definition level is a NULL (of the column or
+                    // of a parent).
+                    let max_define = self.schema.max_define;
+                    null_count = self.levels.definition[offset..offset + row_count]
+                        .iter()
+                        .filter(|&&level| level != max_define)
+                        .count();
+                }
+            }
             let buffer = self.take_buffer(capacity);
             self.pages.push(PageWrite {
                 header: PageHeader {
@@ -944,12 +1067,16 @@ impl PrimitiveWriter {
                 compressed: Vec::new(),
                 write_count: empty_count,
                 max_write_count: row_count,
+                num_rows,
+                null_count,
+                page_stats: None,
             });
         }
         self.next_page(options)
     }
 
-    /// `WriteLevels`: RLE/bit-packed levels with their byte length in front.
+    /// `WriteLevels`: RLE/bit-packed levels with their byte length in front; nothing for a
+    /// REQUIRED column's definition levels or a column that is not repeated.
     fn write_levels(
         out: &mut Vec<u8>,
         levels: &[u16],
@@ -958,7 +1085,7 @@ impl PrimitiveWriter {
         count: usize,
         no_nulls: bool,
     ) {
-        if levels.is_empty() || count == 0 {
+        if max_value == 0 || levels.is_empty() || count == 0 {
             return;
         }
         let mut encoder = RleBpEncoder::new(compute_bit_width(u64::from(max_value)));
@@ -1010,13 +1137,26 @@ impl PrimitiveWriter {
         Ok(())
     }
 
-    /// `FlushPage`: completes and compresses the current page.
+    /// `FlushPage`: completes and compresses the current page; with the page index its
+    /// statistics are kept and merged into the column chunk's.
     fn flush_page(&mut self, options: &WriterOptions) -> Result<()> {
         if self.current_page > self.pages.len() || self.current_page == 0 {
             return Ok(());
         }
         let mut compressed = self.take_buffer(0);
+        let page_stats = if self.write_page_index {
+            self.values.take_stats()
+        } else {
+            None
+        };
+        if let Some(stats) = &page_stats {
+            match &mut self.chunk_stats {
+                Some(chunk) => chunk.merge(stats.as_ref()),
+                None => self.chunk_stats = Some(stats.boxed()),
+            }
+        }
         let page = &mut self.pages[self.current_page - 1];
+        page.page_stats = page_stats;
         self.values.flush_page(&mut page.buffer)?;
         let uncompressed = page.buffer.len();
         if uncompressed > i32::MAX as usize {
@@ -1065,16 +1205,40 @@ impl PrimitiveWriter {
         Ok(())
     }
 
+    /// The statistics of the column chunk: the merged page statistics with the page index,
+    /// else the writer's.
+    fn chunk_statistics(&self) -> Option<&dyn WriterStatistics> {
+        if self.write_page_index {
+            return self.chunk_stats.as_deref().or_else(|| self.values.stats());
+        }
+        self.values.stats()
+    }
+
     /// `SetParquetStatistics`.
     fn statistics(&self, meta: &mut ColumnMetaData) {
-        let Some(stats) = self.values.stats() else {
+        for page in &self.pages {
+            match page.header.type_ {
+                PageType::DATA_PAGE | PageType::DATA_PAGE_V2 => {
+                    if let Some(header) = &page.header.data_page_header {
+                        if !meta.encodings.contains(&header.encoding) {
+                            meta.encodings.push(header.encoding);
+                        }
+                        add_encoding_stat(meta, page.header.type_, header.encoding);
+                    }
+                }
+                PageType::DICTIONARY_PAGE => {
+                    if let Some(header) = &page.header.dictionary_page_header {
+                        add_encoding_stat(meta, page.header.type_, header.encoding);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(stats) = self.chunk_statistics() else {
             return;
         };
-        let null_count = if self.schema.max_repeat == 0 {
-            self.levels.null_count
-        } else {
-            self.levels.null_count + self.levels.parent_null_count
-        };
+        // A NULL ancestor counts as a NULL of this column.
+        let null_count = self.levels.null_count + self.levels.parent_null_count;
         let mut statistics = meta.statistics.take().unwrap_or_default();
         statistics.null_count = Some(null_count as i64);
         if !stats.has_nan() {
@@ -1096,15 +1260,84 @@ impl PrimitiveWriter {
         if self.values.has_dictionary() {
             statistics.distinct_count = Some(self.values.dictionary_size() as i64);
         }
+        if matches!(meta.type_, Type::FLOAT | Type::DOUBLE) {
+            statistics.nan_count = Some(stats.nan_count() as i64);
+        }
         meta.statistics = Some(statistics);
+    }
+
+    /// `AddPageToPageIndex`: the location, first row and bounds of a data page.
+    fn add_page_to_page_index(
+        page: &PageWrite,
+        page_offset: u64,
+        header_size: u64,
+        index: &mut PageIndexEntry,
+        first_row_index: &mut u64,
+    ) {
+        index.offset_index.page_locations.push(PageLocation {
+            offset: page_offset as i64,
+            compressed_page_size: (header_size + page.compressed.len() as u64) as i32,
+            first_row_index: *first_row_index as i64,
+        });
+        *first_row_index += page.num_rows as u64;
+        // A page without any value has no bounds (nor has a type without statistics, which
+        // rules out the ColumnIndex in `finalize_page_index`).
+        let stats = page.page_stats.as_deref();
+        let null_page = stats.is_none_or(|stats| !stats.has_stats());
+        let column_index = &mut index.column_index;
+        column_index.null_pages.push(null_page);
+        let (min, max) = match stats {
+            Some(stats) if !null_page => (stats.min_value(), stats.max_value()),
+            _ => (Vec::new(), Vec::new()),
+        };
+        column_index.min_values.push(crate::thrift::Binary(min));
+        column_index.max_values.push(crate::thrift::Binary(max));
+        column_index
+            .null_counts
+            .get_or_insert_with(Vec::new)
+            .push(page.null_count as i64);
+    }
+
+    /// `FinalizePageIndex`: whether the `ColumnIndex` can be written, and its boundary order.
+    fn finalize_page_index(&self, index: &mut PageIndexEntry) {
+        index.has_column_index = true;
+        let mut previous: Option<&dyn WriterStatistics> = None;
+        let (mut ascending, mut descending) = (true, true);
+        let mut page_index = 0;
         for page in &self.pages {
-            if page.header.type_ != PageType::DATA_PAGE && page.header.type_ != PageType::DATA_PAGE_V2 {
+            if !matches!(page.header.type_, PageType::DATA_PAGE | PageType::DATA_PAGE_V2) {
                 continue;
             }
-            if let Some(header) = &page.header.data_page_header {
-                meta.encodings.push(header.encoding);
+            let stats = page.page_stats.as_deref();
+            let null_page = index.column_index.null_pages[page_index];
+            page_index += 1;
+            // A page with values but without statistics, or with NaN values, rules out the
+            // ColumnIndex (it cannot express them).
+            let page_has_values = page.null_count < page.max_write_count;
+            if (null_page && page_has_values) || stats.is_some_and(WriterStatistics::has_nan) {
+                index.has_column_index = false;
+                return;
             }
+            if null_page {
+                continue;
+            }
+            let Some(stats) = stats else {
+                continue;
+            };
+            if let Some(previous) = previous {
+                let (min, max) = (previous.compare_min(stats), previous.compare_max(stats));
+                ascending = ascending && min.is_le() && max.is_le();
+                descending = descending && min.is_ge() && max.is_ge();
+            }
+            previous = Some(stats);
         }
+        index.column_index.boundary_order = if ascending {
+            BoundaryOrder::ASCENDING
+        } else if descending {
+            BoundaryOrder::DESCENDING
+        } else {
+            BoundaryOrder::UNORDERED
+        };
     }
 
     /// `PrimitiveColumnWriter::FinalizeWrite`.
@@ -1128,6 +1361,13 @@ impl PrimitiveWriter {
             // The distinct count is part of the statistics written below.
             meta.dictionary_page_offset = Some(start_offset as i64);
             let dictionary = self.values.flush_dictionary(options)?;
+            // `FlushDictionary` updates the chunk's statistics (an ENUM's come from its
+            // dictionary): with the page index those are the merged page statistics.
+            if self.write_page_index
+                && let (Some(chunk), Some(stats)) = (&mut self.chunk_stats, self.values.stats())
+            {
+                chunk.merge(stats);
+            }
             bloom_filter = dictionary.bloom_filter;
             let mut compressed = Vec::new();
             compress(
@@ -1155,31 +1395,45 @@ impl PrimitiveWriter {
                     compressed,
                     write_count: 0,
                     max_write_count: 0,
+                    num_rows: 0,
+                    null_count: 0,
+                    page_stats: None,
                 },
             );
         }
         meta.data_page_offset = 0;
         self.statistics(&mut meta);
         let mut total_uncompressed = 0u64;
+        let mut page_index = PageIndexEntry::default();
+        let mut first_row_index = 0u64;
         for page in &self.pages {
-            if meta.data_page_offset == 0
-                && (page.header.type_ == PageType::DATA_PAGE || page.header.type_ == PageType::DATA_PAGE_V2)
-            {
-                meta.data_page_offset = sink.written() as i64;
+            let is_data_page = matches!(page.header.type_, PageType::DATA_PAGE | PageType::DATA_PAGE_V2);
+            let page_offset = sink.written();
+            if meta.data_page_offset == 0 && is_data_page {
+                meta.data_page_offset = page_offset as i64;
             }
-            let header_start = sink.written();
             sink.write_thrift(&page.header)?;
-            total_uncompressed += sink.written() - header_start;
+            let header_size = sink.written() - page_offset;
+            if self.write_page_index && is_data_page {
+                Self::add_page_to_page_index(page, page_offset, header_size, &mut page_index, &mut first_row_index);
+            }
+            total_uncompressed += header_size;
             total_uncompressed += page.header.uncompressed_page_size as u64;
             sink.write_data(&page.compressed)?;
-        }
-        for page in std::mem::take(&mut self.pages) {
-            self.recycle_buffer(page.compressed);
         }
         meta.total_compressed_size = (sink.written() - start_offset) as i64;
         meta.total_uncompressed_size = total_uncompressed as i64;
         *total_byte_size += meta.total_uncompressed_size;
-        let stats = self.values.stats();
+        // A chunk with a single page carries no page index: the footer statistics already
+        // describe that page.
+        let page_index = (self.write_page_index
+            && self.pages_start_at_rows
+            && page_index.offset_index.page_locations.len() > 1)
+            .then(|| {
+                self.finalize_page_index(&mut page_index);
+                page_index
+            });
+        let stats = self.chunk_statistics();
         let has_nan = stats.is_some_and(WriterStatistics::has_nan);
         let geo = stats.and_then(WriterStatistics::geo_stats).copied();
         if let Some(geo) = &geo
@@ -1192,14 +1446,46 @@ impl PrimitiveWriter {
             column_index: self.column_index,
             has_nan,
             can_have_nan: stats.is_some_and(WriterStatistics::can_have_nan),
+            nan_count: stats.map_or(0, WriterStatistics::nan_count),
             nan_min_max: stats
                 .filter(|stats| has_nan && stats.has_stats())
-                .map(|stats| (stats.min(), stats.max())),
+                .map(|stats| (stats.min(), stats.max(), stats.min_is_exact(), stats.max_is_exact())),
             bloom_filter,
+            page_index,
         });
-        self.pages.clear();
+        for page in std::mem::take(&mut self.pages) {
+            self.recycle_buffer(page.compressed);
+        }
         column.meta_data = Some(meta);
         Ok(())
+    }
+}
+
+/// `add_encoding_stat`: counts a page of `page_type` and `encoding` in `encoding_stats`.
+fn add_encoding_stat(meta: &mut ColumnMetaData, page_type: PageType, encoding: Encoding) {
+    let stats = meta.encoding_stats.get_or_insert_with(Vec::new);
+    if let Some(stat) = stats
+        .iter_mut()
+        .find(|stat| stat.page_type == page_type && stat.encoding == encoding)
+    {
+        stat.count += 1;
+        return;
+    }
+    stats.push(crate::thrift::PageEncodingStats {
+        page_type,
+        encoding,
+        count: 1,
+    });
+}
+
+/// `GetTimestampIsAdjustedToUTC`.
+fn adjusted_to_utc(ty: &LogicalType, options: &WriterOptions) -> bool {
+    match options.timestamp_is_adjusted_to_utc {
+        super::TimestampIsAdjustedToUtc::Auto => {
+            matches!(ty.id(), LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs)
+        }
+        super::TimestampIsAdjustedToUtc::AlwaysTrue => true,
+        super::TimestampIsAdjustedToUtc::AlwaysFalse => false,
     }
 }
 
@@ -1234,6 +1520,12 @@ pub fn set_schema_properties(ty: &LogicalType, element: &mut SchemaElement, opti
         ..TimeUnit::default()
     };
     match ty.id() {
+        LogicalTypeId::SqlNull => {
+            element.logical_type = Some(ParquetLogicalType {
+                unknown: Some(crate::thrift::NullType {}),
+                ..ParquetLogicalType::default()
+            });
+        }
         LogicalTypeId::TinyInt => element.converted_type = Some(ConvertedType::INT_8),
         LogicalTypeId::SmallInt => element.converted_type = Some(ConvertedType::INT_16),
         LogicalTypeId::Integer => element.converted_type = Some(ConvertedType::INT_32),
@@ -1265,11 +1557,19 @@ pub fn set_schema_properties(ty: &LogicalType, element: &mut SchemaElement, opti
                 ..ParquetLogicalType::default()
             });
         }
+        // INT96 timestamps carry no type annotations.
+        LogicalTypeId::TimestampTz
+        | LogicalTypeId::Timestamp
+        | LogicalTypeId::TimestampSec
+        | LogicalTypeId::TimestampNs
+        | LogicalTypeId::TimestampTzNs
+        | LogicalTypeId::TimestampMs
+            if options.write_timestamp_as_int96 => {}
         LogicalTypeId::TimestampTz | LogicalTypeId::Timestamp | LogicalTypeId::TimestampSec => {
             element.converted_type = Some(ConvertedType::TIMESTAMP_MICROS);
             element.logical_type = Some(ParquetLogicalType {
                 timestamp: Some(TimestampType {
-                    is_adjusted_to_utc: ty.id() == LogicalTypeId::TimestampTz,
+                    is_adjusted_to_utc: adjusted_to_utc(ty, options),
                     unit: micros(),
                 }),
                 ..ParquetLogicalType::default()
@@ -1278,7 +1578,7 @@ pub fn set_schema_properties(ty: &LogicalType, element: &mut SchemaElement, opti
         LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs => {
             element.logical_type = Some(ParquetLogicalType {
                 timestamp: Some(TimestampType {
-                    is_adjusted_to_utc: ty.id() == LogicalTypeId::TimestampTzNs,
+                    is_adjusted_to_utc: adjusted_to_utc(ty, options),
                     unit: TimeUnit {
                         nanos: Some(NanoSeconds {}),
                         ..TimeUnit::default()
@@ -1291,7 +1591,7 @@ pub fn set_schema_properties(ty: &LogicalType, element: &mut SchemaElement, opti
             element.converted_type = Some(ConvertedType::TIMESTAMP_MILLIS);
             element.logical_type = Some(ParquetLogicalType {
                 timestamp: Some(TimestampType {
-                    is_adjusted_to_utc: false,
+                    is_adjusted_to_utc: adjusted_to_utc(ty, options),
                     unit: TimeUnit {
                         millis: Some(MilliSeconds {}),
                         ..TimeUnit::default()
@@ -1355,6 +1655,7 @@ pub fn try_parquet_type(ty: &LogicalType) -> Option<Type> {
         | L::TimestampTzNs
         | L::TimestampSec => Type::INT64,
         L::Interval | L::Uuid => Type::FIXED_LEN_BYTE_ARRAY,
+        L::SqlNull => Type::INT32,
         L::Decimal => match ty.physical_type() {
             roastedduck_types::PhysicalType::Int16 | roastedduck_types::PhysicalType::Int32 => Type::INT32,
             roastedduck_types::PhysicalType::Int64 => Type::INT64,

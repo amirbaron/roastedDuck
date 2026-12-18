@@ -121,12 +121,17 @@ impl CsvError {
         if reader_options.ignore_errors.value() {
             remove_new_line(&mut error_message);
         }
-        if csv_row.len() > 10000 {
-            let mut end = 10000;
+        // Cap the csv row for performance reasons; a character cut in half becomes
+        // one '.' per remaining byte (`Utf8Proc::MakeValid`).
+        let limit = usize::try_from(reader_options.rejects_line_size_limit).unwrap_or(usize::MAX);
+        if limit > 0 && csv_row.len() > limit {
+            let mut end = limit;
             while !csv_row.is_char_boundary(end) {
                 end -= 1;
             }
+            let cut = limit - end;
             csv_row.truncate(end);
+            csv_row.extend(std::iter::repeat_n('.', cut));
         }
         let full_error_message = roastedduck_common::byte_format!(
             "{error_message}\n{fixes}\n{}\n",

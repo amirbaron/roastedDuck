@@ -126,6 +126,7 @@ impl StatisticsPropagator<'_> {
     fn propagate_node(&mut self, node: &mut LogicalOperator) -> Result<Option<NodeStatistics>> {
         match node.operator_type() {
             LogicalOperatorType::LogicalAggregateAndGroupBy => self.propagate_aggregate(node),
+            LogicalOperatorType::LogicalCopyToFile => self.propagate_copy_to_file(node),
             LogicalOperatorType::LogicalCrossProduct => self.propagate_cross_product(node),
             LogicalOperatorType::LogicalFilter => self.propagate_filter(node),
             LogicalOperatorType::LogicalGet => self.propagate_get(node),
@@ -160,6 +161,33 @@ impl StatisticsPropagator<'_> {
                 Ok(None)
             }
         }
+    }
+
+    /// DuckDB's `PropagateStatistics(LogicalCopyToFile)`: the format learns from the
+    /// statistics of the copied columns (`copy_to_propagate_statistics`), e.g. which ones
+    /// cannot hold NULLs.
+    fn propagate_copy_to_file(&mut self, node: &mut LogicalOperator) -> Result<Option<NodeStatistics>> {
+        for index in 0..node.children.len() {
+            self.propagate_child(node, index)?;
+        }
+        let Some(child) = node.children.first() else {
+            return Ok(None);
+        };
+        let bindings = child.column_bindings();
+        let LogicalKind::CopyToFile(copy) = &mut node.kind else {
+            return Ok(None);
+        };
+        let Some(propagate) = copy.function.copy_to_propagate_statistics.clone() else {
+            return Ok(None);
+        };
+        let column_can_have_null: Vec<Option<bool>> = bindings
+            .iter()
+            .map(|binding| self.statistics_map.get(binding).map(BaseStatistics::can_have_null))
+            .collect();
+        if let Some(bind_data) = propagate(copy.bind_data.as_ref(), &column_can_have_null) {
+            copy.bind_data = bind_data;
+        }
+        Ok(None)
     }
 
     /// Whether `expression` is (or folds to) `value` (DuckDB's `ExpressionIsConstant`).

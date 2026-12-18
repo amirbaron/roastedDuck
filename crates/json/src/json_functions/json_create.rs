@@ -193,6 +193,30 @@ enum Node {
     Union(Vector, Vec<(Vec<u8>, Node)>),
 }
 
+/// `CreateRawDecimalValues`: a DECIMAL(w, s) with w == s has no digits before the point,
+/// so its VARCHAR form (`.5`, `-.5`) gets the leading zero JSON requires.
+fn leading_zero_decimals(strings: &Vector, count: usize) -> Result<Vector> {
+    let input = crate::json_executors::StrInput::new(strings);
+    let mut builder = StrBuilder::default();
+    for row in 0..count {
+        let Some(text) = input.get(row) else {
+            builder.push_null();
+            continue;
+        };
+        let point = usize::from(text.first() == Some(&b'-'));
+        if text.get(point) == Some(&b'.') {
+            builder.push_with(|buf| {
+                buf.extend_from_slice(&text[..point]);
+                buf.push(b'0');
+                buf.extend_from_slice(&text[point..]);
+            });
+        } else {
+            builder.push(text);
+        }
+    }
+    builder.finish(&LogicalType::VARCHAR)
+}
+
 /// A JSON object key (`"name":`), escaped.
 fn object_key(name: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(name.len() + 3);
@@ -247,9 +271,14 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize) -> Result<Nod
             Node::Raw(cast(casts, &vector, &LogicalType::VARCHAR, count)?)
         }
         L::Decimal => {
-            let width = ty.decimal_properties().map_or(18, |(width, _)| width);
+            let (width, scale) = ty.decimal_properties().unwrap_or((18, 3));
             if width > 15 {
-                Node::Raw(cast(casts, &vector, &LogicalType::VARCHAR, count)?)
+                let strings = cast(casts, &vector, &LogicalType::VARCHAR, count)?;
+                if width == scale {
+                    Node::Raw(leading_zero_decimals(&strings, count)?)
+                } else {
+                    Node::Raw(strings)
+                }
             } else {
                 Node::Double(cast(casts, &vector, &LogicalType::DOUBLE, count)?)
             }

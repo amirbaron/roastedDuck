@@ -227,6 +227,16 @@ pub fn encode_value(
     index: u32,
     excluded: Option<&HashSet<roastedduck_common::ByteString>>,
 ) -> Result<Option<Vec<u8>>> {
+    // One level per nesting level of the value: on a stack that grows where it runs low.
+    roastedduck_common::stack::grow(|| encode_value_level(data, index, excluded))
+}
+
+#[allow(clippy::implicit_hasher, reason = "the excluded fields are built here")]
+fn encode_value_level(
+    data: Option<&VariantData>,
+    index: u32,
+    excluded: Option<&HashSet<roastedduck_common::ByteString>>,
+) -> Result<Option<Vec<u8>>> {
     let mut out = Vec::new();
     let Some(data) = data else {
         out.push(primitive_header(0));
@@ -284,7 +294,7 @@ pub fn encode_value(
 pub fn transform_typed_value(ty: &LogicalType) -> Result<LogicalType> {
     let group = |child: &LogicalType| -> Result<LogicalType> {
         let mut fields = vec![("value".into(), LogicalType::BLOB)];
-        if child.id() != LogicalTypeId::Variant {
+        if !matches!(child.id(), LogicalTypeId::Variant | LogicalTypeId::SqlNull) {
             fields.push(("typed_value".into(), transform_typed_value(child)?));
         }
         Ok(LogicalType::struct_type(fields))
@@ -582,6 +592,11 @@ impl AnalyzeData {
 
     /// `AnalyzeSchemaInternal`.
     pub fn analyze(&mut self, data: Option<&VariantData>, index: u32) -> Result<()> {
+        // One level per nesting level of the value: on a stack that grows where it runs low.
+        roastedduck_common::stack::grow(|| self.analyze_level(data, index))
+    }
+
+    fn analyze_level(&mut self, data: Option<&VariantData>, index: u32) -> Result<()> {
         self.total_count += 1;
         let Some(data) = data else {
             self.bump(V::VariantNull, 1);
@@ -711,6 +726,13 @@ pub fn check_shredding_type(ty: &LogicalType) -> Result<()> {
             .iter()
             .try_for_each(|(_, child)| check_shredding_type(child)),
         LogicalTypeId::List => check_shredding_type(ty.child_type().unwrap_or(&LogicalType::INVALID)),
+        // The values are written without further conversion or validation, so types with an
+        // alias (e.g. JSON) and types without a Parquet typed_value cannot be shredded on.
+        _ if !ty.is_nested()
+            && (ty.alias().is_some() || matches!(ty.id(), LogicalTypeId::Bit | LogicalTypeId::Bignum)) =>
+        {
+            Err(Error::binder(format!("VARIANT cannot be shredded on type {ty} in Parquet")))
+        }
         _ if !ty.is_nested() => Ok(()),
         _ => Err(Error::binder(format!(
             "VARIANT can only be shredded on LIST/STRUCT/ANY/non-nested type, not {ty}"

@@ -44,6 +44,9 @@ pub fn bind_function_expression<B: ExpressionBinder + ?Sized>(
     match &entry.kind {
         EntryKind::ScalarFunction(functions) => {
             if is_lambda_function(function) {
+                if let Some(message) = binder.lambda_function_error() {
+                    return Ok(BindResult::Unbound(crate::expression_binder::unsupported(expr, message)));
+                }
                 let functions = functions.clone();
                 return try_bind_lambda_or_json(binder, expr, &functions, depth);
             }

@@ -56,6 +56,13 @@ pub trait WriteType: Send + std::fmt::Debug + 'static {
     fn update_stats(stats: &mut Self::Stats, src: Self::Src<'_>) -> Result<()>;
     /// The xxHash64 of the Parquet value for bloom filters (`XXHash64`).
     fn hash(src: Self::Src<'_>) -> Result<u64>;
+    /// How many hashes a value adds to the bloom filter (`BloomFilterEntriesPerValue`).
+    const BLOOM_ENTRIES_PER_VALUE: usize = 1;
+    /// A second hash of the value for the bloom filter (`GetExtraBloomFilterHash`).
+    fn extra_hash(src: Self::Src<'_>) -> Option<u64> {
+        let _ = src;
+        None
+    }
     /// The estimated plain size of a value (`GetRowSize`).
     fn row_size(src: Self::Src<'_>) -> usize;
     /// The bytes of a string value (`DlbaEncoder::GetStringSize` uses their length).
@@ -74,6 +81,9 @@ pub trait WriteType: Send + std::fmt::Debug + 'static {
     }
     /// Whether the column chunk gets statistics at all (`InitializeStats` is not null).
     const HAS_STATISTICS: bool = true;
+    /// Whether dictionary-encoded values update the statistics per row instead of once per
+    /// distinct value (`STATS_PER_OCCURRENCE`: floating point statistics count every NaN).
+    const STATS_PER_OCCURRENCE: bool = false;
 }
 
 /// A fast hasher for the dictionaries (multiply-rotate with a final fold).
@@ -305,6 +315,80 @@ numeric_cast!(
     }
 );
 
+/// A timestamp written as an Impala INT96 (`WRITE_TIMESTAMP_AS_INT96`,
+/// `ParquetTimestamp*Int96Operator` and `TimestampToImpalaTimestamp`): nanoseconds of the day,
+/// then the Julian day, without statistics. `UNIT` is the source's ticks per second (1 for
+/// `TIMESTAMP_S`, 1,000 for `_MS`, 1,000,000 for microseconds, 1,000,000,000 for `_NS`).
+#[derive(Debug)]
+pub struct TimestampInt96<const UNIT: u64>;
+
+/// `JULIAN_TO_UNIX_EPOCH_DAYS`.
+const JULIAN_TO_UNIX_EPOCH_DAYS: i64 = 2_440_588;
+
+impl<const UNIT: u64> TimestampInt96<UNIT> {
+    /// The 12 bytes of the INT96 value of a source timestamp.
+    fn impala(value: i64) -> Result<[u8; 12]> {
+        const MICROS_PER_DAY: i64 = 86_400_000_000;
+        let micros = if value == i64::MAX || value == -i64::MAX {
+            // `FromEpoch*PossiblyInfinite` keeps the infinities.
+            value
+        } else {
+            match UNIT {
+                1 => value
+                    .checked_mul(1_000_000)
+                    .ok_or_else(|| Error::conversion("Could not convert Timestamp(S) to Timestamp(US)"))?,
+                1_000 => value
+                    .checked_mul(1_000)
+                    .ok_or_else(|| Error::conversion("Could not convert Timestamp(MS) to Timestamp(US)"))?,
+                1_000_000_000 => value / 1_000,
+                _ => value,
+            }
+        };
+        let days = micros.div_euclid(MICROS_PER_DAY);
+        let time = micros.rem_euclid(MICROS_PER_DAY);
+        let mut bytes = [0u8; 12];
+        bytes[..8].copy_from_slice(&((time as u64).wrapping_mul(1_000)).to_le_bytes());
+        bytes[8..].copy_from_slice(&((days + JULIAN_TO_UNIX_EPOCH_DAYS) as u32).to_le_bytes());
+        Ok(bytes)
+    }
+}
+
+impl<const UNIT: u64> WriteType for TimestampInt96<UNIT> {
+    type Src<'a> = i64;
+    type Key = i64;
+    type Stats = NoStatistics;
+    const PARQUET_TYPE: Type = Type::INT96;
+    const FALLBACK: FallbackEncoding = FallbackEncoding::Plain;
+    const HAS_STATISTICS: bool = false;
+
+    fn new_stats() -> NoStatistics {
+        NoStatistics
+    }
+    type Batch<'a> = &'a [i64];
+    fn batch(vector: &Vector) -> Self::Batch<'_> {
+        vector.values::<i64>()
+    }
+    fn get(batch: Self::Batch<'_>, row: usize) -> Self::Src<'_> {
+        batch[row]
+    }
+    fn key(src: i64) -> i64 {
+        src
+    }
+    fn write_plain(src: i64, out: &mut Vec<u8>) -> Result<()> {
+        out.extend_from_slice(&Self::impala(src)?);
+        Ok(())
+    }
+    fn update_stats(_: &mut NoStatistics, _: i64) -> Result<()> {
+        Ok(())
+    }
+    fn hash(src: i64) -> Result<u64> {
+        Ok(xxhash64(&Self::impala(src)?))
+    }
+    fn row_size(_: i64) -> usize {
+        12
+    }
+}
+
 /// A floating-point value (`FloatingPointOperator` over `float_na_equal`): NaNs compare
 /// equal in the dictionary and do not enter min/max.
 #[derive(Debug)]
@@ -335,6 +419,7 @@ macro_rules! float_type {
             type Stats = NumericStatistics<$ty>;
             const PARQUET_TYPE: Type = Type::$parquet;
             const FALLBACK: FallbackEncoding = FallbackEncoding::ByteStreamSplit;
+            const STATS_PER_OCCURRENCE: bool = true;
 
             fn new_stats() -> Self::Stats {
                 NumericStatistics::new(true, true)
@@ -586,11 +671,33 @@ pub struct IntervalType;
 /// An interval read from a vector slot: months, days, micros.
 pub type IntervalParts = (i32, i32, i64);
 
-fn interval_bytes((months, days, micros): IntervalParts) -> Result<[u8; 12]> {
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+fn interval_bytes((months, input_days, input_micros): IntervalParts) -> Result<[u8; 12]> {
+    let (days, micros) = (input_days, input_micros);
     if days < 0 || months < 0 || micros < 0 {
         return Err(Error::new(
             ErrorKind::Io,
             "Parquet files do not support negative intervals",
+        ));
+    }
+    // `ParquetIntervalUtils::Encode`: milliseconds that do not fit in 32 bits move their
+    // whole days into the days field.
+    let mut days = i64::from(days);
+    let mut micros = micros;
+    if micros / 1000 > i64::from(u32::MAX) {
+        days += micros / MICROS_PER_DAY;
+        micros %= MICROS_PER_DAY;
+    }
+    // The reader loads the days as a signed 32-bit integer.
+    if days > i64::from(i32::MAX) {
+        return Err(Error::new(
+            ErrorKind::OutOfRange,
+            format!(
+                "Cannot write the interval {} to Parquet, as its days plus the whole days of its time exceed {}",
+                roastedduck_types::Interval::new(months, input_days, input_micros),
+                i32::MAX
+            ),
         ));
     }
     let mut bytes = [0; 12];
@@ -598,6 +705,23 @@ fn interval_bytes((months, days, micros): IntervalParts) -> Result<[u8; 12]> {
     bytes[4..8].copy_from_slice(&(days as u32).to_le_bytes());
     bytes[8..].copy_from_slice(&((micros / 1000) as u32).to_le_bytes());
     Ok(bytes)
+}
+
+/// `ParquetIntervalUtils::TryHashNormalized`: the hash DuckDB adds to the bloom filters of
+/// intervals (normalized-v1), of the normalized interval with its whole days in the days
+/// field; none for a negative part.
+pub fn normalized_interval_hash(interval: roastedduck_types::Interval) -> Option<u64> {
+    let normalized = interval.normalize();
+    let days = i64::from(normalized.days) + normalized.micros / MICROS_PER_DAY;
+    let micros = normalized.micros % MICROS_PER_DAY;
+    if normalized.months < 0 || days < 0 || micros < 0 {
+        return None;
+    }
+    let mut bytes = [0u8; 12];
+    bytes[..4].copy_from_slice(&(normalized.months as u32).to_le_bytes());
+    bytes[4..8].copy_from_slice(&(days as u32).to_le_bytes());
+    bytes[8..].copy_from_slice(&((micros / 1000) as u32).to_le_bytes());
+    Some(xxhash64(&bytes))
 }
 
 impl WriteType for IntervalType {
@@ -636,6 +760,11 @@ impl WriteType for IntervalType {
     }
     fn hash(src: IntervalParts) -> Result<u64> {
         Ok(xxhash64(&interval_bytes(src)?))
+    }
+    // The Parquet plain-encoding hash and the hash DuckDB comparisons use.
+    const BLOOM_ENTRIES_PER_VALUE: usize = 2;
+    fn extra_hash((months, days, micros): IntervalParts) -> Option<u64> {
+        normalized_interval_hash(roastedduck_types::Interval::new(months, days, micros))
     }
     fn row_size(_: IntervalParts) -> usize {
         12

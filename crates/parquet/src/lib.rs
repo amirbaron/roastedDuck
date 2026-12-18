@@ -18,6 +18,7 @@ pub mod filter;
 pub mod geo;
 pub mod lz4;
 pub mod metadata;
+pub mod page_index;
 pub mod reader;
 pub mod scan;
 pub mod schema;

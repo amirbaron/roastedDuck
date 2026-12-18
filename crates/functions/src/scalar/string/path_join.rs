@@ -150,6 +150,20 @@ fn escape_value(input: &[u8]) -> Result<Vec<u8>> {
     Ok(escaped)
 }
 
+/// `hive_partition_component(name, value)` of one partition column: `name=value`, both
+/// URL-encoded, with the default partition name for a NULL value.
+pub fn hive_partition_component_bytes(name: &[u8], value: &roastedduck_types::Value) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    super::encode::url_encode_into(name, &mut out)?;
+    out.push(b'=');
+    if value.is_null() {
+        out.extend_from_slice(DEFAULT_PARTITION_NAME);
+    } else {
+        out.extend_from_slice(&escape_value(&value.to_varchar_bytes()?)?);
+    }
+    Ok(out)
+}
+
 /// `HivePartitionComponentFunction`: `name=value`, both URL-encoded, with the default
 /// partition name for a NULL value.
 fn hive_partition_component(args: &DataChunk, result: &mut Vector) -> Result<()> {

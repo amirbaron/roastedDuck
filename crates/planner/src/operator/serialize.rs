@@ -497,6 +497,13 @@ fn serialize_copy_to_file(copy: &LogicalCopyToFile, serializer: &mut dyn Seriali
         CopyFunctionReturnType::ChangedRows => ReturnType::ChangedRows,
         CopyFunctionReturnType::ChangedRowsAndFileList => ReturnType::ChangedRowsAndFileList,
         CopyFunctionReturnType::WrittenFileStatistics => ReturnType::WrittenFileStatistics,
+        CopyFunctionReturnType::ChangedRowsAndColumnTypes => ReturnType::ChangedRowsAndColumnTypes,
+        CopyFunctionReturnType::ChangedRowsAndFileListAndColumnTypes => {
+            ReturnType::ChangedRowsAndFileListAndColumnTypes
+        }
+        CopyFunctionReturnType::WrittenFileStatisticsAndColumnTypes => {
+            ReturnType::WrittenFileStatisticsAndColumnTypes
+        }
     };
     let preserve_order = match copy.preserve_order {
         None => PreserveOrderType::Automatic,
@@ -552,7 +559,30 @@ fn serialize_copy_to_file(copy: &LogicalCopyToFile, serializer: &mut dyn Seriali
         "file_size_bytes",
         &roastedduck_serde::OptionalIdx(copy.file_size_bytes),
         &roastedduck_serde::OptionalIdx(None),
-    )
+    )?;
+    serializer.write_property_with_explicit_default(
+        221,
+        "batch_size",
+        &roastedduck_serde::OptionalIdx(copy.batch_size),
+        &roastedduck_serde::OptionalIdx(None),
+    )?;
+    serializer.write_property_with_explicit_default(
+        222,
+        "batch_size_bytes",
+        &roastedduck_serde::OptionalIdx(copy.batch_size_bytes),
+        &roastedduck_serde::OptionalIdx(None),
+    )?;
+    serializer.write_property_with_explicit_default(
+        223,
+        "batches_per_file",
+        &roastedduck_serde::OptionalIdx(copy.batches_per_file),
+        &roastedduck_serde::OptionalIdx(None),
+    )?;
+    serializer.write_property_with_default(224, "order_columns", &copy.order_columns)?;
+    serializer.write_property_with_explicit_default(225, "table_index", &0u64, &0u64)?;
+    serializer.write_property_with_default(226, "partition_path_expression", &copy.partition_path_expression)?;
+    serializer.write_property_with_default(227, "query_names", &copy.query_names)?;
+    serializer.write_property_with_default(228, "query_types", &copy.query_types)
 }
 
 /// `TableScanSerialize`: the scanned table.

@@ -21,7 +21,7 @@ use crate::error::CsvError;
 use crate::file_scan::{CsvFileScan, ValidatorLine};
 use crate::multi_file::{
     FileExpandResult, FileList, MultiFileBindData, MultiFileOptions, bind_options, combine_union_types,
-    create_file_list, hive_parse, multi_file_parameters, parse_paths,
+    create_file_list_with, hive_parse, multi_file_parameters, parse_paths,
 };
 use crate::options::{CsvReaderOptions, MultiFileOptionsView, SNIFF_SIZE};
 use crate::scanner::boundary::CsvIterator;
@@ -520,14 +520,44 @@ fn read_csv_bind(function_name: &str, input: &TableFunctionBindInput<'_>) -> Res
         .first()
         .ok_or_else(|| Error::internal("read_csv without a file argument"))?;
     let paths = parse_paths(function_name, first)?;
-    let files = create_file_list(function_name, &paths, "csv")?;
+    // `allow_empty` decides how the file list is expanded, so it is parsed first.
     let mut file_options = MultiFileOptions::default();
+    if let Some((key, value)) = input
+        .named_parameters
+        .iter()
+        .find(|(key, _)| key.as_bytes().eq_ignore_ascii_case(b"allow_empty"))
+    {
+        file_options.parse_option(key, value, &parse_type)?;
+    }
+    let files = create_file_list_with(function_name, &paths, "csv", file_options.allow_empty)?;
     let mut options = CsvReaderOptions::default();
     for (key, value) in input.named_parameters {
         if file_options.parse_option(key, value, &parse_type)? {
             continue;
         }
         options.parse_option(key, value, &parse_type)?;
+    }
+    if file_options.allow_empty && files.files.is_empty() {
+        // `MultiFileFunction::IsEmptyResult`: one BOOLEAN column named "empty", no rows.
+        let data = ReadCsvData {
+            files,
+            options,
+            file_options,
+            names: vec!["empty".into()],
+            types: vec![LogicalType::BOOLEAN],
+            reader_bind: MultiFileBindData::default(),
+            csv_schema: CsvSchema::default(),
+            union_readers: Vec::new(),
+            buffer_manager: Mutex::new(None),
+            casts: Arc::clone(&context.casts),
+            threads: 1,
+            client: None,
+        };
+        return Ok(TableFunctionBindOutput {
+            return_types: data.types.clone(),
+            names: data.names.clone(),
+            bind_data: Some(Arc::new(data)),
+        });
     }
     let data = bind_csv_files(&context.casts, files, file_options, options, None)?;
     Ok(TableFunctionBindOutput {
@@ -640,7 +670,7 @@ pub fn relation_options(
 }
 
 /// Where a projected output column comes from.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum ColumnSource {
     /// The reader's output column at this index.
     Reader(usize),
@@ -1000,6 +1030,288 @@ fn read_csv_scan(
     }
 }
 
+/// The output columns of a file, shared by the threads scanning its boundaries.
+#[derive(Debug)]
+struct FileOutput {
+    sources: Vec<ColumnSource>,
+    reader_types: Vec<LogicalType>,
+}
+
+/// A file whose boundaries are handed out or still scanned (`CSVFileScan` with its
+/// `started_tasks` / `finished_tasks`).
+struct ActiveFile {
+    file: FileState,
+    output: Arc<FileOutput>,
+    /// The scanners handed out and not finished yet.
+    active_scanners: usize,
+    /// Whether every boundary was handed out (`FinishLaunchingTasks`).
+    exhausted: bool,
+}
+
+/// The shared state of a parallel `read_csv` scan (`CSVGlobalState`).
+struct ParallelCsvInner {
+    scan: CsvScanState,
+    /// The files with boundaries left or scanners running, by file index.
+    files: std::collections::BTreeMap<usize, ActiveFile>,
+    /// The file handing out boundaries.
+    current: Option<usize>,
+    failed: bool,
+}
+
+struct ParallelCsvGlobal {
+    column_ids: Vec<u64>,
+    inner: Mutex<ParallelCsvInner>,
+    max_threads: usize,
+}
+
+/// The state of one thread: the scanner of the boundary it reads.
+#[derive(Default)]
+struct ParallelCsvLocal {
+    scanner: Option<StringValueScanner>,
+    output: Option<Arc<FileOutput>>,
+    file_idx: usize,
+    batch_index: u64,
+}
+
+/// `CSVMultiFileInfo::InitializeGlobalState` + `MaxThreads`.
+fn csv_init_global(
+    bind_data: Option<&dyn FunctionData>,
+    column_ids: &[u64],
+    _: &[roastedduck_types::ColumnIndex],
+    _: Option<&roastedduck_function::logging::OperatorLogger>,
+) -> Result<roastedduck_function::ParallelScanGlobal> {
+    let data = bind_data
+        .and_then(|data| data.as_any().downcast_ref::<ReadCsvData>())
+        .ok_or_else(|| Error::internal("read_csv scan without bind data"))?;
+    let file_count = data.files.files.len() as u64;
+    let many_csv_files = file_count > 1 && file_count > data.threads * 2;
+    let single_threaded = many_csv_files || !data.options.parallel;
+    let rejects = match (&data.client, data.options.store_rejects.value()) {
+        (Some(client), true) => {
+            let rejects = crate::rejects::CsvRejectsTable::get_or_create(
+                client,
+                data.options.rejects_scan_name.get(),
+                data.options.rejects_table_name.get(),
+            )?;
+            rejects.initialize_table(client)?;
+            Some(rejects)
+        }
+        _ => None,
+    };
+    // `MaxThreads`: one file is split in boundaries of `BytesPerThread`; several files use
+    // every thread.
+    let max_threads = if single_threaded {
+        1
+    } else if data.files.expand_result() == FileExpandResult::MultipleFiles {
+        usize::try_from(data.threads).unwrap_or(1).max(1)
+    } else {
+        let file_size = data
+            .buffer_manager
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|manager| manager.file_size());
+        match file_size {
+            Some(size) => {
+                let bytes_per_thread = CsvIterator::bytes_per_thread(&data.options).max(1);
+                usize::try_from(size / bytes_per_thread + 1).unwrap_or(usize::MAX)
+            }
+            None => usize::try_from(data.threads).unwrap_or(1).max(1),
+        }
+    };
+    Ok(Arc::new(ParallelCsvGlobal {
+        column_ids: column_ids.to_vec(),
+        inner: Mutex::new(ParallelCsvInner {
+            scan: CsvScanState {
+                file_idx: 0,
+                current: None,
+                scanner_idx: 0,
+                single_threaded,
+                rejects,
+                rejects_file_indexes: Vec::new(),
+            },
+            files: std::collections::BTreeMap::new(),
+            current: None,
+            failed: false,
+        }),
+        max_threads,
+    }))
+}
+
+/// `CSVGlobalState::Next` for one thread: the scanner of the next boundary, opening the
+/// next file when the current one has handed out all of its boundaries; `false` when the
+/// scan is done. Files whose last scanner finished are finished here.
+fn claim_scanner(data: &ReadCsvData, global: &ParallelCsvGlobal, local: &mut ParallelCsvLocal) -> Result<bool> {
+    let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    let ParallelCsvInner {
+        scan,
+        files,
+        current,
+        failed,
+    } = &mut *inner;
+    if *failed {
+        return Ok(false);
+    }
+    loop {
+        let file_idx = if let Some(file_idx) = *current {
+            file_idx
+        } else {
+            if scan.file_idx >= data.files.files.len() {
+                return Ok(false);
+            }
+            let file_idx = scan.file_idx;
+            scan.file_idx += 1;
+            let file = open_file(data, file_idx, &global.column_ids)?;
+            let output = Arc::new(FileOutput {
+                sources: file.sources.clone(),
+                reader_types: file.reader_types.clone(),
+            });
+            files.insert(
+                file_idx,
+                ActiveFile {
+                    file,
+                    output,
+                    active_scanners: 0,
+                    exhausted: false,
+                },
+            );
+            *current = Some(file_idx);
+            file_idx
+        };
+        let Some(active) = files.get_mut(&file_idx) else {
+            return Err(Error::internal("read_csv: the current file is not active"));
+        };
+        if let Some(scanner) = next_scanner(scan, &mut active.file)? {
+            active.active_scanners += 1;
+            local.scanner = Some(scanner);
+            local.output = Some(Arc::clone(&active.output));
+            local.file_idx = file_idx;
+            return Ok(true);
+        }
+        // `FinishLaunchingTasks`.
+        active.exhausted = true;
+        active.file.buffer_in_use = None;
+        *current = None;
+        if active.active_scanners == 0
+            && let Some(finished) = files.remove(&file_idx)
+        {
+            finish_file(data, scan, &finished.file)?;
+        }
+    }
+}
+
+/// `CSVGlobalState::FinishScan` + `FinishTask`: the file is finished with its last scanner.
+fn release_scanner(data: &ReadCsvData, global: &ParallelCsvGlobal, local: &mut ParallelCsvLocal) -> Result<()> {
+    let Some(scanner) = local.scanner.take() else {
+        return Ok(());
+    };
+    finish_scan(scanner);
+    local.output = None;
+    let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    let ParallelCsvInner { scan, files, .. } = &mut *inner;
+    let Some(active) = files.get_mut(&local.file_idx) else {
+        return Err(Error::internal("read_csv: a scanner finished on an inactive file"));
+    };
+    active.active_scanners -= 1;
+    if active.exhausted
+        && active.active_scanners == 0
+        && let Some(finished) = files.remove(&local.file_idx)
+    {
+        finish_file(data, scan, &finished.file)?;
+    }
+    Ok(())
+}
+
+/// The next chunk of one thread of a parallel `read_csv` scan.
+fn csv_scan_next(
+    data: &ReadCsvData,
+    global: &ParallelCsvGlobal,
+    local: &mut ParallelCsvLocal,
+    chunk: &mut DataChunk,
+) -> Result<bool> {
+    loop {
+        if let (Some(scanner), Some(output)) = (local.scanner.as_mut(), local.output.as_ref()) {
+            if !scanner.finished_iterator() {
+                let result = scanner.flush(&output.reader_types)?;
+                if let Some(reader_chunk) = result.filter(|chunk| !chunk.is_empty()) {
+                    let rows = reader_chunk.len();
+                    let reader_columns = reader_chunk.into_columns();
+                    let columns = output
+                        .sources
+                        .iter()
+                        .map(|source| match source {
+                            ColumnSource::Reader(index) => Ok(reader_columns[*index].clone()),
+                            ColumnSource::Constant(value) => Vector::constant(value),
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    *chunk = DataChunk::new(columns, rows);
+                    local.batch_index = scanner.scanner_idx;
+                    return Ok(true);
+                }
+            }
+            release_scanner(data, global, local)?;
+            continue;
+        }
+        if !claim_scanner(data, global, local)? {
+            return Ok(false);
+        }
+    }
+}
+
+fn csv_parallel_scan_chunk(
+    bind_data: Option<&dyn FunctionData>,
+    column_ids: &[u64],
+    global: &roastedduck_function::ParallelScanGlobal,
+    local: &mut roastedduck_function::ParallelScanLocal,
+    chunk: &mut DataChunk,
+) -> Result<bool> {
+    let data = bind_data
+        .and_then(|data| data.as_any().downcast_ref::<ReadCsvData>())
+        .ok_or_else(|| Error::internal("read_csv scan without bind data"))?;
+    let global = global
+        .downcast_ref::<ParallelCsvGlobal>()
+        .ok_or_else(|| Error::internal("read_csv scan global state"))?;
+    let local = local
+        .downcast_mut::<ParallelCsvLocal>()
+        .ok_or_else(|| Error::internal("read_csv scan local state"))?;
+    let result = csv_scan_next(data, global, local, chunk);
+    if result.is_err() {
+        global.inner.lock().unwrap_or_else(PoisonError::into_inner).failed = true;
+    } else if matches!(result, Ok(false)) {
+        *chunk = DataChunk::new(
+            column_ids
+                .iter()
+                .map(|&id| Vector::constant_null(data.column_type(id)))
+                .collect(),
+            0,
+        );
+    }
+    result
+}
+
+/// The parallel scan of `read_csv`: the threads take the boundaries of the files in order
+/// (`CSVGlobalState`), and a chunk's batch index is its scanner's index.
+fn csv_parallel_scan() -> roastedduck_function::ParallelTableScan {
+    roastedduck_function::ParallelTableScan {
+        init_global: Arc::new(csv_init_global),
+        init_local: Arc::new(|_| Ok(Box::new(ParallelCsvLocal::default()) as roastedduck_function::ParallelScanLocal)),
+        scan: Arc::new(csv_parallel_scan_chunk),
+        max_threads: Arc::new(|global| {
+            global
+                .downcast_ref::<ParallelCsvGlobal>()
+                .map_or(1, |global| global.max_threads)
+        }),
+        batch_index: Arc::new(|_, local| {
+            local
+                .downcast_ref::<ParallelCsvLocal>()
+                .map_or(0, |local| local.batch_index)
+        }),
+        partition_data: None,
+        dynamic_to_string: None,
+        row_group_metrics: None,
+    }
+}
+
 /// The named parameters of `read_csv` (`ReadCSVAddNamedParameters`).
 pub fn read_csv_parameters() -> Vec<(String, LogicalType)> {
     let varchar = LogicalType::VARCHAR;
@@ -1010,6 +1322,11 @@ pub fn read_csv_parameters() -> Vec<(String, LogicalType)> {
     let mut parameters: Vec<(String, LogicalType)> = [
         ("sep", varchar.clone()),
         ("delim", varchar.clone()),
+        ("separator", varchar.clone()),
+        ("delimiter", varchar.clone()),
+        ("null", any.clone()),
+        ("date_format", varchar.clone()),
+        ("timestamp_format", varchar.clone()),
         ("quote", varchar.clone()),
         ("new_line", varchar.clone()),
         ("escape", varchar.clone()),
@@ -1025,15 +1342,16 @@ pub fn read_csv_parameters() -> Vec<(String, LogicalType)> {
         ("normalize_names", boolean.clone()),
         ("compression", varchar.clone()),
         ("skip", bigint.clone()),
-        ("max_line_size", varchar.clone()),
-        ("maximum_line_size", varchar.clone()),
+        ("max_line_size", bigint.clone()),
+        ("maximum_line_size", bigint.clone()),
         ("ignore_errors", boolean.clone()),
         ("store_rejects", boolean.clone()),
         ("rejects_table", varchar.clone()),
         ("rejects_scan", varchar.clone()),
         ("rejects_limit", bigint.clone()),
+        ("rejects_line_size_limit", bigint.clone()),
         ("force_not_null", varchar_list.clone()),
-        ("buffer_size", LogicalType::UBIGINT),
+        ("buffer_size", bigint.clone()),
         ("decimal_separator", varchar.clone()),
         ("parallel", boolean.clone()),
         ("null_padding", boolean.clone()),
@@ -1062,6 +1380,7 @@ fn read_csv_function(name: &'static str, argument: LogicalType) -> TableFunction
     let mut function = TableFunction::new(name, vec![argument])
         .with_bind(move |input| read_csv_bind(name, input))
         .with_scan(read_csv_scan);
+    function.parallel_scan = Some(csv_parallel_scan());
     // `MultiFileFunction` adds the multi-file parameters before `ReadCSVAddNamedParameters`
     // adds the others (and the multi-file ones again).
     function.named_parameters = multi_file_parameters();

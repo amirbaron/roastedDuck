@@ -36,34 +36,47 @@ fn property(codepoint: i32) -> (usize, u8, u8) {
     )
 }
 
+/// `Utf8Proc::UTF8ToCodepoint` (2.0.1): the code point at `offset` and its length; the
+/// sequence length comes from the lead byte, and its bytes must all be there.
 fn codepoint(bytes: &[u8], offset: usize) -> Result<(i32, usize)> {
-    let byte = |n| i32::from(bytes.get(offset + n).copied().unwrap_or(0));
+    let rest = bytes.get(offset..).unwrap_or_default();
+    let byte = |n: usize| i32::from(rest.get(n).copied().unwrap_or(0));
     let u0 = byte(0);
     if u0 <= 127 {
         return Ok((u0, 1));
     }
+    let needed = match u0 {
+        240..=247 => 4,
+        224..=239 => 3,
+        192..=223 => 2,
+        _ => {
+            return Err(Error::invalid_input(
+                "invalid lead byte detected in Utf8Proc::UTF8ToCodepoint, likely due to invalid UTF-8",
+            ));
+        }
+    };
+    if rest.len() < needed {
+        return Err(Error::invalid_input(
+            "truncated UTF-8 sequence detected in Utf8Proc::UTF8ToCodepoint",
+        ));
+    }
     let u1 = byte(1);
-    if (192..=223).contains(&u0) {
+    if needed == 2 {
         return Ok(((u0 - 192) * 64 + u1 - 128, 2));
     }
     if u0 == 0xed && u1 & 0xa0 == 0xa0 {
-        return Err(Error::internal(
+        return Err(Error::invalid_input(
             "invalid code point detected in Utf8Proc::UTF8ToCodepoint (0xd800 to 0xdfff), likely due to invalid UTF-8",
         ));
     }
     let u2 = byte(2);
-    if (224..=239).contains(&u0) {
+    if needed == 3 {
         return Ok(((u0 - 224) * 4096 + (u1 - 128) * 64 + u2 - 128, 3));
     }
     let u3 = byte(3);
-    if (240..=247).contains(&u0) {
-        return Ok((
-            (u0 - 240) * 262_144 + (u1 - 128) * 4096 + (u2 - 128) * 64 + u3 - 128,
-            4,
-        ));
-    }
-    Err(Error::internal(
-        "invalid code point detected in Utf8Proc::UTF8ToCodepoint, likely due to invalid UTF-8",
+    Ok((
+        (u0 - 240) * 262_144 + (u1 - 128) * 4096 + (u2 - 128) * 64 + u3 - 128,
+        4,
     ))
 }
 

@@ -201,7 +201,13 @@ fn sample_file(
         if !node.contains_varchar() {
             continue;
         }
-        node.initialize_candidate_types(options.max_depth, options.convert_strings_to_integers, 0);
+        // `timestamp_format` is only ever set by the user.
+        node.initialize_candidate_types(
+            options.max_depth,
+            options.convert_strings_to_integers,
+            !options.timestamp_format.is_empty(),
+            0,
+        );
         node.refine_candidate_types(&doc, &batch.values[..next], refiner)?;
     }
     stats.bytes_scanned = stats.bytes_scanned.wrapping_add(read_size);
@@ -237,6 +243,7 @@ fn auto_detect(
     let refiner = CandidateRefiner {
         casts,
         date_formats: date_format_map,
+        user_specified_timestamp_format: !options.timestamp_format.is_empty(),
     };
     let threads = usize::try_from(threads.max(1)).unwrap_or(1);
     let files_per_task = file_count.div_ceil(threads).max(1);
@@ -403,11 +410,24 @@ pub(crate) fn json_bind(
         .first()
         .ok_or_else(|| Error::internal("read_json without a file argument"))?;
     let paths = parse_paths(function_name, first)?;
-    let files = create_file_list(function_name, &paths, "json")?;
     let mut file_options = MultiFileOptions::default();
-    let mut options = initialize_options(Some(info));
     let parse_type =
         |text: &str| crate::json_functions::json_transform::string_to_logical_type(Some(context), text);
+    // `allow_empty` decides how the file list is expanded, so it is parsed first.
+    if let Some((key, value)) = input
+        .named_parameters
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(b"allow_empty"))
+    {
+        file_options.parse_option(key, value, &parse_type)?;
+    }
+    let files = roastedduck_csv::multi_file::create_file_list_with(
+        function_name,
+        &paths,
+        "json",
+        file_options.allow_empty,
+    )?;
+    let mut options = initialize_options(Some(info));
     for (key, value) in input.named_parameters {
         if file_options.parse_option(key, value, &parse_type)? {
             continue;
@@ -417,6 +437,28 @@ pub(crate) fn json_bind(
                 "Unsupported option for {function_name}: {key}"
             )));
         }
+    }
+    if file_options.allow_empty && files.files.is_empty() {
+        // `MultiFileFunction::IsEmptyResult`: one BOOLEAN column named "empty", no rows.
+        let data = JsonScanData {
+            files,
+            file_options,
+            reader_bind: MultiFileBindData::default(),
+            options,
+            names: vec!["empty".into()],
+            types: vec![LogicalType::BOOLEAN],
+            key_names: Vec::new(),
+            date_format_map: Arc::new(DateFormatMap::default()),
+            transform: TransformFlags::default(),
+            casts: Arc::clone(&context.casts),
+            estimated_cardinality_per_file: Some(0),
+            threads: 1,
+        };
+        return Ok(TableFunctionBindOutput {
+            return_types: data.types.clone(),
+            names: data.names.clone(),
+            bind_data: Some(Arc::new(data)),
+        });
     }
     let data = bind_json_files(context, files, file_options, options, None)?;
     Ok(TableFunctionBindOutput {

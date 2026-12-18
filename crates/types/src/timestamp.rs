@@ -519,7 +519,7 @@ const fn is_time_zone_char(c: u8) -> bool {
 ///
 /// Returns the signed hours, minutes and seconds and the end position. Minutes are optional
 /// (an incomplete `:M` still consumes the colon) and seconds need the colon form.
-pub(crate) fn parse_utc_offset(input: &[u8], pos: usize) -> Option<(i32, i32, i32, usize)> {
+pub fn parse_utc_offset(input: &[u8], pos: usize) -> Option<(i32, i32, i32, usize)> {
     let sign = match input.get(pos)? {
         b'+' => 1,
         b'-' => -1,

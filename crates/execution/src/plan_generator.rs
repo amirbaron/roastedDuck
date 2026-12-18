@@ -2528,6 +2528,13 @@ fn plan_copy_to_file(
     let (threads, preserve_setting) = context.map_or((1, true), |context| {
         (context.threads, context.preserve_insertion_order)
     });
+    let setting_u64 = |name: &str, default: u64| {
+        context
+            .and_then(|context| context.client.function_client.settings())
+            .and_then(|settings| settings.current_setting(name).ok())
+            .and_then(|value| value.as_u64())
+            .unwrap_or(default)
+    };
     let mut preserve_insertion_order =
         order_preservation::preserve_insertion_order(child.as_ref(), preserve_setting);
     let mut supports_batch_index = order_preservation::use_batch_index(child.as_ref(), threads);
@@ -2535,18 +2542,30 @@ fn plan_copy_to_file(
         preserve_insertion_order = preserve;
     }
     if copy.per_thread_output
-        || copy.file_size_bytes.is_some()
-        || copy.rotate
         || copy.partition_output
         || !copy.partition_columns.is_empty()
+        || !copy.order_columns.is_empty()
     {
         if copy.preserve_order == Some(true) {
             return Err(Error::invalid_input(
                 "PRESERVE_ORDER is not supported with these parameters",
             ));
         }
+        // Hive partitioning and per-thread output do not keep the insertion order and do not
+        // support batch indexes.
         preserve_insertion_order = false;
         supports_batch_index = false;
+    } else if copy.file_size_bytes.is_some() || copy.rotate {
+        // Rotated files are written one after another, so a required order is kept across
+        // them: by the batch writer, or by sinking sequentially. An unordered source's
+        // insertion order still writes in parallel.
+        if copy.preserve_order.is_none() {
+            preserve_insertion_order = order_preservation::order_preservation_recursive(child.as_ref())
+                == crate::operator::OrderPreservationType::FixedOrder;
+        }
+        if copy.use_tmp_file || copy.function.copy_to_file_size.is_none() {
+            supports_batch_index = false;
+        }
     }
     let mode = copy.function.execution_mode.as_ref().map_or(
         roastedduck_function::copy::CopyFunctionExecutionMode::RegularCopyToFile,
@@ -2577,6 +2596,15 @@ fn plan_copy_to_file(
             None => roastedduck_common::byte_format!("tmp_{file_path}"),
         };
     }
+    let order_columns = copy
+        .order_columns
+        .into_iter()
+        .map(|order| crate::operators::CopyOrderColumn {
+            expression: order.expression,
+            descending: order.order_type == roastedduck_ast::OrderType::Descending,
+            nulls_first: order.null_order == roastedduck_ast::OrderByNullType::NullsFirst,
+        })
+        .collect();
     let options = crate::operators::CopyToFileOptions {
         file_path,
         use_tmp_file: copy.use_tmp_file,
@@ -2585,22 +2613,27 @@ fn plan_copy_to_file(
         file_extension: copy.file_extension,
         per_thread_output: copy.per_thread_output,
         file_size_bytes: copy.file_size_bytes,
+        batch_size: copy.batch_size,
+        batch_size_bytes: copy.batch_size_bytes,
+        batches_per_file: copy.batches_per_file,
         rotate: copy.rotate,
         partition_output: copy.partition_output,
         partition_columns: copy.partition_columns,
+        order_columns,
+        partition_path: copy.partition_path_expression,
         write_partition_columns: copy.write_partition_columns,
         write_empty_file: copy.write_empty_file,
         hive_file_pattern: copy.hive_file_pattern,
         return_type: copy.return_type,
+        query_names: copy.query_names,
+        query_types: copy.query_types,
         names: copy.names,
         expected_types: copy.expected_types,
+        partitioned_write_flush_threshold: setting_u64("partitioned_write_flush_threshold", 524_288),
+        partitioned_write_max_open_files: setting_u64("partitioned_write_max_open_files", 100),
     };
     let parallel = mode == roastedduck_function::copy::CopyFunctionExecutionMode::ParallelCopyToFile
-        && copy.function.copy_to_sink_local.is_some()
-        && copy.function.copy_to_combine.is_some()
-        && !options.per_thread_output
-        && !options.partition_output
-        && !options.rotate;
+        && !options.partition_output;
     let operator = crate::operators::PhysicalCopyToFile::new(child, copy.function, copy.bind_data, options);
     Ok(Arc::new(if batch {
         operator.with_batches()

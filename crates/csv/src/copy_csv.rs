@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use roastedduck_common::{CaseInsensitiveMap, Error, ErrorKind, Result};
 use roastedduck_function::cast::{CastFunctionSet, CastParameters};
 use roastedduck_function::copy::{
-    CopyFromBindInput, CopyFunctionBindInput, CopyFunctionExecutionMode, CopyGlobalState, CopyLocalState,
+    CopyFromBindInput, CopyFunctionBindInput, CopyFunctionExecutionMode, CopyGlobalState,
     PreparedBatch,
 };
 use roastedduck_function::{CopyFunction, CopyOption, CopyOptionMode, FunctionData};
@@ -43,11 +43,16 @@ struct CsvWriterOptions {
 }
 
 impl CsvWriterOptions {
-    fn new(delimiter: &str, quote: u8, write_newline: &str) -> Self {
+    fn new(delimiter: &str, quote: u8, write_newline: &str, comment: u8) -> Self {
         let mut requires_quotes = [false; 256];
         requires_quotes[usize::from(b'\n')] = true;
         requires_quotes[usize::from(b'\r')] = true;
-        requires_quotes[usize::from(b'#')] = true;
+        // Values holding the comment character are quoted so they are not read back as
+        // comments (#17744).
+        if comment != 0 {
+            requires_quotes[usize::from(comment)] = true;
+        }
+        // Values holding the (first byte of the) delimiter are quoted.
         requires_quotes[usize::from(delimiter.as_bytes().first().copied().unwrap_or(0))] = true;
         requires_quotes[usize::from(quote)] = true;
         let newline = if write_newline.is_empty() {
@@ -226,7 +231,14 @@ fn write_csv_bind(
         })
         .collect();
     let sm = &options.dialect_options.state_machine_options;
-    let writer_options = CsvWriterOptions::new(sm.delimiter.get(), sm.quote.value(), &options.write_newline);
+    // `GetWriteCommentChar`: '#' unless the comment was set (an empty comment protects nothing).
+    let comment = if sm.comment.is_set_by_user() {
+        sm.comment.value()
+    } else {
+        b'#'
+    };
+    let writer_options =
+        CsvWriterOptions::new(sm.delimiter.get(), sm.quote.value(), &options.write_newline, comment);
     Ok(Arc::new(WriteCsvData {
         options,
         writer_options,
@@ -477,19 +489,11 @@ fn write_quoted_string(out: &mut Vec<u8>, value: &[u8], force_quote: bool, data:
 /// `WriteHeader`.
 fn header_bytes(data: &WriteCsvData) -> Vec<u8> {
     let mut out = Vec::new();
-    let delimiter = data
-        .options
-        .dialect_options
-        .state_machine_options
-        .delimiter
-        .get()
-        .as_bytes()
-        .first()
-        .copied()
-        .unwrap_or(0);
+    // The delimiter can consist of multiple bytes.
+    let delimiter = data.options.dialect_options.state_machine_options.delimiter.get().as_bytes();
     for (i, name) in data.options.name_list.iter().enumerate() {
-        if i != 0 && delimiter != 0 {
-            out.push(delimiter);
+        if i != 0 {
+            out.extend_from_slice(delimiter);
         }
         write_quoted_string(
             &mut out,
@@ -628,15 +632,8 @@ fn encode_chunk(data: &WriteCsvData, chunk: &DataChunk) -> Result<Option<Vec<u8>
         .map(|(column, vector)| column_text(data, column, vector, count))
         .collect::<Result<Vec<_>>>()?;
     let options = &data.options;
-    let delimiter = options
-        .dialect_options
-        .state_machine_options
-        .delimiter
-        .get()
-        .as_bytes()
-        .first()
-        .copied()
-        .unwrap_or(0);
+    // The delimiter can consist of multiple bytes.
+    let delimiter = options.dialect_options.state_machine_options.delimiter.get().as_bytes();
     let null_str = options.null_str.first().map_or("", String::as_str);
     let newline = data.writer_options.newline.as_bytes();
     let mut out = Vec::with_capacity(count * 16);
@@ -645,8 +642,8 @@ fn encode_chunk(data: &WriteCsvData, chunk: &DataChunk) -> Result<Option<Vec<u8>
             out.extend_from_slice(newline);
         }
         for (column, text) in texts.iter().enumerate() {
-            if column != 0 && delimiter != 0 {
-                out.push(delimiter);
+            if column != 0 {
+                out.extend_from_slice(delimiter);
             }
             if text.is_null(row) {
                 out.extend_from_slice(null_str.as_bytes());
@@ -803,13 +800,13 @@ fn csv_copy_options() -> Vec<(String, CopyOption)> {
         option("parallel", LogicalType::BOOLEAN, ReadOnly),
         option("allow_quoted_nulls", LogicalType::BOOLEAN, ReadOnly),
         option("store_rejects", LogicalType::BOOLEAN, ReadOnly),
-        option("force_not_null", LogicalType::ANY, ReadOnly),
+        option("force_not_null", LogicalType::list(LogicalType::VARCHAR), ReadOnly),
         option("rejects_table", LogicalType::VARCHAR, ReadOnly),
         option("rejects_scan", LogicalType::VARCHAR, ReadOnly),
         option("rejects_limit", LogicalType::BIGINT, ReadOnly),
         option("encoding", LogicalType::VARCHAR, ReadOnly),
         option("thousands", LogicalType::VARCHAR, ReadOnly),
-        option("force_quote", LogicalType::ANY, WriteOnly),
+        option("force_quote", LogicalType::list(LogicalType::VARCHAR), WriteOnly),
         option("prefix", LogicalType::VARCHAR, WriteOnly),
         option("suffix", LogicalType::VARCHAR, WriteOnly),
         option("new_line", LogicalType::VARCHAR, ReadWrite),
@@ -844,13 +841,6 @@ pub fn csv_copy_function() -> CopyFunction {
     function.execution_mode = Some(Arc::new(write_csv_execution_mode));
     function.prepare_batch = Some(Arc::new(write_csv_prepare_batch));
     function.flush_batch = Some(Arc::new(write_csv_flush_batch));
-    // Parallel writes encode each chunk on its thread and append it under the file lock
-    // (`WriteCSVInitializeLocal` / `WriteCSVSink` / `WriteCSVCombine`).
-    function.copy_to_initialize_local = Some(Arc::new(|_| Ok(Box::new(()) as CopyLocalState)));
-    function.copy_to_sink_local = Some(Arc::new(|bind_data, state, _, chunk| {
-        write_csv_sink(bind_data, state, chunk)
-    }));
-    function.copy_to_combine = Some(Arc::new(|_, _, _| Ok(())));
     function.copy_to_file_size = Some(Arc::new(write_csv_file_size));
     function.copy_from_bind = Some(Arc::new(read_csv_copy_bind));
     function.copy_from_function = read_csv_functions()

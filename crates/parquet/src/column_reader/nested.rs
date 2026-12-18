@@ -141,6 +141,8 @@ fn type_has_exact_row_count(ty: &LogicalType) -> bool {
 #[derive(Debug)]
 pub struct ListReader {
     logical_type: LogicalType,
+    /// The name of the list's schema element.
+    name: roastedduck_common::ByteString,
     child_type: LogicalType,
     max_define: u8,
     max_repeat: u8,
@@ -162,6 +164,7 @@ impl ListReader {
             .unwrap_or(LogicalType::SQLNULL);
         Self {
             logical_type: schema.logical_type.clone(),
+            name: schema.name.clone(),
             read_vector: Vector::flat(child_type.clone(), STANDARD_VECTOR_SIZE),
             child_type,
             max_define: schema.max_define,
@@ -267,8 +270,12 @@ impl ListReader {
             while child_index < child_count {
                 if self.child_repeats[child_index] == self.max_repeat {
                     if result_offset == 0 {
-                        return Err(crate::decode::runtime_error(
-                            "Parquet file is likely corrupted, repetition level without a list",
+                        return Err(Error::new_bytes(
+                            roastedduck_common::ErrorKind::DataCorruption,
+                            roastedduck_common::byte_format!(
+                                "Corrupt Parquet file: a value in list column \"{}\" repeats a list before any list started",
+                                self.name
+                            ),
                         ));
                     }
                     if let Some(entry) = entries.get_mut(result_offset - 1) {

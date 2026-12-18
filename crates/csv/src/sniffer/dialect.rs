@@ -404,13 +404,16 @@ impl CsvSniffer<'_> {
         self.max_columns_found_error = self.max_columns_found_error.max(num_cols);
         let null_padding = self.options.null_padding;
         let options_ignore_errors = self.options.ignore_errors.value();
+        // A comment character the user gave marks real comments, so they do not make a
+        // quoted candidate less likely.
+        let comment_set_by_user = self.options.dialect_options.state_machine_options.comment.is_set_by_user();
 
         if columns_match_set
             && (rows_consistent || (self.set_columns.is_set() && ignore_errors))
             && (single_column_before
                 || ((more_values || more_columns) && !require_more_padding)
                 || (more_than_one_column && require_less_padding)
-                || (quoted && comment_rows == 0))
+                || (quoted && (comment_rows == 0 || comment_set_by_user)))
             && !invalid_padding
             && comments_are_acceptable
         {

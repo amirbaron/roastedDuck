@@ -844,7 +844,7 @@ fn bind_table_macro_ref(
 }
 
 /// `ClientContext::GetParserOptions`: the parser options of the session's settings.
-fn client_parser_options(context: &crate::context::ClientContext) -> roastedduck_parser::ParserOptions {
+pub(crate) fn client_parser_options(context: &crate::context::ClientContext) -> roastedduck_parser::ParserOptions {
     let mut options = roastedduck_parser::ParserOptions {
         max_expression_depth: context.config.max_expression_depth,
         ..roastedduck_parser::ParserOptions::default()
