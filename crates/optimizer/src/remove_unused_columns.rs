@@ -787,10 +787,15 @@ impl<'a> RemoveUnusedColumns<'a> {
                 .iter()
                 .map(|binding| binding.column_index)
                 .collect();
-            (referenced, entry.everything_referenced)
+            // A reader visible above the CTE may be referenced by an
+            // ancestor that the local renumbering pass cannot update.
+            let exposed = op.column_bindings().iter()
+                .any(|binding|entry.expected_readers.contains(&binding.table_index));
+            let full_width = referenced.len() == op.children[0].column_bindings().len();
+            (referenced, entry.everything_referenced || exposed || full_width)
         };
         if everything_referenced {
-            self.everything_referenced = true;
+            // Keep the definition without leaking this decision to siblings.
             below.extend(self.visit_in_child_scope(&mut op.children[0], true)?);
             return Ok(below);
         }

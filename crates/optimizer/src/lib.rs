@@ -40,6 +40,7 @@ pub mod in_clause_rewriter;
 pub mod join_elimination;
 pub mod join_filter_pushdown;
 pub mod join_order;
+mod projection_pullup;
 pub mod late_materialization;
 pub mod limit_pushdown;
 pub mod logical_operator_deep_copy;

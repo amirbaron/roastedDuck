@@ -1,0 +1,72 @@
+# name: conformance/regressions/optimizer_join_domains.test
+# description: Filters, aliases, NULL extension and Top-N keep their semantics under join reordering.
+# group: [regressions]
+
+statement ok
+CREATE TABLE events AS SELECT (i % 40)::INTEGER AS k, i::INTEGER AS seq FROM range(400) r(i);
+
+statement ok
+CREATE TABLE wanted AS SELECT i::INTEGER AS k FROM range(4) r(i);
+
+statement ok
+ANALYZE events;
+
+statement ok
+ANALYZE wanted;
+
+foreach optimizer enable disable
+
+statement ok
+PRAGMA {optimizer}_optimizer;
+
+# The Top-N aggregate still sees all forty keys, even if only four survive the join.
+query II
+SELECT k, seq FROM (
+  SELECT k, seq, row_number() OVER (PARTITION BY k ORDER BY seq DESC) rn
+  FROM events
+) ranked JOIN wanted USING(k) WHERE rn = 1 ORDER BY k;
+----
+0	360
+1	361
+2	362
+3	363
+
+# A computed output on the null-producing side cannot move above the outer join.
+query II
+SELECT w.k, s.tag FROM wanted w
+LEFT JOIN (SELECT k, coalesce(seq, -1) AS tag FROM events WHERE seq < 2) s ON s.k=w.k
+ORDER BY w.k;
+----
+0	0
+1	1
+2	NULL
+3	NULL
+
+# Projected key evidence crosses a materialized CTE without confusing column ordinals.
+query II
+WITH keys AS MATERIALIZED (SELECT seq, k AS match_key FROM events WHERE k IN (1, 3))
+SELECT (SELECT count(*) FROM wanted w SEMI JOIN keys s ON w.k=s.match_key),
+       (SELECT sum(k) FROM wanted w ANTI JOIN keys s ON w.k=s.match_key);
+----
+2	2
+
+# A repeated projection and a grouping key on a different table have different domains.
+query II
+SELECT sum(n), count(*) FROM (
+  SELECT q.alias, count(*) AS n FROM (SELECT k AS alias FROM wanted) q
+  JOIN events e ON q.alias=e.k GROUP BY q.alias
+) grouped;
+----
+40	4
+
+endloop
+
+statement ok
+PRAGMA enable_optimizer;
+
+# A lower filter excludes an invalid bit offset before the throwing function sees it.
+query II
+SELECT * FROM (VALUES (0)) t(i), (VALUES (0), (2)) offsets(k)
+WHERE k < 1 AND get_bit('1'::BIT, k) = 1;
+----
+0	0

@@ -1307,6 +1307,7 @@ impl SelectBinder<'_> {
             window_type,
             return_type.clone(),
             ExpressionKind::Window(Box::new(BoundWindowExpression {
+                partition_stats: Vec::new(),
                 aggregate,
                 bind_info,
                 children,

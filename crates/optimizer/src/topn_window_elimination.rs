@@ -15,7 +15,6 @@ use roastedduck_planner::{
     ColumnBinding, Expression, ExpressionClass, ExpressionKind, LogicalKind, LogicalOperator,
     LogicalOperatorType,
 };
-use roastedduck_storage::statistics::BaseStatistics;
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use crate::column_binding_replacer::{ColumnBindingReplacer, ReplacementBinding};
@@ -300,14 +299,12 @@ fn lhs_column_info(op: &LogicalOperator, column: usize) -> Result<LhsColumnInfo>
 pub(crate) fn eliminate_topn_windows(
     optimizer: &Optimizer,
     plan: &mut LogicalOperator,
-    stats: &HashMap<ColumnBinding, BaseStatistics>,
 ) -> Result<()> {
-    TopNWindowElimination { optimizer, stats }.optimize(plan)
+    TopNWindowElimination { optimizer }.optimize(plan)
 }
 
 struct TopNWindowElimination<'a> {
     optimizer: &'a Optimizer,
-    stats: &'a HashMap<ColumnBinding, BaseStatistics>,
 }
 
 impl TopNWindowElimination<'_> {
@@ -474,6 +471,7 @@ impl TopNWindowElimination<'_> {
         };
         let BoundWindowExpression {
             partitions,
+            partition_stats,
             mut orders,
             ..
         } = *window_call;
@@ -503,14 +501,10 @@ impl TopNWindowElimination<'_> {
             // A constant group keeps the window's result for an empty input.
             groups.push(Expression::constant(Value::boolean(true)));
         }
-        // The group statistics allow a perfect hash aggregate.
-        let group_stats = groups
-            .iter()
-            .map(|group| match &group.kind {
-                ExpressionKind::ColumnRef(column) => self.stats.get(&column.binding).cloned(),
-                _ => None,
-            })
-            .collect();
+        // Perfect hashing needs the original partition ranges, including
+        // groups that a join above the window will later discard.
+        let mut group_stats = partition_stats;
+        group_stats.resize_with(groups.len(), || None);
         let child = window
             .children
             .pop()

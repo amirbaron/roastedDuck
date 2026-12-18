@@ -599,8 +599,9 @@ impl StatisticsPropagator<'_> {
             let ExpressionKind::Window(window) = &mut expression.kind else {
                 continue;
             };
+            window.partition_stats.clear();
             for partition in &mut window.partitions {
-                self.propagate_expression(partition)?;
+                window.partition_stats.push(self.propagate_expression(partition)?);
             }
             for order in &mut window.orders {
                 self.propagate_expression(&mut order.expression)?;

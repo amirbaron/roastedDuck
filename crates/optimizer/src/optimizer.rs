@@ -2,7 +2,7 @@
 //! each unless disabled through `disabled_optimizers`.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -466,6 +466,11 @@ impl Optimizer {
             crate::window_self_join::optimize_window_self_joins(optimizer, &mut plan)?;
             Ok(plan)
         })?;
+        // Remove redundant projection boundaries before enumerating joins.
+        let plan = self.run(OptimizerType::ProjectionPullup, plan, |optimizer, mut plan| {
+            crate::projection_pullup::optimize(optimizer, &mut plan)?;
+            Ok(plan)
+        })?;
         // Join ordering also turns cross products with filters into joins and sets the
         // estimated cardinalities.
         let plan = self.run(OptimizerType::JoinOrder, plan, |optimizer, plan| {
@@ -546,7 +551,6 @@ impl Optimizer {
             crate::late_materialization::late_materialize(optimizer, &mut plan)?;
             Ok(plan)
         })?;
-        let mut statistics_map = HashMap::new();
         // The tables' statistics do not describe what a data-modifying CTE leaves for the
         // rest of the statement to read.
         let plan = if cte_contains_dml(&plan) {
@@ -558,7 +562,6 @@ impl Optimizer {
                 |optimizer, mut plan| {
                     let mut propagator = StatisticsPropagator::new(optimizer, &mut plan)?;
                     propagator.propagate_statistics(&mut plan)?;
-                    statistics_map = propagator.into_statistics_map();
                     Ok(plan)
                 },
             )?
@@ -568,11 +571,7 @@ impl Optimizer {
             OptimizerType::TopNWindowElimination,
             plan,
             |optimizer, mut plan| {
-                crate::topn_window_elimination::eliminate_topn_windows(
-                    optimizer,
-                    &mut plan,
-                    &statistics_map,
-                )?;
+                crate::topn_window_elimination::eliminate_topn_windows(optimizer, &mut plan)?;
                 Ok(plan)
             },
         )?;

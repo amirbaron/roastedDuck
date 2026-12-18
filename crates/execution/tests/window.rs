@@ -84,6 +84,7 @@ fn window(
     configure: impl FnOnce(&mut BoundWindowExpression),
 ) -> Expression {
     let mut window = BoundWindowExpression {
+        partition_stats: Vec::new(),
         aggregate: None,
         bind_info: None,
         children: Vec::new(),
