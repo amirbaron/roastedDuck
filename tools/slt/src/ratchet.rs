@@ -115,10 +115,12 @@ pub fn check_run(
         })
         .collect();
     // The previous result for an unlisted file may have been a routine
-    // mismatch. A crash, timeout or caught task panic always needs attention.
+    // mismatch. A crash, timeout or internal error always needs attention.
     for row in rust.iter().filter(|row| !listed.contains(&row.file)) {
         let verdict = if row.caught_task_panic() {
             "caught task panic".to_owned()
+        } else if row.internal_error() {
+            "internal error".to_owned()
         } else if matches!(row.status, Status::Crash | Status::Timeout) {
             row.status.to_string()
         } else {
@@ -185,17 +187,26 @@ mod tests {
             result("panic", Status::Fail, None),
             result("crash", Status::Crash, None),
             result("timeout", Status::Timeout, None),
+            result("internal", Status::Fail, None),
+            result("literal", Status::Fail, None),
         ];
         rows[1].failure = Some(crate::outcome::Failure::new(
             "Query failed with an internal error:\nINTERNAL Error: task panicked: capacity overflow",
         ));
+        rows[4].failure = Some(crate::outcome::Failure::new(
+            "SELECT x\nQuery unexpectedly failed:\nINTERNAL Error: unbound column",
+        ));
+        rows[5].failure = Some(crate::outcome::Failure::new(
+            "SELECT 'INTERNAL Error: example'\nQuery unexpectedly failed:\nBinder Error: x",
+        ));
         for partial in [false, true] {
             for listed in [BTreeSet::new(), BTreeSet::from(["crash".to_owned()])] {
                 let report = check_run(&listed, &rows, &[], partial);
-                assert_eq!(report.regressions.len(), 3);
+                assert_eq!(report.regressions.len(), 4);
                 assert_eq!(report.regressions[0].0, "crash");
-                assert_eq!(report.regressions[1].1, "caught task panic");
-                assert_eq!(report.regressions[2].0, "timeout");
+                assert_eq!(report.regressions[1].1, "internal error");
+                assert_eq!(report.regressions[2].1, "caught task panic");
+                assert_eq!(report.regressions[3].0, "timeout");
             }
         }
     }

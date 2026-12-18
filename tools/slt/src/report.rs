@@ -209,6 +209,7 @@ pub fn comparison_dashboard(cpp: &[FileResult], rust: &[FileResult]) -> String {
          | Rust passes where C++ failed or had no verdict | {} |\n\
          | Both engines skipped for the same reason | {} |\n\
          | Rust failures | {} |\n\
+         | Failures reporting an internal error | {} |\n\
          | Failures reporting a caught task panic | {} |\n\
          | Rust crashes | {} |\n\
          | Rust timeouts | {} |\n\
@@ -223,6 +224,7 @@ pub fn comparison_dashboard(cpp: &[FileResult], rust: &[FileResult]) -> String {
         total.rust_pass_cpp_other,
         total.both_skip,
         total.rust_fail,
+        rust_by_file.values().filter(|row| row.internal_error()).count(),
         rust_by_file
             .values()
             .filter(|row| row.caught_task_panic())
@@ -355,8 +357,12 @@ mod tests {
         rust[0].failure = Some(crate::outcome::Failure::new(
             "INTERNAL Error: task panicked: division by zero",
         ));
+        rust[1].failure = Some(crate::outcome::Failure::new(
+            "SELECT x\nQuery failed with an internal error:\nINTERNAL Error: invalid column",
+        ));
         let dashboard = comparison_dashboard(&[], &rust);
         assert!(dashboard.contains("| Rust failures | 2 |"));
+        assert!(dashboard.contains("| Failures reporting an internal error | 2 |"));
         assert!(dashboard.contains("| Failures reporting a caught task panic | 1 |"));
         assert!(dashboard.contains("| Rust crashes | 1 |"));
     }

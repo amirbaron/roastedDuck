@@ -105,12 +105,27 @@ pub struct FileResult {
 }
 
 impl FileResult {
+    /// Count engine diagnostics, excluding SQL literals and expected result text
+    /// that happen to mention an internal error.
+    pub fn internal_error(&self) -> bool {
+        self.status == Status::Fail
+            && self.failure.as_ref().is_some_and(|failure| {
+                let message = &failure.message;
+                message.starts_with("INTERNAL Error:")
+                    || message.contains("Query unexpectedly failed:\nINTERNAL Error:")
+                    || message.contains("Query failed with an internal error:\nINTERNAL Error:")
+                    || message.contains("\nActual error: INTERNAL Error:")
+            })
+    }
+
     /// The executor can turn a worker panic into an ordinary SQL failure.
     /// Count it separately even if the file already failed for another reason.
     pub fn caught_task_panic(&self) -> bool {
-        self.status == Status::Fail && self.failure.as_ref().is_some_and(|failure| {
-            failure.message.contains("INTERNAL Error: task panicked:")
-        })
+        self.status == Status::Fail
+            && self
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.message.contains("INTERNAL Error: task panicked:"))
     }
 
     /// Builds the record for an in-process run.
