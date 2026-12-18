@@ -55,10 +55,12 @@ pub trait PromptContext {
 }
 
 /// The settings of the main prompt (`Prompt::GetSupportedSettings`).
-pub const PROMPT_SETTINGS: [&str; 9] = [
+pub const PROMPT_SETTINGS: [&str; 11] = [
     "current_database",
     "current_schema",
     "current_database_and_schema",
+    "connect_name_prefix",
+    "connect_display_prefix",
     "memory_limit",
     "memory_usage",
     "swap_usage",
@@ -158,7 +160,8 @@ impl Prompt {
     /// The default prompt of `ShellState::Initialize`.
     pub fn default_main_prompt() -> Self {
         Self::parse(
-            "{max_length:40}{highlight_element:prompt}{setting:current_database_and_schema}{color:reset} D ",
+            "{max_length:50}{highlight_element:prompt_connect}{setting:connect_name_prefix}\
+             {highlight_element:prompt}{setting:current_database_and_schema}{color:reset} D ",
             &mut MainPromptOptions,
         )
         .unwrap_or_default()

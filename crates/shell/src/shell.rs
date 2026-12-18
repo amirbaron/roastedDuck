@@ -100,6 +100,9 @@ impl PromptContext for ConnectionPromptContext<'_> {
         let human = |bytes: u64| bytes_to_human_readable(bytes, 1000);
         let status = conn.database().memory_status();
         Ok(match name {
+            // A local catalog has no connection prefix. Remote display names
+            // depend on the live CONNECT catalog supplied by Quack.
+            b"connect_name_prefix" | b"connect_display_prefix" => ByteString::new(),
             b"memory_limit" => human(status.memory_limit).into(),
             b"memory_usage" => human(status.memory_usage).into(),
             b"swap_usage" => human(status.swap_usage).into(),
@@ -1605,7 +1608,7 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
                 self.generate_prompt()
             };
             let mut completion = |line: &[u8]| linenoise_completion(self.conn.as_mut(), line);
-            let line = crate::linenoise::linenoise(&prompt, Some(&mut completion))?;
+            let line = crate::linenoise::linenoise(&prompt, Some(&mut completion), self.state.auto_format)?;
             return Some(line);
         }
         // Without the line editor: print the prompt and read a line.

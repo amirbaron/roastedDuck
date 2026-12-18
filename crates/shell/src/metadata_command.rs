@@ -218,6 +218,11 @@ fn dump_table<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataR
     Ok(MetadataResult::Success)
 }
 
+fn toggle_auto_format<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    shell.state.auto_format = shell.state.string_to_bool(&args[1]);
+    Ok(MetadataResult::Success)
+}
+
 fn toggle_echo<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
     shell.state.set_or_clear_flag(ShellFlag::Echo, &args[1]);
     Ok(MetadataResult::Success)
@@ -1044,8 +1049,12 @@ const fn command(
 }
 
 /// `metadata_commands`, in DuckDB's order.
-pub static METADATA_COMMANDS: [MetadataCommand; 71] = [
+pub static METADATA_COMMANDS: [MetadataCommand; 72] = [
     command("about", 0, Some(show_about), "", "Show information about DuckDB", 0, Some("")),
+    command(
+        "auto_format", 2, Some(toggle_auto_format), "on|off",
+        "Automatically format SQL before execution.  Default OFF", 3, Some(""),
+    ).with_byte_callback(toggle_auto_format),
     command(
         "bail",
         2,
@@ -1095,6 +1104,11 @@ pub static METADATA_COMMANDS: [MetadataCommand; 71] = [
         0,
         Some(""),
     ),
+    command(
+        "connect_command", 0, Some(set_connect_command),
+        "COMMAND", "Set the command executed by -connect", 0,
+        Some("Placeholders of the form {parameter|default} are replaced by the -host/-port/-token arguments"),
+    ).with_byte_callback(set_connect_command),
     command(
         "comment",
         2,
@@ -1244,7 +1258,7 @@ pub static METADATA_COMMANDS: [MetadataCommand; 71] = [
         0,
         Some(show_help),
         "?-all? ?PATTERN?",
-        "Show help text for PATTERN",
+        "Show help text for PATTERN (.help agent: the agent mode)",
         0,
         Some(""),
     )
@@ -1299,8 +1313,8 @@ pub static METADATA_COMMANDS: [MetadataCommand; 71] = [
     )
     .with_byte_callback(toggle_highlight_result),
     command(
-        "history", 0, Some(print_history), "?N?", "Print the command history", 0,
-        Some("Use the shell_history() table function to query the history."),
+        "history", 0, Some(print_history), "?N?", "Show the command history with syntax highlighting", 0,
+        Some("If N is given, only the last N entries are shown.\nUse the shell_history() table function to query the history."),
     ).with_byte_callback(print_history),
     command(
         "import",
@@ -1622,13 +1636,20 @@ pub static METADATA_COMMANDS: [MetadataCommand; 71] = [
     )
     .with_byte_callback(set_separator_bytes),
     command(
+        "serve_command", 0, Some(set_serve_command),
+        "COMMAND", "Set the command executed by -serve", 0,
+        Some("Placeholders of the form {parameter|default} are replaced by the -host/-port/-token arguments"),
+    ).with_byte_callback(set_serve_command),
+    command(
         "schema",
         0,
         Some(display_schemas),
         "?PATTERN?",
         "Show the CREATE statements matching PATTERN",
         0,
-        Some("Pretty-print by default. Use --no-indent or --no-format for the stored SQL."),
+        Some("By default the schema is pretty-printed using the SQL formatter.\nOptions:\n\t--no-indent\tPrint the schema as \
+              it is stored, without formatting\n\t--no-format\tAlias for --no-indent\n\t--indent\tForce pretty-printing (the \
+              default)\n\t--format\tAlias for --indent"),
     )
     .with_byte_callback(display_schemas),
     command(
@@ -1706,14 +1727,6 @@ pub static METADATA_COMMANDS: [MetadataCommand; 71] = [
         Some(""),
     )
     .with_byte_callback(toggle_timer),
-    command(
-        "connect_command", 0, Some(set_connect_command),
-        "COMMAND", "Set the command executed by -connect", 0, Some(""),
-    ).with_byte_callback(set_connect_command),
-    command(
-        "serve_command", 0, Some(set_serve_command),
-        "COMMAND", "Set the command executed by -serve", 0, Some(""),
-    ).with_byte_callback(set_serve_command),
     command(
         "ui_command",
         0,

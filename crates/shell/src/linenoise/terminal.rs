@@ -261,6 +261,7 @@ pub fn edit_no_tty() -> Option<Vec<u8>> {
 pub fn edit_raw<'a>(
     prompt: &[u8],
     completion: Option<&'a mut super::CompletionCallback<'a>>,
+    auto_format: bool,
 ) -> Option<Vec<u8>> {
     if !enable_raw_mode() {
         return None;
@@ -271,6 +272,7 @@ pub fn edit_raw<'a>(
         LINENOISE_MAX_LINE,
         prompt,
         completion,
+        auto_format,
     );
     let count = editor.edit();
     disable_raw_mode();

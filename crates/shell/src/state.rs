@@ -335,6 +335,7 @@ pub struct ShellState {
     /// `.timer` (the static `enableTimer`).
     pub enable_timer: bool,
     pub timer_digits: usize,
+    pub auto_format: bool,
 }
 
 impl ShellState {
@@ -408,6 +409,7 @@ impl ShellState {
             highlight_mode: HighlightMode::Automatic,
             enable_timer: false,
             timer_digits: 3,
+            auto_format: false,
         }
     }
 

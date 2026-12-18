@@ -572,7 +572,6 @@ pub static COMMAND_LINE_OPTIONS: [CommandLineOption; 46] = [
         Some(toggle_markdown_mode),
         "set output mode to 'markdown'",
     ),
-    option("no-agent", 0, "", Some(set_agent_mode), None, "never render output for an AI coding agent"),
     option(
         "newline",
         1,
@@ -581,6 +580,7 @@ pub static COMMAND_LINE_OPTIONS: [CommandLineOption; 46] = [
         Some(set_newline_separator),
         "set output row separator. Default: '\\n'",
     ),
+    option("no-agent", 0, "", Some(set_agent_mode), None, "never render output for an AI coding agent"),
     option(
         "no-init",
         0,
@@ -632,17 +632,17 @@ pub static COMMAND_LINE_OPTIONS: [CommandLineOption; 46] = [
     ),
     option("safe", 0, "", Some(enable_safe_mode), None, "enable safe-mode"),
     option(
-        "serve", 0, "[quack[:SECRET]]",
-        Some(crate::connection_command::parse_target), Some(crate::connection_command::run),
-        "serve this database, optionally using a named secret (configurable with .serve_command)",
-    ),
-    option(
         "separator",
         1,
         "SEP",
         None,
         Some(set_separator_option),
         "set output column separator. Default: '|'",
+    ),
+    option(
+        "serve", 0, "[quack[:SECRET]]",
+        Some(crate::connection_command::parse_target), Some(crate::connection_command::run),
+        "serve this database, optionally using a named secret (configurable with .serve_command)",
     ),
     option(
         "storage-version",

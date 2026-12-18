@@ -93,6 +93,7 @@ pub enum HighlightElementType {
     ViewLayout,
     PrimaryKeyColumn,
     Prompt,
+    PromptConnect,
     ErrorEmphasis,
     ErrorSuggestion,
     LogTrace,
@@ -103,7 +104,7 @@ pub enum HighlightElementType {
 }
 
 /// The elements in the order of their configuration.
-const ELEMENT_TYPES: [HighlightElementType; 41] = {
+const ELEMENT_TYPES: [HighlightElementType; 42] = {
     use HighlightElementType as H;
     [
         H::ErrorToken,
@@ -140,6 +141,7 @@ const ELEMENT_TYPES: [HighlightElementType; 41] = {
         H::ViewLayout,
         H::PrimaryKeyColumn,
         H::Prompt,
+        H::PromptConnect,
         H::ErrorEmphasis,
         H::ErrorSuggestion,
         H::LogTrace,
@@ -167,7 +169,7 @@ const fn element(name: &'static str, color: PrintColor, intensity: PrintIntensit
 }
 
 /// The default highlighting of every element (`highlight_elements`).
-const DEFAULT_ELEMENTS: [HighlightElement; 41] = {
+const DEFAULT_ELEMENTS: [HighlightElement; 42] = {
     use PrintColor as C;
     use PrintIntensity::{Bold, Standard, Underline};
     [
@@ -205,6 +207,7 @@ const DEFAULT_ELEMENTS: [HighlightElement; 41] = {
         element("view_layout", C::STANDARD, Standard),
         element("primary_key_column", C::STANDARD, Underline),
         element("prompt", C::DARKORANGE, Bold),
+        element("prompt_connect", C::DARKORANGE, Standard),
         element("error_emphasis", C::RED, Bold),
         element("error_suggestion", C::RED, Bold),
         element("log_trace", C::BLUE, Bold),
@@ -219,7 +222,7 @@ const DEFAULT_ELEMENTS: [HighlightElement; 41] = {
 /// and which elements the user configured (`ShellState::user_configured_elements`).
 #[derive(Debug)]
 struct HighlightConfig {
-    elements: [HighlightElement; 41],
+    elements: [HighlightElement; 42],
     user_configured: Vec<HighlightElementType>,
 }
 
@@ -631,6 +634,7 @@ pub fn toggle_mode(mode: HighlightMode) {
             (H::NumericConstant, C::YELLOW, Standard),
             (H::ContinuationSelected, C::GREEN, Standard),
             (H::Prompt, C::DARKORANGE, Bold),
+            (H::PromptConnect, C::DARKORANGE, Standard),
             (H::DatabaseName, C::ORANGE3, Standard),
             (H::SchemaName, C::DEEPSKYBLUE1, Standard),
         ],
@@ -649,6 +653,7 @@ pub fn toggle_mode(mode: HighlightMode) {
             (H::NumericConstant, C::DARKMAGENTA, Standard),
             (H::ContinuationSelected, C::DODGERBLUE2, Standard),
             (H::Prompt, C::DARKORANGE4, Bold),
+            (H::PromptConnect, C::DARKORANGE4, Standard),
             (H::ErrorToken, C::RED3, Standard),
             (H::ErrorEmphasis, C::RED3, Bold),
             (H::ErrorSuggestion, C::RED3, Bold),
