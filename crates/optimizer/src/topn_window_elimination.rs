@@ -859,61 +859,47 @@ impl TopNWindowElimination<'_> {
             return Ok(None);
         }
 
-        let (mut row_id_index, rhs_table_index, rhs_projection_ids) = {
+        let mut row_id = {
             let LogicalKind::Get(rhs_get) = &mut descendant_mut(window_child, &path)?.kind else {
                 return Err(Error::internal("TopNWindowElimination: expected a scan"));
             };
-            (
-                get_or_insert_row_id(rhs_get),
-                rhs_get.table_index,
-                rhs_get.projection_ids.clone(),
-            )
+            ColumnBinding::new(rhs_get.table_index, get_or_insert_row_id(rhs_get))
         };
         // Project the row id up through the operators above the scan.
-        let mut last_table_index = rhs_table_index;
         for depth in (0..path.len()).rev() {
             let node = descendant_mut(window_child, &path[..depth])?;
-            match &mut node.kind {
+            let child = path[depth];
+            let map = match &mut node.kind {
                 LogicalKind::Projection { table_index } => {
-                    let table_index = *table_index;
                     node.expressions.push(Expression::column_ref(
                         ROW_ID_NAME,
                         LogicalType::BIGINT,
-                        ColumnBinding::new(last_table_index, row_id_index),
+                        row_id,
                         0,
                     ));
-                    row_id_index = node.expressions.len() as u64 - 1;
-                    last_table_index = table_index;
+                    row_id = ColumnBinding::new(*table_index, node.expressions.len() as u64 - 1);
+                    continue;
                 }
-                LogicalKind::Filter { projection_map } => {
-                    if !projection_map.is_empty() {
-                        // The row id's position in the scan's output.
-                        let mut schema_index = row_id_index;
-                        if last_table_index == rhs_table_index && !rhs_projection_ids.is_empty() {
-                            schema_index = rhs_projection_ids
-                                .iter()
-                                .position(|&id| id == row_id_index)
-                                .unwrap_or(rhs_projection_ids.len())
-                                as u64;
-                        }
-                        projection_map.push(schema_index);
-                    }
-                }
-                LogicalKind::ComparisonJoin(join) => {
-                    let projection_map = if path[depth] == 0 {
-                        &mut join.left_projection_map
-                    } else {
-                        &mut join.right_projection_map
-                    };
-                    // An empty map already projects every column, the row id included.
-                    if !projection_map.is_empty() {
-                        projection_map.push(row_id_index);
-                    }
-                }
+                LogicalKind::Filter { projection_map } => projection_map,
+                LogicalKind::ComparisonJoin(join) if child == 0 => &mut join.left_projection_map,
+                LogicalKind::ComparisonJoin(join) => &mut join.right_projection_map,
                 _ => {
                     return Err(Error::internal(
                         "Unsupported operator in late materialization right-hand side.",
                     ));
+                }
+            };
+            // Projection maps index the immediate child's output, which
+            // may omit filter columns or already contain the row id.
+            if !map.is_empty() {
+                let position = node.children[child]
+                    .column_bindings()
+                    .iter()
+                    .position(|binding| *binding == row_id)
+                    .ok_or_else(|| Error::internal("Missing row id in late materialization input"))?
+                    as u64;
+                if !map.contains(&position) {
+                    map.push(position);
                 }
             }
         }
@@ -921,7 +907,7 @@ impl TopNWindowElimination<'_> {
         *args = vec![Expression::column_ref(
             ROW_ID_NAME,
             LogicalType::BIGINT,
-            ColumnBinding::new(last_table_index, row_id_index),
+            row_id,
             0,
         )];
         Ok(Some(lhs))

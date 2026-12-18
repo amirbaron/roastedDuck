@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 use roastedduck_ast::JoinType;
 use roastedduck_common::Result;
+use roastedduck_planner::binding_rewrite::{projection_map_mut, remap_projection_map};
 use roastedduck_planner::{ColumnBinding, Expression, LogicalKind, LogicalOperator, LogicalOperatorType};
 
 use crate::column_binding_replacer::{ColumnBindingReplacer, ReplacementBinding};
@@ -57,10 +58,25 @@ impl Pullup<'_> {
     }
 
     fn child(&mut self, index: usize, ancestors: usize) -> Result<()> {
+        // A nested join can pull up a projection even when the outer region
+        // stops at a MARK join. Repair maps from the inside out, after the
+        // child has reached its final layout.
+        let parent = at_mut(self.root, &self.path);
+        let before = projection_map_mut(parent, index)
+            .is_some_and(|map| !map.is_empty())
+            .then(|| parent.children[index].column_bindings());
         self.path.push(index);
         let result = self.visit(ancestors);
         self.path.pop();
-        result
+        result?;
+        if let Some(before) = before {
+            let parent = at_mut(self.root, &self.path);
+            let after = parent.children[index].column_bindings();
+            if let Some(map) = projection_map_mut(parent, index) {
+                remap_projection_map(map, &before, &after);
+            }
+        }
+        Ok(())
     }
 
     /// Preserve positional interfaces. A set operation exposes fresh
