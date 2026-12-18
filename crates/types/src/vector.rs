@@ -778,12 +778,28 @@ impl Vector {
         let Aux::Strings(source) = &other.storage().aux else {
             return;
         };
-        let source = source.clone();
+        if source.is_empty() {
+            return;
+        }
         if let Aux::Strings(heaps) = &mut self.storage_mut().aux {
-            // Keep our own appendable heap last.
-            let own = heaps.pop();
-            heaps.extend(source);
-            heaps.extend(own);
+            // Nested LIST copies revisit the same source once per row. Repeating
+            // its entire reference list at each level grows exponentially even
+            // when all the strings live in a single allocation.
+            let old_len = heaps.len();
+            if source.len() <= 8 {
+                for heap in source {
+                    if !heaps.iter().rev().any(|held| Arc::ptr_eq(held, heap)) {
+                        heaps.push(Arc::clone(heap));
+                    }
+                }
+            } else {
+                let mut seen: std::collections::HashSet<_> = heaps.iter().map(Arc::as_ptr).collect();
+                heaps.extend(source.iter().filter(|heap| seen.insert(Arc::as_ptr(heap))).cloned());
+            }
+            if old_len != 0 && old_len < heaps.len() {
+                // Keep our own appendable heap last.
+                heaps[old_len - 1..].rotate_left(1);
+            }
         }
     }
 
@@ -1230,6 +1246,32 @@ impl Vector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_copies_retain_each_string_heap_once() {
+        for count in [1, 12] {
+            let mut source = Vector::flat(LogicalType::VARCHAR, count);
+            for row in 0..count {
+                let mut heap = StringHeap::default();
+                let text = format!("long non-inline string {row}");
+                source.values_mut::<StringT>()[row] = heap.add(text.as_bytes());
+                source.add_heap(heap);
+            }
+            for _ in 0..32 {
+                let mut next = Vector::flat(LogicalType::VARCHAR, count);
+                for row in 0..count {
+                    crate::vector_ops::copy_rows(&source, row, 1, &mut next, row).unwrap();
+                }
+                next.add_heap_references(&source);
+                source = next;
+                let Aux::Strings(heaps) = &source.storage().aux else { unreachable!() };
+                assert_eq!(heaps.len(), count);
+            }
+            for row in 0..count {
+                assert_eq!(source.string_bytes(row), format!("long non-inline string {row}").as_bytes());
+            }
+        }
+    }
 
     #[test]
     fn dictionary_slices_compose() {
