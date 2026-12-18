@@ -771,9 +771,20 @@ impl ParseResult {
             .ok_or_else(|| Error::conversion("Date and time not in timestamp range"))
     }
 
-    /// DuckDB's `TryToTimestamp` (which ignores special values).
+    /// DuckDB's `TryToDate`: a special value (`infinity`, `-infinity`, `epoch`) is itself.
+    pub fn try_to_date(&self) -> Option<Date> {
+        if let Some(special) = self.special {
+            return Some(special);
+        }
+        Date::from_ymd(self.data[0], self.data[1], self.data[2])
+    }
+
+    /// DuckDB's `TryToTimestamp`: a special value goes through `ToTimestamp`.
     pub fn try_to_timestamp(&self) -> Option<Timestamp> {
-        let date = Date::from_ymd(self.data[0], self.data[1], self.data[2])?;
+        if self.special.is_some() {
+            return self.to_timestamp().ok();
+        }
+        let date = self.try_to_date()?;
         from_datetime(date, self.time())
     }
 
@@ -801,9 +812,12 @@ impl ParseResult {
             .ok_or_else(|| Error::conversion("Overflow exception in date/time -> timestamp_ns conversion"))
     }
 
-    /// DuckDB's `TryToTimestampNS`.
+    /// DuckDB's `TryToTimestampNS`: a special value goes through `ToTimestampNS`.
     pub(crate) fn try_to_timestamp_ns(&self) -> Option<i64> {
-        let date = Date::from_ymd(self.data[0], self.data[1], self.data[2])?;
+        if self.special.is_some() {
+            return self.to_timestamp_ns().ok();
+        }
+        let date = self.try_to_date()?;
         let value = i64::from(date.0)
             .checked_mul(Interval::NANOS_PER_SEC * Interval::SECS_PER_DAY)?
             .checked_add(self.time_nanos())?;
@@ -1053,5 +1067,20 @@ mod tests {
             StrTimeFormat::parse("%q").unwrap_err(),
             "Unrecognized format for strftime/strptime: %q"
         );
+    }
+
+    #[test]
+    fn special_values_convert() {
+        // 2.0.1's `TryToDate` / `TryToTimestamp`: a special value is itself, not the
+        // default 1900-01-01 of the unparsed fields.
+        let format = StrTimeFormat::parse("%d.%m.%Y").unwrap();
+        let parsed = format.parse_text(b"-infinity", false);
+        assert!(parsed.ok);
+        assert_eq!(parsed.try_to_date(), Some(Date::NEG_INFINITY));
+        assert_eq!(parsed.try_to_timestamp(), Some(Timestamp::NEG_INFINITY));
+        let parsed = format.parse_text(b"epoch", false);
+        assert_eq!(parsed.try_to_date(), Some(Date::EPOCH));
+        assert_eq!(parsed.try_to_timestamp(), Some(Timestamp(0)));
+        assert_eq!(parsed.try_to_timestamp_ns(), Some(0));
     }
 }

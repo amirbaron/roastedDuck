@@ -47,17 +47,19 @@ impl StrpTimeFormat {
             .is_some_and(|format| format.parse_text(input, strict).ok)
     }
 
-    /// `StrpTimeFormat::TryParseDate`.
+    /// `StrpTimeFormat::TryParseDate` (`ParseResult::TryToDate`: `infinity`, `-infinity` and
+    /// `epoch` are their special dates).
     pub fn try_parse_date(&self, input: &[u8]) -> Option<Date> {
         let format = self.format.as_ref()?;
         let result = format.parse_text(input, false);
         if !result.ok {
             return None;
         }
-        Date::from_ymd(result.data[0], result.data[1], result.data[2])
+        result.try_to_date()
     }
 
-    /// `StrpTimeFormat::TryParseTimestamp`.
+    /// `StrpTimeFormat::TryParseTimestamp` (`ParseResult::TryToTimestamp`, special values
+    /// included).
     pub fn try_parse_timestamp(&self, input: &[u8]) -> Option<Timestamp> {
         let format = self.format.as_ref()?;
         let result = format.parse_text(input, false);
