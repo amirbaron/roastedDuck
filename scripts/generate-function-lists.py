@@ -1,4 +1,4 @@
-"""Generate Rust startup registration definitions from frozen DuckDB 1.5.6 sources."""
+"""Generate Rust startup registration definitions from frozen DuckDB 2.0.1 sources."""
 
 import argparse
 import json
@@ -30,17 +30,35 @@ def definitions(root, source, include):
     return entries
 
 
+def extension_overloads(root):
+    overloads = (root / "src/include/duckdb/main/extension_entries.hpp").read_text()
+    overloads = overloads.split("EXTENSION_FUNCTION_OVERLOADS[] = {", 1)[1].split("};", 1)[0]
+    records = re.findall(
+        r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*CatalogType::SCALAR_FUNCTION_ENTRY\s*,\s*"([^"]+)"\s*\}',
+        overloads,
+    )
+    if len(records) != overloads.count("CatalogType::") or not records:
+        raise ValueError("Unparsed extension function overload definitions")
+    # A stale 1.5 checkout gives BIGINT and leaves competing overloads
+    # after loading the 2.0 implementation.
+    for name in ("date_part", "datepart"):
+        for provider, ty in (("core_functions", "TIMESTAMP_NS"), ("icu", "TIMESTAMPTZ_NS")):
+            if (name, provider, f"[VARCHAR,{ty}]>DOUBLE") not in records:
+                raise ValueError(f"Missing DuckDB 2.0.1 {name} overload for {ty}")
+    return records
+
+
 def main():
     workspace = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path,
-                        default=workspace / ".context/duckdb-download/duckdb-1.5.6")
+                        default=workspace / ".context/artifacts/duckdb-src/duckdb-2.0.1")
     parser.add_argument("--output", type=Path,
                         default=workspace / "crates/roastedduck/src/function_lists.rs")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     text = (
-        "//! Registration definitions from DuckDB 1.5.6's generated `src/function/function_list.cpp`\n"
+        "//! Registration definitions from DuckDB 2.0.1's generated `src/function/function_list.cpp`\n"
         "//! and `extension/core_functions/function_list.cpp`, in source order. No catalog IDs.\n"
         "//! Regenerate with `scripts/generate-function-lists.py`.\n\n"
         "#[derive(Clone, Copy)]\n"
@@ -55,14 +73,7 @@ def main():
         for kind, name in entries:
             text += f"    (FunctionKind::{kind}, {json.dumps(name)}),\n"
         text += "];\n\n"
-    overloads = (args.source / "src/include/duckdb/main/extension_entries.hpp").read_text()
-    overloads = overloads.split("EXTENSION_FUNCTION_OVERLOADS[] = {", 1)[1].split("};", 1)[0]
-    records = re.findall(
-        r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*CatalogType::SCALAR_FUNCTION_ENTRY\s*,\s*"([^"]+)"\s*\}',
-        overloads,
-    )
-    if len(records) != overloads.count("CatalogType::") or not records:
-        raise ValueError("Unparsed extension function overload definitions")
+    records = extension_overloads(args.source)
     text += "/// Typed auto-loading entries, grouped in frozen source order.\n"
     text += "pub(super) const EXTENSION_OVERLOADS: &[(&str, &str, &str)] = &[\n"
     for name, extension, signature in records:

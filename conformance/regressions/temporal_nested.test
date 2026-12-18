@@ -1,0 +1,74 @@
+# name: conformance/regressions/temporal_nested.test
+# description: Dynamic dates preserve fractions and fixed-size arrays keep their shape at function boundaries.
+# group: [regressions]
+
+require icu
+
+statement ok
+SET TimeZone='UTC';
+
+# A variable part needs one shared result type, including fractional epoch values.
+query TTT
+SELECT part, date_part(part, t), date_part(part, t::TIMESTAMPTZ)
+FROM (VALUES ('epoch'), ('year'), ('hour')) p(part)
+CROSS JOIN (SELECT TIMESTAMP '1970-01-01 00:00:01.250' AS t)
+ORDER BY part;
+----
+epoch	1.25	1.25
+hour	0.0	0.0
+year	1970.0	1970.0
+
+query TTT
+SELECT typeof(date_part('hour', TIMESTAMP '1970-01-01 00:00:00')),
+       typeof(date_part('year', TIMESTAMPTZ '1970-01-01 00:00:00+00')),
+       typeof(date_part('epoch', TIMESTAMPTZ '1970-01-01 00:00:00+00'));
+----
+BIGINT	BIGINT	DOUBLE
+
+# An era boundary is reached even when a full era increment would overshoot.
+query IIII
+SELECT date_diff('era', a, b), date_diff('era', b, a),
+       date_sub('era', a, b), date_sub('era', b, a)
+FROM (SELECT '1-01-01 (BC)'::TIMESTAMPTZ a, '1-01-01'::TIMESTAMPTZ b);
+----
+1	-1	1	-1
+
+query II
+SELECT date_sub('year', a, b), date_sub('year', b, a)
+FROM (SELECT '2-01-01 (BC)'::TIMESTAMPTZ a, '2-01-01'::TIMESTAMPTZ b);
+----
+3	-3
+
+statement ok
+CREATE TABLE dimensions(a INTEGER[2], b INTEGER[3]);
+
+statement ok
+INSERT INTO dimensions VALUES ([1,2], [3,4,5]);
+
+statement error
+SELECT array_value(a, b) FROM dimensions;
+----
+Cannot cast array of size 2 to array of size 3
+
+query II
+SELECT TRY(array_value(a,b)), array_value(a,a) FROM dimensions;
+----
+NULL	[[1, 2], [1, 2]]
+
+statement error
+SELECT list_concat([[1,2,3]::INTEGER[3]], [[1]::INTEGER[1]]);
+----
+<REGEX>:.*Conversion Error.*
+
+statement ok
+PREPARE sort_indices AS SELECT list_grade_up(?);
+
+query I
+EXECUTE sort_indices([4, 2, 3]);
+----
+[2, 3, 1]
+
+statement error
+SELECT list_sort({'k':42}::VARIANT);
+----
+list_sort can only operate on LISTs

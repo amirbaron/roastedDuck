@@ -33,7 +33,9 @@ fn typed_placeholders_are_replaced_by_real_core_and_icu_implementations() -> Res
         // added 109: the TIMESTAMPTZ_NS overloads, the variant_* functions,
         // variant_comparator, variant_group_object/array and bitstring_byte_comparable. M5
         // part 2 added parquet_page_index (two overloads).
-        Value::bigint(3139)
+        // The refreshed 2.0.1 registry and the current extension set expose
+        // 3,157 catalog rows. Exercise the new overloads below as well.
+        Value::bigint(3157)
     );
     Ok(())
 }
@@ -89,8 +91,36 @@ fn independently_initialized_main_identities_are_the_same() -> Result<()> {
             // duckdb_triggers added 2, __internal_barrier 2, M3 part 3's eight functions 16,
             // M4 part 1's 21 new function entries 42, M4 part 2's (variant_* functions,
             // variant_comparator, bitstring_byte_comparable) 14.
-            Value::bigint(20688)
+            // The regenerated 2.0.1 registration inventory adds six.
+            Value::bigint(20694)
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn temporal_overloads_work_with_lazy_and_eager_registration() -> Result<()> {
+    for load_extensions in [false, true] {
+        let config = Config { load_extensions, ..Config::default() };
+        let mut connection = Database::open("", &config)?.connect()?;
+        let result = connection.query(
+            "SELECT date_part(['hour'], TIMESTAMP_NS '2001-02-03 04:05:06.125').hour,
+                    datepart(['hour'], TIMESTAMP_NS '2001-02-03 04:05:06.125').hour,
+                    timezone(TIMETZ '04:05:06-04:30'), timezone_hour(TIMETZ '04:05:06-04:30'),
+                    timezone_minute(TIMETZ '04:05:06-04:30'),
+                    timezone(TIME_NS '03:04:05'), timezone_hour(TIMESTAMP_NS '2001-02-03')",
+        )?;
+        for (column, value) in [4, 4, -16_200, -4, -30, 0, 0].into_iter().enumerate() {
+            assert_eq!(result.value(column, 0), Value::bigint(value));
+        }
+        let result = connection.query(
+            "SELECT time_bucket(INTERVAL '1 hour', TIME '04:11:00'),
+                    time_bucket(INTERVAL '1 hour', TIME '04:11:00', INTERVAL '30 minutes'),
+                    time_bucket(INTERVAL '1 hour', TIME '04:11:00', TIME '00:15:00')",
+        )?;
+        for (column, value) in ["04:00:00", "03:30:00", "03:15:00"].into_iter().enumerate() {
+            assert_eq!(result.value(column, 0).to_varchar()?, value);
+        }
     }
     Ok(())
 }

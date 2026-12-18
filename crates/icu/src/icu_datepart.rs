@@ -382,11 +382,15 @@ fn bind_unary_date_part(
 fn binary_timestamp_function(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
     let info = adapter_data(state)?;
     let mut calendar: CalendarPtr = info.data.calendar.clone();
-    binary::<Str, Timestamp, i64>(args, result, |specifier, input, out| {
+    binary::<Str, Timestamp, f64>(args, result, |specifier, input, out| {
         if input.is_finite() {
             let micros = set_time(&mut calendar, input);
-            let adapter = part_code_bigint_factory(Part::parse(&String::from_utf8_lossy(specifier))?)?;
-            *out = adapter(&mut calendar, micros)?;
+            let part = Part::parse(&String::from_utf8_lossy(specifier))?;
+            *out = if part.is_bigint() {
+                part_code_bigint_factory(part)?(&mut calendar, micros)? as f64
+            } else {
+                part_code_double_factory(part)?(&mut calendar, micros)?
+            };
             Ok(true)
         } else {
             Ok(false)
@@ -399,8 +403,8 @@ fn second_column(args: &DataChunk) -> DataChunk {
     DataChunk::new(vec![args.column(1).clone()], args.len())
 }
 
-/// `ICUDatePart::BindBinaryDatePart`: if we are only looking for Julian Days (or epochs),
-/// then patch in the unary function.
+/// A constant part uses the typed unary kernel. A dynamic part keeps the
+/// DOUBLE result so epoch and Julian day fractions are never truncated.
 fn bind_binary_date_part(
     function: &mut ScalarFunction,
     input: &BindInput<'_>,
@@ -410,22 +414,24 @@ fn bind_binary_date_part(
     if let Some(part_value) = part_value.filter(|value| !value.is_null() && !is_parameter) {
         let part_name = part_value.to_varchar()?;
         let part = Part::parse(&part_name)?;
-        if !part.is_bigint() {
-            function.return_type = LogicalType::DOUBLE;
-            function.kernel = if input.argument_types[1].id() == LogicalTypeId::TimestampTzNs {
-                Arc::new(|args, state, result| {
-                    let args = icu_datefunc::trunc_ns_args(&second_column(args), &[0])?;
-                    unary_double(&args, state, result)
-                })
-            } else {
-                Arc::new(|args, state, result| unary_double(&second_column(args), state, result))
-            };
-            let adapter = Adapter::Double(part_code_double_factory(part)?);
-            return Ok(Some(Arc::new(BindAdapterData {
-                data: BindData::from_client(input.client),
-                adapter: Some(adapter),
-            })));
-        }
+        let (adapter, kernel): (Adapter, ScalarKernel) = if part.is_bigint() {
+            function.return_type = LogicalType::BIGINT;
+            (Adapter::Bigint(part_code_bigint_factory(part)?), unary_bigint)
+        } else {
+            (Adapter::Double(part_code_double_factory(part)?), unary_double)
+        };
+        let nanos = input.argument_types[1].id() == LogicalTypeId::TimestampTzNs;
+        function.kernel = Arc::new(move |args, state, result| {
+            let mut args = second_column(args);
+            if nanos {
+                args = icu_datefunc::trunc_ns_args(&args, &[0])?;
+            }
+            kernel(&args, state, result)
+        });
+        return Ok(Some(Arc::new(BindAdapterData {
+            data: BindData::from_client(input.client),
+            adapter: Some(adapter),
+        })));
     }
     Ok(Some(Arc::new(BindAdapterData {
         data: BindData::from_client(input.client),
@@ -662,7 +668,7 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
         ScalarFunction::new(
             name,
             vec![LogicalType::VARCHAR, LogicalType::TIMESTAMP_TZ],
-            LogicalType::BIGINT,
+            LogicalType::DOUBLE,
             binary_timestamp_function,
         )
         .with_bind(bind_binary_date_part),
@@ -681,7 +687,7 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
         ScalarFunction::new(
             name,
             vec![LogicalType::VARCHAR, LogicalType::TIMESTAMP_TZ_NS],
-            LogicalType::BIGINT,
+            LogicalType::DOUBLE,
             binary_timestamp_function_ns,
         )
         .with_bind(bind_binary_date_part),

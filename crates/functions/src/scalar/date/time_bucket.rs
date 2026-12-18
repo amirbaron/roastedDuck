@@ -55,7 +55,7 @@ fn classify_or_error(width: Interval) -> Result<Width> {
     }
 }
 
-/// A DATE or TIMESTAMP bucketed value.
+/// A DATE, TIME or TIMESTAMP bucketed value.
 trait Bucketed: NativeType + PartialEq {
     fn finite(self) -> bool;
     /// `Cast<T, timestamp_t>`.
@@ -88,6 +88,29 @@ impl Bucketed for Date {
     }
     fn add(self, interval: Interval) -> Result<Self> {
         date_add_interval(self, interval)
+    }
+}
+
+/// A TIME is anchored at the epoch date for bucket arithmetic. Converting
+/// back drops the date, including any carry across midnight.
+impl Bucketed for Time {
+    fn finite(self) -> bool {
+        true
+    }
+    fn to_timestamp(self) -> Result<Timestamp> {
+        timestamp_from_datetime(Date(0), self)
+    }
+    fn from_timestamp(timestamp: Timestamp) -> Self {
+        timestamp.to_time()
+    }
+    fn to_date(self) -> Date {
+        Date(0)
+    }
+    fn from_date(_: Date) -> Result<Self> {
+        Ok(Time(0))
+    }
+    fn add(self, interval: Interval) -> Result<Self> {
+        Ok(crate::temporal::time_add_interval(self, interval).0)
     }
 }
 
@@ -331,5 +354,8 @@ pub fn time_bucket_functions() -> ScalarFunctionSet {
         LogicalType::TIMESTAMP,
         time_bucket_origin_rows
     );
+    add!(Time, LogicalType::TIME);
+    add3!(Time, LogicalType::TIME, LogicalType::INTERVAL, time_bucket_offset_rows);
+    add3!(Time, LogicalType::TIME, LogicalType::TIME, time_bucket_origin_rows);
     set.fallible()
 }

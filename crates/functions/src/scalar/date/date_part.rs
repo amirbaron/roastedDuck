@@ -702,7 +702,7 @@ macro_rules! time_ops {
 /// `date_part(specifier, value)` per row (DuckDB's `DatePartFunction`).
 fn date_part_rows<T: Temporal>(args: &DataChunk, result: &mut Vector) -> Result<()> {
     let mut cached: Option<(Vec<u8>, Part)> = None;
-    binary::<Str, T, i64>(args, result, |specifier, value, out| {
+    binary::<Str, T, f64>(args, result, |specifier, value, out| {
         if !value.is_finite_value() {
             return Ok(false);
         }
@@ -714,7 +714,13 @@ fn date_part_rows<T: Temporal>(args: &DataChunk, result: &mut Vector) -> Result<
                 part
             }
         };
-        *out = value.bigint_part(part)?;
+        // A different part can be selected for every row. A single
+        // DOUBLE vector represents both integral and fractional parts.
+        *out = match part {
+            Part::Epoch => value.to_epoch()?,
+            Part::JulianDay => value.to_julian()?,
+            _ => value.bigint_part(part)? as f64,
+        };
         Ok(true)
     })
 }
@@ -775,6 +781,7 @@ fn bind_date_part<T: Temporal>(function: &mut ScalarFunction, input: &BindInput<
         }
         _ => {
             simplified_function_exists(part, &input.argument_types[1])?;
+            function.return_type = LogicalType::BIGINT;
             function.kernel = Arc::new(move |args, _, result| {
                 unary::<T, i64>(&second_column(args), result, |value, out| {
                     if !value.is_finite_value() {
@@ -848,6 +855,7 @@ fn type_id_name(id: LogicalTypeId) -> &'static str {
     match id {
         LogicalTypeId::Date => "DATE",
         LogicalTypeId::Timestamp => "TIMESTAMP",
+        LogicalTypeId::TimestampNs => "TIMESTAMP_NS",
         LogicalTypeId::TimestampTz => "TIMESTAMP WITH TIME ZONE",
         LogicalTypeId::Time => "TIME",
         LogicalTypeId::TimeNs => "TIME_NS",
@@ -861,7 +869,7 @@ fn type_id_name(id: LogicalTypeId) -> &'static str {
 fn struct_part(specifier: &str, ty: LogicalTypeId) -> Result<Part> {
     let part = Part::parse(specifier)?;
     let allowed = match ty {
-        LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz => true,
+        LogicalTypeId::Timestamp | LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTz => true,
         LogicalTypeId::Date => matches!(
             part,
             Part::Year
@@ -1113,7 +1121,7 @@ pub fn date_part_functions() -> ScalarFunctionSet {
                 ScalarFunction::new(
                     "date_part",
                     vec![LogicalType::VARCHAR, $logical],
-                    LogicalType::BIGINT,
+                    LogicalType::DOUBLE,
                     |args, _, result| date_part_rows::<$ty>(args, result),
                 )
                 .with_bind(bind_date_part::<$ty>),
@@ -1252,11 +1260,11 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         (date_part_set("isoyear", Part::IsoYear), &[]),
         (date_part_set("era", Part::Era), &[]),
         (
-            date_and_interval_fallible(date_part_set("timezone_hour", Part::TimezoneHour)),
+            date_and_interval_fallible(time_part_set("timezone_hour", LogicalType::BIGINT, time_ops!(bigint_part, Part::TimezoneHour))),
             &[],
         ),
         (
-            date_and_interval_fallible(date_part_set("timezone_minute", Part::TimezoneMinute)),
+            date_and_interval_fallible(time_part_set("timezone_minute", LogicalType::BIGINT, time_ops!(bigint_part, Part::TimezoneMinute))),
             &[],
         ),
         (date_part_set("yearweek", Part::YearWeek), &[]),
@@ -1304,7 +1312,7 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
             &[],
         ),
     ];
-    let mut timezone = date_part_set("timezone", Part::Timezone);
+    let mut timezone = time_part_set("timezone", LogicalType::BIGINT, time_ops!(bigint_part, Part::Timezone));
     timezone.add(ScalarFunction::new(
         "timezone",
         vec![LogicalType::INTERVAL, LogicalType::TIME_TZ],

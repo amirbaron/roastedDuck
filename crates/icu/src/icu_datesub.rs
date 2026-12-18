@@ -204,6 +204,14 @@ fn date_sub_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vecto
 /// `ICUCalendarDiff::ICUDateDiffFunction`.
 fn date_diff_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
     part_rows(args, state, result, |calendar, part, start_date, end_date| {
+        // date_diff counts boundaries, while date_sub requires a full era.
+        if part == Part::Era {
+            set_time(calendar, start_date);
+            let start = icu_datefunc::extract_field(calendar, field::ERA)?;
+            set_time(calendar, end_date);
+            let end = icu_datefunc::extract_field(calendar, field::ERA)?;
+            return Ok(i64::from(end) - i64::from(start));
+        }
         let trunc_func = diff_truncation_factory(part)?;
         let sub_func = subtract_factory(part)?;
         difference(calendar, start_date, end_date, trunc_func, sub_func)

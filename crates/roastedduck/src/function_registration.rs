@@ -59,10 +59,12 @@ fn extension_type(name: &str) -> Result<LogicalType> {
         "DATE" => LogicalType::DATE,
         "DOUBLE" => LogicalType::DOUBLE,
         "INTERVAL" => LogicalType::INTERVAL,
-        "STRUCT()" => LogicalType::struct_type(Vec::new()),
+        "STRUCT" => LogicalType::struct_type(Vec::new()),
         "TIME" => LogicalType::TIME,
         "TIMESTAMP" => LogicalType::TIMESTAMP,
+        "TIMESTAMP_NS" => LogicalType::TIMESTAMP_NS,
         "TIMESTAMPTZ" => LogicalType::TIMESTAMP_TZ,
+        "TIMESTAMPTZ_NS" => LogicalType::TIMESTAMP_TZ_NS,
         "TIMETZ" => LogicalType::TIME_TZ,
         "TIME_NS" => LogicalType::TIME_NS,
         "VARCHAR" => LogicalType::VARCHAR,
@@ -210,19 +212,39 @@ impl StartupFunctions {
     }
 }
 
+/// Entries present in the 2.0.1 source list that still lack a Rust scalar
+/// implementation. Keep them visible in the generated inventory and out
+/// of the callable catalog until there is an implementation to register.
+const PENDING_SCALARS: &[&str] = &[
+    "__cast",
+    "__internal_compress_geometry_point",
+    "__internal_compressed_materialization_cast",
+    "__internal_decompress_geometry_point",
+    "__internal_tablefilter_bloom_filter",
+    "__internal_tablefilter_dynamic",
+    "__internal_tablefilter_optional",
+    "__internal_tablefilter_prefix_range",
+    "__internal_tablefilter_selectivity_optional",
+    "index_key",
+    "invoke",
+];
+
 fn take_functions(
     definitions: &[(FunctionKind, &str)],
     scalars: &mut BTreeMap<ByteString, ScalarFunctionSet>,
     aggregates: &mut BTreeMap<ByteString, AggregateFunctionSet>,
 ) -> Result<Vec<Function>> {
-    definitions
-        .iter()
-        .map(|(kind, name)| {
-            match kind {
-                FunctionKind::Scalar => scalars.remove(name.as_bytes()).map(Function::Scalar),
-                FunctionKind::Aggregate => aggregates.remove(name.as_bytes()).map(Function::Aggregate),
-            }
-            .ok_or_else(|| Error::internal(format!("Missing startup function definition: {name}")))
-        })
-        .collect()
+    let mut result = Vec::with_capacity(definitions.len());
+    for &(kind, name) in definitions {
+        let function = match kind {
+            FunctionKind::Scalar => scalars.remove(name.as_bytes()).map(Function::Scalar),
+            FunctionKind::Aggregate => aggregates.remove(name.as_bytes()).map(Function::Aggregate),
+        };
+        match function {
+            Some(function) => result.push(function),
+            None if matches!(kind, FunctionKind::Scalar) && PENDING_SCALARS.contains(&name) => {}
+            None => return Err(Error::internal(format!("Missing startup function definition: {name}"))),
+        }
+    }
+    Ok(result)
 }

@@ -680,28 +680,33 @@ impl Calendar {
         if amount == 0 {
             return; // Do nothing!
         }
-        let mut amount = amount;
         let mut delta = f64::from(amount); // delta in ms
         let mut keep_wall_time_invariant = true;
 
         match field {
             F::ERA => {
-                let value = self.get(field, status) + amount;
-                self.set(field, value);
+                let era = self.get(F::ERA, status);
+                let year = self.get(F::YEAR, status);
+                let Some(value) = era.checked_add(amount) else {
+                    status.fail();
+                    return;
+                };
+                self.set(F::ERA, value);
                 self.pin_field(F::ERA, status);
+                // Preserve year within the new era, then clip a leap day.
+                self.set(F::YEAR, year);
+                self.pin_field(F::DAY_OF_MONTH, status);
                 return;
             }
             F::YEAR | F::YEAR_WOY | F::EXTENDED_YEAR | F::MONTH => {
-                if field == F::YEAR || field == F::YEAR_WOY {
-                    // If era=0 and years go backwards in time, change sign of amount.
-                    let era = self.get(F::ERA, status);
-                    if era == 0 && matches!(self.calendar_type(), "gregorian" | "roc" | "coptic") {
-                        amount = -amount;
-                    }
-                }
+                // Extended years and week-based years continue through BC/AD.
+                let field = if field == F::YEAR { F::EXTENDED_YEAR } else { field };
+                let Some(value) = self.get(field, status).checked_add(amount) else {
+                    status.fail();
+                    return;
+                };
                 let old_lenient = self.lenient;
                 self.set_lenient(true);
-                let value = self.get(field, status).wrapping_add(amount);
                 self.set(field, value);
                 self.pin_field(F::DAY_OF_MONTH, status);
                 if !old_lenient {
@@ -813,6 +818,29 @@ impl Calendar {
         }
         let mut min: i32 = 0;
         let start_ms = self.get_time_in_millis(status);
+        if field == F::ERA {
+            // Era fields saturate at the first and last era, so the generic
+            // exponential search for an overshoot may never terminate.
+            let start = self.get(F::ERA, status);
+            self.set_time_in_millis(target_ms, status);
+            let Some(mut count) = self.get(F::ERA, status).checked_sub(start) else {
+                status.fail();
+                return 0;
+            };
+            self.set_time_in_millis(start_ms, status);
+            self.add(field, count, status);
+            let reached = self.get_time_in_millis(status);
+            if status.is_failure() {
+                return 0;
+            }
+            let forward = start_ms < target_ms;
+            if (forward && reached > target_ms) || (!forward && reached < target_ms) {
+                count += if forward { -1 } else { 1 };
+                self.set_time_in_millis(start_ms, status);
+                self.add(field, count, status);
+            }
+            return if status.is_failure() { 0 } else { count };
+        }
         // Always add from the start millis.  This accomodates operations like adding years
         // from February 29, 2000 up to February 29, 2004.
         if start_ms < target_ms {
