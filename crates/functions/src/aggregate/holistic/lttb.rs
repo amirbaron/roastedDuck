@@ -375,6 +375,13 @@ fn overload<X: Axis, Y: Axis>(x_type: &LogicalType, y_type: &LogicalType) -> Agg
     )
     .with_bind(bind);
     function.serialize = Some(Arc::new(serialize));
+    function.deserialize = Some(|d, _, _| {
+        let n = d.read_property::<u64>(100, "n")?;
+        if n < 2 {
+            return Err(Error::serialization("LTTB requires at least two points"));
+        }
+        Ok(Some(Arc::new(LttbBindData { n })))
+    });
     function
 }
 

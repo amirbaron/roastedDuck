@@ -296,7 +296,10 @@ impl PlanReader<'_> {
                 Some(d.read_object_property(504, "function_data", |d| {
                     deserialize(d, &mut function, &value_type)
                 })?)
-            } else if call.name.name() == "string_agg" {
+            } else if matches!(
+                call.name.name().as_bytes(),
+                b"string_agg" | b"group_concat" | b"listagg"
+            ) {
                 let separator: String =
                     d.read_object_property(504, "function_data", |d| d.read_property(100, "separator"))?;
                 // The separator is still a child in 2.0 and may be NULL.
@@ -345,19 +348,30 @@ impl PlanReader<'_> {
         } else {
             binder.bind_aggregate_function(function, children, filter, aggr_type, order_bys)?
         };
-        if target.is_aggregate_state() && !result.return_type.is_aggregate_state() {
-            let ExpressionKind::Aggregate(aggregate) = &mut result.kind else {
-                return Err(Error::serialization("Missing exported aggregate"));
-            };
-            aggregate.function = crate::expression_binder::export_bound_aggregate(aggregate)?;
-            result.return_type = aggregate.function.return_type.clone();
-        }
-        if result.return_type != target {
-            return Err(Error::serialization(roastedduck_common::byte_format!(
-                "Aggregate function {} returned {} instead of {target}",
-                call.name.name(),
-                result.return_type
-            )));
+        let mode = if window {
+            1
+        } else {
+            d.read_property_with_explicit_default(206, "state_export", 1_u8)?
+        };
+        match mode {
+            1 if result.return_type != target => {
+                return crate::function_binder::add_cast_to_type(context, result, &target, false);
+            }
+            1 => {}
+            2 if target.is_aggregate_state() => {
+                let ExpressionKind::Aggregate(aggregate) = &mut result.kind else {
+                    return Err(Error::serialization("Missing exported aggregate"));
+                };
+                // The state layout is fixed at initial bind. Optimization may
+                // remove constant order keys, so deriving it again is unsafe.
+                aggregate.function = roastedduck_function::aggregate::export::set_state_export(
+                    &aggregate.function,
+                    &target.without_alias(),
+                    target.clone(),
+                );
+                result.return_type = target;
+            }
+            _ => return Err(Error::serialization("Invalid aggregate state export mode")),
         }
         Ok(result)
     }

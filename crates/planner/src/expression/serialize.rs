@@ -257,7 +257,13 @@ fn serialize_aggregate(
     serialize_aggregate_function(serializer, &aggregate.function, aggregate.bind_info.as_deref())?;
     serializer.write_property(203, "aggregate_type", &aggregate.aggr_type)?;
     serializer.write_property_with_default(204, "filter", &aggregate.filter.as_ref())?;
-    serializer.write_property_with_default(205, "order_bys", &aggregate.order_bys.as_ref())
+    serializer.write_property_with_default(205, "order_bys", &aggregate.order_bys.as_ref())?;
+    let export = aggregate.function.ops.is_state_export();
+    serializer.write_optional_with(206, "state_export", !export, |s| {
+        let (name, value) = if export { ("STATE_EXPORT", 2) } else { ("NONE", 1) };
+        roastedduck_serde::write_enum(s, name, |s| s.write_u8(value));
+        Ok(())
+    })
 }
 
 /// `BoundWindowExpression::Serialize`.

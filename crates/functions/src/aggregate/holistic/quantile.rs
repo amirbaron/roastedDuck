@@ -941,11 +941,10 @@ fn bind_median(
 
 /// `median(ANY) -> ANY`.
 pub fn median_functions() -> AggregateFunctionSet {
-    AggregateFunctionSet::single(
-        "median",
-        AggregateFunction::unbound(vec![LogicalType::ANY], LogicalType::ANY, bind_median).order_independent(),
-    )
-    .renamed("median")
+    let mut function =
+        AggregateFunction::unbound(vec![LogicalType::ANY], LogicalType::ANY, bind_median).order_independent();
+    function.deserialize = Some(deserialize_quantile);
+    AggregateFunctionSet::single("median", function).renamed("median")
 }
 
 /// Restore the original DECIMAL probabilities, including their exact
@@ -966,10 +965,11 @@ fn deserialize_quantile(
     {
         return Err(Error::serialization("Invalid quantile order"));
     }
-    let [ty, probability] = function.arguments.as_slice() else {
-        return Err(Error::serialization("Missing quantile argument"));
+    let (ty, list, median) = match function.arguments.as_slice() {
+        [ty] if function.name.as_bytes() == b"median" => (ty, false, true),
+        [ty, probability] => (ty, probability.id() == LogicalTypeId::List, false),
+        _ => return Err(Error::serialization("Missing quantile argument")),
     };
-    let list = probability.id() == LogicalTypeId::List;
     if !list && values.len() != 1 {
         return Err(Error::serialization("Expected one scalar quantile"));
     }
@@ -977,12 +977,19 @@ fn deserialize_quantile(
         .iter()
         .map(|value| QuantileValue::from_value(&check_quantile(value)?))
         .collect::<Result<_>>()?;
-    let (name, bound) = if function.name.as_bytes() == b"quantile_cont" {
+    let (name, bound) = if median {
+        let bound = if can_interpolate(ty) {
+            continuous_function(ty, false)?
+        } else {
+            discrete_function(ty, false)
+        };
+        ("median", bound)
+    } else if function.name.as_bytes() == b"quantile_cont" {
         ("quantile_cont", continuous_function(ty, list)?)
     } else {
         ("quantile_disc", discrete_function(ty, list))
     };
-    install(function, name, bound, Some(quantile_argument(list)));
+    install(function, name, bound, (!median).then(|| quantile_argument(list)));
     let order = order.into_iter().map(|index| index as usize).collect();
     Ok(Some(Arc::new(QuantileBindData {
         quantiles,

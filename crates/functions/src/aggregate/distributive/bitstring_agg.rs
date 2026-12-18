@@ -276,7 +276,7 @@ fn serialize_bounds(
 }
 
 fn overloads<T: BitInput + 'static>(set: &mut AggregateFunctionSet, ty: &LogicalType) {
-    let function = AggregateFunction::new(
+    let mut function = AggregateFunction::new(
         "bitstring_agg",
         vec![ty.clone()],
         LogicalType::BIT,
@@ -290,6 +290,22 @@ fn overloads<T: BitInput + 'static>(set: &mut AggregateFunctionSet, ty: &Logical
     .with_statistics(|_, arguments| {
         let (min, max) = arguments.first()?.clone()?;
         Some(Arc::new(Bounds(Some((min, max)))) as Arc<dyn FunctionData>)
+    });
+    function.deserialize = Some(|d, function, _| {
+        let min: Value = d.read_property(100, "min")?;
+        let max: Value = d.read_property(101, "max")?;
+        // The executor only consumes the value vector. The two constant
+        // bounds survive in the bind data, including after statistics propagation.
+        if function.arguments.len() == 3 {
+            function.erase_argument(2);
+            function.erase_argument(1);
+        }
+        let bounds = if min.is_null() && max.is_null() {
+            None
+        } else {
+            Some((min, max))
+        };
+        Ok(Some(Arc::new(Bounds(bounds))))
     });
     let mut bounded = function.clone();
     bounded.arguments = vec![ty.clone(), ty.clone(), ty.clone()];
