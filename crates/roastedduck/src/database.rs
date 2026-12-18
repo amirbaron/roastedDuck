@@ -4420,6 +4420,7 @@ impl Connection {
                             .contains(&roastedduck_optimizer::OptimizerType::BuildSideProbeSide),
                     enable_optimizer: optimizer.enabled,
                     delim_join_as_cte: self.settings.flag("delim_join_as_cte"),
+                    verify_column_bindings: self.settings.flag("debug_verify_column_bindings"),
                     cte_deliminator: optimizer.enabled
                         && !optimizer
                             .disabled
@@ -6510,6 +6511,7 @@ impl Connection {
             self.profiler
                 .start_phase(&self.settings.profiler, MetricType::AllOptimizers);
         }
+        let sql_export_client = Arc::clone(&client);
         let mut optimizer = Optimizer::new(client, optimizer_config);
         let optimized = optimizer.optimize(plan);
         if optimize {
@@ -6520,6 +6522,9 @@ impl Connection {
             self.profiler.end_phase(&self.settings.profiler);
         }
         plan = optimized?;
+        // `Planner::Optimize` ends with `RenderSQLExplain`: `EXPLAIN (SQL)` exports the
+        // optimized plan.
+        roastedduck_planner::sql_export::render_sql_explain(&mut plan, &sql_export_client)?;
         // `PhysicalPlanGenerator::Plan`: the operators' types are already resolved.
         self.profiler
             .start_phase(&self.settings.profiler, MetricType::PhysicalPlanner);

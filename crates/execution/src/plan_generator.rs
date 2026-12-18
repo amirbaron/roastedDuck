@@ -1308,6 +1308,7 @@ impl PlanGenerator {
             explain_type,
             explain_format,
             logical_plan_unopt,
+            ..
         } = kind
         {
             let [child] = <[LogicalOperator; 1]>::try_from(children)

@@ -41,11 +41,13 @@ pub mod expression_binder;
 pub mod expression_nullability;
 pub mod function_binder;
 mod function_serialization;
+pub mod logical_plan_verifier;
 mod generated;
 pub mod operator;
 pub mod parsed_equality;
 pub mod planner;
 pub mod prepared;
+pub mod sql_export;
 pub mod subquery;
 
 pub use binder::expression::bind_logical_type;

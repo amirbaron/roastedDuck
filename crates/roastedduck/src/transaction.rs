@@ -83,6 +83,13 @@ impl TransactionContext {
         self.auto_commit
     }
 
+    /// `TransactionContext::SetAutoCommit`: whether the current transaction commits when a
+    /// statement ends. The `explain_sql` verifications keep the transaction of their
+    /// EXPLAIN open for the statement they verify.
+    pub fn set_auto_commit(&mut self, value: bool) {
+        self.auto_commit = value;
+    }
+
     /// The error of statements run in an aborted transaction (DuckDB's
     /// `ErrorManager::InvalidatedTransaction`).
     pub fn aborted_error() -> Error {

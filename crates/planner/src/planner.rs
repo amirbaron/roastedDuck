@@ -352,7 +352,9 @@ impl Planner {
             // subqueries is planned, then everything is flattened.
             rewrite_triggers_to_dependent(&binder, &mut bound_plan);
             crate::binder::query_node::RecursiveDependentJoinPlanner::plan(&mut binder, &mut bound_plan)?;
-            let decorrelated = crate::subquery::decorrelate_independent(&binder, bound_plan)?;
+            let mut decorrelated = crate::subquery::decorrelate_independent(&binder, bound_plan)?;
+            // `Planner::VerifyPlan`: the column bindings of the bound plan.
+            crate::logical_plan_verifier::verify(&mut decorrelated, self.context.config.verify_column_bindings)?;
             if crate::operator::debug_plan_enabled() {
                 eprintln!("{}", crate::operator::debug_plan(&decorrelated));
             }

@@ -92,13 +92,13 @@ impl PegTransformer {
                 ));
             }
             self.pivot_entry_check("EXPLAIN (SQL) statement")?;
-            // EXPLAIN output as SQL text: bound in a later milestone (M6)
             explain_type = ExplainType::ExplainSql;
         }
         Ok(SqlStatement::new(SqlStatementKind::Explain(ExplainStatement {
             statement: Box::new(statement),
             explain_type,
             explain_format,
+            allow_unsupported_sql: false,
         })))
     }
 

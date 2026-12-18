@@ -158,6 +158,19 @@ impl<'a, E: Engine> Runner<'a, E> {
                 .set_option(&mut config, "memory_limit", &limit)
                 .map_err(Failure::new)?;
         }
+        // Verification sweeps, as DuckDB's CI test configurations (`test/configs/*.json`,
+        // e.g. `verify_column_bindings.json`) set them for every database:
+        // `SLT_EXTRA_OPTIONS="name=value;name=value"`.
+        if let Ok(options) = std::env::var("SLT_EXTRA_OPTIONS") {
+            for option in options.split(';').filter(|option| !option.trim().is_empty()) {
+                let Some((name, value)) = option.split_once('=') else {
+                    return Err(Failure::new(format!("SLT_EXTRA_OPTIONS entry without '=': {option}")));
+                };
+                engine
+                    .set_option(&mut config, name.trim(), value.trim())
+                    .map_err(Failure::new)?;
+            }
+        }
         // Autoloading mode is always NONE (no test configuration file); LOCAL_EXTENSION_REPO
         // still enables autoloading from a local repository like in DuckDB's runner.
         let local_extension_repo = std::env::var("LOCAL_EXTENSION_REPO").unwrap_or_default();

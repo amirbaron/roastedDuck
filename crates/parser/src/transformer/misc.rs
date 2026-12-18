@@ -295,6 +295,7 @@ impl<'a> Transformer<'a> {
             statement: Box::new(statement),
             explain_type,
             explain_format,
+            allow_unsupported_sql: false,
         }))
     }
 

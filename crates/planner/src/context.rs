@@ -79,6 +79,9 @@ pub struct PlannerConfig {
     /// Whether the statements are replayed from the WAL: an `ALTER` binds the table again
     /// without its defaults (`AlterBindMode::SKIP_BINDING`). Not a setting.
     pub replaying_wal: bool,
+    /// `debug_verify_column_bindings`: the plan's column bindings are verified after
+    /// binding and decorrelation (`LogicalPlanVerifier::Verify`).
+    pub verify_column_bindings: bool,
 }
 
 /// The `default_null_order` setting (DuckDB's `DefaultOrderByNullType`).
@@ -112,6 +115,7 @@ impl Default for PlannerConfig {
             old_implicit_casting: false,
             ignore_unknown_crs: false,
             replaying_wal: false,
+            verify_column_bindings: false,
         }
     }
 }

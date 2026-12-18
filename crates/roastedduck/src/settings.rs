@@ -400,10 +400,9 @@ fn check_external_file_cache_block_size(option: &str, value: &Value) -> Result<(
 
 /// The debug options that switch on a verification roastedDuck does not perform yet, with
 /// the value that leaves it off. Turning one on fails instead of running unverified.
-const UNSUPPORTED_VERIFICATIONS: [(&str, &str); 7] = [
+const UNSUPPORTED_VERIFICATIONS: [(&str, &str); 6] = [
     // The logical plan's binary round trip needs a plan deserializer.
     ("debug_verify_serializer", "false"),
-    ("debug_verify_column_bindings", "false"),
     ("debug_verify_stats", "false"),
     ("debug_verify_aggregate_state_export", "false"),
     ("debug_verification_projection", "false"),
@@ -1339,6 +1338,7 @@ impl Settings {
                 .and_then(|value| value.as_i128())
                 .and_then(|value| u64::try_from(value).ok())
                 .unwrap_or(50),
+            verify_column_bindings: boolean("debug_verify_column_bindings"),
         }
     }
 

@@ -142,6 +142,9 @@ pub struct OptimizerConfig {
     /// `late_materialization_max_rows`: the largest LIMIT/SAMPLE late materialization
     /// rewrites.
     pub late_materialization_max_rows: u64,
+    /// `debug_verify_column_bindings`: the plan's column bindings are verified after every
+    /// pass (`Optimizer::Verify`) and at the end (`Planner::VerifyPlan`).
+    pub verify_column_bindings: bool,
 }
 
 impl Default for OptimizerConfig {
@@ -153,6 +156,7 @@ impl Default for OptimizerConfig {
             prefer_range_joins: false,
             preserve_insertion_order: true,
             late_materialization_max_rows: 50,
+            verify_column_bindings: false,
         }
     }
 }
@@ -191,6 +195,7 @@ impl OptimizerConfig {
             .and_then(|value| value.as_i128())
             .and_then(|value| u64::try_from(value).ok())
             .unwrap_or(defaults.late_materialization_max_rows),
+            verify_column_bindings: boolean("debug_verify_column_bindings", defaults.verify_column_bindings),
         }
     }
 }
@@ -338,7 +343,10 @@ impl Optimizer {
         roastedduck_planner::operator::LogicalSecureView::analyze_statistics(&mut plan);
         let plan = self.run_extension_rules(plan, true)?;
         let plan = self.run_built_in_optimizers(plan)?;
-        self.run_extension_rules(plan, false)
+        let mut plan = self.run_extension_rules(plan, false)?;
+        // `Planner::VerifyPlan` of the optimized plan.
+        roastedduck_planner::logical_plan_verifier::verify(&mut plan, self.config.verify_column_bindings)?;
+        Ok(plan)
     }
 
     /// DuckDB runs all pre callbacks, all built-ins, then all post callbacks.
@@ -369,8 +377,14 @@ impl Optimizer {
             return Ok(plan);
         }
         let start = Instant::now();
-        let result = pass(self, plan);
+        let mut result = pass(self, plan);
         self.timings.push((ty, start.elapsed()));
+        // `Optimizer::Verify` after every pass.
+        if self.config.verify_column_bindings
+            && let Ok(plan) = &mut result
+        {
+            roastedduck_planner::logical_plan_verifier::verify(plan, true)?;
+        }
         if roastedduck_planner::operator::debug_plan_enabled()
             && let Ok(plan) = &result
         {

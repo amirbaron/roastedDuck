@@ -144,16 +144,7 @@ impl Connection {
                     return Ok(());
                 }
                 if export_sql {
-                    // The SQL export of the optimized plan (`LogicalExplain::CreateSQLResult`)
-                    // is not ported: refuse rather than run the statement unverified.
-                    return Err(Error::not_implemented(format!(
-                        "debug_verify_statement = '{}': EXPLAIN (SQL) is not supported yet",
-                        if verification == StatementVerification::ExplainSql {
-                            "explain_sql"
-                        } else {
-                            "explain_sql_strict"
-                        }
-                    )));
+                    return self.explain_sql_statement(statement, verification == StatementVerification::ExplainSql);
                 }
                 self.explain_statement(statement)
             }
@@ -233,6 +224,62 @@ impl Connection {
         Ok(())
     }
 
+    /// `EXPLAIN_SQL` / `EXPLAIN_SQL_STRICT`: the statement runs as the SQL `EXPLAIN (SQL)`
+    /// exports from its optimized plan, in the transaction that EXPLAIN planned it in (the
+    /// generated SQL encodes statistics of that snapshot). `EXPLAIN_SQL` keeps the original
+    /// statement when the plan has no SQL form; `EXPLAIN_SQL_STRICT` fails then.
+    fn explain_sql_statement(&mut self, statement: &mut SqlStatement, allow_unsupported_sql: bool) -> Result<()> {
+        let shared_transaction = self.transactions.is_auto_commit();
+        if shared_transaction {
+            self.transactions.set_auto_commit(false);
+        }
+        let outcome = self.explain_sql_and_replace(statement, allow_unsupported_sql);
+        if shared_transaction {
+            if outcome.is_err() && self.transactions.has_current() {
+                // `Rollback` returns to auto-commit itself.
+                let _ = self.transactions.rollback();
+            }
+            // On success the transaction stays open and the verified statement commits it.
+            self.transactions.set_auto_commit(true);
+        }
+        outcome
+    }
+
+    fn explain_sql_and_replace(&mut self, statement: &mut SqlStatement, allow_unsupported_sql: bool) -> Result<()> {
+        let explain = SqlStatement::new(SqlStatementKind::Explain(roastedduck_ast::ExplainStatement {
+            statement: Box::new(statement.clone()),
+            explain_type: roastedduck_ast::ExplainType::ExplainSql,
+            explain_format: roastedduck_ast::ExplainFormat::Default,
+            allow_unsupported_sql,
+        }));
+        let profiler = self.settings.profiler.enable_profiler;
+        self.settings.profiler.enable_profiler = false;
+        let result = self.execute_statement(b"", explain);
+        self.settings.profiler.enable_profiler = profiler;
+        let result = result?;
+        if result.row_count() == 0 {
+            // Only `explain_sql` returns no row: the plan has no SQL form.
+            return Ok(());
+        }
+        let sql = result.value(1, 0).to_varchar_bytes()?;
+        let options = roastedduck_parser::ParserOptions {
+            preserve_identifier_case: true,
+            uppercase_identifiers: false,
+            ..self.settings.parser_options()
+        };
+        let mut parsed = roastedduck_parser::parse_bytes_with_options(&sql, &options)?;
+        if parsed.len() != 1
+            || !matches!(parsed[0].kind, SqlStatementKind::Select(_))
+            || !parsed[0].named_param_map.is_empty()
+        {
+            return Err(Error::internal(
+                "SQL export verification did not produce one parameter-free SELECT",
+            ));
+        }
+        replace_statement(statement, parsed.remove(0));
+        Ok(())
+    }
+
     /// `EXPLAIN_STATEMENT`: the statement is explained first (with the profiler off); an
     /// error explaining it is the statement's error.
     fn explain_statement(&mut self, statement: &SqlStatement) -> Result<()> {
@@ -240,6 +287,7 @@ impl Connection {
             statement: Box::new(statement.clone()),
             explain_type: roastedduck_ast::ExplainType::ExplainStandard,
             explain_format: roastedduck_ast::ExplainFormat::Default,
+            allow_unsupported_sql: false,
         }));
         let profiler = self.settings.profiler.enable_profiler;
         self.settings.profiler.enable_profiler = false;

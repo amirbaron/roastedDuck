@@ -488,7 +488,7 @@ pub fn bind_bound_join(
             scope.binder.bind_context.add_generic_binding(
                 mark_index,
                 &alias,
-                vec!["__mark_index_column".into()],
+                vec!["__mark_join_marker".into()],
                 vec![roastedduck_types::LogicalType::BOOLEAN],
             )?;
         }

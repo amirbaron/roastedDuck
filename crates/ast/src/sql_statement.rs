@@ -342,6 +342,10 @@ pub struct ExplainStatement {
     pub statement: Box<SqlStatement>,
     pub explain_type: ExplainType,
     pub explain_format: ExplainFormat,
+    /// `EXPLAIN (SQL)` of a plan the exporter cannot render returns no row instead of
+    /// failing (DuckDB 2.0.1's `allow_unsupported_sql`, set by the `explain_sql`
+    /// statement verification only).
+    pub allow_unsupported_sql: bool,
 }
 
 /// `CALL function(...)` (DuckDB's `CallStatement`).

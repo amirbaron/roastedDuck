@@ -566,6 +566,11 @@ pub enum LogicalKind {
         explain_format: ExplainFormat,
         /// The plan before optimization, rendered when it was bound.
         logical_plan_unopt: roastedduck_common::ByteString,
+        /// `EXPLAIN (SQL)`: the names of the explained statement's columns
+        /// (`LogicalExplain::sql_output_names`).
+        sql_output_names: Vec<roastedduck_common::ByteString>,
+        /// `EXPLAIN (SQL)` of a plan without a SQL form returns no row instead of failing.
+        allow_unsupported_sql: bool,
     },
     Prepare {
         name: roastedduck_common::ByteString,

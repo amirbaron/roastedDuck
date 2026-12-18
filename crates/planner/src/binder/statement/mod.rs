@@ -244,19 +244,43 @@ fn bind_call(scope: &mut BindScope<'_>, call: &mut roastedduck_ast::CallStatemen
 
 /// `EXPLAIN statement` (DuckDB's `Binder::Bind(ExplainStatement &)`).
 fn bind_explain(scope: &mut BindScope<'_>, explain: &mut ExplainStatement) -> Result<BoundStatement> {
-    // EXPLAIN output as SQL text: a later milestone of the 2.0 port (M6)
-    if explain.explain_type == roastedduck_ast::ExplainType::ExplainSql {
-        return Err(Error::not_implemented("EXPLAIN (SQL) is not supported yet"));
+    let explain_sql = explain.explain_type == roastedduck_ast::ExplainType::ExplainSql;
+    if explain_sql
+        && !matches!(
+            explain.statement.kind,
+            SqlStatementKind::Select(_)
+                | SqlStatementKind::Insert(_)
+                | SqlStatementKind::Update(_)
+                | SqlStatementKind::Delete(_)
+                | SqlStatementKind::MergeInto(_)
+        )
+    {
+        return Err(Error::not_implemented(
+            "EXPLAIN (SQL) supports SELECT, VALUES, WITH, INSERT, UPDATE, DELETE and MERGE INTO statements only",
+        ));
     }
     let bound = bind_statement(scope, &mut explain.statement)?;
-    let config = roastedduck_function::text_renderer_config(
-        scope.binder.context.function_client.settings().as_deref(),
-    );
-    let logical_plan_unopt = bound.plan.to_explain_string(explain.explain_format, &config)?;
+    // The unoptimized plan is rendered only for a plain EXPLAIN (2.0.1 renders it only when
+    // it is shown).
+    let logical_plan_unopt = if explain.explain_type == roastedduck_ast::ExplainType::ExplainStandard {
+        let config = roastedduck_function::text_renderer_config(
+            scope.binder.context.function_client.settings().as_deref(),
+        );
+        bound.plan.to_explain_string(explain.explain_format, &config)?
+    } else {
+        roastedduck_common::ByteString::new()
+    };
+    let (sql_output_names, allow_unsupported_sql) = if explain_sql {
+        (bound.names.clone(), explain.allow_unsupported_sql)
+    } else {
+        (Vec::new(), false)
+    };
     let plan = LogicalOperator::new(LogicalKind::Explain {
         explain_type: explain.explain_type,
         explain_format: explain.explain_format,
         logical_plan_unopt,
+        sql_output_names,
+        allow_unsupported_sql,
     })
     .with_children(vec![bound.plan]);
     scope.with_properties(|properties| properties.return_type = StatementReturnType::QueryResult);
