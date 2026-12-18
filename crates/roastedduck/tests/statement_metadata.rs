@@ -79,3 +79,34 @@ fn direct_load_obeys_external_access_setting() -> Result<()> {
     assert_eq!(error.kind(), ErrorKind::Permission);
     Ok(())
 }
+
+#[test]
+fn query_parser_settings_apply_to_subsequent_statements() -> Result<()> {
+    let mut connection = Database::open_in_memory()?.connect()?;
+    let result = connection.query(
+        "SET integer_division=true; SET preserve_identifier_case=false;
+         SELECT 2/4 AS MyColumn, ';' AS Semi;",
+    )?;
+    assert_eq!(result.names()[0].as_bytes(), b"mycolumn");
+    assert_eq!(result.value(0, 0).to_varchar()?, "0");
+    assert_eq!(result.value(1, 0).to_varchar()?, ";");
+    let result = connection.query("RESET integer_division; SELECT 2/4")?;
+    assert_eq!(result.value(0, 0).to_varchar()?, "0.5");
+    Ok(())
+}
+
+#[test]
+fn parse_failure_belongs_to_the_transaction_at_the_cursor() -> Result<()> {
+    let mut connection = Database::open_in_memory()?.connect()?;
+    let mut batch = connection.iterate_statements(b"BEGIN; SELECT FROM;")?;
+    let begin = batch.next_statement(&mut connection)?.unwrap();
+    connection.execute_statement(begin.query.clone(), begin)?;
+    assert!(batch.next_statement(&mut connection).is_err());
+    assert!(connection.query("SELECT 1").is_err());
+    connection.query("ROLLBACK")?;
+    connection.query("BEGIN")?;
+    assert!(batch.next_statement(&mut connection)?.is_none());
+    connection.query("SELECT 1")?;
+    connection.query("ROLLBACK")?;
+    Ok(())
+}

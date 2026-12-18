@@ -3037,6 +3037,55 @@ impl Database {
     }
 }
 
+/// The legacy parser can claim the entire input. Otherwise the PEG parser
+/// consumes a single top-level statement at a time.
+#[derive(Debug)]
+enum ParseSource<'a> {
+    Peg(roastedduck_parser::peg::StatementCursor<'a>),
+    Override(std::vec::IntoIter<SqlStatement>),
+}
+
+impl ParseSource<'_> {
+    fn next(&mut self, connection: &Connection) -> Result<Option<SqlStatement>> {
+        match self {
+            Self::Peg(cursor) => cursor.next_statement(&connection.settings.parser_options()),
+            Self::Override(statements) => Ok(statements.next()),
+        }
+    }
+}
+
+/// A batch whose next statement is parsed after the caller executes the previous
+/// one. The cursor borrows only SQL text so the connection is free between calls.
+#[derive(Debug)]
+pub struct StatementIterator<'a> {
+    sql: &'a [u8],
+    source: ParseSource<'a>,
+    expanded: std::vec::IntoIter<SqlStatement>,
+}
+
+impl StatementIterator<'_> {
+    /// Pass the same connection that created the iterator.
+    pub fn next_statement(&mut self, connection: &mut Connection) -> Result<Option<SqlStatement>> {
+        use roastedduck_ast::SqlStatementKind;
+        loop {
+            if let Some(statement) = self.expanded.next() {
+                return Ok(Some(statement));
+            }
+            let Some(statement) = self.source.next(connection).map_err(|error| {
+                let error = connection.process_error(error, self.sql).rethrown();
+                connection.apply_invalidation_policy(&error);
+                error
+            })? else {
+                return Ok(None);
+            };
+            if !matches!(statement.kind, SqlStatementKind::Pragma(_) | SqlStatementKind::Multi(_)) {
+                return Ok(Some(statement));
+            }
+            self.expanded = connection.preprocess_statements(self.sql, vec![statement])?.into_iter();
+        }
+    }
+}
+
 /// A connection to a database (DuckDB's `Connection` and `ClientContext`). Each
 /// connection is used by one thread at a time; open one connection per thread for
 /// concurrency.
@@ -3427,8 +3476,27 @@ impl Connection {
 
     /// `Parser::ParseQuery` with the connection's parser options and extensions.
     fn extract_statements_internal_bytes(&self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
+        let mut source = self.parse_source(sql)?;
+        let mut statements = Vec::new();
+        while let Some(statement) = source.next(self)? {
+            statements.push(statement);
+        }
+        Ok(statements)
+    }
+
+    /// `ClientContext::IterateStatements` for callers that execute as they go.
+    pub fn iterate_statements<'a>(&mut self, sql: &'a [u8]) -> Result<StatementIterator<'a>> {
+        let source = self.parse_source(sql).map_err(|error| {
+            let error = self.process_error(error, sql).rethrown();
+            self.apply_invalidation_policy(&error);
+            error
+        })?;
+        Ok(StatementIterator { sql, source, expanded: Vec::new().into_iter() })
+    }
+
+    fn parse_source<'a>(&self, sql: &'a [u8]) -> Result<ParseSource<'a>> {
         use crate::settings::ParserOverride;
-        let options = self.settings.parser_options();
+        let query = roastedduck_parser::normalize_sql_string(sql)?;
         let mode = self.settings.parser_override();
         if mode != ParserOverride::Default
             && self.database.instance().has_parser_extension()
@@ -3436,16 +3504,16 @@ impl Connection {
         {
             // `LegacyParse`: the 1.5 grammar; its grammar errors are final in STRICT mode
             // and hand the query to the built-in parser in FALLBACK mode.
-            let query = roastedduck_parser::normalize_sql_string(sql)?;
+            let options = self.settings.parser_options();
             match roastedduck_parser::legacy::parse_bytes_with_options(query.as_bytes(), &options) {
-                Ok(statements) => return Ok(statements),
+                Ok(statements) => return Ok(ParseSource::Override(statements.into_iter())),
                 Err(error)
                     if error.subtype() == Some(roastedduck_parser::SYNTAX_ERROR)
                         && mode == ParserOverride::Fallback => {}
                 Err(error) => return Err(error),
             }
         }
-        roastedduck_parser::parse_bytes_with_options(sql, &options)
+        roastedduck_parser::peg::StatementCursor::new(query).map(ParseSource::Peg)
     }
 
     /// `LegacyParserEnabled`: the `enable_legacy_parser` option of the `legacy_parser`
@@ -3471,8 +3539,8 @@ impl Connection {
         self.preprocess_statements(sql, statements)
     }
 
-    /// [`Self::parse_statements_bytes`] for statements about to run (`Query`, `Prepare`,
-    /// the shell's `IterateStatements`, the C API's `ExtractStatements`): a parse error goes
+    /// [`Self::parse_statements_bytes`] for statements about to run (`Prepare`,
+    /// the C API's `ExtractStatements`): a parse error goes
     /// through `ErrorResult`, which applies the invalidation policy.
     pub fn parse_statements_to_run(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
         let statements = self
@@ -3524,9 +3592,7 @@ impl Connection {
     /// Runs every statement in `sql` and returns the result of the last one (DuckDB's
     /// `ClientContext::Query`).
     pub fn query(&mut self, sql: impl AsRef<[u8]>) -> Result<MaterializedResult> {
-        self.sync_global_settings();
-        let statements = self.parse_statements_to_run(sql.as_ref())?;
-        self.execute_statements(statements)
+        self.query_bytes_with(sql.as_ref(), QueryResultMemoryType::InMemory)
     }
 
     /// [`Connection::query`] with the results' rows kept as `memory_type` says
@@ -3537,10 +3603,14 @@ impl Connection {
         sql: &str,
         memory_type: QueryResultMemoryType,
     ) -> Result<MaterializedResult> {
+        self.query_bytes_with(sql.as_bytes(), memory_type)
+    }
+
+    fn query_bytes_with(&mut self, sql: &[u8], memory_type: QueryResultMemoryType) -> Result<MaterializedResult> {
         self.sync_global_settings();
-        let statements = self.parse_statements_to_run(sql.as_bytes())?;
+        let mut statements = self.iterate_statements(sql)?;
         let mut result = MaterializedResult::default();
-        for statement in statements {
+        while let Some(statement) = statements.next_statement(self)? {
             let query = statement.query.clone();
             result = self.execute_statement_with(&query, statement, memory_type)?;
         }

@@ -19,3 +19,31 @@ fn shell_grammar_is_opt_in_and_does_not_accept_implicit_aliases() {
     let mixed = parse_with_options("SELECT 1; 2 + 2; SELECT 3", &options).unwrap();
     assert_eq!(mixed.len(), 3);
 }
+
+#[test]
+fn cursor_rereads_grammar_and_keeps_statement_boundaries() {
+    use roastedduck_parser::peg::StatementCursor;
+    let sql = ";;SELECT ';' AS x;;; /* ; */ 2+2; -- trailing";
+    let mut cursor = StatementCursor::new(sql.into()).unwrap();
+    let normal = ParserOptions::default();
+    let first = cursor.next_statement(&normal).unwrap().unwrap();
+    assert_eq!(first.query.as_bytes(), b"SELECT ';' AS x;;;");
+    let shell = ParserOptions {
+        shell_grammar: true,
+        ..normal
+    };
+    let second = cursor.next_statement(&shell).unwrap().unwrap();
+    assert_eq!(second.query.as_bytes(), b" /* ; */ 2+2; -- trailing");
+    assert_eq!(second.location, 0);
+    assert_eq!(second.length as usize, second.query.len());
+    assert!(cursor.next_statement(&normal).unwrap().is_none());
+}
+
+#[test]
+fn cursor_reports_a_later_syntax_error_only_once() {
+    let mut cursor = roastedduck_parser::peg::StatementCursor::new("SELECT 1; SELECT FROM;".into()).unwrap();
+    let options = ParserOptions::default();
+    assert!(cursor.next_statement(&options).unwrap().is_some());
+    assert!(cursor.next_statement(&options).is_err());
+    assert!(cursor.next_statement(&options).unwrap().is_none());
+}

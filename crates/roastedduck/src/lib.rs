@@ -54,7 +54,7 @@ pub use config::{AccessMode, Config, ConfigurationSnapshot, config_flags};
 pub use database::{
     Appender, ClientHandle, ClientSessionSnapshot, ColumnDescription, Connection, Database, ExtensionLoad,
     MemoryStatus, PendingExecutionResult, PendingQuery, PreparedStatement, QueryId, QueryProgress,
-    QueryResult, StreamQueryResult, Streaming, TableDescription,
+    QueryResult, StatementIterator, StreamQueryResult, Streaming, TableDescription,
 };
 pub use logging::LogStorage;
 pub use query_profiler::ProfilingTree;
