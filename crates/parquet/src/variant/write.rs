@@ -181,11 +181,11 @@ fn encode_nested(
     out: &mut Vec<u8>,
     basic_type: u8,
     field_ids: Option<(&[u32], usize)>,
-    children: &[Vec<u8>],
+    child_sizes: &[usize],
 ) {
-    let total: usize = children.iter().map(Vec::len).sum();
+    let total: usize = child_sizes.iter().sum();
     let offset_size = byte_length(total as u64);
-    let count = children.len();
+    let count = child_sizes.len();
     let is_large = count > usize::from(u8::MAX);
     let header = match field_ids {
         Some((_, id_size)) => {
@@ -208,14 +208,12 @@ fn encode_nested(
         }
     }
     let mut offset = 0;
-    for child in children {
+    // Children were encoded last to first.
+    for size in child_sizes.iter().rev() {
         push_le(out, offset as u64, offset_size);
-        offset += child.len();
+        offset += size;
     }
     push_le(out, offset as u64, offset_size);
-    for child in children {
-        out.extend_from_slice(child);
-    }
 }
 
 /// `AnalyzeValueData` + `WriteValueData`: the binary encoding of value `index` of a row
@@ -227,66 +225,94 @@ pub fn encode_value(
     index: u32,
     excluded: Option<&HashSet<roastedduck_common::ByteString>>,
 ) -> Result<Option<Vec<u8>>> {
-    // One level per nesting level of the value: on a stack that grows where it runs low.
-    roastedduck_common::stack::grow(|| encode_value_level(data, index, excluded))
-}
-
-#[allow(clippy::implicit_hasher, reason = "the excluded fields are built here")]
-fn encode_value_level(
-    data: Option<&VariantData>,
-    index: u32,
-    excluded: Option<&HashSet<roastedduck_common::ByteString>>,
-) -> Result<Option<Vec<u8>>> {
-    let mut out = Vec::new();
     let Some(data) = data else {
-        out.push(primitive_header(0));
-        return Ok(Some(out));
+        return Ok(Some(vec![primitive_header(0)]));
     };
-    let type_id = data.type_id(index)?;
-    match type_id {
-        V::Object => {
-            let nested = data.nested(index)?;
-            let mut ids = Vec::new();
-            let mut children = Vec::new();
-            for position in 0..nested.child_count {
-                let child = data.child(nested, position)?;
-                if let Some(excluded) = excluded
-                    && excluded.contains(&data.child_key(child)?.to_ascii_lowercase())
-                {
+    let mut out = Vec::new();
+    let root = data.type_id(index)?;
+    if !matches!(root, V::Object | V::Array) {
+        encode_primitive(data, index, root, &mut out)?;
+        return Ok(Some(out));
+    }
+
+    // A container header needs the sizes of all its children. Emit each
+    // subtree backwards, then reverse once. This keeps copying linear even
+    // for a chain of tens of thousands of single-element containers.
+    enum Work {
+        Visit(u32),
+        Finish {
+            start: usize,
+            count: usize,
+            ids: Option<Vec<u32>>,
+        },
+    }
+    let mut pending = vec![Work::Visit(index)];
+    let mut sizes = Vec::new();
+    while let Some(work) = pending.pop() {
+        let offset = out.len();
+        let start = match work {
+            Work::Visit(current) => {
+                let kind = data.type_id(current)?;
+                if matches!(kind, V::Object | V::Array) {
+                    let nested = data.nested(current)?;
+                    let mut ids = (kind == V::Object).then(Vec::new);
+                    let marker = pending.len();
+                    pending.push(Work::Finish {
+                        start: offset,
+                        count: 0,
+                        ids: None,
+                    });
+                    for position in 0..nested.child_count {
+                        let child = data.child(nested, position)?;
+                        if let Some(ids) = &mut ids {
+                            if current == index
+                                && let Some(excluded) = excluded
+                                && excluded.contains(&data.child_key(child)?.to_ascii_lowercase())
+                            {
+                                continue;
+                            }
+                            ids.push(
+                                child
+                                    .keys_index
+                                    .ok_or_else(|| Error::internal("VARIANT object child without a key"))?,
+                            );
+                        }
+                        pending.push(Work::Visit(child.values_index));
+                    }
+                    let count = pending.len() - marker - 1;
+                    if nested.child_count > 0 && count == 0 {
+                        return Ok(None);
+                    }
+                    pending[marker] = Work::Finish {
+                        start: offset,
+                        count,
+                        ids,
+                    };
                     continue;
                 }
-                let keys_index = child
-                    .keys_index
-                    .ok_or_else(|| Error::internal("VARIANT object child without a key"))?;
-                ids.push(keys_index);
-                let encoded = encode_value(Some(data), child.values_index, None)?
-                    .ok_or_else(|| Error::internal("VARIANT child without an encoding"))?;
-                children.push(encoded);
+                encode_primitive(data, current, kind, &mut out)?;
+                offset
             }
-            if nested.child_count > 0 && children.is_empty() {
-                return Ok(None);
+            Work::Finish { start, count, ids } => {
+                let first = sizes.len() - count;
+                let fields = ids.as_deref().map(|ids| {
+                    let highest = ids.iter().copied().max().unwrap_or(0);
+                    (ids, byte_length(u64::from(highest)))
+                });
+                encode_nested(
+                    &mut out,
+                    if fields.is_some() { 2 } else { 3 },
+                    fields,
+                    &sizes[first..],
+                );
+                sizes.truncate(first);
+                start
             }
-            let highest = ids.iter().copied().max().unwrap_or(0);
-            encode_nested(
-                &mut out,
-                2,
-                Some((&ids, byte_length(u64::from(highest)))),
-                &children,
-            );
-        }
-        V::Array => {
-            let nested = data.nested(index)?;
-            let mut children = Vec::with_capacity(nested.child_count as usize);
-            for position in 0..nested.child_count {
-                let child = data.child(nested, position)?;
-                let encoded = encode_value(Some(data), child.values_index, None)?
-                    .ok_or_else(|| Error::internal("VARIANT child without an encoding"))?;
-                children.push(encoded);
-            }
-            encode_nested(&mut out, 3, None, &children);
-        }
-        _ => encode_primitive(data, index, type_id, &mut out)?,
+        };
+        out[offset..].reverse();
+        sizes.push(out.len() - start);
     }
+    out.reverse();
     Ok(Some(out))
 }
 
@@ -580,6 +606,10 @@ pub struct AnalyzeData {
     array: Option<Box<AnalyzeData>>,
 }
 
+/// Match 2.0.1's automatic Parquet schema depth limit. Deeper containers
+/// remain intact in the binary value column, without their own typed column.
+const MAX_SHREDDING_DEPTH: usize = 32;
+
 impl AnalyzeData {
     fn count(&self, type_id: V) -> u64 {
         self.type_map.get(&(type_id as u8)).copied().unwrap_or(0)
@@ -592,11 +622,10 @@ impl AnalyzeData {
 
     /// `AnalyzeSchemaInternal`.
     pub fn analyze(&mut self, data: Option<&VariantData>, index: u32) -> Result<()> {
-        // One level per nesting level of the value: on a stack that grows where it runs low.
-        roastedduck_common::stack::grow(|| self.analyze_level(data, index))
+        self.analyze_level(data, index, 0)
     }
 
-    fn analyze_level(&mut self, data: Option<&VariantData>, index: u32) -> Result<()> {
+    fn analyze_level(&mut self, data: Option<&VariantData>, index: u32, depth: usize) -> Result<()> {
         self.total_count += 1;
         let Some(data) = data else {
             self.bump(V::VariantNull, 1);
@@ -605,20 +634,27 @@ impl AnalyzeData {
         let type_id = data.type_id(index)?;
         self.bump(type_id, 1);
         match type_id {
+            V::Object | V::Array if depth >= MAX_SHREDDING_DEPTH => return Ok(()),
             V::Object => {
                 let fields = self.object.get_or_insert_with(ObjectFields::default);
                 let nested = data.nested(index)?;
                 for position in 0..nested.child_count {
                     let child = data.child(nested, position)?;
                     let key = data.child_key(child)?;
-                    fields.entry(key).analyze(Some(data), child.values_index)?;
+                    fields
+                        .entry(key)
+                        .analyze_level(Some(data), child.values_index, depth + 1)?;
                 }
             }
             V::Array => {
                 let element = self.array.get_or_insert_with(Box::default);
                 let nested = data.nested(index)?;
                 for position in 0..nested.child_count {
-                    element.analyze(Some(data), data.child(nested, position)?.values_index)?;
+                    element.analyze_level(
+                        Some(data),
+                        data.child(nested, position)?.values_index,
+                        depth + 1,
+                    )?;
                 }
             }
             V::Decimal => {
@@ -644,6 +680,10 @@ impl AnalyzeData {
 
     /// `ConstructShreddedType`: the type to shred on, if any.
     pub fn shredded_type(&self) -> Option<LogicalType> {
+        self.shredded_type_at(0)
+    }
+
+    fn shredded_type_at(&self, depth: usize) -> Option<LogicalType> {
         if self.count(V::VariantNull) == self.total_count {
             return Some(LogicalType::INTEGER);
         }
@@ -695,9 +735,12 @@ impl AnalyzeData {
         }
         let arrays = self.count(V::Array);
         let objects = self.count(V::Object);
+        if depth >= MAX_SHREDDING_DEPTH && arrays.max(objects) > highest {
+            return Some(LogicalType::variant());
+        }
         if arrays > objects {
             if arrays > highest {
-                let element = self.array.as_ref()?.shredded_type()?;
+                let element = self.array.as_ref()?.shredded_type_at(depth + 1)?;
                 return Some(LogicalType::list(element));
             }
         } else if objects > highest {
@@ -705,7 +748,8 @@ impl AnalyzeData {
                 .object
                 .as_ref()?
                 .iter_in_map_order()
-                .filter_map(|(name, field)| field.shredded_type().map(|ty| (name.to_owned(), ty)))
+                .filter(|(name, _)| !name.is_empty())
+                .filter_map(|(name, field)| field.shredded_type_at(depth + 1).map(|ty| (name.to_owned(), ty)))
                 .collect();
             if fields.is_empty() {
                 return None;

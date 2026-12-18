@@ -201,7 +201,7 @@ fn convert_object(
             VariantValue::add_child(&mut object, name, field);
         }
         if !value.is_null(row.index) {
-            let VariantValue::Object(unshredded) = metadata.decode(value, row)? else {
+            let Some(unshredded) = metadata.decode(value, row)?.into_object() else {
                 return Err(Error::invalid_input(
                     "Partially shredded objects have to encode Object Variants in the 'value'",
                 ));

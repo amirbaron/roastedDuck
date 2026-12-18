@@ -1,5 +1,5 @@
 //! JSON to VARIANT (DuckDB's `json_to_variant.hpp`, `ConvertJSONToVariant`): values are
-//! written depth first; objects become OBJECTs (keys in order, duplicates kept), arrays
+//! written depth first; objects become OBJECTs (first key order, last value), arrays
 //! ARRAYs, strings VARCHAR, unsigned integers UINT64, signed ones INT64 and other numbers
 //! (bignums included) DOUBLE. A JSON `null` at the top is a NULL VARIANT.
 
@@ -77,17 +77,30 @@ impl VariantBuilder {
 
     /// `ConvertJSON`: appends value `val`; `false` if it cannot be converted.
     fn convert(&mut self, doc: &Doc<'_>, val: ValId) -> Result<bool> {
+        // Keep the destination slot with each pending child. Its value index
+        // is known only after the preceding siblings and their descendants.
+        let mut pending = Vec::new();
+        if !self.append_node(doc, val, &mut pending)? {
+            return Ok(false);
+        }
+        while let Some((slot, child)) = pending.pop() {
+            self.data.children[slot].values_index = index(self.data.values.len())?;
+            if !self.append_node(doc, child, &mut pending)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn append_node(&mut self, doc: &Doc<'_>, val: ValId, pending: &mut Vec<(usize, ValId)>) -> Result<bool> {
         match doc.get_type(val) {
             ValType::Null | ValType::None => self.metadata(VariantLogicalType::VariantNull)?,
             ValType::Arr => {
                 self.metadata(VariantLogicalType::Array)?;
                 let start = self.container(doc.len(val), None)?;
-                for (i, element) in doc.arr_iter(val).enumerate() {
-                    self.data.children[start + i].values_index = index(self.data.values.len())?;
-                    if !self.convert(doc, element)? {
-                        return Ok(false);
-                    }
-                }
+                let first = pending.len();
+                pending.extend(doc.arr_iter(val).enumerate().map(|(i, child)| (start + i, child)));
+                pending[first..].reverse();
             }
             ValType::Obj => {
                 self.metadata(VariantLogicalType::Object)?;
@@ -125,12 +138,13 @@ impl VariantBuilder {
                     .map(|(key, _)| roastedduck_common::ByteString::from(*key))
                     .collect();
                 let start = self.container(entries.len(), Some(keys))?;
-                for (i, (_, child)) in entries.into_iter().enumerate() {
-                    self.data.children[start + i].values_index = index(self.data.values.len())?;
-                    if !self.convert(doc, child)? {
-                        return Ok(false);
-                    }
-                }
+                pending.extend(
+                    entries
+                        .into_iter()
+                        .enumerate()
+                        .rev()
+                        .map(|(i, (_, child))| (start + i, child)),
+                );
             }
             ValType::Str => {
                 self.metadata(VariantLogicalType::Varchar)?;
@@ -210,4 +224,23 @@ pub(crate) fn json_to_variant_cast() -> BoundCastInfo {
             Ok(success)
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_round_trip_preserves_siblings_and_last_duplicate() -> Result<()> {
+        let deep = format!("{}42{}", "[".repeat(50_000), "]".repeat(50_000));
+        let input = format!(r#"{{"z":false,"a":{deep},"z":true}}"#);
+        let mut arena = JsonArena::default();
+        let doc = read_document(&mut arena, input.as_bytes())?;
+        let mut builder = VariantBuilder::default();
+        assert!(builder.convert(&arena.doc(), doc.root)?);
+        let mut output = Vec::new();
+        crate::variant_to_json::write_variant(&builder.data, 0, &mut output)?;
+        assert_eq!(output, format!(r#"{{"a":{deep},"z":true}}"#).as_bytes());
+        Ok(())
+    }
 }

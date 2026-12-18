@@ -1176,7 +1176,7 @@ fn unshred_typed_value(
                 VariantValue::add_child(&mut object, name, value);
             }
             if overlay != 0
-                && let VariantValue::Object(leftover) = unshredded_value(variant, overlay)?
+                && let Some(leftover) = unshredded_value(variant, overlay)?.into_object()
             {
                 for (key, value) in leftover {
                     VariantValue::add_child(&mut object, &key, value);

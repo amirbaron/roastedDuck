@@ -22,3 +22,53 @@ fn raw_variant_dictionary_keys_round_trip() {
         assert_eq!(native[0].as_ref().unwrap().keys, vec![key]);
     }
 }
+
+#[test]
+fn deep_variant_round_trip_and_schema_cutoff() {
+    use roastedduck_parquet::variant::write::{AnalyzeData, encode_value};
+    use roastedduck_types::LogicalTypeId;
+    use roastedduck_types::variant_value::to_variant_data;
+
+    let mut value = VariantValue::Primitive(Value::boolean(true));
+    for i in 0..40_000 {
+        value = if i % 2 == 0 {
+            VariantValue::Object([("k".into(), value)].into_iter().collect())
+        } else {
+            VariantValue::Array(vec![value])
+        };
+    }
+    let rows = to_variant_data(&[value]).unwrap();
+    let data = rows[0].as_ref().unwrap();
+    let mut stats = AnalyzeData::default();
+    stats.analyze(Some(data), 0).unwrap();
+    let schema = stats.shredded_type().unwrap();
+    let mut ty = &schema;
+    for _ in 0..16 {
+        let fields = ty.child_type().unwrap().struct_children().unwrap();
+        assert_eq!(fields.len(), 1);
+        ty = &fields[0].1;
+    }
+    assert_eq!(ty.id(), LogicalTypeId::Variant);
+    let metadata = VariantMetadata::new(&metadata_blob(&data.keys).unwrap()).unwrap();
+    let bytes = encode_value(Some(data), 0, None).unwrap().unwrap();
+    let decoded = decode(&metadata, &bytes, 0).unwrap();
+    assert_eq!(to_variant_data(&[decoded]).unwrap(), rows);
+    assert!(decode(&metadata, &bytes[..bytes.len() - 1], 0).is_err());
+}
+
+#[test]
+fn sibling_offsets_and_excluded_keys() {
+    use roastedduck_parquet::variant::write::encode_value;
+    use roastedduck_types::variant_value::to_variant_data;
+    // {"a":[true,false],"b":false} with nested offsets relative to each payload.
+    let metadata = VariantMetadata::new(&metadata_blob(&["a".into(), "b".into()]).unwrap()).unwrap();
+    let bytes = [2, 2, 0, 1, 0, 7, 8, 3, 2, 0, 1, 2, 4, 8, 8];
+    let rows = to_variant_data(&[decode(&metadata, &bytes, 0).unwrap()]).unwrap();
+    let row = rows[0].as_ref();
+    assert_eq!(encode_value(row, 0, None).unwrap().unwrap(), bytes);
+    let excluded = ["a".into()].into_iter().collect();
+    assert_eq!(
+        encode_value(row, 0, Some(&excluded)).unwrap().unwrap(),
+        [2, 1, 1, 0, 1, 8]
+    );
+}

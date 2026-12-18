@@ -193,66 +193,114 @@ fn decode_primitive(primitive_type: u8, data: &[u8], offset: usize) -> Result<Va
     Ok(VariantValue::Primitive(value))
 }
 
-/// `VariantBinaryDecoder::Decode`: the value at `offset` of `data`.
-pub fn decode(metadata: &VariantMetadata, data: &[u8], offset: usize) -> Result<VariantValue> {
-    let Some(&header) = data.get(offset) else {
-        return Err(corrupt_value());
-    };
-    let offset = offset + 1;
-    let value_header = header >> 2;
-    match header & 0x3 {
-        0 => decode_primitive(value_header, data, offset),
-        1 => {
-            let size = usize::from(value_header);
-            let bytes = data.get(offset..offset + size).ok_or_else(corrupt_value)?;
-            Ok(VariantValue::Primitive(checked_string(bytes)?))
+/// One unfinished Parquet container. Offsets are relative to the start of
+/// the payload, after the optional object field ids and the offset table.
+struct DecodeFrame {
+    value: VariantValue,
+    remaining: usize,
+    id_width: usize,
+    ids: usize,
+    offset_width: usize,
+    offsets: usize,
+    payload: usize,
+    next: usize,
+}
+
+impl DecodeFrame {
+    fn new(data: &[u8], offset: usize, header: u8) -> Result<Self> {
+        let object = header & 3 == 2;
+        let id_width = if object {
+            usize::from((header >> 4) & 3) + 1
+        } else {
+            0
+        };
+        let offset_width = usize::from((header >> 2) & 3) + 1;
+        let large = header & (if object { 0x40 } else { 0x10 }) != 0;
+        let (count, ids) = element_count(data, offset, large)?;
+        let mut offsets = count
+            .checked_mul(id_width)
+            .and_then(|size| ids.checked_add(size))
+            .ok_or_else(corrupt_value)?;
+        let payload = count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(offset_width))
+            .and_then(|size| offsets.checked_add(size))
+            .ok_or_else(corrupt_value)?;
+        let next = read_le(offset_width, data, &mut offsets)?;
+        let value = if object {
+            VariantValue::Object(BTreeMap::new())
+        } else {
+            VariantValue::Array(Vec::with_capacity(count.min(data.len())))
+        };
+        Ok(Self {
+            value,
+            remaining: count,
+            id_width,
+            ids,
+            offset_width,
+            offsets,
+            payload,
+            next,
+        })
+    }
+
+    fn next_child(&mut self, data: &[u8]) -> Result<Option<usize>> {
+        if self.remaining == 0 {
+            return Ok(None);
         }
-        2 => {
-            let field_offset_size = usize::from(value_header & 0x3) + 1;
-            let field_id_size = usize::from((value_header >> 2) & 0x3) + 1;
-            let is_large = (value_header >> 4) & 0x1 != 0;
-            let (count, offset) = element_count(data, offset, is_large)?;
-            let mut field_ids_offset = offset;
-            let mut field_offsets_offset = count
-                .checked_mul(field_id_size)
-                .and_then(|size| size.checked_add(offset))
-                .ok_or_else(corrupt_value)?;
-            let values_offset = count
-                .checked_add(1)
-                .and_then(|count| count.checked_mul(field_offset_size))
-                .and_then(|size| size.checked_add(field_offsets_offset))
-                .ok_or_else(corrupt_value)?;
-            let mut last_offset = read_le(field_offset_size, data, &mut field_offsets_offset)?;
-            let mut fields = BTreeMap::new();
-            for _ in 0..count {
-                let field_id = read_le(field_id_size, data, &mut field_ids_offset)?;
-                let next_offset = read_le(field_offset_size, data, &mut field_offsets_offset)?;
-                let value = decode(metadata, data, values_offset.saturating_add(last_offset))?;
-                let key = metadata.strings.get(field_id).ok_or_else(corrupt_value)?;
-                VariantValue::add_child(&mut fields, key, value);
-                last_offset = next_offset;
+        self.remaining -= 1;
+        let offset = self.payload.checked_add(self.next).ok_or_else(corrupt_value)?;
+        self.next = read_le(self.offset_width, data, &mut self.offsets)?;
+        Ok(Some(offset))
+    }
+
+    fn append(&mut self, metadata: &VariantMetadata, data: &[u8], child: VariantValue) -> Result<()> {
+        match &mut self.value {
+            VariantValue::Object(fields) => {
+                let id = read_le(self.id_width, data, &mut self.ids)?;
+                VariantValue::add_child(fields, metadata.strings.get(id).ok_or_else(corrupt_value)?, child);
             }
-            Ok(VariantValue::Object(fields))
+            VariantValue::Array(items) => items.push(child),
+            _ => return Err(corrupt_value()),
         }
-        _ => {
-            let field_offset_size = usize::from(value_header & 0x3) + 1;
-            let is_large = (value_header >> 2) & 0x1 != 0;
-            let (count, offset) = element_count(data, offset, is_large)?;
-            let mut field_offsets_offset = offset;
-            let values_offset = count
-                .checked_add(1)
-                .and_then(|count| count.checked_mul(field_offset_size))
-                .and_then(|size| size.checked_add(offset))
-                .ok_or_else(corrupt_value)?;
-            let mut last_offset = read_le(field_offset_size, data, &mut field_offsets_offset)?;
-            let mut items = Vec::with_capacity(count.min(data.len()));
-            for _ in 0..count {
-                let next_offset = read_le(field_offset_size, data, &mut field_offsets_offset)?;
-                items.push(decode(metadata, data, values_offset.saturating_add(last_offset))?);
-                last_offset = next_offset;
+        Ok(())
+    }
+}
+
+/// `VariantBinaryDecoder::Decode`: decode depth first without using a call
+/// frame for each nested value. Close parents as their last children finish.
+pub fn decode(metadata: &VariantMetadata, data: &[u8], mut offset: usize) -> Result<VariantValue> {
+    let mut stack = Vec::new();
+    'visit: loop {
+        let header = *data.get(offset).ok_or_else(corrupt_value)?;
+        offset += 1;
+        let mut value = match header & 3 {
+            0 => decode_primitive(header >> 2, data, offset)?,
+            1 => {
+                let size = usize::from(header >> 2);
+                let bytes = data.get(offset..offset + size).ok_or_else(corrupt_value)?;
+                VariantValue::Primitive(checked_string(bytes)?)
             }
-            Ok(VariantValue::array(items))
+            _ => {
+                let mut frame = DecodeFrame::new(data, offset, header)?;
+                if let Some(child) = frame.next_child(data)? {
+                    stack.push(frame);
+                    offset = child;
+                    continue;
+                }
+                frame.value
+            }
+        };
+        while let Some(mut frame) = stack.pop() {
+            frame.append(metadata, data, value)?;
+            if let Some(child) = frame.next_child(data)? {
+                stack.push(frame);
+                offset = child;
+                continue 'visit;
+            }
+            value = frame.value;
         }
+        return Ok(value);
     }
 }
 

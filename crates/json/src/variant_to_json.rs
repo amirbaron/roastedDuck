@@ -12,41 +12,55 @@ use crate::yyjson::{write_f64, write_i64, write_raw, write_string, write_u64};
 
 /// Appends value `index` of `data` as JSON (`VariantVisitor<JSONConverter>::Visit`).
 pub(crate) fn write_variant(data: &VariantData, index: u32, out: &mut Vec<u8>) -> Result<()> {
-    let type_id = data.type_id(index)?;
-    match type_id {
-        V::VariantNull => out.extend_from_slice(b"null"),
-        V::BoolTrue => out.extend_from_slice(b"true"),
-        V::BoolFalse => out.extend_from_slice(b"false"),
-        V::Array => {
-            let nested = data.nested(index)?;
-            out.push(b'[');
-            for i in 0..nested.child_count {
-                if i > 0 {
-                    out.push(b',');
-                }
-                write_variant(data, data.child(nested, i)?.values_index, out)?;
-            }
-            out.push(b']');
-        }
-        V::Object => {
-            // 2.0.1 visits the object items sorted by key (`VisitObjectItems`).
-            let nested = data.nested(index)?;
-            out.push(b'{');
-            for (i, child) in data.sorted_object_children(nested)?.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                write_string(out, data.child_key(child)?.as_bytes());
+    enum Step<'a> {
+        Value(u32),
+        Key(&'a [u8]),
+        Byte(u8),
+    }
+    let mut pending = Vec::new();
+    let mut next = Some(Step::Value(index));
+    while let Some(step) = next {
+        match step {
+            Step::Byte(byte) => out.push(byte),
+            Step::Key(key) => {
+                write_string(out, key);
                 out.push(b':');
-                write_variant(data, child.values_index, out)?;
             }
-            out.push(b'}');
+            Step::Value(index) => {
+                let kind = data.type_id(index)?;
+                match kind {
+                    V::VariantNull => out.extend_from_slice(b"null"),
+                    V::BoolTrue => out.extend_from_slice(b"true"),
+                    V::BoolFalse => out.extend_from_slice(b"false"),
+                    V::Array => {
+                        let nested = data.nested(index)?;
+                        out.push(b'[');
+                        pending.push(Step::Byte(b']'));
+                        for i in (0..nested.child_count).rev() {
+                            pending.push(Step::Value(data.child(nested, i)?.values_index));
+                            if i > 0 {
+                                pending.push(Step::Byte(b','));
+                            }
+                        }
+                    }
+                    V::Object => {
+                        let nested = data.nested(index)?;
+                        out.push(b'{');
+                        pending.push(Step::Byte(b'}'));
+                        for (i, child) in data.sorted_object_children(nested)?.into_iter().enumerate().rev() {
+                            pending.push(Step::Value(child.values_index));
+                            pending.push(Step::Key(data.child_key(child)?.as_bytes()));
+                            if i > 0 {
+                                pending.push(Step::Byte(b','));
+                            }
+                        }
+                    }
+                    V::Varchar => write_string(out, data.string(index)?),
+                    _ => write_scalar(kind, &data.to_sql_value(index)?, out)?,
+                }
+            }
         }
-        V::Varchar => write_string(out, data.string(index)?),
-        _ => {
-            let value = data.to_sql_value(index)?;
-            write_scalar(type_id, &value, out)?;
-        }
+        next = pending.pop();
     }
     Ok(())
 }

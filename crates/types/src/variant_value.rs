@@ -24,7 +24,35 @@ pub enum VariantValue {
     Array(Vec<VariantValue>),
 }
 
+// A decoded Parquet value can be tens of thousands of containers deep.
+// Detach descendants before dropping their parents, including on decoding errors.
+impl Drop for VariantValue {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        self.take_children(&mut pending);
+        while let Some(mut child) = pending.pop() {
+            child.take_children(&mut pending);
+        }
+    }
+}
+
 impl VariantValue {
+    fn take_children(&mut self, pending: &mut Vec<Self>) {
+        match self {
+            Self::Array(items) => pending.append(items),
+            Self::Object(fields) => pending.extend(std::mem::take(fields).into_values()),
+            Self::Missing | Self::Primitive(_) => {}
+        }
+    }
+
+    /// Take ownership of the fields of a decoded object.
+    pub fn into_object(mut self) -> Option<BTreeMap<ByteString, Self>> {
+        match &mut self {
+            Self::Object(fields) => Some(std::mem::take(fields)),
+            _ => None,
+        }
+    }
+
     /// The variant null (`VariantValue::NullValue`).
     pub fn null() -> Self {
         Self::Primitive(Value::default())
@@ -93,54 +121,65 @@ fn u32_of(value: usize) -> Result<u32> {
 
 /// `ConvertValue`: appends `value` (and its children) to the row's lists.
 fn convert_value(value: &VariantValue, data: &mut VariantData) -> Result<()> {
-    let entry = |data: &VariantData, type_id: VariantLogicalType| -> Result<VariantEntry> {
-        Ok(VariantEntry {
-            type_id: type_id as u8,
-            byte_offset: u32_of(data.data.len())?,
-        })
-    };
-    match value {
-        VariantValue::Missing => Err(Error::internal("VariantValueType not handled")),
-        VariantValue::Object(fields) => {
-            let object = entry(data, VariantLogicalType::Object)?;
-            data.values.push(object);
-            varint_encode(fields.len() as u64, &mut data.data);
-            if !fields.is_empty() {
-                let start = data.children.len();
-                varint_encode(start as u64, &mut data.data);
-                data.children
-                    .resize(start + fields.len(), VariantChild::default());
-                for (index, (key, child)) in fields.iter().enumerate() {
-                    data.children[start + index] = VariantChild {
-                        keys_index: Some(u32_of(data.keys.len())?),
-                        values_index: u32_of(data.values.len())?,
-                    };
-                    data.keys.push(key.clone());
-                    convert_value(child, data)?;
-                }
+    // The dictionary follows depth-first traversal. Reserve the sibling
+    // slots together but assign keys and value indices only on entry.
+    let mut pending = Vec::new();
+    let mut current = value;
+    loop {
+        match current {
+            VariantValue::Missing => return Err(Error::internal("VariantValueType not handled")),
+            VariantValue::Primitive(primitive) => convert_primitive(primitive, data)?,
+            VariantValue::Object(fields) => {
+                let start = reserve_children(data, VariantLogicalType::Object, fields.len())?;
+                pending.extend(
+                    fields
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .map(|(i, (key, child))| (start + i, Some(key), child)),
+                );
             }
-            Ok(())
-        }
-        VariantValue::Array(items) => {
-            let array = entry(data, VariantLogicalType::Array)?;
-            data.values.push(array);
-            varint_encode(items.len() as u64, &mut data.data);
-            if !items.is_empty() {
-                let start = data.children.len();
-                varint_encode(start as u64, &mut data.data);
-                data.children.resize(start + items.len(), VariantChild::default());
-                for (index, item) in items.iter().enumerate() {
-                    data.children[start + index] = VariantChild {
-                        keys_index: None,
-                        values_index: u32_of(data.values.len())?,
-                    };
-                    convert_value(item, data)?;
-                }
+            VariantValue::Array(items) => {
+                let start = reserve_children(data, VariantLogicalType::Array, items.len())?;
+                pending.extend(
+                    items
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .map(|(i, item)| (start + i, None, item)),
+                );
             }
-            Ok(())
         }
-        VariantValue::Primitive(primitive) => convert_primitive(primitive, data),
+        let Some((slot, key, child)) = pending.pop() else {
+            return Ok(());
+        };
+        let keys_index = if let Some(key) = key {
+            let index = u32_of(data.keys.len())?;
+            data.keys.push(key.clone());
+            Some(index)
+        } else {
+            None
+        };
+        data.children[slot] = VariantChild {
+            keys_index,
+            values_index: u32_of(data.values.len())?,
+        };
+        current = child;
     }
+}
+
+fn reserve_children(data: &mut VariantData, kind: VariantLogicalType, count: usize) -> Result<usize> {
+    data.values.push(VariantEntry {
+        type_id: kind as u8,
+        byte_offset: u32_of(data.data.len())?,
+    });
+    varint_encode(count as u64, &mut data.data);
+    let start = data.children.len();
+    if count > 0 {
+        varint_encode(start as u64, &mut data.data);
+        data.children.resize(start + count, VariantChild::default());
+    }
+    Ok(start)
 }
 
 /// The primitive case of `ConvertValue`: the type tag and the payload.
