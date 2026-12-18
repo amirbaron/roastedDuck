@@ -1,21 +1,21 @@
 # roastedduck conformance dashboard
 
-**5903 of 6919 C++ passes also pass on Rust.**
+**5908 of 6919 C++ passes also pass on Rust.**
 
 | Measure | Files |
 |---|---:|
-| C++ passes without a Rust pass | 1016 |
-| Rust passes | 5949 |
+| C++ passes without a Rust pass | 1011 |
+| Rust passes | 5954 |
 | Rust passes where C++ skipped | 46 |
 | Rust passes where C++ failed or had no verdict | 0 |
 | Both engines skipped for the same reason | 52 |
-| Rust failures | 1021 |
+| Rust failures | 1016 |
 | Failures reporting a caught task panic | 0 |
 | Rust crashes | 0 |
 | Rust timeouts | 0 |
 | Missing Rust results | 0 |
 
-The regression check counts Rust passes and matching skips together (6001 of 7024). The last column below uses this count.
+The regression check counts Rust passes and matching skips together (6006 of 7024). The last column below uses this count.
 
 | group | files | C++ pass | C++ skip | C++ fail | Rust passes + matching skips | both pass | Rust pass, C++ skip | both skip | Rust fail | Rust crash/timeout | Rust skip (C++ pass) | Passes + matching skips % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -58,14 +58,14 @@ The regression check counts Rust passes and matching skips together (6001 of 702
 | test/sql/aoc24 | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/append | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/attach | 116 | 106 | 10 | 0 | 109 | 100 | 5 | 4 | 7 | 0 | 0 | 94.0% |
-| test/sql/binder | 44 | 44 | 0 | 0 | 40 | 40 | 0 | 0 | 4 | 0 | 0 | 90.9% |
+| test/sql/binder | 44 | 44 | 0 | 0 | 41 | 41 | 0 | 0 | 3 | 0 | 0 | 93.2% |
 | test/sql/cast | 53 | 53 | 0 | 0 | 38 | 38 | 0 | 0 | 15 | 0 | 0 | 71.7% |
 | test/sql/catalog | 189 | 188 | 1 | 0 | 174 | 173 | 0 | 1 | 15 | 0 | 0 | 92.1% |
 | test/sql/collate | 42 | 42 | 0 | 0 | 26 | 26 | 0 | 0 | 16 | 0 | 0 | 61.9% |
 | test/sql/conjunction | 3 | 3 | 0 | 0 | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/connect | 7 | 2 | 5 | 0 | 5 | 0 | 0 | 5 | 2 | 0 | 0 | 71.4% |
 | test/sql/constraints | 57 | 57 | 0 | 0 | 52 | 52 | 0 | 0 | 5 | 0 | 0 | 91.2% |
-| test/sql/copy | 749 | 725 | 24 | 0 | 663 | 641 | 19 | 3 | 85 | 0 | 1 | 88.5% |
+| test/sql/copy | 749 | 725 | 24 | 0 | 664 | 642 | 19 | 3 | 84 | 0 | 1 | 88.7% |
 | test/sql/copy_database | 13 | 13 | 0 | 0 | 11 | 11 | 0 | 0 | 2 | 0 | 0 | 84.6% |
 | test/sql/create | 18 | 18 | 0 | 0 | 15 | 15 | 0 | 0 | 3 | 0 | 0 | 83.3% |
 | test/sql/cte | 107 | 107 | 0 | 0 | 79 | 79 | 0 | 0 | 28 | 0 | 0 | 73.8% |
@@ -77,7 +77,7 @@ The regression check counts Rust passes and matching skips together (6001 of 702
 | test/sql/export | 27 | 27 | 0 | 0 | 23 | 23 | 0 | 0 | 4 | 0 | 0 | 85.2% |
 | test/sql/extensions | 18 | 14 | 4 | 0 | 14 | 10 | 1 | 3 | 4 | 0 | 0 | 77.8% |
 | test/sql/filter | 24 | 24 | 0 | 0 | 20 | 20 | 0 | 0 | 4 | 0 | 0 | 83.3% |
-| test/sql/function | 505 | 503 | 2 | 0 | 428 | 426 | 0 | 2 | 77 | 0 | 0 | 84.8% |
+| test/sql/function | 505 | 503 | 2 | 0 | 429 | 427 | 0 | 2 | 76 | 0 | 0 | 85.0% |
 | test/sql/generated_columns | 40 | 40 | 0 | 0 | 38 | 38 | 0 | 0 | 2 | 0 | 0 | 95.0% |
 | test/sql/index | 169 | 169 | 0 | 0 | 158 | 158 | 0 | 0 | 11 | 0 | 0 | 93.5% |
 | test/sql/insert | 19 | 19 | 0 | 0 | 19 | 19 | 0 | 0 | 0 | 0 | 0 | 100.0% |
@@ -110,7 +110,7 @@ The regression check counts Rust passes and matching skips together (6001 of 702
 | test/sql/select | 9 | 9 | 0 | 0 | 8 | 8 | 0 | 0 | 1 | 0 | 0 | 88.9% |
 | test/sql/serialization | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0.0% |
 | test/sql/setops | 30 | 30 | 0 | 0 | 26 | 26 | 0 | 0 | 4 | 0 | 0 | 86.7% |
-| test/sql/settings | 57 | 56 | 1 | 0 | 48 | 47 | 1 | 0 | 9 | 0 | 0 | 84.2% |
+| test/sql/settings | 57 | 56 | 1 | 0 | 50 | 49 | 1 | 0 | 7 | 0 | 0 | 87.7% |
 | test/sql/show_select | 14 | 14 | 0 | 0 | 14 | 14 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/sql_export | 98 | 98 | 0 | 0 | 37 | 37 | 0 | 0 | 61 | 0 | 0 | 37.8% |
 | test/sql/storage | 845 | 822 | 23 | 0 | 807 | 786 | 13 | 8 | 37 | 0 | 1 | 95.5% |
@@ -135,4 +135,4 @@ The regression check counts Rust passes and matching skips together (6001 of 702
 | test/sqlite | 4 | 4 | 0 | 0 | 4 | 4 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sqlite/tags | 4 | 0 | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 | 0 | 100.0% |
 | test/sqlserver | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| **total** | 7024 | 6919 | 105 | 0 | 6001 | 5903 | 46 | 52 | 1021 | 0 | 2 | 85.4% |
+| **total** | 7024 | 6919 | 105 | 0 | 6006 | 5908 | 46 | 52 | 1016 | 0 | 2 | 85.5% |
