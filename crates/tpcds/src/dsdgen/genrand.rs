@@ -25,13 +25,12 @@ pub(crate) const ALPHANUM: &[u8] = b"abcdefghijklmnopqrstuvxyzABCDEFGHIJKLMNOPQR
 /// `DIGITS`.
 pub(crate) const DIGITS: &[u8] = b"0123456789";
 
-/// The seeds of the streams (`Streams[].nSeed` and `nInitialSeed`). DuckDB's dsdgen never
-/// calls `row_stop`, so the per-row usage counts of the streams are never read and are not
-/// kept.
+/// Seeds and per-row draw counts of the dsdgen streams.
 #[derive(Clone, Debug)]
 pub(crate) struct Streams {
     seeds: Vec<i64>,
     initial_seeds: Vec<i64>,
+    used: Vec<usize>,
 }
 
 impl Streams {
@@ -53,6 +52,7 @@ impl Streams {
         }
         Self {
             initial_seeds: seeds.clone(),
+            used: vec![0; MAX_COLUMN + 1],
             seeds,
         }
     }
@@ -60,6 +60,7 @@ impl Streams {
     /// `next_random`.
     #[inline]
     pub(crate) fn next_random(&mut self, stream: usize) -> i64 {
+        self.used[stream] += 1;
         let seed = &mut self.seeds[stream];
         let div = *seed / Q;
         let rem = *seed - Q * div;
@@ -69,6 +70,26 @@ impl Streams {
         }
         *seed = next;
         next
+    }
+
+    /// DuckDB 2.0.1 calls row_stop after each parent row. Advance short
+    /// streams to their scheduled boundary, including the child return table.
+    pub(crate) fn row_stop(&mut self, mut table: usize) {
+        use super::stream_draws::DRAWS;
+        use super::tdefs::{FL_PARENT, get_simple_tdefs_by_number};
+        loop {
+            let def = get_simple_tdefs_by_number(table);
+            for stream in def.first_column..=def.last_column {
+                for _ in self.used[stream]..usize::from(DRAWS[stream]) {
+                    self.next_random(stream);
+                }
+                self.used[stream] = 0;
+            }
+            if !def.is(FL_PARENT) {
+                break;
+            }
+            table = def.param as usize;
+        }
     }
 
     /// `skip_random`: sets `stream` to its value `count` draws after its initial seed.

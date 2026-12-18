@@ -23,6 +23,7 @@ mod scd;
 mod schema;
 mod skip_days;
 #[allow(dead_code, reason = "generated: every table of `tables.h`")]
+mod stream_draws;
 mod tables;
 mod tdefs;
 mod tdefs_data;
@@ -534,6 +535,7 @@ fn run_job(job: Job, scale: f64, writers: &[TableWriter]) -> Result<()> {
     let mut generator = Generator::new(job.table, &mut ctx)?;
     for index in job.first..job.first + job.count {
         generator.mk(&mut ctx, &mut out, index)?;
+        ctx.rng.row_stop(job.table);
     }
     out.flush()?;
     // The part is done: append it in its turn.

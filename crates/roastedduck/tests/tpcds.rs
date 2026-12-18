@@ -1,6 +1,6 @@
 //! The TPC-DS extension: `dsdgen` generates DuckDB's data, row for row.
 //!
-//! The fingerprints are DuckDB 1.5.6's `bit_xor(hash(rowid, *COLUMNS(*)))` of each table,
+//! The fingerprints are DuckDB 2.0.1's `bit_xor(hash(rowid, *COLUMNS(*)))` of each table,
 //! which covers every value and its row position.
 #![allow(clippy::unwrap_used)]
 
@@ -40,28 +40,28 @@ fn assert_fingerprints(connection: &mut Connection, suffix: &str, expected: &[(&
 /// DuckDB's tables at SF 0.01.
 const SF0_01: [(&str, &str, &str); 24] = [
     ("call_center", "1", "1944090953861531479"),
-    ("catalog_page", "11718", "3826883159209534738"),
-    ("catalog_returns", "1358", "7425355191937031328"),
-    ("catalog_sales", "14313", "17840822462392974645"),
-    ("customer", "1000", "3770749845111467835"),
-    ("customer_address", "500", "897589536006385782"),
+    ("catalog_page", "11718", "11671235246639926150"),
+    ("catalog_returns", "1377", "4842331931689897312"),
+    ("catalog_sales", "14313", "6134739652182673824"),
+    ("customer", "1000", "3428285345493235189"),
+    ("customer_address", "500", "15783098458860196893"),
     ("customer_demographics", "19208", "9341822430451809993"),
     ("date_dim", "73049", "6176409018532978672"),
     ("household_demographics", "7200", "126212023640649607"),
     ("income_band", "20", "8513393290920467437"),
     ("inventory", "23490", "15420259478691105587"),
-    ("item", "180", "5695718238752074752"),
-    ("promotion", "3", "13990160250973656369"),
+    ("item", "180", "9964580203089157043"),
+    ("promotion", "3", "448259894954943508"),
     ("reason", "1", "14441912238429149690"),
     ("ship_mode", "20", "13393619709370694191"),
     ("store", "1", "1453242478416003135"),
-    ("store_returns", "2810", "8188629775977580617"),
-    ("store_sales", "28810", "5895575359592603745"),
+    ("store_returns", "2829", "7345643750007471014"),
+    ("store_sales", "28810", "10953662434262940888"),
     ("time_dim", "86400", "13144900238045725405"),
     ("warehouse", "1", "2530142916008107245"),
     ("web_page", "1", "2263845820916138289"),
-    ("web_returns", "679", "12245523135078263930"),
-    ("web_sales", "7212", "16575409801754172175"),
+    ("web_returns", "685", "930751477599373481"),
+    ("web_sales", "7212", "13622414784689484359"),
     ("web_site", "1", "9427992427625808376"),
 ];
 

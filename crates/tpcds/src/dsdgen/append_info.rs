@@ -191,15 +191,40 @@ pub(crate) struct RowAppender {
     columns: Vec<ColumnBuffer>,
     /// The next column of the current row.
     column: usize,
-    /// The NULL columns of the current row.
+    /// The NULL columns of the current row and the generator bit for each SQL column.
     nulls: u64,
+    null_masks: Vec<u64>,
     rows: usize,
+}
+
+/// In 2.0.1 the appenders pass the generator column id, which can differ
+/// from the SQL position. These are the non-identity mappings in w_*.cpp.
+fn null_mask(table: usize, position: usize) -> u64 {
+    use super::tables::{CALL_CENTER, CATALOG_PAGE, CATALOG_SALES, SHIP_MODE, STORE, STORE_SALES};
+    let bit = match (table, position) {
+        // All address fields use CC_ADDRESS.
+        (CALL_CENTER, 20..=30) => 30,
+        // CP_PROMO_ID isn't emitted.
+        (CATALOG_PAGE, 4..) => position + 1,
+        // Discount, wholesale cost, list price and tax precede the coupon.
+        (CATALOG_SALES, 22) => 24,
+        (CATALOG_SALES, 24..=26) => position + 1,
+        (CATALOG_SALES, 27) => 22,
+        (SHIP_MODE, 4) => 5,
+        (SHIP_MODE, 5) => 4,
+        // Store tax is generated before geography but appended last.
+        (STORE, 11..=27) => position + 1,
+        (STORE, 28) => 11,
+        // Both discount and coupon read SS_PRICING_COUPON_AMT.
+        (STORE_SALES, 19) => 14,
+        (STORE_SALES, 20..) => position - 1,
+        _ => position,
+    };
+    1u64 << bit
 }
 
 impl RowAppender {
     pub(crate) fn new(table: usize, info: &TableInfo) -> Self {
-        // `nullCheck(first_column + i)` reads bit `i` of the table's bitmap: every table has
-        // at least as many streams as columns.
         let tdef = get_simple_tdefs_by_number(table);
         debug_assert!(tdef.first_column + info.columns.len() <= tdef.last_column + 1);
         debug_assert_eq!(get_table_from_column(tdef.last_column), table);
@@ -212,6 +237,7 @@ impl RowAppender {
                 .collect(),
             column: 0,
             nulls: 0,
+            null_masks: (0..info.columns.len()).map(|i| null_mask(table, i)).collect(),
             rows: 0,
         }
     }
@@ -229,15 +255,15 @@ impl RowAppender {
         let column = self.column;
         self.column += 1;
         (
-            column < 64 && self.nulls >> column & 1 != 0,
+            self.nulls & self.null_masks[column] != 0,
             &mut self.columns[column],
         )
     }
 
-    /// `append_varchar`.
+    /// `append_varchar`: unset and empty generator strings are SQL NULL.
     pub(crate) fn varchar(&mut self, value: &str) -> Result<&mut Self> {
         let (null, column) = self.next();
-        if null {
+        if null || value.is_empty() {
             column.push_null();
         } else {
             column.push_str(value)?;
