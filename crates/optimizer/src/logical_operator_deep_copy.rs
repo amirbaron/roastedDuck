@@ -59,6 +59,7 @@ fn replace_table_indexes(
         }
         LogicalKind::Insert(insert) => replace(&mut insert.table_index),
         LogicalKind::Delete(delete) => replace(&mut delete.table_index),
+        LogicalKind::CopyToFile(copy) => replace(&mut copy.table_index),
         LogicalKind::MergeInto(merge) => replace(&mut merge.table_index),
         _ => {}
     }

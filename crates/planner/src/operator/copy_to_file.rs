@@ -301,6 +301,8 @@ impl FilenamePattern {
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct LogicalCopyToFile {
+    /// COPY results can feed a CTE. Each writer introduces its own output bindings.
+    pub table_index: u64,
     pub function: CopyFunction,
     pub bind_data: Arc<dyn FunctionData>,
     pub file_path: roastedduck_common::ByteString,

@@ -339,10 +339,22 @@ impl TopNWindowElimination<'_> {
             }
             return Ok(());
         };
-        // A filter over projections over the window.
-        if op.types.len() != op.column_bindings().len() {
-            op.resolve_operator_types()?;
+        // A nested Top-N may replace the bindings referenced by both the
+        // outer window and its filter. Carry replacements to the owner
+        // before snapshotting the outer projection and aggregate payload.
+        let mut window = &mut op.children[0];
+        for _ in 0..projection_depth {
+            window = &mut window.children[0];
         }
+        let mut nested = Replacer::default();
+        if let Some(input) = window.children.first_mut() {
+            self.optimize_internal(input, &mut nested)?;
+        }
+        if !nested.replacer.replacement_bindings.is_empty() {
+            nested.visit_operator(op);
+            replacer.replacer.replacement_bindings.extend(nested.replacer.replacement_bindings);
+        }
+        op.resolve_operator_types()?;
         let topmost_bindings = op.column_bindings();
         let topmost_types = op.types.clone();
         let Some(mut new_bindings) = traverse_projection_bindings(op, &topmost_bindings, projection_depth)
@@ -390,11 +402,6 @@ impl TopNWindowElimination<'_> {
             }
         }
         let used_late_materialization = late_mat_lhs.is_some();
-
-        // The window's input may hold more windows to rewrite.
-        if let Some(child) = window.children.first_mut() {
-            self.optimize(child)?;
-        }
 
         let mut new_op = self.create_aggregate_operator(window, aggregate_payload, &params)?;
         new_op = self.try_create_unnest_operator(new_op, &params)?;

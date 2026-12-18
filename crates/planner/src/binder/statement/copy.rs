@@ -1138,6 +1138,7 @@ fn bind_copy_to(
             .filter(|&size| size != 0)
     });
     let copy = LogicalCopyToFile {
+        table_index: scope.generate_table_index(),
         function: function.clone(),
         bind_data,
         file_path,

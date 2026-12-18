@@ -579,7 +579,7 @@ fn serialize_copy_to_file(copy: &LogicalCopyToFile, serializer: &mut dyn Seriali
         &roastedduck_serde::OptionalIdx(None),
     )?;
     serializer.write_property_with_default(224, "order_columns", &copy.order_columns)?;
-    serializer.write_property_with_explicit_default(225, "table_index", &0u64, &0u64)?;
+    serializer.write_property_with_explicit_default(225, "table_index", &copy.table_index, &0u64)?;
     serializer.write_property_with_default(226, "partition_path_expression", &copy.partition_path_expression)?;
     serializer.write_property_with_default(227, "query_names", &copy.query_names)?;
     serializer.write_property_with_default(228, "query_types", &copy.query_types)

@@ -1446,7 +1446,9 @@ impl LogicalOperator {
             LogicalKind::Update(update) => {
                 modify_bindings(update.return_chunk, update.table_index, &update.table)
             }
-            LogicalKind::CopyToFile(copy) => generate_column_bindings(0, copy.return_type.types().len()),
+            LogicalKind::CopyToFile(copy) => {
+                generate_column_bindings(copy.table_index, copy.return_type.types().len())
+            }
             LogicalKind::MergeInto(merge) => {
                 if merge.return_chunk {
                     generate_column_bindings(merge.table_index, table_types(&merge.table).len() + 1)
