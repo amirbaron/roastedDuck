@@ -12,6 +12,7 @@ use roastedduck_function::cast::ValueCast;
 use roastedduck_planner::operator::{JoinFilter, JoinFilterTarget};
 
 use super::bloom_filter::{BloomFilter, BloomTableFilter};
+use super::perfect_hash_join::KeySlots;
 use super::prefix_range_filter::{PrefixBounds, PrefixRangeFilter, PrefixRangeTableFilter};
 use roastedduck_storage::TableFilter;
 use roastedduck_storage::statistics::{NumericStats, NumericValue};
@@ -169,8 +170,9 @@ pub(super) struct JoinFilterInput<'a> {
     pub in_filter_threshold: u64,
     /// The probe side's estimated cardinality.
     pub probe_cardinality: u64,
-    /// Whether the join uses a perfect hash table, which publishes no bloom filter.
-    pub is_perfect_hashtable: bool,
+    /// The key slots of the join's perfect hash table, if it has one; such a join
+    /// publishes no bloom filter.
+    pub perfect_key_slots: Option<KeySlots<'a>>,
     /// The first condition's build key, as `EXPLAIN` shows it.
     pub key_column_name: &'a [u8],
 }
@@ -250,24 +252,81 @@ fn prefix_bounds(range: &KeyMinMax) -> Option<PrefixBounds> {
     }
 }
 
-/// Builds the prefix-range filter of a condition's build keys (DuckDB builds it while
-/// finalizing the hash table, `SetBuildPrefixRangeFilter`; the table is complete here).
-fn build_prefix_range_filter(
-    table: &JoinHashTable,
-    condition: usize,
+/// A prefix-range filter whose buckets the hash table's insert tasks set, with the
+/// targets it goes to once they finished (DuckDB's deferred `PREFIX_RANGE` runtime
+/// filters).
+#[derive(Debug)]
+pub(super) struct PrefixRangeBuild {
+    pub filter: Arc<PrefixRangeFilter>,
+    pub condition: usize,
+    pub key_type: LogicalType,
+    pub targets: Vec<(usize, usize)>,
+}
+
+/// What [`set_join_filters`] leaves for after the hash table is built.
+#[derive(Debug, Default)]
+pub(super) struct DeferredJoinFilters {
+    /// The targets of the bloom filter.
+    pub bloom_targets: Vec<(usize, usize)>,
+    /// The prefix-range filter to fill and push.
+    pub prefix_range: Option<PrefixRangeBuild>,
+}
+
+/// Pushes `column IN PRF(key)` into a target scan as a selectivity-optional filter.
+pub(super) fn push_prefix_range_filter(
+    target: &JoinFilterTarget,
+    key: usize,
+    filter: &Arc<PrefixRangeFilter>,
+    key_column_name: &[u8],
+) {
+    target.dynamic_filters.push_filter(
+        key,
+        target.column_index,
+        TableFilter::SelectivityOptional(Box::new(SelectivityOptionalFilter::new(
+            TableFilter::Expression(Arc::new(PrefixRangeTableFilter::new(
+                Arc::clone(filter),
+                key_column_name.into(),
+            ))),
+            SelectivityOptionalFilter::PRF_THRESHOLD,
+            SelectivityOptionalFilter::PRF_CHECK_N,
+        ))),
+    );
+}
+
+/// The prefix-range filter of a condition's build keys: filled from the perfect hash
+/// table's slots when it has one bucket per key (`ready`), else empty for the insert
+/// tasks to fill (DuckDB fills it while finalizing the hash table,
+/// `SetBuildPrefixRangeFilter`).
+fn create_prefix_range_filter(
     key_type: &LogicalType,
     bounds: &PrefixBounds,
     max_bits: u64,
-) -> Result<Option<Arc<PrefixRangeFilter>>> {
-    let Some(mut filter) = PrefixRangeFilter::new(key_type, bounds, max_bits) else {
-        return Ok(None);
-    };
-    table.scan_key_column_at(condition, key_type, |rows, keys| {
-        filter.insert_keys(keys, rows.len());
+    perfect_key_slots: Option<KeySlots<'_>>,
+) -> Option<(Arc<PrefixRangeFilter>, bool)> {
+    let filter = PrefixRangeFilter::new(key_type, bounds, max_bits)?;
+    // A perfect hash table already holds the bitmap of the keys, one slot per key: when
+    // the filter has a bucket per key over the same range, it takes the slots instead of
+    // scanning the keys again.
+    let from_slots = perfect_key_slots.is_some_and(|(min, range, words)| {
+        matches!(bounds, PrefixBounds::Integer(bound_min, bound_max)
+            if *bound_min == min && bound_max - bound_min == range as i128)
+            && filter.set_buckets_from_slots(words)
+    });
+    if from_slots {
+        filter.seal();
+    }
+    Some((Arc::new(filter), from_slots))
+}
+
+/// Fills a prefix-range filter from the keys of a complete hash table, when no insert
+/// tasks run (`BuildPrefixRangeFilter`).
+pub(super) fn fill_prefix_range_filter(table: &JoinHashTable, build: &PrefixRangeBuild) -> Result<()> {
+    table.scan_key_column_at(build.condition, &build.key_type, |rows, keys| {
+        build.filter.insert_keys(keys, rows.len());
         Ok(true)
     })?;
-    filter.seal();
-    Ok(Some(Arc::new(filter)))
+    build.filter.seal();
+    Ok(())
 }
 
 /// Sets the probe-side filters from the build keys (DuckDB 2.0.1's
@@ -278,14 +337,15 @@ fn build_prefix_range_filter(
 /// (unless the IN filter was pushed) and, without a perfect hash table, a bloom filter.
 /// Returns the targets that get the bloom filter once the hash table is built (DuckDB's
 /// deferred runtime filters).
-pub(super) fn set_join_filters(input: &JoinFilterInput<'_>) -> Result<Vec<(usize, usize)>> {
+pub(super) fn set_join_filters(input: &JoinFilterInput<'_>) -> Result<DeferredJoinFilters> {
     /// A prefix-range filter of at most this many bits is built regardless of the build
     /// side's size (`SMALL_EXACT_PRF_BITS`).
     const SMALL_EXACT_PRF_BITS: u64 = 1 << 26;
     let mut bloom_targets = Vec::new();
     // One prefix-range filter per join (`ht.GetPrefixRangeFilter`), over its first
     // condition's keys.
-    let mut prefix_range_filter: Option<Arc<PrefixRangeFilter>> = None;
+    let mut prefix_range_filter: Option<(Arc<PrefixRangeFilter>, bool)> = None;
+    let mut prefix_range_targets = Vec::new();
     for (filter_index, (filter, range)) in input.filters.iter().zip(input.ranges).enumerate() {
         let (Some(&comparison), Some(key_type)) = (
             input.comparisons.get(filter.condition),
@@ -373,17 +433,14 @@ pub(super) fn set_join_filters(input: &JoinFilterInput<'_>) -> Result<Vec<(usize
                 if let Some(max_bits) = max_bits {
                     if prefix_range_filter.is_none() {
                         prefix_range_filter =
-                            build_prefix_range_filter(input.table, filter.condition, key_type, bounds, max_bits)?;
+                            create_prefix_range_filter(key_type, bounds, max_bits, input.perfect_key_slots);
                     }
-                    if let Some(prefix_range_filter) = &prefix_range_filter {
-                        push(TableFilter::SelectivityOptional(Box::new(SelectivityOptionalFilter::new(
-                            TableFilter::Expression(Arc::new(PrefixRangeTableFilter::new(
-                                Arc::clone(prefix_range_filter),
-                                input.key_column_name.into(),
-                            ))),
-                            SelectivityOptionalFilter::PRF_THRESHOLD,
-                            SelectivityOptionalFilter::PRF_CHECK_N,
-                        ))));
+                    if let Some((prefix_range_filter, ready)) = &prefix_range_filter {
+                        if *ready {
+                            push_prefix_range_filter(target, input.key, prefix_range_filter, input.key_column_name);
+                        } else {
+                            prefix_range_targets.push((filter_index, target_index));
+                        }
                         continue;
                     }
                 }
@@ -396,7 +453,7 @@ pub(super) fn set_join_filters(input: &JoinFilterInput<'_>) -> Result<Vec<(usize
                 push(optional(CompareOp::GreaterThanOrEqual, min));
                 push(optional(CompareOp::LessThanOrEqual, max));
             }
-            if !input.is_perfect_hashtable
+            if input.perfect_key_slots.is_none()
                 && can_emit_runtime_filters
                 && input.can_use_bloom_filter(filter, target, op)
             {
@@ -404,7 +461,23 @@ pub(super) fn set_join_filters(input: &JoinFilterInput<'_>) -> Result<Vec<(usize
             }
         }
     }
-    Ok(bloom_targets)
+    let prefix_range = match prefix_range_filter {
+        Some((filter, false)) if !prefix_range_targets.is_empty() => {
+            // Only the first condition gets one (`ht.conditions[0]`).
+            let condition = 0;
+            Some(PrefixRangeBuild {
+                filter,
+                condition,
+                key_type: input.key_types.get(condition).cloned().unwrap_or(LogicalType::SQLNULL),
+                targets: prefix_range_targets,
+            })
+        }
+        _ => None,
+    };
+    Ok(DeferredJoinFilters {
+        bloom_targets,
+        prefix_range,
+    })
 }
 
 /// Pushes `column IN BF(key)` into a target scan (DuckDB's `PushBloomFilter`), as a

@@ -19,6 +19,7 @@ mod range_join;
 pub use asof_join::{AsOfGlobalSinkState, AsOfLocalSinkState, AsOfSourceState, PhysicalAsOfJoin};
 pub use blockwise_nl_join::{BlockwiseNLJoinGlobalState, BlockwiseNLJoinState, PhysicalBlockwiseNLJoin};
 pub use bloom_filter::{BloomFilter, BloomTableFilter};
+pub(crate) use prefix_range_filter::PrefixRangeFilter;
 pub use hash_join::{
     HashJoinGlobalSinkState, HashJoinGlobalSourceState, HashJoinLocalSinkState, HashJoinLocalSourceState,
     HashJoinProbeState, PhysicalHashJoin,

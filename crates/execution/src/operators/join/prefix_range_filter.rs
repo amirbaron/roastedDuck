@@ -6,6 +6,7 @@
 //! first four bytes as a big-endian integer (`GetPrefixIntegerComparable`).
 
 use std::any::Any;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use roastedduck_common::{ByteString, Result};
 use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult, NumericValue, StatsData};
@@ -118,9 +119,10 @@ pub struct PrefixRangeFilter {
     min_value: i128,
     max_value: i128,
     shift: u32,
-    bitmap: Box<[u64]>,
+    /// Set by the hash join's finalize tasks in parallel (`InsertKeysParallel`).
+    bitmap: Box<[AtomicU64]>,
     /// Every bucket of the span is set (`dense`): the filter is its bounds.
-    dense: bool,
+    dense: AtomicBool,
 }
 
 impl PrefixRangeFilter {
@@ -183,8 +185,8 @@ impl PrefixRangeFilter {
             min_value,
             max_value,
             shift,
-            bitmap: vec![0; usize::try_from(word_count).ok()?].into_boxed_slice(),
-            dense: false,
+            bitmap: (0..usize::try_from(word_count).ok()?).map(|_| AtomicU64::new(0)).collect(),
+            dense: AtomicBool::new(false),
         })
     }
 
@@ -196,13 +198,13 @@ impl PrefixRangeFilter {
     }
 
     #[inline]
-    fn set_bit(&mut self, bit: u64) {
-        self.bitmap[(bit >> WORD_SHIFT) as usize] |= 1 << (bit & WORD_MASK);
+    fn set_bit(&self, bit: u64) {
+        self.bitmap[(bit >> WORD_SHIFT) as usize].fetch_or(1 << (bit & WORD_MASK), Ordering::Relaxed);
     }
 
     #[inline]
     fn has_bit(&self, bit: u64) -> bool {
-        (self.bitmap[(bit >> WORD_SHIFT) as usize] >> (bit & WORD_MASK)) & 1 == 1
+        (self.bitmap[(bit >> WORD_SHIFT) as usize].load(Ordering::Relaxed) >> (bit & WORD_MASK)) & 1 == 1
     }
 
     /// Whether a comparable may be a key (`LookupOne`).
@@ -210,7 +212,7 @@ impl PrefixRangeFilter {
     fn contains(&self, comparable: u64) -> bool {
         match self.bit_of(comparable) {
             None => false,
-            Some(_) if self.dense => true,
+            Some(_) if self.dense.load(Ordering::Relaxed) => true,
             Some(bit) => self.has_bit(bit),
         }
     }
@@ -251,29 +253,52 @@ impl PrefixRangeFilter {
     }
 
     /// Sets the buckets of the first `count` keys (`InsertKeys`); NULL keys are skipped.
-    pub(super) fn insert_keys(&mut self, keys: &Vector, count: usize) {
-        let mut bits = Vec::with_capacity(count);
+    pub(crate) fn insert_keys(&self, keys: &Vector, count: usize) {
         self.for_each_comparable(keys, count, |_, comparable| {
             // Every key is within the range by construction.
             let y = comparable.wrapping_sub(self.min) & self.kind.mask();
-            bits.push(y >> self.shift);
+            self.set_bit(y >> self.shift);
         });
-        for bit in bits {
-            self.set_bit(bit);
+    }
+
+    /// Sets the buckets from a slot bitmap with bit `i` for key `min + i` (`None`: every
+    /// slot), when each bucket holds one key; `false` (nothing set) otherwise.
+    pub(super) fn set_buckets_from_slots(&self, words: Option<&[u64]>) -> bool {
+        if self.shift != 0 {
+            return false;
         }
+        let bits = self.span + 1;
+        match words {
+            None => self.bitmap.iter().for_each(|word| word.store(u64::MAX, Ordering::Relaxed)),
+            Some(words) => {
+                for (target, &word) in self.bitmap.iter().zip(words) {
+                    target.store(word, Ordering::Relaxed);
+                }
+            }
+        }
+        // Bits past the span stay clear.
+        let last = (bits - 1) >> WORD_SHIFT;
+        let tail = bits & WORD_MASK;
+        if tail != 0
+            && let Some(word) = self.bitmap.get(last as usize)
+        {
+            word.fetch_and((1u64 << tail) - 1, Ordering::Relaxed);
+        }
+        true
     }
 
     /// Marks the filter complete (`MergeBuildState`): notes whether every bucket is set.
-    pub(super) fn seal(&mut self) {
+    pub(super) fn seal(&self) {
         let last_word_mask = u64::MAX >> (WORD_MASK - ((self.span >> self.shift) & WORD_MASK));
         let words = self.bitmap.len();
-        self.dense = self.bitmap.iter().enumerate().all(|(index, &word)| {
-            word == if index + 1 == words {
+        let dense = self.bitmap.iter().enumerate().all(|(index, word)| {
+            word.load(Ordering::Relaxed) == if index + 1 == words {
                 last_word_mask
             } else {
                 u64::MAX
             }
         });
+        self.dense.store(dense, Ordering::Relaxed);
     }
 
     /// Whether any bucket between two comparables within the span is set
@@ -285,11 +310,11 @@ impl PrefixRangeFilter {
         let (lower_offset, upper_offset) = (lower_bit & WORD_MASK, upper_bit & WORD_MASK);
         let any = if lower_word == upper_word {
             let range_mask = (u64::MAX << lower_offset) & (u64::MAX >> (WORD_MASK - upper_offset));
-            self.bitmap[lower_word] & range_mask != 0
+            self.bitmap[lower_word].load(Ordering::Relaxed) & range_mask != 0
         } else {
-            self.bitmap[lower_word] & (u64::MAX << lower_offset) != 0
-                || self.bitmap[lower_word + 1..upper_word].iter().any(|&word| word != 0)
-                || self.bitmap[upper_word] & (u64::MAX >> (WORD_MASK - upper_offset)) != 0
+            self.bitmap[lower_word].load(Ordering::Relaxed) & (u64::MAX << lower_offset) != 0
+                || self.bitmap[lower_word + 1..upper_word].iter().any(|word| word.load(Ordering::Relaxed) != 0)
+                || self.bitmap[upper_word].load(Ordering::Relaxed) & (u64::MAX >> (WORD_MASK - upper_offset)) != 0
         };
         if any {
             FilterPropagateResult::NoPruningPossible
@@ -304,7 +329,7 @@ impl PrefixRangeFilter {
         if upper < self.min_value || lower > self.max_value {
             return FilterPropagateResult::FilterAlwaysFalse;
         }
-        if self.dense && lower >= self.min_value && upper <= self.max_value {
+        if self.dense.load(Ordering::Relaxed) && lower >= self.min_value && upper <= self.max_value {
             return FilterPropagateResult::FilterAlwaysTrue;
         }
         let lower = self.kind.integer_comparable(lower.max(self.min_value));

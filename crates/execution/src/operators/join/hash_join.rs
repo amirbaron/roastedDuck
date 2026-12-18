@@ -24,7 +24,8 @@ use roastedduck_row::{
 use roastedduck_types::{DataChunk, LogicalType, STANDARD_VECTOR_SIZE, Vector};
 
 use super::join_filter::{
-    JoinFilterInput, KeyMinMax, clear_join_filters, push_bloom_filter, set_join_filters,
+    DeferredJoinFilters, JoinFilterInput, KeyMinMax, clear_join_filters, fill_prefix_range_filter, push_bloom_filter,
+    push_prefix_range_filter, set_join_filters,
 };
 use super::perfect_hash_join::{
     KeyRange, PerfectHashJoinExecutor, PerfectHashJoinState, is_perfect_hash_join_candidate,
@@ -333,8 +334,9 @@ struct TableFinalize {
     tasks: AtomicUsize,
     /// Whether an insert task created a chain longer than one entry.
     chains_longer_than_one: std::sync::atomic::AtomicBool,
-    /// The join filters to push bloom filters into once the table is complete.
-    bloom_targets: Mutex<Vec<(usize, usize)>>,
+    /// The join filters to push bloom and prefix-range filters into once the table is
+    /// complete.
+    bloom_targets: Mutex<DeferredJoinFilters>,
 }
 
 impl TableFinalize {
@@ -512,7 +514,7 @@ impl Sink for PhysicalHashJoin {
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner) = PerfectHashJoinExecutor::try_build(table, range, rhs_types)?;
         }
-        let mut bloom_targets = Vec::new();
+        let mut deferred = DeferredJoinFilters::default();
         if !self.join_filters.is_empty() && table.count() > 0 {
             let key_column_name = self
                 .conditions
@@ -533,7 +535,7 @@ impl Sink for PhysicalHashJoin {
                 .iter()
                 .map(|condition| condition.left.return_type.clone())
                 .collect();
-            bloom_targets = set_join_filters(&JoinFilterInput {
+            deferred = set_join_filters(&JoinFilterInput {
                 key: self.filter_key(),
                 filters: &self.join_filters,
                 ranges,
@@ -543,14 +545,15 @@ impl Sink for PhysicalHashJoin {
                 table,
                 in_filter_threshold: self.dynamic_or_filter_threshold,
                 probe_cardinality: self.probe_cardinality,
-                is_perfect_hashtable: global
+                perfect_key_slots: global
                     .perfect_join_executor
                     .get_mut()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .is_some(),
+                    .as_ref()
+                    .map(PerfectHashJoinExecutor::key_slots),
                 key_column_name: &key_column_name,
             })?;
-            table.set_build_bloom_filter(!bloom_targets.is_empty());
+            table.set_build_bloom_filter(!deferred.bloom_targets.is_empty());
         }
         let count = table.count();
         if count > 0
@@ -561,13 +564,16 @@ impl Sink for PhysicalHashJoin {
                 .is_none()
         {
             // The pointer table is cleared and filled by finalize tasks
-            // (`ScheduleFinalize`).
+            // (`ScheduleFinalize`), which also fill the prefix-range filter.
             table.allocate_pointer_table()?;
+            table.set_prefix_range_build(deferred.prefix_range.as_ref().map(|build| {
+                (Arc::clone(&build.filter), build.condition, build.key_type.clone())
+            }));
             *global
                 .table_finalize
                 .bloom_targets
                 .get_mut()
-                .unwrap_or_else(PoisonError::into_inner) = bloom_targets;
+                .unwrap_or_else(PoisonError::into_inner) = deferred;
             global
                 .table_finalize
                 .stage
@@ -578,7 +584,10 @@ impl Sink for PhysicalHashJoin {
                 .stage
                 .store(TableFinalize::DONE, Ordering::Relaxed);
             table.mark_finalized();
-            self.push_bloom_filters(table, bloom_targets);
+            if let Some(build) = &deferred.prefix_range {
+                fill_prefix_range_filter(table, build)?;
+            }
+            self.push_deferred_filters(table, deferred);
         }
         if count == 0 && empty_result_if_rhs_is_empty(self.join_type) {
             return Ok(SinkFinalize::NoOutputPossible);
@@ -619,13 +628,18 @@ impl Sink for PhysicalHashJoin {
                 let mut table = global.hash_table.write().unwrap_or_else(PoisonError::into_inner);
                 table.finish_parallel_finalize(finalize.chains_longer_than_one.load(Ordering::Acquire));
                 table.mark_finalized();
-                let bloom_targets = std::mem::take(
+                table.set_prefix_range_build(None);
+                let deferred = std::mem::take(
                     &mut *finalize
                         .bloom_targets
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner),
                 );
-                self.push_bloom_filters(&table, bloom_targets);
+                if let Some(build) = &deferred.prefix_range {
+                    // Every insert task set its keys' buckets (`MergeBuildState`).
+                    build.filter.seal();
+                }
+                self.push_deferred_filters(&table, deferred);
                 (TableFinalize::DONE, 0)
             }
             _ => return Ok(0),
@@ -831,10 +845,26 @@ impl PhysicalHashJoin {
 
     /// Pushes the build side's bloom filter into the probe side's scans, once every row is
     /// in the table (DuckDB pushes them in `HashJoinFinalizeEvent::FinishEvent`).
-    fn push_bloom_filters(&self, table: &JoinHashTable, bloom_targets: Vec<(usize, usize)>) {
-        if let (Some(bloom_filter), Some(condition)) = (table.bloom_filter(), self.conditions.first()) {
-            let key_column_name = condition.right.name();
-            for (filter, target) in bloom_targets {
+    fn push_deferred_filters(&self, table: &JoinHashTable, deferred: DeferredJoinFilters) {
+        let key_column_name = self
+            .conditions
+            .first()
+            .map(|condition| condition.right.name())
+            .unwrap_or_default();
+        if let Some(build) = &deferred.prefix_range {
+            // DuckDB's `PublishDeferredRuntimeFilters` for `PREFIX_RANGE`.
+            for &(filter, target) in &build.targets {
+                if let Some(target) = self
+                    .join_filters
+                    .get(filter)
+                    .and_then(|filter| filter.targets.get(target))
+                {
+                    push_prefix_range_filter(target, self.filter_key(), &build.filter, &key_column_name);
+                }
+            }
+        }
+        if let Some(bloom_filter) = table.bloom_filter() {
+            for (filter, target) in deferred.bloom_targets {
                 if let Some(target) = self
                     .join_filters
                     .get(filter)

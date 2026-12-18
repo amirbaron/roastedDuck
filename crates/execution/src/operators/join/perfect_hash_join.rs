@@ -234,7 +234,22 @@ pub struct PerfectHashJoinState {
     probe_sel_vec: Vec<u32>,
 }
 
+/// The slots of a perfect hash table that hold a build row: the smallest key, the key
+/// range and the slot bitmap, `None` when every slot holds one.
+pub(super) type KeySlots<'a> = (i128, usize, Option<&'a [u64]>);
+
 impl PerfectHashJoinExecutor {
+    /// The slots holding a build row (`bitmap_build_idx`), the same bits as a prefix-range
+    /// filter over the build keys with one key per bucket.
+    pub(super) fn key_slots(&self) -> KeySlots<'_> {
+        let words = if self.is_build_dense {
+            None
+        } else {
+            self.bitmap_build_idx.words()
+        };
+        (self.build_min, self.build_range, words)
+    }
+
     /// Builds the perfect hash table of `ht`, whose build keys span `range`, if the range
     /// is small enough and the keys are unique (`CanDoPerfectHashJoin` +
     /// `BuildPerfectHashTable`). `None` means: use the regular hash table.

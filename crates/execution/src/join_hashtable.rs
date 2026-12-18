@@ -455,6 +455,9 @@ pub struct JoinHashTable {
     build_bloom_filter: bool,
     /// The bloom filter, filled while the rows are inserted (`bloom_filter`).
     bloom_filter: Option<Arc<crate::operators::join::BloomFilter>>,
+    /// The prefix-range filter the insert tasks fill from key column `.1` of type `.2`
+    /// (DuckDB 2.0.1's `prefix_range_filter` with `SetBuildPrefixRangeFilter`).
+    prefix_range_build: Option<(Arc<crate::operators::join::PrefixRangeFilter>, usize, LogicalType)>,
     /// The matches probes found (`total_probe_matches`).
     pub(crate) total_probe_matches: std::sync::atomic::AtomicUsize,
     /// Logs the builds of the pointer table, for the join's operator (`op` and `context`
@@ -576,6 +579,7 @@ impl JoinHashTable {
             completed_partitions: vec![false; partitions],
             build_bloom_filter: false,
             bloom_filter: None,
+            prefix_range_build: None,
             total_probe_matches: std::sync::atomic::AtomicUsize::new(0),
             logger: None,
         })
@@ -590,6 +594,15 @@ impl JoinHashTable {
     pub fn total_probe_matches(&self) -> usize {
         self.total_probe_matches
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Makes the insert tasks fill a prefix-range filter with the keys of condition
+    /// `column` (`SetBuildPrefixRangeFilter`).
+    pub(crate) fn set_prefix_range_build(
+        &mut self,
+        build: Option<(Arc<crate::operators::join::PrefixRangeFilter>, usize, LogicalType)>,
+    ) {
+        self.prefix_range_build = build;
     }
 
     /// Makes the next pointer table come with a bloom filter (`SetBuildBloomFilter`).
@@ -873,8 +886,20 @@ impl JoinHashTable {
             false,
         )?;
         let mut hashes = Vec::with_capacity(STANDARD_VECTOR_SIZE);
+        let mut prefix_keys = self
+            .prefix_range_build
+            .as_ref()
+            .map(|(_, _, key_type)| Vector::flat(key_type.clone(), STANDARD_VECTOR_SIZE));
         while !iterator.done() {
             let rows = iterator.row_locations();
+            if let (Some((filter, column, _)), Some(keys)) = (&self.prefix_range_build, &mut prefix_keys) {
+                // `InsertPrefixRangeChunk`: the chunk's keys set their buckets.
+                let count = rows.len();
+                keys.reset_flat(count);
+                // SAFETY: the rows are pinned rows of this table.
+                unsafe { self.gather(rows, None, count, *column, keys, None)? };
+                filter.insert_keys(keys, count);
+            }
             hashes.clear();
             // SAFETY: the rows are pinned rows of this layout whose hash column holds a u64.
             hashes.extend(
