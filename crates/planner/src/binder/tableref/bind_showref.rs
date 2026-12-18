@@ -440,28 +440,31 @@ fn is_temporal(ty: &LogicalType) -> bool {
     )
 }
 
-/// `SUMMARIZE query` (DuckDB's `Binder::BindSummarize`): the query is bound once for its
-/// columns, then summarized by one aggregate query whose lists are unnested into a row
-/// per column.
+/// `SUMMARIZE query`: bind the input exactly once. Its plan owns any buffers
+/// the sniffer already consumed from a pipe or another one-shot source.
 fn bind_summarize(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundStatement> {
-    use roastedduck_ast::{ParsedExpression, TableRef, TableRefKind};
-    let query = show
-        .query
-        .as_deref()
-        .cloned()
-        .ok_or_else(|| Error::internal("SUMMARIZE without a query"))?;
-    let (names, types) = {
-        let mut binder = scope.binder.child()?;
-        let mut child_scope = BindScope {
-            binder: &mut binder,
-            outer: Some(&mut *scope),
-        };
-        let mut copy = query.clone();
-        let bound = bind_node(&mut child_scope, &mut copy)?;
-        (bound.names, bound.types)
+    use crate::binder::query_node::{bind_select_node, build};
+    use roastedduck_ast::ParsedExpression;
+
+    let query = show.query.clone().ok_or_else(|| Error::internal("SUMMARIZE without a query"))?;
+    let mut source = SubqueryRef {
+        subquery: Box::new(roastedduck_ast::SelectStatement {
+            node: query,
+            named_param_map: Default::default(),
+        }),
+        column_name_alias: Vec::new(),
     };
+    let mut binder = scope.binder.child()?;
+    binder.can_contain_nulls = true;
+    let mut child_scope = BindScope {
+        binder: &mut binder,
+        outer: Some(&mut *scope),
+    };
+    let input = bind_subquery_ref(&mut child_scope, &mut source, b"summarize_tbl")?;
+    let names = &input.names;
+    let types = &input.types;
     let mut lists: [Vec<ParsedExpression>; 12] = Default::default();
-    for (name, ty) in names.iter().zip(&types) {
+    for (name, ty) in names.iter().zip(types) {
         let null = || ParsedExpression::constant(Value::null(LogicalType::SQLNULL));
         // TIME_NS and TIMESTAMPTZ_NS have no avg or approx_quantile overload in SUMMARIZE (2.0.1).
         let numeric_or_temporal = ty.is_numeric()
@@ -515,48 +518,14 @@ fn bind_summarize(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundStat
         "count",
         "null_percentage",
     ];
-    let select_list = lists
+    let mut select = build::select_node();
+    select.select_list = lists
         .into_iter()
         .zip(aliases)
         .map(|(children, alias)| summarize_unnest(children, alias))
         .collect();
-    let from_table = TableRef {
-        external_dependency: roastedduck_ast::ExternalDependency::default(),
-        alias: "summarize_tbl".into(),
-        sample: None,
-        query_location: None,
-        kind: TableRefKind::Subquery(SubqueryRef {
-            subquery: Box::new(roastedduck_ast::SelectStatement {
-                node: Box::new(query),
-                named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
-            }),
-            column_name_alias: names,
-        }),
-        query_location_length: 0,
-    };
-    let node = QueryNode {
-        modifiers: Vec::new(),
-        cte_map: roastedduck_ast::CommonTableExpressionMap::default(),
-        kind: roastedduck_ast::QueryNodeKind::Select(Box::new(roastedduck_ast::SelectNode {
-            select_list,
-            from_table: Box::new(from_table),
-            where_clause: None,
-            group_expressions: Vec::new(),
-            group_sets: Vec::new(),
-            aggregate_handling: roastedduck_ast::AggregateHandling::StandardHandling,
-            having: None,
-            sample: None,
-            qualify: None,
-        })),
-    };
-    let mut subquery = SubqueryRef {
-        subquery: Box::new(roastedduck_ast::SelectStatement {
-            node: Box::new(node),
-            named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
-        }),
-        column_name_alias: Vec::new(),
-    };
-    bind_subquery_ref(scope, &mut subquery, b"")
+    let result = bind_select_node(&mut child_scope, &mut select, Vec::new(), input)?;
+    super::finish_subquery(scope, &mut binder, result, b"", &[])
 }
 
 /// DuckDB's `Binder::Bind(ShowRef &)`.

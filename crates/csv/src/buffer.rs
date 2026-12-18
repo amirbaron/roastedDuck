@@ -104,6 +104,7 @@ pub struct CsvFileHandle {
     reader: Box<dyn Read + Send>,
     file_size: u64,
     read_position: u64,
+    is_pipe: bool,
     finished: bool,
     can_seek: bool,
     /// The open remote file. `Reset` rewinds it instead of opening it again, so its
@@ -288,6 +289,7 @@ impl CsvFileHandle {
             reader,
             file_size: size,
             read_position: 0,
+            is_pipe: !seekable,
             finished: false,
             can_seek: seekable && compression == FileCompressionType::Uncompressed,
             remote: kept,
@@ -612,6 +614,18 @@ impl CsvBufferManager {
 
     pub fn file_size(&self) -> u64 {
         self.lock().file_handle.file_size()
+    }
+
+    /// A pipe has no reliable length. The file handle tracks uncompressed
+    /// bytes including the initial sniff buffer, even across short reads.
+    pub fn estimated_file_size(&self) -> u64 {
+        let state = self.lock();
+        let handle = &state.file_handle;
+        if handle.is_pipe {
+            handle.file_size.max(handle.read_position)
+        } else {
+            handle.file_size
+        }
     }
 
     pub fn compression(&self) -> FileCompressionType {

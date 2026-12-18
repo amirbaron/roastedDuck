@@ -135,6 +135,8 @@ pub struct ReadCsvData {
     pub reader_bind: MultiFileBindData,
     pub csv_schema: CsvSchema,
     pub union_readers: Vec<CsvUnionData>,
+    /// Retain the first reader's estimate across pruning and scan initialization.
+    rows_per_file: u64,
     /// The buffers of the first file, read while sniffing.
     buffer_manager: Mutex<Option<Arc<CsvBufferManager>>>,
     pub casts: Arc<CastFunctionSet>,
@@ -178,6 +180,7 @@ impl ReadCsvData {
             reader_bind: self.reader_bind.clone(),
             csv_schema: self.csv_schema.clone(),
             union_readers: self.union_readers.clone(),
+            rows_per_file: self.rows_per_file,
             buffer_manager: Mutex::new(
                 self.buffer_manager
                     .lock()
@@ -406,12 +409,16 @@ pub fn bind_csv_files(
     let mut csv_schema = CsvSchema::default();
     let mut union_readers = Vec::new();
     let mut first_buffer_manager = None;
+    let mut rows_per_file = 42; // ReadSingleCSVFileCardinality without a sniffer
     let reader_bind;
     if file_options.union_by_name {
         let mut union_names_map = HashMap::new();
         for (file_idx, file) in files.files.iter().enumerate() {
             let scan =
                 CsvFileScan::sniffed(Arc::clone(casts), file, file_idx as u64, options.clone(), &view)?;
+            if file_idx == 0 && !scan.types.is_empty() {
+                rows_per_file = scan.buffer_manager.estimated_file_size() / (5 * scan.types.len() as u64);
+            }
             combine_union_types(
                 &scan.names,
                 &scan.types,
@@ -450,6 +457,9 @@ pub fn bind_csv_files(
             let (schema, buffer_manager) =
                 schema_discovery(casts, &mut options, &view, &mut types, &mut names, &files)?;
             csv_schema = schema;
+            if !types.is_empty() {
+                rows_per_file = buffer_manager.estimated_file_size() / (5 * types.len() as u64);
+            }
             first_buffer_manager = Some(buffer_manager);
         } else {
             if !options.columns_set {
@@ -504,6 +514,7 @@ pub fn bind_csv_files(
         reader_bind,
         csv_schema,
         union_readers,
+        rows_per_file,
         buffer_manager: Mutex::new(first_buffer_manager),
         casts: Arc::clone(casts),
         threads: std::thread::available_parallelism().map_or(1, |threads| threads.get() as u64),
@@ -548,6 +559,7 @@ fn read_csv_bind(function_name: &str, input: &TableFunctionBindInput<'_>) -> Res
             reader_bind: MultiFileBindData::default(),
             csv_schema: CsvSchema::default(),
             union_readers: Vec::new(),
+            rows_per_file: 0,
             buffer_manager: Mutex::new(None),
             casts: Arc::clone(&context.casts),
             threads: 1,
@@ -1379,6 +1391,10 @@ pub fn read_csv_parameters() -> Vec<(String, LogicalType)> {
 fn read_csv_function(name: &'static str, argument: LogicalType) -> TableFunction {
     let mut function = TableFunction::new(name, vec![argument])
         .with_bind(move |input| read_csv_bind(name, input))
+        .with_cardinality(|data| {
+            let data = data?.as_any().downcast_ref::<ReadCsvData>()?;
+            Some(data.rows_per_file.saturating_mul(data.files.files.len() as u64))
+        })
         .with_scan(read_csv_scan);
     function.parallel_scan = Some(csv_parallel_scan());
     // `MultiFileFunction` adds the multi-file parameters before `ReadCSVAddNamedParameters`

@@ -3,6 +3,7 @@
 
 mod bind_recursive_cte_node;
 mod bind_select_node;
+pub(super) use bind_select_node::bind_select_node;
 pub(crate) mod bind_setop_node;
 mod modifiers;
 mod plan_subquery;

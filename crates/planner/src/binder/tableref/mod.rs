@@ -197,6 +197,18 @@ pub(crate) fn bind_subquery_ref(
         };
         bind_node(&mut child_scope, &mut subquery.subquery.node)?
     };
+    finish_subquery(scope, &mut binder, bound, alias, &subquery.column_name_alias)
+}
+
+/// Register the output of a subquery, including one built over an already
+/// bound source (SUMMARIZE).
+fn finish_subquery(
+    scope: &mut BindScope<'_>,
+    binder: &mut Binder,
+    bound: BoundStatement,
+    alias: &[u8],
+    column_aliases: &[ByteString],
+) -> Result<BoundStatement> {
     binder.alias = if alias.is_empty() {
         ByteString::from("unnamed_subquery")
     } else {
@@ -215,11 +227,11 @@ pub(crate) fn bind_subquery_ref(
     scope.binder.bind_context.add_subquery(
         bind_index,
         &subquery_alias,
-        &subquery.column_name_alias,
+        column_aliases,
         &bound.names,
         bound.types.clone(),
     )?;
-    scope.binder.move_correlated_expressions(&mut binder);
+    scope.binder.move_correlated_expressions(binder);
     Ok(bound)
 }
 
