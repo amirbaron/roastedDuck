@@ -198,6 +198,7 @@ impl PhysicalCopyToFile {
             file,
             path,
             num_batches: 0,
+            write_lock: Arc::default(),
         })
     }
 
@@ -335,22 +336,30 @@ impl PhysicalCopyToFile {
         if self.uses_legacy_batch_api()? {
             return Ok((analyzer, Prepared::Legacy(batch)));
         }
-        let prepare_state = {
-            let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if inner.prepare_state.is_none() {
-                self.ensure_file(&mut inner, target)?;
-            }
-            inner
-                .prepare_state
-                .clone()
-                .ok_or_else(|| Error::internal("COPY prepares a batch without a file"))?
-        };
+        let prepare_state = self.prepare_state(global, target)?;
         let prepare = self
             .function
             .prepare_batch
             .as_ref()
             .ok_or_else(|| Error::internal("copy function without prepare_batch"))?;
-        Ok((analyzer, Prepared::Batch(prepare(self.bind_data.as_ref(), &prepare_state, &batch)?)))
+        Ok((analyzer, Prepared::Batch(prepare(self.bind_data.as_ref(), prepare_state, &batch)?)))
+    }
+
+    /// The state every batch is prepared against (`prepare_global_state`): read without the
+    /// global lock once set, which opening the first file does (`EnsureFileStateReady`).
+    fn prepare_state<'g>(&self, global: &'g CopyGlobal, target: FileTarget<'_>) -> Result<&'g CopyGlobalState> {
+        if let Some(state) = global.prepare_state.get() {
+            return Ok(state);
+        }
+        let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.prepare_state.is_none() {
+            self.ensure_file(&mut inner, target)?;
+        }
+        let state = inner
+            .prepare_state
+            .as_ref()
+            .ok_or_else(|| Error::internal("COPY prepares a batch without a file"))?;
+        Ok(global.prepare_state.get_or_init(|| Arc::clone(state)))
     }
 
     /// Opens the file a batch goes to, if it is not open (`EnsureFileStateReady`).
@@ -377,7 +386,10 @@ impl PhysicalCopyToFile {
     }
 
     /// `FlushBatch`: writes a prepared batch to its file, starting the next file first when
-    /// the current one reached a rotation limit.
+    /// the current one reached a rotation limit. As in C++, the global lock only picks the
+    /// file: the file's own lock (`GlobalFileState::lock`), taken under it, serializes the
+    /// rotation check and the write into that file, and the write runs after the global lock
+    /// is released, so other threads keep preparing batches and opening files meanwhile.
     pub(super) fn flush_batch(
         &self,
         global: &CopyGlobal,
@@ -386,9 +398,11 @@ impl PhysicalCopyToFile {
         prepared: Prepared,
         class: &str,
     ) -> Result<()> {
-        let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
+            let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
             self.ensure_file(&mut inner, target.reborrow())?;
+            let write_lock = Arc::clone(&target.file(&mut inner)?.write_lock);
+            let write_guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
             // A partition's file rotates before its batches are flushed.
             let rotate = !matches!(target, FileTarget::Partition(_)) && {
                 let file = target.file(&mut inner)?;
@@ -399,13 +413,15 @@ impl PhysicalCopyToFile {
                     .take(&mut inner)
                     .ok_or_else(|| Error::internal("COPY rotation without a file"))?;
                 self.finish_file(&mut inner, &file)?;
+                drop(write_guard);
                 continue;
             }
+            let logging = inner.logger.is_some();
             let file = target.file(&mut inner)?;
             file.num_batches += 1;
             let state = Arc::clone(&file.state);
-            let path = file.path.clone();
-            if let Some(logger) = &inner.logger {
+            let path = logging.then(|| file.path.clone());
+            if let (Some(logger), Some(path)) = (&inner.logger, path) {
                 logger.log_bytes(
                     class,
                     "FlushBatch",
@@ -417,7 +433,10 @@ impl PhysicalCopyToFile {
                     ],
                 )?;
             }
-            return self.write_prepared(&state, prepared);
+            drop(inner);
+            let result = self.write_prepared(&state, prepared);
+            drop(write_guard);
+            return result;
         }
     }
 
@@ -613,6 +632,8 @@ pub struct OpenFile {
     pub(super) file: Option<usize>,
     pub(super) path: ByteString,
     pub(super) num_batches: u64,
+    /// Held while a batch is written into the file (`GlobalFileState::lock`).
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for OpenFile {
@@ -675,6 +696,9 @@ impl std::fmt::Debug for CopyInner {
 #[derive(Debug, Default)]
 pub struct CopyGlobal {
     pub(super) inner: Mutex<CopyInner>,
+    /// `CopyInner::prepare_state` once set, read without the lock (the atomic
+    /// `prepare_global_state` / `prepare_state` of C++).
+    prepare_state: std::sync::OnceLock<Arc<CopyGlobalState>>,
     /// The batch threads left behind (`last_batch`).
     last_batch: Mutex<Option<RawBatch>>,
     /// The batches of a batched copy.
@@ -830,16 +854,9 @@ fn correct_size_for_batch(batch: &RawBatch, batch_size: Option<u64>, batch_size_
 
 impl PhysicalCopyToFile {
     /// The function state batches are prepared against, opening the first file on first use
-    /// (`FixedBatchCopyGlobalState::Initialize`).
-    fn batch_prepare_state(&self, global: &CopyGlobal) -> Result<Arc<CopyGlobalState>> {
-        let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if inner.prepare_state.is_none() {
-            self.ensure_file(&mut inner, FileTarget::Global)?;
-        }
-        inner
-            .prepare_state
-            .clone()
-            .ok_or_else(|| Error::internal("batched copy without an open file"))
+    /// (`FixedBatchCopyGlobalState::Initialize`); after that it is read without a lock.
+    fn batch_prepare_state<'g>(&self, global: &'g CopyGlobal) -> Result<&'g CopyGlobalState> {
+        self.prepare_state(global, FileTarget::Global)
     }
 
     /// `RepartitionBatches`: merges and splits the complete raw batches (those below
@@ -990,7 +1007,7 @@ impl PhysicalCopyToFile {
                     self.options.batch_size,
                     self.options.batch_size_bytes,
                 );
-                let prepared = prepare(self.bind_data.as_ref(), &prepare_state, &batch)?;
+                let prepared = prepare(self.bind_data.as_ref(), prepare_state, &batch)?;
                 drop(batch);
                 let mut state = global.batch.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if state
@@ -1273,6 +1290,7 @@ impl Drop for CopyGlobal {
         // Release the writers before removing their files.
         inner.global_state = None;
         inner.prepare_state = None;
+        self.prepare_state.take();
         if let Some(partitioned) = &mut self.partitioned {
             partitioned.release_files();
         }
