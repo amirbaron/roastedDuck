@@ -2645,6 +2645,7 @@ dependencies = [
  "roastedduck-function",
  "roastedduck-planner",
  "roastedduck-row",
+ "roastedduck-serde",
  "roastedduck-storage",
  "roastedduck-types",
 ]
