@@ -693,22 +693,30 @@ impl<'a> RemoveUnusedColumns<'a> {
     ) -> Result<Expression> {
         let mut path = path;
         loop {
-            let struct_type = target.return_type.clone();
-            let child_types = struct_type
-                .struct_children()
-                .ok_or_else(|| Error::internal("ConstructStructExtractFromPath on a non-STRUCT"))?;
-            let child_index = path.index as usize;
-            let (name, _) = child_types
-                .get(child_index)
-                .ok_or_else(|| Error::internal("ConstructStructExtractFromPath: field out of range"))?;
-            let key = if struct_type.is_unnamed_struct() {
-                Value::bigint(child_index as i64 + 1)
+            let ty = &target.return_type;
+            let (extract, key) = if ty.id() == LogicalTypeId::Variant {
+                // A VARIANT key is a field name. Its physical struct contains
+                // internal buffers, not the fields visible to SQL.
+                let name = path.field.as_ref().ok_or_else(|| {
+                    Error::internal("ConstructStructExtractFromPath: missing VARIANT key")
+                })?;
+                ("variant_extract", Value::try_varchar(name)?)
             } else {
-                Value::try_varchar(name)?
+                let child_index = path.index as usize;
+                let (name, _) = ty
+                    .struct_children()
+                    .and_then(|fields| fields.get(child_index))
+                    .ok_or_else(|| Error::internal("ConstructStructExtractFromPath: field out of range"))?;
+                let key = if ty.is_unnamed_struct() {
+                    Value::bigint(child_index as i64 + 1)
+                } else {
+                    Value::try_varchar(name)?
+                };
+                ("struct_extract", key)
             };
             target = self
                 .optimizer
-                .bind_scalar_function("struct_extract", vec![target, Expression::constant(key)])?;
+                .bind_scalar_function(extract, vec![target, Expression::constant(key)])?;
             let Some(child) = path.child_indexes.first() else {
                 return Ok(target);
             };
