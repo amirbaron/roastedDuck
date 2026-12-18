@@ -591,6 +591,7 @@ test/optimizer/joins/cross_join_and_unnest_dont_work.test
 test/optimizer/joins/delim_join_dont_explode.test_slow
 test/optimizer/joins/delim_join_with_in_has_correct_results.test
 test/optimizer/joins/delim_left_join_pushdown.test
+test/optimizer/joins/denominator_cardinality_estimation.test
 test/optimizer/joins/filter_on_subquery_with_aggregate.test
 test/optimizer/joins/filter_projection_map_reconstruction.test
 test/optimizer/joins/fkpk_composite_key_ce.test
@@ -610,7 +611,9 @@ test/optimizer/joins/left_join_reordering/test_reordering_left_joins.test
 test/optimizer/joins/many_joins_and_one_non_reorderable_join.test_slow
 test/optimizer/joins/no_cross_product_reordering.test
 test/optimizer/joins/no_duplicate_elimination_join.test
+test/optimizer/joins/not_equal_join_cardinality_estimation.test
 test/optimizer/joins/order_optimizer_bindings.test
+test/optimizer/joins/parquet_minmax_cardinality_estimation.test
 test/optimizer/joins/pushdown_semi_anti.test
 test/optimizer/joins/relation_statistics_bindings.test
 test/optimizer/joins/required_cross_product_activation.test
@@ -637,6 +640,7 @@ test/optimizer/partition_stats_prepared.test
 test/optimizer/perfect_ht.test
 test/optimizer/prefer_final_projected_columns_on_probe_side.test
 test/optimizer/projection_placement_results.test
+test/optimizer/projection_pullup.test
 test/optimizer/projection_pullup_out_of_bounds.test_slow
 test/optimizer/projection_pullup_projection_map.test
 test/optimizer/pullup_filters.test
@@ -687,6 +691,12 @@ test/optimizer/reported_bugs/in_vs_where.test
 test/optimizer/row_number_virtual_column_local.test
 test/optimizer/sampling_pushdown.test_slow
 test/optimizer/statistics/constant_or_null_conjunction_effects.test
+test/optimizer/statistics/current_domain_cardinality.test
+test/optimizer/statistics/current_domain_join.test
+test/optimizer/statistics/current_domain_semi_anti.test
+test/optimizer/statistics/large_join_cardinality.test
+test/optimizer/statistics/positive_join_cardinality.test
+test/optimizer/statistics/shared_join_filter_domain.test
 test/optimizer/statistics/statistics_additive_duplication.test
 test/optimizer/statistics/statistics_aggregate.test
 test/optimizer/statistics/statistics_between.test
@@ -710,6 +720,7 @@ test/optimizer/statistics/statistics_struct.test
 test/optimizer/statistics/statistics_unsigned_cast.test
 test/optimizer/statistics/statistics_varchar.test
 test/optimizer/statistics/string_expression_filter_pruning.test
+test/optimizer/statistics/union_group_cardinality.test
 test/optimizer/stats_non_numeric_cast.test
 test/optimizer/struct_cast_can_throw_reordering.test
 test/optimizer/test_try_cast_decimal.test
@@ -5037,6 +5048,7 @@ test/sql/subquery/lateral/lateral_null_propagation_shortcut.test
 test/sql/subquery/lateral/lateral_qualify.test
 test/sql/subquery/lateral/lateral_recursive_filter_pushdown.test
 test/sql/subquery/lateral/lateral_unnest.test_slow
+test/sql/subquery/lateral/lateral_unnest_intermediate_projection.test
 test/sql/subquery/lateral/lateral_unnest_large.test_slow
 test/sql/subquery/lateral/lateral_values.test
 test/sql/subquery/lateral/pg_lateral.test
