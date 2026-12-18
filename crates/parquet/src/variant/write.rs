@@ -227,6 +227,16 @@ pub fn encode_value(
     index: u32,
     excluded: Option<&HashSet<roastedduck_common::ByteString>>,
 ) -> Result<Option<Vec<u8>>> {
+    // One level per nesting level of the value: on a stack that grows where it runs low.
+    roastedduck_common::stack::grow(|| encode_value_level(data, index, excluded))
+}
+
+#[allow(clippy::implicit_hasher, reason = "the excluded fields are built here")]
+fn encode_value_level(
+    data: Option<&VariantData>,
+    index: u32,
+    excluded: Option<&HashSet<roastedduck_common::ByteString>>,
+) -> Result<Option<Vec<u8>>> {
     let mut out = Vec::new();
     let Some(data) = data else {
         out.push(primitive_header(0));
@@ -582,6 +592,11 @@ impl AnalyzeData {
 
     /// `AnalyzeSchemaInternal`.
     pub fn analyze(&mut self, data: Option<&VariantData>, index: u32) -> Result<()> {
+        // One level per nesting level of the value: on a stack that grows where it runs low.
+        roastedduck_common::stack::grow(|| self.analyze_level(data, index))
+    }
+
+    fn analyze_level(&mut self, data: Option<&VariantData>, index: u32) -> Result<()> {
         self.total_count += 1;
         let Some(data) = data else {
             self.bump(V::VariantNull, 1);

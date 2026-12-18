@@ -31,8 +31,9 @@ fn typed_placeholders_are_replaced_by_real_core_and_icu_implementations() -> Res
         // rows: 2.0.1's new functions (lttb, setval, comparison functions, json_set & co,
         // round_even, fmod, vertex_extract, duckdb_dialects, ...) and new overloads. M4 part 2
         // added 109: the TIMESTAMPTZ_NS overloads, the variant_* functions,
-        // variant_comparator, variant_group_object/array and bitstring_byte_comparable.
-        Value::bigint(3137)
+        // variant_comparator, variant_group_object/array and bitstring_byte_comparable. M5
+        // part 2 added parquet_page_index (two overloads).
+        Value::bigint(3139)
     );
     Ok(())
 }
