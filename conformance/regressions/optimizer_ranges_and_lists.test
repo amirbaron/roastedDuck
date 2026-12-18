@@ -1,0 +1,44 @@
+# name: conformance/regressions/optimizer_ranges_and_lists.test
+# description: Rewrites preserve NULLs and infinities, original list positions and captured columns.
+# group: [regressions]
+
+statement ok
+CREATE TABLE dates(d DATE);
+
+statement ok
+INSERT INTO dates VALUES ('-infinity'), ('2019-12-31'), ('2020-01-01'), ('2020-12-31'), ('2021-01-01'), ('infinity'), (NULL);
+
+statement ok
+CREATE TABLE samples(xs INTEGER[], bias INTEGER);
+
+statement ok
+INSERT INTO samples VALUES ([4, 7, 1, 3], 2), ([], 3), (NULL, 4);
+
+foreach optimizer enable disable
+
+statement ok
+PRAGMA {optimizer}_optimizer;
+
+query I
+SELECT count(*) FROM dates WHERE 2020 = year(d);
+----
+2
+
+query I
+SELECT count(*) FROM dates WHERE year(d) < 2020;
+----
+1
+
+query I
+SELECT count(*) FROM dates WHERE (year(d) = 2020) IS NULL;
+----
+3
+
+query II
+SELECT [x + bias FOR x, i IN xs IF i > bias], [i FOR x, i IN xs IF x > bias] FROM samples ORDER BY bias;
+----
+[3, 5]	[1, 2, 4]
+[]	[]
+NULL	NULL
+
+endloop

@@ -330,6 +330,7 @@ fn unary_plus(ty: &LogicalType) -> ScalarFunction {
             Ok(None)
         });
     }
+    function.unary_monotonicity = Some(roastedduck_function::Monotonicity::NonDecreasing);
     function
 }
 
@@ -385,9 +386,13 @@ fn unary_minus(ty: &LogicalType) -> ScalarFunction {
         );
     }
     let kernel = negate_kernel(ty.physical_type());
-    function("-", vec![ty.clone()], ty.clone(), move |args, result| {
+    let mut negate = function("-", vec![ty.clone()], ty.clone(), move |args, result| {
         kernel(args, result)
-    })
+    });
+    if matches!(ty.id(), LogicalTypeId::TinyInt | LogicalTypeId::SmallInt | LogicalTypeId::Integer) {
+        negate.unary_monotonicity = Some(roastedduck_function::Monotonicity::NonIncreasing);
+    }
+    negate
 }
 
 fn unbound() -> Error {

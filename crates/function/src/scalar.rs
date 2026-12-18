@@ -275,6 +275,14 @@ pub struct BindInput<'a> {
 pub type ScalarBind =
     Arc<dyn Fn(&mut ScalarFunction, &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> + Send + Sync>;
 
+/// Ordering over a unary overload's finite input domain. The optimizer may
+/// only invert a predicate when the overload explicitly supplies this property.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Monotonicity {
+    NonDecreasing,
+    NonIncreasing,
+}
+
 /// One overload of a scalar function.
 #[derive(Clone)]
 pub struct ScalarFunction {
@@ -286,6 +294,7 @@ pub struct ScalarFunction {
     pub kernel: ScalarKernel,
     pub null_handling: NullHandling,
     pub stability: Stability,
+    pub unary_monotonicity: Option<Monotonicity>,
     /// Whether the overload can raise a runtime error (DuckDB's `errors`, set by
     /// `SetFallible`); a bind may change it for the call it binds.
     pub errors: FunctionErrors,
@@ -363,6 +372,7 @@ impl ScalarFunction {
             kernel: Arc::new(kernel),
             null_handling: NullHandling::Default,
             stability: Stability::Consistent,
+            unary_monotonicity: None,
             errors: FunctionErrors::CannotError,
             bind: None,
             bind_lambda: None,

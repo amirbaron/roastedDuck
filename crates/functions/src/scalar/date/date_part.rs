@@ -1413,5 +1413,21 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         <Timestamp as Temporal>::to_julian,
     ));
     sets.push((julian, &[]));
+    // DuckDB's SetNonDecreasingExceptInterval and SetUnaryArgProperties.
+    for (set, _) in &mut sets {
+        if matches!(
+            &*set.name,
+            b"year" | b"decade" | b"century" | b"millennium" | b"isoyear" | b"era"
+                | b"epoch" | b"epoch_ns" | b"epoch_us" | b"epoch_ms" | b"last_day"
+        ) {
+            for function in &mut set.functions {
+                if let [ty] = function.arguments.as_slice()
+                    && matches!(ty.id(), LogicalTypeId::Date | LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz)
+                {
+                    function.unary_monotonicity = Some(roastedduck_function::Monotonicity::NonDecreasing);
+                }
+            }
+        }
+    }
     sets
 }

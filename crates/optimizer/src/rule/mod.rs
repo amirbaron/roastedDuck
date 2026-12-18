@@ -25,6 +25,8 @@ mod enum_comparison;
 mod join_dependent_filter;
 mod least_greatest;
 mod like;
+mod list_comprehension;
+mod monotone_preimage;
 mod move_constants;
 mod not_simplification;
 mod predicate_factoring;
@@ -71,6 +73,7 @@ pub const RULES: &[Rule] = &[
     conjunction::equal_or_null_simplification,
     move_constants::move_constants,
     move_constants::move_unary_minus,
+    monotone_preimage::rewrite,
     like::like_optimization,
     string_prefix::string_prefix,
     string_prefix::instr_prefix,
@@ -85,7 +88,7 @@ pub const RULES: &[Rule] = &[
     join_dependent_filter::join_dependent_filter,
     timestamp_comparison::timestamp_comparison,
     predicate_factoring::predicate_factoring,
-    // 2.0.1 registers `ListComprehensionRewriteRule` in between (not ported yet).
+    list_comprehension::rewrite,
     contains_to_in_clause::contains_to_in_clause,
     not_simplification::not_comparison_simplification,
     not_simplification::not_conjunction_simplification,
