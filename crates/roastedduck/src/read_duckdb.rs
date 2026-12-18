@@ -358,9 +358,9 @@ fn bind_data(bind_data: Option<&dyn FunctionData>) -> Result<&ReadDuckDbData> {
 }
 
 /// The value of a VARCHAR option (`StringValue::Get`).
-fn string_option(value: &Value) -> Result<ByteString> {
+fn string_option(key: &ByteString, value: &Value) -> Result<ByteString> {
     if value.is_null() {
-        return Err(Error::internal("Calling StringValue::Get on a NULL value"));
+        return Err(Error::binder(byte_format!("read_duckdb parameter \"{key}\" cannot be NULL")));
     }
     value.to_varchar_bytes()
 }
@@ -397,8 +397,8 @@ fn read_duckdb_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionB
         }
         // `DuckDBMultiFileInfo::ParseOption`.
         match key.as_bytes() {
-            b"schema_name" => options.schema_name = string_option(value)?,
-            b"table_name" => options.table_name = string_option(value)?,
+            b"schema_name" => options.schema_name = string_option(key, value)?,
+            b"table_name" => options.table_name = string_option(key, value)?,
             _ => return Err(Error::not_implemented(byte_format!("Unimplemented option {key}"))),
         }
     }

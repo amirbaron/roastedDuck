@@ -191,11 +191,15 @@ fn bind_sort(reverse: bool, grade_up: bool) -> impl Fn(&mut ScalarFunction, &Bin
         }
         let nulls = resolve_null_order(input, order, nulls)?;
         let ty = &input.argument_types[0];
-        if ty.id() == LogicalTypeId::Unknown && !grade_up {
+        if ty.id() == LogicalTypeId::Unknown {
             function.arguments[0] = LogicalType::simple(LogicalTypeId::Unknown);
             function.return_type = LogicalType::SQLNULL;
         } else {
             let list = list_argument(ty)?;
+            if list.id() != LogicalTypeId::List {
+                let name = if grade_up { "list_grade_up" } else { "list_sort" };
+                return Err(Error::binder(format!("{name} can only operate on LISTs")));
+            }
             function.arguments[0] = list.clone();
             function.return_type = if grade_up {
                 LogicalType::list(LogicalType::BIGINT)

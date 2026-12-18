@@ -618,7 +618,14 @@ impl<'a> FunctionBinder<'a> {
                      instead"
                 )));
             }
-            if child.return_type.id() == LogicalTypeId::Lambda || !requires_cast(&child.return_type, &target)
+            let target = if target.id() == LogicalTypeId::List && child.return_type.id() == LogicalTypeId::Array {
+                resolve_parameter_type(&target, &child.return_type)
+            } else {
+                target
+            };
+            if child.return_type.id() == LogicalTypeId::Lambda
+                || !requires_cast(&child.return_type, &target)
+                || target.contains_type(|ty| ty.id() == LogicalTypeId::Any)
             {
                 result.push(child);
             } else {
@@ -1119,12 +1126,16 @@ fn prepare_type_for_cast(ty: &mut LogicalType) {
 }
 
 /// Whether a child of type `source` needs a cast to `target` (DuckDB's `RequiresCast`).
-fn requires_cast(source: &LogicalType, target: &LogicalType) -> bool {
+pub(crate) fn requires_cast(source: &LogicalType, target: &LogicalType) -> bool {
     if target.id() == LogicalTypeId::Any || source == target {
         return false;
     }
     match (source.id(), target.id()) {
-        (LogicalTypeId::List, LogicalTypeId::List) | (LogicalTypeId::Array, LogicalTypeId::Array) => {
+        (LogicalTypeId::Array, LogicalTypeId::Array) => match (source.array_child(), target.array_child()) {
+            (Some((src, n)), Some((dst, m))) => (m != 0 && n != m) || requires_cast(src, dst),
+            _ => true,
+        },
+        (LogicalTypeId::List, LogicalTypeId::List) => {
             match (source.child_type(), target.child_type()) {
                 (Some(s), Some(t)) => requires_cast(s, t),
                 _ => true,
@@ -1132,6 +1143,21 @@ fn requires_cast(source: &LogicalType, target: &LogicalType) -> bool {
         }
         _ => true,
     }
+}
+
+/// A parameter declared LIST(ANY) may accept an ARRAY or nested list.
+/// Substitute the supplied element type before constructing a cast target.
+pub(crate) fn resolve_parameter_type(target: &LogicalType, source: &LogicalType) -> LogicalType {
+    if target.id() == LogicalTypeId::Any {
+        return source.clone();
+    }
+    if target.id() == LogicalTypeId::List
+        && matches!(source.id(), LogicalTypeId::Array | LogicalTypeId::List)
+        && let (Some(dst), Some(src)) = (target.child_type(), source.child_type())
+    {
+        return LogicalType::list(resolve_parameter_type(dst, src));
+    }
+    target.clone()
 }
 
 fn template_name(ty: &LogicalType) -> Option<&str> {
@@ -1619,5 +1645,27 @@ impl roastedduck_function::AggregateResolver for ClientContext {
             ))
         })?;
         crate::bind_logical_type(self, &column.logical_type)
+    }
+}
+
+#[cfg(test)]
+mod parameter_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_array_lengths_participate_in_nested_casts() {
+        let one = LogicalType::array(LogicalType::INTEGER, 1);
+        let three = LogicalType::array(LogicalType::INTEGER, 3);
+        assert!(requires_cast(&one, &three));
+        assert!(!requires_cast(&three, &LogicalType::array(LogicalType::INTEGER, 0)));
+        assert!(!requires_cast(&three, &three));
+        assert!(requires_cast(&LogicalType::list(one), &LogicalType::list(three)));
+    }
+
+    #[test]
+    fn resolves_any_for_nested_file_parameters() {
+        let source = LogicalType::array(LogicalType::array(LogicalType::VARCHAR, 3), 2);
+        let target = LogicalType::list(LogicalType::list(LogicalType::ANY));
+        assert_eq!(resolve_parameter_type(&target, &source), LogicalType::list(LogicalType::list(LogicalType::VARCHAR)));
     }
 }

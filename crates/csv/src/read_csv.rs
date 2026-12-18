@@ -373,6 +373,11 @@ fn schema_discovery(
         *names = best_schema.names();
         *return_types = best_schema.types();
     }
+    if names.is_empty() && return_types.is_empty() {
+        return Err(Error::invalid_input(
+            "No columns found in CSV files. Provide the columns option or ensure at least one file contains a header or data row.",
+        ));
+    }
     if only_header_or_empty_files == current_file && !options.columns_set {
         for i in 0..return_types.len() {
             if options.sql_types_per_column.is_empty() {

@@ -16,7 +16,7 @@ use crate::binder::expression::bind_macro;
 use crate::binder::query_node::bind_node;
 use crate::binder::{BindScope, Binding, BindingAlias, BindingKind, BoundStatement};
 use crate::expression_binder::{ExpressionBinder, TableFunctionBinder, parameter_not_resolved};
-use crate::function_binder::FunctionBinder;
+use crate::function_binder::{FunctionBinder, requires_cast, resolve_parameter_type};
 use crate::operator::{LogicalGet, LogicalKind, LogicalOperator};
 
 /// `name := value` arguments in the order they were written; a repeated name replaces
@@ -299,7 +299,7 @@ pub(crate) fn bind_named_parameters(
             ))
             .with_position(location));
         };
-        if ty.id() == LogicalTypeId::Any {
+        if ty.id() == LogicalTypeId::Any || (table_casts.is_some() && !requires_cast(value.logical_type(), ty)) {
             continue;
         }
         if let Some(casts) = table_casts {
@@ -623,10 +623,10 @@ pub fn bind_table_function(
             .or(table_function.varargs.as_ref())
             .cloned()
             .unwrap_or(LogicalType::ANY);
-        if !matches!(
-            target.id(),
-            LogicalTypeId::Any | LogicalTypeId::Pointer | LogicalTypeId::List | LogicalTypeId::Table
-        ) {
+        if !matches!(target.id(), LogicalTypeId::Pointer | LogicalTypeId::Table)
+            && requires_cast(parameter.logical_type(), &target)
+        {
+            let target = resolve_parameter_type(&target, parameter.logical_type());
             let mut cast_parameters = CastParameters::new();
             *parameter = parameter
                 .cast_with(&context.casts, &target, &mut cast_parameters)
@@ -750,13 +750,10 @@ fn bind_in_out_function(
                 .or(table_function.varargs.as_ref())
                 .cloned()
                 .unwrap_or(LogicalType::ANY);
-            if matches!(
-                target.id(),
-                LogicalTypeId::Any | LogicalTypeId::Pointer | LogicalTypeId::List
-            ) {
+            if target.id() == LogicalTypeId::Pointer || !requires_cast(ty, &target) {
                 ty.clone()
             } else {
-                target
+                resolve_parameter_type(&target, ty)
             }
         })
         .collect();
