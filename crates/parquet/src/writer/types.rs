@@ -329,21 +329,27 @@ impl<const UNIT: u64> TimestampInt96<UNIT> {
     /// The 12 bytes of the INT96 value of a source timestamp.
     fn impala(value: i64) -> Result<[u8; 12]> {
         const MICROS_PER_DAY: i64 = 86_400_000_000;
-        let micros = if value == i64::MAX || value == -i64::MAX {
-            // `FromEpoch*PossiblyInfinite` keeps the infinities.
-            value
-        } else {
-            match UNIT {
-                1 => value
-                    .checked_mul(1_000_000)
-                    .ok_or_else(|| Error::conversion("Could not convert Timestamp(S) to Timestamp(US)"))?,
-                1_000 => value
-                    .checked_mul(1_000)
-                    .ok_or_else(|| Error::conversion("Could not convert Timestamp(MS) to Timestamp(US)"))?,
-                1_000_000_000 => value / 1_000,
-                _ => value,
-            }
+        let infinite = |value: i64| value == i64::MAX || value == -i64::MAX;
+        // The operators' conversions to microseconds (`parquet_write_operators.hpp`).
+        let micros = match UNIT {
+            // `FromEpochSecondsPossiblyInfinite` keeps the infinities.
+            1 if infinite(value) => value,
+            1 => value
+                .checked_mul(1_000_000)
+                .ok_or_else(|| Error::conversion("Could not convert Timestamp(S) to Timestamp(US)"))?,
+            // `FromEpochMsPossiblyInfinite` does not: an infinity overflows the multiplication.
+            1_000 => value
+                .checked_mul(1_000)
+                .ok_or_else(|| Error::conversion("Could not convert Timestamp(MS) to Timestamp(US)"))?,
+            // `FromEpochNanoSecondsPossiblyInfinite` divides, so an infinity becomes finite.
+            1_000_000_000 => value / 1_000,
+            _ => value,
         };
+        // `TimestampToImpalaTimestamp` takes `Timestamp::GetTime`, which rejects the
+        // infinities (`parquet_timestamp.cpp`, `timestamp.cpp`).
+        if infinite(micros) {
+            return Err(Error::conversion("Can't get TIME of infinite TIMESTAMP"));
+        }
         let days = micros.div_euclid(MICROS_PER_DAY);
         let time = micros.rem_euclid(MICROS_PER_DAY);
         let mut bytes = [0u8; 12];
@@ -768,5 +774,33 @@ impl WriteType for IntervalType {
     }
     fn row_size(_: IntervalParts) -> usize {
         12
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn int96_rejects_infinite_timestamps() {
+        // `TimestampToImpalaTimestamp` takes `Timestamp::GetTime`, which throws.
+        for value in [i64::MAX, -i64::MAX] {
+            let error = TimestampInt96::<1_000_000>::impala(value).unwrap_err();
+            assert_eq!(error.to_string(), "Conversion Error: Can't get TIME of infinite TIMESTAMP");
+            let error = TimestampInt96::<1>::impala(value).unwrap_err();
+            assert_eq!(error.to_string(), "Conversion Error: Can't get TIME of infinite TIMESTAMP");
+        }
+        // `FromEpochMsPossiblyInfinite` multiplies the infinity and overflows.
+        let error = TimestampInt96::<1_000>::impala(i64::MAX).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Conversion Error: Could not convert Timestamp(MS) to Timestamp(US)"
+        );
+        // `FromEpochNanoSecondsPossiblyInfinite` divides it into a finite value.
+        assert!(TimestampInt96::<1_000_000_000>::impala(i64::MAX).is_ok());
+        // 1960-01-01 01:02:03.456: Julian day 2,436,935, nanoseconds of the day.
+        let bytes = TimestampInt96::<1_000_000>::impala(-315_615_476_544_000).unwrap();
+        assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()), 3_723_456_000_000);
+        assert_eq!(u32::from_le_bytes(bytes[8..].try_into().unwrap()), 2_436_935);
     }
 }
