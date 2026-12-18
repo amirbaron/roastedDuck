@@ -3,6 +3,8 @@
 //! it relies on): binding the files' schema, mapping each file's columns onto it and
 //! scanning row groups.
 
+mod deserialize;
+
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1902,7 +1904,8 @@ fn serialize_parquet_options(
         options.explicit_cardinality == 0,
         &options.explicit_cardinality,
     )?;
-    serializer.write_optional(107, "can_have_nan", !options.can_have_nan, &options.can_have_nan)
+    serializer.write_optional(107, "can_have_nan", !options.can_have_nan, &options.can_have_nan)?;
+    deserialize::write_reader_options(serializer, options)
 }
 
 /// `MultiFileOptions::Serialize`.
@@ -1963,6 +1966,7 @@ fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunc
         });
     function.named_parameters = read_parquet_parameters();
     function.serialize = Some(Arc::new(serialize_parquet_scan));
+    function.deserialize = Some(deserialize::scan);
     function.projection_pushdown = true;
     function.filter_pushdown = true;
     function.filter_prune = true;

@@ -353,10 +353,8 @@ fn aggregate_state_combine(args: &DataChunk, state: &mut FunctionState, result: 
 /// `FinalizeFun` and `CombineFun`.
 pub fn aggregate_export_functions() -> Vec<ScalarFunctionSet> {
     let make = |name: &'static str, arguments: Vec<LogicalType>, return_type: LogicalType, kernel| {
-        let mut function = ScalarFunction::new(name, arguments, return_type, kernel)
-            .with_bind(bind_aggregate_state)
-            // `ExportStateScalarSerialize`.
-            .with_serialize(|_, _, _| Err(Error::not_implemented("FIXME: export state serialize")));
+        let mut function =
+            ScalarFunction::new(name, arguments, return_type, kernel).with_bind(bind_aggregate_state);
         function.null_handling = NullHandling::Special;
         let mut set = ScalarFunctionSet::new(name);
         set.add(function);

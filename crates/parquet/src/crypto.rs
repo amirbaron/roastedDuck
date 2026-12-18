@@ -259,6 +259,16 @@ pub fn serialize_encryption_config(
     Ok(())
 }
 
+pub(crate) fn deserialize_encryption_config(
+    d: &mut dyn roastedduck_serde::Deserializer,
+) -> Result<FooterKey> {
+    let bytes: roastedduck_common::ByteString = d.read_property(100, "footer_key")?;
+    if !matches!(bytes.len(), 16 | 24 | 32) {
+        return Err(Error::serialization("Invalid Parquet footer key length"));
+    }
+    Ok(FooterKey(Arc::from(bytes.as_bytes())))
+}
+
 impl std::fmt::Debug for FooterKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FooterKey").finish_non_exhaustive()

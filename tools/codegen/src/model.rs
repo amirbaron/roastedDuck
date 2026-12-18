@@ -356,8 +356,10 @@ impl Model {
         for file in files {
             for class in read_spec_file(&file)? {
                 // Members declared through a hierarchy root are written as that root.
-                for member in class.members.iter().filter(|m| m.base.is_none()) {
-                    if let Ok(ty) = CppType::parse(&member.cpp_type) {
+                for member in &class.members {
+                    if let Some(base) = &member.base {
+                        pointer_held.insert(base.trim_end_matches('*').to_owned());
+                    } else if let Ok(ty) = CppType::parse(&member.cpp_type) {
                         collect_usage(&ty, false, &mut pointer_held, &mut by_value);
                     }
                 }

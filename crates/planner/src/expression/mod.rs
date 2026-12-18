@@ -205,6 +205,8 @@ pub struct BoundConstantExpression {
 /// A scalar function call (DuckDB's `BoundFunctionExpression`).
 #[derive(Clone, Debug)]
 pub struct BoundFunctionExpression {
+    /// Names of the trailing keyword arguments, independent of column aliases.
+    pub named_arguments: Vec<roastedduck_common::ByteString>,
     pub function: ScalarFunction,
     pub children: Vec<Expression>,
     pub bind_info: Option<Arc<dyn FunctionData>>,
@@ -225,6 +227,7 @@ pub struct BoundLambdaExpression {
     /// Columns of the enclosing query the lambda body uses.
     pub captures: Vec<Expression>,
     pub parameter_count: u64,
+    pub parameter_names: Vec<roastedduck_common::ByteString>,
 }
 
 /// A lambda parameter inside a lambda body (DuckDB's `BoundLambdaRefExpression`).
@@ -475,6 +478,11 @@ impl Expression {
             ExpressionType::BoundFunction,
             return_type,
             ExpressionKind::Function(Box::new(BoundFunctionExpression {
+                named_arguments: if function.named_varargs {
+                    children.iter().map(|child| child.alias.clone()).collect()
+                } else {
+                    Vec::new()
+                },
                 function,
                 children,
                 bind_info,

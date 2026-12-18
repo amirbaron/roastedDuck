@@ -13,6 +13,7 @@ pub(crate) type FunctionDataWriter<'a> = &'a dyn Fn(&mut dyn Serializer) -> Resu
 pub(crate) struct FunctionProperties<'a> {
     pub name: roastedduck_common::ByteString,
     pub arguments: &'a [LogicalType],
+    pub named_arguments: &'a [roastedduck_common::ByteString],
     pub original_arguments: &'a [LogicalType],
     pub catalog_name: &'a [u8],
     pub schema_name: &'a [u8],
@@ -27,19 +28,50 @@ impl FunctionProperties<'_> {
         serializer: &mut dyn Serializer,
         function_data: Option<FunctionDataWriter<'_>>,
     ) -> Result<()> {
-        serializer.write_property(500, "name", &self.name)?;
-        serializer.write_property(501, "arguments", self.arguments)?;
-        serializer.write_property(502, "original_arguments", self.original_arguments)?;
-        // Written out of numeric order: older databases do not have them.
-        serializer.write_optional_with(505, "catalog_name", self.catalog_name.is_empty(), |s| {
-            s.write_string_bytes(self.catalog_name);
-            Ok(())
-        })?;
-        serializer.write_optional_with(506, "schema_name", self.schema_name.is_empty(), |s| {
-            s.write_string_bytes(self.schema_name);
-            Ok(())
-        })?;
+        let modern = serializer.should_serialize(roastedduck_serde::StorageVersion::V2_0_0);
+        let arguments = if modern && !self.original_arguments.is_empty() {
+            self.original_arguments
+        } else {
+            self.arguments
+        };
+        if !modern {
+            serializer.write_property(500, "name", &self.name)?;
+        }
+        serializer.write_property(501, "arguments", arguments)?;
+        if modern {
+            let schema = if self.schema_name.is_empty() {
+                Vec::new()
+            } else {
+                vec![self.schema_name.into()]
+            };
+            let name = roastedduck_ast::QualifiedName::from_catalog_schema(
+                self.catalog_name,
+                schema,
+                self.name.clone(),
+            );
+            serializer.write_property(507, "qname", &name)?;
+        } else {
+            serializer.write_property(502, "original_arguments", self.original_arguments)?;
+            serializer.write_optional_with(505, "catalog_name", self.catalog_name.is_empty(), |s| {
+                s.write_string_bytes(self.catalog_name);
+                Ok(())
+            })?;
+            serializer.write_optional_with(506, "schema_name", self.schema_name.is_empty(), |s| {
+                s.write_string_bytes(self.schema_name);
+                Ok(())
+            })?;
+        }
         serializer.write_property(503, "has_serialize", &function_data.is_some())?;
+        if modern {
+            let positional = arguments
+                .len()
+                .checked_sub(self.named_arguments.len())
+                .ok_or_else(|| {
+                    roastedduck_common::Error::serialization("More named arguments than function arguments")
+                })?;
+            serializer.write_property(508, "positional_arguments", &(positional as u64))?;
+            serializer.write_property_with_default(509, "named_arguments", self.named_arguments)?;
+        }
         if let Some(function_data) = function_data {
             serializer.write_object_property(504, "function_data", function_data)?;
         }
@@ -50,16 +82,24 @@ impl FunctionProperties<'_> {
 /// `FunctionSerializer::Serialize` of a scalar function.
 pub(crate) fn serialize_scalar_function(
     serializer: &mut dyn Serializer,
-    function: &ScalarFunction,
-    bind_info: Option<&dyn FunctionData>,
+    call: &crate::expression::BoundFunctionExpression,
 ) -> Result<()> {
+    let function = &call.function;
+    let bind_info = call.bind_info.as_deref();
     let write = function
         .serialize
         .as_ref()
         .map(|serialize| move |serializer: &mut dyn Serializer| serialize(serializer, bind_info, function));
+    let mut arguments = function.arguments.clone();
+    if serializer.should_serialize(roastedduck_serde::StorageVersion::V2_0_0)
+        && let Some(varargs) = &function.varargs
+    {
+        arguments.resize(arguments.len().max(call.children.len()), varargs.clone());
+    }
     FunctionProperties {
         name: function.name.as_ref().into(),
-        arguments: &function.arguments,
+        arguments: &arguments,
+        named_arguments: &call.named_arguments,
         original_arguments: &function.original_arguments,
         catalog_name: &function.catalog_name,
         schema_name: &function.schema_name,
@@ -77,6 +117,7 @@ pub(crate) fn serialize_scalar_function_with(
     FunctionProperties {
         name: function.name.as_ref().into(),
         arguments: &function.arguments,
+        named_arguments: &[],
         original_arguments: &function.original_arguments,
         catalog_name: &function.catalog_name,
         schema_name: &function.schema_name,
@@ -97,6 +138,7 @@ pub(crate) fn serialize_aggregate_function(
     FunctionProperties {
         name: function.name.as_ref().into(),
         arguments: &function.arguments,
+        named_arguments: &[],
         original_arguments: &function.original_arguments,
         catalog_name: &function.catalog_name,
         schema_name: &function.schema_name,
@@ -120,6 +162,7 @@ pub(crate) fn serialize_table_function(
     let properties = FunctionProperties {
         name: function.name.as_ref().into(),
         arguments: &function.arguments,
+        named_arguments: &[],
         original_arguments: &[],
         catalog_name: &function.catalog_name,
         schema_name: &function.schema_name,

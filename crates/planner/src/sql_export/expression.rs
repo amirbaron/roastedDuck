@@ -563,12 +563,20 @@ impl<'a> ExpressionExporter<'a> {
             ));
         };
         let field_names = field_names.filter(|fields| fields.len() == sql_arguments.len());
+        let named_start = sql_arguments
+            .len()
+            .checked_sub(function.named_arguments.len())
+            .ok_or_else(|| unsupported_function("Invalid number of named scalar arguments"))?;
         let mut arguments = Vec::with_capacity(sql_arguments.len());
         for (index, child) in sql_arguments.into_iter().enumerate() {
             let exported = self.export(child)?;
-            arguments.push(match field_names {
-                Some(fields) => FunctionArgument {
-                    name: fields[index].0.clone(),
+            let name = index
+                .checked_sub(named_start)
+                .and_then(|i| function.named_arguments.get(i))
+                .or_else(|| field_names.map(|fields| &fields[index].0));
+            arguments.push(match name {
+                Some(name) => FunctionArgument {
+                    name: name.clone(),
                     expression: Box::new(exported),
                 },
                 None => FunctionArgument::from_child(exported),

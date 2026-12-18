@@ -392,7 +392,12 @@ pub struct TableFunction {
     /// Writes the bind data, so that a serialized plan can bind the function again
     /// (DuckDB's `serialize` callback); without it a plan holds the call's arguments.
     pub serialize: Option<TableFunctionSerialize>,
+    /// Restores the specific file list and options retained by a serialized scan.
+    pub deserialize: Option<TableFunctionDeserialize>,
 }
+
+pub type TableFunctionDeserialize =
+    fn(&mut dyn roastedduck_serde::Deserializer, &dyn std::any::Any) -> Result<TableFunctionBindOutput>;
 
 /// See [`TableFunction::serialize`] (DuckDB's `table_function_serialize_t`).
 pub type TableFunctionSerialize =
@@ -433,6 +438,7 @@ impl TableFunction {
             catalog_name: Arc::from(b"".as_slice()),
             schema_name: Arc::from(b"".as_slice()),
             serialize: None,
+            deserialize: None,
         }
     }
 

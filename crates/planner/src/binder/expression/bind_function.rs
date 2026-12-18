@@ -114,8 +114,20 @@ fn bind_scalar_function<B: ExpressionBinder + ?Sized>(
     }
     let result =
         FunctionBinder::new(&context).bind_scalar_function(functions, children, function.is_operator)?;
-    let bound = result.map_err(|error| error.error.with_source_range(location, expr.query_location_length))?;
-    if let crate::expression::ExpressionKind::Function(bound_function) = &bound.kind {
+    let mut bound = result.map_err(|error| {
+        error
+            .error
+            .with_source_range(location, expr.query_location_length)
+    })?;
+    if let crate::expression::ExpressionKind::Function(bound_function) = &mut bound.kind {
+        if !bound_function.function.named_varargs {
+            bound_function.named_arguments = function
+                .arguments
+                .iter()
+                .filter(|argument| !argument.name.is_empty())
+                .map(|argument| argument.name.clone())
+                .collect();
+        }
         if bound_function.function.stability == roastedduck_function::Stability::ConsistentWithinQuery
             || bound_function.bind_info.as_deref().is_some_and(roastedduck_function::FunctionData::requires_rebind)
         {
@@ -377,7 +389,7 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
     binder
         .state()
         .lambda_bindings
-        .push(Binding::dummy(types, names, &table_alias)?);
+        .push(Binding::dummy(types, names.clone(), &table_alias)?);
     // `BindExpression`, not `Bind`: the body's root gets no query location. A body bound
     // by an attempt as the JSON arrow is taken as it is (DuckDB binds a copy again).
     let bound_body = if is_bound(&lambda.expr) {
@@ -396,6 +408,7 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
         lambda_expr: body,
         captures: Vec::new(),
         parameter_count,
+        parameter_names: names,
     };
     let outer_bindings = binder.state_ref().lambda_bindings.clone();
     let unnests = binder.unnest_bindings();

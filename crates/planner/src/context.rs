@@ -84,6 +84,8 @@ pub struct PlannerConfig {
     /// `debug_verify_column_bindings`: the plan's column bindings are verified after
     /// binding and decorrelation (`LogicalPlanVerifier::Verify`).
     pub verify_column_bindings: bool,
+    /// Binary plan verification and its storage compatibility target.
+    pub verify_serializer: Option<roastedduck_serde::StorageCompatibility>,
     /// `debug_order_verification`.
     pub order_verification: OrderVerification,
     /// `debug_verify_aggregate_state_export`: grouped aggregates are computed through
@@ -150,6 +152,7 @@ impl Default for PlannerConfig {
             ignore_unknown_crs: false,
             replaying_wal: false,
             verify_column_bindings: false,
+            verify_serializer: None,
             order_verification: OrderVerification::None,
             verify_aggregate_state_export: false,
         }

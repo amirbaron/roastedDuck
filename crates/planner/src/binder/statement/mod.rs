@@ -13,6 +13,7 @@ use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 mod alter;
+pub(crate) use alter::bind_alter;
 mod alter_struct;
 pub(super) mod copy;
 mod create;
@@ -26,6 +27,7 @@ mod strip_catalog;
 pub(super) mod merge_into;
 pub(super) mod modify;
 mod table;
+pub(crate) use table::bind_constraints;
 
 pub use create::rebind_table_dependencies;
 pub use create_index::bind_index_expressions;

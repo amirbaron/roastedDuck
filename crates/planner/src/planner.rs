@@ -361,7 +361,14 @@ impl Planner {
             plan = Some(decorrelated);
         }
         let table_index_count = binder.table_index_count();
-        let parameter_map = binder.take_parameters().unwrap_or_default();
+        let mut parameter_map = binder.take_parameters().unwrap_or_default();
+        if let Some(plan) = &mut plan {
+            crate::plan_serialization::verify_serialization(
+                &self.context,
+                plan,
+                Some(&mut parameter_map.parameters),
+            )?;
+        }
         let mut properties = binder.properties();
         properties.parameter_count = parameter_count;
         properties.bound_all_parameters = !parameter_map.rebind && resolved;

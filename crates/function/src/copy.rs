@@ -229,7 +229,12 @@ pub struct CopyFunction {
     pub plan: Option<CopyPlan>,
     /// Writes the bind data of a `COPY ... TO`, for serialized plans (`serialize`).
     pub serialize: Option<CopySerialize>,
+    /// Restores the format-specific writer state before execution.
+    pub deserialize: Option<CopyDeserialize>,
 }
+
+pub type CopyDeserialize =
+    fn(&mut dyn roastedduck_serde::Deserializer, &dyn Any) -> Result<Arc<dyn FunctionData>>;
 
 /// See [`CopyFunction::serialize`] (DuckDB's `copy_to_serialize_t`).
 pub type CopySerialize = Arc<
@@ -261,6 +266,7 @@ impl CopyFunction {
             desired_batch_size: None,
             plan: None,
             serialize: None,
+            deserialize: None,
         }
     }
 }

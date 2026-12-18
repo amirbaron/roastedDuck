@@ -508,6 +508,19 @@ fn overload(ty: &LogicalType, list: bool) -> Result<AggregateFunction> {
     .with_bind(bind);
     function.ops = ops;
     function.serialize = Some(Arc::new(serialize_quantiles));
+    function.deserialize = Some(|d, function, target| {
+        let quantiles: Vec<f32> = d.read_property(100, "quantiles")?;
+        let list = target.id() == LogicalTypeId::List;
+        if (!list && quantiles.len() != 1) || quantiles.iter().any(|q| !(0.0..=1.0).contains(q)) {
+            return Err(Error::serialization("Invalid approximate quantile parameters"));
+        }
+        let ty = function
+            .arguments
+            .first()
+            .ok_or_else(|| Error::serialization("Missing approximate quantile argument"))?;
+        function.ops = typed_ops(ty.physical_type(), ty, list)?;
+        Ok(Some(Arc::new(Quantiles(quantiles))))
+    });
     Ok(function)
 }
 

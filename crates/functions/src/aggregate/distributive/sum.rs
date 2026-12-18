@@ -617,6 +617,7 @@ pub fn sum_no_overflow_functions() -> AggregateFunctionSet {
         let mut function = function.with_bind(sum_no_overflow_bind).order_independent();
         function.arguments = vec![ty];
         function.serialize = Some(Arc::new(serialize_sum_no_overflow));
+        function.deserialize = Some(|_, _, _| Ok(None));
         set.add(function);
     }
     let mut decimal = decimal_overload(sum_no_overflow_bind);

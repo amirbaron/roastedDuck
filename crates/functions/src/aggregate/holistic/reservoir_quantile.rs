@@ -246,18 +246,16 @@ fn bind(function: &mut AggregateFunction, input: &BindInput<'_>) -> Result<Optio
     }
     let ty = input.argument_types[0].clone();
     if ty.id() == LogicalTypeId::Decimal {
-        // `BindReservoirQuantileDecimal` binds the scalar integer function of the physical
-        // type for both forms (the list form then returns the first quantile).
-        function.ops = typed_ops(ty.physical_type(), false)?;
-        let integer = super::integer_type_of(ty.physical_type())?;
-        function.return_type = integer.clone();
-        function.arguments[0] = integer;
-        function.arguments.truncate(1);
-    } else {
-        // `EraseArgument` of the quantile (and sample size) arguments.
-        while function.arguments.len() > 1 {
-            function.erase_argument(function.arguments.len() - 1);
-        }
+        // Preserve the logical DECIMAL width and scale. The physical
+        // integer kernel writes the unscaled result into the typed vector.
+        let list = function.return_type.id() == LogicalTypeId::List;
+        function.ops = typed_ops(ty.physical_type(), list)?;
+        function.return_type = if list {
+            LogicalType::list(ty.clone())
+        } else {
+            ty.clone()
+        };
+        function.arguments[0] = ty;
     }
     Ok(Some(Arc::new(Bounds {
         quantiles,
@@ -269,13 +267,49 @@ fn bind(function: &mut AggregateFunction, input: &BindInput<'_>) -> Result<Optio
 fn serialize_bounds(
     serializer: &mut dyn roastedduck_serde::Serializer,
     bind_data: Option<&dyn FunctionData>,
-    _: &AggregateFunction,
+    function: &AggregateFunction,
 ) -> Result<()> {
     let bounds = bind_data
         .and_then(|data| data.as_any().downcast_ref::<Bounds>())
         .ok_or_else(|| Error::internal("reservoir_quantile without its bind data"))?;
     serializer.write_property(100, "quantiles", &bounds.quantiles)?;
-    serializer.write_property(101, "sample_size", &(bounds.sample_size as u64))
+    serializer.write_property(101, "sample_size", &(bounds.sample_size as u64))?;
+    let decimal = function
+        .arguments
+        .first()
+        .filter(|ty| ty.id() == LogicalTypeId::Decimal)
+        .cloned()
+        .unwrap_or(LogicalType::INVALID);
+    serializer.write_property(102, "decimal_type", &decimal)
+}
+
+fn deserialize_bounds(
+    d: &mut dyn roastedduck_serde::Deserializer,
+    function: &mut AggregateFunction,
+    target: &LogicalType,
+) -> Result<Option<Arc<dyn FunctionData>>> {
+    let quantiles: Vec<f64> = d.read_property(100, "quantiles")?;
+    let sample_size = d.read_property::<u64>(101, "sample_size")? as usize;
+    let decimal = d.read_property_with_explicit_default(102, "decimal_type", LogicalType::INVALID)?;
+    let list = target.id() == LogicalTypeId::List;
+    if sample_size == 0
+        || (!list && quantiles.len() != 1)
+        || quantiles.iter().any(|q| !(0.0..=1.0).contains(q))
+    {
+        return Err(Error::serialization("Invalid reservoir quantile parameters"));
+    }
+    let ty = function
+        .arguments
+        .first()
+        .ok_or_else(|| Error::serialization("Missing reservoir argument"))?;
+    if decimal.id() != LogicalTypeId::Invalid && &decimal != ty {
+        return Err(Error::serialization("Inconsistent reservoir decimal type"));
+    }
+    function.ops = typed_ops(ty.physical_type(), list)?;
+    Ok(Some(Arc::new(Bounds {
+        quantiles,
+        sample_size,
+    })))
 }
 
 /// The four overloads of a type: scalar and list quantiles, each with and without a
@@ -306,6 +340,7 @@ fn overloads(set: &mut AggregateFunctionSet, ty: &LogicalType) -> Result<()> {
         .with_bind(bind);
         function.ops = typed_ops(physical, list)?;
         function.serialize = Some(Arc::new(serialize_bounds));
+        function.deserialize = Some(deserialize_bounds);
         let mut sized = function.clone();
         sized.arguments.push(LogicalType::INTEGER);
         set.add(function);

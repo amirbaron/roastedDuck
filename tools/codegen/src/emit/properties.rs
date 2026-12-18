@@ -282,9 +282,10 @@ impl Emitter<'_> {
             other => return Err(format!("unsupported default {other}").into()),
         };
         let expr = match text {
-            "true" | "false" => text.to_owned(),
+            "true" | "false" | "0" => text.to_owned(),
             "optional_idx()" => return Ok(Some(DefaultExpr::InvalidIndex)),
             "Value()" => return Ok(Some(DefaultExpr::NullValue)),
+            "vector<Identifier>()" => return Ok(None),
             // Compared with the borrowed `str`.
             _ if text.starts_with('"') => format!("*{text}"),
             _ => match text.split_once("::") {

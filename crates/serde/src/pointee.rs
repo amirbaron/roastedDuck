@@ -18,8 +18,7 @@ pub trait Pointee {
     fn serialize_pointee(&self, serializer: &mut dyn Serializer) -> Result<()>;
 }
 
-/// The reading half of [`Pointee`], for the classes that are also read back (plans are
-/// only written: DuckDB 1.5.6 has no `json_deserialize_plan`).
+/// The reading half of [`Pointee`] for classes that need no external read context.
 pub trait DeserializePointee: Sized {
     /// Reads the pointed-to value (after the presence flag).
     fn deserialize_pointee(deserializer: &mut dyn Deserializer) -> Result<Self>;
@@ -52,6 +51,13 @@ impl<T: Pointee> Pointee for Arc<T> {
 impl<T: DeserializePointee> DeserializePointee for Arc<T> {
     fn deserialize_pointee(deserializer: &mut dyn Deserializer) -> Result<Self> {
         T::deserialize_pointee(deserializer).map(Arc::new)
+    }
+}
+
+/// The payload of a present optional vector, such as a scan's file filters.
+impl<T: Serialize> Pointee for [T] {
+    fn serialize_pointee(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        self.serialize(serializer)
     }
 }
 

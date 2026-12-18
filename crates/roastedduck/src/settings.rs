@@ -426,11 +426,7 @@ fn check_external_file_cache_block_size(option: &str, value: &Value) -> Result<(
 
 /// The debug options that switch on a verification roastedDuck does not perform yet, with
 /// the value that leaves it off. Turning one on fails instead of running unverified.
-const UNSUPPORTED_VERIFICATIONS: [(&str, &str); 2] = [
-    // The logical plan's binary round trip needs a plan deserializer.
-    ("debug_verify_serializer", "false"),
-    ("debug_verify_progress", "NONE"),
-];
+const UNSUPPORTED_VERIFICATIONS: [(&str, &str); 1] = [("debug_verify_progress", "NONE")];
 
 /// The values of debug options that switch on a verification roastedDuck does not perform
 /// yet, while the option's other values are performed.

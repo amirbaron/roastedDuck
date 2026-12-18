@@ -356,6 +356,7 @@ impl Optimizer {
         let mut plan = self.run_extension_rules(plan, false)?;
         // `Planner::VerifyPlan` of the optimized plan.
         roastedduck_planner::logical_plan_verifier::verify(&mut plan, self.config.verify_column_bindings)?;
+        roastedduck_planner::plan_serialization::verify_serialization(self.context(), &mut plan, None)?;
         Ok(plan)
     }
 

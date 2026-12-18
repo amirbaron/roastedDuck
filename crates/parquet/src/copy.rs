@@ -2,6 +2,8 @@
 //! `parquet_extension.cpp`: `ParquetWriteBind`, `ParquetWriteSink`, ... and
 //! `MultiFileBindCopy`).
 
+mod deserialize;
+
 use std::any::Any;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -1322,6 +1324,7 @@ pub fn parquet_copy_function() -> CopyFunction {
     let mut function = CopyFunction::new("parquet");
     "parquet".clone_into(&mut function.extension);
     function.serialize = Some(Arc::new(serialize_parquet_copy));
+    function.deserialize = Some(deserialize::parquet_copy);
     function.options = parquet_copy_options();
     function.copy_to_select = Some(Arc::new(|input| Ok(parquet_write_select(input))));
     function.copy_to_bind = Some(Arc::new(parquet_write_bind));

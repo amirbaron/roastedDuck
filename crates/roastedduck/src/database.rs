@@ -4499,6 +4499,16 @@ impl Connection {
                     enable_optimizer: optimizer.enabled,
                     delim_join_as_cte: self.settings.flag("delim_join_as_cte"),
                     verify_column_bindings: self.settings.flag("debug_verify_column_bindings"),
+                    verify_serializer: self.settings.flag("debug_verify_serializer").then(|| {
+                        self.settings
+                            .assigned()
+                            .find(|(name, _)| *name == "storage_compatibility_version")
+                            .and_then(|(_, value)| value.as_bytes())
+                            .and_then(|name| {
+                                roastedduck_serde::StorageCompatibility::from_version_name(name).ok()
+                            })
+                            .unwrap_or_else(roastedduck_serde::StorageCompatibility::latest)
+                    }),
                     order_verification: self.settings.order_verification(),
                     verify_aggregate_state_export: self.settings.flag("debug_verify_aggregate_state_export"),
                     cte_deliminator: optimizer.enabled

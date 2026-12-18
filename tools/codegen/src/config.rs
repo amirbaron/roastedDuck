@@ -38,7 +38,7 @@ pub enum Content {
     /// Property structs: for each class of a spec file (`None`: all of them) a struct of
     /// its members as the serializer writes them, borrowed, with its `SerializeObject`
     /// impl. The class's Rust type is hand-written; its `Serialize` impl fills one in.
-    /// Write-only, like DuckDB's plans (1.5.6 has no `json_deserialize_plan`).
+    /// Borrowed writer properties. Context-dependent readers are handwritten.
     Properties {
         spec: &'static str,
         classes: Option<&'static [&'static str]>,
@@ -324,8 +324,8 @@ pub const EXTERNAL_TYPES: &[(&str, &str, &str)] = &[
 
 /// Every generated file.
 ///
-/// Specs are read from `specs/` (DuckDB 2.0.1). The planner's plan serialization, the
-/// storage's table filters and the type infos still follow the DuckDB 1.5.6 specs in
+/// Specs are read from `specs/` (DuckDB 2.0.1). The storage table filters and
+/// type information still follow the DuckDB 1.5.6 specs in
 /// `specs-1.5.6/` (`../specs-1.5.6/<file>`), until those classes are ported to 2.0.1.
 pub const TARGETS: &[Target] = &[
     Target {
@@ -622,21 +622,21 @@ pub const TARGETS: &[Target] = &[
             Module {
                 name: "logical_operator",
                 content: Content::Properties {
-                    spec: "../specs-1.5.6/logical_operator.json",
+                    spec: "logical_operator.json",
                     classes: None,
                 },
             },
             Module {
                 name: "expression",
                 content: Content::Properties {
-                    spec: "../specs-1.5.6/expression.json",
+                    spec: "expression.json",
                     classes: None,
                 },
             },
             Module {
                 name: "nodes",
                 content: Content::Properties {
-                    spec: "../specs-1.5.6/nodes.json",
+                    spec: "nodes.json",
                     classes: Some(&[
                         "BoundOrderByNode",
                         "BoundLimitNode",
@@ -652,7 +652,7 @@ pub const TARGETS: &[Target] = &[
             Module {
                 name: "result_modifier",
                 content: Content::Properties {
-                    spec: "../specs-1.5.6/result_modifier.json",
+                    spec: "result_modifier.json",
                     classes: Some(&["BoundOrderModifier"]),
                 },
             },
@@ -1906,6 +1906,14 @@ pub const CLASSES: &[ClassConfig] = &[
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
+        class: "LogicalComparisonJoin",
+        fields: &[property_type(
+            "conditions",
+            "&'a [crate::generated::nodes::JoinCondition<'a>]",
+        )],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
         class: "LogicalAnyJoin",
         fields: &[required("condition")],
         ..ClassConfig::DEFAULT
@@ -1946,7 +1954,42 @@ pub const CLASSES: &[ClassConfig] = &[
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
-        class: "LogicalSimple",
+        class: "LogicalAlter",
+        fields: &[required("info")],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "LogicalLoad",
+        fields: &[required("info")],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "LogicalAttach",
+        fields: &[required("info")],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "LogicalTransaction",
+        fields: &[required("info")],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "LogicalDrop",
+        fields: &[required("info")],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "LogicalDetach",
+        fields: &[required("info")],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "LogicalConnect",
+        fields: &[required("info")],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "LogicalDisconnect",
         fields: &[required("info")],
         ..ClassConfig::DEFAULT
     },
@@ -1973,6 +2016,21 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "LogicalExport",
         fields: &[required("copy_info"), required("exported_tables")],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "LogicalSecureView",
+        custom: true,
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "LogicalColumnDataGet",
+        custom: true,
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
+        class: "LogicalExternalResource",
+        custom: true,
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -2043,7 +2101,7 @@ pub const CLASSES: &[ClassConfig] = &[
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
-        class: "BoundBetweenExpression",
+        class: "LegacyBoundBetweenExpression",
         fields: &[required("input"), required("lower"), required("upper")],
         ..ClassConfig::DEFAULT
     },
@@ -2053,12 +2111,12 @@ pub const CLASSES: &[ClassConfig] = &[
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
-        class: "BoundCastExpression",
+        class: "LegacyBoundCastExpression",
         fields: &[required("child")],
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
-        class: "BoundComparisonExpression",
+        class: "LegacyBoundComparisonExpression",
         fields: &[required("left"), required("right")],
         ..ClassConfig::DEFAULT
     },
@@ -2138,9 +2196,17 @@ pub const CLASSES: &[ClassConfig] = &[
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
+        class: "ExtraOperatorInfo",
+        fields: &[property_type(
+            "file_filter_expressions",
+            "Option<&'a [crate::Expression]>",
+        )],
+        ..ClassConfig::DEFAULT
+    },
+    ClassConfig {
         class: "JoinCondition",
         data_type: Some("operator::JoinCondition"),
-        fields: &[required("left"), required("right")],
+        fields: &[required("left")],
         ..ClassConfig::DEFAULT
     },
     ClassConfig {

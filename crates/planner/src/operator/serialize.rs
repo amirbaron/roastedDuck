@@ -89,6 +89,7 @@ impl SerializeObject for LogicalOperator {
             LogicalKind::Limit { limit, offset } => properties::LogicalLimit {
                 limit_val: limit,
                 offset_val: offset,
+                unpruned_offset: None,
             }
             .serialize_fields(serializer),
             LogicalKind::Order {
@@ -108,6 +109,7 @@ impl SerializeObject for LogicalOperator {
                 orders,
                 limit: *limit,
                 offset: *offset,
+                unpruned_offset: None,
             }
             .serialize_fields(serializer),
             LogicalKind::Distinct {
@@ -141,12 +143,15 @@ impl SerializeObject for LogicalOperator {
                     chunk_types.clone(),
                     Arc::clone(collection),
                 );
-                properties::LogicalColumnDataGet {
-                    table_index: *table_index,
-                    chunk_types,
-                    collection: Some(&collection),
+                // LogicalColumnDataGet uses identity column IDs by default.
+                serializer.write_property_with_default(200, "table_index", table_index)?;
+                serializer.write_property_with_default(201, "chunk_types", chunk_types)?;
+                serializer.write_property_with_default(202, "collection", &Some(&collection))?;
+                if serializer.options().serialize_default_values {
+                    let ids: Vec<_> = (0..chunk_types.len() as u64).collect();
+                    serializer.write_property(203, "column_ids", &ids)?;
                 }
-                .serialize_fields(serializer)
+                Ok(())
             }
             LogicalKind::DelimGet {
                 table_index,
@@ -195,11 +200,17 @@ impl SerializeObject for LogicalOperator {
             .serialize_fields(serializer),
             LogicalKind::ComparisonJoin(join) => serialize_comparison_join(join, serializer),
             LogicalKind::DependentJoin(dependent) => serialize_comparison_join(&dependent.join, serializer),
-            LogicalKind::AnyJoin { join_type, condition, .. } => properties::LogicalAnyJoin {
+            LogicalKind::AnyJoin {
+                join_type,
+                condition,
+                mark_index,
+                left_projection_map,
+                right_projection_map,
+            } => properties::LogicalAnyJoin {
                 join_type: *join_type,
-                mark_index: 0,
-                left_projection_map: &[],
-                right_projection_map: &[],
+                mark_index: *mark_index,
+                left_projection_map,
+                right_projection_map,
                 condition,
             }
             .serialize_fields(serializer),
@@ -232,6 +243,8 @@ impl SerializeObject for LogicalOperator {
                 column_count: *column_count,
                 key_targets,
                 ref_recurring: *ref_recurring,
+                payload_aggregates: &[],
+                internal_types: &[],
             }
             .serialize_fields(serializer),
             LogicalKind::MaterializedCte {
@@ -337,6 +350,7 @@ impl SerializeObject for LogicalOperator {
                     table_info: &table_info,
                     table_index: delete.table_index,
                     return_chunk: delete.return_chunk,
+                    return_columns: &[],
                     expressions,
                 }
                 .serialize_fields(serializer)
@@ -348,6 +362,8 @@ impl SerializeObject for LogicalOperator {
                     table_info: &table_info,
                     table_index: update.table_index,
                     return_chunk: update.return_chunk,
+                    capture_old_rows: update.capture_old_rows,
+                    old_row_columns: &[],
                     expressions,
                     columns: &columns,
                     bound_defaults: &update.bound_defaults,
@@ -365,6 +381,7 @@ impl SerializeObject for LogicalOperator {
                     source_marker: merge.source_marker.map(|marker| marker as u64),
                     actions: &merge.actions,
                     return_chunk: merge.return_chunk,
+                    delete_return_columns: &[],
                 }
                 .serialize_fields(serializer)
             }
@@ -406,23 +423,40 @@ impl SerializeObject for LogicalOperator {
 
 roastedduck_serde::impl_pointee_serialize!(LogicalOperator, BoundMergeIntoAction);
 
-/// `LogicalSimple::Serialize`.
+/// The typed DDL operators all write their `ParseInfo` pointer at property 200.
 fn serialize_simple(info: &ParseInfo, serializer: &mut dyn Serializer) -> Result<()> {
-    properties::LogicalSimple { info }.serialize_fields(serializer)
+    serializer.write_property(200, "info", info)
 }
 
 /// `LogicalComparisonJoin::Serialize`.
 fn serialize_comparison_join(join: &LogicalComparisonJoin, serializer: &mut dyn Serializer) -> Result<()> {
+    // 2.0 stores an arbitrary predicate as a condition with no RHS.
+    // The old standalone predicate property (208) was deleted.
+    let mut conditions: Vec<_> = join
+        .conditions
+        .iter()
+        .map(|condition| nodes::JoinCondition {
+            left: &condition.left,
+            right: Some(&condition.right),
+            comparison: condition.comparison,
+        })
+        .collect();
+    if let Some(predicate) = &join.predicate {
+        conditions.push(nodes::JoinCondition {
+            left: predicate,
+            right: None,
+            comparison: crate::ExpressionType::Invalid,
+        });
+    }
     properties::LogicalComparisonJoin {
         join_type: join.join_type,
         mark_index: join.mark_index,
         left_projection_map: &join.left_projection_map,
         right_projection_map: &join.right_projection_map,
-        conditions: &join.conditions,
+        conditions: &conditions,
         mark_types: &join.mark_types,
         duplicate_eliminated_columns: &join.duplicate_eliminated_columns,
         delim_flipped: join.delim_flipped,
-        predicate: join.predicate.as_ref(),
     }
     .serialize_fields(serializer)
 }
@@ -467,6 +501,7 @@ fn serialize_get(get: &LogicalGet, serializer: &mut dyn Serializer) -> Result<()
         total_files: get.file_filters.total_files,
         filtered_files: get.file_filters.filtered_files,
         sample_options: get.sample_options.as_deref(),
+        file_filter_expressions: None,
     };
     let default_extra_info = extra_info.file_filters.is_empty()
         && extra_info.total_files.is_none()
@@ -708,11 +743,17 @@ impl roastedduck_serde::Serialize for BoundLimitNode {
     }
 }
 
+impl roastedduck_serde::Serialize for nodes::JoinCondition<'_> {
+    fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_object(self)
+    }
+}
+
 impl roastedduck_serde::Serialize for JoinCondition {
     fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_object(&nodes::JoinCondition {
             left: &self.left,
-            right: &self.right,
+            right: Some(&self.right),
             comparison: self.comparison,
         })
     }

@@ -361,6 +361,8 @@ pub struct ScalarFunction {
     /// Writes the bind data, so that a serialized plan can bind the function again
     /// (DuckDB's `serialize` callback).
     pub serialize: Option<ScalarSerialize>,
+    /// Restores a bound implementation when binding consumed type metadata.
+    pub deserialize: Option<ScalarDeserialize>,
     /// Whether the bind resolves the call's types the way DuckDB 2.0.1's `resolve_types`
     /// callback does (e.g. the width of a DECIMAL result). That callback also runs when a
     /// typed NULL argument folds the call to a NULL, to type it, and its errors are raised;
@@ -372,6 +374,11 @@ pub struct ScalarFunction {
     /// downcasts this to its expression type.
     pub derived_lambda: Option<Arc<dyn Any + Send + Sync>>,
 }
+
+pub type ScalarDeserialize = fn(
+    &mut dyn roastedduck_serde::Deserializer,
+    &mut ScalarFunction,
+) -> Result<Option<Arc<dyn FunctionData>>>;
 
 /// See [`ScalarFunction::serialize`] (DuckDB's `scalar_serialize_t`).
 pub type ScalarSerialize =
@@ -412,6 +419,7 @@ impl ScalarFunction {
             catalog_name: Arc::from(b"".as_slice()),
             schema_name: Arc::from(b"".as_slice()),
             serialize: None,
+            deserialize: None,
             resolves_types: false,
             derived_lambda: None,
         }

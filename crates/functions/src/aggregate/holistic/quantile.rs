@@ -948,6 +948,49 @@ pub fn median_functions() -> AggregateFunctionSet {
     .renamed("median")
 }
 
+/// Restore the original DECIMAL probabilities, including their exact
+/// numerators, and the permutation of a list of quantiles.
+fn deserialize_quantile(
+    d: &mut dyn roastedduck_serde::Deserializer,
+    function: &mut AggregateFunction,
+    _: &LogicalType,
+) -> Result<Option<Arc<dyn FunctionData>>> {
+    let values: Vec<Value> = d.read_property(100, "quantiles")?;
+    let order: Vec<u64> = d.read_property(101, "order")?;
+    let desc = d.read_property(102, "desc")?;
+    let mut unique = vec![false; values.len()];
+    if order.len() != values.len()
+        || order
+            .iter()
+            .any(|&i| i >= values.len() as u64 || std::mem::replace(&mut unique[i as usize], true))
+    {
+        return Err(Error::serialization("Invalid quantile order"));
+    }
+    let [ty, probability] = function.arguments.as_slice() else {
+        return Err(Error::serialization("Missing quantile argument"));
+    };
+    let list = probability.id() == LogicalTypeId::List;
+    if !list && values.len() != 1 {
+        return Err(Error::serialization("Expected one scalar quantile"));
+    }
+    let quantiles = values
+        .iter()
+        .map(|value| QuantileValue::from_value(&check_quantile(value)?))
+        .collect::<Result<_>>()?;
+    let (name, bound) = if function.name.as_bytes() == b"quantile_cont" {
+        ("quantile_cont", continuous_function(ty, list)?)
+    } else {
+        ("quantile_disc", discrete_function(ty, list))
+    };
+    install(function, name, bound, Some(quantile_argument(list)));
+    let order = order.into_iter().map(|index| index as usize).collect();
+    Ok(Some(Arc::new(QuantileBindData {
+        quantiles,
+        order,
+        desc,
+    })))
+}
+
 /// The `quantile_disc` set (alias `quantile`).
 pub fn quantile_disc_functions() -> AggregateFunctionSet {
     let mut set = AggregateFunctionSet::new("quantile_disc");
@@ -971,6 +1014,9 @@ pub fn quantile_disc_functions() -> AggregateFunctionSet {
         AggregateFunction::unbound(vec![LogicalType::ANY], LogicalType::ANY, bind_discrete(false))
             .order_independent(),
     );
+    for function in &mut set.functions {
+        function.deserialize = Some(deserialize_quantile);
+    }
     set.renamed("quantile_disc")
 }
 
@@ -1012,6 +1058,9 @@ pub fn quantile_cont_functions() -> AggregateFunctionSet {
                 .order_independent(),
             );
         }
+    }
+    for function in &mut set.functions {
+        function.deserialize = Some(deserialize_quantile);
     }
     set.renamed("quantile_cont")
 }

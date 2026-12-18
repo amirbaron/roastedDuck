@@ -216,34 +216,71 @@ enum DecimalOp {
     Subtract,
 }
 
+/// Reuse the selected physical width and overflow check when reading a bound
+/// call. Recomputing the result from already widened inputs adds a carry twice.
+fn configure_decimal_arithmetic(function: &mut ScalarFunction, op: Arith, check_overflow: bool) {
+    macro_rules! kernel {
+        ($T:ty) => {
+            match (op, check_overflow) {
+                (Arith::Add, true) => binary_kernel::<$T>(decimal_add_checked::<$T>),
+                (Arith::Add, false) => binary_kernel::<$T>(|l, r| Ok(l.wrapping_add(r))),
+                (Arith::Subtract, true) => binary_kernel::<$T>(decimal_subtract_checked::<$T>),
+                (Arith::Subtract, false) => binary_kernel::<$T>(|l, r| Ok(l.wrapping_sub(r))),
+                (Arith::Multiply, true) => binary_kernel::<$T>(decimal_multiply_checked::<$T>),
+                (Arith::Multiply, false) => binary_kernel::<$T>(|l, r| Ok(l.wrapping_mul(r))),
+            }
+        };
+    }
+    let kernel = match function.return_type.physical_type() {
+        PhysicalType::Int16 => kernel!(i16),
+        PhysicalType::Int32 => kernel!(i32),
+        PhysicalType::Int64 => kernel!(i64),
+        _ => kernel!(i128),
+    };
+    set_kernel(function, kernel);
+    if !check_overflow {
+        function.errors = FunctionErrors::CannotError;
+    }
+}
+
+fn deserialize_decimal_arithmetic(
+    d: &mut dyn roastedduck_serde::Deserializer,
+    function: &mut ScalarFunction,
+) -> Result<Option<Arc<dyn FunctionData>>> {
+    let check_overflow = d.read_property(100, "check_overflow")?;
+    let target: LogicalType = d.read_property(101, "return_type")?;
+    let arguments: Vec<LogicalType> = d.read_property(102, "arguments")?;
+    if target != function.return_type
+        || target.id() != LogicalTypeId::Decimal
+        || arguments.len() != 2
+        || arguments
+            .iter()
+            .any(|arg| arg.physical_type() != target.physical_type())
+    {
+        return Err(Error::serialization("Inconsistent decimal arithmetic types"));
+    }
+    let operation = match function.name.as_bytes() {
+        b"+" => Arith::Add,
+        b"-" => Arith::Subtract,
+        b"*" => Arith::Multiply,
+        _ => return Err(Error::serialization("Unknown decimal arithmetic operation")),
+    };
+    function.arguments = arguments;
+    configure_decimal_arithmetic(function, operation, check_overflow);
+    Ok(Some(Arc::new(DecimalArithmetic { check_overflow })))
+}
+
 /// DuckDB's `BindDecimalAddSubtract`.
 fn bind_decimal_add_subtract(
     op: DecimalOp,
 ) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> + Send + Sync {
     move |function, input| {
         let data = bind_decimal_arithmetic(function, input, false)?;
-        macro_rules! kernel {
-            ($T:ty) => {
-                match (op, data.check_overflow) {
-                    (DecimalOp::Add, true) => binary_kernel::<$T>(decimal_add_checked::<$T>),
-                    (DecimalOp::Add, false) => binary_kernel::<$T>(|l, r| Ok(l.wrapping_add(r))),
-                    (DecimalOp::Subtract, true) => binary_kernel::<$T>(decimal_subtract_checked::<$T>),
-                    (DecimalOp::Subtract, false) => binary_kernel::<$T>(|l, r| Ok(l.wrapping_sub(r))),
-                }
-            };
-        }
-        let kernel = match function.return_type.physical_type() {
-            PhysicalType::Int16 => kernel!(i16),
-            PhysicalType::Int32 => kernel!(i32),
-            PhysicalType::Int64 => kernel!(i64),
-            _ => kernel!(i128),
+        let operation = match op {
+            DecimalOp::Add => Arith::Add,
+            DecimalOp::Subtract => Arith::Subtract,
         };
-        set_kernel(function, kernel);
-        if !data.check_overflow {
-            // The result type holds every result: the operation cannot overflow
-            // (`DecimalAddSubtractResolveTypes`).
-            function.errors = FunctionErrors::CannotError;
-        }
+        configure_decimal_arithmetic(function, operation, data.check_overflow);
         Ok(Some(Arc::new(data)))
     }
 }
@@ -289,27 +326,8 @@ fn bind_decimal_multiply(
             LogicalType::decimal(result_width, scale)
         };
     }
-    macro_rules! kernel {
-        ($T:ty) => {
-            if check_overflow {
-                binary_kernel::<$T>(decimal_multiply_checked::<$T>)
-            } else {
-                binary_kernel::<$T>(|l, r| Ok(l.wrapping_mul(r)))
-            }
-        };
-    }
-    let kernel = match result_type.physical_type() {
-        PhysicalType::Int16 => kernel!(i16),
-        PhysicalType::Int32 => kernel!(i32),
-        PhysicalType::Int64 => kernel!(i64),
-        _ => kernel!(i128),
-    };
     function.return_type = result_type;
-    set_kernel(function, kernel);
-    if !check_overflow {
-        // The result type holds every product of the input types.
-        function.errors = FunctionErrors::CannotError;
-    }
+    configure_decimal_arithmetic(function, Arith::Multiply, check_overflow);
     Ok(Some(Arc::new(DecimalArithmetic { check_overflow })))
 }
 
@@ -434,6 +452,7 @@ fn numeric_binary(op: Arith, ty: &LogicalType) -> ScalarFunction {
             .with_bind(move |f, i| bind(f, i))
             .resolving_types();
         function.serialize = Some(Arc::new(serialize_decimal_arithmetic));
+        function.deserialize = Some(deserialize_decimal_arithmetic);
         return function;
     }
     let kernel: Kernel = match ty.physical_type() {

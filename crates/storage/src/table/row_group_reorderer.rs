@@ -89,7 +89,40 @@ impl roastedduck_serde::SerializeObject for RowGroupOrderOptions {
     }
 }
 
-roastedduck_serde::impl_pointee_serialize!(RowGroupOrderOptions);
+impl roastedduck_serde::DeserializeObject for RowGroupOrderOptions {
+    fn deserialize_fields(d: &mut dyn roastedduck_serde::Deserializer) -> roastedduck_common::Result<Self> {
+        let column: super::StorageIndex = d.read_property(100, "column_idx")?;
+        let order_by = d.read_property(101, "order_by")?;
+        let order_type = match d.read_property::<roastedduck_ast::OrderType>(102, "order_type")? {
+            roastedduck_ast::OrderType::Ascending => OrderType::Ascending,
+            roastedduck_ast::OrderType::Descending => OrderType::Descending,
+            _ => return Err(roastedduck_common::Error::serialization("Missing scan order")),
+        };
+        let null_order = match d.read_property::<roastedduck_ast::OrderByNullType>(103, "null_order")? {
+            roastedduck_ast::OrderByNullType::NullsFirst => NullOrder::NullsFirst,
+            roastedduck_ast::OrderByNullType::NullsLast => NullOrder::NullsLast,
+            _ => {
+                return Err(roastedduck_common::Error::serialization(
+                    "Missing scan null order",
+                ));
+            }
+        };
+        Ok(Self {
+            column: column.index as usize,
+            order_by,
+            order_type,
+            null_order,
+            column_type: d.read_property(104, "column_type")?,
+            row_limit: d
+                .read_property::<roastedduck_serde::OptionalIdx>(105, "row_limit")?
+                .0,
+            row_group_offset: d.read_property_with_default(106, "row_group_offset")?,
+            leading_null_group_offset: d.read_property_with_default(107, "leading_null_group_offset")?,
+        })
+    }
+}
+
+roastedduck_serde::impl_pointee_serde!(RowGroupOrderOptions);
 
 /// What an OFFSET leaves of the row groups (DuckDB's `OffsetPruningResult`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

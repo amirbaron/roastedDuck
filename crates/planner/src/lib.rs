@@ -45,6 +45,7 @@ pub mod logical_plan_verifier;
 mod generated;
 pub mod operator;
 pub mod parsed_equality;
+pub mod plan_serialization;
 pub mod planner;
 pub mod prepared;
 pub mod sql_export;

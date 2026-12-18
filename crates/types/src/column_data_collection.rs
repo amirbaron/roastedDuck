@@ -106,6 +106,11 @@ impl DeserializeObject for ColumnDataCollection {
         let types: Vec<LogicalType> = deserializer.read_property(100, "types")?;
         let values: Vec<Vec<Value>> = deserializer.read_property(101, "values")?;
         let rows = values.first().map_or(0, Vec::len);
+        if types.len() != values.len() || values.iter().any(|column| column.len() != rows) {
+            return Err(roastedduck_serde::Error::serialization(
+                "Inconsistent column collection dimensions",
+            ));
+        }
         let mut chunks = Vec::new();
         for start in (0..rows).step_by(STANDARD_VECTOR_SIZE) {
             let count = (rows - start).min(STANDARD_VECTOR_SIZE);
@@ -115,7 +120,7 @@ impl DeserializeObject for ColumnDataCollection {
                 for (row, value) in column_values[start..start + count].iter().enumerate() {
                     vector
                         .set_value(row, value)
-                        .map_err(|error| roastedduck_serde::Error::internal(error.to_string()))?;
+                        .map_err(|error| roastedduck_serde::Error::serialization(error.to_string()))?;
                 }
                 columns.push(vector);
             }

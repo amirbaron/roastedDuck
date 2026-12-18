@@ -135,7 +135,7 @@ pub enum FileNameSegment {
 /// `{uuidv7}` placeholders (DuckDB's `FilenamePattern`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilenamePattern {
-    segments: Vec<FileNameSegment>,
+    pub(crate) segments: Vec<FileNameSegment>,
 }
 
 impl Default for FilenamePattern {
@@ -265,6 +265,11 @@ impl FilenamePattern {
         if let [FileNameSegment::Literal(_)] = self.segments.as_slice() {
             // Only a literal: the offset is appended.
             self.segments.push(FileNameSegment::Offset);
+        }
+        // Empty segments would be read as a legacy offset marker.
+        if self.segments.is_empty() {
+            self.segments
+                .push(FileNameSegment::Literal(roastedduck_common::ByteString::new()));
         }
     }
 

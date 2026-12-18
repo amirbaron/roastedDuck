@@ -21,17 +21,32 @@ use crate::{ColumnBinding, ExpressionType};
 
 impl SerializeObject for Expression {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        // DuckDB 2.0 represents these operators as scalar functions. Rust
+        // retains dedicated expression nodes in the execution engine.
+        let function_form = serializer.should_serialize(roastedduck_serde::StorageVersion::V2_0_0)
+            && matches!(
+                self.kind,
+                ExpressionKind::Cast(_) | ExpressionKind::Between(_) | ExpressionKind::Comparison(_)
+            );
         properties::Expression {
-            expression_class: self.expression_class(),
+            expression_class: if function_form {
+                crate::ExpressionClass::BoundFunction
+            } else {
+                self.expression_class()
+            },
             expression_type: self.expression_type,
             alias: &self.alias,
             query_location: self.query_location,
+            query_location_length: self.query_location_length,
         }
         .serialize_fields(serializer)?;
+        if function_form {
+            return serialize_operator_function(self, serializer);
+        }
         let return_type = &self.return_type;
         match &self.kind {
             ExpressionKind::Aggregate(aggregate) => serialize_aggregate(self, aggregate, serializer),
-            ExpressionKind::Between(between) => properties::BoundBetweenExpression {
+            ExpressionKind::Between(between) => properties::LegacyBoundBetweenExpression {
                 input: &between.input,
                 lower: &between.lower,
                 upper: &between.upper,
@@ -45,7 +60,7 @@ impl SerializeObject for Expression {
                 else_expr: &case.else_expr,
             }
             .serialize_fields(serializer),
-            ExpressionKind::Cast(cast) => properties::BoundCastExpression {
+            ExpressionKind::Cast(cast) => properties::LegacyBoundCastExpression {
                 child: &cast.child,
                 return_type,
                 try_cast: cast.try_cast,
@@ -57,7 +72,7 @@ impl SerializeObject for Expression {
                 depth: column.depth,
             }
             .serialize_fields(serializer),
-            ExpressionKind::Comparison(comparison) => properties::BoundComparisonExpression {
+            ExpressionKind::Comparison(comparison) => properties::LegacyBoundComparisonExpression {
                 left: &comparison.left,
                 right: &comparison.right,
             }
@@ -79,6 +94,7 @@ impl SerializeObject for Expression {
                 lambda_expr: &lambda.lambda_expr,
                 captures: &lambda.captures,
                 parameter_count: lambda.parameter_count,
+                parameter_names: &lambda.parameter_names,
             }
             .serialize_fields(serializer),
             ExpressionKind::LambdaRef(lambda_ref) => properties::BoundLambdaRefExpression {
@@ -128,6 +144,54 @@ impl SerializeObject for Expression {
 
 roastedduck_serde::impl_pointee_serialize!(Expression, BoundOrderModifier, BoundParameterData);
 
+fn serialize_operator_function(expression: &Expression, serializer: &mut dyn Serializer) -> Result<()> {
+    use roastedduck_types::LogicalType;
+    let (name, children, arguments, is_operator) = match &expression.kind {
+        ExpressionKind::Cast(cast) => (
+            "__cast",
+            vec![&cast.child],
+            vec![cast.child.return_type.clone()],
+            true,
+        ),
+        ExpressionKind::Comparison(comparison) => (
+            roastedduck_ast::expression_type_to_operator(expression.expression_type),
+            vec![&comparison.left, &comparison.right],
+            vec![LogicalType::ANY; 2],
+            true,
+        ),
+        ExpressionKind::Between(between) => (
+            "__between",
+            vec![&between.input, &between.lower, &between.upper],
+            vec![LogicalType::ANY; 3],
+            false,
+        ),
+        _ => unreachable!(),
+    };
+    serializer.write_property(200, "return_type", &expression.return_type)?;
+    serializer.write_property(201, "children", &children)?;
+    let data = |s: &mut dyn Serializer| match &expression.kind {
+        ExpressionKind::Cast(cast) => {
+            s.write_property(100, "try_cast", &cast.try_cast)?;
+            s.write_property(101, "is_default_cast", &false)
+        }
+        ExpressionKind::Between(between) => {
+            s.write_property(100, "lower_inclusive", &between.lower_inclusive)?;
+            s.write_property(101, "upper_inclusive", &between.upper_inclusive)
+        }
+        _ => Ok(()),
+    };
+    crate::function_serialization::FunctionProperties {
+        name: name.into(),
+        arguments: &arguments,
+        named_arguments: &[],
+        original_arguments: &[],
+        catalog_name: &[],
+        schema_name: &[],
+    }
+    .serialize(serializer, Some(&data))?;
+    serializer.write_property(202, "is_operator", &is_operator)
+}
+
 /// `BoundFunctionExpression::Serialize`.
 fn serialize_function(
     expression: &Expression,
@@ -150,6 +214,7 @@ fn serialize_function(
                 lambda_expr: body.clone(),
                 captures: Vec::new(),
                 parameter_count: invoke.parameter_count as u64,
+                parameter_names: Vec::new(),
             })),
         );
         let children: Vec<_> = std::iter::once(&lambda).chain(&function.children).collect();
@@ -176,7 +241,7 @@ fn serialize_function(
             };
             serialize_scalar_function_with(serializer, &function.function, &write)?;
         }
-        None => serialize_scalar_function(serializer, &function.function, function.bind_info.as_deref())?,
+        None => serialize_scalar_function(serializer, function)?,
     }
     serializer.write_property(202, "is_operator", &function.is_operator)
 }

@@ -576,7 +576,15 @@ pub struct AggregateFunction {
     /// Writes the bind data, so that a serialized plan can bind the function again
     /// (DuckDB's `serialize` callback).
     pub serialize: Option<AggregateSerialize>,
+    /// Restores typed state for aggregates whose bind data is serialized.
+    pub deserialize: Option<AggregateDeserialize>,
 }
+
+pub type AggregateDeserialize = fn(
+    &mut dyn roastedduck_serde::Deserializer,
+    &mut AggregateFunction,
+    &LogicalType,
+) -> Result<Option<Arc<dyn FunctionData>>>;
 
 /// See [`AggregateFunction::serialize`] (DuckDB's `aggregate_serialize_t`).
 pub type AggregateSerialize = Arc<
@@ -621,6 +629,7 @@ impl AggregateFunction {
             catalog_name: Arc::from(b"".as_slice()),
             schema_name: Arc::from(b"".as_slice()),
             serialize: None,
+            deserialize: None,
         }
         .with_state_destructor_of_ops()
     }
