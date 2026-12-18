@@ -119,7 +119,7 @@ impl RowNumberExecutor {
                 *value = match &global.token_tree {
                     // Row numbers are unique ranks.
                     Some(tree) => tree.rank(begins[i], ends[i], row) as i64,
-                    None => (row - begins[i] + 1) as i64,
+                    None => (row.min(ends[i]).max(begins[i]) - begins[i] + 1) as i64,
                 };
             }
         } else {
@@ -166,13 +166,21 @@ impl RowNumberExecutor {
                     ));
                 }
                 let row = row_idx + i;
-                let n_total = (ends[i] - begins[i]) as i64;
+                // With secondary ordering the frame may be empty or exclude
+                // the current row. Match DuckDB's WindowNtileExecutor.
+                let begin = begins[i];
+                let end = ends[i].max(begin);
+                if begin == end {
+                    nulls.push(i);
+                    continue;
+                }
+                let n_total = (end - begin) as i64;
                 // More groups than values: one group per value.
                 n_param = n_param.min(n_total);
                 let n_size = n_total / n_param;
                 let position = match &global.token_tree {
-                    Some(tree) => tree.rank(begins[i], ends[i], row) - 1,
-                    None => row - begins[i],
+                    Some(tree) => (tree.rank(begin, end, row) - 1).min(end - begin - 1),
+                    None => row.clamp(begin, end - 1) - begin,
                 } as i64;
                 let n_large = n_total - n_param * n_size;
                 let i_small = n_large * (n_size + 1);

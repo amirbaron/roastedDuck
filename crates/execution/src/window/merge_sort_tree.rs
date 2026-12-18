@@ -398,8 +398,9 @@ impl<E: TreeIndex, O: TreeIndex> MergeSortTree<E, O> {
                         found.1 = below(level_data, upper_begin, upper_end, frame.end);
                         matched += found.1 - found.0;
                     }
-                    if matched > n {
-                        // Too many: move down to the leftmost child candidate.
+                    // The final run can be short after IGNORE NULLS. Descend
+                    // there too, before advancing into unused cascade slots.
+                    if matched > n || (result + 1) * level_width >= level_data.len() {
                         for (cascade, found) in cascades.iter_mut().zip(&matches).take(frames.len()) {
                             cascade.0 = (found.0 / CASCADING + 2 * result) * FANOUT;
                             cascade.1 = (found.1 / CASCADING + 2 * result) * FANOUT;
