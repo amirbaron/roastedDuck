@@ -418,16 +418,13 @@ fn create_writer(
                     "Empty STRUCT columns are not supported in the Parquet format",
                 ));
             }
-            // TUPLE members have empty names: `TupleType::NamedChildren` makes positional
-            // ones for a valid Parquet schema.
-            let children = if ty.id() == LogicalTypeId::Tuple {
-                ty.named_struct_children()
-            } else {
-                ty.struct_children()
-                    .or_else(|| ty.union_members())
-                    .ok_or_else(|| Error::internal("STRUCT type without children"))?
-                    .to_vec()
-            };
+            // TUPLE members and a UNION's tag have empty names: `TupleType::NamedChildren`
+            // names every empty member positionally (`element1`, ...) for a valid Parquet
+            // schema, for STRUCT, TUPLE and UNION alike.
+            if ty.struct_children().is_none() {
+                return Err(Error::internal("STRUCT type without children"));
+            }
+            let children = ty.named_struct_children();
             let mut writers = Vec::with_capacity(children.len());
             for (child_name, child_type) in &children {
                 writers.push(create_writer(

@@ -231,8 +231,9 @@ fn child_name_to_type(
                 map.insert("value", value.clone());
             }
         }
-        LogicalTypeId::Struct => {
-            for (name, child) in ty.struct_children().unwrap_or_default() {
+        // `GetNamedChildTypes`: a TUPLE's members are named `element1`, ...
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => {
+            for (name, child) in &ty.named_struct_children() {
                 if name == DUCKDB_FIELD_ID {
                     return Err(Error::binder(roastedduck_common::byte_format!(
                         "Cannot have column named \"{DUCKDB_FIELD_ID}\" with FIELD_IDS"
@@ -257,7 +258,8 @@ fn child_names_and_types(ty: &LogicalType) -> Vec<(roastedduck_common::ByteStrin
             .map_key_value()
             .map(|(key, value)| vec![("key".into(), key.clone()), ("value".into(), value.clone())])
             .unwrap_or_default(),
-        LogicalTypeId::Struct => ty.struct_children().map(<[_]>::to_vec).unwrap_or_default(),
+        // `GetNamedChildTypes`: a TUPLE's members are named `element1`, ...
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => ty.named_struct_children(),
         _ => Vec::new(),
     }
 }
@@ -276,7 +278,7 @@ fn generate_field_ids(
         *next += 1;
         if matches!(
             ty.id(),
-            LogicalTypeId::List | LogicalTypeId::Map | LogicalTypeId::Struct
+            LogicalTypeId::List | LogicalTypeId::Map | LogicalTypeId::Struct | LogicalTypeId::Tuple
         ) {
             generate_field_ids(&mut field.children, next, &child_names_and_types(ty));
         }
@@ -365,7 +367,7 @@ fn parse_field_ids(
         if let Some(nested) = nested {
             if !matches!(
                 column_type.id(),
-                LogicalTypeId::List | LogicalTypeId::Map | LogicalTypeId::Struct
+                LogicalTypeId::List | LogicalTypeId::Map | LogicalTypeId::Struct | LogicalTypeId::Tuple
             ) {
                 return Err(Error::binder(roastedduck_common::byte_format!(
                     "Column \"{column}\" with type \"{}\" cannot have a nested FIELD_IDS specification",
