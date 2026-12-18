@@ -278,6 +278,7 @@ impl BaseStatistics {
             // `NumericStats::ToStruct`: `HasMinMax` guards `MinOrNull` / `MaxOrNull`.
             StatsData::Numeric(numeric) => {
                 if self.ty.id() != LogicalTypeId::SqlNull
+                    && numeric.has_min_max()
                     && let (Some(min), Some(max)) = (numeric.min, numeric.max)
                 {
                     result.push(("min".into(), min.to_value(&self.ty)));

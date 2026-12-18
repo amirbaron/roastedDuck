@@ -915,9 +915,11 @@ impl RowGroupCollection {
         let row_groups = self.row_groups();
         let nodes = row_groups.tree.nodes();
         let Some(last) = nodes.last() else { return Ok(()) };
-        if last.row_end() <= new_end {
+        // A failed append may leave an empty group starting at new_end.
+        if last.row_end() <= new_end && last.row_start < new_end {
             return Ok(());
         }
+        let old_count = nodes.len();
         let reverted = RowGroupSegmentTree::new(row_groups.base_row_id);
         let mut total_rows = 0;
         for node in nodes {
@@ -929,6 +931,11 @@ impl RowGroupCollection {
             }
             total_rows += node.node.count();
             reverted.tree.push(node.row_start, node.node);
+        }
+        if reverted.tree.len() < old_count {
+            // The previous tail may be checkpointed. In particular, a
+            // shredded VARIANT or GEOMETRY cannot take direct appends.
+            self.set_append_mode(RowGroupAppendMode::SuggestNew);
         }
         self.set_row_groups(Arc::new(reverted));
         // The rows before `new_end` stay, row-id gaps included.

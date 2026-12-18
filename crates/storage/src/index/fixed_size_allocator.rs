@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use roastedduck_buffer::{BlockHandle, BufferManager, MemoryReservation, MemoryTag};
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{Error, ErrorKind, Result};
 
 use super::IndexPointer;
 
@@ -250,12 +250,11 @@ impl FixedSizeAllocator {
 
     /// Frees the segment at `ptr` (`Free`).
     pub fn free(&mut self, ptr: IndexPointer) -> Result<()> {
+        self.check_offset(ptr)?;
         let buffer_id = ptr.buffer_id();
         let offset = ptr.offset() as usize;
         let loader = self.loader.clone();
-        let buffer = self.buffers.get_mut(&buffer_id).ok_or_else(|| {
-            Error::internal(format!("freeing a segment of unknown index buffer {buffer_id}"))
-        })?;
+        let buffer = self.buffers.get_mut(&buffer_id).ok_or_else(|| Self::invalid_pointer(ptr))?;
         let bytes = buffer_bytes_mut(buffer, loader.as_deref(), &self.buffer_manager, self.block_size)?;
         let word = offset / BITS_PER_WORD;
         let bit = offset % BITS_PER_WORD;
@@ -300,7 +299,8 @@ impl FixedSizeAllocator {
 
     /// The bytes of the segment at `ptr`.
     pub fn segment(&self, ptr: IndexPointer) -> Result<&[u8]> {
-        let buffer = self.buffer(ptr.buffer_id())?;
+        self.check_offset(ptr)?;
+        let buffer = self.buffers.get(&ptr.buffer_id()).ok_or_else(|| Self::invalid_pointer(ptr))?;
         let bytes = buffer_bytes(
             buffer,
             self.loader.as_deref(),
@@ -310,29 +310,40 @@ impl FixedSizeAllocator {
         let start = ptr.offset() as usize * self.segment_size + self.bitmask_offset;
         bytes
             .get(start..start + self.segment_size)
-            .ok_or_else(|| Error::internal("index segment out of range"))
+            .ok_or_else(|| Self::invalid_pointer(ptr))
     }
 
     /// The bytes of the segment at `ptr`, for modification.
     pub fn segment_mut(&mut self, ptr: IndexPointer) -> Result<&mut [u8]> {
+        self.check_offset(ptr)?;
         let loader = self.loader.clone();
         let buffer_id = ptr.buffer_id();
         let buffer = self
             .buffers
             .get_mut(&buffer_id)
-            .ok_or_else(|| Error::internal(format!("unknown index buffer {buffer_id}")))?;
+            .ok_or_else(|| Self::invalid_pointer(ptr))?;
         buffer.dirty = true;
         let bytes = buffer_bytes_mut(buffer, loader.as_deref(), &self.buffer_manager, self.block_size)?;
         let start = ptr.offset() as usize * self.segment_size + self.bitmask_offset;
         bytes
             .get_mut(start..start + self.segment_size)
-            .ok_or_else(|| Error::internal("index segment out of range"))
+            .ok_or_else(|| Self::invalid_pointer(ptr))
     }
 
-    fn buffer(&self, buffer_id: u64) -> Result<&FixedSizeBuffer> {
-        self.buffers
-            .get(&buffer_id)
-            .ok_or_else(|| Error::internal(format!("unknown index buffer {buffer_id}")))
+    // A persisted pointer must name a slot in an existing buffer. Check
+    // the slot before computing the byte range or touching its free bitmap.
+    fn check_offset(&self, ptr: IndexPointer) -> Result<()> {
+        if ptr.offset() as usize >= self.available_segments_per_buffer {
+            return Err(Self::invalid_pointer(ptr));
+        }
+        Ok(())
+    }
+
+    fn invalid_pointer(ptr: IndexPointer) -> Error {
+        Error::new(ErrorKind::DataCorruption, format!(
+            "Index pointer to buffer {}, segment {} does not point to an allocated segment",
+            ptr.buffer_id(), ptr.offset()
+        ))
     }
 
     /// Whether the segment at `ptr` is in memory without loading it (`LoadedFromStorage`'s
@@ -770,6 +781,22 @@ mod tests {
         let a = allocator(2056);
         assert_eq!(a.available_segments_per_buffer, 127);
         assert_eq!(a.bitmask_offset, 16);
+    }
+
+    #[test]
+    fn invalid_buffer_and_offset_are_corruption_without_mutation() {
+        let mut a = allocator(40);
+        let valid = a.new_segment().unwrap();
+        for invalid in [
+            IndexPointer::new(0, a.available_segments_per_buffer as u32),
+            IndexPointer::new(1, 0),
+        ] {
+            assert_eq!(a.segment(invalid).unwrap_err().kind(), ErrorKind::DataCorruption);
+            assert_eq!(a.segment_mut(invalid).unwrap_err().kind(), ErrorKind::DataCorruption);
+            assert_eq!(a.free(invalid).unwrap_err().kind(), ErrorKind::DataCorruption);
+        }
+        assert_eq!(a.segment_count(), 1);
+        a.free(valid).unwrap();
     }
 
     #[test]
