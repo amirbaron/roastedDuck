@@ -12,6 +12,7 @@ use roastedduck_function::cast::ValueCast;
 use roastedduck_planner::operator::{JoinFilter, JoinFilterTarget};
 
 use super::bloom_filter::{BloomFilter, BloomTableFilter};
+use super::prefix_range_filter::{PrefixBounds, PrefixRangeFilter, PrefixRangeTableFilter};
 use roastedduck_storage::TableFilter;
 use roastedduck_storage::statistics::{NumericStats, NumericValue};
 use roastedduck_storage::table_filter::SelectivityOptionalFilter;
@@ -168,31 +169,123 @@ pub(super) struct JoinFilterInput<'a> {
     pub in_filter_threshold: u64,
     /// The probe side's estimated cardinality.
     pub probe_cardinality: u64,
-    /// Whether the join uses a perfect hash table (which prunes well with min/max).
+    /// Whether the join uses a perfect hash table, which publishes no bloom filter.
     pub is_perfect_hashtable: bool,
+    /// The first condition's build key, as `EXPLAIN` shows it.
+    pub key_column_name: &'a [u8],
 }
 
 impl JoinFilterInput<'_> {
-    /// DuckDB's `CanUseBloomFilter`: a single equality condition, a filtered build side
-    /// and a probe side larger than the build side, without a perfect hash table.
+    /// DuckDB 2.0.1's `CanUseBloomFilter`: an equality condition, the only equality of
+    /// the join, and a build side no larger than the probe side (judged against the
+    /// target scan's estimate too when the build side filters); a build side that does
+    /// not filter must also be small or much smaller than the probe side.
     #[allow(clippy::cast_precision_loss, reason = "a cardinality ratio")]
-    fn can_use_bloom_filter(&self, filter: &JoinFilter, op: CompareOp) -> bool {
-        if self.is_perfect_hashtable || self.comparisons.len() != 1 || op != CompareOp::Equal {
+    fn can_use_bloom_filter(&self, filter: &JoinFilter, target: &JoinFilterTarget, op: CompareOp) -> bool {
+        const BUILD_TO_PROBE_RATIO_THRESHOLD: f64 = 1.0;
+        const NON_FILTERING_RATIO_THRESHOLD: f64 = 0.1;
+        const NON_FILTERING_BUILD_SIDE_THRESHOLD: u64 = 4_194_304;
+        if op != CompareOp::Equal {
             return false;
         }
-        let build_to_probe_ratio = self.probe_cardinality as f64 / self.table.count() as f64;
-        filter.build_side_has_filter && build_to_probe_ratio > 1.0
+        let equalities = self
+            .comparisons
+            .iter()
+            .filter(|comparison| {
+                matches!(
+                    comparison,
+                    ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom
+                )
+            })
+            .count();
+        if equalities != 1 {
+            return false;
+        }
+        let build_count = self.table.count() as u64;
+        let mut probe_cardinality = self.probe_cardinality;
+        if filter.build_side_has_filter {
+            probe_cardinality = probe_cardinality.max(target.estimated_scan_cardinality);
+        }
+        let build_to_probe_ratio = build_count as f64 / probe_cardinality as f64;
+        if build_to_probe_ratio > BUILD_TO_PROBE_RATIO_THRESHOLD {
+            return false;
+        }
+        !(!filter.build_side_has_filter
+            && build_to_probe_ratio > NON_FILTERING_RATIO_THRESHOLD
+            && build_count > NON_FILTERING_BUILD_SIDE_THRESHOLD)
+    }
+
+    /// DuckDB 2.0.1's `CanUsePrefixRangeFilter`: where a bloom filter could be used, for a
+    /// key type the prefix-range filter supports.
+    fn can_use_prefix_range_filter(
+        &self,
+        filter: &JoinFilter,
+        target: &JoinFilterTarget,
+        op: CompareOp,
+        key_type: &LogicalType,
+    ) -> bool {
+        self.can_use_bloom_filter(filter, target, op) && PrefixRangeFilter::supported_type(key_type)
     }
 }
 
-/// Sets the probe-side filters from the build keys (DuckDB's
-/// `JoinFilterPushdownInfo::FinalizeFilters`): with a small hash table an optional IN
-/// filter of the keys; a single comparison when every key is the same, else
-/// selectivity-optional `>= min` and `<= max` filters as the comparison allows. Returns
-/// the targets that also get a bloom filter once the hash table is built (DuckDB's
-/// `deferred_bloom_filters`).
+/// The bounds of a build key range for a prefix-range filter.
+fn prefix_bounds(range: &KeyMinMax) -> Option<PrefixBounds> {
+    match range {
+        KeyMinMax::Numeric(min, max) => {
+            let integer = |value: &NumericValue| match *value {
+                NumericValue::I8(v) => Some(i128::from(v)),
+                NumericValue::I16(v) => Some(i128::from(v)),
+                NumericValue::I32(v) => Some(i128::from(v)),
+                NumericValue::I64(v) => Some(i128::from(v)),
+                NumericValue::U8(v) => Some(i128::from(v)),
+                NumericValue::U16(v) => Some(i128::from(v)),
+                NumericValue::U32(v) => Some(i128::from(v)),
+                NumericValue::U64(v) => Some(i128::from(v)),
+                _ => None,
+            };
+            Some(PrefixBounds::Integer(integer(min)?, integer(max)?))
+        }
+        KeyMinMax::Bytes(min, max) => Some(PrefixBounds::Bytes(min.clone(), max.clone())),
+        KeyMinMax::Empty | KeyMinMax::Unsupported => None,
+    }
+}
+
+/// Builds the prefix-range filter of a condition's build keys (DuckDB builds it while
+/// finalizing the hash table, `SetBuildPrefixRangeFilter`; the table is complete here).
+fn build_prefix_range_filter(
+    table: &JoinHashTable,
+    condition: usize,
+    key_type: &LogicalType,
+    bounds: &PrefixBounds,
+    max_bits: u64,
+) -> Result<Option<Arc<PrefixRangeFilter>>> {
+    let Some(mut filter) = PrefixRangeFilter::new(key_type, bounds, max_bits) else {
+        return Ok(None);
+    };
+    table.scan_key_column_at(condition, key_type, |rows, keys| {
+        filter.insert_keys(keys, rows.len());
+        Ok(true)
+    })?;
+    filter.seal();
+    Ok(Some(Arc::new(filter)))
+}
+
+/// Sets the probe-side filters from the build keys (DuckDB 2.0.1's
+/// `JoinFilterPushdownInfo::FinalizeFilters`): a single comparison when every key is the
+/// same; half-open selectivity-optional range filters for an inequality; for an equality
+/// an optional IN filter of the keys of a small hash table, then a prefix-range filter
+/// (`IN PRF`) where its bitmap is small, else optional `>= min` and `<= max` filters
+/// (unless the IN filter was pushed) and, without a perfect hash table, a bloom filter.
+/// Returns the targets that get the bloom filter once the hash table is built (DuckDB's
+/// deferred runtime filters).
 pub(super) fn set_join_filters(input: &JoinFilterInput<'_>) -> Result<Vec<(usize, usize)>> {
+    /// A prefix-range filter of at most this many bits is built regardless of the build
+    /// side's size (`SMALL_EXACT_PRF_BITS`).
+    const SMALL_EXACT_PRF_BITS: u64 = 1 << 26;
     let mut bloom_targets = Vec::new();
+    // One prefix-range filter per join (`ht.GetPrefixRangeFilter`), over its first
+    // condition's keys.
+    let mut prefix_range_filter: Option<Arc<PrefixRangeFilter>> = None;
     for (filter_index, (filter, range)) in input.filters.iter().zip(input.ranges).enumerate() {
         let (Some(&comparison), Some(key_type)) = (
             input.comparisons.get(filter.condition),
@@ -226,15 +319,10 @@ pub(super) fn set_join_filters(input: &JoinFilterInput<'_>) -> Result<Vec<(usize
                     .dynamic_filters
                     .push_filter(input.key, target.column_index, filter);
             };
-            let count = input.table.count() as u64;
-            if count > 1
-                && count <= input.in_filter_threshold
-                && op == CompareOp::Equal
-                && let Some(values) =
-                    in_filter_values(input.table, filter.condition, key_type, &target.storage_type)?
-            {
-                push(TableFilter::Optional(Some(Box::new(TableFilter::In(values)))));
-            }
+            // Bloom and prefix-range filters probe the raw scanned values: only without a
+            // cast between the probe key and the column (`can_emit_runtime_filters`).
+            let can_emit_runtime_filters = input.probe_types.get(filter.condition) == Some(&target.storage_type)
+                && input.probe_types.get(filter.condition) == Some(key_type);
             if min == max {
                 // A single key: one comparison (it also covers equality).
                 push(TableFilter::ConstantComparison { op, constant: min });
@@ -247,20 +335,71 @@ pub(super) fn set_join_filters(input: &JoinFilterInput<'_>) -> Result<Vec<(usize
                     SelectivityOptionalFilter::MIN_MAX_CHECK_N,
                 )))
             };
-            if matches!(
-                op,
-                CompareOp::Equal | CompareOp::GreaterThan | CompareOp::GreaterThanOrEqual
-            ) {
-                push(selectivity_optional(CompareOp::GreaterThanOrEqual, min));
+            if op != CompareOp::Equal {
+                // An inequality: the range is half-open.
+                if matches!(op, CompareOp::GreaterThan | CompareOp::GreaterThanOrEqual) {
+                    push(selectivity_optional(CompareOp::GreaterThanOrEqual, min));
+                }
+                if matches!(op, CompareOp::LessThan | CompareOp::LessThanOrEqual) {
+                    push(selectivity_optional(CompareOp::LessThanOrEqual, max));
+                }
+                continue;
             }
-            if matches!(
-                op,
-                CompareOp::Equal | CompareOp::LessThan | CompareOp::LessThanOrEqual
-            ) {
-                push(selectivity_optional(CompareOp::LessThanOrEqual, max));
+            let bounds = prefix_bounds(range);
+            let span = bounds
+                .as_ref()
+                .and_then(|bounds| PrefixRangeFilter::try_compute_span(key_type, bounds));
+            let can_emit_prefix_range = can_emit_runtime_filters
+                && filter.condition == 0
+                && input.can_use_prefix_range_filter(filter, target, op, key_type)
+                && span.is_some();
+            let count = input.table.count() as u64;
+            let mut pushed_in_filter = false;
+            if count > 1
+                && count <= input.in_filter_threshold
+                && let Some(values) =
+                    in_filter_values(input.table, filter.condition, key_type, &target.storage_type)?
+            {
+                push(TableFilter::Optional(Some(Box::new(TableFilter::In(values)))));
+                pushed_in_filter = true;
             }
-            let has_cast = input.probe_types.get(filter.condition) != Some(&target.storage_type);
-            if !has_cast && input.can_use_bloom_filter(filter, op) {
+            if let (true, Some(span), Some(bounds)) = (can_emit_prefix_range, span, &bounds) {
+                let max_bits = if span < SMALL_EXACT_PRF_BITS {
+                    Some(SMALL_EXACT_PRF_BITS)
+                } else {
+                    let budget = BloomFilter::bit_budget(count);
+                    (span <= budget).then_some(budget)
+                };
+                if let Some(max_bits) = max_bits {
+                    if prefix_range_filter.is_none() {
+                        prefix_range_filter =
+                            build_prefix_range_filter(input.table, filter.condition, key_type, bounds, max_bits)?;
+                    }
+                    if let Some(prefix_range_filter) = &prefix_range_filter {
+                        push(TableFilter::SelectivityOptional(Box::new(SelectivityOptionalFilter::new(
+                            TableFilter::Expression(Arc::new(PrefixRangeTableFilter::new(
+                                Arc::clone(prefix_range_filter),
+                                input.key_column_name.into(),
+                            ))),
+                            SelectivityOptionalFilter::PRF_THRESHOLD,
+                            SelectivityOptionalFilter::PRF_CHECK_N,
+                        ))));
+                        continue;
+                    }
+                }
+            }
+            if !pushed_in_filter {
+                // Optional filters: they prune by statistics only.
+                let optional = |op: CompareOp, constant: Value| {
+                    TableFilter::Optional(Some(Box::new(TableFilter::ConstantComparison { op, constant })))
+                };
+                push(optional(CompareOp::GreaterThanOrEqual, min));
+                push(optional(CompareOp::LessThanOrEqual, max));
+            }
+            if !input.is_perfect_hashtable
+                && can_emit_runtime_filters
+                && input.can_use_bloom_filter(filter, target, op)
+            {
                 bloom_targets.push((filter_index, target_index));
             }
         }

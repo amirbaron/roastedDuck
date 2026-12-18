@@ -114,6 +114,51 @@ pub struct SelectivityStats {
     tuples_processed: AtomicU64,
     vectors_processed: AtomicU64,
     paused: AtomicBool,
+    /// How many pause periods of `VECTOR_PAUSE` vectors the filter sits out
+    /// (`pause_multiplier`).
+    pause_multiplier: AtomicU64,
+}
+
+impl SelectivityStats {
+    /// A paused filter is re-checked after this many vectors (`VECTOR_PAUSE`).
+    const VECTOR_PAUSE: u64 = 10;
+
+    /// DuckDB 2.0.1's `SelectivityStats::Update`: after `check_n` vectors a filter that
+    /// keeps at least `threshold` of the rows pauses, for longer each time it pauses
+    /// again; every `VECTOR_PAUSE` vectors (times the pause multiplier) the counts reset
+    /// and the filter is active again. A paused filter counts its vectors with nothing
+    /// accepted or processed.
+    #[allow(clippy::cast_precision_loss, reason = "a selectivity ratio")]
+    pub fn update(&self, accepted: u64, processed: u64, check_n: u64, threshold: f32) {
+        let vectors = self.vectors_processed.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        let accepted = self.tuples_accepted.fetch_add(accepted, AtomicOrdering::Relaxed) + accepted;
+        let processed = self.tuples_processed.fetch_add(processed, AtomicOrdering::Relaxed) + processed;
+        let multiplier = self.pause_multiplier.load(AtomicOrdering::Relaxed);
+        if vectors == multiplier.max(1) * Self::VECTOR_PAUSE {
+            self.vectors_processed.store(0, AtomicOrdering::Relaxed);
+            self.tuples_accepted.store(0, AtomicOrdering::Relaxed);
+            self.tuples_processed.store(0, AtomicOrdering::Relaxed);
+            self.paused.store(false, AtomicOrdering::Relaxed);
+        } else if !self.paused.load(AtomicOrdering::Relaxed) && vectors >= check_n {
+            // `GetSelectivity` is 0 before any row was processed.
+            let selectivity = if processed == 0 {
+                0.0
+            } else {
+                accepted as f64 / processed as f64
+            };
+            if selectivity >= f64::from(threshold) {
+                self.paused.store(true, AtomicOrdering::Relaxed);
+                self.pause_multiplier.store(multiplier + 1, AtomicOrdering::Relaxed);
+            } else {
+                self.pause_multiplier.store(0, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether the filter is evaluated (`IsActive`).
+    pub fn is_active(&self) -> bool {
+        !self.paused.load(AtomicOrdering::Relaxed)
+    }
 }
 
 impl Clone for SelectivityStats {
@@ -134,12 +179,16 @@ pub struct SelectivityOptionalFilter {
 }
 
 impl SelectivityOptionalFilter {
-    /// DuckDB's `MIN_MAX_THRESHOLD` and `MIN_MAX_CHECK_N` for join min/max filters.
-    pub const MIN_MAX_THRESHOLD: f32 = 0.75;
-    pub const MIN_MAX_CHECK_N: u64 = 30;
-    /// DuckDB's `BF_THRESHOLD` and `BF_CHECK_N` for join bloom filters.
-    pub const BF_THRESHOLD: f32 = 0.25;
-    pub const BF_CHECK_N: u64 = 75;
+    /// DuckDB 2.0.1's `MIN_MAX_THRESHOLD` and `MIN_MAX_CHECK_N` for join min/max filters
+    /// (`GetThresholdAndVectorsToCheck`).
+    pub const MIN_MAX_THRESHOLD: f32 = 0.9;
+    pub const MIN_MAX_CHECK_N: u64 = 6;
+    /// DuckDB 2.0.1's `BF_THRESHOLD` and `BF_CHECK_N` for join bloom filters.
+    pub const BF_THRESHOLD: f32 = 0.5;
+    pub const BF_CHECK_N: u64 = 6;
+    /// DuckDB 2.0.1's `PRF_THRESHOLD` and `PRF_CHECK_N` for join prefix-range filters.
+    pub const PRF_THRESHOLD: f32 = 0.5;
+    pub const PRF_CHECK_N: u64 = 6;
 
     pub fn new(child: TableFilter, threshold: f32, check_n: u64) -> Self {
         Self {
@@ -150,36 +199,16 @@ impl SelectivityOptionalFilter {
         }
     }
 
-    /// DuckDB's `SelectivityOptionalFilter::FilterSelection` with `SelectivityStats::Update`.
+    /// DuckDB 2.0.1's `SelectivityOptionalFilterSelect` with `SelectivityStats::Update`.
     fn select(&self, vector: &Vector, count: usize, sel: &mut Vec<u32>) -> Result<()> {
         let stats = &self.stats;
-        if stats.paused.load(AtomicOrdering::Relaxed) {
+        if !stats.is_active() {
+            stats.update(0, 0, self.check_n, self.threshold);
             return Ok(());
         }
         let before = sel.len() as u64;
         self.child.select(vector, count, sel)?;
-        let vectors = stats.vectors_processed.load(AtomicOrdering::Relaxed);
-        if vectors < self.check_n {
-            let accepted = stats
-                .tuples_accepted
-                .fetch_add(sel.len() as u64, AtomicOrdering::Relaxed)
-                + sel.len() as u64;
-            let processed = stats.tuples_processed.fetch_add(before, AtomicOrdering::Relaxed) + before;
-            stats
-                .vectors_processed
-                .store(vectors + 1, AtomicOrdering::Relaxed);
-            if vectors + 1 == self.check_n {
-                #[allow(clippy::cast_precision_loss, reason = "a selectivity ratio")]
-                let selectivity = if processed == 0 {
-                    1.0
-                } else {
-                    accepted as f64 / processed as f64
-                };
-                if selectivity >= f64::from(self.threshold) {
-                    stats.paused.store(true, AtomicOrdering::Relaxed);
-                }
-            }
-        }
+        stats.update(sel.len() as u64, before, self.check_n, self.threshold);
         Ok(())
     }
 }

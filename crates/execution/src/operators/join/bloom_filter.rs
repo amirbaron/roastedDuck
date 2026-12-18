@@ -32,6 +32,13 @@ pub struct BloomFilter {
 }
 
 impl BloomFilter {
+    /// The bits of a filter for `rows` keys (`GetNumberOfSectors` times 64), the budget
+    /// of a prefix-range filter in its place (`BloomFilterBitBudget`).
+    pub fn bit_budget(rows: u64) -> u64 {
+        let min_bits = MIN_NUM_BITS.max(rows.saturating_mul(MIN_NUM_BITS_PER_KEY));
+        (min_bits.next_power_of_two() >> LOG_SECTOR_SIZE).min(MAX_NUM_SECTORS) << LOG_SECTOR_SIZE
+    }
+
     /// A filter sized for `rows` keys (`BloomFilter::Initialize`).
     pub fn new(rows: u64) -> Self {
         let min_bits = MIN_NUM_BITS.max(rows.saturating_mul(MIN_NUM_BITS_PER_KEY));

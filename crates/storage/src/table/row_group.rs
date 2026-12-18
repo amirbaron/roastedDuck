@@ -706,7 +706,9 @@ impl RowGroup {
             if result == FilterPropagateResult::FilterAlwaysFalse {
                 return false;
             }
-            if entry.filter.is_optional() || result == FilterPropagateResult::FilterAlwaysTrue {
+            // 2.0.1 `IsRootNonSelectivityOptionalFilter`: optional filters only prune row
+            // groups; selectivity-optional ones (join runtime filters) also filter rows.
+            if matches!(entry.filter, TableFilter::Optional(_)) || result == FilterPropagateResult::FilterAlwaysTrue {
                 always_true.push(index);
             }
         }

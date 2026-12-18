@@ -4,6 +4,7 @@
 mod asof_join;
 mod blockwise_nl_join;
 mod bloom_filter;
+mod prefix_range_filter;
 mod hash_join;
 mod iejoin;
 mod join_filter;

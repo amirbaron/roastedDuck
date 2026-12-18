@@ -514,6 +514,11 @@ impl Sink for PhysicalHashJoin {
         }
         let mut bloom_targets = Vec::new();
         if !self.join_filters.is_empty() && table.count() > 0 {
+            let key_column_name = self
+                .conditions
+                .first()
+                .map(|condition| condition.right.name())
+                .unwrap_or_default();
             let ranges = global
                 .filter_ranges
                 .get_mut()
@@ -543,6 +548,7 @@ impl Sink for PhysicalHashJoin {
                     .get_mut()
                     .unwrap_or_else(PoisonError::into_inner)
                     .is_some(),
+                key_column_name: &key_column_name,
             })?;
             table.set_build_bloom_filter(!bloom_targets.is_empty());
         }

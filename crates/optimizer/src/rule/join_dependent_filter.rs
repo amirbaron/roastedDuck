@@ -51,14 +51,23 @@ pub fn join_dependent_filter(
     expression: &mut Expression,
     is_root: bool,
 ) -> Result<RuleOutcome> {
-    if !is_root
-        || !matches!(
-            context.op_type,
-            LogicalOperatorType::LogicalFilter | LogicalOperatorType::LogicalAnyJoin
-        )
-        || expression.expression_type != ExpressionType::ConjunctionOr
-    {
+    if !is_root || expression.expression_type != ExpressionType::ConjunctionOr {
         return Ok(RuleOutcome::Unchanged);
+    }
+    // 2.0.1: filters, and the conditions of inner and SEMI joins.
+    match context.op_type {
+        LogicalOperatorType::LogicalFilter => {}
+        LogicalOperatorType::LogicalAnyJoin
+        | LogicalOperatorType::LogicalComparisonJoin
+        | LogicalOperatorType::LogicalAsofJoin => {
+            if !matches!(
+                context.join_type,
+                Some(roastedduck_ast::JoinType::Inner | roastedduck_ast::JoinType::Semi)
+            ) {
+                return Ok(RuleOutcome::Unchanged);
+            }
+        }
+        _ => return Ok(RuleOutcome::Unchanged),
     }
     let Some(children) = conjunction_children(expression) else {
         return Ok(RuleOutcome::Unchanged);

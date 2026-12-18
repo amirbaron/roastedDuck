@@ -335,6 +335,8 @@ pub struct JoinFilterTarget {
     pub column_index: usize,
     /// The scanned column's type, which the build key values are cast to.
     pub storage_type: LogicalType,
+    /// The scan's estimated cardinality, 0 if unknown (`estimated_scan_cardinality`).
+    pub estimated_scan_cardinality: u64,
 }
 
 impl JoinCondition {

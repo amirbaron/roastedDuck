@@ -374,8 +374,12 @@ fn generate_join_filters(op: &mut LogicalOperator) {
         })
         .collect();
     for target in targets {
-        let Some(LogicalKind::Get(get)) = operator_at_path(op, &target.path).map(|node| &mut node.kind)
-        else {
+        let Some(node) = operator_at_path(op, &target.path) else {
+            continue;
+        };
+        // 2.0.1 `PushdownJoinFilters`: `estimated_scan_cardinality` from the scan's estimate.
+        let estimated_scan_cardinality = node.estimated_cardinality.unwrap_or(0);
+        let LogicalKind::Get(get) = &mut node.kind else {
             continue;
         };
         // The scan's run-time filter set, shared by every join filtering it.
@@ -388,6 +392,7 @@ fn generate_join_filters(op: &mut LogicalOperator) {
                 dynamic_filters: Arc::clone(&dynamic_filters),
                 column_index: column.binding.column_index as usize,
                 storage_type,
+                estimated_scan_cardinality,
             });
         }
     }
