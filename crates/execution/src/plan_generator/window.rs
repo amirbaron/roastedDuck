@@ -102,10 +102,12 @@ pub(crate) fn plan_window(
                 unprocessed.push(expr_idx);
                 continue;
             }
-            // Common subexpression elimination.
-            if let Some(position) = matching
-                .iter()
-                .position(|&match_idx| expressions[expr_idx].equals(&expressions[match_idx]))
+            // Common subexpression elimination, never of volatile functions
+            // (`plan_window.cpp`: `if (!wexpr.IsVolatile())`).
+            if !expressions[expr_idx].is_volatile()
+                && let Some(position) = matching
+                    .iter()
+                    .position(|&match_idx| expressions[expr_idx].equals(&expressions[match_idx]))
             {
                 projection_map.insert(input_width + expr_idx, output_pos + position);
                 continue;

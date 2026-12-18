@@ -23,10 +23,13 @@ mod date_trunc;
 mod distributivity;
 mod enum_comparison;
 mod join_dependent_filter;
+mod least_greatest;
 mod like;
 mod move_constants;
+mod not_simplification;
 mod predicate_factoring;
 mod regex;
+mod string_prefix;
 mod timestamp_comparison;
 
 use roastedduck_common::Result;
@@ -54,6 +57,7 @@ pub const RULES: &[Rule] = &[
     constant_folding::constant_folding,
     distributivity::distributivity,
     arithmetic::arithmetic_simplification,
+    least_greatest::least_greatest_simplification,
     case::case_simplification,
     conjunction::conjunction_simplification,
     date_part::date_part_simplification,
@@ -63,6 +67,8 @@ pub const RULES: &[Rule] = &[
     conjunction::equal_or_null_simplification,
     move_constants::move_constants,
     like::like_optimization,
+    string_prefix::string_prefix,
+    string_prefix::instr_prefix,
     aggregate::ordered_aggregate_optimizer,
     aggregate::distinct_aggregate_optimizer,
     aggregate::distinct_windowed_optimizer,
@@ -74,4 +80,6 @@ pub const RULES: &[Rule] = &[
     predicate_factoring::predicate_factoring,
     // 2.0.1 registers `ListComprehensionRewriteRule` in between (not ported yet).
     contains_to_in_clause::contains_to_in_clause,
+    not_simplification::not_comparison_simplification,
+    not_simplification::not_conjunction_simplification,
 ];
