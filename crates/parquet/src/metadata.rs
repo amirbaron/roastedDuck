@@ -380,17 +380,16 @@ fn leaf_schemas(metadata: &FileMetaData, options: &ParquetOptions) -> Result<Vec
     Ok(result)
 }
 
-/// `ConvertParquetStats`: a statistics value as text.
-fn stats_text(
-    schema: &ColumnSchema,
-    bytes: Option<&crate::thrift::Binary>,
-    casts: &CastFunctionSet,
-) -> Result<Value> {
+/// `ConvertParquetStats`: a statistics value as text,
+/// `ParquetStatisticsUtils::ConvertValue(...).DefaultCastAs(VARCHAR)`. Neither takes the
+/// client context, so the default casts apply: a TIMESTAMPTZ renders in UTC (`+00`) whatever
+/// the session time zone, not through ICU's cast.
+fn stats_text(schema: &ColumnSchema, bytes: Option<&crate::thrift::Binary>) -> Result<Value> {
     let Some(bytes) = bytes else {
         return Ok(Value::null(LogicalType::VARCHAR));
     };
-    let value = convert_value(&schema.logical_type, schema, bytes, casts)?;
-    value.try_cast_as(casts, &LogicalType::VARCHAR, false)
+    let value = convert_value(&schema.logical_type, schema, bytes, &CastFunctionSet::new())?;
+    value.default_cast_as(&LogicalType::VARCHAR)
 }
 
 /// The error of a row group whose column chunks do not match the schema's leaves.
@@ -485,12 +484,12 @@ fn row_group_rows(reader: &ParquetReader, data: &MetadataBindData) -> Result<Vec
                 Value::bigint(meta.num_values),
                 Value::try_varchar(&roastedduck_common::ByteString::join(&meta.path_in_schema, b", "))?,
                 Value::varchar(enum_text(meta.type_.name(), meta.type_.0)),
-                stats_text(schema, stats.min.as_ref(), &data.casts)?,
-                stats_text(schema, stats.max.as_ref(), &data.casts)?,
+                stats_text(schema, stats.min.as_ref())?,
+                stats_text(schema, stats.max.as_ref())?,
                 bigint(stats.null_count),
                 bigint(stats.distinct_count),
-                stats_text(schema, stats.min_value.as_ref(), &data.casts)?,
-                stats_text(schema, stats.max_value.as_ref(), &data.casts)?,
+                stats_text(schema, stats.min_value.as_ref())?,
+                stats_text(schema, stats.max_value.as_ref())?,
                 Value::varchar(enum_text(meta.codec.name(), meta.codec.0)),
                 Value::varchar(encodings.join(", ")),
                 bigint(meta.index_page_offset),
@@ -768,7 +767,7 @@ fn page_index_rows(reader: &ParquetReader, data: &MetadataBindData) -> Result<Ve
                     Some(index) => {
                         let is_null_page = index.null_pages[page];
                         let bound = |value: &crate::thrift::Binary| {
-                            stats_text(schema, (!is_null_page).then_some(value), &data.casts)
+                            stats_text(schema, (!is_null_page).then_some(value))
                         };
                         (
                             Value::boolean(is_null_page),
