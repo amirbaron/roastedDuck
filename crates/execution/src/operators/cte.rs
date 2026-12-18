@@ -591,9 +591,38 @@ struct KeyedRows {
     rows: Vec<Vec<Value>>,
 }
 
+/// A key may change several times (even back to its original value) before
+/// the iteration finishes. Compare its final payload against the snapshot.
+#[derive(Default)]
+struct KeyDelta {
+    slots: Vec<usize>,
+    before: HashMap<usize, Option<Vec<Value>>>,
+}
+
+impl KeyDelta {
+    fn record(&mut self, slot: usize, previous: Option<Vec<Value>>) {
+        self.before.entry(slot).or_insert_with(|| {
+            self.slots.push(slot);
+            previous
+        });
+    }
+
+    fn changed(mut self, keyed: &KeyedRows) -> Vec<usize> {
+        self.slots.retain(|slot| {
+            self.before[slot].as_ref().is_none_or(|old| {
+                old.iter()
+                    .zip(&keyed.rows[*slot])
+                    .any(|(left, right)| left.compare_not_distinct(right) != Some(std::cmp::Ordering::Equal))
+            })
+        });
+        self.slots
+    }
+}
+
 impl KeyedRows {
-    /// Every row of `chunk` replaces the row with its key.
-    fn upsert(&mut self, chunk: &DataChunk, keys: &[usize]) {
+    /// Every row replaces the row with its key. For UNION, remember the first
+    /// pre-update value and visit each changed slot once in first-touch order.
+    fn upsert(&mut self, chunk: &DataChunk, keys: &[usize], mut delta: Option<&mut KeyDelta>) {
         for row in 0..chunk.len() {
             let values: Vec<Value> = chunk
                 .columns()
@@ -602,28 +631,41 @@ impl KeyedRows {
                 .collect();
             let key: Vec<Value> = keys.iter().map(|&column| values[column].clone()).collect();
             if let Some(&slot) = self.index.get(&key) {
-                self.rows[slot] = values;
+                let previous = std::mem::replace(&mut self.rows[slot], values);
+                if let Some(changes) = delta.as_deref_mut() {
+                    changes.record(slot, Some(previous));
+                }
             } else {
-                self.index.insert(key, self.rows.len());
+                let slot = self.rows.len();
+                self.index.insert(key, slot);
                 self.rows.push(values);
+                if let Some(changes) = delta.as_deref_mut() {
+                    changes.record(slot, None);
+                }
             }
         }
     }
 
     /// The rows as chunks of `types`.
     fn chunks(&self, types: &[LogicalType]) -> Result<Vec<DataChunk>> {
-        let mut result = Vec::with_capacity(self.rows.len().div_ceil(STANDARD_VECTOR_SIZE));
-        for rows in self.rows.chunks(STANDARD_VECTOR_SIZE) {
-            let mut columns: Vec<Vector> = types
-                .iter()
-                .map(|ty| Vector::flat(ty.clone(), rows.len()))
-                .collect();
-            for (row, values) in rows.iter().enumerate() {
-                for (column, value) in columns.iter_mut().zip(values) {
+        self.selected_chunks(types, 0..self.rows.len())
+    }
+
+    fn selected_chunks(
+        &self,
+        types: &[LogicalType],
+        mut slots: impl ExactSizeIterator<Item = usize>,
+    ) -> Result<Vec<DataChunk>> {
+        let mut result = Vec::with_capacity(slots.len().div_ceil(STANDARD_VECTOR_SIZE));
+        while slots.len() != 0 {
+            let count = slots.len().min(STANDARD_VECTOR_SIZE);
+            let mut columns: Vec<Vector> = types.iter().map(|ty| Vector::flat(ty.clone(), count)).collect();
+            for (row, slot) in slots.by_ref().take(count).enumerate() {
+                for (column, value) in columns.iter_mut().zip(&self.rows[slot]) {
                     column.set_value(row, value)?;
                 }
             }
-            result.push(DataChunk::new(columns, rows.len()));
+            result.push(DataChunk::new(columns, count));
         }
         Ok(result)
     }
@@ -640,8 +682,12 @@ impl PhysicalRecursiveCte {
     ) -> Result<Vec<DataChunk>> {
         if let Some(keys) = &self.key_columns {
             let produced: Vec<DataChunk> = produced.into_iter().filter(|chunk| !chunk.is_empty()).collect();
+            let mut delta = (!self.union_all).then(KeyDelta::default);
             for chunk in &produced {
-                keyed.upsert(chunk, keys);
+                keyed.upsert(chunk, keys, delta.as_mut());
+            }
+            if let Some(changes) = delta {
+                return keyed.selected_chunks(&self.types, changes.changed(keyed).into_iter());
             }
             return Ok(produced);
         }
