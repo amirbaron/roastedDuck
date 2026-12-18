@@ -109,14 +109,7 @@ pub fn alias_functions() -> ScalarFunctionSet {
     set("alias", vec![function])
 }
 
-/// The argument name is retained at bind time; `AliasFunction` constructs VARCHAR at execution.
-#[derive(Debug, Clone, PartialEq)]
-struct AliasName(roastedduck_common::ByteString);
-impl FunctionData for AliasName {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
+use roastedduck_function::AliasName;
 
 /// A value computed at bind time.
 #[derive(Debug, Clone, PartialEq)]

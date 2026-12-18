@@ -86,9 +86,15 @@ fn has_nested_collation(ty: &LogicalType) -> bool {
     ty.id() != LogicalTypeId::Varchar && type_contains(ty, &|child| varchar_collation(child).is_some())
 }
 
+/// A type without values to spell: an empty ENUM or TUPLE.
+fn is_empty_enum_or_tuple(ty: &LogicalType) -> bool {
+    (ty.id() == LogicalTypeId::Enum && ty.enum_values().is_none_or(<[ByteString]>::is_empty))
+        || (ty.id() == LogicalTypeId::Tuple && ty.struct_children().is_none_or(<[_]>::is_empty))
+}
+
 /// `TypeExpression::CanRepresent` (`IsSQLRepresentableType`).
 pub(crate) fn is_sql_representable(ty: &LogicalType) -> bool {
-    TypeExpression::from_logical_type(ty).is_ok()
+    TypeExpression::from_logical_type(ty).is_ok() && !type_contains(ty, &is_empty_enum_or_tuple)
 }
 
 /// `IsSQLValueType`: a complete type every part of which has a SQL spelling.
@@ -483,7 +489,7 @@ impl<'a> ExpressionExporter<'a> {
             return Err(unsupported_feature("The cast type has no SQL type representation"));
         }
         let exported = self.export(child)?;
-        if expression.return_type.is_aggregate_state() {
+        if type_contains(&expression.return_type, &LogicalType::is_aggregate_state) {
             return Err(unsupported_feature(
                 "Aggregate state TRY_CAST or custom casts require a SQL representation",
             ));
@@ -536,9 +542,65 @@ impl<'a> ExpressionExporter<'a> {
         {
             return Err(unsupported_feature("The bound lambda does not retain its SQL parameter binding"));
         }
-        let mut arguments = Vec::with_capacity(function.children.len());
-        for child in &function.children {
-            arguments.push(FunctionArgument::from_child(self.export(child)?));
+        // `AliasUnbind`: the name `alias(x)` returns does not survive a rebinding (the
+        // argument's name changes), so it becomes a constant, with `x` still evaluated.
+        if name == b"alias" {
+            let value = if expression.alias.is_empty() {
+                function
+                    .bind_info
+                    .as_ref()
+                    .and_then(|data| data.as_any().downcast_ref::<roastedduck_function::AliasName>())
+                    .map(|data| data.0.clone())
+            } else {
+                Some(expression.alias.clone())
+            };
+            let (Some(value), [argument]) = (value, function.children.as_slice()) else {
+                return Err(unsupported_function("The function cannot reconstruct its bound invocation"));
+            };
+            let call = ParsedExpression::function_with_arguments(
+                system_name(name),
+                vec![FunctionArgument::from_child(self.export(argument)?)],
+            );
+            let value = ParsedExpression::constant(Value::try_varchar(value.as_bytes()).map_err(|error| {
+                unsupported_feature_message(error.raw_message().to_string())
+            })?);
+            return Ok(ParsedExpression::new(
+                ExpressionType::CaseExpr,
+                ParsedExpressionKind::Case(CaseExpression {
+                    case_checks: vec![CaseCheck {
+                        when_expr: Box::new(ParsedExpression::operator(ExpressionType::OperatorIsNull, vec![call])),
+                        then_expr: Box::new(value.clone()),
+                    }],
+                    else_expr: Box::new(value),
+                }),
+            ));
+        }
+        // `struct_pack` names its fields by its arguments (its unbind callback in 2.0.1).
+        let field_names = (name == b"struct_pack")
+            .then(|| expression.return_type.struct_children())
+            .flatten()
+            .filter(|fields| fields.len() == function.children.len() && fields.iter().all(|(name, _)| !name.is_empty()));
+        let Some(sql_arguments) = sql_arguments(&function.children, &function.dropped_arguments) else {
+            return Err(unsupported_function(
+                "The scalar function does not retain every SQL argument",
+            ));
+        };
+        let field_names = field_names.filter(|fields| fields.len() == sql_arguments.len());
+        let mut arguments = Vec::with_capacity(sql_arguments.len());
+        for (index, child) in sql_arguments.into_iter().enumerate() {
+            let exported = self.export(child)?;
+            arguments.push(match field_names {
+                Some(fields) => FunctionArgument {
+                    name: fields[index].0.clone(),
+                    expression: Box::new(exported),
+                },
+                None => FunctionArgument::from_child(exported),
+            });
+        }
+        if name == b"struct_pack" && field_names.is_none() {
+            return Err(unsupported_function(
+                "The bound scalar function does not expose its SQL argument names",
+            ));
         }
         let result = ParsedExpression::function_with_arguments(system_name(name), arguments);
         // Restore result types when binding or optimization changed argument types.
@@ -563,14 +625,22 @@ impl<'a> ExpressionExporter<'a> {
                 "The retained aggregate function definition is not representable as SQL",
             ));
         }
-        let name = aggregate.function.name.as_bytes();
+        // `sum_no_overflow` is an implementation of `sum` that statistics propagation
+        // swapped in (2.0.1 keeps `sum` as the function's definition).
+        let name = match aggregate.function.name.as_bytes() {
+            b"sum_no_overflow" => b"sum".as_slice(),
+            name => name,
+        };
         if name.starts_with(b"__") {
             return Err(unsupported_function(
                 "The retained aggregate function definition is not representable as SQL",
             ));
         }
-        let mut arguments = Vec::with_capacity(aggregate.children.len());
-        for child in &aggregate.children {
+        let Some(sql_arguments) = sql_arguments(&aggregate.children, &aggregate.dropped_arguments) else {
+            return Err(unsupported_function("The aggregate does not retain every SQL argument"));
+        };
+        let mut arguments = Vec::with_capacity(sql_arguments.len());
+        for child in sql_arguments {
             arguments.push(FunctionArgument::from_child(self.export(child)?));
         }
         let filter = match &aggregate.filter {
@@ -585,6 +655,7 @@ impl<'a> ExpressionExporter<'a> {
         call.filter = filter;
         call.order_bys = OrderModifier { orders: order_bys };
         call.distinct = aggregate.is_distinct();
+        call.export_state = aggregate.function.ops.is_state_export();
         Ok(call)
     }
 
@@ -695,8 +766,13 @@ impl<'a> ExpressionExporter<'a> {
                 expression: Box::new(order_expression(&order.expression.return_type, exported)),
             });
         }
+        let Some(sql_arguments) = sql_arguments(&window.children, &window.dropped_arguments) else {
+            return Err(unsupported_function(
+                "The window function does not retain every SQL argument",
+            ));
+        };
         let mut arguments = Vec::new();
-        for child in &window.children {
+        for child in sql_arguments {
             arguments.push(FunctionArgument::from_child(self.export(child)?));
         }
         // lead/lag keep their offset and default as arguments in SQL.
@@ -752,6 +828,32 @@ impl<'a> ExpressionExporter<'a> {
     }
 }
 
+/// The arguments of a call as written: the bound children with the arguments the bind
+/// consumed put back at their positions (2.0.1's unbind callbacks give them back from the
+/// bind data). `None` when a consumed argument reads columns, which the plan no longer
+/// tracks.
+fn sql_arguments<'e>(children: &'e [Expression], dropped: &'e [(usize, Expression)]) -> Option<Vec<&'e Expression>> {
+    if dropped.is_empty() {
+        return Some(children.iter().collect());
+    }
+    if dropped
+        .iter()
+        .any(|(_, argument)| argument.any(&|expression| matches!(expression.kind, ExpressionKind::ColumnRef(_))))
+    {
+        return None;
+    }
+    let total = children.len() + dropped.len();
+    let mut kept = children.iter();
+    let mut result = Vec::with_capacity(total);
+    for position in 0..total {
+        match dropped.iter().find(|(index, _)| *index == position) {
+            Some((_, argument)) => result.push(argument),
+            None => result.push(kept.next()?),
+        }
+    }
+    Some(result)
+}
+
 /// `PreserveCollation`: a collated VARCHAR keeps its collation with COLLATE.
 fn preserve_collation(ty: &LogicalType, result: ParsedExpression) -> ExportResult<ParsedExpression> {
     if let Some(collation) = varchar_collation(ty) {
@@ -789,6 +891,21 @@ pub(crate) fn export_constant(return_type: &LogicalType, value: &Value) -> Expor
         return Err(issue(
             VerificationIssueCode::InternalInvariant,
             "Bound constant has an unexportable type",
+        ));
+    }
+    // An aggregate state value has no SQL spelling the binder reads back as that state
+    // (2.0.1 spells it through `ExportAggregateFunction::StateToSQL`, not ported).
+    if type_contains(return_type, &LogicalType::is_aggregate_state) {
+        return Err(unsupported_feature_message(
+            "Aggregate state SQL parameters are not representable".to_owned(),
+        ));
+    }
+    // `ConstantExpression::FromValue`: an empty ENUM has no value to construct.
+    if type_contains(return_type, &|child| {
+        child.id() == LogicalTypeId::Enum && child.enum_values().is_none_or(<[ByteString]>::is_empty)
+    }) {
+        return Err(unsupported_feature_message(
+            "The nested value type has no SQL constructor".to_owned(),
         ));
     }
     let result = ParsedExpression::from_value(value)

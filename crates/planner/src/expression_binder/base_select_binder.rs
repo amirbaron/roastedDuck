@@ -1154,6 +1154,7 @@ impl SelectBinder<'_> {
         };
         // The children's own types (`bound->return_type`), not their literal types.
         let types: Vec<LogicalType> = children.iter().map(|child| child.return_type.clone()).collect();
+        let mut dropped_arguments = Vec::new();
         let (aggregate, bind_info, return_type) = if window_type == ExpressionType::WindowAggregate {
             let functions = match entry.as_ref().map(|entry| &entry.entry.kind) {
                 Some(roastedduck_catalog::EntryKind::AggregateFunction(functions)) => functions.clone(),
@@ -1201,6 +1202,7 @@ impl SelectBinder<'_> {
             };
             let aggregate = *aggregate;
             children = aggregate.children;
+            dropped_arguments = aggregate.dropped_arguments;
             (Some(aggregate.function), aggregate.bind_info, return_type)
         } else {
             (None, None, resolve_window_expression_type(window_type, &types)?)
@@ -1321,6 +1323,7 @@ impl SelectBinder<'_> {
                 offset_expr,
                 default_expr,
                 arg_orders: bound_arg_orders,
+                dropped_arguments,
             })),
         );
         let binding = ColumnBinding::new(self.node.window_index, self.node.windows.len() as u64);

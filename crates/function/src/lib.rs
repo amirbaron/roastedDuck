@@ -52,7 +52,7 @@ pub use client::{
 pub use copy::{CopyFunction, CopyOption, CopyOptionMode};
 pub use pragma::{PragmaFunction, PragmaFunctionSet, PragmaType};
 pub use scalar::{
-    AggregateResolver, BindInput, BindLambda, BoundAggregateFunction, CollationHandling,
+    AggregateResolver, AliasName, BindInput, BindLambda, BoundAggregateFunction, CollationHandling,
     DecimalArithmeticBindData, ExpressionWriter, FunctionData, FunctionErrors, FunctionState, LambdaExecutor,
     LambdaInput, ListLambdaBindData, NullHandling, ScalarBind, ScalarFunction, ScalarFunctionSet,
     ScalarKernel, ScalarSerialize, Stability, StatsBindData,

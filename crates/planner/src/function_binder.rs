@@ -780,6 +780,8 @@ impl<'a> FunctionBinder<'a> {
             self.context.config.old_implicit_casting,
         )?;
         let mut bind_info: Option<Arc<dyn FunctionData>> = None;
+        let mut dropped_arguments: Vec<(usize, Expression)> = Vec::new();
+        let original_name = function.name.clone();
         if let Some(bind) = function.bind.clone() {
             let (argument_types, constants) = self.bind_input(&children);
             let aliases: Vec<roastedduck_common::ByteString> =
@@ -804,11 +806,18 @@ impl<'a> FunctionBinder<'a> {
                 children.insert(index, add_cast_to_type(self.context, child, &target, false)?);
             }
             // The bind may have dropped arguments (DuckDB's `EraseArgument`).
+            let mut positions: Vec<usize> = (0..children.len()).collect();
             for index in std::mem::take(&mut function.erased_arguments) {
-                children.remove(index);
+                dropped_arguments.push((positions.remove(index), children.remove(index)));
             }
-            if function.varargs.is_none() {
-                children.truncate(function.arguments.len());
+            if function.varargs.is_none() && children.len() > function.arguments.len() {
+                for (position, child) in positions
+                    .split_off(function.arguments.len())
+                    .into_iter()
+                    .zip(children.split_off(function.arguments.len()))
+                {
+                    dropped_arguments.push((position, child));
+                }
             }
         }
         check_template_types_resolved(
@@ -833,7 +842,15 @@ impl<'a> FunctionBinder<'a> {
         function.varargs = varargs;
         let rewrite = function.rewrite_expression.clone();
         let derived_lambda = function.derived_lambda.take();
+        // A bind that swapped in an unnamed implementation keeps the call's name (2.0.1 keeps
+        // the definition apart from the implementation).
+        if function.name.is_empty() {
+            function.name = original_name.clone();
+        }
         let mut bound = Expression::function(function, children, bind_info, is_operator);
+        if let ExpressionKind::Function(function) = &mut bound.kind {
+            function.dropped_arguments = dropped_arguments;
+        }
         if let Some(derived) = derived_lambda
             && let Some(body) = derived.downcast_ref::<Expression>()
             && let ExpressionKind::Function(function) = &mut bound.kind
@@ -867,6 +884,8 @@ impl<'a> FunctionBinder<'a> {
             self.context.config.old_implicit_casting,
         )?;
         let mut bind_info = None;
+        let mut dropped_arguments: Vec<(usize, Expression)> = Vec::new();
+        let original_name = function.name.clone();
         let mut children = children;
         self.push_aggregate_collations(&mut function, &mut children, aggr_type)?;
         if let Some(bind) = function.bind.clone() {
@@ -889,7 +908,15 @@ impl<'a> FunctionBinder<'a> {
                 },
             )?;
             // The bind may have dropped arguments.
-            children.truncate(function.arguments.len());
+            if children.len() > function.arguments.len() {
+                let start = function.arguments.len();
+                dropped_arguments = children
+                    .split_off(start)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, child)| (start + index, child))
+                    .collect();
+            }
         }
         check_template_types_resolved(
             function.name.as_bytes(),
@@ -903,6 +930,9 @@ impl<'a> FunctionBinder<'a> {
             self.cast_to_arguments(function.name.as_bytes(), &mut arguments, &mut varargs, children)?;
         function.arguments = arguments;
         function.varargs = varargs;
+        if function.name.is_empty() {
+            function.name = original_name;
+        }
         let return_type = function.return_type.clone();
         Ok(Expression::new(
             ExpressionType::BoundAggregate,
@@ -914,6 +944,7 @@ impl<'a> FunctionBinder<'a> {
                 aggr_type,
                 filter,
                 order_bys,
+                dropped_arguments,
             })),
         ))
     }

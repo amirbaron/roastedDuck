@@ -262,6 +262,9 @@ impl Connection {
             return Ok(());
         }
         let sql = result.value(1, 0).to_varchar_bytes()?;
+        if roastedduck_planner::operator::debug_plan_enabled() {
+            eprintln!("--- explain_sql verification runs\n{}", String::from_utf8_lossy(sql.as_bytes()));
+        }
         let options = roastedduck_parser::ParserOptions {
             preserve_identifier_case: true,
             uppercase_identifiers: false,

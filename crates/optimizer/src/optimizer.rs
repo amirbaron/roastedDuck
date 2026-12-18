@@ -145,6 +145,9 @@ pub struct OptimizerConfig {
     /// `debug_verify_column_bindings`: the plan's column bindings are verified after every
     /// pass (`Optimizer::Verify`) and at the end (`Planner::VerifyPlan`).
     pub verify_column_bindings: bool,
+    /// `debug_verification_projection`: the column lifetime analysis reads the inputs of
+    /// joins, filters and ORDER BYs through shuffling projections.
+    pub verification_projection: bool,
 }
 
 impl Default for OptimizerConfig {
@@ -157,6 +160,7 @@ impl Default for OptimizerConfig {
             preserve_insertion_order: true,
             late_materialization_max_rows: 50,
             verify_column_bindings: false,
+            verification_projection: false,
         }
     }
 }
@@ -196,6 +200,7 @@ impl OptimizerConfig {
             .and_then(|value| u64::try_from(value).ok())
             .unwrap_or(defaults.late_materialization_max_rows),
             verify_column_bindings: boolean("debug_verify_column_bindings", defaults.verify_column_bindings),
+            verification_projection: boolean("debug_verification_projection", defaults.verification_projection),
         }
     }
 }
@@ -494,7 +499,7 @@ impl Optimizer {
         )?;
         // Projection maps drop columns as soon as they are no longer needed.
         let plan = self.run(OptimizerType::ColumnLifetime, plan, |optimizer, mut plan| {
-            analyze_column_lifetime(&mut plan, optimizer.config.prefer_range_joins)?;
+            analyze_column_lifetime(&mut plan, optimizer)?;
             Ok(plan)
         })?;
         // With the column lifetimes known, the cheaper side of each join is built.
@@ -571,7 +576,7 @@ impl Optimizer {
             Ok(plan)
         })?;
         let plan = self.run(OptimizerType::ColumnLifetime, plan, |optimizer, mut plan| {
-            analyze_column_lifetime(&mut plan, optimizer.config.prefer_range_joins)?;
+            analyze_column_lifetime(&mut plan, optimizer)?;
             Ok(plan)
         })?;
         // Cheap predicates first.

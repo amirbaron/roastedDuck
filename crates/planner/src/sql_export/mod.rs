@@ -714,24 +714,21 @@ impl<'a> ExportContext<'a> {
         let mut source_select = empty_select();
         let mut scan_fields = Vec::with_capacity(get.column_ids.len());
         for (index, column_index) in get.column_ids.iter().enumerate() {
-            if !column_index.child_indexes.is_empty() {
-                return Err(unsupported_source(&function_name, "column_path"));
-            }
-            let (expression, ty) = if column_index.index == crate::operator::COLUMN_IDENTIFIER_ROW_ID {
-                (
-                    column(vec![relation_alias.clone(), "rowid".into()]),
-                    LogicalType::BIGINT,
-                )
+            let ty = get.column_type(column_index);
+            let expression = if column_index.index == crate::operator::COLUMN_IDENTIFIER_ROW_ID {
+                column(vec![relation_alias.clone(), "rowid".into()])
             } else if column_index.index == crate::operator::COLUMN_IDENTIFIER_EMPTY {
-                (ParsedExpression::constant(Value::integer(1)), LogicalType::INTEGER)
+                // Nothing reads the column of a scan that only counts rows.
+                export_constant(&ty, &Value::null(ty.clone()))?
             } else {
-                let Some(ty) = get.returned_types.get(column_index.index as usize) else {
+                let Some(source_type) = get.returned_types.get(column_index.index as usize) else {
                     return Err(unsupported_source(&function_name, "column_index"));
                 };
-                (
-                    column(vec![relation_alias.clone(), column_name_alias[column_index.index as usize].clone()]),
-                    ty.clone(),
-                )
+                let base = column(vec![relation_alias.clone(), column_name_alias[column_index.index as usize].clone()]);
+                let Some(expression) = table_scan_column_to_sql(column_index, source_type, base) else {
+                    return Err(unsupported_source(&function_name, "column_path"));
+                };
+                expression
             };
             if !is_sql_value_type(&ty) {
                 return Err(unsupported_feature("Scan type cannot be represented in SQL"));
@@ -752,14 +749,30 @@ impl<'a> ExportContext<'a> {
             alias: relation_alias,
         };
         let plain = plain_scope(&source.relation.query);
-        let context = binding_context(&[(&source, plain)]);
+        let mut context = binding_context(&[(&source, plain)]);
         let mut select = Self::forward_fields(&source, &fields, plain);
+        // Table filters are keyed by the table's column (the row id by `usize::MAX`), which
+        // the source names whether or not the scan still reads it.
         let mut predicates = Vec::new();
-        for (index, filter) in &get.table_filters.filters {
-            let Some(field) = source.relation.fields.get(*index) else {
-                return Err(unsupported_feature("The table filter has no scan column"));
+        for (key, filter) in &get.table_filters.filters {
+            let (name, ty) = if *key == usize::MAX {
+                (ByteString::from("rowid"), LogicalType::BIGINT)
+            } else {
+                let Some(ty) = get.returned_types.get(*key) else {
+                    return Err(unsupported_feature("The table filter has no scan column"));
+                };
+                (column_name_alias[*key].clone(), ty.clone())
             };
-            let column = Expression::column_ref(ByteString::new(), field.ty.clone(), field.binding, 0);
+            let binding = ColumnBinding::new(u64::MAX - 1, *key as u64);
+            context.entries.insert(
+                binding,
+                ResolvedColumn {
+                    names: vec![source.alias.clone(), name],
+                    ty: ty.clone(),
+                    optimizer_type: None,
+                },
+            );
+            let column = Expression::column_ref(ByteString::new(), ty, binding, 0);
             if let Some(predicate) = table_filter_expression(filter, &column)? {
                 predicates.push(predicate);
             }
@@ -1578,6 +1591,44 @@ impl<'a> ExportContext<'a> {
             fields,
         })
     }
+}
+
+/// `TableScanColumnToSQL`: a scanned column, a pushed-down field extract as
+/// `column['field']` (an unnamed STRUCT's field by position), a pushed-down cast as a
+/// cast.
+fn table_scan_column_to_sql(
+    index: &roastedduck_types::ColumnIndex,
+    ty: &LogicalType,
+    expression: ParsedExpression,
+) -> Option<ParsedExpression> {
+    if !index.is_pushdown_extract() {
+        if index.has_type() && &index.ty != ty {
+            return Some(ParsedExpression::cast(expression, &index.ty));
+        }
+        return Some(expression);
+    }
+    let [child] = index.child_indexes.as_slice() else {
+        return None;
+    };
+    let (key, child_type) = if child.has_primary_index() {
+        let field = child.index as usize;
+        let (name, child_type) = ty.struct_children()?.get(field)?;
+        let key = if name.is_empty() {
+            Value::bigint(field as i64 + 1)
+        } else {
+            Value::varchar(String::from_utf8_lossy(name.as_bytes()))
+        };
+        (key, child_type.clone())
+    } else if ty.id() == roastedduck_types::LogicalTypeId::Variant {
+        (Value::varchar(String::from_utf8_lossy(child.field_name())), ty.clone())
+    } else {
+        return None;
+    };
+    let extract = ParsedExpression::operator(
+        ExpressionType::ArrayExtract,
+        vec![expression, ParsedExpression::constant(key)],
+    );
+    table_scan_column_to_sql(child, &child_type, extract)
 }
 
 /// Sources that read state of this process (`bind_info` in DuckDB: Arrow and pandas

@@ -204,6 +204,7 @@ pub(crate) fn partitioned_row_number(
             offset_expr: None,
             default_expr: None,
             arg_orders: Vec::new(),
+            dropped_arguments: Vec::new(),
         })),
     );
     let mut types = input_types;

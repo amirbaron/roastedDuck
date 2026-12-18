@@ -100,6 +100,7 @@ fn window(
         offset_expr: None,
         default_expr: None,
         arg_orders: Vec::new(),
+        dropped_arguments: Vec::new(),
     };
     configure(&mut window);
     Expression::new(

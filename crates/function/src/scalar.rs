@@ -571,3 +571,14 @@ impl ScalarFunctionSet {
         true
     }
 }
+
+/// The bind data of `alias(x)`: the name of its argument expression, retained at bind
+/// time (DuckDB's `AliasBindData`); SQL export reads it back (`AliasUnbind`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AliasName(pub roastedduck_common::ByteString);
+
+impl FunctionData for AliasName {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}

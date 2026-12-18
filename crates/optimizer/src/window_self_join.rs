@@ -97,6 +97,7 @@ fn translate_aggregate(
             },
             filter: window.filter_expr.clone(),
             order_bys,
+            dropped_arguments: Vec::new(),
         })),
     ))
 }
@@ -138,6 +139,14 @@ fn optimize_internal(
         return Ok(());
     };
     optimize_internal(optimizer, child, replacer)?;
+    // 2.0.1's `VolatileExpressionCounter::HasVolatiles`: no self-join over volatile
+    // expressions in the window or below it, whose two evaluations would differ.
+    if has_volatiles(op) {
+        return Ok(());
+    }
+    let Some(child) = op.children.first_mut() else {
+        return Ok(());
+    };
     if !can_optimize_input(child) {
         return Ok(());
     }
@@ -209,4 +218,12 @@ fn optimize_internal(
         ));
     }
     Ok(())
+}
+
+/// Whether an expression of `op` or of an operator below it is volatile (2.0.1's
+/// `VolatileExpressionCounter`).
+fn has_volatiles(op: &LogicalOperator) -> bool {
+    let mut volatile = false;
+    op.for_each_expression(|expression| volatile |= expression.is_volatile());
+    volatile || op.children.iter().any(has_volatiles)
 }

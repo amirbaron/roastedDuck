@@ -131,6 +131,7 @@ fn aggregate(
         aggr_type: AggregateType::NonDistinct,
         filter: None,
         order_bys: None,
+        dropped_arguments: Vec::new(),
     }
 }
 
@@ -311,6 +312,7 @@ fn plan_asof_loop_join(
             offset_expr: None,
             default_expr: None,
             arg_orders: Vec::new(),
+            dropped_arguments: Vec::new(),
         })),
     );
     let mut window_types = probe_types.to_vec();

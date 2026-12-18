@@ -619,8 +619,14 @@ impl Catalog {
     }
 
     /// Registers a built-in aggregate function set in `main`.
-    pub fn register_aggregate_functions(&self, set: AggregateFunctionSet) -> Result<()> {
+    pub fn register_aggregate_functions(&self, mut set: AggregateFunctionSet) -> Result<()> {
         let name = set.name.to_string();
+        // `CreateAggregateFunctionInfo` names every overload after its set.
+        for function in &mut set.functions {
+            if function.name.is_empty() {
+                function.name = std::sync::Arc::clone(&set.name);
+            }
+        }
         self.register_builtin(name.into(), EntryKind::AggregateFunction(set))
     }
 

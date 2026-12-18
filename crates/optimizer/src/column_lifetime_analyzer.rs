@@ -10,30 +10,143 @@ use roastedduck_planner::{
     LogicalOperatorType,
 };
 
+use crate::column_binding_replacer::{ColumnBindingReplacer, ReplacementBinding};
 use crate::expression_util::visit_column_refs;
+use crate::optimizer::Optimizer;
 use crate::topn::can_optimize as topn_can_optimize;
 
 /// Sets the projection maps in `plan` (DuckDB's `ColumnLifetimeAnalyzer` run from the
-/// root, where everything the plan outputs is referenced).
-pub fn analyze_column_lifetime(plan: &mut LogicalOperator, prefer_range_joins: bool) -> Result<()> {
-    ColumnLifetimeAnalyzer::new(prefer_range_joins, true).visit_operator(plan)
+/// root, where everything the plan outputs is referenced). Under
+/// `debug_verification_projection` the inputs of joins, filters and ORDER BYs are first
+/// shuffled through a projection (`ColumnLifetimeAnalyzer::Verify`).
+pub fn analyze_column_lifetime(plan: &mut LogicalOperator, optimizer: &Optimizer) -> Result<()> {
+    let mut verification = optimizer
+        .config
+        .verification_projection
+        .then(|| VerificationProjections {
+            optimizer,
+            replacements: Vec::new(),
+        });
+    ColumnLifetimeAnalyzer::new(optimizer.config.prefer_range_joins, true, verification.as_mut()).visit_operator(plan)?;
+    // `replacer.VisitOperator(root)` with `stop_operator`: the operators above each inserted
+    // projection read its columns.
+    if let Some(verification) = verification {
+        for (replacements, stop) in verification.replacements {
+            ColumnBindingReplacer {
+                replacement_bindings: replacements,
+            }
+            .visit_operator_until(plan, Some(stop));
+        }
+    }
+    Ok(())
+}
+
+/// The projections `debug_verification_projection` inserted, with the bindings they
+/// replace above them.
+struct VerificationProjections<'a> {
+    optimizer: &'a Optimizer,
+    replacements: Vec<(Vec<ReplacementBinding>, u64)>,
 }
 
 /// One analysis scope: the bindings referenced by the operators above, up to the closest
 /// operator that defines new bindings.
-struct ColumnLifetimeAnalyzer {
+struct ColumnLifetimeAnalyzer<'a, 'b> {
     prefer_range_joins: bool,
     everything_referenced: bool,
     column_references: HashSet<ColumnBinding>,
+    verification: Option<&'b mut VerificationProjections<'a>>,
 }
 
-impl ColumnLifetimeAnalyzer {
-    fn new(prefer_range_joins: bool, everything_referenced: bool) -> Self {
+impl<'a, 'b> ColumnLifetimeAnalyzer<'a, 'b> {
+    fn new(
+        prefer_range_joins: bool,
+        everything_referenced: bool,
+        verification: Option<&'b mut VerificationProjections<'a>>,
+    ) -> Self {
         Self {
             prefer_range_joins,
             everything_referenced,
             column_references: HashSet::new(),
+            verification,
         }
+    }
+
+    /// A scope for the children of an operator that defines new bindings.
+    fn child_scope(&mut self, everything_referenced: bool) -> ColumnLifetimeAnalyzer<'a, '_> {
+        ColumnLifetimeAnalyzer::new(
+            self.prefer_range_joins,
+            everything_referenced,
+            self.verification.as_deref_mut(),
+        )
+    }
+
+    /// `ColumnLifetimeAnalyzer::Verify`: the inputs of joins, filters and ORDER BYs are
+    /// read through a projection that shuffles them between NULL columns, so that a
+    /// projection map computed from stale positions shows.
+    fn verify(&mut self, op: &mut LogicalOperator) -> Result<()> {
+        if self.everything_referenced || self.verification.is_none() {
+            return Ok(());
+        }
+        match op.operator_type() {
+            LogicalOperatorType::LogicalAsofJoin
+            | LogicalOperatorType::LogicalDelimJoin
+            | LogicalOperatorType::LogicalComparisonJoin => {
+                self.add_verification_projection(op, 0)?;
+                // The mark index cannot move.
+                if op.join_type() != Some(roastedduck_ast::JoinType::Mark) {
+                    self.add_verification_projection(op, 1)?;
+                }
+            }
+            LogicalOperatorType::LogicalOrderBy | LogicalOperatorType::LogicalFilter => {
+                self.add_verification_projection(op, 0)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// `AddVerificationProjection`: child `[i, j]` is read as `[NULL, j, NULL, i, NULL]`.
+    fn add_verification_projection(&mut self, op: &mut LogicalOperator, child_index: usize) -> Result<()> {
+        let Some(verification) = self.verification.as_deref_mut() else {
+            return Ok(());
+        };
+        let child = &mut op.children[child_index];
+        child.resolve_operator_types()?;
+        let child_types = child.types.clone();
+        let child_bindings = child.column_bindings();
+        let column_count = child_bindings.len();
+        let projection_column_count = column_count * 2 + 1;
+        let mut expressions: Vec<Expression> = (0..projection_column_count)
+            .map(|_| Expression::constant(roastedduck_types::Value::null(roastedduck_types::LogicalType::UTINYINT)))
+            .collect();
+        let table_index = verification.optimizer.generate_table_index();
+        let mut replacements = Vec::with_capacity(column_count);
+        for (column, old_binding) in child_bindings.iter().enumerate() {
+            let new_column = projection_column_count - 2 - column * 2;
+            expressions[new_column] =
+                Expression::column_ref(roastedduck_common::ByteString::new(), child_types[column].clone(), *old_binding, 0);
+            replacements.push(ReplacementBinding::new(
+                *old_binding,
+                ColumnBinding::new(table_index, new_column as u64),
+            ));
+        }
+        let estimated_cardinality = child.estimated_cardinality;
+        let input = std::mem::replace(child, LogicalOperator::new(LogicalKind::DummyScan { table_index: 0 }));
+        let mut projection = LogicalOperator::new(LogicalKind::Projection { table_index })
+            .with_expressions(expressions)
+            .with_children(vec![input]);
+        projection.estimated_cardinality = estimated_cardinality;
+        projection.resolve_operator_types()?;
+        let stop = projection.node_id();
+        *child = projection;
+        // The operator itself reads the projection now; its ancestors follow once the
+        // analysis is done.
+        let replacer = ColumnBindingReplacer {
+            replacement_bindings: replacements.clone(),
+        };
+        op.for_each_expression_mut(|expression| replacer.visit_expression(expression));
+        verification.replacements.push((replacements, stop));
+        Ok(())
     }
 
     /// The bindings of `bindings` nobody above references (DuckDB's
@@ -66,6 +179,7 @@ impl ColumnLifetimeAnalyzer {
     }
 
     fn visit_operator(&mut self, op: &mut LogicalOperator) -> Result<()> {
+        self.verify(op)?;
         if topn_can_optimize(op)
             && op
                 .children
@@ -83,7 +197,7 @@ impl ColumnLifetimeAnalyzer {
         }
         match op.operator_type() {
             LogicalOperatorType::LogicalAggregateAndGroupBy | LogicalOperatorType::LogicalProjection => {
-                return Self::new(self.prefer_range_joins, false).standard_visit_operator(op);
+                return self.child_scope(false).standard_visit_operator(op);
             }
             LogicalOperatorType::LogicalAsofJoin
             | LogicalOperatorType::LogicalDelimJoin
@@ -103,7 +217,7 @@ impl ColumnLifetimeAnalyzer {
             | LogicalOperatorType::LogicalRecursiveCte
             | LogicalOperatorType::LogicalMaterializedCte => {
                 // Nothing is removed below set operations and CTEs.
-                return Self::new(self.prefer_range_joins, true).standard_visit_operator(op);
+                return self.child_scope(true).standard_visit_operator(op);
             }
             LogicalOperatorType::LogicalOrderBy | LogicalOperatorType::LogicalFilter => {
                 if !self.everything_referenced {

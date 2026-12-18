@@ -563,12 +563,20 @@ pub fn count_if_functions() -> Result<AggregateFunctionSet> {
     .renamed("count_if"))
 }
 
-/// DuckDB's `SumNoOverflowBind`.
+/// DuckDB 2.0.1's `SumNoOverflowBind`: binding `sum_no_overflow` by name (an exported
+/// plan or aggregate state names it) binds the regular `sum`, with the no-overflow
+/// implementation swapped in as statistics propagation does; a DECIMAL argument binds
+/// `sum`'s DECIMAL overload.
 fn sum_no_overflow_bind(
-    _: &mut AggregateFunction,
-    _: &BindInput<'_>,
+    function: &mut AggregateFunction,
+    input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    Err(Error::binder("sum_no_overflow is for internal use only!"))
+    if function.arguments.first().is_some_and(|ty| ty.id() == LogicalTypeId::Decimal) {
+        return bind_decimal_sum(function, input);
+    }
+    // The INTEGER and BIGINT overloads are the no-overflow implementations of `sum`, with
+    // its HUGEINT result.
+    Ok(None)
 }
 
 /// DuckDB's `SumNoOverflowSerialize`: nothing, the function is bound again from its
@@ -583,7 +591,7 @@ fn serialize_sum_no_overflow(
 }
 
 /// `sum_no_overflow`, which the optimizer substitutes for `sum` when statistics prove the
-/// sum fits; calling it directly is an error.
+/// sum fits; called by name, it binds as `sum`.
 pub fn sum_no_overflow_functions() -> AggregateFunctionSet {
     let mut set = AggregateFunctionSet::new("sum_no_overflow");
     for (ty, function) in [

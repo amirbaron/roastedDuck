@@ -1174,6 +1174,7 @@ impl PlanGenerator {
                     aggr_type: AggregateType::NonDistinct,
                     filter: None,
                     order_bys: order_by.cloned(),
+                    dropped_arguments: Vec::new(),
                 })),
             );
             if let Some(client) = &client {

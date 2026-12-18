@@ -231,6 +231,7 @@ fn sum(filter: Option<Expression>) -> Expression {
             aggr_type: AggregateType::NonDistinct,
             filter,
             order_bys: None,
+            dropped_arguments: Vec::new(),
         })),
     )
 }

@@ -106,6 +106,9 @@ pub struct BoundAggregateExpression {
     pub filter: Option<Expression>,
     /// `ORDER BY` inside the call.
     pub order_bys: Option<BoundOrderModifier>,
+    /// The arguments the bind consumed into its bind data, at their positions in the
+    /// call as written (what DuckDB 2.0.1's unbind callbacks give back to SQL export).
+    pub dropped_arguments: Vec<(usize, Expression)>,
 }
 
 impl BoundAggregateExpression {
@@ -203,6 +206,9 @@ pub struct BoundFunctionExpression {
     /// The bound lambda body of a lambda function call (DuckDB keeps it in the
     /// `ListLambdaBindData`); its inputs are references into the lambda's input chunk.
     pub lambda: Option<Box<Expression>>,
+    /// The arguments the bind consumed into its bind data, at their positions in the
+    /// call as written (what DuckDB 2.0.1's unbind callbacks give back to SQL export).
+    pub dropped_arguments: Vec<(usize, Expression)>,
 }
 
 /// A lambda passed to a list function (DuckDB's `BoundLambdaExpression`).
@@ -329,6 +335,9 @@ pub struct BoundWindowExpression {
     pub default_expr: Option<Expression>,
     /// `ORDER BY` inside the call (`first_value(x ORDER BY y)`).
     pub arg_orders: Vec<BoundOrderByNode>,
+    /// The aggregate's arguments its bind consumed into its bind data, at their positions
+    /// in the call as written (see [`BoundAggregateExpression::dropped_arguments`]).
+    pub dropped_arguments: Vec<(usize, Expression)>,
 }
 
 /// The expressions a single select-list entry expands into (DuckDB's
@@ -459,6 +468,7 @@ impl Expression {
                 bind_info,
                 is_operator,
                 lambda: None,
+                dropped_arguments: Vec::new(),
             })),
         )
     }
