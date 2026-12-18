@@ -6,8 +6,8 @@ use roastedduck_common::string_util::{candidates_message, top_n_jaro_winkler};
 use roastedduck_common::{Error, Result};
 use roastedduck_types::Timestamp;
 
-use crate::icu_datefunc::{MICROS_PER_MSEC, extract_field, set_time};
-use crate::icu4c::calendar::{Calendar, field};
+use crate::icu_datefunc::extract_field;
+use crate::icu4c::calendar::{Calendar, Status, field};
 use crate::icu4c::timezone::TimeZone;
 use crate::icu4c::zone_names::ZONE_NAMES;
 
@@ -144,8 +144,11 @@ pub(crate) struct TimestampComponents {
 
 /// `ICUHelpers::GetComponents`: the parts of `ts` in the calendar's time zone.
 pub(crate) fn get_components(ts: Timestamp, calendar: &mut Calendar) -> Result<TimestampComponents> {
-    // Get the parts in the given time zone
-    let micros = set_time(calendar, ts);
+    // Time zone offsets are whole seconds. Passing a whole second to the
+    // calendar keeps even the largest timestamp exact in floating-point
+    // milliseconds. Keep the fraction in integer microseconds.
+    let seconds = ts.0.div_euclid(1_000_000);
+    calendar.set_time_in_millis((seconds * 1000) as f64, &mut Status::ok());
     Ok(TimestampComponents {
         year: extract_field(calendar, field::EXTENDED_YEAR)?,
         month: extract_field(calendar, field::MONTH)? + 1,
@@ -153,7 +156,6 @@ pub(crate) fn get_components(ts: Timestamp, calendar: &mut Calendar) -> Result<T
         hour: extract_field(calendar, field::HOUR_OF_DAY)?,
         minute: extract_field(calendar, field::MINUTE)?,
         second: extract_field(calendar, field::SECOND)?,
-        microsecond: (i64::from(extract_field(calendar, field::MILLISECOND)?) * MICROS_PER_MSEC
-            + micros as i64) as i32,
+        microsecond: ts.0.rem_euclid(1_000_000) as i32,
     })
 }
