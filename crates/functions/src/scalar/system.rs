@@ -24,17 +24,17 @@ impl FunctionData for Client {
 }
 
 #[allow(clippy::unnecessary_wraps, reason = "the signature of a bind callback")]
-fn bind_client(_: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> {
+pub(super) fn bind_client(_: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> {
     Ok(Some(Arc::new(Client(Arc::clone(input.client)))))
 }
 
-fn client(state: &FunctionState) -> Result<Arc<FunctionClient>> {
+pub(super) fn client(state: &FunctionState) -> Result<Arc<FunctionClient>> {
     state
         .bind_data
         .as_ref()
         .and_then(|data| data.as_any().downcast_ref::<Client>())
         .map(|client| Arc::clone(&client.0))
-        .ok_or_else(|| roastedduck_common::Error::internal("system function without its connection"))
+        .ok_or_else(|| roastedduck_common::Error::internal("scalar function without its connection"))
 }
 
 /// A function of the connection without arguments whose result is a constant.

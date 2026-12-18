@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::{FunctionState, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{FunctionClient, FunctionState, ScalarFunction, ScalarFunctionSet};
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 use crate::scalar::executor::{Str, binary, str_at, ternary};
@@ -25,16 +25,17 @@ fn characters(input: &[u8]) -> Vec<i32> {
 }
 
 /// DuckDB's `LevenshteinDistance` (two-row dynamic programming).
-fn levenshtein_of<T: PartialEq>(text: &[T], target: &[T]) -> usize {
+fn levenshtein_of<T: PartialEq>(client: &FunctionClient, text: &[T], target: &[T]) -> Result<usize> {
     if text.is_empty() {
-        return target.len();
+        return Ok(target.len());
     }
     if target.is_empty() {
-        return text.len();
+        return Ok(text.len());
     }
     let mut previous: Vec<usize> = (0..=target.len()).collect();
     let mut current = vec![0; target.len() + 1];
     for (i, t) in text.iter().enumerate() {
+        client.interrupt_check()?;
         current[0] = i + 1;
         for (j, g) in target.iter().enumerate() {
             let deletion = previous[j + 1] + 1;
@@ -44,70 +45,71 @@ fn levenshtein_of<T: PartialEq>(text: &[T], target: &[T]) -> usize {
         }
         std::mem::swap(&mut previous, &mut current);
     }
-    previous[target.len()]
+    Ok(previous[target.len()])
 }
 
 /// 2.0.1's `LevenshteinDistance` of two strings: between their characters.
-fn levenshtein(text: &[u8], target: &[u8]) -> usize {
+fn levenshtein(client: &FunctionClient, text: &[u8], target: &[u8]) -> Result<usize> {
     if text.is_ascii() && target.is_ascii() {
-        levenshtein_of(text, target)
+        levenshtein_of(client, text, target)
     } else {
-        levenshtein_of(&characters(text), &characters(target))
+        levenshtein_of(client, &characters(text), &characters(target))
     }
 }
 
 /// DuckDB's `DamerauLevenshteinDistance` (unrestricted, with adjacent transpositions);
 /// `key` numbers the characters below `alphabet` (the last-match table).
 fn damerau_levenshtein_of<T: Copy + PartialEq>(
+    client: &FunctionClient,
     source: &[T],
     target: &[T],
     key: impl Fn(T) -> usize,
     alphabet: usize,
-) -> usize {
-    let (source_len, target_len) = (source.len(), target.len());
-    if source_len == 0 {
-        return target_len;
+) -> Result<usize> {
+    if source.is_empty() || target.is_empty() {
+        return Ok(source.len() + target.len());
     }
-    if target_len == 0 {
-        return source_len;
-    }
-    let infinity = source_len + target_len + 1;
-    let width = target_len + 2;
-    let mut distance = vec![infinity; (source_len + 2) * width];
-    let at = |row: usize, column: usize| row * width + column;
-    for i in 0..=source_len {
-        distance[at(i + 1, 1)] = i;
-    }
-    for j in 1..=target_len {
-        distance[at(1, j + 1)] = j;
-    }
-    let mut last_source_match = vec![0usize; alphabet];
-    for i in 0..source_len {
+    // A transposition only reads the row preceding the most recent occurrence
+    // of its target character. Retain those rows instead of allocating the
+    // entire matrix before the first interrupt check.
+    let infinity = source.len() + target.len() + 1;
+    let width = target.len() + 2;
+    let mut previous: Vec<_> = std::iter::once(infinity).chain(0..=target.len()).collect();
+    let mut current = vec![infinity; width];
+    let mut history: Vec<Option<(usize, Vec<usize>)>> = vec![None; alphabet];
+    for (i, &character) in source.iter().enumerate() {
+        client.interrupt_check()?;
+        current[1] = i + 1;
         let mut last_target_match = 0;
-        for j in 0..target_len {
-            let source_match = last_source_match[key(target[j])];
-            let target_match = last_target_match;
-            let cost = if source[i] == target[j] {
+        for (j, &other) in target.iter().enumerate() {
+            let transposition = match &history[key(other)] {
+                Some((row_index, row)) => {
+                    row[last_target_match] + (i - row_index) + 1 + (j - last_target_match)
+                }
+                None => infinity,
+            };
+            let cost = if character == other {
                 last_target_match = j + 1;
                 0
             } else {
                 1
             };
-            let transposition =
-                distance[at(source_match, target_match)] + (i - source_match) + 1 + (j - target_match);
-            distance[at(i + 2, j + 2)] = (distance[at(i + 1, j + 1)] + cost).min(
-                (distance[at(i + 2, j + 1)] + 1).min((distance[at(i + 1, j + 2)] + 1).min(transposition)),
-            );
+            current[j + 2] = (previous[j + 1] + cost)
+                .min(current[j + 1] + 1)
+                .min(previous[j + 2] + 1)
+                .min(transposition);
         }
-        last_source_match[key(source[i])] = i + 1;
+        let recycled = history[key(character)].replace((i + 1, previous));
+        previous = current;
+        current = recycled.map_or_else(|| vec![infinity; width], |(_, row)| row);
     }
-    distance[at(source_len + 1, target_len + 1)]
+    Ok(previous[target.len() + 1])
 }
 
 /// 2.0.1's `DamerauLevenshteinDistance` of two strings: between their characters.
-fn damerau_levenshtein(source: &[u8], target: &[u8]) -> usize {
+fn damerau_levenshtein(client: &FunctionClient, source: &[u8], target: &[u8]) -> Result<usize> {
     if source.is_ascii() && target.is_ascii() {
-        return damerau_levenshtein_of(source, target, usize::from, 256);
+        return damerau_levenshtein_of(client, source, target, usize::from, 256);
     }
     // number the characters densely for the last-match table
     let mut ids: HashMap<i32, usize> = HashMap::new();
@@ -122,7 +124,7 @@ fn damerau_levenshtein(source: &[u8], target: &[u8]) -> usize {
     };
     let (source, target) = (dense(source), dense(target));
     let alphabet = ids.len();
-    damerau_levenshtein_of(&source, &target, |id| id, alphabet)
+    damerau_levenshtein_of(client, &source, &target, |id| id, alphabet)
 }
 
 /// DuckDB's `Mismatches`.
@@ -301,9 +303,8 @@ fn jaro_kernel(similarity: Similarity) -> impl Fn(&DataChunk, &mut FunctionState
         let first_constant = args.column(0).is_constant();
         let second_constant = args.column(1).is_constant();
         // 2.0.1 caches only a constant made of ASCII characters
-        let swap = second_constant
-            && !first_constant
-            && str_at(args.column(1), 0).is_none_or(<[u8]>::is_ascii);
+        let swap =
+            second_constant && !first_constant && str_at(args.column(1), 0).is_none_or(<[u8]>::is_ascii);
         let compute = move |left: &[u8], right: &[u8], cutoff: f64| {
             if swap {
                 similarity(right, left, cutoff)
@@ -341,19 +342,23 @@ fn jaro_set(name: &str, similarity: Similarity) -> ScalarFunctionSet {
     set
 }
 
-fn distance_set(name: &str, op: fn(&[u8], &[u8]) -> Result<i64>) -> ScalarFunctionSet {
+fn distance_set(name: &str, op: fn(&FunctionClient, &[u8], &[u8]) -> Result<i64>) -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new(name);
-    set.add(ScalarFunction::new(
-        name,
-        vec![LogicalType::VARCHAR, LogicalType::VARCHAR],
-        LogicalType::BIGINT,
-        move |args, _, result| {
-            binary::<Str, Str, i64>(args, result, |left, right, out| {
-                *out = op(left, right)?;
-                Ok(true)
-            })
-        },
-    ));
+    set.add(
+        ScalarFunction::new(
+            name,
+            vec![LogicalType::VARCHAR, LogicalType::VARCHAR],
+            LogicalType::BIGINT,
+            move |args, state, result| {
+                let client = crate::scalar::system::client(state)?;
+                binary::<Str, Str, i64>(args, result, |left, right, out| {
+                    *out = op(&client, left, right)?;
+                    Ok(true)
+                })
+            },
+        )
+        .with_bind(crate::scalar::system::bind_client),
+    );
     set
 }
 
@@ -373,14 +378,22 @@ pub fn similarity_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
     ));
     vec![
         (
-            distance_set("levenshtein", |a, b| Ok(levenshtein(a, b) as i64)),
+            distance_set(
+                "levenshtein",
+                |client, a, b| Ok(levenshtein(client, a, b)? as i64),
+            ),
             &["editdist3"],
         ),
         (
-            distance_set("damerau_levenshtein", |a, b| Ok(damerau_levenshtein(a, b) as i64)),
+            distance_set("damerau_levenshtein", |client, a, b| {
+                Ok(damerau_levenshtein(client, a, b)? as i64)
+            }),
             &[],
         ),
-        (distance_set("hamming", hamming).fallible(), &["mismatches"]),
+        (
+            distance_set("hamming", |_, a, b| hamming(a, b)).fallible(),
+            &["mismatches"],
+        ),
         (jaccard_set.fallible(), &[]),
         (jaro_set("jaro_similarity", jaro), &[]),
         (jaro_set("jaro_winkler_similarity", jaro_winkler), &[]),
@@ -392,10 +405,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn distance_kernels_observe_deadlines() {
+        let client = FunctionClient::default();
+        client.set_query_deadline(Some(std::time::Instant::now()));
+        for f in [levenshtein, damerau_levenshtein] {
+            for text in ["abc", "café"] {
+                let error = f(&client, text.as_bytes(), b"cab").unwrap_err();
+                assert_eq!(error.raw_message(), "Query exceeded maximum execution time");
+            }
+        }
+    }
+
+    #[test]
     fn distances() {
-        assert_eq!(levenshtein(b"kitten", b"sitting"), 3);
-        assert_eq!(damerau_levenshtein(b"ca", b"abc"), 2);
-        assert_eq!(damerau_levenshtein(b"abcd", b"acbd"), 1);
+        let client = FunctionClient::default();
+        assert_eq!(levenshtein(&client, b"kitten", b"sitting").unwrap(), 3);
+        assert_eq!(damerau_levenshtein(&client, b"ca", b"abc").unwrap(), 2);
+        assert_eq!(damerau_levenshtein(&client, b"abcd", b"acbd").unwrap(), 1);
         assert!((jaro(b"MARTHA", b"MARHTA", 0.0) - 0.944_444_444_444_444_4).abs() < 1e-12);
         assert!((jaro_winkler(b"MARTHA", b"MARHTA", 0.0) - 0.961_111_111_111_111_1).abs() < 1e-12);
     }
