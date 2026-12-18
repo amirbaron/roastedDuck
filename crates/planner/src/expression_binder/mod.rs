@@ -37,6 +37,7 @@ use crate::function_binder::add_cast_to_type;
 pub use base::BinderBase;
 pub use base_select_binder::{
     BoundGroupInformation, HavingBinder, QualifyBinder, SelectBindState, SelectBinder, SelectRole,
+    export_bound_aggregate,
 };
 pub use column_alias_binder::ColumnAliasBinder;
 pub use dml_binders::{

@@ -148,6 +148,9 @@ pub struct OptimizerConfig {
     /// `debug_verification_projection`: the column lifetime analysis reads the inputs of
     /// joins, filters and ORDER BYs through shuffling projections.
     pub verification_projection: bool,
+    /// `debug_verify_stats`: expressions carry the statistics propagation derived for them,
+    /// which the executor checks every result against.
+    pub verify_stats: bool,
 }
 
 impl Default for OptimizerConfig {
@@ -161,6 +164,7 @@ impl Default for OptimizerConfig {
             late_materialization_max_rows: 50,
             verify_column_bindings: false,
             verification_projection: false,
+            verify_stats: false,
         }
     }
 }
@@ -201,6 +205,7 @@ impl OptimizerConfig {
             .unwrap_or(defaults.late_materialization_max_rows),
             verify_column_bindings: boolean("debug_verify_column_bindings", defaults.verify_column_bindings),
             verification_projection: boolean("debug_verification_projection", defaults.verification_projection),
+            verify_stats: boolean("debug_verify_stats", defaults.verify_stats),
         }
     }
 }

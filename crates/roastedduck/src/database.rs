@@ -4421,6 +4421,8 @@ impl Connection {
                     enable_optimizer: optimizer.enabled,
                     delim_join_as_cte: self.settings.flag("delim_join_as_cte"),
                     verify_column_bindings: self.settings.flag("debug_verify_column_bindings"),
+                    order_verification: self.settings.order_verification(),
+                    verify_aggregate_state_export: self.settings.flag("debug_verify_aggregate_state_export"),
                     cte_deliminator: optimizer.enabled
                         && !optimizer
                             .disabled

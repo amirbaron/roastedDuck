@@ -126,6 +126,34 @@ pub fn prepare_modifiers(
                     }));
                     continue;
                 }
+                let mut order = order;
+                // `debug_order_verification = 'create_sort_key'`: ORDER BY x, y becomes ORDER BY
+                // create_sort_key(x, 'ASCENDING NULLS_LAST', y, ...), when the order can name
+                // expressions outside the select list and no key is a literal.
+                if config.order_verification == crate::context::OrderVerification::CreateSortKey
+                    && matches!(targets, OrderTargets::SelectList(_))
+                    && !order
+                        .orders
+                        .iter()
+                        .any(|node| node.expression.expression_type == roastedduck_ast::ExpressionType::ValueConstant)
+                {
+                    let mut parameters = Vec::with_capacity(order.orders.len() * 2);
+                    for node in std::mem::take(&mut order.orders) {
+                        let order_type = config.resolve_order(node.order_type);
+                        let null_order = config.resolve_null_order(order_type, node.null_order);
+                        parameters.push(*node.expression);
+                        parameters.push(ParsedExpression::string_constant(format!(
+                            "{} {}",
+                            order_type.name(),
+                            null_order.name()
+                        )));
+                    }
+                    order.orders.push(roastedduck_ast::OrderByNode {
+                        order_type: roastedduck_ast::OrderType::Ascending,
+                        null_order: roastedduck_ast::OrderByNullType::NullsLast,
+                        expression: Box::new(ParsedExpression::function("create_sort_key", parameters)),
+                    });
+                }
                 let mut orders = Vec::new();
                 for node in order.orders {
                     let order_type = config.resolve_order(node.order_type);
@@ -391,9 +419,21 @@ pub fn bind_modifiers(
                         .collect();
                 }
                 for node in &mut finalized {
-                    let ty = node.expression.return_type.clone();
-                    let expression =
+                    let mut expression =
                         std::mem::replace(&mut node.expression, Expression::constant(Value::default()));
+                    // `debug_order_verification = 'variant'`: order through the VARIANT
+                    // comparator, the cast on the bound expression.
+                    if context.config.order_verification == crate::context::OrderVerification::Variant
+                        && expression.return_type.id() != roastedduck_types::LogicalTypeId::Variant
+                    {
+                        expression = crate::function_binder::add_cast_to_type(
+                            context,
+                            expression,
+                            &roastedduck_types::LogicalType::variant(),
+                            false,
+                        )?;
+                    }
+                    let ty = expression.return_type.clone();
                     node.expression = push_collation(context, expression, &ty)?;
                 }
                 order.orders = finalized;

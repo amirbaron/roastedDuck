@@ -142,6 +142,13 @@ impl StatisticsPropagator<'_> {
             LogicalOperatorType::LogicalOrderBy => self.propagate_order(node),
             LogicalOperatorType::LogicalSecureView => self.propagate_secure_view(node),
             LogicalOperatorType::LogicalWindow => self.propagate_window(node),
+            LogicalOperatorType::LogicalUnnest => {
+                let result = self.propagate_child(node, 0)?;
+                // UNNEST emits its input row once per unnested entry.
+                self.reset_additive_statistics(&node.children[0].column_bindings());
+                let _ = result;
+                Ok(None)
+            }
             LogicalOperatorType::LogicalLimit => {
                 // DuckDB's `PropagateStatistics(LogicalLimit)`: a constant limit bounds the
                 // rows.
@@ -497,6 +504,11 @@ impl StatisticsPropagator<'_> {
             let Some(stats) = self.propagate_expression(group)? else {
                 continue;
             };
+            // With several grouping sets a key is emitted once per set.
+            let mut stats = stats;
+            if multiple_grouping_sets {
+                stats.reset_additive_statistics();
+            }
             aggregate.group_stats[index] = Some(stats.clone());
             if multiple_grouping_sets {
                 // Grouping sets can introduce NULLs into the groups.
@@ -540,6 +552,9 @@ impl StatisticsPropagator<'_> {
     fn propagate_cross_product(&mut self, node: &mut LogicalOperator) -> Result<Option<NodeStatistics>> {
         let left = self.propagate_child(node, 0)?;
         let right = self.propagate_child(node, 1)?;
+        // Every row of each side is emitted once per row of the other.
+        self.reset_additive_statistics(&node.children[0].column_bindings());
+        self.reset_additive_statistics(&node.children[1].column_bindings());
         let (Some(left), Some(right)) = (left, right) else {
             return Ok(None);
         };
@@ -745,10 +760,49 @@ impl StatisticsPropagator<'_> {
         } else {
             Vec::new()
         };
+        // Joins that can emit a row of a side several times invalidate that side's additive
+        // statistics.
+        let duplicates_left = matches!(join_type, JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Outer);
+        let duplicates_right = duplicates_left || join_type == JoinType::Single;
+        if duplicates_left {
+            self.reset_additive_statistics(&node.children[0].column_bindings());
+        }
+        if duplicates_right {
+            self.reset_additive_statistics(&node.children[1].column_bindings());
+        }
         if matches!(node.kind, LogicalKind::ComparisonJoin(_)) {
-            self.propagate_comparison_join(node)?;
+            // 2.0.1: every condition is evaluated over the candidate pairs of the inputs, so
+            // its verification statistics come from the input statistics, before any
+            // condition narrows them; the narrowing pass below attaches none.
+            if self.optimizer.config.verify_stats {
+                if let LogicalKind::ComparisonJoin(join) = &mut node.kind {
+                    for condition in &mut join.conditions {
+                        self.propagate_expression(&mut condition.left)?;
+                        self.propagate_expression(&mut condition.right)?;
+                    }
+                    if let Some(predicate) = &mut join.predicate {
+                        self.propagate_expression(predicate)?;
+                    }
+                }
+            }
+            let attach = std::mem::replace(&mut self.attach_verification_stats, false);
+            let result = self.propagate_comparison_join(node);
+            self.attach_verification_stats = attach;
+            result?;
+            // The conditions run over pairs that repeat rows of either side: no additive
+            // totals in their verification statistics.
+            if let LogicalKind::ComparisonJoin(join) = &mut node.kind {
+                for condition in &mut join.conditions {
+                    reset_additive_verification_stats(&mut condition.left);
+                    reset_additive_verification_stats(&mut condition.right);
+                }
+                if let Some(predicate) = &mut join.predicate {
+                    reset_additive_verification_stats(predicate);
+                }
+            }
         } else if let LogicalKind::AnyJoin { condition, .. } = &mut node.kind {
             self.propagate_expression(condition)?;
+            reset_additive_verification_stats(condition);
         }
         for binding in right_bindings.iter().chain(&left_bindings) {
             if let Some(stats) = self.statistics_map.get_mut(binding) {
@@ -1206,4 +1260,12 @@ fn update_filter_statistics_table_filter(stats: &mut BaseStatistics, filter: &Ta
         }
         _ => {}
     }
+}
+
+/// `StatisticsPropagator::ResetAdditiveVerificationStats`.
+fn reset_additive_verification_stats(expression: &mut Expression) {
+    if let Some(stats) = &mut expression.verification_stats {
+        std::sync::Arc::make_mut(stats).reset_additive_statistics();
+    }
+    expression.for_each_child_mut(reset_additive_verification_stats);
 }

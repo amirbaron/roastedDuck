@@ -24,7 +24,24 @@ pub(super) const fn is_compare_distinct(comparison: ExpressionType) -> bool {
 impl StatisticsPropagator<'_> {
     /// The statistics of an expression, simplifying it on the way (DuckDB's
     /// `PropagateExpression`).
+    /// `PropagateExpression(unique_ptr<Expression> &)`: the statistics of `expression`,
+    /// attached to it for the executor to check under `debug_verify_stats`.
     pub(super) fn propagate_expression(
+        &mut self,
+        expression: &mut Expression,
+    ) -> Result<Option<BaseStatistics>> {
+        let stats = self.propagate_expression_class(expression)?;
+        if self.optimizer.config.verify_stats
+            && self.attach_verification_stats
+            && let Some(stats) = &stats
+        {
+            expression.verification_stats = Some(std::sync::Arc::new(stats.clone()));
+        }
+        Ok(stats)
+    }
+
+    /// `PropagateExpression(Expression &, unique_ptr<Expression> &)`: by expression class.
+    fn propagate_expression_class(
         &mut self,
         expression: &mut Expression,
     ) -> Result<Option<BaseStatistics>> {

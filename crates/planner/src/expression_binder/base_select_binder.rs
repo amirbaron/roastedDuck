@@ -581,7 +581,7 @@ impl<'a> SelectBinder<'a> {
 /// ordered aggregate (with arguments) exports its buffer of values: the buffered columns
 /// are `MapSortedColumns` of the arguments and the ORDER BY keys, recorded with the keys
 /// in the state type; the sorted wrapper itself is built at physical planning.
-fn export_bound_aggregate(
+pub fn export_bound_aggregate(
     bound: &crate::expression::BoundAggregateExpression,
 ) -> Result<roastedduck_function::AggregateFunction> {
     use roastedduck_function::aggregate as aggr;

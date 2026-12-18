@@ -82,6 +82,37 @@ pub struct PlannerConfig {
     /// `debug_verify_column_bindings`: the plan's column bindings are verified after
     /// binding and decorrelation (`LogicalPlanVerifier::Verify`).
     pub verify_column_bindings: bool,
+    /// `debug_order_verification`.
+    pub order_verification: OrderVerification,
+    /// `debug_verify_aggregate_state_export`: grouped aggregates are computed through
+    /// their exported states (`Binder::DebugAggregateStateExportVerify`).
+    pub verify_aggregate_state_export: bool,
+}
+
+/// `DebugOrderVerification`: how ORDER BY results are verified.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OrderVerification {
+    /// ORDER BY is evaluated normally.
+    #[default]
+    None,
+    /// `ORDER BY x, y` becomes `ORDER BY create_sort_key(x, ..., y, ...)`, to verify that the
+    /// sort key orders as the comparison does.
+    CreateSortKey,
+    /// Every ORDER BY expression is cast to VARIANT, to verify that the VARIANT comparator
+    /// orders as the comparison does.
+    Variant,
+}
+
+impl OrderVerification {
+    /// `EnumUtil::FromString<DebugOrderVerification>` (case-insensitive); unknown values
+    /// mean no verification.
+    pub fn from_name(name: &str) -> Self {
+        match name.to_ascii_uppercase().as_str() {
+            "CREATE_SORT_KEY" => Self::CreateSortKey,
+            "VARIANT" => Self::Variant,
+            _ => Self::None,
+        }
+    }
 }
 
 /// The `default_null_order` setting (DuckDB's `DefaultOrderByNullType`).
@@ -116,6 +147,8 @@ impl Default for PlannerConfig {
             ignore_unknown_crs: false,
             replaying_wal: false,
             verify_column_bindings: false,
+            order_verification: OrderVerification::None,
+            verify_aggregate_state_export: false,
         }
     }
 }

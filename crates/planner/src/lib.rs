@@ -61,7 +61,7 @@ pub use binder::{Binder, BindingMode, BoundStatement};
 pub use column_binding::{ColumnBinding, generate_column_bindings};
 pub use column_binding_resolver::ColumnBindingResolver;
 pub use context::{
-    ClientContext, DatabaseState, DefaultNullOrder, ExpressionEvaluator, PlannerConfig, ReplacementScan,
+    ClientContext, DatabaseState, DefaultNullOrder, ExpressionEvaluator, OrderVerification, PlannerConfig, ReplacementScan,
     ReplacementScanInput,
 };
 pub use expression::{Expression, ExpressionKind};

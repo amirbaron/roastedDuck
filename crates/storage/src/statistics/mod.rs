@@ -8,6 +8,7 @@ mod numeric;
 mod serialize;
 mod string;
 mod variant;
+mod verify;
 
 pub use distinct::{DistinctStatistics, HLL_REGISTERS, HyperLogLog};
 pub use geometry::{GeometryStats, GeometryStatsFlags, GeometryTypeSet};

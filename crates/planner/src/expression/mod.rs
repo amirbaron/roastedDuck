@@ -40,6 +40,9 @@ pub struct Expression {
     /// The type the expression evaluates to.
     pub return_type: LogicalType,
     pub kind: ExpressionKind,
+    /// Under `debug_verify_stats`, the statistics the optimizer derived for this
+    /// expression, which every result must satisfy (DuckDB's `verification_stats`).
+    pub verification_stats: Option<Arc<roastedduck_storage::statistics::BaseStatistics>>,
 }
 
 /// A bound expression nests as deep as the defaults, CHECKs, generated columns and index
@@ -54,6 +57,7 @@ impl Clone for Expression {
             query_location: self.query_location,
             return_type: self.return_type.clone(),
             kind: self.kind.clone(),
+            verification_stats: self.verification_stats.clone(),
         })
     }
 }
@@ -380,6 +384,7 @@ impl Expression {
             query_location: None,
             return_type,
             kind,
+            verification_stats: None,
         }
     }
 

@@ -430,6 +430,149 @@ fn plan_unnests(
     Ok(root)
 }
 
+/// DuckDB 2.0.1's `Binder::DebugAggregateStateExportVerify`: under
+/// `debug_verify_aggregate_state_export`, `SELECT g, SUM(x) ... GROUP BY g` is computed as
+/// `SELECT g, first(finalize(s)) FROM (SELECT g, SUM(x) EXPORT_STATE s ... GROUP BY g)
+/// GROUP BY g`, the second grouping keeping the bindings above it. Returns the replacing
+/// plan, or `None` when the statement is planned as usual.
+fn debug_aggregate_state_export_verify(
+    scope: &mut BindScope<'_>,
+    statement: &mut BoundSelectNode,
+    root: &mut LogicalOperator,
+) -> Result<Option<LogicalOperator>> {
+    let context = std::sync::Arc::clone(&scope.binder.context);
+    if !context.config.verify_aggregate_state_export {
+        return Ok(None);
+    }
+    // Not with several grouping sets or grouping functions (yet).
+    if statement.groups.grouping_sets.len() > 1 || !statement.grouping_functions.is_empty() {
+        return Ok(None);
+    }
+    for aggregate in &statement.aggregates {
+        // A collated GROUP BY adds first() aggregates that keep the original values.
+        if aggregate.alias.as_bytes() == b"__collated_group" || aggregate.return_type.is_aggregate_state() {
+            return Ok(None);
+        }
+        // EXPORT_STATE rejects DISTINCT.
+        if let ExpressionKind::Aggregate(bound) = &aggregate.kind
+            && bound.is_distinct()
+        {
+            return Ok(None);
+        }
+    }
+    let intermediate_group_index = scope.binder.generate_table_index();
+    let intermediate_aggregate_index = scope.binder.generate_table_index();
+    let intermediate_projection_index = scope.binder.generate_table_index();
+    let mut finalize_expressions = Vec::new();
+    let mut final_groups = Vec::new();
+    let mut final_aggregates = Vec::new();
+    for (index, group) in statement.groups.group_expressions.iter().enumerate() {
+        finalize_expressions.push(Expression::column_ref(
+            roastedduck_common::ByteString::new(),
+            group.return_type.clone(),
+            ColumnBinding::new(intermediate_group_index, index as u64),
+            0,
+        ));
+        final_groups.push(Expression::column_ref(
+            roastedduck_common::ByteString::new(),
+            group.return_type.clone(),
+            ColumnBinding::new(intermediate_projection_index, index as u64),
+            0,
+        ));
+    }
+    let system_function = |ty: roastedduck_catalog::CatalogType, name: &str| {
+        context
+            .get_entry("system", &roastedduck_ast::SchemaKey::main(), ty, name, false)?
+            .ok_or_else(|| Error::internal(format!("{name} not found")))
+    };
+    let finalize = system_function(roastedduck_catalog::CatalogType::ScalarFunction, "finalize")?;
+    let roastedduck_catalog::EntryKind::ScalarFunction(finalize) = &finalize.entry.kind else {
+        return Err(Error::internal("finalize is not a scalar function"));
+    };
+    let first = system_function(roastedduck_catalog::CatalogType::AggregateFunction, "first")?;
+    let roastedduck_catalog::EntryKind::AggregateFunction(first) = &first.entry.kind else {
+        return Err(Error::internal("first is not an aggregate function"));
+    };
+    let function_binder = crate::function_binder::FunctionBinder::new(&context);
+    let mut exported = Vec::with_capacity(statement.aggregates.len());
+    for (index, aggregate) in std::mem::take(&mut statement.aggregates).into_iter().enumerate() {
+        let mut aggregate = aggregate;
+        if let ExpressionKind::Aggregate(bound) = &mut aggregate.kind {
+            // `ExportAggregateFunction::Bind`.
+            bound.function = crate::expression_binder::export_bound_aggregate(bound)?;
+            aggregate.return_type = bound.function.return_type.clone();
+        }
+        let state = Expression::column_ref(
+            roastedduck_common::ByteString::new(),
+            aggregate.return_type.clone(),
+            ColumnBinding::new(intermediate_aggregate_index, index as u64),
+            0,
+        );
+        let finalized = function_binder
+            .bind_scalar_function(finalize, vec![state], false)?
+            .map_err(|error| {
+                Error::internal(format!(
+                    "Failed to bind finalize during debug verification - {}",
+                    error.error.raw_message()
+                ))
+            })?;
+        let finalized_ref = Expression::column_ref(
+            roastedduck_common::ByteString::new(),
+            finalized.return_type.clone(),
+            ColumnBinding::new(intermediate_projection_index, finalize_expressions.len() as u64),
+            0,
+        );
+        let first_overload =
+            function_binder.bind_aggregate_overload(first, std::slice::from_ref(&finalized_ref.return_type))??;
+        final_aggregates.push(function_binder.bind_aggregate_function(
+            first_overload,
+            vec![finalized_ref],
+            None,
+            crate::expression::AggregateType::NonDistinct,
+            None,
+        )?);
+        finalize_expressions.push(finalized);
+        exported.push(aggregate);
+    }
+    let grouping_sets = std::mem::take(&mut statement.groups.grouping_sets);
+    let input = std::mem::replace(root, LogicalOperator::new(LogicalKind::DummyScan { table_index: 0 }));
+    // The aggregate exporting the states.
+    let aggregate = LogicalOperator::new(LogicalKind::Aggregate(Box::new(LogicalAggregate {
+        group_index: intermediate_group_index,
+        aggregate_index: intermediate_aggregate_index,
+        groupings_index: u64::MAX,
+        groups: std::mem::take(&mut statement.groups.group_expressions),
+        grouping_sets: grouping_sets.clone(),
+        grouping_functions: Vec::new(),
+        group_stats: Vec::new(),
+        distinct_validity: crate::TupleDataValidityType::default(),
+    })))
+    .with_expressions(exported)
+    .with_children(vec![input]);
+    // The projection finalizing them.
+    let projection = LogicalOperator::new(LogicalKind::Projection {
+        table_index: intermediate_projection_index,
+    })
+    .with_expressions(finalize_expressions)
+    .with_children(vec![aggregate]);
+    // The aggregate above keeps the statement's bindings: its groups and first() of the
+    // finalized values.
+    Ok(Some(
+        LogicalOperator::new(LogicalKind::Aggregate(Box::new(LogicalAggregate {
+            group_index: statement.group_index,
+            aggregate_index: statement.aggregate_index,
+            groupings_index: statement.groupings_index,
+            groups: final_groups,
+            grouping_sets,
+            grouping_functions: Vec::new(),
+            group_stats: Vec::new(),
+            distinct_validity: crate::TupleDataValidityType::default(),
+        })))
+        .with_expressions(final_aggregates)
+        .with_children(vec![projection]),
+    ))
+}
+
 /// DuckDB's `Binder::CreatePlan(BoundSelectNode &)`.
 fn create_plan(
     scope: &mut BindScope<'_>,
@@ -456,6 +599,9 @@ fn create_plan(
         for aggregate in &mut statement.aggregates {
             plan_subqueries(scope, aggregate, &mut root)?;
         }
+        if let Some(verified) = debug_aggregate_state_export_verify(scope, &mut statement, &mut root)? {
+            root = verified;
+        } else {
         let aggregate = LogicalAggregate {
             group_index: statement.group_index,
             aggregate_index: statement.aggregate_index,
@@ -469,6 +615,7 @@ fn create_plan(
         root = LogicalOperator::new(LogicalKind::Aggregate(Box::new(aggregate)))
             .with_expressions(std::mem::take(&mut statement.aggregates))
             .with_children(vec![root]);
+        }
     } else if !statement.groups.grouping_sets.is_empty() {
         // Grouping sets without groups or aggregates (`GROUP BY ()`): a single row.
         root = LogicalOperator::new(LogicalKind::DummyScan {

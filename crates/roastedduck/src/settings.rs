@@ -400,13 +400,10 @@ fn check_external_file_cache_block_size(option: &str, value: &Value) -> Result<(
 
 /// The debug options that switch on a verification roastedDuck does not perform yet, with
 /// the value that leaves it off. Turning one on fails instead of running unverified.
-const UNSUPPORTED_VERIFICATIONS: [(&str, &str); 5] = [
+const UNSUPPORTED_VERIFICATIONS: [(&str, &str); 2] = [
     // The logical plan's binary round trip needs a plan deserializer.
     ("debug_verify_serializer", "false"),
-    ("debug_verify_stats", "false"),
-    ("debug_verify_aggregate_state_export", "false"),
     ("debug_verify_progress", "NONE"),
-    ("debug_order_verification", "none"),
 ];
 
 /// The values of debug options that switch on a verification roastedDuck does not perform
@@ -1339,7 +1336,18 @@ impl Settings {
                 .unwrap_or(50),
             verify_column_bindings: boolean("debug_verify_column_bindings"),
             verification_projection: boolean("debug_verification_projection"),
+            verify_stats: boolean("debug_verify_stats"),
         }
+    }
+
+    /// The `debug_order_verification` setting.
+    pub fn order_verification(&self) -> roastedduck_planner::OrderVerification {
+        self.other
+            .get("debug_order_verification")
+            .and_then(|value| value.to_varchar().ok())
+            .map_or(roastedduck_planner::OrderVerification::None, |value| {
+                roastedduck_planner::OrderVerification::from_name(&value)
+            })
     }
 
     /// The `explain_output` setting.

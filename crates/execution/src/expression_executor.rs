@@ -203,6 +203,10 @@ fn execute(
     count: usize,
 ) -> Result<Vector> {
     let mut result = execute_expression(expression, state, input, sel, count)?;
+    // `debug_verify_stats`: the result lies within the statistics the optimizer derived.
+    if let Some(stats) = &expression.verification_stats {
+        stats.verify(&result, count)?;
+    }
     if DICTIONARY_EXPRESSION.with(std::cell::Cell::get) {
         result.debug_transform_to_dictionary(count);
     }

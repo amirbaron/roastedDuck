@@ -316,6 +316,14 @@ fn generate_join_filters(op: &mut LogicalOperator) {
     join.conditions.extend(other);
     let mut conditions = Vec::new();
     let mut columns = Vec::new();
+    if join
+        .conditions
+        .iter()
+        .any(|condition| condition.left.is_volatile())
+    {
+        // `CanGenerateJoinFilters`.
+        return;
+    }
     for (index, condition) in join.conditions.iter().enumerate() {
         if !matches!(
             condition.comparison,
@@ -334,21 +342,20 @@ fn generate_join_filters(op: &mut LogicalOperator) {
         if !pushdown_expression(&condition.left, &mut column, true) {
             continue;
         }
+        columns.push(FilterColumn {
+            join_filter: conditions.len(),
+            binding: column.binding,
+        });
         conditions.push((index, condition.comparison));
-        columns.push(column);
     }
     if columns.is_empty() {
         return;
     }
+    // 2.0.1's `GetPushdownFilterTargets` with equality propagation, into secure views.
     let mut targets = Vec::new();
     let mut path = vec![0];
     if let Some(probe) = op.children.first() {
-        let options = PushdownOptions {
-            allow_casts: true,
-            through_limits: false,
-            cross_secure_views: true,
-        };
-        get_pushdown_filter_targets(probe, columns, options, &mut path, &mut targets);
+        find_filter_targets(probe, columns, &mut path, &mut targets, true, Expansion::Required);
     }
     if targets.is_empty() {
         return;
@@ -376,11 +383,8 @@ fn generate_join_filters(op: &mut LogicalOperator) {
             get.dynamic_filters
                 .get_or_insert_with(|| Arc::new(DynamicTableFilterSet::default())),
         );
-        for (filter_index, column) in target.columns.iter().enumerate() {
-            let Some(storage_type) = column.storage_type.clone() else {
-                continue;
-            };
-            join_filters[filter_index].targets.push(JoinFilterTarget {
+        for (column, storage_type) in target.columns {
+            join_filters[column.join_filter].targets.push(JoinFilterTarget {
                 dynamic_filters: Arc::clone(&dynamic_filters),
                 column_index: column.binding.column_index as usize,
                 storage_type,
@@ -392,5 +396,368 @@ fn generate_join_filters(op: &mut LogicalOperator) {
             .into_iter()
             .filter(|filter| !filter.targets.is_empty())
             .collect();
+    }
+}
+
+/// A column a join filter applies to, with the filter it belongs to (DuckDB 2.0.1's
+/// `JoinFilterPushdownColumn::join_filter_idx`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FilterColumn {
+    join_filter: usize,
+    binding: ColumnBinding,
+}
+
+/// A scan receiving filters on some columns (2.0.1's `FilterTarget`).
+struct FilterTarget {
+    path: Vec<usize>,
+    columns: Vec<(FilterColumn, LogicalType)>,
+}
+
+/// Equal columns: the equi-conditions of inner joins and the column references of
+/// projections, both ways (`filter_equality_graph_t`).
+type EqualityGraph = std::collections::HashMap<ColumnBinding, Vec<ColumnBinding>>;
+
+fn add_filter_equality(graph: &mut EqualityGraph, left: ColumnBinding, right: ColumnBinding) {
+    graph.entry(left).or_default().push(right);
+    graph.entry(right).or_default().push(left);
+}
+
+/// `FilterTargetContext::CollectEqualities`: the equalities of the region of inner joins,
+/// cross products and projections below `op`.
+fn collect_equalities(op: &LogicalOperator, graph: &mut EqualityGraph) {
+    match &op.kind {
+        LogicalKind::ComparisonJoin(join)
+            if join.operator_type == LogicalOperatorType::LogicalComparisonJoin && join.join_type == JoinType::Inner =>
+        {
+            for condition in &join.conditions {
+                if condition.comparison != ExpressionType::CompareEqual {
+                    continue;
+                }
+                if let (ExpressionKind::ColumnRef(left), ExpressionKind::ColumnRef(right)) =
+                    (&condition.left.kind, &condition.right.kind)
+                    && left.depth == 0
+                    && right.depth == 0
+                    && condition.left.return_type == condition.right.return_type
+                {
+                    add_filter_equality(graph, left.binding, right.binding);
+                }
+            }
+        }
+        LogicalKind::CrossProduct => {}
+        LogicalKind::Projection { table_index } => {
+            for (index, expression) in op.expressions.iter().enumerate() {
+                if let ExpressionKind::ColumnRef(column) = &expression.kind
+                    && column.depth == 0
+                {
+                    add_filter_equality(graph, ColumnBinding::new(*table_index, index as u64), column.binding);
+                }
+            }
+        }
+        _ => return,
+    }
+    for child in &op.children {
+        collect_equalities(child, graph);
+    }
+}
+
+/// `ExpandEquivalentFilterColumns`: each column with the columns equal to it.
+fn expand_equivalent_filter_columns(graph: &EqualityGraph, columns: Vec<FilterColumn>) -> Vec<FilterColumn> {
+    if graph.is_empty() {
+        return columns;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut result: Vec<FilterColumn> = columns.into_iter().filter(|column| seen.insert(column.clone())).collect();
+    let mut index = 0;
+    while index < result.len() {
+        if let Some(equal) = graph.get(&result[index].binding) {
+            for binding in equal {
+                let inferred = FilterColumn {
+                    join_filter: result[index].join_filter,
+                    binding: *binding,
+                };
+                if seen.insert(inferred.clone()) {
+                    result.push(inferred);
+                }
+            }
+        }
+        index += 1;
+    }
+    result
+}
+
+/// `OperatorHasVolatileExpressions`.
+fn has_volatile_expressions(op: &LogicalOperator) -> bool {
+    let mut volatile = false;
+    op.for_each_expression(|expression| volatile |= expression.is_volatile());
+    volatile
+}
+
+/// `FilterTargetContext::CanSkipSubtree`: a subtree an empty build side may leave
+/// unexecuted (no writes, no CTE scans, nothing volatile).
+fn can_skip_subtree(op: &LogicalOperator) -> bool {
+    if matches!(
+        op.operator_type(),
+        LogicalOperatorType::LogicalInsert
+            | LogicalOperatorType::LogicalUpdate
+            | LogicalOperatorType::LogicalDelete
+            | LogicalOperatorType::LogicalMergeInto
+            | LogicalOperatorType::LogicalCopyToFile
+            | LogicalOperatorType::LogicalCteRef
+            | LogicalOperatorType::LogicalRecursiveCte
+    ) {
+        return false;
+    }
+    !has_volatile_expressions(op) && op.children.iter().all(can_skip_subtree)
+}
+
+/// `FilterTargetPreservesLeftInput`: join types whose left input may be filtered.
+const fn preserves_left_input(join_type: JoinType) -> bool {
+    matches!(
+        join_type,
+        JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti | JoinType::Mark | JoinType::Single
+    )
+}
+
+/// How far `find_filter_targets` expands the columns by equalities.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expansion {
+    Required,
+    Complete,
+}
+
+/// DuckDB 2.0.1's `FindFilterTargets`: the scans below `op` that filters on `columns` can
+/// be pushed into, each column on its own; with equality propagation a filter also
+/// reaches the columns equal to its column through inner joins.
+fn find_filter_targets(
+    op: &LogicalOperator,
+    columns: Vec<FilterColumn>,
+    path: &mut Vec<usize>,
+    targets: &mut Vec<FilterTarget>,
+    equality_propagation: bool,
+    expansion: Expansion,
+) {
+    if columns.is_empty() || has_volatile_expressions(op) {
+        return;
+    }
+    let mut child =
+        |index: usize, columns: Vec<FilterColumn>, targets: &mut Vec<FilterTarget>, expansion: Expansion| {
+            if let Some(node) = op.children.get(index) {
+                path.push(index);
+                find_filter_targets(node, columns, path, targets, equality_propagation, expansion);
+                path.pop();
+            }
+        };
+    match &op.kind {
+        LogicalKind::Get(get) => {
+            // `FindScanFilterTargets`.
+            if !supports_filter_pushdown(get) || get.ordinality_index.is_some() || get.sample_options.is_some() {
+                return;
+            }
+            let bindings = op.column_bindings();
+            let mut accepted: Vec<(FilterColumn, LogicalType)> = Vec::new();
+            for column in columns {
+                if column.binding.table_index != get.table_index
+                    || !bindings.iter().any(|binding| binding.column_index == column.binding.column_index)
+                {
+                    continue;
+                }
+                let Some(storage_type) = get
+                    .column_ids
+                    .get(column.binding.column_index as usize)
+                    .map(|id| get.column_type(id))
+                else {
+                    continue;
+                };
+                if !accepted.iter().any(|(existing, _)| existing == &column) {
+                    accepted.push((column, storage_type));
+                }
+            }
+            if !accepted.is_empty() {
+                targets.push(FilterTarget {
+                    path: path.clone(),
+                    columns: accepted,
+                });
+            }
+        }
+        LogicalKind::Projection { table_index } => {
+            // `PushdownProjectionColumns`: the columns the projection passes through.
+            let mut projected = Vec::new();
+            for column in columns {
+                if column.binding.table_index != *table_index {
+                    continue;
+                }
+                let Some(expression) = op.expressions.get(column.binding.column_index as usize) else {
+                    continue;
+                };
+                let mut below = PushdownColumn {
+                    binding: column.binding,
+                    storage_type: None,
+                };
+                if pushdown_expression(expression, &mut below, true) {
+                    projected.push(FilterColumn {
+                        join_filter: column.join_filter,
+                        binding: below.binding,
+                    });
+                }
+            }
+            child(0, projected, targets, Expansion::Required);
+        }
+        LogicalKind::Aggregate(aggregate) => {
+            // `PushdownAggregateColumns`: groups present in every grouping set.
+            let mut grouped = Vec::new();
+            for column in columns {
+                if column.binding.table_index != aggregate.group_index {
+                    continue;
+                }
+                let index = column.binding.column_index;
+                if !aggregate.grouping_sets.iter().all(|set| set.contains(&index)) {
+                    continue;
+                }
+                let Some(expression) = aggregate.groups.get(index as usize) else {
+                    continue;
+                };
+                let mut below = PushdownColumn {
+                    binding: column.binding,
+                    storage_type: None,
+                };
+                if pushdown_expression(expression, &mut below, true) {
+                    grouped.push(FilterColumn {
+                        join_filter: column.join_filter,
+                        binding: below.binding,
+                    });
+                }
+            }
+            child(0, grouped, targets, Expansion::Required);
+        }
+        LogicalKind::AnyJoin {
+            join_type, condition, ..
+        } => {
+            // Only left rows whose removal cannot add NULL-extended rows or change volatile
+            // predicates.
+            if *join_type == JoinType::Inner && !condition.is_volatile() {
+                child(0, columns, targets, Expansion::Required);
+            }
+        }
+        LogicalKind::Unnest { unnest_index } => {
+            let input = columns
+                .into_iter()
+                .filter(|column| column.binding.table_index != *unnest_index)
+                .collect();
+            child(0, input, targets, Expansion::Required);
+        }
+        LogicalKind::SetOperation {
+            operator_type,
+            table_index,
+            ..
+        } => {
+            // `FindSetOperationFilterTargets`.
+            for index in 0..op.children.len() {
+                let bindings = op.children[index].column_bindings();
+                let child_columns = columns
+                    .iter()
+                    .filter(|column| column.binding.table_index == *table_index)
+                    .filter_map(|column| {
+                        bindings
+                            .get(column.binding.column_index as usize)
+                            .map(|binding| FilterColumn {
+                                join_filter: column.join_filter,
+                                binding: *binding,
+                            })
+                    })
+                    .collect();
+                child(index, child_columns, targets, Expansion::Required);
+                if *operator_type == LogicalOperatorType::LogicalExcept {
+                    break;
+                }
+            }
+        }
+        LogicalKind::Distinct { distinct_type, .. } => {
+            if *distinct_type == roastedduck_planner::DistinctType::Distinct {
+                child(0, columns, targets, Expansion::Required);
+            }
+        }
+        LogicalKind::ComparisonJoin(join) if join.operator_type == LogicalOperatorType::LogicalComparisonJoin => {
+            find_join_filter_targets(op, Some(join.join_type), columns, path, targets, equality_propagation, expansion);
+        }
+        LogicalKind::CrossProduct => {
+            find_join_filter_targets(op, None, columns, path, targets, equality_propagation, expansion);
+        }
+        LogicalKind::Window { window_index } => {
+            // `FindWindowFilterTargets`: columns every window partitions by.
+            let partitioned = columns
+                .into_iter()
+                .filter(|column| {
+                    column.binding.table_index != *window_index
+                        && op.expressions.iter().all(|expression| {
+                            let ExpressionKind::Window(window) = &expression.kind else {
+                                return false;
+                            };
+                            window.partitions.iter().any(|partition| {
+                                matches!(&partition.kind, ExpressionKind::ColumnRef(reference)
+                                    if reference.depth == 0 && reference.binding == column.binding)
+                            })
+                        })
+                })
+                .collect();
+            child(0, partitioned, targets, Expansion::Required);
+        }
+        LogicalKind::MaterializedCte { .. } => {
+            if op.children.first().is_some_and(can_skip_subtree) {
+                child(1, columns, targets, Expansion::Required);
+            }
+        }
+        LogicalKind::Order { .. } | LogicalKind::Filter { .. } => child(0, columns, targets, Expansion::Required),
+        LogicalKind::SecureView(_) => {
+            // A join filter enters the view as a pushed WHERE filter would (it cannot fail).
+            child(0, columns, targets, Expansion::Required);
+        }
+        _ => {}
+    }
+}
+
+/// `FindJoinFilterTargets`: through the left input of joins that preserve it; through
+/// both inputs of inner joins, with the columns equal across them, the right input only
+/// when an empty build may skip the left subtree.
+fn find_join_filter_targets(
+    op: &LogicalOperator,
+    join_type: Option<JoinType>,
+    columns: Vec<FilterColumn>,
+    path: &mut Vec<usize>,
+    targets: &mut Vec<FilterTarget>,
+    equality_propagation: bool,
+    expansion: Expansion,
+) {
+    let inner = join_type.is_none_or(|join_type| join_type == JoinType::Inner);
+    if !inner && !join_type.is_some_and(preserves_left_input) {
+        return;
+    }
+    let propagate = inner && equality_propagation;
+    let columns = if propagate && expansion == Expansion::Required {
+        let mut graph = EqualityGraph::new();
+        collect_equalities(op, &mut graph);
+        expand_equivalent_filter_columns(&graph, columns)
+    } else {
+        columns
+    };
+    // Unchanged columns already carry the region's closure.
+    let child_expansion = if propagate {
+        Expansion::Complete
+    } else {
+        Expansion::Required
+    };
+    path.push(0);
+    find_filter_targets(&op.children[0], columns.clone(), path, targets, equality_propagation, child_expansion);
+    path.pop();
+    if !inner {
+        return;
+    }
+    let mut right_targets = Vec::new();
+    path.push(1);
+    find_filter_targets(&op.children[1], columns, path, &mut right_targets, equality_propagation, child_expansion);
+    path.pop();
+    // An empty build can skip the probe input, including expressions outside the filtered
+    // branch.
+    if !right_targets.is_empty() && can_skip_subtree(&op.children[0]) {
+        targets.extend(right_targets);
     }
 }

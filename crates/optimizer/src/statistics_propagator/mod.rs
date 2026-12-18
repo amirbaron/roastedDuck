@@ -48,6 +48,9 @@ pub struct StatisticsPropagator<'a> {
     optimizer: &'a Optimizer,
     /// The statistics of every column binding seen so far.
     statistics_map: HashMap<ColumnBinding, BaseStatistics>,
+    /// Whether propagated statistics are attached to their expressions under
+    /// `debug_verify_stats` (2.0.1 suspends it where statistics only narrow a join).
+    attach_verification_stats: bool,
     /// The cardinality statistics of the current node.
     node_stats: Option<NodeStatistics>,
     /// The binding rewrites of compressed materialization, in order; every operator
@@ -70,6 +73,7 @@ impl<'a> StatisticsPropagator<'a> {
         Ok(Self {
             optimizer,
             statistics_map: HashMap::new(),
+            attach_verification_stats: true,
             node_stats: None,
             replacements: Vec::new(),
         })
@@ -95,6 +99,16 @@ impl<'a> StatisticsPropagator<'a> {
     }
 
     /// The statistics of the column bindings (DuckDB's `GetStatisticsMap`).
+    /// `StatisticsPropagator::ResetAdditiveStatistics`: an operator that can emit an input
+    /// row more than once invalidates the additive statistics of its pass-through columns.
+    pub(super) fn reset_additive_statistics(&mut self, bindings: &[ColumnBinding]) {
+        for binding in bindings {
+            if let Some(stats) = self.statistics_map.get_mut(binding) {
+                stats.reset_additive_statistics();
+            }
+        }
+    }
+
     pub fn into_statistics_map(self) -> HashMap<ColumnBinding, BaseStatistics> {
         self.statistics_map
     }
