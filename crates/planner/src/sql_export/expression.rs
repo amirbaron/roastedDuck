@@ -58,32 +58,9 @@ pub(crate) fn varchar_collation(ty: &LogicalType) -> Option<&ByteString> {
     }
 }
 
-/// Whether `predicate` holds for `ty` or a type nested in it (`TypeVisitor::Contains`).
-pub(crate) fn type_contains(ty: &LogicalType, predicate: &dyn Fn(&LogicalType) -> bool) -> bool {
-    if predicate(ty) {
-        return true;
-    }
-    if let Some(child) = ty.child_type() {
-        return type_contains(child, predicate);
-    }
-    if let Some((child, _)) = ty.array_child() {
-        return type_contains(child, predicate);
-    }
-    if let Some(children) = ty.struct_children() {
-        return children.iter().any(|(_, child)| type_contains(child, predicate));
-    }
-    if let Some(members) = ty.union_members() {
-        return members.iter().any(|(_, child)| type_contains(child, predicate));
-    }
-    if let Some((key, value)) = ty.map_key_value() {
-        return type_contains(key, predicate) || type_contains(value, predicate);
-    }
-    false
-}
-
 /// `HasNestedCollation`: a collated VARCHAR inside a nested type.
 fn has_nested_collation(ty: &LogicalType) -> bool {
-    ty.id() != LogicalTypeId::Varchar && type_contains(ty, &|child| varchar_collation(child).is_some())
+    ty.id() != LogicalTypeId::Varchar && ty.contains_type(|child| varchar_collation(child).is_some())
 }
 
 /// A type without values to spell: an empty ENUM or TUPLE.
@@ -94,13 +71,13 @@ fn is_empty_enum_or_tuple(ty: &LogicalType) -> bool {
 
 /// `TypeExpression::CanRepresent` (`IsSQLRepresentableType`).
 pub(crate) fn is_sql_representable(ty: &LogicalType) -> bool {
-    TypeExpression::from_logical_type(ty).is_ok() && !type_contains(ty, &is_empty_enum_or_tuple)
+    TypeExpression::from_logical_type(ty).is_ok() && !ty.contains_type(is_empty_enum_or_tuple)
 }
 
 /// `IsSQLValueType`: a complete type every part of which has a SQL spelling.
 pub(crate) fn is_sql_value_type(ty: &LogicalType) -> bool {
     ty.is_complete()
-        && !type_contains(ty, &|child| {
+        && !ty.contains_type(|child| {
             matches!(
                 child.id(),
                 LogicalTypeId::Invalid
@@ -121,7 +98,7 @@ pub(crate) fn is_sql_value_type(ty: &LogicalType) -> bool {
 /// `ConstantExpression::RequiresTypeWitness`.
 fn requires_type_witness(ty: &LogicalType) -> bool {
     let outer_varchar = ty.id() == LogicalTypeId::Varchar;
-    type_contains(ty, &|child| {
+    ty.contains_type(|child| {
         child.is_aggregate_state()
             || child.id() == LogicalTypeId::Type
             || (!outer_varchar && varchar_collation(child).is_some())
@@ -489,7 +466,7 @@ impl<'a> ExpressionExporter<'a> {
             return Err(unsupported_feature("The cast type has no SQL type representation"));
         }
         let exported = self.export(child)?;
-        if type_contains(&expression.return_type, &LogicalType::is_aggregate_state) {
+        if expression.return_type.contains_type(LogicalType::is_aggregate_state) {
             return Err(unsupported_feature(
                 "Aggregate state TRY_CAST or custom casts require a SQL representation",
             ));
@@ -895,17 +872,9 @@ pub(crate) fn export_constant(return_type: &LogicalType, value: &Value) -> Expor
     }
     // An aggregate state value has no SQL spelling the binder reads back as that state
     // (2.0.1 spells it through `ExportAggregateFunction::StateToSQL`, not ported).
-    if type_contains(return_type, &LogicalType::is_aggregate_state) {
+    if return_type.contains_type(LogicalType::is_aggregate_state) {
         return Err(unsupported_feature_message(
             "Aggregate state SQL parameters are not representable".to_owned(),
-        ));
-    }
-    // `ConstantExpression::FromValue`: an empty ENUM has no value to construct.
-    if type_contains(return_type, &|child| {
-        child.id() == LogicalTypeId::Enum && child.enum_values().is_none_or(<[ByteString]>::is_empty)
-    }) {
-        return Err(unsupported_feature_message(
-            "The nested value type has no SQL constructor".to_owned(),
         ));
     }
     let result = ParsedExpression::from_value(value)

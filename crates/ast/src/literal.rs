@@ -520,10 +520,17 @@ impl ParsedExpression {
             let inner = value
                 .as_type()
                 .ok_or_else(|| Error::internal("TYPE value without a type"))?;
-            let argument = Self::from_value(&Value::type_value(inner.clone()))?;
-            let _ = argument;
-            let type_name = Self::string_constant(inner.to_string());
-            return Ok(value_function("get_type", vec![type_name]));
+            // Value(LogicalType) in DuckDB is a typed NULL. Wrapping the type in a
+            // TYPE value again would recurse without ever reaching the represented type.
+            let argument = Self::from_value(&Value::null(inner.clone()))?;
+            return Ok(value_function("get_type", vec![argument]));
+        }
+        if ty.contains_type(|child| {
+            child.id() == LogicalTypeId::Enum && child.enum_values().is_none_or(<[ByteString]>::is_empty)
+        }) {
+            return Err(Error::not_implemented(
+                "The nested value type has no SQL constructor",
+            ));
         }
         if matches!(
             ty.id(),

@@ -401,6 +401,38 @@ impl LogicalType {
             .is_some_and(|alias| alias.as_bytes() == b"AGGREGATE_STATE")
     }
 
+    /// DuckDB's `TypeVisitor::Contains`, visiting logical children in declaration order.
+    /// MAP's entry struct and UNION's tag are physical details.
+    pub fn contains_type(&self, mut predicate: impl FnMut(&Self) -> bool) -> bool {
+        use LogicalTypeId as L;
+        let mut pending = Vec::new();
+        let mut next = Some(self);
+        while let Some(ty) = next {
+            if predicate(ty) {
+                return true;
+            }
+            match ty.id() {
+                L::List | L::Array => pending.extend(ty.child_type()),
+                L::Struct | L::Tuple | L::Union => {
+                    let fields = if ty.id() == L::Union {
+                        ty.union_members()
+                    } else {
+                        ty.struct_children()
+                    };
+                    pending.extend(fields.unwrap_or_default().iter().rev().map(|(_, field)| field));
+                }
+                L::Map => {
+                    if let Some((key, value)) = ty.map_key_value() {
+                        pending.extend([value, key]);
+                    }
+                }
+                _ => {}
+            }
+            next = pending.pop();
+        }
+        false
+    }
+
     /// Whether the type contains no incomplete type: no INVALID, UNKNOWN, ANY or
     /// template, and every nested or DECIMAL type has its parameters
     /// (`LogicalType::IsComplete`).
