@@ -23,6 +23,22 @@ class TerminalQueryTests(unittest.TestCase):
             self.assertEqual(result["stdout"], b"42\n")
             self.assertEqual(result["files"], {})
 
+    def test_cases_leave_prior_scratch_and_caller_environment_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            previous = Path(directory) / "case-0"
+            previous.mkdir()
+            marker = previous / "in-use"
+            marker.write_text("other-run")
+            case = {"args": ["-c", "import os; print(os.getenv('TMPDIR'), os.getcwd())"]}
+            _, reference, result, error = shell_diff.run_case(
+                case, sys.executable, sys.executable, directory, 0)
+            self.assertIsNone(error)
+            self.assertEqual(reference, result)
+            self.assertEqual(result["exit"], 0)
+            self.assertIn(b"/tmp ", result["stdout"])
+            self.assertEqual(marker.read_text(), "other-run")
+            self.assertEqual(list(Path(directory).iterdir()), [previous])
+
     def test_missing_startup_marker_is_a_readiness_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             result = shell_diff.run_pty(sys.executable, str(Path(directory) / "case"),

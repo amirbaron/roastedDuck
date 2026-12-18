@@ -1,0 +1,115 @@
+# DuckDB 2.0 CLI. Compare actual stdout, stderr, status, and output files.
+
+[[case]]
+name = "v2-implicit"
+args = ["-no-init"]
+stdin = "select 1;\n"
+
+[[case]]
+name = "v2-forced"
+args = ["-no-init", "-agent"]
+stdin = "select 42 as a, 'a|b' as txt, null as n;\n"
+
+[[case]]
+name = "v2-marker"
+args = ["-no-init"]
+env = { AI_AGENT = "fixture" }
+stdin = "select range i from range(29);\n"
+
+[[case]]
+name = "v2-cell"
+args = ["-no-init", "-agent"]
+stdin = ".maxcellwidth 3\nselect 'é|🎉abc' as a;\n"
+
+[[case]]
+name = "v2-tail"
+args = ["-no-init"]
+env = { CLAUDECODE = "1" }
+stdin = ".maxrows 4\nselect range i from range(17);\n"
+
+[[case]]
+name = "v2-strings"
+args = ["-no-init", "-agent"]
+stdin = "select i,case when i%2=0 then 'a|b' end s from range(20) t(i);\n"
+
+[[case]]
+name = "v2-empty"
+args = ["-no-init", "-agent"]
+stdin = "select 1 as i where false;\n"
+
+[[case]]
+name = "v2-bytes"
+args = ["-no-init", "-agent"]
+stdin = ".maxbytes 100\nselect range i from range(150);\n"
+
+[[case]]
+name = "v2-mode"
+args = ["-no-init", "-csv"]
+env = { CODEX_THREAD_ID = "test" }
+stdin = "select 42 as a;\n"
+
+[[case]]
+name = "v2-flag"
+args = ["-no-init", "-agent", "-csv"]
+env = { DUCKDB_AGENT_MODE = "0" }
+stdin = "select 42 as a;\n"
+
+[[case]]
+name = "v2-env"
+args = ["-no-init"]
+env = { DUCKDB_AGENT_MODE = "1" }
+stdin = "select 42 as a;\n"
+
+[[case]]
+name = "v2-env-bad"
+args = ["-no-init"]
+env = { DUCKDB_AGENT_MODE = "blah" }
+stdin = "select 42 as a;\n"
+
+[[case]]
+name = "v2-help"
+args = ["-no-init", "-agent"]
+stdin = ".help agent\n"
+
+[[case]]
+name = "v2-error"
+args = ["-no-init", "-agent"]
+stdin = "select foo;\n"
+
+[[case]]
+name = "v2-meta-error"
+args = ["-no-init", "-agent"]
+stdin = ".nonsense\n"
+
+[[case]]
+name = "v2-tables"
+args = ["-no-init", "-agent"]
+stdin = "create table t(a int primary key,b varchar); create view v as select a from t;\n.tables\n"
+
+[[case]]
+name = "v2-expression"
+args = ["-no-init", "-no-agent", "-csv"]
+stdin = "[1,2,3][1];\n"
+
+[[case]]
+name = "v2-grammar"
+args = ["-no-init", "-csv"]
+stdin = "select * from duckdb_grammar_extensions();\n"
+
+[[case]]
+name = "v2-parser-settings"
+args = ["-no-init", "-csv", "-c", "SET integer_division=true; SELECT 2/4 AS q; SET preserve_identifier_case=false; SELECT ';' AS MyColumn"]
+
+[[case]]
+name = "v2-summarize-pipe"
+args = ["-no-init", "-csv", "-c", "SELECT count, min, max FROM (SUMMARIZE (FROM read_csv_auto('/dev/stdin', header=false)))"]
+stdin = "1\n2\n"
+
+[[case]]
+name = "v2-history"
+args = ["-no-init", "-no-agent"]
+stdin = ".history\n"
+
+[[case]]
+name = "v2-manual"
+args = ["-no-init", "-manual", "list_contains"]

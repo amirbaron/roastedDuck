@@ -91,6 +91,10 @@ if [[ -z "${SHELL_TEST_TMP_ALIAS:-}" && "$RUN_DIR" != *[[:space:]]* && "$(cd "$R
   export SHELL_TEST_TMP_ALIAS="$RUN_DIR/pytest"
   PYTEST_ARGS+=("-p" "shell_ssd_tmp_path" "--basetemp=$SHELL_TEST_TMP_ALIAS")
 fi
+# Neither binary should load a developer's init file or append to their history.
+mkdir -p "$RUN_DIR/home" "$RUN_DIR/tmp"
+export HOME="$RUN_DIR/home" TMPDIR="$RUN_DIR/tmp"
+unset DUCKDB_HISTORY
 cd "$RUN_DIR"
 # The tests import their conftest as `tools.shell.tests.conftest`.
 PYTHONPATH="$ROOT/scripts:$REF${PYTHONPATH:+:$PYTHONPATH}" "$PYTEST" -p no:cacheprovider -q -rfEs \
