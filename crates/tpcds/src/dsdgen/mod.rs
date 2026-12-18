@@ -22,8 +22,8 @@ mod scaling;
 mod scd;
 mod schema;
 mod skip_days;
-#[allow(dead_code, reason = "generated: every table of `tables.h`")]
 mod stream_draws;
+#[allow(dead_code, reason = "generated: every table of `tables.h`")]
 mod tables;
 mod tdefs;
 mod tdefs_data;

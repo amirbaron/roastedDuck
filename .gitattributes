@@ -1,0 +1,6 @@
+# include_str! exposes the reference CSV fields and SQL line endings verbatim.
+# These fixtures are checked byte-for-byte by scripts/check-tpc-fixtures.py.
+crates/tpch/answers/**/*.csv -text
+crates/tpch/queries/*.sql -text
+crates/tpcds/answers/**/*.csv -text
+crates/tpcds/queries/*.sql -text
