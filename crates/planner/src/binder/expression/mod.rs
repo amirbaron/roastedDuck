@@ -558,8 +558,9 @@ fn bind_between<B: ExpressionBinder + ?Sized>(
         add_cast_to_type(&context, upper, &common, false)?,
         &common,
     )?;
-    if !input.is_volatile() && !input.has_parameter() && !input.has_subquery() {
-        // Two comparisons are easier on the optimizer; it folds them back into a BETWEEN.
+    // Only duplicate a column reference. Copying a computed input at each
+    // level of nested BETWEEN expressions doubles the tree at every level.
+    if matches!(input.kind, ExpressionKind::ColumnRef(_)) {
         let left = Expression::comparison(ExpressionType::CompareGreaterthanorequalto, input.clone(), lower);
         let right = Expression::comparison(ExpressionType::CompareLessthanorequalto, input, upper);
         return Ok(Expression::conjunction(ExpressionType::ConjunctionAnd, vec![left, right]).into());
