@@ -59,16 +59,18 @@ impl<K: StoredKind, const EXACT: bool> BinnedHistogram<K, EXACT> {
         Ok(BinState { boundaries, counts })
     }
 
-    /// The bin of `value` (DuckDB's `HistogramRange`/`HistogramExact::GetBin`).
+    /// The bin of `value` (DuckDB's `HistogramRange`/`HistogramExact::GetBin`):
+    /// `std::lower_bound` and `==` on the raw values, so a float NaN is below no boundary
+    /// (the first bin) and equal to none (`histogram_exact`'s other bucket).
     fn bin(state: &BinState<K::Owned>, value: K::Ref<'_>) -> usize {
         let position = state
             .boundaries
-            .partition_point(|boundary| K::cmp(K::borrow(boundary), value).is_lt());
+            .partition_point(|boundary| K::raw_less(K::borrow(boundary), value));
         if EXACT
             && state
                 .boundaries
                 .get(position)
-                .is_none_or(|boundary| !K::cmp(K::borrow(boundary), value).is_eq())
+                .is_none_or(|boundary| !K::raw_eq(K::borrow(boundary), value))
         {
             return state.boundaries.len();
         }

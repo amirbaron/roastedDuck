@@ -16,16 +16,19 @@ use crate::aggregate::heap::{MIN_MAX_N_MAX_VALUE, TopN, comparator};
 use crate::aggregate::stored::{Bytes, Fixed, FixedOrd, SortKey, StoredKind};
 use crate::dispatch::with_numeric_type;
 
-/// `min`/`max` over a fixed-width numeric type: keeps the best value seen.
+/// `min`/`max` over a fixed-width numeric type (`NumericMinMaxBase<Min/Max>`).
 struct NumericMinMax<T, const MAX: bool>(PhantomData<fn() -> T>);
 
 impl<T: FixedOrd, const MAX: bool> NumericMinMax<T, MAX> {
+    /// Whether the state keeps `current` against `new`: `Min::Operation(state, input)` is
+    /// `LessThan(state, input) ? state : input`, so a tie goes to the new value (a `-0.0`
+    /// after a `0.0`), and `Max` likewise with `GreaterThan`.
     #[inline]
-    fn better(new: T, current: T) -> bool {
+    fn keeps(current: T, new: T) -> bool {
         if MAX {
-            current.sql_less(new)
-        } else {
             new.sql_less(current)
+        } else {
+            current.sql_less(new)
         }
     }
 }
@@ -38,7 +41,7 @@ impl<T: FixedOrd, const MAX: bool> UnaryAggregate for NumericMinMax<T, MAX> {
     #[inline]
     fn update(state: &mut Option<T>, value: T) -> Result<()> {
         match state {
-            Some(current) if !Self::better(value, *current) => {}
+            Some(current) if Self::keeps(*current, value) => {}
             _ => *state = Some(value),
         }
         Ok(())
@@ -93,10 +96,13 @@ pub(crate) fn export_optional<K: StoredKind>(state: Option<&K::Owned>, ty: &Logi
 }
 
 /// `min`/`max` over values stored by a [`StoredKind`] (strings, intervals and sort keys).
-/// `GREATER` picks the greatest stored value (`max` over non-key types).
-struct StoredMinMax<K, const GREATER: bool>(PhantomData<fn() -> K>);
+/// `GREATER` picks the greatest stored value (`max` over non-key types). With `TIES_TO_NEW`
+/// a value equal to the state's replaces it, as `NumericMinMaxBase` does for INTERVAL (where
+/// `'1 day'` equals `'24 hours'`); strings and sort keys keep the first
+/// (`StringMinMaxOperation` and `VectorMinMaxBase` compare strictly).
+struct StoredMinMax<K, const GREATER: bool, const TIES_TO_NEW: bool = false>(PhantomData<fn() -> K>);
 
-impl<K: StoredKind, const GREATER: bool> StoredMinMax<K, GREATER> {
+impl<K: StoredKind, const GREATER: bool, const TIES_TO_NEW: bool> StoredMinMax<K, GREATER, TIES_TO_NEW> {
     fn offer(state: &mut Option<K::Owned>, value: K::Ref<'_>) {
         match state {
             None => *state = Some(K::to_owned(value)),
@@ -106,7 +112,7 @@ impl<K: StoredKind, const GREATER: bool> StoredMinMax<K, GREATER> {
                     ordering.is_gt()
                 } else {
                     ordering.is_lt()
-                };
+                } || (TIES_TO_NEW && ordering.is_eq());
                 if better {
                     K::assign(current, value);
                 }
@@ -115,7 +121,9 @@ impl<K: StoredKind, const GREATER: bool> StoredMinMax<K, GREATER> {
     }
 }
 
-impl<K: StoredKind, const GREATER: bool> Aggregate for StoredMinMax<K, GREATER> {
+impl<K: StoredKind, const GREATER: bool, const TIES_TO_NEW: bool> Aggregate
+    for StoredMinMax<K, GREATER, TIES_TO_NEW>
+{
     type State = Option<K::Owned>;
 
     fn initialize(&self) -> Self::State {
@@ -200,7 +208,7 @@ pub fn min_max_function<const MAX: bool>(ty: &LogicalType) -> AggregateFunction 
             name,
             args,
             ret,
-            Typed(StoredMinMax::<Fixed<roastedduck_types::Interval>, MAX>(
+            Typed(StoredMinMax::<Fixed<roastedduck_types::Interval>, MAX, true>(
                 PhantomData,
             )),
         ),

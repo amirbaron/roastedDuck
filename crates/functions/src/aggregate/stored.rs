@@ -24,7 +24,54 @@ pub(crate) trait FixedOrd: NativeType {
     fn sql_less(self, other: Self) -> bool {
         self.sql_cmp(other) == Ordering::Less
     }
+
+    /// The type's own `operator<` (what `std::lower_bound` and `std::sort` use): the SQL
+    /// order, except for floats, where NaN is unordered and `-0.0 < 0.0` is false.
+    #[inline]
+    fn raw_less(self, other: Self) -> bool {
+        self.sql_less(other)
+    }
+
+    /// The type's own `operator==`: for floats, NaN equals nothing.
+    #[inline]
+    fn raw_eq(self, other: Self) -> bool {
+        self.sql_cmp(other) == Ordering::Equal
+    }
 }
+
+macro_rules! fixed_ord_float {
+    ($($ty:ty),*) => {$(
+        impl FixedOrd for $ty {
+            #[inline]
+            fn sql_cmp(self, other: Self) -> Ordering {
+                if self.sql_gt(other) {
+                    Ordering::Greater
+                } else if other.sql_gt(self) {
+                    Ordering::Less
+                } else {
+                    Ordering::Equal
+                }
+            }
+
+            #[inline]
+            fn sql_less(self, other: Self) -> bool {
+                other.sql_gt(self)
+            }
+
+            #[inline]
+            fn raw_less(self, other: Self) -> bool {
+                self < other
+            }
+
+            #[inline]
+            #[allow(clippy::float_cmp, reason = "C++ operator== on the raw float")]
+            fn raw_eq(self, other: Self) -> bool {
+                self == other
+            }
+        }
+    )*};
+}
+fixed_ord_float!(f32, f64);
 
 /// TIME WITH TIME ZONE orders by its normalized time, not by its raw bits (DuckDB's
 /// `dtime_tz_t` comparisons on `sort_key()`).
@@ -56,7 +103,7 @@ macro_rules! fixed_ord_sql {
         }
     )*};
 }
-fixed_ord_sql!(bool, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, f32, f64);
+fixed_ord_sql!(bool, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128);
 
 impl FixedOrd for Interval {
     /// Intervals compare after normalisation (DuckDB's `Interval::GreaterThan`).
@@ -95,6 +142,16 @@ pub(crate) trait StoredKind: Send + Sync + 'static {
 
     /// The order used by MIN/MAX-like aggregates.
     fn cmp(left: Self::Ref<'_>, right: Self::Ref<'_>) -> Ordering;
+
+    /// The C++ type's `operator<`: [`Self::cmp`] except for floats ([`FixedOrd::raw_less`]).
+    fn raw_less(left: Self::Ref<'_>, right: Self::Ref<'_>) -> bool {
+        Self::cmp(left, right).is_lt()
+    }
+
+    /// The C++ type's `operator==`: [`Self::cmp`] except for floats ([`FixedOrd::raw_eq`]).
+    fn raw_eq(left: Self::Ref<'_>, right: Self::Ref<'_>) -> bool {
+        Self::cmp(left, right).is_eq()
+    }
 
     /// Writes `value` into row `row` of a flat `result`.
     fn write(value: &Self::Owned, result: &mut Vector, row: usize) -> Result<()>;
@@ -157,6 +214,16 @@ impl<T: FixedOrd> StoredKind for Fixed<T> {
     #[inline]
     fn cmp(left: T, right: T) -> Ordering {
         left.sql_cmp(right)
+    }
+
+    #[inline]
+    fn raw_less(left: T, right: T) -> bool {
+        left.raw_less(right)
+    }
+
+    #[inline]
+    fn raw_eq(left: T, right: T) -> bool {
+        left.raw_eq(right)
     }
 
     fn write(value: &T, result: &mut Vector, row: usize) -> Result<()> {
