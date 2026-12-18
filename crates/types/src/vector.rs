@@ -120,18 +120,26 @@ impl StringHeap {
         unsafe { StringT::from_raw(bytes) }
     }
 
+    fn growth_for(&self, len: usize) -> usize {
+        if len <= StringT::INLINE_LENGTH
+            || self
+                .chunks
+                .last()
+                .is_some_and(|chunk| chunk.len() - self.used >= len)
+        {
+            return 0;
+        }
+        let grown = self.chunks.last().map_or(0, |chunk| chunk.len() * 2);
+        len.max(Self::MIN_CHUNK).max(grown)
+    }
+
     /// Copies `bytes` into the heap and returns a `StringT` referencing them.
     pub fn add(&mut self, bytes: &[u8]) -> StringT {
         if bytes.len() <= StringT::INLINE_LENGTH {
             return StringT::inline(bytes);
         }
-        let fits = self
-            .chunks
-            .last()
-            .is_some_and(|chunk| chunk.len() - self.used >= bytes.len());
-        if !fits {
-            let grown = self.chunks.last().map_or(0, |chunk| chunk.len() * 2);
-            let size = bytes.len().max(Self::MIN_CHUNK).max(grown);
+        let size = self.growth_for(bytes.len());
+        if size > 0 {
             self.chunks.push(vec![0; size].into_boxed_slice());
             self.used = 0;
         }
@@ -530,6 +538,58 @@ impl Vector {
 
     pub fn logical_type(&self) -> &LogicalType {
         &self.ty
+    }
+
+    /// Size of the slot buffers allocated by `flat_with`, including children.
+    /// Used to reserve memory before creating a large flat vector.
+    pub fn flat_buffer_bytes(ty: &LogicalType, capacity: usize) -> usize {
+        let children = match (ty.physical_type(), ty.info()) {
+            (PhysicalType::List, Some(TypeInfo::List(info))) => {
+                Self::flat_buffer_bytes(&info.child_type, capacity)
+            }
+            (PhysicalType::Struct, Some(TypeInfo::Struct(info))) => info
+                .child_types
+                .iter()
+                .map(|(_, child)| Self::flat_buffer_bytes(child, capacity))
+                .fold(0, usize::saturating_add),
+            (PhysicalType::Array, Some(TypeInfo::Array(info))) => {
+                Self::flat_buffer_bytes(&info.child_type, capacity.saturating_mul(info.size as usize))
+            }
+            _ => 0,
+        };
+        children.saturating_add(slot_width(ty).saturating_mul(capacity))
+    }
+
+    /// Extra heap storage needed by the next string write to this flat vector.
+    pub fn string_heap_growth(&self, len: usize) -> usize {
+        let Aux::Strings(heaps) = &self.storage().aux else {
+            return 0;
+        };
+        match heaps.last() {
+            Some(heap) if Arc::strong_count(heap) == 1 => heap.growth_for(len),
+            _ => StringHeap::default().growth_for(len),
+        }
+    }
+
+    /// Backing buffers of a materialized vector, including out-of-line strings,
+    /// validity and spare list capacity. Shared buffers are counted in full.
+    pub fn retained_buffer_bytes(&self) -> usize {
+        let flat = match &self.repr {
+            Repr::Flat(flat) | Repr::Constant(flat) => flat,
+            Repr::Dictionary { child, .. } => return child.retained_buffer_bytes(),
+            Repr::Sequence { .. } => return 0,
+        };
+        let extra = match &flat.aux {
+            Aux::None => 0,
+            Aux::Strings(heaps) => heaps
+                .iter()
+                .flat_map(|heap| &heap.chunks)
+                .map(|chunk| chunk.len())
+                .sum(),
+            Aux::Struct(children) => children.iter().map(Self::retained_buffer_bytes).sum(),
+            Aux::Array(child) | Aux::List { child, .. } => child.retained_buffer_bytes(),
+        };
+        flat.data.len() + flat.validity.words().map_or(0, std::mem::size_of_val) + extra
     }
 
     /// The bytes `cardinality` rows of this vector occupy, nested children included

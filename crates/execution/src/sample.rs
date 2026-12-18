@@ -10,6 +10,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use roastedduck_buffer::{BufferManager, MemoryReservation, MemoryTag};
 use roastedduck_common::{Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::random::RandomEngine;
 use roastedduck_types::{DataChunk, LogicalType, Vector};
@@ -152,6 +153,56 @@ impl BaseReservoirSampling {
     }
 }
 
+/// Reservoir vectors stay resident until they are compacted or consumed.
+/// Keep each block's charges with the buffers, including during resampling.
+#[derive(Debug, Default)]
+struct ReservoirMemory {
+    manager: Option<BufferManager>,
+    reserved: usize,
+    slots: usize,
+    charges: Vec<MemoryReservation>,
+}
+
+impl ReservoirMemory {
+    fn reserve(&mut self, bytes: usize) -> Result<()> {
+        if let Some(manager) = &self.manager
+            && bytes > self.reserved
+        {
+            let growth = (bytes - self.reserved) as u64;
+            self.charges
+                .push(manager.reserve_tagged(MemoryTag::Allocator, growth)?);
+            self.reserved = bytes;
+        }
+        Ok(())
+    }
+
+    fn reserve_vectors(&mut self, types: &[LogicalType], capacity: usize) -> Result<()> {
+        let bytes = types
+            .iter()
+            .map(|ty| Vector::flat_buffer_bytes(ty, capacity))
+            .fold(0, usize::saturating_add);
+        let growth = bytes.saturating_sub(self.slots);
+        self.reserve(self.reserved.saturating_add(growth))?;
+        self.slots = self.slots.max(bytes);
+        Ok(())
+    }
+
+    fn set_value(&mut self, column: &mut Vector, row: usize, value: &roastedduck_types::Value) -> Result<()> {
+        if self.manager.is_some()
+            && let Some(bytes) = value.as_bytes()
+        {
+            let growth = column.string_heap_growth(bytes.len());
+            self.reserve(self.reserved.saturating_add(growth))?;
+        }
+        column.set_value(row, value)
+    }
+
+    fn account_for_heaps(&mut self, columns: &[Vector]) -> Result<()> {
+        let bytes = columns.iter().map(Vector::retained_buffer_bytes).sum();
+        self.reserve(bytes)
+    }
+}
+
 /// A sample of up to `sample_count` rows (DuckDB's `ReservoirSample`).
 #[derive(Debug)]
 pub struct ReservoirSample {
@@ -164,6 +215,8 @@ pub struct ReservoirSample {
     types: Vec<LogicalType>,
     sel: Vec<u32>,
     sel_size: usize,
+    vectors: ReservoirMemory,
+    indexes: ReservoirMemory,
 }
 
 impl ReservoirSample {
@@ -174,9 +227,17 @@ impl ReservoirSample {
             reservoir: None,
             reservoir_len: 0,
             types: Vec::new(),
-            sel: vec![0; sample_count],
+            sel: Vec::new(),
             sel_size: 0,
+            vectors: ReservoirMemory::default(),
+            indexes: ReservoirMemory::default(),
         }
+    }
+
+    pub(crate) fn with_manager(mut self, manager: Option<BufferManager>) -> Self {
+        self.vectors.manager.clone_from(&manager);
+        self.indexes.manager = manager;
+        self
     }
 
     /// Whether weighted reservoir sampling is in use (`SamplingState::RESERVOIR`).
@@ -213,7 +274,11 @@ impl ReservoirSample {
         if rows.is_empty() {
             return Ok(());
         }
-        let capacity = self.capacity().max(self.reservoir_len + rows.len());
+        // A valid request for a billion rows may receive just a handful.
+        // Grow the actual storage geometrically, independent of the sample limit.
+        let needed = self.reservoir_len + rows.len();
+        let capacity = needed.next_power_of_two().min(self.capacity()).max(needed);
+        self.vectors.reserve_vectors(&self.types, capacity)?;
         let reservoir = self.reservoir.get_or_insert_with(|| {
             self.types
                 .iter()
@@ -221,19 +286,17 @@ impl ReservoirSample {
                 .collect()
         });
         for (column, source) in reservoir.iter_mut().zip(chunk.columns()) {
-            if column.capacity() < self.reservoir_len + rows.len() {
-                let mut grown = Vector::flat(column.logical_type().clone(), capacity);
-                for row in 0..self.reservoir_len {
-                    grown.set_value(row, &column.get_value(row))?;
-                }
-                *column = grown;
-            }
+            column.resize(capacity);
             for (offset, &row) in rows.iter().enumerate() {
-                column.set_value(self.reservoir_len + offset, &source.get_value(row as usize))?;
+                self.vectors.set_value(
+                    column,
+                    self.reservoir_len + offset,
+                    &source.get_value(row as usize),
+                )?;
             }
         }
         self.reservoir_len += rows.len();
-        Ok(())
+        self.vectors.account_for_heaps(reservoir)
     }
 
     /// Adds rows until the sample is full; returns how many were taken (`FillReservoir`).
@@ -251,6 +314,12 @@ impl ReservoirSample {
             reason = "chunks hold at most a vector of rows"
         )]
         let random = self.randomized_vector(ingested as u32, ingested as u32);
+        if start + ingested > self.sel.len() {
+            let capacity = (start + ingested).next_power_of_two().min(self.sample_count);
+            self.indexes.reserve(capacity * size_of::<u32>())?;
+            self.sel.reserve_exact(capacity - self.sel.len());
+            self.sel.resize(capacity, 0);
+        }
         for i in 0..ingested {
             #[allow(clippy::cast_possible_truncation, reason = "sample indexes fit u32")]
             {
@@ -349,15 +418,22 @@ impl ReservoirSample {
         };
         let keep = self.active_sample_count().min(self.sample_count);
         let capacity = self.capacity();
+        let mut memory = ReservoirMemory {
+            manager: self.vectors.manager.clone(),
+            ..ReservoirMemory::default()
+        };
+        memory.reserve_vectors(&self.types, capacity)?;
         let mut compacted = Vec::with_capacity(reservoir.len());
         for column in reservoir {
             let mut vector = Vector::flat(column.logical_type().clone(), capacity);
             for (target, &source) in self.sel[..keep].iter().enumerate() {
-                vector.set_value(target, &column.get_value(source as usize))?;
+                memory.set_value(&mut vector, target, &column.get_value(source as usize))?;
             }
             compacted.push(vector);
         }
+        memory.account_for_heaps(&compacted)?;
         self.reservoir = Some(compacted);
+        self.vectors = memory;
         self.reservoir_len = keep;
         for (index, slot) in self.sel[..keep].iter_mut().enumerate() {
             #[allow(clippy::cast_possible_truncation, reason = "sample indexes fit u32")]
@@ -401,6 +477,8 @@ impl ReservoirSample {
         if !self.is_weighted()
             && self.base.num_entries_seen_total >= (FIXED_SAMPLE_SIZE * FAST_TO_SLOW_THRESHOLD) as u64
         {
+            self.indexes
+                .reserve(self.sel.capacity() * size_of::<u32>() + self.sel_size * size_of::<WeightEntry>())?;
             self.convert_to_reservoir_sample();
         }
         if self.reservoir_len + FIXED_SAMPLE_SIZE * 3 >= self.capacity() {
@@ -447,6 +525,7 @@ impl ReservoirSample {
 /// (DuckDB's `ReservoirSamplePercentage`).
 #[derive(Debug)]
 pub struct ReservoirSamplePercentage {
+    manager: Option<BufferManager>,
     random: RandomEngine,
     sample_percentage: f64,
     reservoir_sample_size: usize,
@@ -470,6 +549,7 @@ impl ReservoirSamplePercentage {
         let current_sample =
             ReservoirSample::new(reservoir_sample_size, u64::from(random.next_random_integer()));
         Self {
+            manager: None,
             random,
             sample_percentage,
             reservoir_sample_size,
@@ -478,6 +558,15 @@ impl ReservoirSamplePercentage {
             current_count: 0,
             finalized: false,
         }
+    }
+
+    pub(crate) fn with_manager(mut self, manager: BufferManager) -> Self {
+        self.manager = Some(manager);
+        self.current_sample = self
+            .current_sample
+            .take()
+            .map(|sample| sample.with_manager(self.manager.clone()));
+        self
     }
 
     pub fn add_to_reservoir(&mut self, input: &DataChunk) -> Result<()> {
@@ -508,7 +597,8 @@ impl ReservoirSamplePercentage {
         let mut next = ReservoirSample::new(
             self.reservoir_sample_size,
             u64::from(self.random.next_random_integer()),
-        );
+        )
+        .with_manager(self.manager.clone());
         if to_next > 0 {
             next.add_to_reservoir(&slice(to_current, to_next))?;
         }
@@ -532,7 +622,8 @@ impl ReservoirSamplePercentage {
                     reason = "round to a count"
                 )]
                 let size = (self.sample_percentage * self.current_count as f64).round() as usize;
-                let mut resampled = ReservoirSample::new(size, u64::from(self.random.next_random_integer()));
+                let mut resampled = ReservoirSample::new(size, u64::from(self.random.next_random_integer()))
+                    .with_manager(self.manager.clone());
                 while let Some(chunk) = current.get_chunk() {
                     if chunk.is_empty() {
                         break;
@@ -561,5 +652,54 @@ impl ReservoirSamplePercentage {
             self.finished_samples.remove(0);
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roastedduck_buffer::BufferManagerConfig;
+    use roastedduck_common::ErrorKind;
+    use roastedduck_types::Value;
+
+    #[test]
+    fn reservoir_charges_string_storage_and_releases_it_on_error() -> Result<()> {
+        let manager = BufferManager::new(BufferManagerConfig {
+            memory_limit: Some(1 << 20),
+            ..BufferManagerConfig::default()
+        })?;
+        let baseline = manager.used_memory();
+        let strings = Vector::constant(&Value::varchar("x".repeat(1000)))?;
+        let input = DataChunk::new(vec![strings], 512);
+        {
+            let mut sample = ReservoirSample::new(2048, 42).with_manager(Some(manager.clone()));
+            sample.add_to_reservoir(&input)?;
+            assert!(manager.used_memory() >= baseline + 512_000);
+            let error = sample
+                .add_to_reservoir(&input)
+                .expect_err("string heap exceeds the budget");
+            assert_eq!(error.kind(), ErrorKind::OutOfMemory);
+        }
+        assert_eq!(manager.used_memory(), baseline);
+        let mut small = ReservoirSample::new(10, 42).with_manager(Some(manager.clone()));
+        small.add_to_reservoir(&input)?;
+        assert_eq!(small.get_chunk().map(|chunk| chunk.len()), Some(10));
+        drop(small);
+        assert_eq!(manager.used_memory(), baseline);
+        Ok(())
+    }
+
+    #[test]
+    fn large_row_target_only_reserves_the_input_received() -> Result<()> {
+        let manager = BufferManager::new(BufferManagerConfig {
+            memory_limit: Some(1 << 20),
+            ..BufferManagerConfig::default()
+        })?;
+        let mut sample = ReservoirSample::new(1_000_000_000, 42).with_manager(Some(manager));
+        let input = DataChunk::new(vec![Vector::constant(&Value::integer(1))?], 1);
+        sample.add_to_reservoir(&input)?;
+        assert_eq!(sample.sel.len(), 1);
+        assert_eq!(sample.get_chunk().map(|chunk| chunk.len()), Some(1));
+        Ok(())
     }
 }

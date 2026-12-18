@@ -39,16 +39,16 @@ impl PhysicalReservoirSample {
     }
 
     /// A fresh sample, or `None` for a sample of zero rows (`SampleGlobalSinkState`).
-    fn new_sample(&self) -> Result<Option<BlockingSample>> {
+    fn new_sample(&self, ctx: &ExecutionContext) -> Result<Option<BlockingSample>> {
         let seed = seed(&self.options)?;
         if self.options.is_percentage {
             let percentage = self.options.sample_size.as_f64().unwrap_or_default();
             if percentage == 0.0 {
                 return Ok(None);
             }
-            return Ok(Some(BlockingSample::Percentage(ReservoirSamplePercentage::new(
-                percentage, seed,
-            ))));
+            let sample =
+                ReservoirSamplePercentage::new(percentage, seed).with_manager(ctx.env.buffer_manager.clone());
+            return Ok(Some(BlockingSample::Percentage(sample)));
         }
         let size = self
             .options
@@ -59,7 +59,8 @@ impl PhysicalReservoirSample {
         if size == 0 {
             return Ok(None);
         }
-        Ok(Some(BlockingSample::Rows(ReservoirSample::new(size, seed))))
+        let sample = ReservoirSample::new(size, seed).with_manager(Some(ctx.env.buffer_manager.clone()));
+        Ok(Some(BlockingSample::Rows(sample)))
     }
 }
 
@@ -117,8 +118,8 @@ impl Sink for PhysicalReservoirSample {
     type Global = Mutex<Option<BlockingSample>>;
     type Local = ();
 
-    fn global_sink_state(&self, _: &ExecutionContext) -> Result<Self::Global> {
-        Ok(Mutex::new(self.new_sample()?))
+    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<Self::Global> {
+        Ok(Mutex::new(self.new_sample(ctx)?))
     }
 
     fn local_sink_state(&self, _: &ExecutionContext, _: &Self::Global) -> Result<()> {
