@@ -29,6 +29,7 @@ use std::collections::{HashMap, HashSet};
 use roastedduck_ast::JoinType;
 use roastedduck_catalog::EntryKind;
 use roastedduck_common::{Error, Result};
+use roastedduck_planner::binding_rewrite::{ColumnBindingLayout, has_projection_map, projection_map_mut};
 use roastedduck_planner::operator::{
     COLUMN_IDENTIFIER_EMPTY, COLUMN_IDENTIFIER_ROW_ID, ColumnIndex, ExpressionTableFilter, LogicalGet,
 };
@@ -148,11 +149,57 @@ impl Default for MaterializedCteInfo {
 /// index (in the producer's table) that produces it.
 type PushdownColumns = Vec<(ColumnIndex, u64)>;
 
+/// A pruned column produces zero, one, or several consecutive columns of
+/// the same table. Keys use the old numbering and ranges use the new one.
+type ProjectionChanges = HashMap<ColumnBinding, std::ops::Range<u64>>;
+
+/// A map selects positions in the old child. Recover the selected bindings
+/// before pruning, then project their surviving fields in the original order.
+fn remap_pruned_projection_map(
+    op: &mut LogicalOperator,
+    child: usize,
+    old_bindings: Vec<ColumnBinding>,
+    changes: &ProjectionChanges,
+) -> Result<()> {
+    let layout = ColumnBindingLayout::new(op.children[child].column_bindings());
+    let map = projection_map_mut(op, child)
+        .ok_or_else(|| Error::internal("Missing projection map for pruned child"))?;
+    let selected = ColumnBindingLayout::new(old_bindings).project_bindings(map)?;
+    let mut rewritten = Vec::new();
+    for binding in selected {
+        if let Some(columns) = changes.get(&binding) {
+            // Do not resolve these a second time. A new slot may reuse the
+            // number of an unrelated column that was dropped.
+            for index in columns.clone() {
+                let replacement = ColumnBinding::new(binding.table_index, index);
+                if layout.contains(replacement) {
+                    rewritten.push(replacement);
+                }
+            }
+        } else if layout.contains(binding) {
+            rewritten.push(binding);
+        }
+    }
+    if rewritten.is_empty() {
+        // An empty map means all columns. Keep a single column for row counts.
+        map.clear();
+        if layout.bindings.len() > 1 {
+            map.push(0);
+        }
+    } else if layout.has_same_layout(&rewritten) {
+        map.clear();
+    } else {
+        *map = layout.create_projection_map(&rewritten)?;
+    }
+    Ok(())
+}
+
 /// State shared by all the pruners of one run.
 #[derive(Default)]
 struct SharedState {
     /// The new binding of every column a producer renumbered.
     replacements: HashMap<ColumnBinding, ColumnBinding>,
+    projection_changes: ProjectionChanges,
     /// The columns whose extracts were pushed into their producer.
     pushdown: HashMap<ColumnBinding, PushdownColumns>,
     /// The CTEs seen so far (DuckDB's `root_cte_map`), created on first use.
@@ -175,6 +222,8 @@ struct RemoveUnusedColumns<'a> {
     optimizer: &'a Optimizer,
     shared: &'a RefCell<SharedState>,
     everything_referenced: bool,
+    /// Only record dropped slots when an ancestor actually projects by position.
+    mapped_ancestor: bool,
     /// How each binding is referenced (DuckDB's `column_references`).
     column_references: HashMap<ColumnBinding, ReferencedColumn>,
     mode: PrunerMode,
@@ -186,6 +235,7 @@ impl<'a> RemoveUnusedColumns<'a> {
             optimizer,
             shared,
             everything_referenced,
+            mapped_ancestor: false,
             column_references: HashMap::new(),
             mode: PrunerMode::Default,
         }
@@ -193,7 +243,10 @@ impl<'a> RemoveUnusedColumns<'a> {
 
     /// A fresh scope below this one.
     fn child(&self, everything_referenced: bool) -> Self {
-        Self::new(self.optimizer, self.shared, everything_referenced)
+        Self {
+            mapped_ancestor: self.mapped_ancestor,
+            ..Self::new(self.optimizer, self.shared, everything_referenced)
+        }
     }
 
     /// Adds a reference to a whole column (`AddBinding(col)`).
@@ -291,9 +344,18 @@ impl<'a> RemoveUnusedColumns<'a> {
     /// Visits the children of `op` in this scope.
     fn visit_operator_children(&mut self, op: &mut LogicalOperator) -> Result<Vec<JoinReplacement>> {
         let mut replacements = Vec::new();
-        for child in &mut op.children {
+        let mapped = has_projection_map(op);
+        let previous = self.mapped_ancestor;
+        self.mapped_ancestor |= mapped;
+        for index in 0..op.children.len() {
+            let child = &mut op.children[index];
+            let old = mapped.then(|| child.column_bindings());
             replacements.extend(self.visit_operator(child)?);
+            if let Some(old) = old {
+                remap_pruned_projection_map(op, index, old, &self.shared.borrow().projection_changes)?;
+            }
         }
+        self.mapped_ancestor = previous;
         Ok(replacements)
     }
 
@@ -312,11 +374,14 @@ impl<'a> RemoveUnusedColumns<'a> {
     /// (DuckDB's `ClearUnusedExpressions`).
     fn clear_unused_expressions<T>(&self, list: &mut Vec<T>, table_index: u64, replace: bool) {
         let mut kept = Vec::with_capacity(list.len());
-        let mut replacements = Vec::new();
+        let mut shared = self.shared.borrow_mut();
         let mut new_position = 0u64;
         for (position, item) in std::mem::take(list).into_iter().enumerate() {
             let binding = ColumnBinding::new(table_index, position as u64);
             let Some(column) = self.column_references.get(&binding) else {
+                if replace && self.mapped_ancestor {
+                    shared.projection_changes.insert(binding, 0..0);
+                }
                 continue;
             };
             kept.push(item);
@@ -325,18 +390,24 @@ impl<'a> RemoveUnusedColumns<'a> {
             }
             if column.pushes_down_extract() {
                 // The extracts are rewritten to the new columns instead (`ReplaceBinding`).
-                new_position += column.unique_paths.len() as u64;
+                let end = new_position + column.unique_paths.len() as u64;
+                if self.mapped_ancestor {
+                    shared.projection_changes.insert(binding, new_position..end);
+                }
+                new_position = end;
                 continue;
             }
             if new_position != position as u64 {
-                replacements.push((binding, ColumnBinding::new(table_index, new_position)));
+                shared
+                    .replacements
+                    .insert(binding, ColumnBinding::new(table_index, new_position));
+                if self.mapped_ancestor {
+                    shared.projection_changes.insert(binding, new_position..new_position + 1);
+                }
             }
             new_position += 1;
         }
         *list = kept;
-        if !replacements.is_empty() {
-            self.shared.borrow_mut().replacements.extend(replacements);
-        }
     }
 
     /// Visits `op` and its subtree, then rewrites the column references of `op`'s own
@@ -825,7 +896,8 @@ impl<'a> RemoveUnusedColumns<'a> {
             &referenced_columns,
             &mut op.children[1],
             &mut replacer.replacement_bindings,
-        );
+            &mut ProjectionChanges::new(),
+        )?;
         replacer.visit_operator(&mut op.children[1]);
         Ok(below)
     }
@@ -1111,7 +1183,8 @@ fn prune_cte_refs(
     referenced_columns: &HashSet<u64>,
     op: &mut LogicalOperator,
     replacements: &mut Vec<ReplacementBinding>,
-) {
+    changes: &mut ProjectionChanges,
+) -> Result<()> {
     if let LogicalKind::CteRef {
         table_index,
         cte_index: reference,
@@ -1132,12 +1205,15 @@ fn prune_cte_refs(
                     names.push(name.clone());
                 }
                 if skipped > 0 {
+                    let target = column - skipped;
+                    changes.insert(ColumnBinding::new(*table_index, column), target..target + 1);
                     replacements.push(ReplacementBinding::new(
                         ColumnBinding::new(*table_index, column),
                         ColumnBinding::new(*table_index, column - skipped),
                     ));
                 }
             } else {
+                changes.insert(ColumnBinding::new(*table_index, column), 0..0);
                 skipped += 1;
             }
         }
@@ -1147,9 +1223,16 @@ fn prune_cte_refs(
         chunk_types.clone_from(&types);
         op.types = types;
     }
-    for child in &mut op.children {
-        prune_cte_refs(cte_index, referenced_columns, child, replacements);
+    let mapped = has_projection_map(op);
+    for index in 0..op.children.len() {
+        let child = &mut op.children[index];
+        let old = mapped.then(|| child.column_bindings());
+        prune_cte_refs(cte_index, referenced_columns, child, replacements, changes)?;
+        if let Some(old) = old {
+            remap_pruned_projection_map(op, index, old, changes)?;
+        }
     }
+    Ok(())
 }
 
 /// Whether a scan can emit the fields of column `column` itself (DuckDB's
