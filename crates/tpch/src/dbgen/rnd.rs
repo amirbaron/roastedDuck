@@ -28,9 +28,10 @@ pub(crate) const fn next_rand(seed: i64) -> i64 {
 
 /// `UnifInt`: a value uniformly distributed in `[low, high]`.
 pub(crate) fn unif_int(low: i64, high: i64, seed: &mut Seed) -> i64 {
-    // DuckDB computes the full range in 32 bits; it equals the 64-bit range.
+    // dbgen 2.0.1 reproduces the reference generator's signed 32-bit
+    // overflow on the full draw used for alphanumeric addresses.
     let range = if high == MAX_LONG && low == 0 {
-        (i64::from(high as i32 - low as i32) + 1) as f64
+        f64::from(i32::MIN)
     } else {
         (high - low + 1) as f64
     };

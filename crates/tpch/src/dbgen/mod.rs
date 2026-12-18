@@ -13,6 +13,7 @@ mod dss;
 mod rnd;
 mod speed_seed;
 mod text;
+mod text_pool_checkpoints;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -275,6 +276,37 @@ pub(crate) fn create_tpch_schema(target: &DbgenTarget, suffix: &[u8]) -> Result<
             replaced: Vec::new(),
         };
         creator.create(&target.transaction)?;
+        // IGNORE ON CONFLICT can retain an existing table. Check its logical
+        // layout before any generator gets an append handle, even at SF 0.
+        let name = roastedduck_common::byte_format!("{}{suffix}", table.name);
+        let entry = target.catalog.get_entry(
+            &target.transaction, CatalogType::Table, &target.schema, &name,
+        ).ok_or_else(|| Error::catalog(roastedduck_common::byte_format!(
+            "Table with name {name} does not exist!"
+        )))?;
+        let EntryKind::Table(existing) = &entry.kind else {
+            return Err(Error::catalog(roastedduck_common::byte_format!("{name} is not a table")));
+        };
+        if existing.columns.len() != table.columns.len() {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "TPC-H table \"{name}\" has an incompatible schema: expected {} columns but found {}",
+                table.columns.len(), existing.columns.len()
+            )));
+        }
+        for (i, (actual, &(expected, ty))) in existing.columns.iter().zip(table.columns).enumerate() {
+            if !actual.name.eq_ignore_ascii_case(expected.as_bytes()) {
+                return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                    "TPC-H table \"{name}\" has an incompatible schema: expected column \"{expected}\" at position {i} but found \"{}\"",
+                    actual.name
+                )));
+            }
+            if actual.logical_type != ty.logical_type() {
+                return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                    "TPC-H table \"{name}\" has an incompatible schema: column \"{expected}\" has type {} but expected {}",
+                    actual.logical_type, ty.logical_type()
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -586,7 +618,7 @@ impl DataAppender {
         appender.string(o.opriority);
         appender.string(&o.clerk);
         appender.int32(i64::from(o.spriority));
-        appender.string(o.comment);
+        appender.string(self.ctx.text_pool.get(o.comment));
         appender.end_row(sink)?;
 
         let appender = &mut self.appenders.line;
@@ -606,7 +638,7 @@ impl DataAppender {
             appender.date(line.rdate);
             appender.string(line.shipinstruct);
             appender.string(line.shipmode);
-            appender.string(line.comment);
+            appender.string(self.ctx.text_pool.get(line.comment));
             appender.end_row(sink)?;
         }
         Ok(())
@@ -637,7 +669,7 @@ impl DataAppender {
         appender.string(&c.phone);
         appender.int64(c.acctbal);
         appender.string(c.mktsegment);
-        appender.string(c.comment);
+        appender.string(self.ctx.text_pool.get(c.comment));
         appender.end_row(sink)
     }
 
@@ -653,7 +685,7 @@ impl DataAppender {
         appender.int32(p.size);
         appender.string(p.container);
         appender.int64(p.retailprice);
-        appender.string(p.comment);
+        appender.string(self.ctx.text_pool.get(p.comment));
         appender.end_row(sink)?;
 
         let appender = &mut self.appenders.psupp;
@@ -662,7 +694,7 @@ impl DataAppender {
             appender.int64(supplier.suppkey);
             appender.int64(supplier.qty);
             appender.int64(supplier.scost);
-            appender.string(supplier.comment);
+            appender.string(self.ctx.text_pool.get(supplier.comment));
             appender.end_row(sink)?;
         }
         Ok(())
@@ -675,7 +707,7 @@ impl DataAppender {
         appender.int32(c.code);
         appender.string(c.text);
         appender.int32(c.join);
-        appender.string(c.comment);
+        appender.string(self.ctx.text_pool.get(c.comment));
         appender.end_row(sink)
     }
 
@@ -685,7 +717,7 @@ impl DataAppender {
         let appender = &mut self.appenders.region;
         appender.int32(c.code);
         appender.string(c.text);
-        appender.string(c.comment);
+        appender.string(self.ctx.text_pool.get(c.comment));
         appender.end_row(sink)
     }
 
