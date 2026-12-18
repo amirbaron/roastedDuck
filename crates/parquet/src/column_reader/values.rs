@@ -876,17 +876,26 @@ macro_rules! decimal_target {
                     let byte = bytes[size - i - 1];
                     le[i] = if positive { byte } else { byte ^ 0xff };
                 }
+                // `ParquetDecimalUtils::ReadDecimalValue`: the bytes beyond the type must be
+                // sign extension, and the magnitude must fit the signed type.
+                let mut invalid = false;
                 for i in SIZE..size {
                     let mut byte = bytes[size - i - 1];
                     if !positive {
                         byte ^= 0xff;
                     }
-                    if byte != 0 {
-                        return Err(Error::invalid_input("Invalid decimal encoding in Parquet file"));
-                    }
+                    invalid |= byte != 0;
                 }
                 let value = <$ty>::from_le_bytes(le);
-                Ok(if positive { value } else { (value.wrapping_add(1)).wrapping_neg() })
+                invalid |= value < 0;
+                if invalid {
+                    return Err(Error::new(
+                        roastedduck_common::ErrorKind::DataCorruption,
+                        "Invalid decimal encoding in Parquet file",
+                    ));
+                }
+                // Negate before subtracting one to keep the minimum signed value representable.
+                Ok(if positive { value } else { -value - 1 })
             }
         }
     )*};
@@ -902,17 +911,19 @@ impl DecimalTarget for f64 {
         let mut result = 0.0f64;
         let mut i = 0;
         while i < bytes.len() {
+            // The trailing chunk can hold fewer than 8 bytes: scale by the bytes actually
+            // consumed (`decimal_column_reader.cpp`, `std::ldexp(res, 8 * byte_size)`).
             let byte_size = 8.min(bytes.len() - i);
-            let mut input = [0u8; 8];
-            for k in 0..byte_size {
-                let byte = bytes[i + k];
-                input[8 - k - 1] = if positive { byte } else { byte ^ 0xff };
+            let mut input = 0u64;
+            for &byte in &bytes[i..i + byte_size] {
+                input = (input << 8) | u64::from(if positive { byte } else { byte ^ 0xff });
             }
-            result *= u64::MAX as f64 + 1.0;
-            result += u64::from_le_bytes(input) as f64;
+            result *= 2f64.powi(8 * byte_size as i32);
+            result += input as f64;
             i += 8;
         }
-        let divisor = 10f64.powi(scale as i32);
+        // `pow(10, type_scale)`: the C library's pow, as in C++.
+        let divisor = 10f64.powf(f64::from(scale));
         if positive {
             Ok(result / divisor)
         } else {
@@ -1207,6 +1218,19 @@ mod tests {
         assert!(
             (f64::read(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb, 0x2e], 2).unwrap() + 12.34).abs() < 1e-9
         );
+        // A trailing group of fewer than 8 bytes scales by the bytes it holds: 225 in 9 and
+        // in 16 + 5 bytes (`fixed_length_decimal_gt38*.parquet`).
+        let mut nine = [0u8; 9];
+        nine[8] = 225;
+        assert_eq!(f64::read(&nine, 2).unwrap(), 2.25);
+        let mut twenty_one = [0u8; 21];
+        twenty_one[20] = 225;
+        assert_eq!(f64::read(&twenty_one, 2).unwrap(), 2.25);
+        let negative: Vec<u8> = twenty_one.iter().map(|byte| !byte).collect();
+        assert_eq!(f64::read(&negative, 2).unwrap(), -2.26);
+        // The magnitude must fit the signed type (`invalid |= res < 0`).
+        let error = i16::read(&[0x00, 0x80, 0x00], 0).unwrap_err();
+        assert_eq!(error.kind(), roastedduck_common::ErrorKind::DataCorruption);
     }
 
     #[test]
