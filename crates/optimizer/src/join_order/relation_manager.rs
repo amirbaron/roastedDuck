@@ -11,18 +11,16 @@ use std::collections::{BTreeSet, HashMap};
 
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::Result;
-use roastedduck_planner::{
-    BoundLimitNode, Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType,
-};
+use roastedduck_planner::{Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType};
 
 use super::JoinOrderOptimizer;
 use super::cardinality_estimator::DEFAULT_SEMI_ANTI_SELECTIVITY;
 use super::query_graph_manager::FilterInfo;
 use super::relation_set::RelationSet;
 use super::relation_statistics::{
-    DEFAULT_SELECTIVITY, DistinctCount, RelationStats, combine_stats_of_non_reorderable_operator,
-    cte_output_stats, extract_aggregation_stats, extract_get_stats, extract_projection_stats,
-    extract_window_stats, uniform_stats,
+    ColumnStats, DistinctCount, RelationStats, combine_stats_of_non_reorderable_operator, cte_output_stats,
+    extract_aggregation_stats, extract_get_stats, extract_projection_stats, extract_window_stats,
+    uniform_stats,
 };
 use crate::expression_util::visit_column_refs;
 
@@ -113,29 +111,45 @@ fn join_is_reorderable(op: &LogicalOperator) -> bool {
     }
 }
 
-/// Whether a chain of single-child operators ends in a non-reorderable operator or a
-/// leaf (DuckDB's `HasNonReorderableChild`).
-fn has_non_reorderable_child(op: &LogicalOperator) -> bool {
-    let mut current = op;
-    while current.children.len() == 1 {
-        let op_type = current.operator_type();
-        if operator_needs_relation(op_type) || operator_is_non_reorderable(op_type) {
-            return true;
-        }
-        current = &current.children[0];
-        if current.operator_type() == LogicalOperatorType::LogicalComparisonJoin
-            && !join_is_reorderable(current)
+/// A projection around a recursive reference must honor the same restriction
+/// as the reference itself. Equality joins can reorder around it, but a cross
+/// product or range-only join may expand the working table at each step.
+fn recursive_input(op: &LogicalOperator, optimizer: &JoinOrderOptimizer<'_>) -> bool {
+    let mut source = op;
+    while let [child] = source.children.as_slice() {
+        let ty = source.operator_type();
+        if operator_is_non_reorderable(ty)
+            || (operator_needs_relation(ty) && ty != LogicalOperatorType::LogicalProjection)
         {
-            return true;
+            return false;
         }
+        source = child;
     }
-    current.children.is_empty()
+    matches!(source.kind, LogicalKind::CteRef {cte_index,..} if optimizer.recursive_cte_indexes.contains(&cte_index))
 }
 
-/// Caps the stats by a constant LIMIT above the relation (DuckDB's `ModifyStatsIfLimit`).
-fn modify_stats_if_limit(limit: Option<u64>, stats: &mut RelationStats) {
-    if let Some(limit) = limit {
-        stats.cardinality = stats.cardinality.min(limit);
+fn equality_parent(root: &mut LogicalOperator, input_path: &[usize]) -> bool {
+    let Some((_, path)) = input_path.split_last() else {
+        return false;
+    };
+    let parent = node_mut(root, path);
+    matches!(&parent.kind, LogicalKind::ComparisonJoin(join)
+        if parent.operator_type()==LogicalOperatorType::LogicalComparisonJoin
+        && join.conditions.iter().any(|c|matches!(c.comparison,ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom)))
+}
+
+/// Apply unary operators in execution order, without replacing the
+/// estimate on their input with the cardinality of the outermost node.
+fn apply_wrappers(root: &mut LogicalOperator, input: &[usize], source: &[usize], stats: &mut RelationStats) {
+    for depth in (input.len()..source.len()).rev() {
+        let op = node_mut(root, &source[..depth]);
+        match &op.kind {
+            LogicalKind::Limit { limit, offset } => stats.apply_limit(limit, offset),
+            LogicalKind::Filter { .. } => stats.apply_filter(&op.expressions),
+            LogicalKind::Distinct { distinct_targets, .. } => stats.apply_distinct(distinct_targets),
+            _ => continue,
+        }
+        op.estimated_cardinality = Some(stats.cardinality);
     }
 }
 
@@ -225,23 +239,20 @@ impl RelationManager {
     }
 
     /// DuckDB's `AddRelationWithChildren`.
-    #[allow(clippy::too_many_arguments)]
     fn add_relation_with_children(
         &mut self,
         optimizer: &JoinOrderOptimizer<'_>,
         root: &mut LogicalOperator,
-        op_path: &[usize],
+        path: &[usize],
         input_path: &[usize],
-        limit: Option<u64>,
-        has_datasource_filters: bool,
     ) -> Result<()> {
-        let mut child_stats = RelationStats::default();
-        Self::optimize_child(optimizer, root, op_path, 0, &mut child_stats)?;
-        if has_datasource_filters {
-            child_stats.cardinality = (child_stats.cardinality as f64 * DEFAULT_SELECTIVITY) as u64;
-        }
-        modify_stats_if_limit(limit, &mut child_stats);
-        self.add_relation(root, input_path, child_stats);
+        let mut child = RelationStats::default();
+        Self::optimize_child(optimizer, root, path, 0, &mut child)?;
+        let op = node_mut(root, path);
+        let mut stats = extract_window_stats(op, &child);
+        op.estimated_cardinality = Some(stats.cardinality);
+        apply_wrappers(root, input_path, path, &mut stats);
+        self.add_relation(root, input_path, stats);
         Ok(())
     }
 
@@ -254,9 +265,8 @@ impl RelationManager {
         input_path: &[usize],
         filter_operators: &mut Vec<OpPath>,
     ) -> Result<bool> {
+        let chain_start = filter_operators.len();
         let mut path = input_path.to_vec();
-        let mut has_datasource_filters = false;
-        let mut limit: Option<u64> = None;
         loop {
             let op = node_mut(root, &path);
             // 2.0.1: never past a non-reorderable operator such as a DML node, which stays
@@ -268,19 +278,13 @@ impl RelationManager {
                 break;
             }
             if matches!(op.kind, LogicalKind::Filter { .. }) {
-                if has_non_reorderable_child(op) {
-                    has_datasource_filters = true;
-                }
                 filter_operators.push(path.clone());
-            }
-            if let LogicalKind::Limit { limit: node, .. } = &op.kind {
-                limit = match node {
-                    BoundLimitNode::ConstantValue(value) => Some(*value),
-                    _ => None,
-                };
             }
             path.push(0);
         }
+        // Extraction walks down. Reconstruction executes the lowest
+        // filter first, including guards for throwing expressions above it.
+        filter_operators[chain_start..].reverse();
         let op = node_mut(root, &path);
         let op_type = op.operator_type();
         let mut non_reorderable_operation = operator_is_non_reorderable(op_type);
@@ -302,9 +306,7 @@ impl RelationManager {
             let op = node_mut(root, &path);
             let mut combined = combine_stats_of_non_reorderable_operator(op, &children_stats);
             op.estimated_cardinality = Some(combined.cardinality);
-            if has_datasource_filters {
-                combined.cardinality = (combined.cardinality as f64 * DEFAULT_SELECTIVITY).max(1.0) as u64;
-            }
+            apply_wrappers(root, input_path, &path, &mut combined);
             self.add_relation(root, input_path, combined);
             return Ok(true);
         }
@@ -319,10 +321,7 @@ impl RelationManager {
                 };
                 let mut stats = extract_aggregation_stats(aggregate, &bindings, &child_stats);
                 op.estimated_cardinality = Some(stats.cardinality);
-                if has_datasource_filters {
-                    stats.cardinality = (stats.cardinality as f64 * DEFAULT_SELECTIVITY) as u64;
-                }
-                modify_stats_if_limit(limit, &mut child_stats);
+                apply_wrappers(root, input_path, &path, &mut stats);
                 self.add_aggregate_or_window_relation(root, input_path, stats);
                 Ok(true)
             }
@@ -332,22 +331,12 @@ impl RelationManager {
                 let op = node_mut(root, &path);
                 let mut stats = extract_window_stats(op, &child_stats);
                 op.estimated_cardinality = Some(stats.cardinality);
-                if has_datasource_filters {
-                    stats.cardinality = (stats.cardinality as f64 * DEFAULT_SELECTIVITY) as u64;
-                }
-                modify_stats_if_limit(limit, &mut child_stats);
+                apply_wrappers(root, input_path, &path, &mut stats);
                 self.add_aggregate_or_window_relation(root, input_path, stats);
                 Ok(true)
             }
             LogicalOperatorType::LogicalUnnest => {
-                self.add_relation_with_children(
-                    optimizer,
-                    root,
-                    &path,
-                    input_path,
-                    limit,
-                    has_datasource_filters,
-                )?;
+                self.add_relation_with_children(optimizer, root, &path, input_path)?;
                 Ok(true)
             }
             LogicalOperatorType::LogicalComparisonJoin => {
@@ -385,19 +374,21 @@ impl RelationManager {
                 Ok(can_reorder_left && can_reorder_right)
             }
             LogicalOperatorType::LogicalDummyScan => {
-                let stats = uniform_stats(op, 1, 1, "dummy_scan_column", "dummy scan");
+                let mut stats = uniform_stats(op, 1, 1, "dummy_scan_column", "dummy scan");
+                apply_wrappers(root, input_path, &path, &mut stats);
                 self.add_relation(root, input_path, stats);
                 Ok(true)
             }
             LogicalOperatorType::LogicalExpressionGet => {
                 let cardinality = op.estimate_cardinality();
-                let stats = uniform_stats(
+                let mut stats = uniform_stats(
                     op,
                     cardinality,
                     cardinality,
                     "expression_get_column",
                     "expression_get",
                 );
+                apply_wrappers(root, input_path, &path, &mut stats);
                 self.add_relation(root, input_path, stats);
                 Ok(true)
             }
@@ -408,27 +399,18 @@ impl RelationManager {
                     return Ok(false);
                 };
                 let cardinality = collection.iter().map(|chunk| chunk.len() as u64).sum();
-                let stats = uniform_stats(op, cardinality, cardinality, "column_data", "CHUNK_GET");
+                let mut stats = uniform_stats(op, cardinality, cardinality, "column_data", "CHUNK_GET");
+                apply_wrappers(root, input_path, &path, &mut stats);
                 self.add_relation(root, input_path, stats);
                 Ok(true)
             }
             LogicalOperatorType::LogicalGet => {
                 if !op.children.is_empty() {
-                    self.add_relation_with_children(
-                        optimizer,
-                        root,
-                        &path,
-                        input_path,
-                        limit,
-                        has_datasource_filters,
-                    )?;
+                    self.add_relation_with_children(optimizer, root, &path, input_path)?;
                     return Ok(true);
                 }
                 let mut stats = extract_get_stats(op, optimizer.context);
-                if has_datasource_filters {
-                    stats.cardinality = (stats.cardinality as f64 * DEFAULT_SELECTIVITY).max(1.0) as u64;
-                }
-                modify_stats_if_limit(limit, &mut stats);
+                apply_wrappers(root, input_path, &path, &mut stats);
                 self.add_relation(root, input_path, stats);
                 Ok(true)
             }
@@ -436,16 +418,17 @@ impl RelationManager {
                 let mut child_stats = RelationStats::default();
                 Self::optimize_child(optimizer, root, &path, 0, &mut child_stats)?;
                 let op = node_mut(root, &path);
+                let recursive = recursive_input(op, optimizer);
                 let mut stats = extract_projection_stats(op, &child_stats);
                 op.estimated_cardinality = Some(stats.cardinality);
-                modify_stats_if_limit(limit, &mut stats);
+                apply_wrappers(root, input_path, &path, &mut stats);
                 self.add_relation(root, input_path, stats);
-                Ok(true)
+                Ok(!recursive || equality_parent(root, input_path))
             }
             LogicalOperatorType::LogicalEmptyResult => {
-                let mut stats = uniform_stats(op, 1, 0, "empty_result_column", "");
-                stats.cardinality = RelationStats::default().cardinality;
+                let mut stats = uniform_stats(op, 0, 0, "empty_result_column", "");
                 op.estimated_cardinality = Some(stats.cardinality);
+                apply_wrappers(root, input_path, &path, &mut stats);
                 self.add_relation(root, input_path, stats);
                 Ok(true)
             }
@@ -459,12 +442,7 @@ impl RelationManager {
                     0
                 };
                 // 2.0.1: the references read the definition's output statistics, by column.
-                let lhs_stats = cte_output_stats(
-                    &node_mut(root, &path).children[0],
-                    &lhs_stats,
-                    optimizer.context,
-                    &optimizer.materialized_cte_stats,
-                );
+                let lhs_stats = cte_output_stats(&node_mut(root, &path).children[0], &lhs_stats);
                 let mut rhs_optimizer = optimizer.create_child_optimizer();
                 rhs_optimizer
                     .materialized_cte_stats
@@ -494,14 +472,19 @@ impl RelationManager {
                 let LogicalKind::CteRef { cte_index, .. } = op.kind else {
                     return Ok(false);
                 };
-                let Some(stats) = optimizer.materialized_cte_stats.get(&cte_index).cloned() else {
+                let Some(mut stats) = optimizer.materialized_cte_stats.get(&cte_index).cloned() else {
                     return Err(roastedduck_common::Error::internal(format!(
                         "Unable to find materialized CTE stats with index {cte_index}"
                     )));
                 };
+                stats.rebind(&op.column_bindings());
                 op.estimated_cardinality = Some(stats.cardinality);
+                apply_wrappers(root, input_path, &path, &mut stats);
                 self.add_relation(root, input_path, stats);
-                Ok(!optimizer.recursive_cte_indexes.contains(&cte_index))
+                Ok(
+                    !optimizer.recursive_cte_indexes.contains(&cte_index)
+                        || equality_parent(root, input_path),
+                )
             }
             LogicalOperatorType::LogicalDelimJoin => {
                 self.extract_delim_join(optimizer, root, &path, input_path)?;
@@ -512,11 +495,13 @@ impl RelationManager {
                 Ok(true)
             }
             LogicalOperatorType::LogicalDelimGet => {
-                let stats = optimizer
+                let mut stats = optimizer
                     .delim_scan_stats
                     .clone()
                     .ok_or_else(|| roastedduck_common::Error::internal("Unable to find delim scan stats!"))?;
+                stats.rebind(&op.column_bindings());
                 op.estimated_cardinality = Some(stats.cardinality);
+                apply_wrappers(root, input_path, &path, &mut stats);
                 self.add_aggregate_or_window_relation(root, input_path, stats);
                 Ok(true)
             }
@@ -540,37 +525,23 @@ impl RelationManager {
         let op = node_mut(root, path);
         let cardinality = op.estimate_cardinality();
         op.estimated_cardinality = Some(cardinality);
-        let column_count = op.column_bindings().len();
         let LogicalKind::SecureView(view) = &op.kind else {
             return Err(roastedduck_common::Error::internal("expected a secure view"));
         };
-        let mut stats = RelationStats {
-            cardinality,
-            table_name: view.view_name.clone(),
-            stats_initialized: true,
-            ..RelationStats::default()
-        };
-        let domain_cap = cardinality.max(1);
-        for index in 0..column_count {
-            let child_domain = child_stats
-                .column_distinct_count
-                .get(index)
-                .filter(|_| view.propagate_statistics);
-            let domain = child_domain.map_or(
-                DistinctCount {
-                    distinct_count: domain_cap,
-                    from_hll: false,
-                },
-                |domain| DistinctCount {
-                    distinct_count: domain.distinct_count.min(domain_cap),
-                    from_hll: domain.from_hll,
-                },
-            );
-            stats.column_distinct_count.push(domain);
-            stats
-                .column_names
-                .push(child_stats.column_names.get(index).cloned().unwrap_or_default());
+        let mut stats = RelationStats::new(cardinality, view.view_name.clone());
+        for (index, binding) in op.column_bindings().into_iter().enumerate() {
+            let mut col = ColumnStats::new(binding, "column", DistinctCount::fallback(cardinality));
+            if view.propagate_statistics
+                && let Some(child) = child_stats.columns.get(index)
+            {
+                col.name = child.name.clone();
+                col.total = child.total;
+                col.total.count = col.total.count.min(cardinality);
+                col.current = child.current.min(cardinality);
+            }
+            stats.columns.push(col);
         }
+        apply_wrappers(root, input_path, path, &mut stats);
         self.add_relation(root, input_path, stats);
         Ok(())
     }

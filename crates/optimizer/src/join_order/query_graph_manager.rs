@@ -118,7 +118,13 @@ impl QueryGraphManager {
                 .get(&column.binding.table_index)
                 .copied()
                 .unwrap_or(0);
-            *binding = ColumnBinding::new(relation as u64, column.binding.column_index);
+            let index = self
+                .relation_manager
+                .relations
+                .get(relation)
+                .and_then(|r| r.stats.position(column.binding))
+                .map_or(column.binding.column_index, |index| index as u64);
+            *binding = ColumnBinding::new(relation as u64, index);
         });
     }
 
@@ -255,6 +261,83 @@ impl QueryGraphManager {
         Ok(plan)
     }
 
+    /// Refine the selected semi/anti join without feeding its coverage
+    /// estimate back into the enumerator. The preserved cardinality is the
+    /// memo estimate even if a selected descendant was itself refined.
+    fn selected_semi_anti(
+        &self,
+        join: &LogicalComparisonJoin,
+        left: &DpJoinNode,
+        right: &DpJoinNode,
+    ) -> Option<u64> {
+        let preserved = left.cardinality;
+        let anti = join.join_type == JoinType::Anti;
+        if preserved == 0 || right.cardinality == 0 {
+            return None;
+        }
+        let [rhs] = right.set.relations() else { return None };
+        let rhs_stats = &self.relation_manager.relations.get(*rhs)?.stats;
+        let mut pairs = std::collections::HashSet::new();
+        let mut lhs_keys = std::collections::HashSet::new();
+        let mut rhs_keys = std::collections::HashSet::new();
+        let mut fraction = 1.0_f64;
+        let mut strongest = 1.0_f64;
+        let mut strongest_total = 0;
+        let mut maximum_total = 0;
+        if join.conditions.is_empty() || join.predicate.is_some() {
+            return None;
+        }
+        for condition in &join.conditions {
+            if !matches!(
+                condition.comparison,
+                ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom
+            ) {
+                return None;
+            }
+            let mut a = condition.left.as_column_ref()?.binding;
+            let mut b = condition.right.as_column_ref()?.binding;
+            if rhs_stats.position(a).is_some() {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let rhs_col = &rhs_stats.columns[rhs_stats.position(b)?];
+            let lhs_id = *self.relation_manager.relation_mapping.get(&a.table_index)?;
+            if !left.set.relations().contains(&lhs_id) {
+                return None;
+            }
+            let lhs = &self.relation_manager.relations.get(lhs_id)?.stats;
+            let lhs_col = &lhs.columns[lhs.position(a)?];
+            if !pairs.insert((a, b)) {
+                continue;
+            }
+            let retained = match (rhs_col.evidence.unique, rhs_col.evidence.direct) {
+                (true, bound) => rhs_col.current.min(bound.unwrap_or(u64::MAX)),
+                (false, bound) => bound?,
+            };
+            let total = lhs_col.total.combine(rhs_col.total).count;
+            if total == 0 {
+                return None;
+            }
+            let matched = (retained as f64 / total as f64).min(1.0);
+            fraction *= matched;
+            if matched < strongest {
+                strongest = matched;
+                strongest_total = total;
+            }
+            maximum_total = maximum_total.max(total);
+            lhs_keys.insert(a);
+            rhs_keys.insert(b);
+        }
+        if lhs_keys.len() >= 2 && rhs_keys.len() >= 2 {
+            let retention = rhs_stats.row_retention.clamp(0.0, 1.0);
+            let base = right.cardinality as f64 / if retention > 0.0 { retention } else { 1.0 };
+            if base <= maximum_total as f64 * 8.0 && strongest_total as f64 <= base {
+                fraction = fraction.max(strongest.min(retention));
+            }
+        }
+        let selectivity = if anti { 1.0 - fraction } else { fraction };
+        Some(((preserved as f64 * selectivity).round() as u64).clamp(1, preserved))
+    }
+
     /// The plan of a set of relations from the DP table (DuckDB's `GenerateJoins`).
     fn generate_joins(
         &mut self,
@@ -265,6 +348,7 @@ impl QueryGraphManager {
         let node = plans
             .get(set)
             .ok_or_else(|| Error::internal("Join Order Optimizer Error: No full plan was created"))?;
+        let mut cardinality = node.cardinality;
         let mut left_node: Option<RelationSet> = None;
         let mut right_node: Option<RelationSet> = None;
         let (result_relation, mut result_operator) = if node.is_leaf {
@@ -300,6 +384,7 @@ impl QueryGraphManager {
                 let mut join =
                     LogicalComparisonJoin::new(join_type, LogicalOperatorType::LogicalComparisonJoin);
                 let mut children = vec![left, right];
+                let mut swapped = false;
                 for &filter_index in &filters {
                     let info = &mut self.filters_and_bindings[filter_index];
                     let condition = info
@@ -311,7 +396,10 @@ impl QueryGraphManager {
                         .as_ref()
                         .is_some_and(|filter_left| left_set.contains_set(filter_left));
                     if invert && matches!(info.join_type, JoinType::Semi | JoinType::Anti) {
-                        children.swap(0, 1);
+                        if !swapped {
+                            children.swap(0, 1);
+                            swapped = true;
+                        }
                         invert = false;
                     }
                     match condition.kind {
@@ -326,6 +414,18 @@ impl QueryGraphManager {
                         _ => return Err(Error::internal("join filter is not a comparison")),
                     }
                 }
+                if matches!(join_type, JoinType::Semi | JoinType::Anti) {
+                    let (lhs, rhs) = if swapped {
+                        (&right_set, &left_set)
+                    } else {
+                        (&left_set, &right_set)
+                    };
+                    if let (Some(lhs), Some(rhs)) = (plans.get(lhs), plans.get(rhs)) {
+                        cardinality = self
+                            .selected_semi_anti(&join, lhs, rhs)
+                            .unwrap_or(node.cardinality);
+                    }
+                }
                 LogicalOperator::new(LogicalKind::ComparisonJoin(Box::new(join))).with_children(children)
             };
             let union = left_set.union(&right_set);
@@ -333,7 +433,7 @@ impl QueryGraphManager {
             right_node = Some(right_set);
             (union, op)
         };
-        result_operator.estimated_cardinality = Some(node.cardinality);
+        result_operator.estimated_cardinality = Some(cardinality);
         // Filters on relations of this node that no join used go here.
         for index in 0..self.filters_and_bindings.len() {
             let info = &self.filters_and_bindings[index];

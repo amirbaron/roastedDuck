@@ -4,6 +4,7 @@
 //! conditions. It also sets the estimated cardinalities of the plan's operators.
 
 mod cardinality_estimator;
+mod cardinality_value;
 mod plan_enumerator;
 mod query_graph;
 mod query_graph_manager;
@@ -76,6 +77,32 @@ impl<'a> JoinOrderOptimizer<'a> {
         let mut manager = QueryGraphManager::default();
         let reorderable = manager.build(self, &mut plan)?;
         let relation_stats = manager.relation_manager.relation_stats();
+        // Reconstruction consumes the graph predicates. Only direct inner
+        // equalities constrain the domains of both output columns.
+        let equalities: Vec<_> = manager
+            .filters_and_bindings
+            .iter()
+            .filter_map(|edge| {
+                use roastedduck_ast::{ExpressionType, JoinType};
+                use roastedduck_planner::ExpressionKind;
+                let expr = edge.filter.as_ref()?;
+                if edge.join_type != JoinType::Inner
+                    || !matches!(
+                        expr.expression_type,
+                        ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom
+                    )
+                {
+                    return None;
+                }
+                let ExpressionKind::Comparison(cmp) = &expr.kind else {
+                    return None;
+                };
+                Some((
+                    cmp.left.as_column_ref()?.binding,
+                    cmp.right.as_column_ref()?.binding,
+                ))
+            })
+            .collect();
         let mut new_plan = if reorderable {
             let filters = std::mem::take(&mut manager.filters_and_bindings);
             let relation_count = manager.relation_manager.relations.len();
@@ -102,9 +129,12 @@ impl<'a> JoinOrderOptimizer<'a> {
         };
         if let Some(stats) = stats {
             let cardinality = new_plan.estimate_cardinality();
-            let mut new_stats = relation_statistics::combine_stats_of_reorderable_operator(&relation_stats);
-            new_stats.cardinality = cardinality;
-            *stats = new_stats;
+            *stats = relation_statistics::combine_stats_of_reorderable_operator(
+                &new_plan,
+                &relation_stats,
+                cardinality,
+                &equalities,
+            );
         } else {
             new_plan.estimate_cardinality();
         }

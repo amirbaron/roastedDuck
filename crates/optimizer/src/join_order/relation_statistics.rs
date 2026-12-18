@@ -1,53 +1,23 @@
 //! Statistics of join relations (DuckDB's `RelationStats` and `RelationStatisticsHelper`):
 //! cardinalities and per-column distinct counts that feed the cardinality estimator.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_catalog::EntryKind;
+use roastedduck_common::ByteString;
 use roastedduck_planner::operator::{COLUMN_IDENTIFIER_ROW_ID, ColumnIndex, LogicalAggregate, LogicalGet};
 use roastedduck_planner::{
-    ClientContext, ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator,
+    BoundLimitNode, ClientContext, ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator,
 };
 use roastedduck_storage::TableFilter;
 use roastedduck_storage::statistics::BaseStatistics;
 use roastedduck_types::compare::CompareOp;
+use roastedduck_types::{PhysicalType, Value};
 
 /// The selectivity assumed for a filter without statistics (DuckDB's
 /// `RelationStatisticsHelper::DEFAULT_SELECTIVITY`).
 pub const DEFAULT_SELECTIVITY: f64 = 0.2;
-
-/// A column's estimated distinct count and whether it came from a `HyperLogLog` (DuckDB's
-/// `DistinctCount`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DistinctCount {
-    pub distinct_count: u64,
-    pub from_hll: bool,
-}
-
-/// What the join order optimizer knows of a relation (DuckDB's `RelationStats`).
-#[derive(Clone, Debug)]
-pub struct RelationStats {
-    pub column_distinct_count: Vec<DistinctCount>,
-    pub cardinality: u64,
-    pub filter_strength: f64,
-    pub stats_initialized: bool,
-    pub column_names: Vec<roastedduck_common::ByteString>,
-    pub table_name: roastedduck_common::ByteString,
-}
-
-impl Default for RelationStats {
-    fn default() -> Self {
-        Self {
-            column_distinct_count: Vec::new(),
-            cardinality: 1,
-            filter_strength: 1.0,
-            stats_initialized: false,
-            column_names: Vec::new(),
-            table_name: roastedduck_common::ByteString::new(),
-        }
-    }
-}
 
 /// The statistics of a scanned column of a base table (DuckDB's table scan
 /// `statistics_extended`): none while the transaction has uncommitted changes to the
@@ -55,7 +25,10 @@ impl Default for RelationStats {
 /// A table function's statistics of `column` (`get.function.statistics(context, bind_data,
 /// column)`), with its error: corrupt statistics in a file fail the query, as C++'s callback
 /// throws.
-pub fn try_table_function_statistics(get: &LogicalGet, column: u64) -> roastedduck_common::Result<Option<BaseStatistics>> {
+pub fn try_table_function_statistics(
+    get: &LogicalGet,
+    column: u64,
+) -> roastedduck_common::Result<Option<BaseStatistics>> {
     let Some(statistics) = get.function.statistics.as_ref() else {
         return Ok(None);
     };
@@ -99,279 +72,508 @@ pub fn table_column_statistics(
     Some(stats)
 }
 
-/// A column's distinct count from the table statistics, 0 if unknown (DuckDB's
-/// `RelationStatisticsHelper::GetDistinctCount`).
-fn distinct_count(context: &ClientContext, get: &LogicalGet, column: &ColumnIndex) -> u64 {
-    table_column_statistics(context, get, column).map_or(0, |stats| stats.distinct_count())
+/// DuckDB's DistinctCountSource. An observed domain takes precedence over a
+/// span, and a span over a row-count fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DomainSource {
+    Cardinality,
+    MinMax,
+    Observed,
 }
 
-/// The rows an equality filter keeps, by the column's distinct count (DuckDB's
-/// `InspectTableFilter`).
-fn inspect_table_filter(cardinality: u64, filter: &TableFilter, stats: &BaseStatistics) -> u64 {
-    match filter {
-        TableFilter::And(children) => children
-            .iter()
-            .map(|child| inspect_table_filter(cardinality, child, stats))
-            .fold(cardinality, u64::min),
-        TableFilter::ConstantComparison {
-            op: CompareOp::Equal, ..
-        } => {
-            let column_count = stats.distinct_count();
-            if column_count > 0 {
-                cardinality.div_ceil(column_count)
-            } else {
-                cardinality
-            }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DistinctCount {
+    pub count: u64,
+    pub source: DomainSource,
+}
+
+impl DistinctCount {
+    pub fn fallback(count: u64) -> Self {
+        Self {
+            count,
+            source: DomainSource::Cardinality,
         }
-        _ => cardinality,
     }
-}
 
-/// DuckDB's `RelationStatisticsHelper::ExtractGetStats`; also sets the scan's estimate.
-pub fn extract_get_stats(op: &mut LogicalOperator, context: &ClientContext) -> RelationStats {
-    let base_table_cardinality = op.estimate_cardinality();
-    let LogicalKind::Get(get) = &mut op.kind else {
-        return RelationStats::default();
-    };
-    let mut stats = RelationStats::default();
-    let mut cardinality_after_filters = base_table_cardinality;
-    let name = get.table.as_ref().map_or_else(
-        || roastedduck_common::ByteString::from("some table"),
-        |table| table.name().to_owned(),
-    );
-    if get.is_native_table() {
-        stats.table_name.clone_from(&name);
+    fn exact(count: u64) -> Self {
+        Self {
+            count,
+            source: DomainSource::Observed,
+        }
     }
-    for column in &get.column_ids {
-        let count = distinct_count(context, get, column);
-        let column_name = get
-            .names
-            .get(column.index as usize)
-            .cloned()
-            .unwrap_or_else(|| roastedduck_common::ByteString::from("column"));
-        if count > 0 {
-            stats.column_distinct_count.push(DistinctCount {
-                distinct_count: count,
-                from_hll: true,
-            });
-            stats
-                .column_names
-                .push(roastedduck_common::byte_format!("{name}.{column_name}"));
+
+    pub fn combine(self, other: Self) -> Self {
+        if self.source != other.source {
+            return if self.source > other.source { self } else { other };
+        }
+        let count = if self.source == DomainSource::Cardinality {
+            self.count.min(other.count)
         } else {
-            stats.column_distinct_count.push(DistinctCount {
-                distinct_count: cardinality_after_filters,
-                from_hll: false,
-            });
-            stats.column_names.push(roastedduck_common::byte_format!(
-                "{}.{column_name}",
-                get.function.name.to_ascii_uppercase()
-            ));
+            self.count.max(other.count)
+        };
+        Self {
+            count,
+            source: self.source,
         }
     }
-    if !get.table_filters.is_empty() {
-        let mut has_non_optional_filters = false;
-        for (&column, filter) in &get.table_filters.filters {
-            if let Some(column_stats) =
-                table_column_statistics(context, get, &ColumnIndex::new(column as u64))
-            {
-                // 2.0.1 (`ExtractGetStats`): a filter the statistics prove always true, such as
-                // `IS NOT NULL` on a column without NULLs, selects nothing.
-                if filter.check_statistics(&column_stats)
-                    == roastedduck_storage::statistics::FilterPropagateResult::FilterAlwaysTrue
-                {
-                    continue;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DomainEvidence {
+    pub unique: bool,
+    pub direct: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColumnStats {
+    pub binding: ColumnBinding,
+    pub name: ByteString,
+    pub total: DistinctCount,
+    pub current: u64,
+    pub evidence: DomainEvidence,
+}
+
+impl ColumnStats {
+    pub fn new(binding: ColumnBinding, name: impl Into<ByteString>, total: DistinctCount) -> Self {
+        Self {
+            binding,
+            name: name.into(),
+            current: total.count,
+            total,
+            evidence: DomainEvidence::default(),
+        }
+    }
+
+    fn tighten(&mut self, bound: u64) {
+        let bound = bound.min(self.total.count);
+        self.current = self.current.min(bound);
+        self.evidence.direct = Some(self.evidence.direct.map_or(bound, |n| n.min(bound)));
+    }
+}
+
+/// The grouping keys of a UNION must come from the same arm. Keep each
+/// arm's estimates by ordinal across projections that merely rename them.
+#[derive(Clone, Debug)]
+struct UnionArm {
+    rows: u64,
+    domains: Vec<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RelationStats {
+    pub columns: Vec<ColumnStats>,
+    pub cardinality: u64,
+    pub row_retention: f64,
+    pub stats_initialized: bool,
+    pub table_name: ByteString,
+    arms: Vec<UnionArm>,
+}
+
+impl Default for RelationStats {
+    fn default() -> Self {
+        Self {
+            cardinality: 1,
+            row_retention: 1.0,
+            columns: Vec::new(),
+            stats_initialized: false,
+            table_name: ByteString::new(),
+            arms: Vec::new(),
+        }
+    }
+}
+
+impl RelationStats {
+    pub fn new(cardinality: u64, table_name: impl Into<ByteString>) -> Self {
+        Self {
+            cardinality,
+            table_name: table_name.into(),
+            stats_initialized: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn position(&self, binding: ColumnBinding) -> Option<usize> {
+        self.columns.iter().position(|column| column.binding == binding)
+    }
+
+    fn lookup(&self) -> HashMap<ColumnBinding, usize> {
+        self.columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.binding, i))
+            .collect()
+    }
+
+    pub fn rebind(&mut self, bindings: &[ColumnBinding]) {
+        for (column, &binding) in self.columns.iter_mut().zip(bindings) {
+            column.binding = binding;
+        }
+        self.columns.truncate(bindings.len());
+    }
+
+    fn cap(&mut self) {
+        for column in &mut self.columns {
+            column.current = column.current.min(column.total.count).min(self.cardinality);
+        }
+    }
+
+    pub fn apply_cardinality(&mut self, rows: u64) {
+        let old = self.cardinality;
+        for column in &mut self.columns {
+            column.current = retained_domain(column.current, old, rows).min(column.total.count);
+        }
+        if rows < old {
+            self.row_retention *= rows as f64 / old as f64;
+        }
+        self.cardinality = rows;
+        self.arms.clear();
+    }
+
+    pub fn apply_filter(&mut self, predicates: &[Expression]) {
+        let rows = self.cardinality;
+        self.apply_cardinality(if rows == 0 {
+            0
+        } else {
+            ((rows as f64 * DEFAULT_SELECTIVITY) as u64).max(1)
+        });
+        for column in &mut self.columns {
+            for expr in predicates {
+                if let Some(bound) = expression_bound(expr, Some(column.binding)) {
+                    column.tighten(bound);
                 }
-                let with_filter = inspect_table_filter(base_table_cardinality, filter, &column_stats);
-                cardinality_after_filters = cardinality_after_filters.min(with_filter);
-            }
-            if !filter.is_optional() {
-                has_non_optional_filters = true;
             }
         }
-        let has_equality_filter = cardinality_after_filters != base_table_cardinality;
-        if !has_equality_filter && has_non_optional_filters {
-            cardinality_after_filters = ((base_table_cardinality as f64 * DEFAULT_SELECTIVITY) as u64).max(1);
+    }
+
+    pub fn apply_limit(&mut self, limit: &BoundLimitNode, offset: &BoundLimitNode) {
+        let rows = self.cardinality;
+        let available = match offset {
+            BoundLimitNode::ConstantValue(n) => rows.saturating_sub(*n),
+            _ => rows,
+        };
+        let requested = match limit {
+            BoundLimitNode::ConstantValue(n) => *n,
+            BoundLimitNode::ConstantPercentage(p) if *p < 100.0 => (rows as f64 * *p / 100.0) as u64,
+            _ => rows,
+        };
+        self.apply_cardinality(available.min(requested));
+    }
+
+    pub fn apply_distinct(&mut self, targets: &[Expression]) {
+        let mut counts = Vec::new();
+        let mut unique = None;
+        if targets.is_empty() {
+            counts.extend(self.columns.iter().map(|column| column.current));
+            if counts.len() == 1 {
+                unique = Some(0);
+            }
+        } else {
+            let lookup = self.lookup();
+            for target in targets {
+                let index = match &target.kind {
+                    ExpressionKind::ColumnRef(column) => lookup.get(&column.binding).copied(),
+                    ExpressionKind::Reference(reference) => usize::try_from(reference.index).ok(),
+                    ExpressionKind::Constant(_) => {
+                        counts.push(self.cardinality.min(1));
+                        continue;
+                    }
+                    _ => return,
+                };
+                let Some(index) = index.filter(|i| *i < self.columns.len()) else {
+                    return;
+                };
+                counts.push(self.columns[index].current);
+                if targets.len() == 1 {
+                    unique = Some(index);
+                }
+            }
         }
-        if base_table_cardinality == 0 {
-            cardinality_after_filters = 0;
+        self.cardinality = estimate_groups(&counts, self.cardinality);
+        self.cap();
+        self.row_retention = 1.0;
+        self.arms.clear();
+        if let Some(index) = unique {
+            self.columns[index].evidence.unique = true;
         }
     }
-    stats.cardinality = cardinality_after_filters;
-    op.estimated_cardinality = Some(cardinality_after_filters);
-    stats.stats_initialized = true;
-    stats
 }
 
-/// The first column reference (or constant) an expression is computed from (DuckDB's
-/// `GetChildColumnBinding`): `(binding, is_constant)`.
-fn child_column_binding(expression: &Expression) -> Option<(Option<ColumnBinding>, bool)> {
-    match &expression.kind {
-        ExpressionKind::Function(function) if function.children.is_empty() => return Some((None, true)),
-        ExpressionKind::ColumnRef(column) => return Some((Some(column.binding), false)),
-        ExpressionKind::LambdaRef(_)
-        | ExpressionKind::Constant(_)
-        | ExpressionKind::Default
-        | ExpressionKind::Parameter(_)
-        | ExpressionKind::Reference(_) => return Some((None, true)),
-        _ => {}
+/// Each value occurs input / distinct times on average. Estimate the chance
+/// that at least one copy survives, using log1p/expm1 for sparse samples.
+fn retained_domain(domain: u64, input: u64, output: u64) -> u64 {
+    let count = domain.min(input);
+    if count == 0 || output == 0 {
+        return 0;
     }
-    let mut result = None;
-    for child in expression.children() {
-        if matches!(result, Some((Some(_), false))) {
-            break;
-        }
-        if let Some(found) = child_column_binding(child) {
-            result = Some(found);
-        }
+    if output >= input {
+        return count;
     }
-    result
+    let survival = output as f64 / input as f64;
+    let multiplicity = input as f64 / count as f64;
+    let retained = -(multiplicity * (-survival).ln_1p()).exp_m1();
+    ((count as f64 * retained).round() as u64)
+        .min(count)
+        .min(output)
+        .max(1)
 }
 
-/// The operator creating each table index of `op`'s subtree (each binding names one).
-fn index_producers<'a>(op: &'a LogicalOperator, producers: &mut HashMap<u64, &'a LogicalOperator>) {
-    if !matches!(
-        op.kind,
-        LogicalKind::MaterializedCte { .. } | LogicalKind::RecursiveCte { .. }
-    ) {
-        for table_index in op.table_indexes() {
-            producers.insert(table_index, op);
+fn estimate_groups(counts: &[u64], input: u64) -> u64 {
+    match counts {
+        [] => input / 2,
+        [count] => (*count).min(input),
+        _ if input == 0 => 0,
+        _ => {
+            let product = counts.iter().map(|&n| n.max(1) as f64).product::<f64>()
+                * 0.95_f64.powf((counts.len() - 1) as f64);
+            let fraction = 1.0 - (-(input as f64) / product).exp();
+            if fraction == 0.0 {
+                input
+            } else {
+                ((product * fraction) as u64).min(input).max(1)
+            }
         }
-    }
-    for child in &op.children {
-        index_producers(child, producers);
     }
 }
 
-/// The distinct count of the column `binding` names, traced to the column it comes from:
-/// through projections (a constant has one value) and an aggregate's groups, to a base
-/// table's statistics or a materialised CTE's output statistics. `None` when it is computed
-/// (an aggregate, a window, a function of several columns) or not known.
-fn trace_distinct_count(
-    binding: ColumnBinding,
-    producers: &HashMap<u64, &LogicalOperator>,
-    context: &ClientContext,
-    cte_stats: &HashMap<u64, RelationStats>,
-    depth: usize,
-) -> Option<DistinctCount> {
-    let op = producers.get(&binding.table_index)?;
-    let column = usize::try_from(binding.column_index).ok()?;
-    let next = |child: ColumnBinding| {
-        if depth >= 256 {
-            return None;
-        }
-        trace_distinct_count(child, producers, context, cte_stats, depth + 1)
+fn non_null_count<'a>(values: impl Iterator<Item = &'a Value>) -> u64 {
+    values.filter(|v| !v.is_null()).collect::<HashSet<_>>().len() as u64
+}
+
+/// With AND an unsupported predicate can only narrow the result. With OR
+/// every alternative needs a bound. Repeated equalities may overestimate.
+fn expression_bound(expr: &Expression, target: Option<ColumnBinding>) -> Option<u64> {
+    let matches = |operand: &Expression| match &operand.kind {
+        ExpressionKind::ColumnRef(c) => target.is_none_or(|t| c.binding == t),
+        ExpressionKind::Reference(_) => target.is_none(),
+        _ => false,
     };
-    match &op.kind {
-        LogicalKind::Get(get) => {
-            let count = distinct_count(context, get, get.column_ids.get(column)?);
-            (count > 0).then_some(DistinctCount {
-                distinct_count: count,
-                from_hll: true,
-            })
+    match &expr.kind {
+        ExpressionKind::Comparison(cmp) if expr.expression_type == ExpressionType::CompareEqual => {
+            let constant = if matches(&cmp.left) {
+                cmp.right.as_constant()
+            } else if matches(&cmp.right) {
+                cmp.left.as_constant()
+            } else {
+                None
+            };
+            constant.filter(|c| !c.is_null()).map(|_| 1)
         }
-        LogicalKind::Projection { .. } => match child_column_binding(op.expressions.get(column)?)? {
-            (_, true) => Some(DistinctCount {
-                distinct_count: 1,
-                from_hll: true,
-            }),
-            (Some(child), false) => next(child),
-            (None, false) => None,
-        },
-        LogicalKind::Aggregate(aggregate) if binding.table_index == aggregate.group_index => {
-            next(aggregate.groups.get(column)?.as_column_ref()?.binding)
+        ExpressionKind::Operator(list) if expr.expression_type == ExpressionType::CompareIn => {
+            let (column, values) = list.children.split_first()?;
+            if !matches(column) {
+                return None;
+            }
+            let values = values
+                .iter()
+                .map(Expression::as_constant)
+                .collect::<Option<Vec<_>>>()?;
+            Some(non_null_count(values.into_iter()))
         }
-        LogicalKind::CteRef { cte_index, .. } => cte_stats
-            .get(cte_index)?
-            .column_distinct_count
-            .get(column)
-            .copied(),
+        ExpressionKind::Conjunction(conj) => {
+            let mut bounds = conj.children.iter().map(|child| expression_bound(child, target));
+            match expr.expression_type {
+                ExpressionType::ConjunctionAnd => bounds.flatten().min(),
+                ExpressionType::ConjunctionOr => bounds.try_fold(0u64, |sum, n| Some(sum.saturating_add(n?))),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
 
-/// The statistics a reference to a materialised CTE reads (DuckDB 2.0.1's `LOGICAL_CTE_REF`:
-/// `RebindOutputStats` of the definition's output statistics, `relation_manager.cpp:578-651`):
-/// one distinct count per output column of `definition`, in the order of its bindings, which
-/// is how the reference's columns are looked up. The statistics `stats` the definition's
-/// optimizer returns concatenate its relations' columns instead (an aggregate's own columns
-/// come after its input's), so a reference read another column's distinct count by position:
-/// TPC-DS Q1's `ctr_store_sk` was estimated with a customer column's, and its joins at about
-/// 0 rows. A column whose distinct count is not known has the cardinality, as 1.5.6's
-/// projection of a computed expression.
-pub fn cte_output_stats(
-    definition: &LogicalOperator,
-    stats: &RelationStats,
-    context: &ClientContext,
-    cte_stats: &HashMap<u64, RelationStats>,
-) -> RelationStats {
-    let mut producers = HashMap::new();
-    index_producers(definition, &mut producers);
-    let mut result = RelationStats {
-        cardinality: stats.cardinality,
-        filter_strength: stats.filter_strength,
-        stats_initialized: stats.stats_initialized,
-        table_name: stats.table_name.clone(),
-        ..RelationStats::default()
+fn table_bound(filter: &TableFilter) -> Option<u64> {
+    match filter {
+        TableFilter::ConstantComparison {
+            op: CompareOp::Equal,
+            constant,
+        } if !constant.is_null() => Some(1),
+        TableFilter::In(values) => Some(non_null_count(values.iter())),
+        TableFilter::And(children) => children.iter().filter_map(table_bound).min(),
+        TableFilter::Or(children) => children
+            .iter()
+            .try_fold(0u64, |sum, child| Some(sum.saturating_add(table_bound(child)?))),
+        TableFilter::Expression(filter) => expression_bound(
+            &filter
+                .as_any()
+                .downcast_ref::<roastedduck_planner::operator::ExpressionTableFilter>()?
+                .expression,
+            None,
+        ),
+        _ => None,
+    }
+}
+
+fn span(stats: &BaseStatistics, rows: u64) -> Option<u64> {
+    use PhysicalType as P;
+    let low = stats.numeric_min()?;
+    let high = stats.numeric_max()?;
+    let count = match stats.logical_type().physical_type() {
+        P::Bool => {
+            if low.as_bool()? == high.as_bool()? {
+                1
+            } else {
+                2
+            }
+        }
+        P::Int8 | P::Int16 | P::Int32 | P::Int64 | P::UInt8 | P::UInt16 | P::UInt32 | P::UInt64 => {
+            u64::try_from(high.as_i128()?.checked_sub(low.as_i128()?)?)
+                .ok()?
+                .checked_add(1)?
+        }
+        _ => return None,
+    }
+    .min(rows);
+    (count > 0 && count != u64::MAX).then_some(count)
+}
+
+fn total_domain(stats: &BaseStatistics, rows: u64) -> DistinctCount {
+    if stats.distinct_count() > 0 {
+        return DistinctCount::exact(stats.distinct_count());
+    }
+    span(stats, rows).map_or_else(
+        || DistinctCount::fallback(rows),
+        |count| DistinctCount {
+            count,
+            source: DomainSource::MinMax,
+        },
+    )
+}
+
+fn inspect_table_filter(rows: u64, filter: &TableFilter, stats: &BaseStatistics) -> u64 {
+    match filter {
+        TableFilter::And(children) => children
+            .iter()
+            .map(|child| inspect_table_filter(rows, child, stats))
+            .min()
+            .unwrap_or(rows),
+        TableFilter::ConstantComparison {
+            op: CompareOp::Equal, ..
+        } => {
+            let count = total_domain(stats, rows);
+            if count.source == DomainSource::Cardinality {
+                rows
+            } else {
+                rows.div_ceil(count.count)
+            }
+        }
+        _ => rows,
+    }
+}
+
+pub fn extract_get_stats(op: &mut LogicalOperator, context: &ClientContext) -> RelationStats {
+    let rows = op.estimate_cardinality();
+    let bindings = op.column_bindings();
+    let LogicalKind::Get(get) = &op.kind else {
+        return RelationStats::default();
     };
-    for binding in definition.column_bindings() {
-        result.column_distinct_count.push(
-            trace_distinct_count(binding, &producers, context, cte_stats, 0).unwrap_or(DistinctCount {
-                distinct_count: stats.cardinality,
-                from_hll: false,
-            }),
-        );
-        result.column_names.push(roastedduck_common::byte_format!(
-            "#[{}.{}]",
-            binding.table_index,
-            binding.column_index
+    let name = get.table.as_ref().map_or_else(
+        || ByteString::from(get.function.name.to_ascii_uppercase()),
+        |table| table.name().to_owned(),
+    );
+    let mut result = RelationStats::new(rows, name.clone());
+    let mut filtered = rows;
+    let mut has_filter = false;
+    for (&index, filter) in &get.table_filters.filters {
+        if let Some(stats) = table_column_statistics(context, get, &ColumnIndex::new(index as u64)) {
+            if filter.check_statistics(&stats)
+                == roastedduck_storage::statistics::FilterPropagateResult::FilterAlwaysTrue
+            {
+                continue;
+            }
+            filtered = filtered.min(inspect_table_filter(rows, filter, &stats));
+        }
+        has_filter |= !filter.is_optional();
+    }
+    if rows > 0 && filtered == rows && has_filter {
+        filtered = ((rows as f64 * DEFAULT_SELECTIVITY) as u64).max(1);
+    }
+    for binding in bindings {
+        let id = get.column_ids.get(binding.column_index as usize);
+        let total = id
+            .and_then(|id| table_column_statistics(context, get, id))
+            .map_or_else(
+                || DistinctCount::fallback(rows),
+                |stats| total_domain(&stats, rows),
+            );
+        let column_name = id
+            .and_then(|id| get.names.get(id.index as usize))
+            .cloned()
+            .unwrap_or_else(|| "column".into());
+        result.columns.push(ColumnStats::new(
+            binding,
+            roastedduck_common::byte_format!("{name}.{column_name}"),
+            total,
         ));
+    }
+    result.apply_cardinality(filtered);
+    if rows == 0 {
+        result.row_retention = 0.0;
+    }
+    for column in &mut result.columns {
+        if let Some(id) = get.column_ids.get(column.binding.column_index as usize)
+            && let Some(filter) = get.table_filters.filters.get(&(id.index as usize))
+            && !filter.is_optional()
+            && let Some(bound) = table_bound(filter)
+        {
+            column.tighten(bound);
+        }
+    }
+    op.estimated_cardinality = Some(filtered);
+    result
+}
+
+/// Trace an expression to a source column, unless the expression itself
+/// is constant or volatile. Nested constants do not make the parent constant.
+fn source_binding(expr: &Expression) -> Option<ColumnBinding> {
+    if let Some(column) = expr.as_column_ref() {
+        return Some(column.binding);
+    }
+    if expr.is_foldable() || expr.is_volatile() {
+        return None;
+    }
+    expr.children().into_iter().find_map(source_binding)
+}
+
+pub fn extract_projection_stats(op: &LogicalOperator, child: &RelationStats) -> RelationStats {
+    let mut result = RelationStats::new(child.cardinality, op.explain_name());
+    result.row_retention = child.row_retention;
+    let lookup = child.lookup();
+    let mut ordinals = Vec::new();
+    for (binding, expr) in op.column_bindings().into_iter().zip(&op.expressions) {
+        let source = source_binding(expr).and_then(|b| lookup.get(&b).copied());
+        let column = if let Some(index) = source {
+            let mut column = child.columns[index].clone();
+            column.binding = binding;
+            column.name = expr.name();
+            if expr.as_column_ref().is_some() {
+                ordinals.push(index);
+            } else {
+                column.evidence = DomainEvidence::default();
+            }
+            column
+        } else {
+            let total = if expr.is_foldable() {
+                DistinctCount::exact(child.cardinality.min(1))
+            } else {
+                DistinctCount::fallback(child.cardinality)
+            };
+            ColumnStats::new(binding, expr.name(), total)
+        };
+        result.columns.push(column);
+    }
+    if ordinals.len() == op.expressions.len() {
+        result.arms = child
+            .arms
+            .iter()
+            .map(|arm| UnionArm {
+                rows: arm.rows,
+                domains: ordinals.iter().map(|&i| arm.domains[i]).collect(),
+            })
+            .collect();
     }
     result
 }
 
-/// DuckDB's `ExtractProjectionStats`.
-pub fn extract_projection_stats(op: &LogicalOperator, child_stats: &RelationStats) -> RelationStats {
-    let mut stats = RelationStats {
-        cardinality: child_stats.cardinality,
-        table_name: op.explain_name(),
-        ..RelationStats::default()
-    };
-    for expression in &op.expressions {
-        stats.column_names.push(expression.name());
-        let distinct = match child_column_binding(expression) {
-            Some((_, true)) => DistinctCount {
-                distinct_count: 1,
-                from_hll: true,
-            },
-            found => {
-                let column_index = found
-                    .and_then(|(binding, _)| binding)
-                    .map_or(usize::MAX, |binding| binding.column_index as usize);
-                if column_index >= child_stats.column_distinct_count.len()
-                    && expression.to_bytes() == "count_star()"
-                {
-                    DistinctCount {
-                        distinct_count: 1,
-                        from_hll: true,
-                    }
-                } else if let Some(count) = child_stats.column_distinct_count.get(column_index) {
-                    *count
-                } else {
-                    DistinctCount {
-                        distinct_count: stats.cardinality,
-                        from_hll: false,
-                    }
-                }
-            }
-        };
-        stats.column_distinct_count.push(distinct);
-    }
-    stats.stats_initialized = true;
-    stats
-}
-
-/// Stats with one distinct-count entry per output column (DuckDB's
-/// `ExtractDummyScanStats` / `ExtractExpressionGetStats` / `ExtractEmptyResultStats`).
 pub fn uniform_stats(
     op: &LogicalOperator,
     cardinality: u64,
@@ -379,197 +581,247 @@ pub fn uniform_stats(
     name: &str,
     table: &str,
 ) -> RelationStats {
-    let columns = op.column_bindings().len();
-    RelationStats {
-        column_distinct_count: vec![
-            DistinctCount {
-                distinct_count: distinct,
-                from_hll: false,
-            };
-            columns
-        ],
-        cardinality,
-        column_names: vec![name.into(); columns],
-        table_name: table.into(),
-        stats_initialized: true,
-        ..RelationStats::default()
-    }
+    let mut result = RelationStats::new(cardinality, table);
+    result.columns = op
+        .column_bindings()
+        .into_iter()
+        .map(|binding| ColumnStats::new(binding, name, DistinctCount::fallback(distinct)))
+        .collect();
+    result
 }
 
-/// DuckDB's `ExtractWindowStats`.
-pub fn extract_window_stats(op: &LogicalOperator, child_stats: &RelationStats) -> RelationStats {
-    let mut stats = RelationStats {
-        cardinality: child_stats.cardinality,
-        column_distinct_count: child_stats.column_distinct_count.clone(),
-        column_names: child_stats.column_names.clone(),
-        stats_initialized: true,
-        ..RelationStats::default()
-    };
-    let columns = op.column_bindings().len();
-    for _ in child_stats.column_distinct_count.len()..columns {
-        stats.column_distinct_count.push(DistinctCount {
-            distinct_count: child_stats.cardinality,
-            from_hll: false,
-        });
-        stats.column_names.push("window".into());
+pub fn extract_window_stats(op: &LogicalOperator, child: &RelationStats) -> RelationStats {
+    let mut result = RelationStats::new(child.cardinality, op.explain_name());
+    result.row_retention = child.row_retention;
+    let lookup = child.lookup();
+    for binding in op.column_bindings() {
+        result.columns.push(lookup.get(&binding).map_or_else(
+            || ColumnStats::new(binding, "window", DistinctCount::fallback(child.cardinality)),
+            |&index| child.columns[index].clone(),
+        ));
     }
-    stats
+    result
 }
 
-/// DuckDB's `ExtractAggregationStats`: the group count estimated from the distinct
-/// counts of the group columns ("occupancy problem").
 pub fn extract_aggregation_stats(
     aggregate: &LogicalAggregate,
     bindings: &[ColumnBinding],
-    child_stats: &RelationStats,
+    child: &RelationStats,
 ) -> RelationStats {
-    let mut distinct_counts: Vec<f64> = Vec::new();
-    for grouping_set in &aggregate.grouping_sets {
-        let mut set_counts = Vec::new();
-        for &index in grouping_set {
-            let Some(column) = aggregate
-                .groups
-                .get(index as usize)
-                .and_then(Expression::as_column_ref)
-            else {
-                continue;
-            };
-            let Some(count) = child_stats
-                .column_distinct_count
-                .get(column.binding.column_index as usize)
-            else {
-                continue;
-            };
-            let count = count.distinct_count as f64;
-            set_counts.push(if count == 0.0 { 1.0 } else { count });
-        }
-        if set_counts.len() > distinct_counts.len() {
-            distinct_counts = set_counts;
-        }
-    }
-    let child_cardinality = child_stats.cardinality as f64;
-    let new_card = if distinct_counts.is_empty() {
-        child_cardinality / 2.0
-    } else {
-        let mut product: f64 = distinct_counts.iter().product();
-        product *= 0.95f64.powf((distinct_counts.len() - 1) as f64);
-        let mult = 1.0 - (-child_cardinality / product).exp();
-        let estimate = if mult == 0.0 {
-            child_cardinality
-        } else {
-            product * mult
-        };
-        estimate.min(child_cardinality)
-    };
-    let mut stats = RelationStats {
-        cardinality: if aggregate.groups.is_empty() {
-            1
-        } else {
-            new_card as u64
-        },
-        column_distinct_count: child_stats.column_distinct_count.clone(),
-        column_names: child_stats.column_names.clone(),
-        stats_initialized: true,
-        ..RelationStats::default()
-    };
-    for (column_index, binding) in bindings.iter().enumerate() {
-        if binding.table_index == aggregate.group_index && column_index < distinct_counts.len() {
-            stats.column_distinct_count.push(DistinctCount {
-                distinct_count: distinct_counts[column_index] as u64,
-                from_hll: true,
-            });
-        } else {
-            stats.column_distinct_count.push(DistinctCount {
-                distinct_count: child_stats.cardinality,
-                from_hll: false,
-            });
-        }
-        stats.column_names.push("aggregate".into());
-    }
-    stats
-}
-
-/// The stats of a reordered join tree: the columns of all relations, the largest
-/// cardinality (DuckDB's `CombineStatsOfReorderableOperator`).
-pub fn combine_stats_of_reorderable_operator(relation_stats: &[RelationStats]) -> RelationStats {
-    let mut stats = RelationStats::default();
-    let mut max_card = 0;
-    for child in relation_stats {
-        stats
-            .column_distinct_count
-            .extend_from_slice(&child.column_distinct_count);
-        stats.column_names.extend(child.column_names.iter().cloned());
-        stats.table_name.push_bytes("joined with ");
-        stats.table_name.push_bytes(&child.table_name);
-        max_card = max_card.max(child.cardinality);
-    }
-    stats.stats_initialized = true;
-    stats.cardinality = max_card;
-    stats
-}
-
-/// DuckDB's `CombineStatsOfNonReorderableOperator`.
-pub fn combine_stats_of_non_reorderable_operator(
-    op: &LogicalOperator,
-    child_stats: &[RelationStats],
-) -> RelationStats {
-    let mut stats = RelationStats {
-        cardinality: 0,
-        ..RelationStats::default()
-    };
-    let child_cardinalities: Vec<u64> = child_stats
+    let lookup = child.lookup();
+    let sources: Vec<_> = aggregate
+        .groups
         .iter()
-        .map(|child| {
-            if child.stats_initialized {
-                child.cardinality
-            } else {
-                0
-            }
+        .map(|group| {
+            group
+                .as_column_ref()
+                .and_then(|c| lookup.get(&c.binding).copied())
         })
         .collect();
-    stats.cardinality = child_cardinalities.iter().copied().max().unwrap_or(0);
-    match &op.kind {
-        LogicalKind::ComparisonJoin(join) if child_cardinalities.len() == 2 => match join.join_type {
-            JoinType::RightAnti | JoinType::RightSemi => stats.cardinality = child_cardinalities[1],
-            JoinType::Anti | JoinType::Semi | JoinType::Single | JoinType::Mark => {
-                stats.cardinality = child_cardinalities[0];
-            }
-            _ => {}
-        },
-        LogicalKind::SetOperation {
-            operator_type,
-            setop_all,
-            ..
-        } => match operator_type {
-            roastedduck_planner::LogicalOperatorType::LogicalUnion if *setop_all => {
-                stats.cardinality = child_cardinalities.iter().sum();
-            }
-            roastedduck_planner::LogicalOperatorType::LogicalIntersect if child_cardinalities.len() == 2 => {
-                stats.cardinality = child_cardinalities[0].min(child_cardinalities[1]);
-            }
-            roastedduck_planner::LogicalOperatorType::LogicalExcept if child_cardinalities.len() == 2 => {
-                stats.cardinality = child_cardinalities[0];
-            }
-            _ => {}
-        },
-        _ => {}
+    let counts = aggregate
+        .grouping_sets
+        .iter()
+        .map(|set| {
+            set.iter()
+                .filter_map(|&group| sources.get(group as usize).copied().flatten())
+                .map(|idx| child.columns[idx].current.max(1))
+                .collect::<Vec<_>>()
+        })
+        .reduce(|a, b| if b.len() > a.len() { b } else { a })
+        .unwrap_or_default();
+    let mut rows = if aggregate.groups.is_empty() {
+        1
+    } else {
+        estimate_groups(&counts, child.cardinality)
+    };
+    let simple =
+        aggregate.grouping_sets.len() == 1 && aggregate.grouping_sets[0].len() == aggregate.groups.len();
+    if simple && !counts.is_empty() && counts.len() == sources.len() && !child.arms.is_empty() {
+        // Combining independent totals would invent combinations between
+        // labels from different arms. Bound each product by its own arm.
+        let cap = child
+            .arms
+            .iter()
+            .map(|arm| {
+                sources.iter().flatten().fold(arm.rows.min(1), |n, &index| {
+                    n.saturating_mul(arm.domains[index].max(1)).min(arm.rows)
+                })
+            })
+            .fold(0u64, u64::saturating_add);
+        rows = rows.min(cap);
     }
-    stats.stats_initialized = true;
-    stats.filter_strength = 1.0;
-    for child in child_stats {
-        if !stats.table_name.is_empty() {
-            stats.table_name.push_bytes(" joined with ");
+    let mut result = RelationStats::new(rows, "aggregate");
+    for (i, &binding) in bindings.iter().enumerate() {
+        let mut column = if let Some(Some(index)) = sources.get(i) {
+            let mut column = child.columns[*index].clone();
+            column.binding = binding;
+            if !simple {
+                column.evidence = DomainEvidence::default();
+            }
+            column
+        } else {
+            let count = if binding.table_index == aggregate.groupings_index {
+                rows.min(aggregate.grouping_sets.len().max(1) as u64)
+            } else {
+                rows
+            };
+            ColumnStats::new(binding, "aggregate", DistinctCount::fallback(count))
+        };
+        if i == 0 && simple && aggregate.groups.len() == 1 {
+            column.evidence.unique = true;
         }
-        stats.table_name.push_bytes(&child.table_name);
-        if !child.stats_initialized {
+        result.columns.push(column);
+    }
+    result.cap();
+    result
+}
+
+/// Preserve the definition's output order. A CTE reference has its own
+/// table index, so rebind the columns by ordinal at the point of use.
+pub fn cte_output_stats(definition: &LogicalOperator, stats: &RelationStats) -> RelationStats {
+    let mut result = stats.clone();
+    result.rebind(&definition.column_bindings());
+    result
+}
+
+/// Project only the bindings actually returned by the join. Inner
+/// equalities constrain all members of an equivalence class to the
+/// smallest surviving domain, independently of the chosen join order.
+pub fn combine_stats_of_reorderable_operator(
+    plan: &LogicalOperator,
+    relations: &[RelationStats],
+    rows: u64,
+    equalities: &[(ColumnBinding, ColumnBinding)],
+) -> RelationStats {
+    let bindings = plan.column_bindings();
+    if let [single] = relations
+        && single
+            .columns
+            .iter()
+            .map(|c| c.binding)
+            .eq(bindings.iter().copied())
+    {
+        let mut result = single.clone();
+        result.cardinality = rows;
+        result.cap();
+        return result;
+    }
+    let mut result = RelationStats::new(rows, plan.explain_name());
+    let lookup: HashMap<_, _> = relations
+        .iter()
+        .flat_map(|r| r.columns.iter().map(|c| (c.binding, c)))
+        .collect();
+    let mut neighbors: HashMap<_, Vec<_>> = HashMap::new();
+    for &(a, b) in equalities {
+        if lookup.contains_key(&a) && lookup.contains_key(&b) {
+            neighbors.entry(a).or_default().push(b);
+            neighbors.entry(b).or_default().push(a);
+        }
+    }
+    let mut bounds = HashMap::new();
+    let mut seen = HashSet::new();
+    for &binding in neighbors.keys() {
+        if !seen.insert(binding) {
             continue;
         }
-        stats
-            .column_distinct_count
-            .extend_from_slice(&child.column_distinct_count);
-        stats.column_names.extend(child.column_names.iter().cloned());
+        let mut members = vec![binding];
+        let mut min_domain = u64::MAX;
+        let mut i = 0;
+        while i < members.len() {
+            let member = members[i];
+            min_domain = min_domain.min(lookup[&member].current);
+            members.extend(neighbors[&member].iter().copied().filter(|b| seen.insert(*b)));
+            i += 1;
+        }
+        for member in members {
+            bounds.insert(member, min_domain);
+        }
     }
-    stats
+    if let [single] = relations {
+        result.row_retention = single.row_retention;
+    }
+    for binding in bindings {
+        let mut column = lookup.get(&binding).map_or_else(
+            || ColumnStats::new(binding, "column", DistinctCount::fallback(rows)),
+            |&column| column.clone(),
+        );
+        if relations.len() != 1 {
+            column.evidence = DomainEvidence::default();
+        }
+        if let Some(&bound) = bounds.get(&binding) {
+            column.current = column.current.min(bound);
+        }
+        result.columns.push(column);
+    }
+    result.cap();
+    result
+}
+
+pub fn combine_stats_of_non_reorderable_operator(
+    op: &LogicalOperator,
+    children: &[RelationStats],
+) -> RelationStats {
+    use roastedduck_planner::LogicalOperatorType as T;
+    let mut cards = children.iter().map(|child| child.cardinality);
+    let mut rows = cards.clone().max().unwrap_or(0);
+    if let LogicalKind::SetOperation { operator_type, .. } = &op.kind {
+        rows = match operator_type {
+            T::LogicalUnion => cards.fold(0u64, u64::saturating_add),
+            T::LogicalExcept => cards.next().unwrap_or(0),
+            T::LogicalIntersect => cards.min().unwrap_or(0),
+            _ => rows,
+        };
+        let mut result = RelationStats::new(rows, op.explain_name());
+        for (index, binding) in op.column_bindings().into_iter().enumerate() {
+            let mut inputs = children.iter().filter_map(|child| child.columns.get(index));
+            let mut col = inputs
+                .next()
+                .cloned()
+                .unwrap_or_else(|| ColumnStats::new(binding, "column", DistinctCount::fallback(rows)));
+            col.binding = binding;
+            col.evidence = DomainEvidence::default();
+            for next in inputs {
+                match operator_type {
+                    T::LogicalUnion => {
+                        col.total = DistinctCount::fallback(col.total.count.saturating_add(next.total.count));
+                        col.current = col.current.saturating_add(next.current);
+                    }
+                    T::LogicalIntersect => {
+                        col.total = DistinctCount::fallback(col.total.count.min(next.total.count));
+                        col.current = col.current.min(next.current);
+                    }
+                    _ => {}
+                }
+            }
+            result.columns.push(col);
+        }
+        if *operator_type == T::LogicalUnion
+            && children.iter().all(|c| c.columns.len() == result.columns.len())
+        {
+            for input in children {
+                if input.arms.is_empty() {
+                    result.arms.push(UnionArm {
+                        rows: input.cardinality,
+                        domains: input.columns.iter().map(|c| c.current).collect(),
+                    });
+                } else {
+                    result.arms.extend(input.arms.iter().cloned());
+                }
+            }
+        }
+        result.cap();
+        return result;
+    }
+    if let [left, right] = children {
+        match op.join_type() {
+            Some(JoinType::RightAnti | JoinType::RightSemi) => rows = right.cardinality,
+            Some(JoinType::Anti | JoinType::Semi | JoinType::Single | JoinType::Mark) => {
+                rows = left.cardinality
+            }
+            _ => {}
+        }
+    }
+    combine_stats_of_reorderable_operator(op, children, rows, &[])
 }
 
 /// The comparison type of a join filter, if it contains one.
@@ -605,16 +857,108 @@ mod native_name_tests {
                 ..RelationStats::default()
             };
             let stats = extract_projection_stats(&projection, &child);
-            assert_eq!(stats.column_names[0].as_bytes(), name);
-            assert_eq!(
-                stats.column_distinct_count,
-                vec![DistinctCount {
-                    distinct_count: 17,
-                    from_hll: false
-                }]
-            );
+            assert_eq!(stats.columns[0].name.as_bytes(), name);
+            assert_eq!(stats.columns[0].total, DistinctCount::fallback(17));
             assert_eq!(stats.cardinality, 17);
             assert!(stats.stats_initialized);
+        }
+    }
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+    use roastedduck_types::LogicalType;
+
+    fn column(table: u64) -> Expression {
+        Expression::column_ref("x", LogicalType::INTEGER, ColumnBinding::new(table, 0), 0)
+    }
+
+    fn equal(table: u64, i: i32) -> Expression {
+        Expression::comparison(
+            ExpressionType::CompareEqual,
+            column(table),
+            Expression::constant(Value::integer(i)),
+        )
+    }
+
+    #[test]
+    fn filter_bounds_need_all_alternatives_but_only_one_conjunct() {
+        let key = Some(ColumnBinding::new(1, 0));
+        let alternatives = vec![equal(1, 3), equal(2, 4)];
+        assert_eq!(
+            expression_bound(
+                &Expression::conjunction(ExpressionType::ConjunctionOr, alternatives.clone()),
+                key
+            ),
+            None
+        );
+        assert_eq!(
+            expression_bound(
+                &Expression::conjunction(ExpressionType::ConjunctionAnd, alternatives),
+                key
+            ),
+            Some(1)
+        );
+        let choices = Expression::operator(
+            ExpressionType::CompareIn,
+            LogicalType::BOOLEAN,
+            vec![
+                column(1),
+                Expression::constant(Value::integer(7)),
+                Expression::constant(Value::integer(7)),
+                Expression::constant(Value::null(LogicalType::INTEGER)),
+            ],
+        );
+        assert_eq!(expression_bound(&choices, key), Some(1));
+    }
+
+    #[test]
+    fn repeated_keys_survive_a_limit_more_often_than_unique_keys() {
+        assert_eq!(retained_domain(100, 1000, 100), 65);
+        assert_eq!(retained_domain(1000, 1000, 100), 100);
+        assert_eq!(retained_domain(u64::MAX, u64::MAX, 1), 1);
+        assert_eq!(retained_domain(500, 1000, 0), 0);
+        assert_eq!(retained_domain(0, 0, 100), 0);
+        assert_eq!(estimate_groups(&[0], 0), 0);
+        assert_eq!(estimate_groups(&[25], 25), 25);
+    }
+
+    #[test]
+    fn projection_lookup_uses_table_and_column() {
+        let mut input = RelationStats::new(1000, "input");
+        for (table, n) in [(1, 40), (2, 9)] {
+            input.columns.push(ColumnStats::new(
+                ColumnBinding::new(table, 0),
+                "x",
+                DistinctCount::exact(n),
+            ));
+        }
+        let projection = LogicalOperator::new(LogicalKind::Projection { table_index: 3 })
+            .with_expressions(vec![column(2), column(1)]);
+        let output = extract_projection_stats(&projection, &input);
+        assert_eq!(output.columns[0].current, 9);
+        assert_eq!(output.columns[1].current, 40);
+        assert_eq!(output.columns[1].binding, ColumnBinding::new(3, 1));
+    }
+
+    #[test]
+    fn domain_selection_respects_precision_and_caps_fallbacks() {
+        let span = DistinctCount {
+            count: 25,
+            source: DomainSource::MinMax,
+        };
+        let observed = DistinctCount::exact(14);
+        let large = DistinctCount::fallback(1100);
+        let small = DistinctCount::fallback(500);
+        for (a, b, expected) in [
+            (large, small, small),
+            (large, span, span),
+            (span, observed, observed),
+            (observed, DistinctCount::exact(2), observed),
+        ] {
+            assert_eq!(a.combine(b), expected);
+            assert_eq!(b.combine(a), expected);
         }
     }
 }

@@ -91,6 +91,8 @@ impl<'a> PlanEnumerator<'a> {
             self.plans.insert(set.clone(), node);
             self.estimator.init_cardinality_estimator_props(&set, stats);
         }
+        self.estimator
+            .restrict_filter_domains(relation_stats, self.filters);
     }
 
     /// DuckDB's `CostModel::ComputeCost`: the join's cardinality plus its inputs' costs.
