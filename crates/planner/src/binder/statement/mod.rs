@@ -575,6 +575,7 @@ pub fn bind_pragma_info(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> R
         &mut named_parameters,
         None,
         &function.name,
+        None,
     )?;
     Ok(BoundPragmaInfo {
         named_parameters,

@@ -590,6 +590,14 @@ fn run_jobs(jobs: &[Job], scale: f64, writers: &Arc<Vec<TableWriter>>, client: &
 /// (named with `suffix`) of `target`, on the scheduler of `client`. DuckDB generates the
 /// tables one after the other; their rows and the order of the rows are the same.
 pub(crate) fn dsdgen(target: &DsdgenTarget, scale: f64, suffix: &[u8], client: &FunctionClient) -> Result<()> {
+    if scale.is_nan() {
+        return Err(Error::invalid_input("DSDGen requires a valid scale factor"));
+    }
+    if scale > 100_000.0 {
+        return Err(Error::invalid_input(
+            "DSDGen does not support a scale factor exceeding 100000.",
+        ));
+    }
     if scale <= 0.0 {
         // Schema only.
         return Ok(());

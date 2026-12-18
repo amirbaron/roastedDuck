@@ -803,7 +803,15 @@ pub(crate) fn load_tpch_data(
     current_step: Option<usize>,
     client: &FunctionClient,
 ) -> Result<()> {
-    if flt_scale == 0.0 {
+    if flt_scale.is_nan() {
+        return Err(Error::invalid_input("DBGen requires a valid scale factor."));
+    }
+    if flt_scale > 100_000.0 {
+        return Err(Error::invalid_input(
+            "DBGen does not support a scale factor exceeding 100000.",
+        ));
+    }
+    if flt_scale <= 0.0 {
         return Ok(());
     }
     let mut base_context = DbgenContext::default();

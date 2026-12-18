@@ -8,7 +8,7 @@ use roastedduck_ast::{
 };
 use roastedduck_catalog::{CatalogType, EntryKind};
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
-use roastedduck_function::cast::{CastParameters, ValueCast};
+use roastedduck_function::cast::{CastFunctionSet, CastParameters, ValueCast};
 use roastedduck_function::{TableFunction, TableFunctionBindInput};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
@@ -276,9 +276,10 @@ pub(crate) fn bind_named_parameters(
     values: &mut [(ByteString, Value)],
     location: Option<u64>,
     function_name: &str,
+    table_casts: Option<&CastFunctionSet>,
 ) -> Result<()> {
     for (name, value) in values {
-        let Some((_, ty)) = declared
+        let Some((option, ty)) = declared
             .iter()
             .find(|(declared, _)| declared.as_bytes().eq_ignore_ascii_case(name.as_bytes()))
         else {
@@ -298,7 +299,25 @@ pub(crate) fn bind_named_parameters(
             ))
             .with_position(location));
         };
-        if ty.id() != LogicalTypeId::Any {
+        if ty.id() == LogicalTypeId::Any {
+            continue;
+        }
+        if let Some(casts) = table_casts {
+            // FunctionBinder::PlaceOption names the declared option when its
+            // value cannot be converted. PRAGMA retains its own cast behavior.
+            let mut params = CastParameters::try_cast();
+            let converted = value.cast_with(casts, ty, &mut params)?;
+            if let Some(message) = params.take_error_message() {
+                let option = roastedduck_ast::keyword::write_quoted(option, '"');
+                let detail = ByteString::from(message);
+                return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                    "Could not cast value {} to named parameter {option} of type {ty}: {detail}",
+                    value.to_sql_string()
+                ))
+                .with_position(location));
+            }
+            *value = converted;
+        } else {
             *value = value.default_cast_as(ty)?;
         }
     }
@@ -578,6 +597,7 @@ pub fn bind_table_function(
         &mut named.0,
         location,
         &table_function.name,
+        Some(&context.casts),
     )?;
     let input_table = if let Some(subquery) = &subquery {
         InputTable {
