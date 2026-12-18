@@ -388,14 +388,14 @@ impl Timer {
         })
     }
 
-    fn end(timer: Option<Self>) {
+    fn end(timer: Option<Self>, digits: usize) {
         let Some(timer) = timer else {
             return;
         };
-        let real = timer.start.elapsed().as_millis() as f64 * 0.001;
+        let real = timer.start.elapsed().as_secs_f64();
         let (user, system) = resource_usage();
         ShellState::printf_stdout(format!(
-            "Run Time (s): real {real:.3} user {:.6} sys {:.6}\n",
+            "Run Time (s): real {real:.digits$} user {:.6} sys {:.6}\n",
             user - timer.user,
             system - timer.system
         ));
@@ -409,6 +409,7 @@ pub struct Shell {
     pub db: Option<Database>,
     pub conn: Option<Connection>,
     pub state: ShellState,
+    active_read_files: std::collections::HashSet<std::path::PathBuf>,
 }
 
 impl Shell {
@@ -417,6 +418,7 @@ impl Shell {
             db: None,
             conn: None,
             state,
+            active_read_files: Default::default(),
         }
     }
 
@@ -652,7 +654,7 @@ impl Shell {
     /// terminal with the progress bar on, the progress of a long query is shown while it
     /// runs.
     fn send_statement(&mut self, statement: SqlStatement, materialize: bool) -> Result<QueryResult> {
-        let Self { db, conn, state } = self;
+        let Self { db, conn, state, .. } = self;
         let Some(conn) = conn.as_mut() else {
             return Err(roastedduck::Error::internal_with_stack_trace(
                 "Attempted to dereference unique_ptr that is NULL!",
@@ -811,8 +813,8 @@ impl Shell {
     }
 
     fn execute_sql_statements(&mut self, sql: &[u8]) -> Result<SuccessState> {
-        let statements = self.conn()?.parse_statements_to_run(sql)?;
-        for mut statement in statements {
+        let mut statements = self.conn()?.iterate_statements(sql)?;
+        while let Some(mut statement) = statements.next_statement(self.conn()?)? {
             if self.state.agent.active
                 && let SqlStatementKind::Explain(explain) = &mut statement.kind
                 && explain.explain_format == roastedduck_ast::ExplainFormat::Default
@@ -1153,18 +1155,23 @@ impl Shell {
             self.state.print_err(".read cannot be used in -safe mode\n");
             return false;
         }
-        let path = roastedduck_function::file_system::native_path(file).ok();
-        let opened = path
-            .as_ref()
-            .and_then(|path| std::fs::metadata(path).ok())
-            .filter(std::fs::Metadata::is_file)
-            .and_then(|_| path.as_ref().and_then(|path| File::open(path).ok()));
-        let Some(handle) = opened else {
+        let opened = roastedduck_function::file_system::native_path(file)
+            .ok()
+            .and_then(|path| path.canonicalize().ok())
+            .filter(|path| path.is_file())
+            .and_then(|path| File::open(&path).ok().map(|file| (path, file)));
+        let Some((path, handle)) = opened else {
             self.state.print_err(roastedduck_common::byte_format!(
                 "Error: cannot open \"{file}\"\n"
             ));
             return false;
         };
+        if !self.active_read_files.insert(path.clone()) {
+            self.state.print_err(roastedduck_common::byte_format!(
+                "Error: recursive .read of \"{file}\"\n"
+            ));
+            return false;
+        }
         let saved_input = std::mem::replace(
             &mut self.state.input,
             Input::Reader(BufReader::new(Box::new(handle))),
@@ -1173,6 +1180,7 @@ impl Shell {
         let rc = self.process_input(InputMode::File);
         self.state.input = saved_input;
         self.state.lineno = saved_lineno;
+        self.active_read_files.remove(&path);
         rc == 0
     }
 
@@ -1181,22 +1189,33 @@ impl Shell {
         let args: Vec<ByteString> = args.iter().map(|arg| arg.as_ref().into()).collect();
         let mut name: Option<&[u8]> = None;
         let mut debug = false;
-        let mut mode = RenderMode::Semi;
+        let mut format = true;
+        const USAGE: &str = "Usage: .schema ?--indent|--no-indent? ?LIKE-PATTERN?\n";
         for arg in &args[1..] {
-            if option_match_bytes(arg, b"indent") {
-                mode = RenderMode::Pretty;
+            if option_match_bytes(arg, b"indent") || option_match_bytes(arg, b"format") {
+                format = true;
+            } else if option_match_bytes(arg, b"no-indent") || option_match_bytes(arg, b"no-format") {
+                format = false;
             } else if option_match_bytes(arg, b"debug") {
                 debug = true;
+            } else if arg.as_bytes().starts_with(b"-") {
+                self.state.print_err(roastedduck_common::byte_format!("Error: unknown option \"{arg}\"\n"));
+                self.state.print_err(USAGE);
+                return Ok(false);
             } else if name.is_none() {
                 name = Some(arg.as_bytes());
             } else {
-                self.state.print_err("Usage: .schema ?--indent? ?LIKE-PATTERN?\n");
+                self.state.print_err(USAGE);
                 return Ok(false);
             }
         }
-        let mut renderer = renderer_for(&self.state, mode);
+        let mut renderer = renderer_for(&self.state, RenderMode::Semi);
         renderer.settings_mut().show_header = false;
-        let mut select = ByteString::from("SELECT sql FROM sqlite_master WHERE ");
+        let mut select = ByteString::from(if format {
+            "SELECT duckdb_format_sql(sql) FROM sqlite_master WHERE "
+        } else {
+            "SELECT sql FROM sqlite_master WHERE "
+        });
         if let Some(name) = name {
             let glob = name.iter().any(|c| matches!(c, b'*' | b'?' | b'['));
             select += if name.contains(&b'.') {
@@ -1539,7 +1558,7 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
         }
         let timer = Timer::begin(self.state.enable_timer);
         let success = self.execute_sql(sql);
-        Timer::end(timer);
+        Timer::end(timer, self.state.timer_digits);
         if success != SuccessState::Success {
             return 1;
         }
@@ -1563,7 +1582,7 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
         } else {
             let timer = Timer::begin(self.state.enable_timer);
             let result = self.execute_sql(sql);
-            Timer::end(timer);
+            Timer::end(timer, self.state.timer_digits);
             if result == SuccessState::Failure && bail {
                 return 1;
             }
@@ -1876,7 +1895,7 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
             state.out.replace(OutputTarget::Pipe { child, stdin });
         } else {
             let Some(target) = state.open_output_file(&file) else {
-                if file == "off" {
+                if file != "off" {
                     state.print_err(roastedduck_common::byte_format!(
                         "Error: cannot write to \"{file}\"\n"
                     ));
@@ -2108,7 +2127,7 @@ pub fn parse_qualified_name_components(
 /// quoted arguments, and C escapes resolved outside single quotes.
 /// The shell tokenizer owns C-string argument bytes, including escape-decoded bytes.
 pub fn split_meta_command_bytes(bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut args = Vec::new();
+    let mut args: Vec<Vec<u8>> = Vec::new();
     // Skip the initial dot.
     let mut pos = 1;
     while pos < bytes.len() {
@@ -2116,6 +2135,15 @@ pub fn split_meta_command_bytes(bytes: &[u8]) -> Vec<Vec<u8>> {
             pos += 1;
         }
         if pos >= bytes.len() {
+            break;
+        }
+        // Leave the system shell's quoting and pipelines intact. Resolve prefixes
+        // through the same command table as dispatch (including .sh).
+        if args.len() == 1
+            && let Ok(command) = metadata_command::find_metadata_command_bytes(&args[0])
+            && matches!(command.command, "shell" | "system")
+        {
+            args.push(bytes[pos..].to_vec());
             break;
         }
         let mut arg = Vec::new();

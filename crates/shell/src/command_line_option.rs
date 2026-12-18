@@ -240,13 +240,8 @@ fn format_sql(shell: &mut Shell, input: &[u8]) -> roastedduck::Result<()> {
     for row in 0..result.row_count() {
         let mut text = result.value(0, row).to_varchar_bytes()?;
         text.push_bytes(b"\n");
-        if shell.state.stdout_is_console && highlight::is_enabled() {
-            shell.state.detect_dark_light_mode();
-            let tokens = crate::linenoise::highlighting::tokenize(&text, false);
-            shell.state.print(crate::linenoise::highlighting::highlight_text(&text, 0, text.len(), &tokens));
-        } else {
-            shell.state.print(text);
-        }
+        let formatted = shell.state.highlight_sql(&text);
+        shell.state.print(formatted);
     }
     Ok(())
 }
@@ -387,7 +382,7 @@ fn set_agent_mode(shell: &mut Shell, args: &[ByteString]) -> MetadataResult {
 }
 
 /// `command_line_options`, in DuckDB's order.
-pub static COMMAND_LINE_OPTIONS: [CommandLineOption; 45] = [
+pub static COMMAND_LINE_OPTIONS: [CommandLineOption; 46] = [
     option(
         "agent", 0, "", Some(set_agent_mode), None,
         "render output for an AI coding agent (compact markdown tables with a loud row/byte cap and a result hash, JSON errors, compact plans, cost estimates and progress on stderr). Default: on when an agent's environment variable is set, stdout is not a terminal and no output mode is given; DUCKDB_AGENT_MODE=1 / 0 forces it on / off",
@@ -568,6 +563,7 @@ pub static COMMAND_LINE_OPTIONS: [CommandLineOption; 45] = [
         Some(toggle_list_mode),
         "set output mode to 'list'",
     ),
+    option("manual", 1, "FUNCTION", None, Some(crate::manual::command), "show the manual page for a SQL function and exit"),
     option(
         "markdown",
         0,

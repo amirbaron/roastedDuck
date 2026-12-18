@@ -46,8 +46,6 @@ pub enum RenderMode {
     Describe,
     /// ASCII unit and record separators (0x1F/0x1E).
     Ascii,
-    /// Pretty-printed schemas.
-    Pretty,
     /// A JSON array.
     Json,
     /// Markdown tables.
@@ -82,7 +80,6 @@ impl RenderMode {
             Self::Explain => "explain",
             Self::Describe => "describe",
             Self::Ascii => "ascii",
-            Self::Pretty => "prettyprint",
             Self::Json => "json",
             Self::Markdown => "markdown",
             Self::Table => "table",
@@ -337,6 +334,7 @@ pub struct ShellState {
     pub highlight_mode: HighlightMode,
     /// `.timer` (the static `enableTimer`).
     pub enable_timer: bool,
+    pub timer_digits: usize,
 }
 
 impl ShellState {
@@ -409,6 +407,7 @@ impl ShellState {
             pager_is_active: false,
             highlight_mode: HighlightMode::Automatic,
             enable_timer: false,
+            timer_digits: 3,
         }
     }
 
@@ -524,12 +523,6 @@ impl ShellState {
     /// `GetSchemaLine`.
     pub fn schema_line(text: &str, tail: &str) -> String {
         format!("{text}{tail}")
-    }
-
-    /// `GetSchemaLineN`: the first `n` bytes of `text`.
-    pub fn schema_line_n(text: &[u8], n: usize, tail: &str) -> String {
-        let text = &text[..n.min(text.len())];
-        format!("{}{tail}", String::from_utf8_lossy(text))
     }
 
     /// `ColumnTypeIsInteger`.
@@ -748,6 +741,15 @@ impl ShellState {
         }
     }
 
+    pub fn highlight_sql<'a>(&mut self, sql: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        if !self.stdout_is_console || !highlight::is_enabled() {
+            return std::borrow::Cow::Borrowed(sql);
+        }
+        self.detect_dark_light_mode();
+        let tokens = crate::linenoise::highlighting::tokenize(sql, false);
+        crate::linenoise::highlighting::highlight_text(sql, 0, sql.len(), &tokens).into()
+    }
+
     /// `DetectDarkLightMode`: on a terminal, the color scheme follows its background.
     pub fn detect_dark_light_mode(&mut self) {
         if !highlight::is_enabled() || self.highlight_mode != HighlightMode::Automatic || !self.stdout_is_console {
@@ -892,7 +894,8 @@ impl ShellState {
 
     /// `ShouldUsePager()`: only for results to an interactive terminal.
     pub fn should_use_pager(&mut self) -> bool {
-        if !self.out.is_stdout()
+        if self.safe_mode
+            || !self.out.is_stdout()
             || !self.stdout_is_console
             || !self.outfile.is_empty()
             || !self.stdin_is_interactive
@@ -919,6 +922,9 @@ impl ShellState {
     /// `SetupPager`: the output goes to the pager until [`ShellState::finish_pager`].
     /// Returns whether the pager started.
     pub fn setup_pager(&mut self) -> bool {
+        if self.safe_mode {
+            return false;
+        }
         // A pager that exits early makes writes fail with SIGPIPE: treat that as an
         // interrupt (`StartPagerDisplay`).
         crate::interrupt::install(libc::SIGPIPE);
@@ -1063,14 +1069,14 @@ pub fn home_directory() -> String {
     std::env::var("HOME").unwrap_or_default()
 }
 
-/// `system()`: runs `command` with `/bin/sh -c`, returning its exit status as `system`
-/// reports it (the wait status), -1 if it could not start. Like `system`, it leaves the
+/// `system()`: runs `command` with `/bin/sh -c`, returning its exit code, the wait
+/// status for a signal, or -1 if it could not start. Like `system`, it leaves the
 /// shell's buffered output in its buffer.
 pub fn run_system(command: &str) -> i32 {
     match Command::new("/bin/sh").arg("-c").arg(command).status() {
         Ok(status) => {
             use std::os::unix::process::ExitStatusExt;
-            status.into_raw()
+            status.code().unwrap_or_else(|| status.into_raw())
         }
         Err(_) => -1,
     }

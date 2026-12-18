@@ -534,6 +534,27 @@ impl<'a> Linenoise<'a> {
             let completions = &self.completion_list.completions;
             let has_ties = completions.len() > 1 && completions[0].score == completions[1].score;
             if has_ties {
+                // Only compare the completed text. The suffix following the
+                // cursor is common to every candidate and must stay in place.
+                let first = &completions[0];
+                let mut prefix = &first.completion[..first.cursor_pos];
+                for other in &completions[1..] {
+                    let common = prefix.iter()
+                        .zip(&other.completion[..other.cursor_pos])
+                        .take_while(|(left, right)| left == right)
+                        .count();
+                    prefix = &prefix[..common];
+                }
+                // Different UTF-8 characters can share their initial bytes.
+                if let Ok(text) = std::str::from_utf8(&first.completion) {
+                    while !text.is_char_boundary(prefix.len()) {
+                        prefix = &prefix[..prefix.len() - 1];
+                    }
+                }
+                if prefix.len() > self.pos && prefix.len() + self.buf.len() - self.pos < self.buflen {
+                    self.buf.splice(..self.pos, prefix.iter().copied());
+                    self.pos = prefix.len();
+                }
                 self.completion_idx = None;
                 self.render_completion_suggestion = true;
             } else {
@@ -617,7 +638,7 @@ impl<'a> Linenoise<'a> {
                 }
                 let mut completion = accepted.completion.clone();
                 completion.truncate(self.buflen.saturating_sub(1));
-                self.pos = accepted.cursor_pos;
+                self.pos = accepted.cursor_pos.min(completion.len());
                 self.buf = completion;
             }
         }

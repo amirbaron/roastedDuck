@@ -375,6 +375,24 @@ fn toggle_log<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataR
     Ok(MetadataResult::Success)
 }
 
+fn print_history<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    if args.len() > 2 {
+        return Ok(MetadataResult::PrintUsage);
+    }
+    let rows = shell.query("SELECT id, sql FROM shell_history()")?;
+    let limit = args.get(1).map_or(usize::MAX, |arg| ShellState::string_to_int(arg) as usize);
+    for row in rows.row_count().saturating_sub(limit)..rows.row_count() {
+        let id = rows.value(0, row).to_varchar()?;
+        let sql = rows.value(1, row).to_varchar()?;
+        let prefix = format!("{id:>5}  ");
+        let padding = " ".repeat(prefix.len());
+        let text = shell.state.highlight_sql(sql.as_bytes());
+        let text = String::from_utf8_lossy(&text).replace('\n', &format!("\n{padding}"));
+        shell.state.print(format!("{prefix}{text}\n"));
+    }
+    Ok(MetadataResult::Success)
+}
+
 fn set_max_bytes<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
     match args {
         [_] => shell.state.print(format!("current max bytes: {}\n", shell.state.agent.max_bytes)),
@@ -538,7 +556,7 @@ fn display_schemas<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<Meta
     Ok(success_or_fail_bool(shell.display_schemas(args)?))
 }
 
-/// `.shell` / `.system CMD ARGS...`: arguments without spaces are double-quoted.
+/// `.shell` and `.system` receive the rest of the line verbatim.
 fn run_shell_command(shell: &mut Shell, args: &[String]) -> Result<MetadataResult> {
     let state = &shell.state;
     if state.safe_mode {
@@ -548,19 +566,9 @@ fn run_shell_command(shell: &mut Shell, args: &[String]) -> Result<MetadataResul
     if args.len() < 2 {
         return Ok(MetadataResult::PrintUsage);
     }
-    let quote = |arg: &str| {
-        if arg.contains(' ') {
-            arg.to_owned()
-        } else {
-            format!("\"{arg}\"")
-        }
-    };
-    let command = args[1..]
-        .iter()
-        .map(|arg| quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let rc = crate::state::run_system(&command);
+    crate::output::flush_shell_output();
+    crate::printer::flush_stdout();
+    let rc = crate::state::run_system(&args[1]);
     if rc != 0 {
         state.print_err(format!("System command returns {rc}\n"));
     }
@@ -596,6 +604,22 @@ fn set_startup_text(shell: &mut Shell, args: &[String]) -> Result<MetadataResult
 }
 
 /// `.version`: the library version, then the compiler that built the shell.
+fn show_about(shell: &mut Shell, _args: &[String]) -> Result<MetadataResult> {
+    shell.state.print(format!(
+        "roastedDuck {} ({})\n\n\
+         DuckDB is an in-process analytical database management system designed for fast \
+         execution of complex SQL queries. It runs embedded within its host process with \
+         no external dependencies, and is optimized for OLAP workloads using a columnar, \
+         vectorized execution engine.\n\n\
+         roastedDuck is a Rust port of DuckDB. The original DuckDB is developed and \
+         maintained by the DuckDB Foundation and available under the MIT License.\n\
+         For more information, visit https://duckdb.org or https://github.com/duckdb/duckdb.\n\n",
+        roastedduck::Database::library_version(),
+        roastedduck::Database::release_codename(),
+    ));
+    Ok(MetadataResult::Success)
+}
+
 fn show_version(shell: &mut Shell, _args: &[String]) -> Result<MetadataResult> {
     shell.state.print(format!(
         "roastedDuck {} ({}) {}\n",
@@ -951,6 +975,10 @@ fn set_pager<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataRe
         }
         b"off" => state.pager_mode = PagerMode::Off,
         b"automatic" => state.pager_mode = PagerMode::Automatic,
+        _ if state.safe_mode => {
+            state.print_err(".pager cannot be used in -safe mode\n");
+            return Ok(MetadataResult::Fail);
+        }
         command => state.pager_command = command.into(),
     }
     Ok(MetadataResult::Success)
@@ -978,6 +1006,17 @@ fn enable_safe_mode(shell: &mut Shell, _args: &[String]) -> Result<MetadataResul
 }
 
 fn toggle_timer<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    if !(2..=3).contains(&args.len()) {
+        return Ok(MetadataResult::PrintUsage);
+    }
+    if let Some(value) = args.get(2) {
+        let digits = ShellState::string_to_int(value);
+        if !(0..=9).contains(&digits) {
+            shell.state.print_err(".timer DIGITS must be between 0 and 9\n");
+            return Ok(MetadataResult::Fail);
+        }
+        shell.state.timer_digits = digits as usize;
+    }
     shell.state.enable_timer = shell.state.string_to_bool(&args[1]);
     Ok(MetadataResult::Success)
 }
@@ -1005,7 +1044,8 @@ const fn command(
 }
 
 /// `metadata_commands`, in DuckDB's order.
-pub static METADATA_COMMANDS: [MetadataCommand; 68] = [
+pub static METADATA_COMMANDS: [MetadataCommand; 71] = [
+    command("about", 0, Some(show_about), "", "Show information about DuckDB", 0, Some("")),
     command(
         "bail",
         2,
@@ -1259,6 +1299,10 @@ pub static METADATA_COMMANDS: [MetadataCommand; 68] = [
     )
     .with_byte_callback(toggle_highlight_result),
     command(
+        "history", 0, Some(print_history), "?N?", "Print the command history", 0,
+        Some("Use the shell_history() table function to query the history."),
+    ).with_byte_callback(print_history),
+    command(
         "import",
         0,
         Some(import_data),
@@ -1334,6 +1378,10 @@ pub static METADATA_COMMANDS: [MetadataCommand; 68] = [
         Some(""),
     )
     .with_byte_callback(toggle_log),
+    command(
+        "manual", 0, Some(crate::manual::display), "FUNCTION", "Show the manual page for a SQL function", 0,
+        Some("Displays the signatures, descriptions and examples of all overloads of FUNCTION.\nFUNCTION may be qualified: [database.][schema.]function."),
+    ).with_byte_callback(crate::manual::display),
     command(
         "maxbytes",
         0,
@@ -1580,7 +1628,7 @@ pub static METADATA_COMMANDS: [MetadataCommand; 68] = [
         "?PATTERN?",
         "Show the CREATE statements matching PATTERN",
         0,
-        Some("Options:\n\t--indent\tTry to pretty-print the schema"),
+        Some("Pretty-print by default. Use --no-indent or --no-format for the stored SQL."),
     )
     .with_byte_callback(display_schemas),
     command(
@@ -1650,10 +1698,10 @@ pub static METADATA_COMMANDS: [MetadataCommand; 68] = [
     .with_byte_callback(set_thousand_sep),
     command(
         "timer",
-        2,
+        0,
         Some(toggle_timer),
-        "on|off",
-        "Turn SQL timer on or off",
+        "on|off [DIGITS]",
+        "Turn SQL timer on or off, DIGITS decimals for the real time (default 3)",
         0,
         Some(""),
     )

@@ -1566,111 +1566,9 @@ impl ShellRenderer for ModeSemiRenderer {
     }
 }
 
-/// The `.schema --indent` renderer (`ModePrettyRenderer`).
-#[derive(Debug)]
-struct ModePrettyRenderer {
-    settings: RendererSettings,
-}
-
-/// `wsToEol`: whether only whitespace and comments remain on the line.
-fn ws_to_eol(z: &[u8]) -> bool {
-    for (i, &c) in z.iter().enumerate() {
-        if c == b'\n' {
-            return true;
-        }
-        if is_space(c) {
-            continue;
-        }
-        return c == b'-' && z.get(i + 1) == Some(&b'-');
-    }
-    true
-}
-
 /// `StringUtil::CharacterIsSpace`.
 pub fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
-}
-
-impl ShellRenderer for ModePrettyRenderer {
-    row_renderer!();
-    row_pager!();
-
-    fn render_row(&mut self, out: &mut dyn PrintStream, _metadata: &ResultMetadata, row: &RowData) {
-        let [statement] = row.data.as_slice() else {
-            return;
-        };
-        if statement.starts_with(b"CREATE VIEW") || statement.starts_with(b"CREATE TRIG") {
-            out.print_bytes(statement);
-            out.print(";\n");
-            return;
-        }
-        // Collapse whitespace, dropping it after `(` and before `(` or `)`.
-        let source = statement.as_bytes();
-        let mut z: Vec<u8> = Vec::with_capacity(source.len());
-        let start = source.iter().take_while(|&&c| is_space(c)).count();
-        for &c in &source[start..] {
-            if is_space(c) {
-                if z.last() == Some(&b'\r') {
-                    *z.last_mut().unwrap_or(&mut 0) = b'\n';
-                }
-                if z.last().is_some_and(|&last| is_space(last) || last == b'(') {
-                    continue;
-                }
-            } else if (c == b'(' || c == b')') && z.last().is_some_and(|&last| is_space(last)) {
-                z.pop();
-            }
-            z.push(c);
-        }
-        while z.last().is_some_and(|&last| is_space(last)) {
-            z.pop();
-        }
-        if z.len() >= 79 {
-            // A long statement: one line per element of the outer parentheses.
-            let mut n_paren = 0;
-            let mut c_end = 0u8;
-            let mut n_line = 0;
-            let mut line: Vec<u8> = Vec::new();
-            let mut i = 0;
-            while i < z.len() {
-                let c = z[i];
-                if c == c_end {
-                    c_end = 0;
-                } else if c == b'"' || c == b'\'' || c == b'`' {
-                    c_end = c;
-                } else if c == b'[' {
-                    c_end = b']';
-                } else if c == b'-' && z.get(i + 1) == Some(&b'-') {
-                    c_end = b'\n';
-                } else if c == b'(' {
-                    n_paren += 1;
-                } else if c == b')' {
-                    n_paren -= 1;
-                    if n_line > 0 && n_paren == 0 && !line.is_empty() {
-                        out.print(&ShellState::schema_line_n(&line, line.len(), "\n"));
-                        line.clear();
-                    }
-                }
-                line.push(c);
-                if n_paren == 1
-                    && c_end == 0
-                    && (c == b'(' || c == b'\n' || (c == b',' && !ws_to_eol(&z[i + 1..])))
-                {
-                    if c == b'\n' {
-                        line.pop();
-                    }
-                    out.print(&ShellState::schema_line_n(&line, line.len(), "\n  "));
-                    line.clear();
-                    n_line += 1;
-                    while z.get(i + 1).is_some_and(|&next| is_space(next)) {
-                        i += 1;
-                    }
-                }
-                i += 1;
-            }
-            z = line;
-        }
-        out.print(&ShellState::schema_line(&String::from_utf8_lossy(&z), ";\n"));
-    }
 }
 
 /// Prints the duckbox renderer's pieces, highlighted if results are
@@ -2035,7 +1933,6 @@ pub fn renderer_for(state: &ShellState, mode: RenderMode) -> Box<dyn ShellRender
         }),
         RenderMode::Insert => Box::new(ModeInsertRenderer { settings: settings() }),
         RenderMode::Semi => Box::new(ModeSemiRenderer { settings: settings() }),
-        RenderMode::Pretty => Box::new(ModePrettyRenderer { settings: settings() }),
         RenderMode::Column => Box::new(ModeColumnRenderer(ColumnRendererState::new(state))),
         RenderMode::Table => Box::new(ModeTableRenderer(ColumnRendererState::new(state))),
         RenderMode::Markdown if state.agent.active => Box::new(agent_markdown::AgentMarkdown::new(state)),

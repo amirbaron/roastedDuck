@@ -1056,8 +1056,23 @@ impl LogManager {
         self.lock().config.disabled_log_types = types;
     }
 
+    // Log before acquiring the manager lock: the global logger takes that lock too.
+    fn resolve_sink_name<'a>(&self, name: &'a str) -> &'a str {
+        if name.eq_ignore_ascii_case("shell_log_storage") {
+            self.log_global(
+                "",
+                LogLevel::Warning,
+                "The log sink 'shell_log_storage' has been renamed to 'shell_log_sink', the old name is deprecated",
+            );
+            "shell_log_sink"
+        } else {
+            name
+        }
+    }
+
     /// `LogManager::SetLogStorage` (`SET logging_storage`).
     pub(crate) fn set_storage(&self, name: &str) -> Result<()> {
+        let name = self.resolve_sink_name(name);
         let mut state = self.lock();
         if name.eq_ignore_ascii_case(FILE_STORAGE) && state.config.storage != FILE_STORAGE {
             return Err(Error::new(
@@ -1071,8 +1086,9 @@ impl LogManager {
 
     /// `LogManager::SetConfig`: the storage switches first.
     pub(crate) fn set_config(&self, config: LogConfig) -> Result<()> {
+        let name = self.resolve_sink_name(&config.storage);
         let mut state = self.lock();
-        state.set_storage(&config.storage)?;
+        state.set_storage(name)?;
         let storage = state.config.storage.clone();
         state.config = LogConfig { storage, ..config };
         Ok(())

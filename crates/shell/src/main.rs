@@ -9,6 +9,7 @@ mod helpers;
 mod highlight;
 mod interrupt;
 mod linenoise;
+mod manual;
 mod metadata_command;
 mod output;
 mod printer;

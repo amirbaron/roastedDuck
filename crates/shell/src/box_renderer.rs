@@ -1670,7 +1670,20 @@ fn render_type(ty: &LogicalType) -> String {
             Some(child) => format!("{}[]", render_type(child)),
             None => ty.to_string().to_lowercase(),
         },
-        _ => ty.to_string().to_lowercase(),
+        _ => {
+            // Quoted ENUM labels are case-sensitive. Doubled apostrophes toggle
+            // twice and leave the rest of a quoted label untouched.
+            let name = ty.to_string();
+            let mut quoted = false;
+            name.chars()
+                .map(|ch| {
+                    if ch == '\'' {
+                        quoted = !quoted;
+                    }
+                    if quoted { ch } else { ch.to_ascii_lowercase() }
+                })
+                .collect()
+        }
     }
 }
 
