@@ -110,3 +110,20 @@ fn parse_failure_belongs_to_the_transaction_at_the_cursor() -> Result<()> {
     connection.query("ROLLBACK")?;
     Ok(())
 }
+
+#[test]
+fn submitted_stream_exposes_schema_before_a_runtime_error() -> Result<()> {
+    let mut connection = Database::open_in_memory()?.connect()?;
+    let sql = "SELECT CAST('bad' AS INTEGER) AS v";
+    let statement = connection.extract_statements(sql)?.remove(0);
+    let pending = connection.pending_query(sql, statement, Streaming::ReadOnly)?;
+    let QueryResult::Stream(stream) = connection.submit_pending(&pending)? else {
+        return Err(Error::internal("Expected a read-only stream"));
+    };
+    assert_eq!(stream.names()[0].as_bytes(), b"v");
+    let failure = connection.fetch(&stream).unwrap_err();
+    assert_eq!(failure.kind(), ErrorKind::Conversion);
+    assert!(!connection.stream_is_open(&stream));
+    assert_eq!(connection.query("SELECT 1")?.row_count(), 1);
+    Ok(())
+}

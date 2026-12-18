@@ -772,10 +772,21 @@ impl Connection {
         }
     }
 
+    /// Return a stream as soon as its schema is known, as in DuckDB 2.0's
+    /// `Connection::Submit`. The first fetch drives execution. A statement
+    /// that cannot stream still runs to completion before the caller sees it.
+    pub fn submit_pending(&mut self, pending: &PendingQuery) -> Result<QueryResult> {
+        self.start_pending_result(pending, false)
+    }
+
     /// Runs the pending query to completion and returns its result (DuckDB's
     /// `PendingQueryResult::Execute`): materialized, or a [`StreamQueryResult`] if the query
     /// streams its result.
     pub fn execute_pending(&mut self, pending: &PendingQuery) -> Result<QueryResult> {
+        self.start_pending_result(pending, true)
+    }
+
+    fn start_pending_result(&mut self, pending: &PendingQuery, prefetch: bool) -> Result<QueryResult> {
         let active = self.active(pending.id).ok_or_else(closed_pending_error)?;
         if let ActiveState::Ended(outcome) = &active.state {
             let outcome = outcome.clone();
@@ -784,15 +795,17 @@ impl Connection {
         }
         let streaming = matches!(&active.state, ActiveState::Running(run) if run.streaming);
         if streaming {
-            let scope = self.query_scope();
-            let active = self.active(pending.id).ok_or_else(closed_pending_error)?;
-            let ActiveState::Running(run) = &mut active.state else {
-                unreachable!("checked to be running above")
-            };
-            let filled = run.execute_until_ready();
-            drop(scope);
-            if let Err(error) = filled {
-                return Err(self.fail_active_query(error));
+            if prefetch {
+                let scope = self.query_scope();
+                let active = self.active(pending.id).ok_or_else(closed_pending_error)?;
+                let ActiveState::Running(run) = &mut active.state else {
+                    unreachable!("checked to be running above")
+                };
+                let filled = run.execute_until_ready();
+                drop(scope);
+                if let Err(error) = filled {
+                    return Err(self.fail_active_query(error));
+                }
             }
             let active = self.active(pending.id).ok_or_else(closed_pending_error)?;
             let ActiveState::Running(run) = &active.state else {

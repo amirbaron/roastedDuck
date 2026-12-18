@@ -698,7 +698,7 @@ impl Shell {
             }
             display.finish(state, db.as_ref());
         }
-        conn.execute_pending(&pending)
+        conn.submit_pending(&pending)
     }
 
     /// `UseDescribeRenderMode`: whether `statement` is `DESCRIBE table` or
