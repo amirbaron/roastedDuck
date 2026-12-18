@@ -312,14 +312,26 @@ fn remap_cast(
     remap_map: &CaseInsensitiveMap<RemapEntry, ByteString>,
 ) -> Result<LogicalType> {
     let fields = type_fields(ty)?;
+    // The source is cast once, even if multiple output fields reuse it.
+    let mut by_source = std::collections::HashMap::new();
+    for (_, entry) in remap_map.iter() {
+        let Some(index) = entry.index else { continue };
+        let first = by_source.entry(index).or_insert(entry);
+        if first.target_type != entry.target_type {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "remap_struct cannot map a single source field to targets of different types ('{}' and '{}')",
+                first.target_type,
+                entry.target_type
+            )));
+        }
+    }
     let remapped: Vec<(ByteString, LogicalType)> = fields
         .into_iter()
         .enumerate()
         .map(|(index, (name, child_type))| {
-            let entry = remap_map.iter().find(|(_, entry)| entry.index == Some(index));
-            let child_type = match entry {
+            let child_type = match by_source.get(&index) {
                 None => child_type,
-                Some((_, entry)) => match (&entry.children, is_remappable(&child_type)) {
+                Some(entry) => match (&entry.children, is_remappable(&child_type)) {
                     (Some(children), true) => remap_cast(&child_type, children)?,
                     _ => entry.target_type.clone(),
                 },

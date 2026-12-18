@@ -1083,32 +1083,31 @@ fn bind_bound_pivot(scope: &mut BindScope<'_>, pivot: &mut PivotRef, alias: &[u8
         };
         bind_table_ref(&mut child_scope, &mut pivot.source)?
     };
+    if !child_binder.correlated_columns.is_empty() {
+        return Err(Error::binder(
+            "PIVOT is not supported in correlated subqueries yet",
+        ));
+    }
     let mut aggregates = extract_pivot_aggregates(&child.plan)?;
     if aggregates.len() < bound.aggregate_names.len() {
         // Identical aggregates were merged: expand them back by name.
-        let mut unique_names: Vec<&ByteString> = Vec::new();
-        for name in &bound.aggregate_names {
-            if !unique_names.contains(&name) {
-                unique_names.push(name);
-            }
-        }
-        if unique_names.len() != aggregates.len() {
-            return Err(Error::internal(roastedduck_common::byte_format!(
-                "Pivot aggregate mismatch: {} unique names, {} aggregates",
-                unique_names.len(),
-                aggregates.len()
-            )));
-        }
-        aggregates = bound
+        let mut unique_names = HashMap::new();
+        let positions: Vec<_> = bound
             .aggregate_names
             .iter()
             .map(|name| {
-                let position = unique_names
-                    .iter()
-                    .position(|unique| *unique == name)
-                    .unwrap_or(0);
-                aggregates[position].clone()
+                let next = unique_names.len();
+                *unique_names.entry(name.to_ascii_lowercase()).or_insert(next)
             })
+            .collect();
+        if unique_names.len() != aggregates.len() {
+            return Err(Error::binder(
+                "PIVOT: identical aggregates must have the same name - use a single aggregate, or make the aggregates differ",
+            ));
+        }
+        aggregates = positions
+            .into_iter()
+            .map(|position| aggregates[position].clone())
             .collect();
     }
     if aggregates.len() != bound.aggregate_names.len() {

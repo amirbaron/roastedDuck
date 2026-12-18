@@ -682,10 +682,17 @@ impl Sink for PhysicalHashJoin {
 }
 
 impl PhysicalHashJoin {
+    fn probe_spill_types(&self) -> Vec<LogicalType> {
+        // Even a zero-column probe stores its hash for repartitioning.
+        let mut types = self.children[0].types().to_vec();
+        types.push(LogicalType::UBIGINT);
+        types
+    }
+
     /// The memory a thread needs to spill probe rows over the partitions of `radix_bits`
     /// bits (`GetPartitioningSpaceRequirement`).
     fn partitioning_space_requirement(&self, ctx: &ExecutionContext, radix_bits: usize) -> Result<usize> {
-        let layout = TupleDataLayout::new(self.children[0].types().to_vec(), ValidityType::CanHaveNull)?;
+        let layout = TupleDataLayout::new(self.probe_spill_types(), ValidityType::CanHaveNull)?;
         let tuple_width = layout.row_width();
         if tuple_width == 0 {
             return Err(Error::internal(
@@ -819,9 +826,11 @@ impl PhysicalHashJoin {
             .unwrap_or(usize::MAX)
             .saturating_sub(global.probe_side_requirement);
         table.prepare_external_finalize(budget)?;
-        let mut probe_types = self.children[0].types().to_vec();
-        probe_types.push(LogicalType::UBIGINT);
-        let spill = ProbeSpill::new(ctx.env.buffer_manager.clone(), probe_types, table.radix_bits())?;
+        let spill = ProbeSpill::new(
+            ctx.env.buffer_manager.clone(),
+            self.probe_spill_types(),
+            table.radix_bits(),
+        )?;
         global
             .probe_spill
             .set(spill)

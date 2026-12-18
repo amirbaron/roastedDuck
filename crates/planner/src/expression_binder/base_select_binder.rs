@@ -1435,7 +1435,19 @@ pub(crate) fn bind_unnest<B: UnnestTarget + ?Sized>(
                 return Ok(BindResult::Unbound(error));
             }
             let bound = peek_bound(child).ok_or_else(|| Error::internal("unnest argument not bound"))?;
+            if !bound.is_foldable() {
+                return Err(Error::binder(roastedduck_common::byte_format!(
+                    "UNNEST parameter \"{name}\" must be a constant"
+                ))
+                .with_source_range(location, expr.query_location_length));
+            }
             let value = context.evaluator.evaluate_scalar(bound)?;
+            if value.is_null() {
+                return Err(Error::binder(roastedduck_common::byte_format!(
+                    "UNNEST parameter \"{name}\" cannot be NULL"
+                ))
+                .with_source_range(location, expr.query_location_length));
+            }
             match name.as_bytes() {
                 b"recursive" => {
                     if value_get_bool(&value)? {

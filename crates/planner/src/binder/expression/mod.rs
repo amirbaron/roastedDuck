@@ -598,7 +598,7 @@ fn bind_collate<B: ExpressionBinder + ?Sized>(
     if child.has_parameter() {
         return Err(parameter_not_resolved());
     }
-    if child.return_type.id() != LogicalTypeId::Varchar {
+    if child.return_type.id() != LogicalTypeId::Varchar || child.return_type.is_json_type() {
         return Err(Error::binder("collations are only supported for type varchar")
             .with_position(child.query_location));
     }
@@ -964,14 +964,12 @@ fn bind_positional_reference<B: ExpressionBinder + ?Sized>(
     let ParsedExpressionKind::PositionalReference(reference) = &expr.kind else {
         return Err(Error::internal("expected a positional reference"));
     };
-    if depth != 0 {
-        return Err(Error::internal(
-            "Positional reference expression could not be bound",
-        ));
-    }
+    // Alias expansion can copy an outer position into a correlated subquery.
+    // Resolve it here, in the scope that owns the position.
     let mut column = binder.binder_ref().bind_context.position_to_column(reference)?;
     column.alias = std::mem::take(&mut expr.alias);
     column.query_location = expr.query_location;
+    column.query_location_length = expr.query_location_length;
     *expr = column;
     binder.bind_expression(expr, depth, root_expression)
 }
