@@ -208,6 +208,8 @@ pub fn comparison_dashboard(cpp: &[FileResult], rust: &[FileResult]) -> String {
          | Rust passes where C++ skipped | {} |\n\
          | Rust passes where C++ failed or had no verdict | {} |\n\
          | Both engines skipped for the same reason | {} |\n\
+         | Rust failures | {} |\n\
+         | Failures reporting a caught task panic | {} |\n\
          | Rust crashes | {} |\n\
          | Rust timeouts | {} |\n\
          | Missing Rust results | {} |\n\n\
@@ -220,6 +222,17 @@ pub fn comparison_dashboard(cpp: &[FileResult], rust: &[FileResult]) -> String {
         total.rust_pass_cpp_skip,
         total.rust_pass_cpp_other,
         total.both_skip,
+        total.rust_fail,
+        rust_by_file
+            .values()
+            .filter(|row| {
+                row.status == Status::Fail
+                    && row
+                        .failure
+                        .as_ref()
+                        .is_some_and(|failure| failure.message.contains("INTERNAL Error: task panicked:"))
+            })
+            .count(),
         rust_by_file
             .values()
             .filter(|r| r.status == Status::Crash)
@@ -336,6 +349,22 @@ mod tests {
         ];
         let dashboard = comparison_dashboard(&cpp, &rust);
         assert!(dashboard.contains("| test/sql/a | 2 | 1 | 1 | 0 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 50.0% |"));
+    }
+
+    #[test]
+    fn dashboard_distinguishes_caught_panics_from_worker_crashes() {
+        let mut rust = [
+            result("a", Status::Fail, None),
+            result("b", Status::Fail, None),
+            result("c", Status::Crash, None),
+        ];
+        rust[0].failure = Some(crate::outcome::Failure::new(
+            "INTERNAL Error: task panicked: division by zero",
+        ));
+        let dashboard = comparison_dashboard(&[], &rust);
+        assert!(dashboard.contains("| Rust failures | 2 |"));
+        assert!(dashboard.contains("| Failures reporting a caught task panic | 1 |"));
+        assert!(dashboard.contains("| Rust crashes | 1 |"));
     }
 
     #[test]

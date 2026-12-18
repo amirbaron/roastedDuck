@@ -9,6 +9,8 @@
 | Rust passes where C++ skipped | 43 |
 | Rust passes where C++ failed or had no verdict | 0 |
 | Both engines skipped for the same reason | 52 |
+| Rust failures | 1097 |
+| Failures reporting a caught task panic | 4 |
 | Rust crashes | 2 |
 | Rust timeouts | 1 |
 | Missing Rust results | 0 |
