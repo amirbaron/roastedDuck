@@ -633,7 +633,13 @@ fn transform_variant_columns(
             )?;
             let mut vector = Vector::flat(struct_type.clone(), (*count).max(1));
             for (row, value) in values.iter().enumerate() {
-                vector.set_value(row, value)?;
+                // The SQL conversion function returns an encoded null. COPY
+                // preserves SQL NULL on the enclosing optional Parquet group.
+                if chunk_rows[row].is_none() {
+                    vector.set_null(row);
+                } else {
+                    vector.set_value(row, value)?;
+                }
             }
             vectors[index] = vector;
         }

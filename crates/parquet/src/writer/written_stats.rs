@@ -373,6 +373,7 @@ fn collect_unifiers(
         }
         ColumnWriter::Variant(node) => {
             if let ColumnWriter::Struct(inner) = &node.inner {
+                nested.push((inner.schema_index, base_name.clone()));
                 for child in &inner.children {
                     let start = unifiers.len();
                     collect_unifiers(child, base_name.clone(), unifiers, nested);

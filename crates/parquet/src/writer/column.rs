@@ -312,6 +312,9 @@ impl ColumnWriter {
                 let ColumnWriter::Struct(inner) = &mut writer.inner else {
                     return Err(Error::internal("VARIANT writer without its struct"));
                 };
+                // The transformed struct occupies the VARIANT group's schema
+                // slot. Its children follow it just as for an ordinary STRUCT.
+                inner.schema_index = schemas.len();
                 if let Some(typed_value) = inner
                     .children
                     .iter_mut()

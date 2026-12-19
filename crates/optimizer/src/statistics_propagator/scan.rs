@@ -42,6 +42,10 @@ fn derive(expr: &Expression, input: &[BaseStatistics], settings: DivisionSetting
             let child = derive(call.children.first()?, input, settings)?;
             super::function::propagate_struct_extract(expr, &child)
         }
+        ExpressionKind::Function(call) if call.function.name == "variant_extract" => {
+            let child = derive(call.children.first()?, input, settings)?;
+            super::function::propagate_variant_extract(expr, &child)
+        }
         ExpressionKind::Function(call) if call.children.len() == 1 => {
             let child = derive(&call.children[0], input, settings)?;
             super::scalar_bounds::string_unary(&call.function.name, &expr.return_type, &child)
@@ -200,6 +204,22 @@ pub fn check_scan_filter(expr: &Expression, input: &[BaseStatistics], settings: 
     if let Some(result) = string_predicate(expr, input, settings, false) {
         return result;
     }
+    if let ExpressionKind::Between(between) = &expr.kind {
+        let (Some(values), Some(lower), Some(upper)) = (
+            derive(&between.input, input, settings),
+            derive(&between.lower, input, settings),
+            derive(&between.upper, input, settings),
+        ) else {
+            return Prune::NoPruningPossible;
+        };
+        let low = compare_bounds(&values, &lower, between.lower_comparison_type());
+        let high = compare_bounds(&values, &upper, between.upper_comparison_type());
+        return match (low, high) {
+            (Prune::FilterAlwaysFalse, _) | (_, Prune::FilterAlwaysFalse) => Prune::FilterAlwaysFalse,
+            (Prune::FilterAlwaysTrue, Prune::FilterAlwaysTrue) => Prune::FilterAlwaysTrue,
+            _ => Prune::NoPruningPossible,
+        };
+    }
     let ExpressionKind::Comparison(cmp) = &expr.kind else {
         return Prune::NoPruningPossible;
     };
@@ -212,13 +232,21 @@ pub fn check_scan_filter(expr: &Expression, input: &[BaseStatistics], settings: 
     let Some(right) = derive(&cmp.right, input, settings) else {
         return Prune::NoPruningPossible;
     };
+    compare_bounds(&left, &right, expr.expression_type)
+}
+
+fn compare_bounds(
+    left: &BaseStatistics,
+    right: &BaseStatistics,
+    op: roastedduck_ast::ExpressionType,
+) -> Prune {
     if !left.can_have_no_null() || !right.can_have_no_null() {
         return Prune::FilterAlwaysFalse;
     }
-    if let Some(result) = string_comparison(&left, &right, expr.expression_type) {
+    if let Some(result) = string_comparison(left, right, op) {
         return result;
     }
-    match StatisticsPropagator::propagate_comparison(&left, &right, expr.expression_type) {
+    match StatisticsPropagator::propagate_comparison(left, right, op) {
         Prune::FilterFalseOrNull => Prune::FilterAlwaysFalse,
         Prune::FilterTrueOrNull => Prune::NoPruningPossible,
         other => other,

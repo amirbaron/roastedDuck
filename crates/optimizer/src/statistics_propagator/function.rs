@@ -192,7 +192,7 @@ pub(super) fn propagate_scalar_function(
             )))
         }
         b"variant_extract" if child_stats.len() == 2 => {
-            Ok(propagate_variant_extract(expression, child_stats))
+            Ok(propagate_variant_extract(expression, &child_stats[0]))
         }
         b"date_trunc" if child_stats.len() == 2 => {
             Ok(propagate_date_trunc(propagator, expression, child_stats))
@@ -604,9 +604,9 @@ fn propagate_variant_comparator(
 
 /// DuckDB's `VariantExtractPropagateStats`: the statistics of the field (by name) or
 /// element (by 1-based index) of a fully shredded VARIANT, when that is fully shredded too.
-fn propagate_variant_extract(
+pub(super) fn propagate_variant_extract(
     expression: &Expression,
-    child_stats: &[BaseStatistics],
+    variant_stats: &BaseStatistics,
 ) -> Option<BaseStatistics> {
     let ExpressionKind::Function(function) = &expression.kind else {
         return None;
@@ -616,7 +616,6 @@ fn propagate_variant_extract(
         LogicalTypeId::Varchar => VariantPathComponent::Key(path.as_bytes()?.into()),
         _ => VariantPathComponent::Index(path.as_u32()?.checked_sub(1)?),
     };
-    let variant_stats = child_stats.first()?;
     let variant = variant_stats.variant()?;
     if !variant.is_shredded() {
         return None;
