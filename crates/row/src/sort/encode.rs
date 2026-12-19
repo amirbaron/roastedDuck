@@ -92,6 +92,11 @@ impl OrderModifiers {
         }
     }
 
+    /// Whether an encoded column begins with the NULL marker for this ordering.
+    pub fn is_null_sort_key(self, key: &[u8]) -> bool {
+        key.first().copied() == Some(self.validity_bytes().0)
+    }
+
     pub(crate) fn flip(self) -> bool {
         self.order == OrderType::Descending
     }

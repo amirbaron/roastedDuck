@@ -206,7 +206,9 @@ impl PlanGenerator {
             return Ok(plan);
         }
         if join.predicate.is_some() {
-            return Err(Error::not_implemented("ASOF join with an arbitrary predicate"));
+            return Err(Error::not_implemented(
+                "Unsupported ASOF JOIN: the join predicate cannot be evaluated together with these join conditions",
+            ));
         }
         Ok(Arc::new(PhysicalAsOfJoin::new(
             types,
@@ -265,7 +267,8 @@ fn plan_asof_loop_join(
             }
             ExpressionType::CompareEqual
             | ExpressionType::CompareNotequal
-            | ExpressionType::CompareDistinctFrom => {}
+            | ExpressionType::CompareDistinctFrom
+            | ExpressionType::CompareNotDistinctFrom => {}
             _ => return Ok(None),
         }
     }

@@ -25,7 +25,7 @@ use roastedduck_row::sort::{
     ChunkRow, ExternalBlockIteratorState, NullOrder, OrderModifiers, OrderType, SortColumn, SortConfig,
     SortKey, SortStrategy, SortedRun, StrategyGlobalState, StrategyLocalState, decode_sort_key_column,
 };
-use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, ValidityMask, Vector};
+use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, PhysicalType, ValidityMask, Vector};
 
 use super::range_join::{key_before, order_modifiers};
 use super::{
@@ -59,8 +59,7 @@ pub struct PhysicalAsOfJoin {
     descending: bool,
     /// Whether the inequality excludes equality.
     strict: bool,
-    /// Left key columns whose NULLs never match (DuckDB's `null_sensitive`, which
-    /// indexes the keys by the position of the order among the orders).
+    /// Positions in the evaluated keys where NULL never matches.
     null_sensitive: Vec<usize>,
     left_types: Vec<LogicalType>,
     right_types: Vec<LogicalType>,
@@ -86,22 +85,19 @@ impl PhysicalAsOfJoin {
         let mut strict = false;
         let mut null_sensitive = Vec::new();
         for (index, condition) in conditions.iter().enumerate() {
-            let orders = usize::from(inequality.is_some());
             match condition.comparison {
                 ExpressionType::CompareGreaterthanorequalto | ExpressionType::CompareGreaterthan => {
-                    null_sensitive.push(orders);
                     inequality = Some(index);
                     strict = condition.comparison == ExpressionType::CompareGreaterthan;
                 }
                 ExpressionType::CompareLessthanorequalto | ExpressionType::CompareLessthan => {
                     // Always put NULLS LAST so they can be ignored.
-                    null_sensitive.push(orders);
                     inequality = Some(index);
                     descending = true;
                     strict = condition.comparison == ExpressionType::CompareLessthan;
                 }
                 ExpressionType::CompareEqual => {
-                    null_sensitive.push(orders);
+                    null_sensitive.push(partitions.len());
                     partitions.push(index);
                 }
                 ExpressionType::CompareNotDistinctFrom => partitions.push(index),
@@ -109,6 +105,8 @@ impl PhysicalAsOfJoin {
             }
         }
         let inequality = inequality.ok_or_else(|| Error::internal("ASOF join without an inequality"))?;
+        // key_expressions places the ordering key after every partition key.
+        null_sensitive.push(partitions.len());
         Ok(Self {
             types,
             join_type,
@@ -643,10 +641,14 @@ impl SortKeyPrefixComparison {
     fn new(types: Vec<LogicalType>) -> Self {
         let columns = types
             .iter()
-            .map(|ty| match ty.id() {
-                LogicalTypeId::Varchar | LogicalTypeId::Blob => PrefixColumn::Varchar,
-                LogicalTypeId::Struct | LogicalTypeId::List | LogicalTypeId::Array => PrefixColumn::Nested,
-                _ => PrefixColumn::Fixed(1 + ty.physical_type().size()),
+            .map(|ty| match ty.physical_type() {
+                PhysicalType::Varchar if ty.id() == LogicalTypeId::Varchar => PrefixColumn::Varchar,
+                // BLOB and other binary strings can contain escaped NULs.
+                // Tuple, union and variant use the struct encoding.
+                PhysicalType::Varchar | PhysicalType::Struct | PhysicalType::List | PhysicalType::Array => {
+                    PrefixColumn::Nested
+                }
+                physical => PrefixColumn::Fixed(1 + physical.size()),
             })
             .collect();
         Self {
@@ -676,6 +678,13 @@ impl SortKeyPrefixComparison {
             let lhs_bytes = self.lhs.get(lhs_pos..).unwrap_or(&[]);
             let rhs_bytes = self.rhs.get(rhs_pos..).unwrap_or(&[]);
             let (lhs_width, rhs_width, cmp) = match *column {
+                // A NULL scalar has no payload or string terminator. Do not
+                // consume bytes belonging to the following key or timestamp.
+                PrefixColumn::Fixed(_) | PrefixColumn::Varchar
+                    if modifiers.is_null_sort_key(lhs_bytes) || modifiers.is_null_sort_key(rhs_bytes) =>
+                {
+                    (1, 1, lhs_bytes.first().cmp(&rhs_bytes.first()))
+                }
                 PrefixColumn::Fixed(width) => {
                     let width = width.min(lhs_bytes.len()).min(rhs_bytes.len());
                     (width, width, lhs_bytes[..width].cmp(&rhs_bytes[..width]))
