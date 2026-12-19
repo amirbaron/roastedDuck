@@ -9,6 +9,8 @@
 //! once, and the rewrites are queued for its ancestors, which apply them when the
 //! propagation returns to them (see [`StatisticsPropagator::propagate_child`]).
 
+mod variant;
+
 use std::collections::{HashMap, HashSet};
 
 use roastedduck_ast::JoinType;
@@ -292,6 +294,15 @@ impl StatisticsPropagator<'_> {
             }
             // Non-column groups are compressed directly; their inputs stay as they are.
             referenced_bindings_of(group, &mut referenced_bindings);
+            if let Some((source, stats)) = self.variant_wrapper(group)
+                && let Some(compressed) = self.variant_compress(source.clone(), stats)?
+            {
+                compression[group_idx] = Compression::Function;
+                stored_group_stats[group_idx] = Some(stats.clone());
+                aggregate.groups[group_idx] = compressed.expression;
+                aggregate.group_stats[group_idx] = compressed.stats;
+                continue;
+            }
             let Some(group_stats) = aggregate.group_stats.get(group_idx).cloned().flatten() else {
                 continue;
             };
@@ -377,22 +388,39 @@ impl StatisticsPropagator<'_> {
         if join.join_type == JoinType::Mark || op.children.len() != 2 {
             return Ok(());
         }
-        let build_cardinality = match op.children[1].estimated_cardinality {
-            Some(cardinality) => cardinality,
-            None => op.children[1].estimate_cardinality(),
-        };
-        if build_cardinality < JOIN_BUILD_CARDINALITY_THRESHOLD {
-            return Ok(());
-        }
-        if op.children[1].types.len() < JOIN_BUILD_COLUMN_COUNT_THRESHOLD {
-            let join_cardinality = match op.estimated_cardinality {
+        // DuckDB bypasses the ordinary size thresholds when either
+        // side carries VARIANT payloads, even for very small build sides.
+        if op
+            .children
+            .iter()
+            .flat_map(|input| &input.types)
+            .any(|ty| ty.id() == LogicalTypeId::Variant)
+        {
+            if let LogicalKind::ComparisonJoin(join) = &mut op.kind
+                && join.operator_type != LogicalOperatorType::LogicalDelimJoin
+                && join.predicate.is_none()
+                && let [condition] = join.conditions.as_mut_slice()
+            {
+                self.lower_variant_join(condition)?;
+            }
+        } else {
+            let build_cardinality = match op.children[1].estimated_cardinality {
                 Some(cardinality) => cardinality,
-                None => op.estimate_cardinality(),
+                None => op.children[1].estimate_cardinality(),
             };
-            #[allow(clippy::cast_precision_loss, reason = "a cardinality ratio")]
-            let ratio = join_cardinality as f64 / build_cardinality as f64;
-            if ratio > JOIN_CARDINALITY_RATIO_THRESHOLD {
+            if build_cardinality < JOIN_BUILD_CARDINALITY_THRESHOLD {
                 return Ok(());
+            }
+            if op.children[1].types.len() < JOIN_BUILD_COLUMN_COUNT_THRESHOLD {
+                let join_cardinality = match op.estimated_cardinality {
+                    Some(cardinality) => cardinality,
+                    None => op.estimate_cardinality(),
+                };
+                #[allow(clippy::cast_precision_loss, reason = "a cardinality ratio")]
+                let ratio = join_cardinality as f64 / build_cardinality as f64;
+                if ratio > JOIN_CARDINALITY_RATIO_THRESHOLD {
+                    return Ok(());
+                }
             }
         }
         let LogicalKind::ComparisonJoin(join) = &op.kind else {
@@ -672,7 +700,12 @@ impl StatisticsPropagator<'_> {
                     expression = self.decompress_expression(expression, &binding_info.ty, input_stats)?;
                 }
             }
-            statistics.push(stats.cloned());
+            // The statistics of a VARIANT do not describe its comparison blob.
+            statistics.push(
+                stats
+                    .filter(|s| s.logical_type() == &expression.return_type)
+                    .cloned(),
+            );
             decompress_exprs.push(expression);
         }
         let table_index = self.optimizer.generate_table_index();
@@ -744,8 +777,21 @@ impl StatisticsPropagator<'_> {
         if &ty != stats.logical_type() {
             return Ok(None);
         }
-        if ty.is_integral() {
-            self.integral_compress(input, stats)
+        if ty.id() == LogicalTypeId::Geometry {
+            use roastedduck_types::geometry::{GeometryType, VertexType};
+            if stats.geometry().and_then(|g| g.types.try_get_single_type())
+                != Some((GeometryType::Point, VertexType::Xy)) {
+                return Ok(None);
+            }
+            let function = self.internal_function("__internal_compress_geometry_point", &[LogicalType::GEOMETRY])?;
+            Ok(Some(CompressExpression {
+                expression: Expression::function(function, vec![input], None, false),
+                stats: Some(empty_stats_like(&LogicalType::UHUGEINT, stats)),
+            }))
+        } else if ty.id() == LogicalTypeId::Variant {
+            self.variant_compress(input, stats)
+        } else if ty.is_integral() {
+            self.integral_compress(input, stats, true)
         } else if ty.id() == LogicalTypeId::Varchar {
             self.string_compress(input, stats)
         } else {
@@ -760,6 +806,7 @@ impl StatisticsPropagator<'_> {
         &self,
         input: Expression,
         stats: &BaseStatistics,
+        allow_cast: bool,
     ) -> Result<Option<CompressExpression>> {
         let ty = input.return_type.clone();
         let size = ty.physical_type().size();
@@ -811,7 +858,15 @@ impl StatisticsPropagator<'_> {
         } else {
             [&cast_type, &signed_type]
         };
-        for target in candidates {
+        if allow_cast && !stats.can_have_no_null() {
+            // There are no non-NULL bounds to propagate. A cast preserves
+            // validity and can use the preferred signedness directly.
+            return Ok(Some(CompressExpression {
+                expression: add_cast_to_type(self.optimizer.context(), input, candidates[0], false)?,
+                stats: Some(empty_stats_like(candidates[0], stats)),
+            }));
+        }
+        for target in candidates.into_iter().filter(|_| allow_cast) {
             let Some(narrow) = super::expression::try_propagate_cast(stats, &ty, target) else {
                 continue;
             };
@@ -906,6 +961,14 @@ impl StatisticsPropagator<'_> {
         result_type: &LogicalType,
         stats: &BaseStatistics,
     ) -> Result<Expression> {
+        if result_type.id() == LogicalTypeId::Geometry {
+            let mut function = self.internal_function("__internal_decompress_geometry_point", &[LogicalType::UHUGEINT])?;
+            function.return_type = result_type.clone();
+            return Ok(Expression::function(function, vec![input], None, false));
+        }
+        if stats.logical_type().id() == LogicalTypeId::Variant {
+            return self.variant_decompress(input, result_type, stats);
+        }
         if result_type.is_integral() {
             let min = if stats.can_have_no_null() {
                 stats

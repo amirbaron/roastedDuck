@@ -217,9 +217,7 @@ impl StartupFunctions {
 /// of the callable catalog until there is an implementation to register.
 const PENDING_SCALARS: &[&str] = &[
     "__cast",
-    "__internal_compress_geometry_point",
     "__internal_compressed_materialization_cast",
-    "__internal_decompress_geometry_point",
     "__internal_tablefilter_bloom_filter",
     "__internal_tablefilter_dynamic",
     "__internal_tablefilter_optional",

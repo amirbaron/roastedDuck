@@ -121,9 +121,12 @@ impl PlanReader<'_> {
             let mut function = functions
                 .functions
                 .iter()
-                .find(|f| f.arguments == arguments && f.return_type == target)
+                .find(|f| f.arguments == arguments && (f.return_type == target ||
+                    (call.name.name() == "__internal_decompress_geometry_point"
+                        && target.id() == roastedduck_types::LogicalTypeId::Geometry)))
                 .cloned()
                 .ok_or_else(|| Error::serialization("Unknown compressed materialization overload"))?;
+            function.return_type = target;
             function.clear_catalog_entry();
             return Ok(Expression::function(function, children, None, is_operator));
         }
