@@ -3,6 +3,9 @@
 
 Run from the repository with CARGO_TARGET_DIR set to the build volume, e.g.
 python3 scripts/guard-macos.py nice -n 19 scripts/conformance.sh
+
+For a small reproducer, put --probe before the command to sample more
+frequently and stop the process group above 2 GiB instead of 24 GiB.
 """
 import os
 from pathlib import Path
@@ -14,6 +17,7 @@ import sys
 MIN_FREE_BYTES = 30 * 1024**3
 MIN_MEMORY_LEVEL = 18
 MAX_RSS_KIB = 24 * 1024**2
+PROBE_RSS_KIB = 2 * 1024**2
 MAX_THREADS = 1500
 
 
@@ -27,7 +31,7 @@ def machine_pressure(target):
     return None
 
 
-def group_pressure(group):
+def group_pressure(group, rss_limit):
     # Match the new session's process group, never unrelated cargo or database
     # processes. ps -M on macOS lists one line per thread and a header.
     snapshot = subprocess.check_output(["ps", "-axo", "pgid=,pid=,rss="], text=True)
@@ -37,7 +41,7 @@ def group_pressure(group):
         if pgid == group:
             members.append((pid, rss))
     total = sum(rss for _, rss in members)
-    if total > MAX_RSS_KIB:
+    if total > rss_limit:
         return f"group RSS {total // 1024} MiB"
     for pid, _ in members:
         result = subprocess.run(
@@ -56,6 +60,10 @@ def stop_group(group, sig):
 
 
 def main(command):
+    probe = command[:1] == ["--probe"]
+    if probe:
+        command = command[1:]
+    rss_limit = PROBE_RSS_KIB if probe else MAX_RSS_KIB
     if sys.platform != "darwin" or not command or not os.environ.get("CARGO_TARGET_DIR"):
         sys.exit("Use on macOS with CARGO_TARGET_DIR set and a command to run")
     target = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
@@ -66,13 +74,15 @@ def main(command):
     process = subprocess.Popen(command, start_new_session=True)
     try:
         while process.poll() is None:
-            reason = machine_pressure(target if target.exists() else target.parent) or group_pressure(process.pid)
+            reason = machine_pressure(target if target.exists() else target.parent) or group_pressure(
+                process.pid, rss_limit
+            )
             if reason:
                 print(f"guard stopped group {process.pid}: {reason}", file=sys.stderr)
                 stop_group(process.pid, signal.SIGKILL)
                 break
             try:
-                process.wait(timeout=1)
+                process.wait(timeout=0.1 if probe else 1)
             except subprocess.TimeoutExpired:
                 pass
     finally:
