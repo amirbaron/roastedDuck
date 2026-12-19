@@ -1,0 +1,19 @@
+# name: conformance/regressions/cross/parquet_empty_strings.read.test
+# description: Decode zero-width delta length runs for scalar, nullable and repeated values.
+# group: [regressions]
+
+require parquet
+
+require-env REGRESSION_CROSS_DIR
+
+query I
+SELECT bool_and(encodings = 'DELTA_LENGTH_BYTE_ARRAY')
+FROM parquet_metadata('${REGRESSION_CROSS_DIR}/empty.parquet');
+----
+true
+
+query III
+SELECT countif(a=''),countif(b=''),countif(c=['',NULL,''])
+FROM read_parquet('${REGRESSION_CROSS_DIR}/empty.parquet');
+----
+8192	4096	8192

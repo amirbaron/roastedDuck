@@ -1,0 +1,15 @@
+# name: conformance/regressions/cross/parquet_empty_strings.write.test
+# description: Zero-width delta miniblocks can describe thousands of empty strings.
+# group: [regressions]
+
+require parquet
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+SET threads=1;
+
+statement ok
+COPY (SELECT '' AS a, CASE WHEN i%2=0 THEN '' END AS b, ['',NULL,''] AS c FROM range(8192)t(i))
+TO '${REGRESSION_CROSS_DIR}/empty.parquet'
+(FORMAT parquet, PARQUET_VERSION V2, DICTIONARY_SIZE_LIMIT 0, ROW_GROUP_SIZE 4096);

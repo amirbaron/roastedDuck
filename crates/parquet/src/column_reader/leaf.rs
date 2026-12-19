@@ -214,6 +214,7 @@ enum PageDecoding {
     /// The value lengths and the next one; the bytes follow in the block.
     DeltaLengthByteArray {
         lengths: Vec<u32>,
+        _reservation: Option<roastedduck_buffer::MemoryReservation>,
         next: usize,
     },
     /// The values re-encoded as plain values in their own block.
@@ -1002,19 +1003,31 @@ impl LeafReader {
 
     /// `DeltaByteArrayDecoder::ReadDbpData`: a `DELTA_BINARY_PACKED` run of `u32`s at the
     /// block position.
-    fn read_dbp_lengths(&mut self) -> Result<Vec<u32>> {
+    fn read_dbp_lengths(&mut self) -> Result<(Vec<u32>, Option<roastedduck_buffer::MemoryReservation>)> {
         let cursor = self.cursor(self.block_position, self.block_end - self.block_position);
         let mut decoder = DbpDecoder::new(cursor)?;
-        let count = usize::try_from(decoder.total_values()).map_err(|_| runtime_error("Out of buffer"))?;
-        // Every value takes at least one bit; refuse absurd counts before allocating.
-        if count > (self.block_end - self.block_position).saturating_mul(64) + 1 {
+        // A zero-width miniblock encodes constant deltas without payload bits.
+        // There can be at most one length per value (including nulls) on the page.
+        if decoder.total_values() > self.page_rows_available {
             return Err(runtime_error("DBP decode did not find enough values"));
         }
-        let mut values = vec![0u32; count];
+        let count = decoder.total_values() as usize;
+        let bytes = count.checked_mul(std::mem::size_of::<u32>()).ok_or_else(|| {
+            Error::invalid_input("DELTA_BYTE_ARRAY value count is too large - corrupt file?")
+        })?;
+        let reservation = self.context.file.reserve_page(bytes)?;
+        let mut values = Vec::new();
+        values.try_reserve_exact(count).map_err(|_| {
+            Error::new(
+                roastedduck_common::ErrorKind::OutOfMemory,
+                format!("Failed to allocate length buffer of {bytes} bytes"),
+            )
+        })?;
+        values.resize(count, 0u32);
         decoder.get_batch(&mut values)?;
         decoder.finalize()?;
         self.block_position = decoder.position();
-        Ok(values)
+        Ok((values, reservation))
     }
 
     /// `DeltaLengthByteArrayDecoder::InitializePage`.
@@ -1024,12 +1037,16 @@ impl LeafReader {
                 "Delta Length Byte Array encoding is only supported for string/blob data",
             ));
         }
-        let lengths = self.read_dbp_lengths()?;
+        let (lengths, reservation) = self.read_dbp_lengths()?;
         let total: u64 = lengths.iter().map(|&len| u64::from(len)).sum();
         if total > (self.block_end - self.block_position) as u64 {
             return Err(runtime_error("Out of buffer"));
         }
-        Ok(PageDecoding::DeltaLengthByteArray { lengths, next: 0 })
+        Ok(PageDecoding::DeltaLengthByteArray {
+            lengths,
+            _reservation: reservation,
+            next: 0,
+        })
     }
 
     /// `DeltaByteArrayDecoder::InitializePage`: rebuilds the values as plain values.
@@ -1040,8 +1057,8 @@ impl LeafReader {
                 "DELTA_BYTE_ARRAY encoding is only supported for BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY data",
             ));
         }
-        let prefixes = self.read_dbp_lengths()?;
-        let suffixes = self.read_dbp_lengths()?;
+        let (prefixes, _prefix_reservation) = self.read_dbp_lengths()?;
+        let (suffixes, _suffix_reservation) = self.read_dbp_lengths()?;
         if prefixes.len() != suffixes.len() {
             return Err(runtime_error(
                 "DELTA_BYTE_ARRAY - prefix and suffix counts are different - corrupt file?",
@@ -1068,7 +1085,9 @@ impl LeafReader {
             total = total.checked_add(len).ok_or_else(too_large)?;
         }
         if !is_fixed {
-            total = total.checked_add(prefixes.len() * 4).ok_or_else(too_large)?;
+            total = total
+                .checked_add(std::mem::size_of_val(prefixes.as_slice()))
+                .ok_or_else(too_large)?;
         }
         let reservation = self.context.file.reserve_page(total)?;
         let mut output = Vec::new();
@@ -1233,7 +1252,7 @@ impl LeafReader {
                     _ => return Err(runtime_error("DELTA_BINARY_PACKED should only be INT32 or INT64")),
                 },
                 PageDecoding::Rle(decoder) => decoder.skip(count)?,
-                PageDecoding::DeltaLengthByteArray { lengths, next } => {
+                PageDecoding::DeltaLengthByteArray { lengths, next, .. } => {
                     if *next + count > lengths.len() {
                         return Err(dlba_mismatch(*next + count, lengths.len()));
                     }
@@ -1349,7 +1368,7 @@ impl LeafReader {
                 let mut source = PlainSource::new(&self.scratch, None);
                 ByteBooleanDecoder.plain(&mut source, defines, max_define, count, offset, result)?;
             }
-            PageDecoding::DeltaLengthByteArray { lengths, next } => {
+            PageDecoding::DeltaLengthByteArray { lengths, next, .. } => {
                 let strings = self
                     .strings
                     .as_ref()
