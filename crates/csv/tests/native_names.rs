@@ -1,4 +1,6 @@
 //! C++ records cover native metadata, VARCHAR validation and a real CSV scan.
+//! The 1.5.6 fixture includes the updated 2.0.1 empty-name `columns` result.
+//! With no named fields DuckDB constructs a TUPLE, which this option rejects.
 #[path = "../examples/csv_name_codec.rs"]
 #[allow(dead_code, reason = "reuse the oracle CLI comparison routine")]
 mod codec;

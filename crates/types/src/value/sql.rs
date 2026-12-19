@@ -50,7 +50,7 @@ impl Value {
                         Ok(if unnamed {
                             child
                         } else {
-                            format!("'{name}': {child}")
+                            format!("{}: {child}", crate::identifier::write_quoted_bytes(name, b'\''))
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -65,7 +65,7 @@ impl Value {
             }
             LogicalTypeId::Float | LogicalTypeId::Double => {
                 let float = self.as_f64().unwrap_or_default();
-                if float.is_finite() {
+                if float.is_finite() && !(float == 0.0 && float.is_sign_negative()) {
                     text()?
                 } else if ty.id() == LogicalTypeId::Double && !float.is_nan() {
                     ByteString::from(if float < 0.0 { "-1e1000" } else { "1e1000" })
@@ -106,10 +106,53 @@ impl Value {
                     .union_members()
                     .and_then(|members| members.get(usize::from(tag)))
                     .ok_or_else(|| roastedduck_common::Error::internal("union tag out of range"))?;
-                format!("union_value({name} := {})", member.try_to_sql_string()?)
+                let name = crate::identifier::sql_identifier_bytes(name);
+                format!("union_value({name} := {})::{ty}", member.try_to_sql_string()?)
             }
-            LogicalTypeId::Variant => format!("VARIANT({})", text()?),
+            LogicalTypeId::Variant => {
+                let data = crate::variant::VariantData::from_value(self)?
+                    .ok_or_else(|| roastedduck_common::Error::internal("VARIANT value without data"))?;
+                data.to_sql_value(0)?.variant_payload_sql()?
+            }
             _ => text()?,
         })
+    }
+
+    /// Reconstruct each VARIANT member before the containing list or
+    /// struct. Inferring a common element type would lose numeric widths.
+    fn variant_payload_sql(&self) -> Result<ByteString> {
+        if self.is_null() {
+            return Ok("NULL".into());
+        }
+        let ty = self.logical_type();
+        match ty.id() {
+            LogicalTypeId::Variant => self.try_to_sql_string(),
+            LogicalTypeId::Struct | LogicalTypeId::List => {
+                let names = ty.struct_children().unwrap_or_default();
+                let mut fields = Vec::new();
+                for (index, child) in self.children().unwrap_or_default().iter().enumerate() {
+                    let sql = child.variant_payload_sql()?;
+                    if let Some((name, _)) = names.get(index) {
+                        std::str::from_utf8(name).map_err(|_| {
+                            roastedduck_common::utf8::invalid_unicode_error(name, "value construction")
+                        })?;
+                        let name = crate::identifier::write_quoted_bytes(name, b'\'');
+                        fields.push(format!("{name}: {sql}"));
+                    } else {
+                        fields.push(sql);
+                    }
+                }
+                let body = ByteString::join(&fields, ", ");
+                Ok(if ty.id() == LogicalTypeId::Struct {
+                    format!("CAST({{{body}}} AS VARIANT)")
+                } else {
+                    format!("CAST([{body}] AS VARIANT)")
+                })
+            }
+            _ => Ok(format!(
+                "CAST(CAST({} AS {ty}) AS VARIANT)",
+                self.try_to_sql_string()?
+            )),
+        }
     }
 }
