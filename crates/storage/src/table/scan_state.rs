@@ -146,6 +146,7 @@ pub struct ScanFilter {
 #[derive(Debug)]
 pub struct ScanFilterInfo {
     filters: Vec<ScanFilter>,
+    pub(super) row_group_filters: Vec<Arc<dyn crate::table_filter::RowGroupFilter>>,
     /// Per scanned column: whether it has a filter that is still evaluated.
     column_has_filter: Vec<bool>,
     /// Per scanned column: whether it has a filter at all.
@@ -169,6 +170,7 @@ impl ScanFilterInfo {
     pub fn new(filters: Option<&TableFilterSet>, column_ids: &[StorageIndex]) -> Self {
         let mut info = Self {
             filters: Vec::new(),
+            row_group_filters: filters.map(|f| f.row_group_filters.clone()).unwrap_or_default(),
             column_has_filter: vec![false; column_ids.len()],
             base_column_has_filter: vec![false; column_ids.len()],
             always_true_filters: 0,

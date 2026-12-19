@@ -72,7 +72,7 @@ pub use delim::{DelimData, DelimGlobal, DelimShared, PhysicalDelimJoin, Physical
 pub use dummy_scan::PhysicalDummyScan;
 pub use explain_analyze::PhysicalExplainAnalyze;
 pub use export::PhysicalExport;
-pub(crate) use expression_filter::bind_scan_filters;
+pub(crate) use expression_filter::{add_row_group_filters, bind_scan_filters};
 pub use expression_filter::{ExecutableExpressionFilter, bind_expression_filters};
 pub use expression_scan::{ExpressionScanState, PhysicalExpressionScan};
 pub use filter::{FilterState, PhysicalFilter};

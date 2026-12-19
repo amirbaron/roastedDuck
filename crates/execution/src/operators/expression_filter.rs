@@ -51,7 +51,11 @@ impl ExpressionFilter for ExecutableExpressionFilter {
     ) -> roastedduck_storage::statistics::FilterPropagateResult {
         let result = self.filter.check_statistics(stats);
         if result == roastedduck_storage::statistics::FilterPropagateResult::NoPruningPossible {
-            check_scan_filter(&self.filter.expression, stats, self.settings)
+            check_scan_filter(
+                &self.filter.expression,
+                std::slice::from_ref(stats),
+                self.settings,
+            )
         } else {
             result
         }
@@ -108,5 +112,90 @@ pub(crate) fn bind_scan_filters(filter: TableFilter, settings: DivisionSettings)
             child_filter: Box::new(bind(*child_filter)),
         },
         other => other,
+    }
+}
+
+/// A comparison between several columns can be tested at row-group
+/// granularity without replacing the real filter that consumes the scan.
+#[derive(Debug)]
+struct MultiColumnFilter {
+    expr: roastedduck_planner::Expression,
+    columns: Vec<usize>,
+    settings: DivisionSettings,
+}
+
+impl roastedduck_storage::table_filter::RowGroupFilter for MultiColumnFilter {
+    fn columns(&self) -> &[usize] {
+        &self.columns
+    }
+
+    fn can_skip(&self, stats: &[roastedduck_storage::statistics::BaseStatistics]) -> bool {
+        check_scan_filter(&self.expr, stats, self.settings)
+            == roastedduck_storage::statistics::FilterPropagateResult::FilterAlwaysFalse
+    }
+}
+
+pub(crate) fn add_row_group_filters(
+    op: &mut roastedduck_planner::LogicalOperator,
+    client: &roastedduck_planner::ClientContext,
+) {
+    use roastedduck_planner::{Expression, ExpressionKind, LogicalKind};
+    fn remap(expr: &mut Expression, projection: &[u64], columns: &mut Vec<usize>) -> Option<()> {
+        if let ExpressionKind::Reference(r) = &mut expr.kind {
+            let index = r.index as usize;
+            let source = if projection.is_empty() {
+                index
+            } else {
+                *projection.get(index)? as usize
+            };
+            let slot = columns.iter().position(|&c| c == source).unwrap_or_else(|| {
+                columns.push(source);
+                columns.len() - 1
+            });
+            r.index = slot as u64;
+            return Some(());
+        }
+        expr.try_for_each_child_mut(|child| remap(child, projection, columns).ok_or(()))
+            .ok()
+    }
+    if !matches!(op.kind, LogicalKind::Filter { .. })
+        || op.expressions.iter().any(|e| {
+            e.contains_barrier() || !e.is_consistent() || roastedduck_planner::expression::can_throw(e)
+        })
+    {
+        return;
+    }
+    let [child] = op.children.as_mut_slice() else {
+        return;
+    };
+    let LogicalKind::Get(get) = &mut child.kind else {
+        return;
+    };
+    if !get.is_native_table() || get.sample_options.is_some() {
+        return;
+    }
+    for expr in &op.expressions {
+        if !matches!(expr.kind, ExpressionKind::Comparison(_)) {
+            continue;
+        }
+        let mut expr = expr.clone();
+        let mut columns = Vec::new();
+        if remap(&mut expr, &get.projection_ids, &mut columns).is_none()
+            || columns.len() < 2
+            || columns.iter().any(|&i| {
+                get.column_ids
+                    .get(i)
+                    .is_none_or(|id| id.index >= get.returned_types.len() as u64 || id.is_pushdown_extract())
+            })
+        {
+            continue;
+        }
+        get.table_filters
+            .row_group_filters
+            .push(Arc::new(MultiColumnFilter {
+                expr,
+                columns,
+                settings: DivisionSettings::from_client(client),
+            }));
     }
 }

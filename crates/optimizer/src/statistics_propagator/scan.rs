@@ -7,10 +7,11 @@ use roastedduck_planner::{Expression, ExpressionKind};
 use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult as Prune};
 use roastedduck_types::Value;
 
-fn derive(expr: &Expression, input: &BaseStatistics, settings: DivisionSettings) -> Option<BaseStatistics> {
+fn derive(expr: &Expression, input: &[BaseStatistics], settings: DivisionSettings) -> Option<BaseStatistics> {
     match &expr.kind {
-        ExpressionKind::Reference(r) if r.index == 0 && &expr.return_type == input.logical_type() => {
-            Some(input.clone())
+        ExpressionKind::Reference(r) => {
+            let stats = input.get(r.index as usize)?;
+            (&expr.return_type == stats.logical_type()).then(|| stats.clone())
         }
         ExpressionKind::Constant(c) => Some(BaseStatistics::from_constant(&c.value)),
         ExpressionKind::Cast(cast) => {
@@ -76,7 +77,7 @@ fn derive(expr: &Expression, input: &BaseStatistics, settings: DivisionSettings)
 /// matches. Equal truncated prefixes do not prove a constant string.
 fn string_predicate(
     expr: &Expression,
-    input: &BaseStatistics,
+    input: &[BaseStatistics],
     settings: DivisionSettings,
     negated: bool,
 ) -> Option<Prune> {
@@ -123,9 +124,43 @@ fn string_predicate(
     })
 }
 
+/// For truncated strings a prefix can establish disjoint ranges, but
+/// equality of the prefixes does not prove equality of the full values.
+fn string_comparison(
+    left: &BaseStatistics,
+    right: &BaseStatistics,
+    op: roastedduck_ast::ExpressionType,
+) -> Option<Prune> {
+    use roastedduck_ast::ExpressionType as E;
+    use roastedduck_storage::statistics::{StringStats, StringStatsType::ExactStats};
+    if left.logical_type() != right.logical_type() {
+        return None;
+    }
+    let (left, right) = (left.string()?, right.string()?);
+    let constant =
+        |s: &StringStats| s.min_type() == ExactStats && s.max_type() == ExactStats && s.min() == s.max();
+    let below = |a: &StringStats, b: &StringStats| {
+        let (Some(high), Some(low)) = (a.max(), b.min()) else {
+            return false;
+        };
+        high < low && (a.max_type() == ExactStats || !low.starts_with(high))
+    };
+    let equal = constant(left) && constant(right) && left.min() == right.min();
+    let cannot_match = match op {
+        E::CompareEqual => below(left, right) || below(right, left),
+        E::CompareNotequal => equal,
+        E::CompareLessthan => equal || below(right, left),
+        E::CompareLessthanorequalto => below(right, left),
+        E::CompareGreaterthan => equal || below(left, right),
+        E::CompareGreaterthanorequalto => below(left, right),
+        _ => false,
+    };
+    cannot_match.then_some(Prune::FilterAlwaysFalse)
+}
+
 /// A row group can be skipped when no row makes an ordinary comparison
 /// true. A possibly NULL result cannot establish that every row passes.
-pub fn check_scan_filter(expr: &Expression, input: &BaseStatistics, settings: DivisionSettings) -> Prune {
+pub fn check_scan_filter(expr: &Expression, input: &[BaseStatistics], settings: DivisionSettings) -> Prune {
     if !expr.is_consistent() {
         return Prune::NoPruningPossible;
     }
@@ -173,6 +208,9 @@ pub fn check_scan_filter(expr: &Expression, input: &BaseStatistics, settings: Di
     };
     if !left.can_have_no_null() || !right.can_have_no_null() {
         return Prune::FilterAlwaysFalse;
+    }
+    if let Some(result) = string_comparison(&left, &right, expr.expression_type) {
+        return result;
     }
     match StatisticsPropagator::propagate_comparison(&left, &right, expr.expression_type) {
         Prune::FilterFalseOrNull => Prune::FilterAlwaysFalse,

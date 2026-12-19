@@ -688,7 +688,34 @@ impl RowGroup {
     /// Checks the filters against the row group's statistics; returns `false` if the row
     /// group can be skipped. Filters proven true are disabled for this row group
     /// (`CheckZonemap`).
-    fn check_zonemap(&self, filters: &mut ScanFilterInfo, row_start: u64) -> bool {
+    fn check_zonemap(
+        &self,
+        filters: &mut ScanFilterInfo,
+        column_ids: &[StorageIndex],
+        row_start: u64,
+    ) -> bool {
+        // An unavailable statistic only disables this hint. It must
+        // never suppress the row-level predicate or a scan error.
+        for filter in &filters.row_group_filters {
+            let inputs = filter
+                .columns()
+                .iter()
+                .map(|&index| {
+                    let id = column_ids.get(index)?;
+                    if id.is_row_id() || id.pushdown_extract {
+                        return None;
+                    }
+                    let column = self.column(id.primary_index()).ok()?;
+                    if column.update_statistics().is_some() {
+                        return None;
+                    }
+                    column.statistics().ok()
+                })
+                .collect::<Option<Vec<_>>>();
+            if inputs.is_some_and(|stats| filter.can_skip(&stats)) {
+                return false;
+            }
+        }
         filters.check_all_filters();
         let mut always_true = Vec::new();
         for (index, entry) in filters.filters().iter().enumerate() {
@@ -729,7 +756,7 @@ impl RowGroup {
         row_start: u64,
         vector_offset: usize,
     ) -> Result<bool> {
-        if !self.check_zonemap(filters, row_start) {
+        if !self.check_zonemap(filters, column_ids, row_start) {
             return Ok(false);
         }
         state.vector_index = vector_offset;

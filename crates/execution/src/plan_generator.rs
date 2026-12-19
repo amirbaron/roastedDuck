@@ -211,6 +211,9 @@ fn scan_filter_set(
         return Ok(None);
     }
     let mut filters = roastedduck_storage::TableFilterSet::default();
+    filters
+        .row_group_filters
+        .clone_from(&filter_set.row_group_filters);
     let settings = context
         .map(|ctx| roastedduck_optimizer::statistics_propagator::DivisionSettings::from_client(&ctx.client))
         .unwrap_or_default();
@@ -1279,6 +1282,15 @@ impl PlanGenerator {
         } else {
             None
         };
+        // After column binding and pruning, positions in a residual
+        // filter can be mapped to the final physical scan columns.
+        if let Some(client) = self
+            .context
+            .as_ref()
+            .and_then(|ctx| ctx.optimizer_client.as_deref())
+        {
+            crate::operators::add_row_group_filters(&mut op, client);
+        }
         let operator_type = op.operator_type();
         let LogicalOperator {
             kind,

@@ -850,11 +850,22 @@ fn select_constant(vector: &Vector, op: CompareOp, constant: &Value, sel: &mut V
     Ok(())
 }
 
+/// A physical hint on several scan columns. The regular predicate above
+/// the scan still evaluates every row of a group that might match.
+pub trait RowGroupFilter: Send + Sync + fmt::Debug {
+    /// Positions in the scan's column list, in expression input order.
+    fn columns(&self) -> &[usize];
+    fn can_skip(&self, stats: &[BaseStatistics]) -> bool;
+}
+
 /// The filters of one scan, keyed by the filtered column's position in the scan's column
 /// list (DuckDB's `TableFilterSet`).
 #[derive(Clone, Debug, Default)]
 pub struct TableFilterSet {
     pub filters: BTreeMap<usize, TableFilter>,
+    /// Derived from resolved expressions at physical planning time. The
+    /// expression in the serialized logical filter is the source of truth.
+    pub row_group_filters: Vec<Arc<dyn RowGroupFilter>>,
 }
 
 impl TableFilterSet {
@@ -877,7 +888,7 @@ impl TableFilterSet {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.filters.is_empty()
+        self.filters.is_empty() && self.row_group_filters.is_empty()
     }
 }
 
