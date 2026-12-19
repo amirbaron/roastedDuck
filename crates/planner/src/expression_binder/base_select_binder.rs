@@ -709,12 +709,28 @@ impl ExpressionBinder for SelectBinder<'_> {
             return self.bind_group(expr, depth, index);
         }
         match &expr.kind {
-            ParsedExpressionKind::ColumnRef(_) => match self.role {
-                // `BaseSelectBinder::BindColumnRef`: the base binder's, a level of its depth.
-                SelectRole::Select => bind_expression_base(self, expr, depth, false),
-                SelectRole::Having { .. } => self.bind_having_column_ref(expr, depth, root_expression),
-                SelectRole::Qualify { .. } => self.bind_qualify_column_ref(expr, depth, root_expression),
-            },
+            ParsedExpressionKind::ColumnRef(_) => {
+                let result = match self.role {
+                    SelectRole::Select => bind_expression_base(self, expr, depth, false),
+                    SelectRole::Having { .. } => self.bind_having_column_ref(expr, depth, root_expression),
+                    SelectRole::Qualify { .. } => self.bind_qualify_column_ref(expr, depth, root_expression),
+                }?;
+                // A window belongs to the query containing OVER. Resolve a
+                // missing column in the enclosing scopes here, before the
+                // retry path can move the entire window to an outer query.
+                if self.inside_window
+                    && depth == 0
+                    && let BindResult::Unbound(error) = result
+                {
+                    if let Some(error) = self.bind_correlated_columns(expr, error)? {
+                        return Ok(BindResult::Unbound(error));
+                    }
+                    let bound = take_bound(expr)?;
+                    self.binder().extract_correlated_expressions(&bound);
+                    return Ok(bound.into());
+                }
+                Ok(result)
+            }
             ParsedExpressionKind::Default => Ok(BindResult::Unbound(unsupported(
                 expr,
                 "SELECT clause cannot contain DEFAULT clause",

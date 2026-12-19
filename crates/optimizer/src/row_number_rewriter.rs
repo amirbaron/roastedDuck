@@ -1,4 +1,4 @@
-//! Dense ROW_NUMBER over unfiltered native scans (DuckDB's `RowNumberRewriter`).
+//! Dense `ROW_NUMBER` over unfiltered native scans (DuckDB's `RowNumberRewriter`).
 
 use roastedduck_ast::ExpressionType;
 use roastedduck_planner::{ColumnBinding, ExpressionKind, LogicalKind, LogicalOperator};
