@@ -1,6 +1,5 @@
-//! Exact ICU/core cast diagnostics, first captured from DuckDB 1.5.6 and updated to 2.0.1, where
-//! cast failures in the ICU casts and BIT casts are reported with the query context and `TRY_CAST`
-//! gives NULL. The carets are one wide here: C++ 2.0.1 underlines the whole expression.
+//! Exact DuckDB 2.0.1 cast diagnostics. Reported errors underline the entire cast.
+//! Direct BIT parsing errors preserve the offending byte without adding query context.
 #![allow(clippy::unwrap_used)]
 
 use roastedduck::{Connection, Database};
@@ -66,7 +65,7 @@ fn reported_constant_cast_failure_retains_context_and_try_cast_null() {
             .unwrap_err()
             .to_string(),
         "Conversion Error: Could not convert string 'not an integer' to INT32\n\n\
-         LINE 1: SELECT CAST('not an integer' AS INTEGER)\n               ^"
+         LINE 1: SELECT CAST('not an integer' AS INTEGER)\n               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^"
     );
     let result = connection
         .query("SELECT TRY_CAST('not an integer' AS INTEGER)")
@@ -83,7 +82,7 @@ fn reported_vector_cast_failure_retains_alias_and_context() {
             .unwrap_err()
             .to_string(),
         "Conversion Error: Could not convert string 'bad' to INT32 when casting from source column i\n\n\
-         LINE 1: SELECT CAST(i AS INTEGER) FROM (VALUES ('1'),('bad'))t(i)\n               ^"
+         LINE 1: SELECT CAST(i AS INTEGER) FROM (VALUES ('1'),('bad'))t(i)\n               ^^^^^^^^^^^^^^^^^^"
     );
     let result = connection
         .query("SELECT TRY_CAST(i AS INTEGER) FROM (VALUES ('1'),('bad'))t(i)")
@@ -96,7 +95,7 @@ fn reported_vector_cast_failure_retains_alias_and_context() {
 fn interval_reported_failures_retain_query_context() {
     let mut connection = connection();
     let cases: &[(&str, &[u8])] = &[
-        ("SELECT hex(CAST(CAST(CAST('' AS VARCHAR) AS INTERVAL) AS VARCHAR))", b"Conversion Error: Could not convert string '' to INTERVAL\n\nLINE 1: SELECT hex(CAST(CAST(CAST('' AS VARCHAR) AS INTERVAL) AS VARCHAR))\n                        ^"),
+        ("SELECT hex(CAST(CAST(CAST('' AS VARCHAR) AS INTERVAL) AS VARCHAR))", b"Conversion Error: Could not convert string '' to INTERVAL\n\nLINE 1: SELECT hex(CAST(CAST(CAST('' AS VARCHAR) AS INTERVAL) AS VARCHAR))\n                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^"),
     ];
     for (sql, expected) in cases {
         assert_eq!(connection.query(sql).unwrap_err().to_bytes(), *expected, "{sql}");
@@ -110,7 +109,7 @@ fn bit_numeric_overflow_retains_context_and_try_cast_null() {
     let sql = "SELECT hex(CAST(CAST(CAST('111111111' AS BIT) AS BOOLEAN) AS VARCHAR))";
     assert_eq!(
         connection.query(sql).unwrap_err().to_bytes(),
-        b"Conversion Error: Bitstring doesn't fit inside of UINT8\n\nLINE 1: SELECT hex(CAST(CAST(CAST('111111111' AS BIT) AS BOOLEAN) AS VARCHAR))\n                        ^"
+        b"Conversion Error: Bitstring doesn't fit inside of UINT8\n\nLINE 1: SELECT hex(CAST(CAST(CAST('111111111' AS BIT) AS BOOLEAN) AS VARCHAR))\n                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^"
     );
     let sql = "SELECT hex(CAST(TRY_CAST(CAST('111111111' AS BIT) AS BOOLEAN) AS VARCHAR))";
     assert!(connection.query(sql).unwrap().value(0, 0).is_null());
@@ -131,12 +130,26 @@ fn string_bit_failures_do_not_acquire_query_context() {
 }
 
 #[test]
+fn invalid_bit_vector_omits_alias_and_only_nulls_the_bad_row_on_try_cast() {
+    let mut connection = connection();
+    let sql = "SELECT CAST(i AS BIT) FROM (VALUES ('1'),('a'))t(i)";
+    assert_eq!(
+        connection.query(sql).unwrap_err().to_bytes(),
+        b"Conversion Error: Invalid character encountered in string -> bit conversion: 'a'"
+    );
+    let sql = "SELECT TRY_CAST(i AS BIT)::VARCHAR FROM (VALUES ('1'),('a'))t(i)";
+    let result = connection.query(sql).unwrap();
+    assert_eq!(result.value(0, 0).to_varchar().unwrap(), "1");
+    assert!(result.value(0, 1).is_null());
+}
+
+#[test]
 fn blob_uuid_errors_preserve_non_utf8_bytes() {
     let mut connection = connection();
     let cases: &[(&str, &[u8])] = &[
-        ("SELECT hex(CAST(CAST(CAST('\\xAA\\xBB' AS BLOB) AS UUID) AS VARCHAR))", b"Conversion Error: Could not convert string '\xaa\xbb' to INT128\n\nLINE 1: SELECT hex(CAST(CAST(CAST('\\xAA\\xBB' AS BLOB) AS UUID) AS VARCHAR))\n                        ^"),
-        ("SELECT hex(CAST(CAST(CAST('\\x00\\x01\\xFF' AS BLOB) AS UUID) AS VARCHAR))", b"Conversion Error: Could not convert string '\\0\x01\xff' to INT128\n\nLINE 1: SELECT hex(CAST(CAST(CAST('\\x00\\x01\\xFF' AS BLOB) AS UUID) AS VARCHAR))\n                        ^"),
-        ("SELECT hex(CAST(CAST(CAST('\\xaa' AS BLOB) AS UUID) AS VARCHAR))", b"Conversion Error: Could not convert string '\xaa' to INT128\n\nLINE 1: SELECT hex(CAST(CAST(CAST('\\xaa' AS BLOB) AS UUID) AS VARCHAR))\n                        ^"),
+        ("SELECT hex(CAST(CAST(CAST('\\xAA\\xBB' AS BLOB) AS UUID) AS VARCHAR))", b"Conversion Error: Could not convert string '\xaa\xbb' to INT128\n\nLINE 1: SELECT hex(CAST(CAST(CAST('\\xAA\\xBB' AS BLOB) AS UUID) AS VARCHAR))\n                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^"),
+        ("SELECT hex(CAST(CAST(CAST('\\x00\\x01\\xFF' AS BLOB) AS UUID) AS VARCHAR))", b"Conversion Error: Could not convert string '\\0\x01\xff' to INT128\n\nLINE 1: SELECT hex(CAST(CAST(CAST('\\x00\\x01\\xFF' AS BLOB) AS UUID) AS VARCHAR))\n                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^"),
+        ("SELECT hex(CAST(CAST(CAST('\\xaa' AS BLOB) AS UUID) AS VARCHAR))", b"Conversion Error: Could not convert string '\xaa' to INT128\n\nLINE 1: SELECT hex(CAST(CAST(CAST('\\xaa' AS BLOB) AS UUID) AS VARCHAR))\n                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^"),
     ];
     for (sql, expected) in cases {
         assert_eq!(connection.query(sql).unwrap_err().to_bytes(), *expected, "{sql}");

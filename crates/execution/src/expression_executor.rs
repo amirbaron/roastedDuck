@@ -345,7 +345,15 @@ fn execute_cast(
     let mut result = Vector::flat(expression.return_type.clone(), count);
     cast.bound_cast
         .execute(&child, &mut result, count, &mut parameters)
-        .map_err(|error| error.with_source_range(expression.query_location, expression.query_location_length))?;
+        .map_err(|error| {
+            // Only errors reported through the cast parameters carry the cast's
+            // location. Direct exceptions (e.g. parsing BIT) have no query context.
+            if error.position().is_some() {
+                error.with_source_range(expression.query_location, expression.query_location_length)
+            } else {
+                error
+            }
+        })?;
     Ok(result)
 }
 
