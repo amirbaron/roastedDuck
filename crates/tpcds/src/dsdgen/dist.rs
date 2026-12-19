@@ -1,8 +1,9 @@
 //! The distributions of `tpcds.idx` (`dist.c`): weighted lists of values that the
 //! generators draw from.
 //!
-//! The index is DuckDB's `tpcds_idx.hpp`, embedded as the file it was made from. Its
-//! format: a big-endian entry count, then the distributions, then an index entry per
+//! The index contains the bytes DuckDB compiles from `include/tpcds_idx.hpp`.
+//! The sibling binary file has different return reason data in 2.0.1.
+//! A big-endian entry count precedes the distributions and an index entry per
 //! distribution at the end (`IDX_SIZE` bytes each).
 
 use std::sync::OnceLock;
@@ -262,6 +263,19 @@ pub(crate) fn dist(name: &str) -> &'static Dist {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiled_reason_distribution() {
+        // These distinctions are invisible at SF 0.01, which has one reason.
+        use crate::dsdgen::tables::REASON;
+        let counts = dist("rowcounts");
+        for slot in 1..=9 {
+            assert_eq!(counts.weight(REASON as i32 + 1, slot), 75);
+        }
+        let reasons = dist("return_reasons");
+        assert_eq!(reasons.member_str(30, 1), "reason 30");
+        assert_eq!(reasons.member_str(31, 1), "reason 31");
+    }
 
     #[test]
     fn index_loads() {

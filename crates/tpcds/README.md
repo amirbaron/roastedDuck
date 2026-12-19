@@ -16,7 +16,17 @@ The `inventory` and `customer_demographics` jobs skip ahead in their fixed-draw
 streams and append parts in order. The integration tests in
 [`crates/roastedduck/tests/tpcds.rs`](../roastedduck/tests/tpcds.rs) compare counts
 and order-sensitive fingerprints of all 24 tables at SF 0.01 against DuckDB 2.0.1.
-Other scale factors require separate verification for this release.
+The [Parquet and TPC-DS verification report](../../docs/v2.0-parquet-read-ahead.md)
+records the corresponding check at SF 1. Other scale factors still require
+separate verification.
+
+For the distribution input, extract the initializer bytes of `tpcds_idx[]`
+from `extension/tpcds/dsdgen/include/tpcds_idx.hpp`. DuckDB 2.0.1 compiles
+that array in `dsdgen-c/dist.cpp`. The source tree also ships a standalone
+`tpcds.idx` with different reason counts at eight scale slots and a duplicate
+description for reason 31. The SHA-256 of the compiled distribution bytes
+at `8d78114e` is
+`19c11f3bc9745b342346ae3f5982f9fac33f8dcf0dd88f71db86f737489a2e5a`.
 
 The `queries/` and `answers/` files preserve the exact embedded strings in
 `tpcds_constants.hpp` for the 99 queries and answers at SF 0.01 and SF 1.
