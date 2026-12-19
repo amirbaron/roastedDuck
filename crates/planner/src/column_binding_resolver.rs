@@ -130,7 +130,12 @@ impl ColumnBindingResolver {
             LogicalOperatorType::LogicalRecursiveCte => {
                 self.visit_children(op)?;
                 self.set_bindings(op);
-                op.try_for_each_expression_mut(|expr| self.visit_expression(expr))
+                // Payload arguments read input rows, even when the result
+                // at that position has a different aggregate return type.
+                self.types.clone_from(&op.children[0].types);
+                op.try_for_each_expression_mut(|expr| self.visit_expression(expr))?;
+                self.set_bindings(op);
+                Ok(())
             }
             _ => {
                 self.visit_children(op)?;

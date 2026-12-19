@@ -358,15 +358,34 @@ impl PlanReader<'_> {
                 correlated_columns: crate::binder::CorrelatedColumns::default(),
                 filter_dependency: None,
             },
-            T::LogicalRecursiveCte => LogicalKind::RecursiveCte {
-                union_all: d.read_property_with_default(200, "union_all")?,
-                ctename: d.read_property_with_default(201, "ctename")?,
-                table_index: d.read_property_with_default(202, "table_index")?,
-                column_count: d.read_property_with_default(203, "column_count")?,
-                key_targets: self.expressions(d, 204, "key_targets")?,
-                ref_recurring: d.read_property_with_default(205, "ref_recurring")?,
-                correlated_columns: crate::binder::CorrelatedColumns::default(),
-            },
+            T::LogicalRecursiveCte => {
+                let union_all = d.read_property_with_default(200, "union_all")?;
+                let ctename = d.read_property_with_default(201, "ctename")?;
+                let table_index = d.read_property_with_default(202, "table_index")?;
+                let column_count = d.read_property_with_default(203, "column_count")?;
+                let key_targets = self.expressions(d, 204, "key_targets")?;
+                let ref_recurring = d.read_property_with_default(205, "ref_recurring")?;
+                let payload_aggregates = self.expressions(d, 206, "payload_aggregates")?;
+                // The input layout is recovered from the anchor when resolving types.
+                let internal_types: Vec<LogicalType> = d.read_property_with_default(207, "internal_types")?;
+                if !internal_types.is_empty() && internal_types.len() as u64 != column_count {
+                    return Err(Error::serialization("Incorrect recursive CTE input column count"));
+                }
+                LogicalKind::RecursiveCte {
+                    union_all,
+                    ctename,
+                    table_index,
+                    column_count,
+                    key_targets,
+                    ref_recurring,
+                    payload_aggregates,
+                    default_collation: self
+                        .context
+                        .map(|ctx| ctx.config.default_collation.clone())
+                        .unwrap_or_default(),
+                    correlated_columns: crate::binder::CorrelatedColumns::default(),
+                }
+            }
             T::LogicalChunkGet => {
                 let table_index = d.read_property_with_default(200, "table_index")?;
                 let chunk_types: Vec<LogicalType> = d.read_property_with_default(201, "chunk_types")?;

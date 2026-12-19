@@ -1409,6 +1409,8 @@ impl PlanGenerator {
                 table_index,
                 union_all,
                 key_targets,
+                payload_aggregates,
+                default_collation,
                 ref_recurring,
                 ..
             } => {
@@ -1428,9 +1430,37 @@ impl PlanGenerator {
                     )
                 };
                 let [anchor, recursive] = two_children(children, "recursive CTE")?;
+                let key_columns = if let Some(columns) = key_columns {
+                    let mut client = self.context.as_ref().map(|ctx| Arc::clone(&ctx.client));
+                    if let Some(context) = &mut client
+                        && context.config.default_collation != default_collation
+                    {
+                        Arc::make_mut(context).config.default_collation = default_collation;
+                    }
+                    let client = client.as_deref();
+                    let keys = columns
+                        .iter()
+                        .zip(&key_targets)
+                        .map(|(&i, key)| collated_reference(client, &key.return_type, i))
+                        .collect::<Result<_>>()?;
+                    Some(crate::operators::RecursiveKeys::new(
+                        client,
+                        &columns,
+                        keys,
+                        &types,
+                        payload_aggregates,
+                    )?)
+                } else {
+                    None
+                };
+                let working_types = if union_all {
+                    anchor.types.clone()
+                } else {
+                    types.clone()
+                };
                 let working_table = Arc::new(CteData::default());
                 self.working_tables
-                    .insert(table_index, (Arc::clone(&working_table), types.clone()));
+                    .insert(table_index, (Arc::clone(&working_table), working_types));
                 let recurring_table = Arc::new(CteData::default());
                 self.recurring_tables
                     .insert(table_index, (Arc::clone(&recurring_table), types.clone()));

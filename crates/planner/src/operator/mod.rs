@@ -630,6 +630,9 @@ pub enum LogicalKind {
         column_count: u64,
         union_all: bool,
         key_targets: Vec<Expression>,
+        payload_aggregates: Vec<Expression>,
+        /// Physical planning binds the equality keys after PREPARE.
+        default_collation: String,
         correlated_columns: CorrelatedColumns,
         /// Whether the recursive part reads `recurring.<name>`.
         ref_recurring: bool,
@@ -1642,8 +1645,26 @@ impl LogicalOperator {
             | LogicalKind::Sample { .. }
             | LogicalKind::SetOperation { .. }
             | LogicalKind::Trigger(_)
-            | LogicalKind::SecureView(_)
-            | LogicalKind::RecursiveCte { .. } => self.child_types(0),
+            | LogicalKind::SecureView(_) => self.child_types(0),
+            LogicalKind::RecursiveCte {
+                key_targets,
+                payload_aggregates,
+                ..
+            } => {
+                let mut types = self.child_types(0);
+                let mut payload = payload_aggregates.iter();
+                for (i, ty) in types.iter_mut().enumerate() {
+                    if !key_targets.iter().any(|key| match &key.kind {
+                        crate::ExpressionKind::ColumnRef(col) => col.binding.column_index == i as u64,
+                        crate::ExpressionKind::Reference(col) => col.index == i as u64,
+                        _ => false,
+                    }) && let Some(aggregate) = payload.next()
+                    {
+                        *ty = aggregate.return_type.clone();
+                    }
+                }
+                types
+            }
             LogicalKind::MaterializedCte { .. } => self.child_types(1),
             LogicalKind::Pivot { bound_pivot, .. } => bound_pivot.types.clone(),
             LogicalKind::Get(get) => {
@@ -1844,8 +1865,12 @@ impl LogicalOperator {
                     callback(group)?;
                 }
             }
-            LogicalKind::RecursiveCte { key_targets, .. } => {
-                for target in key_targets {
+            LogicalKind::RecursiveCte {
+                key_targets,
+                payload_aggregates,
+                ..
+            } => {
+                for target in key_targets.iter_mut().chain(payload_aggregates) {
                     callback(target)?;
                 }
             }
@@ -1928,8 +1953,12 @@ impl LogicalOperator {
                     callback(group)?;
                 }
             }
-            LogicalKind::RecursiveCte { key_targets, .. } => {
-                for target in key_targets {
+            LogicalKind::RecursiveCte {
+                key_targets,
+                payload_aggregates,
+                ..
+            } => {
+                for target in key_targets.iter().chain(payload_aggregates) {
                     callback(target)?;
                 }
             }

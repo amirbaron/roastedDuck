@@ -576,6 +576,7 @@ impl<'a> ExportContext<'a> {
                     unreachable!("a recursive CTE definition is a RECURSIVE_CTE_NODE");
                 };
                 let aliases = node.aliases.clone();
+                let key_targets = node.key_targets.clone();
                 let mut select = self.create_named_source(&name, &recursive.fields, false);
                 let mut query = select_query(std::mem::replace(&mut select, empty_select()));
                 query.cte_map.map.insert(
@@ -584,7 +585,7 @@ impl<'a> ExportContext<'a> {
                         aliases,
                         query_node: Box::new(recursive.query),
                         materialized: CteMaterialize::CteMaterializeNever,
-                        key_targets: Vec::new(),
+                        key_targets,
                         payload_aggregates: Vec::new(),
                         is_trigger_generated: false,
                     },
@@ -1334,6 +1335,10 @@ impl<'a> ExportContext<'a> {
         if references == 0 {
             return Err(unsupported_feature("SQL would discard the unreferenced CTE producer"));
         }
+        let key_targets = match &producer.relation.query.kind {
+            QueryNodeKind::RecursiveCte(node) => node.key_targets.clone(),
+            _ => Vec::new(),
+        };
         let aliases = (0..producer.relation.fields.len()).map(field_identifier).collect();
         let mut select = Self::forward_fields(&consumer, &fields, false);
         select.from_table = Box::new(create_subquery(consumer));
@@ -1344,7 +1349,7 @@ impl<'a> ExportContext<'a> {
                 aliases,
                 query_node: Box::new(producer.relation.query),
                 materialized: CteMaterialize::CteMaterializeAlways,
-                key_targets: Vec::new(),
+                key_targets,
                 payload_aggregates: Vec::new(),
                 is_trigger_generated: false,
             },
@@ -1358,19 +1363,57 @@ impl<'a> ExportContext<'a> {
             table_index,
             union_all,
             key_targets,
+            payload_aggregates,
             ref_recurring,
             ..
         } = &op.kind
         else {
             return Err(unsupported_operator());
         };
-        if !key_targets.is_empty() {
-            return Err(unsupported_feature(
-                "The recursive payload clause cannot preserve these aggregate modifiers",
-            ));
-        }
         let fields = Self::create_fields(op)?;
         let seed = self.export(&op.children[0])?;
+        let mut targets = Vec::new();
+        if !key_targets.is_empty() {
+            let mut context = BindingContext::default();
+            for (i, field) in seed.fields.iter().enumerate() {
+                context.entries.insert(
+                    ColumnBinding::new(*table_index, i as u64),
+                    ResolvedColumn {
+                        names: vec![field_identifier(i)],
+                        ty: field.ty.clone(),
+                        optimizer_type: field.optimizer_type.clone(),
+                    },
+                );
+            }
+            let mut exporter = ExpressionExporter::new(&context).with_client(self.client);
+            let mut keys = std::collections::HashSet::new();
+            for key in key_targets {
+                let ExpressionKind::ColumnRef(column) = &key.kind else {
+                    return Err(unsupported_feature("Expected a recursive key column"));
+                };
+                keys.insert(column.binding.column_index as usize);
+                targets.push(exporter.export(key)?);
+            }
+            let payload = (0..seed.fields.len()).filter(|i| !keys.contains(i));
+            for (i, expression) in payload.zip(payload_aggregates) {
+                let ExpressionKind::Aggregate(aggregate) = &expression.kind else {
+                    return Err(unsupported_feature("Expected a recursive payload aggregate"));
+                };
+                if aggregate.is_distinct() || aggregate.order_bys.is_some() || aggregate.filter.is_some() {
+                    return Err(unsupported_feature(
+                        "The recursive payload clause cannot preserve these aggregate modifiers",
+                    ));
+                }
+                let call = exporter.export_aggregate_call(expression, aggregate)?;
+                targets.push(
+                    ParsedExpression::new(
+                        ExpressionType::Function,
+                        ParsedExpressionKind::Function(Box::new(call)),
+                    )
+                    .with_alias(field_identifier(i)),
+                );
+            }
+        }
         for is_recurring in [false, true] {
             self.named.push(NamedRelation {
                 index: *table_index,
@@ -1387,7 +1430,7 @@ impl<'a> ExportContext<'a> {
             // Binding still needs a self reference when optimization removed the recursive scan.
             let mut empty = self.create_named_source(name, &fields, *ref_recurring);
             empty.select_list.clear();
-            for field in &fields {
+            for field in &seed.fields {
                 empty
                     .select_list
                     .push(export_constant(&field.ty, &Value::null(field.ty.clone()))?);
@@ -1413,7 +1456,7 @@ impl<'a> ExportContext<'a> {
                 left: Box::new(seed.query),
                 right: Box::new(step.query),
                 aliases,
-                key_targets: Vec::new(),
+                key_targets: targets,
             })),
         };
         Ok(ExportRelation { query, fields })

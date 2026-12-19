@@ -237,6 +237,7 @@ impl SerializeObject for LogicalOperator {
                 column_count,
                 union_all,
                 key_targets,
+                payload_aggregates,
                 ref_recurring,
                 ..
             } => properties::LogicalRecursiveCte {
@@ -246,8 +247,8 @@ impl SerializeObject for LogicalOperator {
                 column_count: *column_count,
                 key_targets,
                 ref_recurring: *ref_recurring,
-                payload_aggregates: &[],
-                internal_types: &[],
+                payload_aggregates,
+                internal_types: &self.child_types(0),
             }
             .serialize_fields(serializer),
             LogicalKind::MaterializedCte {

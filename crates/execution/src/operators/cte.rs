@@ -8,7 +8,9 @@ use roastedduck_row::hash::hash_columns;
 use roastedduck_row::{ColumnDataAppendState, ColumnDataCollection, ColumnDataScanState};
 use roastedduck_types::{DataChunk, LogicalType, STANDARD_VECTOR_SIZE, SelectionVector, Value, Vector};
 
-use crate::aggregate_hashtable::{GroupedAggregateHashTable, initial_capacity};
+use crate::aggregate_hashtable::{AggregateObject, GroupedAggregateHashTable, initial_capacity};
+use roastedduck_planner::{Expression, ExpressionKind};
+use crate::ExpressionExecutor;
 use crate::window::collection::copy_into;
 use roastedduck_common::tree_renderer::RenderParams;
 
@@ -568,9 +570,8 @@ impl Source for PhysicalCteScan {
 /// table), until an iteration produces no new rows. Without `ALL`, rows already produced
 /// are discarded.
 ///
-/// With `USING KEY`, every produced row replaces the row of its key in a keyed table (the
-/// other columns keep their last value, DuckDB's `LAST` aggregates), which is the result
-/// once the recursion ends. `recurring.<name>` reads the recurring table: the rows of
+/// With `USING KEY`, rows contribute to their key's payload aggregates
+/// (LAST by default). The final state is returned once recursion ends. `recurring.<name>` reads the recurring table: the rows of
 /// all iterations so far, or the keyed table with `USING KEY`.
 ///
 /// Both parts run as nested executions; data they read from outside the CTE (delim
@@ -586,7 +587,7 @@ pub struct PhysicalRecursiveCte {
     ctename: roastedduck_common::ByteString,
     table_index: u64,
     /// The key columns of `USING KEY` (`distinct_idx`), if any.
-    key_columns: Option<Vec<usize>>,
+    key_columns: Option<RecursiveKeys>,
     /// The table `recurring.<name>` reads, when the recursive part reads it.
     recurring_table: Option<Arc<CteData>>,
 }
@@ -596,14 +597,14 @@ impl PhysicalRecursiveCte {
         clippy::too_many_arguments,
         reason = "mirrors the fields of DuckDB's operator"
     )]
-    pub fn new(
+    pub(crate) fn new(
         (ctename, table_index): (roastedduck_common::ByteString, u64),
         types: Vec<LogicalType>,
         union_all: bool,
         working_table: Arc<CteData>,
         parts: [PhysicalRef; 2],
         external: Vec<Arc<dyn SinkData>>,
-        key_columns: Option<Vec<usize>>,
+        key_columns: Option<RecursiveKeys>,
         recurring_table: Option<Arc<CteData>>,
     ) -> Self {
         Self {
@@ -751,7 +752,7 @@ impl RecursiveProgress {
 #[derive(Debug)]
 struct Iteration {
     progress: RecursiveProgress,
-    /// Every row produced so far, to discard duplicates (UNION without ALL).
+    /// Distinct rows for UNION or persistent aggregate states by key slot.
     seen: GroupedAggregateHashTable,
     /// The non-empty chunks this iteration produced; the next iteration's working table.
     chunks: Vec<DataChunk>,
@@ -767,8 +768,10 @@ struct Iteration {
 
 /// The rows of a `USING KEY` recursion, one per key in the order the keys first
 /// appeared (DuckDB's hash table grouped on the keys with `LAST` of the other columns).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct KeyedRows {
+    keys: ExpressionExecutor,
+    arguments: Vec<ExpressionExecutor>,
     index: HashMap<Vec<Value>, usize>,
     rows: Vec<Vec<Value>>,
 }
@@ -782,50 +785,219 @@ struct KeyDelta {
 }
 
 impl KeyDelta {
-    fn record(&mut self, slot: usize, previous: Option<Vec<Value>>) {
+    fn record(&mut self, slot: usize, previous: impl FnOnce() -> Option<Vec<Value>>) {
         self.before.entry(slot).or_insert_with(|| {
             self.slots.push(slot);
-            previous
+            previous()
         });
     }
 
-    fn changed(mut self, keyed: &KeyedRows) -> Vec<usize> {
-        self.slots.retain(|slot| {
-            self.before[slot].as_ref().is_none_or(|old| {
-                old.iter()
-                    .zip(&keyed.rows[*slot])
-                    .any(|(left, right)| left.compare_not_distinct(right) != Some(std::cmp::Ordering::Equal))
-            })
-        });
-        self.slots
+    /// Compare finalized values under the same equality rules as GROUP BY.
+    /// Keep the actual value in the recurring table even if it compares
+    /// equal and therefore does not trigger another iteration.
+    fn changed(self, keyed: &KeyedRows, plan: &RecursiveKeys) -> Result<Vec<usize>> {
+        let mut changed = Vec::new();
+        let mut comparisons: Vec<_> = plan.comparisons.iter().map(|expr| {
+            expr.as_ref().map(|e| ExpressionExecutor::new(vec![e.clone()]))
+        }).collect();
+        for batch in self.slots.chunks(STANDARD_VECTOR_SIZE / 2) {
+            let mut dirty: Vec<_> = batch.iter().map(|slot| self.before[slot].is_none()).collect();
+            for (&index, comparison) in plan.payload.iter().zip(&mut comparisons) {
+                let mut pairs = Vec::new();
+                for (row, &slot) in batch.iter().enumerate() {
+                    if dirty[row] {
+                        continue;
+                    }
+                    let Some(old) = &self.before[&slot] else { continue };
+                    let a = &old[index];
+                    let b = &keyed.rows[slot][index];
+                    if a.compare_not_distinct(b) != Some(std::cmp::Ordering::Equal) {
+                        if comparison.is_none() {
+                            dirty[row] = true;
+                        } else {
+                            pairs.push((row, a, b));
+                        }
+                    }
+                }
+                if let Some(executor) = comparison
+                    && !pairs.is_empty()
+                {
+                    let count = 2 * pairs.len();
+                    let mut input = Vector::flat(pairs[0].1.logical_type().clone(), count);
+                    for (i, (_, a, b)) in pairs.iter().enumerate() {
+                        input.set_value(2 * i, a)?;
+                        input.set_value(2 * i + 1, b)?;
+                    }
+                    let mut output = DataChunk::default();
+                    executor.execute(&DataChunk::new(vec![input], count), &mut output)?;
+                    let keys = output.column(0);
+                    for (i, (row, _, _)) in pairs.into_iter().enumerate() {
+                        dirty[row] = keys
+                            .get_value(2 * i)
+                            .compare_not_distinct(&keys.get_value(2 * i + 1))
+                            != Some(std::cmp::Ordering::Equal);
+                    }
+                }
+            }
+            changed.extend(
+                batch
+                    .iter()
+                    .zip(dirty)
+                    .filter_map(|(&slot, dirty)| dirty.then_some(slot)),
+            );
+        }
+        Ok(changed)
     }
 }
 
+/// The working table sees the original rows under UNION ALL. Only
+/// recurring reads, UNION feedback and the final drain need the results
+/// of the accumulated states. Key slots stay stable across iterations.
+#[derive(Debug)]
+pub(crate) struct RecursiveKeys {
+    keys: Vec<Expression>,
+    payload: Vec<usize>,
+    comparisons: Vec<Option<Expression>>,
+    aggregates: Vec<AggregateObject>,
+    arguments: Vec<Vec<Expression>>,
+}
+
+impl RecursiveKeys {
+    pub(crate) fn new(
+        client: Option<&roastedduck_planner::ClientContext>,
+        columns: &[usize],
+        keys: Vec<Expression>,
+        types: &[LogicalType],
+        expressions: Vec<Expression>,
+    ) -> Result<Self> {
+        let payload: Vec<_> = (0..types.len()).filter(|i| !columns.contains(i)).collect();
+        if !expressions.is_empty() && expressions.len() != payload.len() {
+            return Err(Error::invalid_input("Invalid number of USING KEY aggregates"));
+        }
+        let comparisons = payload
+            .iter()
+            .map(|&index| {
+                let key = crate::plan_generator::collated_reference(client, &types[index], 0)?;
+                Ok((!matches!(key.kind, ExpressionKind::Reference(_))).then_some(key))
+            })
+            .collect::<Result<_>>()?;
+        let mut aggregates = Vec::new();
+        let mut arguments = Vec::new();
+        let mut direct = true;
+        for (expression, &index) in expressions.into_iter().zip(&payload) {
+            let ExpressionKind::Aggregate(aggregate) = expression.kind else {
+                return Err(Error::invalid_input("Expected a USING KEY aggregate"));
+            };
+            direct &= aggregate.function.name.as_ref() == "last"
+                && aggregate.children.len() == 1
+                && matches!(&aggregate.children[0].kind, ExpressionKind::Reference(r) if r.index == index as u64);
+            aggregates.push(AggregateObject {
+                function: aggregate.function,
+                bind_data: aggregate.bind_info,
+                child_count: aggregate.children.len(),
+            });
+            arguments.push(aggregate.children);
+        }
+        // The implicit LAST of each input needs no separate aggregate state.
+        if direct {
+            aggregates.clear();
+            arguments.clear();
+        }
+        Ok(Self { keys, payload, comparisons, aggregates, arguments })
+    }
+}
+
+fn slot_groups(slots: &[usize]) -> Result<(DataChunk, Vector)> {
+    let mut column = Vector::flat(LogicalType::UBIGINT, slots.len());
+    for (i, &slot) in slots.iter().enumerate() {
+        column.set_value(i, &Value::ubigint(slot as u64))?;
+    }
+    let hashes = hash_columns(&[&column], slots.len())?;
+    Ok((DataChunk::new(vec![column], slots.len()), hashes))
+}
+
 impl KeyedRows {
-    /// Every row replaces the row with its key. For UNION, remember the first
-    /// pre-update value and visit each changed slot once in first-touch order.
-    fn upsert(&mut self, chunk: &DataChunk, keys: &[usize], mut delta: Option<&mut KeyDelta>) {
+    /// Capture a slot's previous value once, even if many candidates
+    /// update it across input chunks. Keep the first spelling of its keys.
+    fn upsert(
+        &mut self,
+        table: &mut GroupedAggregateHashTable,
+        chunk: &DataChunk,
+        plan: &RecursiveKeys,
+        mut delta: Option<&mut KeyDelta>,
+    ) -> Result<()> {
+        let mut keys = DataChunk::default();
+        self.keys.execute(chunk, &mut keys)?;
+        let mut slots = Vec::with_capacity(chunk.len());
         for row in 0..chunk.len() {
-            let values: Vec<Value> = chunk
+            let key = keys
                 .columns()
                 .iter()
                 .map(|column| column.get_value(row))
                 .collect();
-            let key: Vec<Value> = keys.iter().map(|&column| values[column].clone()).collect();
-            if let Some(&slot) = self.index.get(&key) {
-                let previous = std::mem::replace(&mut self.rows[slot], values);
-                if let Some(changes) = delta.as_deref_mut() {
-                    changes.record(slot, Some(previous));
+            let slot = match self.index.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let slot = *entry.get();
+                    if let Some(changes) = delta.as_deref_mut() {
+                        changes.record(slot, || Some(self.rows[slot].clone()));
+                    }
+                    if plan.aggregates.is_empty() {
+                        for &index in &plan.payload {
+                            self.rows[slot][index] = chunk.column(index).get_value(row);
+                        }
+                    }
+                    slot
                 }
-            } else {
-                let slot = self.rows.len();
-                self.index.insert(key, slot);
-                self.rows.push(values);
-                if let Some(changes) = delta.as_deref_mut() {
-                    changes.record(slot, None);
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let slot = self.rows.len();
+                    entry.insert(slot);
+                    self.rows.push(
+                        chunk
+                            .columns()
+                            .iter()
+                            .map(|column| column.get_value(row))
+                            .collect(),
+                    );
+                    if let Some(changes) = delta.as_deref_mut() {
+                        changes.record(slot, || None);
+                    }
+                    slot
+                }
+            };
+            slots.push(slot);
+        }
+        if !plan.aggregates.is_empty() {
+            let (groups, hashes) = slot_groups(&slots)?;
+            let mut inputs = Vec::with_capacity(self.arguments.len());
+            for executor in &mut self.arguments {
+                let mut arguments = DataChunk::default();
+                executor.execute(chunk, &mut arguments)?;
+                inputs.push(arguments.into_columns());
+            }
+            table.add_chunk(&groups, &hashes, &inputs, &[])?;
+        }
+        Ok(())
+    }
+
+    fn materialize(
+        &mut self,
+        table: &mut GroupedAggregateHashTable,
+        plan: &RecursiveKeys,
+        slots: &[usize],
+    ) -> Result<()> {
+        if plan.aggregates.is_empty() {
+            return Ok(());
+        }
+        for batch in slots.chunks(STANDARD_VECTOR_SIZE) {
+            let (groups, hashes) = slot_groups(batch)?;
+            let results = table.fetch_aggregates(&groups, &hashes)?;
+            for (&index, values) in plan.payload.iter().zip(results) {
+                for (row, &slot) in batch.iter().enumerate() {
+                    self.rows[slot][index] = values.get_value(row);
                 }
             }
         }
+        Ok(())
     }
 
     /// The rows as chunks of `types`.
@@ -864,12 +1036,15 @@ impl PhysicalRecursiveCte {
     ) -> Result<Vec<DataChunk>> {
         if let Some(keys) = &self.key_columns {
             let produced: Vec<DataChunk> = produced.into_iter().filter(|chunk| !chunk.is_empty()).collect();
-            let mut delta = (!self.union_all).then(KeyDelta::default);
+            let mut delta = (!self.union_all || self.recurring_table.is_some()).then(KeyDelta::default);
             for chunk in &produced {
-                keyed.upsert(chunk, keys, delta.as_mut());
+                keyed.upsert(seen, chunk, keys, delta.as_mut())?;
             }
             if let Some(changes) = delta {
-                return keyed.selected_chunks(&self.types, changes.changed(keyed).into_iter());
+                keyed.materialize(seen, keys, &changes.slots)?;
+                if !self.union_all {
+                    return keyed.selected_chunks(&self.types, changes.changed(keyed, keys)?.into_iter());
+                }
             }
             return Ok(produced);
         }
@@ -908,14 +1083,33 @@ impl Source for PhysicalRecursiveCte {
     ) -> Result<SourceResult> {
         let mut guard = state.iteration.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.is_none() {
+            let (groups, aggregates) = match &self.key_columns {
+                Some(plan) => (vec![LogicalType::UBIGINT], plan.aggregates.as_slice()),
+                None => (self.types.clone(), &[][..]),
+            };
             let mut seen = GroupedAggregateHashTable::new(
                 ctx.env.buffer_manager.clone(),
-                self.types.clone(),
-                &[],
+                groups,
+                aggregates,
                 initial_capacity(),
                 0,
             )?;
-            let mut keyed = KeyedRows::default();
+            let mut keyed = KeyedRows {
+                keys: ExpressionExecutor::new(
+                    self.key_columns
+                        .as_ref()
+                        .map(|plan| plan.keys.clone())
+                        .unwrap_or_default(),
+                ),
+                arguments: self
+                    .key_columns
+                    .iter()
+                    .flat_map(|plan| plan.arguments.iter().cloned())
+                    .map(ExpressionExecutor::new)
+                    .collect(),
+                index: HashMap::new(),
+                rows: Vec::new(),
+            };
             let anchor = Self::run(&self.parts[0], ctx)?;
             let chunks = self.iteration_rows(&mut seen, &mut keyed, anchor)?;
             let mut progress = RecursiveProgress::default();
@@ -954,7 +1148,17 @@ impl Source for PhysicalRecursiveCte {
             }
             if iteration.chunks.is_empty() {
                 iteration.finished = true;
-                if !returns_iterations {
+                if let Some(plan) = &self.key_columns {
+                    if self.union_all && self.recurring_table.is_none() && !plan.aggregates.is_empty() {
+                        for start in (0..iteration.keyed.rows.len()).step_by(STANDARD_VECTOR_SIZE) {
+                            let end = (start + STANDARD_VECTOR_SIZE).min(iteration.keyed.rows.len());
+                            iteration.keyed.materialize(
+                                &mut iteration.seen,
+                                plan,
+                                &(start..end).collect::<Vec<_>>(),
+                            )?;
+                        }
+                    }
                     iteration.chunks = iteration.keyed.chunks(&self.types)?;
                     iteration.progress.begin(&iteration.chunks);
                     iteration.next = 0;
