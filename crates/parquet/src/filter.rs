@@ -271,17 +271,10 @@ pub fn prune_row_group(
         let Some(schema) = reader.root_schema.children.get(file_column) else {
             continue;
         };
-        // `ParquetColumnSchema::Stats` validates the column chunk first.
-        if schema.kind == SchemaKind::Column
-            && schema.children.is_empty()
-            && let Some(chunk) = group.columns.get(schema.column_index)
-        {
-            crate::schema::validate_column_metadata(schema, chunk, group.num_rows, true, None)?;
-        }
         let repairs_invalid_utf8 = reader.options.utf8_validation != crate::schema::Utf8Validation::Strict;
-        let Some(stats) = crate::statistics::transform_column_statistics_with(
+        let Some(stats) = crate::statistics::row_group_statistics(
             schema,
-            &group.columns,
+            group,
             can_have_nan,
             repairs_invalid_utf8,
             casts,

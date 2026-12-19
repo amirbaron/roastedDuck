@@ -223,11 +223,11 @@ fn read_csv_file_filter_pushdown() -> roastedduck_function::FileFilterPushdown {
             (data.file_options.hive_partitioning || data.file_options.filename)
                 .then(|| data.files.files.clone())
         }),
-        known_value: Arc::new(|bind_data, path, name, ty| {
+        known_value: Arc::new(|bind_data, path, index, ty| {
             let Some(data) = bind_data.as_any().downcast_ref::<ReadCsvData>() else {
                 return Ok(None);
             };
-            crate::multi_file::known_column_value(&data.file_options, &data.casts, path, name, ty)
+            crate::multi_file::known_column_value(&data.reader_bind, &data.casts, path, index, ty)
         }),
         with_files: Arc::new(|bind_data, keep| {
             let data = bind_data

@@ -80,33 +80,25 @@ impl FilterPushdown<'_> {
         let Some(files) = (pushdown.files)(bind_data.as_ref()) else {
             return Ok(());
         };
-        // The scanned columns by name (`HivePartitioningFilterInfo::column_map`).
-        let mut column_map: Vec<(
-            roastedduck_common::ByteString,
-            usize,
-            roastedduck_types::LogicalType,
-        )> = Vec::new();
-        for (position, column) in get.column_ids.iter().enumerate() {
-            let Some(index) = usize::try_from(column.index)
-                .ok()
-                .filter(|&index| index < get.names.len())
-            else {
-                continue;
-            };
-            let name = &get.names[index];
-            if column_map.iter().any(|(existing, ..)| existing == name) {
-                continue;
-            }
-            column_map.push((name.clone(), position, get.returned_types[index].clone()));
-        }
+        // Expressions address scanned positions. File bindings address source columns.
+        // SQL aliases in get.names can hide or shadow partition and filename columns.
+        let column_map: Vec<_> = get
+            .column_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(position, column)| {
+                let index = usize::try_from(column.index).ok()?;
+                Some((index, position, get.returned_types.get(index)?))
+            })
+            .collect();
         let mut kept_files = Vec::new();
         let mut preserved = vec![false; self.filters.len()];
         let mut applied = vec![false; self.filters.len()];
         let mut file_filters = String::new();
         for (file_index, path) in files.iter().enumerate() {
             let mut known = vec![None; get.column_ids.len()];
-            for (name, position, ty) in &column_map {
-                known[*position] = (pushdown.known_value)(bind_data.as_ref(), path, name, ty)?;
+            for &(index, position, ty) in &column_map {
+                known[position] = (pushdown.known_value)(bind_data.as_ref(), path, index, ty)?;
             }
             let mut prune = false;
             for (index, filter) in self.filters.iter().enumerate() {

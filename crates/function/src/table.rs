@@ -161,10 +161,10 @@ pub struct FileFilterPushdown {
     /// The scanned files, if their paths determine any column (`hive_partitioning` or
     /// `filename` is set).
     pub files: Arc<dyn Fn(&dyn FunctionData) -> Option<Vec<roastedduck_common::ByteString>> + Send + Sync>,
-    /// The value of the column named `name` (of type `ty`) in the file at `path`, if the
+    /// The value at the bound source index (before SQL aliases) in the file at `path`, if the
     /// path determines it (`GetKnownColumnValues` + `HivePartitioning::GetValue`).
     pub known_value: Arc<
-        dyn Fn(&dyn FunctionData, &[u8], &[u8], &LogicalType) -> Result<Option<roastedduck_types::Value>>
+        dyn Fn(&dyn FunctionData, &[u8], usize, &LogicalType) -> Result<Option<roastedduck_types::Value>>
             + Send
             + Sync,
     >,

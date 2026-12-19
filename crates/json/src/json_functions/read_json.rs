@@ -63,11 +63,11 @@ fn json_file_filter_pushdown() -> FileFilterPushdown {
             (data.file_options.hive_partitioning || data.file_options.filename)
                 .then(|| data.files.files.clone())
         }),
-        known_value: Arc::new(|bind_data, path, name, ty| {
+        known_value: Arc::new(|bind_data, path, index, ty| {
             let Some(data) = bind_data.as_any().downcast_ref::<JsonScanData>() else {
                 return Ok(None);
             };
-            known_column_value(&data.file_options, &data.casts, path, name, ty)
+            known_column_value(&data.reader_bind, &data.casts, path, index, ty)
         }),
         with_files: Arc::new(|bind_data, keep| {
             let data = bind_data

@@ -180,9 +180,9 @@ impl ParquetReader {
         };
         let mut result: Option<roastedduck_storage::statistics::BaseStatistics> = None;
         for group in &self.context.metadata.row_groups {
-            let Some(stats) = crate::statistics::transform_column_statistics_with(
+            let Some(stats) = crate::statistics::row_group_statistics(
                 schema,
-                &group.columns,
+                group,
                 self.options.can_have_nan,
                 self.options.utf8_validation != crate::schema::Utf8Validation::Strict,
                 casts,

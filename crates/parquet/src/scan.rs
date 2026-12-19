@@ -199,9 +199,9 @@ impl roastedduck_function::PartitionRowGroup for ParquetPartitionRowGroup {
         }
         let schema = self.reader.root_schema.children.get(column)?;
         let group = self.reader.context.metadata.row_groups.get(self.row_group)?;
-        crate::statistics::transform_column_statistics_with(
+        crate::statistics::row_group_statistics(
             schema,
-            &group.columns,
+            group,
             self.reader.options.can_have_nan,
             self.reader.options.utf8_validation != crate::schema::Utf8Validation::Strict,
             &self.casts,
@@ -1972,28 +1972,11 @@ pub(crate) fn read_parquet_file_filter_pushdown() -> roastedduck_function::FileF
             (data.file_options.hive_partitioning || data.file_options.filename)
                 .then(|| data.files.files.clone())
         }),
-        known_value: Arc::new(|bind_data, path, name, ty| {
+        known_value: Arc::new(|bind_data, path, index, ty| {
             let Some(data) = bind_data.as_any().downcast_ref::<ParquetBindData>() else {
                 return Ok(None);
             };
-            if data.file_options.filename && data.file_options.filename_column.eq_ignore_ascii_case(name) {
-                return Ok(Some(Value::try_varchar(path)?));
-            }
-            let partition = data
-                .reader_bind
-                .hive_partitioning_indexes
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name));
-            if let Some((key, _)) = partition {
-                return roastedduck_csv::multi_file::known_column_value(
-                    &data.file_options,
-                    &data.casts,
-                    path,
-                    key,
-                    ty,
-                );
-            }
-            Ok(None)
+            roastedduck_csv::multi_file::known_column_value(&data.reader_bind, &data.casts, path, index, ty)
         }),
         with_files: Arc::new(|bind_data, keep| {
             let data = bind_data

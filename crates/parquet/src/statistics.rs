@@ -393,6 +393,24 @@ pub fn transform_parquet_statistics(
     })
 }
 
+/// Validate a top-level leaf before the optimizer or scan can use its bounds to
+/// eliminate rows (`ParquetColumnSchema::Stats`). Nested leaves can repeat within a row.
+pub(crate) fn row_group_statistics(
+    schema: &ColumnSchema,
+    group: &crate::thrift::RowGroup,
+    can_have_nan: bool,
+    repairs_invalid_utf8: bool,
+    casts: &CastFunctionSet,
+) -> Result<Option<BaseStatistics>> {
+    if schema.kind == SchemaKind::Column
+        && schema.children.is_empty()
+        && let Some(chunk) = group.columns.get(schema.column_index)
+    {
+        crate::schema::validate_column_metadata(schema, chunk, group.num_rows, true, None)?;
+    }
+    transform_column_statistics_with(schema, &group.columns, can_have_nan, repairs_invalid_utf8, casts)
+}
+
 /// `ParquetStatisticsUtils::TransformColumnStatistics`: the statistics of a column in a
 /// row group, `None` when the file has none.
 pub fn transform_column_statistics(

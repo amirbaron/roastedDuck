@@ -1066,11 +1066,11 @@ fn read_duckdb_file_filter_pushdown() -> roastedduck_function::FileFilterPushdow
             (data.file_options.hive_partitioning || data.file_options.filename)
                 .then(|| data.files.files.clone())
         }),
-        known_value: Arc::new(|bind, path, name, ty| {
+        known_value: Arc::new(|bind, path, index, ty| {
             let Some(data) = bind.as_any().downcast_ref::<ReadDuckDbData>() else {
                 return Ok(None);
             };
-            roastedduck_csv::multi_file::known_column_value(&data.file_options, &data.casts, path, name, ty)
+            roastedduck_csv::multi_file::known_column_value(&data.reader_bind, &data.casts, path, index, ty)
         }),
         with_files: Arc::new(|bind, keep| {
             let data = bind

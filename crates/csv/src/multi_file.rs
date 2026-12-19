@@ -999,21 +999,23 @@ pub fn hive_value(key: &[u8], value: &[u8], ty: &LogicalType, casts: &CastFuncti
     })
 }
 
-/// The value of the column named `name` (of type `ty`) in the file at `path`, if its path
-/// determines it: the `filename` column or a hive partition (`GetKnownColumnValues` +
-/// `HivePartitioning::GetValue`).
+/// Resolve a filename or Hive partition by the same source index the reader uses.
+/// SQL aliases cannot change which columns are constant in a file.
 pub fn known_column_value(
-    options: &MultiFileOptions,
+    binding: &MultiFileBindData,
     casts: &CastFunctionSet,
     path: &[u8],
-    name: &[u8],
+    index: usize,
     ty: &LogicalType,
 ) -> Result<Option<Value>> {
-    if options.filename && name == b"filename" {
+    if binding.filename_idx == Some(index) {
         return Ok(Some(Value::try_varchar(path)?));
     }
-    if options.hive_partitioning
-        && let Some((key, value)) = hive_parse(path).iter().find(|(key, _)| key.as_bytes() == name)
+    if let Some((key, _)) = binding
+        .hive_partitioning_indexes
+        .iter()
+        .find(|(_, column)| *column == index)
+        && let Some(value) = hive_parse(path).get(key)
     {
         return hive_value(key, value, ty, casts).map(Some);
     }
