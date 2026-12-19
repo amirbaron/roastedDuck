@@ -306,6 +306,7 @@ pub(crate) fn bind_json_files(
 ) -> Result<JsonScanData> {
     let casts = Arc::clone(&context.casts);
     let threads = thread_count(context);
+    file_options.check_mapping()?;
     file_options.auto_detect_hive_partitioning(&files, &casts)?;
     let mut names = options.name_list.clone();
     let mut types = options.sql_type_list.clone();
@@ -339,7 +340,42 @@ pub(crate) fn bind_json_files(
         options.pipe_contents = crate::json_reader_options::PipeContents(Arc::new(pipe_contents));
     }
     let mut estimated_cardinality_per_file = None;
-    if options.auto_detect || options.record_type == JsonRecordType::AutoDetect {
+    let mut file_keys = Vec::new();
+    if !file_options.schema.is_empty() {
+        // A default applies to an absent file column. A missing key in an
+        // individual record of a file containing that column still yields NULL.
+        for path in &files.files {
+            let mut local_names = names.clone();
+            if options.auto_detect || options.record_type == JsonRecordType::AutoDetect {
+                let mut local_options = options.clone();
+                let estimate = auto_detect(
+                    &casts,
+                    &FileList { files: vec![path.clone()] },
+                    &file_options,
+                    &mut local_options,
+                    &date_format_map,
+                    threads,
+                    &mut Vec::new(),
+                    &mut local_names,
+                )?;
+                estimated_cardinality_per_file = estimated_cardinality_per_file.or(estimate);
+                if options.record_type == JsonRecordType::AutoDetect {
+                    options.record_type = local_options.record_type;
+                }
+            }
+            file_keys.push(local_names);
+        }
+        names = file_options
+            .schema
+            .iter()
+            .map(|field| field.name.clone())
+            .collect();
+        types = file_options
+            .schema
+            .iter()
+            .map(|field| field.logical_type.clone())
+            .collect();
+    } else if options.auto_detect || options.record_type == JsonRecordType::AutoDetect {
         estimated_cardinality_per_file = auto_detect(
             &casts,
             &files,
@@ -390,6 +426,7 @@ pub(crate) fn bind_json_files(
         names,
         types,
         key_names,
+        file_keys,
         date_format_map: Arc::new(date_format_map),
         transform,
         casts,
@@ -428,7 +465,9 @@ pub(crate) fn json_bind(
     )?;
     let mut options = initialize_options(Some(info));
     for (key, value) in input.named_parameters {
-        if file_options.parse_option(key, value, &parse_type)? {
+        if file_options.parse_mapping(key, value, context)?
+            || file_options.parse_option(key, value, &parse_type)?
+        {
             continue;
         }
         if !options.parse_option(Some(context), key, value)? {
@@ -447,6 +486,7 @@ pub(crate) fn json_bind(
             names: vec!["empty".into()],
             types: vec![LogicalType::BOOLEAN],
             key_names: Vec::new(),
+            file_keys: Vec::new(),
             date_format_map: Arc::new(DateFormatMap::default()),
             transform: TransformFlags::default(),
             casts: Arc::clone(&context.casts),

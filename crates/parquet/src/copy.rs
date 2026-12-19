@@ -202,18 +202,7 @@ fn f64_value(context: &ClientContext, value: &Value) -> Result<f64> {
     Ok(value.as_f64().unwrap_or(0.0))
 }
 
-/// `LogicalTypeIdToString` of a type.
-pub(crate) fn type_id_name(ty: &LogicalType) -> String {
-    match ty.id() {
-        LogicalTypeId::List => "LIST".to_owned(),
-        LogicalTypeId::Map => "MAP".to_owned(),
-        LogicalTypeId::Struct => "STRUCT".to_owned(),
-        LogicalTypeId::Array => "ARRAY".to_owned(),
-        LogicalTypeId::Decimal => "DECIMAL".to_owned(),
-        LogicalTypeId::Enum => "ENUM".to_owned(),
-        _ => ty.to_string(),
-    }
-}
+pub(crate) use roastedduck_csv::multi_file::schema::type_id_name;
 
 /// The children of a nested type as `FIELD_IDS` sees them (`GetChildNameToTypeMap`).
 fn child_name_to_type(

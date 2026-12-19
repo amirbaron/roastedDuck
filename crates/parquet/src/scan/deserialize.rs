@@ -59,6 +59,7 @@ fn files(d: &mut dyn Deserializer) -> Result<(MultiFileOptions, Value)> {
         })?;
     }
     let options = MultiFileOptions {
+        schema: Vec::new(),
         filename,
         hive_partitioning,
         auto_detect_hive_partitioning,

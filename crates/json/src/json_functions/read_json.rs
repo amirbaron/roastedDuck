@@ -18,6 +18,7 @@ fn default_parameters() -> Vec<(String, LogicalType)> {
     let mut parameters = multi_file_parameters();
     parameters.extend(
         [
+            ("file_row_number", LogicalType::BOOLEAN),
             ("maximum_object_size", LogicalType::UINTEGER),
             ("ignore_errors", LogicalType::BOOLEAN),
             ("format", LogicalType::VARCHAR),
@@ -34,6 +35,7 @@ fn read_json_parameters() -> Vec<(String, LogicalType)> {
     let mut parameters = default_parameters();
     parameters.extend(
         [
+            ("schema", LogicalType::ANY),
             ("columns", LogicalType::ANY),
             ("auto_detect", LogicalType::BOOLEAN),
             ("sample_size", LogicalType::BIGINT),

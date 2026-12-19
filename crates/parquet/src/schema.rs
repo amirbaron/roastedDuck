@@ -152,17 +152,7 @@ impl PrefetchStrategy {
     }
 }
 
-/// One column of the `schema` parameter (`ParquetColumnDefinition`).
-#[derive(Clone, Debug)]
-pub struct ParquetColumnDefinition {
-    /// The field id (INTEGER) or name (VARCHAR) the column is matched by.
-    pub identifier: roastedduck_types::Value,
-    pub name: roastedduck_common::ByteString,
-    pub logical_type: LogicalType,
-    pub default_value: roastedduck_types::Value,
-    /// Explicit child identifiers and defaults in output field order.
-    pub children: Vec<ParquetColumnDefinition>,
-}
+pub use roastedduck_csv::multi_file::schema::SchemaColumn as ParquetColumnDefinition;
 
 /// A node of the column tree (`ParquetColumnSchema`).
 #[derive(Clone, Debug)]

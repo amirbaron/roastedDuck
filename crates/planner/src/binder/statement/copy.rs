@@ -818,8 +818,12 @@ fn bind_copy_plan(
         };
         bind_node(&mut child_scope, &mut node)?
     };
+    // Use the field names the subquery exposes after disambiguation,
+    // both in the generated struct_pack and in RETURN_COLUMN_TYPES.
+    let mut names = bound.names.clone();
+    deduplicate_columns(&mut names);
     let rewrite = plan(&roastedduck_function::copy::CopyPlanInput {
-        names: &bound.names,
+        names: &names,
         types: &bound.types,
         options: &info.options,
     })?;
@@ -873,8 +877,6 @@ fn bind_copy_plan(
     if let LogicalKind::CopyToFile(copy) = &mut result.plan.kind
         && copy.return_type.returns_column_types()
     {
-        let mut names = bound.names.clone();
-        deduplicate_columns(&mut names);
         copy.query_names = names;
         copy.query_types.clone_from(&bound.types);
     }

@@ -114,7 +114,7 @@ pub fn transform_bytes_to_logical_type(context: &ClientContext, text: &[u8]) -> 
     bind_logical_type(context, &column.logical_type)
 }
 
-/// The cached schema of one file of a `union_by_name` read (DuckDB's `CSVUnionData`).
+/// The cached physical schema of one file in a union or an explicit mapping (DuckDB's `CSVUnionData`).
 #[derive(Clone, Debug)]
 pub struct CsvUnionData {
     pub file: roastedduck_common::ByteString,
@@ -251,7 +251,8 @@ fn project_cast(
         return None;
     };
     let data = bind_data.as_any().downcast_ref::<ReadCsvData>()?;
-    if data.reader_bind.filename_idx == Some(index)
+    if !data.file_options.schema.is_empty()
+        || data.reader_bind.filename_idx == Some(index)
         || data
             .reader_bind
             .hive_partitioning_indexes
@@ -415,6 +416,12 @@ pub fn bind_csv_files(
         options.multi_file_reader = true;
     }
     options.verify(&options_view(&file_options))?;
+    file_options.check_mapping()?;
+    if !file_options.union_by_name && !options.auto_detect && !options.columns_set {
+        return Err(Error::binder(
+            "read_csv requires columns to be specified through the 'columns' option. Use read_csv_auto or set read_csv(..., AUTO_DETECT=TRUE) to automatically guess columns.",
+        ));
+    }
     file_options.auto_detect_hive_partitioning(&files, casts)?;
     let view = options_view(&file_options);
     let mut names = Vec::new();
@@ -424,21 +431,39 @@ pub fn bind_csv_files(
     let mut first_buffer_manager = None;
     let mut rows_per_file = 42; // ReadSingleCSVFileCardinality without a sniffer
     let reader_bind;
-    if file_options.union_by_name {
+    if file_options.union_by_name || !file_options.schema.is_empty() {
+        // A schema, like union_by_name, can read files with different physical layouts.
+        for field in &file_options.schema {
+            names.push(field.name.clone());
+            types.push(field.logical_type.clone());
+        }
         let mut union_names_map = HashMap::new();
         for (file_idx, file) in files.files.iter().enumerate() {
+            if !file_options.schema.is_empty() && !options.auto_detect {
+                let mut reader_options = options.clone();
+                reader_options.dialect_options.num_cols = options.name_list.len() as u64;
+                union_readers.push(CsvUnionData {
+                    file: file.clone(),
+                    names: options.name_list.clone(),
+                    types: options.sql_type_list.clone(),
+                    options: reader_options,
+                });
+                continue;
+            }
             let scan =
                 CsvFileScan::sniffed(Arc::clone(casts), file, file_idx as u64, options.clone(), &view)?;
             if file_idx == 0 && !scan.types.is_empty() {
                 rows_per_file = scan.buffer_manager.estimated_file_size() / (5 * scan.types.len() as u64);
             }
-            combine_union_types(
-                &scan.names,
-                &scan.types,
-                &mut types,
-                &mut names,
-                &mut union_names_map,
-            );
+            if file_options.union_by_name {
+                combine_union_types(
+                    &scan.names,
+                    &scan.types,
+                    &mut types,
+                    &mut names,
+                    &mut union_names_map,
+                );
+            }
             let mut reader_options = scan.options.clone();
             reader_options.auto_detect = false;
             union_readers.push(CsvUnionData {
@@ -449,7 +474,7 @@ pub fn bind_csv_files(
             });
         }
         reader_bind = bind_options(&file_options, &files, &mut types, &mut names)?;
-        if !options.sql_types_per_column.is_empty() {
+        if file_options.union_by_name && !options.sql_types_per_column.is_empty() {
             let names_in_types: Vec<roastedduck_common::ByteString> = options
                 .sql_types_per_column
                 .iter()
@@ -475,11 +500,6 @@ pub fn bind_csv_files(
             }
             first_buffer_manager = Some(buffer_manager);
         } else {
-            if !options.columns_set {
-                return Err(Error::binder(
-                    "read_csv requires columns to be specified through the 'columns' option. Use read_csv_auto or set read_csv(..., AUTO_DETECT=TRUE) to automatically guess columns.",
-                ));
-            }
             names.clone_from(&options.name_list);
             types.clone_from(&options.sql_type_list);
         }
@@ -574,12 +594,7 @@ fn read_csv_bind(function_name: &str, input: &TableFunctionBindInput<'_>) -> Res
     };
     let mut options = CsvReaderOptions::default();
     for (key, value) in input.named_parameters {
-        if key.eq_ignore_ascii_case(b"file_row_number") {
-            if value.as_bool() == Some(true) {
-                return Err(Error::binder(
-                    "The file_row_number option is not supported by this reader",
-                ));
-            }
+        if file_options.parse_mapping(key, value, context)? {
             continue;
         }
         if file_options.parse_option(key, value, &parse_type)? {
@@ -768,8 +783,7 @@ fn column_not_found(data: &ReadCsvData, file: &CsvFileScan, name: &[u8]) -> Erro
 fn open_file(data: &ReadCsvData, file_idx: usize, column_ids: &[u64]) -> Result<FileState> {
     let file = &data.files.files[file_idx];
     let view = data.view();
-    let mut file_scan = if data.file_options.union_by_name {
-        let union_data = &data.union_readers[file_idx];
+    let mut file_scan = if let Some(union_data) = data.union_readers.get(file_idx) {
         CsvFileScan::new(
             Arc::clone(&data.casts),
             &union_data.file,
@@ -851,7 +865,15 @@ fn open_file(data: &ReadCsvData, file_idx: usize, column_ids: &[u64]) -> Result<
             sources.push(ColumnSource::Constant(constant));
             continue;
         }
-        let name = &data.names[global];
+        let name = if let Some(field) = data.file_options.schema.get(global) {
+            let Some(source) = field.source_name(&file_scan.names) else {
+                sources.push(ColumnSource::Constant(field.default_value.clone()));
+                continue;
+            };
+            source
+        } else {
+            &data.names[global]
+        };
         let global_type = &data.types[global];
         let Some(local) = file_scan
             .names
@@ -1451,6 +1473,9 @@ fn read_csv_function(name: &'static str, argument: LogicalType) -> TableFunction
             &["path"]
         };
         function.named_parameters = multi_file_parameters();
+        function
+            .named_parameters
+            .push(("schema".to_owned(), LogicalType::ANY));
         function
             .named_parameters
             .push(("file_row_number".to_owned(), LogicalType::BOOLEAN));

@@ -2,6 +2,8 @@
 //! `GlobMultiFileList`, the local file system's glob and `HivePartitioning`). Shared by
 //! the readers of all file formats.
 
+pub mod schema;
+
 use roastedduck_function::file_system::native_path;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
@@ -21,6 +23,8 @@ pub struct MultiFileOptions {
     pub auto_detect_hive_partitioning: bool,
     pub union_by_name: bool,
     pub hive_types_autocast: bool,
+    /// A user mapping for text readers. Parquet also supports nested field IDs.
+    pub schema: Vec<schema::SchemaColumn>,
     /// The partition types, given or detected (DuckDB's `case_insensitive_map_t`), in the
     /// order they were added.
     pub hive_types_schema: Vec<(roastedduck_common::ByteString, LogicalType)>,
@@ -37,6 +41,7 @@ impl Default for MultiFileOptions {
             auto_detect_hive_partitioning: true,
             union_by_name: false,
             hive_types_autocast: true,
+            schema: Vec::new(),
             hive_types_schema: Vec::new(),
             allow_empty: false,
         }
@@ -44,6 +49,43 @@ impl Default for MultiFileOptions {
 }
 
 impl MultiFileOptions {
+    /// Bind text-reader options that need the same context as the schema's casts.
+    pub fn parse_mapping(
+        &mut self,
+        key: &[u8],
+        value: &Value,
+        context: &roastedduck_planner::ClientContext,
+    ) -> Result<bool> {
+        if key.eq_ignore_ascii_case(b"schema") {
+            self.schema = schema::parse_schema_parameter(value, context)?;
+        } else if key.eq_ignore_ascii_case(b"file_row_number") {
+            if value.as_bool() == Some(true) {
+                return Err(Error::binder(
+                    "The file_row_number option is not supported by this reader",
+                ));
+            }
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub fn check_mapping(&mut self) -> Result<()> {
+        if self.schema.is_empty() {
+            return Ok(());
+        }
+        if self.union_by_name {
+            return Err(Error::binder(
+                "'schema' cannot be combined with union_by_name=true",
+            ));
+        }
+        if self.hive_types_schema.is_empty() {
+            self.auto_detect_hive_partitioning = false;
+        }
+        Ok(())
+    }
+
+
     /// The type given or detected for the partition `name` (case-insensitively).
     pub fn hive_type(&self, name: impl AsRef<[u8]>) -> Option<&LogicalType> {
         self.hive_types_schema
