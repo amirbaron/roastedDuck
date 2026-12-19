@@ -518,7 +518,7 @@ fn field_change(
     let Some(change) = change else {
         return Ok(AlterAction::Nothing);
     };
-    alter_column_type(
+    let mut action = alter_column_type(
         scope,
         table_schema,
         table,
@@ -526,7 +526,14 @@ fn field_change(
         &change.column,
         &change.new_type,
         Some(&change.expression),
-    )
+    )?;
+    if let Some(default) = change.default
+        && let AlterAction::AlterType { definition, .. } = &mut action
+    {
+        let index = column_index(table, table_name, &change.column)?;
+        definition.columns[index].default_value = Some(default);
+    }
+    Ok(action)
 }
 
 /// The generated columns whose expressions reference column `index`, directly or through
