@@ -1,6 +1,6 @@
 //! Representation-independent views of input vectors (DuckDB's `TupleDataVectorFormat`).
 //!
-//! A [`VectorFormat`] resolves a vector's representation (flat, constant, dictionary) into
+//! A [`VectorFormat`] resolves a vector's representation into
 //! raw slot data plus a mapping from logical row to slot, recursively for nested types.
 //! Struct children are mapped through their parent's selection, so a dictionary over a
 //! STRUCT vector is read correctly without flattening it.
@@ -9,7 +9,7 @@ use std::borrow::Cow;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{
-    DataChunk, ListEntry, PhysicalType, Sel, StringT, TypeInfo, ValidityMask, Vector, VectorKind,
+    DataChunk, ListEntry, PhysicalType, Sel, StringT, TypeInfo, ValidityMask, Vector,
 };
 
 /// Maps logical rows to slots of a vector's data.
@@ -108,14 +108,9 @@ fn format_kind(vector: &Vector) -> Result<FormatKind> {
 }
 
 impl<'a> VectorFormat<'a> {
-    /// A view of the first `count` rows of `vector`. Sequence vectors must be flattened
-    /// first.
+    /// A view of the first `count` rows. Sequence vectors provide their
+    /// shared expansion through data_bytes(), including inside a struct.
     pub fn new(vector: &'a Vector, count: usize) -> Result<Self> {
-        if vector.kind() == VectorKind::Sequence {
-            return Err(Error::internal(
-                "sequence vectors must be flattened before row formatting",
-            ));
-        }
         Self::build(vector, SlotMap::from_sel(vector.sel()), count)
     }
 
@@ -133,11 +128,6 @@ impl<'a> VectorFormat<'a> {
         match kind {
             FormatKind::Struct => {
                 for child in vector.struct_children().unwrap_or_default() {
-                    if child.kind() == VectorKind::Sequence {
-                        return Err(Error::internal(
-                            "sequence vectors must be flattened before row formatting",
-                        ));
-                    }
                     let child_sel = format.sel.compose(SlotMap::from_sel(child.sel()), count);
                     format.children.push(Self::build(child, child_sel, count)?);
                 }

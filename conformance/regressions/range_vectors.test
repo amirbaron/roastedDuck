@@ -1,0 +1,63 @@
+# name: conformance/regressions/range_vectors.test
+# description: Preserve integer sequences through row readers and end timestamp series independently.
+# group: [regressions]
+
+query IIIII
+SELECT vector_type(i), count(*), min(i), max(i),sum(i)
+FROM generate_series(9223372036854775805,9223372036854775807)t(i) GROUP BY 1;
+----
+SEQUENCE_VECTOR	3	9223372036854775805	9223372036854775807	27670116110564327418
+
+query IIIII
+SELECT vector_type(i),count(*),min(i),max(i),sum(i)
+FROM generate_series(-9223372036854775806,-9223372036854775808,-1)t(i) GROUP BY 1;
+----
+SEQUENCE_VECTOR	3	-9223372036854775808	-9223372036854775806	-27670116110564327421
+
+query IIIII
+SELECT vector_type(i),count(*),min(i),max(i),sum(i) FROM range(8193,0,-2)t(i) GROUP BY 1;
+----
+SEQUENCE_VECTOR	4097	1	8193	16785409
+
+query I
+SELECT i FROM generate_series(-9223372036854775808,9223372036854775807,9223372036854775807)t(i);
+----
+-9223372036854775808
+-1
+9223372036854775806
+
+query IIII
+SELECT count(*),sum(i),count(distinct i),count(distinct {'x':i}) FROM range(2048)t(i);
+----
+2048	2096128	2048	2048
+
+query IIII
+SELECT count(*),sum(i),count(distinct i),count(distinct {'x':i}) FROM range(4097)t(i);
+----
+4097	8390656	4097	4097
+
+query II
+SELECT count(*),max(t) FROM generate_series(TIMESTAMP '294247-01-01',TIMESTAMP '294247-01-10',INTERVAL '3 days')s(t);
+----
+4	294247-01-10 00:00:00
+
+query III
+SELECT y,count(r),count(distinct r)
+FROM (VALUES (2000), (2001)) inputs(y),
+LATERAL generate_series(make_timestamp(y,1,1,0,0,0),make_timestamp(-9223372036854775807 - 1 + y*0),-INTERVAL 100000 YEAR)t(r)
+GROUP BY y ORDER BY y;
+----
+2000	3	3
+2001	3	3
+
+require icu
+
+statement ok
+SET TimeZone='UTC';
+
+query II
+SELECT count(*) FILTER (WHERE i%2=0),count(*) FROM generate_series(0,64)s(i), LATERAL range(
+ TIMESTAMPTZ '2024-01-01 00:00:00+00' + (CASE WHEN i%2=0 THEN INTERVAL '1 minute' ELSE INTERVAL '7 minutes' END),
+ TIMESTAMPTZ '2024-01-01 00:00:00+00' + INTERVAL '5 minutes',INTERVAL '10 minutes');
+----
+33	33

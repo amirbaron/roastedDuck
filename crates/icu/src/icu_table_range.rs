@@ -97,9 +97,10 @@ impl IcuRangeLocalState {
         }
     }
 
-    /// `ICUTableRange::GenerateRangeDateTimeParameters`. Like DuckDB, an empty range
-    /// leaves `empty_range` set for the following rows.
+    /// `ICUTableRange::GenerateRangeDateTimeParameters`. Each lateral
+    /// input starts a new range, even when the previous range was empty.
     fn generate_parameters(&mut self, input: &DataChunk, row_id: usize, generate_series: bool) -> Result<()> {
+        self.empty_range = false;
         let values: Vec<Value> = input
             .columns()
             .iter()

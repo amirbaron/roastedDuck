@@ -4,14 +4,14 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::{
     FunctionData, InOutResult, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
     TableFunctionSet, TableScanState,
 };
-use roastedduck_types::{DataChunk, Interval, LogicalType, Timestamp, Value, Vector};
+use roastedduck_types::{DataChunk, Date, Interval, LogicalType, Timestamp, Value, Vector};
 
-use crate::temporal::timestamp_add_interval;
+use crate::temporal::{date_add_interval, time_add_interval, timestamp_to_datetime};
 
 /// The constant arguments of one call (the input row of DuckDB's in-out function).
 #[derive(Debug)]
@@ -93,43 +93,36 @@ fn range_scan(
         .and_then(|data| data.as_any().downcast_ref::<RangeBindData>())
         .ok_or_else(|| Error::internal("range scan without bind data"))?;
     let data = range_parameters(&bind_data.inputs, bind_data.generate_series)?;
-    let mut output = Vector::flat(LogicalType::BIGINT, STANDARD_VECTOR_SIZE);
-    if data.empty {
-        state.progress = Some((0, 0));
-        chunk.set_columns(vec![output], 0);
-        return Ok(false);
-    }
-    let mut count = 0;
-    {
-        let values = output.values_mut::<i64>();
-        let mut current = data.start + data.increment * i128::from(state.position);
-        while count < STANDARD_VECTOR_SIZE {
-            let finished = if data.increment > 0 {
-                current >= data.end
-            } else {
-                current <= data.end
-            };
-            if finished {
-                break;
-            }
-            // Values outside BIGINT end the sequence (DuckDB moves to the next input row).
-            let Ok(value) = i64::try_from(current) else {
-                break;
-            };
-            values[count] = value;
-            count += 1;
-            current += data.increment;
-        }
-    }
-    state.position += count as u64;
-    // The normalized end already accounts for descending generate_series.
-    let total = data
-        .end
-        .abs_diff(data.start)
-        .div_ceil(data.increment.unsigned_abs());
+    // Use the normalized exclusive end, which can be one past either
+    // BIGINT bound for generate_series. Size the chunk before narrowing.
+    let total = if data.empty {
+        0
+    } else {
+        data.end
+            .abs_diff(data.start)
+            .div_ceil(data.increment.unsigned_abs())
+    };
+    let remaining = total.saturating_sub(u128::from(state.position));
+    let count = remaining.min(STANDARD_VECTOR_SIZE as u128) as usize;
+    let first = if count == 0 {
+        0
+    } else {
+        i64::try_from(data.start + data.increment * i128::from(state.position))
+            .map_err(|_| Error::internal("range position outside BIGINT"))?
+    };
+    let step = i64::try_from(data.increment).map_err(|_| Error::internal("range increment"))?;
+    state.position = state.position.saturating_add(count as u64);
     state.progress = Some((state.position, u64::try_from(total).unwrap_or(u64::MAX)));
-    chunk.set_columns(vec![output], count);
-    Ok(count == STANDARD_VECTOR_SIZE)
+    chunk.set_columns(
+        vec![Vector::sequence_with_count(
+            LogicalType::BIGINT,
+            first,
+            step,
+            count,
+        )],
+        count,
+    );
+    Ok(remaining > count as u128)
 }
 
 /// The bind data of a range call.
@@ -228,6 +221,23 @@ struct TimestampRange {
 }
 
 impl TimestampRange {
+    /// The table function uses Interval::TryAdd. An unrepresentable next
+    /// timestamp ends this series, including when the bound is INT64_MIN
+    /// (below the negative infinity sentinel).
+    fn next(&self, current: Timestamp) -> Result<Option<Timestamp>> {
+        let (date, time) = timestamp_to_datetime(current)?;
+        let next_date = match date_add_interval(date, self.increment) {
+            Ok(next) => next,
+            Err(error) if matches!(error.kind(), ErrorKind::OutOfRange | ErrorKind::Conversion) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let (time, carry) = time_add_interval(time, self.increment);
+        Ok(next_date
+            .0
+            .checked_add(carry)
+            .and_then(|days| Timestamp::from_datetime(Date(days), time)))
+    }
+
     /// DuckDB's `RangeDateTimeLocalState::Finished`.
     fn finished(&self, current: Timestamp) -> bool {
         match (self.ascending, self.inclusive) {
@@ -300,12 +310,17 @@ fn timestamp_range_scan(
         None => range.start,
     };
     let mut count = 0;
+    let mut past_range = false;
     {
         let values = output.values_mut::<Timestamp>();
         while count < STANDARD_VECTOR_SIZE && !range.finished(current) {
             values[count] = current;
             count += 1;
-            current = timestamp_add_interval(current, range.increment)?;
+            let Some(next) = range.next(current)? else {
+                past_range = true;
+                break;
+            };
+            current = next;
         }
     }
     state.local = Some(Box::new(current));
@@ -317,7 +332,7 @@ fn timestamp_range_scan(
     ));
     state.position += count as u64;
     chunk.set_columns(vec![output], count);
-    Ok(count == STANDARD_VECTOR_SIZE)
+    Ok(!past_range && count == STANDARD_VECTOR_SIZE)
 }
 
 /// One timestamp overload (`range(TIMESTAMP, TIMESTAMP, INTERVAL)`).
@@ -453,7 +468,12 @@ fn range_in_out(
             )]
             let count = remaining as usize;
             output.set_columns(
-                vec![Vector::sequence(LogicalType::BIGINT, first, increment)],
+                vec![Vector::sequence_with_count(
+                    LogicalType::BIGINT,
+                    first,
+                    increment,
+                    count,
+                )],
                 count,
             );
             state.current_idx += remaining;
@@ -527,7 +547,14 @@ fn timestamp_range_in_out(
                 while size < STANDARD_VECTOR_SIZE && !range.finished(state.current) {
                     values[size] = state.current;
                     size += 1;
-                    state.current = timestamp_add_interval(state.current, range.increment)?;
+                    let Some(next) = range.next(state.current)? else {
+                        // The current chunk still belongs to this input. On
+                        // re-entry start the next row, never replay this one.
+                        state.current_input_row += 1;
+                        state.initialized_row = false;
+                        break;
+                    };
+                    state.current = next;
                 }
             }
             if size == 0 {

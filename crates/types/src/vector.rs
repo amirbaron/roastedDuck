@@ -257,6 +257,10 @@ enum Repr {
     Sequence {
         start: i64,
         increment: i64,
+        count: usize,
+        // Immutable consumers of the unified format share one expansion.
+        // Single-value reads still compute the value directly.
+        slots: Arc<std::sync::OnceLock<Flat>>,
     },
 }
 
@@ -484,10 +488,36 @@ impl Vector {
 
     /// A sequence vector: row `i` is `start + i * increment`.
     pub fn sequence(ty: LogicalType, start: i64, increment: i64) -> Self {
+        Self::sequence_with_count(ty, start, increment, crate::STANDARD_VECTOR_SIZE)
+    }
+
+    /// A sequence with a known cardinality, e.g. the final chunk of range().
+    pub fn sequence_with_count(ty: LogicalType, start: i64, increment: i64, count: usize) -> Self {
         Self {
             ty,
-            repr: Repr::Sequence { start, increment },
+            repr: Repr::Sequence { start, increment, count, slots: Arc::default() },
         }
+    }
+
+    fn sequence_slots(&self, start: i64, increment: i64, count: usize) -> Flat {
+        let mut flat = Self::flat(self.ty.clone(), count.max(1));
+        if self.ty.physical_type() == PhysicalType::Int64 {
+            let mut value = start;
+            for slot in &mut flat.values_mut::<i64>()[..count] {
+                *slot = value;
+                value = value.wrapping_add(increment);
+            }
+        } else {
+            for row in 0..count {
+                let value = start.wrapping_add(increment.wrapping_mul(row as i64));
+                // Writing a value of the vector's own type cannot fail.
+                let _ = flat.set_value(row, &Value::from_i64_as(&self.ty, value));
+            }
+        }
+        let Repr::Flat(storage) = flat.repr else {
+            unreachable!("created flat")
+        };
+        storage
     }
 
     /// The same data seen as type `ty`, which must have the same physical layout
@@ -613,7 +643,7 @@ impl Vector {
         let flat = match &self.repr {
             Repr::Flat(flat) | Repr::Constant(flat) => flat,
             Repr::Dictionary { child, .. } => return child.retained_buffer_bytes(),
-            Repr::Sequence { .. } => return 0,
+            Repr::Sequence { slots, .. } => return slots.get().map_or(0, |flat| flat.data.len()),
             Repr::Shredded(data) => return data.retained_buffer_bytes(),
         };
         let extra = match &flat.aux {
@@ -674,7 +704,9 @@ impl Vector {
             Repr::Flat(flat) | Repr::Constant(flat) => flat,
             Repr::Dictionary { child, .. } => child.storage(),
             Repr::Shredded(data) => data.resolved().storage(),
-            Repr::Sequence { .. } => unreachable!("sequence vectors have no storage; flatten first"),
+            Repr::Sequence { start, increment, count, slots } => {
+                slots.get_or_init(|| self.sequence_slots(*start, *increment, *count))
+            }
         }
     }
 
@@ -686,7 +718,8 @@ impl Vector {
         if matches!(self.repr, Repr::Dictionary { .. } | Repr::Sequence { .. }) {
             let count = match &self.repr {
                 Repr::Dictionary { sel, .. } => sel.len(),
-                _ => crate::STANDARD_VECTOR_SIZE,
+                Repr::Sequence { count, .. } => *count,
+                _ => unreachable!("dictionary or sequence"),
             };
             self.flatten(count);
         }
@@ -753,7 +786,7 @@ impl Vector {
             Repr::Flat(_) | Repr::Shredded(_) => Sel::Identity,
             Repr::Constant(_) => Sel::Constant,
             Repr::Dictionary { sel, .. } => Sel::Indices(sel.as_slice()),
-            Repr::Sequence { .. } => unreachable!("sequence vectors must be flattened before access"),
+            Repr::Sequence { .. } => Sel::Identity,
         }
     }
 
@@ -803,7 +836,7 @@ impl Vector {
 
     /// Values, selection and validity in one view (DuckDB's `ToUnifiedFormat`).
     ///
-    /// Sequence vectors must be flattened before calling this.
+    /// Sequence vectors expand once when a consumer needs contiguous slots.
     pub fn unified<T: NativeType>(&self) -> Unified<'_, T> {
         Unified {
             values: self.values::<T>(),
@@ -996,7 +1029,7 @@ impl Vector {
 
     /// Reads row `row` as a `Value`.
     pub fn get_value(&self, row: usize) -> Value {
-        if let Repr::Sequence { start, increment } = self.repr {
+        if let Repr::Sequence { start, increment, .. } = self.repr {
             let value = start.wrapping_add(increment.wrapping_mul(row as i64));
             return Value::from_i64_as(&self.ty, value);
         }
@@ -1113,15 +1146,18 @@ impl Vector {
                 flat.ty = self.ty.clone();
                 *self = flat;
             }
-            Repr::Sequence { start, increment } => {
-                let (start, increment) = (*start, *increment);
-                let mut flat = Self::flat(self.ty.clone(), count.max(1));
-                for row in 0..count {
-                    let value = start.wrapping_add(increment.wrapping_mul(row as i64));
-                    // Writing a value of the vector's own type cannot fail.
-                    let _ = flat.set_value(row, &Value::from_i64_as(&self.ty, value));
-                }
-                *self = flat;
+            Repr::Sequence {
+                start,
+                increment,
+                slots,
+                ..
+            } => {
+                let flat = slots
+                    .get()
+                    .filter(|flat| flat.capacity == count)
+                    .cloned()
+                    .unwrap_or_else(|| self.sequence_slots(*start, *increment, count));
+                self.repr = Repr::Flat(flat);
             }
         }
     }
@@ -1395,6 +1431,24 @@ mod tests {
         assert_eq!(flat.values::<i32>()[0], 40);
         assert_eq!(flat.values::<i32>()[2], 20);
         assert!(flat.is_null(1));
+    }
+
+    #[test]
+    fn sequence_expansion_is_shared_until_modified() {
+        let seq = Vector::sequence_with_count(LogicalType::BIGINT, 8, -3, 4);
+        let mut copy = seq.clone();
+        assert_eq!(seq.retained_buffer_bytes(), 0);
+        assert_eq!(seq.get_value(2), Value::bigint(2));
+        assert_eq!(seq.retained_buffer_bytes(), 0);
+        assert_eq!(seq.unified::<i64>().get(3), Some(-1));
+        assert_eq!(copy.data_bytes().as_ptr(), seq.data_bytes().as_ptr());
+        assert_eq!(seq.retained_buffer_bytes(), 32);
+        assert_eq!(copy.kind(), VectorKind::Sequence);
+        copy.values_mut::<i64>()[2] = 77;
+        assert_eq!(copy.kind(), VectorKind::Flat);
+        assert_eq!(copy.values::<i64>(), &[8, 5, 77, -1]);
+        assert_eq!(seq.values::<i64>(), &[8, 5, 2, -1]);
+        assert_eq!(seq.flattened(2).values::<i64>(), &[8, 5]);
     }
 
     #[test]

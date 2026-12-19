@@ -28,11 +28,8 @@ impl Vector {
     /// The raw bytes of the data buffer, `capacity() * width` long.
     ///
     /// Dictionary vectors expose their child's buffer (index it through [`Vector::sel`]);
-    /// sequence vectors have no buffer and return an empty slice.
+    /// sequence vectors share the expansion used by the unified format.
     pub fn data_bytes(&self) -> &[u8] {
-        if matches!(self.repr, Repr::Sequence { .. }) {
-            return &[];
-        }
         let data = &self.storage().data;
         // SAFETY: the buffer owns `len` initialised (zeroed or written) bytes and lives as
         // long as `self`.

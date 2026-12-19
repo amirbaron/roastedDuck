@@ -1,0 +1,72 @@
+# name: conformance/regressions/variant_vector_modes.test
+# description: Exercise native casts and both VARIANT expression verification modes.
+# group: [regressions]
+
+query IIII
+SELECT vector_type(i::VARIANT),vector_type([i]::VARIANT),vector_type({'x':i}::VARIANT),vector_type(1::VARIANT) FROM range(2)t(i);
+----
+SHREDDED_VECTOR	FLAT_VECTOR	SHREDDED_VECTOR	CONSTANT_VECTOR
+SHREDDED_VECTOR	FLAT_VECTOR	SHREDDED_VECTOR	CONSTANT_VECTOR
+
+statement ok
+SET debug_verify_vector='variant_vector';
+
+query IIII
+SELECT count(*),sum(m[1]),sum(len(l)),sum(s.i) FROM (
+ SELECT MAP{1:i} m, [i,NULL] l, {'i':i} s FROM range(4100)t(i)
+);
+----
+4100	8402950	8200	8402950
+
+query III
+SELECT vector_type(i),vector_type(i+1),vector_type(42) FROM range(1)t(i);
+----
+SEQUENCE_VECTOR	FLAT_VECTOR	CONSTANT_VECTOR
+
+query I
+SELECT remap_struct({'a':42}, {'b':NULL::INT}, {'b':'a'},NULL) FROM range(2);
+----
+{'b': 42}
+{'b': 42}
+
+statement ok
+SET debug_verify_vector='shredded_vector';
+
+query IIII
+SELECT vector_type(v),v,v.a[2],v.b FROM (VALUES
+ (1, {'a':[1,2],'b':2}::VARIANT),
+ (2, {'a':[3,NULL],'b':4}::VARIANT),
+ (3, {'a':['a','b'],'c':3}::VARIANT),
+ (4, NULL::VARIANT),
+ (5, {'a':[],'b':NULL}::VARIANT),
+ (6, 'hello'::VARIANT),
+ (7, {'a':[4,5],'B':1}::VARIANT)
+) t(i,v) ORDER BY i;
+----
+SHREDDED_VECTOR	{'a': [1, 2], 'b': 2}	2	2
+SHREDDED_VECTOR	{'a': [3, NULL], 'b': 4}	NULL	4
+SHREDDED_VECTOR	{'a': [a, b], 'c': 3}	b	NULL
+SHREDDED_VECTOR	NULL	NULL	NULL
+SHREDDED_VECTOR	{'a': [], 'b': NULL}	NULL	NULL
+SHREDDED_VECTOR	hello	NULL	NULL
+SHREDDED_VECTOR	{'B': 1, 'a': [4, 5]}	5	NULL
+
+query III
+SELECT count(*),count(v),sum(v.id::INT) FROM (
+ SELECT CASE WHEN i%3=0 THEN NULL ELSE {'id':i}::VARIANT END AS v FROM range(5000)t(i)
+);
+----
+5000	3333	8331667
+
+query II
+SELECT vector_type([i]::VARIANT),vector_type(1::VARIANT) FROM range(1)t(i);
+----
+SHREDDED_VECTOR	CONSTANT_VECTOR
+
+statement ok
+RESET debug_verify_vector;
+
+query I
+SELECT vector_type([i]::VARIANT) FROM range(1)t(i);
+----
+FLAT_VECTOR
