@@ -6,12 +6,13 @@ use roastedduck_ast::ExpressionType;
 use roastedduck_common::Result;
 use roastedduck_planner::function_binder::add_cast_to_type;
 use roastedduck_planner::{Expression, ExpressionKind};
-use roastedduck_types::{LogicalType, Value};
+use roastedduck_types::{LogicalType, LogicalTypeId, Timestamp, Value};
+use roastedduck_function::cast::ValueCast;
 
 use super::RuleOutcome;
 use super::date_part::part_function;
 use crate::expression_rewriter::RuleContext;
-use crate::expression_util::{flip_comparison, is_comparison, try_evaluate_scalar};
+use crate::expression_util::{constant_or_null, flip_comparison, is_comparison, try_evaluate_scalar};
 use crate::optimizer::bind_scalar_function;
 
 /// The interval constructor for a date part, if the part is an interval unit (DuckDB's
@@ -182,6 +183,42 @@ pub fn date_trunc_simplification(
     } else {
         flip_comparison(comparison_type)
     };
+    // Infinities are fixed points of date_trunc. Adding a unit to
+    // infinity cannot produce the exclusive upper bound of a range.
+    if matches!(
+        rhs.return_type.id(),
+        LogicalTypeId::Timestamp
+            | LogicalTypeId::TimestampNs
+            | LogicalTypeId::TimestampMs
+            | LogicalTypeId::TimestampSec
+            | LogicalTypeId::TimestampTz
+            | LogicalTypeId::TimestampTzNs
+    ) && rhs_value
+        .as_i64()
+        .is_some_and(|raw| !Timestamp::is_finite_raw(raw))
+    {
+        let value = cast_and_fold(context, rhs, &column.return_type)?;
+        return Ok(RuleOutcome::Replaced(Expression::comparison(
+            rhs_comparison,
+            column,
+            value,
+        )));
+    }
+    // Rounding negative years towards zero can move a BC date forward.
+    // Retain the original comparison near year one, including a margin
+    // for the session time zone.
+    if matches!(
+        part_function(&specifier),
+        Ok(Some("decade" | "century" | "millennium")) | Err(_)
+    ) && !rhs_value.is_null()
+        && rhs_value
+            .try_cast(&LogicalType::DATE)
+            .ok()
+            .and_then(|v| v.as_date())
+            .is_none_or(|d| d.year() <= 1)
+    {
+        return Ok(RuleOutcome::Unchanged);
+    }
     let is_truncated = date_is_truncated(context, &part, &rhs, &rhs_value)?;
     let column_type = column.return_type.clone();
     let operator = |expression_type, child: &Expression| {
@@ -193,7 +230,12 @@ pub fn date_trunc_simplification(
                 return Ok(RuleOutcome::Replaced(operator(E::OperatorIsNull, &column)));
             }
             if !is_truncated {
-                return Ok(RuleOutcome::Replaced(Expression::constant(Value::boolean(false))));
+                let value = Value::boolean(false);
+                return Ok(RuleOutcome::Replaced(if rhs_comparison == E::CompareEqual {
+                    constant_or_null(context.client, vec![column], value)?
+                } else {
+                    Expression::constant(value)
+                }));
             }
             let Some(trunc) = create_trunc(context, &part, &rhs, &column_type)? else {
                 return Ok(RuleOutcome::Unchanged);
@@ -217,7 +259,12 @@ pub fn date_trunc_simplification(
                 return Ok(RuleOutcome::Replaced(operator(E::OperatorIsNotNull, &column)));
             }
             if !is_truncated {
-                return Ok(RuleOutcome::Replaced(Expression::constant(Value::boolean(true))));
+                let value = Value::boolean(true);
+                return Ok(RuleOutcome::Replaced(if rhs_comparison == E::CompareNotequal {
+                    constant_or_null(context.client, vec![column], value)?
+                } else {
+                    Expression::constant(value)
+                }));
             }
             let Some(trunc) = create_trunc(context, &part, &rhs, &column_type)? else {
                 return Ok(RuleOutcome::Unchanged);

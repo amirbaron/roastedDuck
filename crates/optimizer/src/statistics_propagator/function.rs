@@ -12,7 +12,9 @@ use roastedduck_types::kernels::binary;
 use roastedduck_types::variant::VariantPathComponent;
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, PhysicalType, Value, Vector};
 
-use super::{StatisticsPropagator, greater, has_min_max, numeric_max, numeric_min, set_max, set_min};
+use super::{
+    StatisticsPropagator, greater, has_min_max, numeric_max, numeric_min, numeric_value, set_max, set_min,
+};
 use crate::expression_util::try_evaluate_scalar;
 use crate::optimizer::bind_aggregate_function;
 use roastedduck_function::cast::ValueCast;
@@ -52,6 +54,44 @@ pub(super) fn propagate_scalar_function(
                 call.function.errors = roastedduck_function::FunctionErrors::CannotError;
             }
             Ok(Some(stats))
+        }
+        b"+" | b"-"
+            if expression.return_type.id() == LogicalTypeId::Date
+                && child_stats.len() == 2
+                && matches!(
+                    (
+                        function.children[0].return_type.id(),
+                        function.children[1].return_type.id()
+                    ),
+                    (LogicalTypeId::Integer, LogicalTypeId::Date)
+                        | (LogicalTypeId::Date, LogicalTypeId::Integer)
+                ) =>
+        {
+            let reverse = (&*function.function.name == b"-").then_some(1);
+            Ok(monotone_bounds(
+                propagator,
+                expression,
+                child_stats,
+                reverse,
+                false,
+            ))
+        }
+        b"date_diff" | b"datediff" | b"date_sub" | b"datesub"
+            if child_stats.len() == 3 && function.children[0].as_constant().is_some() =>
+        {
+            Ok(monotone_bounds(
+                propagator,
+                expression,
+                child_stats,
+                Some(1),
+                true,
+            ))
+        }
+        b"last_day"
+            if child_stats.len() == 1
+                && super::temporal_infinities(function.children[0].return_type.id()).is_some() =>
+        {
+            Ok(monotone_bounds(propagator, expression, child_stats, None, true))
         }
         b"+" | b"-" | b"*" if child_stats.len() == 2 => Ok(propagate_arithmetic(expression, child_stats)),
         b"abs" | b"@" if child_stats.len() == 1 => Ok(propagate_abs(expression, child_stats)),
@@ -202,13 +242,65 @@ fn date_part_kind(name: impl AsRef<[u8]>) -> Option<DatePartKind> {
     })
 }
 
-/// Whether a DATE/TIMESTAMP bound is finite (`Value::IsFinite`); TIME bounds always are.
-fn is_finite_bound(value: NumericValue) -> bool {
-    match value {
-        NumericValue::I32(v) => v != i32::MAX && v != -i32::MAX,
-        NumericValue::I64(v) => v != i64::MAX && v != -i64::MAX,
-        _ => true,
+/// A temporal function can produce NULL at an infinity in the interior
+/// of a range. Numeric endpoint evaluation would miss that possibility.
+fn contains_infinity(stats: &BaseStatistics) -> bool {
+    let Some(infinities) = super::temporal_infinities(stats.logical_type().id()) else {
+        return false;
+    };
+    let (Some(min), Some(max)) = (numeric_min(stats), numeric_max(stats)) else {
+        return true;
+    };
+    infinities
+        .into_iter()
+        .any(|v| !greater(min, v) && !greater(v, max))
+}
+
+/// Evaluate the corners of a bound call whose argument directions are
+/// known. For date differences the starting value is non-increasing.
+fn monotone_bounds(
+    propagator: &StatisticsPropagator<'_>,
+    expression: &Expression,
+    stats: &[BaseStatistics],
+    decreasing: Option<usize>,
+    finite_only: bool,
+) -> Option<BaseStatistics> {
+    let mut nullable = false;
+    let mut small = expression.clone();
+    let mut large = expression.clone();
+    let (ExpressionKind::Function(lo), ExpressionKind::Function(hi)) = (&mut small.kind, &mut large.kind)
+    else {
+        return None;
+    };
+    for (i, child) in stats.iter().enumerate() {
+        if lo.children[i].as_constant().is_some() {
+            continue;
+        }
+        if (finite_only && contains_infinity(child)) || !has_min_max(child) {
+            return None;
+        }
+        nullable |= child.can_have_null();
+        let mut low = child.numeric_min()?;
+        let mut high = child.numeric_max()?;
+        if low.logical_type() != &lo.children[i].return_type {
+            return None;
+        }
+        if decreasing == Some(i) {
+            std::mem::swap(&mut low, &mut high);
+        }
+        lo.children[i] = Expression::constant(low);
+        hi.children[i] = Expression::constant(high);
     }
+    let low = numeric_value(&try_evaluate_scalar(propagator.optimizer.context(), &small)?)?;
+    let high = numeric_value(&try_evaluate_scalar(propagator.optimizer.context(), &large)?)?;
+    if greater(low, high) {
+        return None;
+    }
+    let mut result = BaseStatistics::create_empty(expression.return_type.clone());
+    result.set_validity(nullable, true);
+    set_min(&mut result, Some(low));
+    set_max(&mut result, Some(high));
+    Some(result)
 }
 
 /// DuckDB's date part statistics callbacks, for DATE and TIMESTAMP (and, for time
@@ -239,6 +331,15 @@ fn propagate_date_part(
         input.return_type.id(),
         LogicalTypeId::Date | LogicalTypeId::Timestamp
     );
+    if !temporal
+        && super::temporal_infinities(input.return_type.id()).is_some()
+        && matches!(
+            &*function.function.name,
+            b"epoch_ns" | b"epoch_us" | b"epoch_ms" | b"epoch"
+        )
+    {
+        return monotone_bounds(propagator, expression, child_stats, None, true);
+    }
     let time = matches!(
         input.return_type.id(),
         LogicalTypeId::Time | LogicalTypeId::TimeNs | LogicalTypeId::TimeTz
@@ -250,7 +351,7 @@ fn propagate_date_part(
         return None;
     }
     let (min, max) = (numeric_min(child)?, numeric_max(child)?);
-    if greater(min, max) || !is_finite_bound(min) || !is_finite_bound(max) {
+    if greater(min, max) || contains_infinity(child) {
         return None;
     }
     let mut result = match kind {
@@ -284,8 +385,15 @@ fn propagate_date_part(
                 LogicalType::BIGINT
             };
             let mut stats = BaseStatistics::create_empty(stats_type);
-            set_min(&mut stats, NumericValue::from_value(&min_part));
-            set_max(&mut stats, NumericValue::from_value(&max_part));
+            let (mut low, mut high) = (numeric_value(&min_part)?, numeric_value(&max_part)?);
+            if &*function.function.name == b"yearweek" && min_part.as_i64()? < 0 {
+                // Week numbers are subtracted in ISO years <= 0. The
+                // year is monotone even where the combined number falls.
+                low = NumericValue::I64(min_part.as_i64()? / 100 * 100 - 53);
+                high = NumericValue::I64(max_part.as_i64()? / 100 * 100 + 53);
+            }
+            set_min(&mut stats, Some(low));
+            set_max(&mut stats, Some(high));
             stats
         }
     };
@@ -392,10 +500,28 @@ fn propagate_date_trunc(
         }
         try_evaluate_scalar(propagator.optimizer.context(), &call)
     };
-    let (min_part, max_part) = (truncate(min)?, truncate(max)?);
+    let mut low = numeric_value(&truncate(min)?)?;
+    let mut high = numeric_value(&truncate(max)?)?;
+    if greater(low, high) {
+        std::mem::swap(&mut low, &mut high);
+    }
+    // Unlike date parts, date_trunc preserves infinities. Keep the
+    // ordinary bounds and include a negative infinity between them.
+    if let Some([negative, _]) = super::temporal_infinities(input.return_type.id())
+        && greater(negative, min)
+        && greater(max, negative)
+    {
+        let bound = numeric_value(&truncate(negative)?)?;
+        if greater(low, bound) {
+            low = bound;
+        }
+        if greater(bound, high) {
+            high = bound;
+        }
+    }
     let mut result = BaseStatistics::create_empty(expression.return_type.clone());
-    set_min(&mut result, NumericValue::from_value(&min_part));
-    set_max(&mut result, NumericValue::from_value(&max_part));
+    set_min(&mut result, Some(low));
+    set_max(&mut result, Some(high));
     // `CombineValidity`.
     result.set_validity(
         part_stats.can_have_null() || child.can_have_null(),

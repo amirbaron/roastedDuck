@@ -202,6 +202,27 @@ fn greater_equal(left: NumericValue, right: NumericValue) -> bool {
     matches!(left.compare(right), Some(Ordering::Greater | Ordering::Equal))
 }
 
+/// The two sentinel values of temporal types, in their storage type.
+fn temporal_infinities(ty: roastedduck_types::LogicalTypeId) -> Option<[NumericValue; 2]> {
+    use roastedduck_types::{Date, LogicalTypeId as T, Timestamp};
+    Some(match ty {
+        T::Date => [
+            NumericValue::I32(Date::NEG_INFINITY.0),
+            NumericValue::I32(Date::INFINITY.0),
+        ],
+        T::Timestamp
+        | T::TimestampNs
+        | T::TimestampMs
+        | T::TimestampSec
+        | T::TimestampTz
+        | T::TimestampTzNs => [
+            NumericValue::I64(Timestamp::NEG_INFINITY.0),
+            NumericValue::I64(Timestamp::INFINITY.0),
+        ],
+        _ => return None,
+    })
+}
+
 /// The bound of a constant for statistics of its type.
 fn numeric_value(value: &Value) -> Option<NumericValue> {
     NumericValue::from_value(value)

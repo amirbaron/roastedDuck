@@ -4,7 +4,7 @@
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::Result;
 use roastedduck_planner::{Expression, ExpressionKind};
-use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult, StatisticsType};
+use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult, NumericValue, StatisticsType};
 use roastedduck_types::{LogicalTypeId, PhysicalType, Value};
 
 use super::{
@@ -581,8 +581,9 @@ pub(crate) fn pushdown_extract_statistics(
     }
 }
 
-/// Whether statistics survive a cast (DuckDB's `StatisticsPropagator::CanPropagateCast`):
-/// only between numeric types, and not between differently scaled timestamps.
+/// DuckDB's `CastStatistics::CanPropagate`. Timestamp unit conversions
+/// preserve order within each time-zone family. UTC-only conversions
+/// cannot predict the bounds of a session-dependent cast.
 pub(super) fn can_propagate_cast(
     source: &roastedduck_types::LogicalType,
     target: &roastedduck_types::LogicalType,
@@ -592,76 +593,111 @@ pub(super) fn can_propagate_cast(
         return true;
     }
     let numeric = |ty: &roastedduck_types::LogicalType| {
-        matches!(
-            ty.physical_type(),
-            PhysicalType::Int8
-                | PhysicalType::Int16
-                | PhysicalType::Int32
-                | PhysicalType::Int64
-                | PhysicalType::Int128
-                | PhysicalType::Float
-                | PhysicalType::Double
-        )
+        ty.id() != T::Enum
+            && matches!(
+                ty.physical_type(),
+                PhysicalType::Int8
+                    | PhysicalType::Int16
+                    | PhysicalType::Int32
+                    | PhysicalType::Int64
+                    | PhysicalType::Int128
+                    | PhysicalType::UInt8
+                    | PhysicalType::UInt16
+                    | PhysicalType::UInt32
+                    | PhysicalType::UInt64
+                    | PhysicalType::UInt128
+                    | PhysicalType::Float
+                    | PhysicalType::Double
+            )
     };
     if !numeric(source) || !numeric(target) {
         return false;
     }
-    let source_id = source.id();
+    let plain = matches!(
+        source.id(),
+        T::Timestamp | T::TimestampNs | T::TimestampMs | T::TimestampSec
+    );
+    let zoned = matches!(source.id(), T::TimestampTz | T::TimestampTzNs);
     match target.id() {
-        T::Time => !matches!(
-            source_id,
-            T::Timestamp | T::TimestampSec | T::TimestampMs | T::TimestampNs | T::TimestampTz
-        ),
-        T::Timestamp => !matches!(
-            source_id,
-            T::TimestampNs | T::TimestampMs | T::TimestampSec | T::TimestampTz
-        ),
-        T::TimestampTz => !matches!(
-            source_id,
-            T::TimestampNs | T::TimestampMs | T::TimestampSec | T::Timestamp
-        ),
-        T::TimestampNs => !matches!(
-            source_id,
-            T::Timestamp | T::TimestampTz | T::TimestampMs | T::TimestampSec
-        ),
-        T::TimestampMs => !matches!(
-            source_id,
-            T::Timestamp | T::TimestampTz | T::TimestampNs | T::TimestampSec
-        ),
-        T::TimestampSec => !matches!(
-            source_id,
-            T::Timestamp | T::TimestampTz | T::TimestampNs | T::TimestampMs
-        ),
+        T::Time => !plain && !zoned,
+        T::TimeTz => !zoned && source.id() != T::Time,
+        T::Timestamp | T::TimestampNs | T::TimestampMs | T::TimestampSec => !zoned,
+        T::TimestampTz | T::TimestampTzNs => !plain,
         _ => true,
     }
 }
 
-/// The statistics of a cast of values with `stats` (DuckDB's `TryPropagateCast`): of a
-/// shredded VARIANT, or of numeric to numeric casts.
+/// Date and timestamp negative infinity sort *after* the smallest
+/// finite value. Include each infinity in the input range even when
+/// neither endpoint is itself infinite.
+fn cast_bounds(
+    stats: &BaseStatistics,
+    target: &roastedduck_types::LogicalType,
+) -> Option<(NumericValue, NumericValue)> {
+    use roastedduck_function::cast::ValueCast;
+    let source = stats.logical_type();
+    let low = numeric_min(stats)?;
+    let high = numeric_max(stats)?;
+    let cast = |value: NumericValue| numeric_value(&value.to_value(source).try_cast(target).ok()?);
+    let (mut min, mut max) = (cast(low)?, cast(high)?);
+    let Some(infinities) = super::temporal_infinities(source.id()) else {
+        return Some((min, max));
+    };
+    if greater(min, max) {
+        std::mem::swap(&mut min, &mut max);
+    }
+    for value in infinities {
+        if greater(low, value) || greater(value, high) {
+            continue;
+        }
+        let bound = cast(value)?;
+        if greater(min, bound) {
+            min = bound;
+        }
+        if greater(bound, max) {
+            max = bound;
+        }
+    }
+    Some((min, max))
+}
+
+/// The statistics of a cast of values with `stats` (DuckDB's `CastStatistics::TryPropagate`).
 pub(super) fn try_propagate_cast(
     stats: &BaseStatistics,
     source: &roastedduck_types::LogicalType,
     target: &roastedduck_types::LogicalType,
 ) -> Option<BaseStatistics> {
-    use roastedduck_function::cast::ValueCast;
-    if source.id() == LogicalTypeId::Variant {
+    use LogicalTypeId as T;
+    if source.id() == T::Variant {
         return propagate_variant_cast(stats, target);
     }
-    if target.id() == LogicalTypeId::Variant {
+    if target.id() == T::Variant {
         return roastedduck_storage::statistics::statistics_propagate_to_variant(source, stats);
     }
-    if !can_propagate_cast(source, target) {
+    if source.id() == T::Geometry && target.id() == T::Geometry {
+        return Some(stats.clone());
+    }
+    if source.id() == T::Array && target.id() == T::List {
+        if stats.stats_type() != StatisticsType::Array || source.array_child()?.0 != target.child_type()? {
+            return None;
+        }
+        let mut result = BaseStatistics::create_empty(target.clone());
+        result.copy_base(stats);
+        result.child_mut()?.clone_from(stats.child()?);
+        return Some(result);
+    }
+    if !can_propagate_cast(source, target) || stats.stats_type() != StatisticsType::Numeric {
         return None;
     }
-    if stats.stats_type() != StatisticsType::Numeric || !has_min_max(stats) {
-        return None;
-    }
-    let min = stats.numeric_min()?.try_cast(target).ok()?;
-    let max = stats.numeric_max()?.try_cast(target).ok()?;
     let mut result = BaseStatistics::create_empty(target.clone());
-    result.set_validity(stats.can_have_null(), stats.can_have_no_null());
-    result.set_distinct_count(stats.distinct_count());
-    set_min(&mut result, numeric_value(&min));
-    set_max(&mut result, numeric_value(&max));
+    result.copy_base(stats);
+    if stats.can_have_no_null() {
+        if !has_min_max(stats) {
+            return None;
+        }
+        let (min, max) = cast_bounds(stats, target)?;
+        set_min(&mut result, Some(min));
+        set_max(&mut result, Some(max));
+    }
     Some(result)
 }

@@ -36,30 +36,28 @@ pub fn time_tz_normalized_micros(value: TimeTz) -> i64 {
     time_add_interval(value.time(), offset).0.0
 }
 
-/// `date + days` (DuckDB's `AddOperator<date_t, int32_t>`): infinities stay infinite.
-pub fn date_add_days(date: Date, days: i32) -> Result<Date> {
+/// The smallest finite day sorts below negative infinity. Shifting
+/// a finite date across that sentinel is an out-of-range operation.
+fn shift_date(date: Date, shifted: Option<i32>) -> Result<Date> {
     if !date.is_finite() {
         return Ok(date);
     }
-    let result = date.0.checked_add(days).map(Date).ok_or_else(date_out_of_range)?;
-    if result.is_finite() {
+    let result = shifted.map(Date).ok_or_else(date_out_of_range)?;
+    if result.is_finite() && (date.0 < Date::NEG_INFINITY.0) == (result.0 < Date::NEG_INFINITY.0) {
         Ok(result)
     } else {
         Err(date_out_of_range())
     }
 }
 
+/// `date + days` (DuckDB's `AddOperator<date_t, int32_t>`): infinities stay infinite.
+pub fn date_add_days(date: Date, days: i32) -> Result<Date> {
+    shift_date(date, date.0.checked_add(days))
+}
+
 /// `date - days` (DuckDB's `SubtractOperator<date_t, int32_t>`).
 pub fn date_subtract_days(date: Date, days: i32) -> Result<Date> {
-    if !date.is_finite() {
-        return Ok(date);
-    }
-    let result = date.0.checked_sub(days).map(Date).ok_or_else(date_out_of_range)?;
-    if result.is_finite() {
-        Ok(result)
-    } else {
-        Err(date_out_of_range())
-    }
+    shift_date(date, date.0.checked_sub(days))
 }
 
 /// `Date::FromDate` with its conversion error.

@@ -1110,6 +1110,11 @@ fn can_optimize(op: &LogicalOperator) -> Option<usize> {
     if first_expression.expression_type != ExpressionType::WindowRowNumber {
         return None;
     }
+    // Argument ordering ranks within the current frame. A grouped Top-N
+    // on the window's ORDER BY cannot reproduce that ranking.
+    if !first.arg_orders.is_empty() {
+        return None;
+    }
     let [order] = first.orders.as_slice() else {
         return None;
     };
