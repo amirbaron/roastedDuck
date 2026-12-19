@@ -119,15 +119,12 @@ impl Sources {
     }
 }
 
-/// `left + right` or `left - right` with DuckDB's overflow errors.
-fn offset_row(lead: bool, left: i64, right: i64) -> Result<i64> {
+/// An unrepresentable LEAD/LAG target is outside the partition.
+fn offset_row(lead: bool, row: i64, offset: i64) -> i64 {
     if lead {
-        left.checked_add(right)
-            .ok_or_else(|| Error::out_of_range(format!("Overflow in addition of INT64 ({left} + {right})!")))
+        row.saturating_add(offset)
     } else {
-        left.checked_sub(right).ok_or_else(|| {
-            Error::out_of_range(format!("Overflow in subtraction of INT64 ({left} - {right})!"))
-        })
+        row.saturating_sub(offset)
     }
 }
 
@@ -365,7 +362,7 @@ impl ValueExecutor {
                 let frame = FrameBounds::new(frame_begins[i], frame_ends[i].max(frame_begins[i]));
                 local.frames[0] = frame;
                 let own_row = row_tree.rank(frame.start, frame.end, row) - 1;
-                let mut value_idx = offset_row(lead, own_row as i64, offset)?;
+                let mut value_idx = offset_row(lead, own_row as i64, offset);
                 if !(frame.start..frame.end).contains(&row) {
                     // Outside the frame the rank is an insertion point.
                     // The first forward step lands on that position.
@@ -423,7 +420,7 @@ impl ValueExecutor {
                 }
                 offset = offsets.cell::<i64>(i);
             }
-            let mut value_idx = offset_row(lead, row as i64, offset)?;
+            let mut value_idx = offset_row(lead, row as i64, offset);
             let mut delta = 0;
             // Unsigned differences, as in DuckDB.
             if value_idx < row as i64 {

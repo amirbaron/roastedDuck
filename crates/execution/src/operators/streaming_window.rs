@@ -61,46 +61,46 @@ struct LeadLagParameters {
 impl LeadLagParameters {
     const MAX_BUFFER: i64 = STANDARD_VECTOR_SIZE as i64;
 
-    fn compute(wexpr: &WindowExpression) -> Result<Option<Self>> {
+    fn compute(wexpr: &WindowExpression) -> Option<Self> {
         let window = &wexpr.window;
         let mut offset = 1;
         if let Some(expression) = &window.offset_expr {
-            if !expression.is_foldable() {
-                return Ok(None);
+            if expression.has_parameter() || !expression.is_foldable() {
+                return None;
             }
-            let value = ExpressionExecutor::evaluate_scalar(expression)?;
-            if value.is_null() {
-                return Ok(None);
+            // Streamability is speculative. A failing expression must
+            // only raise if a row reaches the window.
+            let value = ExpressionExecutor::evaluate_scalar(expression)
+                .ok()?
+                .default_cast_as(&LogicalType::BIGINT)
+                .ok()?
+                .as_i128()
+                .and_then(|value| i64::try_from(value).ok())?;
+            if value == i64::MIN {
+                return None;
             }
-            let Ok(value) = value.default_cast_as(&LogicalType::BIGINT) else {
-                return Ok(None);
-            };
-            let Some(value) = value.as_i128().and_then(|value| i64::try_from(value).ok()) else {
-                return Ok(None);
-            };
             offset = value;
         }
         // Only offsets within one vector can be streamed.
         if wexpr.expression_type == ExpressionType::WindowLead {
-            offset = offset.wrapping_neg();
+            offset = -offset;
         }
         if offset.unsigned_abs() >= Self::MAX_BUFFER.unsigned_abs() {
-            return Ok(None);
+            return None;
         }
         let default = match &window.default_expr {
             None => Value::null(wexpr.return_type.clone()),
             Some(expression) => {
-                if !expression.is_foldable() {
-                    return Ok(None);
+                if expression.has_parameter() || !expression.is_foldable() {
+                    return None;
                 }
-                let value = ExpressionExecutor::evaluate_scalar(expression)?;
-                match value.default_cast_as(&wexpr.return_type) {
-                    Ok(value) => value,
-                    Err(_) => return Ok(None),
-                }
+                ExpressionExecutor::evaluate_scalar(expression)
+                    .ok()?
+                    .default_cast_as(&wexpr.return_type)
+                    .ok()?
             }
         };
-        Ok(Some(Self { offset, default }))
+        Some(Self { offset, default })
     }
 }
 
@@ -198,7 +198,7 @@ impl PhysicalStreamingWindow {
             ExpressionType::WindowFirstValue => !window.ignore_nulls || running,
             ExpressionType::WindowLastValue => running,
             ExpressionType::WindowLag | ExpressionType::WindowLead => {
-                !window.ignore_nulls && LeadLagParameters::compute(&wexpr)?.is_some()
+                !window.ignore_nulls && LeadLagParameters::compute(&wexpr).is_some()
             }
             _ => false,
         })
@@ -267,7 +267,7 @@ impl PhysicalStreamingWindow {
                     FunctionState::Constant(Vector::constant(&Value::bigint(1))?)
                 }
                 ExpressionType::WindowLag | ExpressionType::WindowLead => {
-                    let parameters = LeadLagParameters::compute(wexpr)?
+                    let parameters = LeadLagParameters::compute(wexpr)
                         .ok_or_else(|| Error::internal("non-streamable LEAD/LAG in a streaming window"))?;
                     let buffered = parameters.offset.unsigned_abs() as usize;
                     if parameters.offset < 0 {

@@ -353,6 +353,17 @@ pub struct BoundWindowExpression {
     pub dropped_arguments: Vec<(usize, Expression)>,
 }
 
+impl BoundWindowExpression {
+    /// Partition keys form a set. Duplicate keys do not affect partitioning,
+    /// and repeated occurrences cannot stand in for a missing key.
+    pub fn partitions_are_equivalent(&self, other: &Self) -> bool {
+        let subset = |keys: &[Expression], candidates: &[Expression]| {
+            keys.iter().all(|key| candidates.iter().any(|other| key.equals(other)))
+        };
+        subset(&self.partitions, &other.partitions) && subset(&other.partitions, &self.partitions)
+    }
+}
+
 /// The expressions a single select-list entry expands into (DuckDB's
 /// `BoundExpandedExpression`).
 #[derive(Clone, Debug)]

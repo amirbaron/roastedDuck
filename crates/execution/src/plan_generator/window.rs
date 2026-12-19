@@ -14,7 +14,7 @@ use roastedduck_types::LogicalType;
 
 use crate::operator::PhysicalRef;
 use crate::operators::{PhysicalProjection, PhysicalStreamingWindow, PhysicalWindow};
-use crate::window::{partitions_are_equivalent, shared_orders};
+use crate::window::shared_orders;
 
 /// The number of pipeline sources feeding `op` (DuckDB's `PhysicalOperator::GetSources`):
 /// a window can only stream when rows arrive in one ordered stream.
@@ -98,7 +98,7 @@ pub(crate) fn plan_window(
             }
             let window = window_of(&expressions[expr_idx])?;
             let over = window_of(&expressions[over_idx])?;
-            if !partitions_are_equivalent(over, window) {
+            if !over.partitions_are_equivalent(window) {
                 unprocessed.push(expr_idx);
                 continue;
             }

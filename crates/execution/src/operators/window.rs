@@ -646,9 +646,14 @@ impl WindowLocalSourceState {
 }
 
 impl PhysicalWindow {
-    /// The widths of the peer masks: each executor's partition plus ORDER BY width.
+    /// All peer masks refer to the physical sort. Its partition prefix can
+    /// have a different number of duplicate keys than the individual call.
+    fn mask_width(&self, executor: &WindowExecutor) -> usize {
+        self.over().window.partitions.len() + executor.order_count()
+    }
+
     fn mask_widths(&self) -> Vec<usize> {
-        let mut widths: Vec<usize> = self.executors.iter().map(WindowExecutor::key_count).collect();
+        let mut widths: Vec<usize> = self.executors.iter().map(|e| self.mask_width(e)).collect();
         widths.sort_unstable();
         widths.dedup();
         widths
@@ -911,7 +916,7 @@ impl PhysicalWindow {
                 partition_mask: &masks.partition,
                 order_mask: masks
                     .orders
-                    .get(&executor.key_count())
+                    .get(&self.mask_width(executor))
                     .ok_or_else(|| Error::internal("window peer mask missing"))?,
                 collection: &build.collection,
             };
@@ -988,7 +993,7 @@ impl PhysicalWindow {
                 order_mask: ready
                     .masks
                     .orders
-                    .get(&executor.key_count())
+                    .get(&self.mask_width(executor))
                     .ok_or_else(|| Error::internal("window peer mask missing"))?,
                 collection: &ready.collection,
             };

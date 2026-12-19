@@ -118,16 +118,6 @@ pub(crate) fn shared_orders(lhs: &[BoundOrderByNode], rhs: &[BoundOrderByNode]) 
     }
 }
 
-/// Whether two calls partition by the same expressions, in any order (DuckDB's
-/// `BoundWindowExpression::PartitionsAreEquivalent`).
-pub(crate) fn partitions_are_equivalent(lhs: &BoundWindowExpression, rhs: &BoundWindowExpression) -> bool {
-    lhs.partitions.len() == rhs.partitions.len()
-        && lhs
-            .partitions
-            .iter()
-            .all(|partition| rhs.partitions.iter().any(|other| other.equals(partition)))
-}
-
 /// The sort modifiers of a resolved ORDER BY term.
 pub(crate) fn order_modifiers(order: &BoundOrderByNode) -> Result<OrderModifiers> {
     let order_type = match order.order_type {

@@ -35,7 +35,7 @@ fn can_optimize_window(window: &BoundWindowExpression, first: &BoundWindowExpres
         && window.orders.is_empty()
         && !window.partitions.is_empty()
         && window.exclude_clause == WindowExcludeMode::NoOther
-        && partitions_are_equivalent(window, first)
+        && window.partitions_are_equivalent(first)
         && matches!(
             window.start,
             WindowBoundary::UnboundedPreceding
@@ -48,16 +48,6 @@ fn can_optimize_window(window: &BoundWindowExpression, first: &BoundWindowExpres
                 | WindowBoundary::CurrentRowRange
                 | WindowBoundary::CurrentRowGroups
         )
-}
-
-/// Whether two calls partition by the same expressions, in any order (DuckDB's
-/// `BoundWindowExpression::PartitionsAreEquivalent`).
-fn partitions_are_equivalent(lhs: &BoundWindowExpression, rhs: &BoundWindowExpression) -> bool {
-    lhs.partitions.len() == rhs.partitions.len()
-        && lhs
-            .partitions
-            .iter()
-            .all(|partition| rhs.partitions.iter().any(|other| other.equals(partition)))
 }
 
 /// Whether the window's input can be copied and evaluated twice (DuckDB's
