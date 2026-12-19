@@ -264,6 +264,7 @@ pub(super) fn select_cte_consumers(
         }
     }
     let mut retained = Vec::new();
+    let mut transitive = Vec::new();
     let mut selected: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, pipeline) in pipelines.iter().enumerate() {
         if !pipeline.source.as_ref().as_any().is::<PhysicalCteScan>() {
@@ -332,12 +333,32 @@ pub(super) fn select_cte_consumers(
                 continue;
             }
         }
+        // A nested CTE leaves the outer definition's completion edge on
+        // the final consumer as well as on the producer that actually reads
+        // it. Copying it back onto that producer would block a buffered
+        // exchange until after its input finishes, preventing it from draining.
+        let parent = &pipelines[producer];
+        let inherited = if producers.len() == 1
+            && pipeline.can_push_batches()
+            && parent.sink.required_partition_info().batch_index
+            && parent.source.as_ref().as_any().is::<PhysicalCteScan>()
+        {
+            let upstream = parent.source.source_dependencies();
+            parent.dependencies.iter().copied().find(|&dep| {
+                let definition = &pipelines[dep].sink;
+                definition.is_cte()
+                    && !definition.cte_body_has_side_effects()
+                    && upstream.iter().any(|op| Arc::ptr_eq(op, definition))
+            })
+        } else {
+            None
+        };
         // A probe can be pushed only after its independent build side
         // has finished. Restrict added edges to leaf builds.
         if pipeline
             .dependencies
             .iter()
-            .filter(|&&dep| dep != producer)
+            .filter(|&&dep| dep != producer && Some(dep) != inherited)
             .any(|&dep| {
                 let build = &pipelines[dep];
                 !probe
@@ -354,7 +375,16 @@ pub(super) fn select_cte_consumers(
         {
             continue;
         }
+        if let Some(dep) = inherited {
+            transitive.push((i, dep));
+        }
         selected.entry(producer).or_default().push(i);
+    }
+    for (consumer, dep) in transitive {
+        Arc::get_mut(&mut pipelines[consumer])
+            .ok_or_else(|| Error::internal("CTE consumer pipeline already shared"))?
+            .dependencies
+            .retain(|&id| id != dep);
     }
     for (index, reason) in retained {
         Arc::get_mut(&mut pipelines[index])
@@ -392,7 +422,7 @@ fn attach_consumers(
         if producers.len() == 1
             && (consumer.can_use_external_input() || (ordered && count == 1 && consumer.can_push_batches()))
         {
-            preferred = preferred.or_else(|| consumer.batch_insert_size());
+            preferred = preferred.or_else(|| consumer.batch_sink_size());
             consumer.external_input = true;
             prerequisites.extend(
                 consumer
@@ -405,7 +435,7 @@ fn attach_consumers(
         } else if consumer.can_buffer_cte(count == 1) {
             // Its own task reads the exchange, without waiting for
             // the completed CTE. Other readers keep their edges.
-            preferred = preferred.or_else(|| consumer.batch_insert_size());
+            preferred = preferred.or_else(|| consumer.batch_sink_size());
             consumer.dependencies.retain(|&dep| dep != producer);
             buffered.push(index);
         }

@@ -97,6 +97,8 @@ pub struct ExecutionContext {
     /// The batch of the sink's input and the lowest batch still in progress, for sinks
     /// that require batch indices (the local sink state's `partition_info`).
     pub partition_info: crate::operator::PartitionInfo,
+    /// Preferred rows in an ordered source batch, negotiated with the sink.
+    pub(crate) source_batch_size: Option<u64>,
 }
 
 impl ExecutionContext {
@@ -110,6 +112,7 @@ impl ExecutionContext {
             client_interrupted: None,
             interrupt_state: crate::parallel::InterruptState::default(),
             partition_info: crate::operator::PartitionInfo::default(),
+            source_batch_size: None,
         }
     }
 
@@ -132,6 +135,7 @@ impl ExecutionContext {
             client_interrupted,
             interrupt_state: crate::parallel::InterruptState::default(),
             partition_info: crate::operator::PartitionInfo::default(),
+            source_batch_size: None,
         }
     }
 

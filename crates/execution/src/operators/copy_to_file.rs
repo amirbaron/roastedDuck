@@ -131,6 +131,12 @@ impl PhysicalCopyToFile {
         self
     }
 
+    /// An ordered batch writer can consume a direct CTE stream using the
+    /// row count negotiated by COPY and its format at bind time.
+    pub(crate) fn preferred_batch_size(&self) -> Option<u64> {
+        self.options.batch_size.filter(|&size| self.batch && size > 0)
+    }
+
     /// Opens a file; `logger` (the operator's, if the query logs it) goes to the format's
     /// `initialize_operator`.
     pub(super) fn initialize_global(
@@ -1091,9 +1097,24 @@ impl PhysicalCopyToFile {
                     local.batch_index
                 )));
             }
+            // A short, later batch can arrive before the oldest worker hands
+            // off its collection. Once that worker has submitted the minimum,
+            // the prefix through it is complete. Give the prefix the same
+            // repartition opportunity as when the two arrived in order.
+            // Never pull the later collection across a gap in active indices.
+            let prefix_end = if local.batch_index == local.min_batch_index
+                && state
+                    .raw_batches
+                    .last_key_value()
+                    .is_some_and(|(&last, _)| last > local.batch_index)
+            {
+                local.batch_index.saturating_add(1)
+            } else {
+                local.min_batch_index
+            };
             self.repartition_batches(
                 &mut state,
-                local.min_batch_index,
+                prefix_end,
                 false,
                 global
                     .batch

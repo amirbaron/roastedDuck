@@ -550,6 +550,7 @@ impl PhysicalOperator for PhysicalCteScan {
 pub struct CteScanLocal {
     scan: ColumnDataScanState,
     columns: Vec<usize>,
+    batch_index: u64,
     claimed: std::ops::Range<usize>,
 }
 
@@ -560,31 +561,79 @@ fn chunks_per_claim(chunk_count: usize) -> usize {
     (chunk_count / 64).clamp(1, 8)
 }
 
+/// Rows captured at scan start. Each ordered batch is owned by one worker,
+/// even when its collection spans multiple chunks or segments.
+#[derive(Debug)]
+pub struct CteScanGlobal {
+    rows: Arc<CteRows>,
+    next: AtomicUsize,
+    offsets: Option<Vec<usize>>,
+}
+
+impl CteScanGlobal {
+    fn claims(&self) -> usize {
+        self.offsets
+            .as_ref()
+            .map_or_else(|| self.rows.chunk_count(), |offsets| offsets.len() - 1)
+    }
+}
+
+/// DuckDB's `GetColumnDataScanBatchSize`. Only cut between chunks, and leave
+/// enough independently claimable batches for the requested parallelism.
+fn batch_offsets(rows: &CteRows, preferred: u64, threads: usize) -> Vec<usize> {
+    let mut offsets = vec![0];
+    let count = match rows {
+        CteRows::Chunks(chunks) => chunks.iter().map(DataChunk::len).sum(),
+        CteRows::Collection(collection) => collection.count(),
+    };
+    let limit = count.div_ceil(threads.max(1)).max(STANDARD_VECTOR_SIZE);
+    let target = usize::try_from(preferred).unwrap_or(usize::MAX).min(limit);
+    let mut buffered = 0;
+    let mut end = 0;
+    let append = |size: usize| {
+        end += 1;
+        buffered += size;
+        if buffered >= target {
+            offsets.push(end);
+            buffered = 0;
+        }
+    };
+    match rows {
+        CteRows::Chunks(chunks) => chunks.iter().map(DataChunk::len).for_each(append),
+        CteRows::Collection(collection) => collection.chunk_row_counts().for_each(append),
+    }
+    if buffered != 0 {
+        offsets.push(end);
+    }
+    offsets
+}
+
 impl Source for PhysicalCteScan {
-    /// The rows at the time the scan started and the next chunk to hand out
-    /// (`ColumnDataParallelScanState`).
-    type Global = (Arc<CteRows>, AtomicUsize);
+    type Global = CteScanGlobal;
     type Local = CteScanLocal;
 
-    fn global_source_state(&self, _: &ExecutionContext, _: Option<&SinkState>) -> Result<Self::Global> {
-        Ok((self.data.snapshot(), AtomicUsize::new(0)))
+    fn global_source_state(&self, ctx: &ExecutionContext, _: Option<&SinkState>) -> Result<Self::Global> {
+        let rows = self.data.snapshot();
+        let offsets = ctx.source_batch_size.map(|size| batch_offsets(&rows, size, ctx.env.threads()));
+        Ok(CteScanGlobal {rows, next: AtomicUsize::new(0), offsets})
     }
 
-    fn local_source_state(&self, _: &ExecutionContext, (rows, _): &Self::Global) -> Result<Self::Local> {
-        Ok(match &**rows {
+    fn local_source_state(&self, _: &ExecutionContext, global: &Self::Global) -> Result<Self::Local> {
+        Ok(match &*global.rows {
             CteRows::Collection(collection) => CteScanLocal {
                 scan: collection.initialize_scan(),
                 columns: (0..collection.column_count()).collect(),
                 claimed: 0..0,
+                batch_index: 0,
             },
             CteRows::Chunks(_) => CteScanLocal::default(),
         })
     }
 
-    fn progress(&self, (rows, next): &Self::Global) -> Option<f64> {
+    fn progress(&self, global: &Self::Global) -> Option<f64> {
         Some(crate::operator::progress_fraction(
-            next.load(Ordering::Relaxed),
-            rows.chunk_count(),
+            global.next.load(Ordering::Relaxed),
+            global.claims(),
         ))
     }
 
@@ -592,17 +641,28 @@ impl Source for PhysicalCteScan {
         &self,
         _: &ExecutionContext,
         chunk: &mut DataChunk,
-        (rows, next): &Self::Global,
+        global: &Self::Global,
         local: &mut Self::Local,
     ) -> Result<SourceResult> {
-        let count = rows.chunk_count();
+        let count = global.claims();
         if local.claimed.is_empty() {
-            let claim = chunks_per_claim(count);
-            let start = next.fetch_add(claim, Ordering::Relaxed).min(count);
-            local.claimed = start..(start + claim).min(count);
+            if let Some(offsets) = &global.offsets {
+                let index = global.next.fetch_add(1, Ordering::Relaxed);
+                if index >= count {
+                    return Ok(SourceResult::Finished);
+                }
+                local.batch_index = index as u64;
+                local.claimed = offsets[index]..offsets[index + 1];
+            } else {
+                let start = global
+                    .next
+                    .fetch_add(chunks_per_claim(count), Ordering::Relaxed)
+                    .min(count);
+                local.claimed = start..(start + chunks_per_claim(count)).min(count);
+            }
         }
         if let Some(index) = local.claimed.next() {
-            match &**rows {
+            match &*global.rows {
                 CteRows::Chunks(chunks) => {
                     let start = self
                         .data
@@ -621,7 +681,7 @@ impl Source for PhysicalCteScan {
             }
         }
         Ok(
-            if !local.claimed.is_empty() || next.load(Ordering::Relaxed) < count {
+            if !local.claimed.is_empty() || global.next.load(Ordering::Relaxed) < count {
                 SourceResult::HaveMoreOutput
             } else {
                 SourceResult::Finished
@@ -635,15 +695,14 @@ impl Source for PhysicalCteScan {
         local: &Self::Local,
         _: &OperatorPartitionInfo,
     ) -> Result<OperatorPartitionData> {
-        // get_data consumed one index from this contiguous claim.
         Ok(OperatorPartitionData {
-            batch_index: local.claimed.start.saturating_sub(1) as u64,
+            batch_index: local.batch_index,
             partition_data: Vec::new(),
         })
     }
 
-    fn max_threads(&self, (rows, _): &Self::Global) -> usize {
-        rows.chunk_count().max(1)
+    fn max_threads(&self, global: &Self::Global) -> usize {
+        global.claims().max(1)
     }
 }
 

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use roastedduck_common::{Error, Result};
-use roastedduck_types::{DataChunk, STANDARD_VECTOR_SIZE};
+use roastedduck_types::DataChunk;
 
 use super::InterruptState;
 use crate::{SinkResult, SourceResult};
@@ -110,7 +110,7 @@ impl CteExchange {
             closed: AtomicBool::new(false),
             rows_read: (0..count).map(|_| AtomicU64::default()).collect(),
             target_rows: if batch_scan {
-                preferred.unwrap_or(STANDARD_VECTOR_SIZE as u64)
+                preferred.unwrap_or(u64::MAX)
             } else {
                 1
             },
@@ -149,7 +149,14 @@ impl CteExchange {
         }
         state.minimum = minimum;
         if !state.pending() {
-            let ready = state.ready_producers();
+            // With batch-indexed readers preserve the source boundary even
+            // when filters left a short final chunk. Otherwise the next UNION
+            // arm can fill that packet and change the downstream COPY batches.
+            let ready = if self.batch_scan && !state.batch.chunks.is_empty() {
+                state.publish()
+            } else {
+                state.ready_producers()
+            };
             drop(state);
             wake(ready);
         }

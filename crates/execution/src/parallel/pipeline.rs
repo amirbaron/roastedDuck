@@ -129,18 +129,25 @@ impl Pipeline {
         profiler.record_extra_info(crate::profiler::operator_key(self.sink.as_ref()), params);
     }
 
-    pub fn batch_insert_size(&self) -> Option<u64> {
+    pub fn batch_sink_size(&self) -> Option<u64> {
         self.sink
             .as_ref()
             .as_any()
             .downcast_ref::<crate::operators::PhysicalBatchInsert>()
             .map(crate::operators::PhysicalBatchInsert::preferred_batch_size)
+            .or_else(|| {
+                self.sink
+                    .as_ref()
+                    .as_any()
+                    .downcast_ref::<crate::operators::PhysicalCopyToFile>()?
+                    .preferred_batch_size()
+            })
     }
 
-    /// A batch insert can block. It can be attached directly only when
+    /// A batch insert or COPY can block. It can be attached directly only when
     /// retrying a push cannot repeat delivery to any other consumer.
     pub fn can_push_batches(&self) -> bool {
-        self.batch_insert_size().is_some()
+        self.batch_sink_size().is_some()
             && self.intra_dependencies.is_empty()
             && self
                 .operators
@@ -164,7 +171,7 @@ impl Pipeline {
     /// For shared scans buffer only readers that may stop early.
     pub fn can_buffer_cte(&self, single_reader: bool) -> bool {
         use crate::operators::{
-            PhysicalBatchInsert, PhysicalCrossProduct, PhysicalExplainAnalyze, PhysicalInsert, PhysicalLimit,
+            PhysicalCrossProduct, PhysicalExplainAnalyze, PhysicalInsert, PhysicalLimit,
             PhysicalResultCollector, PhysicalStreamingLimit, PhysicalTopN,
         };
         let sink = self.sink.as_ref().as_any();
@@ -177,7 +184,7 @@ impl Pipeline {
                 || sink.is::<crate::operators::PhysicalWindow>()
                 || sink.is::<PhysicalCrossProduct>()
                 || sink.is::<PhysicalLimit>()
-                || sink.is::<PhysicalBatchInsert>()
+                || self.batch_sink_size().is_some()
                 || sink.is::<PhysicalInsert>()
                 || sink.is::<PhysicalExplainAnalyze>()
                 || self.sink.is_cte()
@@ -261,6 +268,12 @@ impl Pipeline {
         let minimum = indexes.keys().next().copied().unwrap_or(self.base_batch_index);
         *indexes.entry(minimum).or_default() += 1;
         minimum
+    }
+
+    /// The oldest active claim, including workers that have not started.
+    pub fn minimum_batch_index(&self) -> u64 {
+        let indexes = self.batch_indexes.lock().unwrap_or_else(PoisonError::into_inner);
+        indexes.keys().next().copied().unwrap_or(self.base_batch_index)
     }
 
     /// Moves a thread from batch `old_index` to `new_index` and returns the lowest batch

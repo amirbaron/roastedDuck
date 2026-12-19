@@ -503,6 +503,11 @@ impl PipelineExecutor {
                 "Pipeline batch index - gotten lower batch index {next} (down from previous batch index of {current})"
             )));
         }
+        // An external reader can sit idle while another worker advances
+        // the minimum. Refresh it before flushing this worker's old batch.
+        if self.pipeline.external_input {
+            self.partition_info.min_batch_index = self.pipeline.minimum_batch_index();
+        }
         self.partition_info.batch_index = next;
         self.partition_info.partition_data = partition_data;
         // The sink sees the new batch before the minimum moves, so it can flush the

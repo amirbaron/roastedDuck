@@ -959,7 +959,7 @@ impl ExecutorShared {
 
     fn initialize_pipeline(&self, pipeline: &Pipeline) -> Result<usize> {
         self.reset_sink(pipeline)?;
-        let ctx = self.context(0);
+        let mut ctx = self.context(0);
         for op in &pipeline.operators {
             let key = operator_key(op);
             let sink_state = {
@@ -979,6 +979,13 @@ impl ExecutorShared {
             .source
             .as_source()
             .ok_or_else(|| Error::internal("Source of pipeline does not have IsSource set"))?;
+        if pipeline.sink.required_partition_info().batch_index {
+            ctx.source_batch_size = Some(
+                pipeline
+                    .batch_sink_size()
+                    .unwrap_or(roastedduck_storage::DEFAULT_ROW_GROUP_SIZE),
+            );
+        }
         let source_state = pipeline.reset_source(|| {
             let sink_state = lock(&self.states)
                 .finalized(&pipeline.source)
