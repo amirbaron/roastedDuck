@@ -377,6 +377,9 @@ impl PlanGenerator {
             &left,
             &right,
         )? {
+            // The recurring state is no longer an explicit scan input.
+            self.recursive_changes
+                .insert(super::explain::operator_key(lookup.as_ref()));
             return Ok(lookup);
         }
         create_comparison_join(self, join, types, left, right, cardinalities)

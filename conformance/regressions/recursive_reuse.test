@@ -1,0 +1,73 @@
+# name: conformance/regressions/recursive_reuse.test
+# description: Count actual hash builds across recursive epochs, including a volatile dependency.
+# group: [regressions]
+
+statement ok
+SET threads=1;
+
+statement ok
+SET disabled_optimizers='join_order,build_side_probe_side';
+
+statement ok
+CREATE TABLE edges AS SELECT i AS src,i+1 AS dst FROM range(10000) t(i);
+
+foreach cache true false
+
+statement ok
+SET enable_caching_operators={cache};
+
+statement ok
+CALL enable_logging('PhysicalOperator', storage='memory');
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query III
+WITH RECURSIVE walk(node, depth) AS (
+  SELECT 0::BIGINT, 0 UNION ALL
+  SELECT e.dst,w.depth+1 FROM walk w JOIN edges e ON e.src=w.node WHERE w.depth<8
+) SELECT count(*), max(depth), sum(node) FROM walk;
+----
+9	8	36
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*)=IF({cache},1,9) FROM duckdb_logs_parsed('PhysicalOperator')
+WHERE class='PhysicalHashJoin' AND event='Finalize';
+----
+true
+
+endloop
+
+statement ok
+SET enable_caching_operators=true;
+
+statement ok
+CREATE SEQUENCE v START 1;
+
+statement ok
+CALL enable_logging('PhysicalOperator', storage='memory');
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query TI
+WITH RECURSIVE r(i,x) AS (
+ SELECT 0, NULL::BIGINT
+ UNION ALL
+ SELECT r.i+1, b.x FROM r
+ JOIN (WITH a AS MATERIALIZED (SELECT i AS k, nextval('v') AS x FROM range(4) t(i)) SELECT * FROM a) b
+ ON b.k = r.i % 4 WHERE r.i < 3
+) SELECT list(x ORDER BY i),currval('v') FROM r;
+----
+[NULL, 1, 6, 11]	16
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PhysicalOperator') WHERE class='PhysicalHashJoin' AND event='Finalize';
+----
+4

@@ -420,6 +420,8 @@ impl PhysicalOperator for PhysicalHashJoin {
 /// The shared build state (DuckDB's `HashJoinGlobalSinkState`).
 #[derive(Debug)]
 pub struct HashJoinGlobalSinkState {
+    /// Set only on a repeatable build during one recursive invocation.
+    preserve: AtomicBool,
     /// All partitions contribute while sinking. Taken and sealed exactly
     /// once after all workers combine and before the first external round.
     sink_bloom: Option<super::BloomFilter>,
@@ -454,6 +456,16 @@ pub struct HashJoinGlobalSinkState {
     /// then the operator's virtual `ParamsToString` is its base class's, without
     /// parameters.
     drop_logger: Option<roastedduck_function::logging::OperatorLogger>,
+}
+
+impl HashJoinGlobalSinkState {
+    pub(crate) fn preserve_for_recursion(&self) {
+        self.preserve.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn reusable(&self) -> bool {
+        self.preserve.load(Ordering::Acquire) && !self.external.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for HashJoinGlobalSinkState {
@@ -540,6 +552,7 @@ impl Sink for PhysicalHashJoin {
             perfect_join_executor: RwLock::new(None),
             filter_ranges: Mutex::new(vec![KeyMinMax::default(); self.join_filters.len()]),
             table_finalize: TableFinalize::default(),
+            preserve: AtomicBool::new(false),
             external: AtomicBool::new(false),
             temporary_memory: ctx
                 .env

@@ -506,6 +506,9 @@ impl Source for PhysicalHashJoin {
         let sink = global.sink()?;
         if !sink.external.load(std::sync::atomic::Ordering::Acquire) && !propagates_build_side(self.join_type)
         {
+            if sink.reusable() {
+                return Ok(SourceResult::Finished);
+            }
             // The probe is done and nothing is left to emit: release the table and the
             // join's share of memory now rather than with the query, so the operators that
             // run next can use it (2.0.1's `GetDataInternal`).

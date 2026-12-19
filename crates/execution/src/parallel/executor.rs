@@ -8,6 +8,8 @@
 //! caller drive that work one task at a time (pending query results).
 
 mod runtime_filters;
+mod recursive;
+pub(crate) use recursive::RecursiveExecution;
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -159,6 +161,15 @@ impl QueryExecution {
     /// Builds the pipelines of the plan rooted at `root` (a sink, e.g. a result collector)
     /// and schedules the events whose dependencies are met (`Executor::Initialize`).
     pub fn new(root: PhysicalRef, env: Arc<ClientEnv>, options: &QueryOptions) -> Result<Self> {
+        Self::new_epoch(root, env, options, None)
+    }
+
+    fn new_epoch(
+        root: PhysicalRef,
+        env: Arc<ClientEnv>,
+        options: &QueryOptions,
+        recursive: Option<&mut RecursiveExecution>,
+    ) -> Result<Self> {
         let operator_limit = options
             .operator_memory_limit
             .unwrap_or_else(|| env.buffer_manager.query_max_memory());
@@ -179,7 +190,10 @@ impl QueryExecution {
             deadline: options.deadline,
             debug_verify_vector: options.debug_verify_vector,
         });
+        let mut states = OperatorStates::default();
+        let epoch = recursive.map(|recursive| recursive.prepare(&graph, &mut states));
         let shared = Arc::new(ExecutorShared {
+            epoch,
             env,
             client,
             profiler: options.profiler.clone(),
@@ -188,7 +202,7 @@ impl QueryExecution {
             producer,
             pipelines: graph.pipelines.clone(),
             interrupted: Arc::default(),
-            states: Mutex::default(),
+            states: Mutex::new(states),
             error: Mutex::new(None),
             completed_pipelines: AtomicUsize::new(0),
             total_pipelines: AtomicUsize::new(0),
@@ -317,7 +331,11 @@ impl QueryExecution {
     }
 
     /// Runs the query to completion and returns the root's finalized sink state.
-    pub fn finish(mut self) -> Result<SinkState> {
+    pub fn finish(self) -> Result<SinkState> {
+        self.finish_epoch(None)
+    }
+
+    fn finish_epoch(mut self, recursive: Option<&mut RecursiveExecution>) -> Result<SinkState> {
         loop {
             match self.execute_task()? {
                 ExecutionStep::Finished => break,
@@ -332,7 +350,11 @@ impl QueryExecution {
             }
         }
         self.shared.cancel_tasks();
-        self.shared.take_finalized_sink(&self.root)
+        let result = self.shared.take_finalized_sink(&self.root)?;
+        if let (Some(cache), Some(epoch)) = (recursive, &self.shared.epoch) {
+            cache.finish(epoch, &mut lock(&self.shared.states));
+        }
+        Ok(result)
     }
 
     /// Runs `f` on the global state of the root sink once its pipeline is initialized: a
@@ -418,6 +440,16 @@ impl Drop for QueryExecution {
 pub struct Executor;
 
 impl Executor {
+    pub(crate) fn execute_recursive(
+        root: PhysicalRef,
+        env: Arc<ClientEnv>,
+        options: &QueryOptions,
+        recursive: &mut RecursiveExecution,
+    ) -> Result<SinkState> {
+        QueryExecution::new_epoch(root, env, options, Some(recursive))?.finish_epoch(Some(recursive))
+    }
+
+
     /// Runs the plan rooted at `root` (a sink, e.g. a result collector) to completion and
     /// returns the root's finalized sink state.
     pub fn execute(root: &PhysicalRef, env: Arc<ClientEnv>) -> Result<SinkState> {
@@ -483,6 +515,7 @@ impl OperatorStates {
 
 /// The state of a running query shared by its events and tasks.
 pub(crate) struct ExecutorShared {
+    epoch: Option<recursive::Epoch>,
     env: Arc<ClientEnv>,
     /// The client's settings, logger and the plan's estimated cardinalities.
     client: Arc<QueryClient>,
@@ -707,7 +740,14 @@ impl ExecutorShared {
     fn schedule_events(self: &Arc<Self>, graph: &PipelineGraph) -> Vec<Arc<Event>> {
         let mut events = Vec::new();
         let mut event_map: HashMap<usize, PipelineEventStack> = HashMap::new();
-        let order = graph.meta_pipelines_in_order();
+        let mut order = graph.meta_pipelines_in_order();
+        if self.epoch.is_some() {
+            let states = lock(&self.states);
+            order.retain(|&meta| {
+                let base = graph.meta_pipelines[meta].base();
+                states.finalized(&graph.pipelines[base].sink).is_none()
+            });
+        }
         self.total_pipelines.store(order.len(), Ordering::Release);
         for &meta in &order {
             let meta_pipeline = &graph.meta_pipelines[meta];
@@ -823,7 +863,7 @@ impl ExecutorShared {
                 if !child1_meta.coordinates_build(&graph.pipelines, &self.client.estimates) {
                     continue;
                 }
-                let first = &event_map[&child1_meta.base()];
+                let Some(first) = event_map.get(&child1_meta.base()) else { continue };
                 for &child2 in children {
                     let child2_meta = &graph.meta_pipelines[child2];
                     if child2_meta.kind != MetaPipelineType::JoinBuild
@@ -832,7 +872,7 @@ impl ExecutorShared {
                     {
                         continue;
                     }
-                    let second = &event_map[&child2_meta.base()];
+                    let Some(second) = event_map.get(&child2_meta.base()) else { continue };
                     first.prepare_finish.add_dependency(&second.pipeline);
                     first.finish.add_dependency(&second.prepare_finish);
                 }
@@ -855,6 +895,11 @@ impl ExecutorShared {
             .as_sink()
             .ok_or_else(|| Error::internal("Sink of pipeline does not have IsSink set"))?;
         let state: SharedState = Arc::from(sink.global_sink_state(&self.context(0))?);
+        if self.epoch.as_ref().is_some_and(|epoch| epoch.preserve(key))
+            && let Some(hash) = state.downcast_ref::<crate::operators::join::HashJoinGlobalSinkState>()
+        {
+            hash.preserve_for_recursion();
+        }
         lock(&self.states)
             .sinks
             .entry(key)
@@ -891,6 +936,9 @@ impl ExecutorShared {
             || pipeline.buffered_output.as_ref().is_some_and(|exchange| !exchange.batch_scan)
         {
             count = 1;
+        }
+        if let Some(epoch) = &self.epoch {
+            epoch.scheduled(pipeline, count);
         }
         pipeline.reserve_exchange_workers(count);
         for consumer in &pipeline.direct_consumers {
@@ -950,6 +998,7 @@ impl ExecutorShared {
             ));
         }
         let active_threads = self.env.threads();
+        let active_threads = self.epoch.as_ref().map_or(active_threads, |epoch| epoch.limit_workers(pipeline,active_threads));
         let mut max_threads = if pipeline.external_input || pipeline.buffered_input.is_some() {
             active_threads
         } else {
@@ -1202,7 +1251,12 @@ impl ExecutorTask {
                     TaskExecutionMode::ProcessAll => usize::MAX,
                     TaskExecutionMode::ProcessPartial => PARTIAL_CHUNK_COUNT,
                 };
-                match pipeline_executor.execute(max_chunks)? {
+                let start = self.executor.epoch.as_ref().and_then(recursive::Epoch::start);
+                let result = pipeline_executor.execute(max_chunks)?;
+                if let (Some(epoch), Some(start)) = (&self.executor.epoch, start) {
+                    epoch.record(pipeline, start.elapsed());
+                }
+                match result {
                     PipelineExecuteResult::NotFinished => return Ok(TaskExecutionResult::NotFinished),
                     PipelineExecuteResult::Interrupted => return Ok(TaskExecutionResult::Blocked),
                     PipelineExecuteResult::Finished => {}

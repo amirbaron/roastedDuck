@@ -327,9 +327,62 @@ fn table_storage(entry: &CatalogEntry) -> Result<Arc<DataTable>> {
     }
 }
 
+/// Classify individual operators before physical planning consumes
+/// expressions and assigns random seeds to unseeded samples. The
+/// recursive scheduler propagates these flags across dependencies.
+fn repeatable_operator(op: &LogicalOperator) -> bool {
+    use LogicalOperatorType as T;
+    let repeatable = match &op.kind {
+        LogicalKind::Get(get) => {
+            get.dynamic_filters.is_none()
+                && get
+                    .sample_options
+                    .as_ref()
+                    .is_none_or(|options| options.repeatable)
+                && (get.table.is_some()
+                    || get
+                        .function
+                        .is_repeatable
+                        .is_some_and(|test| test(get.bind_data.as_deref())))
+        }
+        LogicalKind::Sample { sample_options } => sample_options.repeatable,
+        LogicalKind::MaterializedCte { .. } => true,
+        _ => matches!(
+            op.operator_type(),
+            T::LogicalProjection
+                | T::LogicalFilter
+                | T::LogicalAggregateAndGroupBy
+                | T::LogicalUnnest
+                | T::LogicalOrderBy
+                | T::LogicalDistinct
+                | T::LogicalWindow
+                | T::LogicalPivot
+                | T::LogicalChunkGet
+                | T::LogicalExpressionGet
+                | T::LogicalDummyScan
+                | T::LogicalEmptyResult
+                | T::LogicalCteRef
+                | T::LogicalComparisonJoin
+                | T::LogicalAnyJoin
+                | T::LogicalCrossProduct
+                | T::LogicalAsofJoin
+                | T::LogicalUnion
+                | T::LogicalExcept
+                | T::LogicalIntersect
+                | T::LogicalSecureView
+        ),
+    };
+    let mut stable = repeatable;
+    if stable {
+        op.for_each_expression(|expr| stable &= !expr.is_volatile());
+    }
+    stable
+}
+
 /// State carried through physical planning (DuckDB's `PhysicalPlanGenerator`).
 #[derive(Debug, Default)]
 struct PlanGenerator {
+    recursive_changes: std::collections::HashSet<usize>,
     /// The delim joins being planned, innermost last; their delim gets read the data of
     /// the innermost one.
     delim: Vec<(Arc<DelimShared>, usize)>,
@@ -1235,7 +1288,18 @@ impl PlanGenerator {
     /// Plans `op` and records its estimated cardinality for the planned operators.
     fn plan(&mut self, op: LogicalOperator) -> Result<PhysicalRef> {
         let estimate = op.estimated_cardinality.unwrap_or(0);
+        let changes = !self.external.is_empty()
+            && (!repeatable_operator(&op)
+                || matches!(&op.kind, LogicalKind::CteRef { cte_index, .. }
+                if self.working_tables.contains_key(cte_index))
+                || op
+                    .join_type()
+                    .is_some_and(crate::operators::join::propagates_build_side));
         let plan = self.plan_operator(op)?;
+        if changes {
+            self.recursive_changes
+                .insert(explain::operator_key(plan.as_ref()));
+        }
         self.record_estimate(&plan, estimate);
         Ok(plan)
     }
@@ -1479,6 +1543,7 @@ impl PlanGenerator {
                     external,
                     key_columns,
                     ref_recurring.then_some(recurring_table),
+                    self.recursive_changes.clone(),
                 )));
             }
             LogicalKind::CteRef {

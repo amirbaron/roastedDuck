@@ -14,6 +14,7 @@ mod progress;
 mod task_executor;
 mod task_scheduler;
 
+pub(crate) use executor::RecursiveExecution;
 pub use executor::{ExecutionStep, Executor, ProgressData, QueryExecution, QueryOptions};
 pub use interrupt::InterruptState;
 pub use progress::ProgressVerification;

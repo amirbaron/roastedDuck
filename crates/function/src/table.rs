@@ -333,6 +333,9 @@ pub struct TableFunction {
     /// identifiers and expression types without formatting and reparsing SQL.
     pub bind_replace_select: Option<TableFunctionBindReplace<roastedduck_ast::SelectStatement>>,
     pub scan: Option<TableFunctionScan>,
+    /// Whether repeated scans with this bind data return the same rows.
+    /// Unknown functions must be evaluated again during recursion.
+    pub is_repeatable: Option<fn(Option<&dyn FunctionData>) -> bool>,
     /// Whether the scan can produce only the requested columns.
     pub projection_pushdown: bool,
     /// Whether the scan can apply filters itself.
@@ -420,6 +423,7 @@ impl TableFunction {
             bind_replace: None,
             bind_replace_select: None,
             scan: None,
+            is_repeatable: None,
             projection_pushdown: false,
             filter_pushdown: false,
             filter_prune: false,

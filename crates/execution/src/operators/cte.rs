@@ -15,6 +15,7 @@ use roastedduck_types::{DataChunk, LogicalType, STANDARD_VECTOR_SIZE, SelectionV
 use crate::aggregate_hashtable::{AggregateObject, GroupedAggregateHashTable, initial_capacity};
 use roastedduck_planner::{Expression, ExpressionKind};
 use crate::ExpressionExecutor;
+use crate::parallel::RecursiveExecution;
 use crate::window::collection::copy_into;
 use roastedduck_common::tree_renderer::RenderParams;
 
@@ -421,6 +422,15 @@ pub struct PhysicalCteScan {
 }
 
 impl PhysicalCteScan {
+    pub(crate) fn recursive_input(&self, index: u64) -> Option<(usize, usize)> {
+        if !self.recursive || self.cte_index != index {
+            return None;
+        }
+        let snapshot = self.data.snapshot();
+        let CteRows::Chunks(chunks) = &*snapshot else { return None };
+        Some((chunks.len(),chunks.iter().map(DataChunk::len).sum()))
+    }
+
     pub fn new(types: Vec<LogicalType>, data: Arc<CteData>, external: bool, cte_index: u64) -> Self {
         let consumer_index = data.consumers.fetch_add(1, Ordering::Relaxed);
         Self {
@@ -600,6 +610,8 @@ impl Source for PhysicalCteScan {
 /// joins, materialised CTEs) is produced by the outer plan first.
 #[derive(Debug)]
 pub struct PhysicalRecursiveCte {
+    changing: Arc<std::collections::HashSet<usize>>,
+    invocations: AtomicU64,
     types: Vec<LogicalType>,
     union_all: bool,
     working_table: Arc<CteData>,
@@ -628,8 +640,11 @@ impl PhysicalRecursiveCte {
         external: Vec<Arc<dyn SinkData>>,
         key_columns: Option<RecursiveKeys>,
         recurring_table: Option<Arc<CteData>>,
+        changing: std::collections::HashSet<usize>,
     ) -> Self {
         Self {
+            changing: Arc::new(changing),
+            invocations: AtomicU64::new(0),
             types,
             union_all,
             working_table,
@@ -643,8 +658,17 @@ impl PhysicalRecursiveCte {
     }
 
     /// Runs `plan` to completion in a nested executor and returns its chunks.
-    fn run(plan: &PhysicalRef, ctx: &ExecutionContext) -> Result<Vec<DataChunk>> {
-        let root: PhysicalRef = Arc::new(PhysicalResultCollector::new(Arc::clone(plan)));
+    fn run(
+        plan: &PhysicalRef,
+        ctx: &ExecutionContext,
+        recursive: Option<&mut RecursiveExecution>,
+    ) -> Result<Vec<DataChunk>> {
+        // Each worker buffers its result privately. The collector
+        // publishes the chunks at combine, before the next epoch starts.
+        let root: PhysicalRef = Arc::new(PhysicalResultCollector::with_kind(
+            Arc::clone(plan),
+            crate::operators::CollectorKind::Materialized { parallel: recursive.is_some() },
+        ));
         let options = QueryOptions {
             profiler: ctx.profiler.clone(),
             estimates: ctx.client.estimates.clone(),
@@ -655,7 +679,10 @@ impl PhysicalRecursiveCte {
             debug_verify_vector: ctx.client.debug_verify_vector,
             ..QueryOptions::default()
         };
-        let state = Executor::execute_with(&root, Arc::clone(&ctx.env), &options)?;
+        let state = match recursive {
+            Some(cache) => Executor::execute_recursive(root, Arc::clone(&ctx.env), &options, cache)?,
+            None => Executor::execute_with(&root, Arc::clone(&ctx.env), &options)?,
+        };
         let collected = state
             .downcast_ref::<Mutex<CollectedResult>>()
             .ok_or_else(|| Error::internal("recursive CTE result has the wrong type"))?;
@@ -773,6 +800,7 @@ impl RecursiveProgress {
 /// An iteration's result being returned (DuckDB's `RecursiveCTEState`).
 #[derive(Debug)]
 struct Iteration {
+    execution: RecursiveExecution,
     progress: RecursiveProgress,
     /// Distinct rows for UNION or persistent aggregate states by key slot.
     seen: GroupedAggregateHashTable,
@@ -1041,9 +1069,11 @@ impl PhysicalRecursiveCte {
         seen: &mut GroupedAggregateHashTable,
         keyed: &mut KeyedRows,
         produced: Vec<DataChunk>,
+        execution: &mut RecursiveExecution,
     ) -> Result<Vec<DataChunk>> {
         if let Some(keys) = &self.key_columns {
             let produced: Vec<DataChunk> = produced.into_iter().filter(|chunk| !chunk.is_empty()).collect();
+            execution.hash_input(&produced);
             let mut delta = (!self.union_all || self.recurring_table.is_some()).then(KeyDelta::default);
             for chunk in &produced {
                 keyed.upsert(seen, chunk, keys, delta.as_mut())?;
@@ -1059,7 +1089,12 @@ impl PhysicalRecursiveCte {
         if self.union_all {
             Ok(produced.into_iter().filter(|chunk| !chunk.is_empty()).collect())
         } else {
-            Self::new_rows(seen, produced)
+            let start = execution.hash_input(&produced);
+            let rows = Self::new_rows(seen, produced)?;
+            if let Some(start) = start {
+                execution.distinct(start, &rows);
+            }
+            Ok(rows)
         }
     }
 }
@@ -1121,12 +1156,20 @@ impl Source for PhysicalRecursiveCte {
                         .and_then(|data| data.lookup.as_deref()),
                 ),
             };
-            let anchor = Self::run(&self.parts[0], ctx)?;
-            let chunks = self.iteration_rows(&mut seen, &mut keyed, anchor)?;
+            let mut execution = RecursiveExecution::new(
+                Arc::clone(&self.changing),
+                self.table_index,
+                self.union_all && self.key_columns.is_none(),
+                self.invocations.fetch_add(1, Ordering::Relaxed) + 1,
+                ctx.operator_logger(self),
+            );
+            let anchor = Self::run(&self.parts[0], ctx, None)?;
+            let chunks = self.iteration_rows(&mut seen, &mut keyed, anchor, &mut execution)?;
             let mut progress = RecursiveProgress::default();
             progress.begin(&chunks);
             progress.anchor = progress.current;
             *guard = Some(Iteration {
+                execution,
                 progress,
                 seen,
                 chunks,
@@ -1147,6 +1190,9 @@ impl Source for PhysicalRecursiveCte {
             {
                 iteration.next += 1;
                 iteration.progress.emitted += source.len();
+                if iteration.finished {
+                    iteration.execution.drained(source.len());
+                }
                 let fraction = iteration.progress.fraction(iteration.finished);
                 // Positive IEEE fractions have the same bit ordering as u64.
                 state.progress.fetch_max(fraction.to_bits(), Ordering::Relaxed);
@@ -1154,6 +1200,7 @@ impl Source for PhysicalRecursiveCte {
                 return Ok(SourceResult::HaveMoreOutput);
             }
             if iteration.finished {
+                iteration.execution.complete()?;
                 state.progress.store(1.0_f64.to_bits(), Ordering::Relaxed);
                 return Ok(SourceResult::Finished);
             }
@@ -1184,8 +1231,9 @@ impl Source for PhysicalRecursiveCte {
                     recurring.set(iteration.keyed.chunks(&self.types)?);
                 }
             }
+            iteration.execution.begin(&iteration.chunks);
             self.working_table.set(std::mem::take(&mut iteration.chunks));
-            let run = || Self::run(&self.parts[1], ctx);
+            let mut run = || Self::run(&self.parts[1], ctx, Some(&mut iteration.execution));
             let produced = match self
                 .recurring_table
                 .as_ref()
@@ -1194,7 +1242,12 @@ impl Source for PhysicalRecursiveCte {
                 Some(lookup) => lookup.with_snapshot(&mut iteration.keyed.state, run)?,
                 None => run()?,
             };
-            iteration.chunks = self.iteration_rows(&mut iteration.seen, &mut iteration.keyed, produced)?;
+            iteration.chunks = self.iteration_rows(
+                &mut iteration.seen,
+                &mut iteration.keyed,
+                produced,
+                &mut iteration.execution,
+            )?;
             iteration.progress.begin(&iteration.chunks);
             iteration.next = 0;
         }

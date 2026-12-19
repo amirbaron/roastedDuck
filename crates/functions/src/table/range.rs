@@ -548,6 +548,9 @@ fn range_set(name: &'static str, generate_series: bool) -> TableFunctionSet {
         set.add(integer_overload(name, arguments, generate_series));
     }
     set.add(timestamp_overload(name, generate_series));
+    for function in &mut set.functions {
+        function.is_repeatable = Some(|_| true);
+    }
     set
 }
 

@@ -43,7 +43,10 @@ pub(super) fn schedule(
     let mut join_builds = Vec::new();
     for meta in &graph.meta_pipelines {
         let id = meta.base();
-        let complete = &stacks[&id].complete;
+        // Reused recursive builds have no events. Their published
+        // filters still describe the same immutable build table.
+        let Some(stack) = stacks.get(&id) else { continue };
+        let complete = &stack.complete;
         if meta.kind == MetaPipelineType::JoinBuild {
             join_builds.push(key(complete));
         }
@@ -74,7 +77,8 @@ pub(super) fn schedule(
     let mut sources = HashMap::<usize, Vec<&Arc<Event>>>::new();
     let mut streams = HashMap::<usize, usize>::new();
     for (index, pipeline) in graph.pipelines.iter().enumerate() {
-        let execute = &stacks[&index].pipeline;
+        let Some(stack) = stacks.get(&index) else { continue };
+        let execute = &stack.pipeline;
         // A blocked producer needs a reader to drain the exchange, and the
         // reader can wait for the producer to supply a batch or finish.
         for exchange in pipeline
