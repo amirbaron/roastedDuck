@@ -215,6 +215,11 @@ pub trait PhysicalOperator: OperatorAny + Send + Sync + fmt::Debug + 'static {
     fn required_partition_info(&self) -> OperatorPartitionInfo {
         OperatorPartitionInfo::no_partition_info()
     }
+    /// Filters this join can publish once its build side is complete.
+    fn join_filters(&self) -> &[roastedduck_planner::operator::JoinFilter] {
+        &[]
+    }
+
     /// Dynamic filter publications received by this source, if any.
     fn dynamic_filters(&self) -> Option<&roastedduck_storage::table_filter::DynamicTableFilterSet> {
         None

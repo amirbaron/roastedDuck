@@ -173,14 +173,48 @@ impl PhysicalHashJoin {
         self
     }
 
-    pub(crate) fn runtime_filter_targets(
-        &self,
-    ) -> impl Iterator<Item = &roastedduck_planner::operator::JoinFilterTarget> {
-        self.join_filters.iter().flat_map(|filter| &filter.targets)
-    }
-
-    pub(crate) fn clear_runtime_filters(&self) {
-        clear_join_filters(&self.join_filters, self.filter_key());
+    /// `ShouldBuildBloomFilterInSink`. Ordinary in-memory joins build
+    /// the selected filter later while constructing the pointer table.
+    fn external_bloom(&self, ctx: &ExecutionContext) -> Option<super::BloomFilter> {
+        use roastedduck_ast::ExpressionType;
+        if self.join_filters.is_empty()
+            || self.perfect_hash_candidate
+            || self
+                .hash_conditions
+                .comparisons
+                .iter()
+                .filter(|&&cmp| {
+                    matches!(
+                        cmp,
+                        ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom
+                    )
+                })
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let estimate = ctx.client.estimates.get(&self.children[1]);
+        if estimate > self.probe_cardinality
+            || (estimate > 4_194_304
+                && estimate > self.probe_cardinality / 10
+                && !self
+                    .join_filters
+                    .iter()
+                    .any(|filter| filter.build_side_has_filter))
+        {
+            return None;
+        }
+        let width = self.children[1]
+            .types()
+            .iter()
+            .map(|ty| ty.physical_type().size() as u64)
+            .fold(16_u64, u64::saturating_add);
+        let budget = ctx.env.buffer_manager.max_memory();
+        if !ctx.force_external() && estimate.saturating_mul(width) < budget / 4 {
+            return None;
+        }
+        Some(super::BloomFilter::new(estimate.max(1)))
     }
 
     /// The key identifying this join's filters in the scans' run-time filter sets.
@@ -235,6 +269,10 @@ impl PhysicalHashJoin {
 }
 
 impl PhysicalOperator for PhysicalHashJoin {
+    fn join_filters(&self) -> &[roastedduck_planner::operator::JoinFilter] {
+        &self.join_filters
+    }
+
     fn supports_external_input(&self) -> bool {
         true
     }
@@ -287,6 +325,9 @@ impl PhysicalOperator for PhysicalHashJoin {
 /// The shared build state (DuckDB's `HashJoinGlobalSinkState`).
 #[derive(Debug)]
 pub struct HashJoinGlobalSinkState {
+    /// All partitions contribute while sinking. Taken and sealed exactly
+    /// once after all workers combine and before the first external round.
+    sink_bloom: Option<super::BloomFilter>,
     /// The global table, finalized for probing.
     hash_table: RwLock<JoinHashTable>,
     /// Tables built by each thread, merged when finalizing.
@@ -395,6 +436,7 @@ impl Sink for PhysicalHashJoin {
         let mut hash_table = self.initialize_hash_table(ctx)?;
         hash_table.set_logger(logger.clone());
         Ok(HashJoinGlobalSinkState {
+            sink_bloom: self.external_bloom(ctx),
             logger,
             drop_logger,
             hash_table: RwLock::new(hash_table),
@@ -435,7 +477,7 @@ impl Sink for PhysicalHashJoin {
         &self,
         _: &ExecutionContext,
         chunk: &DataChunk,
-        _: &HashJoinGlobalSinkState,
+        global: &HashJoinGlobalSinkState,
         local: &mut HashJoinLocalSinkState,
     ) -> Result<SinkResult> {
         let mut keys = DataChunk::default();
@@ -457,7 +499,12 @@ impl Sink for PhysicalHashJoin {
             chunk.len(),
         );
         flatten_sequences(&mut payload);
-        local.hash_table.build(&mut local.append_state, &keys, &payload)?;
+        local.hash_table.build_with_filter(
+            &mut local.append_state,
+            &keys,
+            &payload,
+            global.sink_bloom.as_ref(),
+        )?;
         Ok(SinkResult::NeedMoreInput)
     }
 
@@ -529,43 +576,20 @@ impl Sink for PhysicalHashJoin {
         }
         let mut deferred = DeferredJoinFilters::default();
         if !self.join_filters.is_empty() && table.count() > 0 {
-            let key_column_name = self
-                .conditions
-                .first()
-                .map(|condition| condition.right.name())
-                .unwrap_or_default();
-            let ranges = global
-                .filter_ranges
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner);
-            let key_types: Vec<LogicalType> = self
-                .conditions
-                .iter()
-                .map(|condition| condition.right.return_type.clone())
-                .collect();
-            let probe_types: Vec<LogicalType> = self
-                .conditions
-                .iter()
-                .map(|condition| condition.left.return_type.clone())
-                .collect();
-            deferred = set_join_filters(&JoinFilterInput {
-                key: self.filter_key(),
-                filters: &self.join_filters,
-                ranges,
-                comparisons: &self.hash_conditions.comparisons,
-                key_types: &key_types,
-                probe_types: &probe_types,
+            deferred = self.make_filters(
                 table,
-                in_filter_threshold: self.dynamic_or_filter_threshold,
-                probe_cardinality: self.probe_cardinality,
-                perfect_key_slots: global
+                global
+                    .filter_ranges
+                    .get_mut()
+                    .unwrap_or_else(PoisonError::into_inner),
+                global
                     .perfect_join_executor
                     .get_mut()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .as_ref()
-                    .map(PerfectHashJoinExecutor::key_slots),
-                key_column_name: &key_column_name,
-            })?;
+                    .as_ref(),
+                global.logger.as_ref(),
+                false,
+            )?;
             table.set_build_bloom_filter(!deferred.bloom_targets.is_empty());
         }
         let count = table.count();
@@ -600,7 +624,7 @@ impl Sink for PhysicalHashJoin {
             if let Some(build) = &deferred.prefix_range {
                 fill_prefix_range_filter(table, build)?;
             }
-            self.push_deferred_filters(table, deferred);
+            self.push_deferred_filters(table.bloom_filter(), deferred, global.logger.as_ref())?;
         }
         if count == 0 && empty_result_if_rhs_is_empty(self.join_type) {
             return Ok(SinkFinalize::NoOutputPossible);
@@ -652,7 +676,8 @@ impl Sink for PhysicalHashJoin {
                     // Every insert task set its keys' buckets (`MergeBuildState`).
                     build.filter.seal();
                 }
-                self.push_deferred_filters(&table, deferred);
+                table.seal_bloom_filter();
+                self.push_deferred_filters(table.bloom_filter(), deferred, global.logger.as_ref())?;
                 (TableFinalize::DONE, 0)
             }
             _ => return Ok(0),
@@ -761,6 +786,46 @@ impl PhysicalHashJoin {
         Ok(true)
     }
 
+    fn make_filters(
+        &self,
+        table: &JoinHashTable,
+        ranges: &[KeyMinMax],
+        perfect: Option<&PerfectHashJoinExecutor>,
+        logger: Option<&roastedduck_function::logging::OperatorLogger>,
+        external: bool,
+    ) -> Result<DeferredJoinFilters> {
+        let key_column_name = self
+            .conditions
+            .first()
+            .map(|condition| condition.right.name())
+            .unwrap_or_default();
+        let key_types: Vec<_> = self
+            .conditions
+            .iter()
+            .map(|c| c.right.return_type.clone())
+            .collect();
+        let probe_types: Vec<_> = self
+            .conditions
+            .iter()
+            .map(|c| c.left.return_type.clone())
+            .collect();
+        set_join_filters(&JoinFilterInput {
+            key: self.filter_key(),
+            logger,
+            filters: &self.join_filters,
+            ranges,
+            comparisons: &self.hash_conditions.comparisons,
+            key_types: &key_types,
+            probe_types: &probe_types,
+            table: Some(table),
+            external,
+            in_filter_threshold: self.dynamic_or_filter_threshold,
+            probe_cardinality: self.probe_cardinality,
+            perfect_key_slots: perfect.map(PerfectHashJoinExecutor::key_slots),
+            key_column_name: &key_column_name,
+        })
+    }
+
     /// Finalizes an external join: repartitions the build side if its largest partition
     /// does not fit, then puts the first partitions that fit into the table and schedules
     /// building it; the probe spills the other partitions' rows (DuckDB's external
@@ -835,6 +900,24 @@ impl PhysicalHashJoin {
                 table.merge(local)?;
             }
         }
+        if !self.join_filters.is_empty() && table.sink_collection().count() > 0 {
+            let filters = self.make_filters(
+                table,
+                global
+                    .filter_ranges
+                    .get_mut()
+                    .unwrap_or_else(PoisonError::into_inner),
+                None,
+                global.logger.as_ref(),
+                true,
+            )?;
+            let bloom = global
+                .sink_bloom
+                .take()
+                .filter(|_| !filters.bloom_targets.is_empty())
+                .and_then(|mut filter| filter.seal().then(|| Arc::new(filter)));
+            self.push_deferred_filters(bloom.as_ref(), filters, global.logger.as_ref())?;
+        }
         let budget = usize::try_from(global.temporary_memory.reservation())
             .unwrap_or(usize::MAX)
             .saturating_sub(global.probe_side_requirement);
@@ -867,7 +950,12 @@ impl PhysicalHashJoin {
 
     /// Pushes the build side's bloom filter into the probe side's scans, once every row is
     /// in the table (DuckDB pushes them in `HashJoinFinalizeEvent::FinishEvent`).
-    fn push_deferred_filters(&self, table: &JoinHashTable, deferred: DeferredJoinFilters) {
+    fn push_deferred_filters(
+        &self,
+        bloom: Option<&Arc<super::BloomFilter>>,
+        deferred: DeferredJoinFilters,
+        logger: Option<&roastedduck_function::logging::OperatorLogger>,
+    ) -> Result<()> {
         let key_column_name = self
             .conditions
             .first()
@@ -882,10 +970,11 @@ impl PhysicalHashJoin {
                     .and_then(|filter| filter.targets.get(target))
                 {
                     push_prefix_range_filter(target, self.filter_key(), &build.filter, &key_column_name);
+                    super::join_filter::log_publication(logger, target, "PREFIX_RANGE")?;
                 }
             }
         }
-        if let Some(bloom_filter) = table.bloom_filter() {
+        if let Some(bloom_filter) = bloom {
             for (filter, target) in deferred.bloom_targets {
                 if let Some(target) = self
                     .join_filters
@@ -893,9 +982,11 @@ impl PhysicalHashJoin {
                     .and_then(|filter| filter.targets.get(target))
                 {
                     push_bloom_filter(target, self.filter_key(), bloom_filter, &key_column_name);
+                    super::join_filter::log_publication(logger, target, "BLOOM_FILTER")?;
                 }
             }
         }
+        Ok(())
     }
 }
 

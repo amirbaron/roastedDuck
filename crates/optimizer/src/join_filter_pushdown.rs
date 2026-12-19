@@ -1,7 +1,10 @@
 //! Finding the table scans that a run-time filter on some columns can be pushed into
 //! (DuckDB's `JoinFilterPushdownOptimizer::GetPushdownFilterTargets`).
 
+mod casts;
 mod cte;
+
+use roastedduck_function::cast::CastFunctionSet;
 
 use roastedduck_planner::{
     ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType,
@@ -91,7 +94,7 @@ fn is_integral(ty: &LogicalType) -> bool {
 }
 
 /// How a run-time filter may be pushed down.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PushdownOptions {
     /// Whether integral casts may be crossed (the filter value is cast to the scan type).
     pub allow_casts: bool,
@@ -113,138 +116,40 @@ pub fn get_pushdown_filter_targets(
     path: &mut Vec<usize>,
     targets: &mut Vec<PushdownFilterTarget>,
 ) {
-    let allow_casts = options.allow_casts;
-    let mut recurse =
-        |child: usize, columns: Vec<PushdownColumn>, targets: &mut Vec<PushdownFilterTarget>| {
-            if let Some(node) = op.children.get(child) {
-                path.push(child);
-                get_pushdown_filter_targets(node, columns, options, path, targets);
-                path.pop();
-            }
-        };
-    match op.operator_type() {
-        LogicalOperatorType::LogicalLimit | LogicalOperatorType::LogicalTopN => {
-            if options.through_limits {
-                recurse(0, columns, targets);
-            }
+    // Top-N and row group pruning follow the same preservation rules as
+    // join filters. In particular, do not filter the null-supplying input
+    // of an outer join or the selected row of DISTINCT ON.
+    let columns = columns
+        .into_iter()
+        .enumerate()
+        .map(|(index, column)| FilterColumn {
+            join_filter: index,
+            binding: column.binding,
+            path: casts::CastPath::default(),
+        })
+        .collect();
+    let mut found = Vec::new();
+    find_filter_targets(
+        op,
+        columns,
+        path,
+        &mut found,
+        Search::Order(options),
+        Expansion::Required,
+    );
+    targets.extend(found.into_iter().map(|target| {
+        PushdownFilterTarget {
+            path: target.path,
+            columns: target
+                .columns
+                .into_iter()
+                .map(|(column, ty)| PushdownColumn {
+                    binding: column.binding,
+                    storage_type: Some(ty),
+                })
+                .collect(),
         }
-        LogicalOperatorType::LogicalSecureView => {
-            if options.cross_secure_views {
-                recurse(0, columns, targets);
-            }
-        }
-        LogicalOperatorType::LogicalFilter
-        | LogicalOperatorType::LogicalOrderBy
-        | LogicalOperatorType::LogicalDistinct
-        | LogicalOperatorType::LogicalComparisonJoin
-        | LogicalOperatorType::LogicalCrossProduct => recurse(0, columns, targets),
-        LogicalOperatorType::LogicalUnnest => {
-            if let LogicalKind::Unnest { unnest_index } = op.kind
-                && columns
-                    .iter()
-                    .any(|column| column.binding.table_index == unnest_index)
-            {
-                return;
-            }
-            recurse(0, columns, targets);
-        }
-        LogicalOperatorType::LogicalExcept
-        | LogicalOperatorType::LogicalIntersect
-        | LogicalOperatorType::LogicalUnion => {
-            let LogicalKind::SetOperation { table_index, .. } = op.kind else {
-                return;
-            };
-            if columns
-                .iter()
-                .any(|column| column.binding.table_index != table_index)
-            {
-                return;
-            }
-            for (index, child) in op.children.iter().enumerate() {
-                let bindings = child.column_bindings();
-                let child_columns: Option<Vec<PushdownColumn>> = columns
-                    .iter()
-                    .map(|column| {
-                        bindings
-                            .get(column.binding.column_index as usize)
-                            .map(|&binding| PushdownColumn {
-                                binding,
-                                storage_type: None,
-                            })
-                    })
-                    .collect();
-                let Some(child_columns) = child_columns else {
-                    return;
-                };
-                recurse(index, child_columns, targets);
-                if op.operator_type() == LogicalOperatorType::LogicalExcept {
-                    break;
-                }
-            }
-        }
-        LogicalOperatorType::LogicalGet => {
-            let LogicalKind::Get(get) = &op.kind else {
-                return;
-            };
-            if !supports_filter_pushdown(get) {
-                return;
-            }
-            let bindings = op.column_bindings();
-            let mut columns = columns;
-            for column in &mut columns {
-                if column.binding.table_index != get.table_index {
-                    return;
-                }
-                let position = bindings
-                    .iter()
-                    .position(|binding| binding.column_index == column.binding.column_index);
-                column.storage_type = position
-                    .and_then(|_| get.column_ids.get(column.binding.column_index as usize))
-                    .map(|id| get.column_type(id));
-            }
-            targets.push(PushdownFilterTarget {
-                path: path.clone(),
-                columns,
-            });
-        }
-        LogicalOperatorType::LogicalProjection => {
-            let LogicalKind::Projection { table_index } = op.kind else {
-                return;
-            };
-            let mut columns = columns;
-            for column in &mut columns {
-                if column.binding.table_index != table_index {
-                    return;
-                }
-                let Some(expression) = op.expressions.get(column.binding.column_index as usize) else {
-                    return;
-                };
-                if !pushdown_expression(expression, column, allow_casts) {
-                    return;
-                }
-            }
-            recurse(0, columns, targets);
-        }
-        LogicalOperatorType::LogicalAggregateAndGroupBy => {
-            let LogicalKind::Aggregate(aggregate) = &op.kind else {
-                return;
-            };
-            let mut columns = columns;
-            for column in &mut columns {
-                if column.binding.table_index != aggregate.group_index {
-                    return;
-                }
-                let Some(expression) = aggregate.groups.get(column.binding.column_index as usize) else {
-                    return;
-                };
-                if !pushdown_expression(expression, column, allow_casts) {
-                    return;
-                }
-            }
-            recurse(0, columns, targets);
-        }
-        _ => {}
-    }
+    }));
 }
 
 /// The operator at `path` below `op`.
@@ -259,24 +164,35 @@ pub fn operator_at_path<'a>(op: &'a mut LogicalOperator, path: &[usize]) -> Opti
 /// Sets up the run-time filters of every hash join in `plan` (DuckDB's
 /// `JoinFilterPushdownOptimizer`): the probe-side scans get `>= min` / `<= max` filters
 /// that the join fills from its build keys.
-pub fn push_join_filters(plan: &mut LogicalOperator) -> roastedduck_common::Result<()> {
+pub fn push_join_filters(
+    plan: &mut LogicalOperator,
+    casts: &CastFunctionSet,
+) -> roastedduck_common::Result<()> {
     // Ordinary joins normalize equality condition indexes before the
     // shared scans attach additional targets to those same conditions.
-    if visit_joins(plan) {
+    if visit_joins(plan, casts) {
         cte::collect(plan)?;
     }
     Ok(())
 }
 
-fn visit_joins(plan: &mut LogicalOperator) -> bool {
+fn visit_joins(plan: &mut LogicalOperator, casts: &CastFunctionSet) -> bool {
     if let LogicalKind::ComparisonJoin(join) = &plan.kind
         && join.operator_type == LogicalOperatorType::LogicalComparisonJoin
     {
-        generate_join_filters(plan);
+        generate_join_filters(plan, casts);
     }
-    let mut can_share = !matches!(plan.kind, LogicalKind::RecursiveCte { .. });
+    if matches!(plan.kind, LogicalKind::RecursiveCte { .. }) {
+        // The recursive member reuses build state across iterations.
+        // Only the seed can safely publish filters.
+        if let Some(seed) = plan.children.first_mut() {
+            visit_joins(seed, casts);
+        }
+        return false;
+    }
+    let mut can_share = true;
     for child in &mut plan.children {
-        can_share &= visit_joins(child);
+        can_share &= visit_joins(child, casts);
     }
     can_share
 }
@@ -308,7 +224,7 @@ fn is_filtering(op: &LogicalOperator) -> bool {
 }
 
 /// DuckDB's `GenerateJoinFilters`.
-fn generate_join_filters(op: &mut LogicalOperator) {
+fn generate_join_filters(op: &mut LogicalOperator, casts: &CastFunctionSet) {
     let LogicalKind::ComparisonJoin(join) = &mut op.kind else {
         return;
     };
@@ -341,6 +257,7 @@ fn generate_join_filters(op: &mut LogicalOperator) {
         if !matches!(
             condition.comparison,
             ExpressionType::CompareEqual
+                | ExpressionType::CompareNotDistinctFrom
                 | ExpressionType::CompareLessthan
                 | ExpressionType::CompareLessthanorequalto
                 | ExpressionType::CompareGreaterthan
@@ -348,17 +265,15 @@ fn generate_join_filters(op: &mut LogicalOperator) {
         ) {
             continue;
         }
-        let mut column = PushdownColumn {
+        let mut column = FilterColumn {
+            join_filter: conditions.len(),
             binding: ColumnBinding::default(),
-            storage_type: None,
+            path: casts::CastPath::default(),
         };
-        if !pushdown_expression(&condition.left, &mut column, true) {
+        if !column.descend(&condition.left, Search::Scan) {
             continue;
         }
-        columns.push(FilterColumn {
-            join_filter: conditions.len(),
-            binding: column.binding,
-        });
+        columns.push(column);
         conditions.push((index, condition.comparison));
     }
     if columns.is_empty() {
@@ -408,7 +323,21 @@ fn generate_join_filters(op: &mut LogicalOperator) {
                 .get_or_insert_with(|| Arc::new(DynamicTableFilterSet::default())),
         );
         for (column, storage_type) in target.columns {
+            let comparison = conditions[column.join_filter].1;
+            let null_safe = comparison == ExpressionType::CompareNotDistinctFrom;
+            let steps = match column.path {
+                casts::CastPath::StorageOnly if null_safe => continue,
+                casts::CastPath::StorageOnly => None,
+                path => {
+                    let Some(steps) = path.bind(casts, &storage_type, comparison) else {
+                        continue;
+                    };
+                    Some(steps)
+                }
+            };
             join_filters[column.join_filter].targets.push(JoinFilterTarget {
+                casts: steps,
+                null_safe,
                 dynamic_filters: Arc::clone(&dynamic_filters),
                 column_index: column.binding.column_index as usize,
                 storage_type,
@@ -430,6 +359,7 @@ fn generate_join_filters(op: &mut LogicalOperator) {
 struct FilterColumn {
     join_filter: usize,
     binding: ColumnBinding,
+    path: casts::CastPath,
 }
 
 /// A scan receiving filters on some columns (2.0.1's `FilterTarget`).
@@ -499,6 +429,7 @@ fn expand_equivalent_filter_columns(graph: &EqualityGraph, columns: Vec<FilterCo
                 let inferred = FilterColumn {
                     join_filter: result[index].join_filter,
                     binding: *binding,
+                    path: result[index].path.clone(),
                 };
                 if seen.insert(inferred.clone()) {
                     result.push(inferred);
@@ -552,6 +483,7 @@ enum Expansion {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Search {
+    Order(PushdownOptions),
     Scan,
     Consumer,
     Definition,
@@ -645,15 +577,9 @@ fn find_filter_targets(
                 let Some(expression) = op.expressions.get(column.binding.column_index as usize) else {
                     continue;
                 };
-                let mut below = PushdownColumn {
-                    binding: column.binding,
-                    storage_type: None,
-                };
-                if pushdown_expression(expression, &mut below, search == Search::Scan) {
-                    projected.push(FilterColumn {
-                        join_filter: column.join_filter,
-                        binding: below.binding,
-                    });
+                let mut column = column;
+                if column.descend(expression, search) {
+                    projected.push(column);
                 }
             }
             child(0, projected, targets, Expansion::Required);
@@ -672,15 +598,9 @@ fn find_filter_targets(
                 let Some(expression) = aggregate.groups.get(index as usize) else {
                     continue;
                 };
-                let mut below = PushdownColumn {
-                    binding: column.binding,
-                    storage_type: None,
-                };
-                if pushdown_expression(expression, &mut below, search == Search::Scan) {
-                    grouped.push(FilterColumn {
-                        join_filter: column.join_filter,
-                        binding: below.binding,
-                    });
+                let mut column = column;
+                if column.descend(expression, search) {
+                    grouped.push(column);
                 }
             }
             child(0, grouped, targets, Expansion::Required);
@@ -718,6 +638,7 @@ fn find_filter_targets(
                             .map(|binding| FilterColumn {
                                 join_filter: column.join_filter,
                                 binding: *binding,
+                                path: column.path.clone(),
                             })
                     })
                     .collect();
@@ -772,8 +693,15 @@ fn find_filter_targets(
                 child(1, columns, targets, Expansion::Required);
             }
         }
-        LogicalKind::Order { .. } | LogicalKind::Filter { .. } => child(0, columns, targets, Expansion::Required),
-        LogicalKind::SecureView(_) => {
+        LogicalKind::Order { .. } | LogicalKind::Filter { .. } => {
+            child(0, columns, targets, Expansion::Required);
+        }
+        LogicalKind::Limit { .. } | LogicalKind::TopN { .. } if matches!(search, Search::Order(options) if options.through_limits) =>
+        {
+            child(0, columns, targets, Expansion::Required);
+        }
+        LogicalKind::SecureView(_) if !matches!(search, Search::Order(options) if !options.cross_secure_views) =>
+        {
             // A join filter enters the view as a pushed WHERE filter would (it cannot fail).
             child(0, columns, targets, Expansion::Required);
         }
@@ -797,7 +725,7 @@ fn find_join_filter_targets(
     if !inner && !join_type.is_some_and(preserves_left_input) {
         return;
     }
-    let propagate = inner && search != Search::Consumer;
+    let propagate = inner && matches!(search, Search::Scan | Search::Definition);
     let columns = if propagate && expansion == Expansion::Required {
         let mut graph = EqualityGraph::new();
         collect_equalities(op, &mut graph);

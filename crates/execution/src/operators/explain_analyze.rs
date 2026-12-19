@@ -378,10 +378,7 @@ impl Totals {
             self.rows_scanned += scan.rows_scanned.unwrap_or(0);
         }
         // The totals are sums over the shown tree: what a secure view scanned stays hidden.
-        if op.name() == "SECURE_VIEW" {
-            return;
-        }
-        for child in op.children() {
+        for child in op.explain_children() {
             self.add(child.as_ref(), profiler);
         }
     }
@@ -433,7 +430,7 @@ fn operator_json(
         .collect();
     add("extra_info", ProfileValue::Map(extra_info));
     // The operators inside a secure view are never shown (DuckDB's `HidesChildren`).
-    let children = if op.name() == "SECURE_VIEW" { &[][..] } else { op.children() };
+    let children = op.explain_children();
     if !children.is_empty() {
         let children = children
             .iter()
@@ -590,7 +587,7 @@ impl RenderSource for ProfileNode<'_> {
                 if op.name() == "SECURE_VIEW" {
                     return Vec::new();
                 }
-                op.children()
+                op.explain_children()
                     .iter()
                     .map(|child| ProfileNode::operator(child.as_ref(), profiler, estimates, delim_joins))
                     .collect()

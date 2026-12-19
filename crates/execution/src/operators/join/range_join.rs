@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWrite
 use roastedduck_ast::ExpressionType;
 use roastedduck_buffer::{BufferManager, MemoryTag};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
-use roastedduck_planner::operator::JoinCondition;
+use roastedduck_planner::operator::{JoinCondition, JoinFilter};
 use roastedduck_row::sort::{
     ExternalBlockIteratorState, NullOrder, OrderModifiers, OrderType, Sort, SortColumn, SortConfig,
     SortGlobalSinkState, SortKeyType, SortLocalSinkState, SortSource, SortedRun,
@@ -53,7 +53,10 @@ pub(crate) fn is_strict_comparison(comparison: ExpressionType) -> Result<bool> {
 }
 
 /// Moves the range conditions in front of the others (`PhysicalRangeJoin` constructor).
-pub(crate) fn reorder_range_conditions(conditions: Vec<JoinCondition>) -> Vec<JoinCondition> {
+pub(crate) fn reorder_range_conditions(
+    conditions: Vec<JoinCondition>,
+    filters: &mut [JoinFilter],
+) -> Vec<JoinCondition> {
     if conditions.len() <= 1 {
         return conditions;
     }
@@ -61,7 +64,8 @@ pub(crate) fn reorder_range_conditions(conditions: Vec<JoinCondition>) -> Vec<Jo
     let mut slots: Vec<Option<JoinCondition>> = (0..count).map(|_| None).collect();
     let mut range_position = 0;
     let mut other_position = count;
-    for condition in conditions {
+    let mut positions = vec![0; count];
+    for (index, condition) in conditions.into_iter().enumerate() {
         if matches!(
             condition.comparison,
             ExpressionType::CompareLessthan
@@ -69,12 +73,19 @@ pub(crate) fn reorder_range_conditions(conditions: Vec<JoinCondition>) -> Vec<Jo
                 | ExpressionType::CompareGreaterthan
                 | ExpressionType::CompareGreaterthanorequalto
         ) {
+            positions[index] = range_position;
             slots[range_position] = Some(condition);
             range_position += 1;
         } else {
             other_position -= 1;
+            positions[index] = other_position;
             slots[other_position] = Some(condition);
         }
+    }
+    // A filter's key is positional in the evaluated right-hand chunk.
+    // Carry its index along with the condition it was bound against.
+    for filter in filters {
+        filter.condition = positions[filter.condition];
     }
     slots.into_iter().flatten().collect()
 }

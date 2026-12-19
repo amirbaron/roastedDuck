@@ -610,6 +610,15 @@ impl JoinHashTable {
         self.build_bloom_filter = build;
     }
 
+    /// Called only once every worker has finished populating the table.
+    pub(crate) fn seal_bloom_filter(&mut self) {
+        if let Some(filter) = self.bloom_filter.as_mut().and_then(Arc::get_mut)
+            && !filter.seal()
+        {
+            self.bloom_filter = None;
+        }
+    }
+
     /// The bloom filter of the key hashes, once the pointer table was built with one
     /// (`GetBloomFilter`).
     pub fn bloom_filter(&self) -> Option<&Arc<crate::operators::join::BloomFilter>> {
@@ -702,6 +711,18 @@ impl JoinHashTable {
         keys: &DataChunk,
         payload: &DataChunk,
     ) -> Result<()> {
+        self.build_with_filter(append_state, keys, payload, None)
+    }
+
+    /// A likely external join shares a Bloom filter across all local
+    /// tables. Insert the already computed hashes before repartitioning.
+    pub(crate) fn build_with_filter(
+        &mut self,
+        append_state: &mut PartitionedAppendState,
+        keys: &DataChunk,
+        payload: &DataChunk,
+        filter: Option<&crate::operators::join::BloomFilter>,
+    ) -> Result<()> {
         let count = keys.len();
         if count == 0 {
             return Ok(());
@@ -726,6 +747,13 @@ impl JoinHashTable {
             return Ok(());
         }
         let hashes = hash_keys(keys, self.equality_count)?;
+        if let Some(filter) = filter {
+            let hashes = hashes.unified::<u64>();
+            for i in 0..added_count {
+                let row = sel.as_ref().map_or(i, |selection| selection[i] as usize);
+                filter.insert(hashes.values[hashes.slot(row)]);
+            }
+        }
 
         // [keys, payload, (found flag), hash]
         let mut columns: Vec<Vector> = keys.columns().to_vec();

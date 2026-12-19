@@ -2,6 +2,8 @@
 //! `JoinFilterPushdownInfo`): the build keys' minimum and maximum, collected while
 //! building, bound the probe keys that can match.
 
+mod input;
+
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -136,7 +138,7 @@ impl KeyMinMax {
 /// The comparison of a condition as a filter operator.
 const fn compare_op(comparison: ExpressionType) -> Option<CompareOp> {
     Some(match comparison {
-        ExpressionType::CompareEqual => CompareOp::Equal,
+        ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom => CompareOp::Equal,
         ExpressionType::CompareLessthan => CompareOp::LessThan,
         ExpressionType::CompareLessthanorequalto => CompareOp::LessThanOrEqual,
         ExpressionType::CompareGreaterthan => CompareOp::GreaterThan,
@@ -153,8 +155,33 @@ pub(super) fn clear_join_filters(filters: &[JoinFilter], key: usize) {
     }
 }
 
+pub(super) fn log_publication(
+    logger: Option<&roastedduck_function::logging::OperatorLogger>,
+    target: &JoinFilterTarget,
+    kind: &str,
+) -> Result<()> {
+    if let Some(logger) = logger {
+        let uses_try_cast = target
+            .casts
+            .as_ref()
+            .is_some_and(|steps| steps.iter().any(|s| s.try_cast || s.can_fail));
+        logger.log(
+            "PhysicalHashJoin",
+            "PublishRuntimeFilter",
+            &[
+                ("kind", kind.to_owned()),
+                ("storage_type", target.storage_type.to_string()),
+                ("reconstruction_mode", "RECONSTRUCT_EXPRESSION".to_owned()),
+                ("uses_try_cast", u8::from(uses_try_cast).to_string()),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// What [`set_join_filters`] derives the filters from.
 pub(super) struct JoinFilterInput<'a> {
+    pub logger: Option<&'a roastedduck_function::logging::OperatorLogger>,
     /// The join, identifying its filters in the scans' filter sets.
     pub key: usize,
     pub filters: &'a [JoinFilter],
@@ -165,7 +192,10 @@ pub(super) struct JoinFilterInput<'a> {
     pub key_types: &'a [LogicalType],
     pub probe_types: &'a [LogicalType],
     /// The finished hash table, whose keys form IN filters.
-    pub table: &'a JoinHashTable,
+    pub table: Option<&'a JoinHashTable>,
+    /// Before an external join starts round one, only the sink collection
+    /// covers all build keys. Never construct a PRF from a partial round.
+    pub external: bool,
     /// `dynamic_or_filter_threshold`.
     pub in_filter_threshold: u64,
     /// The probe side's estimated cardinality.
@@ -203,7 +233,14 @@ impl JoinFilterInput<'_> {
         if equalities != 1 {
             return false;
         }
-        let build_count = self.table.count() as u64;
+        let Some(table) = self.table else {
+            return false;
+        };
+        let build_count = if self.external {
+            table.sink_collection().count()
+        } else {
+            table.count()
+        } as u64;
         let mut probe_cardinality = self.probe_cardinality;
         if filter.build_side_has_filter {
             probe_cardinality = probe_cardinality.max(target.estimated_scan_cardinality);
@@ -283,10 +320,14 @@ pub(super) fn push_prefix_range_filter(
         key,
         target.column_index,
         TableFilter::SelectivityOptional(Box::new(SelectivityOptionalFilter::new(
-            TableFilter::Expression(Arc::new(PrefixRangeTableFilter::new(
-                Arc::clone(filter),
-                key_column_name.into(),
-            ))),
+            input::wrap(
+                target,
+                TableFilter::Expression(Arc::new(PrefixRangeTableFilter::new(
+                    Arc::clone(filter),
+                    key_column_name.into(),
+                ))),
+                true,
+            ),
             SelectivityOptionalFilter::PRF_THRESHOLD,
             SelectivityOptionalFilter::PRF_CHECK_N,
         ))),
@@ -357,12 +398,12 @@ pub(super) fn set_join_filters(input: &JoinFilterInput<'_>) -> Result<DeferredJo
             continue;
         };
         for (target_index, target) in filter.targets.iter().enumerate() {
-            // The range cast to the scanned type (`DefaultTryCastAs`).
+            let comparison_type = input::comparison_type(target);
             let cast = |value: &Value| {
-                if value.logical_type() == &target.storage_type {
+                if value.logical_type() == comparison_type {
                     Some(value.clone())
                 } else {
-                    value.try_cast(&target.storage_type).ok()
+                    value.try_cast(comparison_type).ok()
                 }
             };
             let Some((min, max)) = range.bounds(key_type) else {
@@ -379,18 +420,19 @@ pub(super) fn set_join_filters(input: &JoinFilterInput<'_>) -> Result<DeferredJo
                     .dynamic_filters
                     .push_filter(input.key, target.column_index, filter);
             };
-            // Bloom and prefix-range filters probe the raw scanned values: only without a
-            // cast between the probe key and the column (`can_emit_runtime_filters`).
-            let can_emit_runtime_filters = input.probe_types.get(filter.condition) == Some(&target.storage_type)
+            let can_emit_runtime_filters = target.casts.is_some()
+                && input.probe_types.get(filter.condition) == Some(input::key_type(target))
                 && input.probe_types.get(filter.condition) == Some(key_type);
+            let comparison =
+                |op, constant| input::wrap(target, TableFilter::ConstantComparison { op, constant }, false);
             if min == max {
                 // A single key: one comparison (it also covers equality).
-                push(TableFilter::ConstantComparison { op, constant: min });
+                push(comparison(op, min));
                 continue;
             }
             let selectivity_optional = |op: CompareOp, constant: Value| {
                 TableFilter::SelectivityOptional(Box::new(SelectivityOptionalFilter::new(
-                    TableFilter::ConstantComparison { op, constant },
+                    comparison(op, constant),
                     SelectivityOptionalFilter::MIN_MAX_THRESHOLD,
                     SelectivityOptionalFilter::MIN_MAX_CHECK_N,
                 )))
@@ -409,18 +451,30 @@ pub(super) fn set_join_filters(input: &JoinFilterInput<'_>) -> Result<DeferredJo
             let span = bounds
                 .as_ref()
                 .and_then(|bounds| PrefixRangeFilter::try_compute_span(key_type, bounds));
-            let can_emit_prefix_range = can_emit_runtime_filters
+            let can_emit_prefix_range = !input.external
+                && can_emit_runtime_filters
                 && filter.condition == 0
                 && input.can_use_prefix_range_filter(filter, target, op, key_type)
                 && span.is_some();
-            let count = input.table.count() as u64;
+            let count = input.table.map_or(0, JoinHashTable::count) as u64;
             let mut pushed_in_filter = false;
-            if count > 1
+            if let Some(table) = input.table
+                && !input.external
+                && count > 1
                 && count <= input.in_filter_threshold
-                && let Some(values) =
-                    in_filter_values(input.table, filter.condition, key_type, &target.storage_type)?
+                && let Some(values) = in_filter_values(
+                    table,
+                    filter.condition,
+                    key_type,
+                    comparison_type,
+                    target.null_safe,
+                )?
             {
-                push(TableFilter::Optional(Some(Box::new(TableFilter::In(values)))));
+                push(TableFilter::Optional(Some(Box::new(input::wrap(
+                    target,
+                    TableFilter::In(values),
+                    false,
+                )))));
                 pushed_in_filter = true;
             }
             if let (true, Some(span), Some(bounds)) = (can_emit_prefix_range, span, &bounds) {
@@ -437,7 +491,13 @@ pub(super) fn set_join_filters(input: &JoinFilterInput<'_>) -> Result<DeferredJo
                     }
                     if let Some((prefix_range_filter, ready)) = &prefix_range_filter {
                         if *ready {
-                            push_prefix_range_filter(target, input.key, prefix_range_filter, input.key_column_name);
+                            push_prefix_range_filter(
+                                target,
+                                input.key,
+                                prefix_range_filter,
+                                input.key_column_name,
+                            );
+                            log_publication(input.logger, target, "PREFIX_RANGE")?;
                         } else {
                             prefix_range_targets.push((filter_index, target_index));
                         }
@@ -448,7 +508,7 @@ pub(super) fn set_join_filters(input: &JoinFilterInput<'_>) -> Result<DeferredJo
             if !pushed_in_filter {
                 // Optional filters: they prune by statistics only.
                 let optional = |op: CompareOp, constant: Value| {
-                    TableFilter::Optional(Some(Box::new(TableFilter::ConstantComparison { op, constant })))
+                    TableFilter::Optional(Some(Box::new(comparison(op, constant))))
                 };
                 push(optional(CompareOp::GreaterThanOrEqual, min));
                 push(optional(CompareOp::LessThanOrEqual, max));
@@ -496,7 +556,7 @@ pub(super) fn push_bloom_filter(
         key,
         target.column_index,
         TableFilter::SelectivityOptional(Box::new(SelectivityOptionalFilter::new(
-            filter,
+            input::wrap(target, filter, true),
             SelectivityOptionalFilter::BF_THRESHOLD,
             SelectivityOptionalFilter::BF_CHECK_N,
         ))),
@@ -511,6 +571,7 @@ fn in_filter_values(
     condition: usize,
     key_type: &LogicalType,
     storage_type: &LogicalType,
+    retain_nulls: bool,
 ) -> Result<Option<Vec<Value>>> {
     let mut values: Vec<Value> = Vec::new();
     let mut seen: HashSet<Value> = HashSet::new();
@@ -518,6 +579,9 @@ fn in_filter_values(
     table.scan_key_column_at(condition, key_type, |rows, keys| {
         for row in 0..rows.len() {
             let mut value = keys.get_value(row);
+            if retain_nulls && value.is_null() {
+                continue;
+            }
             if value.logical_type() != storage_type {
                 let Ok(cast) = value.try_cast(storage_type) else {
                     castable = false;
@@ -550,4 +614,63 @@ fn in_filter_values(
         }
     }
     Ok(Some(values))
+}
+
+/// Per-worker min/max accumulators for nested-loop and piecewise merge
+/// joins. Reuse the join's evaluated keys so a volatile build expression
+/// is evaluated exactly once. These joins have no hash table for IN, Bloom
+/// or prefix-range probes.
+#[derive(Debug)]
+pub struct RangeFilters(Vec<KeyMinMax>);
+
+impl RangeFilters {
+    pub(super) fn new(filters: &[JoinFilter]) -> Self {
+        Self(vec![KeyMinMax::default(); filters.len()])
+    }
+
+    pub(super) fn update(&mut self, filters: &[JoinFilter], keys: &roastedduck_types::DataChunk) {
+        for (range, filter) in self.0.iter_mut().zip(filters) {
+            range.update(keys.column(filter.condition), keys.len());
+        }
+    }
+
+    pub(super) fn combine(self, global: &std::sync::Mutex<Self>) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut state = global.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (target, local) in state.0.iter_mut().zip(self.0) {
+            target.merge(local);
+        }
+    }
+
+    pub(super) fn publish(
+        &self,
+        filters: &[JoinFilter],
+        conditions: &[roastedduck_planner::operator::JoinCondition],
+        key: usize,
+    ) -> Result<()> {
+        if filters.is_empty() {
+            return Ok(());
+        }
+        let comparisons: Vec<_> = conditions.iter().map(|c| c.comparison).collect();
+        let key_types: Vec<_> = conditions.iter().map(|c| c.right.return_type.clone()).collect();
+        let probe_types: Vec<_> = conditions.iter().map(|c| c.left.return_type.clone()).collect();
+        set_join_filters(&JoinFilterInput {
+            key,
+            logger: None,
+            filters,
+            ranges: &self.0,
+            comparisons: &comparisons,
+            key_types: &key_types,
+            probe_types: &probe_types,
+            table: None,
+            external: false,
+            in_filter_threshold: 0,
+            probe_cardinality: 0,
+            perfect_key_slots: None,
+            key_column_name: b"",
+        })?;
+        Ok(())
+    }
 }

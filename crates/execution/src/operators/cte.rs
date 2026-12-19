@@ -17,7 +17,7 @@ use crate::operator::{
     PhysicalOperator, PhysicalRef, SinkData, SinkState, set_estimated_cardinality,
 };
 use crate::operators::{CollectedResult, PhysicalResultCollector};
-use crate::{ClientEnv, ExecutionContext, Executor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
+use crate::{ExecutionContext, Executor, QueryOptions, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
 /// The rows of a CTE.
 #[derive(Debug)]
@@ -620,9 +620,19 @@ impl PhysicalRecursiveCte {
     }
 
     /// Runs `plan` to completion in a nested executor and returns its chunks.
-    fn run(plan: &PhysicalRef, env: &Arc<ClientEnv>) -> Result<Vec<DataChunk>> {
+    fn run(plan: &PhysicalRef, ctx: &ExecutionContext) -> Result<Vec<DataChunk>> {
         let root: PhysicalRef = Arc::new(PhysicalResultCollector::new(Arc::clone(plan)));
-        let state = Executor::execute(&root, Arc::clone(env))?;
+        let options = QueryOptions {
+            profiler: ctx.profiler.clone(),
+            estimates: ctx.client.estimates.clone(),
+            deadline: ctx.client.deadline,
+            force_external: ctx.client.force_external,
+            verify_parallelism: ctx.client.verify_parallelism,
+            force_fetch_row: ctx.client.force_fetch_row,
+            debug_verify_vector: ctx.client.debug_verify_vector,
+            ..QueryOptions::default()
+        };
+        let state = Executor::execute_with(&root, Arc::clone(&ctx.env), &options)?;
         let collected = state
             .downcast_ref::<Mutex<CollectedResult>>()
             .ok_or_else(|| Error::internal("recursive CTE result has the wrong type"))?;
@@ -903,7 +913,7 @@ impl Source for PhysicalRecursiveCte {
                 0,
             )?;
             let mut keyed = KeyedRows::default();
-            let anchor = Self::run(&self.parts[0], &ctx.env)?;
+            let anchor = Self::run(&self.parts[0], ctx)?;
             let chunks = self.iteration_rows(&mut seen, &mut keyed, anchor)?;
             let mut progress = RecursiveProgress::default();
             progress.begin(&chunks);
@@ -957,7 +967,7 @@ impl Source for PhysicalRecursiveCte {
                 }
             }
             self.working_table.set(std::mem::take(&mut iteration.chunks));
-            let produced = Self::run(&self.parts[1], &ctx.env)?;
+            let produced = Self::run(&self.parts[1], ctx)?;
             iteration.chunks = self.iteration_rows(&mut iteration.seen, &mut iteration.keyed, produced)?;
             iteration.progress.begin(&iteration.chunks);
             iteration.next = 0;

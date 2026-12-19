@@ -325,10 +325,23 @@ pub struct JoinFilter {
     pub build_side_has_filter: bool,
 }
 
+/// One step from the stored column to a join key. These casts run
+/// before the original join expression and cannot mask a later error.
+#[derive(Clone, Debug)]
+pub struct RuntimeFilterCast {
+    pub target: LogicalType,
+    pub function: roastedduck_function::cast::BoundCastInfo,
+    pub try_cast: bool,
+    pub can_fail: bool,
+}
+
 /// One scan column receiving a join filter (DuckDB's `JoinFilterPushdownFilter` with its
 /// `JoinFilterPushdownColumn` for the condition).
 #[derive(Clone, Debug)]
 pub struct JoinFilterTarget {
+    /// Steps in evaluation order. None denotes storage-only pushdown.
+    pub casts: Option<Vec<RuntimeFilterCast>>,
+    pub null_safe: bool,
     /// The scan's run-time filters.
     pub dynamic_filters: Arc<roastedduck_storage::table_filter::DynamicTableFilterSet>,
     /// The filtered column, by position in the scan's `column_ids`.

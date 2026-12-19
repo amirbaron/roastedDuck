@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_planner::Expression;
-use roastedduck_planner::operator::JoinCondition;
+use roastedduck_planner::operator::{JoinCondition, JoinFilter};
+use super::join_filter::RangeFilters;
 use roastedduck_row::sort::{ExternalBlockIteratorState, SortKey, SortedRun};
 use roastedduck_row::{ParallelScanState, PinProperties, ScanState};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, ValidityMask};
@@ -32,6 +33,7 @@ use crate::{
 /// A range join through sorted inputs; see the module docs.
 #[derive(Debug)]
 pub struct PhysicalPiecewiseMergeJoin {
+    filters: Vec<JoinFilter>,
     types: Vec<LogicalType>,
     join_type: JoinType,
     /// The conditions, range conditions first.
@@ -53,7 +55,18 @@ impl PhysicalPiecewiseMergeJoin {
         left: PhysicalRef,
         right: PhysicalRef,
     ) -> Result<Self> {
-        let conditions = reorder_range_conditions(conditions);
+        Self::with_filters(types, join_type, conditions, left, right, Vec::new())
+    }
+
+    pub(crate) fn with_filters(
+        types: Vec<LogicalType>,
+        join_type: JoinType,
+        conditions: Vec<JoinCondition>,
+        left: PhysicalRef,
+        right: PhysicalRef,
+        mut filters: Vec<JoinFilter>,
+    ) -> Result<Self> {
+        let conditions = reorder_range_conditions(conditions, &mut filters);
         let mut descending = false;
         for (index, condition) in conditions.iter().enumerate() {
             match condition.comparison {
@@ -73,6 +86,7 @@ impl PhysicalPiecewiseMergeJoin {
         }
         Ok(Self {
             types,
+            filters,
             join_type,
             conditions,
             descending,
@@ -474,6 +488,10 @@ fn merge_join_complex_blocks<K: SortKey>(
 }
 
 impl PhysicalOperator for PhysicalPiecewiseMergeJoin {
+    fn join_filters(&self) -> &[JoinFilter] {
+        &self.filters
+    }
+
     fn name(&self) -> &'static str {
         "PIECEWISE_MERGE_JOIN"
     }
@@ -510,21 +528,26 @@ impl PhysicalOperator for PhysicalPiecewiseMergeJoin {
 /// The sorted right side (DuckDB's `MergeJoinGlobalState`).
 #[derive(Debug)]
 pub struct MergeJoinGlobalState {
+    filters: std::sync::Mutex<RangeFilters>,
     table: SortedTable,
 }
 
 impl Sink for PhysicalPiecewiseMergeJoin {
     type Global = MergeJoinGlobalState;
-    type Local = LocalSortedTable;
+    type Local = (LocalSortedTable, RangeFilters);
 
     fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<MergeJoinGlobalState> {
         Ok(MergeJoinGlobalState {
+            filters: std::sync::Mutex::new(RangeFilters::new(&self.filters)),
             table: self.sorted_table(ctx, &self.right_types)?,
         })
     }
 
     fn local_sink_state(&self, _: &ExecutionContext, global: &MergeJoinGlobalState) -> Result<Self::Local> {
-        Ok(LocalSortedTable::new(&global.table, self.right_expressions()))
+        Ok((
+            LocalSortedTable::new(&global.table, self.right_expressions()),
+            RangeFilters::new(&self.filters),
+        ))
     }
 
     fn sink(
@@ -534,15 +557,22 @@ impl Sink for PhysicalPiecewiseMergeJoin {
         global: &MergeJoinGlobalState,
         local: &mut Self::Local,
     ) -> Result<SinkResult> {
-        local.sink(&global.table, chunk, &self.conditions)?;
+        local.0.sink(&global.table, chunk, &self.conditions)?;
+        local.1.update(&self.filters, &local.0.keys);
         Ok(SinkResult::NeedMoreInput)
     }
 
     fn combine(&self, _: &ExecutionContext, global: &MergeJoinGlobalState, local: Self::Local) -> Result<()> {
-        global.table.combine(local)
+        local.1.combine(&global.filters);
+        global.table.combine(local.0)
     }
 
     fn finalize(&self, _: &ExecutionContext, global: &mut MergeJoinGlobalState) -> Result<SinkFinalize> {
+        global
+            .filters
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publish(&self.filters, &self.conditions, std::ptr::from_ref(self).addr())?;
         global.table.finalize()?;
         if propagates_build_side(self.join_type) {
             // FULL/RIGHT OUTER joins mark every right row's matches.

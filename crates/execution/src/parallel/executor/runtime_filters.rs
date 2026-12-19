@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{CardinalityEstimates, Event, MetaPipelineType, PipelineEventStack, PipelineGraph};
-use crate::operators::PhysicalHashJoin;
+use super::operator_key;
 
 fn key(event: &Arc<Event>) -> usize {
     Arc::as_ptr(event).addr()
@@ -48,13 +48,13 @@ pub(super) fn schedule(
             join_builds.push(key(complete));
         }
         let sink = &graph.pipelines[id].sink;
-        if let Some(join) = sink.as_ref().as_any().downcast_ref::<PhysicalHashJoin>() {
+        if !sink.join_filters().is_empty() {
             // Even a build that cannot be scheduled first must clear the
             // previous execution before a scan can take its snapshot.
-            join.clear_runtime_filters();
             let build = estimates.get(&sink.children()[1]);
             let probe = estimates.get(&sink.children()[0]);
-            for target in join.runtime_filter_targets() {
+            for target in sink.join_filters().iter().flat_map(|filter| &filter.targets) {
+                target.dynamic_filters.clear_filters(operator_key(sink));
                 if build < probe.max(target.estimated_scan_cardinality) {
                     publications.push((complete, Arc::as_ptr(&target.dynamic_filters).addr()));
                 }

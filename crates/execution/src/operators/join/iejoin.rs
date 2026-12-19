@@ -67,7 +67,7 @@ impl PhysicalIEJoin {
         left: PhysicalRef,
         right: PhysicalRef,
     ) -> Result<Self> {
-        let conditions = reorder_range_conditions(conditions);
+        let conditions = reorder_range_conditions(conditions, &mut []);
         if conditions.len() < 2 {
             return Err(Error::internal("IEJoin needs two range conditions"));
         }

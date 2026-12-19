@@ -162,7 +162,7 @@ fn pushdown_dynamic_filters(op: &mut LogicalOperator) {
         }];
         let options = PushdownOptions {
             allow_casts: false,
-            through_limits: true,
+            through_limits: false,
             cross_secure_views: false,
         };
         get_pushdown_filter_targets(child, columns, options, &mut path, &mut targets);

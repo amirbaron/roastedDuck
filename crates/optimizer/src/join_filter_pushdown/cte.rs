@@ -110,6 +110,8 @@ fn generate(cte: u64, definition: &mut LogicalOperator, query: &mut LogicalOpera
                 continue;
             };
             let target = JoinFilterTarget {
+                casts: Some(Vec::new()),
+                null_safe: false,
                 dynamic_filters: Arc::clone(&alternatives[part.reader]),
                 column_index: column,
                 storage_type: part.storage_type,
@@ -159,6 +161,7 @@ fn contribute(
             columns.push(FilterColumn {
                 join_filter: index,
                 binding: key.binding,
+                path: super::casts::CastPath::default(),
             });
         }
     }

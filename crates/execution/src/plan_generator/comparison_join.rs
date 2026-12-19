@@ -280,23 +280,27 @@ pub(crate) fn create_comparison_join(
         )?));
     }
     if can_merge {
-        return Ok(Arc::new(PhysicalPiecewiseMergeJoin::new(
+        return Ok(Arc::new(PhysicalPiecewiseMergeJoin::with_filters(
             types,
             join.join_type,
             join.conditions,
             left,
             right,
+            join.join_filters,
         )?));
     }
     if PhysicalNestedLoopJoin::is_supported(&join.conditions, join.join_type) {
-        return Ok(Arc::new(PhysicalNestedLoopJoin::new(
-            types,
-            join.join_type,
-            join.conditions,
-            join.predicate,
-            left,
-            right,
-        )));
+        return Ok(Arc::new(
+            PhysicalNestedLoopJoin::new(
+                types,
+                join.join_type,
+                join.conditions,
+                join.predicate,
+                left,
+                right,
+            )
+            .with_join_filters(join.join_filters),
+        ));
     }
     let offset = left.types().len() as u64;
     let mut conditions = join.conditions;

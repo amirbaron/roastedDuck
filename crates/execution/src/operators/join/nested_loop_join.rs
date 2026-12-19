@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use roastedduck_ast::JoinType;
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_planner::Expression;
-use roastedduck_planner::operator::JoinCondition;
+use roastedduck_planner::operator::{JoinCondition, JoinFilter};
+use super::join_filter::RangeFilters;
 use roastedduck_row::AppendState;
 use roastedduck_types::{DataChunk, LogicalType, PhysicalType};
 
@@ -30,6 +31,7 @@ use crate::{
 /// A join on comparisons that compares every pair of rows; see the module docs.
 #[derive(Debug)]
 pub struct PhysicalNestedLoopJoin {
+    filters: Vec<JoinFilter>,
     types: Vec<LogicalType>,
     join_type: JoinType,
     /// The conditions, equalities first.
@@ -42,6 +44,11 @@ pub struct PhysicalNestedLoopJoin {
 }
 
 impl PhysicalNestedLoopJoin {
+    pub(crate) fn with_join_filters(mut self, filters: Vec<JoinFilter>) -> Self {
+        self.filters = filters;
+        self
+    }
+
     /// A nested loop join of `left` and `right` on `conditions`.
     pub fn new(
         types: Vec<LogicalType>,
@@ -54,6 +61,7 @@ impl PhysicalNestedLoopJoin {
         reorder_conditions(&mut conditions);
         Self {
             types,
+            filters: Vec::new(),
             join_type,
             conditions,
             predicate,
@@ -218,6 +226,10 @@ impl PhysicalNestedLoopJoin {
 }
 
 impl PhysicalOperator for PhysicalNestedLoopJoin {
+    fn join_filters(&self) -> &[JoinFilter] {
+        &self.filters
+    }
+
     fn name(&self) -> &'static str {
         "NESTED_LOOP_JOIN"
     }
@@ -254,6 +266,7 @@ impl PhysicalOperator for PhysicalNestedLoopJoin {
 /// The materialized right side (DuckDB's `NestedLoopJoinGlobalState`).
 #[derive(Debug)]
 pub struct NestedLoopJoinGlobalState {
+    filters: std::sync::Mutex<RangeFilters>,
     /// Rows appended while sinking.
     sink: Mutex<(ColumnDataCollection, AppendState)>,
     /// The right side's condition values and columns, once finalized.
@@ -266,7 +279,7 @@ pub struct NestedLoopJoinGlobalState {
 
 impl Sink for PhysicalNestedLoopJoin {
     type Global = NestedLoopJoinGlobalState;
-    type Local = ExpressionExecutor;
+    type Local = (ExpressionExecutor, RangeFilters);
 
     fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<NestedLoopJoinGlobalState> {
         let mut types: Vec<LogicalType> = self
@@ -278,6 +291,7 @@ impl Sink for PhysicalNestedLoopJoin {
         let mut collection = ColumnDataCollection::new(ctx.env.buffer_manager.clone(), types.clone())?;
         let append = collection.initialize_append();
         Ok(NestedLoopJoinGlobalState {
+            filters: std::sync::Mutex::new(RangeFilters::new(&self.filters)),
             sink: Mutex::new((collection, append)),
             data: ColumnDataCollection::new(ctx.env.buffer_manager.clone(), types)?,
             has_null: AtomicBool::new(false),
@@ -285,12 +299,11 @@ impl Sink for PhysicalNestedLoopJoin {
         })
     }
 
-    fn local_sink_state(
-        &self,
-        _: &ExecutionContext,
-        _: &NestedLoopJoinGlobalState,
-    ) -> Result<ExpressionExecutor> {
-        Ok(ExpressionExecutor::new(self.right_expressions()))
+    fn local_sink_state(&self, _: &ExecutionContext, _: &NestedLoopJoinGlobalState) -> Result<Self::Local> {
+        Ok((
+            ExpressionExecutor::new(self.right_expressions()),
+            RangeFilters::new(&self.filters),
+        ))
     }
 
     fn sink(
@@ -298,10 +311,11 @@ impl Sink for PhysicalNestedLoopJoin {
         _: &ExecutionContext,
         chunk: &DataChunk,
         global: &NestedLoopJoinGlobalState,
-        executor: &mut ExpressionExecutor,
+        (executor, ranges): &mut Self::Local,
     ) -> Result<SinkResult> {
         let mut right_condition = DataChunk::default();
         executor.execute(chunk, &mut right_condition)?;
+        ranges.update(&self.filters, &right_condition);
         if self.join_type == JoinType::Mark
             && !global.has_null.load(Ordering::Relaxed)
             && has_null_values(&right_condition)
@@ -320,13 +334,19 @@ impl Sink for PhysicalNestedLoopJoin {
     fn combine(
         &self,
         _: &ExecutionContext,
-        _: &NestedLoopJoinGlobalState,
-        _: ExpressionExecutor,
+        global: &NestedLoopJoinGlobalState,
+        (_, ranges): Self::Local,
     ) -> Result<()> {
+        ranges.combine(&global.filters);
         Ok(())
     }
 
     fn finalize(&self, _: &ExecutionContext, global: &mut NestedLoopJoinGlobalState) -> Result<SinkFinalize> {
+        global
+            .filters
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publish(&self.filters, &self.conditions, std::ptr::from_ref(self).addr())?;
         let (collection, append) = global.sink.get_mut().unwrap_or_else(PoisonError::into_inner);
         collection.finalize_append(append);
         std::mem::swap(&mut global.data, collection);
