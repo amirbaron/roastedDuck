@@ -16,7 +16,7 @@ use roastedduck_types::ColumnIndex;
 use super::{
     Bindings, ColumnBinding, Expression, ExpressionKind, LogicalAggregate, LogicalKind, LogicalOperator,
     LogicalOperatorType, LogicalType, Optimizer, Result, bind_aggregate_function, can_rebind, column,
-    group_by, new_aggregate, rebind, slot,
+    finish_combined, rebind, slot,
 };
 
 pub(crate) fn optimize(optimizer: &Optimizer, plan: &mut LogicalOperator) -> Result<()> {
@@ -76,7 +76,7 @@ fn visit(
     Ok(())
 }
 
-fn complete(info: &LogicalAggregate) -> bool {
+pub(super) fn complete(info: &LogicalAggregate) -> bool {
     !info.groups.is_empty()
         && info.grouping_functions.is_empty()
         && info.grouping_sets.len() <= 1
@@ -151,7 +151,7 @@ fn origin(mut op: &LogicalOperator, mut binding: ColumnBinding, filtered: bool) 
     }
 }
 
-fn comparison_join(op: &LogicalOperator) -> Option<&LogicalComparisonJoin> {
+pub(super) fn comparison_join(op: &LogicalOperator) -> Option<&LogicalComparisonJoin> {
     let LogicalKind::ComparisonJoin(join) = &op.kind else {
         return None;
     };
@@ -313,31 +313,7 @@ impl Candidate {
             .zip(self.group_bindings)
             .map(|(expr, b)| Expression::column_ref(expr.alias.clone(), expr.return_type.clone(), b, 0))
             .collect();
-        let mut upper = new_aggregate(optimizer, groups);
-        upper.grouping_sets.clone_from(&info.grouping_sets);
-        let table = optimizer.generate_table_index();
-        let mut outputs = Vec::with_capacity(info.groups.len() + 1);
-        for (i, group) in info.groups.iter().enumerate() {
-            outputs.push(Expression::column_ref(
-                group.alias.clone(),
-                group.return_type.clone(),
-                slot(upper.group_index, i),
-                0,
-            ));
-            replacements.insert(slot(info.group_index, i), slot(table, i));
-        }
-        let state = column(slot(upper.aggregate_index, 0), &ty);
-        let mut finalized = optimizer.bind_scalar_function("finalize", vec![state])?;
-        finalized.alias.clone_from(&op.expressions[0].alias);
-        replacements.insert(slot(info.aggregate_index, 0), slot(table, outputs.len()));
-        outputs.push(finalized);
-        let mut grouped = group_by(owner, upper, vec![combine]);
-        grouped.estimated_cardinality = op.estimated_cardinality;
-        let mut result = LogicalOperator::projection(table, outputs, grouped);
-        result.estimated_cardinality = op.estimated_cardinality;
-        result.resolve_operator_types()?;
-        *op = result;
-        Ok(())
+        finish_combined(optimizer, op, owner, groups, vec![combine], replacements)
     }
 }
 

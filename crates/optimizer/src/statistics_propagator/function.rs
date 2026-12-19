@@ -515,6 +515,7 @@ fn integer(value: NumericValue) -> Option<i128> {
         NumericValue::I16(v) => Some(i128::from(v)),
         NumericValue::I32(v) => Some(i128::from(v)),
         NumericValue::I64(v) => Some(i128::from(v)),
+        NumericValue::I128(v) => Some(v),
         _ => None,
     }
 }
@@ -529,6 +530,7 @@ fn bound(physical: PhysicalType, range: (i128, i128), value: i128) -> Option<Num
         PhysicalType::Int16 => NumericValue::I16(i16::try_from(value).ok()?),
         PhysicalType::Int32 => NumericValue::I32(i32::try_from(value).ok()?),
         PhysicalType::Int64 => NumericValue::I64(i64::try_from(value).ok()?),
+        PhysicalType::Int128 => NumericValue::I128(value),
         _ => return None,
     })
 }
@@ -542,6 +544,10 @@ fn result_range(ty: &LogicalType) -> Option<(PhysicalType, (i128, i128))> {
         (LogicalTypeId::Decimal, PhysicalType::Int16) => (-9999, 9999),
         (LogicalTypeId::Decimal, PhysicalType::Int32) => (-999_999_999, 999_999_999),
         (LogicalTypeId::Decimal, PhysicalType::Int64) => (-999_999_999_999_999_999, 999_999_999_999_999_999),
+        (LogicalTypeId::Decimal, PhysicalType::Int128) => {
+            let max = 10_i128.pow(38) - 1;
+            (-max, max)
+        }
         (LogicalTypeId::Decimal, _) => return None,
         (_, PhysicalType::Int8) => (i128::from(i8::MIN), i128::from(i8::MAX)),
         (_, PhysicalType::Int16) => (i128::from(i16::MIN), i128::from(i16::MAX)),
@@ -567,7 +573,7 @@ fn set_bounds(
 }
 
 /// Whether the arithmetic overload has DuckDB's statistics callback: integral
-/// `T op T -> T`, or decimals below HUGEINT.
+/// `T op T -> T`, or decimals of matching physical widths.
 fn has_arithmetic_statistics(expression: &Expression) -> bool {
     let ExpressionKind::Function(function) = &expression.kind else {
         return false;
@@ -577,12 +583,11 @@ fn has_arithmetic_statistics(expression: &Expression) -> bool {
         ty.id(),
         LogicalTypeId::TinyInt | LogicalTypeId::SmallInt | LogicalTypeId::Integer | LogicalTypeId::BigInt
     );
-    let decimal = ty.id() == LogicalTypeId::Decimal && ty.physical_type() != PhysicalType::Int128;
-    if decimal {
-        return function
-            .children
-            .iter()
-            .all(|child| child.return_type.id() == LogicalTypeId::Decimal);
+    if ty.id() == LogicalTypeId::Decimal {
+        return function.children.iter().all(|child| {
+            child.return_type.id() == LogicalTypeId::Decimal
+                && child.return_type.physical_type() == ty.physical_type()
+        });
     }
     integral && function.children.iter().all(|child| &child.return_type == ty)
 }
@@ -616,15 +621,22 @@ fn propagate_arithmetic(
         let within = |value: i128| value >= range.0 && value <= range.1;
         new_bounds = match &*function.function.name {
             b"+" => {
-                let (min, max) = (lmin + rmin, lmax + rmax);
+                let (min, max) = (lmin.checked_add(rmin)?, lmax.checked_add(rmax)?);
                 (within(min) && within(max)).then_some((min, max))
             }
             b"-" => {
-                let (min, max) = (lmin - rmax, lmax - rmin);
+                let (min, max) = (lmin.checked_sub(rmax)?, lmax.checked_sub(rmin)?);
                 (within(min) && within(max)).then_some((min, max))
             }
             _ => {
-                let products = [lmin * rmin, lmin * rmax, lmax * rmin, lmax * rmax];
+                // DECIMAL(38, s) bounds may themselves overflow i128.
+                // In that case leave the checked operation in place.
+                let products = [
+                    lmin.checked_mul(rmin)?,
+                    lmin.checked_mul(rmax)?,
+                    lmax.checked_mul(rmin)?,
+                    lmax.checked_mul(rmax)?,
+                ];
                 products.iter().all(|&product| within(product)).then(|| {
                     let min = products.iter().copied().min().unwrap_or_default();
                     let max = products.iter().copied().max().unwrap_or_default();
@@ -682,6 +694,7 @@ fn unchecked_kernel(name: impl AsRef<[u8]>, physical: PhysicalType) -> Option<Sc
                 PhysicalType::Int16 => kernel!(i16, $op),
                 PhysicalType::Int32 => kernel!(i32, $op),
                 PhysicalType::Int64 => kernel!(i64, $op),
+                PhysicalType::Int128 => kernel!(i128, $op),
                 _ => None,
             }
         };

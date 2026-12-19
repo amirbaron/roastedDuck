@@ -82,7 +82,11 @@ impl<'a> StatisticsPropagator<'a> {
     /// A propagator for `root`, whose types are resolved first.
     pub fn new(optimizer: &'a Optimizer, root: &mut LogicalOperator) -> Result<Self> {
         root.resolve_operator_types()?;
-        Ok(Self {
+        Ok(Self::empty(optimizer))
+    }
+
+    fn empty(optimizer: &'a Optimizer) -> Self {
+        Self {
             optimizer,
             statistics_map: HashMap::new(),
             cte_stats: HashMap::new(),
@@ -91,7 +95,24 @@ impl<'a> StatisticsPropagator<'a> {
             attach_verification_stats: true,
             node_stats: None,
             replacements: Vec::new(),
-        })
+        }
+    }
+
+    /// Test a copy using only base-column bounds. A predicate above the
+    /// scan may remove precisely the values that could cause an error.
+    pub(crate) fn argument_can_throw(
+        optimizer: &'a Optimizer,
+        mut argument: roastedduck_planner::Expression,
+        columns: HashMap<ColumnBinding, BaseStatistics>,
+    ) -> Result<bool> {
+        if columns.is_empty() {
+            return Ok(true);
+        }
+        let mut propagator = Self::empty(optimizer);
+        propagator.statistics_map = columns;
+        propagator.attach_verification_stats = false;
+        propagator.propagate_expression(&mut argument)?;
+        Ok(roastedduck_planner::expression::can_throw(&argument))
     }
 
     /// Run the early pass without inserting compression projections or join filters.

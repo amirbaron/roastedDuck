@@ -519,6 +519,14 @@ impl Optimizer {
             aggregate_rewrite::reuse::optimize(optimizer, &mut plan)?;
             Ok(plan)
         })?;
+        let plan = self.run(
+            OptimizerType::PartialAggregatePushdown,
+            plan,
+            |optimizer, mut plan| {
+                aggregate_rewrite::partial::optimize(optimizer, &mut plan)?;
+                Ok(plan)
+            },
+        )?;
         let plan = self.run(OptimizerType::JoinElimination, plan, |_, mut plan| {
             crate::join_elimination::eliminate_joins(&mut plan);
             Ok(plan)

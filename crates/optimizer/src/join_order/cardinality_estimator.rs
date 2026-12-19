@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use roastedduck_ast::{ExpressionType, JoinType};
-use roastedduck_planner::ColumnBinding;
+use roastedduck_planner::{ColumnBinding, Expression, ExpressionKind};
 
 use super::cardinality_value::Product;
 use super::query_graph_manager::FilterInfo;
@@ -57,10 +57,69 @@ struct Subgraph {
     denom: Product,
 }
 
+/// Only equalities between columns (possibly through lossless casts) are
+/// transitive. A predicate on a computed value may have the same statistics
+/// binding without implying equality of the underlying columns.
+fn equality_binding(mut expr: &Expression) -> Option<ColumnBinding> {
+    while let ExpressionKind::Cast(cast) = &expr.kind {
+        if cast.try_cast
+            || !crate::expression_util::cast_is_invertible(&cast.child.return_type, &expr.return_type)
+        {
+            return None;
+        }
+        expr = &cast.child;
+    }
+    expr.as_column_ref().filter(|c| c.depth == 0).map(|c| c.binding)
+}
+
+fn equality_classes(filters: &[FilterInfo]) -> Vec<Option<ColumnBinding>> {
+    fn root(parents: &mut HashMap<ColumnBinding, ColumnBinding>, mut key: ColumnBinding) -> ColumnBinding {
+        while let Some(&parent) = parents.get(&key) {
+            if let Some(&grandparent) = parents.get(&parent) {
+                parents.insert(key, grandparent);
+            }
+            key = parent;
+        }
+        key
+    }
+    let mut parents = HashMap::new();
+    let mut classes = vec![None; filters.len()];
+    for (index, filter) in filters.iter().enumerate() {
+        if filter.join_type != JoinType::Inner || filter.left_set.is_none() || filter.right_set.is_none() {
+            continue;
+        }
+        let Some(expr) = &filter.filter else { continue };
+        if !matches!(
+            expr.expression_type,
+            ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom
+        ) {
+            continue;
+        }
+        let ExpressionKind::Comparison(c) = &expr.kind else {
+            continue;
+        };
+        let (Some(a), Some(b)) = (equality_binding(&c.left), equality_binding(&c.right)) else {
+            continue;
+        };
+        let left = root(&mut parents, a);
+        let right = root(&mut parents, b);
+        if left != right {
+            parents.insert(left.max(right), left.min(right));
+        }
+        classes[index] = Some(left);
+    }
+    // An equality added later can merge two earlier components.
+    for class in classes.iter_mut().flatten() {
+        *class = root(&mut parents, *class);
+    }
+    classes
+}
+
 /// Estimates join cardinalities (DuckDB's `CardinalityEstimator`).
 #[derive(Debug, Default)]
 pub struct CardinalityEstimator {
     relation_set_stats: Vec<RelationsSetToStats>,
+    equality_classes: Vec<Option<ColumnBinding>>,
     /// Keep fractional and very large estimates until the conversion to rows.
     relation_set_cardinality: HashMap<RelationSet, Product>,
 }
@@ -139,6 +198,7 @@ impl CardinalityEstimator {
     /// Groups the join filters' columns into equivalence classes (DuckDB's
     /// `InitEquivalentRelations`).
     pub fn init_equivalent_relations(&mut self, filters: &[FilterInfo]) {
+        self.equality_classes = equality_classes(filters);
         for (index, filter) in filters.iter().enumerate() {
             // A semi/anti join filters the preserved input. Its lookup
             // columns are not members of an inner equality class.
@@ -300,13 +360,23 @@ impl CardinalityEstimator {
                     })
             })
             .collect();
+        let mut applied = HashSet::new();
         for edge in &edges {
             let filter = &filters[edge.filter];
+            let class = self.equality_classes[edge.filter];
             if subgraphs.len() == 1 && subgraphs[0].relations == *set {
+                // Once connected, a third edge implied by A=B and B=C
+                // must not halve the estimated join size again.
+                if class.is_some_and(|id| applied.contains(&id)) {
+                    continue;
+                }
                 if edge.domain.source == DomainSource::Observed {
                     unused_edge_tdoms.insert(edge.domain.count);
                 }
                 continue;
+            }
+            if let Some(id) = class {
+                applied.insert(id);
             }
             let (Some(left_set), Some(right_set)) = (filter.left_set.clone(), filter.right_set.clone())
             else {

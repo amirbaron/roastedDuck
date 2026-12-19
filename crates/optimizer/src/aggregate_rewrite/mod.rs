@@ -2,6 +2,7 @@
 //! grouping sets precede CTE inlining. Join rewrites have separate passes.
 mod distinct;
 mod grouping_sets;
+pub(crate) mod partial;
 pub(crate) mod reuse;
 pub(crate) mod self_join;
 
@@ -152,6 +153,48 @@ fn group_by(input: LogicalOperator, info: LogicalAggregate, expressions: Vec<Exp
     LogicalOperator::new(LogicalKind::Aggregate(Box::new(info)))
         .with_expressions(expressions)
         .with_children(vec![input])
+}
+
+/// Reassemble the original visible columns after combining exported
+/// aggregate states. Both join rewrites use the same state lifecycle.
+fn finish_combined(
+    optimizer: &Optimizer,
+    op: &mut LogicalOperator,
+    input: LogicalOperator,
+    groups: Vec<Expression>,
+    calls: Vec<Expression>,
+    replacements: &mut Bindings,
+) -> Result<()> {
+    let LogicalKind::Aggregate(info) = &op.kind else {
+        unreachable!()
+    };
+    let mut upper = new_aggregate(optimizer, groups);
+    upper.grouping_sets.clone_from(&info.grouping_sets);
+    let table = optimizer.generate_table_index();
+    let mut outputs = Vec::with_capacity(info.groups.len() + calls.len());
+    for (i, group) in info.groups.iter().enumerate() {
+        outputs.push(Expression::column_ref(
+            group.alias.clone(),
+            group.return_type.clone(),
+            slot(upper.group_index, i),
+            0,
+        ));
+        replacements.insert(slot(info.group_index, i), slot(table, i));
+    }
+    for (i, call) in calls.iter().enumerate() {
+        let state = column(slot(upper.aggregate_index, i), &call.return_type);
+        let mut finalized = optimizer.bind_scalar_function("finalize", vec![state])?;
+        finalized.alias.clone_from(&op.expressions[i].alias);
+        replacements.insert(slot(info.aggregate_index, i), slot(table, outputs.len()));
+        outputs.push(finalized);
+    }
+    let mut grouped = group_by(input, upper, calls);
+    grouped.estimated_cardinality = op.estimated_cardinality;
+    let mut result = LogicalOperator::projection(table, outputs, grouped);
+    result.estimated_cardinality = op.estimated_cardinality;
+    result.resolve_operator_types()?;
+    *op = result;
+    Ok(())
 }
 
 struct Rewrite<'a> {
