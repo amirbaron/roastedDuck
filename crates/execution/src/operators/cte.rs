@@ -1,3 +1,7 @@
+mod key_join;
+
+use key_join::{IndexedRows, RecurringLookup};
+pub(crate) use key_join::try_key_join;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -52,6 +56,7 @@ impl CteRows {
 /// table for the current iteration.
 #[derive(Debug, Default)]
 pub struct CteData {
+    lookup: Option<Arc<RecurringLookup>>,
     /// Recursive working tables have no materialized definition.
     order: Option<OrderPreservationType>,
     batches: bool,
@@ -73,6 +78,13 @@ impl SinkData for CteData {
 }
 
 impl CteData {
+    pub(crate) fn recurring(plan: Option<&RecursiveKeys>) -> Self {
+        Self {
+            lookup: plan.map(|plan| Arc::new(RecurringLookup::new(plan))),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn materialized(order: OrderPreservationType, batches: bool) -> Self {
         Self {
             order: Some(order),
@@ -405,6 +417,7 @@ pub struct PhysicalCteScan {
     cte_index: u64,
     /// Whether it reads a recursive CTE's working table (`RECURSIVE_CTE_SCAN`).
     recursive: bool,
+    recurring: bool,
 }
 
 impl PhysicalCteScan {
@@ -417,12 +430,19 @@ impl PhysicalCteScan {
             external,
             cte_index,
             recursive: false,
+            recurring: false,
         }
     }
 
     /// A scan of a recursive CTE's working table.
-    pub fn working_table(types: Vec<LogicalType>, data: Arc<CteData>, cte_index: u64) -> Self {
+    pub fn working_table(
+        types: Vec<LogicalType>,
+        data: Arc<CteData>,
+        cte_index: u64,
+        recurring: bool,
+    ) -> Self {
         Self {
+            recurring,
             consumer_index: 0,
             recursive: true,
             ..Self::new(types, data, false, cte_index)
@@ -432,7 +452,9 @@ impl PhysicalCteScan {
 
 impl PhysicalOperator for PhysicalCteScan {
     fn name(&self) -> &'static str {
-        if self.recursive {
+        if self.recurring {
+            "REC_REC_CTE_SCAN"
+        } else if self.recursive {
             "REC_CTE_SCAN"
         } else {
             "CTE_SCAN"
@@ -772,8 +794,7 @@ struct Iteration {
 struct KeyedRows {
     keys: ExpressionExecutor,
     arguments: Vec<ExpressionExecutor>,
-    index: HashMap<Vec<Value>, usize>,
-    rows: Vec<Vec<Value>>,
+    state: IndexedRows,
 }
 
 /// A key may change several times (even back to its original value) before
@@ -810,7 +831,7 @@ impl KeyDelta {
                     }
                     let Some(old) = &self.before[&slot] else { continue };
                     let a = &old[index];
-                    let b = &keyed.rows[slot][index];
+                    let b = &keyed.state.rows[slot][index];
                     if a.compare_not_distinct(b) != Some(std::cmp::Ordering::Equal) {
                         if comparison.is_none() {
                             dirty[row] = true;
@@ -855,6 +876,7 @@ impl KeyDelta {
 /// of the accumulated states. Key slots stay stable across iterations.
 #[derive(Debug)]
 pub(crate) struct RecursiveKeys {
+    columns: Vec<usize>,
     keys: Vec<Expression>,
     payload: Vec<usize>,
     comparisons: Vec<Option<Expression>>,
@@ -903,7 +925,7 @@ impl RecursiveKeys {
             aggregates.clear();
             arguments.clear();
         }
-        Ok(Self { keys, payload, comparisons, aggregates, arguments })
+        Ok(Self { columns: columns.to_vec(), keys, payload, comparisons, aggregates, arguments })
     }
 }
 
@@ -928,43 +950,29 @@ impl KeyedRows {
     ) -> Result<()> {
         let mut keys = DataChunk::default();
         self.keys.execute(chunk, &mut keys)?;
-        let mut slots = Vec::with_capacity(chunk.len());
-        for row in 0..chunk.len() {
-            let key = keys
-                .columns()
-                .iter()
-                .map(|column| column.get_value(row))
-                .collect();
-            let slot = match self.index.entry(key) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    let slot = *entry.get();
-                    if let Some(changes) = delta.as_deref_mut() {
-                        changes.record(slot, || Some(self.rows[slot].clone()));
-                    }
-                    if plan.aggregates.is_empty() {
-                        for &index in &plan.payload {
-                            self.rows[slot][index] = chunk.column(index).get_value(row);
-                        }
-                    }
-                    slot
+        let slots = self.state.assign_slots(&keys)?;
+        for (row, &slot) in slots.iter().enumerate() {
+            if slot == self.state.rows.len() {
+                self.state.rows.push(
+                    chunk
+                        .columns()
+                        .iter()
+                        .map(|column| column.get_value(row))
+                        .collect(),
+                );
+                if let Some(changes) = delta.as_deref_mut() {
+                    changes.record(slot, || None);
                 }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let slot = self.rows.len();
-                    entry.insert(slot);
-                    self.rows.push(
-                        chunk
-                            .columns()
-                            .iter()
-                            .map(|column| column.get_value(row))
-                            .collect(),
-                    );
-                    if let Some(changes) = delta.as_deref_mut() {
-                        changes.record(slot, || None);
-                    }
-                    slot
+            } else {
+                if let Some(changes) = delta.as_deref_mut() {
+                    changes.record(slot, || Some(self.state.rows[slot].clone()));
                 }
-            };
-            slots.push(slot);
+                if plan.aggregates.is_empty() {
+                    for &index in &plan.payload {
+                        self.state.rows[slot][index] = chunk.column(index).get_value(row);
+                    }
+                }
+            }
         }
         if !plan.aggregates.is_empty() {
             let (groups, hashes) = slot_groups(&slots)?;
@@ -993,7 +1001,7 @@ impl KeyedRows {
             let results = table.fetch_aggregates(&groups, &hashes)?;
             for (&index, values) in plan.payload.iter().zip(results) {
                 for (row, &slot) in batch.iter().enumerate() {
-                    self.rows[slot][index] = values.get_value(row);
+                    self.state.rows[slot][index] = values.get_value(row);
                 }
             }
         }
@@ -1002,7 +1010,7 @@ impl KeyedRows {
 
     /// The rows as chunks of `types`.
     fn chunks(&self, types: &[LogicalType]) -> Result<Vec<DataChunk>> {
-        self.selected_chunks(types, 0..self.rows.len())
+        self.selected_chunks(types, 0..self.state.rows.len())
     }
 
     fn selected_chunks(
@@ -1015,7 +1023,7 @@ impl KeyedRows {
             let count = slots.len().min(STANDARD_VECTOR_SIZE);
             let mut columns: Vec<Vector> = types.iter().map(|ty| Vector::flat(ty.clone(), count)).collect();
             for (row, slot) in slots.by_ref().take(count).enumerate() {
-                for (column, value) in columns.iter_mut().zip(&self.rows[slot]) {
+                for (column, value) in columns.iter_mut().zip(&self.state.rows[slot]) {
                     column.set_value(row, value)?;
                 }
             }
@@ -1107,8 +1115,11 @@ impl Source for PhysicalRecursiveCte {
                     .flat_map(|plan| plan.arguments.iter().cloned())
                     .map(ExpressionExecutor::new)
                     .collect(),
-                index: HashMap::new(),
-                rows: Vec::new(),
+                state: IndexedRows::new(
+                    self.recurring_table
+                        .as_ref()
+                        .and_then(|data| data.lookup.as_deref()),
+                ),
             };
             let anchor = Self::run(&self.parts[0], ctx)?;
             let chunks = self.iteration_rows(&mut seen, &mut keyed, anchor)?;
@@ -1150,8 +1161,8 @@ impl Source for PhysicalRecursiveCte {
                 iteration.finished = true;
                 if let Some(plan) = &self.key_columns {
                     if self.union_all && self.recurring_table.is_none() && !plan.aggregates.is_empty() {
-                        for start in (0..iteration.keyed.rows.len()).step_by(STANDARD_VECTOR_SIZE) {
-                            let end = (start + STANDARD_VECTOR_SIZE).min(iteration.keyed.rows.len());
+                        for start in (0..iteration.keyed.state.rows.len()).step_by(STANDARD_VECTOR_SIZE) {
+                            let end = (start + STANDARD_VECTOR_SIZE).min(iteration.keyed.state.rows.len());
                             iteration.keyed.materialize(
                                 &mut iteration.seen,
                                 plan,
@@ -1169,12 +1180,20 @@ impl Source for PhysicalRecursiveCte {
                 if returns_iterations {
                     iteration.recurring.extend(iteration.chunks.iter().cloned());
                     recurring.set(iteration.recurring.clone());
-                } else {
+                } else if recurring.consumers.load(Ordering::Relaxed) != 0 {
                     recurring.set(iteration.keyed.chunks(&self.types)?);
                 }
             }
             self.working_table.set(std::mem::take(&mut iteration.chunks));
-            let produced = Self::run(&self.parts[1], ctx)?;
+            let run = || Self::run(&self.parts[1], ctx);
+            let produced = match self
+                .recurring_table
+                .as_ref()
+                .and_then(|data| data.lookup.as_ref())
+            {
+                Some(lookup) => lookup.with_snapshot(&mut iteration.keyed.state, run)?,
+                None => run()?,
+            };
             iteration.chunks = self.iteration_rows(&mut iteration.seen, &mut iteration.keyed, produced)?;
             iteration.progress.begin(&iteration.chunks);
             iteration.next = 0;

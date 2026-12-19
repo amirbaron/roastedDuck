@@ -370,6 +370,15 @@ impl PlanGenerator {
             .insert(super::explain::operator_key(left.as_ref()), cardinalities.0);
         self.estimates
             .insert(super::explain::operator_key(right.as_ref()), cardinalities.1);
+        if let Some(lookup) = crate::operators::try_key_join(
+            self.context.as_ref().map(|ctx| &*ctx.client),
+            &join,
+            &types,
+            &left,
+            &right,
+        )? {
+            return Ok(lookup);
+        }
         create_comparison_join(self, join, types, left, right, cardinalities)
     }
 }

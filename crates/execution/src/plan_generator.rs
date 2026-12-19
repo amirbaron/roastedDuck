@@ -1461,7 +1461,7 @@ impl PlanGenerator {
                 let working_table = Arc::new(CteData::default());
                 self.working_tables
                     .insert(table_index, (Arc::clone(&working_table), working_types));
-                let recurring_table = Arc::new(CteData::default());
+                let recurring_table = Arc::new(CteData::recurring(key_columns.as_ref()));
                 self.recurring_tables
                     .insert(table_index, (Arc::clone(&recurring_table), types.clone()));
                 self.external.push(Vec::new());
@@ -1513,6 +1513,7 @@ impl PlanGenerator {
                     types.clone(),
                     Arc::clone(data),
                     cte_index,
+                    is_recurring,
                 )));
             }
             _ => {}

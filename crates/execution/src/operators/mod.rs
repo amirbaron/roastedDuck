@@ -59,7 +59,7 @@ pub use copy_to_file::{CopyGlobal, CopyOrderColumn, CopyToFileOptions, PhysicalC
 pub use create_table::PhysicalCreateTable;
 pub use create_type::{CreateTypeGlobal, PhysicalCreateType};
 pub use cross_product::{CrossProductExecutor, CrossProductGlobal, PhysicalCrossProduct};
-pub(crate) use cte::RecursiveKeys;
+pub(crate) use cte::{RecursiveKeys, try_key_join};
 pub use cte::{CteData, PhysicalCte, PhysicalCteScan, PhysicalRecursiveCte, RecursiveCteState};
 pub use ddl::{
     BackendAlterAction, BackendCreateAction, BackendDropAction, CatalogTableCreator, CreateEntryAction,

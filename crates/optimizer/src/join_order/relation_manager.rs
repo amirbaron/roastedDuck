@@ -95,6 +95,16 @@ fn contains_column_ref(expression: &Expression) -> bool {
     found
 }
 
+fn contains_recurring_ref(op: &LogicalOperator) -> bool {
+    matches!(
+        op.kind,
+        LogicalKind::CteRef {
+            is_recurring: true,
+            ..
+        }
+    ) || op.children.iter().any(contains_recurring_ref)
+}
+
 /// Whether a join may be reordered: cross products, and inner/semi/anti comparison
 /// joins with a condition between columns of both sides (DuckDB's `JoinIsReorderable`).
 fn join_is_reorderable(op: &LogicalOperator) -> bool {
@@ -103,6 +113,13 @@ fn join_is_reorderable(op: &LogicalOperator) -> bool {
         LogicalKind::ComparisonJoin(join)
             if op.operator_type() == LogicalOperatorType::LogicalComparisonJoin =>
         {
+            // Generate candidates from the current frontier before
+            // testing them against the accumulated state.
+            if matches!(join.join_type, JoinType::Left | JoinType::Semi | JoinType::Anti)
+                && op.children.get(1).is_some_and(contains_recurring_ref)
+            {
+                return false;
+            }
             // 2.0.1: a join that selects its output by projection map keeps its place.
             if join.predicate.is_some()
                 || !join.left_projection_map.is_empty()
