@@ -1247,21 +1247,32 @@ fn can_use_late_materialization(
         .first()
         .ok_or_else(|| Error::internal("TopNWindowElimination: window without input"))?;
     let mut path = Vec::new();
+    // The final projection can re-apply one ordinary cast to a base
+    // column. TRY_CAST, computed expressions and cast chains must retain
+    // their original evaluation, including across stacked projections.
+    let mut cast_seen = vec![false; projections.len()];
     // Walk down to a single table scan.
     while !op.children.is_empty() {
         match &op.kind {
             LogicalKind::Projection { table_index } => {
-                for projection in &mut projections {
+                for (projection, seen) in projections.iter_mut().zip(&mut cast_seen) {
                     if projection.table_index != *table_index {
                         return Ok(None);
                     }
                     let Some(expression) = op.expressions.get(projection.column_index as usize) else {
                         return Ok(None);
                     };
-                    let Some(binding) = single_binding(expression, true) else {
+                    let column = match &expression.kind {
+                        ExpressionKind::Cast(cast) if !cast.try_cast && !*seen => {
+                            *seen = true;
+                            &cast.child
+                        }
+                        _ => expression,
+                    };
+                    let Some(reference) = column.as_column_ref() else {
                         return Ok(None);
                     };
-                    *projection = binding;
+                    *projection = reference.binding;
                 }
                 path.push(0);
                 op = &op.children[0];
@@ -1367,10 +1378,16 @@ fn can_use_late_materialization(
     }
     // A projection restores the payload order if the scan's differs.
     let mut lhs_projections = Vec::new();
-    if projections
+    // A row ID selected as payload must also appear last as the join key.
+    let projects_row_id = get
+        .column_ids
         .iter()
-        .enumerate()
-        .any(|(index, projection)| projection.column_index != index as u64)
+        .any(roastedduck_types::ColumnIndex::is_row_id_column);
+    if projects_row_id
+        || projections
+            .iter()
+            .enumerate()
+            .any(|(index, projection)| projection.column_index != index as u64)
     {
         lhs_projections = projections
             .iter()

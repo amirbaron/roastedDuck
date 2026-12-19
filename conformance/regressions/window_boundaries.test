@@ -1,0 +1,60 @@
+# name: conformance/regressions/window_boundaries.test
+# description: Peer groups, frame-exclusive rows, interpolation and decreasing extrapolation.
+# group: [regressions]
+
+statement ok
+CREATE TABLE ranked AS SELECT * FROM (VALUES (1, 'a'),(2, 'a'),(3, 'b'),(4,'b')) t(id,k);
+
+foreach mode enable disable
+
+statement ok
+PRAGMA {mode}_optimizer;
+
+# An extra key in the window order cannot split ties in the argument order.
+query IIRR
+SELECT id,rank(ORDER BY k) OVER w,percent_rank(ORDER BY k) OVER w,cume_dist(ORDER BY k) OVER w
+FROM ranked WINDOW w AS (ORDER BY k,id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+ORDER BY id;
+----
+1	1	0.0	0.5
+2	1	0.0	0.5
+3	3	0.6666666666666666	1.0
+4	3	0.6666666666666666	1.0
+
+query III
+SELECT id, lead(id,1,-1 ORDER BY id) OVER w,lead(id,0,-1 ORDER BY id) OVER w
+FROM ranked WINDOW w AS (ORDER BY k,id ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING)
+ORDER BY id;
+----
+1	3	1
+2	4	2
+3	-1	3
+4	-1	4
+
+query I
+SELECT fill(y ORDER BY x) OVER () FROM (VALUES
+    (0,9223372036854775807::BIGINT),(1,NULL),(2,-9223372036854775807::BIGINT)
+) t(x,y) ORDER BY x;
+----
+9223372036854775807
+0
+-9223372036854775807
+
+query II
+SELECT fill(y ORDER BY x) OVER (),fill(-y ORDER BY x) OVER ()
+FROM (VALUES (1,19::BIGINT),(2,5),(3,NULL)) t(x,y) ORDER BY x;
+----
+19	-19
+5	-5
+-9	9
+
+query R
+SELECT fill(y ORDER BY x) OVER () FROM (VALUES
+    (-1e308::DOUBLE,1::DOUBLE),(0::DOUBLE,NULL),(1e308::DOUBLE,3::DOUBLE)
+) t(x,y) ORDER BY x;
+----
+1.0
+2.0
+3.0
+
+endloop

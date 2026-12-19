@@ -118,9 +118,12 @@ impl PeerExecutor {
         };
         if !self.arg_order_idx.is_empty() {
             state.use_framing = true;
-            // A secondary order that is a prefix of the partition order needs no tree.
+            // A proper prefix has larger peer groups. Reusing the window
+            // order in that case would split ties on its remaining keys.
             let arg_orders = &wexpr.window.arg_orders;
-            if shared_orders(&wexpr.window.orders, arg_orders) != arg_orders.len() {
+            if arg_orders.len() != wexpr.window.orders.len()
+                || shared_orders(&wexpr.window.orders, arg_orders) != arg_orders.len()
+            {
                 state.token_tree = Some(WindowMergeSortTree::new(
                     ctx,
                     arg_orders,

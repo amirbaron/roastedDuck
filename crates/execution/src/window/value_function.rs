@@ -362,10 +362,21 @@ impl ValueExecutor {
                 }
                 // (1) the ROW_NUMBER of the own row, (2) shifted by the offset,
                 // (3) the row at that position, (4) its value.
-                let frame = FrameBounds::new(frame_begins[i], frame_ends[i]);
+                let frame = FrameBounds::new(frame_begins[i], frame_ends[i].max(frame_begins[i]));
                 local.frames[0] = frame;
                 let own_row = row_tree.rank(frame.start, frame.end, row) - 1;
-                let value_idx = offset_row(lead, own_row as i64, offset)?;
+                let mut value_idx = offset_row(lead, own_row as i64, offset)?;
+                if !(frame.start..frame.end).contains(&row) {
+                    // Outside the frame the rank is an insertion point.
+                    // The first forward step lands on that position.
+                    if offset == 0 {
+                        sources.row(row);
+                        continue;
+                    }
+                    if lead == (offset > 0) {
+                        value_idx -= 1;
+                    }
+                }
                 let frame_width = (frame.end - frame.start) as i64;
                 if (0..frame_width).contains(&value_idx) {
                     let (nth, overflow) = value_tree.select_nth(&local.frames, value_idx as usize);
@@ -418,10 +429,16 @@ impl ValueExecutor {
             if value_idx < row as i64 {
                 // Count backwards (skipping NULLs if requested).
                 delta = (row as u64).wrapping_sub(value_idx as u64) as usize;
-                value_idx = find_prev_start(ignore_nulls, begins[i], row, &mut delta) as i64;
+                let end = row.min(ends[i]);
+                if begins[i] < end {
+                    value_idx = find_prev_start(ignore_nulls, begins[i], end, &mut delta) as i64;
+                }
             } else if value_idx > row as i64 {
                 delta = (value_idx as u64).wrapping_sub(row as u64) as usize;
-                value_idx = find_next_start(ignore_nulls, row + 1, ends[i], &mut delta) as i64;
+                let start = (row + 1).max(begins[i]);
+                if start < ends[i] {
+                    value_idx = find_next_start(ignore_nulls, start, ends[i], &mut delta) as i64;
+                }
             }
             if !can_shift {
                 if delta == 0 {
@@ -900,22 +917,30 @@ macro_rules! try_cast_double {
 }
 
 macro_rules! fill_integer {
-    ($($ty:ty => $wide:ty),*) => {$(
+    ($($ty:ty),*) => {$(
         impl FillValue for $ty {
             fn to_f64(self) -> f64 {
                 self as f64
             }
             fn interpolate(lo: Self, d: f64, hi: Self) -> Self {
-                // C++ arithmetic: the difference in the promoted type, the step truncated.
-                let delta = (hi as $wide).wrapping_sub(lo as $wide) as f64;
-                let step = (delta * d) as $ty;
-                (lo as $wide).wrapping_add(step as $wide) as $ty
+                // The endpoints fit even when their difference does not.
+                // Clamp before converting the result back because rounding
+                // to DOUBLE can put an endpoint outside the integer range.
+                let value = (hi as f64 - lo as f64).mul_add(d, lo as f64);
+                let (min, max) = (lo.min(hi), lo.max(hi));
+                if value <= min as f64 {
+                    min
+                } else if value >= max as f64 {
+                    max
+                } else {
+                    value as $ty
+                }
             }
             fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
                 if lo > hi {
-                    return Self::extrapolate(hi, -d, lo);
+                    return Self::extrapolate(hi, 1.0 - d, lo);
                 }
-                let delta = (hi as $wide).wrapping_sub(lo as $wide) as f64;
+                let delta = hi as f64 - lo as f64;
                 if d < 0.0 {
                     let offset = try_cast_double!(delta * -d, $ty)?;
                     lo.checked_sub(offset)
@@ -927,7 +952,7 @@ macro_rules! fill_integer {
         }
     )*};
 }
-fill_integer!(i8 => i32, i16 => i32, i32 => i32, i64 => i64, u8 => i32, u16 => i32, u32 => u32, u64 => u64);
+fill_integer!(i8, i16, i32, i64, u8, u16, u32, u64);
 
 macro_rules! fill_huge {
     ($($ty:ty),*) => {$(
@@ -1040,7 +1065,16 @@ fn fill_slope(order: &Vector, row: usize, prev: usize, next: usize) -> Result<f6
             let values = order.values::<T>();
             let (x, x0, x1) = (values[row].to_f64(), values[prev].to_f64(), values[next].to_f64());
             let den = x1 - x0;
-            Ok(if den == 0.0 { 0.0 } else { (x - x0) / den })
+            if den == 0.0 {
+                Ok(0.0)
+            } else if den.is_finite() {
+                Ok((x - x0) / den)
+            } else {
+                // Opposite finite endpoints can have an infinite span.
+                // Scale both differences before taking their ratio.
+                let scale = x0.abs().max(x1.abs());
+                Ok((x / scale - x0 / scale) / (x1 / scale - x0 / scale))
+            }
         }
     )
 }
