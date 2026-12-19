@@ -505,6 +505,10 @@ impl Optimizer {
             crate::projection_pullup::optimize(optimizer, &mut plan)?;
             Ok(plan)
         })?;
+        let plan = self.run(OptimizerType::OuterJoinSimplification, plan, |_, mut plan| {
+            crate::outer_join_simplification::simplify(&mut plan);
+            Ok(plan)
+        })?;
         // Join ordering also turns cross products with filters into joins and sets the
         // estimated cardinalities.
         let plan = self.run(OptimizerType::JoinOrder, plan, |optimizer, plan| {

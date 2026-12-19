@@ -28,6 +28,31 @@ pub(super) fn propagate_scalar_function(
         return Ok(None);
     };
     match &*function.function.name {
+        // ArrayGenericFoldStats: NULL arrays propagate NULL, but NULL
+        // elements of an otherwise valid array raise an error.
+        b"array_distance"
+        | b"array_cosine_distance"
+        | b"array_cosine_similarity"
+        | b"array_inner_product"
+        | b"array_dot_product"
+        | b"array_negative_inner_product"
+        | b"array_negative_dot_product"
+            if child_stats.len() == 2 =>
+        {
+            let mut stats = BaseStatistics::create_unknown(expression.return_type.clone());
+            stats.set_validity(
+                child_stats.iter().any(BaseStatistics::can_have_null),
+                child_stats.iter().all(BaseStatistics::can_have_no_null),
+            );
+            if child_stats
+                .iter()
+                .all(|stats| stats.child().is_some_and(|child| !child.can_have_null()))
+                && let ExpressionKind::Function(call) = &mut expression.kind
+            {
+                call.function.errors = roastedduck_function::FunctionErrors::CannotError;
+            }
+            Ok(Some(stats))
+        }
         b"+" | b"-" | b"*" if child_stats.len() == 2 => Ok(propagate_arithmetic(expression, child_stats)),
         b"abs" | b"@" if child_stats.len() == 1 => Ok(propagate_abs(expression, child_stats)),
         name if child_stats.len() == 1 && date_part_kind(name).is_some() => Ok(date_part_kind(name)

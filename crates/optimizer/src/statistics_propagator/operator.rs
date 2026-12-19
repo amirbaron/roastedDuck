@@ -277,19 +277,29 @@ impl StatisticsPropagator<'_> {
             self.simplify_filter(condition);
             self.filter_bindings_changed |= before != super::filter_statistics::bindings(condition);
         }
+        let result = self.classify_filter(condition);
+        if result == FilterPropagateResult::NoPruningPossible {
+            self.update_filter_statistics(condition);
+        }
+        Ok(result)
+    }
+
+    /// A join tests candidate pairs, so classifying its condition must
+    /// not narrow statistics as if it filtered the input rows themselves.
+    fn classify_filter(&self, condition: &Expression) -> FilterPropagateResult {
         if self.expression_is_constant(condition, &Value::boolean(true)) {
-            return Ok(FilterPropagateResult::FilterAlwaysTrue);
-        }
-        if is_constant_or_null(condition, true) {
-            return Ok(FilterPropagateResult::FilterTrueOrNull);
-        }
-        if self.expression_is_constant(condition, &Value::boolean(false))
-            || is_constant_or_null(condition, false)
+            FilterPropagateResult::FilterAlwaysTrue
+        } else if is_constant_or_null(condition, true) {
+            FilterPropagateResult::FilterTrueOrNull
+        } else if self.expression_is_constant(condition, &Value::boolean(false)) {
+            FilterPropagateResult::FilterAlwaysFalse
+        } else if is_constant_or_null(condition, false)
+            || self.expression_is_constant(condition, &Value::null(roastedduck_types::LogicalType::BOOLEAN))
         {
-            return Ok(FilterPropagateResult::FilterFalseOrNull);
+            FilterPropagateResult::FilterFalseOrNull
+        } else {
+            FilterPropagateResult::NoPruningPossible
         }
-        self.update_filter_statistics(condition);
-        Ok(FilterPropagateResult::NoPruningPossible)
     }
 
     /// Narrows statistics by a filter condition (DuckDB's `UpdateFilterStatistics(Expression)`).
@@ -407,7 +417,7 @@ impl StatisticsPropagator<'_> {
                         break;
                     }
                 }
-                FilterPropagateResult::FilterFalseOrNull => {
+                FilterPropagateResult::FilterAlwaysFalse | FilterPropagateResult::FilterFalseOrNull => {
                     replace_with_empty_result(node)?;
                     return Ok(Some(NodeStatistics::new(0, 0)));
                 }
@@ -865,6 +875,15 @@ impl StatisticsPropagator<'_> {
         } else if let LogicalKind::AnyJoin { condition, .. } = &mut node.kind {
             self.propagate_expression(condition)?;
             reset_additive_verification_stats(condition);
+            match self.classify_filter(condition) {
+                FilterPropagateResult::FilterAlwaysTrue => {
+                    handle_join_always_matches(node)?;
+                }
+                FilterPropagateResult::FilterAlwaysFalse | FilterPropagateResult::FilterFalseOrNull => {
+                    handle_join_never_matches(node)?;
+                }
+                _ => {}
+            }
         }
         for binding in right_bindings.iter().chain(&left_bindings) {
             if let Some(stats) = self.statistics_map.get_mut(binding) {
@@ -1033,26 +1052,44 @@ fn add_projected_columns(result: &mut Vec<u64>, projection_map: &[u64], column_c
     }
 }
 
+/// Both kinds of joins may project columns out of either input.
+fn join_layout(kind: &mut LogicalKind) -> Option<(JoinType, &mut Vec<u64>, &mut Vec<u64>)> {
+    match kind {
+        LogicalKind::ComparisonJoin(join) => Some((
+            join.join_type,
+            &mut join.left_projection_map,
+            &mut join.right_projection_map,
+        )),
+        LogicalKind::AnyJoin {
+            join_type,
+            left_projection_map,
+            right_projection_map,
+            ..
+        } => Some((*join_type, left_projection_map, right_projection_map)),
+        _ => None,
+    }
+}
+
 /// A join whose condition never matches (DuckDB's `HandleJoinNeverMatches`): inner and
 /// semi joins are empty, an anti join is the side it emits, an outer join pads an empty
 /// side. Returns whether the join was replaced.
 fn handle_join_never_matches(node: &mut LogicalOperator) -> Result<bool> {
-    let LogicalKind::ComparisonJoin(join) = &mut node.kind else {
+    let Some((join_type, left_map, right_map)) = join_layout(&mut node.kind) else {
         return Ok(false);
     };
-    match join.join_type {
+    match join_type {
         JoinType::RightSemi | JoinType::Semi | JoinType::Inner => {
             replace_with_empty_result(node)?;
         }
         // The output is exactly one side: promote it with its projection map, so that the
         // output layout stays the same.
         JoinType::RightAnti => {
-            let projection_map = std::mem::take(&mut join.right_projection_map);
+            let projection_map = std::mem::take(right_map);
             let child = std::mem::replace(&mut node.children[1], placeholder());
             *node = promote_join_side(child, projection_map)?;
         }
         JoinType::Anti => {
-            let projection_map = std::mem::take(&mut join.left_projection_map);
+            let projection_map = std::mem::take(left_map);
             let child = std::mem::replace(&mut node.children[0], placeholder());
             *node = promote_join_side(child, projection_map)?;
         }
@@ -1070,17 +1107,16 @@ fn handle_join_never_matches(node: &mut LogicalOperator) -> Result<bool> {
 /// side, both keeping the columns the join emitted. Anti joins stay: with no rows on the
 /// other side every row survives. Returns whether the join was replaced.
 fn handle_join_always_matches(node: &mut LogicalOperator) -> Result<bool> {
-    let LogicalKind::ComparisonJoin(join) = &mut node.kind else {
+    let Some((join_type, left_map, right_map)) = join_layout(&mut node.kind) else {
         return Ok(false);
     };
     let estimated_cardinality = node.estimated_cardinality;
-    let join_type = join.join_type;
     match join_type {
         JoinType::RightSemi | JoinType::Semi => {
             let emitted = if join_type == JoinType::RightSemi {
-                std::mem::take(&mut join.right_projection_map)
+                std::mem::take(right_map)
             } else {
-                std::mem::take(&mut join.left_projection_map)
+                std::mem::take(left_map)
             };
             if join_type == JoinType::RightSemi {
                 node.children.swap(0, 1);
@@ -1109,12 +1145,12 @@ fn handle_join_always_matches(node: &mut LogicalOperator) -> Result<bool> {
         JoinType::Inner => {
             // Keep the columns the join emits.
             let mut projection_map = Vec::new();
-            if !join.left_projection_map.is_empty() || !join.right_projection_map.is_empty() {
+            if !left_map.is_empty() || !right_map.is_empty() {
                 let left_count = node.children[0].column_bindings().len();
-                add_projected_columns(&mut projection_map, &join.left_projection_map, left_count, 0);
+                add_projected_columns(&mut projection_map, left_map, left_count, 0);
                 add_projected_columns(
                     &mut projection_map,
-                    &join.right_projection_map,
+                    right_map,
                     node.children[1].column_bindings().len(),
                     left_count,
                 );

@@ -83,25 +83,40 @@ fn rewrite_expression(
     root: &mut LogicalOperator,
     mark_indexes: &mut Vec<u64>,
 ) -> Result<()> {
-    let is_in = matches!(
-        expression.expression_type,
-        ExpressionType::CompareIn | ExpressionType::CompareNotIn
-    );
-    if !is_in {
-        let mut result = Ok(());
-        expression.for_each_child_mut(|child| {
-            if result.is_ok() {
-                result = rewrite_expression(optimizer, child, root, mark_indexes);
-            }
-        });
-        return result;
+    if expression.expression_type == ExpressionType::OperatorTry {
+        // A join would evaluate the probe outside the error handler.
+        return Ok(());
     }
     let is_regular_in = expression.expression_type == ExpressionType::CompareIn;
+    if !is_regular_in && expression.expression_type != ExpressionType::CompareNotIn {
+        // Only the first child is evaluated unconditionally. Later CASE,
+        // COALESCE and conjunction arms can skip rows that would throw.
+        let guarded = matches!(
+            expression.kind,
+            ExpressionKind::Case(_) | ExpressionKind::Conjunction(_)
+        ) || expression.expression_type == ExpressionType::OperatorCoalesce;
+        let mut first = true;
+        return expression.try_for_each_child_mut(|child| {
+            if !guarded || first {
+                first = false;
+                rewrite_expression(optimizer, child, root, mark_indexes)?;
+            }
+            Ok(())
+        });
+    }
     let ExpressionKind::Operator(operator) = &mut expression.kind else {
         return Ok(());
     };
     if operator.children.len() < 2 {
         return Ok(());
+    }
+    let mark_join = operator.children.len() >= IN_CLAUSE_REWRITE_THRESHOLD
+        && operator.children[1..].iter().all(Expression::is_foldable);
+    if !mark_join {
+        // A nonconstant outer list may itself contain a constant IN list.
+        for child in &mut operator.children {
+            rewrite_expression(optimizer, child, root, mark_indexes)?;
+        }
     }
     let comparison = if is_regular_in {
         ExpressionType::CompareEqual
@@ -117,8 +132,11 @@ fn rewrite_expression(
         }
         return Ok(());
     }
-    let all_scalar = operator.children[1..].iter().all(Expression::is_foldable);
-    if operator.children.len() < IN_CLAUSE_REWRITE_THRESHOLD || !all_scalar {
+    if !mark_join {
+        // Expanding the probe into multiple comparisons would repeat side effects.
+        if operator.children[0].is_volatile() {
+            return Ok(());
+        }
         // A short or non-constant list: `x = 1 OR x = 2 ...`.
         let mut children = std::mem::take(&mut operator.children).into_iter();
         let Some(input) = children.next() else {
