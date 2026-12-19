@@ -5155,6 +5155,62 @@ impl Connection {
         }
     }
 
+    /// Resolve a session target. The bundled local catalogs do not provide
+    /// remote statement dispatch. A temporary attachment is detached again
+    /// on that capability error, including its owned resource if present.
+    fn run_connect(&mut self, target: &roastedduck_ast::ConnectInfo) -> Result<()> {
+        use roastedduck_ast::{AttachInfo, DetachInfo, OnCreateConflict, OnEntryNotFound};
+        if target.target_is_local {
+            return Err(Error::not_implemented("CONNECT LOCAL is not yet implemented"));
+        }
+        if target.external_resource.is_none() && target.name.is_empty() {
+            return Err(Error::not_implemented(
+                "CONNECT with no target is not yet implemented",
+            ));
+        }
+        if !target.name_is_string_literal && target.external_resource.is_none() {
+            let database = self
+                .database
+                .instance
+                .databases
+                .get(&target.name)
+                .ok_or_else(|| {
+                    Error::invalid_input(roastedduck_common::byte_format!(
+                        "Database {} is not attached",
+                        roastedduck_types::identifier::write_quoted_bytes(&target.name, b'"')
+                    ))
+                })?;
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Database {} does not support CONNECT",
+                roastedduck_types::identifier::write_quoted_bytes(&database.name(), b'"')
+            )));
+        }
+        let name = roastedduck_common::byte_format!("__connect_{}", roastedduck_parser::build::random_uuid());
+        let mut info = AttachInfo {
+            name: name.clone(),
+            path: target.name.clone(),
+            options: target
+                .options
+                .iter()
+                .map(|(key, value)| (roastedduck_common::ByteString::from(key.as_str()), value.clone()))
+                .collect(),
+            on_conflict: OnCreateConflict::ErrorOnConflict,
+            parsed_options: roastedduck_common::CaseInsensitiveMap::default(),
+            parsed_path: None,
+            external_resource: target.external_resource.clone(),
+        };
+        info.options.insert("hidden".into(), Value::boolean(true));
+        self.run_attach(&info)?;
+        self.detach(&DetachInfo{name,if_not_found:OnEntryNotFound::ReturnNull})?;
+        if target.external_resource.is_some(){
+            return Err(Error::invalid_input("CONNECT TO EXTERNAL RESOURCE: the provisioned resource does not support CONNECT"));
+        }
+        Err(Error::invalid_input(roastedduck_common::byte_format!(
+            "CONNECT '{}': the attached database does not support CONNECT",
+            target.name
+        )))
+    }
+
     /// `PhysicalAttach::GetDataInternal`. `ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE`
     /// provisions a resource the attachment owns: DETACH tears it down. `ATTACH TO EXTERNAL
     /// RESOURCE <name>` borrows a registered one: DETACH leaves it for DESTROY.
@@ -6053,6 +6109,8 @@ impl Connection {
         // under the result collector.
         let operator_type = match &plan.kind {
             LogicalKind::Transaction { .. } => Some("TRANSACTION"),
+            LogicalKind::Connect(_) => Some("CONNECT"),
+            LogicalKind::Disconnect => Some("DISCONNECT"),
             LogicalKind::Attach(_) => Some("ATTACH"),
             LogicalKind::ExternalResource(_) => Some("EXTERNAL_RESOURCE"),
             LogicalKind::Detach(_) => Some("DETACH"),
@@ -6138,6 +6196,15 @@ impl Connection {
                     }
                 }
                 return Ok(StatementRun::Done(nothing()));
+            }
+            LogicalKind::Connect(info) => {
+                self.run_connect(info)?;
+                return Ok(StatementRun::Done(nothing()));
+            }
+            LogicalKind::Disconnect => {
+                return Err(Error::invalid_input(
+                    "DISCONNECT: no active CONNECT (already on LOCAL)",
+                ));
             }
             LogicalKind::Attach(info) => {
                 self.run_attach(info)?;

@@ -33,6 +33,8 @@ impl LogicalOperator {
             | LogicalKind::CreateSecret(_)
             | LogicalKind::Alter(_)
             | LogicalKind::Drop(_)
+            | LogicalKind::Connect(_)
+            | LogicalKind::Disconnect
             | LogicalKind::Attach(_)
             | LogicalKind::ExternalResource(_)
             | LogicalKind::Detach(_)

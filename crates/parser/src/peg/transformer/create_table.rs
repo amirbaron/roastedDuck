@@ -214,14 +214,18 @@ impl PegTransformer {
         }
         // `WithData` is true for `WITH NO DATA`.
         if result.with_data {
-            select_statement
-                .node
-                .modifiers
-                .push(ResultModifier::Limit(LimitModifier {
-                    limit: Some(Box::new(ParsedExpression::integer_constant(0))),
-                    offset: None,
-                    limit_type: LimitValueType::RowCount,
-                }));
+            let modifiers = &mut select_statement.node.modifiers;
+            let zero = Some(Box::new(ParsedExpression::integer_constant(0)));
+            if let Some(ResultModifier::Limit(limit)) = modifiers
+                .iter_mut()
+                .rev()
+                .find(|m| matches!(m, ResultModifier::Limit(_)))
+            {
+                limit.limit = zero;
+                limit.offset = None;
+            } else {
+                modifiers.push(ResultModifier::Limit(LimitModifier {limit:zero,offset:None,limit_type:LimitValueType::RowCount}));
+            }
         }
         result.select_statement = Some(select_statement);
         Ok(result)

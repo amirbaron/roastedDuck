@@ -1,7 +1,7 @@
 //! DuckDB 2.0 statements and clauses of later milestones of the 2.0 port. Those the parse
 //! tree has (NEAREST joins, triggers) are transformed into it and the binder raises the
 //! `Not implemented` error; those whose statement classes are not ported yet (external
-//! resources, extension repositories, `CONNECT`) raise it here, so such SQL fails cleanly
+//! resources, extension repositories) raise it here, so such SQL fails cleanly
 //! after parsing rather than as a syntax error (see `docs/v2.0-parse-tree-port.md`).
 //!
 //! Also the 2.0.1 forms that map onto the existing parse tree: `JOIN BY (TYPE name)`
@@ -11,11 +11,6 @@
 use crate::build;
 
 use super::prelude::*;
-
-/// A `Not implemented` error for the feature `what`.
-fn not_supported_yet(what: &str) -> Error {
-    Error::not_implemented(format!("{what} is not supported yet"))
-}
 
 /// `SELECT * FROM function(arguments)`.
 fn select_star_from_table_function(function: &str, arguments: Vec<ParsedExpression>) -> QueryNode {
@@ -160,16 +155,6 @@ impl PegTransformer {
             }))),
             qualified_name: roastedduck_ast::QualifiedName::default(),
         })
-    }
-
-    /// `CONNECT [target]` (sessions: milestone M3).
-    pub(super) fn transform_connect_statement(&mut self, _parse_result: &ParseResult) -> Result<SqlStatement> {
-        Err(not_supported_yet("CONNECT"))
-    }
-
-    /// `DISCONNECT` (sessions: milestone M3).
-    pub(super) fn transform_disconnect_statement(&mut self, _parse_result: &ParseResult) -> Result<SqlStatement> {
-        Err(not_supported_yet("DISCONNECT"))
     }
 
     /// `TransformNearestJoinAliased` / `TransformNearestJoinBare` (`BuildNearestJoin`):

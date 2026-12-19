@@ -277,6 +277,9 @@ impl CreateInfo {
                     let aliases: Vec<ByteString> = view.aliases.iter().map(write_optionally_quoted).collect();
                     let _ = write!(result, " ({})", ByteString::join(&aliases, ", "));
                 }
+                if view.defer_binding {
+                    result.push_bytes(" WITH (DEFER_BINDING)");
+                }
                 let _ = write!(result, " AS {};", view.query);
                 Some(result)
             }
@@ -303,7 +306,17 @@ impl CreateInfo {
                     ByteString::join(&definitions, ", ")
                 ))
             }
-            CreateInfoKind::Secret(_) | CreateInfoKind::Trigger(_) => None,
+            CreateInfoKind::Trigger(trigger) => {
+                let mut text = self.create_prefix("TRIGGER");
+                text.push_bytes(write_optionally_quoted(&trigger.trigger_name));
+                text.push(b' ');
+                text.push_bytes(trigger_definition_sql(
+                    trigger,
+                    &trigger.base_table.to_sql_bytes(),
+                ));
+                Some(text)
+            }
+            CreateInfoKind::Secret(_) => None,
         }
     }
 
@@ -313,7 +326,10 @@ impl CreateInfo {
         result.push_bytes(self.qualified(&info.name));
         if let Some(values) = info.logical_type.enum_values() {
             result.push_bytes(" AS ENUM ( ");
-            let quoted: Vec<ByteString> = values.iter().map(|value| format!("'{value}'")).collect();
+            let quoted: Vec<ByteString> = values
+                .iter()
+                .map(|value| crate::keyword::sql_string_bytes(value))
+                .collect();
             result.push_bytes(ByteString::join(&quoted, ", "));
             result.push_bytes(" );");
         } else if info.logical_type.id() == roastedduck_types::LogicalTypeId::Invalid {

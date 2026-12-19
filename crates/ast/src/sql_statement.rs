@@ -170,6 +170,9 @@ pub enum SqlStatementKind {
     Load(LoadInfo),
     /// `ATTACH ...`
     Attach(Box<AttachInfo>),
+    /// A named catalog, a connection string, LOCAL or an external resource.
+    Connect(Box<ConnectStatement>),
+    Disconnect,
     /// `DETACH ...`
     Detach(DetachInfo),
     /// `UPDATE EXTENSIONS ...`
@@ -205,6 +208,8 @@ impl SqlStatementKind {
             Self::Set(_) => StatementType::SetStatement,
             Self::Load(_) => StatementType::LoadStatement,
             Self::Attach(_) => StatementType::AttachStatement,
+            Self::Connect(_) => StatementType::ConnectStatement,
+            Self::Disconnect => StatementType::DisconnectStatement,
             Self::Detach(_) => StatementType::DetachStatement,
             Self::UpdateExtensions(_) => StatementType::UpdateExtensionsStatement,
             Self::ExternalResource(_) => StatementType::ExternalResourceStatement,
@@ -362,4 +367,12 @@ pub struct SetStatement {
     pub scope: SetScope,
     /// The new value for `SET`; `None` for `RESET`.
     pub value: Option<Box<ParsedExpression>>,
+}
+
+/// The bound target and literal options plus any options that still need
+/// to be evaluated in the calling connection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnectStatement {
+    pub info: crate::ConnectInfo,
+    pub parsed_options: CaseInsensitiveMap<ParsedExpression, roastedduck_common::ByteString>,
 }

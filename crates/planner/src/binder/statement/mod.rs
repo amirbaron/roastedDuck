@@ -86,6 +86,14 @@ pub fn bind_statement(scope: &mut BindScope<'_>, statement: &mut SqlStatement) -
         SqlStatementKind::Call(call) => bind_call(scope, call),
         SqlStatementKind::Alter(info) => alter::bind_alter(scope, info),
         SqlStatementKind::Attach(info) => bind_attach(scope, info),
+        SqlStatementKind::Connect(statement) => bind_connect(scope, statement),
+        SqlStatementKind::Disconnect => {
+            scope.with_properties(|properties| {
+                properties.requires_valid_transaction = false;
+                properties.return_type = StatementReturnType::Nothing;
+            });
+            Ok(success(LogicalOperator::new(LogicalKind::Disconnect)))
+        }
         SqlStatementKind::ExternalResource(statement) => {
             external_resource::bind_external_resource(scope, statement)
         }
@@ -408,6 +416,40 @@ fn bind_attach(scope: &mut BindScope<'_>, info: &mut roastedduck_ast::AttachInfo
     }
     Ok(success(LogicalOperator::new(LogicalKind::Attach(Box::new(
         bound_info,
+    )))))
+}
+
+fn bind_connect(
+    scope: &mut BindScope<'_>,
+    statement: &roastedduck_ast::ConnectStatement,
+) -> Result<BoundStatement> {
+    scope.with_properties(|properties| properties.return_type = StatementReturnType::Nothing);
+    let mut target = statement.info.clone();
+    for (key, expr) in statement.parsed_options.iter() {
+        let mut expr = expr.clone();
+        let bound = {
+            let (inner, outer) = scope.split();
+            let mut binder = ConstantBinder::new(inner, outer, "Connect parameter");
+            binder.bind(&mut expr, true)?
+        };
+        let value = scope.context.evaluator.evaluate_scalar(&bound)?;
+        if value.is_null() {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "NULL is not supported as a valid option for CONNECT option \"{key}\""
+            )));
+        }
+        target.options.insert(
+            key.to_str()
+                .map_err(|_| Error::binder("Invalid CONNECT option name"))?
+                .to_owned(),
+            value,
+        );
+    }
+    if let Some(resource) = target.external_resource.as_deref_mut() {
+        external_resource::bind_attach_external_resource(scope, resource)?;
+    }
+    Ok(success(LogicalOperator::new(LogicalKind::Connect(Box::new(
+        target,
     )))))
 }
 

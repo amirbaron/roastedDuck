@@ -681,6 +681,8 @@ pub enum LogicalKind {
     },
     /// `ATTACH`, options evaluated.
     Attach(Box<roastedduck_ast::AttachInfo>),
+    Connect(Box<roastedduck_ast::ConnectInfo>),
+    Disconnect,
     /// `CREATE / REGISTER / DESTROY EXTERNAL RESOURCE` (DuckDB 2.0.1's
     /// `LogicalExternalResource`).
     ExternalResource(Box<BoundExternalResource>),
@@ -1398,6 +1400,8 @@ impl LogicalOperator {
             LogicalKind::Set { .. } => T::LogicalSet,
             LogicalKind::Reset { .. } => T::LogicalReset,
             LogicalKind::Attach(_) => T::LogicalAttach,
+            LogicalKind::Connect(_) => T::LogicalConnect,
+            LogicalKind::Disconnect => T::LogicalDisconnect,
             LogicalKind::ExternalResource(_) => T::LogicalExternalResource,
             LogicalKind::Detach(_) => T::LogicalDetach,
             LogicalKind::Load(_) => T::LogicalLoad,
@@ -1569,6 +1573,8 @@ impl LogicalOperator {
             | LogicalKind::Vacuum(_)
             | LogicalKind::Set { .. }
             | LogicalKind::Reset { .. }
+            | LogicalKind::Connect(_)
+            | LogicalKind::Disconnect
             | LogicalKind::Attach(_)
             | LogicalKind::ExternalResource(_)
             | LogicalKind::Detach(_)
@@ -1814,6 +1820,8 @@ impl LogicalOperator {
             | LogicalKind::Deallocate { .. }
             | LogicalKind::Set { .. }
             | LogicalKind::Reset { .. }
+            | LogicalKind::Connect(_)
+            | LogicalKind::Disconnect
             | LogicalKind::Attach(_)
             | LogicalKind::ExternalResource(_)
             | LogicalKind::Detach(_)

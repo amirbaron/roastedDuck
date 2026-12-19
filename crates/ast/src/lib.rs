@@ -20,6 +20,7 @@
 //! [`visit`] walks a tree mutably.
 
 mod alter_info;
+mod alter_sql;
 mod create_info;
 mod create_sql;
 mod deep_clone;
@@ -77,7 +78,7 @@ pub use query_node::{CommonTableExpressionInfo, SetOperationNode};
 pub use result_modifier::LimitModifier;
 pub use schema_key::SchemaKey;
 pub use sql_statement::{
-    CallStatement, CopyDatabaseStatement, CopyDatabaseType, DeleteStatement, ExecuteStatement,
+    CallStatement, ConnectStatement, CopyDatabaseStatement, CopyDatabaseType, DeleteStatement, ExecuteStatement,
     ExplainStatement, ExportStatement, ExternalResourceStatement, InsertStatement, MergeIntoStatement, PrepareStatement, SetStatement,
     SqlStatement, SqlStatementKind, StatementDepth, UpdateStatement,
 };

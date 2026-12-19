@@ -6,7 +6,51 @@ use crate::hash_order::CiHashMap;
 
 use super::prelude::*;
 
+fn connect(
+    name: ByteString,
+    name_is_string_literal: bool,
+    target_is_local: bool,
+    external_resource: Option<Box<ExternalResourceOptions>>,
+    options: Vec<GenericCopyOption>,
+) -> Result<SqlStatement> {
+    let (parsed_options, literals) = super::attach::split_generic_options(options, "CONNECT")?;
+    let mut options = OrderedMap::default();
+    for (key, value) in literals.iter() {
+        let key = key
+            .to_str()
+            .map_err(|_| Error::parser("Invalid CONNECT option name"))?;
+        options.insert(key.to_owned(), value.clone());
+    }
+    let info=ConnectInfo {name,name_is_string_literal,target_is_local,options,external_resource};
+    Ok(SqlStatement::new(SqlStatementKind::Connect(Box::new(ConnectStatement{info,parsed_options}))))
+}
+
 impl PegTransformer {
+    pub(super) fn transform_connect_statement(&mut self, result: &ParseResult) -> Result<SqlStatement> {
+        let Some(target) = result.list()?.optional(1)? else {
+            return connect(ByteString::new(), false, false, None, Vec::new());
+        };
+        let target = target.list()?.choice(0)?;
+        match target.name {
+            "LocalSessionTarget" => connect(ByteString::new(), false, true, None, Vec::new()),
+            "StringSessionTarget" => {
+                let list = target.list()?;
+                let name = list.child(0)?.string_literal()?.0.into();
+                let options = self.transform_optional(list, 1)?.unwrap_or_default();
+                connect(name, true, false, None, options)
+            }
+            "CatalogSessionTarget" => {
+                let name = super::names::name_text(target.list()?.child(0)?)?;
+                connect(name.into(), false, false, None, Vec::new())
+            }
+            _ => Err(Error::internal("Unknown CONNECT target")),
+        }
+    }
+
+    pub(super) fn transform_disconnect_statement(&mut self, _result: &ParseResult) -> Result<SqlStatement> {
+        Ok(SqlStatement::new(SqlStatementKind::Disconnect))
+    }
+
     /// `ExternalResourceStatement <- CreateExternalResourceStmt / RegisterExternalResourceStmt /
     /// DestroyExternalResourceStmt / AttachToExternalResource / ConnectToExternalResource`.
     pub(super) fn transform_external_resource_statement(
@@ -19,8 +63,17 @@ impl PegTransformer {
             "RegisterExternalResourceStmt" => self.transform_register_external_resource(statement),
             "DestroyExternalResourceStmt" => self.transform_destroy_external_resource(statement),
             "AttachToExternalResource" => self.transform_attach_to_external_resource(statement),
-            // `CONNECT` targets remote (quack) databases: milestone M8.
-            _ => Err(Error::not_implemented("CONNECT is not supported yet")),
+            "ConnectToExternalResource" => {
+                let list = statement.list()?;
+                let resource = self.transform_external_resource_source(list.child(2)?)?;
+                let options = if let Some(opts) = list.optional(3)? {
+                    self.transform_child(opts.list()?, 0)?
+                } else {
+                    Vec::new()
+                };
+                connect(ByteString::new(), false, false, Some(Box::new(resource)), options)
+            }
+            _ => Err(Error::internal("Unknown external resource statement")),
         }
     }
 

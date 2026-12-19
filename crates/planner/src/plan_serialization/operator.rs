@@ -508,7 +508,13 @@ impl PlanReader<'_> {
                 operator_type,
                 info: Box::new(d.read_property(200, "info")?),
             },
-            T::LogicalDrop | T::LogicalAttach | T::LogicalDetach | T::LogicalLoad | T::LogicalTransaction => {
+            T::LogicalDrop
+            | T::LogicalConnect
+            | T::LogicalDisconnect
+            | T::LogicalAttach
+            | T::LogicalDetach
+            | T::LogicalLoad
+            | T::LogicalTransaction => {
                 use roastedduck_ast::ParseInfo;
                 match (operator_type, d.read_property(200, "info")?) {
                     (T::LogicalDrop, ParseInfo::Drop(info))
@@ -517,6 +523,8 @@ impl PlanReader<'_> {
                         LogicalKind::Deallocate { name: info.name }
                     }
                     (T::LogicalDrop, ParseInfo::Drop(info)) => LogicalKind::Drop(info),
+                    (T::LogicalConnect, ParseInfo::Connect(info)) => LogicalKind::Connect(Box::new(info)),
+                    (T::LogicalDisconnect, ParseInfo::Disconnect) => LogicalKind::Disconnect,
                     (T::LogicalAttach, ParseInfo::Attach(info)) => LogicalKind::Attach(info),
                     (T::LogicalDetach, ParseInfo::Detach(info)) => LogicalKind::Detach(info),
                     (T::LogicalLoad, ParseInfo::Load(info)) => LogicalKind::Load(info),

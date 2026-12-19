@@ -296,7 +296,7 @@ pub fn varchar_constant_bytes(text: &[u8]) -> roastedduck_common::Result<ParsedE
 /// The query node of a data-modifying statement (`InsertStatement::node` and the like, which
 /// 2.0 statements hold): its `WITH` clause becomes the node's CTE map. `None` for other
 /// statements.
-pub(crate) fn dml_query_node(kind: SqlStatementKind) -> Option<QueryNode> {
+pub fn dml_query_node(kind: SqlStatementKind) -> Option<QueryNode> {
     let (cte_map, kind) = match kind {
         SqlStatementKind::Insert(insert) => {
             let insert = *insert;

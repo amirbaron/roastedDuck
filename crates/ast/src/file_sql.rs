@@ -127,3 +127,46 @@ impl DetachInfo {
         format!("DETACH {guard}{}", ident(&self.name))
     }
 }
+
+fn resource_sql(resource: &crate::ExternalResourceOptions) -> ByteString {
+    if !resource.reference_name.is_empty() {
+        return format!("EXTERNAL RESOURCE {}", ident(resource.reference_name.as_bytes()));
+    }
+    let mut options = Vec::new();
+    for (key, expr) in resource.parsed_params.iter() {
+        options.push(format!("{} {expr}", ident(key)));
+    }
+    for (key, value) in resource.params.iter() {
+        options.push(format!("{} {}", ident(key.as_bytes()), value.to_sql_string()));
+    }
+    format!(
+        "NEW TEMPORARY EXTERNAL RESOURCE {}{}",
+        string(resource.provider.as_bytes()),
+        options_sql(&options)
+    )
+}
+
+impl crate::ConnectStatement {
+    pub fn to_sql_bytes(&self) -> ByteString {
+        let info = &self.info;
+        let target = if let Some(resource) = &info.external_resource {
+            format!("TO {}", resource_sql(resource))
+        } else if info.target_is_local {
+            return "CONNECT LOCAL".into();
+        } else if info.name.is_empty() {
+            return "CONNECT".into();
+        } else if info.name_is_string_literal {
+            string(&info.name)
+        } else {
+            ident(&info.name)
+        };
+        let mut options = Vec::new();
+        for (key, expr) in self.parsed_options.iter() {
+            options.push(format!("{} {expr}", ident(key)));
+        }
+        for (key, value) in info.options.iter() {
+            options.push(format!("{} {}", ident(key.as_bytes()), value.to_sql_string()));
+        }
+        format!("CONNECT {target}{}", options_sql(&options))
+    }
+}
