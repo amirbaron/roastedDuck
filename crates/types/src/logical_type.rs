@@ -401,6 +401,36 @@ impl LogicalType {
             .is_some_and(|alias| alias.as_bytes() == b"AGGREGATE_STATE")
     }
 
+    /// Logical equality for comparison keys. Ordinary type equality omits
+    /// VARCHAR collations, including those nested in container types.
+    pub fn equals_including_collation(&self, other: &Self) -> bool {
+        fn collation(ty: &LogicalType) -> &[u8] {
+            match ty.info() {
+                Some(TypeInfo::String(info)) => info.collation.as_bytes(),
+                _ => b"",
+            }
+        }
+        if self != other {
+            return false;
+        }
+        let mut pending = Vec::new();
+        let mut next = Some((self, other));
+        while let Some((left, right)) = next {
+            if left.id() == LogicalTypeId::Varchar && collation(left) != collation(right) {
+                return false;
+            }
+            if let Some(pair) = left.child_type().zip(right.child_type()) {
+                next = Some(pair);
+                continue;
+            }
+            if let Some((lhs, rhs)) = left.struct_children().zip(right.struct_children()) {
+                pending.extend(lhs.iter().zip(rhs).map(|(l, r)| (&l.1, &r.1)));
+            }
+            next = pending.pop();
+        }
+        true
+    }
+
     /// DuckDB's `TypeVisitor::Contains`, visiting logical children in declaration order.
     /// MAP's entry struct and UNION's tag are physical details.
     pub fn contains_type(&self, mut predicate: impl FnMut(&Self) -> bool) -> bool {

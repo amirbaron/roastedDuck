@@ -122,6 +122,16 @@ impl PlanReader<'_> {
                     upper_inclusive: d.read_property_with_default(204, "upper_inclusive")?,
                 })),
             ),
+            C::BoundLambda => Expression::new(
+                ty,
+                d.read_property(200, "return_type")?,
+                ExpressionKind::Lambda(Box::new(crate::expression::BoundLambdaExpression {
+                    lambda_expr: self.child(d, 201, "lambda_expr")?,
+                    captures: self.expressions(d, 202, "captures")?,
+                    parameter_count: d.read_property_with_default(203, "parameter_count")?,
+                    parameter_names: d.read_property_with_default(204, "parameter_names")?,
+                })),
+            ),
             C::BoundAggregate => self.aggregate(d, false)?,
             C::BoundWindow => self.window(d, ty)?,
             C::BoundFunction => self.function(d, ty)?,

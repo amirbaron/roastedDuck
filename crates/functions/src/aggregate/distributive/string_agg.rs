@@ -75,6 +75,11 @@ impl Aggregate for StringAgg {
         let Some(separator) = &input.bind_data::<Separator>()?.0 else {
             return Ok(());
         };
+        // A NULL separator suppresses all input rows. After a DISTINCT
+        // rewrite the constant may be supplied through a column reference.
+        if count != 0 && inputs.get(1).is_some_and(|separator| separator.is_null(0)) {
+            return Ok(());
+        }
         let vector = &inputs[0];
         let values = vector.unified::<StringT>();
         let mut grown = 0;
@@ -213,6 +218,13 @@ pub fn string_agg_functions() -> AggregateFunctionSet {
     .without_state_destructor();
     let mut function = function;
     function.serialize = Some(Arc::new(serialize_string_agg));
+    function.deserialize = Some(|d, function, _| {
+        let separator = d.read_property(100, "separator")?;
+        Ok(Some(Arc::new(Separator(
+            Some(separator),
+            function.arguments.len() == 2,
+        ))))
+    });
     let mut with_separator = function.clone();
     with_separator.arguments.push(LogicalType::VARCHAR);
     set.add(function);

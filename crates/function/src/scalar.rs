@@ -103,11 +103,12 @@ impl FunctionData for DecimalArithmeticBindData {
     }
 }
 
-/// The number of explicit inputs to an `invoke` lambda. The expression
-/// owns the body and its remaining children supply the captured values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The explicit inputs of an `invoke` lambda. Serialization needs the
+/// parameter names as well as the arity. The expression owns the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvokeBindData {
     pub parameter_count: usize,
+    pub parameter_names: Vec<roastedduck_common::ByteString>,
 }
 
 impl FunctionData for InvokeBindData {
@@ -219,6 +220,12 @@ impl fmt::Debug for BoundAggregateFunction {
 /// Resolves a builtin aggregate by name and binds it (DuckDB's lookup in the system
 /// catalog, `FunctionBinder::BindFunction` and `FunctionBinder::BindAggregateFunction`).
 pub trait AggregateResolver {
+    /// The comparison key of a list element, as an expression over input
+    /// slot zero. Kernels keep their own payload and sort by this key.
+    fn comparison_key(&self, _ty: &LogicalType) -> Result<Option<Arc<dyn Any + Send + Sync>>> {
+        Ok(None)
+    }
+
     /// Binds aggregate `name` for arguments of the given types; constant arguments carry
     /// their value, the others are bound as NULL constants of their type.
     fn bind_aggregate(
@@ -253,6 +260,8 @@ impl fmt::Debug for dyn AggregateResolver + '_ {
 pub struct LambdaInput {
     /// The number of lambda parameters (`x -> ...` has 1, `(x, i) -> ...` has 2).
     pub parameter_count: usize,
+    /// Original identifiers used when serializing the bound lambda.
+    pub parameter_names: Vec<roastedduck_common::ByteString>,
     /// The type of the lambda body.
     pub return_type: LogicalType,
 }

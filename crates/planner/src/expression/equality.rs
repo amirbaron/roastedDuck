@@ -80,6 +80,10 @@ impl Expression {
                     && aggregate_functions_equal(&l.function, &r.function)
                     && option_equals(l.filter.as_ref(), r.filter.as_ref())
                     && list_equals(&l.children, &r.children)
+                    && l.children
+                        .iter()
+                        .zip(&r.children)
+                        .all(|(left, right)| left.return_type.equals_including_collation(&right.return_type))
                     && bind_data_equal(l.bind_info.as_ref(), r.bind_info.as_ref())
                     && order_modifiers_equal(l.order_bys.as_ref(), r.order_bys.as_ref())
             }

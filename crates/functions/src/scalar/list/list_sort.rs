@@ -200,6 +200,9 @@ fn bind_sort(reverse: bool, grade_up: bool) -> impl Fn(&mut ScalarFunction, &Bin
                 let name = if grade_up { "list_grade_up" } else { "list_sort" };
                 return Err(Error::binder(format!("{name} can only operate on LISTs")));
             }
+            if let (Some(context), Some(child)) = (input.aggregates, list.child_type()) {
+                function.derived_lambda = context.comparison_key(child)?;
+            }
             function.arguments[0] = list.clone();
             function.return_type = if grade_up {
                 LogicalType::list(LogicalType::BIGINT)
@@ -233,7 +236,13 @@ fn list_sort(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -
     let lists = addressable(args.column(0), count);
     let input = ListInput::new(&lists)?;
     let modifiers = [OrderModifiers::new(data.order, data.nulls)];
-    let sort_input = collated_sort_input(input.child, input.child_size)?;
+    let sort_input = match state.lambda.as_mut() {
+        Some(key) if input.child_size > 0 => {
+            let elements = DataChunk::new(vec![input.child.clone()], input.child_size);
+            Cow::Owned(key.execute(&elements)?.flattened(input.child_size))
+        }
+        _ => collated_sort_input(input.child, input.child_size)?,
+    };
     let keys = create_sort_keys(&[sort_input.as_ref()], &modifiers, input.child_size)?;
     let mut entries = Vec::with_capacity(rows);
     let mut nulls = Vec::new();

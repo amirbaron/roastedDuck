@@ -35,6 +35,7 @@ fn bind(function: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<A
     function.return_type = lambda.return_type.clone();
     Ok(Some(Arc::new(InvokeBindData {
         parameter_count: count,
+        parameter_names: lambda.parameter_names.clone(),
     })))
 }
 

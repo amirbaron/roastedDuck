@@ -1021,8 +1021,8 @@ impl<'a> FunctionBinder<'a> {
                 };
                 // 2.0.1 `MinMaxUsesCollation`: BIT, TIMETZ and VARIANT use their byte-comparable keys,
                 // so min/max follows the order of comparisons and ORDER BY; VARCHAR when collated
-                // (the generic non-VARCHAR path is DuckDB's internal #8704). Nested types would push
-                // their fields' collations, which is not ported, so `pushed` stays false for them.
+                // (the generic non-VARCHAR path is DuckDB's internal #8704). Nested keys
+                // depend on the comparisons required by their individual fields.
                 let id = first.return_type.id();
                 let varchar_collation = id == LogicalTypeId::Varchar
                     && (!collation_of(&first.return_type).is_empty()
@@ -1439,6 +1439,13 @@ fn expression_name(expression: &Expression) -> roastedduck_common::ByteString {
 /// DuckDB's `Catalog::GetSystemCatalog(context).GetEntry<AggregateFunctionCatalogEntry>`,
 /// `FunctionBinder::BindFunction` and `FunctionBinder::BindAggregateFunction`.
 impl roastedduck_function::AggregateResolver for ClientContext {
+    fn comparison_key(&self, ty: &LogicalType) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>> {
+        use crate::collation_binding::{CollationType, push_collation_with};
+        let source = Expression::reference("", ty.clone(), 0);
+        let (key, pushed) = push_collation_with(self, source, ty, CollationType::AllCollations)?;
+        Ok(pushed.then(|| Arc::new(key) as Arc<dyn std::any::Any + Send + Sync>))
+    }
+
     fn bind_aggregate(
         &self,
         name: &str,

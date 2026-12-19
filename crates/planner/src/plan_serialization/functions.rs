@@ -27,7 +27,38 @@ impl PlanReader<'_> {
         let binder = crate::function_binder::FunctionBinder::new(context);
         let index =
             binder.bind_function(functions.name.as_bytes(), &functions.functions, &call.arguments)??;
-        if call.has_data && functions.functions[index].bind_lambda.is_some() && call.name.name() != "invoke" {
+        if call.has_data && call.name.name() == "invoke" {
+            let body = d.read_object_property(504, "function_data", |d| self.child(d, 101, "lambda_expr"))?;
+            let is_operator = d.read_property(202, "is_operator")?;
+            let ExpressionKind::Lambda(lambda) = body.kind else {
+                return Err(Error::serialization("Expected a lambda in invoke bind data"));
+            };
+            let Some(ExpressionKind::Lambda(argument)) = children.first().map(|child| &child.kind) else {
+                return Err(Error::serialization("Missing invoke lambda argument"));
+            };
+            if argument.parameter_count != lambda.parameter_count
+                || argument.parameter_names != lambda.parameter_names
+                || lambda.parameter_count >= children.len() as u64
+                || lambda.lambda_expr.return_type != target
+            {
+                return Err(Error::serialization("Inconsistent invoke lambda"));
+            }
+            children.remove(0);
+            let mut function = functions.functions[index].clone();
+            function.return_type = target;
+            function.arguments = call.arguments;
+            let data = roastedduck_function::InvokeBindData {
+                parameter_count: lambda.parameter_count as usize,
+                parameter_names: lambda.parameter_names,
+            };
+            let mut expr =
+                Expression::function(function, children, Some(std::sync::Arc::new(data)), is_operator);
+            if let ExpressionKind::Function(bound) = &mut expr.kind {
+                bound.lambda = Some(Box::new(lambda.lambda_expr));
+            }
+            return Ok(expr);
+        }
+        if call.has_data && functions.functions[index].bind_lambda.is_some() {
             let (data, body) = d.read_object_property(504, "function_data", |d| {
                 let return_type = d.read_property(100, "return_type")?;
                 let body = optional(d, 101, "lambda_expr", |d| pointer(d, |d| self.expression(d)))?;
@@ -296,17 +327,6 @@ impl PlanReader<'_> {
                 Some(d.read_object_property(504, "function_data", |d| {
                     deserialize(d, &mut function, &value_type)
                 })?)
-            } else if matches!(
-                call.name.name().as_bytes(),
-                b"string_agg" | b"group_concat" | b"listagg"
-            ) {
-                let separator: String =
-                    d.read_object_property(504, "function_data", |d| d.read_property(100, "separator"))?;
-                // The separator is still a child in 2.0 and may be NULL.
-                if children.len() == 1 && separator != "," {
-                    return Err(Error::serialization("Missing string_agg separator argument"));
-                }
-                None
             } else {
                 return Err(Error::not_implemented(roastedduck_common::byte_format!(
                     "Binary aggregate bind data for {}",

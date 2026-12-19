@@ -214,7 +214,7 @@ fn serialize_function(
                 lambda_expr: body.clone(),
                 captures: Vec::new(),
                 parameter_count: invoke.parameter_count as u64,
-                parameter_names: Vec::new(),
+                parameter_names: invoke.parameter_names.clone(),
             })),
         );
         let children: Vec<_> = std::iter::once(&lambda).chain(&function.children).collect();

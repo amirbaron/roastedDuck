@@ -59,3 +59,22 @@ fn typed_arguments_keep_decimal_scale_and_list_shape() -> Result<()> {
     assert_eq!(result.value(1, 0), Value::varchar("[1.10, 2.20]"));
     Ok(())
 }
+
+#[test]
+fn verified_invoke_keeps_parameter_names_and_captured_values() -> Result<()> {
+    use roastedduck_serde::{SerializationOptions, binary::BinarySerializer};
+
+    let mut con = Database::open_in_memory()?.connect()?;
+    con.query("SET debug_verify_serializer = true")?;
+    let sql = "SELECT invoke(lambda numerator, divisor: numerator // divisor + n, 21, 4) AS result
+               FROM (VALUES (7)) t(n)";
+    let statement = roastedduck_parser::parse(sql)?.pop().expect("SELECT");
+    let plan = con.logical_plan(sql, statement)?;
+    let bytes = BinarySerializer::serialize(&plan, SerializationOptions::default())?;
+    for name in ["numerator", "divisor"] {
+        // The lambda is present as a child and in the invoke bind data.
+        assert!(bytes.windows(name.len()).filter(|s| *s == name.as_bytes()).count() >= 2);
+    }
+    assert_eq!(con.query(sql)?.value(0, 0), Value::integer(12));
+    Ok(())
+}

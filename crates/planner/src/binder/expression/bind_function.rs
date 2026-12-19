@@ -428,6 +428,7 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
     )?;
     bound_lambda.lambda_expr = lambda_expr;
     let lambda_input = LambdaInput {
+        parameter_names: bound_lambda.parameter_names.clone(),
         parameter_count: parameter_count as usize,
         return_type: bound_lambda.lambda_expr.return_type.clone(),
     };

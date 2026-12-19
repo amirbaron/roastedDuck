@@ -241,6 +241,192 @@ fn resolve_collations(
     Ok(entries)
 }
 
+/// Check types first. Repeatedly binding extracts from a wide struct is
+/// expensive and most structs contain no fields that change comparison.
+fn needs_nested_key(context: &ClientContext, ty: &LogicalType) -> bool {
+    let mut pending = vec![ty];
+    while let Some(ty) = pending.pop() {
+        match ty.id() {
+            LogicalTypeId::Varchar
+                if !type_collation(ty).is_empty() || !context.config.default_collation.is_empty() =>
+            {
+                return true;
+            }
+            LogicalTypeId::TimeTz | LogicalTypeId::Bit | LogicalTypeId::Interval | LogicalTypeId::Variant => {
+                return true;
+            }
+            LogicalTypeId::Struct | LogicalTypeId::Tuple if ty.alias().is_none() => {
+                pending.extend(
+                    ty.struct_children()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|(_, child)| child),
+                );
+            }
+            LogicalTypeId::List | LogicalTypeId::Array if ty.alias().is_none() => {
+                pending.extend(ty.child_type());
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn call(context: &ClientContext, name: &str, arguments: Vec<Expression>) -> Result<Expression> {
+    let found = context
+        .get_entry(
+            "system",
+            &roastedduck_ast::SchemaKey::main(),
+            CatalogType::ScalarFunction,
+            name,
+            false,
+        )?
+        .ok_or_else(|| Error::internal(format!("Missing collation helper {name}")))?;
+    let EntryKind::ScalarFunction(functions) = &found.entry.kind else {
+        return Err(Error::internal(format!("Expected a scalar function for {name}")));
+    };
+    FunctionBinder::new(context)
+        .bind_scalar_function(functions, arguments, false)?
+        .map_err(|error| error.error)
+}
+
+/// Bind a single-parameter lambda over the source. The body uses slot zero,
+/// so captures and outer query references never need to be evaluated twice.
+fn key_lambda(
+    context: &ClientContext,
+    source: Expression,
+    body: Expression,
+    list: bool,
+) -> Result<(Expression, bool)> {
+    let name = if list { "list_transform" } else { "invoke" };
+    let Some(found) = context.get_entry(
+        "system",
+        &roastedduck_ast::SchemaKey::main(),
+        CatalogType::ScalarFunction,
+        name,
+        true,
+    )?
+    else {
+        if list {
+            return Ok((source, false));
+        }
+        return Err(Error::internal("Missing invoke for nested collation"));
+    };
+    let EntryKind::ScalarFunction(functions) = &found.entry.kind else {
+        return Err(Error::internal("Expected a scalar lambda function"));
+    };
+    let alias = source.alias.clone();
+    let lambda_input = roastedduck_function::LambdaInput {
+        parameter_names: vec!["x".into()],
+        parameter_count: 1,
+        return_type: body.return_type.clone(),
+    };
+    let lambda = Expression::new(
+        crate::ExpressionType::Lambda,
+        LogicalType::simple(LogicalTypeId::Lambda),
+        ExpressionKind::Lambda(Box::new(crate::expression::BoundLambdaExpression {
+            parameter_count: 1,
+            parameter_names: vec!["x".into()],
+            captures: Vec::new(),
+            lambda_expr: body,
+        })),
+    );
+    let children = if list {
+        vec![source, lambda]
+    } else {
+        vec![lambda, source]
+    };
+    let mut bound = FunctionBinder::new(context)
+        .with_lambda(lambda_input)
+        .bind_scalar_function(functions, children, false)?
+        .map_err(|error| error.error)?;
+    if let ExpressionKind::Function(function) = &mut bound.kind {
+        let index = usize::from(list);
+        if function.children.len() <= index {
+            return Err(Error::internal("Missing collation lambda argument"));
+        }
+        let child = function.children.remove(index);
+        let ExpressionKind::Lambda(lambda) = child.kind else {
+            return Err(Error::internal("Expected a bound collation lambda"));
+        };
+        if function
+            .bind_info
+            .as_ref()
+            .and_then(|data| {
+                data.as_any()
+                    .downcast_ref::<roastedduck_function::ListLambdaBindData>()
+            })
+            .is_none_or(|data| data.has_lambda)
+        {
+            function.lambda = Some(Box::new(lambda.lambda_expr));
+        }
+    }
+    bound.alias = alias;
+    Ok((bound, true))
+}
+
+fn push_nested(
+    context: &ClientContext,
+    source: Expression,
+    ty: &LogicalType,
+    kind: CollationType,
+) -> Result<(Expression, bool)> {
+    if !needs_nested_key(context, ty) {
+        return Ok((source, false));
+    }
+    if let Some(child) = ty
+        .child_type()
+        .or_else(|| ty.array_child().map(|(child, _)| child))
+    {
+        let parameter = Expression::reference("x", child.clone(), 0);
+        let (body, pushed) = push_collation_with(context, parameter, child, kind)?;
+        return if pushed {
+            key_lambda(context, source, body, true)
+        } else {
+            Ok((source, false))
+        };
+    }
+    // Rebuild the struct using the transformed field types. A whole NULL
+    // struct is distinct from an existing struct whose fields are all NULL.
+    let parameter = Expression::reference("x", ty.clone(), 0);
+    let tuple = ty.is_unnamed_struct();
+    let extract = if tuple {
+        "struct_extract"
+    } else {
+        "struct_extract_at"
+    };
+    let mut fields = Vec::new();
+    let mut pushed = false;
+    for (i, (name, child)) in ty.struct_children().unwrap_or_default().iter().enumerate() {
+        let index = Expression::constant(roastedduck_types::Value::bigint(i as i64 + 1));
+        let field = call(context, extract, vec![parameter.clone(), index])?;
+        let (field, changed) = push_collation_with(context, field, child, kind)?;
+        pushed |= changed;
+        fields.push(field.with_alias(name.clone()));
+    }
+    if !pushed {
+        return Ok((source, false));
+    }
+    let result = call(context, if tuple { "row" } else { "struct_pack" }, fields)?;
+    let case = crate::expression::BoundCaseExpression {
+        case_checks: vec![crate::expression::BoundCaseCheck {
+            when_expr: Expression::operator(
+                crate::ExpressionType::OperatorIsNull,
+                LogicalType::BOOLEAN,
+                vec![parameter],
+            ),
+            then_expr: Expression::constant(roastedduck_types::Value::null(result.return_type.clone())),
+        }],
+        else_expr: result,
+    };
+    let body = Expression::new(
+        crate::ExpressionType::CaseExpr,
+        case.else_expr.return_type.clone(),
+        ExpressionKind::Case(Box::new(case)),
+    );
+    key_lambda(context, source, body, false)
+}
+
 /// Applies the collation `ty` calls for to `source` (DuckDB's
 /// `ExpressionBinder::PushCollation`); the flag tells whether one was applied.
 pub fn push_collation_with(
@@ -250,6 +436,11 @@ pub fn push_collation_with(
     kind: CollationType,
 ) -> Result<(Expression, bool)> {
     match ty.id() {
+        LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Struct | LogicalTypeId::Tuple
+            if ty.alias().is_none() =>
+        {
+            roastedduck_common::stack::grow(|| push_nested(context, source, ty, kind))
+        }
         LogicalTypeId::Varchar => push_varchar_collation(context, source, ty, kind),
         LogicalTypeId::TimeTz => Ok((wrap(context, "timetz_byte_comparable", source)?, true)),
         LogicalTypeId::Bit => Ok((wrap(context, "bitstring_byte_comparable", source)?, true)),
