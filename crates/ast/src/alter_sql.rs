@@ -195,7 +195,18 @@ impl AlterInfo {
     pub fn to_sql_bytes(&self) -> Option<ByteString> {
         use AlterInfoKind as A;
         let guard = guard(self.if_not_found);
-        let name = qualifier_to_string(&self.catalog, &self.schema, &self.name);
+        let name = if matches!(self.kind, A::AlterDatabase(_)) {
+            ident(&self.catalog)
+        } else if matches!(self.kind, A::AlterSchema(_)) {
+            let schema = path(&self.schema.path());
+            if self.catalog.is_empty() {
+                schema
+            } else {
+                format!("{}.{}", ident(&self.catalog), schema)
+            }
+        } else {
+            qualifier_to_string(&self.catalog, &self.schema, &self.name)
+        };
         Some(match &self.kind {
             A::AlterTable(t) => format!("ALTER TABLE {guard}{name} {}", t.action_sql()?),
             A::AlterView(crate::AlterViewInfo::RenameView(r)) => {

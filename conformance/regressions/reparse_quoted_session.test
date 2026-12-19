@@ -1,0 +1,35 @@
+# name: conformance/regressions/reparse_quoted_session.test
+# description: Reparse quoted DDL and ensure an unsupported local CONNECT leaves no attachment.
+# group: [parser]
+
+statement ok
+SET debug_verify_statement='REPARSE_STATEMENT';
+
+statement ok
+CREATE TABLE "odd table"("record value" STRUCT("a b" INTEGER));
+
+statement ok
+ALTER TABLE "odd table" ADD COLUMN "record value"."x y" INTEGER DEFAULT 8;
+
+statement ok
+CREATE MACRO "map label"("input value") AS switch("input value", MAP {1: 'one'}, 'fallback');
+
+query TT
+SELECT "map label"(1), "map label"(NULL::INTEGER);
+----
+one	fallback
+
+statement error
+CONNECT ':memory:';
+----
+does not support CONNECT
+
+query I
+SELECT count(*) FROM duckdb_databases() WHERE database_name LIKE '__connect_%';
+----
+0
+
+statement error
+DISCONNECT;
+----
+no active CONNECT

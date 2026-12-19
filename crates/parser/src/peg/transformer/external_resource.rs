@@ -21,8 +21,16 @@ fn connect(
             .map_err(|_| Error::parser("Invalid CONNECT option name"))?;
         options.insert(key.to_owned(), value.clone());
     }
-    let info=ConnectInfo {name,name_is_string_literal,target_is_local,options,external_resource};
-    Ok(SqlStatement::new(SqlStatementKind::Connect(Box::new(ConnectStatement{info,parsed_options}))))
+    let info = ConnectInfo {
+        name,
+        name_is_string_literal,
+        target_is_local,
+        options,
+        external_resource,
+    };
+    Ok(SqlStatement::new(SqlStatementKind::Connect(Box::new(
+        ConnectStatement { info, parsed_options },
+    ))))
 }
 
 impl PegTransformer {

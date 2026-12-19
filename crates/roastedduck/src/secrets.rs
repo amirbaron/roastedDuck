@@ -1189,7 +1189,9 @@ impl SecretManager {
         let key = ByteString::from(name.to_ascii_lowercase());
         match storage {
             TEMPORARY_STORAGE => Ok(state.temporary.get(&key, Some(transaction))),
-            CONNECTION_STORAGE => Ok(connection_catalog().and_then(|catalog| catalog.get(&key, Some(transaction)))) ,
+            CONNECTION_STORAGE => {
+                Ok(connection_catalog().and_then(|catalog| catalog.get(&key, Some(transaction))))
+            }
             LOCAL_FILE_STORAGE => match state.local_file.as_mut() {
                 Some(local) => local.catalog_get(&key, Some(transaction)),
                 None => Ok(None),
@@ -1210,8 +1212,13 @@ impl SecretManager {
         let mut result = Vec::new();
         if storage.is_none_or(|s| s.eq_ignore_ascii_case(CONNECTION_STORAGE))
             && let Some(catalog) = connection_catalog()
-            && let Some(secret)=catalog.get(&key,Some(transaction)) {
-            result.push(SecretEntry{secret,persistent:false,storage:CONNECTION_STORAGE.into()});
+            && let Some(secret) = catalog.get(&key, Some(transaction))
+        {
+            result.push(SecretEntry {
+                secret,
+                persistent: false,
+                storage: CONNECTION_STORAGE.into(),
+            });
         }
         if storage.is_none_or(|s| s.eq_ignore_ascii_case(TEMPORARY_STORAGE))
             && let Some(secret) = state.temporary.get(&key, Some(transaction))
@@ -1544,7 +1551,11 @@ impl SecretManager {
             local.catalog_get(&key, Some(transaction))?;
             Arc::clone(&local.catalog)
         } else if storage == CONNECTION_STORAGE {
-            connection_catalog().ok_or_else(|| Error::invalid_input("Cannot create a connection-scoped secret without an active client context"))?
+            connection_catalog().ok_or_else(|| {
+                Error::invalid_input(
+                    "Cannot create a connection-scoped secret without an active client context",
+                )
+            })?
         } else {
             Arc::clone(&state.temporary)
         };
@@ -1813,7 +1824,11 @@ impl SecretManager {
         if let Some(connection) = connection_catalog() {
             let mut secrets = connection.all(transaction);
             by_name(&mut secrets);
-            result.extend(secrets.into_iter().map(|secret|SecretEntry{secret,persistent:false,storage:CONNECTION_STORAGE.to_owned()}));
+            result.extend(secrets.into_iter().map(|secret| SecretEntry {
+                secret,
+                persistent: false,
+                storage: CONNECTION_STORAGE.to_owned(),
+            }));
         }
         Ok(result)
     }

@@ -49,10 +49,10 @@ const PREPARED_NAME: &str = "__duckdb_verification_prepared_statement_";
 /// The SQL text of a statement (`SQLStatement::ToString`), for the kinds roastedDuck can
 /// render.
 fn statement_to_sql(statement: &SqlStatement) -> Option<ByteString> {
-    use roastedduck_ast::keyword::sql_identifier_bytes as ident;
-    use roastedduck_ast::{TransactionType,TransactionModifierType};
-    use roastedduck_common::byte_format as sql;
     use SqlStatementKind as K;
+    use roastedduck_ast::keyword::sql_identifier_bytes as ident;
+    use roastedduck_ast::{TransactionModifierType, TransactionType};
+    use roastedduck_common::byte_format as sql;
     Some(match &statement.kind {
         K::Select(select) => select.to_sql_bytes(),
         K::Insert(insert) => insert.to_sql_bytes(),
@@ -77,15 +77,33 @@ fn statement_to_sql(statement: &SqlStatement) -> Option<ByteString> {
         K::Attach(attach) => attach.file_sql()?,
         K::Detach(detach) => detach.to_sql_bytes(),
         K::ExternalResource(statement) => statement.to_sql_bytes(),
-        K::Prepare(prepare)=>sql!("PREPARE {} AS {}",ident(&prepare.name),statement_to_sql(&prepare.statement)?),
-        K::Execute(execute)=>{
-            let mut params:Vec<_>=execute.named_values.iter().collect();
-            params.sort_by_key(|(name,_)|name.to_str().ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(usize::MAX));
-            let args:Vec<_>=params.into_iter().map(|(name,expr)|{
-                if name.iter().all(u8::is_ascii_digit){expr.to_sql_bytes()}else{sql!("{} := {expr}",ident(name))}
-            }).collect();
-            let mut text=sql!("EXECUTE {}",ident(&execute.name));
-            if !args.is_empty(){text.push_bytes(sql!("({})",ByteString::join(&args,", ")));}
+        K::Prepare(prepare) => sql!(
+            "PREPARE {} AS {}",
+            ident(&prepare.name),
+            statement_to_sql(&prepare.statement)?
+        ),
+        K::Execute(execute) => {
+            let mut params: Vec<_> = execute.named_values.iter().collect();
+            params.sort_by_key(|(name, _)| {
+                name.to_str()
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(usize::MAX)
+            });
+            let args: Vec<_> = params
+                .into_iter()
+                .map(|(name, expr)| {
+                    if name.iter().all(u8::is_ascii_digit) {
+                        expr.to_sql_bytes()
+                    } else {
+                        sql!("{} := {expr}", ident(name))
+                    }
+                })
+                .collect();
+            let mut text = sql!("EXECUTE {}", ident(&execute.name));
+            if !args.is_empty() {
+                text.push_bytes(sql!("({})", ByteString::join(&args, ", ")));
+            }
             text
         }
         K::Call(call) => sql!("CALL {}", call.function),
@@ -140,25 +158,46 @@ fn statement_to_sql(statement: &SqlStatement) -> Option<ByteString> {
 
 /// Keep the unredacted secret expression private to verification. Never use
 /// this renderer for catalog display, logging or statement descriptions.
-fn secret_for_reparse(conflict:roastedduck_ast::OnCreateConflict, info:&roastedduck_ast::CreateSecretInfo)->ByteString {
-    use roastedduck_ast::{SecretPersistType,OnCreateConflict};
+fn secret_for_reparse(
+    conflict: roastedduck_ast::OnCreateConflict,
+    info: &roastedduck_ast::CreateSecretInfo,
+) -> ByteString {
     use roastedduck_ast::keyword::sql_identifier_bytes as ident;
+    use roastedduck_ast::{OnCreateConflict, SecretPersistType};
     use roastedduck_common::byte_format as sql;
-    let mut text=ByteString::from("CREATE ");
-    if conflict==OnCreateConflict::ReplaceOnConflict{text.push_bytes("OR REPLACE ");}
-    text.push_bytes(match info.persist_type{
-        SecretPersistType::Temporary=>"TEMPORARY ",SecretPersistType::Persistent=>"PERSISTENT ",SecretPersistType::Default=>""
+    let mut text = ByteString::from("CREATE ");
+    if conflict == OnCreateConflict::ReplaceOnConflict {
+        text.push_bytes("OR REPLACE ");
+    }
+    text.push_bytes(match info.persist_type {
+        SecretPersistType::Temporary => "TEMPORARY ",
+        SecretPersistType::Persistent => "PERSISTENT ",
+        SecretPersistType::Default => "",
     });
     text.push_bytes("SECRET ");
-    if conflict==OnCreateConflict::IgnoreOnConflict{text.push_bytes("IF NOT EXISTS ");}
-    if !info.name.is_empty(){text.push_bytes(ident(&info.name));}
-    if !info.storage_type.is_empty(){text.push_bytes(sql!(" IN {}",ident(&info.storage_type)));}
-    let mut options=Vec::new();
-    for (name,expr) in [("TYPE",&info.secret_type),("PROVIDER",&info.provider),("SCOPE",&info.scope)]{
-        if let Some(expr)=expr{options.push(sql!("{name} {expr}"));}
+    if conflict == OnCreateConflict::IgnoreOnConflict {
+        text.push_bytes("IF NOT EXISTS ");
     }
-    for (key,val) in info.options.iter(){options.push(sql!("{} {val}",ident(key)));}
-    text.push_bytes(sql!(" ({})",ByteString::join(&options,", ")));
+    if !info.name.is_empty() {
+        text.push_bytes(ident(&info.name));
+    }
+    if !info.storage_type.is_empty() {
+        text.push_bytes(sql!(" IN {}", ident(&info.storage_type)));
+    }
+    let mut options = Vec::new();
+    for (name, expr) in [
+        ("TYPE", &info.secret_type),
+        ("PROVIDER", &info.provider),
+        ("SCOPE", &info.scope),
+    ] {
+        if let Some(expr) = expr {
+            options.push(sql!("{name} {expr}"));
+        }
+    }
+    for (key, val) in info.options.iter() {
+        options.push(sql!("{} {val}", ident(key)));
+    }
+    text.push_bytes(sql!(" ({})", ByteString::join(&options, ", ")));
     text
 }
 

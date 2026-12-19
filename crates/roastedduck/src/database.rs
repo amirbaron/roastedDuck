@@ -5203,9 +5203,14 @@ impl Connection {
         };
         info.options.insert("hidden".into(), Value::boolean(true));
         self.run_attach(&info)?;
-        self.detach(&DetachInfo{name,if_not_found:OnEntryNotFound::ReturnNull})?;
-        if target.external_resource.is_some(){
-            return Err(Error::invalid_input("CONNECT TO EXTERNAL RESOURCE: the provisioned resource does not support CONNECT"));
+        self.detach(&DetachInfo {
+            name,
+            if_not_found: OnEntryNotFound::ReturnNull,
+        })?;
+        if target.external_resource.is_some() {
+            return Err(Error::invalid_input(
+                "CONNECT TO EXTERNAL RESOURCE: the provisioned resource does not support CONNECT",
+            ));
         }
         Err(Error::invalid_input(roastedduck_common::byte_format!(
             "CONNECT '{}': the attached database does not support CONNECT",
