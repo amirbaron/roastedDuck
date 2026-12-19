@@ -158,10 +158,17 @@ fn span(meta: &ColumnMetaData) -> (u64, u64) {
 impl ReaderScanState {
     /// Continue the same worker's selectivity history when opening the
     /// next file. Group and page buffers always belong to just one file.
-    pub(crate) fn inherit_prefetch(&mut self, previous: &Self) {
-        self.metrics.history.clone_from(&previous.metrics.history);
-        if self.metrics.history.eliminated.len() != self.filters.len() {
-            self.metrics.history.eliminated = vec![false; self.filters.len()];
+    pub(crate) fn inherit_prefetch(&mut self, mut previous: Self) {
+        let mapping = self.order.inherit(&mut previous.order);
+        self.metrics.history = previous.metrics.history;
+        let old = std::mem::replace(
+            &mut self.metrics.history.eliminated,
+            vec![false; self.filters.len()],
+        );
+        if let Some(mapping) = mapping {
+            for (index, eliminated) in mapping.into_iter().zip(old) {
+                self.metrics.history.eliminated[index] = eliminated;
+            }
         }
     }
 
@@ -318,11 +325,11 @@ impl ReaderScanState {
             if lazy {
                 let mut phase = Vec::new();
                 for i in 0..self.filters.len() {
-                    if i > 0 && self.metrics.history.eliminated[i - 1] {
+                    if i > 0 && self.metrics.history.eliminated[self.order.filter.permutation[i - 1]] {
                         self.register_columns(&phase, group)?;
                         phase.clear();
                     }
-                    let pos = self.filters[i].0;
+                    let pos = self.filters[self.order.filter.permutation[i]].0;
                     phase.push(pos);
                     scheduled[pos] = true;
                 }

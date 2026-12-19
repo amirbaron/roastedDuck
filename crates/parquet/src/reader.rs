@@ -1,6 +1,7 @@
 //! The reader of one Parquet file (DuckDB's `ParquetReader`): its metadata and schema,
 //! and scans of row groups into DuckDB vectors.
 
+pub(crate) mod adaptive;
 mod prefetch;
 pub(crate) use prefetch::PendingRead;
 
@@ -354,6 +355,7 @@ impl ParquetReader {
             prefetch: self.options.prefetch,
             read_ahead: crate::file::ReadAheadBuffer::with_gap(self.options.prefetch_column_gap),
             metrics: prefetch::Metrics::new(filters.len(), self.options.prefetch_column_gap),
+            order: adaptive::Order::new(&filters),
             filters,
             page_index_schemas,
             page_index_scan: None,
@@ -502,6 +504,7 @@ pub struct ReaderScanState {
     /// Whether the row groups are prefetched (DuckDB's `prefetch_mode`).
     prefetch: bool,
     metrics: prefetch::Metrics,
+    pub(crate) order: adaptive::Order,
     /// The prefetched ranges of the current row group.
     read_ahead: crate::file::ReadAheadBuffer,
     /// The filters to apply, by output column (`ScanFilter`s); evaluated first, so the
@@ -854,6 +857,7 @@ impl ReaderScanState {
                 group.num_rows
             )));
         }
+        self.order.start(&self.context.file_name)?;
         self.group_rows = group.num_rows as u64;
         let mut to_scan = 0;
         for &column in &self.column_ids {
@@ -907,7 +911,9 @@ impl ReaderScanState {
             self.columns.resize(self.column_ids.len(), None);
             // `ParquetReader::Scan`: the filtered columns first.
             let mut selection: Option<Vec<u32>> = None;
-            for filter_index in 0..self.filters.len() {
+            let start = self.order.filter.begin_filter();
+            for step in 0..self.filters.len() {
+                let filter_index = self.order.filter.permutation[step];
                 let position = self.filters[filter_index].0;
                 let vector = self.read_column(position, count)?;
                 let rows = selection.get_or_insert_with(|| (0..count as u32).collect());
@@ -925,6 +931,9 @@ impl ReaderScanState {
                 if rows.is_empty() {
                     break;
                 }
+            }
+            if let Some(decision) = self.order.filter.end_filter_with_decision(start) {
+                self.order.record(&self.context.file_name, decision)?;
             }
             if selection.as_ref().is_some_and(Vec::is_empty) {
                 // No row passes: skip the columns not read yet.

@@ -1262,6 +1262,8 @@ struct PreparedFile {
     mapping: OutputMapping,
     /// The filters the reader applies, by scan column.
     reader_filters: Vec<(usize, TableFilter)>,
+    /// Global scan positions of reader filters in local scan order.
+    filter_ids: Vec<usize>,
     /// File columns whose filters depend on a live Top-N boundary.
     dynamic_filters: Vec<(usize, TableFilter)>,
     row_groups: Vec<usize>,
@@ -1380,6 +1382,7 @@ fn open_file(data: &ParquetBindData, file_index: usize, column_ids: &[u64]) -> R
     let mut state = file
         .reader
         .initialize_scan(file.row_groups, &file.scan_columns, file.reader_filters)?;
+    state.order.identities = file.filter_ids;
     if data.options.use_page_index {
         state.use_page_index(page_index_scan(data));
     }
@@ -1590,9 +1593,9 @@ fn prepare_file(
     // Filters on columns read as stored are evaluated by the reader, the others (on cast
     // columns) on the chunks it returns.
     let mut skip_file = false;
-    let mut prune_filters = Vec::new();
     let mut group_filters = Vec::new();
     let mut reader_filters = TableFilterSet::default();
+    let mut global_positions = HashMap::new();
     let mut mapping = OutputMapping { sources, fields, filters: Vec::new() };
     mapping.project_typed_variants(&reader, &mut scan_columns, &data.casts)?;
     if let Some(filters) = &data.filters {
@@ -1607,15 +1610,27 @@ fn prepare_file(
                 Some(ColumnSource::Reader {
                     index, cast: None, ..
                 }) => {
-                    if let Some(file_column) = scan_columns.get(*index).and_then(|column| column.file_index) {
-                        prune_filters.push((file_column, filter));
-                    }
+                    global_positions.entry(*index).or_insert(position);
                     reader_filters.push_filter(*index, filter.clone());
                 }
                 _ => mapping.filters.push((position, filter.clone())),
             }
         }
     }
+    // Pruning also needs a filter order. A group excluded here will never
+    // get a decoder, so its initialization belongs to this metadata pass.
+    let reader_filters: Vec<_> = reader_filters.filters.into_iter().collect();
+    let mut order = crate::reader::adaptive::Order::new(&reader_filters);
+    order.identities = reader_filters.iter().map(|(i, _)| global_positions[i]).collect();
+    let prune_filters: Vec<_> = order
+        .filter
+        .permutation
+        .iter()
+        .filter_map(|&i| {
+            let (position, filter) = &reader_filters[i];
+            Some((scan_columns.get(*position)?.file_index?, filter))
+        })
+        .collect();
     let mut row_groups = Vec::new();
     if !skip_file {
         'groups: for group in 0..reader.num_row_groups() {
@@ -1639,6 +1654,8 @@ fn prepare_file(
                 &data.casts,
             )? {
                 row_groups.push(group);
+            } else {
+                order.start(reader.file_name())?;
             }
         }
     }
@@ -1649,12 +1666,13 @@ fn prepare_file(
         reader,
         scan_columns,
         mapping,
-        reader_filters: reader_filters.filters.into_iter().collect(),
+        filter_ids: order.identities,
         dynamic_filters: prune_filters
             .into_iter()
             .filter(|(_, filter)| filter.has_dynamic_filter())
             .map(|(index, filter)| (index, filter.clone()))
             .collect(),
+        reader_filters,
         row_groups,
         rows_only,
         skipped: skip_file,
@@ -1888,8 +1906,9 @@ impl ParallelLocal {
             state.use_page_index(page_index_scan(data));
         }
         state.set_logger(logger);
+        state.order.identities.clone_from(&file.filter_ids);
         if let Some(previous) = previous {
-            state.inherit_prefetch(&previous);
+            state.inherit_prefetch(previous);
         }
         Ok(Some(state))
     }

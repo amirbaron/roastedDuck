@@ -1,0 +1,44 @@
+# name: conformance/regressions/parquet_filter_order.test
+# description: Learned filter identities survive changes in the physical column order.
+# group: [regressions]
+
+require parquet
+
+require vector_size 2048
+
+statement ok
+SET threads=1;
+
+statement ok
+SET read_ahead_depth=1;
+
+statement ok
+COPY (SELECT i AS a,i%10 AS b,i%100 AS c FROM range(120000) t(i)) TO '{TEST_DIR}/abc.parquet';
+
+statement ok
+COPY (SELECT i%100 AS c,i AS a,i%10 AS b FROM range(120000) t(i)) TO '{TEST_DIR}/cab.parquet';
+
+statement ok
+CALL enable_logging('AdaptiveFilter');
+
+query II
+SELECT sum(a),count(*) FROM read_parquet(['{TEST_DIR}/abc.parquet','{TEST_DIR}/cab.parquet'])
+WHERE a>100 AND b>3 AND c<50;
+----
+4318306410	71940
+
+query II
+SELECT parse_filename(file_path),info['source'] FROM duckdb_logs_parsed('AdaptiveFilter')
+WHERE event='INIT' ORDER BY file_path;
+----
+abc.parquet	INITIAL
+cab.parquet	SEEDED
+
+query II
+SELECT count(*)>0,bool_and(info['action'] IN ('kept','reverted'))
+FROM duckdb_logs_parsed('AdaptiveFilter') WHERE event='REORDER';
+----
+true	true
+
+statement ok
+CALL disable_logging();

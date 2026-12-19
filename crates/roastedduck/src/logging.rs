@@ -721,6 +721,16 @@ fn default_log_types() -> Vec<LogTypeInfo> {
             ],
         ),
         structured(
+            "AdaptiveFilter",
+            LogLevel::Debug,
+            vec![
+                ("event", LogicalType::VARCHAR),
+                ("file_path", LogicalType::VARCHAR),
+                ("permutation", LogicalType::VARCHAR),
+                ("info", headers()),
+            ],
+        ),
+        structured(
             "ReadAheadBudget",
             LogLevel::Debug,
             vec![
