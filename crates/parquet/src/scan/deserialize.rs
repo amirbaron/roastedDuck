@@ -149,6 +149,7 @@ pub(super) fn scan(d: &mut dyn Deserializer, binder: &dyn Any) -> Result<TableFu
     let mut data = if files.files.is_empty() {
         ParquetBindData {
             files,
+            hints: Vec::new(),
             file_options,
             options,
             names: names.clone(),

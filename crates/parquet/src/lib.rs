@@ -33,6 +33,7 @@ use roastedduck_function::{ScalarFunctionSet, TableFunctionSet};
 /// The table functions of the extension.
 pub fn parquet_table_functions() -> Vec<TableFunctionSet> {
     let mut functions = scan::read_parquet_functions();
+    functions.push(scan::single_file_function());
     functions.extend(metadata::metadata_functions());
     functions
 }

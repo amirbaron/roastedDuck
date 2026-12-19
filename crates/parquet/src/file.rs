@@ -236,6 +236,15 @@ pub fn load_metadata(
     key: Option<&crate::crypto::FooterKey>,
     prefetch: bool,
 ) -> Result<FileMetadata> {
+    load_metadata_with_size(file, key, prefetch, None)
+}
+
+pub(crate) fn load_metadata_with_size(
+    file: &ParquetFile,
+    key: Option<&crate::crypto::FooterKey>,
+    prefetch: bool,
+    footer_size: Option<u64>,
+) -> Result<FileMetadata> {
     /// Estimate 1/1000th of the file to be footer (`ESTIMATED_FOOTER_RATIO`).
     const ESTIMATED_FOOTER_RATIO: u64 = 1000;
     const MIN_PREFETCH_SIZE: u64 = 16384;
@@ -248,7 +257,14 @@ pub fn load_metadata(
         )));
     }
     let mut prefetch_size = 8;
-    if prefetch {
+    if let Some(bytes) = footer_size {
+        if bytes == 0 || bytes > u64::from(u32::MAX) || bytes > size - 12 {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Invalid footer length provided for file '{path}'"
+            )));
+        }
+        prefetch_size = bytes + 8;
+    } else if prefetch {
         prefetch_size = (size / ESTIMATED_FOOTER_RATIO).clamp(MIN_PREFETCH_SIZE, MAX_PREFETCH_SIZE);
         prefetch_size = prefetch_size.next_power_of_two().min(size);
     }
@@ -285,6 +301,11 @@ pub fn load_metadata(
         return Err(Error::invalid_input(roastedduck_common::byte_format!(
             "Footer length error in file '{path}'"
         )));
+    }
+    if footer_size.is_some_and(|size| size != u64::from(footer_len)) {
+        return Err(Error::invalid_input(
+            "Parquet footer length stored in file is not equal to footer length provided",
+        ));
     }
     let metadata_pos = size - 8 - u64::from(footer_len);
     let second_read;

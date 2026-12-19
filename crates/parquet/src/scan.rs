@@ -4,6 +4,8 @@
 //! scanning row groups.
 
 mod deserialize;
+mod input;
+use input::FileHints;
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -12,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_csv::multi_file::{
     FileExpandResult, FileList, MultiFileBindData, MultiFileOptions, bind_options, combine_union_types,
-    create_file_list, hive_parse, multi_file_parameters, parse_paths,
+    hive_parse, multi_file_parameters,
 };
 use roastedduck_function::cast::{CastFunctionSet, CastParameters};
 use roastedduck_function::{
@@ -280,6 +282,7 @@ fn read_parquet_virtual_columns(
 #[derive(Debug)]
 pub struct ParquetBindData {
     pub files: FileList,
+    hints: Vec<FileHints>,
     /// The file list `EXPLAIN ANALYZE` shows: the patterns given, until filters prune
     /// the expanded files (`GetDisplayFileList`).
     display_paths: Option<Vec<roastedduck_common::ByteString>>,
@@ -319,18 +322,19 @@ impl ParquetBindData {
             .filter_map(|&index| self.files.files.get(index).cloned())
             .collect();
         let mut result = self.with_filters_opt(self.filters.clone());
-        result
-            .union_readers
-            .retain(|reader| files.iter().any(|file| file.as_bytes() == reader.file_name()));
+        result.union_readers = keep
+            .iter()
+            .filter_map(|&i| self.union_readers.get(i).cloned())
+            .collect();
+        result.hints = keep.iter().filter_map(|&i| self.hints.get(i).cloned()).collect();
         let initial = result
             .initial_reader
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        if initial
-            .as_ref()
-            .is_some_and(|reader| !files.iter().any(|file| file.as_bytes() == reader.file_name()))
-        {
-            *initial = None;
+        // Repeated paths can have different open options. Match by
+        // input position, not just by file name.
+        if keep.first() != Some(&0) {
+            *initial = result.union_readers.first().cloned();
         }
         result.files = FileList { files };
         result.display_paths = None;
@@ -346,6 +350,7 @@ impl ParquetBindData {
     fn with_filters_opt(&self, filters: Option<Arc<TableFilterSet>>) -> Self {
         Self {
             files: self.files.clone(),
+            hints: self.hints.clone(),
             display_paths: self.display_paths.clone(),
             names: self.names.clone(),
             types: self.types.clone(),
@@ -394,7 +399,16 @@ impl ParquetBindData {
         {
             return Ok(Arc::clone(reader));
         }
-        Ok(Arc::new(ParquetReader::open(path, self.options.clone())?))
+        if let Some(reader) = self.union_readers.get(index) {
+            return Ok(Arc::clone(reader));
+        }
+        Ok(Arc::new(
+            self.hints
+                .get(index)
+                .cloned()
+                .unwrap_or_default()
+                .open(path, self.options.clone())?,
+        ))
     }
 }
 
@@ -557,8 +571,7 @@ fn read_parquet_bind(
         .inputs
         .first()
         .ok_or_else(|| Error::internal("read_parquet without a file argument"))?;
-    let paths = parse_paths(function_name, first)?;
-    let files = create_file_list(function_name, &paths, "parquet")?;
+    let single = function_name == "read_single_parquet_file";
     let mut file_options = MultiFileOptions::default();
     let mut options = ParquetOptions {
         binary_as_string: setting_bool_checked(context, "binary_as_string")?,
@@ -573,10 +586,16 @@ fn read_parquet_bind(
     };
     set_file_cache_options(context, &mut options)?;
     parse_options(input, &mut file_options, &mut options, context)?;
-    let mut data = bind_files_with_client(
+    let input::Inputs { paths, files, hints } =
+        input::expand(function_name, first, single, file_options.allow_empty)?;
+    if single {
+        file_options.auto_detect_hive_partitioning = false;
+    }
+    let mut data = bind_inputs(
         &context.casts,
         &context.function_client,
         files,
+        hints,
         file_options,
         &options,
     )?;
@@ -605,9 +624,25 @@ pub(crate) fn bind_files_with_client(
     casts: &Arc<CastFunctionSet>,
     client: &Arc<FunctionClient>,
     files: FileList,
+    file_options: MultiFileOptions,
+    options: &ParquetOptions,
+) -> Result<ParquetBindData> {
+    let hints = vec![FileHints::default(); files.files.len()];
+    bind_inputs(casts, client, files, hints, file_options, options)
+}
+
+fn bind_inputs(
+    casts: &Arc<CastFunctionSet>,
+    client: &Arc<FunctionClient>,
+    files: FileList,
+    hints: Vec<FileHints>,
     mut file_options: MultiFileOptions,
     options: &ParquetOptions,
 ) -> Result<ParquetBindData> {
+    if files.files.is_empty() && file_options.allow_empty {
+        file_options.hive_partitioning = false;
+        file_options.auto_detect_hive_partitioning = false;
+    }
     file_options.auto_detect_hive_partitioning(&files, casts)?;
     let mut names = Vec::new();
     let mut types = Vec::new();
@@ -617,7 +652,10 @@ pub(crate) fn bind_files_with_client(
     // The file_row_number column is added by the bind, not by the file schemas.
     let mut file_options_reader = options.clone();
     file_options_reader.file_row_number = false;
-    if !options.schema.is_empty() {
+    if files.files.is_empty() && file_options.allow_empty && options.schema.is_empty() {
+        names.push("empty".into());
+        types.push(LogicalType::BOOLEAN);
+    } else if !options.schema.is_empty() {
         // `BindSchema`: the columns come from the parameter, not from the files.
         if file_options.union_by_name || file_options.hive_partitioning {
             return Err(Error::binder(
@@ -631,7 +669,7 @@ pub(crate) fn bind_files_with_client(
     } else if file_options.union_by_name {
         let mut union_names_map = HashMap::new();
         for (index, path) in files.files.iter().enumerate() {
-            let reader = Arc::new(ParquetReader::open(path, file_options_reader.clone())?);
+            let reader = Arc::new(hints[index].open(path, file_options_reader.clone())?);
             let file_names: Vec<roastedduck_common::ByteString> =
                 reader.columns.iter().map(|column| column.name.clone()).collect();
             let file_types: Vec<LogicalType> = reader
@@ -656,7 +694,7 @@ pub(crate) fn bind_files_with_client(
         let first = files
             .first_file()
             .ok_or_else(|| Error::internal("read_parquet without files"))?;
-        let reader = ParquetReader::open(first, file_options_reader.clone())?;
+        let reader = hints[0].open(first, file_options_reader.clone())?;
         for column in &reader.columns {
             names.push(column.name.clone());
             types.push(column.logical_type.clone());
@@ -681,6 +719,7 @@ pub(crate) fn bind_files_with_client(
     let reader_bind = bind_options(&file_options, &files, &mut types, &mut names)?;
     Ok(ParquetBindData {
         files,
+        hints,
         display_paths: None,
         names,
         types,
@@ -2000,6 +2039,7 @@ fn serialize_multi_file_options(
 
 /// One overload of `read_parquet` / `parquet_scan`.
 fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunction {
+    let single = name == "read_single_parquet_file";
     let mut function = TableFunction::new(name, vec![argument])
         .with_bind(move |input| read_parquet_bind(name, input))
         .with_scan(read_parquet_scan)
@@ -2007,6 +2047,14 @@ fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunc
             let data = bind_data?.as_any().downcast_ref::<ParquetBindData>()?;
             if data.options.explicit_cardinality > 0 {
                 return Some(data.options.explicit_cardinality);
+            }
+            if !data.options.schema.is_empty()
+                && let Some(bytes) = data
+                    .hints
+                    .iter()
+                    .try_fold(0u64, |sum, hint| sum.checked_add(hint.size?))
+            {
+                return Some((bytes / 10).max(1));
             }
             match data.files.expand_result() {
                 FileExpandResult::MultipleFiles => {
@@ -2016,6 +2064,13 @@ fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunc
             }
         });
     function.named_parameters = read_parquet_parameters();
+    if single {
+        let multi = multi_file_parameters();
+        function.named_parameters.retain(|(name, _)| {
+            !matches!(name.as_str(), "file_row_number" | "schema")
+                && !multi.iter().any(|(key, _)| key == name)
+        });
+    }
     // DuckDB 2.0.1's MultiFileBindData does not support statement
     // caching, and its Parquet scan has no serialization callbacks.
     // Preserve the existing codec for explicitly serialized older plans.
@@ -2027,7 +2082,13 @@ fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunc
     function.filter_prune = true;
     function.pushdown_filters = Some(Arc::new(read_parquet_pushdown_filters));
     function.empty_column = true;
-    function.get_virtual_columns = Some(Arc::new(read_parquet_virtual_columns));
+    function.get_virtual_columns = Some(Arc::new(move |data| {
+        let mut columns = read_parquet_virtual_columns(data);
+        if single {
+            columns.retain(|(id,_,_)| matches!(*id,COLUMN_IDENTIFIER_FILE_ROW_NUMBER|COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER));
+        }
+        columns
+    }));
     function.statistics = Some(Arc::new(read_parquet_statistics));
     function.get_partition_stats = Some(Arc::new(read_parquet_partition_stats));
     // `MultiFileGetPartitionInfo`.
@@ -2040,12 +2101,27 @@ fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunc
     }));
     function.projected_output = true;
     function.parallel_scan = Some(read_parquet_parallel());
+    if single {
+        function.get_row_id_columns = Some(Arc::new(|_| vec![COLUMN_IDENTIFIER_FILE_ROW_NUMBER]));
+        function.serialize = None;
+        function.deserialize = None;
+        function.get_partition_info = None;
+        return function;
+    }
     function.file_filter_pushdown = Some(read_parquet_file_filter_pushdown());
     // `ParquetGetRowIdColumns`.
     function.get_row_id_columns = Some(Arc::new(|_| {
         vec![COLUMN_IDENTIFIER_FILE_INDEX, COLUMN_IDENTIFIER_FILE_ROW_NUMBER]
     }));
     function
+}
+
+/// A literal file path or file struct, without globbing or directory partitions.
+pub fn single_file_function() -> TableFunctionSet {
+    let name = "read_single_parquet_file";
+    let mut set = TableFunctionSet::new(name);
+    set.add(read_parquet_function(name, LogicalType::ANY));
+    set
 }
 
 /// `read_parquet` and `parquet_scan` (`ParquetScanFunction::GetFunctionSet`).
@@ -2057,8 +2133,9 @@ pub fn read_parquet_functions() -> Vec<TableFunctionSet> {
             set.add(read_parquet_function(name, LogicalType::VARCHAR));
             set.add(read_parquet_function(
                 name,
-                LogicalType::list(LogicalType::VARCHAR),
+                LogicalType::list(LogicalType::ANY),
             ));
+            set.add(read_parquet_function(name,LogicalType::variant()));
             set
         })
         .collect()

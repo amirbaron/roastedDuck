@@ -8,7 +8,7 @@ use roastedduck_storage::TableFilter;
 use roastedduck_types::{LogicalType, Sel, SelectionVector, Value, Vector, VectorKind};
 
 use crate::column_reader::{ChildProjection, ColumnReader, ReaderContext, RowNumberReader, StructReader};
-use crate::file::{ParquetFile, load_metadata};
+use crate::file::{ParquetFile, load_metadata_with_size};
 use crate::schema::{ColumnSchema, ParquetOptions, SchemaKind, SchemaParser};
 use crate::thrift::FileMetaData;
 
@@ -36,7 +36,15 @@ pub struct ParquetReader {
 impl ParquetReader {
     /// Opens `path` and parses its footer and schema (`ParquetReader::ParquetReader`);
     /// with a metadata cache, a cached footer of the unchanged file is reused.
-    pub fn open(path: &[u8], mut options: ParquetOptions) -> Result<Self> {
+    pub fn open(path: &[u8], options: ParquetOptions) -> Result<Self> {
+        Self::open_with_footer(path, options, None)
+    }
+
+    pub(crate) fn open_with_footer(
+        path: &[u8],
+        mut options: ParquetOptions,
+        footer_size: Option<u64>,
+    ) -> Result<Self> {
         // Remote footer reads use the same bounded 16–256 KiB estimate as C++.
         // Row-group buffering remains controlled independently by `prefetch`.
         let file = Arc::new(ParquetFile::open(
@@ -49,7 +57,7 @@ impl ParquetReader {
             && file.handle().can_seek()?;
         let prefetch_footer = options.prefetch;
         if let Some(key) = &options.encryption {
-            let loaded = load_metadata(&file, Some(key), prefetch_footer)?;
+            let loaded = load_metadata_with_size(&file, Some(key), prefetch_footer, footer_size)?;
             let decryption = loaded.decryption.map(Arc::new);
             let mut reader =
                 Self::from_metadata(file, Arc::new(loaded.metadata), loaded.footer_len, options)?;
@@ -59,12 +67,13 @@ impl ParquetReader {
         if let Some(cache) = &options.metadata_cache {
             let key = CachedMetadata::key(path);
             if let Some(entry) = cache.get::<CachedMetadata>(&key)
+                && footer_size.is_none_or(|bytes| bytes == u64::from(entry.footer_len))
                 && entry.is_valid_for(file.handle())?
             {
                 let metadata = Arc::clone(&entry.metadata);
                 return Self::from_metadata(file, metadata, entry.footer_len, options);
             }
-            let loaded = load_metadata(&file, None, prefetch_footer)?;
+            let loaded = load_metadata_with_size(&file, None, prefetch_footer, footer_size)?;
             let metadata = Arc::new(loaded.metadata);
             let handle = file.handle();
             cache.put(
@@ -79,7 +88,7 @@ impl ParquetReader {
             );
             return Self::from_metadata(file, metadata, loaded.footer_len, options);
         }
-        let loaded = load_metadata(&file, None, prefetch_footer)?;
+        let loaded = load_metadata_with_size(&file, None, prefetch_footer, footer_size)?;
         Self::from_metadata(file, Arc::new(loaded.metadata), loaded.footer_len, options)
     }
 
