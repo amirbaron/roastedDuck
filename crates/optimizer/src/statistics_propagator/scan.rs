@@ -11,6 +11,12 @@ fn derive(expr: &Expression, input: &[BaseStatistics], settings: DivisionSetting
     match &expr.kind {
         ExpressionKind::Reference(r) => {
             let stats = input.get(r.index as usize)?;
+            // A LIST segment stores offsets. Its validity lives in a
+            // separate column, so neither flag is set on the offsets.
+            // Missing validity evidence cannot prove all rows are NULL.
+            if !stats.can_have_null() && !stats.can_have_no_null() {
+                return None;
+            }
             (&expr.return_type == stats.logical_type()).then(|| stats.clone())
         }
         ExpressionKind::Constant(c) => Some(BaseStatistics::from_constant(&c.value)),
