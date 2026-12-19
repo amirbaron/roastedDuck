@@ -709,6 +709,14 @@ impl Value {
             out.extend_from_slice(b"NULL");
             return Ok(());
         }
+        // Mirror NestedToVarcharCast::WrapChildCast for materialized values.
+        // A VARIANT's physical layout is nested even when it holds a scalar.
+        if self.ty.id() == LogicalTypeId::Variant {
+            let data = crate::variant::VariantData::from_value(self)?
+                .ok_or_else(|| Error::internal("VARIANT value without data"))?;
+            let value = data.to_sql_value(0)?;
+            return value.write_element(Self::child_quoting(Some(value.logical_type())), out);
+        }
         match quoting {
             None => self.write_text(out),
             Some(quoting) => {

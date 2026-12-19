@@ -502,7 +502,11 @@ impl<'c> Converter<'c> {
                 return Ok((vec![Value::null(target.clone()); items.len()], false));
             }
         };
-        if let Some(values) = converted {
+        if let Some(mut values) = converted {
+            if target.id() == L::Map {
+                let success = self.verify_maps(&mut values);
+                return Ok((values, success));
+            }
             return Ok((values, true));
         }
         // Fall back to converting each value and casting it. Unlike the primitive path, every
@@ -511,19 +515,67 @@ impl<'c> Converter<'c> {
         // matching member) gives their error, not the binder's.
         let mut all_valid = true;
         let mut values = Vec::with_capacity(items.len());
+        // A VARIANT map is an array of entry objects. Retry the LIST
+        // conversion per row, since LIST -> MAP is not a normal SQL cast.
+        let entries = if target.id() == L::Map {
+            target.child_type().cloned().map(LogicalType::list)
+        } else {
+            None
+        };
         for item in items {
             let value = match item {
                 Some((data, index)) => data.to_sql_value(*index)?,
                 None => Value::null(LogicalType::SQLNULL),
             };
-            if let Ok(value) = value.try_cast_as(self.casts, target, false) {
-                values.push(value);
+            if let Ok(value) = value.try_cast_as(self.casts, entries.as_ref().unwrap_or(target), false) {
+                values.push(value.reinterpret(target.clone()));
             } else {
                 values.push(Value::null(target.clone()));
                 all_valid = false;
             }
         }
+        if entries.is_some() {
+            all_valid &= self.verify_maps(&mut values);
+        }
         Ok((values, all_valid))
+    }
+
+    /// Check keys after conversion, since distinct inputs can cast to the
+    /// same key. Preserve both entry order and the other rows of a TRY_CAST.
+    fn verify_maps(&mut self, maps: &mut [Value]) -> bool {
+        let mut valid = true;
+        for map in maps {
+            let Some(entries) = map.children() else {
+                continue;
+            };
+            let mut keys = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let Some(key) = entry.children().and_then(|fields| fields.first()) else {
+                    break;
+                };
+                if key.is_null() {
+                    break;
+                }
+                keys.push(key);
+            }
+            if keys.len() != entries.len() {
+                self.set_error_if_empty("Map keys can not be NULL.".into());
+            } else {
+                // SQL equality treats both signs of zero as one key. Value's
+                // structural equality compares their bit patterns instead.
+                keys.sort_unstable_by(|a, b| a.compare_not_distinct(b).unwrap_or(std::cmp::Ordering::Equal));
+                if !keys
+                    .windows(2)
+                    .any(|pair| pair[0].compare_not_distinct(pair[1]) == Some(std::cmp::Ordering::Equal))
+                {
+                    continue;
+                }
+                self.set_error_if_empty("Map keys must be unique.".into());
+            }
+            *map = Value::null(map.logical_type().clone());
+            valid = false;
+        }
+        valid
     }
 
     /// `CastVariantToPrimitive`.

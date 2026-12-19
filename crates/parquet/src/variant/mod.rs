@@ -279,7 +279,18 @@ impl DecodeFrame {
         match &mut self.value {
             VariantValue::Object(fields) => {
                 let id = read_le(self.id_width, data, &mut self.ids)?;
-                VariantValue::add_child(fields, metadata.strings.get(id).ok_or_else(corrupt_value)?, child);
+                let key = metadata.strings.get(id).ok_or_else(corrupt_value)?;
+                // Field IDs may alias the same dictionary text. Uniqueness
+                // applies to decoded keys within this object only.
+                if fields.insert(key.clone(), child).is_some() {
+                    return Err(Error::new_bytes(
+                        ErrorKind::InvalidInput,
+                        roastedduck_common::byte_format!(
+                            "Invalid VARIANT: object contains the key \"{key}\" more than once"
+                        )
+                        .into_bytes(),
+                    ));
+                }
             }
             VariantValue::Array(items) => items.push(child),
             _ => return Err(corrupt_value()),

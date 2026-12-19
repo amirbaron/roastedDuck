@@ -411,6 +411,11 @@ impl CastFunctionSet {
     fn default_cast(&self, source: &LogicalType, target: &LogicalType) -> Result<Option<BoundCastInfo>> {
         use LogicalTypeId as L;
         if target.id() == L::Variant {
+            // TYPE has no VARIANT representation, even inside a non-NULL
+            // container. The normal unsupported cast still accepts NULL rows.
+            if source.contains_type(|ty| ty.id() == L::Type) {
+                return Ok(None);
+            }
             return Ok(Some(variant::to_variant()));
         }
         if target.id() == L::Union && !matches!(source.id(), L::Union | L::SqlNull | L::Variant) {
