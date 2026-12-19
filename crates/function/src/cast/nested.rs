@@ -36,7 +36,7 @@ impl<'a> NestedInput<'a> {
                 rows: count,
                 constant: false,
             },
-            VectorKind::Dictionary | VectorKind::Sequence => Self {
+            VectorKind::Dictionary | VectorKind::Sequence | VectorKind::Shredded => Self {
                 vector: Cow::Owned(source.flattened(count)),
                 rows: count,
                 constant: false,

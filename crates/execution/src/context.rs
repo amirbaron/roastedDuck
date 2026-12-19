@@ -67,6 +67,8 @@ pub struct QueryClient {
     /// `debug_verify_vector`: with `dictionary_expression`, the query's expression
     /// executors turn their flat results into dictionary vectors.
     pub debug_verify_vector: crate::operators::DebugVectorVerification,
+    /// Session casts for expression verification through VARIANT.
+    pub verification_casts: Option<Arc<roastedduck_function::cast::CastFunctionSet>>,
 }
 
 /// `ClientContext::QUERY_DEADLINE_ERROR`.

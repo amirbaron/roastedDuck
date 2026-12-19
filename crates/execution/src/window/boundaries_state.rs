@@ -145,7 +145,7 @@ impl<'a> WindowInputExpression<'a> {
                 column: Some(Cow::Borrowed(column)),
                 scalar: false,
             },
-            VectorKind::Dictionary | VectorKind::Sequence => Self {
+            VectorKind::Dictionary | VectorKind::Sequence | VectorKind::Shredded => Self {
                 column: Some(Cow::Owned(column.flattened(chunk.len()))),
                 scalar: false,
             },

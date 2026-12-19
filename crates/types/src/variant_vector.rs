@@ -223,6 +223,9 @@ impl<'a> VariantVectorView<'a> {
 /// NULL. Like DuckDB's, the result shares the keys, children and data of the input and only
 /// remaps value 0 of each row.
 pub fn extract(input: &Vector, path: &[VariantPathComponent], count: usize) -> Result<Vector> {
+    if let Some(shredded) = input.shredded_data() {
+        return shredded.extract(path, count);
+    }
     let Some(view) = VariantVectorView::new(input) else {
         return extract_rows(input, path, count);
     };

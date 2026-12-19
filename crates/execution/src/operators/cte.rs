@@ -727,6 +727,7 @@ impl PhysicalRecursiveCte {
             verify_parallelism: ctx.client.verify_parallelism,
             force_fetch_row: ctx.client.force_fetch_row,
             debug_verify_vector: ctx.client.debug_verify_vector,
+            verification_casts: ctx.client.verification_casts.clone(),
             ..QueryOptions::default()
         };
         let state = match recursive {

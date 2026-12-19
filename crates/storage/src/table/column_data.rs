@@ -447,48 +447,9 @@ fn find_shredded_column(
 /// 2.0.1 `VariantUtils::ShreddedCastMatchesVariantCast`: whether casting the shredded values
 /// gives what casting the VARIANT would.
 fn shredded_cast_matches_variant_cast(shredded_type: &LogicalType, target: &LogicalType) -> bool {
-    use LogicalTypeId as L;
-    if target.id() == L::Variant || shredded_type == target {
-        return true;
-    }
-    // Casts to JSON serialize the VARIANT, and the VARIANT cast has no conversion to, e.g.,
-    // ENUM or UNION (`VariantSupportsType`).
-    if target.alias().is_some_and(|alias| alias.as_bytes().eq_ignore_ascii_case(b"JSON")) {
-        return false;
-    }
-    matches!(
-        target.id(),
-        L::Boolean
-            | L::TinyInt
-            | L::SmallInt
-            | L::Integer
-            | L::BigInt
-            | L::HugeInt
-            | L::UTinyInt
-            | L::USmallInt
-            | L::UInteger
-            | L::UBigInt
-            | L::UHugeInt
-            | L::Float
-            | L::Double
-            | L::Varchar
-            | L::Blob
-            | L::Uuid
-            | L::Date
-            | L::Time
-            | L::TimeNs
-            | L::TimestampSec
-            | L::TimestampMs
-            | L::Timestamp
-            | L::TimestampNs
-            | L::TimeTz
-            | L::TimestampTz
-            | L::TimestampTzNs
-            | L::Interval
-            | L::Bit
-            | L::Geometry
-            | L::Decimal
-    )
+    target.id() == LogicalTypeId::Variant
+        || shredded_type == target
+        || roastedduck_types::variant::supports_typed_value(target)
 }
 
 /// A field a scan of a STRUCT column reads (DuckDB's `StructColumnDataChild`).
@@ -1792,11 +1753,10 @@ impl ColumnData {
         shredded.scan_into(None, shredded_state, &mut shredded_values, count, 0)?;
         let mut validity_values = Vector::flat(LogicalType::BOOLEAN, count.max(1));
         let scanned = validity.scan_into(updates, validity_state, &mut validity_values, count, 0)?;
-        let values = super::variant_column_data::unshred_rows(
-            &unshredded_values,
-            &shredded_values,
+        let values = super::variant_column_data::from_shredded_columns(
+            unshredded_values,
+            shredded_values,
             scanned,
-            &self.ty,
         )?;
         if result_offset == 0 {
             *result = values;

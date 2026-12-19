@@ -11,8 +11,7 @@ use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, SelectionVector, 
 use crate::operator::{ErasedOperator, PhysicalOperator, PhysicalRef, set_estimated_cardinality};
 use crate::{ExecutionContext, Operator, OperatorResult};
 
-/// The values of `debug_verify_vector` roastedDuck performs (DuckDB's
-/// `DebugVectorVerification`; `variant_vector` and `shredded_vector` are refused when set).
+/// The modes of DuckDB's `debug_verify_vector` setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DebugVectorVerification {
     #[default]
@@ -28,6 +27,10 @@ pub enum DebugVectorVerification {
     SequenceOperator,
     /// The lists of the plan's output keep their elements in reverse order.
     NestedShuffle,
+    /// Round-trip supported expression results through VARIANT.
+    VariantVector,
+    /// Partially shred each VARIANT expression using its first row.
+    ShreddedVector,
 }
 
 impl DebugVectorVerification {
@@ -41,6 +44,8 @@ impl DebugVectorVerification {
             ("constant_operator", Self::ConstantOperator),
             ("sequence_operator", Self::SequenceOperator),
             ("nested_shuffle", Self::NestedShuffle),
+            ("variant_vector", Self::VariantVector),
+            ("shredded_vector", Self::ShreddedVector),
         ]
         .into_iter()
         .find_map(|(candidate, mode)| candidate.eq_ignore_ascii_case(name).then_some(mode))
@@ -49,7 +54,10 @@ impl DebugVectorVerification {
     /// Whether the mode puts a [`PhysicalVerifyVector`] on top of the plan
     /// (`PhysicalPlanGenerator::PlanInternal`).
     pub fn verifies_operators(self) -> bool {
-        !matches!(self, Self::None | Self::DictionaryExpression)
+        matches!(
+            self,
+            Self::DictionaryOperator | Self::ConstantOperator | Self::SequenceOperator | Self::NestedShuffle
+        )
     }
 }
 
@@ -137,7 +145,10 @@ impl Operator for PhysicalVerifyVector {
             }
             DebugVectorVerification::ConstantOperator => emit_constant(input, output, state.row)?,
             DebugVectorVerification::SequenceOperator => emit_sequence(input, output, state.row)?,
-            DebugVectorVerification::None | DebugVectorVerification::DictionaryExpression => {
+            DebugVectorVerification::None
+            | DebugVectorVerification::DictionaryExpression
+            | DebugVectorVerification::VariantVector
+            | DebugVectorVerification::ShreddedVector => {
                 output.set_columns(input.columns().to_vec(), count);
                 return Ok(OperatorResult::NeedMoreInput);
             }

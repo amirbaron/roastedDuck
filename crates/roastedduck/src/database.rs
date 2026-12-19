@@ -6732,6 +6732,9 @@ impl Connection {
             force_fetch_row: self.settings.enabled("debug_force_fetch_row"),
             stack,
             deadline: self.query_deadline,
+            verification_casts: (self.settings.debug_verify_vector()
+                == roastedduck_execution::operators::DebugVectorVerification::VariantVector)
+                .then(|| self.casts()),
             debug_verify_vector: self.settings.debug_verify_vector(),
         };
         let execution = match QueryExecution::new(root, env, &options) {

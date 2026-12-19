@@ -10,6 +10,9 @@
 //! and the `untyped_value_index` of the shredded column points at them. Scans of a
 //! shredded column put the values back together ([`unshred_rows`]).
 
+mod shredded_vector;
+pub use shredded_vector::{debug_shred, from_shredded_columns};
+
 use std::collections::{BTreeMap, HashMap};
 
 use roastedduck_common::libcxx::{UnorderedOrder, string_hash};
@@ -176,12 +179,17 @@ impl ShreddingAnalysis {
     /// `VariantShreddingStats::GetShreddedType`: the type to shred the values on, if the
     /// values suggest any.
     pub(crate) fn shredded_type(&self) -> Result<Option<LogicalType>> {
-        self.shredded_type_of(0, None)
+        self.shredded_type_of(0, None, false)
     }
 
     /// `GetShreddedTypeInternal`: the shredded type of `column`, whose parent OBJECTs number
     /// `parent_count`.
-    fn shredded_type_of(&self, column: usize, parent_count: Option<u64>) -> Result<Option<LogicalType>> {
+    fn shredded_type_of(
+        &self,
+        column: usize,
+        parent_count: Option<u64>,
+        force_partial: bool,
+    ) -> Result<Option<LogicalType>> {
         let stats = &self.columns[column];
         if parent_count.is_some_and(|parent_count| stats.total_count > parent_count) {
             return Err(Error::internal(
@@ -194,7 +202,7 @@ impl ShreddingAnalysis {
             // All NULL: shred on INTEGER.
             return Ok(Some(wrap_shredded(
                 LogicalType::INTEGER,
-                null_count == total_value_count,
+                !force_partial && null_count == total_value_count,
             )));
         }
         let mut max_count = 0;
@@ -213,7 +221,7 @@ impl ShreddingAnalysis {
         if max_count == 0 {
             return Ok(None);
         }
-        let fully_consistent = max_count == total_value_count;
+        let fully_consistent = !force_partial && max_count == total_value_count;
         let type_id = V::from_u8(type_index as u8)?;
         let typed = match type_id {
             V::Object => {
@@ -224,7 +232,9 @@ impl ShreddingAnalysis {
                     if name.is_empty() {
                         continue;
                     }
-                    if let Some(field_type) = self.shredded_type_of(*field_column, Some(total_value_count))? {
+                    if let Some(field_type) =
+                        self.shredded_type_of(*field_column, Some(total_value_count), force_partial)?
+                    {
                         fields.push((name.clone(), field_type));
                     }
                 }
@@ -238,7 +248,7 @@ impl ShreddingAnalysis {
                 let element = stats
                     .element
                     .ok_or_else(|| Error::internal("ARRAY values without element statistics"))?;
-                let Some(element_type) = self.shredded_type_of(element, None)? else {
+                let Some(element_type) = self.shredded_type_of(element, None, force_partial)? else {
                     return Ok(None);
                 };
                 LogicalType::list(element_type)
@@ -774,7 +784,7 @@ fn value_is_shredded(
 }
 
 /// `UnshreddedObjectChildren`: the positions of the fields of an OBJECT that the shredded
-/// STRUCT `typed_type` has no field for (case-insensitively).
+/// STRUCT `typed_type` has no field for. VARIANT keys are case-sensitive.
 fn unshredded_object_children(
     data: &VariantData,
     value_index: u32,
@@ -787,7 +797,7 @@ fn unshredded_object_children(
         let key = data.child_key(data.child(nested, index)?)?;
         if !shredded_fields
             .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case(key))
+            .any(|(name, _)| name == key)
         {
             result.push(index);
         }

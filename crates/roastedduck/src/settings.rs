@@ -424,16 +424,7 @@ fn check_external_file_cache_block_size(option: &str, value: &Value) -> Result<(
     Ok(())
 }
 
-/// The values of debug options that switch on a verification roastedDuck does not perform
-/// yet, while the option's other values are performed.
-const UNSUPPORTED_VERIFICATION_MODES: [(&str, &[&str]); 1] = [
-    // A round trip of every expression result through VARIANT, and VARIANT shredding.
-    ("debug_verify_vector", &["variant_vector", "shredded_vector"]),
-];
-
-/// Refuses to switch on a verification roastedDuck does not perform (see
-/// [`UNSUPPORTED_VERIFICATION_MODES`]).
-fn check_supported_verification(option: &str, value: &Value) -> Result<()> {
+fn check_order_verification(option: &str, value: &Value) -> Result<()> {
     if value.is_null() {
         return Ok(());
     }
@@ -445,17 +436,6 @@ fn check_supported_verification(option: &str, value: &Value) -> Result<()> {
         let text = value.to_varchar()?.to_uppercase();
         if !values.contains(&text.as_str()) {
             return Err(enum_value_error(&text, enum_name, values));
-        }
-    }
-    if let Some((_, modes)) = UNSUPPORTED_VERIFICATION_MODES
-        .iter()
-        .find(|(name, _)| *name == option)
-    {
-        let text = value.to_varchar()?;
-        if let Some(mode) = modes.iter().find(|mode| mode.eq_ignore_ascii_case(&text)) {
-            return Err(Error::not_implemented(format!(
-                "{option} = '{mode}' is not supported yet: roastedDuck does not perform this verification"
-            )));
         }
     }
     Ok(())
@@ -496,12 +476,10 @@ pub(crate) fn check_value(option: &str, value: &Value) -> Result<()> {
                 definition.name
             )));
         }
-        // A value that is no member of the enum gets the enum's error, also for a
-        // verification roastedDuck refuses.
         check_enum_value(value, enum_name, values)?;
-        return check_supported_verification(option, value);
+        return check_order_verification(option, value);
     }
-    check_supported_verification(option, value)?;
+    check_order_verification(option, value)?;
     let null_check = |message: &str| -> Result<()> {
         if value.is_null() {
             Err(Error::invalid_input(message.to_owned()))

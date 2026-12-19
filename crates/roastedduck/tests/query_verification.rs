@@ -96,6 +96,8 @@ fn vector_verification_changes_the_vectors_not_the_rows() -> Result<()> {
         "constant_operator",
         "sequence_operator",
         "nested_shuffle",
+        "variant_vector",
+        "shredded_vector",
     ] {
         connection.query(format!("SET debug_verify_vector = '{mode}'"))?;
         assert_eq!(rows(&connection.query(query)?), expected, "{mode}");
@@ -118,29 +120,39 @@ fn vector_verification_changes_the_vectors_not_the_rows() -> Result<()> {
     Ok(())
 }
 
-/// The verifications roastedDuck does not perform are refused, by `SET` in any scope and
-/// at start-up, instead of running unverified.
+/// Exercise both the startup and SET paths. A list is not eligible for the
+/// ordinary typed cast, so its representation shows whether DebugShred ran.
 #[test]
-fn unported_verifications_are_refused_on_every_path() -> Result<()> {
-    for (name, value) in [
-        ("debug_verify_vector", "variant_vector"),
-        ("debug_verify_vector", "shredded_vector"),
-    ] {
-        let database = Database::open_in_memory()?;
+fn variant_verification_modes_are_scoped() -> Result<()> {
+    for mode in ["variant_vector", "shredded_vector"] {
+        let config = roastedduck::Config::default().with_option("debug_verify_vector", Value::varchar(mode));
+        let database = Database::open(":memory:", &config)?;
         let mut connection = database.connect()?;
-        for scope in ["", "GLOBAL ", "SESSION "] {
-            let error = connection
-                .query(format!("SET {scope}{name} = '{value}'"))
-                .expect_err("an unported verification must be refused");
-            assert_eq!(error.kind(), ErrorKind::NotImplemented, "SET {scope}{name}");
-            if name == "debug_verify_vector" {
-                // The refused mode is named, as the option's other modes are performed.
-                assert!(error.raw_message().contains(&format!("{name} = '{value}'")));
+        let query =
+            "SELECT vector_type([i]::VARIANT), vector_type(42), [i]::VARIANT::INT[] FROM range(3)t(i)";
+        let expected = if mode == "shredded_vector" {
+            "SHREDDED_VECTOR"
+        } else {
+            "FLAT_VECTOR"
+        };
+        for scope in [None, Some("GLOBAL "), Some("SESSION "), Some("")] {
+            if let Some(scope) = scope {
+                connection.query(format!("SET {scope}debug_verify_vector = '{mode}'"))?;
             }
+            let values = connection.query(query)?;
+            assert_eq!(values.value(0, 0), Value::varchar(expected), "{mode} {scope:?}");
+            assert_eq!(values.value(1, 0), Value::varchar("CONSTANT_VECTOR"));
+            assert_eq!(values.value(2, 2).to_varchar()?, "[2]");
         }
-        let config = roastedduck::Config::default().with_option(name, Value::varchar(value));
-        let error = Database::open(":memory:", &config).expect_err("refused at start-up");
-        assert_eq!(error.kind(), ErrorKind::NotImplemented, "open with {name}");
+        connection.query("RESET debug_verify_vector")?;
+        connection.query("SET debug_verify_vector = 'none'")?;
+        // A SESSION value still wins over the default (GLOBAL) scope.
+        assert_eq!(connection.query(query)?.value(0, 0), Value::varchar(expected));
+        connection.query("RESET SESSION debug_verify_vector")?;
+        assert_eq!(
+            connection.query(query)?.value(0, 0),
+            Value::varchar("FLAT_VECTOR")
+        );
     }
     // Their default values are accepted, and `debug_verify_blocks` is performed (M5).
     let database = Database::open_in_memory()?;

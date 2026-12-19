@@ -416,7 +416,7 @@ impl CastFunctionSet {
             if source.contains_type(|ty| ty.id() == L::Type) {
                 return Ok(None);
             }
-            return Ok(Some(variant::to_variant()));
+            return Ok(Some(variant::to_variant(source)));
         }
         if target.id() == L::Union && !matches!(source.id(), L::Union | L::SqlNull | L::Variant) {
             return structs::to_union(self, source, target).map(Some);

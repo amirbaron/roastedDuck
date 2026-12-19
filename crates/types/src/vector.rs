@@ -19,6 +19,21 @@ pub enum VectorKind {
     Dictionary,
     /// Row `i` holds `start + i * increment` (integer types only).
     Sequence,
+    /// A VARIANT split into typed fields and a per-row pool of other values.
+    Shredded,
+}
+
+/// The storage and Parquet readers own the physical shredding layout.
+/// Generic vector operations use the checked, resolved VARIANT view. Path
+/// extraction can instead project typed columns and their overflow pool.
+pub trait ShreddedVariant: std::fmt::Debug + Send + Sync {
+    /// Flat VARIANT view with the same rows as the two components.
+    fn resolved(&self) -> &Vector;
+    fn retained_buffer_bytes(&self) -> usize;
+    fn slice(&self, sel: &SelectionVector) -> Vector;
+    fn extract(&self, path: &[crate::variant::VariantPathComponent], count: usize) -> Result<Vector>;
+    /// Direct access when every non-null row uses one primitive type.
+    fn primitive(&self) -> Option<&Vector>;
 }
 
 /// A whole dictionary of a storage segment, shared by the dictionary vectors scanned from
@@ -229,6 +244,7 @@ struct Flat {
 #[derive(Clone, Debug)]
 enum Repr {
     Flat(Flat),
+    Shredded(Arc<dyn ShreddedVariant>),
     Constant(Flat),
     /// Invariant: `child` is always flat (slicing a dictionary composes selections).
     Dictionary {
@@ -294,6 +310,22 @@ impl Vector {
     /// A flat vector with room for `capacity` rows, all zero/valid.
     pub fn flat(ty: LogicalType, capacity: usize) -> Self {
         Self::flat_with(ty, capacity, RawBuffer::zeroed)
+    }
+
+    /// Keep a shredded VARIANT immutable until a consumer requests a write.
+    pub fn shredded(data: Arc<dyn ShreddedVariant>) -> Self {
+        debug_assert_eq!(data.resolved().kind(), VectorKind::Flat);
+        Self {
+            ty: data.resolved().logical_type().clone(),
+            repr: Repr::Shredded(data),
+        }
+    }
+
+    pub fn shredded_data(&self) -> Option<&dyn ShreddedVariant> {
+        match &self.repr {
+            Repr::Shredded(data) => Some(data.as_ref()),
+            _ => None,
+        }
     }
 
     /// A dictionary vector over a whole storage dictionary (DuckDB's
@@ -417,6 +449,9 @@ impl Vector {
 
     /// Turns a flat vector into a constant vector whose value is slot 0.
     pub fn make_constant(&mut self) {
+        if let Repr::Shredded(data) = &self.repr {
+            self.repr = data.resolved().repr.clone();
+        }
         if let Repr::Flat(flat) = &self.repr {
             self.repr = Repr::Constant(flat.clone());
         }
@@ -475,6 +510,7 @@ impl Vector {
     pub fn slice(&self, sel: &SelectionVector) -> Self {
         let repr = match &self.repr {
             Repr::Constant(_) => return self.clone(),
+            Repr::Shredded(data) => return data.slice(sel),
             Repr::Sequence { .. } => {
                 let mut flat = self.clone();
                 flat.flatten(sel.as_slice().iter().map(|&i| i as usize + 1).max().unwrap_or(0));
@@ -578,6 +614,7 @@ impl Vector {
             Repr::Flat(flat) | Repr::Constant(flat) => flat,
             Repr::Dictionary { child, .. } => return child.retained_buffer_bytes(),
             Repr::Sequence { .. } => return 0,
+            Repr::Shredded(data) => return data.retained_buffer_bytes(),
         };
         let extra = match &flat.aux {
             Aux::None => 0,
@@ -620,6 +657,7 @@ impl Vector {
     pub fn kind(&self) -> VectorKind {
         match self.repr {
             Repr::Flat(_) => VectorKind::Flat,
+            Repr::Shredded(_) => VectorKind::Shredded,
             Repr::Constant(_) => VectorKind::Constant,
             Repr::Dictionary { .. } => VectorKind::Dictionary,
             Repr::Sequence { .. } => VectorKind::Sequence,
@@ -635,12 +673,16 @@ impl Vector {
         match &self.repr {
             Repr::Flat(flat) | Repr::Constant(flat) => flat,
             Repr::Dictionary { child, .. } => child.storage(),
+            Repr::Shredded(data) => data.resolved().storage(),
             Repr::Sequence { .. } => unreachable!("sequence vectors have no storage; flatten first"),
         }
     }
 
     /// Mutable storage; dictionaries and sequences are flattened first.
     fn storage_mut(&mut self) -> &mut Flat {
+        if let Repr::Shredded(data) = &self.repr {
+            self.repr = data.resolved().repr.clone();
+        }
         if matches!(self.repr, Repr::Dictionary { .. } | Repr::Sequence { .. }) {
             let count = match &self.repr {
                 Repr::Dictionary { sel, .. } => sel.len(),
@@ -650,7 +692,7 @@ impl Vector {
         }
         match &mut self.repr {
             Repr::Flat(flat) | Repr::Constant(flat) => flat,
-            Repr::Dictionary { .. } | Repr::Sequence { .. } => unreachable!("flattened above"),
+            Repr::Dictionary { .. } | Repr::Sequence { .. } | Repr::Shredded(_) => unreachable!("flattened above"),
         }
     }
 
@@ -708,7 +750,7 @@ impl Vector {
     #[inline]
     pub fn sel(&self) -> Sel<'_> {
         match &self.repr {
-            Repr::Flat(_) => Sel::Identity,
+            Repr::Flat(_) | Repr::Shredded(_) => Sel::Identity,
             Repr::Constant(_) => Sel::Constant,
             Repr::Dictionary { sel, .. } => Sel::Indices(sel.as_slice()),
             Repr::Sequence { .. } => unreachable!("sequence vectors must be flattened before access"),
@@ -1059,6 +1101,7 @@ impl Vector {
     pub fn flatten(&mut self, count: usize) {
         match &self.repr {
             Repr::Flat(_) => {}
+            Repr::Shredded(data) => self.repr = data.resolved().repr.clone(),
             Repr::Constant(_) => {
                 let sel = SelectionVector::new(vec![0; count]);
                 *self = self.gather(&sel);
@@ -1278,7 +1321,7 @@ impl Vector {
     /// Like `gather`, but `sel` selects logical rows of any representation.
     fn gather_rows(&self, sel: &SelectionVector) -> Self {
         match &self.repr {
-            Repr::Flat(_) => self.gather(sel),
+            Repr::Flat(_) | Repr::Shredded(_) => self.gather(sel),
             Repr::Constant(_) => self.gather(&SelectionVector::new(vec![0; sel.len()])),
             Repr::Dictionary {
                 sel: inner, child, ..

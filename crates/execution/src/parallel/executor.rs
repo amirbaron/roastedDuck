@@ -71,6 +71,8 @@ pub struct QueryOptions {
     /// `debug_verify_vector`: with `dictionary_expression`, the query's expressions turn
     /// their flat results into dictionary vectors (`ExpressionExecutor::Verify`).
     pub debug_verify_vector: crate::operators::DebugVectorVerification,
+    /// Session casts for expression verification through VARIANT.
+    pub verification_casts: Option<Arc<roastedduck_function::cast::CastFunctionSet>>,
 }
 
 impl Default for QueryOptions {
@@ -89,6 +91,7 @@ impl Default for QueryOptions {
             force_fetch_row: false,
             deadline: None,
             debug_verify_vector: crate::operators::DebugVectorVerification::None,
+            verification_casts: None,
         }
     }
 }
@@ -189,6 +192,7 @@ impl QueryExecution {
             estimates: options.estimates.clone(),
             deadline: options.deadline,
             debug_verify_vector: options.debug_verify_vector,
+            verification_casts: options.verification_casts.clone(),
         });
         let mut states = OperatorStates::default();
         let epoch = recursive.map(|recursive| recursive.prepare(&graph, &mut states, env.threads()));
@@ -1323,7 +1327,7 @@ impl Task for ExecutorTask {
             .map(roastedduck_function::file_system::activate_opener);
         // The thread's expression executors verify vectors as the query's setting asks.
         let _verification =
-            crate::expression_executor::activate_vector_verification(self.executor.client.debug_verify_vector);
+            crate::expression_executor::activate_vector_verification(&self.executor.client);
         match catch_unwind(AssertUnwindSafe(|| self.execute_task(mode))) {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {

@@ -1,0 +1,30 @@
+# name: conformance/regressions/cross/parquet_shredded_projection.write.test
+# description: Shred lists and objects with partial, nested and case-sensitive fields.
+# group: [regressions]
+
+require parquet
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+SET threads=1;
+
+statement ok
+COPY (SELECT j,i,v FROM (VALUES
+ (0, {'a':[1,2],'b':2}::VARIANT),
+ (1, {'a':[3,NULL],'b':4}::VARIANT),
+ (2, {'a':['a','b'],'c':3}::VARIANT),
+ (3, NULL::VARIANT),
+ (4, {'a':[],'b':NULL}::VARIANT),
+ (5, 'hello'::VARIANT),
+ (6, {'a':[4,5],'B':1}::VARIANT),
+ (7, {'a':NULL,'b':'str','d':7}::VARIANT),
+ (8, {'c':{'z':3},'D':5}::VARIANT)
+) t(i,v), range(467) r(j) ORDER BY j,i)
+TO '${REGRESSION_CROSS_DIR}/mixed.parquet'
+(FORMAT PARQUET, ROW_GROUP_SIZE 2048, SHREDDING {v:'STRUCT(a INTEGER[], b INTEGER)'});
+
+statement ok
+COPY (SELECT {'a':i::INTEGER,'b':(i+1)::INTEGER}::VARIANT v FROM range(4)t(i))
+TO '${REGRESSION_CROSS_DIR}/typed.parquet'
+(FORMAT PARQUET, SHREDDING {v:'STRUCT(a INTEGER,b INTEGER)'});

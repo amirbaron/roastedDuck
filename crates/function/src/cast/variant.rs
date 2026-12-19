@@ -12,13 +12,98 @@ use roastedduck_types::variant::{
     self, VariantData, VariantLogicalType, VariantNested, VariantPathComponent,
 };
 use roastedduck_types::variant_vector::VariantVectorView;
-use roastedduck_types::{LogicalType, LogicalTypeId, Value, Vector};
+use roastedduck_types::{LogicalType, LogicalTypeId, SelectionVector, ShreddedVariant, Value, Vector};
+use std::sync::Arc;
 
 use super::{BoundCastInfo, CastFunctionSet, CastParameters, ValueCast};
 
+/// A fully typed cast references the SQL vector directly. There is no
+/// overlay. Keep a resolved view for consumers that need the byte layout.
+#[derive(Debug)]
+struct TypedCast {
+    source: Vector,
+    resolved: Vector,
+}
+
+impl ShreddedVariant for TypedCast {
+    fn resolved(&self) -> &Vector {
+        &self.resolved
+    }
+
+    fn retained_buffer_bytes(&self) -> usize {
+        self.source.retained_buffer_bytes() + self.resolved.retained_buffer_bytes()
+    }
+
+    fn slice(&self, sel: &SelectionVector) -> Vector {
+        Vector::shredded(Arc::new(Self {
+            source: self.source.slice(sel),
+            resolved: self.resolved.slice(sel).flattened(sel.len()),
+        }))
+    }
+
+    fn extract(&self, path: &[VariantPathComponent], count: usize) -> Result<Vector> {
+        let fallback = || roastedduck_types::variant_vector::extract(&self.resolved, path, count);
+        let mut value = &self.source;
+        let mut rows: Vec<_> = (0..count as u32).map(Some).collect();
+        for part in path {
+            let VariantPathComponent::Key(key) = part else {
+                return fallback();
+            };
+            let fields = value.logical_type().struct_children().unwrap_or_default();
+            let Some(idx) = fields.iter().position(|(name, _)| name == key) else {
+                return fallback();
+            };
+            for row in &mut rows {
+                if let Some(i) = *row {
+                    *row = (!value.is_null(i as usize)).then(|| value.sel().slot(i as usize) as u32);
+                }
+            }
+            value = value
+                .struct_children()
+                .and_then(|fields| fields.get(idx))
+                .ok_or_else(|| Error::internal("missing field of a typed VARIANT"))?;
+        }
+        if value.logical_type().is_nested() {
+            return fallback();
+        }
+        materialize(&value.select_rows(&rows), count, true)
+    }
+
+    fn primitive(&self) -> Option<&Vector> {
+        (!self.source.logical_type().is_nested()).then_some(&self.source)
+    }
+}
+
+fn supports_shredded_cast(ty: &LogicalType) -> bool {
+    if ty.id() == LogicalTypeId::Struct {
+        let fields = ty.struct_children().unwrap_or_default();
+        return !fields.is_empty() && fields.iter().all(|(_, child)| supports_shredded_cast(child));
+    }
+    variant::supports_typed_value(ty)
+}
+
+fn materialize(source: &Vector, count: usize, typed: bool) -> Result<Vector> {
+    let ty = LogicalType::variant();
+    let values: Vec<Value> = (0..count).map(|row| source.get_value(row)).collect();
+    let encoded = variant::encode(&values, source.logical_type())?;
+    let mut out = Vector::flat(ty, count);
+    for (row, value) in encoded.iter().enumerate() {
+        match value {
+            Some(value) => out.set_value(row, value)?,
+            None => out.set_null(row),
+        }
+    }
+    if typed {
+        Ok(Vector::shredded(Arc::new(TypedCast { source: source.clone(), resolved: out })))
+    } else {
+        Ok(out)
+    }
+}
+
 /// `DefaultCasts::ImplicitToVariantCast` (`CastToVARIANT`).
-pub(super) fn to_variant() -> BoundCastInfo {
-    BoundCastInfo::new(|source, result, count, _| {
+pub(super) fn to_variant(source_type: &LogicalType) -> BoundCastInfo {
+    let typed = supports_shredded_cast(source_type);
+    BoundCastInfo::new(move |source, result, count, _| {
         if count == 0 {
             return Ok(true);
         }
@@ -31,16 +116,7 @@ pub(super) fn to_variant() -> BoundCastInfo {
             };
             return Ok(true);
         }
-        let values: Vec<Value> = (0..count).map(|row| source.get_value(row)).collect();
-        let encoded = variant::encode(&values, source.logical_type())?;
-        let mut out = Vector::flat(ty, count);
-        for (row, value) in encoded.iter().enumerate() {
-            match value {
-                Some(value) => out.set_value(row, value)?,
-                None => out.set_null(row),
-            }
-        }
-        *result = out;
+        *result = materialize(source, count, typed)?;
         Ok(true)
     })
 }
@@ -115,6 +191,12 @@ fn cast_from_variant(
     params: &mut CastParameters,
 ) -> Result<bool> {
     let target = result.logical_type().clone();
+    if let Some(typed) = source.shredded_data().and_then(|data| data.primitive())
+        && typed.logical_type() == &target
+    {
+        *result = typed.clone();
+        return Ok(true);
+    }
     if !target.is_nested()
         && let Some(view) = VariantVectorView::new(source)
         && let Some(converted) = cast_primitive_in_place(casts, &view, source, &target, count)?

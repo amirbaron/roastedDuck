@@ -575,6 +575,7 @@ fn vector_type_functions() -> ScalarFunctionSet {
         |args, _, result| {
             let name = match args.column(0).kind() {
                 roastedduck_types::VectorKind::Flat => "FLAT_VECTOR",
+                roastedduck_types::VectorKind::Shredded => "SHREDDED_VECTOR",
                 roastedduck_types::VectorKind::Constant => "CONSTANT_VECTOR",
                 roastedduck_types::VectorKind::Dictionary => "DICTIONARY_VECTOR",
                 roastedduck_types::VectorKind::Sequence => "SEQUENCE_VECTOR",

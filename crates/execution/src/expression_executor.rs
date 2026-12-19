@@ -10,7 +10,9 @@
 
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_function::FunctionState;
-use roastedduck_function::cast::CastParameters;
+use roastedduck_function::cast::{CastFunctionSet, CastParameters, cast_vector};
+
+use crate::operators::DebugVectorVerification;
 use roastedduck_planner::expression::{
     BoundBetweenExpression, BoundCaseExpression, BoundCastExpression, BoundFunctionExpression,
 };
@@ -167,34 +169,60 @@ fn position_capacity(sel: Option<&[u32]>, count: usize) -> usize {
 }
 
 thread_local! {
-    /// Whether the expressions this thread evaluates turn their flat results into
-    /// dictionary vectors: the running query's `debug_verify_vector` is
-    /// `dictionary_expression` (DuckDB's `ExpressionExecutor::debug_vector_verification`,
-    /// read from the client context the executor is made for).
-    static DICTIONARY_EXPRESSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static VERIFICATION: std::cell::Cell<DebugVectorVerification> =
+        const { std::cell::Cell::new(DebugVectorVerification::None) };
+    static VERIFY_CASTS: std::cell::RefCell<Option<std::sync::Arc<CastFunctionSet>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Restores the thread's vector verification when a task ends.
-pub(crate) struct VectorVerificationGuard(bool);
+/// A worker may enter another query while evaluating an expression. Scope
+/// both the mode and its connection-specific casts to the active task.
+pub(crate) struct VectorVerificationGuard(DebugVectorVerification, Option<std::sync::Arc<CastFunctionSet>>);
 
 impl Drop for VectorVerificationGuard {
     fn drop(&mut self) {
-        DICTIONARY_EXPRESSION.with(|active| active.set(self.0));
+        VERIFICATION.set(self.0);
+        VERIFY_CASTS.replace(self.1.take());
     }
 }
 
-/// Makes the expressions the thread evaluates verify vectors as `mode` asks, until the
-/// guard is dropped.
-pub(crate) fn activate_vector_verification(
-    mode: crate::operators::DebugVectorVerification,
-) -> VectorVerificationGuard {
-    let active = mode == crate::operators::DebugVectorVerification::DictionaryExpression;
-    VectorVerificationGuard(DICTIONARY_EXPRESSION.with(|current| current.replace(active)))
+pub(crate) fn activate_vector_verification(client: &crate::context::QueryClient) -> VectorVerificationGuard {
+    VectorVerificationGuard(
+        VERIFICATION.replace(client.debug_verify_vector),
+        VERIFY_CASTS.replace(client.verification_casts.clone()),
+    )
 }
 
-/// `ExpressionExecutor::Execute`: evaluates `expression`, then verifies its result
-/// (`ExpressionExecutor::Verify`): under `debug_verify_vector = 'dictionary_expression'`,
-/// a flat result becomes a dictionary vector, so that its consumers must handle one.
+/// ExpressionExecutor::Verify preserves constants and excludes types with
+/// no reversible conversion to VARIANT, including nested occurrences.
+fn verify_variant_roundtrip(vector: &mut Vector, count: usize) -> Result<()> {
+    use LogicalTypeId as L;
+    if count == 0
+        || vector.logical_type().contains_type(|ty| {
+            ty.is_json_type()
+                || matches!(
+                    ty.id(),
+                    L::Variant | L::Union | L::Enum | L::Type | L::Tuple | L::Lambda
+                )
+        })
+    {
+        return Ok(());
+    }
+    let constant = vector.is_constant();
+    let rows = if constant { 1 } else { count };
+    let casts = VERIFY_CASTS.with_borrow(Clone::clone).unwrap_or_default();
+    let mut params = CastParameters::new();
+    params.strict = true;
+    let encoded = cast_vector(&casts, vector, &LogicalType::variant(), rows, &mut params)?;
+    let mut verified = cast_vector(&casts, &encoded, vector.logical_type(), rows, &mut params)?;
+    if constant {
+        verified.make_constant();
+    }
+    *vector = verified;
+    Ok(())
+}
+
+/// Evaluate an expression and verify its result before it reaches its consumers.
 fn execute(
     expression: &Expression,
     state: &mut ExpressionState,
@@ -207,8 +235,13 @@ fn execute(
     if let Some(stats) = &expression.verification_stats {
         stats.verify(&result, count)?;
     }
-    if DICTIONARY_EXPRESSION.with(std::cell::Cell::get) {
-        result.debug_transform_to_dictionary(count);
+    match VERIFICATION.get() {
+        DebugVectorVerification::DictionaryExpression => result.debug_transform_to_dictionary(count),
+        DebugVectorVerification::VariantVector => verify_variant_roundtrip(&mut result, count)?,
+        DebugVectorVerification::ShreddedVector if result.logical_type().id() == LogicalTypeId::Variant => {
+            roastedduck_storage::table::variant_column_data::debug_shred(&mut result, count)?;
+        }
+        _ => {}
     }
     Ok(result)
 }

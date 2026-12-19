@@ -22,6 +22,48 @@ use crate::{
     Timestamp, Uuid, Value, Vector,
 };
 
+/// `VariantUtils::VariantSupportsType`: scalar types that a VARIANT can
+/// reference directly without an extension conversion.
+pub fn supports_typed_value(target: &LogicalType) -> bool {
+    use LogicalTypeId as L;
+    if target.is_json_type() {
+        return false;
+    }
+    matches!(
+        target.id(),
+        L::Boolean
+            | L::TinyInt
+            | L::SmallInt
+            | L::Integer
+            | L::BigInt
+            | L::HugeInt
+            | L::UTinyInt
+            | L::USmallInt
+            | L::UInteger
+            | L::UBigInt
+            | L::UHugeInt
+            | L::Float
+            | L::Double
+            | L::Varchar
+            | L::Blob
+            | L::Uuid
+            | L::Date
+            | L::Time
+            | L::TimeNs
+            | L::TimestampSec
+            | L::TimestampMs
+            | L::Timestamp
+            | L::TimestampNs
+            | L::TimeTz
+            | L::TimestampTz
+            | L::TimestampTzNs
+            | L::Interval
+            | L::Bit
+            | L::Geometry
+            | L::Decimal
+    )
+}
+
 /// Defines [`VariantLogicalType`] with its tags, its names and [`VariantLogicalType::ALL`] from one
 /// list, so that the tag count ([`VariantLogicalType::ENUM_SIZE`]) can't fall behind a new tag.
 macro_rules! variant_logical_types {
