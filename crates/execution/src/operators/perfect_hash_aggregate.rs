@@ -8,8 +8,10 @@ use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use roastedduck_buffer::BufferManager;
 use roastedduck_common::tree_renderer::RenderParams;
 use roastedduck_common::{Error, Result};
+use roastedduck_function::aggregate::StateMemory;
 use roastedduck_planner::Expression;
 use roastedduck_planner::expression::BoundAggregateExpression;
 use roastedduck_row::{
@@ -59,7 +61,11 @@ impl std::fmt::Debug for PerfectAggregateTable {
 
 impl PerfectAggregateTable {
     /// A table with `2^total_bits` slots of initialised states of `aggregates`.
-    fn new(aggregates: &[AggregateObject], total_bits: usize) -> Result<Self> {
+    fn new(
+        aggregates: &[AggregateObject],
+        total_bits: usize,
+        manager: &BufferManager,
+    ) -> Result<Self> {
         let row_aggregates: Vec<RowAggregate> = aggregates
             .iter()
             .map(|aggregate| {
@@ -97,7 +103,9 @@ impl PerfectAggregateTable {
             memory,
             allocation,
             group_is_set: vec![false; total_groups],
-            row_state: RowOperationsState::default(),
+            // A repeated combine can grow a state arbitrarily inside one update.
+            // Use the same lifetime and charge policy as a grouped hash table.
+            row_state: RowOperationsState::with_memory(Some(Arc::new(StateMemory::new(manager.clone())))),
             selection_update: false,
             grouped_update: GroupedUpdate::default(),
         };
@@ -110,7 +118,6 @@ impl PerfectAggregateTable {
             unsafe { initialize_states(&table.layout, &rows, None, rows.len())? };
             start = end;
         }
-        table.row_state = RowOperationsState::default();
         Ok(table)
     }
 
@@ -476,8 +483,12 @@ impl PhysicalPerfectHashAggregate {
             .collect()
     }
 
-    fn new_table(&self) -> Result<PerfectAggregateTable> {
-        PerfectAggregateTable::new(&self.aggregate_objects(), self.required_bits.iter().sum())
+    fn new_table(&self, ctx: &ExecutionContext) -> Result<PerfectAggregateTable> {
+        PerfectAggregateTable::new(
+            &self.aggregate_objects(),
+            self.required_bits.iter().sum(),
+            &ctx.env.buffer_manager,
+        )
     }
 }
 
@@ -544,20 +555,20 @@ impl Sink for PhysicalPerfectHashAggregate {
     type Global = PerfectHashAggregateGlobal;
     type Local = PerfectHashAggregateLocal;
 
-    fn global_sink_state(&self, _: &ExecutionContext) -> Result<PerfectHashAggregateGlobal> {
+    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<PerfectHashAggregateGlobal> {
         Ok(PerfectHashAggregateGlobal {
-            table: Mutex::new(Some(self.new_table()?)),
+            table: Mutex::new(Some(self.new_table(ctx)?)),
             results: Vec::new(),
         })
     }
 
     fn local_sink_state(
         &self,
-        _: &ExecutionContext,
+        ctx: &ExecutionContext,
         _: &PerfectHashAggregateGlobal,
     ) -> Result<PerfectHashAggregateLocal> {
         Ok(PerfectHashAggregateLocal {
-            table: self.new_table()?,
+            table: self.new_table(ctx)?,
             groups: ExpressionExecutor::new(self.groups.clone()),
             arguments: self
                 .aggregates
