@@ -1175,6 +1175,13 @@ fn generate_aggregate_payload(
     // The partitions' positions, to restore their order later.
     let mut group_bindings = HashMap::new();
     for (index, partition) in call.partitions.iter().enumerate() {
+        // A group can contain both signs of zero. Carry the original
+        // value with each ranked row, including nested floating fields.
+        if partition.return_type.contains_type(|ty| {
+            matches!(ty.id(), LogicalTypeId::Float | LogicalTypeId::Double)
+        }) {
+            continue;
+        }
         if let Some(&binding) = referenced_bindings(partition).first() {
             group_bindings.insert(binding, index);
         }
