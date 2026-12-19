@@ -1,0 +1,15 @@
+# name: conformance/regressions/parquet_key_nulls.test
+# description: Reject a missing Parquet key name or value before converting arguments to strings.
+# group: [regressions]
+
+require parquet
+
+statement error
+PRAGMA add_parquet_key(NULL, 'x');
+----
+key name and key cannot be NULL
+
+statement error
+PRAGMA add_parquet_key('name', NULL);
+----
+key name and key cannot be NULL

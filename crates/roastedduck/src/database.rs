@@ -6489,6 +6489,11 @@ impl Connection {
                                 .join(", ")
                         )));
                     };
+                    if key_name.is_null() || key.is_null() {
+                        return Err(Error::invalid_input(
+                            "add_parquet_key: key name and key cannot be NULL",
+                        ));
+                    }
                     roastedduck_parquet::crypto::add_key(
                         &self.database.instance().object_cache,
                         &key_name.to_varchar()?,
