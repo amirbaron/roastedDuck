@@ -619,7 +619,7 @@ impl Optimizer {
         })?;
         // Hash joins filter their probe side scans by the range of their build keys.
         let plan = self.run(OptimizerType::JoinFilterPushdown, plan, |_, mut plan| {
-            crate::join_filter_pushdown::push_join_filters(&mut plan);
+            crate::join_filter_pushdown::push_join_filters(&mut plan)?;
             Ok(plan)
         })?;
         Ok(plan)

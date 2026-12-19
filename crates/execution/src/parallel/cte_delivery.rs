@@ -296,7 +296,8 @@ pub(super) fn select_cte_consumers(
             retained.push((i, if direct { Reason::Cycle } else { Reason::Gated }));
             continue;
         }
-        if hash_consumer(pipeline) && !direct {
+        let buffered_probe = probe && !direct && pipeline.can_buffer_cte(false);
+        if hash_consumer(pipeline) && !direct && !buffered_probe {
             continue;
         }
         // Probes of independent UNION ALL arms may share a parallel

@@ -7,6 +7,8 @@
 //! pipeline completes, while the scheduler's workers help. A [`QueryExecution`] lets the
 //! caller drive that work one task at a time (pending query results).
 
+mod runtime_filters;
+
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -819,6 +821,7 @@ impl ExecutorShared {
                 }
             }
         }
+        runtime_filters::schedule(graph, &events, &event_map, &self.client.estimates);
         debug_assert!(events_are_acyclic(&events));
         lock(&self.events).extend(events.iter().cloned());
         events

@@ -199,6 +199,11 @@ pub trait PhysicalOperator: OperatorAny + Send + Sync + fmt::Debug + 'static {
     fn required_partition_info(&self) -> OperatorPartitionInfo {
         OperatorPartitionInfo::no_partition_info()
     }
+    /// Dynamic filter publications received by this source, if any.
+    fn dynamic_filters(&self) -> Option<&roastedduck_storage::table_filter::DynamicTableFilterSet> {
+        None
+    }
+
     /// The filters pushed into a table scan (`PhysicalTableScan::table_filters`); `None`
     /// for other operators and scans without filters.
     fn table_filters(&self) -> Option<&roastedduck_storage::TableFilterSet> {

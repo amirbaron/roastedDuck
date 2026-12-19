@@ -20,6 +20,55 @@ use crate::expression_util::{
 };
 use crate::filter_combiner::{FilterCombiner, FilterResult};
 
+/// Recombine bounds before splitting the input filters if a join
+/// inequality might propagate a constant bound from another relation.
+fn has_transitive_join_bounds(filters: &[Filter]) -> bool {
+    let mut bounded = BTreeSet::new();
+    for filter in filters {
+        if filter.bindings.len() != 1 {
+            continue;
+        }
+        let has_bound = match &filter.filter.kind {
+            ExpressionKind::Comparison(cmp) => cmp.left.is_foldable() || cmp.right.is_foldable(),
+            ExpressionKind::Between(cmp) => cmp.lower.is_foldable() || cmp.upper.is_foldable(),
+            _ => false,
+        };
+        if has_bound {
+            bounded.extend(filter.bindings.iter().copied());
+        }
+    }
+    !bounded.is_empty()
+        && filters.iter().any(|filter| {
+            filter.bindings.len() >= 2
+                && matches!(
+                    filter.filter.expression_type,
+                    ExpressionType::CompareGreaterthan
+                        | ExpressionType::CompareGreaterthanorequalto
+                        | ExpressionType::CompareLessthan
+                        | ExpressionType::CompareLessthanorequalto
+                )
+                && matches!(&filter.filter.kind, ExpressionKind::Comparison(cmp)
+                if cmp.right.as_column_ref().is_some_and(|r| bounded.contains(&r.binding.table_index)))
+        })
+}
+
+/// A cross-relation predicate containing a long IN list must stay a
+/// filter until statistics can simplify it or the IN rewrite creates
+/// a MARK join. Turning it into an arbitrary join hides the expression.
+fn with_deferred_filters(input: LogicalOperator, expressions: Vec<Expression>) -> LogicalOperator {
+    if expressions.is_empty() {
+        return input;
+    }
+    let estimate = input.estimated_cardinality;
+    let mut result = LogicalOperator::new(LogicalKind::Filter {
+        projection_map: Vec::new(),
+    })
+    .with_expressions(expressions)
+    .with_children(vec![input]);
+    result.estimated_cardinality = estimate;
+    result
+}
+
 /// The side of a join a set of tables belongs to (DuckDB's `JoinSide::GetJoinSide` over
 /// bindings): tables not on the left are on the right.
 fn join_side(bindings: &BTreeSet<u64>, left: &BTreeSet<u64>) -> JoinSide {
@@ -210,12 +259,24 @@ impl FilterPushdown<'_> {
         let mut left_pushdown = self.child();
         let mut right_pushdown = self.child();
         let mut join_expressions = Vec::new();
+        let mut deferred = Vec::new();
+        if has_transitive_join_bounds(&self.filters) {
+            if self.push_filters()? == FilterResult::Unsatisfiable {
+                return empty_result(op);
+            }
+            self.generate_filters();
+        }
         let left_bindings = table_references(&op.children[0]);
         if !self.filters.is_empty() {
             for filter in std::mem::take(&mut self.filters) {
                 match join_side(&filter.bindings, &left_bindings) {
                     JoinSide::Left => left_pushdown.filters.push(filter),
                     JoinSide::Right => right_pushdown.filters.push(filter),
+                    JoinSide::Both | JoinSide::None
+                        if crate::in_clause_rewriter::has_rewritable_in_clause(&filter.filter) =>
+                    {
+                        deferred.push(filter.filter);
+                    }
                     JoinSide::Both | JoinSide::None => join_expressions.push(filter.filter),
                 }
             }
@@ -225,7 +286,7 @@ impl FilterPushdown<'_> {
         let mut right = right_pushdown.rewrite(right)?;
         if join_expressions.is_empty() {
             op.children = vec![left, right];
-            return Ok(op);
+            return Ok(with_deferred_filters(op, deferred));
         }
         let mut conditions: Vec<JoinCondition> = Vec::new();
         let mut arbitrary_expressions = Vec::new();
@@ -255,7 +316,7 @@ impl FilterPushdown<'_> {
                 join.estimated_cardinality = Some(estimate);
             }
         }
-        Ok(new_op)
+        Ok(with_deferred_filters(new_op, deferred))
     }
 
     /// Whether a filter is NULL or false once the right side is NULL, i.e. it removes the

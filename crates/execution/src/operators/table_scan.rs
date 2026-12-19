@@ -124,6 +124,9 @@ impl PhysicalTableScan {
 }
 
 impl PhysicalOperator for PhysicalTableScan {
+    fn dynamic_filters(&self) -> Option<&DynamicTableFilterSet> {
+        self.dynamic_filters.as_deref()
+    }
     fn name(&self) -> &'static str {
         "TABLE_SCAN"
     }

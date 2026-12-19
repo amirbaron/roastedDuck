@@ -1,6 +1,8 @@
 //! Finding the table scans that a run-time filter on some columns can be pushed into
 //! (DuckDB's `JoinFilterPushdownOptimizer::GetPushdownFilterTargets`).
 
+mod cte;
+
 use roastedduck_planner::{
     ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType,
 };
@@ -257,15 +259,26 @@ pub fn operator_at_path<'a>(op: &'a mut LogicalOperator, path: &[usize]) -> Opti
 /// Sets up the run-time filters of every hash join in `plan` (DuckDB's
 /// `JoinFilterPushdownOptimizer`): the probe-side scans get `>= min` / `<= max` filters
 /// that the join fills from its build keys.
-pub fn push_join_filters(plan: &mut LogicalOperator) {
+pub fn push_join_filters(plan: &mut LogicalOperator) -> roastedduck_common::Result<()> {
+    // Ordinary joins normalize equality condition indexes before the
+    // shared scans attach additional targets to those same conditions.
+    if visit_joins(plan) {
+        cte::collect(plan)?;
+    }
+    Ok(())
+}
+
+fn visit_joins(plan: &mut LogicalOperator) -> bool {
     if let LogicalKind::ComparisonJoin(join) = &plan.kind
         && join.operator_type == LogicalOperatorType::LogicalComparisonJoin
     {
         generate_join_filters(plan);
     }
+    let mut can_share = !matches!(plan.kind, LogicalKind::RecursiveCte { .. });
     for child in &mut plan.children {
-        push_join_filters(child);
+        can_share &= visit_joins(child);
     }
+    can_share
 }
 
 /// Whether the join type lets the probe side be filtered by the build keys: MARK/SINGLE
@@ -355,7 +368,14 @@ fn generate_join_filters(op: &mut LogicalOperator) {
     let mut targets = Vec::new();
     let mut path = vec![0];
     if let Some(probe) = op.children.first() {
-        find_filter_targets(probe, columns, &mut path, &mut targets, true, Expansion::Required);
+        find_filter_targets(
+            probe,
+            columns,
+            &mut path,
+            &mut targets,
+            Search::Scan,
+            Expansion::Required,
+        );
     }
     if targets.is_empty() {
         return;
@@ -530,6 +550,13 @@ enum Expansion {
     Complete,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Search {
+    Scan,
+    Consumer,
+    Definition,
+}
+
 /// DuckDB 2.0.1's `FindFilterTargets`: the scans below `op` that filters on `columns` can
 /// be pushed into, each column on its own; with equality propagation a filter also
 /// reaches the columns equal to its column through inner joins.
@@ -538,7 +565,7 @@ fn find_filter_targets(
     columns: Vec<FilterColumn>,
     path: &mut Vec<usize>,
     targets: &mut Vec<FilterTarget>,
-    equality_propagation: bool,
+    search: Search,
     expansion: Expansion,
 ) {
     if columns.is_empty() || has_volatile_expressions(op) {
@@ -548,12 +575,36 @@ fn find_filter_targets(
         |index: usize, columns: Vec<FilterColumn>, targets: &mut Vec<FilterTarget>, expansion: Expansion| {
             if let Some(node) = op.children.get(index) {
                 path.push(index);
-                find_filter_targets(node, columns, path, targets, equality_propagation, expansion);
+                find_filter_targets(node, columns, path, targets, search, expansion);
                 path.pop();
             }
         };
     match &op.kind {
-        LogicalKind::Get(get) => {
+        LogicalKind::CteRef {
+            table_index,
+            chunk_types,
+            correlated_columns: 0,
+            is_recurring: false,
+            ..
+        } if search == Search::Consumer => {
+            let accepted: Vec<_> = columns
+                .into_iter()
+                .filter_map(|column| {
+                    if column.binding.table_index != *table_index {
+                        return None;
+                    }
+                    let ty = chunk_types.get(column.binding.column_index as usize)?;
+                    Some((column, ty.clone()))
+                })
+                .collect();
+            if !accepted.is_empty() {
+                targets.push(FilterTarget {
+                    path: path.clone(),
+                    columns: accepted,
+                });
+            }
+        }
+        LogicalKind::Get(get) if search != Search::Consumer => {
             // `FindScanFilterTargets`.
             if !supports_filter_pushdown(get) || get.ordinality_index.is_some() || get.sample_options.is_some() {
                 return;
@@ -598,7 +649,7 @@ fn find_filter_targets(
                     binding: column.binding,
                     storage_type: None,
                 };
-                if pushdown_expression(expression, &mut below, true) {
+                if pushdown_expression(expression, &mut below, search == Search::Scan) {
                     projected.push(FilterColumn {
                         join_filter: column.join_filter,
                         binding: below.binding,
@@ -625,7 +676,7 @@ fn find_filter_targets(
                     binding: column.binding,
                     storage_type: None,
                 };
-                if pushdown_expression(expression, &mut below, true) {
+                if pushdown_expression(expression, &mut below, search == Search::Scan) {
                     grouped.push(FilterColumn {
                         join_filter: column.join_filter,
                         binding: below.binding,
@@ -681,11 +732,21 @@ fn find_filter_targets(
                 child(0, columns, targets, Expansion::Required);
             }
         }
-        LogicalKind::ComparisonJoin(join) if join.operator_type == LogicalOperatorType::LogicalComparisonJoin => {
-            find_join_filter_targets(op, Some(join.join_type), columns, path, targets, equality_propagation, expansion);
+        LogicalKind::ComparisonJoin(join)
+            if join.operator_type == LogicalOperatorType::LogicalComparisonJoin =>
+        {
+            find_join_filter_targets(
+                op,
+                Some(join.join_type),
+                columns,
+                path,
+                targets,
+                search,
+                expansion,
+            );
         }
         LogicalKind::CrossProduct => {
-            find_join_filter_targets(op, None, columns, path, targets, equality_propagation, expansion);
+            find_join_filter_targets(op, None, columns, path, targets, search, expansion);
         }
         LogicalKind::Window { window_index } => {
             // `FindWindowFilterTargets`: columns every window partitions by.
@@ -729,14 +790,14 @@ fn find_join_filter_targets(
     columns: Vec<FilterColumn>,
     path: &mut Vec<usize>,
     targets: &mut Vec<FilterTarget>,
-    equality_propagation: bool,
+    search: Search,
     expansion: Expansion,
 ) {
     let inner = join_type.is_none_or(|join_type| join_type == JoinType::Inner);
     if !inner && !join_type.is_some_and(preserves_left_input) {
         return;
     }
-    let propagate = inner && equality_propagation;
+    let propagate = inner && search != Search::Consumer;
     let columns = if propagate && expansion == Expansion::Required {
         let mut graph = EqualityGraph::new();
         collect_equalities(op, &mut graph);
@@ -751,14 +812,28 @@ fn find_join_filter_targets(
         Expansion::Required
     };
     path.push(0);
-    find_filter_targets(&op.children[0], columns.clone(), path, targets, equality_propagation, child_expansion);
+    find_filter_targets(
+        &op.children[0],
+        columns.clone(),
+        path,
+        targets,
+        search,
+        child_expansion,
+    );
     path.pop();
     if !inner {
         return;
     }
     let mut right_targets = Vec::new();
     path.push(1);
-    find_filter_targets(&op.children[1], columns, path, &mut right_targets, equality_propagation, child_expansion);
+    find_filter_targets(
+        &op.children[1],
+        columns,
+        path,
+        &mut right_targets,
+        search,
+        child_expansion,
+    );
     path.pop();
     // An empty build can skip the probe input, including expressions outside the filtered
     // branch.

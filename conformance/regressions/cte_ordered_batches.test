@@ -1,0 +1,97 @@
+# name: conformance/regressions/cte_ordered_batches.test
+# description: Parallel CTE order, completion and runtime filter publication
+# group: [regressions]
+
+statement ok
+SET threads=4
+
+statement ok
+PRAGMA verify_parallelism
+
+statement ok
+CREATE TABLE source AS SELECT i FROM range(300007) t(i)
+
+# Cross a UNION boundary and a partial row group. Empty source batches
+# cannot leave gaps in the order seen by a later materialized CTE.
+statement ok
+CREATE TABLE sparse AS
+WITH first_cte AS MATERIALIZED (
+    SELECT i FROM source WHERE i%2=0
+    UNION ALL SELECT i FROM source WHERE i<0
+    UNION ALL SELECT i+300007 FROM source WHERE i%2=1
+), second_cte AS MATERIALIZED (SELECT i FROM first_cte)
+SELECT i FROM second_cte LIMIT 250001
+
+query III
+SELECT count(*), count(*) FILTER (WHERE i!=2*rowid), max(i) FROM sparse
+----
+250001	0	500000
+
+# The first reader can stop before the second UNION arm starts. Another
+# reader still needs every row, including the last partial batch.
+query III
+WITH shared AS MATERIALIZED (
+    SELECT i FROM source UNION ALL SELECT i+300007 FROM source
+)
+SELECT (SELECT i FROM shared LIMIT 1), (SELECT count(*) FROM shared),
+       (SELECT i FROM shared LIMIT 1 OFFSET 300007)
+----
+0	600014	300007
+
+# A fully drained writer that commits must keep source order.
+statement ok
+CREATE TABLE copy_of_source AS
+WITH s AS MATERIALIZED (SELECT i, [i, NULL, i+1] vals FROM source)
+SELECT * FROM s
+
+query II
+SELECT count(*), count(*) FILTER (WHERE i!=rowid OR vals IS DISTINCT FROM [i, NULL, i+1])
+FROM copy_of_source
+----
+300007	0
+
+statement ok
+SET disabled_optimizers='cte_filter_pusher,build_side_probe_side'
+
+statement ok
+CREATE TABLE a AS SELECT i FROM source WHERE i IN (2,7)
+
+statement ok
+CREATE TABLE b AS SELECT i FROM source WHERE i IN (7,17)
+
+statement ok
+PREPARE by_key AS
+WITH s AS MATERIALIZED (SELECT * FROM source)
+SELECT (SELECT sum(s.i) FROM s JOIN a USING(i)),
+       (SELECT sum(s.i) FROM s JOIN b USING(i))
+
+query II
+EXECUTE by_key
+----
+9	24
+
+statement ok
+DELETE FROM a
+
+statement ok
+UPDATE b SET i=i+10000
+
+query II
+EXECUTE by_key
+----
+NULL	20024
+
+statement ok
+INSERT INTO a VALUES (90003)
+
+query II
+EXECUTE by_key
+----
+90003	20024
+
+# An unrestricted reader must not inherit a sibling's narrow filter.
+query II
+WITH s AS MATERIALIZED (SELECT * FROM source)
+SELECT (SELECT count(*) FROM s JOIN a USING(i)), (SELECT count(*) FROM s)
+----
+1	300007

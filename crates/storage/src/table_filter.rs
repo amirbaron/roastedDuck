@@ -218,9 +218,56 @@ impl SelectivityOptionalFilter {
 #[derive(Debug, Default)]
 pub struct DynamicTableFilterSet {
     filters: Mutex<Vec<(usize, TableFilterSet)>>,
+    disjunctions: Mutex<Vec<FilterDisjunction>>,
+}
+
+/// One alternative per reference to the same materialized CTE. A filter
+/// for only some readers would discard input required by another reader.
+#[derive(Debug)]
+struct FilterDisjunction {
+    column: usize,
+    alternatives: Vec<Arc<DynamicTableFilterSet>>,
 }
 
 impl DynamicTableFilterSet {
+    /// Register the independent publishers of one shared scan column.
+    pub fn add_disjunction(&self, column: usize, count: usize) -> Vec<Arc<Self>> {
+        let alternatives: Vec<_> = (0..count).map(|_| Arc::new(Self::default())).collect();
+        self.disjunctions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(FilterDisjunction {
+                column,
+                alternatives: alternatives.clone(),
+            });
+        alternatives
+    }
+
+    /// The filter targets that can publish alternatives for this scan.
+    pub fn disjunction_filters(&self) -> Vec<Arc<Self>> {
+        self.disjunctions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .flat_map(|group| group.alternatives.iter().cloned())
+            .collect()
+    }
+
+    fn column_filter(&self, column: usize) -> Option<TableFilter> {
+        let filters = self.filters.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut parts = filters
+            .iter()
+            .filter_map(|(_, set)| set.filters.get(&column).cloned());
+        let first = parts.next()?;
+        if let Some(second) = parts.next() {
+            Some(TableFilter::And(
+                [first, second].into_iter().chain(parts).collect(),
+            ))
+        } else {
+            Some(first)
+        }
+    }
+
     /// Drops the filters operator `op` set (`ClearFilters`).
     pub fn clear_filters(&self, op: usize) {
         self.filters
@@ -248,6 +295,17 @@ impl DynamicTableFilterSet {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty()
+            || self
+                .disjunctions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|group| {
+                    group
+                        .alternatives
+                        .iter()
+                        .all(|alternative| alternative.has_filters())
+                })
     }
 
     /// `existing` with every operator's filters AND-ed in, or `None` without any filter
@@ -257,6 +315,23 @@ impl DynamicTableFilterSet {
         for (_, set) in self.filters.lock().unwrap_or_else(PoisonError::into_inner).iter() {
             for (&column, filter) in &set.filters {
                 result.push_filter(column, filter.clone());
+            }
+        }
+        for group in self
+            .disjunctions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            // Never publish a partial OR, even when a build is empty or
+            // finished too late to contribute its filter to this scan.
+            let complete: Option<Vec<_>> = group
+                .alternatives
+                .iter()
+                .map(|alternative| alternative.column_filter(group.column))
+                .collect();
+            if let Some(parts) = complete {
+                result.push_filter(group.column, TableFilter::Or(parts));
             }
         }
         (!result.is_empty()).then_some(result)
@@ -901,6 +976,34 @@ mod tests {
             .unwrap();
         assert_eq!(sel, [0, 3]);
         assert_eq!(filter.to_sql("x"), "x>=5");
+    }
+
+    #[test]
+    fn shared_scan_needs_a_complete_disjunction_on_the_same_column() {
+        let scan = DynamicTableFilterSet::default();
+        let readers = scan.add_disjunction(1, 2);
+        let equal = |key| TableFilter::ConstantComparison {
+            op: CompareOp::Equal,
+            constant: Value::integer(key),
+        };
+        readers[0].push_filter(10, 1, equal(7));
+        assert!(!scan.has_filters());
+        readers[1].push_filter(20, 0, equal(9));
+        assert!(scan.final_table_filters(None).is_none());
+        readers[1].push_filter(20, 1, equal(9));
+        let mut vector = Vector::flat(LogicalType::INTEGER, 4);
+        vector.values_mut::<i32>().copy_from_slice(&[7, 8, 9, 7]);
+        let filter = scan.final_table_filters(None).unwrap();
+        let mut selected = vec![0, 1, 2, 3];
+        filter.filters[&1].select(&vector, 4, &mut selected).unwrap();
+        assert_eq!(selected, [0, 2, 3]);
+        // One build reran without a filter. The previous scan's snapshot
+        // remains valid but the next one may no longer drop any rows.
+        readers[1].clear_filters(20);
+        assert!(scan.final_table_filters(None).is_none());
+        selected = vec![0, 1, 2, 3];
+        filter.filters[&1].select(&vector, 4, &mut selected).unwrap();
+        assert_eq!(selected, [0, 2, 3]);
     }
 
     #[test]

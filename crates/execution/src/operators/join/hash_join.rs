@@ -173,6 +173,16 @@ impl PhysicalHashJoin {
         self
     }
 
+    pub(crate) fn runtime_filter_targets(
+        &self,
+    ) -> impl Iterator<Item = &roastedduck_planner::operator::JoinFilterTarget> {
+        self.join_filters.iter().flat_map(|filter| &filter.targets)
+    }
+
+    pub(crate) fn clear_runtime_filters(&self) {
+        clear_join_filters(&self.join_filters, self.filter_key());
+    }
+
     /// The key identifying this join's filters in the scans' run-time filter sets.
     fn filter_key(&self) -> usize {
         std::ptr::from_ref(self).addr()
