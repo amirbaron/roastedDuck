@@ -14,6 +14,7 @@ use crate::{ExecutionContext, Source, SourceResult};
 pub struct PhysicalColumnDataScan {
     types: Vec<LogicalType>,
     chunks: Arc<[DataChunk]>,
+    column_ids: Option<Vec<u64>>,
     /// Whether this stands for an empty result (DuckDB's `PhysicalEmptyResult`).
     empty_result: bool,
 }
@@ -23,8 +24,15 @@ impl PhysicalColumnDataScan {
         Self {
             types,
             chunks,
+            column_ids: None,
             empty_result: false,
         }
+    }
+
+    /// Keep the collection shared. Project only the chunk claimed by the
+    /// current worker, preserving its cardinality even for COUNT(*).
+    pub(crate) fn projected(types:Vec<LogicalType>,chunks:Arc<[DataChunk]>,column_ids:Vec<u64>) -> Self {
+        Self {types,chunks,column_ids:Some(column_ids),empty_result:false}
     }
 
     /// A scan without rows planned for a `LOGICAL_EMPTY_RESULT`.
@@ -32,6 +40,7 @@ impl PhysicalColumnDataScan {
         Self {
             types,
             chunks: Arc::from([]),
+            column_ids: None,
             empty_result: true,
         }
     }
@@ -95,7 +104,12 @@ impl Source for PhysicalColumnDataScan {
     ) -> Result<SourceResult> {
         let index = next.fetch_add(1, Ordering::Relaxed);
         if let Some(source) = self.chunks.get(index) {
-            chunk.set_columns(source.columns().to_vec(), source.len());
+            let columns = if let Some(ids) = &self.column_ids {
+                ids.iter().map(|&id| source.column(id as usize).clone()).collect()
+            } else {
+                source.columns().to_vec()
+            };
+            chunk.set_columns(columns, source.len());
         }
         Ok(if index + 1 < self.chunks.len() {
             SourceResult::HaveMoreOutput

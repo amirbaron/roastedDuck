@@ -24,11 +24,22 @@ fn cast_fixture() -> Vec<u8> {
 
 #[test]
 fn cpp_plan_bytes_round_trip() {
-    let cases = QUERIES;
-    assert_eq!(cases.lines().count(), FIXTURES.lines().count());
+    compare_plans(QUERIES, FIXTURES);
+}
+
+#[test]
+fn projected_cpp_plan_bytes_round_trip() {
+    compare_plans(
+        include_str!("plans/projected.sql"),
+        include_str!("plans/projected-2.0.1.hex"),
+    );
+}
+
+fn compare_plans(cases: &str, fixtures: &str) {
+    assert_eq!(cases.lines().count(), fixtures.lines().count());
     let casts = CastFunctionSet::new();
     let mut failures = Vec::new();
-    for (query, line) in cases.lines().zip(FIXTURES.lines()) {
+    for (query, line) in cases.lines().zip(fixtures.lines()) {
         let bytes = decode(line);
         let result = deserialize_plan(&bytes, &casts).and_then(|mut plan| {
             logical_plan_verifier::verify(&mut plan, true)?;

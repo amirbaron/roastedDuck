@@ -179,11 +179,7 @@ fn bind_show_query(scope: &mut BindScope<'_>, query: &mut QueryNode) -> Result<B
         names.clone(),
         types.clone(),
     )?;
-    let plan = LogicalOperator::new(LogicalKind::ChunkGet {
-        table_index,
-        chunk_types: types.clone(),
-        collection: chunks.into(),
-    });
+    let plan = LogicalOperator::chunk_get(table_index, types.clone(), chunks.into());
     Ok(BoundStatement::new(plan, names, types))
 }
 
@@ -613,10 +609,6 @@ fn try_bind_show_setting(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<Op
         .binder
         .bind_context
         .add_generic_binding(table_index, "__show_setting", names.clone(), types.clone())?;
-    let plan = LogicalOperator::new(LogicalKind::ChunkGet {
-        table_index,
-        chunk_types: types.clone(),
-        collection: Arc::from(vec![chunk]),
-    });
+    let plan = LogicalOperator::chunk_get(table_index, types.clone(), Arc::from(vec![chunk]));
     Ok(Some(BoundStatement::new(plan, names, types)))
 }

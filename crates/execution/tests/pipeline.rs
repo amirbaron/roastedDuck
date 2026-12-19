@@ -106,11 +106,7 @@ fn ints(values: &[Option<i32>]) -> LogicalOperator {
             .unwrap();
     }
     let chunk = DataChunk::new(vec![vector], values.len());
-    LogicalOperator::new(LogicalKind::ChunkGet {
-        table_index: 0,
-        chunk_types: vec![LogicalType::INTEGER],
-        collection: Arc::from(vec![chunk]),
-    })
+    LogicalOperator::chunk_get(0, vec![LogicalType::INTEGER], Arc::from(vec![chunk]))
 }
 
 fn column() -> Expression {
@@ -295,11 +291,11 @@ fn pairs(rows: &[(Option<i32>, Option<i32>)]) -> LogicalOperator {
             DataChunk::new(vec![g, x], batch.len())
         })
         .collect();
-    LogicalOperator::new(LogicalKind::ChunkGet {
-        table_index: 0,
-        chunk_types: vec![LogicalType::INTEGER, LogicalType::INTEGER],
-        collection: Arc::from(chunks),
-    })
+    LogicalOperator::chunk_get(
+        0,
+        vec![LogicalType::INTEGER, LogicalType::INTEGER],
+        Arc::from(chunks),
+    )
 }
 
 fn sum_of_x(filter: Option<Expression>) -> Expression {

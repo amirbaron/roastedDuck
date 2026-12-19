@@ -140,6 +140,7 @@ impl SerializeObject for LogicalOperator {
             LogicalKind::ChunkGet {
                 table_index,
                 chunk_types,
+                column_ids,
                 collection,
             } => {
                 let collection = roastedduck_types::ColumnDataCollection::from_shared(
@@ -150,10 +151,8 @@ impl SerializeObject for LogicalOperator {
                 serializer.write_property_with_default(200, "table_index", table_index)?;
                 serializer.write_property_with_default(201, "chunk_types", chunk_types)?;
                 serializer.write_property_with_default(202, "collection", &Some(&collection))?;
-                if serializer.options().serialize_default_values {
-                    let ids: Vec<_> = (0..chunk_types.len() as u64).collect();
-                    serializer.write_property(203, "column_ids", &ids)?;
-                }
+                let identity: Vec<_> = (0..chunk_types.len() as u64).collect();
+                serializer.write_property_with_explicit_default(203, "column_ids", column_ids, &identity)?;
                 Ok(())
             }
             LogicalKind::DelimGet {

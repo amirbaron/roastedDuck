@@ -113,11 +113,7 @@ fn bind_column_data(
         .binder
         .bind_context
         .add_generic_binding(table_index, alias, names.clone(), types.clone())?;
-    let plan = LogicalOperator::new(LogicalKind::ChunkGet {
-        table_index,
-        chunk_types: types.clone(),
-        collection: Arc::clone(collection.chunks()),
-    });
+    let plan = LogicalOperator::chunk_get(table_index, types.clone(), Arc::clone(collection.chunks()));
     Ok(BoundStatement::new(plan, names, types))
 }
 

@@ -1386,11 +1386,11 @@ mod streaming_wait_tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
         }
-        let mut logical = LogicalOperator::new(LogicalKind::ChunkGet {
-            table_index: 0,
-            chunk_types: vec![LogicalType::INTEGER],
-            collection: Arc::from(vec![DataChunk::with_types(&[LogicalType::INTEGER], 0)]),
-        });
+        let mut logical = LogicalOperator::chunk_get(
+            0,
+            vec![LogicalType::INTEGER],
+            Arc::from(vec![DataChunk::with_types(&[LogicalType::INTEGER], 0)]),
+        );
         logical.resolve_operator_types()?;
         let physical = crate::create_physical_plan(logical)?;
         let root: PhysicalRef = Arc::new(PhysicalResultCollector::streaming(physical, 1, false, 1));
@@ -1420,11 +1420,8 @@ mod streaming_wait_tests {
         let mut vector = Vector::flat(LogicalType::INTEGER, 2048);
         vector.values_mut::<i32>().fill(7);
         let chunk = DataChunk::new(vec![vector], 2048);
-        let mut logical = LogicalOperator::new(LogicalKind::ChunkGet {
-            table_index: 0,
-            chunk_types: vec![LogicalType::INTEGER],
-            collection: Arc::from(vec![chunk; 32]),
-        });
+        let mut logical =
+            LogicalOperator::chunk_get(0, vec![LogicalType::INTEGER], Arc::from(vec![chunk; 32]));
         logical.resolve_operator_types()?;
         let physical = crate::create_physical_plan(logical)?;
         // One chunk fills the buffer, so no consumer can finish the producer yet.

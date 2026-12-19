@@ -1545,8 +1545,8 @@ impl PlanGenerator {
         let plan: PhysicalRef = match kind {
             LogicalKind::DummyScan { .. } => Arc::new(PhysicalDummyScan::new(types)),
             LogicalKind::EmptyResult { .. } => Arc::new(PhysicalColumnDataScan::empty_result(types)),
-            LogicalKind::ChunkGet { collection, .. } => {
-                Arc::new(PhysicalColumnDataScan::new(types, collection))
+            LogicalKind::ChunkGet { collection, column_ids, .. } => {
+                Arc::new(PhysicalColumnDataScan::projected(types, collection,column_ids))
             }
             LogicalKind::Get(get) if get.is_native_table() => {
                 let entry = get

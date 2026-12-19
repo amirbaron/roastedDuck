@@ -106,11 +106,17 @@ impl PlanReader<'_> {
             && (call.name.name().starts_with(b"__internal_compress_")
                 || call.name.name().starts_with(b"__internal_decompress_"))
         {
+            // CMStringDecompressSerialize only stores the input arguments.
+            // The enclosing expression carries the original VARCHAR alias.
+            let string = call.name.name() == "__internal_decompress_string";
             let (arguments, return_type) = d.read_object_property(504, "function_data", |d| {
-                Ok((
-                    d.read_property::<Vec<LogicalType>>(100, "arguments")?,
-                    d.read_property_with_explicit_default(101, "return_type", LogicalType::VARCHAR)?,
-                ))
+                let arguments = d.read_property::<Vec<LogicalType>>(100, "arguments")?;
+                let result = if string {
+                    target.clone()
+                } else {
+                    d.read_property(101, "return_type")?
+                };
+                Ok((arguments, result))
             })?;
             let is_operator = d.read_property(202, "is_operator")?;
             if return_type != target || arguments != call.arguments {
@@ -121,9 +127,15 @@ impl PlanReader<'_> {
             let mut function = functions
                 .functions
                 .iter()
-                .find(|f| f.arguments == arguments && (f.return_type == target ||
-                    (call.name.name() == "__internal_decompress_geometry_point"
-                        && target.id() == roastedduck_types::LogicalTypeId::Geometry)))
+                .find(|f| {
+                    f.arguments == arguments
+                        && (f.return_type == target
+                            || (string
+                                && target.id() == roastedduck_types::LogicalTypeId::Varchar
+                                && f.return_type == LogicalType::VARCHAR)
+                            || (call.name.name() == "__internal_decompress_geometry_point"
+                                && target.id() == roastedduck_types::LogicalTypeId::Geometry))
+                })
                 .cloned()
                 .ok_or_else(|| Error::serialization("Unknown compressed materialization overload"))?;
             function.return_type = target;

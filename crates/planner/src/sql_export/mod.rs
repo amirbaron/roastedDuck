@@ -597,10 +597,10 @@ impl<'a> ExportContext<'a> {
             }
             LogicalKind::ExpressionGet { expressions, .. } => self.export_expression_get(op, expressions),
             LogicalKind::ChunkGet {
-                chunk_types,
+                column_ids,
                 collection,
                 ..
-            } => self.export_chunk_get(op, chunk_types, collection),
+            } => self.export_chunk_get(op, column_ids, collection),
             LogicalKind::DummyScan { .. } => {
                 let fields = Self::create_fields(op)?;
                 self.export_constant_source(&fields, true)
@@ -1650,7 +1650,7 @@ impl<'a> ExportContext<'a> {
     fn export_chunk_get(
         &mut self,
         op: &LogicalOperator,
-        chunk_types: &[LogicalType],
+        column_ids: &[u64],
         collection: &[roastedduck_types::DataChunk],
     ) -> ExportResult<ExportRelation> {
         let fields = Self::create_fields(op)?;
@@ -1662,12 +1662,12 @@ impl<'a> ExportContext<'a> {
         let mut values = Vec::with_capacity(count);
         for chunk in collection {
             for row in 0..chunk.len() {
-                let mut exported_row = Vec::with_capacity(chunk_types.len());
-                if chunk.column_count() == 0 {
+                let mut exported_row = Vec::with_capacity(column_ids.len());
+                if column_ids.is_empty() {
                     exported_row.push(ParsedExpression::null_constant());
                 }
-                for column_index in 0..chunk.column_count() {
-                    let value = chunk.column(column_index).get_value(row);
+                for &column_index in column_ids {
+                    let value = chunk.column(column_index as usize).get_value(row);
                     let exported = export_constant(value.logical_type(), &value).map_err(|_| {
                         unsupported_feature("The materialized value cannot be represented in SQL")
                     })?;
@@ -1685,7 +1685,7 @@ impl<'a> ExportContext<'a> {
         select.from_table = Box::new(table_ref(
             TableRefKind::ExpressionList(Box::new(ExpressionListRef {
                 expected_names: (0..fields.len()).map(field_identifier).collect(),
-                expected_types: chunk_types.to_vec(),
+                expected_types: op.types.clone(),
                 values,
             })),
             alias,
@@ -2026,11 +2026,7 @@ pub fn render_sql_explain(plan: &mut LogicalOperator, client: &ClientContext) ->
                     }
                 }
             }
-            *plan = LogicalOperator::new(LogicalKind::ChunkGet {
-                table_index: 0,
-                chunk_types: types,
-                collection: chunks.into(),
-            });
+            *plan = LogicalOperator::chunk_get(0, types, chunks.into());
             plan.resolve_operator_types()
         }
         _ => Ok(()),

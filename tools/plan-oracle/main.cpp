@@ -1,13 +1,19 @@
-// Development oracle for DuckDB 2.0.1's pre-optimizer logical-plan wire format.
+// Development oracle for DuckDB 2.0.1's logical-plan wire format.
 // One SQL statement per line. Round-trip each before printing its binary encoding.
 #include "duckdb.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/planner/planner.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
 #include <iostream>
 
-int main() {
+int main(int argc, char **argv) {
+    const bool optimize = argc == 2 && std::string(argv[1]) == "--optimize";
+    if (argc != 1 && !optimize) {
+        std::cerr << "usage: reference [--optimize]\n";
+        return 2;
+    }
     using namespace duckdb;
     DuckDB db(nullptr);
     Connection con(db);
@@ -21,6 +27,10 @@ int main() {
             con.BeginTransaction();
             Planner planner(*con.context);
             planner.CreatePlan(std::move(statements[0]));
+            if (optimize) {
+                Optimizer optimizer(*planner.binder, *con.context);
+                planner.plan = optimizer.Optimize(std::move(planner.plan));
+            }
             MemoryStream stream;
             SerializationOptions options;
             options.storage_compatibility = StorageCompatibility::Latest();

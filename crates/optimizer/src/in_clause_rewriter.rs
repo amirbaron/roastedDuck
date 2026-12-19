@@ -178,11 +178,7 @@ fn rewrite_expression(
         chunks.push(chunk);
     }
     let chunk_index = optimizer.generate_table_index();
-    let chunk_scan = LogicalOperator::new(LogicalKind::ChunkGet {
-        table_index: chunk_index,
-        chunk_types: vec![in_type.clone()],
-        collection: Arc::from(chunks),
-    });
+    let chunk_scan = LogicalOperator::chunk_get(chunk_index, vec![in_type.clone()], Arc::from(chunks));
     let mark_index = optimizer.generate_table_index();
     let mut join = LogicalComparisonJoin::new(JoinType::Mark, LogicalOperatorType::LogicalComparisonJoin);
     join.mark_index = mark_index;

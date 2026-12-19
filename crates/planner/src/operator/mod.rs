@@ -571,7 +571,10 @@ pub enum LogicalKind {
     /// Scans materialised data (DuckDB's `LogicalColumnDataGet`).
     ChunkGet {
         table_index: u64,
+        /// Physical types of the shared materialized collection.
         chunk_types: Vec<LogicalType>,
+        /// Output position to underlying column. An empty list scans only row counts.
+        column_ids: Vec<u64>,
         collection: Arc<[DataChunk]>,
     },
     /// The duplicate-eliminated input of a delim join.
@@ -1187,6 +1190,16 @@ impl LogicalOperator {
         self.node_id
     }
 
+    /// A materialized scan starts with every source column in physical order.
+    pub fn chunk_get(table_index: u64, chunk_types: Vec<LogicalType>, collection: Arc<[DataChunk]>) -> Self {
+        Self::new(LogicalKind::ChunkGet {
+            table_index,
+            column_ids: (0..chunk_types.len() as u64).collect(),
+            chunk_types,
+            collection,
+        })
+    }
+
     /// An operator without children or expressions.
     pub fn new(kind: LogicalKind) -> Self {
         Self {
@@ -1492,10 +1505,10 @@ impl LogicalOperator {
             }
             LogicalKind::ChunkGet {
                 table_index,
-                chunk_types,
+                column_ids,
                 ..
-            }
-            | LogicalKind::DelimGet {
+            } => generate_column_bindings(*table_index, column_ids.len()),
+            LogicalKind::DelimGet {
                 table_index,
                 chunk_types,
             }
@@ -1750,8 +1763,8 @@ impl LogicalOperator {
                 );
                 types
             }
-            LogicalKind::ChunkGet { chunk_types, .. }
-            | LogicalKind::DelimGet { chunk_types, .. }
+            LogicalKind::ChunkGet { chunk_types, column_ids, .. } => column_ids.iter().map(|&id| chunk_types[id as usize].clone()).collect(),
+            LogicalKind::DelimGet { chunk_types, .. }
             | LogicalKind::CteRef { chunk_types, .. } => chunk_types.clone(),
             LogicalKind::ExpressionGet { expr_types, .. } => expr_types.clone(),
             LogicalKind::DummyScan { .. } => vec![LogicalType::INTEGER],
@@ -1844,6 +1857,15 @@ impl LogicalOperator {
     /// Resolves the output types of the whole tree, children first (DuckDB's
     /// `ResolveOperatorTypes`).
     pub fn resolve_operator_types(&mut self) -> Result<()> {
+        if let LogicalKind::ChunkGet {
+            column_ids,
+            chunk_types,
+            ..
+        } = &self.kind
+            && column_ids.iter().any(|&id| id >= chunk_types.len() as u64)
+        {
+            return Err(Error::internal("Materialized scan column index out of bounds"));
+        }
         for child in &mut self.children {
             child.resolve_operator_types()?;
         }

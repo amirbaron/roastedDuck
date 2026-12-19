@@ -608,6 +608,19 @@ impl<'a> RemoveUnusedColumns<'a> {
                 let below = scope.visit_operator_children(op)?;
                 return Ok((own, below));
             }
+            LogicalOperatorType::LogicalChunkGet => {
+                self.visit_operator_expressions(op);
+                if !self.everything_referenced
+                    && let LogicalKind::ChunkGet {
+                        table_index,
+                        column_ids,
+                        ..
+                    } = &mut op.kind
+                {
+                    self.clear_unused_expressions(column_ids, *table_index, true);
+                }
+                return Ok((own, Vec::new()));
+            }
             LogicalOperatorType::LogicalGet => {
                 self.visit_operator_expressions(op);
                 if let LogicalKind::Get(get) = &mut op.kind {

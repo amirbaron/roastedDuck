@@ -395,33 +395,16 @@ impl PlanReader<'_> {
                     "column_ids",
                     (0..chunk_types.len() as u64).collect(),
                 )?;
-                if ids.len() != chunk_types.len()
-                    || !ids
-                        .iter()
-                        .zip(&chunk_types)
-                        .all(|(&id, ty)| source.types().get(id as usize) == Some(ty))
-                {
+                if source.types() != chunk_types || ids.iter().any(|&id| id >= chunk_types.len() as u64) {
                     return Err(Error::serialization(
                         "Inconsistent materialized scan column types",
                     ));
                 }
-                let collection = if ids.iter().copied().eq(0..source.types().len() as u64) {
-                    source.chunks().clone()
-                } else {
-                    source
-                        .chunks()
-                        .iter()
-                        .map(|chunk| {
-                            let columns = ids.iter().map(|&id| chunk.column(id as usize).clone()).collect();
-                            roastedduck_types::DataChunk::new(columns, chunk.len())
-                        })
-                        .collect::<Vec<_>>()
-                        .into()
-                };
                 LogicalKind::ChunkGet {
                     table_index,
                     chunk_types,
-                    collection,
+                    column_ids: ids,
+                    collection: source.chunks().clone(),
                 }
             }
             T::LogicalVacuum => {

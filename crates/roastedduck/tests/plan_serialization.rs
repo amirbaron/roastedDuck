@@ -78,3 +78,30 @@ fn verified_invoke_keeps_parameter_names_and_captured_values() -> Result<()> {
     assert_eq!(con.query(sql)?.value(0, 0), Value::integer(12));
     Ok(())
 }
+
+#[test]
+fn materialized_scan_projects_by_source_index_and_retains_row_counts() -> Result<()> {
+    let mut con = Database::open_in_memory()?.connect()?;
+    con.query("SET debug_verify_serializer=true")?;
+    con.query("SET debug_verify_column_bindings=true")?;
+    let result=con.query("SELECT column_type, column_name, column_type FROM (DESCRIBE SELECT 1 AS i, 'str' AS s) ORDER BY column_name")?;
+    assert_eq!(result.value(0, 0), Value::varchar("INTEGER"));
+    assert_eq!(result.value(1, 0), Value::varchar("i"));
+    assert_eq!(result.value(2, 1), Value::varchar("VARCHAR"));
+    let result = con.query("SELECT count(*) FROM (DESCRIBE SELECT true AS x, false AS y)")?;
+    assert_eq!(result.value(0, 0), Value::bigint(2));
+    Ok(())
+}
+
+#[test]
+fn compressed_json_ordering_preserves_the_alias() -> Result<()> {
+    let mut con = Database::open_in_memory()?.connect()?;
+    con.query("CREATE TABLE json_ordering(v JSON)")?;
+    con.query("INSERT INTO json_ordering VALUES ('2'), ('1'), (NULL), ('1')")?;
+    con.query("SET debug_verify_serializer=true")?;
+    let result = con.query("SELECT v,typeof(v) FROM json_ordering ORDER BY v NULLS LAST")?;
+    assert_eq!(result.value(0, 0).as_str(), Some("1"));
+    assert_eq!(result.value(1, 0), Value::varchar("JSON"));
+    assert!(result.value(0, 3).is_null());
+    Ok(())
+}

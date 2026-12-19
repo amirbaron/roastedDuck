@@ -58,11 +58,11 @@ fn table(count: usize, x: impl Fn(usize) -> Option<f64>) -> LogicalOperator {
             DataChunk::new(vec![i, values], rows.len())
         })
         .collect();
-    LogicalOperator::new(LogicalKind::ChunkGet {
-        table_index: 0,
-        chunk_types: vec![LogicalType::BIGINT, LogicalType::DOUBLE],
-        collection: Arc::from(chunks),
-    })
+    LogicalOperator::chunk_get(
+        0,
+        vec![LogicalType::BIGINT, LogicalType::DOUBLE],
+        Arc::from(chunks),
+    )
 }
 
 fn column_i() -> Expression {

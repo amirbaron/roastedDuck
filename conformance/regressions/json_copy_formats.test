@@ -1,0 +1,40 @@
+# name: conformance/regressions/json_copy_formats.test
+# description: Nested temporal formats, GeoJSON geometry selection and unambiguous JSON paths.
+# group: [regressions]
+
+require json
+
+statement ok
+COPY (SELECT {'dates':[DATE '2026-03-14'], 'ts': TIMESTAMP_NS '2026-03-14 01:02:03.123456789'} AS nested,
+    map([DATE '2026-03-14'], [DATE '2026-04-15']) AS periods)
+TO '{TEST_DIR}/nested.json' (FORMAT JSON, DATEFORMAT '%d/%m/%Y', TIMESTAMPFORMAT '%H:%M:%S.%n');
+
+query I
+SELECT trim(content,chr(10)) FROM read_text('{TEST_DIR}/nested.json');
+----
+{"nested":{"dates":["14/03/2026"],"ts":"01:02:03.123456789"},"periods":{"14/03/2026":"15/04/2026"}}
+
+statement ok
+COPY (SELECT 7 AS id, 'POINT (1 2)'::GEOMETRY AS g, {'d':DATE '2026-04-15'} AS nested)
+TO '{TEST_DIR}/dates.geojsonl' (FORMAT GEOJSONL, DATEFORMAT '%d/%m/%Y', BBOX);
+
+query I
+SELECT trim(content,chr(10)) FROM read_text('{TEST_DIR}/dates.geojsonl');
+----
+{"type":"Feature","id":7,"geometry":{"type":"Point","coordinates":[1.0,2.0]},"bbox":[1.0,2.0,1.0,2.0],"properties":{"nested":{"d":"15/04/2026"}}}
+
+query I
+SELECT json_extract('{"*":12,"other":34}', '$."*"');
+----
+12
+
+query I
+SELECT count(*) FROM json_tree('{"a.b":{"k x":[1,2],"q":null}}')
+WHERE json_extract('{"a.b":{"k x":[1,2],"q":null}}',fullkey) IS DISTINCT FROM value;
+----
+0
+
+statement error
+SELECT '{"a":{"b":1}}'::JSON -> ('a'->>'b');
+----
+Malformed JSON
