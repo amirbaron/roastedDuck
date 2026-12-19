@@ -300,7 +300,7 @@ impl PegTransformer {
         over: &ParseResult,
         function: &QualifiedName,
         lowercase_name: ByteString,
-        mut children: Vec<ParsedExpression>,
+        children: Vec<ParsedExpression>,
         arguments: WindowArguments,
     ) -> Result<ParsedExpression> {
         if self.in_window_definition {
@@ -309,29 +309,9 @@ impl PegTransformer {
             ));
         }
         let window_type = crate::window_to_expression_type(&lowercase_name);
-        if window_type != ExpressionType::WindowAggregate && arguments.distinct {
-            return Err(Error::parser(
-                "DISTINCT is not implemented for non-aggregate window functions!",
-            ));
-        }
-        if !arguments.orders.is_empty() && !crate::is_orderable_window_function(window_type)? {
-            return Err(Error::parser(byte_format!(
-                "ORDER BY is not supported for the window function \"{lowercase_name}\""
-            )));
-        }
-        if window_type != ExpressionType::WindowAggregate && arguments.filter_expr.is_some() {
-            return Err(Error::parser(
-                "FILTER is not implemented for non-aggregate window functions!",
-            ));
-        }
         if arguments.export_state {
             return Err(Error::parser(
                 "EXPORT_STATE is not supported for window functions!",
-            ));
-        }
-        if window_type == ExpressionType::WindowAggregate && arguments.has_ignore_nulls_result {
-            return Err(Error::parser(
-                "RESPECT/IGNORE NULLS is not supported for windowed aggregates",
             ));
         }
         self.in_window_definition = true;
@@ -340,37 +320,12 @@ impl PegTransformer {
         let window = window_mut(&mut expr)?;
         window.qualified_name =
             ast::QualifiedName::from_parts(function.catalog.clone(), &function.schema, lowercase_name);
-        let wrong_arguments = || {
-            Error::parser(byte_format!(
-                "Incorrect number of parameters for function {}",
-                function.name
-            ))
-        };
-        let maximum = match window_type {
-            ExpressionType::WindowAggregate => usize::MAX,
-            ExpressionType::WindowLead | ExpressionType::WindowLag => 3,
-            ExpressionType::WindowNthValue => 2,
-            _ => 1,
-        };
-        if children.len() > maximum {
-            return Err(wrong_arguments());
-        }
-        // 2.0: the offset and default of lead/lag are arguments too
-        window.arguments = children.drain(..).map(FunctionArgument::from_child).collect();
+        window.arguments = children.into_iter().map(FunctionArgument::from_child).collect();
         window.has_ignore_nulls = arguments.has_ignore_nulls_result;
         window.ignore_nulls = arguments.ignore_nulls;
         window.filter_expr = arguments.filter_expr.map(Box::new);
         window.arg_orders = arguments.orders;
         window.distinct = arguments.distinct;
-        if window.exclude_clause != WindowExcludeMode::NoOther
-            && !window.arg_orders.is_empty()
-            && !crate::is_excludable_window_function(window_type)?
-        {
-            return Err(Error::parser(byte_format!(
-                "EXCLUDE is not supported for the window function \"{}\"",
-                window.function_name()
-            )));
-        }
         self.in_window_definition = false;
         Ok(expr.0)
     }

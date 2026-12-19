@@ -493,6 +493,14 @@ impl<'a> FunctionBinder<'a> {
         let call = call_to_bytes(name, arguments, None);
         let signatures: Vec<roastedduck_common::ByteString> =
             functions.iter().map(FunctionSignature::signature).collect();
+        Self::no_matching_signature(name, call, &signatures)
+    }
+
+    pub(crate) fn no_matching_signature(
+        name: &[u8],
+        call: roastedduck_common::ByteString,
+        signatures: &[roastedduck_common::ByteString],
+    ) -> Error {
         let list =
             signatures
                 .iter()
@@ -513,7 +521,7 @@ impl<'a> FunctionBinder<'a> {
         .with_extra_info("call", call)
         .with_extra_info(
             "candidates",
-            roastedduck_common::ByteString::join(&signatures, b","),
+            roastedduck_common::ByteString::join(signatures, b","),
         )
         .with_extra_info_round_trip()
     }

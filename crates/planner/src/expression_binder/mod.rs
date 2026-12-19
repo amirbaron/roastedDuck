@@ -21,6 +21,7 @@ mod lateral_scope;
 mod order_binder;
 mod qualify;
 mod simple_binders;
+mod window_arguments;
 
 use roastedduck_ast::{
     BoundExpression, ExpressionClass, ExpressionType, FunctionExpression, OperatorExpression,

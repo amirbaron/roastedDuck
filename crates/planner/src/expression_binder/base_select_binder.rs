@@ -1072,9 +1072,17 @@ impl SelectBinder<'_> {
             }
             for child in &mut window.partitions {
                 self.bind_child(child, depth, &mut error)?;
+                if error.is_none() && peek_bound(child).is_some_and(Expression::is_volatile) {
+                    return Err(Error::binder("PARTITION BY window expressions cannot be volatile")
+                        .with_source_range(location, expr.query_location_length));
+                }
             }
             for order in &mut window.orders {
                 self.bind_child(&mut order.expression, depth, &mut error)?;
+                if error.is_none() && peek_bound(&order.expression).is_some_and(Expression::is_volatile) {
+                    return Err(Error::binder("ORDER BY window expressions cannot be volatile")
+                        .with_source_range(location, expr.query_location_length));
+                }
                 // A TIME ordering of a RANGE frame becomes epoch + time, a timestamp, so
                 // that the frame boundaries do not wrap around midnight.
                 if is_range
@@ -1130,17 +1138,9 @@ impl SelectBinder<'_> {
         for order in &mut window.orders {
             orders.push(take(&mut order.expression)?);
         }
-        let mut children = Vec::with_capacity(window.arguments.len());
-        for child in window.children_mut() {
-            let mut bound = take_bound(child)?;
-            let position = children.len();
-            if (window_type == ExpressionType::WindowNtile && position == 0)
-                || (window_type == ExpressionType::WindowNthValue && position == 1)
-            {
-                bound = add_cast_to_type(&context, bound, &LogicalType::BIGINT, false)?;
-            }
-            children.push(bound);
-        }
+        let children = window.children_mut().map(take_bound).collect::<Result<Vec<_>>>()?;
+        let mut children = super::window_arguments::bind_arguments(&context, window_type, window, children)
+            .map_err(|error| error.with_source_range(location, expr.query_location_length))?;
         // 2.0: the offset and default of lead/lag are its second and third arguments
         let (offset_bound, default_bound) = if matches!(
             window_type,
