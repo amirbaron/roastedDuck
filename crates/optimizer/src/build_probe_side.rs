@@ -22,7 +22,8 @@ pub fn optimize_build_probe_side(plan: &mut LogicalOperator, prefer_range_joins:
     let mut preferred_on_probe_side = Vec::new();
     row_id_bindings(plan, &mut preferred_on_probe_side);
     plan.resolve_operator_types()?;
-    let optimizer = BuildProbeSideOptimizer {
+    let mut optimizer = BuildProbeSideOptimizer {
+        recursive_indexes: Vec::new(),
         preferred_on_probe_side,
         prefer_range_joins,
     };
@@ -62,6 +63,7 @@ pub(crate) const fn inverse_join_type(join_type: JoinType) -> Option<JoinType> {
 }
 
 struct BuildProbeSideOptimizer {
+    recursive_indexes: Vec<u64>,
     preferred_on_probe_side: Vec<ColumnBinding>,
     prefer_range_joins: bool,
 }
@@ -115,8 +117,10 @@ fn find_correlated_domain_attachment(op: &LogicalOperator) -> Option<usize> {
 }
 
 impl BuildProbeSideOptimizer {
-    fn visit_operator(&self, op: &mut LogicalOperator) {
-        if matches!(op.kind, LogicalKind::RecursiveCte { .. }) && op.children.len() == 2 {
+    fn visit_operator(&mut self, op: &mut LogicalOperator) {
+        if let LogicalKind::RecursiveCte { table_index, .. } = op.kind
+            && op.children.len() == 2
+        {
             // FlattenDependentJoins appends the correlation domain to the recursive anchor:
             // both inputs are optimized, the orientation of that attachment is kept.
             if let Some(depth) = find_correlated_domain_attachment(op) {
@@ -130,7 +134,9 @@ impl BuildProbeSideOptimizer {
             } else {
                 self.visit_operator(&mut op.children[0]);
             }
+            self.recursive_indexes.push(table_index);
             self.visit_operator(&mut op.children[1]);
+            self.recursive_indexes.pop();
             return;
         }
         match &mut op.kind {
@@ -184,11 +190,73 @@ impl BuildProbeSideOptimizer {
         restore_projection_maps(op, &selected);
     }
 
+    fn contains_recursive_reference(&self, op: &LogicalOperator) -> bool {
+        matches!(&op.kind, LogicalKind::CteRef { cte_index, .. } if self.recursive_indexes.contains(cte_index))
+            || op
+                .children
+                .iter()
+                .any(|child| self.contains_recursive_reference(child))
+    }
+
+    /// Prefer the changing input on the probe side of a hash join. This
+    /// decision precedes the size heuristic, even for a small frontier.
+    /// A build that emits unmatched rows or depends on correlated values
+    /// cannot be shared across iterations.
+    fn recursive_probe_side(&self, op: &LogicalOperator) -> Option<bool> {
+        fn correlation_sensitive(op: &LogicalOperator) -> bool {
+            matches!(
+                op.operator_type(),
+                LogicalOperatorType::LogicalDelimGet
+                    | LogicalOperatorType::LogicalDelimJoin
+                    | LogicalOperatorType::LogicalDependentJoin
+            ) || op.children.iter().any(correlation_sensitive)
+        }
+
+        if self.recursive_indexes.is_empty() || self.prefer_range_joins {
+            return None;
+        }
+        let LogicalKind::ComparisonJoin(join) = &op.kind else { return None };
+        if join.operator_type != LogicalOperatorType::LogicalComparisonJoin
+            || !join.conditions.iter().any(|condition| {
+                matches!(
+                    condition.comparison,
+                    ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom
+                )
+            })
+        {
+            return None;
+        }
+        let left = self.contains_recursive_reference(&op.children[0]);
+        let right = self.contains_recursive_reference(&op.children[1]);
+        if left == right {
+            return None;
+        }
+        let oriented = if right {
+            inverse_join_type(join.join_type)?
+        } else {
+            join.join_type
+        };
+        if matches!(
+            oriented,
+            JoinType::Outer | JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
+        ) || correlation_sensitive(&op.children[usize::from(left)])
+        {
+            return None;
+        }
+        Some(right)
+    }
+
     /// Swaps the children when the right one is more expensive to build a hash table on
     /// (DuckDB's `TryFlipJoinChildren`). Returns whether they were swapped.
     fn try_flip_join_children(&self, op: &mut LogicalOperator) -> bool {
         if op.children.len() != 2 {
             return false;
+        }
+        if let Some(swap) = self.recursive_probe_side(op) {
+            if swap {
+                flip_children(op);
+            }
+            return swap;
         }
         let lhs_cardinality = known_or_estimated_cardinality(&mut op.children[0]);
         let rhs_cardinality = known_or_estimated_cardinality(&mut op.children[1]);
