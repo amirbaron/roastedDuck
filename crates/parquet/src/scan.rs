@@ -766,7 +766,11 @@ fn nested_mapping(
             continue;
         }
         let (local_name, local_type) = source.ok_or_else(|| Error::internal("mapped field vanished"))?;
-        if remappable(&ty) {
+        if local_type.id() == LogicalTypeId::SqlNull {
+            // An explicit NULL stands for the entire target value. Recursing
+            // into a struct would manufacture a valid parent with NULL fields.
+            defaults.push((name, Value::null(ty)));
+        } else if remappable(&ty) {
             let (child_mapping, child_defaults) = nested_mapping(
                 local_type,
                 &ty,
@@ -881,6 +885,11 @@ impl ColumnCast {
         target: &LogicalType,
         count: usize,
     ) -> Result<Vector> {
+        // File text is already UTF-8. A VARCHAR-to-BLOB SQL cast would
+        // instead parse backslash escapes and reject non-ASCII text.
+        if self.local_type.id() == LogicalTypeId::Varchar && target.id() == LogicalTypeId::Blob {
+            return vector.reinterpret(target.clone());
+        }
         // Binding a cast can itself fail (for example, disjoint STRUCT members).
         // C++ preserves that error; only failures while converting values receive
         // the extended multi-file Conversion error.
@@ -1164,6 +1173,10 @@ fn prepare_file(
                 continue;
             };
             let local_type = reader.columns[local].logical_type.clone();
+            if local_type.id() == LogicalTypeId::SqlNull {
+                sources.push(ColumnSource::Constant(Value::null(global_type.clone())));
+                continue;
+            }
             let cast = (&local_type != global_type).then(|| {
                 Box::new(ColumnCast {
                     cast: data.casts.get_cast_function(&local_type, global_type),
@@ -1195,6 +1208,10 @@ fn prepare_file(
             return Err(column_not_found(data, &reader, name));
         };
         let local_type = reader.columns[local].logical_type.clone();
+        if local_type.id() == LogicalTypeId::SqlNull {
+            sources.push(ColumnSource::Constant(Value::null(global_type.clone())));
+            continue;
+        }
         let cast = if &local_type == global_type {
             None
         } else {
