@@ -341,11 +341,27 @@ impl FunctionSignature for TableFunction {
     }
 
     fn signature(&self) -> roastedduck_common::ByteString {
-        let mut parts: Vec<String> = self.arguments.iter().map(ToString::to_string).collect();
+        use roastedduck_ast::keyword::write_optionally_quoted;
+        let mut parts = Vec::new();
+        for (i, ty) in self.arguments.iter().enumerate() {
+            if let Some(name) = self.positional_only_names.get(i) {
+                parts.push(format!("{} {ty}", write_optionally_quoted(name)));
+                if i + 1 == self.positional_only_names.len() {
+                    parts.push("/".to_owned());
+                }
+            } else {
+                parts.push(ty.to_string());
+            }
+        }
         parts.extend(
             named_parameters_in_map_order(&self.named_parameters).map(|(name, ty)| format!("{name} : {ty}")),
         );
-        roastedduck_common::byte_format!("{}({})", self.name.as_bytes(), parts.join(", "))
+        let name = if self.positional_only_names.is_empty() {
+            self.name.to_string()
+        } else {
+            write_optionally_quoted(&self.name)
+        };
+        format!("{name}({})", parts.join(", ")).into()
     }
 }
 

@@ -64,10 +64,19 @@ fn binder_errors_carry_query_context() {
     );
     assert_eq!(
         error(&mut con, "SELECT * FROM range('a'::VARCHAR)"),
-        "Binder Error: No function matches the given name and argument types 'range(VARCHAR)'. You might need to \
-         add explicit type casts.\n\tCandidate functions:\n\trange(BIGINT)\n\trange(BIGINT, BIGINT)\n\trange(BIGINT, \
-         BIGINT, BIGINT)\n\trange(TIMESTAMP, TIMESTAMP, INTERVAL)\n\trange(TIMESTAMP WITH TIME ZONE, TIMESTAMP WITH \
-         TIME ZONE, INTERVAL)\n\n\nLINE 1: SELECT * FROM range('a'::VARCHAR)\n                      ^^^^^^^^^^^^^^^^^^^"
+        concat!(
+            "Binder Error: No function matches the given name and argument types 'range(VARCHAR)'. You might need to add explicit type casts.\n",
+            "\tCandidate functions:\n",
+            "\t\"range\"(stop BIGINT, /)\n",
+            "\t\"range\"(\"start\" BIGINT, stop BIGINT, /)\n",
+            "\t\"range\"(\"start\" BIGINT, stop BIGINT, step BIGINT, /)\n",
+            "\t\"range\"(\"start\" TIMESTAMP, stop TIMESTAMP, step INTERVAL, /)\n",
+            "\t\"range\"(\"start\" TIMESTAMP WITH TIME ZONE, stop TIMESTAMP WITH TIME ZONE, step INTERVAL, /)\n",
+            "\n",
+            "\n",
+            "LINE 1: SELECT * FROM range('a'::VARCHAR)\n",
+            "                      ^^^^^^^^^^^^^^^^^^^",
+        )
     );
     assert_eq!(
         error(&mut con, "SELECT 'abc'::INT"),

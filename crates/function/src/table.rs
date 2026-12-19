@@ -330,6 +330,9 @@ pub fn named_parameters_in_map_order<T, K: AsRef<[u8]>>(
 pub struct TableFunction {
     pub name: Arc<str>,
     pub arguments: Vec<LogicalType>,
+    /// Names of the leading positional-only parameters in a 2.0 signature.
+    /// Empty for registrations that only supply types.
+    pub positional_only_names: &'static [&'static str],
     /// Type of any additional trailing arguments, for variadic functions.
     pub varargs: Option<LogicalType>,
     /// The accepted `name := value` parameters and their types.
@@ -428,6 +431,7 @@ impl TableFunction {
         Self {
             name: name.into(),
             arguments,
+            positional_only_names: &[],
             varargs: None,
             named_parameters: Vec::new(),
             bind: None,

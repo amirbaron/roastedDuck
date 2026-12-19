@@ -204,6 +204,11 @@ fn integer_overload(name: &'static str, arguments: usize, generate_series: bool)
         .with_scan(range_scan)
         .with_in_out(range_in_out(generate_series))
         .with_cardinality(range_cardinality);
+    function.positional_only_names = match arguments {
+        1 => &["stop"],
+        2 => &["start", "stop"],
+        _ => &["start", "stop", "step"],
+    };
     function.in_out = true;
     function
 }
@@ -353,6 +358,7 @@ fn timestamp_overload(name: &'static str, generate_series: bool) -> TableFunctio
         .with_scan(timestamp_range_scan)
         .with_in_out(timestamp_range_in_out(generate_series))
         .with_cardinality(timestamp_range_cardinality);
+    function.positional_only_names = &["start", "stop", "step"];
     function.in_out = true;
     function
 }

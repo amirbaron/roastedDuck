@@ -301,6 +301,7 @@ fn range_function(name: &str, generate_series: bool) -> TableFunction {
             .and_then(|data| data.as_any().downcast_ref::<IcuRangeBindData>())
             .map(|data| data.cardinality)
     });
+    function.positional_only_names = &["start", "stop", "step"];
     function.in_out = true;
     function
 }
