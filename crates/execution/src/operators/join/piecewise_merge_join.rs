@@ -211,6 +211,7 @@ impl PhysicalPiecewiseMergeJoin {
                     payload,
                     output,
                     Some(&found_match),
+                    None,
                     rhs.has_null.load(Ordering::Relaxed) > 0,
                 );
             }

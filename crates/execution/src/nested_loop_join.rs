@@ -11,7 +11,7 @@ use roastedduck_planner::operator::JoinCondition;
 use roastedduck_types::compare::SqlOrd;
 use roastedduck_types::{DataChunk, Interval, PhysicalType, SelectionVector, StringT, Unified, Vector};
 
-use crate::expression_executor::compare_vectors;
+use crate::expression_executor::{compare_vectors, conjoin};
 
 /// A value that compares with SQL semantics.
 trait SqlKey: Copy {
@@ -336,6 +336,40 @@ fn mark_join<'a, C: KeyColumn<'a>, O: JoinComparison>(
     }
 }
 
+/// SQL tuple equality is a three-valued conjunction. A differing field
+/// overrides an unknown comparison in another field. Named structs and
+/// unions remain scalar values (DuckDB's `MarkJoinRowComparison`).
+fn row_equality(left: &Vector, right: &Vector, count: usize) -> Result<Vector> {
+    if !left.logical_type().is_unnamed_struct() {
+        return compare_vectors(ExpressionType::CompareEqual, left, right, count);
+    }
+    let (Some(lhs), Some(rhs)) = (left.struct_children(), right.struct_children()) else {
+        return Err(Error::internal("missing tuple fields in mark join"));
+    };
+    if lhs.len() != rhs.len() {
+        return Err(Error::internal("mismatched tuple fields in mark join"));
+    }
+    // A dictionary on the parent applies to the slots of every field.
+    let selection = |parent: &Vector| {
+        let sel = parent.sel();
+        SelectionVector::new((0..count).map(|i| sel.slot(i) as u32).collect::<Vec<_>>())
+    };
+    let (l_sel, r_sel) = (selection(left), selection(right));
+    let mut result = Vector::flat(roastedduck_types::LogicalType::BOOLEAN, count);
+    result.values_mut::<bool>()[..count].fill(true);
+    for (l, r) in lhs.iter().zip(rhs) {
+        let field = row_equality(&l.slice(&l_sel), &r.slice(&r_sel), count)?;
+        result = conjoin(ExpressionType::ConjunctionAnd, &result, &field, count)?;
+    }
+    // A NULL parent masks all of its fields, even if a child contains data.
+    for row in 0..count {
+        if left.is_null(row) || right.is_null(row) {
+            result.set_null(row);
+        }
+    }
+    Ok(result)
+}
+
 /// Marks the left rows matching some row of a nested-type right column
 /// (`MarkJoinNested`).
 fn mark_join_nested(
@@ -344,17 +378,35 @@ fn mark_join_nested(
     left_count: usize,
     right_count: usize,
     found_match: &mut [bool],
+    found_unknown: &mut [bool],
     comparison: ExpressionType,
 ) -> Result<()> {
+    let tuple = left.logical_type().is_unnamed_struct()
+        && matches!(
+            comparison,
+            ExpressionType::CompareEqual | ExpressionType::CompareNotequal
+        );
     for (i, found) in found_match.iter_mut().enumerate().take(left_count) {
         if *found {
             continue;
         }
         let repeated = left.slice(&SelectionVector::new(vec![i as u32; right_count]));
-        let result = compare_vectors(comparison, &repeated, right, right_count)?;
+        let result = if tuple {
+            row_equality(&repeated, right, right_count)?
+        } else {
+            compare_vectors(comparison, &repeated, right, right_count)?
+        };
+        let wanted = !tuple || comparison == ExpressionType::CompareEqual;
         let values = result.unified::<bool>();
-        if (0..right_count).any(|row| values.get(row) == Some(true)) {
-            *found = true;
+        for row in 0..right_count {
+            match values.get(row) {
+                Some(value) if value == wanted => {
+                    *found = true;
+                    break;
+                }
+                None if tuple => found_unknown[i] = true,
+                _ => {}
+            }
         }
     }
     Ok(())
@@ -366,6 +418,7 @@ pub fn perform_mark(
     left: &DataChunk,
     right: &DataChunk,
     found_match: &mut [bool],
+    found_unknown: &mut [bool],
     conditions: &[JoinCondition],
 ) -> Result<()> {
     for (index, condition) in conditions.iter().enumerate() {
@@ -380,6 +433,7 @@ pub fn perform_mark(
                 left.len(),
                 right.len(),
                 found_match,
+                found_unknown,
                 condition.comparison,
             )?;
             continue;

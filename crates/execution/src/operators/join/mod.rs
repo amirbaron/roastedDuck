@@ -174,6 +174,7 @@ pub(crate) fn construct_mark_join_result(
     left: &DataChunk,
     result: &mut DataChunk,
     found_match: Option<&[bool]>,
+    found_unknown: Option<&[bool]>,
     has_null: bool,
 ) {
     let count = left.len();
@@ -195,9 +196,9 @@ pub(crate) fn construct_mark_join_result(
             Some(found) => values[..count].copy_from_slice(&found[..count]),
             None => values[..count].fill(false),
         }
-        if has_null {
+        if has_null || found_unknown.is_some() {
             for (row, &matched) in values[..count].iter().enumerate() {
-                if !matched {
+                if !matched && (has_null || found_unknown.is_some_and(|unknown| unknown[row])) {
                     validity.set_invalid(row, count);
                 }
             }

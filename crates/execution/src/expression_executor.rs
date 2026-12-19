@@ -870,7 +870,12 @@ fn compare_variants(
 }
 
 /// Three-valued AND/OR (DuckDB's `VectorOperations::And` / `Or`).
-fn conjoin(expression_type: ExpressionType, left: &Vector, right: &Vector, count: usize) -> Result<Vector> {
+pub(crate) fn conjoin(
+    expression_type: ExpressionType,
+    left: &Vector,
+    right: &Vector,
+    count: usize,
+) -> Result<Vector> {
     let is_and = match expression_type {
         ExpressionType::ConjunctionAnd => true,
         ExpressionType::ConjunctionOr => false,

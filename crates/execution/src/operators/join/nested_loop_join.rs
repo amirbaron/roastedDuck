@@ -129,11 +129,18 @@ impl PhysicalNestedLoopJoin {
         state.lhs_executor.execute(input, &mut state.left_condition)?;
         flatten_sequences(&mut state.left_condition);
         let mut found_match = vec![false; input.len()];
+        let mut found_unknown = vec![false; input.len()];
         let columns = self.condition_columns();
         let mut right = DataChunk::default();
         for chunk in 0..global.data.chunk_count() {
             global.data.fetch_chunk(chunk, &columns, &mut right)?;
-            perform_mark(&state.left_condition, &right, &mut found_match, &self.conditions)?;
+            perform_mark(
+                &state.left_condition,
+                &right,
+                &mut found_match,
+                &mut found_unknown,
+                &self.conditions,
+            )?;
         }
         match self.join_type {
             JoinType::Mark => construct_mark_join_result(
@@ -141,6 +148,7 @@ impl PhysicalNestedLoopJoin {
                 input,
                 output,
                 Some(&found_match),
+                Some(&found_unknown),
                 global.has_null.load(Ordering::Relaxed),
             ),
             JoinType::Semi => construct_semi_or_anti_join_result(input, output, &found_match, true),

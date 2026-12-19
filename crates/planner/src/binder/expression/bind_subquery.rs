@@ -49,10 +49,11 @@ fn extract_subquery_children(
     if types.len() == 1 && is_unnamed_struct(&types[0]) && function.children.len() != types.len() {
         return Vec::new();
     }
+    // A single differing field makes a row unequal. Keep the row intact
+    // for <> so the join cannot simplify its fields as conjuncts.
     if !matches!(
         comparison,
         ExpressionType::CompareEqual
-            | ExpressionType::CompareNotequal
             | ExpressionType::CompareDistinctFrom
             | ExpressionType::CompareNotDistinctFrom
     ) {
@@ -151,25 +152,31 @@ pub fn bind_subquery_expression<B: ExpressionBinder + ?Sized>(
     let mut child_types = Vec::new();
     let mut child_targets = Vec::new();
     if pending.subquery_type == SubqueryType::Any {
-        if child_expressions.len() == 1
+        let context = binder.binder_ref().context.clone();
+        let intact_row = child_expressions.len() == 1
             && types.len() > 1
-            && is_unnamed_struct(&child_expressions[0].return_type)
-        {
-            children.append(&mut child_expressions);
-            child_types.clone_from(&types);
-            child_targets.clone_from(&types);
-        } else {
-            let context = binder.binder_ref().context.clone();
-            for (child, subquery_type) in child_expressions.into_iter().zip(&types) {
-                let child_type = expression_return_type(&child);
-                let compare_type = context.try_max_logical_type(&child_type, subquery_type).ok_or_else(|| {
-                    Error::binder(format!(
-                        "Cannot compare values of type {child_type} and {subquery_type} in IN/ANY/ALL clause - an \
-                         explicit cast is required"
-                    ))
-                    .with_position(location)
-                })?;
-                children.push(add_cast_to_type(&context, child, &compare_type, false)?);
+            && is_unnamed_struct(&child_expressions[0].return_type);
+        let row_type = intact_row.then(|| LogicalType::tuple(types.clone()));
+        let comparison_types = row_type.as_ref().map_or(types.as_slice(), std::slice::from_ref);
+        for (child, subquery_type) in child_expressions.into_iter().zip(comparison_types) {
+            let child_type = expression_return_type(&child);
+            let compare_type = context.try_max_logical_type(&child_type, subquery_type).ok_or_else(|| {
+                Error::binder(format!(
+                    "Cannot compare values of type {child_type} and {subquery_type} in IN/ANY/ALL clause - an \
+                     explicit cast is required"
+                ))
+                .with_position(location)
+            })?;
+            children.push(add_cast_to_type(&context, child, &compare_type, false)?);
+            if intact_row {
+                // The right side still supplies individual columns. Cast them to the
+                // fields of the common tuple type before constructing its ROW.
+                let fields = compare_type
+                    .struct_children()
+                    .ok_or_else(|| Error::internal("row comparison without tuple fields"))?;
+                child_types.clone_from(&types);
+                child_targets.extend(fields.iter().map(|(_, field)| field.clone()));
+            } else {
                 child_types.push(subquery_type.clone());
                 child_targets.push(compare_type);
             }
