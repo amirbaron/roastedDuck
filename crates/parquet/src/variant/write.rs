@@ -82,7 +82,7 @@ fn encode_primitive(data: &VariantData, index: u32, type_id: V, out: &mut Vec<u8
     match type_id {
         V::Blob | V::Varchar => {
             let bytes = data.string(index)?;
-            if type_id == V::Blob || bytes.len() > 64 {
+            if type_id == V::Blob || bytes.len() >= 64 {
                 out.push(primitive_header(if type_id == V::Blob { 15 } else { 16 }));
                 out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             } else {
@@ -262,9 +262,11 @@ pub fn encode_value(
                         count: 0,
                         ids: None,
                     });
-                    for position in 0..nested.child_count {
-                        let child = data.child(nested, position)?;
-                        if let Some(ids) = &mut ids {
+                    if let Some(ids) = &mut ids {
+                        // Field IDs refer to dictionary positions, but the
+                        // object payload and its offsets follow UTF-8 key
+                        // order, including inside partially shredded objects.
+                        for child in data.sorted_object_children(nested)? {
                             if current == index
                                 && let Some(excluded) = excluded
                                 && excluded.contains(data.child_key(child)?)
@@ -276,8 +278,12 @@ pub fn encode_value(
                                     .keys_index
                                     .ok_or_else(|| Error::internal("VARIANT object child without a key"))?,
                             );
+                            pending.push(Work::Visit(child.values_index));
                         }
-                        pending.push(Work::Visit(child.values_index));
+                    } else {
+                        for position in 0..nested.child_count {
+                            pending.push(Work::Visit(data.child(nested, position)?.values_index));
+                        }
                     }
                     let count = pending.len() - marker - 1;
                     if nested.child_count > 0 && count == 0 {
@@ -389,7 +395,12 @@ fn is_shredded(data: &VariantData, index: u32, shredding: &LogicalType) -> Resul
     if type_id == V::Decimal {
         let (width, scale, _) = data.decimal(index)?;
         let physical = LogicalType::decimal(width as u8, scale as u8).physical_type();
-        return Ok(physical == shredding.physical_type());
+        // The typed column stores the unscaled integer. A different
+        // scale changes the value even when the storage widths match.
+        return Ok(physical == shredding.physical_type()
+            && shredding.decimal_properties().is_some_and(|(precision, digits)| {
+                scale == u32::from(digits) && width <= u32::from(precision)
+            }));
     }
     Ok(true)
 }

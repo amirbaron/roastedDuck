@@ -1,12 +1,19 @@
-//! Raw dictionary keys survive Parquet VARIANT metadata and value conversion.
+//! Parquet VARIANT dictionary keys must contain valid UTF-8.
 use roastedduck_common::ByteString;
 use roastedduck_parquet::variant::{VariantMetadata, VariantValue, decode, write::metadata_blob};
 use roastedduck_types::Value;
 #[test]
-fn raw_variant_dictionary_keys_round_trip() {
+fn variant_dictionary_keys_preserve_valid_bytes_and_reject_invalid_utf8() {
     for byte in 0..=255u8 {
         let key = ByteString::from(vec![b'k', byte, b'x']);
         let encoded = metadata_blob(std::slice::from_ref(&key)).unwrap();
+        assert!(encoded.ends_with(key.as_bytes()));
+        if std::str::from_utf8(key.as_bytes()).is_err() {
+            let error = VariantMetadata::new(&encoded).unwrap_err();
+            assert_eq!(error.kind(), roastedduck_common::ErrorKind::Io);
+            assert!(error.raw_message().contains("dictionary key isn't valid UTF8"));
+            continue;
+        }
         let metadata = VariantMetadata::new(&encoded).unwrap();
         assert_eq!(metadata.strings, vec![key.clone()]);
         // One OBJECT child with field_id 0, offsets 0..1, primitive true.
@@ -66,7 +73,8 @@ fn sibling_offsets_and_excluded_keys() {
     let rows = to_variant_data(&[decode(&metadata, &bytes, 0).unwrap()]).unwrap();
     let row = rows[0].as_ref();
     assert_eq!(encode_value(row, 0, None).unwrap().unwrap(), bytes);
-    let excluded = ["a".into()].into_iter().collect();
+    let key = ByteString::from("a");
+    let excluded = [&key].into_iter().collect();
     assert_eq!(
         encode_value(row, 0, Some(&excluded)).unwrap().unwrap(),
         [2, 1, 1, 0, 1, 8]

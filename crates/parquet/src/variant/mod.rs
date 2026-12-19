@@ -77,12 +77,21 @@ impl VariantMetadata {
         let mut strings = Vec::with_capacity(dictionary_size.min(metadata.len()));
         for _ in 0..dictionary_size {
             let next_offset = read_le(offset_size, metadata, &mut position)?;
-            let string_size = next_offset.wrapping_sub(last_offset);
+            if next_offset < last_offset {
+                return Err(io_error(
+                    "Corrupted VARIANT 'metadata' buffer, the next dictionary offset is smaller than the last offset",
+                ));
+            }
             let start = data_start.checked_add(last_offset);
-            let end = start.and_then(|start| start.checked_add(string_size));
+            let end = data_start.checked_add(next_offset);
             let Some(bytes) = start.zip(end).and_then(|(start, end)| metadata.get(start..end)) else {
                 return Err(io_error("Corrupted VARIANT 'metadata' buffer"));
             };
+            if std::str::from_utf8(bytes).is_err() {
+                return Err(io_error(
+                    "Corrupted VARIANT 'metadata' buffer, a dictionary key isn't valid UTF8",
+                ));
+            }
             strings.push(bytes.into());
             last_offset = next_offset;
         }
@@ -102,7 +111,7 @@ fn fixed<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N]> {
         .ok_or_else(corrupt_value)
 }
 
-/// The number of decimal digits of `value` (`floor(log10(|value|)) + 1`), 0 for 0.
+/// The number of decimal digits of `value` (`floor(log10(|value|)) + 1`), 1 for 0.
 fn decimal_digits(value: i64) -> u8 {
     let mut magnitude = value.unsigned_abs();
     let mut digits = 0;
@@ -110,7 +119,7 @@ fn decimal_digits(value: i64) -> u8 {
         magnitude /= 10;
         digits += 1;
     }
-    digits
+    digits.max(1)
 }
 
 fn checked_string(bytes: &[u8]) -> Result<Value> {
@@ -134,29 +143,33 @@ fn decode_primitive(primitive_type: u8, data: &[u8], offset: usize) -> Result<Va
         5 => Value::integer(i32::from_le_bytes(fixed(data, offset)?)),
         6 => Value::bigint(i64::from_le_bytes(fixed(data, offset)?)),
         7 => Value::double(f64::from_le_bytes(fixed(data, offset)?)),
-        8 => {
-            if offset + 5 > data.len() {
-                return Err(corrupt_value());
+        8..=10 => {
+            let scale = *data.get(offset).ok_or_else(corrupt_value)?;
+            if scale > 38 {
+                return Err(io_error(format!(
+                    "Corrupted VARIANT 'value' buffer, decimal scale {scale} exceeds the maximum of 38"
+                )));
             }
-            let scale = data[offset];
-            let unscaled = i32::from_le_bytes(fixed(data, offset + 1)?);
-            Value::decimal(i128::from(unscaled), decimal_digits(i64::from(unscaled)), scale)
-        }
-        9 => {
-            if offset + 9 > data.len() {
-                return Err(corrupt_value());
-            }
-            let scale = data[offset];
-            let unscaled = i64::from_le_bytes(fixed(data, offset + 1)?);
-            Value::decimal(i128::from(unscaled), decimal_digits(unscaled), scale)
-        }
-        10 => {
-            if offset + 17 > data.len() {
-                return Err(corrupt_value());
-            }
-            let scale = data[offset];
-            let unscaled = i128::from_le_bytes(fixed(data, offset + 1)?);
-            Value::decimal(unscaled, 38, scale)
+            let (unscaled, width) = match primitive_type {
+                8 => {
+                    let n = i32::from_le_bytes(fixed(data, offset + 1)?);
+                    (i128::from(n), decimal_digits(i64::from(n)))
+                }
+                9 => {
+                    let n = i64::from_le_bytes(fixed(data, offset + 1)?);
+                    (i128::from(n), decimal_digits(n))
+                }
+                _ => {
+                    let n = i128::from_le_bytes(fixed(data, offset + 1)?);
+                    if n.unsigned_abs() >= 10u128.pow(38) {
+                        return Err(io_error(
+                            "Corrupted VARIANT 'value' buffer, DECIMAL16 value exceeds the maximum width of 38",
+                        ));
+                    }
+                    (n, 38)
+                }
+            };
+            Value::decimal(unscaled, width.max(scale), scale)
         }
         11 => Value::date(Date(i32::from_le_bytes(fixed(data, offset)?))),
         12 => Value::timestamp_tz(Timestamp(i64::from_le_bytes(fixed(data, offset)?))),
@@ -175,7 +188,15 @@ fn decode_primitive(primitive_type: u8, data: &[u8], offset: usize) -> Result<Va
                 checked_string(bytes)?
             }
         }
-        17 => Value::time(Time(i64::from_le_bytes(fixed(data, offset)?))),
+        17 => {
+            let micros = i64::from_le_bytes(fixed(data, offset)?);
+            if !(0..=roastedduck_types::Interval::MICROS_PER_DAY).contains(&micros) {
+                return Err(io_error(format!(
+                    "Corrupted VARIANT 'value' buffer, TIME value ({micros}) is out of range"
+                )));
+            }
+            Value::time(Time(micros))
+        }
         // 2.0.1 keeps the nanoseconds (`TIMESTAMP_NANOS_TZ`).
         18 => Value::timestamp_tz_ns(i64::from_le_bytes(fixed(data, offset)?)),
         19 => Value::timestamp_ns(i64::from_le_bytes(fixed(data, offset)?)),
