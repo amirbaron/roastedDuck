@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use roastedduck_common::Result;
+use roastedduck_optimizer::statistics_propagator::{check_scan_filter, DivisionSettings};
 use roastedduck_planner::operator::ExpressionTableFilter;
 use roastedduck_storage::TableFilter;
 use roastedduck_storage::table_filter::ExpressionFilter;
@@ -15,6 +16,7 @@ use crate::ExpressionExecutor;
 #[derive(Debug)]
 pub struct ExecutableExpressionFilter {
     filter: ExpressionTableFilter,
+    settings: DivisionSettings,
 }
 
 impl ExecutableExpressionFilter {
@@ -47,7 +49,12 @@ impl ExpressionFilter for ExecutableExpressionFilter {
         &self,
         stats: &roastedduck_storage::statistics::BaseStatistics,
     ) -> roastedduck_storage::statistics::FilterPropagateResult {
-        self.filter.check_statistics(stats)
+        let result = self.filter.check_statistics(stats);
+        if result == roastedduck_storage::statistics::FilterPropagateResult::NoPruningPossible {
+            check_scan_filter(&self.filter.expression, stats, self.settings)
+        } else {
+            result
+        }
     }
 
     fn can_throw(&self) -> bool {
@@ -73,24 +80,24 @@ impl ExpressionFilter for ExecutableExpressionFilter {
 
 /// Replaces the planner's expression filters in `filter` by executable ones.
 pub fn bind_expression_filters(filter: TableFilter) -> TableFilter {
+    bind_scan_filters(filter, DivisionSettings::default())
+}
+
+pub(crate) fn bind_scan_filters(filter: TableFilter, settings: DivisionSettings) -> TableFilter {
+    let bind = |child| bind_scan_filters(child, settings);
     match filter {
         TableFilter::Expression(expression) => {
             match expression.as_any().downcast_ref::<ExpressionTableFilter>() {
                 Some(planned) => TableFilter::Expression(Arc::new(ExecutableExpressionFilter {
                     filter: planned.clone(),
+                    settings,
                 })),
                 None => TableFilter::Expression(expression),
             }
         }
-        TableFilter::And(children) => {
-            TableFilter::And(children.into_iter().map(bind_expression_filters).collect())
-        }
-        TableFilter::Or(children) => {
-            TableFilter::Or(children.into_iter().map(bind_expression_filters).collect())
-        }
-        TableFilter::Optional(child) => {
-            TableFilter::Optional(child.map(|child| Box::new(bind_expression_filters(*child))))
-        }
+        TableFilter::And(children) => TableFilter::And(children.into_iter().map(bind).collect()),
+        TableFilter::Or(children) => TableFilter::Or(children.into_iter().map(bind).collect()),
+        TableFilter::Optional(child) => TableFilter::Optional(child.map(|child| Box::new(bind(*child)))),
         TableFilter::StructExtract {
             child_index,
             child_name,
@@ -98,7 +105,7 @@ pub fn bind_expression_filters(filter: TableFilter) -> TableFilter {
         } => TableFilter::StructExtract {
             child_index,
             child_name,
-            child_filter: Box::new(bind_expression_filters(*child_filter)),
+            child_filter: Box::new(bind(*child_filter)),
         },
         other => other,
     }

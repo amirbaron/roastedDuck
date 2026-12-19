@@ -26,7 +26,7 @@ fn column_ref_binding(expression: &Expression) -> Option<ColumnBinding> {
 
 /// Whether `filter` is false or NULL whenever `expression` is NULL (DuckDB's
 /// `FilterRejectsNull`).
-fn filter_rejects_null(filter: &Expression, expression: &Expression) -> bool {
+pub fn filter_rejects_null(filter: &Expression, expression: &Expression) -> bool {
     match (&filter.kind, filter.expression_type) {
         (ExpressionKind::Conjunction(conjunction), ExpressionType::ConjunctionAnd) => conjunction
             .children

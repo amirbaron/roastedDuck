@@ -7,11 +7,17 @@
 //! The statistics callbacks DuckDB attaches to functions live in [`function`], keyed by
 //! the function name.
 
+mod arithmetic;
 mod compressed_materialization;
 mod execute_aggregates;
 mod expression;
 mod filter_statistics;
 mod function;
+mod scalar_bounds;
+mod scan;
+
+pub use arithmetic::DivisionSettings;
+pub use scan::check_scan_filter;
 
 pub(crate) use filter_statistics::needs_filter_statistics;
 

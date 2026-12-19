@@ -390,6 +390,42 @@ impl StatisticsPropagator<'_> {
         }
     }
 
+    /// A true-or-NULL conjunct is redundant if another conjunct would
+    /// already reject NULL for each argument. Check the remaining list
+    /// after each removal so two candidates cannot justify each other.
+    pub(super) fn simplify_constant_or_null(&mut self, expressions: &mut Vec<Expression>) {
+        if expressions.len() < 2
+            || !expressions.iter().any(|e| is_constant_or_null(e, true))
+            || expressions
+                .iter()
+                .any(|e| e.is_volatile() || e.contains_barrier() || crate::expression_util::can_throw(e))
+        {
+            return;
+        }
+        let mut idx = 0;
+        while idx < expressions.len() {
+            let expr = &expressions[idx];
+            if is_constant_or_null(expr, true)
+                && let ExpressionKind::Function(call) = &expr.kind
+                && call.children.len() >= 2
+                && call.children.iter().skip(1).all(|arg| {
+                    if let Some(value) = arg.as_constant() {
+                        return !value.is_null();
+                    }
+                    expressions.iter().enumerate().any(|(other, filter)| {
+                        other != idx
+                            && roastedduck_planner::expression_nullability::filter_rejects_null(filter, arg)
+                    })
+                })
+            {
+                expressions.remove(idx);
+                self.removed_expressions = true;
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
     /// DuckDB's `PropagateStatistics(LogicalFilter)`.
     fn propagate_filter(&mut self, node: &mut LogicalOperator) -> Result<Option<NodeStatistics>> {
         self.node_stats = self.propagate_child(node, 0)?;
@@ -424,6 +460,9 @@ impl StatisticsPropagator<'_> {
                 }
                 _ => index += 1,
             }
+        }
+        if matches!(node.kind, LogicalKind::Filter { .. }) {
+            self.simplify_constant_or_null(&mut node.expressions);
         }
         Ok(self.node_stats.take())
     }
@@ -506,6 +545,25 @@ impl StatisticsPropagator<'_> {
         stats: &mut BaseStatistics,
         filter: &mut TableFilter,
     ) -> Result<FilterPropagateResult> {
+        // Filters on one scan column may have been grouped into an
+        // implicit AND before the conjunction simplifier could see them.
+        if !filter.can_throw()
+            && !filter.contains_barrier()
+            && let TableFilter::And(children) = filter
+            && children
+                .iter()
+                .all(|f| expression_filter(f).is_none_or(|e| !e.is_volatile()))
+            && children
+                .iter()
+                .any(roastedduck_planner::operator::table_filter_rejects_null)
+        {
+            let before = children.len();
+            children.retain(|f| !(is_constant_or_null_filter(f) && can_replace_constant_or_null(f)));
+            self.removed_expressions |= before != children.len();
+            if children.len() == 1 {
+                *filter = children.remove(0);
+            }
+        }
         if let TableFilter::Expression(expression_filter) = filter
             && let Some(table_filter) = expression_filter.as_any().downcast_ref::<ExpressionTableFilter>()
         {
@@ -1236,10 +1294,8 @@ fn can_replace_constant_or_null(filter: &TableFilter) -> bool {
         return true;
     };
     function.children.iter().skip(1).all(|child| {
-        matches!(
-            child.kind,
-            ExpressionKind::Reference(_) | ExpressionKind::Constant(_)
-        )
+        matches!(child.kind, ExpressionKind::Reference(_))
+            || child.as_constant().is_some_and(|v| !v.is_null())
     })
 }
 

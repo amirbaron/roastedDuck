@@ -148,6 +148,15 @@ impl StatisticsPropagator<'_> {
                     R::NoPruningPossible
                 }
             }
+            ExpressionType::CompareNotequal => {
+                if lmin == lmax && lmin == rmin && rmin == rmax {
+                    always_false
+                } else if greater(lmin, rmax) || greater(rmin, lmax) {
+                    always_true
+                } else {
+                    R::NoPruningPossible
+                }
+            }
             ExpressionType::CompareGreaterthan => {
                 if greater(lmin, rmax) {
                     always_true
@@ -199,6 +208,20 @@ impl StatisticsPropagator<'_> {
         };
         let left_stats = self.propagate_expression(&mut comparison.left)?;
         let right_stats = self.propagate_expression(&mut comparison.right)?;
+        // If pruning a CASE arm leaves a literal NULL, the comparison
+        // is a typed BOOLEAN NULL even when the other side lacks bounds.
+        if !is_compare_distinct(comparison_type)
+            && (comparison.left.as_constant().is_some_and(Value::is_null)
+                || comparison.right.as_constant().is_some_and(Value::is_null))
+            && !expression.is_volatile()
+            && !crate::expression_util::can_throw(expression)
+            && !expression.contains_barrier()
+        {
+            let null = Value::null(roastedduck_types::LogicalType::BOOLEAN);
+            let stats = BaseStatistics::from_constant(&null);
+            *expression = Expression::constant(null);
+            return Ok(Some(stats));
+        }
         let (Some(left_stats), Some(right_stats)) = (left_stats, right_stats) else {
             return Ok(None);
         };
@@ -264,6 +287,9 @@ impl StatisticsPropagator<'_> {
         }
         if let Some(value) = replacement {
             return Ok(Some(Self::replace_with_boolean(expression, value)));
+        }
+        if is_and {
+            self.simplify_constant_or_null(&mut conjunction.children);
         }
         match conjunction.children.len() {
             0 => Ok(Some(Self::replace_with_boolean(expression, is_and))),
@@ -347,14 +373,29 @@ impl StatisticsPropagator<'_> {
             return Ok(None);
         };
         let mut result = self.propagate_expression(&mut case.else_expr)?;
-        for check in &mut case.case_checks {
+        let mut i = 0;
+        while i < case.case_checks.len() {
+            let check = &mut case.case_checks[i];
             self.propagate_expression(&mut check.when_expr)?;
+            if check
+                .when_expr
+                .as_constant()
+                .is_some_and(|v| v.is_null() || v.as_bool() == Some(false))
+            {
+                case.case_checks.remove(i);
+                self.removed_expressions = true;
+                continue;
+            }
             let then_stats = self.propagate_expression(&mut check.then_expr)?;
             match (then_stats, &mut result) {
                 (None, _) => result = None,
                 (Some(then_stats), Some(result)) => result.merge(&then_stats),
                 (Some(_), None) => {}
             }
+            i += 1;
+        }
+        if case.case_checks.is_empty() {
+            *expression = std::mem::replace(&mut case.else_expr, Expression::constant(Value::boolean(false)));
         }
         Ok(result)
     }

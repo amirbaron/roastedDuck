@@ -194,19 +194,26 @@ impl PlanContext {
 
 /// The scan's filters keyed by position in its column list instead of by table column
 /// (DuckDB's `CreateTableFilterSet`).
-fn table_filter_set(get: &LogicalGet) -> Result<Option<roastedduck_storage::TableFilterSet>> {
-    scan_filter_set(get, &get.table_filters)
+fn table_filter_set(
+    get: &LogicalGet,
+    context: Option<&PlanContext>,
+) -> Result<Option<roastedduck_storage::TableFilterSet>> {
+    scan_filter_set(get, &get.table_filters, context)
 }
 
 /// `filter_set` (keyed by column index) keyed by position in the scanned columns.
 fn scan_filter_set(
     get: &LogicalGet,
     filter_set: &roastedduck_storage::TableFilterSet,
+    context: Option<&PlanContext>,
 ) -> Result<Option<roastedduck_storage::TableFilterSet>> {
     if filter_set.is_empty() {
         return Ok(None);
     }
     let mut filters = roastedduck_storage::TableFilterSet::default();
+    let settings = context
+        .map(|ctx| roastedduck_optimizer::statistics_propagator::DivisionSettings::from_client(&ctx.client))
+        .unwrap_or_default();
     for (&column, filter) in &filter_set.filters {
         let position = get
             .column_ids
@@ -215,7 +222,7 @@ fn scan_filter_set(
             .ok_or_else(|| Error::internal("Could not find column index for table filter"))?;
         filters.filters.insert(
             position,
-            crate::operators::bind_expression_filters(filter.clone()),
+            crate::operators::bind_scan_filters(filter.clone(), settings),
         );
     }
     Ok(Some(filters))
@@ -430,7 +437,7 @@ impl PlanGenerator {
             types = vec![LogicalType::BIGINT];
         }
         let projection = get.projection_ids.iter().map(|&id| id as usize).collect();
-        let filters = table_filter_set(get)?;
+        let filters = table_filter_set(get, Some(context))?;
         // `TableScanInitGlobal` binds the ART indexes before it tries an index scan, which
         // it only does for a single filter.
         if filters.as_ref().is_some_and(|filters| filters.filters.len() == 1) {
@@ -1802,7 +1809,7 @@ impl PlanGenerator {
                     file_filters: get.file_filters.explain_params(),
                 };
                 // Filters pushed into the scan are applied by the function itself.
-                let filters = table_filter_set(&get)?;
+                let filters = table_filter_set(&get, self.context.as_ref())?;
                 let mut bind_data = get.bind_data;
                 if let (Some(filters), Some(pushdown), Some(data)) =
                     (&filters, &get.function.pushdown_filters, &bind_data)

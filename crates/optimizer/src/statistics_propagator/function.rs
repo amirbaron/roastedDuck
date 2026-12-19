@@ -2,15 +2,13 @@
 //! e.g. `PropagateNumericStats`, `PropagateAbsStats`, `CountPropagateStats`), selected
 //! by the bound function's name and signature.
 
-use std::sync::Arc;
+use super::arithmetic::{DivisionSettings, is_nan, propagate_abs, propagate_arithmetic, propagate_modulo};
 
 use roastedduck_common::Result;
-use roastedduck_function::{FunctionState, ScalarKernel};
 use roastedduck_planner::{Expression, ExpressionKind};
 use roastedduck_storage::statistics::{BaseStatistics, NumericValue, find_child_stats, is_fully_shredded};
-use roastedduck_types::kernels::binary;
 use roastedduck_types::variant::VariantPathComponent;
-use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, PhysicalType, Value, Vector};
+use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use super::{
     StatisticsPropagator, greater, has_min_max, numeric_max, numeric_min, numeric_value, set_max, set_min,
@@ -29,7 +27,25 @@ pub(super) fn propagate_scalar_function(
     let ExpressionKind::Function(function) = &expression.kind else {
         return Ok(None);
     };
+    if let [child] = child_stats
+        && let Some(stats) =
+            super::scalar_bounds::string_unary(&function.function.name, &expression.return_type, child)
+    {
+        // Preserve the existing ASCII fast path for length and case conversion.
+        if child.string().is_some_and(|s| !s.has_unicode)
+            && let ExpressionKind::Function(call) = &mut expression.kind
+            && let Some(kernel) = call.function.ascii_kernel.take()
+        {
+            call.function.kernel = kernel;
+        }
+        return Ok(Some(stats));
+    }
     match &*function.function.name {
+        b"least" | b"greatest" => Ok(super::scalar_bounds::least_greatest(
+            &expression.return_type,
+            child_stats,
+            &*function.function.name == b"least",
+        )),
         // ArrayGenericFoldStats: NULL arrays propagate NULL, but NULL
         // elements of an otherwise valid array raise an error.
         b"array_distance"
@@ -96,14 +112,15 @@ pub(super) fn propagate_scalar_function(
         b"+" | b"-" | b"*" | b"/" | b"//" if child_stats.len() == 2 => {
             Ok(propagate_arithmetic(expression, child_stats))
         }
+        b"%" | b"mod" if child_stats.len() == 2 => {
+            let settings = DivisionSettings::from_client(propagator.optimizer.context());
+            Ok(propagate_modulo(&expression.return_type, child_stats, settings))
+        }
         b"isnan" if child_stats.len() == 1 => {
             let child = &child_stats[0];
             // NaN sorts last. A finite or infinite numeric maximum rules
             // it out, but a nullable input still has to produce NULL.
-            if !has_min_max(child)
-                || !matches!(numeric_max(child),Some(NumericValue::F32(n)) if !n.is_nan())
-                    && !matches!(numeric_max(child),Some(NumericValue::F64(n)) if !n.is_nan())
-            {
+            if !has_min_max(child) || numeric_max(child).is_none_or(is_nan) {
                 return Ok(None);
             }
             let mut stats = BaseStatistics::from_constant(&Value::boolean(false));
@@ -162,8 +179,8 @@ pub(super) fn propagate_scalar_function(
                 element
             }))
         }
-        b"struct_extract" | b"array_extract" if child_stats.len() == 2 => {
-            Ok(propagate_struct_extract(expression, child_stats))
+        b"struct_extract" | b"struct_extract_at" | b"array_extract" if child_stats.len() == 2 => {
+            Ok(propagate_struct_extract(expression, &child_stats[0]))
         }
         b"variant_extract" if child_stats.len() == 2 => {
             Ok(propagate_variant_extract(expression, child_stats))
@@ -187,6 +204,13 @@ pub(super) fn propagate_scalar_function(
         }
         // `StructPackStats`: the fields have the statistics of the arguments; the struct
         // itself is never NULL.
+        b"struct_concat" | b"struct_insert" | b"struct_update" if expression.return_type.is_struct() => {
+            // These functions construct a new parent even when their inputs
+            // have NULL fields or the original struct is itself NULL.
+            let mut stats = BaseStatistics::create_unknown(expression.return_type.clone());
+            stats.set_validity(false, true);
+            Ok(Some(stats))
+        }
         b"struct_pack" | b"row" => {
             let mut stats = BaseStatistics::create_unknown(expression.return_type.clone());
             stats.set_validity(false, true);
@@ -437,26 +461,26 @@ fn propagate_date_part(
 
 /// DuckDB's `PropagateStructExtractStats`: the statistics of the field a key extract
 /// (`struct_extract(s, 'name')`, also bound for `s['name']`) reads.
-fn propagate_struct_extract(
+pub(super) fn propagate_struct_extract(
     expression: &Expression,
-    child_stats: &[BaseStatistics],
+    input: &BaseStatistics,
 ) -> Option<BaseStatistics> {
     let ExpressionKind::Function(function) = &expression.kind else {
         return None;
     };
-    let [input, key] = function.children.as_slice() else {
-        return None;
-    };
-    if function.function.arguments.get(1)?.id() != LogicalTypeId::Varchar {
-        return None;
+    // The binder has resolved both names and one-based positions.
+    // The original key argument may still be wrapped in a cast.
+    let index = function
+        .bind_info
+        .as_ref()?
+        .as_any()
+        .downcast_ref::<roastedduck_function::StructExtractBindData>()?
+        .0;
+    let mut result = input.struct_children()?.get(index)?.clone();
+    if input.can_have_null() {
+        result.set_has_null();
     }
-    let key = key.as_constant()?.as_bytes()?;
-    let index = input
-        .return_type
-        .struct_children()?
-        .iter()
-        .position(|(name, _)| name.eq_ignore_ascii_case(key))?;
-    child_stats.first()?.struct_children()?.get(index).cloned()
+    Some(result)
 }
 
 /// DuckDB's `VariantExtractPropagateStats`: the statistics of the field (by name) or
@@ -712,359 +736,4 @@ fn sum_no_overflow(
     // The function object itself, not its catalog entry's.
     function.clear_catalog_entry();
     Ok(function)
-}
-
-/// The value of an integer bound.
-fn integer(value: NumericValue) -> Option<i128> {
-    match value {
-        NumericValue::I8(v) => Some(i128::from(v)),
-        NumericValue::I16(v) => Some(i128::from(v)),
-        NumericValue::I32(v) => Some(i128::from(v)),
-        NumericValue::I64(v) => Some(i128::from(v)),
-        NumericValue::I128(v) => Some(v),
-        _ => None,
-    }
-}
-
-/// The bound of a value of `physical` type, if it fits in `range`.
-fn bound(physical: PhysicalType, range: (i128, i128), value: i128) -> Option<NumericValue> {
-    if value < range.0 || value > range.1 {
-        return None;
-    }
-    Some(match physical {
-        PhysicalType::Int8 => NumericValue::I8(i8::try_from(value).ok()?),
-        PhysicalType::Int16 => NumericValue::I16(i16::try_from(value).ok()?),
-        PhysicalType::Int32 => NumericValue::I32(i32::try_from(value).ok()?),
-        PhysicalType::Int64 => NumericValue::I64(i64::try_from(value).ok()?),
-        PhysicalType::Int128 => NumericValue::I128(value),
-        _ => return None,
-    })
-}
-
-/// The range of results the arithmetic of `ty` accepts without an overflow error:
-/// the physical type's range, or for decimals the values of its maximum width
-/// (DuckDB's `TryDecimalAdd`/`TryDecimalMultiply` bounds).
-fn result_range(ty: &LogicalType) -> Option<(PhysicalType, (i128, i128))> {
-    let physical = ty.physical_type();
-    let range = match (ty.id(), physical) {
-        (LogicalTypeId::Decimal, PhysicalType::Int16) => (-9999, 9999),
-        (LogicalTypeId::Decimal, PhysicalType::Int32) => (-999_999_999, 999_999_999),
-        (LogicalTypeId::Decimal, PhysicalType::Int64) => (-999_999_999_999_999_999, 999_999_999_999_999_999),
-        (LogicalTypeId::Decimal, PhysicalType::Int128) => {
-            let max = 10_i128.pow(38) - 1;
-            (-max, max)
-        }
-        (LogicalTypeId::Decimal, _) => return None,
-        (_, PhysicalType::Int8) => (i128::from(i8::MIN), i128::from(i8::MAX)),
-        (_, PhysicalType::Int16) => (i128::from(i16::MIN), i128::from(i16::MAX)),
-        (_, PhysicalType::Int32) => (i128::from(i32::MIN), i128::from(i32::MAX)),
-        (_, PhysicalType::Int64) => (i128::from(i64::MIN), i128::from(i64::MAX)),
-        _ => return None,
-    };
-    Some((physical, range))
-}
-
-/// Sets the range of `result`, unknown without `bounds`.
-fn set_bounds(
-    result: &mut BaseStatistics,
-    physical: PhysicalType,
-    range: (i128, i128),
-    bounds: Option<(i128, i128)>,
-) {
-    let (min, max) = bounds.map_or((None, None), |(min, max)| {
-        (bound(physical, range, min), bound(physical, range, max))
-    });
-    set_min(result, min);
-    set_max(result, max);
-}
-
-fn is_nan(v: NumericValue) -> bool {
-    match v {
-        NumericValue::F32(n) => n.is_nan(),
-        NumericValue::F64(n) => n.is_nan(),
-        _ => false,
-    }
-}
-
-/// Checked corner arithmetic in the actual column type. In particular
-/// UHUGEINT has values that cannot be represented in a signed i128.
-fn arithmetic_bounds(
-    op: &[u8],
-    left: &BaseStatistics,
-    right: &BaseStatistics,
-) -> Option<(NumericValue, NumericValue)> {
-    if !has_min_max(left) || !has_min_max(right) {
-        return None;
-    }
-    let bounds = (
-        numeric_min(left)?,
-        numeric_max(left)?,
-        numeric_min(right)?,
-        numeric_max(right)?,
-    );
-    macro_rules! integer_bounds {
-        ($variant:ident) => {
-            if let (
-                NumericValue::$variant(a),
-                NumericValue::$variant(b),
-                NumericValue::$variant(c),
-                NumericValue::$variant(d),
-            ) = bounds
-            {
-                let (lo, hi) = match op {
-                    b"+" => (a.checked_add(c)?, b.checked_add(d)?),
-                    b"-" => (a.checked_sub(d)?, b.checked_sub(c)?),
-                    b"*" | b"//" => {
-                        if op == b"//" && (c..=d).contains(&0) {
-                            return None;
-                        }
-                        let values = if op == b"*" {
-                            [
-                                a.checked_mul(c)?,
-                                a.checked_mul(d)?,
-                                b.checked_mul(c)?,
-                                b.checked_mul(d)?,
-                            ]
-                        } else {
-                            [
-                                a.checked_div(c)?,
-                                a.checked_div(d)?,
-                                b.checked_div(c)?,
-                                b.checked_div(d)?,
-                            ]
-                        };
-                        (*values.iter().min()?, *values.iter().max()?)
-                    }
-                    _ => return None,
-                };
-                return Some((NumericValue::$variant(lo), NumericValue::$variant(hi)));
-            }
-        };
-    }
-    integer_bounds!(I8);
-    integer_bounds!(I16);
-    integer_bounds!(I32);
-    integer_bounds!(I64);
-    integer_bounds!(I128);
-    integer_bounds!(U8);
-    integer_bounds!(U16);
-    integer_bounds!(U32);
-    integer_bounds!(U64);
-    integer_bounds!(U128);
-    macro_rules! float_bounds {
-        ($variant:ident) => {
-            if let (
-                NumericValue::$variant(a),
-                NumericValue::$variant(b),
-                NumericValue::$variant(c),
-                NumericValue::$variant(d),
-            ) = bounds
-            {
-                if ![a, b, c, d].iter().all(|v| v.is_finite()) || (op == b"/" && c <= 0.0 && d >= 0.0) {
-                    return None;
-                }
-                let eval = |x, y| match op {
-                    b"+" => x + y,
-                    b"-" => x - y,
-                    b"*" => x * y,
-                    b"/" => x / y,
-                    _ => unreachable!(),
-                };
-                let mut low = eval(a, c);
-                let mut high = low;
-                for value in [low, eval(a, d), eval(b, c), eval(b, d)] {
-                    if !value.is_finite() {
-                        return None;
-                    }
-                    low = low.min(value);
-                    high = high.max(value);
-                }
-                // Widen by one representable value on each side as in
-                // DuckDB's WidenFloatingBounds.
-                return Some((
-                    NumericValue::$variant(low.next_down()),
-                    NumericValue::$variant(high.next_up()),
-                ));
-            }
-        };
-    }
-    if op != b"//" {
-        float_bounds!(F32);
-        float_bounds!(F64);
-    }
-    None
-}
-
-fn propagate_arithmetic(
-    expression: &mut Expression,
-    child_stats: &[BaseStatistics],
-) -> Option<BaseStatistics> {
-    let ty = &expression.return_type;
-    let ExpressionKind::Function(call) = &mut expression.kind else {
-        return None;
-    };
-    let decimal = ty.id() == LogicalTypeId::Decimal;
-    if !ty.is_numeric()
-        || !call.children.iter().all(|arg| {
-            if decimal {
-                arg.return_type.id() == LogicalTypeId::Decimal
-                    && arg.return_type.physical_type() == ty.physical_type()
-            } else {
-                arg.return_type == *ty
-            }
-        })
-    {
-        return None;
-    }
-    let [left, right] = child_stats else { return None };
-    let name = &*call.function.name;
-    let physical = ty.physical_type();
-    let floating = matches!(physical, PhysicalType::Float | PhysicalType::Double);
-    let bounds = arithmetic_bounds(name, left, right).filter(|&(lo, hi)| {
-        if !decimal {
-            return true;
-        }
-        let Some((_, (min, max))) = result_range(ty) else {
-            return false;
-        };
-        integer(lo).is_some_and(|n| n >= min) && integer(hi).is_some_and(|n| n <= max)
-    });
-    // A zero divisor may create NULLs that the inputs did not contain.
-    // Keep the checked path when any corner could overflow.
-    if bounds.is_none() && (floating || matches!(name, b"//" | b"/")) {
-        return None;
-    }
-    if bounds.is_some() && !floating {
-        if let Some(kernel) = unchecked_kernel(name, physical) {
-            call.function.kernel = kernel;
-        }
-        call.function.errors = roastedduck_function::FunctionErrors::CannotError;
-        if call.bind_info.as_ref().is_some_and(|data| {
-            data.as_any()
-                .is::<roastedduck_function::DecimalArithmeticBindData>()
-        }) {
-            call.bind_info = Some(Arc::new(roastedduck_function::DecimalArithmeticBindData {
-                check_overflow: false,
-            }));
-        }
-    }
-    let mut result = BaseStatistics::create_empty(ty.clone());
-    set_min(&mut result, bounds.map(|(min, _)| min));
-    set_max(&mut result, bounds.map(|(_, max)| max));
-    result.set_validity(
-        left.can_have_null() || right.can_have_null(),
-        left.can_have_no_null() && right.can_have_no_null(),
-    );
-    Some(result)
-}
-
-/// The kernel of `+`, `-` or `*` over two columns of `physical` without overflow checks
-/// (DuckDB's `GetScalarIntegerFunction<OP>`).
-fn unchecked_kernel(name: impl AsRef<[u8]>, physical: PhysicalType) -> Option<ScalarKernel> {
-    let name = name.as_ref();
-    macro_rules! kernel {
-        ($t:ty, $op:ident) => {{
-            let kernel: ScalarKernel =
-                Arc::new(|args: &DataChunk, _: &mut FunctionState, result: &mut Vector| {
-                    binary::<$t, $t, $t>(args.column(0), args.column(1), args.len(), result, |l, r| {
-                        l.$op(r)
-                    });
-                    Ok(())
-                });
-            Some(kernel)
-        }};
-    }
-    macro_rules! by_type {
-        ($op:ident) => {
-            match physical {
-                PhysicalType::Int8 => kernel!(i8, $op),
-                PhysicalType::Int16 => kernel!(i16, $op),
-                PhysicalType::Int32 => kernel!(i32, $op),
-                PhysicalType::Int64 => kernel!(i64, $op),
-                PhysicalType::Int128 => kernel!(i128, $op),
-                PhysicalType::UInt8 => kernel!(u8, $op),
-                PhysicalType::UInt16 => kernel!(u16, $op),
-                PhysicalType::UInt32 => kernel!(u32, $op),
-                PhysicalType::UInt64 => kernel!(u64, $op),
-                PhysicalType::UInt128 => kernel!(u128, $op),
-                _ => None,
-            }
-        };
-    }
-    match name {
-        b"+" => by_type!(wrapping_add),
-        b"-" => by_type!(wrapping_sub),
-        b"*" => by_type!(wrapping_mul),
-        _ => None,
-    }
-}
-
-/// DuckDB's `PropagateAbsStats`: `abs` of non-negative values is removed.
-fn propagate_abs(expression: &mut Expression, child_stats: &[BaseStatistics]) -> Option<BaseStatistics> {
-    let ty = expression.return_type.clone();
-    if matches!(ty.id(), LogicalTypeId::Float | LogicalTypeId::Double) {
-        let child = &child_stats[0];
-        if !has_min_max(child) {
-            return None;
-        }
-        let mut stats = BaseStatistics::create_empty(ty);
-        stats.copy_base(child);
-        macro_rules! float_abs {
-            ($v:ident,$l:ident,$h:ident) => {{
-                if $l.is_nan() || $h.is_nan() {
-                    return None;
-                }
-                let low = if $l <= 0.0 && $h >= 0.0 {
-                    0.0
-                } else {
-                    $l.abs().min($h.abs())
-                };
-                let high = $l.abs().max($h.abs());
-                set_min(&mut stats, Some(NumericValue::$v(low)));
-                set_max(&mut stats, Some(NumericValue::$v(high)));
-            }};
-        }
-        match (numeric_min(child)?, numeric_max(child)?) {
-            (NumericValue::F32(lo), NumericValue::F32(hi)) => float_abs!(F32, lo, hi),
-            (NumericValue::F64(lo), NumericValue::F64(hi)) => float_abs!(F64, lo, hi),
-            _ => return None,
-        }
-        return Some(stats);
-    }
-    if !matches!(
-        ty.id(),
-        LogicalTypeId::TinyInt | LogicalTypeId::SmallInt | LogicalTypeId::Integer | LogicalTypeId::BigInt
-    ) {
-        return None;
-    }
-    let (physical, range) = result_range(&ty)?;
-    let stats = &child_stats[0];
-    let mut new_bounds = None;
-    if has_min_max(stats) {
-        let (Some(current_min), Some(current_max)) = (
-            numeric_min(stats).and_then(integer),
-            numeric_max(stats).and_then(integer),
-        ) else {
-            return None;
-        };
-        if current_min != range.0 {
-            if current_min < 0 && current_max < 0 {
-                new_bounds = Some((current_max.abs(), current_min.abs()));
-            } else if current_min < 0 {
-                new_bounds = Some((0, current_min.abs().max(current_max)));
-            } else {
-                // abs of non-negative values is a no-op.
-                if let ExpressionKind::Function(function) = &mut expression.kind
-                    && let Some(child) = function.children.pop()
-                {
-                    *expression = child;
-                }
-                return Some(stats.clone());
-            }
-        }
-    }
-    let mut result = BaseStatistics::create_empty(ty);
-    set_bounds(&mut result, physical, range, new_bounds);
-    result.set_validity(stats.can_have_null(), stats.can_have_no_null());
-    Some(result)
 }
