@@ -4,7 +4,7 @@
 
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::Result;
-use roastedduck_planner::{Expression, ExpressionKind};
+use roastedduck_planner::{Expression, ExpressionKind, LogicalOperatorType};
 use roastedduck_types::Value;
 
 use super::RuleOutcome;
@@ -98,11 +98,19 @@ fn has_two_is_null(expression: &Expression) -> bool {
 }
 
 pub fn equal_or_null_simplification(
-    _: &RuleContext<'_>,
+    context: &RuleContext<'_>,
     expression: &mut Expression,
-    _: bool,
+    is_root: bool,
 ) -> Result<RuleOutcome> {
-    if expression.expression_type != ExpressionType::ConjunctionOr {
+    // If exactly one operand is NULL the OR gives NULL, but IS NOT
+    // DISTINCT FROM gives false. Only a predicate root treats them alike.
+    if !is_root
+        || !matches!(
+            context.op_type,
+            LogicalOperatorType::LogicalFilter | LogicalOperatorType::LogicalAnyJoin
+        )
+        || expression.expression_type != ExpressionType::ConjunctionOr
+    {
         return Ok(RuleOutcome::Unchanged);
     }
     let ExpressionKind::Conjunction(conjunction) = &expression.kind else {

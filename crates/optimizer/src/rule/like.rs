@@ -4,7 +4,7 @@
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::Result;
 use roastedduck_planner::{Expression, ExpressionKind};
-use roastedduck_types::{LogicalType, PhysicalType, Value};
+use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Value};
 
 use super::RuleOutcome;
 use crate::expression_rewriter::RuleContext;
@@ -118,8 +118,28 @@ pub fn empty_needle_removal(
     let ExpressionKind::Function(function) = &mut expression.kind else {
         return Ok(RuleOutcome::Unchanged);
     };
+    if function.children.len() != 2 {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    if &*function.function.name == b"||" && expression.return_type.id() == LogicalTypeId::Varchar {
+        // A failed cast in a branch that never runs must stay unevaluated.
+        for index in 0..2 {
+            let child = &function.children[index];
+            if child.is_foldable()
+                && let Some(value) = try_evaluate_scalar(context.client, child)
+                && value.logical_type().id() == LogicalTypeId::Varchar
+                && value.as_bytes() == Some(&[][..])
+            {
+                let mut result = function.children.swap_remove(1 - index);
+                result.return_type = expression.return_type.clone();
+                return Ok(RuleOutcome::Replaced(result));
+            }
+        }
+        return Ok(RuleOutcome::Unchanged);
+    }
+    // contains(list, '') tests for an actual element, even for a constant needle.
     if !matches!(&*function.function.name, b"prefix" | b"contains" | b"suffix")
-        || function.children.len() != 2
+        || function.children[0].return_type.physical_type() != PhysicalType::Varchar
     {
         return Ok(RuleOutcome::Unchanged);
     }
@@ -174,8 +194,8 @@ pub fn noop_replace_removal(
     ) else {
         return Ok(RuleOutcome::Unchanged);
     };
-    if needle.logical_type().id() != roastedduck_types::LogicalTypeId::Varchar
-        || replacement.logical_type().id() != roastedduck_types::LogicalTypeId::Varchar
+    if needle.logical_type().id() != LogicalTypeId::Varchar
+        || replacement.logical_type().id() != LogicalTypeId::Varchar
         || needle.as_bytes().is_none()
         || needle.as_bytes() != replacement.as_bytes()
     {
