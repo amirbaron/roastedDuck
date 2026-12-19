@@ -481,16 +481,29 @@ pub fn bind_csv_files(
     // FinalizeBindData
     if !options.force_not_null_names.is_empty() {
         for force_name in &options.force_not_null_names {
-            if !names.contains(force_name) {
+            if !names.iter().any(|name| name.eq_ignore_ascii_case(force_name)) {
                 return Err(Error::binder(roastedduck_common::byte_format!(
                     "\"force_not_null\" expected to find {force_name}, but it was not found in the table"
                 )));
             }
         }
-        options.force_not_null = names
-            .iter()
-            .map(|name| options.force_not_null_names.contains(name))
-            .collect();
+        // Resolve names against the union first, then map each file to
+        // the positions it actually contains. Absent fields stay NULL.
+        let flags = |columns: &[roastedduck_common::ByteString]| {
+            columns
+                .iter()
+                .map(|name| {
+                    options
+                        .force_not_null_names
+                        .iter()
+                        .any(|force| force.eq_ignore_ascii_case(name))
+                })
+                .collect()
+        };
+        options.force_not_null = flags(&names);
+        for reader in &mut union_readers {
+            reader.options.force_not_null = flags(&reader.names);
+        }
     }
     for ty in &mut types {
         if ty.id() == LogicalTypeId::SqlNull {
@@ -535,7 +548,7 @@ fn read_csv_bind(function_name: &str, input: &TableFunctionBindInput<'_>) -> Res
         .inputs
         .first()
         .ok_or_else(|| Error::internal("read_csv without a file argument"))?;
-    let paths = parse_paths(function_name, first)?;
+    let single = function_name == "read_single_csv_file";
     // `allow_empty` decides how the file list is expanded, so it is parsed first.
     let mut file_options = MultiFileOptions::default();
     if let Some((key, value)) = input
@@ -545,7 +558,13 @@ fn read_csv_bind(function_name: &str, input: &TableFunctionBindInput<'_>) -> Res
     {
         file_options.parse_option(key, value, &parse_type)?;
     }
-    let files = create_file_list_with(function_name, &paths, "csv", file_options.allow_empty)?;
+    let files = if single {
+        file_options.auto_detect_hive_partitioning = false;
+        crate::multi_file::single_file(function_name, first)?
+    } else {
+        let paths = parse_paths(function_name, first)?;
+        create_file_list_with(function_name, &paths, "csv", file_options.allow_empty)?
+    };
     let mut options = CsvReaderOptions::default();
     for (key, value) in input.named_parameters {
         if file_options.parse_option(key, value, &parse_type)? {
@@ -1331,12 +1350,18 @@ fn csv_parallel_scan() -> roastedduck_function::ParallelTableScan {
 
 /// The named parameters of `read_csv` (`ReadCSVAddNamedParameters`).
 pub fn read_csv_parameters() -> Vec<(String, LogicalType)> {
+    let mut parameters = single_csv_parameters();
+    parameters.extend(multi_file_parameters());
+    parameters
+}
+
+fn single_csv_parameters() -> Vec<(String, LogicalType)> {
     let varchar = LogicalType::VARCHAR;
     let any = LogicalType::ANY;
     let boolean = LogicalType::BOOLEAN;
     let bigint = LogicalType::BIGINT;
     let varchar_list = LogicalType::list(LogicalType::VARCHAR);
-    let mut parameters: Vec<(String, LogicalType)> = [
+    [
         ("sep", varchar.clone()),
         ("delim", varchar.clone()),
         ("separator", varchar.clone()),
@@ -1386,9 +1411,7 @@ pub fn read_csv_parameters() -> Vec<(String, LogicalType)> {
     ]
     .into_iter()
     .map(|(name, ty)| (name.to_owned(), ty))
-    .collect();
-    parameters.extend(multi_file_parameters());
-    parameters
+    .collect()
 }
 
 /// One overload of `read_csv` / `read_csv_auto` (`MultiFileReader::CreateFunctionSet`
@@ -1402,25 +1425,32 @@ fn read_csv_function(name: &'static str, argument: LogicalType) -> TableFunction
         })
         .with_scan(read_csv_scan);
     function.parallel_scan = Some(csv_parallel_scan());
-    // `MultiFileFunction` adds the multi-file parameters before `ReadCSVAddNamedParameters`
-    // adds the others (and the multi-file ones again).
-    function.named_parameters = multi_file_parameters();
-    for parameter in read_csv_parameters() {
-        if !function.named_parameters.contains(&parameter) {
-            function.named_parameters.push(parameter);
-        }
+    let single = name == "read_single_csv_file";
+    if single {
+        function.positional_only_names = &["file"];
+        function.named_parameters = single_csv_parameters();
+    } else {
+        function.positional_only_names = if function.arguments[0].id() == LogicalTypeId::List {
+            &["paths"]
+        } else {
+            &["path"]
+        };
+        function.named_parameters = multi_file_parameters();
+        function.named_parameters.extend(single_csv_parameters());
     }
     function.projection_pushdown = true;
     function.projected_output = true;
     function.empty_column = true;
-    function.get_virtual_columns = Some(Arc::new(|bind_data: Option<&dyn FunctionData>| {
-        let filename_option = bind_data
-            .and_then(|data| data.as_any().downcast_ref::<ReadCsvData>())
-            .is_some_and(|data| data.reader_bind.filename_idx.is_some());
-        crate::multi_file::multi_file_virtual_columns(filename_option)
-    }));
-    function.type_pushdown = Some(Arc::new(read_csv_type_pushdown));
-    function.file_filter_pushdown = Some(read_csv_file_filter_pushdown());
+    if !single {
+        function.get_virtual_columns = Some(Arc::new(|bind_data: Option<&dyn FunctionData>| {
+            let filename_option = bind_data
+                .and_then(|data| data.as_any().downcast_ref::<ReadCsvData>())
+                .is_some_and(|data| data.reader_bind.filename_idx.is_some());
+            crate::multi_file::multi_file_virtual_columns(filename_option)
+        }));
+        function.type_pushdown = Some(Arc::new(read_csv_type_pushdown));
+        function.file_filter_pushdown = Some(read_csv_file_filter_pushdown());
+    }
     // `CSVReaderSerialize`: DuckDB cannot serialize CSV scans.
     function.serialize = Some(Arc::new(|_, _, _| {
         Err(roastedduck_common::Error::not_implemented(
@@ -1430,15 +1460,18 @@ fn read_csv_function(name: &'static str, argument: LogicalType) -> TableFunction
     function
 }
 
-/// `read_csv` and `read_csv_auto`.
+/// The multi-file functions and the underlying single-file reader.
 pub fn read_csv_functions() -> Vec<TableFunctionSet> {
-    ["read_csv", "read_csv_auto"]
-        .into_iter()
-        .map(|name| {
-            let mut set = TableFunctionSet::new(name);
-            set.add(read_csv_function(name, LogicalType::VARCHAR));
-            set.add(read_csv_function(name, LogicalType::list(LogicalType::VARCHAR)));
-            set
-        })
-        .collect()
+    let mut sets = Vec::new();
+    for name in ["read_csv", "read_csv_auto"] {
+        let mut set = TableFunctionSet::new(name);
+        set.add(read_csv_function(name, LogicalType::VARCHAR));
+        set.add(read_csv_function(name, LogicalType::list(LogicalType::ANY)));
+        set.add(read_csv_function(name, LogicalType::variant()));
+        sets.push(set);
+    }
+    let mut single = TableFunctionSet::new("read_single_csv_file");
+    single.add(read_csv_function("read_single_csv_file", LogicalType::ANY));
+    sets.push(single);
+    sets
 }

@@ -445,35 +445,81 @@ impl FileList {
     }
 }
 
+/// Resolve the path of an individual multi-file entry without expanding it.
+fn file_path(name: &str, value: &Value) -> Result<ByteString> {
+    if value.is_null() {
+        return Err(Error::parser(format!(
+            "\"{name}\" reader cannot take NULL input as parameter"
+        )));
+    }
+    match value.logical_type().id() {
+        LogicalTypeId::Varchar => Ok(value.as_bytes().unwrap_or_default().into()),
+        LogicalTypeId::Variant => {
+            let Some(variant) = roastedduck_types::variant::VariantData::from_value(value)? else {
+                return Err(Error::parser(format!(
+                    "\"{name}\" reader cannot take NULL input as parameter"
+                )));
+            };
+            file_path(name, &variant.to_sql_value(0)?)
+        }
+        LogicalTypeId::Struct => {
+            let fields = value.logical_type().struct_children().unwrap_or_default();
+            let filename = fields.iter().zip(value.children().unwrap_or_default())
+                .find(|((field, _), _)| field.eq_ignore_ascii_case(b"filename"))
+                .map(|(_, value)| value)
+                .ok_or_else(|| Error::parser(format!(
+                    "\"{name}\" reader requires a file struct to have a \"filename\" field holding the path of the file"
+                )))?;
+            if filename.is_null() || filename.logical_type().id() != LogicalTypeId::Varchar {
+                return Err(Error::parser(format!(
+                    "\"{name}\" reader requires the \"filename\" field of a file struct to be a non-NULL VARCHAR"
+                )));
+            }
+            Ok(filename.as_bytes().unwrap_or_default().into())
+        }
+        _ => Err(Error::parser(format!(
+            "\"{name}\" reader can only take a list of strings, structs or variants as a parameter"
+        ))),
+    }
+}
+
+/// `TableFunctionFileBindInput::GetFile`: no glob, list or directory expansion.
+pub fn single_file(name: &str, input: &Value) -> Result<FileList> {
+    if input.is_null() {
+        return Err(Error::binder(format!("{name} requires a non-NULL file name")));
+    }
+    if !matches!(
+        input.logical_type().id(),
+        LogicalTypeId::Varchar | LogicalTypeId::Struct | LogicalTypeId::Variant
+    ) {
+        return Err(Error::binder(format!(
+            "\"{name}\" reads a single file - given as a VARCHAR path or as a file struct, not as {}",
+            input.logical_type()
+        )));
+    }
+    let path = file_path(name, input)?;
+    if path.is_empty() {
+        return Err(Error::binder(format!("{name} requires a non-empty file name")));
+    }
+    Ok(FileList { files: vec![path] })
+}
+
 /// `MultiFileReader::ParsePaths`.
 pub fn parse_paths(function_name: &str, input: &Value) -> Result<Vec<ByteString>> {
     if input.is_null() {
-        return Err(Error::parser(roastedduck_common::byte_format!(
+        return Err(Error::parser(format!(
             "\"{function_name}\" cannot take NULL list as parameter"
         )));
     }
-    match input.logical_type().id() {
-        LogicalTypeId::Varchar => Ok(vec![ByteString::from(input.as_bytes().unwrap_or_default())]),
-        LogicalTypeId::List => {
-            let mut paths = Vec::new();
-            for value in input.children().unwrap_or_default() {
-                if value.is_null() {
-                    return Err(Error::parser(roastedduck_common::byte_format!(
-                        "\"{function_name}\" reader cannot take NULL input as parameter"
-                    )));
-                }
-                if value.logical_type().id() != LogicalTypeId::Varchar {
-                    return Err(Error::parser(roastedduck_common::byte_format!(
-                        "\"{function_name}\" reader can only take a list of strings, structs or variants as a parameter"
-                    )));
-                }
-                paths.push(ByteString::from(value.as_bytes().unwrap_or_default()));
-            }
-            Ok(paths)
-        }
-        _ => Err(Error::internal(
-            "Unsupported type for MultiFileReader::ParsePaths called with: '%s'",
-        )),
+    if input.logical_type().id() == LogicalTypeId::List {
+        input
+            .children()
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| file_path(function_name, entry))
+            .collect()
+    } else {
+        Ok(vec![file_path(function_name, input)?])
     }
 }
 
