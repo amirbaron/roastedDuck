@@ -40,16 +40,28 @@ impl DeserializeObject for EnumTypeInfo {
     fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
         let count: u64 = deserializer.read_property(200, "values_count")?;
         if count > u64::from(u32::MAX) {
-            return Err(Error::internal(format!(
-                "Enum size must be lower than {}",
+            return Err(Error::serialization(format!(
+                "Corrupted enum: enum size {count} exceeds maximum {}",
                 u32::MAX
             )));
         }
         let mut values = Vec::with_capacity(count.min(4096) as usize);
         deserializer.read_list_property(201, "values", |deserializer, _| {
+            if values.len() as u64 >= count {
+                return Err(Error::serialization(format!(
+                    "Corrupted enum: string value index {} exceeds enum size {count}",
+                    values.len()
+                )));
+            }
             values.push(deserializer.read_string_bytes()?.into());
             Ok(())
         })?;
+        if values.len() as u64 != count {
+            return Err(Error::serialization(format!(
+                "Corrupted enum: expected {count} values, but found {}",
+                values.len()
+            )));
+        }
         Ok(Self { values })
     }
 }

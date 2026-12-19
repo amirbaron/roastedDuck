@@ -2,7 +2,7 @@
 
 use roastedduck_common::{Error, Result};
 use roastedduck_serde::json::{
-    JsonDeserializer, JsonOptions, JsonSerializer, JsonValue, parse_json, write_json,
+    JsonDeserializer, JsonOptions, JsonSerializer, JsonValue, parse_serialized_sql, write_json,
 };
 use roastedduck_serde::{SerializationOptions, StorageCompatibility};
 
@@ -66,7 +66,13 @@ pub fn serialize_error(error: &Error, extra_info: &[(&str, &str)], format: bool)
 /// Reads the statements of a `json_serialize_sql` document, with the checks and
 /// messages of `json_deserialize_sql`.
 pub fn deserialize_statements(json: &str) -> Result<Vec<SelectStatement>> {
-    let root = parse_json(json).map_err(|_| Error::parser("Could not parse json"))?;
+    let root = parse_serialized_sql(json).map_err(|error| {
+        if error.kind() == roastedduck_common::ErrorKind::Serialization {
+            error
+        } else {
+            Error::parser("Could not parse json")
+        }
+    })?;
     if matches!(root.get("error"), Some(JsonValue::Bool(true))) {
         return match (root.get("error_type"), root.get("error_message")) {
             (Some(JsonValue::Str(kind)), Some(JsonValue::Str(message))) => {
@@ -83,5 +89,8 @@ pub fn deserialize_statements(json: &str) -> Result<Vec<SelectStatement>> {
     if statements.is_empty() {
         return Err(Error::parser("Error parsing json: no statements"));
     }
-    statements.iter().map(JsonDeserializer::deserialize).collect()
+    statements
+        .iter()
+        .map(JsonDeserializer::deserialize_statement)
+        .collect()
 }

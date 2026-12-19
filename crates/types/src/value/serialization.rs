@@ -4,7 +4,7 @@ use roastedduck_common::blob;
 use roastedduck_serde::{DeserializeObject, Deserializer, Error, Result, SerializeObject, Serializer};
 
 use super::{Payload, Value};
-use crate::{GeometryStorageType, Interval, LogicalType, LogicalTypeId, PhysicalType};
+use crate::{GeometryStorageType, Interval, LogicalType, LogicalTypeId, PhysicalType, TimeTz};
 
 /// From this version on, children of nested values omit their (implied) types.
 const IMPLIED_CHILD_TYPES_VERSION: roastedduck_serde::StorageVersion =
@@ -24,7 +24,7 @@ fn child_type(parent: &LogicalType, index: usize) -> Result<&LogicalType> {
             .map(|(_, ty)| ty),
         _ => None,
     };
-    child.ok_or_else(|| Error::internal("Parent type is not a nested type"))
+    child.ok_or_else(|| Error::serialization(format!("Failed to deserialize value: too many children for type {parent}")))
 }
 
 /// Whether a child value's type is the one its parent implies (`SerializeTypeMatches`).
@@ -112,6 +112,12 @@ impl Value {
         let mut ty: LogicalType =
             deserializer.read_property_with_explicit_default(100, "type", LogicalType::INVALID)?;
         if ty.physical_type() == PhysicalType::Invalid {
+            if ty.id() != LogicalTypeId::Invalid {
+                return Err(Error::serialization(format!(
+                    "Failed to deserialize value: type {} is missing its type info",
+                    ty.id().name()
+                )));
+            }
             ty = implied_type
                 .cloned()
                 .ok_or_else(|| Error::serialization("Failed to deserialize: value without a type"))?;
@@ -119,6 +125,11 @@ impl Value {
         let is_null: bool = deserializer.read_property(101, "is_null")?;
         if is_null {
             return Ok(Self::null(ty));
+        }
+        if ty.is_nested() && ty.child_type().is_none() && ty.struct_children().is_none() {
+            return Err(Error::serialization(format!(
+                "Failed to deserialize value: type {ty} is missing its type info"
+            )));
         }
         if ty.id() == LogicalTypeId::Type {
             let inner: LogicalType = deserializer.read_property(102, "value")?;
@@ -145,13 +156,82 @@ impl Value {
             PhysicalType::Varchar => Payload::Bytes(Self::deserialize_bytes(deserializer, &ty)?.into()),
             PhysicalType::List | PhysicalType::Struct | PhysicalType::Array => {
                 let children = Self::deserialize_children(deserializer, &ty)?;
-                return Ok(Self::from_children(ty, children));
+                Payload::Nested(children.into())
             }
             PhysicalType::Unknown | PhysicalType::Invalid => {
                 return Err(Error::not_implemented("Unimplemented type for Deserialize"));
             }
         };
-        Ok(Self { ty, payload })
+        let result = Self { ty, payload };
+        if !result.valid_deserialized_value() {
+            return Err(Error::serialization(format!(
+                "Failed to deserialize value: value is not valid for type {}",
+                result.logical_type()
+            )));
+        }
+        Ok(result)
+    }
+
+    /// Check the value's own domain and its immediate child types. Each
+    /// child has already been validated while being deserialized.
+    fn valid_deserialized_value(&self) -> bool {
+        use LogicalTypeId as L;
+        let ty=self.logical_type();
+        let matches=|value:&Self,expected:&LogicalType| expected.id()==L::Any || value.logical_type()==expected;
+        let members = self.children().unwrap_or_default();
+        let day = i128::from(Interval::MICROS_PER_DAY);
+        match ty.id() {
+            L::Varchar => self.as_bytes().is_some_and(|text|std::str::from_utf8(text).is_ok()),
+            L::Enum => self.as_i128().is_some_and(|index|ty.enum_values().is_some_and(|items|index>=0 && index < items.len() as i128)),
+            L::Time => self.as_i128().is_some_and(|v|(0..=day).contains(&v)),
+            L::TimeNs => self.as_i128().is_some_and(|v|(0..=day*i128::from(Interval::NANOS_PER_MICRO)).contains(&v)),
+            L::TimeTz => {
+                let Payload::I64(raw) = self.payload else {
+                    return false;
+                };
+                let value = TimeTz(raw as u64);
+                (0..=Interval::MICROS_PER_DAY).contains(&value.time().0)
+                    && (TimeTz::MIN_OFFSET..=TimeTz::MAX_OFFSET).contains(&value.offset())
+            }
+            L::Decimal => ty.decimal_properties().is_some_and(|(width, _)| {
+                self.as_i128()
+                    .is_some_and(|v| v.unsigned_abs() < 10_u128.pow(u32::from(width)))
+            }),
+            L::Bit => match self.as_bytes() {
+                Some([padding,first,..]) if *padding < 8 => *padding == 0 || first.leading_ones() >= u32::from(*padding),
+                _ => false,
+            },
+            L::Struct | L::Tuple | L::Union => {
+                let Some(fields) = ty.struct_children() else {
+                    return false;
+                };
+                if fields.len() != members.len() {
+                    return false;
+                }
+                if ty.id() == L::Union
+                    && !members.first().is_some_and(|tag| {
+                        tag.logical_type().id() == L::UTinyInt
+                            && tag
+                                .as_i128()
+                                .is_some_and(|tag| tag >= 0 && tag + 1 < fields.len() as i128)
+                    })
+                {
+                    return false;
+                }
+                members
+                    .iter()
+                    .zip(fields)
+                    .all(|(v, (_, expected))| matches(v, expected))
+            }
+            L::List | L::Map | L::Array => {
+                if ty.id() == L::Array && ty.array_child().is_none_or(|(_, n)| n as usize != members.len()) {
+                    return false;
+                }
+                ty.child_type()
+                    .is_some_and(|child| members.iter().all(|v| matches(v, child)))
+            }
+            _ => true,
+        }
     }
 
     fn deserialize_bytes(deserializer: &mut dyn Deserializer, ty: &LogicalType) -> Result<Vec<u8>> {

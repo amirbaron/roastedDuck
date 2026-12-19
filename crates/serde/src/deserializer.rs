@@ -12,6 +12,12 @@ pub trait Deserializer {
     /// Whether enums are stored by name (JSON) rather than by number (binary).
     fn deserialize_enum_from_string(&self) -> bool;
 
+    /// Format-specific identifier restrictions, for example on a statement
+    /// received as JSON. Trusted binary round trips do not use this policy.
+    fn check_enum_name(&self, _kind: &str, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// The storage version of the database being read, when reading a catalog (DuckDB's
     /// `deserializer.TryGet<Catalog>()` and its storage manager's version).
     fn storage_version(&self) -> Option<crate::StorageVersion> {
