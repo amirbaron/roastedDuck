@@ -540,8 +540,9 @@ pub fn bind_table_function(
             .iter()
             .any(|argument| argument.id() == LogicalTypeId::Table)
     });
+    // A macro body can itself contain lateral table-function inputs.
+    // Bind the argument subquery in that scope just as at the call site.
     if !has_table_parameter
-        && scope.binder.macro_binding.is_none()
         && functions
             .functions
             .iter()

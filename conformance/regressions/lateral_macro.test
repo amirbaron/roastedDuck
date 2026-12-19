@@ -1,0 +1,34 @@
+# name: conformance/regressions/lateral_macro.test
+# description: Table functions in a macro can read the row of a preceding table.
+# group: [regressions]
+
+require json
+
+statement ok
+CREATE TABLE docs(id INT, content VARCHAR);
+
+statement ok
+INSERT INTO docs VALUES (1, '{"n":1,"arr":[10,20]}'),(2,'{"n":2,"arr":[30]}');
+
+statement ok
+CREATE MACRO tree_count() AS (
+    SELECT count(*) FROM docs d, json_tree(d.content) j WHERE j.type='UBIGINT'
+);
+
+statement ok
+CREATE MACRO item_count() AS (
+    SELECT count(*) FROM docs d, json_each(d.content, '$.arr') j
+);
+
+query II
+SELECT tree_count(),item_count();
+----
+5	3
+
+statement ok
+INSERT INTO docs VALUES (3, '{"arr":[40,50,60]}');
+
+query II
+SELECT tree_count(),item_count();
+----
+8	6
