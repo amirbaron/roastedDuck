@@ -65,6 +65,8 @@ pub const MAX_ROW_GROUP_SIZE: u64 = 1 << 30;
 
 /// The column id of the `rowid` pseudo column (DuckDB's `COLUMN_IDENTIFIER_ROW_ID`).
 pub const COLUMN_IDENTIFIER_ROW_ID: u64 = u64::MAX;
+/// One-based position among the rows visible to a native scan.
+pub const COLUMN_IDENTIFIER_ROW_NUMBER: u64 = u64::MAX - 2;
 
 /// `STANDARD_VECTOR_SIZE` as a `u64`, for row arithmetic.
 pub(crate) const VECTOR_SIZE: u64 = roastedduck_common::STANDARD_VECTOR_SIZE as u64;

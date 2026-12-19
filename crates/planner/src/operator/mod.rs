@@ -242,7 +242,9 @@ impl LogicalGet {
 
     /// The type of a scanned column.
     pub fn column_type(&self, column: &ColumnIndex) -> LogicalType {
-        if column.is_row_id_column() {
+        if column.is_row_id_column()
+            || (column.index == roastedduck_storage::COLUMN_IDENTIFIER_ROW_NUMBER && self.is_native_table())
+        {
             return LogicalType::BIGINT;
         }
         if column.index == COLUMN_IDENTIFIER_EMPTY {
@@ -261,6 +263,9 @@ impl LogicalGet {
 
     /// The name of a scanned column, virtual columns included.
     pub fn column_name(&self, column: &ColumnIndex) -> roastedduck_common::ByteString {
+        if column.index == roastedduck_storage::COLUMN_IDENTIFIER_ROW_NUMBER && self.is_native_table() {
+            return "row_number".into();
+        }
         if let Some(name) = self.names.get(column.index as usize) {
             return name.clone();
         }

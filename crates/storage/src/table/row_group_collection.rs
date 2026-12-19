@@ -583,6 +583,17 @@ impl RowGroupCollection {
         column_ids: &[StorageIndex],
         filters: &mut ScanFilterInfo,
     ) -> Result<bool> {
+        self.assign_parallel_scan(None, state, scan_state, column_ids, filters)
+    }
+
+    pub(crate) fn assign_parallel_scan(
+        &self,
+        numbering: Option<(TransactionData, &AtomicU64)>,
+        state: &ParallelCollectionScanState,
+        scan_state: &mut CollectionScanState,
+        column_ids: &[StorageIndex],
+        filters: &mut ScanFilterInfo,
+    ) -> Result<bool> {
         loop {
             let (position, node, max_row, row_groups, vector_index) = {
                 let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -621,6 +632,15 @@ impl RowGroupCollection {
                 inner.batch_index += 1;
                 scan_state.batch_index = inner.batch_index;
                 let max_row = max_row.min(inner.max_row);
+                if let Some((transaction, counter)) = numbering {
+                    // Reserve in assignment order while holding the scan lock.
+                    // A worker may finish later than one handed a subsequent batch.
+                    let start = node.row_start + vector_index as u64 * VECTOR_SIZE;
+                    let count =
+                        node.node
+                            .visible_row_count(transaction, vector_index, max_row.saturating_sub(start));
+                    scan_state.row_number_base = counter.fetch_add(count, Ordering::Relaxed);
+                }
                 (position, node, max_row, row_groups, vector_index)
             };
             scan_state.max_row = max_row;

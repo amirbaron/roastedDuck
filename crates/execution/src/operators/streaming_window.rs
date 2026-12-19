@@ -125,7 +125,7 @@ struct LeadLagState {
     prev: Vector,
 }
 
-/// Running NTH_VALUE needs only the number of qualifying rows still
+/// Running `NTH_VALUE` needs only the number of qualifying rows still
 /// missing and the value to repeat after that row arrives. A selected
 /// NULL is final when the call respects NULLs.
 #[derive(Debug)]
@@ -247,7 +247,18 @@ impl PhysicalStreamingWindow {
             | ExpressionType::WindowRowNumber => true,
             // Ignoring NULLs streams only for running frames.
             ExpressionType::WindowFirstValue => {
-                !expression.is_volatile() && (!window.ignore_nulls || running)
+                // With a moving start even a non-NULL first value may
+                // leave the frame. A preceding end can leave it empty.
+                !expression.is_volatile()
+                    && window.start == WindowBoundary::UnboundedPreceding
+                    && (running
+                        || (!window.ignore_nulls
+                            && matches!(
+                                window.end,
+                                WindowBoundary::CurrentRowRange
+                                    | WindowBoundary::CurrentRowGroups
+                                    | WindowBoundary::UnboundedFollowing
+                            )))
             }
             ExpressionType::WindowLastValue => !expression.is_volatile() && running,
             ExpressionType::WindowNthValue => {

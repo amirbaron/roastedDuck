@@ -73,6 +73,14 @@ impl StorageIndex {
         self.field.is_none() && self.index == COLUMN_IDENTIFIER_ROW_ID
     }
 
+    pub const fn is_row_number(&self) -> bool {
+        self.field.is_none() && self.index == crate::COLUMN_IDENTIFIER_ROW_NUMBER
+    }
+
+    pub(crate) const fn is_virtual(&self) -> bool {
+        self.is_row_id() || self.is_row_number()
+    }
+
     /// The physical column index as a `usize`.
     pub fn primary_index(&self) -> usize {
         usize::try_from(self.index).unwrap_or(usize::MAX)
@@ -280,6 +288,8 @@ pub struct CollectionScanState {
     /// One past the last row (of the whole collection) to scan.
     pub(crate) max_row: u64,
     pub(crate) batch_index: u64,
+    /// Visible rows preceding the next vector in a numbered assignment.
+    pub(crate) row_number_base: u64,
     pub(crate) valid_sel: Vec<u32>,
     /// Scratch for the rows that pass the filters of the current vector.
     pub(crate) filter_sel: Vec<u32>,
@@ -352,12 +362,14 @@ pub struct TableScanState {
     pub options: TableScanOptions,
     pub(crate) filters: ScanFilterInfo,
     pub(crate) column_ids: Vec<StorageIndex>,
+    pub(crate) numbered: bool,
 }
 
 impl TableScanState {
     /// Sets the scanned columns and filters (`TableScanState::Initialize`).
     pub fn initialize(&mut self, column_ids: Vec<StorageIndex>, filters: Option<&TableFilterSet>) {
         self.filters = ScanFilterInfo::new(filters, &column_ids);
+        self.numbered = column_ids.iter().any(StorageIndex::is_row_number);
         self.column_ids = column_ids;
     }
 
@@ -446,6 +458,9 @@ pub(crate) struct ParallelScanPosition {
 pub struct ParallelTableScanState {
     pub scan_state: ParallelCollectionScanState,
     pub local_state: ParallelCollectionScanState,
+    /// Both collections reserve from the same counter. The last base
+    /// assignment is reserved before any worker can claim local rows.
+    pub(crate) visible_rows: std::sync::atomic::AtomicU64,
 }
 
 impl ParallelTableScanState {

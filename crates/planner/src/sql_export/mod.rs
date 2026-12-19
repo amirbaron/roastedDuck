@@ -702,6 +702,32 @@ impl<'a> ExportContext<'a> {
             let ty = get.column_type(column_index);
             let expression = if column_index.index == crate::operator::COLUMN_IDENTIFIER_ROW_ID {
                 column(vec![relation_alias.clone(), "rowid".into()])
+            } else if column_index.index == roastedduck_storage::COLUMN_IDENTIFIER_ROW_NUMBER
+                && get.is_native_table()
+            {
+                // A physical row id has gaps after deletes. Reconstruct the
+                // window over the visible rows rather than naming a column.
+                let window = roastedduck_ast::WindowExpression {
+                    qualified_name: expression::system_name(b"row_number"),
+                    arguments: Vec::new(),
+                    partitions: Vec::new(),
+                    orders: Vec::new(),
+                    filter_expr: None,
+                    has_ignore_nulls: false,
+                    ignore_nulls: false,
+                    distinct: false,
+                    start: roastedduck_ast::WindowBoundary::UnboundedPreceding,
+                    end: roastedduck_ast::WindowBoundary::CurrentRowRange,
+                    exclude_clause: roastedduck_ast::WindowExcludeMode::NoOther,
+                    start_expr: None,
+                    end_expr: None,
+                    arg_orders: Vec::new(),
+                    is_legacy_function_call: false,
+                };
+                ParsedExpression::new(
+                    ExpressionType::WindowRowNumber,
+                    ParsedExpressionKind::Window(Box::new(window)),
+                )
             } else if column_index.index == crate::operator::COLUMN_IDENTIFIER_EMPTY {
                 // Nothing reads the column of a scan that only counts rows.
                 export_constant(&ty, &Value::null(ty.clone()))?

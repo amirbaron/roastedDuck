@@ -668,7 +668,10 @@ impl Optimizer {
             crate::join_filter_pushdown::push_join_filters(&mut plan, &optimizer.context().casts)?;
             Ok(plan)
         })?;
-        Ok(plan)
+        self.run(OptimizerType::RowNumberRewriter, plan, |_, mut plan| {
+            crate::row_number_rewriter::rewrite(&mut plan);
+            Ok(plan)
+        })
     }
 
     /// Binds a call to a built-in scalar function; failures are internal errors (DuckDB's

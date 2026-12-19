@@ -702,7 +702,7 @@ impl RowGroup {
                 .iter()
                 .map(|&index| {
                     let id = column_ids.get(index)?;
-                    if id.is_row_id() || id.pushdown_extract {
+                    if id.is_virtual() || id.pushdown_extract {
                         return None;
                     }
                     let column = self.column(id.primary_index()).ok()?;
@@ -770,7 +770,7 @@ impl RowGroup {
         }
         let row = vector_offset as u64 * VECTOR_SIZE;
         for (column_id, column_state) in column_ids.iter().zip(&mut state.column_scans) {
-            if column_id.is_row_id() {
+            if column_id.is_virtual() {
                 continue;
             }
             let column = self.column(column_id.primary_index())?;
@@ -783,7 +783,7 @@ impl RowGroup {
     fn next_vector(&self, state: &mut CollectionScanState, column_ids: &[StorageIndex]) -> Result<()> {
         state.vector_index += 1;
         for (column_id, column_state) in column_ids.iter().zip(&mut state.column_scans) {
-            if column_id.is_row_id() {
+            if column_id.is_virtual() {
                 continue;
             }
             self.column(column_id.primary_index())?
@@ -812,6 +812,22 @@ impl RowGroup {
         }
         sel.clear();
         max_count
+    }
+
+    /// Count only the visible part of this assignment, using the same
+    /// snapshot and vector boundaries as the subsequent scan.
+    pub(crate) fn visible_row_count(&self, transaction: TransactionData, mut vector: usize, mut rows: u64) -> u64 {
+        let Some(info) = self.version_info() else { return rows };
+        let options = ScanOptions::new(transaction);
+        let mut sel = Vec::new();
+        let mut visible = 0;
+        while rows > 0 {
+            let count = rows.min(VECTOR_SIZE);
+            visible += info.sel_vector(options, vector, &mut sel, count as usize) as u64;
+            vector += 1;
+            rows -= count;
+        }
+        visible
     }
 
     /// Skips vectors whose segments' zone maps rule out a filter; returns `false` if the
@@ -909,13 +925,20 @@ impl RowGroup {
                 continue;
             }
             state.rows_scanned += count as u64;
+            let first_number = state.row_number_base + 1;
+            state.row_number_base += count as u64;
             let vector_index = state.vector_index;
             let has_filters = filters.has_filters();
             if count == max_count && !has_filters {
                 for (index, column_id) in column_ids.iter().enumerate() {
                     let vector = result.column_mut(index);
-                    if column_id.is_row_id() {
-                        *vector = row_id_vector(row_id_start, max_count);
+                    if column_id.is_virtual() {
+                        let start = if column_id.is_row_number() {
+                            first_number
+                        } else {
+                            row_id_start
+                        };
+                        *vector = row_id_vector(start, max_count);
                         continue;
                     }
                     let column_state = &mut state.column_scans[index];
@@ -990,7 +1013,7 @@ impl RowGroup {
             if sel.is_empty() {
                 // every row was filtered out: skip the vector in the columns not scanned yet
                 for (index, column_id) in column_ids.iter().enumerate() {
-                    if (has_filters && filters.column_has_filters(index)) || column_id.is_row_id() {
+                    if (has_filters && filters.column_has_filters(index)) || column_id.is_virtual() {
                         continue;
                     }
                     self.column(column_id.primary_index())?
@@ -1008,8 +1031,13 @@ impl RowGroup {
                         continue;
                     }
                     let vector = result.column_mut(index);
-                    if column_id.is_row_id() {
-                        *vector = row_id_vector(row_id_start, max_count);
+                    if column_id.is_virtual() {
+                        let start = if column_id.is_row_number() {
+                            first_number
+                        } else {
+                            row_id_start
+                        };
+                        *vector = row_id_vector(start, max_count);
                         continue;
                     }
                     let column_state = &mut state.column_scans[index];
@@ -1033,6 +1061,11 @@ impl RowGroup {
                 let vector = result.column_mut(index);
                 if has_filters && filters.column_has_filters(index) {
                     *vector = vector.slice(&selection);
+                    continue;
+                }
+                if column_id.is_row_number() {
+                    // Visibility has already removed holes in the physical row ids.
+                    *vector = row_id_vector(first_number, sel.len());
                     continue;
                 }
                 if column_id.is_row_id() {
@@ -1417,7 +1450,7 @@ impl RowGroup {
         column_ids
             .iter()
             .map(|column_id| {
-                if column_id.is_row_id() {
+                if column_id.is_virtual() {
                     return Ok(ColumnScanState::default());
                 }
                 let ty = types.get(column_id.primary_index()).cloned().unwrap_or_default();

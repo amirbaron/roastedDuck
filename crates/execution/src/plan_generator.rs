@@ -427,6 +427,9 @@ impl PlanGenerator {
                 if column.index == COLUMN_IDENTIFIER_ROW_ID {
                     return Ok(StorageIndex::row_id());
                 }
+                if column.index == roastedduck_storage::COLUMN_IDENTIFIER_ROW_NUMBER {
+                    return Ok(StorageIndex::new(column.index));
+                }
                 let physical = usize::try_from(column.index)
                     .ok()
                     .and_then(|logical| table.logical_to_physical(logical))
@@ -468,7 +471,7 @@ impl PlanGenerator {
                     if column.is_row_id_column() {
                         ByteString::from("rowid")
                     } else {
-                        get.names.get(column.index as usize).cloned().unwrap_or_default()
+                        get.column_name(column)
                     }
                 })
                 .collect(),
@@ -477,7 +480,7 @@ impl PlanGenerator {
                 .column_ids
                 .iter()
                 .enumerate()
-                .filter(|(_, column)| column.is_row_id_column())
+                .filter(|(_, column)| column.is_row_id_column() || column.index == roastedduck_storage::COLUMN_IDENTIFIER_ROW_NUMBER)
                 .map(|(position, _)| position)
                 .collect(),
             sample_method: get

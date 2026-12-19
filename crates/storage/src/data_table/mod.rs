@@ -667,7 +667,7 @@ impl DataTable {
         let types: Vec<LogicalType> = column_ids
             .iter()
             .map(|column| {
-                if column.is_row_id() {
+                if column.is_virtual() {
                     LogicalType::BIGINT
                 } else if column.pushdown_extract {
                     // The extracted field.
@@ -726,7 +726,11 @@ impl DataTable {
         parallel: &ParallelTableScanState,
         state: &mut TableScanState,
     ) -> Result<bool> {
-        if self.row_groups.next_parallel_scan(
+        let numbering = state
+            .numbered
+            .then(|| (transaction.data(), &parallel.visible_rows));
+        if self.row_groups.assign_parallel_scan(
+            numbering,
             &parallel.scan_state,
             &mut state.table_state,
             &state.column_ids,
@@ -743,7 +747,8 @@ impl DataTable {
             ..CollectionScanState::default()
         };
         if let Some(local) = transaction.local_storage().storage(self) {
-            return local.collection().next_parallel_scan(
+            return local.collection().assign_parallel_scan(
+                numbering,
                 &parallel.local_state,
                 &mut state.local_state,
                 &state.column_ids,

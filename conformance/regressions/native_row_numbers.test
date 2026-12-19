@@ -1,0 +1,71 @@
+# name: conformance/regressions/native_row_numbers.test
+# description: Assign ROW_NUMBER by visible scan position across vectors and local storage.
+# group: [regressions]
+
+statement ok
+SET threads=4;
+
+statement ok
+PRAGMA verify_parallelism;
+
+statement ok
+ATTACH '{TEST_DIR}/numbered.db' AS numbered (ROW_GROUP_SIZE 4096);
+
+statement ok
+CREATE TABLE numbered.data AS SELECT i FROM range(16401) t(i);
+
+statement ok
+CHECKPOINT numbered;
+
+statement ok
+DELETE FROM numbered.data WHERE i BETWEEN 2048 AND 6143 OR i%7=0;
+
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+INSERT INTO numbered.data SELECT i FROM range(16401,25001) r(i);
+
+statement ok
+DELETE FROM numbered.data WHERE i>16401 AND i%5=0;
+
+# Include an entirely invisible vector, a partial vector and multiple
+# local assignments. The row id identifies the original order, with gaps.
+foreach mode enable disable
+
+statement ok
+PRAGMA {mode}_optimizer;
+
+query III
+WITH numbered_rows AS (
+    SELECT i,rowid rid,row_number() OVER () n FROM numbered.data
+), expected AS (
+    SELECT rid,n,row_number() OVER (ORDER BY i) expected_n FROM numbered_rows
+)
+SELECT count(*) FILTER (WHERE n<>expected_n),min(n),max(n)=count(*) FROM expected;
+----
+0	1	true
+
+query II
+SELECT min(n),max(n)=count(*) FROM (
+    SELECT row_number() OVER () n FROM numbered.data WHERE i>9000
+);
+----
+1	true
+
+endloop
+
+statement ok
+PRAGMA enable_optimizer;
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM (SELECT i,row_number() OVER () n FROM numbered.data) q
+WHERE n<>(SELECT count(*) FROM numbered.data t WHERE t.i<=q.i) AND i IN (1,6145,16400);
+----
+0
+
+statement ok
+DETACH numbered;
