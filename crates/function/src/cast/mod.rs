@@ -288,7 +288,7 @@ fn type_pattern_matches(pattern: &LogicalType, ty: &LogicalType) -> bool {
         return false;
     }
     match pattern.id() {
-        LogicalTypeId::Decimal | LogicalTypeId::Enum => pattern.info().is_none(),
+        LogicalTypeId::Decimal | LogicalTypeId::Enum | LogicalTypeId::Geometry => pattern.info().is_none(),
         LogicalTypeId::List => pattern
             .child_type()
             .is_some_and(|child| child.id() == LogicalTypeId::Any),

@@ -1009,6 +1009,9 @@ impl DatabaseInstance {
             if extension == StaticExtension::Icu {
                 self.load_icu_config();
             }
+            if extension == StaticExtension::Json {
+                self.add_extension_option(roastedduck_json::geometry_format_option());
+            }
             if extension == StaticExtension::LegacyParser {
                 self.add_extension_option(legacy_parser_option());
             }

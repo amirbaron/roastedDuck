@@ -63,6 +63,7 @@ pub(crate) fn get_json_type(ty: &LogicalType) -> Result<LogicalType> {
         | L::Float
         | L::Double
         | L::Bit
+        | L::Geometry
         | L::Blob
         | L::Varchar
         | L::LegacyAggregateState
@@ -267,6 +268,7 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize) -> Result<Nod
         }
         L::Float | L::Double => Node::Double(cast(casts, &vector, &LogicalType::DOUBLE, count)?),
         L::Varchar => Node::Str(vector),
+        L::Geometry if super::geojson::write_geojson() => Node::Raw(super::geojson::as_geojson(&vector, count)?),
         L::HugeInt | L::UHugeInt | L::Bignum => {
             Node::Raw(cast(casts, &vector, &LogicalType::VARCHAR, count)?)
         }

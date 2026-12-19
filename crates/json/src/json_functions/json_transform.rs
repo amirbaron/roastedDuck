@@ -394,6 +394,45 @@ pub(crate) fn get_string_vector(
     Ok((builder.finish(&LogicalType::VARCHAR)?, success))
 }
 
+/// A JSON column can mix `GeoJSON` fragments, WKT strings and nulls.
+/// Preserve the normal vector cast and its diagnostics for text-only input.
+fn transform_geometry(
+    doc: &Doc<'_>,
+    vals: &Vals,
+    target: &LogicalType,
+    options: &mut TransformOptions,
+) -> Result<(Vector, bool)> {
+    if !vals.iter().flatten().any(|&v| doc.is_obj(v)) {
+        return transform_from_string(doc, vals, target, options);
+    }
+    let mut builder = StrBuilder::default();
+    let mut success = true;
+    for (row, &val) in vals.iter().enumerate() {
+        let Some(val) = val.filter(|&v| !doc.is_null(v)) else {
+            builder.push_null();
+            continue;
+        };
+        let converted = if doc.is_obj(val) {
+            super::geojson::from_geojson(doc, val)
+        } else if doc.is_str(val) {
+            roastedduck_types::geometry::from_text(doc.str(val))
+        } else {
+            Err(Error::invalid_input(format!(
+                "Unable to cast '{}' to GEOMETRY",
+                val_to_string(doc, val, Some(50))
+            )))
+        };
+        match converted {
+            Ok(bytes) => builder.push(&bytes),
+            Err(error) => {
+                builder.push_null();
+                options.fail(&mut success, row, || error.raw_message().to_string());
+            }
+        }
+    }
+    Ok((builder.finish(target)?, success))
+}
+
 /// `TransformFromString`: strings cast to the target type.
 fn transform_from_string(
     doc: &Doc<'_>,
@@ -1094,7 +1133,8 @@ fn transform_level(
         | L::TimestampMs
         | L::TimestampSec
         | L::Uuid
-        | L::Geometry => transform_from_string(doc, vals, target, options),
+        => transform_from_string(doc, vals, target, options),
+        L::Geometry => transform_geometry(doc, vals, target, options),
         L::Varchar => Ok((transform_to_string(doc, vals, target, options)?, true)),
         L::Blob => transform_to_blob(doc, vals, target, options),
         L::Struct => transform_struct(doc, vals, target, options),

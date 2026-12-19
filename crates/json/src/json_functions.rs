@@ -2,6 +2,7 @@
 //! (DuckDB's `json_functions.hpp` / `json_functions.cpp`).
 
 pub(crate) mod copy_json;
+pub(crate) mod geojson;
 pub(crate) mod json_array_length;
 pub(crate) mod json_contains;
 pub(crate) mod json_create;
@@ -258,6 +259,7 @@ pub fn json_scalar_functions() -> Vec<ScalarFunctionSet> {
     functions.push(json_serialize_plan::serialize_plan_function());
     functions.push(json_serialize_sql::deserialize_sql_function());
     functions.push(json_pretty::pretty_function());
+    functions.extend(geojson::functions());
     functions.push(json_object_ops::normalize_function());
     functions.push(json_object_ops::strip_nulls_function());
     functions.push(json_modify::insert_function());
