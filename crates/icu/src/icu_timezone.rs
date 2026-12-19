@@ -483,6 +483,11 @@ fn bind_cast_to_time_tz(
         let source = addressable(source, count);
         let values = source.values::<Timestamp>();
         cast_rows::<TimeTz>(&source, result, count, params, |slot| {
+            if !values[slot].is_finite() {
+                return Err(RowError::Invalid(
+                    "Can't get TIME of infinite TIMESTAMP".to_owned(),
+                ));
+            }
             to_time_tz(&mut calendar, values[slot])
                 .map_err(RowError::Fatal)?
                 .ok_or(RowError::Null)

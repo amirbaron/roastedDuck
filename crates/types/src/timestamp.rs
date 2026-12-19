@@ -230,7 +230,20 @@ impl Timestamp {
         if matches!(input.get(pos), Some(b' ' | b'T')) {
             pos += 1;
         }
-        let time = Time::parse_prefix(input.get(pos..).unwrap_or_default(), false).ok_or(Format)?;
+        // Parse the whole clock field independently of a UTC or zone
+        // suffix. With no seconds the clock can end immediately before Z.
+        let start = skip_spaces(input, pos);
+        let mut end = start;
+        while let Some(&byte) = input.get(end) {
+            if matches!(byte, b'Z' | b'+' | b'-') || crate::date::is_space(byte) {
+                break;
+            }
+            end += 1;
+        }
+        let time = Time::parse_prefix(&input[pos..end], false).ok_or(Format)?;
+        if time.len != end - pos {
+            return Err(Format);
+        }
         if time.time.0 > MICROS_PER_DAY {
             return Err(Range);
         }
@@ -250,6 +263,9 @@ impl Timestamp {
                     + i64::from(minutes) * Interval::MICROS_PER_MINUTE
                     + i64::from(seconds) * MICROS_PER_SEC;
                 parsed.timestamp.0 = parsed.timestamp.0.checked_sub(delta).ok_or(Range)?;
+                if !parsed.timestamp.is_finite() {
+                    return Err(Range);
+                }
             }
             parsed.has_offset = true;
             pos = end;
@@ -273,22 +289,22 @@ impl Timestamp {
     /// `CAST(varchar AS TIMESTAMPTZ)` without ICU (`use_offset == true`) do
     /// (`Timestamp::TryConvertTimestamp` with its `nanos` out-parameter).
     ///
-    /// Returns the timestamp and the nanoseconds beyond its microsecond. Only the time zone
-    /// name `UTC` (any case) is accepted.
+    /// Plain timestamps keep wall-clock time even with a zone name. A zoned
+    /// timestamp requires a resolver for names other than UTC.
     pub fn parse(input: &[u8], use_offset: bool) -> Result<(Self, i32), TimestampParseError> {
         let parsed = Self::parse_parts(input, use_offset)?;
-        if parsed.time_zone.is_empty() || parsed.time_zone.eq_ignore_ascii_case(b"utc") {
+        if !use_offset || parsed.time_zone.is_empty() || parsed.time_zone.eq_ignore_ascii_case(b"utc") {
             Ok((parsed.timestamp, parsed.nanos))
         } else {
             Err(TimestampParseError::NonUtcTimezone)
         }
     }
 
-    /// Parses a `TIMESTAMP_NS` the way `CAST(varchar AS TIMESTAMP_NS)` does: offsets are
-    /// applied, and values that do not fit in nanoseconds are a [`TimestampParseError::Format`]
+    /// A plain `TIMESTAMP_NS` preserves wall-clock time. Values that do
+    /// not fit in nanoseconds are a [`TimestampParseError::Format`]
     /// error (`Timestamp::TryConvertTimestamp` for `timestamp_ns_t`).
     pub fn parse_ns(input: &[u8]) -> Result<i64, TimestampParseError> {
-        let (timestamp, nanos) = Self::parse(input, true)?;
+        let (timestamp, nanos) = Self::parse(input, false)?;
         timestamp
             .to_timestamp_ns(nanos)
             .ok_or(TimestampParseError::Format)
@@ -298,7 +314,7 @@ impl Timestamp {
     pub fn format_error(input: &[u8]) -> String {
         format!(
             "invalid timestamp field format: \"{}\", expected format is \
-             (YYYY-MM-DD HH:MM:SS[.US][±HH[:MM[:SS]]| ZONE])",
+             (YYYY-MM-DD HH:MM[:SS[.US]][±HH[:MM[:SS]]| ZONE])",
             String::from_utf8_lossy(input)
         )
     }
@@ -481,17 +497,13 @@ impl Timestamp {
         }
     }
 
-    /// The time of day of a `TIMESTAMP_NS` value at nanosecond precision, or DuckDB's error
-    /// for infinities and for days that do not fit in nanoseconds (`Timestamp::GetTimeNs`).
+    /// The time of day of a finite `TIMESTAMP_NS` (`Timestamp::GetTimeNs`).
+    /// At the lower boundary the previous midnight is outside the i64 range.
     pub fn time_ns_of_ns(nanos: i64) -> Result<TimeNs> {
         if !Self::is_finite_raw(nanos) {
             return Err(Error::conversion("Can't get TIME_NS of infinite TIMESTAMP"));
         }
-        let days = nanos.div_euclid(NANOS_PER_DAY);
-        let day_start = days
-            .checked_mul(NANOS_PER_DAY)
-            .ok_or_else(|| Error::conversion("Overflow extracting TIME_NS of TIMESTAMP"))?;
-        Ok(TimeNs(nanos - day_start))
+        Ok(TimeNs(nanos.rem_euclid(NANOS_PER_DAY)))
     }
 }
 
@@ -804,7 +816,7 @@ mod tests {
     fn format_error(input: &str) -> std::result::Result<String, String> {
         Err(format!(
             "invalid timestamp field format: \"{input}\", expected format is \
-             (YYYY-MM-DD HH:MM:SS[.US][±HH[:MM[:SS]]| ZONE])"
+             (YYYY-MM-DD HH:MM[:SS[.US]][±HH[:MM[:SS]]| ZONE])"
         ))
     }
 
@@ -819,7 +831,7 @@ mod tests {
         ))
     }
 
-    /// Expected values from DuckDB 1.5.6: `SELECT CAST(<input> AS TIMESTAMP)::VARCHAR`.
+    /// Plain timestamp examples checked against DuckDB 2.0.1.
     #[test]
     fn cast_timestamp_matches_duckdb() {
         let ok = [
@@ -840,6 +852,8 @@ mod tests {
             ("2021-01-02  12:00:00", "2021-01-02 12:00:00"),
             ("2021-01-02 12:00", "2021-01-02 12:00:00"),
             ("2021-01-02T12:34", "2021-01-02 12:34:00"),
+            ("2021-01-02T12:34Z", "2021-01-02 12:34:00"),
+            ("2021-01-02T12:34-03:00", "2021-01-02 12:34:00"),
             ("2021-01-02 12:34:56.", "2021-01-02 12:34:56"),
             ("2021-01-02 1:2:3", "2021-01-02 01:02:03"),
             ("2021-01-02 12:34:5", "2021-01-02 12:34:05"),
@@ -864,6 +878,7 @@ mod tests {
         for input in [
             "2021-01-02 12:34:56 UTC x",
             "2021-01-02 12:34:56Zx",
+            "2021-01-02 12:34:56X",
             "2021-01-02 ",
             "2021-01-02x",
             "2021-01-02 12",
@@ -887,18 +902,13 @@ mod tests {
         ] {
             assert_eq!(cast(input, false), range_error(input), "{input:?}");
         }
-        for input in [
-            "2021-01-02 12:34:56 Europe/Amsterdam",
-            "2021-01-02 12:34:56 GMT",
-            "2021-01-02 12:34:56X",
-            "2021-01-02 12:34:56 +05",
-            "2021-01-02 12:34:56+5",
-            "2021-01-02 12:34:56 UTC+1",
-            "2021-01-02 12:34:56 U_T",
-            "2021-01-02 12:34:56 +",
-        ] {
-            assert_eq!(cast(input, false), tz_error(input), "{input:?}");
+        for zone in ["Europe/Amsterdam", "GMT", "+05", "UTC+1", "U_T", "+"] {
+            let input = format!("2021-01-02 12:34:56 {zone}");
+            assert_eq!(cast(&input, false).as_deref(), Ok("2021-01-02 12:34:56"));
+            assert_eq!(cast(&input, true), tz_error(&input));
         }
+        let bad_offset = "2021-01-02 12:34:56+5";
+        assert_eq!(cast(bad_offset, false), tz_error(bad_offset));
     }
 
     /// `CAST(<input> AS TIMESTAMPTZ)::VARCHAR` in DuckDB 2.0.1 with `TimeZone='UTC'`.
@@ -946,11 +956,13 @@ mod tests {
             ("2021-01-02 12:34:56.1234567891", "2021-01-02 12:34:56.123456789"),
             ("2021-01-02 12:34:56.0000005", "2021-01-02 12:34:56.0000005"),
             ("2021-01-02 12:34:56.100000001", "2021-01-02 12:34:56.100000001"),
-            ("2021-01-02 12:34:56+05", "2021-01-02 07:34:56"),
-            ("2021-01-02 12:34:56+0530", "2021-01-02 07:04:56"),
-            ("2021-01-02 12:34:56+05:30:15", "2021-01-02 07:04:41"),
-            ("2021-01-02 12:34:56+99", "2020-12-29 09:34:56"),
+            ("2021-01-02 12:34:56+05", "2021-01-02 12:34:56"),
+            ("2021-01-02 12:34:56+0530", "2021-01-02 12:34:56"),
+            ("2021-01-02 12:34:56+05:30:15", "2021-01-02 12:34:56"),
+            ("2021-01-02 12:34:56+99", "2021-01-02 12:34:56"),
             ("2021-01-02 12:34:56 UTC", "2021-01-02 12:34:56"),
+            ("2021-01-02 12:34:56 CET", "2021-01-02 12:34:56"),
+            ("2021-01-02 12:34:56 +05", "2021-01-02 12:34:56"),
             ("infinity", "infinity"),
             ("-infinity", "-infinity"),
             ("epoch", "1970-01-01 00:00:00"),
@@ -966,8 +978,6 @@ mod tests {
         }
         for input in [
             "x",
-            "2021-01-02 12:34:56 CET",
-            "2021-01-02 12:34:56 +05",
             "2021-01-02 12:34:56+05:3",
             "2021-01-02 12:34:56+5",
             "2262-04-11 23:47:16.854775807",
@@ -1121,7 +1131,10 @@ mod tests {
             parse_sec(b"2021-01-02 12:34:56")
         );
         assert_eq!(parse_sec(b"infinity"), Some(i64::MAX));
-        assert_eq!(parse_sec(b"2021-01-02 12:34:56 CET"), None);
+        assert_eq!(
+            parse_sec(b"2021-01-02 12:34:56 CET"),
+            parse_sec(b"2021-01-02 12:34:56")
+        );
         assert_eq!(parse_ms(b"x"), None);
 
         // TIMESTAMP -> TIMESTAMP_NS.
@@ -1150,8 +1163,8 @@ mod tests {
             "Conversion Error: Can't get TIME_NS of infinite TIMESTAMP"
         );
         assert_eq!(
-            ns_to_time_ns(i64::MIN).unwrap_err().to_string(),
-            "Conversion Error: Overflow extracting TIME_NS of TIMESTAMP"
+            ns_to_time_ns(i64::MIN).unwrap().to_string(),
+            "00:12:43.145224192"
         );
 
         // TIMESTAMP_MS -> DATE / TIME / TIMESTAMP_NS.

@@ -97,8 +97,8 @@ impl Time {
     /// Parses a TIME the way `CAST(varchar AS TIME)` does (`Time::TryConvertTime`).
     ///
     /// Accepts `H[H..]:M[M][:S[S]][.fraction]` after optional whitespace, up to `24:00:00`;
-    /// fraction digits beyond the sixth are truncated. Outside `strict` mode trailing text
-    /// is ignored, and text that is not a time is retried as a TIMESTAMP whose time of day
+    /// fraction digits beyond the sixth are truncated. A valid offset is discarded.
+    /// Outside strict mode, text that is not a time is retried as a TIMESTAMP whose time of day
     /// is returned (`'2021-01-02 12:34:56'` gives `12:34:56`).
     pub fn parse(input: &[u8], strict: bool) -> Option<Self> {
         Self::parse_with_nanos(input, strict).map(|(time, _)| time)
@@ -108,7 +108,10 @@ impl Time {
     /// (fraction digits 7-9), i.e. `TryConvertTime` with its `nanos` out-parameter.
     pub fn parse_with_nanos(input: &[u8], strict: bool) -> Option<(Self, i32)> {
         match Self::parse_prefix(input, strict) {
-            Some(parsed) => (parsed.time.0 <= MICROS_PER_DAY).then_some((parsed.time, parsed.nanos)),
+            Some(parsed) => {
+                TimeTz::offset_suffix(input, parsed.len)?;
+                (parsed.time.0 <= MICROS_PER_DAY).then_some((parsed.time, parsed.nanos))
+            }
             None if !strict => {
                 let (timestamp, nanos) = Timestamp::parse(input, false).ok()?;
                 timestamp.is_finite().then(|| (timestamp.to_time(), nanos))
@@ -272,7 +275,7 @@ impl TimeTz {
     /// Parses a `TIME WITH TIME ZONE` the way `CAST(varchar AS TIMETZ)` does
     /// (`Time::TryConvertTimeTZ`): a time up to `24:00:00`, optional whitespace and an optional
     /// `±HH[[:]MM[:SS]]` offset inside ±15:59:59. A missing offset means `+00`. Outside
-    /// `strict` mode trailing text is ignored, and text that is not a time is retried as a
+    /// `strict` mode text that is not a time is retried as a
     /// TIMESTAMP (with its offset applied) whose UTC time of day is returned at `+00`.
     pub fn parse(input: &[u8], strict: bool) -> Option<Self> {
         Self::parse_with_offset_flag(input, strict).map(|(value, _)| value)
@@ -294,27 +297,31 @@ impl TimeTz {
             return None;
         }
 
-        let mut pos = skip_spaces(input, parsed.len);
-        let has_offset = pos < input.len();
-        let mut offset = 0;
-        if has_offset {
-            let (hours, minutes, seconds, end) = parse_utc_offset(input, pos)?;
-            offset = (hours * 60 + minutes) * 60 + seconds;
-            pos = end;
-        }
-        if !(Self::MIN_OFFSET..=Self::MAX_OFFSET).contains(&offset) {
-            return None;
-        }
-        if strict && skip_spaces(input, pos) < input.len() {
-            return None;
-        }
+        let (offset, has_offset) = Self::offset_suffix(input, parsed.len)?;
         Some((Self::new(parsed.time, offset), has_offset))
     }
 
-    /// Appends DuckDB's text form, the time followed by `±HH[:MM][:SS]` (`StringCastTZ`).
-    ///
-    /// Like DuckDB, minutes are omitted when zero even if seconds follow, so an offset of
-    /// 30 seconds prints as `+00:30`.
+    /// Validate the complete suffix even for TIME, which discards the offset.
+    fn offset_suffix(input: &[u8], position: usize) -> Option<(i32, bool)> {
+        let pos = skip_spaces(input, position);
+        let Some(&first) = input.get(pos) else {
+            return Some((0, false));
+        };
+        let (offset, end) = if first == b'Z' {
+            (0, pos + 1)
+        } else {
+            let (hours, minutes, seconds, end) = parse_utc_offset(input, pos)?;
+            ((hours * 60 + minutes) * 60 + seconds, end)
+        };
+        if !(Self::MIN_OFFSET..=Self::MAX_OFFSET).contains(&offset) || skip_spaces(input, end) != input.len()
+        {
+            return None;
+        }
+        Some((offset, true))
+    }
+
+    /// Include minutes whenever seconds are present to avoid interpreting
+    /// a seconds-only offset as a number of minutes.
     pub fn write_to(self, out: &mut Vec<u8>) {
         self.time().write_to(out);
         let offset = self.offset();
@@ -322,7 +329,7 @@ impl TimeTz {
         let seconds = u64::from(offset.unsigned_abs());
         push_padded(out, seconds / 3600, 2);
         let minutes = seconds % 3600 / 60;
-        if minutes != 0 {
+        if minutes != 0 || seconds % 60 != 0 {
             out.push(b':');
             push_padded(out, minutes, 2);
         }
@@ -379,10 +386,11 @@ mod tests {
         }
     }
 
-    /// Expected values from DuckDB 1.5.6: `SELECT CAST(<input> AS TIME)::VARCHAR`.
+    /// Expected values from DuckDB 2.0.1: `SELECT CAST(<input> AS TIME)::VARCHAR`.
     #[test]
     fn cast_time_matches_duckdb() {
         let ok = [
+            ("2021-01-02 12:00:00 cet", "12:00:00"),
             ("12:34:56", "12:34:56"),
             ("12:34:56.1", "12:34:56.1"),
             ("12:34:56.123456", "12:34:56.123456"),
@@ -397,11 +405,8 @@ mod tests {
             ("24:00:00", "24:00:00"),
             ("23:59:59.999999", "23:59:59.999999"),
             ("  12:00:00  ", "12:00:00"),
-            ("12:00:00abc", "12:00:00"),
-            ("12:00:00 abc", "12:00:00"),
             ("12:00:00+05", "12:00:00"),
             ("12:00:00.5Z", "12:00:00.5"),
-            ("12:00:00 (BC)", "12:00:00"),
             ("00:00:00", "00:00:00"),
             ("2021-01-02 12:34:56", "12:34:56"),
             ("2021-01-02T12:34:56.5", "12:34:56.5"),
@@ -423,10 +428,12 @@ mod tests {
             "infinity",
             "",
             "x",
+            "12:00:00abc",
+            "12:00:00 abc",
+            "12:00:00 (BC)",
             "123:00:00",
             "1234567890:00:00",
             "-12:00:00",
-            "2021-01-02 12:00:00 cet",
         ];
         for input in errors {
             assert_eq!(cast_time(input), None, "{input:?}");
@@ -457,7 +464,7 @@ mod tests {
         assert_eq!(parsed.len, 25);
     }
 
-    /// Expected values from DuckDB 1.5.6: `SELECT CAST(<input> AS TIME_NS)::VARCHAR`.
+    /// Expected values from DuckDB 2.0.1: `SELECT CAST(<input> AS TIME_NS)::VARCHAR`.
     #[test]
     fn cast_time_ns_matches_duckdb() {
         let ok = [
@@ -501,31 +508,28 @@ mod tests {
         );
     }
 
-    /// Expected values from DuckDB 1.5.6: `SELECT CAST(<input> AS TIMETZ)::VARCHAR`.
+    /// Expected values from DuckDB 2.0.1: `SELECT CAST(<input> AS TIMETZ)::VARCHAR`.
     #[test]
     fn cast_time_tz_matches_duckdb() {
         let ok = [
             ("12:00:00", "12:00:00+00"),
+            ("12:00:00Z", "12:00:00+00"),
             ("12:00:00+05", "12:00:00+05"),
             ("12:00:00+05:30", "12:00:00+05:30"),
             ("12:00:00-05:30:15", "12:00:00-05:30:15"),
             ("12:00:00 +0530", "12:00:00+05:30"),
             ("12:00:00+0530", "12:00:00+05:30"),
-            ("12:00:00+053015", "12:00:00+05:30"),
             ("12:00:00+05:30:15", "12:00:00+05:30:15"),
             ("12:00:00+15:59:59", "12:00:00+15:59:59"),
             ("12:00:00-15:59:59", "12:00:00-15:59:59"),
-            ("12:00:00+05:3", "12:00:00+05"),
-            ("12:00:00+05:30:1", "12:00:00+05:30"),
             ("12:00:00+05 ", "12:00:00+05"),
-            ("12:00:00+05x", "12:00:00+05"),
             ("12:00:00 +05 ", "12:00:00+05"),
             ("12:00:00.123+01", "12:00:00.123+01"),
             ("12:00:00.123456789+05", "12:00:00.123456+05"),
             ("24:00:00+01", "24:00:00+01"),
             ("12:00:00-00:30", "12:00:00-00:30"),
-            ("12:00:00-00:00:30", "12:00:00-00:30"),
-            ("12:00:00+00:00:30", "12:00:00+00:30"),
+            ("12:00:00-00:00:30", "12:00:00-00:00:30"),
+            ("12:00:00+00:00:30", "12:00:00+00:00:30"),
             ("12:00:00-00:30:00", "12:00:00-00:30"),
             ("12:00:00.5-00", "12:00:00.5+00"),
             ("12:00:00.", "12:00:00+00"),
@@ -543,7 +547,10 @@ mod tests {
         let errors = [
             "12:00:00+16",
             "12:00:00+1",
-            "12:00:00Z",
+            "12:00:00+053015",
+            "12:00:00+05:3",
+            "12:00:00+05:30:1",
+            "12:00:00+05x",
             "12:00:00 UTC",
             "24:00:01+01",
             "12",

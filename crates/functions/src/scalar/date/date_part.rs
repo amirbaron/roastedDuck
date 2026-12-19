@@ -737,8 +737,8 @@ fn bind_date_part<T: Temporal>(function: &mut ScalarFunction, input: &BindInput<
     if input.argument_types[0].id() == LogicalTypeId::Unknown {
         return Ok(None);
     }
-    let part = Part::parse(&crate::values::as_text(value)?)?;
     let ty = input.argument_types[1].id();
+    let part = checked_part(&crate::values::as_text(value)?, ty)?;
     match part {
         Part::JulianDay => {
             function.return_type = LogicalType::DOUBLE;
@@ -865,30 +865,16 @@ fn type_id_name(id: LogicalTypeId) -> &'static str {
     }
 }
 
-/// DuckDB's `GetDateTypePartSpecifier`: the parts each type supports in the STRUCT form.
-fn struct_part(specifier: &str, ty: LogicalTypeId) -> Result<Part> {
+/// DuckDB's `GetDateTypePartSpecifier`: validate scalar and list specifiers before rewriting.
+fn checked_part(specifier: &str, ty: LogicalTypeId) -> Result<Part> {
     let part = Part::parse(specifier)?;
     let allowed = match ty {
-        LogicalTypeId::Timestamp | LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTz => true,
-        LogicalTypeId::Date => matches!(
-            part,
-            Part::Year
-                | Part::Month
-                | Part::Day
-                | Part::Decade
-                | Part::Century
-                | Part::Millennium
-                | Part::Dow
-                | Part::IsoDow
-                | Part::IsoYear
-                | Part::Week
-                | Part::Quarter
-                | Part::Doy
-                | Part::YearWeek
-                | Part::Era
-                | Part::Epoch
-                | Part::JulianDay
-        ),
+        LogicalTypeId::Timestamp
+        | LogicalTypeId::TimestampMs
+        | LogicalTypeId::TimestampSec
+        | LogicalTypeId::TimestampNs
+        | LogicalTypeId::TimestampTz
+        | LogicalTypeId::Date => true,
         LogicalTypeId::Time | LogicalTypeId::TimeNs | LogicalTypeId::TimeTz => matches!(
             part,
             Part::Microseconds
@@ -924,7 +910,7 @@ fn struct_part(specifier: &str, ty: LogicalTypeId) -> Result<Part> {
     } else {
         Err(not_implemented(format!(
             "\"{}\" units \"{specifier}\" not recognized",
-            type_id_name(ty)
+            type_id_name(ty).to_ascii_lowercase()
         )))
     }
 }
@@ -992,7 +978,7 @@ fn bind_struct_date_part(function: &mut ScalarFunction, input: &BindInput<'_>) -
             )));
         }
         let name = crate::values::as_text(child)?;
-        let part = struct_part(&name, ty)?;
+        let part = checked_part(&name, ty)?;
         if names.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Duplicate struct entry name \"{name}\" in {}",

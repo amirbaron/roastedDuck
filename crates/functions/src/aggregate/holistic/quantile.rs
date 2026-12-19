@@ -400,10 +400,15 @@ impl Continuous for DecimalQuantile<i128> {
     }
 }
 
-/// `llround` of a DOUBLE interpolation of two 64-bit values.
+/// `InterpolateInt64`: round the displacement, preserving the exact base
+/// even when both timestamps are outside the exact integer range of DOUBLE.
 #[inline]
 fn lerp_i64(lo: i64, d: f64, hi: i64) -> i64 {
-    lerp(lo as f64, d, hi as f64).round() as i64
+    if let Some(delta) = hi.checked_sub(lo) {
+        lo.saturating_add((delta as f64 * d).round() as i64)
+    } else {
+        lerp(lo as f64, d, hi as f64).round() as i64
+    }
 }
 
 /// TIMESTAMP (any precision), TIME and TIME WITH TIME ZONE quantiles: the raw 64-bit

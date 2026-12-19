@@ -1,0 +1,47 @@
+# name: conformance/regressions/timestamp_zone_literals.test
+# description: Plain timestamps preserve wall-clock values across units while zoned timestamps apply offsets.
+# group: [regressions]
+
+query III
+SELECT TIMESTAMP '2021-01-02 12:34:56 EST', TIMESTAMP_S '2021-01-02 12:34:56 CET',
+       TIMESTAMP_MS '2021-01-02 12:34:56.123 CET';
+----
+2021-01-02 12:34:56	2021-01-02 12:34:56	2021-01-02 12:34:56.123
+
+query II
+SELECT TIMESTAMP_NS '2021-01-02 12:34:56.123456789-05:30',
+       TIMESTAMP_NS '2021-01-02 12:34:56.123456789 Europe/Amsterdam';
+----
+2021-01-02 12:34:56.123456789	2021-01-02 12:34:56.123456789
+
+query II
+SELECT try_cast('2021-01-02 12:34:56+5' AS TIMESTAMP),try_cast('2021-01-02 12:34:56X' AS TIMESTAMP_NS);
+----
+NULL	NULL
+
+query I
+SELECT TIMESTAMPTZ '2021-01-02 12:34:56-05:30' = TIMESTAMPTZ '2021-01-02 18:04:56+00';
+----
+true
+
+query III
+SELECT CAST('12:00:00Z' AS TIMETZ),CAST('12:00:00-05:00:59' AS TIMETZ),TRY_CAST('12:00:00+05x' AS TIME);
+----
+12:00:00+00	12:00:00-05:00:59	NULL
+
+query II
+SELECT CAST(make_timestamp_ns(-9223372036854775807::BIGINT-1) AS TIME_NS),
+       CAST(make_timestamp_ns(-9223372036854775806::BIGINT) AS TIME_NS);
+----
+00:12:43.145224192	00:12:43.145224194
+
+query I
+SELECT epoch_us(quantile_cont(make_timestamp(v),0.5))
+FROM (VALUES (9007199254740993::BIGINT),(9007199254740995::BIGINT)) t(v);
+----
+9007199254740994
+
+statement error
+SELECT date_part('year', '23:00:00'::TIME_NS);
+----
+"time_ns" units "year" not recognized
