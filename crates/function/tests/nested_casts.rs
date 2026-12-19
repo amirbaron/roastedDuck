@@ -262,7 +262,7 @@ fn enum_casts() {
     assert_eq!(cast(&typed("b", &ab), &bc, false), "b");
     assert_eq!(
         cast(&typed("a", &ab), &bc, false),
-        "Conversion Error: Type UINT8 with value 0 can't be cast because the value is out of range for the destination type UINT8"
+        "Conversion Error: Type ENUM('a', 'b') with value a can't be cast to the destination type ENUM('b', 'c')"
     );
     let digits = LogicalType::enum_type(vec!["1".to_owned(), "b".to_owned()]);
     assert_eq!(cast(&typed("1", &digits), &LogicalType::INTEGER, false), "1");

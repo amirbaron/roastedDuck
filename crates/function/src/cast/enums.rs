@@ -7,12 +7,11 @@ use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, Vector};
 
 use super::executor::{RowError, RowResult, addressable, cast_rows, try_map_strings};
-use super::numeric::out_of_range_message;
 use super::string::could_not_convert_to;
 use super::{BoundCastInfo, CastFunctionSet};
 
 /// The unsigned integer types ENUM values are stored as.
-trait EnumIndex: NativeType + Copy + super::numeric::CastNumber {
+trait EnumIndex: NativeType + Copy {
     fn index(self) -> usize;
     fn from_index(index: usize) -> Self;
 }
@@ -107,6 +106,8 @@ fn enum_to_enum(source_type: &LogicalType, target: &LogicalType) -> Option<Bound
     let positions = positions(target);
     with_index!(source_type, Source => {
         with_index!(target, Target => {
+            let source_type = source_type.clone();
+            let target = target.clone();
             let values = Arc::clone(&values);
             let positions = Arc::clone(&positions);
             BoundCastInfo::new(move |source, result, count, params| {
@@ -124,7 +125,9 @@ fn enum_to_enum(source_type: &LogicalType, target: &LogicalType) -> Option<Bound
                             if try_cast {
                                 RowError::Null
                             } else {
-                                RowError::Invalid(out_of_range_message::<Source, Target>(index))
+                                RowError::InvalidBytes(roastedduck_common::byte_format!(
+                                    "Type {source_type} with value {text} can't be cast to the destination type {target}"
+                                ).into_bytes())
                             }
                         })
                 })

@@ -1,12 +1,12 @@
 //! Casts from and to BIGNUM (DuckDB's `bignum_casts.cpp`).
 
-use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
+use roastedduck_types::{LogicalType, LogicalTypeId, NativeType};
 
 use super::BoundCastInfo;
 use super::executor::{
     RowError, try_map_strings, try_map_strings_to_string, try_values_to_string, values_to_string,
 };
-use super::string::could_not_convert;
+use super::string::could_not_convert_to;
 use crate::bignum;
 
 /// BIGNUM -> integer (2.0.1 `BignumToIntErrorCast`): a value out of the target's range is a
@@ -122,7 +122,7 @@ pub(super) fn to_bignum(source: &LogicalType) -> Option<BoundCastInfo> {
         L::Varchar => BoundCastInfo::new(|source, result, count, params| {
             try_map_strings_to_string(source, result, count, params, |text, out| {
                 let bytes =
-                    bignum::from_text(text).ok_or_else(|| could_not_convert(text, PhysicalType::Varchar))?;
+                    bignum::from_text(text).ok_or_else(|| could_not_convert_to(text, b"BIGNUM"))?;
                 out.extend_from_slice(&bytes);
                 Ok(())
             })

@@ -96,7 +96,7 @@ impl PhysicalExport {
                 export.format
             );
             let mut options = export.options.clone();
-            if export.format == "csv" {
+            if export.format.eq_ignore_ascii_case(b"csv") {
                 // The writer quotes empty strings, leaving SQL NULL unquoted.
                 if !options
                     .iter()
