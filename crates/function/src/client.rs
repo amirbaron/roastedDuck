@@ -344,6 +344,8 @@ pub struct FunctionClient {
     query_id: AtomicU64,
     /// Extension state scoped to the current statement, never shared across connections.
     query_cache: Mutex<Arc<ObjectCache>>,
+    /// Connection-owned extension state retained between transactions.
+    connection_cache: ObjectCache,
     http_stats: Mutex<HttpStats>,
     /// The default database (DuckDB's `DatabaseManager::GetDefaultDatabase`).
     database: Mutex<roastedduck_common::ByteString>,
@@ -440,6 +442,7 @@ impl Default for FunctionClient {
             query: Mutex::default(),
             query_id: AtomicU64::new(0),
             query_cache: Mutex::default(),
+            connection_cache: ObjectCache::default(),
             http_stats: Mutex::default(),
             database: Mutex::new("memory".into()),
             connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
@@ -565,6 +568,12 @@ impl FunctionClient {
     /// The id of the running query (`current_query_id()`).
     pub fn query_id(&self) -> u64 {
         self.query_id.load(Ordering::Relaxed)
+    }
+
+    /// Resources scoped to this client, independent of the database cache
+    /// and the per-query cache. Dropped with the connection.
+    pub fn connection_cache(&self) -> &ObjectCache {
+        &self.connection_cache
     }
 
     pub fn query_cache(&self) -> Arc<ObjectCache> {

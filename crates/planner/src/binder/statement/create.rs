@@ -150,6 +150,11 @@ fn bind_create_secret(
     info: &roastedduck_ast::CreateSecretInfo,
     on_conflict: roastedduck_ast::OnCreateConflict,
 ) -> Result<crate::operator::CreateSecretInput> {
+    if info.storage_type.eq_ignore_ascii_case(b"transaction") {
+        return Err(Error::binder(
+            "Transaction-scoped secrets cannot be created through SQL",
+        ));
+    }
     let mut lowered = |expression: Option<&roastedduck_ast::ParsedExpression>| -> Result<String> {
         match expression {
             Some(expression) => Ok(evaluate_secret_expression(scope, expression)?

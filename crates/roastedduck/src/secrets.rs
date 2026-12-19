@@ -27,6 +27,20 @@ pub(crate) use azure::AzureSecretLookup;
 use catalog::SecretCatalog;
 use roastedduck_storage::transaction::Transaction;
 
+const CONNECTION_STORAGE: &str = "connection";
+
+/// The active opener follows the client into worker threads. Store the
+/// versioned catalog with that client so unrelated connections cannot
+/// enumerate it and a dropped connection cannot leave an entry behind.
+fn connection_catalog() -> Option<Arc<SecretCatalog>> {
+    let client = roastedduck_function::file_system::opener()?;
+    Some(
+        client
+            .connection_cache()
+            .get_or_insert_with("connection_secrets", SecretCatalog::default),
+    )
+}
+
 /// The storage of temporary secrets (`SecretManager::TEMPORARY_STORAGE_NAME`).
 pub(crate) const TEMPORARY_STORAGE: &str = "memory";
 /// The storage of persistent secrets (`SecretManager::LOCAL_FILE_STORAGE_NAME`).
@@ -115,6 +129,22 @@ pub(crate) struct KeyValueSecret {
     pub redact_keys: BTreeSet<String>,
 }
 
+/// Authority-only URI scopes match the complete authority. Scope prefixes
+/// that include a path, and bare schemes, retain normal prefix semantics.
+fn scope_matches(prefix: &str, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some((scheme, authority)) = prefix.split_once("://") else {
+        return true;
+    };
+    let authority_only = !scheme.is_empty()
+        && !scheme.contains(['/', '\\'])
+        && !authority.is_empty()
+        && !authority.contains(['/', '\\', '?', '#']);
+    !authority_only || rest.is_empty() || rest.starts_with('/')
+}
+
 impl KeyValueSecret {
     /// `KeyValueSecret::ToString`.
     pub fn to_display_string(&self, redact: bool) -> Result<ByteString> {
@@ -134,7 +164,10 @@ impl KeyValueSecret {
             .map
             .iter()
             .map(|(key, value)| {
-                let shown = if redact && self.redact_keys.contains(key) {
+                let shown = if redact
+                    && (self.redact_keys.contains(key)
+                        || self.secret_type == "http" && key == "extra_http_headers")
+                {
                     ByteString::from("redacted")
                 } else {
                     value.to_varchar_bytes()?
@@ -153,7 +186,7 @@ impl KeyValueSecret {
         }
         self.scope
             .iter()
-            .filter(|prefix| prefix.is_empty() || path.starts_with(prefix.as_str()))
+            .filter(|prefix| scope_matches(prefix, path))
             .map(|prefix| i64::try_from(prefix.len()).unwrap_or(i64::MAX))
             .max()
     }
@@ -945,7 +978,6 @@ struct SecretConfig {
 struct ManagerState {
     config: SecretConfig,
     initialized: bool,
-    temporary_storage_registered: bool,
     temporary: Arc<SecretCatalog>,
     local_file: Option<LocalFileStorage>,
     httpfs_registered: bool,
@@ -980,7 +1012,6 @@ impl Default for SecretManager {
                     default_storage: LOCAL_FILE_STORAGE.to_owned(),
                 },
                 initialized: false,
-                temporary_storage_registered: false,
                 temporary: Arc::default(),
                 local_file: None,
                 httpfs_registered: false,
@@ -1158,6 +1189,7 @@ impl SecretManager {
         let key = ByteString::from(name.to_ascii_lowercase());
         match storage {
             TEMPORARY_STORAGE => Ok(state.temporary.get(&key, Some(transaction))),
+            CONNECTION_STORAGE => Ok(connection_catalog().and_then(|catalog| catalog.get(&key, Some(transaction)))) ,
             LOCAL_FILE_STORAGE => match state.local_file.as_mut() {
                 Some(local) => local.catalog_get(&key, Some(transaction)),
                 None => Ok(None),
@@ -1176,6 +1208,11 @@ impl SecretManager {
         Self::initialize(&mut state)?;
         let key = ByteString::from(name.to_ascii_lowercase());
         let mut result = Vec::new();
+        if storage.is_none_or(|s| s.eq_ignore_ascii_case(CONNECTION_STORAGE))
+            && let Some(catalog) = connection_catalog()
+            && let Some(secret)=catalog.get(&key,Some(transaction)) {
+            result.push(SecretEntry{secret,persistent:false,storage:CONNECTION_STORAGE.into()});
+        }
         if storage.is_none_or(|s| s.eq_ignore_ascii_case(TEMPORARY_STORAGE))
             && let Some(secret) = state.temporary.get(&key, Some(transaction))
         {
@@ -1203,6 +1240,7 @@ impl SecretManager {
             .collect::<Vec<_>>();
         let known = storage.is_none_or(|s| {
             s.eq_ignore_ascii_case(TEMPORARY_STORAGE)
+                || s.eq_ignore_ascii_case(CONNECTION_STORAGE)
                 || s.eq_ignore_ascii_case(LOCAL_FILE_STORAGE) && state.local_file.is_some()
                 || state.remote.contains_key(&s.to_ascii_lowercase())
         });
@@ -1277,16 +1315,8 @@ impl SecretManager {
         if state.initialized {
             return Ok(());
         }
-        // Upstream registers memory storage before opening persistent storage.
-        // A failed persistent initialization retains that registration, so a
-        // subsequent attempt reports the duplicate instead of bypassing access.
-        if state.temporary_storage_registered {
-            return Err(Error::new(
-                ErrorKind::InvalidConfiguration,
-                "Secret Storage with name 'memory' already registered!",
-            ));
-        }
-        state.temporary_storage_registered = true;
+        // Publish initialized storage only after the directory check.
+        // A failed attempt must be retryable with the same permissions.
         if state.config.allow_persistent_secrets {
             let path = expand_home(&state.config.secret_path);
             roastedduck_function::file_system::verify_can_access_directory(&path)?;
@@ -1409,7 +1439,7 @@ impl SecretManager {
             provider,
             scope: input.scope.clone(),
             map,
-            redact_keys: ["http_proxy_password", "bearer_token"]
+            redact_keys: ["http_proxy_password", "bearer_token", "extra_http_headers"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
@@ -1460,7 +1490,10 @@ impl SecretManager {
     ) -> Result<()> {
         let mut persist_type = input.persist_type;
         if persist_type == SecretPersistType::Default {
-            persist_type = if input.storage.is_empty() || input.storage == TEMPORARY_STORAGE {
+            persist_type = if input.storage.is_empty()
+                || input.storage == TEMPORARY_STORAGE
+                || input.storage == CONNECTION_STORAGE
+            {
                 SecretPersistType::Temporary
             } else {
                 SecretPersistType::Persistent
@@ -1476,7 +1509,7 @@ impl SecretManager {
             input.storage.clone()
         };
         let persistent_storage = match storage.as_bytes() {
-            b"memory" => false,
+            b"memory" | b"connection" => false,
             b"local_file" if state.local_file.is_some() => true,
             _ => {
                 if !state.config.allow_persistent_secrets
@@ -1510,6 +1543,8 @@ impl SecretManager {
                 .ok_or_else(|| Error::internal("Missing validated persistent secret storage"))?;
             local.catalog_get(&key, Some(transaction))?;
             Arc::clone(&local.catalog)
+        } else if storage == CONNECTION_STORAGE {
+            connection_catalog().ok_or_else(|| Error::invalid_input("Cannot create a connection-scoped secret without an active client context"))?
         } else {
             Arc::clone(&state.temporary)
         };
@@ -1520,6 +1555,12 @@ impl SecretManager {
                 OnCreateConflict::ReplaceOnConflict => {
                     catalog.change(key.clone(), None, transaction, "alter")?;
                 }
+                _ if storage == CONNECTION_STORAGE => {
+                    return Err(Error::invalid_input(byte_format!(
+                        "Connection secret with name '{}' already exists",
+                        secret.name
+                    )));
+                }
                 _ => {
                     let (kind, storage_string) = if persistent_storage {
                         ("Persistent", byte_format!(" in secret storage '{storage}'"))
@@ -1527,8 +1568,8 @@ impl SecretManager {
                         ("Temporary", ByteString::new())
                     };
                     return Err(Error::invalid_input(byte_format!(
-                        "{kind} secret with name '{}' already exists{storage_string}!",
-                        secret.name
+                        "{kind} secret with name {} already exists{storage_string}!",
+                        roastedduck_types::identifier::write_quoted_bytes(&secret.name, b'"')
                     )));
                 }
             }
@@ -1586,6 +1627,11 @@ impl SecretManager {
             && state.temporary.get(&key, Some(transaction)).is_some()
         {
             matches.push(TEMPORARY_STORAGE.to_owned());
+        }
+        if persist_type != SecretPersistType::Persistent
+            && connection_catalog().is_some_and(|catalog| catalog.get(&key, Some(transaction)).is_some())
+        {
+            matches.push(CONNECTION_STORAGE.to_owned());
         }
         drop(state);
         if persist_type != SecretPersistType::Temporary {
@@ -1646,6 +1692,10 @@ impl SecretManager {
             None => false,
         };
         let in_memory = state.temporary.get(&key, Some(transaction)).is_some();
+        let connection = connection_catalog();
+        let in_connection = connection
+            .as_ref()
+            .is_some_and(|catalog| catalog.get(&key, Some(transaction)).is_some());
         let mut matches = Vec::new();
         if storage.is_empty() {
             if in_local && persist_type != SecretPersistType::Temporary {
@@ -1653,6 +1703,9 @@ impl SecretManager {
             }
             if in_memory && persist_type != SecretPersistType::Persistent {
                 matches.push(TEMPORARY_STORAGE);
+            }
+            if in_connection && persist_type != SecretPersistType::Persistent {
+                matches.push(CONNECTION_STORAGE);
             }
         } else {
             match storage.to_ascii_lowercase().as_slice() {
@@ -1663,6 +1716,15 @@ impl SecretManager {
                         return Err(Error::invalid_input(byte_format!(
                             "Failed to remove non-existent persistent secret '{name}' in secret storage \
                              '{LOCAL_FILE_STORAGE}'"
+                        )));
+                    }
+                }
+                b"connection" => {
+                    if in_connection {
+                        matches.push(CONNECTION_STORAGE);
+                    } else if if_not_found == OnEntryNotFound::ThrowException {
+                        return Err(Error::invalid_input(byte_format!(
+                            "Connection secret with name '{name}' not found"
                         )));
                     }
                 }
@@ -1696,6 +1758,9 @@ impl SecretManager {
                 )))
             }
             None => Ok(()),
+            Some(&CONNECTION_STORAGE) => connection
+                .ok_or_else(|| Error::internal("Missing connection secret catalog"))?
+                .change(key, None, transaction, "alter"),
             Some(&TEMPORARY_STORAGE) => state.temporary.change(key, None, transaction, "alter"),
             Some(_) => match state.local_file.as_mut() {
                 Some(local) => {
@@ -1745,6 +1810,11 @@ impl SecretManager {
             persistent: false,
             storage: TEMPORARY_STORAGE.to_owned(),
         }));
+        if let Some(connection) = connection_catalog() {
+            let mut secrets = connection.all(transaction);
+            by_name(&mut secrets);
+            result.extend(secrets.into_iter().map(|secret|SecretEntry{secret,persistent:false,storage:CONNECTION_STORAGE.to_owned()}));
+        }
         Ok(result)
     }
 
@@ -1771,7 +1841,16 @@ impl SecretManager {
                 .lock()
                 .remote
                 .get(&entry.storage.to_ascii_lowercase())
-                .map_or(if entry.persistent { 20 } else { 10 }, |r| r.offset);
+                .map_or(
+                    if entry.storage == CONNECTION_STORAGE {
+                        5
+                    } else if entry.persistent {
+                        20
+                    } else {
+                        10
+                    },
+                    |r| r.offset,
+                );
             let score = 100 * score - offset;
             let better = match &best {
                 None => true,
