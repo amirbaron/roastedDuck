@@ -210,14 +210,14 @@ impl<'a> NotNullExpressionAnalyzer<'a> {
                 };
                 let column = binding.column_index as usize;
                 let source_bindings = source.column_bindings();
-                let (Some(&source_binding), Some(source_type)) =
-                    (source_bindings.get(column), source.types.get(column))
-                else {
+                let Some(&source_binding) = source_bindings.get(column) else {
                     return false;
                 };
                 seen_ctes.push(*cte_index);
+                // The reference is already typed even before the producer's
+                // operator types have been resolved.
                 let source_expression =
-                    Expression::column_ref(String::new(), source_type.clone(), source_binding, 0);
+                    Expression::column_ref(String::new(), expression.return_type.clone(), source_binding, 0);
                 let result = self.is_not_null_inner(source, &source_expression, seen_ctes);
                 seen_ctes.pop();
                 result

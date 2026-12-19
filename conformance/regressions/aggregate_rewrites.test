@@ -1,0 +1,53 @@
+# name: conformance/regressions/aggregate_rewrites.test
+# description: Rewritten aggregate projections keep grouping metadata, nullability and numeric bounds.
+# group: [regressions]
+
+statement ok
+CREATE TABLE amounts AS SELECT * FROM (VALUES
+    (1, 10::DECIMAL(8,2), NULL::INT), (1, NULL, 7), (1, 15.50, 3), (2, NULL, 6)
+) t(g, v, w);
+
+statement ok
+CREATE TABLE wide_totals AS SELECT 4000000000000000000::BIGINT v FROM range(5);
+
+statement ok
+SET debug_verify_serializer = true;
+
+foreach mode enable disable
+
+statement ok
+PRAGMA {mode}_optimizer;
+
+# The CTE has a known row count, but its total exceeds the signed 64-bit range.
+query I
+WITH chosen AS MATERIALIZED (FROM wide_totals) SELECT sum(v) FROM chosen;
+----
+20000000000000000000
+
+# Each read starts from the same producer statistics, with independent filters.
+query II
+WITH chosen AS MATERIALIZED (FROM amounts)
+SELECT (SELECT count(*) FROM chosen WHERE v IS NOT NULL), (SELECT count(*) FROM chosen WHERE v IS NULL);
+----
+2	2
+
+query IRRII
+SELECT g, avg(v), avg(w), count(v), count(w) FROM amounts GROUP BY g ORDER BY g;
+----
+1	12.75	5	2	2
+2	NULL	6	0	1
+
+query IIT
+SELECT grouping(g), g, list(w ORDER BY w DESC NULLS FIRST)
+FROM amounts GROUP BY ROLLUP(g) ORDER BY grouping(g), g;
+----
+0	1	[NULL, 7, 3]
+0	2	[6]
+1	NULL	[NULL, 7, 6, 3]
+
+query T
+SELECT list(w ORDER BY v ASC NULLS LAST, w) FROM amounts;
+----
+[NULL, 3, 6, 7]
+
+endloop

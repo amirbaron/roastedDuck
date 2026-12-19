@@ -430,9 +430,9 @@ impl Optimizer {
         let plan = self.run(OptimizerType::CteInlining, plan, |optimizer, plan| {
             Ok(crate::cte_inlining::inline_ctes(optimizer, plan))
         })?;
-        // SUM(x + C) as SUM(x) + C * COUNT(x).
+        // Rewrite AVG, shifted SUM and ordered LIST in independent passes.
         let plan = self.run(OptimizerType::AggregateFunctionRewriter, plan, |optimizer, mut plan| {
-            crate::sum_rewriter::rewrite_sums(optimizer, &mut plan)?;
+            crate::sum_rewriter::rewrite_functions(optimizer, &mut plan)?;
             Ok(plan)
         })?;
         let plan = self.run(OptimizerType::FilterPullup, plan, |_, plan| {
