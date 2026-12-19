@@ -55,7 +55,14 @@ if [[ " $ENGINES " == *" cpp "* ]]; then
   fi
   SHIM_ARGS=(--shim "$SHIM")
 fi
-OUT="$(mktemp -d)"
+# macOS can choose the per-user system directory even when TMPDIR is set.
+# Resolve relative paths before the runner switches to the reference root.
+if [[ -n "${TMPDIR:-}" ]]; then
+  scratch="$(cd "$TMPDIR" && pwd -P)"
+  OUT="$(mktemp -d "$scratch/roastedduck-regressions.XXXXXXXX")"
+else
+  OUT="$(mktemp -d)"
+fi
 trap 'rm -rf "$OUT"' EXIT
 if [[ " $ENGINES " == *" cpp "* ]]; then
   if [[ -z "${REF:-}" ]]; then
@@ -77,23 +84,36 @@ run() {
   local engine=$1 label=$2
   shift 2
   local out
-  out="$(mktemp "$OUT/run.XXXXXX")"
+  # Callers check run in an || list, which disables errexit inside the function.
+  out="$(mktemp "$OUT/run.XXXXXX")" || return 1
   "$SLT" run --engine "$engine" --root "$REF" ${SHIM_ARGS[@]+"${SHIM_ARGS[@]}"} --jobs 1 \
-    --timeout-secs 300 --out "$out" "$@" >/dev/null
-  python3 - "$label" "$out" <<'PY'
+    --timeout-secs 300 --out "$out" "$@" >/dev/null || return 1
+  python3 - "$label" "$out" "$REF" "$@" <<'PY'
 import json, sys
-label, path = sys.argv[1], sys.argv[2]
+from pathlib import Path
+label, path, root, *requested = sys.argv[1:]
+root = Path(root).resolve()
+expected = {(p if p.exists() else root / p).resolve() for p in map(Path, requested)}
 bad = 0
+seen = set()
 for line in open(path):
     if not line.strip():
         continue
     row = json.loads(line)
+    file = (root / row["file"]).resolve()
+    if file in seen:
+        sys.exit(f"{label}: duplicate result for {row['file']}")
+    seen.add(file)
     status = row["status"]
     print(f"{label:4} {status:5} {row['file']}")
     if status != "pass":
         bad += 1
         detail = (row.get("failure") or {}).get("message") or row.get("reason") or "no diagnostic"
         print("     " + detail.replace("\n", "\n     "))
+if not seen:
+    sys.exit(f"{label}: runner returned no results")
+if all(p.is_file() for p in expected) and seen != expected:
+    sys.exit(f"{label}: missing results {expected - seen}, unexpected results {seen - expected}")
 sys.exit(1 if bad else 0)
 PY
 }
