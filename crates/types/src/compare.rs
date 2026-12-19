@@ -156,6 +156,26 @@ fn compare_strings(op: CompareOp, left: &Vector, right: &Vector, count: usize, r
     }
 }
 
+/// A non-NULL UNION can still produce an unknown comparison. Its tag
+/// decides the result first. For matching tags only the active member
+/// contributes validity, including when it is another UNION.
+pub fn union_comparison_unknown(left: &Vector, l: usize, right: &Vector, r: usize) -> bool {
+    fn member(vector: &Vector, row: usize) -> Option<(u8, &Vector, usize)> {
+        let slot = vector.sel().slot(row);
+        let children = vector.struct_children()?;
+        let tag = children.first()?.unified::<u8>().get(slot)?;
+        Some((tag, children.get(usize::from(tag) + 1)?, slot))
+    }
+    let (Some((lt, lv, li)), Some((rt, rv, ri))) = (member(left, l), member(right, r)) else {
+        return true;
+    };
+    lt == rt
+        && (lv.is_null(li)
+            || rv.is_null(ri)
+            || (lv.logical_type().id() == crate::LogicalTypeId::Union
+                && union_comparison_unknown(lv, li, rv, ri)))
+}
+
 /// LIST/STRUCT/ARRAY comparisons: NULL at the top level gives NULL; inside, values
 /// compare element-wise with NULLs last and a shorter list before a longer one sharing
 /// its prefix (DuckDB's nested `PositionComparator`). Row by row through `Value`s.
@@ -168,7 +188,11 @@ fn compare_nested(
 ) -> Result<()> {
     let mut out = Vector::flat(LogicalType::BOOLEAN, count);
     for row in 0..count {
-        if left.is_null(row) || right.is_null(row) {
+        if left.is_null(row)
+            || right.is_null(row)
+            || (left.logical_type().id() == crate::LogicalTypeId::Union
+                && union_comparison_unknown(left, row, right, row))
+        {
             out.validity_mut().set_invalid(row, count);
             continue;
         }

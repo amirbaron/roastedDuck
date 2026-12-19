@@ -315,6 +315,20 @@ impl PhysicalHashJoin {
             && self.delim_types.len() + 1 == self.conditions.len()
         {
             table.enable_correlated_mark_join(self.delim_types.clone())?;
+        } else if self.join_type == JoinType::Mark
+            && self.delim_types.is_empty()
+            && self.residual.is_none()
+            && (self.conditions.len() > 1
+                || self
+                    .conditions
+                    .first()
+                    .is_some_and(|c| c.left.return_type.is_unnamed_struct()))
+            && self
+                .conditions
+                .iter()
+                .all(|c| c.comparison == roastedduck_ast::ExpressionType::CompareEqual)
+        {
+            table.enable_row_mark_join()?;
         }
         Ok(table)
     }
@@ -1182,6 +1196,12 @@ impl Operator for PhysicalHashJoin {
         let global = super::sink_state::<HashJoinGlobalSinkState>(sink, "hash join")?;
         let table = global.hash_table.read().unwrap_or_else(PoisonError::into_inner);
         if table.count() == 0 {
+            if let Some(rows) = &table.mark_rows {
+                state.probe_executor.execute(input, &mut state.join_keys)?;
+                flatten_sequences(&mut state.join_keys);
+                rows.construct_result(&state.join_keys, &self.lhs_output(input), None, output)?;
+                return Ok(OperatorResult::NeedMoreInput);
+            }
             if empty_result_if_rhs_is_empty(self.join_type) {
                 return Ok(OperatorResult::Finished);
             }

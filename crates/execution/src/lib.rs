@@ -10,6 +10,7 @@ mod constraints;
 mod context;
 mod expression_executor;
 pub mod join_hashtable;
+mod mark_join;
 mod nested_loop_join;
 mod operator;
 pub mod operators;

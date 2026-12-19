@@ -809,6 +809,11 @@ pub(crate) fn compare_vectors(
     for (i, value) in values.iter_mut().enumerate().take(count) {
         let not_distinct = match (left.is_null(i), right.is_null(i)) {
             (true, true) => true,
+            (false, false) if equal.is_null(i) => {
+                // UNION equality is unknown for a NULL active member.
+                // IS NOT DISTINCT FROM still compares the tags and members.
+                left.get_value(i).compare_not_distinct(&right.get_value(i)) == Some(std::cmp::Ordering::Equal)
+            }
             (false, false) => equal.get_value(i).as_bool() == Some(true),
             _ => false,
         };

@@ -384,6 +384,17 @@ unsafe fn match_column(
                 let mut match_count = compact(sel, count, no_match, |idx| {
                     let lhs_null = !lhs.row_is_valid(idx);
                     let rhs_is_null = rhs_null(idx);
+                    // An active NULL union member cannot equal any probe
+                    // under ordinary equality. Grouping remains NULL-safe.
+                    if *predicate == MatchPredicate::Equal
+                        && lhs.vector.logical_type().id() == roastedduck_types::LogicalTypeId::Union
+                        && !lhs_null
+                        && roastedduck_types::compare::union_comparison_unknown(
+                            lhs.vector, idx, lhs.vector, idx,
+                        )
+                    {
+                        return false;
+                    }
                     // Without NULLs the fields decide; with NULLs only IS NOT DISTINCT FROM
                     // can match (both NULL).
                     !(lhs_null || rhs_is_null) || (predicate.compares_null() && lhs_null && rhs_is_null)
@@ -427,6 +438,16 @@ unsafe fn match_column(
                     position += 1;
                     let lhs_null = !lhs.row_is_valid(idx);
                     let rhs_is_null = !rhs.row_is_valid(i);
+                    if ty.id() == roastedduck_types::LogicalTypeId::Union
+                        && !predicate.compares_null()
+                        && (lhs_null
+                            || rhs_is_null
+                            || roastedduck_types::compare::union_comparison_unknown(
+                                lhs.vector, idx, &gathered, i,
+                            ))
+                    {
+                        return false;
+                    }
                     predicate.evaluate_nested(compare_rows(lhs, idx, &rhs, i), lhs_null, rhs_is_null)
                 }))
             }

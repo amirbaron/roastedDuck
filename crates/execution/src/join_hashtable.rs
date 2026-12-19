@@ -432,6 +432,7 @@ pub struct JoinHashTable {
     insert_duplicate_keys: bool,
     null_values_are_equal: Vec<bool>,
     correlated: Option<CorrelatedMarkJoinInfo>,
+    pub(crate) mark_rows: Option<Box<crate::mark_join::MarkJoinRows>>,
     sink_collection: PartitionedTupleData,
     data_collection: TupleDataCollection,
     pointer_table: Option<PointerTable>,
@@ -567,6 +568,7 @@ impl JoinHashTable {
             insert_duplicate_keys,
             null_values_are_equal,
             correlated: None,
+            mark_rows: None,
             sink_collection,
             data_collection,
             pointer_table: None,
@@ -627,6 +629,14 @@ impl JoinHashTable {
 
     pub(crate) fn keep_duplicate_keys(&mut self) {
         self.insert_duplicate_keys = true;
+    }
+
+    pub(crate) fn enable_row_mark_join(&mut self) -> Result<()> {
+        self.mark_rows = Some(Box::new(crate::mark_join::MarkJoinRows::new(
+            self.buffer_manager.clone(),
+            &self.condition_types,
+        )?));
+        Ok(())
     }
 
     /// Turns this into the table of a correlated MARK join whose first
@@ -743,6 +753,9 @@ impl JoinHashTable {
                 .add_chunk(&groups, &hashes, &[Vec::new(), vec![payload_column]], &[])?;
         }
 
+        if let Some(rows) = &mut self.mark_rows {
+            rows.append(keys)?;
+        }
         let (sel, added_count) = self.prepare_keys(keys, true);
         if added_count < count {
             self.has_null = true;
@@ -802,6 +815,9 @@ impl JoinHashTable {
         self.data_collection.combine(other.data_collection)?;
         if self.join_type == JoinType::Mark {
             self.has_null |= other.has_null;
+            if let (Some(rows), Some(other_rows)) = (&mut self.mark_rows, other.mark_rows) {
+                rows.combine(*other_rows)?;
+            }
             if let (Some(info), Some(other_info)) = (&mut self.correlated, other.correlated) {
                 let mut other_counts = other_info
                     .correlated_counts
@@ -2395,6 +2411,9 @@ impl ScanStructure {
         self.scan_key_matches(ht, formats, left)?;
         self.finished = true;
         let count = left.len();
+        if let Some(rows) = &ht.mark_rows {
+            return rows.construct_result(keys, left, Some(&self.found_match), result);
+        }
         let Some(info) = &ht.correlated else {
             // NULL where a NULL-rejecting key is NULL; NULL instead of false if the build
             // side has NULLs.

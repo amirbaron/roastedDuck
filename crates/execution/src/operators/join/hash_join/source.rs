@@ -427,7 +427,11 @@ impl PhysicalHashJoin {
         flatten_sequences(&mut local.join_keys);
         if table.count() == 0 && !empty_result_if_rhs_is_empty(self.join_type) {
             let right_types = &self.types[self.lhs_output_columns.len().min(self.types.len())..];
-            construct_empty_join_result(self.join_type, table.has_null, &lhs_output, right_types, chunk)?;
+            if let Some(rows) = &table.mark_rows {
+                rows.construct_result(&local.join_keys, &lhs_output, None, chunk)?;
+            } else {
+                construct_empty_join_result(self.join_type, table.has_null, &lhs_output, right_types, chunk)?;
+            }
             local.empty_ht_probe_in_progress = true;
             return Ok(true);
         }
