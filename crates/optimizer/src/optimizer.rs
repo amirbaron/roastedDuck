@@ -333,6 +333,13 @@ impl Optimizer {
         self.next_table_index.set(self.next_table_index.get().max(count));
     }
 
+    /// Analyze a temporary plan with its own allocation of table indexes.
+    pub(crate) fn for_column_analysis(&self) -> Self {
+        let scratch = Self::new(Arc::clone(&self.context), self.config.clone());
+        scratch.reserve_table_indexes(self.next_table_index.get());
+        scratch
+    }
+
     /// A fresh table index (DuckDB's `Binder::GenerateTableIndex`).
     pub fn generate_table_index(&self) -> u64 {
         let index = self.next_table_index.get();

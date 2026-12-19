@@ -1261,6 +1261,64 @@ impl LogicalOperator {
         Self::new(LogicalKind::CrossProduct).with_children(vec![left, right])
     }
 
+    /// Classify individual operators before physical planning consumes
+    /// expressions and assigns random seeds to unseeded samples. The
+    /// recursive scheduler propagates these flags across dependencies.
+    pub fn repeatable_operator(&self) -> bool {
+        use LogicalOperatorType as T;
+        let repeatable = match &self.kind {
+            LogicalKind::Get(get) => {
+                get.dynamic_filters.is_none()
+                    && get
+                        .sample_options
+                        .as_ref()
+                        .is_none_or(|options| options.repeatable)
+                    && (get.table.is_some()
+                        || get
+                            .function
+                            .is_repeatable
+                            .is_some_and(|test| test(get.bind_data.as_deref())))
+            }
+            LogicalKind::Sample { sample_options } => sample_options.repeatable,
+            LogicalKind::MaterializedCte { .. } => true,
+            _ => matches!(
+                self.operator_type(),
+                T::LogicalProjection
+                    | T::LogicalFilter
+                    | T::LogicalAggregateAndGroupBy
+                    | T::LogicalUnnest
+                    | T::LogicalOrderBy
+                    | T::LogicalDistinct
+                    | T::LogicalWindow
+                    | T::LogicalPivot
+                    | T::LogicalChunkGet
+                    | T::LogicalExpressionGet
+                    | T::LogicalDummyScan
+                    | T::LogicalEmptyResult
+                    | T::LogicalCteRef
+                    | T::LogicalComparisonJoin
+                    | T::LogicalAnyJoin
+                    | T::LogicalCrossProduct
+                    | T::LogicalAsofJoin
+                    | T::LogicalUnion
+                    | T::LogicalExcept
+                    | T::LogicalIntersect
+                    | T::LogicalSecureView
+            ),
+        };
+        let mut stable = repeatable;
+        if stable {
+            self.for_each_expression(|expr| stable &= !expr.is_volatile());
+        }
+        stable
+    }
+
+    /// True only when every input may safely be evaluated again.
+    pub fn repeatable_subtree(&self) -> bool {
+        self.repeatable_operator()
+            && roastedduck_common::stack::grow(|| self.children.iter().all(Self::repeatable_subtree))
+    }
+
     /// Whether an expression of this operator or below is volatile (DuckDB's
     /// `HasVolatileExpressions`).
     pub fn has_volatile_expressions(&self) -> bool {

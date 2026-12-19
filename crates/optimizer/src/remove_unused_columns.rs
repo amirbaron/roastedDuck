@@ -197,6 +197,7 @@ fn remap_pruned_projection_map(
 /// State shared by all the pruners of one run.
 #[derive(Default)]
 struct SharedState {
+    analyze_recursive: bool,
     /// The new binding of every column a producer renumbered.
     replacements: HashMap<ColumnBinding, ColumnBinding>,
     projection_changes: ProjectionChanges,
@@ -628,14 +629,8 @@ impl<'a> RemoveUnusedColumns<'a> {
                 }
             }
             LogicalOperatorType::LogicalRecursiveCte => {
-                // Columns of recursive CTEs are not pruned, but their readers must find
-                // the CTE.
-                if let LogicalKind::RecursiveCte { table_index, .. } = op.kind {
-                    self.shared
-                        .borrow_mut()
-                        .cte_map
-                        .get_or_insert_with(HashMap::new)
-                        .insert(table_index, MaterializedCteInfo::default());
+                if let Some(below) = self.prune_recursive(op)? {
+                    return Ok((own, below));
                 }
                 self.everything_referenced = true;
             }
@@ -795,13 +790,145 @@ impl<'a> RemoveUnusedColumns<'a> {
         }
     }
 
+    /// Analyze a private copy so removing an expression for this pass
+    /// cannot hide a dependency discovered in a later pass. This also
+    /// leaves chunk-backed scans (for example SHOW) at their original width.
+    fn recursive_columns(
+        &self,
+        step: &LogicalOperator,
+        table_index: u64,
+        width: u64,
+    ) -> Result<Option<HashSet<u64>>> {
+        let mut required: HashSet<_> = self
+            .column_references
+            .keys()
+            .filter(|binding| binding.table_index == table_index)
+            .map(|binding| binding.column_index)
+            .collect();
+        if required.is_empty() {
+            required.insert(0);
+        }
+        let bindings = step.column_bindings();
+        if bindings.len() as u64 != width {
+            return Ok(None);
+        }
+        let mut scratch = None;
+        while required.len() < width as usize {
+            let analyzer = scratch.get_or_insert_with(|| self.optimizer.for_column_analysis());
+            let entry = MaterializedCteInfo {
+                everything_referenced: false,
+                ..Default::default()
+            };
+            let shared = RefCell::new(SharedState {
+                cte_map: Some(HashMap::from([(table_index, entry)])),
+                analyze_recursive: true,
+                ..Default::default()
+            });
+            let mut analysis = RemoveUnusedColumns::new(analyzer, &shared, false);
+            for &column in &required {
+                let Some(&binding) = bindings.get(column as usize) else { return Ok(None) };
+                analysis.column_references.entry(binding).or_default();
+            }
+            analysis.visit_operator(&mut step.clone())?;
+            let mut state = shared.into_inner();
+            let entry = state
+                .cte_map
+                .as_mut()
+                .and_then(|map| map.remove(&table_index))
+                .ok_or_else(|| Error::internal("Missing recursive CTE during dependency analysis"))?;
+            if entry.everything_referenced {
+                return Ok(None);
+            }
+            let previous = required.len();
+            required.extend(entry.column_references.iter().map(|binding| binding.column_index));
+            if previous == required.len() {
+                return Ok(Some(required));
+            }
+        }
+        Ok(None)
+    }
+
+    fn prune_recursive(&mut self, op: &mut LogicalOperator) -> Result<Option<Vec<JoinReplacement>>> {
+        let LogicalKind::RecursiveCte {
+            table_index,
+            column_count,
+            union_all,
+            key_targets,
+            ..
+        } = &mut op.kind
+        else {
+            return Ok(None);
+        };
+        let index = *table_index;
+        self.shared
+            .borrow_mut()
+            .cte_map
+            .get_or_insert_with(HashMap::new)
+            .insert(index, MaterializedCteInfo::default());
+        // DISTINCT needs the whole row. Keyed CTEs bind aggregate inputs
+        // to the original ordinals. Never prune a volatile computation.
+        if self.everything_referenced
+            || !*union_all
+            || !key_targets.is_empty()
+            || op.children.len() != 2
+            || !op.children.iter().all(LogicalOperator::repeatable_subtree)
+        {
+            return Ok(None);
+        }
+        let Some(required) = self.recursive_columns(&op.children[1], index, *column_count)? else {
+            return Ok(None);
+        };
+        for &column in &required {
+            self.column_references
+                .entry(ColumnBinding::new(index, column))
+                .or_default();
+        }
+        let mut keep: Vec<_> = (0..*column_count).collect();
+        self.clear_unused_expressions(&mut keep, index, true);
+        for child in &mut op.children {
+            child.resolve_operator_types()?;
+            let bindings = child.column_bindings();
+            let expressions = keep
+                .iter()
+                .map(|&i| {
+                    let i = i as usize;
+                    Expression::column_ref("", child.types[i].clone(), bindings[i], 0)
+                })
+                .collect();
+            let input = std::mem::replace(child, LogicalOperator::new(LogicalKind::CrossProduct));
+            let cardinality = input.estimated_cardinality;
+            *child = LogicalOperator::projection(self.optimizer.generate_table_index(), expressions, input);
+            child.estimated_cardinality = cardinality;
+        }
+        *column_count = keep.len() as u64;
+        let mut replacer = ColumnBindingReplacer::default();
+        prune_cte_refs(
+            index,
+            &required,
+            &mut op.children[1],
+            &mut replacer.replacement_bindings,
+            &mut self.shared.borrow_mut().projection_changes,
+        )?;
+        replacer.visit_operator(&mut op.children[1]);
+        let mut below = Vec::new();
+        for child in &mut op.children {
+            below.extend(self.visit_in_child_scope(child, true)?);
+        }
+        Ok(Some(below))
+    }
+
     /// A CTE reader: the columns referenced above it are the CTE's referenced columns.
     fn visit_cte_ref(&mut self, table_index: u64, cte_index: u64, column_count: usize) -> Result<()> {
         let mut shared = self.shared.borrow_mut();
+        let analyzing = shared.analyze_recursive;
         let Some(cte_map) = shared.cte_map.as_mut() else {
             self.everything_referenced = true;
             return Ok(());
         };
+        if analyzing && !cte_map.contains_key(&cte_index) {
+            // The enclosing definition lies outside the analyzed step.
+            return Ok(());
+        }
         let entry = cte_map
             .get_mut(&cte_index)
             .ok_or_else(|| Error::internal("Could not find CTE definition for CTE reference"))?;
@@ -815,7 +942,7 @@ impl<'a> RemoveUnusedColumns<'a> {
         // A reader whose columns are all needed by its parent (e.g. directly below a set
         // operation) references the whole CTE.
         entry.everything_referenced |=
-            self.everything_referenced || column_count == entry.column_references.len();
+            self.everything_referenced || (!analyzing && column_count == entry.column_references.len());
         Ok(())
     }
 
