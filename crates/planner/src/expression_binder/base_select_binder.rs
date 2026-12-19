@@ -1046,7 +1046,7 @@ impl SelectBinder<'_> {
                 let name = found.entry.name().to_owned();
                 let mut macro_expr = expr.clone();
                 crate::binder::expression::bind_macro::unfold_macro_expression(
-                    self.base.binder,
+                    self,
                     &mut function,
                     &name,
                     &macros,

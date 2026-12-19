@@ -586,15 +586,13 @@ pub fn bind_and_qualify_function<Q: ColumnQualifier + ?Sized>(
             names.push(catalog.clone());
         }
         names.extend(schema.path());
-        let column = ParsedExpression::column_ref(names.clone());
-        if let Err(error) = qualifier.qualify_column_name(&names, None)?
-            && !qualifier.does_column_alias_exist(&names)
-        {
-            if !allow_throw {
-                return lookup(b"", &no_schema, CatalogType::ScalarFunction);
-            }
-            return Err(error.error);
-        }
+        // A method receiver can belong to an enclosing query. Leave it
+        // as a column reference when local qualification fails so normal
+        // correlated binding can resolve it at the appropriate depth.
+        let mut column = qualifier
+            .qualify_column_name(&names, None)?
+            .unwrap_or_else(|_| ParsedExpression::column_ref(names));
+        column.alias = ByteString::new();
         function
             .arguments
             .insert(0, roastedduck_ast::FunctionArgument::new(column));

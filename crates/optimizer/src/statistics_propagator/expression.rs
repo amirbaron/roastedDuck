@@ -339,12 +339,16 @@ impl StatisticsPropagator<'_> {
             }
         };
         if lower_prune == R::FilterFalseOrNull || upper_prune == R::FilterFalseOrNull {
-            if let Some(between) = take(expression) {
-                self.replace_with_constant_or_null(
-                    expression,
-                    vec![between.input, between.lower, between.upper],
-                    false,
-                )?;
+            // FALSE AND NULL is false. Only fold if the other bound
+            // cannot disprove the comparison, and only propagate NULLs
+            // from the comparison known to be false or NULL.
+            let lower_false = lower_prune == R::FilterFalseOrNull;
+            let other = if lower_false { upper_prune } else { lower_prune };
+            if matches!(other, R::FilterAlwaysTrue | R::FilterTrueOrNull)
+                && let Some(between) = take(expression)
+            {
+                let bound = if lower_false { between.lower } else { between.upper };
+                self.replace_with_constant_or_null(expression, vec![between.input, bound], false)?;
             }
         } else if lower_prune == R::FilterTrueOrNull && upper_prune == R::FilterTrueOrNull {
             if let Some(between) = take(expression) {

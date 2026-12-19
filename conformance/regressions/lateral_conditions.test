@@ -1,0 +1,65 @@
+# name: conformance/regressions/lateral_conditions.test
+# description: Outer-dependent expressions, typed overloads and LEFT JOIN residual evaluation.
+# group: [regressions]
+
+statement ok
+CREATE MACRO choose_type(x INTEGER) AS x + 1, (x VARCHAR) AS x || '!';
+
+statement ok
+CREATE MACRO unused_value(x INTEGER) AS 5;
+
+query IIT
+SELECT t.i, q.v, q.s FROM (VALUES (1,'a'),(2,'b')) t(i,s),
+LATERAL (SELECT choose_type(t.i) v,choose_type(t.s) s) q ORDER BY t.i;
+----
+1	2	a!
+2	3	b!
+
+# Choosing a signature must not keep the discarded argument correlated.
+query II
+SELECT t.i, q.v FROM (VALUES (1),(2)) t(i)
+RIGHT JOIN LATERAL (SELECT unused_value(t.i) v) q ON TRUE ORDER BY t.i;
+----
+1	5
+2	5
+
+foreach setting true false
+
+statement ok
+SET delim_join_as_cte={setting};
+
+query II
+SELECT t.i, q.v FROM (VALUES (1),(2),(3)) t(i)
+LEFT JOIN LATERAL (SELECT t.i+b AS v FROM (VALUES (1),(2)) x(b)) q
+ON t.i+q.v=5 ORDER BY t.i;
+----
+1	NULL
+2	3
+3	NULL
+
+query II
+SELECT t.i, q.v FROM (VALUES (1),(2),(3)) t(i)
+LEFT JOIN LATERAL (SELECT t.i AS v) q ON FALSE ORDER BY t.i;
+----
+1	NULL
+2	NULL
+3	NULL
+
+endloop
+
+query TT
+SELECT l.x, r.x FROM (VALUES ('a')) l(x)
+LEFT JOIN (VALUES ('A')) r(x)
+ON EXISTS (SELECT 1 WHERE l.x.upper()=r.x.upper());
+----
+a	A
+
+statement ok
+CREATE TABLE bounds AS SELECT * FROM (VALUES (1,10,NULL::INT,5),(2,10,NULL,50),(3,10,20,NULL)) t(id,x,lo,hi);
+
+query II
+SELECT id,(CASE WHEN random()<2 THEN x ELSE x END) BETWEEN lo AND hi FROM bounds ORDER BY id;
+----
+1	false
+2	NULL
+3	false

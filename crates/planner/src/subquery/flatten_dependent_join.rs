@@ -1337,23 +1337,13 @@ impl<'a> FlattenDependentJoins<'a> {
         finalized.mark_index = op.join.mark_index;
         finalized.left_projection_map = std::mem::take(&mut op.join.left_projection_map);
         finalized.right_projection_map = std::mem::take(&mut op.join.right_projection_map);
+        // A residual ON condition must decide which pairs match before
+        // an outer join emits NULL-extended rows. Its inputs include both
+        // sides of the dependent join.
+        finalized.predicate = arbitrary.into_iter().reduce(|left, right| {
+            Expression::conjunction(ExpressionType::ConjunctionAnd, vec![left, right])
+        });
         plan.kind = LogicalKind::ComparisonJoin(Box::new(finalized));
-        if !arbitrary.is_empty() {
-            // DuckDB 2.0.1 keeps these as non-comparison conditions of the delim join, which
-            // its hash join evaluates as a residual predicate; roastedDuck's hash join has
-            // none, so an INNER join filters above, as 1.5.6 did.
-            if join_type != JoinType::Inner {
-                return Err(Error::not_implemented(
-                    "Join condition for non-inner LATERAL JOIN must be a comparison between the left and right side",
-                ));
-            }
-            let join = take(plan);
-            *plan = LogicalOperator::new(LogicalKind::Filter {
-                projection_map: Vec::new(),
-            })
-            .with_expressions(arbitrary)
-            .with_children(vec![join]);
-        }
         Ok(outer_state)
     }
 

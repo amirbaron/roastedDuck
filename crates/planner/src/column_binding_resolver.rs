@@ -38,6 +38,27 @@ impl ColumnBindingResolver {
         self.types.clone_from(&op.types);
     }
 
+    fn resolve_join_predicate(
+        &mut self,
+        join: &mut crate::operator::LogicalComparisonJoin,
+        left: &LogicalOperator,
+        right: &LogicalOperator,
+    ) -> Result<()> {
+        if let Some(predicate) = &mut join.predicate {
+            // A SEMI/ANTI join only emits one input. Its remaining
+            // ON expression still sees the projected candidate pair.
+            use crate::operator::map_list;
+            self.bindings = map_list(left.column_bindings(), &join.left_projection_map);
+            self.bindings
+                .extend(map_list(right.column_bindings(), &join.right_projection_map));
+            self.types = map_list(left.types.clone(), &join.left_projection_map);
+            self.types
+                .extend(map_list(right.types.clone(), &join.right_projection_map));
+            self.visit_expression(predicate)?;
+        }
+        Ok(())
+    }
+
     fn visit_operator(&mut self, op: &mut LogicalOperator) -> Result<()> {
         match op.operator_type() {
             LogicalOperatorType::LogicalComparisonJoin | LogicalOperatorType::LogicalAsofJoin => {
@@ -58,18 +79,7 @@ impl ColumnBindingResolver {
                 for condition in &mut join.conditions {
                     self.visit_expression(&mut condition.right)?;
                 }
-                if let Some(predicate) = &mut join.predicate {
-                    // A SEMI/ANTI join only emits one input. Its remaining
-                    // ON expression still sees the projected candidate pair.
-                    use crate::operator::map_list;
-                    self.bindings = map_list(left.column_bindings(), &join.left_projection_map);
-                    self.bindings
-                        .extend(map_list(right.column_bindings(), &join.right_projection_map));
-                    self.types = map_list(left.types.clone(), &join.left_projection_map);
-                    self.types
-                        .extend(map_list(right.types.clone(), &join.right_projection_map));
-                    self.visit_expression(predicate)?;
-                }
+                self.resolve_join_predicate(join, left, right)?;
                 self.set_bindings(op);
                 Ok(())
             }
@@ -98,6 +108,7 @@ impl ColumnBindingResolver {
                         &mut condition.right
                     })?;
                 }
+                self.resolve_join_predicate(join, &op.children[0], &op.children[1])?;
                 self.set_bindings(op);
                 Ok(())
             }

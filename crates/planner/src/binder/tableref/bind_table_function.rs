@@ -801,13 +801,13 @@ fn bind_in_out_function(
 /// The query of a table macro call with the parameters replaced by the arguments
 /// (DuckDB's `Binder::BindTableMacro`).
 fn bind_table_macro(
-    binder: &mut crate::binder::Binder,
+    scope: &mut BindScope<'_>,
     function: &mut FunctionExpression,
     name: &[u8],
     macros: &[MacroFunction],
     location: Option<u64>,
 ) -> Result<QueryNode> {
-    let arguments = match bind_macro::bind_macro_function(binder, macros, name, function, 0)? {
+    let arguments = match bind_macro::bind_macro_function(scope, macros, name, function, 0)? {
         Ok(arguments) => arguments,
         Err(message) => return Err(Error::binder(message).with_position(location)),
     };
@@ -837,7 +837,7 @@ fn bind_table_macro_ref(
             "table function reference without a function call",
         ));
     };
-    let mut node = bind_table_macro(scope.binder, function, entry.name(), macros, location)?;
+    let mut node = bind_table_macro(scope, function, entry.name(), macros, location)?;
     let mut binder = scope.binder.child()?;
     binder.can_contain_nulls = true;
     binder.add_bound_table_macro(entry)?;

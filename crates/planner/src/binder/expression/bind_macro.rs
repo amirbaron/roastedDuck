@@ -12,7 +12,7 @@ use roastedduck_ast::{
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId};
 
-use crate::binder::{Binder, Binding, DUMMY_NAME};
+use crate::binder::{Binder, Binding, DUMMY_NAME, Scope};
 use crate::expression_binder::{BaseBinder, BindResult, ExpressionBinder, qualify_column_names};
 
 /// The cost of passing an argument to an untyped parameter (DuckDB's `1000000`).
@@ -133,12 +133,60 @@ fn overload_cost(
     Some(cost)
 }
 
+/// Overload selection needs the caller's column and lambda scopes. Probe
+/// copies so that binding an unused argument cannot mark a lateral join
+/// correlated. The expanded body registers the references it really uses.
+struct ArgumentScope {
+    binder: Binder,
+    lambdas: Vec<Binding>,
+}
+
+impl ArgumentScope {
+    fn capture(scope: &mut dyn Scope) -> Vec<Self> {
+        let mut levels = Vec::new();
+        let mut current = Some(scope);
+        while let Some(level) = current {
+            let lambdas = level.expression_binder().map(|b| b.lambda_bindings().to_vec());
+            if levels.is_empty() || lambdas.is_some() {
+                levels.push(Self {
+                    binder: level.scope_binder().clone(),
+                    lambdas: lambdas.unwrap_or_default(),
+                });
+            }
+            current = level.parts().1;
+        }
+        levels
+    }
+
+    fn infer<'a>(
+        scopes: &'a mut [Self],
+        outer: Option<&'a mut dyn Scope>,
+        arg: &mut ParsedExpression,
+        depth: u64,
+    ) -> Result<LogicalType> {
+        let Some((level, inner)) = scopes.split_last_mut() else {
+            return Ok(LogicalType::UNKNOWN);
+        };
+        let mut probe = BaseBinder::new(&mut level.binder, outer);
+        probe.state().lambda_bindings.clone_from(&level.lambdas);
+        if !inner.is_empty() {
+            return Self::infer(inner, Some(&mut probe), arg, depth);
+        }
+        if let Some(error) = probe.bind_in_place(arg, depth, false)?
+            && probe.bind_correlated_columns(arg, error)?.is_some()
+        {
+            return Ok(LogicalType::UNKNOWN);
+        }
+        Ok(crate::expression_binder::take_bound(arg)?.return_type)
+    }
+}
+
 /// Separates the arguments of a macro call into positional and named ones and picks the
 /// overload they fit best (DuckDB's `MacroFunction::BindMacroFunction`). Typed parameters
 /// get casts, and parameters without argument their default. `Ok(Err(message))` if no
 /// single overload fits.
 pub fn bind_macro_function(
-    binder: &mut Binder,
+    scope: &mut dyn Scope,
     functions: &[MacroFunction],
     name: impl AsRef<[u8]>,
     function: &mut FunctionExpression,
@@ -148,6 +196,8 @@ pub fn bind_macro_function(
     let requires_bind = functions
         .iter()
         .any(|function| function.types.iter().any(|ty| ty.id() != LogicalTypeId::Unknown));
+    let mut scopes = requires_bind.then(|| ArgumentScope::capture(scope));
+    let binder = scope.scope_binder();
     let mut positional = Vec::new();
     let mut positional_types = Vec::new();
     let mut named: CaseInsensitiveMap<ParsedExpression, ByteString> = CaseInsensitiveMap::default();
@@ -156,16 +206,10 @@ pub fn bind_macro_function(
         .into_iter()
         .map(|argument| *argument.expression)
     {
-        let mut argument_type = LogicalType::UNKNOWN;
-        if requires_bind {
-            let mut copy = argument.clone();
-            let mut expression_binder = BaseBinder::new(binder, None);
-            if let BindResult::Bound(bound) =
-                expression_binder.bind_expression(&mut copy, depth + 1, false)?
-            {
-                argument_type = bound.return_type;
-            }
-        }
+        let argument_type = match &mut scopes {
+            Some(levels) => ArgumentScope::infer(levels, None, &mut argument.clone(), depth)?,
+            None => LogicalType::UNKNOWN,
+        };
         if !argument.alias.is_empty() {
             if named.contains_key(&argument.alias) {
                 return Ok(Err(roastedduck_common::byte_format!(
@@ -388,7 +432,7 @@ pub fn replace_macro_parameters_in_node(node: &mut QueryNode, binding: &Binding)
 /// as aggregate in `OVER`), the body must be a function call, which takes the window's
 /// place.
 pub fn unfold_macro_expression(
-    binder: &mut Binder,
+    scope: &mut dyn Scope,
     function: &mut FunctionExpression,
     name: impl AsRef<[u8]>,
     macros: &[MacroFunction],
@@ -397,10 +441,11 @@ pub fn unfold_macro_expression(
 ) -> Result<()> {
     let name = name.as_ref();
     let location = expr.query_location;
-    let arguments = match bind_macro_function(binder, macros, name, function, depth)? {
+    let arguments = match bind_macro_function(scope, macros, name, function, depth)? {
         Ok(arguments) => arguments,
         Err(message) => return Err(Error::binder(message).with_position(location)),
     };
+    let binder = scope.scope_binder();
     let definition = &macros[arguments.index];
     let MacroFunctionKind::Scalar(scalar) = &definition.kind else {
         return Err(Error::internal("expected a scalar macro"));
@@ -530,7 +575,7 @@ pub fn bind_macro<B: ExpressionBinder + ?Sized>(
         // Expanding nested macros can take a long time: the query may be interrupted.
         binder.binder().context.function_client.interrupt_check()?;
         let mut function = std::mem::replace(function, Box::new(empty_function()));
-        unfold_macro_expression(binder.binder(), &mut function, name, macros, expr, depth)?;
+        unfold_macro_expression(binder.as_scope(), &mut function, name, macros, expr, depth)?;
         binder.bind_expression(expr, depth, false)
     })
 }
