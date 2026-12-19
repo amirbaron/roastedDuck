@@ -55,22 +55,52 @@ impl<'a> Transformer<'a> {
             if !cte.ctecolcollations.is_empty() {
                 return Err(Error::not_implemented("CTE collations not supported"));
             }
-            let Some(query) = cte
+            let query = cte
                 .ctequery
                 .as_ref()
-                .filter(|query| matches!(query, Node::SelectStmt(_)))
-            else {
-                return Err(Error::parser("A CTE needs a SELECT"));
-            };
-            let query = if cte.cterecursive || with.recursive {
-                self.transform_recursive_cte(cte, &aliases, &key_targets)?
+                .ok_or_else(|| Error::parser("A CTE needs a query"))?;
+            let query_node = if matches!(query, Node::SelectStmt(_)) {
+                if cte.cterecursive || with.recursive {
+                    self.transform_recursive_cte(cte, &aliases, &key_targets)?.node
+                } else {
+                    self.child(|child| child.transform_select_stmt_node(query, true))?
+                        .node
+                }
             } else {
-                self.child(|child| child.transform_select_stmt_node(query, true))?
+                if cte.cterecursive || with.recursive {
+                    return Err(Error::parser(if matches!(query, Node::CopyStmt(_)) {
+                        "Recursive CTEs with COPY statements are not supported"
+                    } else {
+                        "Recursive CTEs with DML statements are not supported"
+                    }));
+                }
+                let kind = self.child(|child| child.transform_statement_internal(query))?;
+                let node = match kind {
+                    roastedduck_ast::SqlStatementKind::Copy(info) => {
+                        if info.is_from {
+                            return Err(Error::parser("COPY FROM cannot be used as a CTE body"));
+                        }
+                        build::query_node(QueryNodeKind::Copy(roastedduck_ast::CopyQueryNode {
+                            info: *info,
+                        }))
+                    }
+                    kind @ (roastedduck_ast::SqlStatementKind::Insert(_)
+                    | roastedduck_ast::SqlStatementKind::Update(_)
+                    | roastedduck_ast::SqlStatementKind::Delete(_)) => build::dml_query_node(kind)
+                        .ok_or_else(|| Error::internal("expected a DML query node"))?,
+                    _ => {
+                        return Err(Error::parser(
+                            "A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement",
+                        ));
+                    }
+                };
+                Box::new(node)
             };
             let cte_name = cte.ctename.clone().unwrap_or_default();
             if cte_map.map.contains_key(&cte_name) {
                 return Err(Error::parser(roastedduck_common::byte_format!(
-                    "Duplicate CTE name \"{cte_name}\""
+                    "Duplicate CTE name \"{}\"",
+                    roastedduck_types::identifier::write_quoted_bytes(&cte_name, b'"')
                 )));
             }
             let materialized = match cte.ctematerialized {
@@ -80,7 +110,7 @@ impl<'a> Transformer<'a> {
             };
             let info = CommonTableExpressionInfo {
                 aliases: aliases.into_iter().collect(),
-                query_node: query.node,
+                query_node,
                 materialized,
                 key_targets,
                 payload_aggregates: Vec::new(),

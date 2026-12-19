@@ -9,11 +9,6 @@
 //!   another order: an error that differs only there is compared field by field without
 //!   `location`, every other field (its position and subtype included) equal whatever the
 //!   order.
-//! - [`KNOWN_DIFFERENCES`]: statements the 2.0.1 legacy parser handles differently from
-//!   roastedDuck's 1.5.6 one. roastedDuck's output for each is pinned in
-//!   `fixtures/json_serialize_sql_known_roastedduck.tsv`, so any change of it, a fix
-//!   included, fails here until it is pinned again on purpose
-//!   (`JSON_SERIALIZE_SQL_PIN=1 cargo test -p roastedduck-parser --test json_serialize_sql`).
 //!
 //! The full comparison is `examples/json_check`.
 
@@ -30,28 +25,6 @@ fn fixture_options() -> JsonSerializeOptions {
         ..JsonSerializeOptions::default()
     }
 }
-
-/// Statements whose JSON differs from 2.0.1's beyond the error source range (M2, the
-/// 2.0.1 `legacy_parser` extension):
-/// - 2.0.1 formats the identifier of these messages as a quoted identifier inside quotes
-///   (`Duplicate CTE name ""cte1""`);
-/// - 2.0.1 parses data-modifying CTEs, so the statement fails to serialize as not a SELECT
-///   instead of failing to parse;
-/// - 2.0.1 checks a window function's `EXCLUDE` and argument count when binding, not when
-///   parsing, so the statement serializes.
-const KNOWN_DIFFERENCES: &[&str] = &[
-    "CREATE TABLE unit2 (\n\tprice INTEGER,\n\tamount_sold INTEGER,\n\ttotal_profit INTEGER GENERATED ALWAYS AS (price * amount_sold) VIRTUAL DEFAULT 1\n);",
-    "SELECT * EXCLUDE (i) REPLACE (i+100 AS i) FROM integers",
-    "with cte1 as (select 42), cte1 as (select 42) select * FROM cte1;",
-    "with cte1 as MATERIALIZED (select 42), cte1 as MATERIALIZED (select 42) select * FROM cte1;",
-    "SELECT * REPLACE (i+100 AS i, i+200 AS i) FR",
-    "SELECT * REPLACE (i+100 AS i, i+200 AS i) FROM integers",
-    "INSERT INTO table2 WITH cte AS (INSERT INTO table1 SELECT 1, 2 RETURNING id) SELECT id FROM cte;",
-    "INSERT INTO table2 WITH cte AS (INSERT INTO table1 SELECT 1, 2 RETURNING id) SELECT id  cte;",
-    "SELECT \n\ti,\n\tlead(i ORDER BY i // 2, i) OVER w AS f,\nFROM range(10) tbl(i)\nWINDOW w AS (\n\t\tORDER BY i // 2\n\t\tROWS BETWEEN 3 PRECEDING AND 3 FOLLOWING \n\t\tEXCLUDE TIES\n\t)\nORDER BY i;",
-    "SELECT\n  TeamName,\n  Player,\n  Score,\n  NTILE(1,2,3) OVER (PARTITION BY TeamName ORDER BY Score ASC) AS NTILE\nFROM ScoreBoard s\nORDER BY TeamName, Score;",
-    "SELECT\n  TeamName,\n  Player,\n  Score,\n  NTILE(1,2,3) OVER (PARTITION BY TeamName ORDER BY Score ASC) AS NTILE\nFROM ScoreBo",
-];
 
 /// The fields of a flat JSON object (an error: `true` and string values), as written:
 /// `None` if `json` is not one.
@@ -104,17 +77,6 @@ fn same_error_but_source_range(expected: &str, actual: &str) -> bool {
         && fields(expected) == fields(actual)
 }
 
-/// roastedDuck's pinned output for [`KNOWN_DIFFERENCES`] (hex statement, JSON).
-const PINNED_KNOWN: &str = include_str!("fixtures/json_serialize_sql_known_roastedduck.tsv");
-
-fn hex(text: &str) -> String {
-    use std::fmt::Write as _;
-    text.bytes().fold(String::new(), |mut out, byte| {
-        let _ = write!(out, "{byte:02x}");
-        out
-    })
-}
-
 fn unhex(hex: &str) -> String {
     let bytes: Vec<u8> = (0..hex.len())
         .step_by(2)
@@ -127,9 +89,7 @@ fn unhex(hex: &str) -> String {
 fn reproduces_duckdb_2_0_1_json_serialize_sql() {
     let fixture = include_str!("fixtures/json_serialize_sql_2.0.1.tsv");
     let (mut checked, mut source_ranges) = (0, 0);
-    let mut differing = Vec::new();
     let mut failures = Vec::new();
-    let mut known_actual = Vec::new();
     for line in fixture.lines() {
         let (sql, expected) = line.split_once('\t').expect("statement and JSON");
         let sql = unhex(sql);
@@ -142,12 +102,7 @@ fn reproduces_duckdb_2_0_1_json_serialize_sql() {
             source_ranges += 1;
             continue;
         }
-        differing.push(sql.clone());
-        if KNOWN_DIFFERENCES.contains(&sql.as_str()) {
-            known_actual.push(format!("{}\t{actual}", hex(&sql)));
-        } else {
-            failures.push(format!("{sql}\n  actual   {actual}\n  expected {expected}"));
-        }
+        failures.push(format!("{sql}\n  actual   {actual}\n  expected {expected}"));
     }
     assert!(
         failures.is_empty(),
@@ -155,31 +110,9 @@ fn reproduces_duckdb_2_0_1_json_serialize_sql() {
         failures.len(),
         failures.join("\n")
     );
-    let mut known: Vec<&str> = KNOWN_DIFFERENCES.to_vec();
-    known.sort_unstable();
-    differing.sort();
-    assert_eq!(differing, known, "the statements that differ from 2.0.1 changed");
     assert_eq!(checked, 316);
     // The errors whose source range alone differs (M2).
     assert_eq!(source_ranges, 43);
-    // roastedDuck's own output for the known differences is what was pinned.
-    let pinned = known_actual.join("\n") + "\n";
-    if std::env::var_os("JSON_SERIALIZE_SQL_PIN").is_some() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/json_serialize_sql_known_roastedduck.tsv"
-        );
-        std::fs::write(path, &pinned).expect("write the pinned output");
-        return;
-    }
-    let mut expected: Vec<&str> = PINNED_KNOWN.lines().collect();
-    let mut actual: Vec<&str> = pinned.lines().collect();
-    expected.sort_unstable();
-    actual.sort_unstable();
-    assert_eq!(
-        actual, expected,
-        "roastedDuck's output for a known difference changed"
-    );
 }
 
 /// The comparison of errors keeps every field but the source range.

@@ -78,7 +78,7 @@ impl PegTransformer {
         };
         // TriggerBody <- InsertStatement / UpdateStatement / DeleteStatement / MergeIntoStatement
         let body: SqlStatement = self.transform(list.child(9)?.list()?.choice(0)?)?;
-        let trigger_action = super::select::dml_query_node(body.kind)
+        let trigger_action = build::dml_query_node(body.kind)
             .ok_or_else(|| Error::parser("Trigger body must be an INSERT, UPDATE, or DELETE statement"))?;
         let mut info = super::create_table::create_info(
             SchemaKey::default(),

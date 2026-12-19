@@ -434,12 +434,10 @@ impl<'a> Transformer<'a> {
                 if has_default_value(column) {
                     return Err(Error::new_bytes(
                         roastedduck_common::ErrorKind::InvalidInput,
-                        [
-                            b"\"".as_slice(),
-                            column.name.as_bytes(),
-                            b"\" has a DEFAULT value set, it can not become a GENERATED column",
-                        ]
-                        .concat(),
+                        roastedduck_common::byte_format!(
+                            "\"{}\" has a DEFAULT value set, it can not become a GENERATED column",
+                            roastedduck_types::identifier::write_quoted_bytes(&column.name, b'"')
+                        ),
                     ));
                 }
                 let expr = self.transform_required(constraint.raw_expr.as_ref(), "generated expression")?;

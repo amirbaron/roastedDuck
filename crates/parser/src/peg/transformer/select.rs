@@ -1936,7 +1936,7 @@ impl PegTransformer {
                     "A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement",
                 ));
             }
-            kind => dml_query_node(kind).ok_or_else(|| {
+            kind => build::dml_query_node(kind).ok_or_else(|| {
                 Error::parser("A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement")
             })?,
         };
@@ -2255,66 +2255,6 @@ pub(super) fn table_function_ref(
             OrdinalityType::WithoutOrdinality
         },
     }))
-}
-
-/// The query node of a data-modifying statement (`InsertStatement::node` and the like, which
-/// 2.0 statements hold): its `WITH` clause becomes the node's CTE map. `None` for other
-/// statements.
-pub(super) fn dml_query_node(kind: SqlStatementKind) -> Option<QueryNode> {
-    let (cte_map, kind) = match kind {
-        SqlStatementKind::Insert(insert) => {
-            let insert = *insert;
-            let qualified_name = ast::QualifiedName::from_parts(insert.catalog, &insert.schema, insert.table);
-            let node = InsertQueryNode {
-                select_statement: insert.select_statement,
-                columns: insert.columns,
-                returning_list: insert.returning_list,
-                on_conflict_info: insert.on_conflict_info,
-                table_ref: insert.table_ref,
-                default_values: insert.default_values,
-                column_order: insert.column_order,
-                qualified_name,
-            };
-            (insert.cte_map, QueryNodeKind::Insert(Box::new(node)))
-        }
-        SqlStatementKind::Update(update) => {
-            let update = *update;
-            let node = UpdateQueryNode {
-                table: update.table,
-                from_table: update.from_table,
-                returning_list: update.returning_list,
-                set_info: update.set_info,
-                prioritize_table_when_binding: update.prioritize_table_when_binding,
-            };
-            (update.cte_map, QueryNodeKind::Update(node))
-        }
-        SqlStatementKind::Delete(delete) => {
-            let delete = *delete;
-            let node = DeleteQueryNode {
-                condition: delete.condition,
-                table: delete.table,
-                using_clauses: delete.using_clauses,
-                returning_list: delete.returning_list,
-            };
-            (delete.cte_map, QueryNodeKind::Delete(node))
-        }
-        SqlStatementKind::MergeInto(merge) => {
-            let merge = *merge;
-            let node = MergeQueryNode {
-                target: merge.target,
-                source: merge.source,
-                join_condition: merge.join_condition,
-                using_columns: merge.using_columns,
-                actions: merge.actions.into_iter().collect(),
-                returning_list: merge.returning_list,
-            };
-            (merge.cte_map, QueryNodeKind::Merge(Box::new(node)))
-        }
-        _ => return None,
-    };
-    let mut node = build::query_node(kind);
-    node.cte_map = cte_map;
-    Some(node)
 }
 
 /// The location of the pivot a `TablePivotClauseBody` / `TableUnpivotClauseBody` rule

@@ -170,12 +170,14 @@ impl<'a> Transformer<'a> {
             let entry = node_string(name)?.to_owned();
             if replace.contains_key(&entry) {
                 return Err(Error::parser(roastedduck_common::byte_format!(
-                    "Duplicate entry \"{entry}\" in REPLACE list"
+                    "Duplicate entry \"{}\" in REPLACE list",
+                    roastedduck_types::identifier::write_quoted_bytes(&entry, b'"')
                 )));
             }
             if exclude.contains(&QualifiedColumnName::column(entry.clone())) {
                 return Err(Error::parser(roastedduck_common::byte_format!(
-                    "Column \"{entry}\" cannot occur in both EXCLUDE and REPLACE list"
+                    "Column \"{}\" cannot occur in both EXCLUDE and REPLACE list",
+                    roastedduck_types::identifier::write_quoted_bytes(&entry, b'"')
                 )));
             }
             replace.insert(entry, replace_expression);
