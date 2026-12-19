@@ -814,6 +814,11 @@ pub fn combine_stats_of_non_reorderable_operator(
     }
     if let [left, right] = children {
         match op.join_type() {
+            Some(JoinType::Left) => {
+                if let LogicalKind::ComparisonJoin(join) = &op.kind {
+                    rows = super::left_join::estimate(join, left, right);
+                }
+            }
             Some(JoinType::RightAnti | JoinType::RightSemi) => rows = right.cardinality,
             Some(JoinType::Anti | JoinType::Semi | JoinType::Single | JoinType::Mark) => {
                 rows = left.cardinality

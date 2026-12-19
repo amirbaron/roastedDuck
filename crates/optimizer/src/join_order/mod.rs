@@ -5,6 +5,7 @@
 
 mod cardinality_estimator;
 mod cardinality_value;
+mod left_join;
 mod plan_enumerator;
 mod query_graph;
 mod query_graph_manager;

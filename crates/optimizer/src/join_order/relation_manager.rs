@@ -237,7 +237,13 @@ impl RelationManager {
         stats: &mut RelationStats,
     ) -> Result<()> {
         let op = node_mut(root, path);
-        let child = take_child(op, child_index);
+        let mut child = take_child(op, child_index);
+        if matches!(
+            op.kind,
+            LogicalKind::Projection { .. } | LogicalKind::Aggregate(_)
+        ) {
+            super::left_join::order_independent_inputs(&mut child);
+        }
         let child = optimizer.create_child_optimizer().optimize(child, Some(stats))?;
         node_mut(root, path).children[child_index] = child;
         Ok(())

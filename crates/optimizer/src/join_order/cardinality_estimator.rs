@@ -60,7 +60,7 @@ struct Subgraph {
 /// Only equalities between columns (possibly through lossless casts) are
 /// transitive. A predicate on a computed value may have the same statistics
 /// binding without implying equality of the underlying columns.
-fn equality_binding(mut expr: &Expression) -> Option<ColumnBinding> {
+pub(super) fn equality_binding(mut expr: &Expression) -> Option<ColumnBinding> {
     while let ExpressionKind::Cast(cast) = &expr.kind {
         if cast.try_cast
             || !crate::expression_util::cast_is_invertible(&cast.child.return_type, &expr.return_type)
@@ -72,17 +72,51 @@ fn equality_binding(mut expr: &Expression) -> Option<ColumnBinding> {
     expr.as_column_ref().filter(|c| c.depth == 0).map(|c| c.binding)
 }
 
-fn equality_classes(filters: &[FilterInfo]) -> Vec<Option<ColumnBinding>> {
-    fn root(parents: &mut HashMap<ColumnBinding, ColumnBinding>, mut key: ColumnBinding) -> ColumnBinding {
-        while let Some(&parent) = parents.get(&key) {
-            if let Some(&grandparent) = parents.get(&parent) {
-                parents.insert(key, grandparent);
+#[derive(Default)]
+pub(super) struct EqualityGroups(HashMap<ColumnBinding, ColumnBinding>);
+
+impl EqualityGroups {
+    pub(super) fn root(&mut self, mut key: ColumnBinding) -> ColumnBinding {
+        while let Some(&parent) = self.0.get(&key) {
+            if let Some(&grandparent) = self.0.get(&parent) {
+                self.0.insert(key, grandparent);
             }
             key = parent;
         }
         key
     }
-    let mut parents = HashMap::new();
+
+    pub(super) fn connect(&mut self, lhs: &Expression, rhs: &Expression) -> Option<ColumnBinding> {
+        let left = self.root(equality_binding(lhs)?);
+        let right = self.root(equality_binding(rhs)?);
+        if left != right {
+            self.0.insert(left.max(right), left.min(right));
+        }
+        Some(left)
+    }
+}
+
+pub(super) fn is_equality(cmp: ExpressionType) -> bool {
+    matches!(
+        cmp,
+        ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom
+    )
+}
+
+pub(super) fn comparison_denominator(comparison: ExpressionType, d: f64) -> f64 {
+    match comparison {
+        ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom => d,
+        ExpressionType::CompareNotequal | ExpressionType::CompareDistinctFrom if d > 1.0 => d / (d - 1.0),
+        ExpressionType::CompareLessthan | ExpressionType::CompareGreaterthan => 2.0,
+        ExpressionType::CompareLessthanorequalto | ExpressionType::CompareGreaterthanorequalto => {
+            2.0 * d / (d + 1.0)
+        }
+        _ => 1.0,
+    }
+}
+
+fn equality_classes(filters: &[FilterInfo]) -> Vec<Option<ColumnBinding>> {
+    let mut groups = EqualityGroups::default();
     let mut classes = vec![None; filters.len()];
     for (index, filter) in filters.iter().enumerate() {
         if filter.join_type != JoinType::Inner || filter.left_set.is_none() || filter.right_set.is_none() {
@@ -98,19 +132,11 @@ fn equality_classes(filters: &[FilterInfo]) -> Vec<Option<ColumnBinding>> {
         let ExpressionKind::Comparison(c) = &expr.kind else {
             continue;
         };
-        let (Some(a), Some(b)) = (equality_binding(&c.left), equality_binding(&c.right)) else {
-            continue;
-        };
-        let left = root(&mut parents, a);
-        let right = root(&mut parents, b);
-        if left != right {
-            parents.insert(left.max(right), left.min(right));
-        }
-        classes[index] = Some(left);
+        classes[index] = groups.connect(&c.left, &c.right);
     }
     // An equality added later can merge two earlier components.
     for class in classes.iter_mut().flatten() {
-        *class = root(&mut parents, *class);
+        *class = groups.root(*class);
     }
     classes
 }
@@ -199,6 +225,7 @@ impl CardinalityEstimator {
     /// `InitEquivalentRelations`).
     pub fn init_equivalent_relations(&mut self, filters: &[FilterInfo]) {
         self.equality_classes = equality_classes(filters);
+        let mut comparisons = Vec::new();
         for (index, filter) in filters.iter().enumerate() {
             // A semi/anti join filters the preserved input. Its lookup
             // columns are not members of an inner equality class.
@@ -212,9 +239,24 @@ impl CardinalityEstimator {
             if Self::empty_filter(filter) {
                 continue;
             }
+            // Inequalities contribute their own selectivity. They do not
+            // establish equality or widen an equality's key domain.
+            if filter
+                .filter
+                .as_ref()
+                .and_then(comparison_type)
+                .is_some_and(|ty| !is_equality(ty))
+            {
+                let mut stats =
+                    RelationsSetToStats::new(HashSet::from([filter.left_binding, filter.right_binding]));
+                stats.filters.push(index);
+                comparisons.push(stats);
+                continue;
+            }
             let matching = self.matching_equivalent_sets(filter);
             self.add_to_equivalence_sets(index, filter, &matching);
         }
+        self.relation_set_stats.extend(comparisons);
         self.relation_set_stats
             .retain(|stats| !stats.equivalent_relations.is_empty());
     }
@@ -252,8 +294,19 @@ impl CardinalityEstimator {
                 class.domain.count = class.domain.count.min(bound);
             }
         }
-        self.relation_set_stats
-            .sort_by(|a, b| b.domain.count.cmp(&a.domain.count));
+        // Process equality edges first. A broad range condition must not
+        // take the place of the equality when building the denominator.
+        self.relation_set_stats.sort_by_cached_key(|group| {
+            let range_only = !group.filters.is_empty()
+                && group.filters.iter().all(|&i| {
+                    filters[i]
+                        .filter
+                        .as_ref()
+                        .and_then(comparison_type)
+                        .is_some_and(|ty| !is_equality(ty))
+                });
+            (range_only, std::cmp::Reverse(group.domain.count))
+        });
     }
 
     /// DuckDB's `UpdateTotalDomains`.
@@ -325,17 +378,7 @@ impl CardinalityEstimator {
                     return new_denom * edge.total_domain();
                 };
                 let d = edge.total_domain();
-                let extra_ratio = match comparison {
-                    ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom => d,
-                    ExpressionType::CompareNotequal | ExpressionType::CompareDistinctFrom if d > 1.0 => {
-                        d / (d - 1.0)
-                    }
-                    ExpressionType::CompareLessthan | ExpressionType::CompareGreaterthan => 2.0,
-                    ExpressionType::CompareLessthanorequalto
-                    | ExpressionType::CompareGreaterthanorequalto => 2.0 * d / (d + 1.0),
-                    _ => 1.0,
-                };
-                new_denom * extra_ratio
+                new_denom * comparison_denominator(comparison, d)
             }
             _ => new_denom,
         }
