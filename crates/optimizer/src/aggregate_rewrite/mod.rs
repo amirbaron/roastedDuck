@@ -1,8 +1,9 @@
-//! Shared plan construction for multi-stage aggregates. Both passes run
-//! before the second round of CTE inlining, with separate optimizer settings.
+//! Shared plan construction for multi-stage aggregates. DISTINCT and
+//! grouping sets precede CTE inlining. Join rewrites have separate passes.
 mod distinct;
 mod grouping_sets;
 pub(crate) mod reuse;
+pub(crate) mod self_join;
 
 use std::collections::HashMap;
 

@@ -430,6 +430,11 @@ impl Optimizer {
         let plan = self.run(OptimizerType::CteInlining, plan, |optimizer, plan| {
             Ok(crate::cte_inlining::inline_ctes(optimizer, plan))
         })?;
+        // Check self-join predicates before filter pushdown moves them into scans.
+        let plan = self.run(OptimizerType::SelfJoinAggregate, plan, |optimizer, mut plan| {
+            aggregate_rewrite::self_join::optimize(optimizer, &mut plan)?;
+            Ok(plan)
+        })?;
         // Rewrite AVG, shifted SUM and ordered LIST in independent passes.
         let plan = self.run(OptimizerType::AggregateFunctionRewriter, plan, |optimizer, mut plan| {
             crate::sum_rewriter::rewrite_functions(optimizer, &mut plan)?;

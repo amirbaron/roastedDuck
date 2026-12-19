@@ -51,3 +51,34 @@ SELECT list(w ORDER BY v ASC NULLS LAST, w) FROM amounts;
 [NULL, 3, 6, 7]
 
 endloop
+
+statement ok
+CREATE TABLE pairs AS SELECT * FROM (VALUES
+    (NULL, 1), (NULL, 2), (10, NULL), (10, 1), (20, 1), (20, 2), (20, 2), (30, NULL)
+) p(k, v);
+
+foreach mode enable disable
+
+statement ok
+PRAGMA {mode}_optimizer;
+
+# A NULL key does not join even when its values differ. A NULL value
+# cannot establish inequality with a non-NULL one.
+query I
+SELECT k FROM (VALUES (10), (20), (30)) q(k)
+WHERE k NOT IN (SELECT a.k FROM pairs a JOIN pairs b ON a.k=b.k AND a.v<>b.v)
+ORDER BY k;
+----
+10
+30
+
+# A second reader that counts matching pairs prevents deduplication.
+query II
+WITH matches AS MATERIALIZED (
+    SELECT a.k, a.v FROM pairs a JOIN pairs b ON a.k=b.k AND a.v<>b.v
+)
+SELECT count(*), sum(v) FROM matches WHERE k IN (SELECT k FROM matches);
+----
+4	6
+
+endloop
