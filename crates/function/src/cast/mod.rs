@@ -212,19 +212,23 @@ impl BoundCastInfo {
     /// The fallback for unsupported casts (DuckDB's `TryVectorNullCast`): only succeeds if
     /// every input row is NULL.
     pub fn unsupported(source: &LogicalType, target: &LogicalType) -> Self {
-        let message = unimplemented_cast_message(source, target);
         Self {
             kind: BoundCastKind::Null,
-            ..Self::new(move |input, result, count, params| {
-                let has_value = (0..count).any(|row| !input.is_null(row));
-                *result = Vector::constant_null(result.logical_type().clone());
-                if has_value {
-                    params.assign_error_bytes(message.clone().into_bytes())?;
-                    return Ok(false);
-                }
-                Ok(true)
-            })
+            ..Self::impossible(unimplemented_cast_message(source, target).into_bytes())
         }
+    }
+
+    /// `UnionImpossibleCast`: a conversion error applies only to non-null
+    /// values. Keep the bound cast so `TRY_CAST` can return a typed NULL.
+    fn impossible(message: Vec<u8>) -> Self {
+        Self::new(move |input, result, count, params| {
+            *result = Vector::constant_null(result.logical_type().clone());
+            if (0..count).any(|row| !input.is_null(row)) {
+                params.assign_error_bytes(message.clone())?;
+                return Ok(false);
+            }
+            Ok(true)
+        })
     }
 }
 
@@ -426,6 +430,11 @@ impl CastFunctionSet {
             return Ok(bignum::to_bignum(source));
         }
         Ok(match source.id() {
+            L::UHugeInt if target.id() == L::Uuid => Some(BoundCastInfo::new(|input, result, count, params| {
+                executor::try_map_values::<u128, roastedduck_types::Uuid>(input, result, count, params, |n| {
+                    Ok(roastedduck_types::Uuid::from_u128(n))
+                })
+            })),
             L::Boolean
             | L::TinyInt
             | L::SmallInt

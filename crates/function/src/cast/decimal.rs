@@ -97,11 +97,11 @@ pub(super) trait ToDecimal: Copy {
 
 impl ToDecimal for bool {
     fn to_decimal(self, width: u8, scale: u8) -> RowResult<i128> {
-        Ok(match (self, width > scale) {
-            (true, true) => pow10(scale),
-            (true, false) => 1,
-            (false, _) => 0,
-        })
+        match (self, width > scale) {
+            (true, true) => Ok(pow10(scale)),
+            (true, false) => Err(could_not_cast("true", width, scale)),
+            (false, _) => Ok(0),
+        }
     }
 }
 
@@ -134,25 +134,24 @@ impl ToDecimal for u128 {
 }
 
 /// DuckDB's `DoubleToDecimalCast`: scale, round half away from zero, range check.
-fn float_to_decimal(input: f64, narrow: impl Fn(f64) -> f64, width: u8, scale: u8) -> RowResult<i128> {
+fn float_to_decimal(input: f64, width: u8, scale: u8) -> RowResult<i128> {
     let rounded = (input * double_pow10(scale)).round();
     let limit = double_pow10(width);
     if rounded <= -limit || rounded >= limit || !rounded.is_finite() {
         return Err(could_not_cast(&printf_f(input), width, scale));
     }
-    // The rounded value goes back through the source type before the integer cast.
-    Ok(narrow(rounded) as i128)
+    Ok(rounded as i128)
 }
 
 impl ToDecimal for f32 {
     fn to_decimal(self, width: u8, scale: u8) -> RowResult<i128> {
-        float_to_decimal(self.into(), |v| f64::from(v as f32), width, scale)
+        float_to_decimal(self.into(), width, scale)
     }
 }
 
 impl ToDecimal for f64 {
     fn to_decimal(self, width: u8, scale: u8) -> RowResult<i128> {
-        float_to_decimal(self, |v| v, width, scale)
+        float_to_decimal(self, width, scale)
     }
 }
 
@@ -420,7 +419,7 @@ mod tests {
         assert!(
             matches!(1e30f64.to_decimal(18, 3), Err(RowError::Invalid(m)) if m == "Could not cast value 1000000000000000019884624838656.000000 to DECIMAL(18,3)")
         );
-        assert_eq!(true.to_decimal(1, 1), Ok(1));
+        assert!(true.to_decimal(1, 1).is_err());
         assert_eq!(true.to_decimal(3, 1), Ok(10));
     }
 

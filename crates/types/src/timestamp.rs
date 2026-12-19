@@ -767,6 +767,7 @@ pub fn parse_ms(input: &[u8]) -> Option<i64> {
     Timestamp::parse(input, false)
         .ok()
         .map(|(timestamp, _)| us_to_ms(timestamp))
+        .filter(|&value| ms_to_us(value).is_ok())
 }
 
 /// VARCHAR to `TIMESTAMP_S` (`TryCastToTimestampSec`): [`Timestamp::parse`] without offsets,
@@ -775,6 +776,7 @@ pub fn parse_sec(input: &[u8]) -> Option<i64> {
     Timestamp::parse(input, false)
         .ok()
         .map(|(timestamp, _)| us_to_sec(timestamp))
+        .filter(|&value| sec_to_us(value).is_ok())
 }
 
 /// Appends the text form of a `TIMESTAMP_MS` value (`CastFromTimestampMS`).

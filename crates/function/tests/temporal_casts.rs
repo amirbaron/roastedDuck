@@ -1,4 +1,4 @@
-//! Temporal casts, with expectations taken from DuckDB 1.5.6 (`TimeZone='UTC'`).
+//! Temporal casts, with expectations taken from DuckDB 1.5.6 and the updated 2.0.1 timestamp diagnostic (`TimeZone='UTC'`).
 #![allow(clippy::unwrap_used)] // Test helpers unwrap like the tests themselves.
 
 use roastedduck_function::cast::{CastFunctionSet, CastParameters, ValueCast};
@@ -156,7 +156,7 @@ fn strings_to_temporals() {
     );
     assert_eq!(
         from_text("x", &LogicalType::TIMESTAMP),
-        "Conversion Error: invalid timestamp field format: \"x\", expected format is (YYYY-MM-DD HH:MM:SS[.US][±HH[:MM[:SS]]| ZONE])"
+        "Conversion Error: invalid timestamp field format: \"x\", expected format is (YYYY-MM-DD HH:MM[:SS[.US]][±HH[:MM[:SS]]| ZONE])"
     );
     assert_eq!(
         from_text("x", &LogicalType::INTERVAL),

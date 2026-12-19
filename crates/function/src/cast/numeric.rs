@@ -195,44 +195,40 @@ impl TryCastTo<f32> for u128 {
     }
 }
 
-/// Floating point to integer: the value must lie in `[min, max)` and is rounded half to
-/// even. Rounding can still reach `max`; the conversion then behaves like the reference
-/// build (arm64), which converts through a 32-bit register and truncates for 8/16-bit
-/// targets but saturates for wider ones.
+/// DuckDB rounds half to even before testing the integer range. Use
+/// exclusive upper bounds because large integer maxima round up in FLOAT.
 macro_rules! float_to_int {
-    ($float:ty => $($dst:ty: $min:expr, $max:expr, $via:ty);* $(;)?) => {$(
+    ($float:ty => $($dst:ty: $min:expr, $max:expr);* $(;)?) => {$(
         impl TryCastTo<$dst> for $float {
             #[inline]
             fn try_cast_to(self) -> Option<$dst> {
-                if !($min..$max).contains(&self) {
-                    return None;
-                }
-                Some(self.round_ties_even() as $via as $dst)
+                let rounded = self.round_ties_even();
+                ($min..$max).contains(&rounded).then_some(rounded as $dst)
             }
         }
     )*};
 }
 
 float_to_int!(f32 =>
-    i8: -128.0, 128.0, i32;
-    i16: -32768.0, 32768.0, i32;
-    i32: -2_147_483_648.0, 2_147_483_648.0, i32;
-    i64: -9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0, i64;
-    u8: 0.0, 256.0, u32;
-    u16: 0.0, 65536.0, u32;
-    u32: 0.0, 4_294_967_296.0, u32;
-    u64: 0.0, 18_446_744_073_709_551_616.0, u64;
+    i8: -128.0, 128.0;
+    i16: -32768.0, 32768.0;
+    i32: -2_147_483_648.0, 2_147_483_648.0;
+    i64: -9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0;
+    u8: 0.0, 256.0;
+    u16: 0.0, 65536.0;
+    u32: 0.0, 4_294_967_296.0;
+    u64: 0.0, 18_446_744_073_709_551_616.0;
 );
 
 float_to_int!(f64 =>
-    i8: -128.0, 128.0, i32;
-    i16: -32768.0, 32768.0, i32;
-    i32: -2_147_483_648.0, 2_147_483_648.0, i32;
-    i64: -9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0, i64;
-    u8: 0.0, 256.0, u32;
-    u16: 0.0, 65536.0, u32;
-    u32: 0.0, 4_294_967_296.0, u32;
-    u64: 0.0, 18_446_744_073_709_551_615.0, u64;
+    i8: -128.0, 128.0;
+    i16: -32768.0, 32768.0;
+    i32: -2_147_483_648.0, 2_147_483_648.0;
+    i64: -9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0;
+    u8: 0.0, 256.0;
+    u16: 0.0, 65536.0;
+    u32: 0.0, 4_294_967_296.0;
+    u64: 0.0, 18_446_744_073_709_551_616.0;
 );
 
 /// DuckDB's `ConvertFloatingToBigint` (after `nearbyint`).
@@ -473,14 +469,14 @@ mod tests {
 
     #[test]
     fn float_to_int_matches_reference_rounding() {
-        assert_eq!(TryCastTo::<i8>::try_cast_to(127.6f32), Some(-128));
-        assert_eq!(TryCastTo::<i8>::try_cast_to(127.5f64), Some(-128));
-        assert_eq!(TryCastTo::<u8>::try_cast_to(255.7f64), Some(0));
-        assert_eq!(TryCastTo::<i32>::try_cast_to(2_147_483_647.6f64), Some(i32::MAX));
-        assert_eq!(TryCastTo::<u32>::try_cast_to(4_294_967_295.7f64), Some(u32::MAX));
+        assert_eq!(TryCastTo::<i8>::try_cast_to(127.6f32), None);
+        assert_eq!(TryCastTo::<i8>::try_cast_to(127.5f64), None);
+        assert_eq!(TryCastTo::<u8>::try_cast_to(255.7f64), None);
+        assert_eq!(TryCastTo::<i32>::try_cast_to(2_147_483_647.6f64), None);
+        assert_eq!(TryCastTo::<u32>::try_cast_to(4_294_967_295.7f64), None);
         assert_eq!(TryCastTo::<i32>::try_cast_to(2.5f64), Some(2));
         assert_eq!(TryCastTo::<i32>::try_cast_to(-2.5f64), Some(-2));
-        assert_eq!(TryCastTo::<u8>::try_cast_to(-0.5f64), None);
+        assert_eq!(TryCastTo::<u8>::try_cast_to(-0.5f64), Some(0));
         assert_eq!(TryCastTo::<i64>::try_cast_to(9.223_372_036_854_776e18_f64), None);
         assert_eq!(TryCastTo::<f32>::try_cast_to(1e39f64), None);
         assert!(TryCastTo::<f32>::try_cast_to(f64::NAN).is_some_and(f32::is_nan));

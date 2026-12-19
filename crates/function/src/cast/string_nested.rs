@@ -280,7 +280,7 @@ fn string_to_map(
             }
         }
     }
-    verify_map_keys(&keys, &entries, &validity)?;
+    all_converted &= verify_map_keys(&keys, &entries, &mut validity, params)?;
     let entry_type = target.child_type().ok_or_else(|| missing_child(&target))?.clone();
     let mut entry_vector = Vector::flat(entry_type, total);
     if let Some([key_slot, value_slot]) = entry_vector.struct_children_mut() {
@@ -296,7 +296,13 @@ fn string_to_map(
 }
 
 /// DuckDB's `MapVector::MapConversionVerify`: keys must be non-NULL and unique per map.
-fn verify_map_keys(keys: &Vector, entries: &[ListEntry], validity: &ValidityMask) -> Result<()> {
+fn verify_map_keys(
+    keys: &Vector,
+    entries: &[ListEntry],
+    validity: &mut ValidityMask,
+    params: &mut CastParameters,
+) -> Result<bool> {
+    let mut valid = true;
     for (row, entry) in entries.iter().enumerate() {
         if !validity.is_valid(row) {
             continue;
@@ -308,12 +314,18 @@ fn verify_map_keys(keys: &Vector, entries: &[ListEntry], validity: &ValidityMask
             }
             let key = keys.get_value(i);
             if seen.contains(&key) {
-                return Err(Error::invalid_input("Map keys must be unique."));
+                if !params.is_try_cast() {
+                    return Err(Error::invalid_input("Map keys must be unique."));
+                }
+                params.assign_error("Map keys must be unique.".to_owned())?;
+                validity.set_invalid(row, entries.len());
+                valid = false;
+                break;
             }
             seen.push(key);
         }
     }
-    Ok(())
+    Ok(valid)
 }
 
 /// Casts from VARCHAR to nested types.

@@ -474,7 +474,15 @@ fn from_union(
 ) -> Result<Option<BoundCastInfo>> {
     Ok(Some(match target.id() {
         LogicalTypeId::Union => {
-            let plan = UnionCastPlan::bind(set, source, target)?;
+            let plan = match UnionCastPlan::bind(set, source, target) {
+                Ok(plan) => plan,
+                Err(error) if error.kind() == ErrorKind::Conversion => {
+                    return Ok(Some(BoundCastInfo::impossible(
+                        error.raw_message_bytes().to_vec(),
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
             BoundCastInfo::new(move |source, result, count, params| {
                 plan.execute(source, result, count, params)
             })
@@ -604,6 +612,19 @@ pub(super) fn to_union(
     if struct_matches_union(source, target) {
         return struct_to_union(set, source, target);
     }
+    match bind_union_member(set, source, target) {
+        Err(error) if error.kind() == ErrorKind::Conversion => {
+            Ok(BoundCastInfo::impossible(error.raw_message_bytes().to_vec()))
+        }
+        result => result,
+    }
+}
+
+fn bind_union_member(
+    set: &CastFunctionSet,
+    source: &LogicalType,
+    target: &LogicalType,
+) -> Result<BoundCastInfo> {
     let members = target.union_members().ok_or_else(|| missing_child(target))?;
     let mut candidates: Vec<(i64, usize)> = members
         .iter()

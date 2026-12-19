@@ -353,6 +353,31 @@ fn parse_kernel<O: NativeType>(parse: fn(&[u8], bool) -> RowResult<O>) -> BoundC
     })
 }
 
+/// `TryConvertDateCast` accepts a time suffix only if the entire timestamp
+/// parses. DATE has a wider range, so validate the suffix separately when
+/// the date itself would overflow a microsecond timestamp.
+fn parse_date(text: &[u8], strict: bool) -> std::result::Result<Date, roastedduck_types::DateParseError> {
+    use roastedduck_types::DateParseError;
+    let parsed = Date::parse_prefix(text, strict)?;
+    let suffix = &text[parsed.len..];
+    if strict || suffix.iter().all(u8::is_ascii_whitespace) {
+        return Ok(parsed.date);
+    }
+    let result = match Timestamp::parse(text, false) {
+        Err(TimestampParseError::Range) => {
+            let mut probe = b"2000-01-01".to_vec();
+            probe.extend_from_slice(suffix);
+            Timestamp::parse(&probe, false)
+        }
+        other => other,
+    };
+    match result {
+        Ok(_) => Ok(parsed.date),
+        Err(TimestampParseError::Range) => Err(DateParseError::Range),
+        Err(_) => Err(DateParseError::Format),
+    }
+}
+
 fn parse_timestamp(text: &[u8], use_offset: bool) -> RowResult<Timestamp> {
     Timestamp::parse(text, use_offset)
         .map(|(timestamp, _)| timestamp)
@@ -364,7 +389,7 @@ pub(super) fn from_string(target: &LogicalType) -> Option<BoundCastInfo> {
     use LogicalTypeId as L;
     Some(match target.id() {
         L::Date => parse_kernel::<Date>(|text, strict| {
-            Date::parse(text, strict).map_err(|error| RowError::Invalid(error.message(text)))
+            parse_date(text, strict).map_err(|error| RowError::Invalid(error.message(text)))
         }),
         L::Time => parse_kernel::<Time>(|text, strict| {
             Time::parse(text, strict).ok_or_else(|| RowError::Invalid(Time::conversion_error(text)))

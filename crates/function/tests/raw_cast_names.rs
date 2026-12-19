@@ -29,19 +29,6 @@ fn hex(bytes: &[u8]) -> String {
         .map(char::from)
         .collect()
 }
-/// Records C++ DuckDB 2.0.1 does not agree with yet, by kind and name (hex), and why. The
-/// test fails when the differing records are not exactly these, so a fix shows up here.
-const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[
-    // 2.0 binds a UNION cast it cannot do to an error raised when a value is cast, and tries
-    // the target's members first (`UnionImpossibleCast`, `BindToUnionMemberCast`; M4).
-    ("1", "", "deferred UNION cast error"),
-    ("1", "00", "deferred UNION cast error"),
-    ("1", "ff", "deferred UNION cast error"),
-    ("1", "636166e9", "deferred UNION cast error"),
-    ("1", "610062", "deferred UNION cast error"),
-    ("1", "53656c656374", "deferred UNION cast error"),
-];
-
 /// What roastedDuck gives for the record of `kind` and `name`: "OK", "OK:<value>" or the error.
 fn outcome(
     set: &CastFunctionSet,
@@ -107,21 +94,9 @@ fn raw_name_cast_outcomes_match_cpp() -> Result<(), Box<dyn std::error::Error>> 
         count += 1;
     }
     assert_eq!(count, 30);
-    let unexpected: Vec<_> = differing
-        .iter()
-        .filter(|(kind, name, _)| !KNOWN_DIFFERENCES.iter().any(|(k, n, _)| k == kind && n == name))
-        .collect();
     assert!(
-        unexpected.is_empty(),
-        "records that differ from C++ 2.0.1: {unexpected:?}"
-    );
-    let fixed: Vec<_> = KNOWN_DIFFERENCES
-        .iter()
-        .filter(|(k, n, _)| !differing.iter().any(|(kind, name, _)| k == kind && n == name))
-        .collect();
-    assert!(
-        fixed.is_empty(),
-        "known differences that now match C++ 2.0.1: {fixed:?}"
+        differing.is_empty(),
+        "records that differ from C++ 2.0.1: {differing:?}"
     );
     Ok(())
 }

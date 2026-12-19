@@ -1,4 +1,4 @@
-//! Nested, ENUM, BLOB, BIT and UUID casts, with expectations taken from DuckDB 1.5.6.
+//! Nested, ENUM, BLOB, BIT and UUID casts, with expectations taken from DuckDB 1.5.6 and updated for 2.0.1.
 #![allow(clippy::unwrap_used)] // Test helpers unwrap like the tests themselves.
 
 use roastedduck_function::cast::{CastFunctionSet, CastParameters, ValueCast};
@@ -93,10 +93,7 @@ fn varchar_to_struct_map_array() {
         cast(&text("{1=a, 1=b}"), &map, false),
         "Invalid Input Error: Map keys must be unique."
     );
-    assert_eq!(
-        cast(&text("{1=a, 1=b}"), &map, true),
-        "Invalid Input Error: Map keys must be unique."
-    );
+    assert_eq!(cast(&text("{1=a, 1=b}"), &map, true), "NULL");
     assert_eq!(
         cast(&text("{NULL=a}"), &map, false),
         "Conversion Error: Type VARCHAR with value '{NULL=a}' can't be cast to the destination type MAP(INTEGER, VARCHAR)"
@@ -258,7 +255,7 @@ fn enum_casts() {
     assert_eq!(cast(&text("b"), &ab, false), "b");
     assert_eq!(
         cast(&text("c"), &ab, false),
-        "Conversion Error: Could not convert string 'c' to UINT8"
+        "Conversion Error: Could not convert string 'c' to ENUM('a', 'b')"
     );
     assert_eq!(cast(&text("c"), &ab, true), "NULL");
     let bc = LogicalType::enum_type(vec!["b".to_owned(), "c".to_owned()]);
@@ -315,6 +312,6 @@ fn blob_bit_uuid_casts() {
     );
     assert_eq!(
         cast(&text("x"), &LogicalType::UUID, false),
-        "Conversion Error: Could not convert string 'x' to INT128"
+        "Conversion Error: Could not convert string 'x' to UUID"
     );
 }

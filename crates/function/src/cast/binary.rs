@@ -83,6 +83,9 @@ fn from_blob(target: &LogicalType) -> Option<BoundCastInfo> {
 /// DuckDB's `UUIDCastSwitch`.
 fn from_uuid(target: &LogicalType) -> Option<BoundCastInfo> {
     Some(match target.id() {
+        LogicalTypeId::UHugeInt => BoundCastInfo::new(|source, result, count, params| {
+            super::executor::try_map_values::<Uuid, u128>(source, result, count, params, |uuid| Ok(uuid.to_u128()))
+        }),
         LogicalTypeId::Varchar => BoundCastInfo::new(|source, result, count, params| {
             values_to_string::<Uuid>(source, result, count, params, Uuid::write_to)
         }),

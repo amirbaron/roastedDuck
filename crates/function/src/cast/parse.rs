@@ -372,6 +372,20 @@ impl<W: WideInt> WideIntState<W, W::Intermediate> {
 
 impl<W: WideInt> NumberState for WideIntState<W, W::Intermediate> {
     #[inline]
+    fn hex_digit(&mut self, digit: u8) -> bool {
+        self.result
+            .mul_add(16, digit)
+            .map(|next| self.result = next)
+            .is_some()
+    }
+
+    fn binary_digit(&mut self, digit: u8) -> bool {
+        self.result
+            .mul_add(2, digit)
+            .map(|next| self.result = next)
+            .is_some()
+    }
+
     fn digit<const NEG: bool>(&mut self, digit: u8) -> bool {
         let next = if NEG {
             self.intermediate.mul_sub(10, digit)
@@ -624,12 +638,13 @@ impl NumberState for DecimalState {
         if exponent < 0 {
             let mut round_up = false;
             for _ in 0..exponent.unsigned_abs() {
+                if self.result == 0 {
+                    // At least one more digit must be shifted out.
+                    return true;
+                }
                 let digit = self.result % 10;
                 round_up = if NEG { digit <= -5 } else { digit >= 5 };
                 self.result /= 10;
-                if self.result == 0 {
-                    break;
-                }
             }
             if round_up {
                 self.round_up::<NEG>();
@@ -637,6 +652,8 @@ impl NumberState for DecimalState {
             true
         } else {
             (0..exponent).all(|_| self.digit::<NEG>(0))
+                && self.result > -self.limit
+                && self.result < self.limit
         }
     }
 
