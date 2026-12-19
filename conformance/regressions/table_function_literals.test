@@ -31,3 +31,24 @@ query I
 SELECT count(*) FROM range(NULL);
 ----
 0
+
+statement ok
+SET legacy_disable_null_type = true;
+
+statement error
+SELECT * FROM query(NULL);
+----
+Cannot use NULL as function argument
+
+statement error
+SELECT * FROM range(NULL::VARCHAR);
+----
+range(VARCHAR)
+
+statement ok
+CREATE TABLE after_binding AS SELECT NULL AS x FROM range(1);
+
+query I
+SELECT typeof(x) FROM after_binding;
+----
+INTEGER

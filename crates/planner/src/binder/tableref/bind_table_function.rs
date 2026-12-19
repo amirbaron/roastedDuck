@@ -222,11 +222,17 @@ fn bind_parameters(
             parameters.push(Value::default());
             continue;
         }
-        let bound = {
+        // Even in legacy mode a bare NULL argument matches any overload.
+        // Restore the surrounding SELECT's policy before propagating errors.
+        let previous = scope.binder.can_contain_nulls;
+        scope.binder.can_contain_nulls = true;
+        let result = {
             let (inner, outer) = scope.split();
             let mut binder = TableFunctionBinder::new(inner, outer, function_name, "Table function");
-            binder.bind(child, true)?
+            binder.bind(child, true)
         };
+        scope.binder.can_contain_nulls = previous;
+        let bound = result?;
         if bound.has_parameter() {
             return Err(parameter_not_resolved());
         }
