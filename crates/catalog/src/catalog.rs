@@ -642,6 +642,15 @@ impl Catalog {
         self.register_builtin(name.into(), EntryKind::PragmaFunction(set))
     }
 
+    /// Register an extension-defined alias in the system catalog.
+    pub fn register_logical_type(&self, ty: roastedduck_types::LogicalType) -> Result<()> {
+        let name = ty
+            .alias()
+            .ok_or_else(|| Error::internal("extension type requires an alias"))?
+            .clone();
+        self.register_builtin(name, EntryKind::Type(crate::TypeEntry { user_type: ty }))
+    }
+
     /// Registers a built-in COPY file format in `main`.
     pub fn register_copy_function(&self, function: roastedduck_function::CopyFunction) -> Result<()> {
         let name = function.name.to_string();
@@ -828,6 +837,7 @@ impl Catalog {
             CatalogType::CopyFunction => &schema.copy_functions,
             CatalogType::PragmaFunction => &schema.pragma_functions,
             CatalogType::Collation => &schema.collations,
+            CatalogType::Type => &schema.types,
             _ => &schema.functions,
         };
         set.create_committed_chain(entry)

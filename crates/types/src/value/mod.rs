@@ -709,6 +709,11 @@ impl Value {
             out.extend_from_slice(b"NULL");
             return Ok(());
         }
+        if self.ty.id() == LogicalTypeId::Union
+            && let Some((_, member)) = self.union_tag_and_value()
+        {
+            return member.write_element(Self::child_quoting(Some(member.logical_type())), out);
+        }
         // Mirror NestedToVarcharCast::WrapChildCast for materialized values.
         // A VARIANT's physical layout is nested even when it holds a scalar.
         if self.ty.id() == LogicalTypeId::Variant {

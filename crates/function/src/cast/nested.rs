@@ -79,18 +79,22 @@ pub(super) fn child_quoting(child: &LogicalType) -> Option<NestedQuoting> {
     (!child.is_nested()).then_some(NestedQuoting::Value)
 }
 
-/// 2.0.1 `NestedToVarcharCast::WrapChildCast` (`QuotedChildCast`): the cast of a VARIANT child
+/// 2.0.1 `NestedToVarcharCast::WrapChildCast` (`QuotedChildCast`): the cast of a UNION or VARIANT child
 /// of a nested value to VARCHAR quotes each value's text like a string, unless the value is
 /// NULL, an OBJECT or an ARRAY, whose text is nested already. Other child casts are kept.
 pub(super) fn wrap_child_cast(child_cast: BoundCastInfo, child_type: &LogicalType) -> BoundCastInfo {
-    if child_type.id() != LogicalTypeId::Variant {
+    if !matches!(child_type.id(), LogicalTypeId::Variant | LogicalTypeId::Union) {
         return child_cast;
     }
     BoundCastInfo::new(move |source, result, count, params| {
         let mut text = Vector::flat(LogicalType::VARCHAR, count.max(1));
         let all_converted = child_cast.execute(source, &mut text, count, params)?;
         let text = text.flattened(count);
-        let unquoted = variant_unquoted_rows(source, count)?;
+        let unquoted = if source.logical_type().id() == LogicalTypeId::Union {
+            union_unquoted_rows(source, count)?
+        } else {
+            variant_unquoted_rows(source, count)?
+        };
         let written = cast_rows_to_string(&text, result, count, params, |row, out| {
             let bytes = text.string_bytes(row);
             if unquoted[row] {
@@ -102,6 +106,29 @@ pub(super) fn wrap_child_cast(child_cast: BoundCastInfo, child_type: &LogicalTyp
         })?;
         Ok(all_converted && written)
     })
+}
+
+/// A UNION member is quoted according to its active type and validity.
+fn union_unquoted_rows(source: &Vector, count: usize) -> Result<Vec<bool>> {
+    let fields = source
+        .struct_children()
+        .ok_or_else(|| missing_child(source.logical_type()))?;
+    let tags = fields
+        .first()
+        .ok_or_else(|| missing_child(source.logical_type()))?;
+    let mut unquoted = vec![true; count];
+    for (row, flag) in unquoted.iter_mut().enumerate() {
+        let slot = source.sel().slot(row);
+        if source.is_null(row) || tags.is_null(slot) {
+            continue;
+        }
+        let tag = usize::from(tags.values::<u8>()[tags.sel().slot(slot)]);
+        let member = fields
+            .get(tag + 1)
+            .ok_or_else(|| Error::internal("invalid UNION member tag"))?;
+        *flag = member.logical_type().is_nested() || member.is_null(slot);
+    }
+    Ok(unquoted)
 }
 
 /// `GetUnquotedRows` of a VARIANT vector: the rows written as they are (NULLs, VARIANT NULLs,

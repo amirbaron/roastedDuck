@@ -1385,7 +1385,8 @@ pub const EXTENSION_COPY_FUNCTIONS: &[(&str, &str)] = &[
 ];
 
 /// `EXTENSION_TYPES`: the extension of each of these types.
-pub const EXTENSION_TYPES: &[(&str, &str)] = &[("json", "json"), ("inet", "inet")];
+pub const EXTENSION_TYPES: &[(&str, &str)] =
+    &[("json", "json"), ("inet", "inet"), ("parquet_variant", "parquet")];
 
 /// `EXTENSION_COLLATIONS`: the extension of each of these collations.
 pub const EXTENSION_COLLATIONS: &[(&str, &str)] = &[

@@ -534,7 +534,7 @@ impl ParsedExpression {
         }
         if matches!(
             ty.id(),
-            LogicalTypeId::LegacyAggregateState | LogicalTypeId::Variant | LogicalTypeId::Geometry
+            LogicalTypeId::LegacyAggregateState | LogicalTypeId::Geometry
         ) {
             return Err(Error::not_implemented(format!(
                 "The value type {ty} has no SQL constructor yet"
@@ -617,6 +617,7 @@ impl ParsedExpression {
                 literal_or_cast(Literal::hex(hex)?, value)
             }
             LogicalTypeId::Bit => literal_or_cast(Literal::bit(value.to_varchar()?)?, value),
+            LogicalTypeId::Variant => variant_expression(value),
             LogicalTypeId::Struct | LogicalTypeId::Tuple => struct_expression(value),
             LogicalTypeId::Pointer => Ok(Self::literal(Literal::pointer(
                 value.as_u64().unwrap_or_default(),
@@ -807,6 +808,37 @@ fn list_value_expression(children: Vec<ParsedExpression>) -> ParsedExpression {
 
 fn child_expressions(values: &[Value]) -> Result<Vec<ParsedExpression>> {
     values.iter().map(ParsedExpression::from_value).collect()
+}
+
+/// Inspect the original VARIANT tree before converting any objects to
+/// STRUCTs, whose identifiers are case insensitive and cannot be empty.
+fn variant_expression(value: &Value) -> Result<ParsedExpression> {
+    use roastedduck_types::variant::{VariantData, VariantLogicalType as V};
+    let data = VariantData::from_value(value)?.ok_or_else(|| Error::internal("missing VARIANT payload"))?;
+    let mut pending = vec![0];
+    while let Some(index) = pending.pop() {
+        let kind = data.type_id(index)?;
+        if !matches!(kind, V::Object | V::Array) {
+            continue;
+        }
+        let nested = data.nested(index)?;
+        let mut names = std::collections::HashSet::new();
+        for i in 0..nested.child_count {
+            let child = data.child(nested, i)?;
+            if kind == V::Object {
+                let key = data.child_key(child)?;
+                if key.is_empty() || !names.insert(key.to_ascii_lowercase()) {
+                    return Err(Error::not_implemented(
+                        "VARIANT object keys cannot be represented by a struct literal",
+                    ));
+                }
+            }
+            pending.push(child.values_index);
+        }
+    }
+    let payload = data.to_sql_value(0)?;
+    let typed = cast_to(payload.logical_type(), ParsedExpression::from_value(&payload)?)?;
+    cast_to(value.logical_type(), typed)
 }
 
 fn struct_expression(value: &Value) -> Result<ParsedExpression> {

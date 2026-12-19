@@ -347,7 +347,7 @@ fn element_count(data: &[u8], offset: usize, is_large: bool) -> Result<(usize, u
 }
 
 /// `GetParquetVariantType`: the Parquet layout of an unshredded VARIANT.
-fn parquet_variant_type() -> LogicalType {
+pub fn parquet_variant_type() -> LogicalType {
     LogicalType::struct_type(vec![
         ("metadata".into(), LogicalType::BLOB),
         ("value".into(), LogicalType::BLOB),

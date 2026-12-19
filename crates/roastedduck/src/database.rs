@@ -517,6 +517,7 @@ impl StaticExtension {
             Self::Vss => crate::vss::register_catalog(system)?,
             Self::Excel => crate::excel::register(system)?,
             Self::Parquet => {
+                system.register_logical_type(roastedduck_parquet::variant::parquet_variant_type())?;
                 system.register_copy_function(roastedduck_parquet::copy::parquet_copy_function())?;
                 for set in roastedduck_parquet::parquet_table_functions() {
                     system.register_table_functions(set)?;
