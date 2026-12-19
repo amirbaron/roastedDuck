@@ -332,11 +332,16 @@ impl<'a> FilterPushdown<'a> {
         self.rewrite(child)
     }
 
-    /// DuckDB's `PushdownDistinct`: filters pass through a plain DISTINCT.
+    /// Volatile predicates must run once per distinct output row.
     fn pushdown_distinct(&mut self, mut op: LogicalOperator) -> Result<LogicalOperator> {
         if let LogicalKind::Distinct { order_by: None, .. } = &op.kind {
+            let volatile = self
+                .filters
+                .extract_if(.., |f| f.filter.is_volatile())
+                .map(|f| f.filter)
+                .collect();
             op.children = self.rewrite_children_with_self(std::mem::take(&mut op.children))?;
-            return Ok(op);
+            return Ok(Self::add_logical_filter(op, volatile));
         }
         self.finish_pushdown(op)
     }

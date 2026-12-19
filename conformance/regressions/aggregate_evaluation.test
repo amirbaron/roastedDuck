@@ -1,0 +1,39 @@
+# name: conformance/regressions/aggregate_evaluation.test
+# description: Filters and reused aggregates preserve evaluation counts and row multiplicity.
+# group: [regressions]
+
+statement ok
+SET threads = 1;
+
+statement ok
+CREATE TABLE samples AS SELECT * FROM (VALUES (1), (1), (2), (2), (3)) s(k);
+
+statement ok
+CREATE SEQUENCE output_calls;
+
+# The deterministic restriction reaches the scan, the volatile one sees two distinct keys.
+query II
+SELECT count(*), min(k) FROM (SELECT DISTINCT k FROM samples) d
+WHERE nextval('output_calls') <= 2 AND k >= 2;
+----
+2	2
+
+query I
+SELECT currval('output_calls');
+----
+2
+
+statement ok
+CREATE SEQUENCE input_calls;
+
+# Pulling the predicate up past DISTINCT would change the number of calls.
+query I
+SELECT count(*) FROM (SELECT DISTINCT k FROM samples WHERE nextval('input_calls') > 0) d
+JOIN (VALUES (1), (2), (3)) keys(k) USING (k);
+----
+3
+
+query I
+SELECT currval('input_calls');
+----
+5
