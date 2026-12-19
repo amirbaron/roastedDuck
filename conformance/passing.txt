@@ -1878,6 +1878,7 @@ test/sql/copy/csv/parallel/csv_parallel_buffer_size.test
 test/sql/copy/csv/parallel/csv_parallel_clickbench.test_slow
 test/sql/copy/csv/parallel/csv_parallel_new_line.test_slow
 test/sql/copy/csv/parallel/csv_parallel_null_option.test
+test/sql/copy/csv/parallel/csv_parallel_tpcds.test_slow
 test/sql/copy/csv/parallel/csv_parallel_tpch.test_slow
 test/sql/copy/csv/parallel/parallel_csv_hive_partitioning.test
 test/sql/copy/csv/parallel/parallel_csv_union_by_name.test
@@ -2114,6 +2115,7 @@ test/sql/copy/parquet/copy_option_validation.test
 test/sql/copy/parquet/copy_preserve_order.test_slow
 test/sql/copy/parquet/corrupt_stats.test
 test/sql/copy/parquet/crafted_rowgroup_huge_columns.test
+test/sql/copy/parquet/cte_batch_exchange.test
 test/sql/copy/parquet/decimal_filter.test
 test/sql/copy/parquet/delta_byte_array.test
 test/sql/copy/parquet/delta_byte_array_fixed_variable.test_slow
@@ -2141,6 +2143,7 @@ test/sql/copy/parquet/lineitem_arrow.test
 test/sql/copy/parquet/list_contains_row_group_pruning.test
 test/sql/copy/parquet/map_extract_row_group_pruning.test
 test/sql/copy/parquet/metadata_full.test
+test/sql/copy/parquet/multi_file/adaptive_filter_carryover.test
 test/sql/copy/parquet/multi_file/multi_file_filter_integer_types.test
 test/sql/copy/parquet/multi_file/multi_file_filter_mixed.test
 test/sql/copy/parquet/multi_file/multi_file_filter_struct.test
@@ -2200,6 +2203,7 @@ test/sql/copy/parquet/parquet_dictionary_zero_sum_aggregate.test
 test/sql/copy/parquet/parquet_empty_enum.test
 test/sql/copy/parquet/parquet_encoding_skip.test
 test/sql/copy/parquet/parquet_encrypted_tpch_httpfs.test_slow
+test/sql/copy/parquet/parquet_encryption.test
 test/sql/copy/parquet/parquet_encryption_null_key.test
 test/sql/copy/parquet/parquet_encryption_tpch.test_slow
 test/sql/copy/parquet/parquet_enum_test.test
@@ -2238,6 +2242,7 @@ test/sql/copy/parquet/parquet_metadata_glob.test_slow
 test/sql/copy/parquet/parquet_metadata_prepared.test
 test/sql/copy/parquet/parquet_nan.test
 test/sql/copy/parquet/parquet_nan_count.test
+test/sql/copy/parquet/parquet_nan_setting.test
 test/sql/copy/parquet/parquet_negative_chunk_size.test
 test/sql/copy/parquet/parquet_no_stats.test
 test/sql/copy/parquet/parquet_nullbyte.test
@@ -2277,6 +2282,7 @@ test/sql/copy/parquet/parquet_shredding_unsupported_types.test
 test/sql/copy/parquet/parquet_signed_zero.test
 test/sql/copy/parquet/parquet_silly.test
 test/sql/copy/parquet/parquet_sqlnull_write.test
+test/sql/copy/parquet/parquet_stats.test
 test/sql/copy/parquet/parquet_string_stats.test
 test/sql/copy/parquet/parquet_timestamptz_ns_as_timestamp.test
 test/sql/copy/parquet/parquet_union_by_name.test
@@ -2291,7 +2297,11 @@ test/sql/copy/parquet/parquet_wrong_geometry_types.test
 test/sql/copy/parquet/parquet_zstd.test
 test/sql/copy/parquet/partition_by_bind_issues.test
 test/sql/copy/parquet/read_ahead/readahead_active_jobs_hang.test
+test/sql/copy/parquet/read_ahead/readahead_budget_growth.test
+test/sql/copy/parquet/read_ahead/readahead_depth_learning.test
 test/sql/copy/parquet/read_ahead/readahead_depth_setting.test
+test/sql/copy/parquet/read_ahead/readahead_dynamic_pruning.test
+test/sql/copy/parquet/read_ahead/readahead_dynamic_pruning_nulls_first.test
 test/sql/copy/parquet/read_ahead/readahead_file_descriptor_limit.test
 test/sql/copy/parquet/read_ahead/readahead_file_descriptor_limit_threads.test
 test/sql/copy/parquet/read_ahead/readahead_io_budget.test_slow
@@ -2304,6 +2314,8 @@ test/sql/copy/parquet/read_ahead/readahead_parked_job_progress.test
 test/sql/copy/parquet/read_ahead/readahead_starved_consumers.test
 test/sql/copy/parquet/read_ahead/readahead_teardown_filter_uaf.test_slow
 test/sql/copy/parquet/read_ahead/readahead_teardown_uaf.test_slow
+test/sql/copy/parquet/read_ahead/readahead_waiting_consumers.test
+test/sql/copy/parquet/read_ahead/recheck_prefetch_log.test
 test/sql/copy/parquet/read_parquet_parameter.test
 test/sql/copy/parquet/read_single_parquet_file.test
 test/sql/copy/parquet/read_single_parquet_file_late_materialization.test
@@ -2372,6 +2384,7 @@ test/sql/copy/parquet/writer/parquet_write_string_distinct.test
 test/sql/copy/parquet/writer/parquet_write_strings.test
 test/sql/copy/parquet/writer/parquet_write_strings_v1.test
 test/sql/copy/parquet/writer/parquet_write_timestamp.test
+test/sql/copy/parquet/writer/parquet_write_tpcds.test_slow
 test/sql/copy/parquet/writer/parquet_write_tpch.test_slow
 test/sql/copy/parquet/writer/parquet_write_tpch_nested.test_slow
 test/sql/copy/parquet/writer/parquet_write_uhugeint.test
@@ -4643,6 +4656,7 @@ test/sql/storage/compression/alp/alp_simple_float.test
 test/sql/storage/compression/alp/alp_skip.test_slow
 test/sql/storage/compression/alp/alp_storage_version.test
 test/sql/storage/compression/alp/alp_stress_test.test_slow
+test/sql/storage/compression/alp/alp_tpcds.test_slow
 test/sql/storage/compression/alp/alp_tpch.test_slow
 test/sql/storage/compression/alp/alp_uncompressed_mode_regression.test_slow
 test/sql/storage/compression/alp/alp_uncompressed_mode_v1_4_0.test_slow
@@ -4673,6 +4687,7 @@ test/sql/storage/compression/alprd/alprd_simple_float.test
 test/sql/storage/compression/alprd/alprd_skip.test_slow
 test/sql/storage/compression/alprd/alprd_storage_version.test
 test/sql/storage/compression/alprd/alprd_stress_test.test_slow
+test/sql/storage/compression/alprd/alprd_tpcds.test_slow
 test/sql/storage/compression/alprd/alprd_tpch.test_slow
 test/sql/storage/compression/alprd/alprd_uncompressed_mode_regression.test_slow
 test/sql/storage/compression/alprd/alprd_uncompressed_mode_v1_4_0.test_slow
@@ -4958,6 +4973,7 @@ test/sql/storage/external_file_cache/external_file_cache_eviction_queue.test_slo
 test/sql/storage/external_file_cache/external_file_cache_low_mem.test_slow
 test/sql/storage/external_file_cache/external_file_cache_metadata_memory.test
 test/sql/storage/external_file_cache/external_file_cache_parquet.test_slow
+test/sql/storage/external_file_cache/external_file_cache_parquet_tpcds.test_slow
 test/sql/storage/external_file_cache/external_file_cache_parquet_tpch.test_slow
 test/sql/storage/external_file_cache/external_file_cache_spill.test_slow
 test/sql/storage/external_file_cache/external_file_cache_validate.test
@@ -5177,6 +5193,7 @@ test/sql/storage/test_unaligned_scan.test
 test/sql/storage/test_unique_index_checkpoint.test
 test/sql/storage/total_string_length_nested_types.test
 test/sql/storage/total_string_length_repeated_insert.test
+test/sql/storage/tpcds/tpcds_storage.test_slow
 test/sql/storage/tpch/tpch_storage.test_slow
 test/sql/storage/types/list/default_list.test
 test/sql/storage/types/list/empty_float_arrays.test
@@ -5577,6 +5594,8 @@ test/sql/tpcds/tpcds_reentrant.test_slow
 test/sql/tpcds/tpcds_sf0.test
 test/sql/tpcds/tpcds_sf001.test_slow
 test/sql/tpcds/tpcds_sf001_keys.test_slow
+test/sql/tpcds/tpcds_sf1.test_slow
+test/sql/tpcds/tpcds_sf1_no_order.test_slow
 test/sql/tpcds/tpcds_topn.test_slow
 test/sql/tpch/dbgen_error.test_slow
 test/sql/tpch/dbgen_nested_schema.test
