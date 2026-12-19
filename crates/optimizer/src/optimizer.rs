@@ -679,8 +679,12 @@ impl Optimizer {
             crate::row_number_rewriter::rewrite(&mut plan);
             Ok(plan)
         })?;
+        let plan = self.run(OptimizerType::TypePushdown, plan, |_, mut plan| {
+            crate::scalar_fn_pushdown::optimize(&mut plan, crate::scalar_fn_pushdown::Mode::Cast)?;
+            Ok(plan)
+        })?;
         self.run(OptimizerType::ScalarFnPushdown, plan, |_, mut plan| {
-            crate::scalar_fn_pushdown::optimize(&mut plan)?;
+            crate::scalar_fn_pushdown::optimize(&mut plan, crate::scalar_fn_pushdown::Mode::Scalar)?;
             Ok(plan)
         })
     }

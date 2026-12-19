@@ -21,7 +21,7 @@ use crate::error::CsvError;
 use crate::file_scan::{CsvFileScan, ValidatorLine};
 use crate::multi_file::{
     FileExpandResult, FileList, MultiFileBindData, MultiFileOptions, bind_options, combine_union_types,
-    create_file_list_with, hive_parse, multi_file_parameters, parse_paths,
+    hive_parse, multi_file_parameters,
 };
 use crate::options::{CsvReaderOptions, MultiFileOptionsView, SNIFF_SIZE};
 use crate::scanner::boundary::CsvIterator;
@@ -239,22 +239,30 @@ fn read_csv_file_filter_pushdown() -> roastedduck_function::FileFilterPushdown {
     }
 }
 
-/// `MultiFileFunction::PushdownType`: reads columns as other types.
-fn read_csv_type_pushdown(
+/// CSV converts the physical field directly. Path-derived columns are
+/// produced separately and cannot be retyped by the scanner.
+fn project_cast(
     bind_data: &dyn FunctionData,
-    new_types: &[(usize, LogicalType)],
-) -> Result<Arc<dyn FunctionData>> {
-    let data = bind_data
-        .as_any()
-        .downcast_ref::<ReadCsvData>()
-        .ok_or_else(|| Error::internal("read_csv type pushdown without bind data"))?;
-    let mut types = data.types.clone();
-    for (column, ty) in new_types {
-        if let Some(slot) = types.get_mut(*column) {
-            slot.clone_from(ty);
-        }
+    index: usize,
+    expression: roastedduck_function::ProjectionExpression<'_>,
+    ty: &LogicalType,
+) -> Option<Arc<dyn FunctionData>> {
+    let roastedduck_function::ProjectionExpression::Cast { .. } = expression else {
+        return None;
+    };
+    let data = bind_data.as_any().downcast_ref::<ReadCsvData>()?;
+    if data.reader_bind.filename_idx == Some(index)
+        || data
+            .reader_bind
+            .hive_partitioning_indexes
+            .iter()
+            .any(|(_, i)| *i == index)
+    {
+        return None;
     }
-    Ok(Arc::new(data.with_types(types)))
+    let mut types = data.types.clone();
+    *types.get_mut(index)? = ty.clone();
+    Some(Arc::new(data.with_types(types)))
 }
 
 fn options_view(file_options: &MultiFileOptions) -> MultiFileOptionsView {
@@ -560,13 +568,20 @@ fn read_csv_bind(function_name: &str, input: &TableFunctionBindInput<'_>) -> Res
     }
     let files = if single {
         file_options.auto_detect_hive_partitioning = false;
-        crate::multi_file::single_file(function_name, first)?
+        FileList { files: vec![crate::multi_file::FileEntry::single(function_name, first)?.path] }
     } else {
-        let paths = parse_paths(function_name, first)?;
-        create_file_list_with(function_name, &paths, "csv", file_options.allow_empty)?
+        crate::multi_file::expand_input(function_name, first, "csv", file_options.allow_empty)?
     };
     let mut options = CsvReaderOptions::default();
     for (key, value) in input.named_parameters {
+        if key.eq_ignore_ascii_case(b"file_row_number") {
+            if value.as_bool() == Some(true) {
+                return Err(Error::binder(
+                    "The file_row_number option is not supported by this reader",
+                ));
+            }
+            continue;
+        }
         if file_options.parse_option(key, value, &parse_type)? {
             continue;
         }
@@ -1436,6 +1451,9 @@ fn read_csv_function(name: &'static str, argument: LogicalType) -> TableFunction
             &["path"]
         };
         function.named_parameters = multi_file_parameters();
+        function
+            .named_parameters
+            .push(("file_row_number".to_owned(), LogicalType::BOOLEAN));
         function.named_parameters.extend(single_csv_parameters());
     }
     function.projection_pushdown = true;
@@ -1448,7 +1466,7 @@ fn read_csv_function(name: &'static str, argument: LogicalType) -> TableFunction
                 .is_some_and(|data| data.reader_bind.filename_idx.is_some());
             crate::multi_file::multi_file_virtual_columns(filename_option)
         }));
-        function.type_pushdown = Some(Arc::new(read_csv_type_pushdown));
+        function.projection_expression_pushdown = Some(Arc::new(project_cast));
         function.file_filter_pushdown = Some(read_csv_file_filter_pushdown());
     }
     // `CSVReaderSerialize`: DuckDB cannot serialize CSV scans.

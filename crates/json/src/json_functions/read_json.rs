@@ -112,15 +112,16 @@ pub(crate) fn json_reader_function(
     function
 }
 
-/// `MultiFileReader::CreateFunctionSet`: the VARCHAR and VARCHAR[] overloads.
+/// `MultiFileReader::CreateFunctionSet`: the string, list and variant overloads.
 fn function_set(name: &'static str, info: JsonScanInfo) -> TableFunctionSet {
     let mut set = TableFunctionSet::new(name);
     set.add(json_reader_function(name, info, LogicalType::VARCHAR));
     set.add(json_reader_function(
         name,
         info,
-        LogicalType::list(LogicalType::VARCHAR),
+        LogicalType::list(LogicalType::ANY),
     ));
+    set.add(json_reader_function(name, info, LogicalType::variant()));
     set
 }
 

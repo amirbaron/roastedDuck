@@ -865,7 +865,7 @@ fn bind_inputs(
             .any(|name| name.eq_ignore_ascii_case("file_row_number"))
         {
             return Err(Error::binder(
-                "Using file_row_number option on file with column named file_row_number is not supported",
+                "Option file_row_number adds column \"file_row_number\", but a column with this name is also in the file",
             ));
         }
         file_row_number_idx = Some(names.len());
@@ -2370,10 +2370,11 @@ fn serialize_multi_file_options(
 fn project_byte_length(
     bind_data: &dyn FunctionData,
     index: usize,
-    name: &[u8],
+    expression: roastedduck_function::ProjectionExpression<'_>,
     ty: &LogicalType,
 ) -> Option<Arc<dyn FunctionData>> {
     use crate::thrift::{Encoding, Type};
+    let roastedduck_function::ProjectionExpression::Scalar(name) = expression else { return None };
     if !matches!(name, b"strlen" | b"octet_length") || ty != &LogicalType::BIGINT {
         return None;
     }

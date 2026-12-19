@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_csv::multi_file::{
-    FileList, MultiFileBindData, MultiFileOptions, bind_options, create_file_list, parse_paths,
+    FileList, MultiFileBindData, MultiFileOptions, bind_options, create_file_list,
 };
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_function::{TableFunctionBindInput, TableFunctionBindOutput};
@@ -409,7 +409,6 @@ pub(crate) fn json_bind(
         .inputs
         .first()
         .ok_or_else(|| Error::internal("read_json without a file argument"))?;
-    let paths = parse_paths(function_name, first)?;
     let mut file_options = MultiFileOptions::default();
     let parse_type =
         |text: &str| crate::json_functions::json_transform::string_to_logical_type(Some(context), text);
@@ -421,9 +420,9 @@ pub(crate) fn json_bind(
     {
         file_options.parse_option(key, value, &parse_type)?;
     }
-    let files = roastedduck_csv::multi_file::create_file_list_with(
+    let files = roastedduck_csv::multi_file::expand_input(
         function_name,
-        &paths,
+        first,
         "json",
         file_options.allow_empty,
     )?;

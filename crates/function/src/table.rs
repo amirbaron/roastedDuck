@@ -70,10 +70,18 @@ pub type TableFunctionScan = Arc<
         + Sync,
 >;
 
+/// The operation requested on a physical column. A cast is distinct
+/// from a user-defined scalar with the same name.
+#[derive(Clone, Copy, Debug)]
+pub enum ProjectionExpression<'a> {
+    Scalar(&'a [u8]),
+    Cast { try_cast: bool },
+}
+
 /// Ask a reader to replace a physical input column with the result of
 /// a unary function. None keeps both the original scan and expression.
 pub type ProjectionExpressionPushdown = Arc<
-    dyn Fn(&dyn FunctionData, usize, &[u8], &LogicalType) -> Option<Arc<dyn FunctionData>>
+    dyn Fn(&dyn FunctionData, usize, ProjectionExpression<'_>, &LogicalType) -> Option<Arc<dyn FunctionData>>
         + Send
         + Sync,
 >;

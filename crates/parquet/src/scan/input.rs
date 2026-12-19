@@ -3,10 +3,10 @@
 //! with different hints.
 use std::sync::Arc;
 
-use roastedduck_common::{ByteString, Error, Result};
-use roastedduck_csv::multi_file::{FileList, create_file_list_with};
-use roastedduck_function::cast::ValueCast;
-use roastedduck_types::{LogicalType, LogicalTypeId, Value};
+use roastedduck_common::{ByteString, Result};
+use roastedduck_csv::multi_file::{FileEntry, FileList, create_file_list_with, file_entries};
+use roastedduck_function::external_file_cache::CacheValidationMode;
+use roastedduck_types::{LogicalType, Value};
 
 use super::{ParquetOptions, ParquetReader};
 
@@ -14,6 +14,7 @@ use super::{ParquetOptions, ParquetReader};
 pub(super) struct FileHints {
     pub size: Option<u64>,
     footer_size: Option<u64>,
+    validate_cache: Option<bool>,
     encryption: Option<crate::crypto::FooterKey>,
 }
 
@@ -22,62 +23,25 @@ impl FileHints {
         if let Some(key) = &self.encryption {
             options.encryption = Some(key.clone());
         }
+        if let Some(validate) = self.validate_cache {
+            options.cache_validation = if validate {
+                CacheValidationMode::ValidateAll
+            } else {
+                CacheValidationMode::NoValidation
+            };
+        }
         ParquetReader::open_with_footer(path, options, self.footer_size)
     }
-}
 
-fn size_option(value: &Value) -> Result<u64> {
-    value
-        .default_cast_as(&LogicalType::UBIGINT)?
-        .as_u64()
-        .ok_or_else(|| Error::invalid_input("Expected an unsigned file size"))
-}
-
-fn file_input(name: &str, input: &Value) -> Result<(ByteString, FileHints)> {
-    if input.is_null() {
-        return Err(Error::parser(format!(
-            "{name} reader cannot take NULL input as parameter"
-        )));
-    }
-    let mut hints = FileHints::default();
-    match input.logical_type().id() {
-        LogicalTypeId::Varchar => Ok((input.as_bytes().unwrap_or_default().into(), hints)),
-        LogicalTypeId::Variant => {
-            let unpacked = roastedduck_types::variant::VariantData::from_value(input)?
-                .ok_or_else(|| Error::parser(format!("{name} reader cannot take NULL input as parameter")))?
-                .to_sql_value(0)?;
-            file_input(name, &unpacked)
-        }
-        LogicalTypeId::Struct => {
-            let mut path = None;
-            let fields = input.logical_type().struct_children().unwrap_or_default();
-            for ((field, _), value) in fields.iter().zip(input.children().unwrap_or_default()) {
-                match field.to_ascii_lowercase().as_bytes() {
-                    b"filename" => {
-                        if value.is_null() || value.logical_type().id() != LogicalTypeId::Varchar {
-                            return Err(Error::parser(format!(
-                                "{name} reader requires the \"filename\" field of a file struct to be a non-NULL VARCHAR"
-                            )));
-                        }
-                        path = Some(ByteString::from(value.as_bytes().unwrap_or_default()));
-                    }
-                    _ if value.is_null() => {}
-                    b"footer_size" => hints.footer_size = Some(size_option(value)?),
-                    b"file_size" => hints.size = Some(size_option(value)?),
-                    b"encryption_key" => {
-                        hints.encryption = Some(crate::crypto::FooterKey(Arc::from(
-                            value.to_varchar_bytes()?.as_bytes(),
-                        )));
-                    }
-                    _ => {}
-                }
-            }
-            let path=path.ok_or_else(||Error::parser(format!("{name} reader requires a file struct to have a \"filename\" field holding the path of the file")))?;
-            Ok((path, hints))
-        }
-        _ => Err(Error::parser(format!(
-            "{name} reader can only take a list of strings, structs or variants as a parameter"
-        ))),
+    fn from_entry(entry: &FileEntry) -> Result<Self> {
+        Ok(Self {
+            size: entry.option("file_size", &LogicalType::UBIGINT)?.and_then(|value| value.as_u64()),
+            footer_size: entry.option("footer_size", &LogicalType::UBIGINT)?.and_then(|value| value.as_u64()),
+            validate_cache: entry.option("validate_external_file_cache", &LogicalType::BOOLEAN)?.and_then(|value| value.as_bool()),
+            encryption: entry.option("encryption_key", &LogicalType::VARCHAR)?.map(|key| {
+                crate::crypto::FooterKey(Arc::from(key.as_bytes().unwrap_or_default()))
+            }),
+        })
     }
 }
 
@@ -89,42 +53,23 @@ pub(super) struct Inputs {
 
 pub(super) fn expand(name: &str, input: &Value, single: bool, allow_empty: bool) -> Result<Inputs> {
     if single {
-        if input.is_null() {
-            return Err(Error::binder(format!("{name} requires a non-NULL file name")));
-        }
-        if !matches!(
-            input.logical_type().id(),
-            LogicalTypeId::Varchar | LogicalTypeId::Struct | LogicalTypeId::Variant
-        ) {
-            return Err(Error::binder(format!(
-                "{name} reads a single file - given as a VARCHAR path or as a file struct, not as {}",
-                input.logical_type()
-            )));
-        }
-        let (path, hints) = file_input(name, input)?;
+        let entry = FileEntry::single(name, input)?;
+        let hints = FileHints::from_entry(&entry)?;
         return Ok(Inputs {
-            paths: vec![path.clone()],
-            files: FileList { files: vec![path] },
+            paths: vec![entry.path.clone()],
+            files: FileList { files: vec![entry.path] },
             hints: vec![hints],
         });
     }
-    if input.is_null() {
-        return Err(Error::parser(format!(
-            "\"{name}\" cannot take NULL list as parameter"
-        )));
-    }
-    let entries = if input.logical_type().id() == LogicalTypeId::List {
-        input.children().unwrap_or_default()
-    } else {
-        std::slice::from_ref(input)
-    };
+    let entries = file_entries(name, input)?;
     let mut paths = Vec::new();
     let mut files = Vec::new();
     let mut hints = Vec::new();
     for entry in entries {
-        let (path, options) = file_input(name, entry)?;
-        let expanded = create_file_list_with(name, std::slice::from_ref(&path), "parquet", allow_empty)?;
-        for file in expanded.files {
+        let options = FileHints::from_entry(&entry)?;
+        let expanded = entry.expand("parquet", allow_empty)?;
+        let path = entry.path;
+        for file in expanded {
             let mut hint = options.clone();
             if hint.size.is_none()
                 && file != path

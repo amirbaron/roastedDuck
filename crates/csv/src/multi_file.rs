@@ -224,7 +224,8 @@ impl MultiFileOptions {
                 for (name, child) in names.iter().zip(value.children().unwrap_or_default()) {
                     if child.logical_type().id() != LogicalTypeId::Varchar {
                         return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                            "hive_types: '{name}' must be a VARCHAR, instead: '{}' was provided",
+                            "hive_types: \"{}\" must be a VARCHAR, instead: '{}' was provided",
+                            name.replace_byte(b'"', b"\"\""),
                             child.logical_type()
                         )));
                     }
@@ -445,67 +446,115 @@ impl FileList {
     }
 }
 
-/// Resolve the path of an individual multi-file entry without expanding it.
-fn file_path(name: &str, value: &Value) -> Result<ByteString> {
-    if value.is_null() {
-        return Err(Error::parser(format!(
-            "\"{name}\" reader cannot take NULL input as parameter"
-        )));
-    }
-    match value.logical_type().id() {
-        LogicalTypeId::Varchar => Ok(value.as_bytes().unwrap_or_default().into()),
-        LogicalTypeId::Variant => {
-            let Some(variant) = roastedduck_types::variant::VariantData::from_value(value)? else {
-                return Err(Error::parser(format!(
-                    "\"{name}\" reader cannot take NULL input as parameter"
-                )));
-            };
-            file_path(name, &variant.to_sql_value(0)?)
+/// A string names a pattern. A file struct names one literal file, even
+/// when its remaining fields are all NULL.
+#[derive(Debug)]
+pub struct FileEntry {
+    pub path: ByteString,
+    pub options: Option<Vec<(ByteString, Value)>>,
+}
+
+impl FileEntry {
+    fn parse(name: &str, input: &Value) -> Result<Self> {
+        if input.is_null() {
+            return Err(Error::parser(format!(
+                "\"{name}\" reader cannot take NULL input as parameter"
+            )));
         }
-        LogicalTypeId::Struct => {
-            let fields = value.logical_type().struct_children().unwrap_or_default();
-            let filename = fields.iter().zip(value.children().unwrap_or_default())
-                .find(|((field, _), _)| field.eq_ignore_ascii_case(b"filename"))
-                .map(|(_, value)| value)
-                .ok_or_else(|| Error::parser(format!(
+        match input.logical_type().id() {
+            LogicalTypeId::Varchar => Ok(Self {
+                path: input.as_bytes().unwrap_or_default().into(),
+                options: None,
+            }),
+            LogicalTypeId::Variant => {
+                let Some(variant) = roastedduck_types::variant::VariantData::from_value(input)? else {
+                    return Err(Error::parser(format!(
+                        "\"{name}\" reader cannot take NULL input as parameter"
+                    )));
+                };
+                Self::parse(name, &variant.to_sql_value(0)?)
+            }
+            LogicalTypeId::Struct => {
+                let mut path = None;
+                let mut options = Vec::new();
+                let fields = input.logical_type().struct_children().unwrap_or_default();
+                for ((field, _), value) in fields.iter().zip(input.children().unwrap_or_default()) {
+                    if field.eq_ignore_ascii_case(b"filename") {
+                        if value.is_null() || value.logical_type().id() != LogicalTypeId::Varchar {
+                            return Err(Error::parser(format!(
+                                "\"{name}\" reader requires the \"filename\" field of a file struct to be a non-NULL VARCHAR"
+                            )));
+                        }
+                        path = Some(ByteString::from(value.as_bytes().unwrap_or_default()));
+                    } else if !value.is_null() {
+                        options.push((field.clone(), value.clone()));
+                    }
+                }
+                let path = path.ok_or_else(|| Error::parser(format!(
                     "\"{name}\" reader requires a file struct to have a \"filename\" field holding the path of the file"
                 )))?;
-            if filename.is_null() || filename.logical_type().id() != LogicalTypeId::Varchar {
-                return Err(Error::parser(format!(
-                    "\"{name}\" reader requires the \"filename\" field of a file struct to be a non-NULL VARCHAR"
-                )));
+                Ok(Self { path, options: Some(options) })
             }
-            Ok(filename.as_bytes().unwrap_or_default().into())
+            _ => Err(Error::parser(format!(
+                "\"{name}\" reader can only take a list of strings, structs or variants as a parameter"
+            ))),
         }
-        _ => Err(Error::parser(format!(
-            "\"{name}\" reader can only take a list of strings, structs or variants as a parameter"
-        ))),
+    }
+
+    /// Convert on access. Unknown provider options need not be convertible.
+    pub fn option(&self, name: &str, ty: &LogicalType) -> Result<Option<Value>> {
+        let Some((_, value)) = self
+            .options
+            .iter()
+            .flatten()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name.as_bytes()))
+        else {
+            return Ok(None);
+        };
+        if let Ok(cast) = value.default_cast_as(ty)
+            && !cast.is_null()
+        {
+            return Ok(Some(cast));
+        }
+        Err(Error::invalid_input(roastedduck_common::byte_format!(
+            "Invalid value for file option \"{name}\" - expected a {ty}, but \"{}\" was provided",
+            value.to_varchar_bytes()?
+        )))
+    }
+
+    pub fn expand(&self, extension: &str, allow_empty: bool) -> Result<Vec<ByteString>> {
+        if self.options.is_some() {
+            roastedduck_function::file_system::verify_can_access_file(&self.path)?;
+            return Ok(vec![self.path.clone()]);
+        }
+        let mut files = glob_file_list_with(&self.path, Some(extension), allow_empty)?;
+        files.sort();
+        Ok(files)
+    }
+
+    /// `TableFunctionFileBindInput::GetFile`: no glob, list or directory expansion.
+    pub fn single(name: &str, input: &Value) -> Result<Self> {
+        if input.is_null() {
+            return Err(Error::binder(format!("{name} requires a non-NULL file name")));
+        }
+        if !matches!(
+            input.logical_type().id(),
+            LogicalTypeId::Varchar | LogicalTypeId::Struct | LogicalTypeId::Variant
+        ) {
+            return Err(Error::binder(format!(
+                "\"{name}\" reads a single file - given as a VARCHAR path or as a file struct, not as {}",
+                input.logical_type()
+            )));
+        }
+        let entry = Self::parse(name, input)?;
+        if entry.path.is_empty() {
+            return Err(Error::binder(format!("{name} requires a non-empty file name")));
+        }
+        Ok(entry)
     }
 }
 
-/// `TableFunctionFileBindInput::GetFile`: no glob, list or directory expansion.
-pub fn single_file(name: &str, input: &Value) -> Result<FileList> {
-    if input.is_null() {
-        return Err(Error::binder(format!("{name} requires a non-NULL file name")));
-    }
-    if !matches!(
-        input.logical_type().id(),
-        LogicalTypeId::Varchar | LogicalTypeId::Struct | LogicalTypeId::Variant
-    ) {
-        return Err(Error::binder(format!(
-            "\"{name}\" reads a single file - given as a VARCHAR path or as a file struct, not as {}",
-            input.logical_type()
-        )));
-    }
-    let path = file_path(name, input)?;
-    if path.is_empty() {
-        return Err(Error::binder(format!("{name} requires a non-empty file name")));
-    }
-    Ok(FileList { files: vec![path] })
-}
-
-/// `MultiFileReader::ParsePaths`.
-pub fn parse_paths(function_name: &str, input: &Value) -> Result<Vec<ByteString>> {
+pub fn file_entries(function_name: &str, input: &Value) -> Result<Vec<FileEntry>> {
     if input.is_null() {
         return Err(Error::parser(format!(
             "\"{function_name}\" cannot take NULL list as parameter"
@@ -516,11 +565,37 @@ pub fn parse_paths(function_name: &str, input: &Value) -> Result<Vec<ByteString>
             .children()
             .unwrap_or_default()
             .iter()
-            .map(|entry| file_path(function_name, entry))
+            .map(|entry| FileEntry::parse(function_name, entry))
             .collect()
     } else {
-        Ok(vec![file_path(function_name, input)?])
+        Ok(vec![FileEntry::parse(function_name, input)?])
     }
+}
+
+/// `MultiFileReader::ParsePaths`.
+pub fn parse_paths(function_name: &str, input: &Value) -> Result<Vec<ByteString>> {
+    Ok(file_entries(function_name, input)?
+        .into_iter()
+        .map(|file| file.path)
+        .collect())
+}
+
+pub fn expand_input(
+    function_name: &str,
+    value: &Value,
+    extension: &str,
+    allow_empty: bool,
+) -> Result<FileList> {
+    let mut files = Vec::new();
+    for entry in file_entries(function_name, value)? {
+        files.extend(entry.expand(extension, allow_empty)?);
+    }
+    if files.is_empty() && !allow_empty {
+        return Err(io_error(format!(
+            "\"{function_name}\" needs at least one file to read"
+        )));
+    }
+    Ok(FileList { files })
 }
 
 /// `MultiFileReader::CreateFileList`: expands the paths and globs (falling back to
@@ -560,7 +635,7 @@ struct GlobData {
 #[derive(Debug)]
 struct GlobFiles {
     expanded: Vec<ByteString>,
-    pending: VecDeque<ByteString>,
+    pending: VecDeque<FileEntry>,
     current: Option<Box<dyn roastedduck_function::registered_files::GlobResult>>,
     finished: bool,
 }
@@ -568,7 +643,7 @@ struct GlobFiles {
 impl GlobFiles {
     /// `GetExpandResult` ensures that up to the first two paths are available
     /// during binding. Later pages stay deferred until scan execution.
-    fn new(paths: Vec<ByteString>) -> Result<Self> {
+    fn new(paths: Vec<FileEntry>) -> Result<Self> {
         let mut files = Self {
             expanded: Vec::new(),
             pending: paths.into(),
@@ -589,11 +664,15 @@ impl GlobFiles {
                 }
                 self.current = None;
             }
-            let Some(path) = self.pending.pop_front() else {
+            let Some(FileEntry { path, options }) = self.pending.pop_front() else {
                 self.finished = true;
                 return Ok(false);
             };
             roastedduck_function::file_system::verify_can_access_file(&path)?;
+            if options.is_some() {
+                self.expanded.push(path);
+                return Ok(true);
+            }
             if let Some(fs) = roastedduck_function::registered_files::lookup(&path)
                 && let Some(source) = fs.glob_lazy(&path)?
             {
@@ -625,7 +704,7 @@ pub fn glob_functions() -> Vec<roastedduck_function::TableFunctionSet> {
                     .inputs
                     .first()
                     .ok_or_else(|| Error::internal("glob without a pattern"))?;
-                let files = Mutex::new(GlobFiles::new(parse_paths("glob", first)?)?);
+                let files = Mutex::new(GlobFiles::new(file_entries("glob", first)?)?);
                 Ok(TableFunctionBindOutput {
                     return_types: vec![LogicalType::VARCHAR],
                     names: vec!["file".into()],
@@ -654,7 +733,8 @@ pub fn glob_functions() -> Vec<roastedduck_function::TableFunctionSet> {
     };
     let mut set = TableFunctionSet::new("glob");
     set.add(function(LogicalType::VARCHAR));
-    set.add(function(LogicalType::list(LogicalType::VARCHAR)));
+    set.add(function(LogicalType::list(LogicalType::ANY)));
+    set.add(function(LogicalType::variant()));
     vec![set]
 }
 

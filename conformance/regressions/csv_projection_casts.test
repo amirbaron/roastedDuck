@@ -1,0 +1,68 @@
+# name: conformance/regressions/csv_projection_casts.test
+# description: A reader conversion must respect raw uses, TRY_CAST conflicts and filtering barriers.
+# group: [regressions]
+
+statement ok
+SET threads=1;
+
+statement ok
+COPY (SELECT v FROM (VALUES ('1'),('003'),('bad')) t(v)) TO '{TEST_DIR}/cast.csv' (HEADER);
+
+# The pushed cast invokes the reader's conversion rules, including ignore_errors.
+query I
+SELECT v::INTEGER FROM read_csv('{TEST_DIR}/cast.csv',ignore_errors=true);
+----
+1
+3
+
+query I
+SELECT try_cast(v AS INTEGER) FROM read_csv('{TEST_DIR}/cast.csv',ignore_errors=true);
+----
+1
+3
+
+query II
+SELECT v,try_cast(v AS INTEGER) FROM read_csv('{TEST_DIR}/cast.csv');
+----
+1	1
+003	3
+bad	NULL
+
+query I
+SELECT v::INTEGER FROM read_csv('{TEST_DIR}/cast.csv') WHERE v<>'bad';
+----
+1
+3
+
+query II
+SELECT try_cast(v AS INTEGER),try_cast(v AS BIGINT) FROM read_csv('{TEST_DIR}/cast.csv');
+----
+1	1
+3	3
+NULL	NULL
+
+statement ok
+SET disabled_optimizers='type_pushdown';
+
+query I
+SELECT try_cast(v AS INTEGER) FROM read_csv('{TEST_DIR}/cast.csv',ignore_errors=true);
+----
+1
+3
+NULL
+
+statement ok
+RESET disabled_optimizers;
+
+statement ok
+CREATE TABLE as_text(v VARCHAR);
+
+statement error
+INSERT INTO as_text SELECT v::INTEGER FROM read_csv('{TEST_DIR}/cast.csv');
+----
+Could not convert string "bad" to 'INTEGER'
+
+query I
+SELECT count(*) FROM as_text;
+----
+0

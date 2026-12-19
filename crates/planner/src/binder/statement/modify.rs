@@ -217,11 +217,31 @@ pub fn bind_insert(scope: &mut BindScope<'_>, stmt: &mut InsertStatement) -> Res
             None => bind_child_select(scope, &mut select.node)?,
         };
         check_column_count(expected_columns, bound.types.len(), columns_provided, &table_name)?;
+        // Keep an explicit SELECT conversion separate from a second cast
+        // imposed by the target column, as in ResolveInputProjection.
+        let mut source = bound.plan;
+        if matches!(source.kind, LogicalKind::Projection { .. })
+            && source
+                .expressions
+                .iter()
+                .zip(&expected_types)
+                .any(|(expr, target)| {
+                    matches!(expr.kind, crate::ExpressionKind::Cast(_)) && &expr.return_type != target
+                })
+        {
+            let columns = source
+                .column_bindings()
+                .into_iter()
+                .zip(&bound.types)
+                .map(|(binding, ty)| Expression::column_ref("", ty.clone(), binding, 0))
+                .collect();
+            source = LogicalOperator::projection(scope.generate_table_index(), columns, source);
+        }
         insert.add_child(cast_operator_to_types(
             scope.binder,
             &bound.types,
             &expected_types,
-            bound.plan,
+            source,
         )?);
     } else if stmt.default_values {
         insert.add_child(LogicalOperator::new(LogicalKind::DummyScan {
