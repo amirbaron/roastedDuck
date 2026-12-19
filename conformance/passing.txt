@@ -554,8 +554,11 @@ test/optimizer/common_subplan_projection_map.test
 test/optimizer/compare_blob.test
 test/optimizer/comparison_simplification.test
 test/optimizer/comparison_simplification_narrowing_casts.test
+test/optimizer/compressed_materialization.test_slow
+test/optimizer/compressed_materialization_geometry.test
 test/optimizer/compressed_materialization_grouping_sets.test
 test/optimizer/compressed_materialization_many_aggregates.test
+test/optimizer/compressed_materialization_variant.test
 test/optimizer/conjunction_simplification.test
 test/optimizer/constant_argument_errors_case.test
 test/optimizer/constant_argument_errors_like_regex.test
@@ -665,6 +668,11 @@ test/optimizer/pushdown/issue_18202.test
 test/optimizer/pushdown/issue_18603.test
 test/optimizer/pushdown/issue_18653.test_slow
 test/optimizer/pushdown/join_filter_pushdown.test
+test/optimizer/pushdown/join_filter_pushdown_any_join.test
+test/optimizer/pushdown/join_filter_pushdown_bloom_cast.test
+test/optimizer/pushdown/join_filter_pushdown_cast.test
+test/optimizer/pushdown/join_filter_pushdown_cast_variant.test
+test/optimizer/pushdown/join_filter_pushdown_integer_chain.test
 test/optimizer/pushdown/join_filter_pushdown_sample.test
 test/optimizer/pushdown/lateral_projection_evaluation.test
 test/optimizer/pushdown/mark_to_semi_projection_map.test
@@ -2165,6 +2173,7 @@ test/sql/copy/parquet/parquet_variant_leaf_types.test
 test/sql/copy/parquet/parquet_virtual_columns.test
 test/sql/copy/parquet/parquet_virtual_file_row_number.test
 test/sql/copy/parquet/parquet_write_codecs.test
+test/sql/copy/parquet/parquet_wrong_geometry_types.test
 test/sql/copy/parquet/parquet_zstd.test
 test/sql/copy/parquet/partition_by_bind_issues.test
 test/sql/copy/parquet/read_ahead/readahead_active_jobs_hang.test
@@ -3232,6 +3241,7 @@ test/sql/join/external/external_join_many_duplicates.test_slow
 test/sql/join/external/external_join_repartition_probe_side.test
 test/sql/join/external/external_join_runtime_filter.test
 test/sql/join/external/many_external_joins.test_slow
+test/sql/join/external/null_safe_runtime_filter_external.test
 test/sql/join/external/simple_external_join.test_slow
 test/sql/join/external/tpch_all_tables.test_slow
 test/sql/join/full_outer/full_outer_join_cache.test
@@ -3278,7 +3288,10 @@ test/sql/join/inner/join_cross_product.test
 test/sql/join/inner/list_join.test
 test/sql/join/inner/not_between_is_null.test
 test/sql/join/inner/null_safe_runtime_filter.test
+test/sql/join/inner/null_safe_runtime_filter_boundaries.test
+test/sql/join/inner/null_safe_runtime_filter_plan.test
 test/sql/join/inner/right_semi_dict_emission_dead_end.test
+test/sql/join/inner/test_dense_prefix_range_filter.test
 test/sql/join/inner/test_eq_ineq_join.test
 test/sql/join/inner/test_inner_join_filter_pushdown.test
 test/sql/join/inner/test_join.test
@@ -3293,6 +3306,7 @@ test/sql/join/inner/test_join_with_nulls.test_slow
 test/sql/join/inner/test_lt_join.test
 test/sql/join/inner/test_prefix_range_filter_allnull_pruning.test
 test/sql/join/inner/test_prefix_range_filter_non_utf8.test
+test/sql/join/inner/test_prefix_range_filter_pushdown.test
 test/sql/join/inner/test_prefix_range_filter_pushdown_strinline.test
 test/sql/join/inner/test_range_join.test
 test/sql/join/inner/test_unequal_join.test
@@ -3350,9 +3364,11 @@ test/sql/join/runtime_filter_equivalent_keys_plan.test
 test/sql/join/runtime_filter_recursive_routes.test
 test/sql/join/runtime_filter_route_effects.test
 test/sql/join/runtime_filter_routes.test
+test/sql/join/runtime_filter_routes_plan.test
 test/sql/join/runtime_filter_row_number.test
 test/sql/join/runtime_filter_scalar_pushdown.test
 test/sql/join/runtime_filter_scheduling.test
+test/sql/join/runtime_filter_target_safety.test
 test/sql/join/semianti/10406-anti-on-ints-strings.test
 test/sql/join/semianti/antijoin.test
 test/sql/join/semianti/constant_comparison_join.test
@@ -3596,6 +3612,7 @@ test/sql/optimizer/pushdown_extract_multiple_filters.test
 test/sql/optimizer/remove_unused_columns_nested_struct_cast.test
 test/sql/optimizer/secure_view_build_side.test_slow
 test/sql/optimizer/secure_view_fallible_functions.test
+test/sql/optimizer/secure_view_join_filter_pushdown.test
 test/sql/optimizer/secure_view_join_order.test
 test/sql/optimizer/secure_view_pushdown.test
 test/sql/optimizer/secure_view_pushdown_compression.test
