@@ -492,13 +492,18 @@ pub(crate) fn extract_structure(
     node: &mut StructureNode,
     ignore_errors: bool,
 ) -> Result<()> {
-    extract_structure_at(doc, val, node, ignore_errors, 0, false)
+    extract_structure_at(doc, val, node, ignore_errors, 0, false, false)
 }
 
 /// `JSONStructure::ExtractStructure` as schema inference runs it (`read_json`): a value
 /// nested [`MAX_RECURSION_DEPTH`] levels deep is an error.
-pub(crate) fn infer_structure(doc: &Doc<'_>, val: ValId, node: &mut StructureNode) -> Result<()> {
-    extract_structure_at(doc, val, node, true, 0, true)
+pub(crate) fn infer_structure(
+    doc: &Doc<'_>,
+    val: ValId,
+    node: &mut StructureNode,
+    geojson: bool,
+) -> Result<()> {
+    extract_structure_at(doc, val, node, true, 0, true, geojson)
 }
 
 /// One level of [`extract_structure`]: `val` is `depth` levels deep, which is an error from
@@ -510,9 +515,10 @@ fn extract_structure_at(
     ignore_errors: bool,
     depth: usize,
     limited: bool,
+    geojson: bool,
 ) -> Result<()> {
     roastedduck_common::stack::grow_every(depth, || {
-        extract_structure_level(doc, val, node, ignore_errors, depth, limited)
+        extract_structure_level(doc, val, node, ignore_errors, depth, limited, geojson)
     })
 }
 
@@ -523,6 +529,7 @@ fn extract_structure_level(
     ignore_errors: bool,
     depth: usize,
     limited: bool,
+    geojson: bool,
 ) -> Result<()> {
     if limited && depth >= MAX_RECURSION_DEPTH {
         return Err(Error::invalid_input(format!(
@@ -540,8 +547,11 @@ fn extract_structure_level(
             let description = node.get_or_create_description(LogicalTypeId::List);
             let child = description.get_or_create_element();
             for element in doc.arr_iter(val) {
-                extract_structure_at(doc, element, child, ignore_errors, child_depth, limited)?;
+                extract_structure_at(doc, element, child, ignore_errors, child_depth, limited, geojson)?;
             }
+        }
+        ValType::Obj if geojson && super::geojson::is_geometry(doc, val) => {
+            node.get_or_create_description(LogicalTypeId::Geometry);
         }
         ValType::Obj => {
             let description = node.get_or_create_description(LogicalTypeId::Struct);
@@ -568,7 +578,7 @@ fn extract_structure_level(
                     ci_keys.insert(lower, key_text.clone());
                 }
                 let child = description.get_or_create_child(&key_text);
-                extract_structure_at(doc, value, child, ignore_errors, child_depth, limited)?;
+                extract_structure_at(doc, value, child, ignore_errors, child_depth, limited, geojson)?;
             }
         }
         _ => {
@@ -992,6 +1002,7 @@ fn structure_to_type_level(
             );
             LogicalType::list(child)
         }
+        LogicalTypeId::Geometry => LogicalType::GEOMETRY,
         LogicalTypeId::Struct => structure_to_type_object(node, options, depth, null_type),
         LogicalTypeId::Varchar => desc
             .candidate_types

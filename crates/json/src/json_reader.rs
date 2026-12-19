@@ -398,6 +398,44 @@ fn next_json(buffer: &[u8], start: usize, size: usize) -> Option<usize> {
     (ptr != end).then_some(ptr)
 }
 
+/// Locate the top-level "features" opening bracket without materializing
+/// a collection. As upstream, a preceding contradictory "type" wins, but
+/// the features array can also precede the type.
+fn feature_collection_start(bytes: &[u8]) -> Option<usize> {
+    let end = bytes.len();
+    let mut pos = skip_whitespace(bytes, 0, end);
+    if *bytes.get(pos)? != b'{' {
+        return None;
+    }
+    pos += 1;
+    loop {
+        pos = skip_whitespace(bytes, pos, end);
+        match bytes.get(pos)? {
+            b',' => {
+                pos += 1;
+                continue;
+            }
+            b'"' => (),
+            _ => return None,
+        }
+        let key_end = next_json(bytes, pos, end - pos)?;
+        let key = bytes.get(pos..key_end)?;
+        pos = skip_whitespace(bytes, key_end, end);
+        if *bytes.get(pos)? != b':' {
+            return None;
+        }
+        pos = skip_whitespace(bytes, pos + 1, end);
+        if key == br#""features""# {
+            return (*bytes.get(pos)? == b'[').then_some(pos);
+        }
+        if key == br#""type""# && !bytes.get(pos..)?.starts_with(br#""FeatureCollection""#) {
+            return None;
+        }
+        bytes.get(pos)?;
+        pos = next_json(bytes, pos, end - pos)?;
+    }
+}
+
 /// `DetectFormatAndRecordType`: from the first buffer of a file.
 pub(crate) fn detect_format_and_record_type(buffer: &[u8]) -> (JsonFormat, JsonRecordType) {
     let size = buffer.len();
@@ -497,6 +535,8 @@ pub(crate) struct JsonReader {
     compression: FileCompressionType,
     pub(crate) format: JsonFormat,
     pub(crate) record_type: JsonRecordType,
+    geojson: bool,
+    feature_start: Option<usize>,
     handle: Option<JsonFileHandle>,
     /// The data (`buffer_size` bytes) followed by zero padding.
     buffer: Vec<u8>,
@@ -544,6 +584,8 @@ impl JsonReader {
             compression: options.compression.clone(),
             format: options.format,
             record_type: options.record_type,
+            geojson: options.geojson.unwrap_or(false),
+            feature_start: None,
             handle: None,
             buffer: Vec::new(),
             buffer_capacity: usize::try_from(options.maximum_object_size.saturating_mul(2))
@@ -599,6 +641,15 @@ impl JsonReader {
         let request = self.buffer_capacity.saturating_sub(PADDING_SIZE);
         let data = read_up_to(handle, request)?;
         if data.is_empty() {
+            return Ok(());
+        }
+        if self.geojson
+            && self.format == JsonFormat::AutoDetect
+            && let Some(offset) = feature_collection_start(&data)
+        {
+            self.format = JsonFormat::Array;
+            self.feature_start = Some(offset);
+            self.detected = Some(data);
             return Ok(());
         }
         let (format, record_type) = detect_format_and_record_type(&data);
@@ -739,11 +790,14 @@ impl JsonReader {
                 None => self.buffer_offset = self.buffer_size,
             }
         }
-        if first && !self.is_last && self.range.is_none() {
+        if first && !self.is_last && self.range.is_none_or(|range| range.start == 0) {
             if self.buffer_size >= 3 && self.buffer[..3] == [0xEF, 0xBB, 0xBF] {
                 self.buffer_offset = 3;
             }
             if self.format == JsonFormat::Array {
+                if let Some(offset) = self.feature_start {
+                    self.buffer_offset = offset;
+                }
                 self.skip_over_array_start()?;
             }
         }
@@ -772,6 +826,12 @@ impl JsonReader {
             )));
         }
         if self.buffer[self.buffer_offset] == b']' {
+            if self.feature_start.is_some() {
+                self.buffer_offset = size;
+                self.is_last = true;
+                self.handle = None;
+                return Ok(());
+            }
             self.buffer_offset = skip_whitespace(&self.buffer, self.buffer_offset + 1, size);
             if self.buffer_offset != size {
                 return Err(Error::invalid_input(roastedduck_common::byte_format!(
@@ -858,6 +918,14 @@ impl JsonReader {
             if self.format == JsonFormat::Array {
                 self.buffer_offset = skip_whitespace(&self.buffer, self.buffer_offset, size);
                 let c = self.buffer[self.buffer_offset];
+                if c == b']' && self.feature_start.is_some() {
+                    // Everything after the array belongs to the enclosing
+                    // collection, even if it spans additional read buffers.
+                    self.buffer_offset = size;
+                    self.is_last = true;
+                    self.handle = None;
+                    break;
+                }
                 if c == b',' || c == b']' {
                     self.buffer_offset += 1;
                 } else {
@@ -888,7 +956,21 @@ impl JsonReader {
         let parsed = if self.scan_type == JsonScanType::ReadJsonObjects {
             batch.arena.read(&self.buffer[start..start + json_size], true)
         } else {
-            read_insitu(&mut self.buffer, start, start + remaining, true, &mut batch.vals)
+            // In-situ parsing unescapes strings in the input buffer. Limit a
+            // recoverable error to its own line so it cannot edit the next one.
+            if self.ignore_errors && self.format == JsonFormat::NewlineDelimited {
+                // yyjson reads up to PADDING_SIZE bytes past the logical end.
+                // Supply real zero padding, then restore the next record.
+                let end = start + json_size;
+                let mut saved = [0; PADDING_SIZE];
+                saved.copy_from_slice(&self.buffer[end..end + PADDING_SIZE]);
+                self.buffer[end..end + PADDING_SIZE].fill(0);
+                let parsed = read_insitu(&mut self.buffer, start, end, true, &mut batch.vals);
+                self.buffer[end..end + PADDING_SIZE].copy_from_slice(&saved);
+                parsed
+            } else {
+                read_insitu(&mut self.buffer, start, start + remaining, true, &mut batch.vals)
+            }
         };
         let mut root = match parsed {
             Ok(result) => Some(result),

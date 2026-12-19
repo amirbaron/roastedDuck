@@ -31,6 +31,24 @@ fn kind_of(text: &[u8]) -> Option<Kind> {
         .find(|&k| name(k).as_bytes() == text)
 }
 
+/// Geometry recognition during inference is structural. A malformed
+/// position is diagnosed when the requested column is converted.
+pub(crate) fn is_geometry(doc: &Doc<'_>, v: ValId) -> bool {
+    let Some(kind) = doc
+        .obj_getn(v, b"type")
+        .filter(|&t| doc.is_str(t))
+        .and_then(|t| kind_of(doc.str(t)))
+    else {
+        return false;
+    };
+    let key: &[u8] = if kind == Kind::GeometryCollection {
+        b"geometries"
+    } else {
+        b"coordinates"
+    };
+    doc.obj_getn(v, key).is_some_and(|value| doc.is_arr(value))
+}
+
 fn invalid(reason: impl std::fmt::Display) -> Error {
     Error::invalid_input(format!("Invalid GeoJSON: {reason}"))
 }

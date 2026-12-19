@@ -194,7 +194,7 @@ fn sample_file(
         let doc = Doc::new(&batch.vals, reader.buffer());
         for &val in &batch.values[..next] {
             if let Some(val) = val {
-                infer_structure(&doc, val, node)?;
+                infer_structure(&doc, val, node, options.geojson.unwrap_or(false))?;
             }
         }
         remaining -= next as u64;
@@ -215,6 +215,62 @@ fn sample_file(
     stats.tuples_scanned += tuples;
     stats.files_scanned += 1;
     Ok(())
+}
+
+/// A Feature has a closed set of top-level members. An ordinary record
+/// can contain geometry columns without being a Feature.
+fn bind_feature(
+    ty: &LogicalType,
+    options: &mut JsonReaderOptions,
+    names: &mut Vec<roastedduck_common::ByteString>,
+    types: &mut Vec<LogicalType>,
+) -> Result<bool> {
+    let Some(fields) = ty.struct_children().filter(|_| ty.id() == LogicalTypeId::Struct) else {
+        return Ok(false);
+    };
+    let find = |key: &[u8]| fields.iter().find(|(name, _)| name.eq_ignore_ascii_case(key));
+    let (Some((_, geometry)), Some((_, properties))) = (find(b"geometry"), find(b"properties")) else {
+        return Ok(false);
+    };
+    if find(b"type").is_none() || fields.iter().any(|(name,_)| !matches!(name.to_ascii_lowercase().as_bytes(),b"type"|b"geometry"|b"properties"|b"id"|b"bbox")) {
+        return Ok(false);
+    }
+    if names.is_empty() {
+        let mut add =
+            |name: roastedduck_common::ByteString, child: &LogicalType, property: bool| -> Result<()> {
+                names.push(name);
+                types.push(remove_duplicate_struct_keys(child, options.ignore_errors)?);
+                options.feature_properties.push(property);
+                Ok(())
+            };
+        add("geometry".into(), geometry, false)?;
+        for name in ["id", "bbox"] {
+            if let Some((_, child)) = find(name.as_bytes()) {
+                add(name.into(), child, false)?;
+            }
+        }
+        if let Some(children) = properties
+            .struct_children()
+            .filter(|_| properties.id() == LogicalTypeId::Struct)
+        {
+            for (key, child) in children {
+                add(key.clone(), child, true)?;
+            }
+        } else {
+            add("properties".into(), properties, false)?;
+        }
+    } else {
+        // COPY takes its output schema from the target. Prefer a Feature-level
+        // id or bbox only when the member actually appeared in the sample.
+        options.feature_properties = names
+            .iter()
+            .map(|key| {
+                !matches!(key.to_ascii_lowercase().as_bytes(), b"id" | b"bbox" | b"geometry")
+                    || find(key).is_none()
+            })
+            .collect();
+    }
+    Ok(true)
 }
 
 /// `JSONScan::AutoDetect`: samples the files and derives the columns.
@@ -268,6 +324,10 @@ fn auto_detect(
     };
     let ty = structure_to_type(&node, inference, 0, &json_type());
     if options.record_type == JsonRecordType::AutoDetect {
+        if options.geojson == Some(true) && bind_feature(&ty, options, names, return_types)? {
+            options.record_type = JsonRecordType::Records;
+            return Ok(estimated_cardinality_per_file);
+        }
         options.record_type = if ty.id() == LogicalTypeId::Struct {
             JsonRecordType::Records
         } else {
@@ -290,7 +350,14 @@ fn auto_detect(
         }
     } else {
         return_types.push(remove_duplicate_struct_keys(&ty, options.ignore_errors)?);
-        names.push("json".into());
+        names.push(
+            if ty.id() == LogicalTypeId::Geometry {
+                "geometry"
+            } else {
+                "json"
+            }
+            .into(),
+        );
     }
     Ok(estimated_cardinality_per_file)
 }
@@ -327,6 +394,14 @@ pub(crate) fn bind_json_files(
                 "read_json requires a single column to be specified through the \"columns\" parameter when \"records\" is set to 'false'.",
             ));
         }
+    }
+    let geojson = *options.geojson.get_or_insert_with(|| {
+        let first = files.first_file().unwrap_or_default().to_ascii_lowercase();
+        first.ends_with(b".geojson") || first.ends_with(b".geojsonl")
+    });
+    if geojson && !options.auto_detect && !names.is_empty() && options.record_type == JsonRecordType::Records
+    {
+        options.record_type = JsonRecordType::AutoDetect;
     }
     let date_format_map = initialize_formats(&options)?;
     // Pipes are read once, here: sampling and scanning read the same data.
@@ -457,12 +532,14 @@ pub(crate) fn json_bind(
     {
         file_options.parse_option(key, value, &parse_type)?;
     }
-    let files = roastedduck_csv::multi_file::expand_input(
-        function_name,
-        first,
-        "json",
-        file_options.allow_empty,
-    )?;
+    let files = if function_name == "read_single_json_file" {
+        file_options.auto_detect_hive_partitioning = false;
+        let entry = roastedduck_csv::multi_file::FileEntry::single(function_name, first)?;
+        roastedduck_function::file_system::verify_can_access_file(&entry.path)?;
+        FileList{files:vec![entry.path]}
+    } else {
+        roastedduck_csv::multi_file::expand_input(function_name, first, "json", file_options.allow_empty)?
+    };
     let mut options = initialize_options(Some(info));
     for (key, value) in input.named_parameters {
         if file_options.parse_mapping(key, value, context)?
@@ -509,6 +586,7 @@ pub(crate) fn json_bind(
 
 /// `MultiFileBindCopy`: the reader of `COPY ... FROM ... (FORMAT json)`.
 pub(crate) fn json_copy_from_bind(
+    geojson: bool,
     context: &ClientContext,
     file_path: &[u8],
     copy_options: &roastedduck_common::CaseInsensitiveMap<
@@ -520,6 +598,9 @@ pub(crate) fn json_copy_from_bind(
 ) -> Result<JsonScanData> {
     let files = create_file_list("COPY", &[file_path.into()], "json")?;
     let mut options = initialize_options(None);
+    if geojson {
+        options.geojson = Some(true);
+    }
     let file_options = MultiFileOptions {
         auto_detect_hive_partitioning: false,
         ..MultiFileOptions::default()

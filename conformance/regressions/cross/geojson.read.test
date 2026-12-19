@@ -1,0 +1,35 @@
+# name: conformance/regressions/cross/geojson.read.test
+# description: Resolve Feature-level names and colliding properties across both 2.0.1 writers.
+# group: [regressions]
+
+require json
+
+require-env REGRESSION_CROSS_DIR
+
+query IIIII
+SELECT id,id_1,label,ST_AsText(geometry),bbox
+FROM read_json('${REGRESSION_CROSS_DIR}/places.geojson') ORDER BY id;
+----
+1	101	north	POINT Z (1 2 3)	[1.0, 2.0, 3.0, 1.0, 2.0, 3.0]
+2	102	south	LINESTRING (-1 0, 3 5)	[-1.0, 0.0, 3.0, 5.0]
+3	103	empty	POINT EMPTY	NULL
+4	104	NULL	NULL	NULL
+
+query II
+SELECT count(*),count(geometry) FROM read_single_json_file('${REGRESSION_CROSS_DIR}/places.geojsonl');
+----
+4	3
+
+statement ok
+CREATE TABLE features (geometry GEOMETRY, id INT, label VARCHAR);
+
+statement ok
+COPY features FROM '${REGRESSION_CROSS_DIR}/places.geojsonl' (FORMAT GEOJSON);
+
+query III
+SELECT id,ST_AsText(geometry),label FROM features ORDER BY id;
+----
+1	POINT Z (1 2 3)	north
+2	LINESTRING (-1 0, 3 5)	south
+3	POINT EMPTY	empty
+4	NULL	NULL

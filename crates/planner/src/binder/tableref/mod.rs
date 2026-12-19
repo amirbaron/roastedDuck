@@ -463,7 +463,12 @@ fn csv_replacement_scan(base: &BaseTableRef, alias: &[u8]) -> Result<Option<Tabl
         "read_duckdb"
     } else if can_replace("parquet") {
         "parquet_scan"
-    } else if can_replace("json") || can_replace("jsonl") || can_replace("ndjson") {
+    } else if can_replace("json")
+        || can_replace("jsonl")
+        || can_replace("ndjson")
+        || can_replace("geojson")
+        || can_replace("geojsonl")
+    {
         // The JSON extension's `ReadJSONReplacement`.
         "read_json_auto"
     } else if has_extension(&full_lower_name, "xlsx") {

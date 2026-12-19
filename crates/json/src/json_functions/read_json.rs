@@ -36,6 +36,7 @@ fn read_json_parameters() -> Vec<(String, LogicalType)> {
     parameters.extend(
         [
             ("schema", LogicalType::ANY),
+            ("geojson", LogicalType::BOOLEAN),
             ("columns", LogicalType::ANY),
             ("auto_detect", LogicalType::BOOLEAN),
             ("sample_size", LogicalType::BIGINT),
@@ -103,8 +104,21 @@ pub(crate) fn json_reader_function(
     function.projected_output = true;
     function.empty_column = true;
     function.parallel_scan = Some(json_parallel_scan());
-    function.get_virtual_columns = Some(Arc::new(json_virtual_columns));
-    function.file_filter_pushdown = Some(json_file_filter_pushdown());
+    if name == "read_single_json_file" {
+        function.positional_only_names = &["file"];
+        let multi = multi_file_parameters();
+        function.named_parameters.retain(|(key,_)| !matches!(key.as_str(),"maximum_sample_files"|"schema"|"file_row_number")
+            && !multi.iter().any(|(name,_)| name==key));
+    } else {
+        function.positional_only_names =
+            if function.arguments[0].id() == roastedduck_types::LogicalTypeId::List {
+                &["paths"]
+            } else {
+                &["path"]
+            };
+        function.get_virtual_columns = Some(Arc::new(json_virtual_columns));
+        function.file_filter_pushdown = Some(json_file_filter_pushdown());
+    }
     // `JSONScan::Serialize`: DuckDB cannot serialize JSON scans.
     function.serialize = Some(Arc::new(|_, _, _| {
         Err(roastedduck_common::Error::not_implemented(
@@ -141,7 +155,14 @@ pub(crate) fn read_json_functions() -> Vec<TableFunctionSet> {
         record_type: JsonRecordType::AutoDetect,
         auto_detect: true,
     };
+    let mut single = TableFunctionSet::new("read_single_json_file");
+    single.add(json_reader_function(
+        "read_single_json_file",
+        columns(JsonFormat::AutoDetect),
+        LogicalType::ANY,
+    ));
     vec![
+        single,
         function_set("read_json_objects", objects(JsonFormat::AutoDetect)),
         function_set("read_ndjson_objects", objects(JsonFormat::NewlineDelimited)),
         function_set("read_json_objects_auto", objects(JsonFormat::AutoDetect)),

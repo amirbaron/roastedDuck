@@ -136,6 +136,7 @@ struct Projection {
     /// The keys converted, and their types.
     names: Vec<roastedduck_common::ByteString>,
     types: Vec<LogicalType>,
+    feature_properties: Vec<bool>,
     error_unknown_key: bool,
 }
 
@@ -151,6 +152,7 @@ impl Projection {
     }
 
     fn new(data: &JsonScanData, column_ids: &[u64], keys: &[roastedduck_common::ByteString]) -> Self {
+        let mut feature_properties = Vec::new();
         let mut sources = Vec::with_capacity(column_ids.len());
         let mut names = Vec::new();
         let mut types = Vec::new();
@@ -180,6 +182,9 @@ impl Projection {
                         } else {
                             name
                         };
+                        if let Some(&from_properties) = data.options.feature_properties.get(index) {
+                            feature_properties.push(from_properties);
+                        }
                         names.push(name.clone());
                         types.push(data.column_type(id));
                         ColumnSource::Key(names.len() - 1)
@@ -196,6 +201,7 @@ impl Projection {
             && data.file_options.schema.is_empty();
         Self {
             sources,
+            feature_properties,
             names,
             types,
             error_unknown_key,
@@ -338,11 +344,55 @@ fn transform_hint(auto_detect: bool) -> &'static str {
     }
 }
 
+/// Transform Feature members and properties separately. The source position,
+/// independent of any output renaming, distinguishes an id from a property id.
+fn convert_features(
+    doc: &Doc<'_>,
+    batch: &ScanBatch,
+    projection: &Projection,
+    options: &mut TransformOptions,
+) -> Result<(Vec<Vector>, bool)> {
+    let mut columns: Vec<Option<Vector>> = vec![None; projection.names.len()];
+    for properties in [false, true] {
+        let indices: Vec<_> = projection
+            .feature_properties
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &property)| (properties == property).then_some(i))
+            .collect();
+        if indices.is_empty() {
+            continue;
+        }
+        let names: Vec<_> = indices.iter().map(|&i| projection.names[i].clone()).collect();
+        let types: Vec<_> = indices.iter().map(|&i| projection.types[i].clone()).collect();
+        let values: Vec<_>;
+        let objects = if properties {
+            values = batch.values.iter().map(|v| v.filter(|&v|doc.is_obj(v)).and_then(|v|doc.obj_getn(v,b"properties"))).collect();
+            &values
+        } else {
+            &batch.values
+        };
+        let (group, ok) = transform_object(doc, objects, &names, &types, options, false)?;
+        if !ok {
+            return Ok((Vec::new(), false));
+        }
+        for (index, column) in indices.into_iter().zip(group) {
+            columns[index] = Some(column);
+        }
+    }
+    let columns = columns
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| Error::internal("Incomplete GeoJSON projection"))?;
+    Ok((columns, true))
+}
+
 /// Converts the values of a batch into the projected key columns (`ReadJSONFunction` /
 /// `ReadJSONObjectsFunction`).
 fn convert_batch(
     data: &JsonScanData,
     projection: &Projection,
+    file_index: usize,
     reader: &JsonReader,
     batch: &ScanBatch,
 ) -> Result<Vec<Vector>> {
@@ -367,12 +417,18 @@ fn convert_batch(
         data.transform.strict_cast,
         data.transform.error_duplicate_key,
         data.transform.error_missing_key,
-        data.transform.error_unknown_key && projection.error_unknown_key,
+        // Unsampled files use explicit columns from the combined schema.
+        // Keep diagnosing unexpected fields in the sampled files.
+        data.transform.error_unknown_key
+            && projection.error_unknown_key
+            && (file_index as u64) < data.options.maximum_sample_files,
         Arc::clone(&data.casts),
     );
     options.delay_error = true;
     options.date_format_map = Some(Arc::clone(&data.date_format_map));
-    let (columns, success) = if data.options.record_type == JsonRecordType::Records {
+    let (columns, success) = if !projection.feature_properties.is_empty() {
+        convert_features(&doc, batch, projection, &mut options)?
+    } else if data.options.record_type == JsonRecordType::Records {
         let error_unknown_key = options.error_unknown_key;
         transform_object(
             &doc,
@@ -443,7 +499,7 @@ fn scan_next(
                     unit.file_index
                 };
                 let projection = &global.projections[index];
-                let columns = convert_batch(data, projection, reader, &local.batch)?;
+                let columns = convert_batch(data, projection, unit.file_index, reader, &local.batch)?;
                 *chunk = assemble(data, projection, unit.file_index, columns, count)?;
                 local.batch_index = unit.batch_index;
                 return Ok(true);

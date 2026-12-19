@@ -260,6 +260,7 @@ pub fn json_scalar_functions() -> Vec<ScalarFunctionSet> {
     functions.push(json_serialize_sql::deserialize_sql_function());
     functions.push(json_pretty::pretty_function());
     functions.extend(geojson::functions());
+    functions.push(json_create::feature::function());
     functions.push(json_object_ops::normalize_function());
     functions.push(json_object_ops::strip_nulls_function());
     functions.push(json_modify::insert_function());
