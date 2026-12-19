@@ -125,6 +125,56 @@ struct LeadLagState {
     prev: Vector,
 }
 
+/// Running NTH_VALUE needs only the number of qualifying rows still
+/// missing and the value to repeat after that row arrives. A selected
+/// NULL is final when the call respects NULLs.
+#[derive(Debug)]
+struct NthValueState {
+    remaining: u64,
+    value: Vector,
+    executor: ExpressionExecutor,
+}
+
+impl NthValueState {
+    fn index(wexpr: &WindowExpression) -> Option<u64> {
+        let index = wexpr.window.children.get(1)?;
+        if index.has_parameter() || !index.is_foldable() {
+            return None;
+        }
+        let value = ExpressionExecutor::evaluate_scalar(index).ok()?;
+        u64::try_from(value.as_i128()?.max(0)).ok()
+    }
+
+    fn execute(&mut self, input: &DataChunk, ignore_nulls: bool) -> Result<Vector> {
+        if self.remaining == 0 {
+            return Ok(self.value.clone());
+        }
+        let count = input.len();
+        if !ignore_nulls && self.remaining > count as u64 {
+            self.remaining -= count as u64;
+            return Ok(self.value.clone());
+        }
+        let mut values = DataChunk::default();
+        self.executor.execute(input, &mut values)?;
+        let argument = values.column(0);
+        for row in 0..count {
+            if ignore_nulls && argument.is_null(row) {
+                continue;
+            }
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.value = Vector::constant(&argument.get_value(row))?;
+                // Split the chunk containing the Nth value. Earlier rows
+                // stay NULL, including those before the first non-NULL.
+                let mut rows = vec![Some(row as u32); count];
+                rows[..row].fill(None);
+                return Ok(argument.select_rows(&rows));
+            }
+        }
+        Ok(self.value.clone())
+    }
+}
+
 /// The state of one function.
 #[derive(Debug)]
 enum FunctionState {
@@ -132,6 +182,7 @@ enum FunctionState {
     Constant(Vector),
     Aggregate(Box<AggregateState>),
     LeadLag(LeadLagState),
+    NthValue(Box<NthValueState>),
     /// Computed from the chunk alone (`row_number`, `last_value`).
     Stateless,
 }
@@ -195,10 +246,17 @@ impl PhysicalStreamingWindow {
             | ExpressionType::WindowRankDense
             | ExpressionType::WindowRowNumber => true,
             // Ignoring NULLs streams only for running frames.
-            ExpressionType::WindowFirstValue => !window.ignore_nulls || running,
-            ExpressionType::WindowLastValue => running,
+            ExpressionType::WindowFirstValue => {
+                !expression.is_volatile() && (!window.ignore_nulls || running)
+            }
+            ExpressionType::WindowLastValue => !expression.is_volatile() && running,
+            ExpressionType::WindowNthValue => {
+                running && !expression.is_volatile() && NthValueState::index(&wexpr).is_some()
+            }
             ExpressionType::WindowLag | ExpressionType::WindowLead => {
-                !window.ignore_nulls && LeadLagParameters::compute(&wexpr).is_some()
+                !window.ignore_nulls
+                    && LeadLagParameters::compute(&wexpr)
+                        .is_some_and(|params| params.offset >= 0 || !expression.is_volatile())
             }
             _ => false,
         })
@@ -252,6 +310,12 @@ impl PhysicalStreamingWindow {
                         distinct,
                     }))
                 }
+                ExpressionType::WindowNthValue => FunctionState::NthValue(Box::new(NthValueState {
+                    remaining: NthValueState::index(wexpr)
+                        .ok_or_else(|| Error::internal("non-streamable NTH_VALUE in streaming window"))?,
+                    value: Vector::constant_null(wexpr.return_type.clone()),
+                    executor: ExpressionExecutor::new(window.children.iter().take(1).cloned().collect()),
+                })),
                 ExpressionType::WindowFirstValue | ExpressionType::WindowLastValue => {
                     // The first row's value.
                     let mut executor =
@@ -325,6 +389,7 @@ impl PhysicalStreamingWindow {
                     }
                     result
                 }
+                (_, FunctionState::NthValue(nth)) => nth.execute(&input, wexpr.ignore_nulls())?,
                 (_, FunctionState::LeadLag(lead_lag)) => lead_lag.execute(wexpr, &input, delayed)?,
                 (other, _) => {
                     return Err(Error::not_implemented(format!(
@@ -406,7 +471,9 @@ impl AggregateState {
             .aggregate
             .as_ref()
             .ok_or_else(|| Error::internal("window aggregate without a function"))?;
-        let bind = roastedduck_function::aggregate::AggregateInput::with_bind_data(wexpr.window.bind_info.as_deref());
+        let bind = roastedduck_function::aggregate::AggregateInput::with_bind_data(
+            wexpr.window.bind_info.as_deref(),
+        );
         // The FILTER mask.
         let mut passes = vec![true; count];
         let mut filtered: Vec<u32> = (0..count as u32).collect();

@@ -142,8 +142,10 @@ impl AggregateExecutor {
             wexpr.window.distinct = false;
         }
         if aggregate.order_dependence != OrderDependence::OrderDependent
-            // An argument order that is a prefix of the partition order is implied.
-            || shared_orders(&wexpr.window.orders, &wexpr.window.arg_orders) == wexpr.window.arg_orders.len()
+            // DISTINCT can change the order of the aggregate inputs, even
+            // when the partition was sorted by exactly the same keys.
+            || (!wexpr.window.distinct
+                && shared_orders(&wexpr.window.orders, &wexpr.window.arg_orders) == wexpr.window.arg_orders.len())
         {
             wexpr.window.arg_orders.clear();
         }
@@ -325,6 +327,7 @@ impl AggregateExecutor {
                     &self.aggregator,
                     &global.inputs,
                     &global.filter_mask,
+                    group.partition_mask,
                     group.count,
                 )?);
                 Ok(())

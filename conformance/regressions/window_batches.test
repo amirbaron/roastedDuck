@@ -1,0 +1,41 @@
+# name: conformance/regressions/window_batches.test
+# description: Running NTH_VALUE, sorted DISTINCT and min with partition-constant n across vector boundaries.
+# group: [regressions]
+
+statement ok
+SET threads=1;
+
+query III
+SELECT count(x),min(x),max(x) FROM (
+    SELECT nth_value(nullif(i%2,0) * i,1025 IGNORE NULLS) OVER (
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) x
+    FROM range(6151) t(i)
+);
+----
+4102	2049	2049
+
+query I
+SELECT count(x) FROM (
+    SELECT nth_value(nullif(i,2048),2049) OVER (
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) x
+    FROM range(6145) t(i)
+);
+----
+0
+
+query T
+WITH t AS (SELECT i%3 AS k FROM range(113) t(i))
+SELECT list(DISTINCT k ORDER BY k) OVER (
+    ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM t LIMIT 1;
+----
+[0, 1, 2]
+
+query II
+WITH t AS (SELECT i, i//2053 AS g FROM range(2053*32) r(i)),
+     w AS (SELECT i,g,min(i,g%3+1) OVER (PARTITION BY g ORDER BY i) m FROM t)
+SELECT count(*) FILTER (WHERE m[1] <> g*2053),
+       count(*) FILTER (WHERE len(m) <> least(i%2053+1,g%3+1))
+FROM w;
+----
+0	0
