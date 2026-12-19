@@ -241,6 +241,11 @@ impl FilterPushdown<'_> {
                         return empty_result(op);
                     }
                 }
+                if let Some(residual) = join.predicate.take()
+                    && self.add_filter(residual)? == FilterResult::Unsatisfiable
+                {
+                    return empty_result(op);
+                }
             }
             _ => {}
         }
@@ -409,13 +414,21 @@ impl FilterPushdown<'_> {
         right_pushdown.generate_filters();
         let (left, right) = take_children(&mut op)?;
         let left = left_pushdown.rewrite(left)?;
-        let mut never_matches = false;
-        if let LogicalKind::AnyJoin { join_type, condition, .. } = &op.kind {
-            let join_type = *join_type;
-            let condition = (**condition).clone();
-            never_matches =
-                self.add_filter(condition)? == FilterResult::Unsatisfiable && join_type == JoinType::Left;
-        }
+        let predicate = match &op.kind {
+            LogicalKind::AnyJoin { condition, .. } => Some(condition.as_ref()),
+            LogicalKind::ComparisonJoin(join) if op_type == LogicalOperatorType::LogicalComparisonJoin => {
+                join.predicate.as_ref()
+            }
+            _ => None,
+        };
+        // Test ON separately from WHERE. Even a satisfiable residual must
+        // never become a post-join filter on the NULL-extended rows.
+        let never_matches = if let Some(expr) = predicate {
+            op.join_type() == Some(JoinType::Left)
+                && self.child().add_filter(expr.clone())? == FilterResult::Unsatisfiable
+        } else {
+            false
+        };
         let op = if never_matches {
             // The condition is never true: the right side contributes one NULL row.
             let null_side = self.null_row_of(right)?;

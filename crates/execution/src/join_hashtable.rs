@@ -625,6 +625,10 @@ impl JoinHashTable {
         self.bloom_filter.as_ref()
     }
 
+    pub(crate) fn keep_duplicate_keys(&mut self) {
+        self.insert_duplicate_keys = true;
+    }
+
     /// Turns this into the table of a correlated MARK join whose first
     /// `correlated_types.len()` conditions compare the correlated columns
     /// (`PhysicalHashJoin::InitializeHashTable`).
@@ -1968,6 +1972,7 @@ pub struct FullOuterScanState {
 /// (DuckDB's `JoinHashTable::ScanStructure`).
 #[derive(Debug)]
 pub struct ScanStructure {
+    residual: Option<(crate::ExpressionExecutor, Vec<LogicalType>)>,
     /// The current chain row of every probe row.
     pointers: Vec<RowPtr>,
     /// Number of probe rows still walking a chain.
@@ -1995,6 +2000,7 @@ pub struct ScanStructure {
 impl Default for ScanStructure {
     fn default() -> Self {
         Self {
+            residual: None,
             pointers: vec![RowPtr::NULL; STANDARD_VECTOR_SIZE],
             count: 0,
             sel_vector: Vec::with_capacity(STANDARD_VECTOR_SIZE),
@@ -2014,6 +2020,13 @@ impl Default for ScanStructure {
 }
 
 impl ScanStructure {
+    pub(crate) fn with_residual(residual: Option<(crate::ExpressionExecutor, Vec<LogicalType>)>) -> Self {
+        Self {
+            residual,
+            ..Self::default()
+        }
+    }
+
     /// Whether every chain is exhausted (`PointersExhausted`).
     pub fn pointers_exhausted(&self) -> bool {
         self.count == 0
@@ -2038,19 +2051,21 @@ impl ScanStructure {
                 self.next_inner_join(ht, &formats, left, result_types, result)
             }
             JoinType::Semi => {
-                self.scan_key_matches(ht, &formats)?;
+                self.scan_key_matches(ht, &formats, left)?;
                 join::construct_semi_or_anti_join_result(left, result, &self.found_match, true);
                 self.finished = true;
                 Ok(())
             }
             JoinType::Anti => {
-                self.scan_key_matches(ht, &formats)?;
+                self.scan_key_matches(ht, &formats, left)?;
                 join::construct_semi_or_anti_join_result(left, result, &self.found_match, false);
                 self.finished = true;
                 Ok(())
             }
             JoinType::Mark => self.next_mark_join(ht, &formats, keys, left, result),
-            JoinType::RightSemi | JoinType::RightAnti => self.next_right_semi_or_anti_join(ht, &formats),
+            JoinType::RightSemi | JoinType::RightAnti => {
+                self.next_right_semi_or_anti_join(ht, &formats, left)
+            }
             JoinType::Outer | JoinType::Left => self.next_left_join(ht, &formats, left, result_types, result),
             JoinType::Single => self.next_single_join(ht, &formats, left, result_types, result),
             JoinType::Invalid => Err(Error::internal("Unhandled join type in JoinHashTable")),
@@ -2065,33 +2080,69 @@ impl ScanStructure {
         ht: &JoinHashTable,
         keys: &ChunkFormat<'_>,
         with_no_match: bool,
+        left: Option<&DataChunk>,
     ) -> Result<usize> {
         self.chain_match_sel.clear();
         self.chain_match_sel
             .extend_from_slice(&self.sel_vector[..self.count]);
         self.chain_no_match_sel.clear();
-        let Some(matcher) = &ht.row_matcher_probe else {
-            ht.total_probe_matches
-                .fetch_add(self.count, std::sync::atomic::Ordering::Relaxed);
-            return Ok(self.count);
-        };
-        let no_match = if with_no_match {
-            Some(&mut self.chain_no_match_sel)
-        } else {
-            None
-        };
-        // SAFETY: the chain pointers of the selected rows are pinned rows of `ht`.
-        let matched = unsafe {
-            matcher.match_rows(
-                &ht.layout,
-                keys,
-                &mut self.chain_match_sel,
-                self.count,
+        if let Some(matcher) = &ht.row_matcher_probe {
+            let no_match = with_no_match.then_some(&mut self.chain_no_match_sel);
+            // SAFETY: the chain pointers of the selected rows are pinned rows of `ht`.
+            let matched = unsafe {
+                matcher.match_rows(
+                    &ht.layout,
+                    keys,
+                    &mut self.chain_match_sel,
+                    self.count,
+                    &self.pointers,
+                    no_match,
+                )?
+            };
+            self.chain_match_sel.truncate(matched);
+        }
+        if !self.chain_match_sel.is_empty()
+            && let Some((residual, types)) = &mut self.residual
+        {
+            let Some(left) = left else {
+                return Err(Error::internal("Residual predicate missing its candidate rows"));
+            };
+            // Evaluate the residual before setting either side's found flag.
+            // A rejected match must keep searching its chain and may still
+            // yield a null-extended output when the chain is exhausted.
+            let n = self.chain_match_sel.len();
+            let mut columns = join::slice_columns(left, &self.chain_match_sel);
+            Self::gather_build_columns(
+                ht,
                 &self.pointers,
-                no_match,
-            )?
-        };
-        self.chain_match_sel.truncate(matched);
+                Some(&self.chain_match_sel),
+                n,
+                types,
+                left.column_count(),
+                &mut [],
+                &mut columns,
+            )?;
+            let candidates = DataChunk::new(columns, n);
+            residual.select(&candidates, &mut self.advance_scratch)?;
+            if with_no_match {
+                // A rejected SEMI/ANTI candidate still has to visit the
+                // next build row for its key.
+                let mut passed = [false; STANDARD_VECTOR_SIZE];
+                for &idx in &self.advance_scratch {
+                    passed[idx as usize] = true;
+                }
+                for (idx, &row) in self.chain_match_sel.iter().enumerate() {
+                    if !passed[idx] {
+                        self.chain_no_match_sel.push(row);
+                    }
+                }
+            }
+            for idx in &mut self.advance_scratch {
+                *idx = self.chain_match_sel[*idx as usize];
+            }
+            std::mem::swap(&mut self.advance_scratch, &mut self.chain_match_sel);
+        }
+        let matched = self.chain_match_sel.len();
         ht.total_probe_matches
             .fetch_add(matched, std::sync::atomic::Ordering::Relaxed);
         Ok(matched)
@@ -2099,9 +2150,14 @@ impl ScanStructure {
 
     /// Finds the next chain rows with a match, advancing chains until some are found
     /// (`ScanInnerJoin`). The matches are in `chain_match_sel`.
-    fn scan_inner_join(&mut self, ht: &JoinHashTable, keys: &ChunkFormat<'_>) -> Result<usize> {
+    fn scan_inner_join(
+        &mut self,
+        ht: &JoinHashTable,
+        keys: &ChunkFormat<'_>,
+        left: &DataChunk,
+    ) -> Result<usize> {
         loop {
-            let result_count = self.resolve_predicates(ht, keys, false)?;
+            let result_count = self.resolve_predicates(ht, keys, false, Some(left))?;
             for &row in &self.chain_match_sel {
                 self.found_match[row as usize] = true;
             }
@@ -2192,7 +2248,7 @@ impl ScanStructure {
         self.rhs_pointers.clear();
         while self.count > 0 {
             let result_count = if self.last_match_count == 0 {
-                self.scan_inner_join(ht, keys)?
+                self.scan_inner_join(ht, keys, left)?
             } else {
                 std::mem::swap(&mut self.chain_match_sel, &mut self.last_sel);
                 std::mem::replace(&mut self.last_match_count, 0)
@@ -2260,9 +2316,14 @@ impl ScanStructure {
 
     /// Walks the chains until every probe row found a match or ran out, setting
     /// `found_match` (`ScanKeyMatches`).
-    fn scan_key_matches(&mut self, ht: &JoinHashTable, keys: &ChunkFormat<'_>) -> Result<()> {
+    fn scan_key_matches(
+        &mut self,
+        ht: &JoinHashTable,
+        keys: &ChunkFormat<'_>,
+        left: &DataChunk,
+    ) -> Result<()> {
         while self.count > 0 {
-            let match_count = self.resolve_predicates(ht, keys, true)?;
+            let match_count = self.resolve_predicates(ht, keys, true, Some(left))?;
             for &row in &self.chain_match_sel[..match_count] {
                 self.found_match[row as usize] = true;
             }
@@ -2275,11 +2336,16 @@ impl ScanStructure {
 
     /// RIGHT SEMI and RIGHT ANTI joins: marks the matched build rows; they are emitted by
     /// the final scan (`NextRightSemiOrAntiJoin`).
-    fn next_right_semi_or_anti_join(&mut self, ht: &JoinHashTable, keys: &ChunkFormat<'_>) -> Result<()> {
+    fn next_right_semi_or_anti_join(
+        &mut self,
+        ht: &JoinHashTable,
+        keys: &ChunkFormat<'_>,
+        left: &DataChunk,
+    ) -> Result<()> {
         let dead_end = RowPtr::from_ptr(ht.dead_end.as_ptr().cast::<u8>().cast_mut());
         while !self.pointers_exhausted() {
-            let result_count = self.resolve_predicates(ht, keys, false)?;
-            if ht.row_matcher_probe.is_none() {
+            let result_count = self.resolve_predicates(ht, keys, false, Some(left))?;
+            if ht.row_matcher_probe.is_none() && self.residual.is_none() {
                 // Equality only: the whole chain matches.
                 for i in 0..result_count {
                     let row = self.chain_match_sel[i] as usize;
@@ -2326,7 +2392,7 @@ impl ScanStructure {
         left: &DataChunk,
         result: &mut DataChunk,
     ) -> Result<()> {
-        self.scan_key_matches(ht, formats)?;
+        self.scan_key_matches(ht, formats, left)?;
         self.finished = true;
         let count = left.len();
         let Some(info) = &ht.correlated else {
@@ -2444,7 +2510,7 @@ impl ScanStructure {
     ) -> Result<()> {
         let mut result_sel: Vec<u32> = Vec::with_capacity(STANDARD_VECTOR_SIZE);
         while self.count > 0 {
-            let match_count = self.resolve_predicates(ht, keys, true)?;
+            let match_count = self.resolve_predicates(ht, keys, true, None)?;
             for &row in &self.chain_match_sel[..match_count] {
                 self.found_match[row as usize] = true;
                 result_sel.push(row);
@@ -2493,7 +2559,7 @@ impl ScanStructure {
         if ht.single_join_error_on_multiple_rows && !result_sel.is_empty() {
             // A second match for any row is an error.
             self.advance_pointers_of(ht, &result_sel);
-            if self.count > 0 && self.resolve_predicates(ht, keys, false)? > 0 {
+            if self.count > 0 && self.resolve_predicates(ht, keys, false, None)? > 0 {
                 return Err(Error::invalid_input(SCALAR_SUBQUERY_ERROR));
             }
             self.count = 0;

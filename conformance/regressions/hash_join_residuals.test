@@ -1,0 +1,79 @@
+# name: conformance/regressions/hash_join_residuals.test
+# description: Match flags belong to pairs satisfying the full ON clause, including across spill rounds.
+# group: [regressions]
+
+statement ok
+SET threads=2;
+
+statement ok
+SET debug_verify_serializer=true;
+
+statement ok
+CREATE TABLE orders AS SELECT * FROM (VALUES
+    (1,10,'a'), (1,2,'b'), (2,10,'c'), (3,NULL,'d'), (4,1,'e')
+) t(k,amount,label);
+
+statement ok
+CREATE TABLE offers AS SELECT * FROM (VALUES
+    (1,2,'low'), (1,9,'high'), (2,0,'exact'), (3,10,'unknown'), (5,20,'other')
+) t(k,bonus,tag);
+
+foreach external false true
+
+statement ok
+SET debug_force_external={external};
+
+# A rejected candidate does not mark the build row as matched. Both
+# rows with key 2 must be emitted separately. NULL fails the test too.
+query TT
+SELECT o.label,r.tag FROM orders o FULL JOIN offers r
+ON o.k=r.k AND o.amount+r.bonus>10
+ORDER BY o.label NULLS LAST,r.tag NULLS LAST;
+----
+a	high
+a	low
+b	high
+c	NULL
+d	NULL
+e	NULL
+NULL	exact
+NULL	other
+NULL	unknown
+
+# The selected columns omit both inputs of the residual.
+query TT
+SELECT o.label,r.tag FROM orders o LEFT JOIN offers r
+ON o.k=r.k AND o.amount+r.bonus>10 ORDER BY o.label,r.tag;
+----
+a	high
+a	low
+b	high
+c	NULL
+d	NULL
+e	NULL
+
+query T
+SELECT o.label FROM orders o SEMI JOIN offers r
+ON o.k=r.k AND o.amount+r.bonus>10 ORDER BY 1;
+----
+a
+b
+
+query T
+SELECT o.label FROM orders o ANTI JOIN offers r
+ON o.k=r.k AND o.amount+r.bonus>10 ORDER BY 1;
+----
+c
+d
+e
+
+# Across chunk boundaries there are two build rows per key. Only
+# every fourth probe has a qualifying partner.
+query III
+SELECT count(*),count(b.i),sum(b.i) FROM range(8192) a(i)
+LEFT JOIN range(16384) b(i)
+ON a.i=b.i%8192 AND (a.i%4)+(b.i//8192)>3;
+----
+8192	2048	25167872
+
+endloop

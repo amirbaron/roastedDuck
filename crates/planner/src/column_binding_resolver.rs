@@ -58,20 +58,19 @@ impl ColumnBindingResolver {
                 for condition in &mut join.conditions {
                     self.visit_expression(&mut condition.right)?;
                 }
-                let semi = matches!(join.join_type, JoinType::Semi | JoinType::Anti);
-                let has_predicate = join.predicate.is_some();
-                self.set_bindings(op);
-                if has_predicate {
-                    if semi {
-                        self.bindings.extend(op.children[1].column_bindings());
-                        self.types.extend(op.children[1].types.iter().cloned());
-                    }
-                    if let LogicalKind::ComparisonJoin(join) = &mut op.kind
-                        && let Some(predicate) = &mut join.predicate
-                    {
-                        self.visit_expression(predicate)?;
-                    }
+                if let Some(predicate) = &mut join.predicate {
+                    // A SEMI/ANTI join only emits one input. Its remaining
+                    // ON expression still sees the projected candidate pair.
+                    use crate::operator::map_list;
+                    self.bindings = map_list(left.column_bindings(), &join.left_projection_map);
+                    self.bindings
+                        .extend(map_list(right.column_bindings(), &join.right_projection_map));
+                    self.types = map_list(left.types.clone(), &join.left_projection_map);
+                    self.types
+                        .extend(map_list(right.types.clone(), &join.right_projection_map));
+                    self.visit_expression(predicate)?;
                 }
+                self.set_bindings(op);
                 Ok(())
             }
             LogicalOperatorType::LogicalDelimJoin => {

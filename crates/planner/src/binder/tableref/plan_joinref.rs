@@ -443,6 +443,24 @@ pub fn create_join(
             .with_expressions(arbitrary_expressions)
             .with_children(vec![join]));
         }
+        // A residual ON expression must be evaluated before null extension.
+        // Keep hashable keys separate so it only sees matching pairs.
+        if matches!(
+            join_type,
+            JoinType::Left | JoinType::Right | JoinType::Outer | JoinType::Semi | JoinType::Anti
+        ) && conditions.iter().any(|c| {
+            matches!(
+                c.comparison,
+                ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom
+            )
+        }) && !arbitrary_expressions.iter().any(Expression::has_subquery)
+        {
+            let mut join = LogicalComparisonJoin::new(join_type, LogicalOperatorType::LogicalComparisonJoin);
+            join.conditions = conditions;
+            join.predicate = conjunction(arbitrary_expressions);
+            return Ok(LogicalOperator::new(LogicalKind::ComparisonJoin(Box::new(join)))
+                .with_children(vec![left_child, right_child]));
+        }
         let mut predicates: Vec<Expression> = conditions
             .into_iter()
             .map(JoinCondition::into_expression)

@@ -484,7 +484,7 @@ impl Source for PhysicalHashJoin {
 
     fn local_source_state(&self, _: &ExecutionContext, _: &HashJoinGlobalSourceState) -> Result<Self::Local> {
         Ok(HashJoinLocalSourceState {
-            scan_structure: ScanStructure::default(),
+            scan_structure: self.new_scan(),
             ..HashJoinLocalSourceState::default()
         })
     }

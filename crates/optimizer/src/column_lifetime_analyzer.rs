@@ -288,6 +288,11 @@ impl<'a, 'b> ColumnLifetimeAnalyzer<'a, 'b> {
             return Ok(());
         }
         let is_asof = join.operator_type == LogicalOperatorType::LogicalAsofJoin;
+        // The hash join evaluates its residual on the projected pair.
+        // Keep predicate-only columns until that check has run.
+        if !is_asof && let Some(predicate) = &join.predicate {
+            self.visit_expression(predicate);
+        }
         let lhs_unused = self.unused_bindings(&op.children[0].column_bindings());
         let rhs_unused = self.unused_bindings(&op.children[1].column_bindings());
         self.standard_visit_operator(op)?;

@@ -1100,7 +1100,7 @@ impl Clone for LogicalOperator {
     }
 }
 
-fn map_list<T: Clone>(items: Vec<T>, projection_map: &[u64]) -> Vec<T> {
+pub(crate) fn map_list<T: Clone>(items: Vec<T>, projection_map: &[u64]) -> Vec<T> {
     if projection_map.is_empty() {
         return items;
     }

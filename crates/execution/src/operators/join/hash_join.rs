@@ -47,6 +47,8 @@ pub struct PhysicalHashJoin {
     /// The conditions, equalities first.
     conditions: Vec<JoinCondition>,
     hash_conditions: JoinHashTableConditions,
+    /// ON predicate evaluated on key matches before recording matched rows.
+    residual: Option<Expression>,
     /// Left input columns in the output (`lhs_output_columns`).
     lhs_output_columns: Vec<usize>,
     /// Right input columns stored besides the keys (`payload_columns`).
@@ -76,7 +78,7 @@ impl PhysicalHashJoin {
     pub fn new(
         types: Vec<LogicalType>,
         join_type: JoinType,
-        mut conditions: Vec<JoinCondition>,
+        conditions: Vec<JoinCondition>,
         left_projection_map: &[u64],
         right_projection_map: &[u64],
         delim_types: Vec<LogicalType>,
@@ -84,6 +86,53 @@ impl PhysicalHashJoin {
         left: PhysicalRef,
         right: PhysicalRef,
     ) -> Result<Self> {
+        Self::new_with_residual(
+            types,
+            join_type,
+            conditions,
+            left_projection_map,
+            right_projection_map,
+            delim_types,
+            single_join_error_on_multiple_rows,
+            left,
+            right,
+            None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "same inputs as the regular hash join plus the residual"
+    )]
+    pub(crate) fn new_with_residual(
+        types: Vec<LogicalType>,
+        join_type: JoinType,
+        mut conditions: Vec<JoinCondition>,
+        left_projection_map: &[u64],
+        right_projection_map: &[u64],
+        delim_types: Vec<LogicalType>,
+        single_join_error_on_multiple_rows: bool,
+        left: PhysicalRef,
+        right: PhysicalRef,
+        residual: Option<Expression>,
+    ) -> Result<Self> {
+        if residual.is_some()
+            && !matches!(
+                join_type,
+                JoinType::Inner
+                    | JoinType::Left
+                    | JoinType::Right
+                    | JoinType::Outer
+                    | JoinType::Semi
+                    | JoinType::Anti
+                    | JoinType::RightSemi
+                    | JoinType::RightAnti
+            )
+        {
+            return Err(Error::internal(
+                "Unsupported join type for a residual hash predicate",
+            ));
+        }
         reorder_conditions(&mut conditions);
         let mut build_columns_in_conditions = HashMap::new();
         for (index, condition) in conditions.iter().enumerate() {
@@ -106,7 +155,7 @@ impl PhysicalHashJoin {
         let mut payload_columns = Vec::new();
         let mut payload_types = Vec::new();
         let mut rhs_output_columns = Vec::new();
-        if !matches!(join_type, JoinType::Anti | JoinType::Semi | JoinType::Mark) {
+        if residual.is_some() || !matches!(join_type, JoinType::Anti | JoinType::Semi | JoinType::Mark) {
             let rhs_types = right.types();
             let right_columns: Vec<usize> = if right_projection_map.is_empty() {
                 (0..rhs_types.len()).collect()
@@ -129,19 +178,22 @@ impl PhysicalHashJoin {
                 }
             }
         }
-        let perfect_hash_candidate = conditions.first().is_some_and(|condition| {
-            is_perfect_hash_join_candidate(
-                join_type,
-                &hash_conditions.comparisons,
-                &condition.left.return_type,
-                right.types(),
-            )
-        });
+        // A perfect hash probe bypasses residual evaluation.
+        let perfect_hash_candidate = residual.is_none()
+            && conditions.first().is_some_and(|condition| {
+                is_perfect_hash_join_candidate(
+                    join_type,
+                    &hash_conditions.comparisons,
+                    &condition.left.return_type,
+                    right.types(),
+                )
+            });
         Ok(Self {
             types,
             join_type,
             conditions,
             hash_conditions,
+            residual,
             lhs_output_columns,
             payload_columns,
             payload_types,
@@ -171,6 +223,26 @@ impl PhysicalHashJoin {
         self.dynamic_or_filter_threshold = dynamic_or_filter_threshold;
         self.probe_cardinality = probe_cardinality;
         self
+    }
+
+    fn new_scan(&self) -> ScanStructure {
+        let residual = self.residual.as_ref().map(|expr| {
+            let mut types: Vec<_> = self
+                .lhs_output_columns
+                .iter()
+                .map(|&i| self.children[0].types()[i].clone())
+                .collect();
+            for &i in &self.rhs_output_columns {
+                let ty = if i < self.conditions.len() {
+                    &self.hash_conditions.types[i]
+                } else {
+                    &self.payload_types[i - self.conditions.len()]
+                };
+                types.push(ty.clone());
+            }
+            (ExpressionExecutor::new(vec![expr.clone()]), types)
+        });
+        ScanStructure::with_residual(residual)
     }
 
     /// `ShouldBuildBloomFilterInSink`. Ordinary in-memory joins build
@@ -232,6 +304,10 @@ impl PhysicalHashJoin {
             self.rhs_output_columns.clone(),
             self.single_join_error_on_multiple_rows,
         )?;
+        if self.residual.is_some() {
+            // Equal keys can give different ON results, even for SEMI/ANTI.
+            table.keep_duplicate_keys();
+        }
         // A correlated ANY() has one condition more than correlated columns: count rows
         // and non-NULL values per correlated group.
         if self.join_type == JoinType::Mark
@@ -318,7 +394,14 @@ impl PhysicalOperator for PhysicalHashJoin {
     }
 
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
-        super::comparison_join_params(self.join_type, &self.conditions, estimated_cardinality)
+        let mut params =
+            super::comparison_join_params(self.join_type, &self.conditions, estimated_cardinality);
+        if let Some(residual) = &self.residual
+            && let Some(text) = params.get_mut("Conditions")
+        {
+            *text = roastedduck_common::byte_format!("{}\n{}", text, residual.to_bytes());
+        }
+        params
     }
 }
 
@@ -1080,7 +1163,7 @@ impl Operator for PhysicalHashJoin {
         Ok(HashJoinProbeState {
             probe_executor: ExpressionExecutor::new(self.left_expressions()),
             join_keys: DataChunk::default(),
-            scan_structure: ScanStructure::default(),
+            scan_structure: self.new_scan(),
             probe_state: ProbeState::default(),
             perfect_hash_join_state: PerfectHashJoinState::default(),
             spill: None,

@@ -104,7 +104,10 @@ fn join_is_reorderable(op: &LogicalOperator) -> bool {
             if op.operator_type() == LogicalOperatorType::LogicalComparisonJoin =>
         {
             // 2.0.1: a join that selects its output by projection map keeps its place.
-            if !join.left_projection_map.is_empty() || !join.right_projection_map.is_empty() {
+            if join.predicate.is_some()
+                || !join.left_projection_map.is_empty()
+                || !join.right_projection_map.is_empty()
+            {
                 return false;
             }
             matches!(join.join_type, JoinType::Inner | JoinType::Semi | JoinType::Anti)

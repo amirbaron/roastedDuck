@@ -236,7 +236,10 @@ impl Constraints {
     }
 
     fn can_use_anti(&self, join: &LogicalComparisonJoin, right: &[ColumnBinding]) -> bool {
-        if self.nulls.is_empty() || right.iter().any(|b| self.required.contains(b)) {
+        if join.predicate.is_some()
+            || self.nulls.is_empty()
+            || right.iter().any(|b| self.required.contains(b))
+        {
             return false;
         }
         join.conditions.iter().any(|c| {

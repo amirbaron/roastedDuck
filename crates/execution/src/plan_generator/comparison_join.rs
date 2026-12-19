@@ -206,7 +206,7 @@ pub(crate) fn create_comparison_join(
                     join.join_type,
                     JoinType::Semi | JoinType::Anti | JoinType::RightAnti | JoinType::RightSemi | JoinType::Mark
                 );
-            equality && !(settings.prefer_range_joins && can_iejoin)
+            equality && (join.predicate.is_some() || !(settings.prefer_range_joins && can_iejoin))
         };
         if !uses_hash_join {
             // Only the hash join selects columns by projection map: plan the join over whole
@@ -235,10 +235,10 @@ pub(crate) fn create_comparison_join(
         can_merge = can_merge && join.conditions.len() == 1;
         can_iejoin = false;
     }
-    let prefer_range_joins = settings.prefer_range_joins && can_iejoin;
+    let prefer_range_joins = settings.prefer_range_joins && can_iejoin && join.predicate.is_none();
     if equality && !prefer_range_joins {
         return Ok(Arc::new(
-            PhysicalHashJoin::new(
+            PhysicalHashJoin::new_with_residual(
                 types,
                 join.join_type,
                 join.conditions,
@@ -248,6 +248,7 @@ pub(crate) fn create_comparison_join(
                 settings.scalar_subquery_error_on_multiple_rows,
                 left,
                 right,
+                join.predicate,
             )?
             .with_join_filters(
                 join.join_filters,

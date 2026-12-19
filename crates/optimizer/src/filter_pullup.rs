@@ -146,6 +146,7 @@ impl FilterPullup {
         }
         match &mut op.kind {
             LogicalKind::ComparisonJoin(join) => {
+                expressions.extend(join.predicate.take());
                 expressions.extend(
                     std::mem::take(&mut join.conditions)
                         .into_iter()

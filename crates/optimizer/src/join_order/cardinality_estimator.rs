@@ -316,14 +316,13 @@ impl CardinalityEstimator {
         };
         for (column, distinct) in stats.columns.iter().enumerate() {
             let key = ColumnBinding::new(relation_id as u64, column as u64);
-            let Some(domain) = self
-                .relation_set_stats
-                .iter_mut()
-                .find(|domain| domain.equivalent_relations.contains(&key))
-            else {
-                continue;
-            };
-            domain.domain = domain.domain.combine(distinct.total);
+            // A column can contribute to an equality component and to
+            // separate range comparisons. Each needs its own domain.
+            for domain in &mut self.relation_set_stats {
+                if domain.equivalent_relations.contains(&key) {
+                    domain.domain = domain.domain.combine(distinct.total);
+                }
+            }
         }
     }
 

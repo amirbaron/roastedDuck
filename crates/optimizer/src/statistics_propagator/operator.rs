@@ -950,6 +950,12 @@ impl StatisticsPropagator<'_> {
                         index += 1;
                         continue;
                     }
+                    // Retain the hash key if its residual still decides which
+                    // candidate pairs match.
+                    if join.predicate.is_some() && !is_asof {
+                        index += 1;
+                        continue;
+                    }
                     if condition_count > 1 {
                         self.removed_expressions = true;
                         join.conditions.remove(index);
