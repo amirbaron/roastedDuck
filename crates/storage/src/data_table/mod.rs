@@ -882,6 +882,21 @@ impl DataTable {
         self.row_groups.column_statistics(column)
     }
 
+    /// Statistics for all rows a scan can read, including inserts and
+    /// updates in the current transaction. Missing local statistics
+    /// cannot establish a bound or a NOT NULL guarantee.
+    pub fn visible_column_statistics(
+        self: &Arc<Self>,
+        local_storage: &LocalStorage,
+        column: usize,
+    ) -> Option<BaseStatistics> {
+        let mut stats = self.column_statistics(column)?;
+        if let Some(local) = local_storage.storage(self) {
+            stats.merge(&local.collection().column_statistics(column)?);
+        }
+        Some(stats)
+    }
+
     /// Replaces the distinct statistics of `column`, as `ANALYZE` computed them
     /// (`DataTable::SetDistinct`).
     pub fn set_distinct(&self, column: usize, distinct: Option<crate::statistics::DistinctStatistics>) {

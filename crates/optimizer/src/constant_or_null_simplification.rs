@@ -26,7 +26,7 @@ fn simplify_filters(
     let (LogicalKind::Filter { projection_map }, [input]) = (&op.kind, op.children.as_slice()) else {
         return Ok(op);
     };
-    let analyzer = NotNullExpressionAnalyzer::new(None);
+    let analyzer = NotNullExpressionAnalyzer::new(None).with_context(context);
     for predicate in &mut op.expressions {
         simplify(context, predicate, input, &analyzer, allow_folding)?;
         if boolean_constant(predicate) == Some(false) {

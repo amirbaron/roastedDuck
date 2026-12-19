@@ -57,11 +57,8 @@ pub fn table_column_statistics(
         return None;
     };
     let storage = table.storage.as_ref()?;
-    if context.transaction.local_storage().added_rows(storage) > 0 {
-        return None;
-    }
     let physical = table.logical_to_physical(usize::try_from(column).ok()?)?;
-    let stats = storage.column_statistics(physical)?;
+    let stats = storage.visible_column_statistics(context.transaction.local_storage(), physical)?;
     if column_index.is_pushdown_extract() {
         // The statistics of the extracted field (`TableStatistics::CopyStats`).
         return crate::statistics_propagator::pushdown_extract_statistics(

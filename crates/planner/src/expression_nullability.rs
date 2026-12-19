@@ -14,6 +14,7 @@ use crate::{ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOpera
 pub struct NotNullExpressionAnalyzer<'a> {
     /// The plan whose CTEs `CTE_REF`s resolve to, if any.
     plan_root: Option<&'a LogicalOperator>,
+    context: Option<&'a crate::ClientContext>,
 }
 
 /// The binding of a column reference of the current query level.
@@ -72,7 +73,11 @@ const fn join_preserves_child_non_nullability(join_type: JoinType, child_index: 
 /// The statistics of column `column` of the scanned base table, as the storage keeps
 /// them (DuckDB's `DuckTableEntry::GetStatistics`): none for the row id and generated
 /// columns.
-fn table_statistics(get: &crate::operator::LogicalGet, column: u64) -> Option<BaseStatistics> {
+fn table_statistics(
+    context: &crate::ClientContext,
+    get: &crate::operator::LogicalGet,
+    column: u64,
+) -> Option<BaseStatistics> {
     if column == COLUMN_IDENTIFIER_ROW_ID {
         return None;
     }
@@ -82,12 +87,20 @@ fn table_statistics(get: &crate::operator::LogicalGet, column: u64) -> Option<Ba
     };
     let storage = table.storage.as_ref()?;
     let physical = table.logical_to_physical(usize::try_from(column).ok()?)?;
-    storage.column_statistics(physical)
+    storage.visible_column_statistics(context.transaction.local_storage(), physical)
 }
 
 impl<'a> NotNullExpressionAnalyzer<'a> {
     pub const fn new(plan_root: Option<&'a LogicalOperator>) -> Self {
-        Self { plan_root }
+        Self { plan_root, context: None }
+    }
+
+    /// Without a query context only structural proofs are safe. The
+    /// committed statistics alone can miss transaction-local NULLs.
+    #[must_use]
+    pub const fn with_context(mut self, context: &'a crate::ClientContext) -> Self {
+        self.context = Some(context);
+        self
     }
 
     /// Whether `expression`, evaluated over the output of `op`, is never NULL (DuckDB's
@@ -191,7 +204,8 @@ impl<'a> NotNullExpressionAnalyzer<'a> {
                     return false;
                 }
                 // Unknown statistics are no proof.
-                table_statistics(get, column.index)
+                self.context
+                    .and_then(|context| table_statistics(context, get, column.index))
                     .is_some_and(|stats| stats.can_have_no_null() && !stats.can_have_null())
             }
             LogicalKind::CteRef {

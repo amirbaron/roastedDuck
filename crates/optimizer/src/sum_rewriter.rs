@@ -27,7 +27,7 @@ pub(crate) fn rewrite_functions(optimizer: &Optimizer, plan: &mut LogicalOperato
     let mut averages = HashSet::new();
     collect_averages(
         optimizer,
-        &NotNullExpressionAnalyzer::new(Some(plan)),
+        &NotNullExpressionAnalyzer::new(Some(plan)).with_context(optimizer.context()),
         plan,
         &mut averages,
     )?;

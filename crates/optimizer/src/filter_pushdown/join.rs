@@ -114,8 +114,11 @@ fn take_children(op: &mut LogicalOperator) -> Result<(LogicalOperator, LogicalOp
 /// Once a MARK join is reduced to SEMI, a null-safe equality is equivalent to regular equality
 /// if either join key is known not to be NULL; regular equality unlocks the run-time join
 /// filters (DuckDB 2.0.1's `SimplifyNullSafeSemiJoinConditions`).
-fn simplify_null_safe_semi_join_conditions(op: &mut LogicalOperator) {
-    let analyzer = crate::expression_nullability::NotNullExpressionAnalyzer::new(None);
+fn simplify_null_safe_semi_join_conditions(
+    context: &roastedduck_planner::ClientContext,
+    op: &mut LogicalOperator,
+) {
+    let analyzer = crate::expression_nullability::NotNullExpressionAnalyzer::new(None).with_context(context);
     let (left, right) = (&op.children[0], &op.children[1]);
     let LogicalKind::ComparisonJoin(join) = &op.kind else {
         return;
@@ -527,7 +530,7 @@ impl FilterPushdown<'_> {
         let right = right_pushdown.rewrite(right)?;
         op.children = vec![left, right];
         if op.join_type() == Some(JoinType::Semi) {
-            simplify_null_safe_semi_join_conditions(&mut op);
+            simplify_null_safe_semi_join_conditions(self.optimizer.context(), &mut op);
         }
         Ok(self.push_final_filters(op))
     }

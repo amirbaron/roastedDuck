@@ -44,6 +44,13 @@ const fn is_equality(comparison: ExpressionType) -> bool {
 
 /// Removes the redundant delim joins of `plan` (DuckDB's `Deliminator::Optimize`).
 pub fn deliminate(plan: &mut LogicalOperator) {
+    deliminate_with_context(plan, None);
+}
+
+pub(crate) fn deliminate_with_context(
+    plan: &mut LogicalOperator,
+    context: Option<&roastedduck_planner::ClientContext>,
+) {
     let mut candidates = Vec::new();
     find_candidates(plan, &mut Vec::new(), &mut candidates);
     for mut candidate in candidates {
@@ -63,6 +70,7 @@ pub fn deliminate(plan: &mut LogicalOperator) {
         let join_count = candidate.joins.len();
         for join in &candidate.joins {
             let removed = remove_join_with_delim_get(
+                context,
                 plan,
                 &candidate.path,
                 candidate.delim_get_count,
@@ -180,6 +188,7 @@ fn find_join_with_delim_get(
 /// DuckDB's `RemoveJoinWithDelimGet`: replaces the join at `join_path` by its non-delim
 /// side if the join is redundant.
 fn remove_join_with_delim_get(
+    context: Option<&roastedduck_planner::ClientContext>,
     plan: &mut LogicalOperator,
     delim_path: &[usize],
     delim_get_count: usize,
@@ -243,6 +252,7 @@ fn remove_join_with_delim_get(
     let join_conditions = comparison_join.conditions.clone();
     if !*all_equality_conditions
         && !remove_inequality_join_with_delim_get(
+            context,
             plan,
             delim_path,
             delim_get_count,
@@ -293,6 +303,7 @@ fn find_and_replace_bindings(bindings: &mut [ColumnBinding], op: &LogicalOperato
 /// DuckDB's `RemoveInequalityJoinWithDelimGet`: an inequality join with the delim scan
 /// can move its comparison into the delim join.
 fn remove_inequality_join_with_delim_get(
+    context: Option<&roastedduck_planner::ClientContext>,
     plan: &mut LogicalOperator,
     delim_path: &[usize],
     delim_get_count: usize,
@@ -362,7 +373,10 @@ fn remove_inequality_join_with_delim_get(
         current = next;
     }
     let delim_join_type = delim_join.join_type;
-    let nullability = NotNullExpressionAnalyzer::new(Some(&*plan));
+    let mut nullability = NotNullExpressionAnalyzer::new(Some(&*plan));
+    if let Some(context) = context {
+        nullability = nullability.with_context(context);
+    }
     let mut new_comparisons = Vec::with_capacity(traced_bindings.len());
     for (condition_index, traced) in traced_bindings.iter().enumerate() {
         let delim_comparison = delim_join.conditions[condition_index].comparison;

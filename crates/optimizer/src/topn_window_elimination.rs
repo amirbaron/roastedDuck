@@ -387,7 +387,7 @@ impl TopNWindowElimination<'_> {
             window_index,
             &mut group_projection_indexes,
         )?;
-        let mut params = Self::extract_parameters(
+        let mut params = self.extract_parameters(
             &window,
             window_index,
             &filter_expression,
@@ -782,6 +782,7 @@ impl TopNWindowElimination<'_> {
 
     /// DuckDB's `ExtractOptimizerParameters`.
     fn extract_parameters(
+        &self,
         window: &LogicalOperator,
         window_index: u64,
         filter_expression: &Expression,
@@ -818,7 +819,7 @@ impl TopNWindowElimination<'_> {
         } else {
             PayloadType::SingleColumn
         };
-        let nullability = NotNullExpressionAnalyzer::new(None);
+        let nullability = NotNullExpressionAnalyzer::new(None).with_context(self.optimizer.context());
         let mut can_be_null = !nullability.is_not_null(child, &order.expression);
         if !can_be_null
             && payload_type == PayloadType::SingleColumn

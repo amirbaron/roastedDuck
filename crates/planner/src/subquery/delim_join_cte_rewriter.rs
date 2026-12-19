@@ -1549,7 +1549,7 @@ impl GeneratedDedupRefEliminator<'_> {
         {
             return Ok(false);
         }
-        let nullability = NotNullExpressionAnalyzer::new(Some(root));
+        let nullability = NotNullExpressionAnalyzer::new(Some(root)).with_context(&self.binder.context);
 
         let mut traced_bindings = Vec::with_capacity(delim_conditions.len());
         for condition in delim_conditions {

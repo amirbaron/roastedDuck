@@ -485,8 +485,8 @@ impl Optimizer {
             Ok(plan)
         })?;
         // Redundant joins with duplicate-eliminated scans.
-        let plan = self.run(OptimizerType::Deliminator, plan, |_, mut plan| {
-            crate::deliminator::deliminate(&mut plan);
+        let plan = self.run(OptimizerType::Deliminator, plan, |optimizer, mut plan| {
+            crate::deliminator::deliminate_with_context(&mut plan, Some(optimizer.context()));
             Ok(plan)
         })?;
         let plan = self.run(OptimizerType::GroupingSets, plan, |optimizer, mut plan| {
