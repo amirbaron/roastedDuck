@@ -383,7 +383,7 @@ impl Report {
         };
         let total = |f: fn(&PairStats) -> usize| self.pairs.values().map(f).sum::<usize>();
         let mut out = String::new();
-        let _ = writeln!(out, "roastedduck cast oracle report (DuckDB 1.5.6 differential)");
+        let _ = writeln!(out, "roastedduck cast oracle report (DuckDB 2.0.1 differential)");
         let _ = writeln!(
             out,
             "pairs: {}  cases: {}  (each case runs as CAST and TRY_CAST; vector path rows: {})",
