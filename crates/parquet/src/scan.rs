@@ -1965,6 +1965,10 @@ fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunc
             }
         });
     function.named_parameters = read_parquet_parameters();
+    // DuckDB 2.0.1's MultiFileBindData does not support statement
+    // caching, and its Parquet scan has no serialization callbacks.
+    // Preserve the existing codec for explicitly serialized older plans.
+    function.verify_serialization = false;
     function.serialize = Some(Arc::new(serialize_parquet_scan));
     function.deserialize = Some(deserialize::scan);
     function.projection_pushdown = true;

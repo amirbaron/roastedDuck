@@ -1,0 +1,38 @@
+# name: conformance/regressions/parquet_plan_eligibility.test
+# description: Parquet scans retain optimizer statistics and decline JSON plan export
+# group: [regressions]
+
+require parquet
+
+require json
+
+statement ok
+SET debug_verify_serializer = true
+
+statement ok
+COPY (SELECT i, NULL::BIGINT AS k FROM range(100) t(i)) TO '{TEST_DIR}/eligibility.parquet'
+
+query II
+SELECT s.has_null, s.has_no_null
+FROM (SELECT stats(k) s FROM read_parquet('{TEST_DIR}/eligibility.parquet') LIMIT 1)
+----
+true	false
+
+query II
+SELECT s.has_null, s.has_no_null
+FROM (SELECT stats(k) s FROM parquet_scan('{TEST_DIR}/eligibility.parquet') LIMIT 1)
+----
+true	false
+
+query T
+SELECT json_extract_string(json_serialize_plan(
+    'SELECT * FROM read_parquet(''{TEST_DIR}/eligibility.parquet'')'
+), 'error_message')
+----
+Operator 'LOGICAL_GET' does not support serialization
+
+# Ordinary serializable plans still round-trip.
+query T
+SELECT json_extract_string(json_serialize_plan('SELECT 1'), 'error')
+----
+false

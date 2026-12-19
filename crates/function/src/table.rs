@@ -392,6 +392,9 @@ pub struct TableFunction {
     /// and `schema_name`); empty for a function not taken from a catalog.
     pub catalog_name: Arc<[u8]>,
     pub schema_name: Arc<[u8]>,
+    /// Whether the planner can round-trip this scan and expose it through
+    /// json_serialize_plan. A legacy wire reader does not imply support.
+    pub verify_serialization: bool,
     /// Writes the bind data, so that a serialized plan can bind the function again
     /// (DuckDB's `serialize` callback); without it a plan holds the call's arguments.
     pub serialize: Option<TableFunctionSerialize>,
@@ -440,6 +443,7 @@ impl TableFunction {
             projected_output: false,
             catalog_name: Arc::from(b"".as_slice()),
             schema_name: Arc::from(b"".as_slice()),
+            verify_serialization: true,
             serialize: None,
             deserialize: None,
         }

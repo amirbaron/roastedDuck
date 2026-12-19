@@ -19,9 +19,12 @@ use crate::generated::{logical_operator as properties, nodes};
 use crate::{LimitNodeType, LogicalOperatorType};
 
 impl LogicalOperator {
-    /// Whether DuckDB can serialize the operator (`SupportSerialization`): EXPLAIN,
-    /// PREPARE, EXECUTE, PRAGMA and CREATE SECRET cannot.
+    /// Eligibility for automatic plan verification and JSON plan export
+    /// (`LogicalOperator::SupportSerialization`).
     pub fn supports_serialization(&self) -> bool {
+        if let LogicalKind::Get(get) = &self.kind {
+            return get.function.verify_serialization;
+        }
         !matches!(
             self.kind,
             LogicalKind::Explain { .. }
