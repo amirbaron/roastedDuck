@@ -125,11 +125,13 @@ impl DeserializeObject for QueryNode {
                 ));
             }
         };
-        Ok(Self {
+        let result = Self {
             modifiers,
             cte_map,
             kind,
-        })
+        };
+        result.verify_deserialized()?;
+        Ok(result)
     }
 }
 
@@ -176,22 +178,19 @@ impl SerializeObject for SelectNode {
 impl DeserializeObject for SelectNode {
     fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
         let select_list: Vec<ParsedExpression> =
-            deserializer.read_property_with_default(200, "select_list")?;
-        let from_table: Box<TableRef> = required(
-            deserializer.read_property_with_default(201, "from_table")?,
-            "SelectNode",
-            "from_table",
-        )?;
+            crate::verify::read_select_list(deserializer, 200, "select_list")?;
+        let from_table: Box<TableRef> = crate::verify::read_from_table(deserializer, 201, "from_table")?;
         let where_clause: Option<Box<ParsedExpression>> =
             deserializer.read_property_with_default(202, "where_clause")?;
         let group_expressions: Vec<ParsedExpression> =
-            deserializer.read_property_with_default(203, "group_expressions")?;
+            crate::verify::read_select_list(deserializer, 203, "group_expressions")?;
         let group_sets: Vec<BTreeSet<u64>> = deserializer.read_property_with_default(204, "group_sets")?;
         let aggregate_handling: AggregateHandling = deserializer.read_property(205, "aggregate_handling")?;
         let having: Option<Box<ParsedExpression>> = deserializer.read_property_with_default(206, "having")?;
         let sample: Option<Box<SampleOptions>> = deserializer.read_property_with_default(207, "sample")?;
         let qualify: Option<Box<ParsedExpression>> =
             deserializer.read_property_with_default(208, "qualify")?;
+        crate::verify::verify_group_sets(&group_sets, group_expressions.len())?;
         Ok(Self {
             select_list,
             from_table,

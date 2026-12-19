@@ -250,7 +250,9 @@ impl<'m> Emitter<'m> {
         } else {
             member.rust_name.clone()
         };
-        let expr = if member.spec.base.is_some() {
+        let expr = if let Some(read) = member.config.and_then(|config| config.read_with) {
+            format!("{read}(deserializer, {id}, {tag:?})?")
+        } else if member.spec.base.is_some() {
             self.read_base_member(class, member)?
         } else {
             match self.read_default_expr(member)? {

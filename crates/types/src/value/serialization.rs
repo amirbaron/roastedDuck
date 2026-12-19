@@ -24,7 +24,11 @@ fn child_type(parent: &LogicalType, index: usize) -> Result<&LogicalType> {
             .map(|(_, ty)| ty),
         _ => None,
     };
-    child.ok_or_else(|| Error::serialization(format!("Failed to deserialize value: too many children for type {parent}")))
+    child.ok_or_else(|| {
+        Error::serialization(format!(
+            "Failed to deserialize value: too many children for type {parent}"
+        ))
+    })
 }
 
 /// Whether a child value's type is the one its parent implies (`SerializeTypeMatches`).
@@ -176,15 +180,24 @@ impl Value {
     /// child has already been validated while being deserialized.
     fn valid_deserialized_value(&self) -> bool {
         use LogicalTypeId as L;
-        let ty=self.logical_type();
-        let matches=|value:&Self,expected:&LogicalType| expected.id()==L::Any || value.logical_type()==expected;
+        let ty = self.logical_type();
+        let matches = |value: &Self, expected: &LogicalType| {
+            expected.id() == L::Any || value.logical_type() == expected
+        };
         let members = self.children().unwrap_or_default();
         let day = i128::from(Interval::MICROS_PER_DAY);
         match ty.id() {
-            L::Varchar => self.as_bytes().is_some_and(|text|std::str::from_utf8(text).is_ok()),
-            L::Enum => self.as_i128().is_some_and(|index|ty.enum_values().is_some_and(|items|index>=0 && index < items.len() as i128)),
-            L::Time => self.as_i128().is_some_and(|v|(0..=day).contains(&v)),
-            L::TimeNs => self.as_i128().is_some_and(|v|(0..=day*i128::from(Interval::NANOS_PER_MICRO)).contains(&v)),
+            L::Varchar => self
+                .as_bytes()
+                .is_some_and(|text| std::str::from_utf8(text).is_ok()),
+            L::Enum => self.as_i128().is_some_and(|index| {
+                ty.enum_values()
+                    .is_some_and(|items| index >= 0 && index < items.len() as i128)
+            }),
+            L::Time => self.as_i128().is_some_and(|v| (0..=day).contains(&v)),
+            L::TimeNs => self
+                .as_i128()
+                .is_some_and(|v| (0..=day * i128::from(Interval::NANOS_PER_MICRO)).contains(&v)),
             L::TimeTz => {
                 let Payload::I64(raw) = self.payload else {
                     return false;
@@ -198,7 +211,9 @@ impl Value {
                     .is_some_and(|v| v.unsigned_abs() < 10_u128.pow(u32::from(width)))
             }),
             L::Bit => match self.as_bytes() {
-                Some([padding,first,..]) if *padding < 8 => *padding == 0 || first.leading_ones() >= u32::from(*padding),
+                Some([padding, first, ..]) if *padding < 8 => {
+                    *padding == 0 || first.leading_ones() >= u32::from(*padding)
+                }
                 _ => false,
             },
             L::Struct | L::Tuple | L::Union => {

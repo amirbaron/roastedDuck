@@ -510,7 +510,14 @@ impl<'m> Emitter<'m> {
             );
             self.body.push_str(&body);
             let _ = writeln!(self.body, "        let kind = {kind_match};");
-            let _ = writeln!(self.body, "        Ok(Self {{ {fields} }})\n    }}\n}}\n");
+            if class.config.verify_deserialized {
+                let _ = writeln!(
+                    self.body,
+                    "        let result = Self {{ {fields} }};\n        result.verify_deserialized()?;\n        Ok(result)\n    }}\n}}\n"
+                );
+            } else {
+                let _ = writeln!(self.body, "        Ok(Self {{ {fields} }})\n    }}\n}}\n");
+            }
         }
         Ok(())
     }

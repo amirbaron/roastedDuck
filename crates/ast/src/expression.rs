@@ -445,7 +445,7 @@ impl DeserializeObject for FunctionExpression {
         let order_bys: Option<Box<ResultModifier>> =
             deserializer.read_property_with_default(204, "order_bys")?;
         let order_bys = match order_bys.map(|modifier| *modifier) {
-            None => OrderModifier { orders: Vec::new() },
+            None => return Err(Error::serialization("Failed to deserialize FUNCTION expression: missing ORDER BY modifier")),
             Some(ResultModifier::Order(order)) => order,
             Some(_) => {
                 return Err(Error::serialization(

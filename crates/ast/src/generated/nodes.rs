@@ -131,11 +131,8 @@ impl SerializeObject for FunctionArgument {
 impl DeserializeObject for FunctionArgument {
     fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
         let name: roastedduck_common::ByteString = deserializer.read_property_with_default(100, "name")?;
-        let expression: Box<ParsedExpression> = required(
-            deserializer.read_property_with_default(101, "expression")?,
-            "FunctionArgument",
-            "expression",
-        )?;
+        let expression: Box<ParsedExpression> =
+            crate::verify::read_required(deserializer, 101, "expression")?;
         Ok(Self { name, expression })
     }
 }

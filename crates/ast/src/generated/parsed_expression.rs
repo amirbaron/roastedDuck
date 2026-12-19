@@ -250,13 +250,15 @@ impl DeserializeObject for ParsedExpression {
                 ));
             }
         };
-        Ok(Self {
+        let result = Self {
             expression_type,
             alias,
             query_location,
             query_location_length,
             kind,
-        })
+        };
+        result.verify_deserialized()?;
+        Ok(result)
     }
 }
 
@@ -592,11 +594,7 @@ impl SerializeObject for SubqueryExpression {
 impl DeserializeObject for SubqueryExpression {
     fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
         let subquery_type: SubqueryType = deserializer.read_property(200, "subquery_type")?;
-        let subquery: Box<SelectStatement> = required(
-            deserializer.read_property_with_default(201, "subquery")?,
-            "SubqueryExpression",
-            "subquery",
-        )?;
+        let subquery: Box<SelectStatement> = crate::verify::read_required(deserializer, 201, "subquery")?;
         let child: Option<Box<ParsedExpression>> = deserializer.read_property_with_default(202, "child")?;
         let comparison_type: ExpressionType = deserializer.read_property(203, "comparison_type")?;
         Ok(Self {

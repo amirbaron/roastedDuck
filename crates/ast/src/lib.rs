@@ -38,6 +38,7 @@ mod result_modifier;
 pub mod schema_key;
 mod sql_statement;
 mod tableref;
+mod verify;
 pub mod visit;
 
 pub use create_sql::{

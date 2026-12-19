@@ -156,14 +156,16 @@ impl DeserializeObject for TableRef {
                 ));
             }
         };
-        Ok(Self {
+        let result = Self {
             alias,
             sample,
             query_location,
             query_location_length,
             external_dependency: crate::ExternalDependency::default(),
             kind,
-        })
+        };
+        result.verify_deserialized()?;
+        Ok(result)
     }
 }
 
@@ -366,11 +368,7 @@ impl SerializeObject for SubqueryRef {
 
 impl DeserializeObject for SubqueryRef {
     fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
-        let subquery: Box<SelectStatement> = required(
-            deserializer.read_property_with_default(200, "subquery")?,
-            "SubqueryRef",
-            "subquery",
-        )?;
+        let subquery: Box<SelectStatement> = crate::verify::read_required(deserializer, 200, "subquery")?;
         let column_name_alias: Vec<roastedduck_common::ByteString> =
             deserializer.read_property_with_default(201, "column_name_alias")?;
         Ok(Self {
@@ -485,6 +483,7 @@ impl DeserializeObject for ColumnDataRef {
             deserializer.read_property_with_default(200, "expected_names")?;
         let collection: Option<Box<ColumnDataCollection>> =
             deserializer.read_property_with_default(202, "collection")?;
+        crate::verify::verify_collection(collection.is_some())?;
         Ok(Self {
             expected_names,
             collection,
@@ -624,11 +623,7 @@ impl SerializeObject for AtClause {
 impl DeserializeObject for AtClause {
     fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
         let unit: roastedduck_common::ByteString = deserializer.read_property_with_default(1, "unit")?;
-        let expr: Box<ParsedExpression> = required(
-            deserializer.read_property_with_default(2, "expr")?,
-            "AtClause",
-            "expr",
-        )?;
+        let expr: Box<ParsedExpression> = crate::verify::read_required(deserializer, 2, "expr")?;
         Ok(Self { unit, expr })
     }
 }

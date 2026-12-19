@@ -92,6 +92,8 @@ pub struct ClassConfig {
     /// Where the spec's C++ `finalize_deserialization` code is ported, if not in a custom
     /// class (the generator refuses unported custom C++ code).
     pub finalize_ported_in: Option<&'static str>,
+    /// A tagged hierarchy whose invariants depend on its decoded variant.
+    pub verify_deserialized: bool,
     /// Rust statements run after the members are read into locals and before the object
     /// is built: the port of the spec's `methods` calls and `finalize_deserialization`.
     /// They may rebind locals (`let qualified_name = ...;`) and `return` early.
@@ -132,6 +134,7 @@ impl ClassConfig {
         serialize_discriminant: None,
         boxed: None,
         finalize_ported_in: None,
+        verify_deserialized: false,
         finalize: None,
         fields: &[],
         derives: &[],
@@ -183,6 +186,9 @@ pub struct FieldConfig {
     /// Rust expression computing the value to write (C++ `serialize_property` methods);
     /// may use `self` and `serializer`.
     pub serialize_with: Option<&'static str>,
+    /// A decoder for members with class-specific defaults or null diagnostics.
+    /// The decoder receives the deserializer, property id and property name.
+    pub read_with: Option<&'static str>,
     /// Property structs: the field's Rust type, where the hand-written type holds the
     /// member as another type that writes it the same way (a `usize` index, or a type
     /// of a crate the class's crate does not depend on).
@@ -209,6 +215,7 @@ impl FieldConfig {
         rename: None,
         required: false,
         serialize_with: None,
+        read_with: None,
         property_type: None,
         field_type: None,
         serialize_condition: None,
@@ -827,9 +834,7 @@ pub const CLASSES: &[ClassConfig] = &[
         class: "ParsedExpression",
         hand_written_clone: true,
         fields: &[rename("type", "expression_type")],
-        finalize_ported_in: Some(
-            "not ported: `VerifyDeserialized` only re-checks invariants the parser keeps",
-        ),
+        verify_deserialized: true,
         kind_context: Some(("expression_type: ExpressionType", "self.expression_type")),
         extra_variants: &[ExtraVariant {
             variant: "Bound",
@@ -920,7 +925,10 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "SubqueryExpression",
-        fields: &[required("subquery")],
+        fields: &[FieldConfig {
+            read_with: Some("crate::verify::read_required"),
+            ..required("subquery")
+        }],
         ..ClassConfig::DEFAULT
     },
     // query_node.json
@@ -928,9 +936,7 @@ pub const CLASSES: &[ClassConfig] = &[
         class: "QueryNode",
         hand_written_clone: true,
         strip_suffix: Some("_NODE"),
-        finalize_ported_in: Some(
-            "the CTE_NODE arm (`read_legacy_cte_node`); `VerifyDeserialized` is not ported",
-        ),
+        verify_deserialized: true,
         variant_names: &[
             ("RECURSIVE_CTE_NODE", "RecursiveCte"),
             ("UPDATE_QUERY_NODE", "Update"),
@@ -943,10 +949,23 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "SelectNode",
-        fields: &[required("from_table")],
-        finalize_ported_in: Some(
-            "not ported: a SELECT without `from_table` stays an error; grouping sets are checked by the binder",
-        ),
+        fields: &[
+            FieldConfig {
+                read_with: Some("crate::verify::read_from_table"),
+                ..required("from_table")
+            },
+            FieldConfig {
+                member: "select_list",
+                read_with: Some("crate::verify::read_select_list"),
+                ..FieldConfig::DEFAULT
+            },
+            FieldConfig {
+                member: "group_expressions",
+                read_with: Some("crate::verify::read_select_list"),
+                ..FieldConfig::DEFAULT
+            },
+        ],
+        finalize: Some("crate::verify::verify_group_sets(&group_sets,group_expressions.len())?;"),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1015,7 +1034,7 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "ColumnDataRef",
         fields: &[byte_strings("expected_names")],
-        finalize_ported_in: Some("the collection is a required member"),
+        finalize: Some("crate::verify::verify_collection(collection.is_some())?;"),
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1026,9 +1045,7 @@ pub const CLASSES: &[ClassConfig] = &[
     ClassConfig {
         class: "TableRef",
         hand_written_clone: true,
-        finalize_ported_in: Some(
-            "not ported: `VerifyDeserialized` only re-checks invariants the parser keeps",
-        ),
+        verify_deserialized: true,
         extra_fields: &[ExtraField {
             name: "external_dependency",
             ty: "crate::ExternalDependency",
@@ -1067,7 +1084,7 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "SubqueryRef",
-        fields: &[required("subquery"), byte_strings("column_name_alias")],
+        fields: &[FieldConfig {read_with:Some("crate::verify::read_required"),..required("subquery")}, byte_strings("column_name_alias")],
         ..ClassConfig::DEFAULT
     },
     ClassConfig {
@@ -1098,7 +1115,10 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "AtClause",
-        fields: &[required("expr")],
+        fields: &[FieldConfig {
+            read_with: Some("crate::verify::read_required"),
+            ..required("expr")
+        }],
         ..ClassConfig::DEFAULT
     },
     // statement.json
@@ -1805,7 +1825,10 @@ pub const CLASSES: &[ClassConfig] = &[
     },
     ClassConfig {
         class: "FunctionArgument",
-        fields: &[required("expression")],
+        fields: &[FieldConfig {
+            read_with: Some("crate::verify::read_required"),
+            ..required("expression")
+        }],
         ..ClassConfig::DEFAULT
     },
     ClassConfig {

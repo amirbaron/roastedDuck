@@ -3719,7 +3719,14 @@ pub(crate) fn pragma_query(name: impl AsRef<[u8]>, parameters: &[Value]) -> Resu
         b"metadata_info" => "SELECT * FROM pragma_metadata_info();".to_owned(),
         b"collations" => "SELECT * FROM pragma_collations() ORDER BY 1".to_owned(),
         b"show" => format!("SELECT * FROM pragma_show({});", quoted(&first()?)),
-        b"json_execute_serialized_sql" => roastedduck_json::execute_serialized_sql_pragma(&first()?)?,
+        b"json_execute_serialized_sql" => {
+            if parameters.first().is_some_and(Value::is_null) {
+                return Err(Error::binder(
+                    "json_execute_serialized_sql cannot execute NULL plan",
+                ));
+            }
+            roastedduck_json::execute_serialized_sql_pragma(&first()?)?
+        }
         b"version" => "SELECT * FROM pragma_version();".to_owned(),
         b"platform" => "SELECT * FROM pragma_platform();".to_owned(),
         b"extension_versions" => {

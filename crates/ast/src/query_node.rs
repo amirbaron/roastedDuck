@@ -123,7 +123,11 @@ impl DeserializeObject for SetOperationNode {
         let left: Option<Box<QueryNode>> = deserializer.read_property_with_default(201, "left")?;
         let right: Option<Box<QueryNode>> = deserializer.read_property_with_default(202, "right")?;
         let setop_all = deserializer.read_property_with_explicit_default(203, "setop_all", true)?;
-        let children: Vec<QueryNode> = deserializer.read_property_with_default(204, "children")?;
+        let children: Vec<Option<QueryNode>> = deserializer.read_property_with_default(204, "children")?;
+        let children = children
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Error::serialization("SetOperationNode children cannot be NULL"))?;
         let children = match (left, right, children.is_empty()) {
             (Some(left), Some(right), true) => vec![*left, *right],
             (None, None, false) => children,

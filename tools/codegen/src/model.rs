@@ -258,6 +258,7 @@ impl Model {
                 );
             }
             if spec.finalize_deserialization.is_some()
+                && !class.config.verify_deserialized
                 && class.config.finalize_ported_in.is_none()
                 && class.config.finalize.is_none()
             {
