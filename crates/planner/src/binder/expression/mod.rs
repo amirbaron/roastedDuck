@@ -625,7 +625,7 @@ fn bind_collate<B: ExpressionBinder + ?Sized>(
 }
 
 /// The path argument of `variant[...]` / `variant.field` (DuckDB's
-/// `BindExpression(OperatorExpression &)`): a numeric constant index becomes UINTEGER,
+/// `BindExpression(OperatorExpression &)`): an integral constant index becomes UINTEGER,
 /// a constant field name its VARCHAR text.
 fn variant_path_constant(path: &mut ParsedExpression, index: bool) -> Result<()> {
     use roastedduck_function::cast::ValueCast;
@@ -638,7 +638,7 @@ fn variant_path_constant(path: &mut ParsedExpression, index: bool) -> Result<()>
     };
     let value = if index {
         let ty = value.logical_type();
-        if !(ty.is_numeric() || ty.id() == LogicalTypeId::IntegerLiteral) {
+        if !(ty.is_integral() || ty.id() == LogicalTypeId::IntegerLiteral) {
             return Ok(());
         }
         value.default_cast_as(&LogicalType::UINTEGER)?

@@ -1113,6 +1113,7 @@ impl ColumnRemap {
             &BindInput {
                 argument_types: &argument_types,
                 constants: &values,
+                constant_errors: &[],
                 aliases: &[],
                 names: &[],
                 client: &data.client,

@@ -284,6 +284,9 @@ pub struct BindInput<'a> {
     pub argument_types: &'a [LogicalType],
     /// The value of each argument that is a foldable constant, `None` otherwise.
     pub constants: &'a [Option<Value>],
+    /// Errors evaluating foldable arguments. A bind callback that requires a
+    /// value can propagate its error without evaluating other arguments twice.
+    pub constant_errors: &'a [(usize, roastedduck_common::Error)],
     /// The alias of each argument expression (`a := x` names, or the column name of a
     /// column reference).
     pub aliases: &'a [roastedduck_common::ByteString],
@@ -303,6 +306,17 @@ pub struct BindInput<'a> {
     pub aggregates: Option<&'a dyn AggregateResolver>,
     /// The lambda argument, for lambda functions.
     pub lambda: Option<&'a LambdaInput>,
+}
+
+impl BindInput<'_> {
+    /// Read a required constant. A non-foldable expression has no value,
+    /// whereas a failed attempt to fold one preserves its original error.
+    pub fn constant_argument(&self, index: usize) -> Result<Option<&Value>> {
+        if let Some((_, error)) = self.constant_errors.iter().find(|(arg, _)| *arg == index) {
+            return Err(error.clone());
+        }
+        Ok(self.constants.get(index).and_then(Option::as_ref))
+    }
 }
 
 /// Specialises a chosen overload for a call (DuckDB's `bind_scalar_function_t`).

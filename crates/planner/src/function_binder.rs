@@ -588,15 +588,26 @@ impl<'a> FunctionBinder<'a> {
     }
 
     /// The input of a bind callback.
-    fn bind_input(&self, children: &[Expression]) -> (Vec<LogicalType>, Vec<Option<Value>>) {
+    fn bind_input(
+        &self,
+        children: &[Expression],
+        errors: &mut Vec<(usize, Error)>,
+    ) -> (Vec<LogicalType>, Vec<Option<Value>>) {
         let types = children.iter().map(|child| child.return_type.clone()).collect();
         let constants = children
             .iter()
-            .map(|child| {
-                child
-                    .is_foldable()
-                    .then(|| self.context.evaluator.evaluate_scalar(child).ok())
-                    .flatten()
+            .enumerate()
+            .map(|(index, child)| {
+                if !child.is_foldable() {
+                    return None;
+                }
+                match self.context.evaluator.evaluate_scalar(child) {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        errors.push((index, error));
+                        None
+                    }
+                }
             })
             .collect();
         (types, constants)
@@ -811,7 +822,8 @@ impl<'a> FunctionBinder<'a> {
         let mut dropped_arguments: Vec<(usize, Expression)> = Vec::new();
         let original_name = function.name.clone();
         if let Some(bind) = function.bind.clone() {
-            let (argument_types, constants) = self.bind_input(&children);
+            let mut constant_errors = Vec::new();
+            let (argument_types, constants) = self.bind_input(&children, &mut constant_errors);
             let aliases: Vec<roastedduck_common::ByteString> =
                 children.iter().map(|child| child.alias.clone()).collect();
             let names: Vec<roastedduck_common::ByteString> = children.iter().map(expression_name).collect();
@@ -820,6 +832,7 @@ impl<'a> FunctionBinder<'a> {
                 &BindInput {
                     argument_types: &argument_types,
                     constants: &constants,
+                    constant_errors: &constant_errors,
                     aliases: &aliases,
                     names: &names,
                     client: &self.context.function_client,
@@ -917,7 +930,8 @@ impl<'a> FunctionBinder<'a> {
         let mut children = children;
         self.push_aggregate_collations(&mut function, &mut children, aggr_type)?;
         if let Some(bind) = function.bind.clone() {
-            let (argument_types, constants) = self.bind_input(&children);
+            let mut constant_errors = Vec::new();
+            let (argument_types, constants) = self.bind_input(&children, &mut constant_errors);
             let aliases: Vec<roastedduck_common::ByteString> =
                 children.iter().map(|child| child.alias.clone()).collect();
             let names: Vec<roastedduck_common::ByteString> = children.iter().map(expression_name).collect();
@@ -926,6 +940,7 @@ impl<'a> FunctionBinder<'a> {
                 &BindInput {
                     argument_types: &argument_types,
                     constants: &constants,
+                    constant_errors: &constant_errors,
                     aliases: &aliases,
                     names: &names,
                     client: &self.context.function_client,

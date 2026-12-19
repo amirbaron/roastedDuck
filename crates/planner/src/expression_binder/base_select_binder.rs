@@ -499,8 +499,9 @@ impl<'a> SelectBinder<'a> {
         for child in function.children_mut() {
             children.push(take_bound(child)?);
         }
-        // The arguments' own types: unlike scalar calls, constants are not literals here.
-        let types: Vec<LogicalType> = children.iter().map(|child| child.return_type.clone()).collect();
+        // DuckDB 2.0 resolves aggregate overloads with the literal types
+        // of bound constants, as it does for scalar calls.
+        let types = FunctionBinder::argument_types(&children);
         let binder = FunctionBinder::new(&context);
         let overload = binder
             .bind_aggregate_overload(functions, &types)?

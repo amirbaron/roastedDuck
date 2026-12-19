@@ -59,7 +59,7 @@ fn bind_extract(_: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<
             "'variant_extract' expects the second argument to be of type VARCHAR or any integer type, not {path_type}"
         )));
     }
-    let Some(constant) = input.constants[1].as_ref().filter(|value| !value.is_null()) else {
+    let Some(constant) = input.constant_argument(1)?.filter(|value| !value.is_null()) else {
         return Err(Error::binder(
             "'variant_extract' expects the second argument to be a constant expression",
         ));
