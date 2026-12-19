@@ -428,53 +428,75 @@ pub(super) fn propagate_aggregate_function(
     expression: &mut Expression,
     child_stats: &[BaseStatistics],
 ) -> Result<Option<BaseStatistics>> {
-    let ExpressionKind::Aggregate(aggregate) = &mut expression.kind else {
-        return Ok(None);
+    // Window aggregates use the same statistics callbacks. Keep the
+    // rewritten function, bind data and arguments together in both cases.
+    let (function, bind_info, children, distinct) = match &mut expression.kind {
+        ExpressionKind::Aggregate(call) => {
+            let distinct = call.is_distinct();
+            (
+                &mut call.function,
+                &mut call.bind_info,
+                &mut call.children,
+                distinct,
+            )
+        }
+        ExpressionKind::Window(window) => {
+            let Some(function) = &mut window.aggregate else {
+                return Ok(None);
+            };
+            (
+                function,
+                &mut window.bind_info,
+                &mut window.children,
+                window.distinct,
+            )
+        }
+        _ => return Ok(None),
     };
     // 2.0.1 `SetStateExport`: an exported state has no statistics callback (the count and
     // sum rewrites below are those callbacks).
-    if aggregate.function.return_type.is_aggregate_state() {
+    if function.return_type.is_aggregate_state() {
         return Ok(None);
     }
     // The aggregate's own statistics callback may update its bind data.
-    if let Some(statistics) = aggregate.function.statistics.clone() {
+    if let Some(statistics) = function.statistics.clone() {
         let bounds: Vec<Option<(Value, Value)>> = child_stats
             .iter()
             .map(|stats| Some((stats.numeric_min()?, stats.numeric_max()?)))
             .collect();
-        if let Some(bind_info) = statistics(aggregate.bind_info.as_ref(), &bounds) {
-            aggregate.bind_info = Some(bind_info);
+        if let Some(updated) = statistics(bind_info.as_ref(), &bounds) {
+            *bind_info = Some(updated);
         }
     }
     // DuckDB's `CountPropagateStats`: COUNT of a column without NULLs is COUNT(*).
-    let without_statistics = aggregate
-        .bind_info
+    let without_statistics = bind_info
         .as_ref()
         .is_some_and(|data| data.as_any().is::<WithoutStatistics>());
-    if &*aggregate.function.name == "count"
+    if &*function.name == "count"
         && !without_statistics
-        && aggregate.children.len() == 1
-        && !aggregate.is_distinct()
+        && children.len() == 1
+        && !distinct
         && child_stats.first().is_some_and(|stats| !stats.can_have_null())
     {
         let count_star = bind_aggregate_function(propagator.optimizer.context(), "count_star", Vec::new())?;
         if let ExpressionKind::Aggregate(count_star) = count_star.kind {
-            aggregate.function = count_star.function;
-            aggregate.bind_info = count_star.bind_info;
-            aggregate.children.clear();
+            *function = count_star.function;
+            *bind_info = count_star.bind_info;
+            children.clear();
+            propagator.removed_expressions = true;
         }
     }
     // DuckDB's `SumPropagateStats`: a sum of 32/64-bit integers that cannot leave the
     // BIGINT range is summed in 64 bits.
-    if &*aggregate.function.name == "sum"
+    if &*function.name == "sum"
         && let Some(max_cardinality) = propagator.node_stats.and_then(|stats| stats.max_cardinality)
         && let Some(stats) = child_stats.first()
         && let Some(argument) = sum_no_overflow_argument(stats, max_cardinality)
     {
         // The sum keeps its result type (DECIMAL sums store their HUGEINT as a DECIMAL).
-        let return_type = aggregate.function.return_type.clone();
-        aggregate.function = sum_no_overflow(propagator, &argument)?;
-        aggregate.function.return_type = return_type;
+        let return_type = function.return_type.clone();
+        *function = sum_no_overflow(propagator, &argument)?;
+        function.return_type = return_type;
     }
     Ok(None)
 }

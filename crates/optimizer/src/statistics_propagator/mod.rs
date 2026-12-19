@@ -56,6 +56,8 @@ pub struct StatisticsPropagator<'a> {
     optimizer: &'a Optimizer,
     simplify_filters: bool,
     filter_bindings_changed: bool,
+    /// A removed predicate or aggregate argument can leave its scan column unused.
+    pub(crate) removed_expressions: bool,
     /// The statistics of every column binding seen so far.
     statistics_map: HashMap<ColumnBinding, BaseStatistics>,
     /// Each reference gets its own copy so filters on one read never narrow another.
@@ -92,6 +94,7 @@ impl<'a> StatisticsPropagator<'a> {
             cte_stats: HashMap::new(),
             simplify_filters: false,
             filter_bindings_changed: false,
+            removed_expressions: false,
             attach_verification_stats: true,
             node_stats: None,
             replacements: Vec::new(),

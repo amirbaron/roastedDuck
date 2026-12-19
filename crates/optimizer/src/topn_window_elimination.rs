@@ -296,19 +296,22 @@ fn lhs_column_info(op: &LogicalOperator, column: usize) -> Result<LhsColumnInfo>
 }
 
 /// Rewrites the grouped Top-N windows of `plan` (DuckDB's `TopNWindowElimination::Optimize`).
-pub(crate) fn eliminate_topn_windows(
-    optimizer: &Optimizer,
-    plan: &mut LogicalOperator,
-) -> Result<()> {
-    TopNWindowElimination { optimizer }.optimize(plan)
+pub(crate) fn eliminate_topn_windows(optimizer: &Optimizer, plan: &mut LogicalOperator) -> Result<bool> {
+    let mut pass = TopNWindowElimination {
+        optimizer,
+        used_late_materialization: false,
+    };
+    pass.optimize(plan)?;
+    Ok(pass.used_late_materialization)
 }
 
 struct TopNWindowElimination<'a> {
     optimizer: &'a Optimizer,
+    used_late_materialization: bool,
 }
 
 impl TopNWindowElimination<'_> {
-    fn optimize(&self, op: &mut LogicalOperator) -> Result<()> {
+    fn optimize(&mut self, op: &mut LogicalOperator) -> Result<()> {
         let mut replacer = Replacer::default();
         self.optimize_internal(op, &mut replacer)?;
         if !replacer.replacer.replacement_bindings.is_empty() {
@@ -317,7 +320,7 @@ impl TopNWindowElimination<'_> {
         Ok(())
     }
 
-    fn optimize_internal(&self, op: &mut LogicalOperator, replacer: &mut Replacer) -> Result<()> {
+    fn optimize_internal(&mut self, op: &mut LogicalOperator, replacer: &mut Replacer) -> Result<()> {
         let Some(projection_depth) = can_optimize(op) else {
             // Look for the pattern further down.
             if op.children.len() > 1 {
@@ -402,6 +405,7 @@ impl TopNWindowElimination<'_> {
             }
         }
         let used_late_materialization = late_mat_lhs.is_some();
+        self.used_late_materialization |= used_late_materialization;
 
         let mut new_op = self.create_aggregate_operator(window, aggregate_payload, &params)?;
         new_op = self.try_create_unnest_operator(new_op, &params)?;

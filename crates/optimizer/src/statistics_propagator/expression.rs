@@ -255,6 +255,7 @@ impl StatisticsPropagator<'_> {
             };
             // TRUE in AND / FALSE in OR is pruned; otherwise it decides the result.
             if value == is_and {
+                self.removed_expressions = true;
                 conjunction.children.remove(index);
                 continue;
             }
@@ -432,12 +433,14 @@ impl StatisticsPropagator<'_> {
                     if !child_stats[index].can_have_no_null() {
                         // Always NULL: drop it unless it is the last one.
                         if operator.children.len() > 1 {
+                            self.removed_expressions = true;
                             operator.children.remove(index);
                             child_stats.remove(index);
                             continue;
                         }
                     } else if !child_stats[index].can_have_null() {
                         // Never NULL: the later children do not matter.
+                        self.removed_expressions |= operator.children.len() > index + 1;
                         operator.children.truncate(index + 1);
                         child_stats.truncate(index + 1);
                         break;

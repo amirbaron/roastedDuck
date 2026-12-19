@@ -407,6 +407,7 @@ impl StatisticsPropagator<'_> {
             node.expressions[index] = condition;
             match result {
                 FilterPropagateResult::FilterAlwaysTrue => {
+                    self.removed_expressions = true;
                     node.expressions.remove(index);
                     if node.expressions.is_empty() {
                         // Keep a filter with a projection map; the physical planner skips it.
@@ -475,7 +476,7 @@ impl StatisticsPropagator<'_> {
             let result = self.propagate_table_filter(stats_binding, &mut stats, &mut filter)?;
             match result {
                 FilterPropagateResult::FilterAlwaysTrue => {
-                    // The filter is useless: drop it.
+                    self.removed_expressions = true;
                 }
                 FilterPropagateResult::FilterTrueOrNull => {
                     let keep = is_constant_or_null_filter(&filter) && !can_replace_constant_or_null(&filter);
@@ -690,6 +691,16 @@ impl StatisticsPropagator<'_> {
             }
             for order in &mut window.arg_orders {
                 self.propagate_expression(&mut order.expression)?;
+            }
+            if window.aggregate.is_some() {
+                let mut stats = Vec::with_capacity(window.children.len());
+                for arg in &mut window.children {
+                    stats.push(
+                        self.propagate_expression(arg)?
+                            .unwrap_or_else(|| BaseStatistics::create_unknown(arg.return_type.clone())),
+                    );
+                }
+                super::function::propagate_aggregate_function(self, expression, &stats)?;
             }
         }
         Ok(self.node_stats.take())
@@ -940,11 +951,13 @@ impl StatisticsPropagator<'_> {
                         continue;
                     }
                     if condition_count > 1 {
+                        self.removed_expressions = true;
                         join.conditions.remove(index);
                         continue;
                     }
                     // The only condition is always true.
                     if handle_join_always_matches(node)? {
+                        self.removed_expressions = true;
                         return Ok(());
                     }
                 }
@@ -953,7 +966,7 @@ impl StatisticsPropagator<'_> {
                 index += 1;
                 continue;
             }
-            if matches!(join_type, JoinType::Inner | JoinType::Semi) {
+            if matches!(join_type, JoinType::Inner | JoinType::Semi | JoinType::RightSemi) {
                 let LogicalKind::ComparisonJoin(join) = &mut node.kind else {
                     return Ok(());
                 };

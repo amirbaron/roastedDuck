@@ -287,6 +287,18 @@ fn max_table_index(op: &LogicalOperator) -> u64 {
         .fold(own.max(kind_index), u64::max)
 }
 
+/// Pruning renumbers column bindings. A stale positional map can refer
+/// to a different column under its new number. Column lifetime analysis
+/// builds fresh maps after this pass.
+fn clear_projection_maps(op: &mut LogicalOperator) {
+    for i in 0..op.children.len() {
+        if let Some(map) = roastedduck_planner::binding_rewrite::projection_map_mut(op, i) {
+            map.clear();
+        }
+        roastedduck_common::stack::grow(|| clear_projection_maps(&mut op.children[i]));
+    }
+}
+
 impl Optimizer {
     /// An optimizer for plans bound in `context`.
     pub fn new(context: Arc<ClientContext>, config: OptimizerConfig) -> Self {
@@ -603,6 +615,7 @@ impl Optimizer {
         })?;
         // The tables' statistics do not describe what a data-modifying CTE leaves for the
         // rest of the statement to read.
+        let mut prune_again = false;
         let plan = if cte_contains_dml(&plan) {
             plan
         } else {
@@ -612,6 +625,7 @@ impl Optimizer {
                 |optimizer, mut plan| {
                     let mut propagator = StatisticsPropagator::new(optimizer, &mut plan)?;
                     propagator.propagate_statistics(&mut plan)?;
+                    prune_again = propagator.removed_expressions;
                     Ok(plan)
                 },
             )?
@@ -621,7 +635,7 @@ impl Optimizer {
             OptimizerType::TopNWindowElimination,
             plan,
             |optimizer, mut plan| {
-                crate::topn_window_elimination::eliminate_topn_windows(optimizer, &mut plan)?;
+                prune_again |= crate::topn_window_elimination::eliminate_topn_windows(optimizer, &mut plan)?;
                 Ok(plan)
             },
         )?;
@@ -629,6 +643,17 @@ impl Optimizer {
             crate::common_aggregate::extract_common_aggregates(&mut plan);
             Ok(plan)
         })?;
+        // Count normalization and redundant predicates can leave unused
+        // scan columns. Late Top-N may also move payload to a second scan.
+        let plan = if prune_again {
+            self.run(OptimizerType::UnusedColumns, plan, |optimizer, mut plan| {
+                clear_projection_maps(&mut plan);
+                remove_unused_columns(optimizer, &mut plan)?;
+                Ok(plan)
+            })?
+        } else {
+            plan
+        };
         let plan = self.run(OptimizerType::ColumnLifetime, plan, |optimizer, mut plan| {
             analyze_column_lifetime(&mut plan, optimizer)?;
             Ok(plan)
