@@ -4,6 +4,7 @@
 //! scanning row groups.
 
 mod deserialize;
+mod given_statistics;
 mod input;
 use input::FileHints;
 
@@ -99,6 +100,9 @@ fn read_parquet_statistics(bind_data: Option<&dyn FunctionData>, column: u64) ->
     else {
         return Ok(None);
     };
+    if let Some(stats) = data.supplied_stats.get(&index) {
+        return Ok(Some(Box::new(stats.clone())));
+    }
     let name = &data.names[index];
     // Statistics apply only to columns mapped directly from an
     // equivalent file type. A coincidental output name is insufficient
@@ -302,6 +306,7 @@ fn read_parquet_virtual_columns(
 pub struct ParquetBindData {
     pub files: FileList,
     hints: Vec<FileHints>,
+    supplied_stats: Arc<HashMap<usize, roastedduck_storage::statistics::BaseStatistics>>,
     /// The file list `EXPLAIN ANALYZE` shows: the patterns given, until filters prune
     /// the expanded files (`GetDisplayFileList`).
     display_paths: Option<Vec<roastedduck_common::ByteString>>,
@@ -370,6 +375,7 @@ impl ParquetBindData {
         Self {
             files: self.files.clone(),
             hints: self.hints.clone(),
+            supplied_stats: Arc::clone(&self.supplied_stats),
             display_paths: self.display_paths.clone(),
             names: self.names.clone(),
             types: self.types.clone(),
@@ -444,6 +450,10 @@ fn parse_options(
             continue;
         }
         let lower = key.to_ascii_lowercase();
+        if lower == "column_statistics" {
+            options.column_statistics = given_statistics::parse(value)?;
+            continue;
+        }
         if value.is_null() {
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Cannot use NULL as argument to {key}"
@@ -764,7 +774,14 @@ fn bind_inputs(
             )));
         }
     }
+    let supplied_stats = Arc::new(given_statistics::bind(
+        &names,
+        &types,
+        &options.column_statistics,
+        casts,
+    )?);
     Ok(ParquetBindData {
+        supplied_stats,
         files,
         hints,
         display_paths: None,
@@ -1951,6 +1968,7 @@ fn read_parquet_parameters() -> Vec<(String, LogicalType)> {
         [
             ("binary_as_string", LogicalType::BOOLEAN),
             ("file_row_number", LogicalType::BOOLEAN),
+            ("column_statistics", LogicalType::ANY),
             ("debug_use_openssl", LogicalType::BOOLEAN),
             ("compression", LogicalType::VARCHAR),
             ("explicit_cardinality", LogicalType::UBIGINT),
@@ -2006,7 +2024,7 @@ fn serialize_parquet_options(
     serializer.write_property_with_default(100, "binary_as_string", &options.binary_as_string)?;
     serializer.write_property_with_default(101, "file_row_number", &file_row_number)?;
     serializer.write_object_property(102, "file_options", |serializer| {
-        serialize_multi_file_options(serializer, file_options)
+        serialize_multi_file_options(serializer, file_options, &options.column_statistics)
     })?;
     serializer.write_optional_with(103, "schema", options.schema.is_empty(), |serializer| {
         serializer.on_list_begin(options.schema.len());
@@ -2050,6 +2068,7 @@ fn serialize_parquet_options(
 fn serialize_multi_file_options(
     serializer: &mut dyn roastedduck_serde::Serializer,
     options: &MultiFileOptions,
+    column_statistics: &Value,
 ) -> Result<()> {
     serializer.write_property_with_default(100, "filename", &options.filename)?;
     serializer.write_property_with_default(101, "hive_partitioning", &options.hive_partitioning)?;
@@ -2082,7 +2101,12 @@ fn serialize_multi_file_options(
         "filename_column",
         options.filename_column == "filename",
         &options.filename_column,
-    )
+    )?;
+    if serializer.should_serialize(roastedduck_serde::StorageVersion::V2_0_0) {
+        serializer.write_property_with_default(107, "allow_empty", &options.allow_empty)?;
+        serializer.write_property(112, "column_statistics", column_statistics)?;
+    }
+    Ok(())
 }
 
 /// One overload of `read_parquet` / `parquet_scan`.
@@ -2121,7 +2145,7 @@ fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunc
     if single {
         let multi = multi_file_parameters();
         function.named_parameters.retain(|(name, _)| {
-            !matches!(name.as_str(), "file_row_number" | "schema")
+            !matches!(name.as_str(), "file_row_number" | "schema" | "column_statistics")
                 && !multi.iter().any(|(key, _)| key == name)
         });
     }

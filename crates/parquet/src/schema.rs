@@ -40,6 +40,8 @@ pub enum ExtraTypeInfo {
 #[derive(Clone, Debug, Default)]
 #[allow(clippy::struct_excessive_bools, reason = "DuckDB's ParquetOptions flags")]
 pub struct ParquetOptions {
+    /// Statistics supplied for the scan's result columns.
+    pub column_statistics: roastedduck_types::Value,
     /// The database's object cache when footers are cached (`parquet_metadata_cache`).
     pub metadata_cache: Option<std::sync::Arc<roastedduck_function::ObjectCache>>,
     /// The footer key of encrypted files (`encryption_config`).
