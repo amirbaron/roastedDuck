@@ -284,6 +284,7 @@ test/fuzzer/sqlsmith/timestamp_overflow.test
 test/fuzzer/sqlsmith/timestamptz_double_cast.test
 test/fuzzer/sqlsmith/timestamptz_null_range.test
 test/fuzzer/sqlsmith/validity_mask_out_of_bounds.test
+test/fuzzer/sqlsmith/window-leadlag-overflow.test
 test/fuzzer/sqlsmith/window-list-value.test
 test/fuzzer/sqlsmith/window-rows-overflow.test
 test/fuzzer/sqlsmith/window_function_error.test
@@ -386,6 +387,7 @@ test/issues/general/test_2496.test
 test/issues/general/test_25167.test
 test/issues/general/test_25373.test
 test/issues/general/test_2554.test_slow
+test/issues/general/test_25700.test
 test/issues/general/test_26175_bind_once.test
 test/issues/general/test_26177.test
 test/issues/general/test_26274.test
@@ -724,6 +726,7 @@ test/optimizer/regex_to_like_optimizer.test
 test/optimizer/remove_duplicate_groups_with_stats.test
 test/optimizer/remove_unused_filter_column.test
 test/optimizer/reported_bugs/in_vs_where.test
+test/optimizer/row_number_virtual_column.test
 test/optimizer/row_number_virtual_column_local.test
 test/optimizer/sampling_pushdown.test
 test/optimizer/sampling_pushdown.test_slow
@@ -2698,6 +2701,7 @@ test/sql/function/generic/test_set.test
 test/sql/function/generic/test_sleep.test
 test/sql/function/generic/test_stats.test
 test/sql/function/index/index_key.test
+test/sql/function/interval/date_part_monotonicity.test
 test/sql/function/interval/test_date_part.test
 test/sql/function/interval/test_extract.test
 test/sql/function/interval/test_interval_muldiv.test
@@ -5246,6 +5250,7 @@ test/sql/subquery/scalar/nested_subquery_window.test
 test/sql/subquery/scalar/order_by_correlated.test
 test/sql/subquery/scalar/pg_grouping_expression_references.test
 test/sql/subquery/scalar/subquery_row_in_any.test
+test/sql/subquery/scalar/test_complex_correlated_subquery.test
 test/sql/subquery/scalar/test_complex_nested_correlated_subquery.test
 test/sql/subquery/scalar/test_correlated_aggregate_correlation_key.test
 test/sql/subquery/scalar/test_correlated_aggregate_correlation_key_plan.test
@@ -5258,6 +5263,7 @@ test/sql/subquery/scalar/test_correlated_side_effects.test
 test/sql/subquery/scalar/test_correlated_subquery.test
 test/sql/subquery/scalar/test_correlated_subquery_cte.test
 test/sql/subquery/scalar/test_correlated_subquery_where.test
+test/sql/subquery/scalar/test_correlated_window.test
 test/sql/subquery/scalar/test_count_star_subquery.test
 test/sql/subquery/scalar/test_delete_subquery.test
 test/sql/subquery/scalar/test_issue_4216.test
@@ -5689,6 +5695,7 @@ test/sql/types/interval/interval_alias.test
 test/sql/types/interval/interval_epoch_overflow.test
 test/sql/types/interval/test_interval_addition.test
 test/sql/types/interval/test_interval_between.test
+test/sql/types/interval/test_interval_comparison.test
 test/sql/types/interval/test_interval_no_normalize_dedup.test
 test/sql/types/interval/test_interval_ops.test
 test/sql/types/list/big_unnest.test_slow
@@ -6122,20 +6129,27 @@ test/sql/variant/variant_nested_arrays.test
 test/sql/vector_types/list_vector_types.test
 test/sql/vector_types/struct_vector_types.test_slow
 test/sql/window/parallel_collection_combine.test
+test/sql/window/segment_tree_leaf_batches.test
 test/sql/window/test_basic_window.test
+test/sql/window/test_boundary_expr.test
 test/sql/window/test_constant_orderby.test
 test/sql/window/test_cume_dist_orderby.test
 test/sql/window/test_custom_spooling.test_slow
 test/sql/window/test_dense_rank.test
 test/sql/window/test_dense_rank_empty_union_branch.test
+test/sql/window/test_duplicate_partition.test
 test/sql/window/test_empty_frames.test
 test/sql/window/test_evil_window.test
 test/sql/window/test_fill.test_slow
+test/sql/window/test_fill_logical_range.test
 test/sql/window/test_fill_orderby.test
 test/sql/window/test_fill_physical_types.test
 test/sql/window/test_fill_prefix_order.test
+test/sql/window/test_ignore_nulls.test
 test/sql/window/test_invalid_window.test
 test/sql/window/test_last_ignore_nulls_large_partition.test
+test/sql/window/test_lead_lag.test
+test/sql/window/test_lead_lag_offset_overflow.test
 test/sql/window/test_leadlag_orderby.test
 test/sql/window/test_list_window.test
 test/sql/window/test_mad_window.test
@@ -6162,7 +6176,10 @@ test/sql/window/test_rownumber_orderby.test
 test/sql/window/test_scalar_window.test
 test/sql/window/test_single_following_frame.test
 test/sql/window/test_split_partition_heap.test
+test/sql/window/test_streaming_lead_lag.test
 test/sql/window/test_streaming_lead_lag.test_slow
+test/sql/window/test_streaming_nthvalue.test
+test/sql/window/test_streaming_window.test
 test/sql/window/test_streaming_window_distinct.test
 test/sql/window/test_streaming_window_list.test_slow
 test/sql/window/test_thread_count.test
@@ -6175,6 +6192,7 @@ test/sql/window/test_wide_orderby.test
 test/sql/window/test_window_1367.test_slow
 test/sql/window/test_window_agg_stats_propagation.test
 test/sql/window/test_window_aggregate_macro.test
+test/sql/window/test_window_binding.test
 test/sql/window/test_window_binding_ctes.test
 test/sql/window/test_window_bool.test
 test/sql/window/test_window_clause.test
@@ -6184,6 +6202,7 @@ test/sql/window/test_window_constant_aggregate.test_slow
 test/sql/window/test_window_constant_allocator.test
 test/sql/window/test_window_cse.test
 test/sql/window/test_window_dbplyr.test
+test/sql/window/test_window_distinct.test
 test/sql/window/test_window_distinct.test_slow
 test/sql/window/test_window_exclude.test_slow
 test/sql/window/test_window_exclude_state_destructor.test
@@ -6191,7 +6210,9 @@ test/sql/window/test_window_filter.test
 test/sql/window/test_window_finalize_race.test
 test/sql/window/test_window_fusion.test
 test/sql/window/test_window_groups.test_slow
+test/sql/window/test_window_interval.test
 test/sql/window/test_window_order_collate.test
+test/sql/window/test_window_range.test_slow
 test/sql/window/test_window_repartition.test_slow
 test/sql/window/test_window_rows.test
 test/sql/window/test_window_segment_tree_error.test
@@ -6203,6 +6224,9 @@ test/sql/window/test_window_unnest_error.test
 test/sql/window/test_window_value_edges.test
 test/sql/window/test_window_walmart.test_slow
 test/sql/window/test_window_wide_frame.test_slow
+test/sql/window/test_window_wisconsin.test
+test/sql/window/window_distinct_build_oom.test
+test/sql/window/window_distinct_memory_limit.test
 test/sql/window/window_expression_comparison.test
 test/sql/window/window_fallible_scalarized_aggregate.test
 test/sql/window/window_mtcars.test
