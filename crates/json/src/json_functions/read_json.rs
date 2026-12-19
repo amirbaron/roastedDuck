@@ -37,6 +37,7 @@ fn read_json_parameters() -> Vec<(String, LogicalType)> {
         [
             ("schema", LogicalType::ANY),
             ("geojson", LogicalType::BOOLEAN),
+            ("case_insensitive_keys", LogicalType::BOOLEAN),
             ("columns", LogicalType::ANY),
             ("auto_detect", LogicalType::BOOLEAN),
             ("sample_size", LogicalType::BIGINT),

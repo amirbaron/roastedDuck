@@ -48,6 +48,7 @@ pub(crate) struct TransformOptions {
     /// Values that cannot be converted are errors instead of NULL.
     pub(crate) strict_cast: bool,
     pub(crate) error_duplicate_key: bool,
+    pub(crate) case_insensitive_keys: bool,
     pub(crate) error_missing_key: bool,
     pub(crate) error_unknown_key: bool,
     /// Report errors through the return value instead of raising them.
@@ -74,6 +75,7 @@ impl TransformOptions {
         Self {
             strict_cast,
             error_duplicate_key,
+            case_insensitive_keys: false,
             error_missing_key,
             error_unknown_key,
             delay_error: false,
@@ -182,7 +184,8 @@ fn group_vector(doc: &Doc<'_>, vals: &Vals, rows: &[u32], source: Source) -> Res
         Source::Str => {
             let mut builder = StrBuilder::default();
             for i in 0..count {
-                builder.push(doc.str(val_at(i)));
+                let v = val_at(i);
+                builder.push(doc.number_text(v).unwrap_or_else(|| doc.str(v)));
             }
             builder.finish(&ty)?
         }
@@ -208,6 +211,9 @@ fn transform_scalar(
             continue;
         };
         match source_of(doc, val) {
+            Some(Source::UInt | Source::SInt | Source::Real) if target.id() == LogicalTypeId::Decimal => {
+                groups[Source::Str as usize].push(row as u32);
+            }
             Some(source) => groups[source as usize].push(row as u32),
             None => failed_rows.push(row),
         }
@@ -248,6 +254,11 @@ fn transform_scalar(
         }
         let val = vals[first].unwrap_or(0);
         options.fail(&mut success, first, || {
+            if target.id() == LogicalTypeId::Decimal
+                && let Some(bytes) = doc.number_text(val)
+            {
+                return format!("{error_prefix}: {}", String::from_utf8_lossy(bytes));
+            }
             format!("{error_prefix}: {}", val_to_string(doc, val, Some(50)))
         });
     }
@@ -535,19 +546,30 @@ fn struct_names(ty: &LogicalType) -> Vec<roastedduck_common::ByteString> {
 pub(crate) struct KeyMap<'n> {
     names: &'n [roastedduck_common::ByteString],
     map: Option<HashMap<&'n [u8], usize>>,
+    folded: Option<roastedduck_common::CaseInsensitiveMap<usize, roastedduck_common::ByteString>>,
     /// Whether the names are distinct, so that a guessed match is the first match.
     distinct: bool,
 }
 
 impl<'n> KeyMap<'n> {
-    pub(crate) fn new(names: &'n [roastedduck_common::ByteString]) -> Self {
+    pub(crate) fn new(names: &'n [roastedduck_common::ByteString], case_insensitive: bool) -> Self {
+        if case_insensitive {
+            let mut folded =
+                roastedduck_common::CaseInsensitiveMap::<usize, roastedduck_common::ByteString>::default();
+            for (index, name) in names.iter().enumerate() {
+                if !folded.contains_key(name) {
+                    folded.insert(name.clone(), index);
+                }
+            }
+            return Self { names, map: None, folded: Some(folded), distinct: false };
+        }
         let mut map = HashMap::with_capacity(names.len());
         for (index, name) in names.iter().enumerate() {
             map.entry(name.as_bytes()).or_insert(index);
         }
         let distinct = map.len() == names.len();
         let map = (names.len() > 8).then_some(map);
-        Self { names, map, distinct }
+        Self { names, map, distinct, folded: None }
     }
 
     /// [`Self::find`], trying column `hint` first: objects usually list their keys in the
@@ -567,6 +589,9 @@ impl<'n> KeyMap<'n> {
 
     #[inline]
     pub(crate) fn find(&self, key: &[u8]) -> Option<usize> {
+        if let Some(map) = &self.folded {
+            return map.get(key).copied();
+        }
         match &self.map {
             Some(map) => map.get(key).copied(),
             None => self.names.iter().position(|name| key_eq(name.as_bytes(), key)),
@@ -586,7 +611,7 @@ pub(crate) fn transform_object(
 ) -> Result<(Vec<Vector>, bool)> {
     let count = objects.len();
     let column_count = names.len();
-    let key_map = KeyMap::new(names);
+    let key_map = KeyMap::new(names, options.case_insensitive_keys);
     let mut nested: Vec<Vec<Option<ValId>>> = vec![vec![None; count]; column_count];
     let mut found = vec![false; column_count];
     let mut success = true;
@@ -949,16 +974,25 @@ fn transform_map(
         entries[i] = ListEntry::new(offset, keys.len() - offset);
     }
     let (key_vector, keys_ok) = transform(doc, &keys, &key_type, options)?;
-    if !keys_ok {
-        let mut message = options.error_message.clone();
-        message.extend_from_slice(b". Cannot default to NULL, because map keys cannot be NULL");
-        return Err(Error::new_bytes(
-            roastedduck_common::ErrorKind::Conversion,
-            message,
-        ));
-    }
+    success &= keys_ok;
     let (value_vector, values_ok) = transform(doc, &values, &value_type, options)?;
     success &= values_ok;
+    // Validate *converted* keys. Distinct text keys can map to the same
+    // integer. For a failed cast invalidate only the containing map row.
+    let mut seen = std::collections::HashSet::new();
+    for (row, entry) in entries.iter().enumerate() {
+        seen.clear();
+        for i in entry.range() {
+            let reason = if key_vector.is_null(i) {
+                "Map keys can not be NULL"
+            } else if !seen.insert(key_vector.get_value(i)) {
+                "Map keys must be unique"
+            } else {continue};
+            nulls.push(row);
+            options.fail(&mut success, row, || reason.to_owned());
+            break;
+        }
+    }
     let entry_type = LogicalType::struct_type(vec![
         ("key".to_owned().into(), key_type),
         ("value".to_owned().into(), value_type),
@@ -1343,7 +1377,7 @@ fn structure_string_to_type_level(
             let mut children = Vec::new();
             for (key, value) in doc.obj_iter(val) {
                 let name = String::from_utf8_lossy(doc.str(key)).into_owned();
-                if !names.insert(name.clone()) {
+                if !names.insert(name.to_ascii_lowercase()) {
                     return Err(Error::invalid_input(roastedduck_common::byte_format!(
                         "Duplicate keys in object in JSON structure: {}",
                         val_to_string(doc, value, None)

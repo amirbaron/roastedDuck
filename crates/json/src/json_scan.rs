@@ -425,6 +425,7 @@ fn convert_batch(
         Arc::clone(&data.casts),
     );
     options.delay_error = true;
+    options.case_insensitive_keys = data.options.case_insensitive_keys;
     options.date_format_map = Some(Arc::clone(&data.date_format_map));
     let (columns, success) = if !projection.feature_properties.is_empty() {
         convert_features(&doc, batch, projection, &mut options)?

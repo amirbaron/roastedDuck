@@ -194,7 +194,7 @@ fn sample_file(
         let doc = Doc::new(&batch.vals, reader.buffer());
         for &val in &batch.values[..next] {
             if let Some(val) = val {
-                infer_structure(&doc, val, node, options.geojson.unwrap_or(false))?;
+                infer_structure(&doc, val, node, options)?;
             }
         }
         remaining -= next as u64;

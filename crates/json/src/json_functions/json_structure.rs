@@ -12,6 +12,7 @@ use super::input_types;
 use crate::json_common::{val_to_string, val_type_to_logical_type_id};
 use crate::json_executors::{StrBuilder, unary_execute};
 use crate::json_type;
+use crate::json_reader_options::JsonReaderOptions;
 use crate::yyjson::{Doc, MutVal, ValId, ValType, tag};
 
 /// The types observed at one position (`JSONStructureNode`).
@@ -33,6 +34,8 @@ pub(crate) struct StructureDescription {
     pub(crate) ty: LogicalTypeId,
     /// Key -> index into `children` (objects).
     pub(crate) key_map: HashMap<String, usize>,
+    /// Only the lookup key is folded. Keep the first spelling for column names.
+    case_insensitive: bool,
     /// The element node (arrays) or the key nodes (objects).
     pub(crate) children: Vec<StructureNode>,
     /// Types a VARCHAR may be converted to, tried from the back.
@@ -125,6 +128,7 @@ impl StructureDescription {
         Self {
             ty,
             key_map: HashMap::new(),
+            case_insensitive: false,
             children: Vec::new(),
             candidate_types: Vec::new(),
             has_large_ubigint: false,
@@ -141,9 +145,18 @@ impl StructureDescription {
         &mut self.children[last]
     }
 
+    fn lookup_key<'a>(&self, key: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.case_insensitive && key.bytes().any(|c| c.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(key.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(key)
+        }
+    }
+
     /// The node of `key` in an object description.
     pub(crate) fn get_or_create_child(&mut self, key: &str) -> &mut StructureNode {
-        let index = if let Some(&index) = self.key_map.get(key) {
+        let lookup = self.lookup_key(key);
+        let index = if let Some(&index) = self.key_map.get(lookup.as_ref()) {
             index
         } else {
             self.children.push(StructureNode {
@@ -154,7 +167,7 @@ impl StructureDescription {
                 null_count: 0,
             });
             let index = self.children.len() - 1;
-            self.key_map.insert(key.to_owned(), index);
+            self.key_map.insert(lookup.into_owned(), index);
             index
         };
         &mut self.children[index]
@@ -302,7 +315,7 @@ impl StructureNode {
                     };
                     for (key, child) in doc.obj_iter(val) {
                         let key = String::from_utf8_lossy(doc.str(key));
-                        if let Some(&index) = description.key_map.get(key.as_ref()) {
+                        if let Some(&index) = description.key_map.get(description.lookup_key(&key).as_ref()) {
                             child_vals[index][i] = Some(child);
                         }
                     }
@@ -492,7 +505,7 @@ pub(crate) fn extract_structure(
     node: &mut StructureNode,
     ignore_errors: bool,
 ) -> Result<()> {
-    extract_structure_at(doc, val, node, ignore_errors, 0, false, false)
+    extract_structure_at(doc, val, node, ignore_errors, 0, None)
 }
 
 /// `JSONStructure::ExtractStructure` as schema inference runs it (`read_json`): a value
@@ -501,24 +514,23 @@ pub(crate) fn infer_structure(
     doc: &Doc<'_>,
     val: ValId,
     node: &mut StructureNode,
-    geojson: bool,
+    reader: &JsonReaderOptions,
 ) -> Result<()> {
-    extract_structure_at(doc, val, node, true, 0, true, geojson)
+    extract_structure_at(doc, val, node, true, 0, Some(reader))
 }
 
 /// One level of [`extract_structure`]: `val` is `depth` levels deep, which is an error from
-/// [`MAX_RECURSION_DEPTH`] if `limited`.
+/// [`MAX_RECURSION_DEPTH`] during file inference.
 fn extract_structure_at(
     doc: &Doc<'_>,
     val: ValId,
     node: &mut StructureNode,
     ignore_errors: bool,
     depth: usize,
-    limited: bool,
-    geojson: bool,
+    reader: Option<&JsonReaderOptions>,
 ) -> Result<()> {
     roastedduck_common::stack::grow_every(depth, || {
-        extract_structure_level(doc, val, node, ignore_errors, depth, limited, geojson)
+        extract_structure_level(doc, val, node, ignore_errors, depth, reader)
     })
 }
 
@@ -528,10 +540,9 @@ fn extract_structure_level(
     node: &mut StructureNode,
     ignore_errors: bool,
     depth: usize,
-    limited: bool,
-    geojson: bool,
+    reader: Option<&JsonReaderOptions>,
 ) -> Result<()> {
-    if limited && depth >= MAX_RECURSION_DEPTH {
+    if reader.is_some() && depth >= MAX_RECURSION_DEPTH {
         return Err(Error::invalid_input(format!(
             "JSON exceeds maximum recursion depth of {MAX_RECURSION_DEPTH}"
         )));
@@ -547,14 +558,17 @@ fn extract_structure_level(
             let description = node.get_or_create_description(LogicalTypeId::List);
             let child = description.get_or_create_element();
             for element in doc.arr_iter(val) {
-                extract_structure_at(doc, element, child, ignore_errors, child_depth, limited, geojson)?;
+                extract_structure_at(doc, element, child, ignore_errors, child_depth, reader)?;
             }
         }
-        ValType::Obj if geojson && super::geojson::is_geometry(doc, val) => {
+        ValType::Obj
+            if reader.is_some_and(|r| r.geojson == Some(true)) && super::geojson::is_geometry(doc, val) =>
+        {
             node.get_or_create_description(LogicalTypeId::Geometry);
         }
         ValType::Obj => {
             let description = node.get_or_create_description(LogicalTypeId::Struct);
+            description.case_insensitive = reader.is_some_and(|r| r.case_insensitive_keys);
             let mut keys: HashSet<&[u8]> = HashSet::new();
             let mut ci_keys: HashMap<String, String> = HashMap::new();
             for (key, value) in doc.obj_iter(val) {
@@ -578,7 +592,7 @@ fn extract_structure_level(
                     ci_keys.insert(lower, key_text.clone());
                 }
                 let child = description.get_or_create_child(&key_text);
-                extract_structure_at(doc, value, child, ignore_errors, child_depth, limited, geojson)?;
+                extract_structure_at(doc, value, child, ignore_errors, child_depth, reader)?;
             }
         }
         _ => {
@@ -737,6 +751,7 @@ fn merge_nodes_level(merged: &mut StructureNode, node: &StructureNode, depth: us
             }
             LogicalTypeId::Struct => {
                 let merged_desc = merged.get_or_create_description(LogicalTypeId::Struct);
+                merged_desc.case_insensitive = child_desc.case_insensitive;
                 for struct_child in &child_desc.children {
                     let key = struct_child.key.clone().unwrap_or_default();
                     let merged_child = merged_desc.get_or_create_child(&key);

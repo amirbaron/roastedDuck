@@ -25,6 +25,7 @@ pub struct JsonReaderOptions {
     pub record_type: JsonRecordType,
     /// Explicit override, or inferred from a .geojson/.geojsonl path.
     pub geojson: Option<bool>,
+    pub case_insensitive_keys: bool,
     /// In output order, true for a key from a Feature's properties object.
     pub feature_properties: Vec<bool>,
     pub compression: FileCompressionType,
@@ -70,6 +71,7 @@ impl Default for JsonReaderOptions {
             format: JsonFormat::AutoDetect,
             record_type: JsonRecordType::AutoDetect,
             geojson: None,
+            case_insensitive_keys: false,
             feature_properties: Vec::new(),
             compression: FileCompressionType::AutoDetect,
             ignore_errors: false,
@@ -127,6 +129,7 @@ impl JsonReaderOptions {
                 self.maximum_object_size = size.max(self.maximum_object_size);
             }
             b"geojson" => self.geojson = Some(as_bool(value)),
+            b"case_insensitive_keys" => self.case_insensitive_keys = as_bool(value),
             b"format" => {
                 let arg = as_text(value)?.to_lowercase();
                 self.format = match arg.as_str() {
@@ -311,6 +314,7 @@ impl JsonReaderOptions {
                 .unwrap_or(false))
         };
         match key.to_ascii_lowercase().as_slice() {
+            b"case_insensitive_keys" => self.case_insensitive_keys = values.is_empty() || to_bool(&single(values)?)?,
             b"geojson" => self.geojson = Some(values.is_empty() || to_bool(&single(values)?)?),
             b"ignore_errors" => self.ignore_errors = values.is_empty() || to_bool(&single(values)?)?,
             b"dateformat" | b"date_format" => self.date_format = as_text(&single(values)?)?,

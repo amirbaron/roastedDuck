@@ -221,6 +221,10 @@ impl Reader<'_> {
     #[inline(always)]
     fn read_number(&self, cur: &mut usize) -> Result<Val, ValueError> {
         let hdr = *cur;
+        // Numeric slots have no length. Keep the byte position in its place
+        // so a DECIMAL cast can use the original token without converting
+        // the other fields of the document to raw strings.
+        let number = TYPE_NUM | ((hdr as u64) << TAG_BIT);
         let sign = self.at(hdr) == b'-';
         let mut p = hdr + usize::from(sign);
         if !is_digit(self.at(p)) {
@@ -257,11 +261,11 @@ impl Reader<'_> {
             };
             return Ok(match magnitude {
                 Some(value) if !sign => Val {
-                    tag: TYPE_NUM | SUBTYPE_UINT,
+                    tag: number | SUBTYPE_UINT,
                     uni: value,
                 },
                 Some(value) if value <= 1 << 63 => Val {
-                    tag: TYPE_NUM | SUBTYPE_SINT,
+                    tag: number | SUBTYPE_SINT,
                     uni: value.wrapping_neg(),
                 },
                 _ => Self::raw(hdr, p),
@@ -316,7 +320,7 @@ impl Reader<'_> {
                 };
                 let value = if sign { -value } else { value };
                 return Ok(Val {
-                    tag: TYPE_NUM | SUBTYPE_REAL,
+                    tag: number | SUBTYPE_REAL,
                     uni: value.to_bits(),
                 });
             }
@@ -327,7 +331,7 @@ impl Reader<'_> {
             return Ok(Self::raw(hdr, p));
         }
         Ok(Val {
-            tag: TYPE_NUM | SUBTYPE_REAL,
+            tag: number | SUBTYPE_REAL,
             uni: value.to_bits(),
         })
     }
