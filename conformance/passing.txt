@@ -366,6 +366,7 @@ test/issues/general/test_21832.test
 test/issues/general/test_2240.test
 test/issues/general/test_22624.test
 test/issues/general/test_23860.test
+test/issues/general/test_23924.test
 test/issues/general/test_23940.test
 test/issues/general/test_24049.test
 test/issues/general/test_2407.test
@@ -541,16 +542,19 @@ test/issues/rigger/zonemap_column_out_of_range.test
 test/ldbc/ldbc-empty.test
 test/optimizer/case_simplification.test
 test/optimizer/case_simplification_errors.test
+test/optimizer/catalog_function_binding.test
 test/optimizer/column_binding_error.test
 test/optimizer/column_lifetime_analyzer/must_visit_operator_expressions_first.test
 test/optimizer/column_lifetime_analyzer/no_unnecessary_projections.test
 test/optimizer/column_lifetime_analyzer/summary_column_lifetime.test
+test/optimizer/common_aggregate_positional_consumers.test
 test/optimizer/common_subplan.test_slow
 test/optimizer/common_subplan_nested_cte.test
 test/optimizer/common_subplan_projection_map.test
 test/optimizer/compare_blob.test
 test/optimizer/comparison_simplification.test
 test/optimizer/comparison_simplification_narrowing_casts.test
+test/optimizer/compressed_materialization_grouping_sets.test
 test/optimizer/compressed_materialization_many_aggregates.test
 test/optimizer/conjunction_simplification.test
 test/optimizer/constant_argument_errors_case.test
@@ -573,6 +577,7 @@ test/optimizer/expression_rewriter/ordered_aggregate_incorrectly_remove_order.te
 test/optimizer/filter_pushdown/filter_pushdown_into_subquery.test
 test/optimizer/filter_pushdown/like_prefix_boundary.test
 test/optimizer/grouping_expression_simplification.test
+test/optimizer/grouping_sets_optimizer.test
 test/optimizer/index_optimizer.test
 test/optimizer/instr_prefix_null_needle.test
 test/optimizer/issue_12181.test
@@ -706,6 +711,7 @@ test/optimizer/statistics/statistics_coalesce.test
 test/optimizer/statistics/statistics_early_join_range.test
 test/optimizer/statistics/statistics_exp_libm.test
 test/optimizer/statistics/statistics_filter.test_slow
+test/optimizer/statistics/statistics_filter_context.test
 test/optimizer/statistics/statistics_filter_multicolumn.test
 test/optimizer/statistics/statistics_is_null.test
 test/optimizer/statistics/statistics_join.test
@@ -858,6 +864,7 @@ test/sql/aggregate/aggregate_state_export/kahan_avg_export_state.test
 test/sql/aggregate/aggregate_state_export/legacy_aggregate_state.test
 test/sql/aggregate/aggregate_state_export/list_export_state.test
 test/sql/aggregate/aggregate_state_export/minmax_export_state.test
+test/sql/aggregate/aggregate_state_export/ordered_aggregate_export_state.test
 test/sql/aggregate/aggregate_state_export/ordered_export_empty_state.test
 test/sql/aggregate/aggregate_state_export/ordered_export_state_layout.test
 test/sql/aggregate/aggregate_state_export/product_export_state.test
@@ -1006,6 +1013,7 @@ test/sql/aggregate/distinct/issue21002.test_slow
 test/sql/aggregate/distinct/issue2656.test
 test/sql/aggregate/distinct/issue8505.test
 test/sql/aggregate/distinct/issue9241.test
+test/sql/aggregate/distinct/rewrite/distinct_aggregate_rewrite.test
 test/sql/aggregate/distinct/rewrite/distinct_aggregate_rewrite_join_order.test
 test/sql/aggregate/distinct/rewrite/distinct_aggregate_rewrite_order_by_keys.test
 test/sql/aggregate/distinct/test_distinct.test
@@ -1049,6 +1057,7 @@ test/sql/aggregate/grouping_sets/grouping.test
 test/sql/aggregate/grouping_sets/grouping_sets.test
 test/sql/aggregate/grouping_sets/grouping_sets_filter.test
 test/sql/aggregate/grouping_sets/grouping_sets_many_sets.test
+test/sql/aggregate/grouping_sets/grouping_sets_sum_having.test
 test/sql/aggregate/grouping_sets/issue_3730.test
 test/sql/aggregate/grouping_sets/large_grouping_sets.test_slow
 test/sql/aggregate/grouping_sets/many_duplicate_grouping_sets.test
@@ -1539,6 +1548,8 @@ test/sql/catalog/view/test_view_sql.test
 test/sql/catalog/view/test_view_sql_with_dependencies.test
 test/sql/catalog/view/view_catalog_alias.test
 test/sql/catalog/view/view_if_not_exists.test
+test/sql/collate/collate_distinct_aggregate.test
+test/sql/collate/collate_distinct_aggregate_icu.test
 test/sql/collate/collate_filter_pushdown.test
 test/sql/collate/collate_in_subquery.test
 test/sql/collate/collate_json_ordered_aggregate.test
@@ -1547,7 +1558,9 @@ test/sql/collate/collate_non_varchar.test
 test/sql/collate/collate_order_by_alias.test
 test/sql/collate/collate_ordered_aggregate.test
 test/sql/collate/collate_string_col.test
+test/sql/collate/collate_struct_minmax.test
 test/sql/collate/collate_subquery.test
+test/sql/collate/count_distinct_collation.test
 test/sql/collate/icu_collation_propagation.test
 test/sql/collate/nop_collation_join_filter_pushdown.test
 test/sql/collate/test_collate_accent_insensitive.test
@@ -2361,10 +2374,12 @@ test/sql/cte/materialized/recursive_cte_error_materialized.test
 test/sql/cte/materialized/recursive_hang_2745_materialized.test
 test/sql/cte/materialized/test_bug_922_materialized.test
 test/sql/cte/materialized/test_correlated_recursive_cte_materialized.test
+test/sql/cte/materialized/test_cte_hash_join_exchange.test
 test/sql/cte/materialized/test_cte_in_cte_materialized.test
 test/sql/cte/materialized/test_cte_materialized.test
 test/sql/cte/materialized/test_cte_overflow_materialized.test
 test/sql/cte/materialized/test_issue_10260.test
+test/sql/cte/materialized/test_materialized_cte.test
 test/sql/cte/materialized/test_nested_recursive_cte_materialized.test
 test/sql/cte/materialized/test_outer_joins_recursive_cte_materialized.test
 test/sql/cte/materialized/test_recursive_cte_tutorial_materialized.test
@@ -2593,6 +2608,7 @@ test/sql/function/generic/constant_argument_errors.test
 test/sql/function/generic/constant_or_null.test
 test/sql/function/generic/error.test
 test/sql/function/generic/fold_constant_arguments.test
+test/sql/function/generic/hash_comparison_keys.test
 test/sql/function/generic/hash_func.test
 test/sql/function/generic/invoke.test
 test/sql/function/generic/least_greatest_enum.test
@@ -5451,6 +5467,7 @@ test/sql/types/bignum/test_varchar_bignum_conversion.test
 test/sql/types/bignum/test_varchar_bignum_unhappy.test
 test/sql/types/bit/bit_issue_11211.test
 test/sql/types/bit/bit_issue_22527.test
+test/sql/types/bit/bit_sort_key_order.test
 test/sql/types/bit/bit_try_cast.test
 test/sql/types/bit/test_bit.test
 test/sql/types/bit/test_bit_bitwise_operations.test
@@ -5775,6 +5792,7 @@ test/sql/types/struct/struct_different_names.test
 test/sql/types/struct/struct_distinct.test
 test/sql/types/struct/struct_equality_bug.test
 test/sql/types/struct/struct_index.test
+test/sql/types/struct/struct_key_collation_and_combine.test
 test/sql/types/struct/struct_named_cast.test
 test/sql/types/struct/struct_null_members.test
 test/sql/types/struct/struct_operations.test
@@ -5816,6 +5834,7 @@ test/sql/types/time/time_beyond_day.test
 test/sql/types/time/time_limits.test
 test/sql/types/time/time_parsing.test
 test/sql/types/time/time_try_cast.test
+test/sql/types/time/timetz_minmax_order.test
 test/sql/types/timestamp/alternative_timestamp_casts.test
 test/sql/types/timestamp/bc_timestamp.test
 test/sql/types/timestamp/infinity_cast_coverage.test
