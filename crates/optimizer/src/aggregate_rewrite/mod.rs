@@ -2,6 +2,7 @@
 //! before the second round of CTE inlining, with separate optimizer settings.
 mod distinct;
 mod grouping_sets;
+pub(crate) mod reuse;
 
 use std::collections::HashMap;
 
@@ -107,6 +108,33 @@ fn aggregate(expr: &Expression) -> &BoundAggregateExpression {
         unreachable!()
     };
     call
+}
+
+/// A specialized implementation can lose its logical result type or
+/// change layout after rebinding by name. For example, `sum_no_overflow`
+/// takes an integer even for a DECIMAL sum. Retain the original aggregate
+/// when finalize would lose its scale.
+fn can_rebind(exports: &[Expression], optimizer: &Optimizer, originals: &[Expression]) -> Result<bool> {
+    for (export, original) in exports.iter().zip(originals) {
+        let ty = &export.return_type;
+        let state = Expression::reference("state", ty.clone(), 0);
+        let combined = bind_aggregate_function(optimizer.context(), "combine_aggr", vec![state.clone()])?;
+        let call = aggregate(&combined);
+        let layout = roastedduck_function::aggregate::export::exportable_layout(
+            &call.function,
+            call.bind_info.as_ref(),
+        )?;
+        if &combined.return_type != ty
+            || layout.ty != ty.without_alias()
+            || optimizer
+                .bind_scalar_function("finalize", vec![state])?
+                .return_type
+                != original.return_type
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn new_aggregate(optimizer: &Optimizer, groups: Vec<Expression>) -> LogicalAggregate {
@@ -290,7 +318,7 @@ fn visit(
         Phase::Distinct => None,
     };
     if let Some(cascade) = &cascade
-        && !cascade.can_rebind(optimizer, &op.expressions)?
+        && !can_rebind(&cascade.exports, optimizer, &op.expressions)?
     {
         return Ok(());
     }

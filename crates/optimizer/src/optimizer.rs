@@ -510,6 +510,10 @@ impl Optimizer {
             )
             .optimize(plan, None)
         })?;
+        let plan = self.run(OptimizerType::AggregateReuse, plan, |optimizer, mut plan| {
+            aggregate_rewrite::reuse::optimize(optimizer, &mut plan)?;
+            Ok(plan)
+        })?;
         let plan = self.run(OptimizerType::JoinElimination, plan, |_, mut plan| {
             crate::join_elimination::eliminate_joins(&mut plan);
             Ok(plan)

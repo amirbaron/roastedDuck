@@ -37,3 +37,57 @@ query I
 SELECT currval('input_calls');
 ----
 5
+
+statement ok
+CREATE TABLE owner_keys AS SELECT * FROM (VALUES (1, 'a'), (1, 'a'), (2, 'a'), (3, 'b')) o(k, label);
+
+statement ok
+CREATE TABLE facts AS SELECT * FROM (VALUES (1, 10), (1, 20), (2, 15), (3, NULL), (NULL, 80)) f(k, v);
+
+statement ok
+SET debug_verify_serializer = true;
+
+foreach opt disable enable
+
+statement ok
+PRAGMA {opt}_optimizer;
+
+# One label receives two copies of the first key's state and one copy of the second.
+query TI rowsort
+SELECT label, sum(v) FROM owner_keys o JOIN facts f USING(k)
+WHERE o.k IN (SELECT k FROM facts GROUP BY k HAVING sum(v) > 10 OR sum(v) IS NULL)
+GROUP BY label;
+----
+a	75
+b	NULL
+
+# A restriction on the second scan changes the value and precludes sharing.
+query TI
+SELECT label, sum(v) FROM owner_keys o JOIN facts f USING(k)
+WHERE o.k IN (SELECT k FROM facts GROUP BY k HAVING sum(v) > 10) AND f.v >= 15
+GROUP BY label;
+----
+a	55
+
+# Duplicating each key is harmless for MIN and MAX, but changes SUM.
+query IIII rowsort
+WITH expanded AS MATERIALIZED (SELECT o.k, f.v FROM owner_keys o JOIN facts f USING(k))
+SELECT k, min(v), max(v), sum(v) FROM facts
+WHERE k IN (SELECT k FROM expanded)
+GROUP BY k;
+----
+1	10	20	30
+2	15	15	15
+3	NULL	NULL	NULL
+
+query III rowsort
+WITH expanded AS MATERIALIZED (SELECT o.k, f.v FROM owner_keys o JOIN facts f USING(k))
+SELECT k, min(v), max(v) FROM facts
+WHERE k IN (SELECT k FROM expanded)
+GROUP BY k;
+----
+1	10	20
+2	15	15
+3	NULL	NULL
+
+endloop

@@ -4,8 +4,8 @@
 
 use super::{
     Bindings, BranchInput, Error, Expression, ExpressionKind, InputKind, LogicalAggregate, LogicalKind,
-    LogicalOperator, LogicalOperatorType, Optimizer, Result, Rewrite, Value, aggregate,
-    bind_aggregate_function, column, group_by, new_aggregate, rebound, slot,
+    LogicalOperator, LogicalOperatorType, Result, Rewrite, Value, bind_aggregate_function, column,
+    group_by, new_aggregate, rebound, slot,
 };
 use roastedduck_planner::expression_binder::export_bound_aggregate;
 use roastedduck_planner::operator::GroupingSet;
@@ -14,7 +14,7 @@ pub(super) struct Cascade {
     order: Vec<usize>,
     source: Vec<Option<usize>>,
     shared: Vec<bool>,
-    exports: Vec<Expression>,
+    pub(super) exports: Vec<Expression>,
 }
 
 impl Cascade {
@@ -62,33 +62,6 @@ impl Cascade {
             shared,
             exports,
         })
-    }
-
-    /// A specialized implementation can lose its logical result type or
-    /// change layout after rebinding by name. For example, `sum_no_overflow`
-    /// takes an integer even for a DECIMAL sum. Retain the original aggregate
-    /// when finalize would lose its scale.
-    pub(super) fn can_rebind(&self, optimizer: &Optimizer, originals: &[Expression]) -> Result<bool> {
-        for (export, original) in self.exports.iter().zip(originals) {
-            let ty = &export.return_type;
-            let state = Expression::reference("state", ty.clone(), 0);
-            let combined = bind_aggregate_function(optimizer.context(), "combine_aggr", vec![state.clone()])?;
-            let call = aggregate(&combined);
-            let layout = roastedduck_function::aggregate::export::exportable_layout(
-                &call.function,
-                call.bind_info.as_ref(),
-            )?;
-            if &combined.return_type != ty
-                || layout.ty != ty.without_alias()
-                || optimizer
-                    .bind_scalar_function("finalize", vec![state])?
-                    .return_type
-                    != original.return_type
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     fn build(
