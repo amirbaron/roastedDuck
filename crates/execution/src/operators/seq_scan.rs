@@ -1,7 +1,7 @@
 use crate::operator::set_estimated_cardinality;
 use roastedduck_common::tree_renderer::RenderParams;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use roastedduck_common::{Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::cast::CastFunctionSet;
@@ -376,6 +376,9 @@ impl PhysicalOperator for PhysicalSeqScan {
 /// ids still to fetch.
 #[derive(Debug)]
 pub struct SeqScanGlobal {
+    /// Actual work inside assigned row groups, including filtered rows.
+    scanned: AtomicU64,
+    active: AtomicUsize,
     parallel: ParallelTableScanState,
     index_rows: Option<Vec<i64>>,
     next_index_row: AtomicUsize,
@@ -428,6 +431,8 @@ impl Source for PhysicalSeqScan {
             return Ok(SeqScanGlobal {
                 parallel,
                 index_rows: Some(row_ids),
+                scanned: AtomicU64::default(),
+                active: AtomicUsize::default(),
                 next_index_row: AtomicUsize::new(0),
                 filters,
                 total_row_groups,
@@ -443,6 +448,8 @@ impl Source for PhysicalSeqScan {
         Ok(SeqScanGlobal {
             parallel,
             index_rows: None,
+            scanned: AtomicU64::default(),
+            active: AtomicUsize::default(),
             next_index_row: AtomicUsize::new(0),
             filters,
             total_row_groups,
@@ -465,6 +472,7 @@ impl Source for PhysicalSeqScan {
             state.table_state.sampling = Some(sampling.initialize(true));
             state.local_state.sampling = Some(sampling.initialize(false));
         }
+        global.active.fetch_add(1, Ordering::Relaxed);
         Ok(SeqScanLocal {
             state,
             has_morsel: false,
@@ -522,10 +530,16 @@ impl Source for PhysicalSeqScan {
                 } else {
                     &mut local.scan_chunk
                 };
-                if self
+                let rows =
+                    |state: &TableScanState| state.table_state.rows_scanned + state.local_state.rows_scanned;
+                let before = rows(&local.state);
+                let found = self
                     .table
-                    .scan_morsel(&self.transaction, target, &mut local.state)?
-                {
+                    .scan_morsel(&self.transaction, target, &mut local.state)?;
+                global
+                    .scanned
+                    .fetch_add(rows(&local.state).saturating_sub(before), Ordering::Relaxed);
+                if found {
                     if !self.projection.is_empty() {
                         let columns = self
                             .projection
@@ -541,6 +555,10 @@ impl Source for PhysicalSeqScan {
                 self.table
                     .next_parallel_scan(&self.transaction, &global.parallel, &mut local.state)?;
             if !local.has_morsel {
+                if global.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    // All remaining groups were skipped or exhausted.
+                    global.scanned.fetch_max(global.total_rows, Ordering::Relaxed);
+                }
                 chunk.set_len(0);
                 return Ok(SourceResult::Finished);
             }
@@ -552,18 +570,15 @@ impl Source for PhysicalSeqScan {
         self.table.max_threads_verifying(global.verify_parallelism)
     }
 
-    /// `TableScanProgress`: the indexed rows fetched (`DuckIndexScanState`), or the rows of
-    /// the row groups handed out (`DuckTableScanState`), of all rows.
+    /// `TableScanProgress`: the indexed rows fetched, or rows scanned so
+    /// far. Claiming a row group does not mean it has already been read.
     fn progress(&self, global: &Self::Global) -> Option<f64> {
         let (scanned, total) = match &global.index_rows {
             Some(row_ids) => (
                 global.next_index_row.load(Ordering::Relaxed) as u64,
                 row_ids.len() as u64,
             ),
-            None => (
-                global.parallel.scan_state.processed_rows() + global.parallel.local_state.processed_rows(),
-                global.total_rows,
-            ),
+            None => (global.scanned.load(Ordering::Relaxed), global.total_rows),
         };
         if total == 0 {
             return Some(1.0);

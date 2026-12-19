@@ -23,6 +23,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// (`SimpleBufferedData`, filled by `PhysicalBufferedCollector`).
 #[derive(Debug)]
 pub struct SimpleBufferedData {
+    decision: StreamDecision,
     state: Mutex<SimpleState>,
     /// The bytes of the buffered chunks (`buffered_count`).
     buffered_count: AtomicUsize,
@@ -40,6 +41,7 @@ struct SimpleState {
 impl SimpleBufferedData {
     fn new(buffer_size: usize) -> Self {
         Self {
+            decision: StreamDecision::default(),
             state: Mutex::default(),
             buffered_count: AtomicUsize::new(0),
             buffer_size,
@@ -109,6 +111,7 @@ struct InProgressBatch {
 /// others wait in the buffer.
 #[derive(Debug)]
 pub struct BatchedBufferedData {
+    decision: StreamDecision,
     state: Mutex<BatchedState>,
     /// 60% of `streaming_buffer_size`.
     read_queue_capacity: usize,
@@ -133,6 +136,7 @@ struct BatchedState {
 impl BatchedBufferedData {
     fn new(total_buffer_size: usize) -> Self {
         Self {
+            decision: StreamDecision::default(),
             state: Mutex::default(),
             read_queue_capacity: (total_buffer_size as f64 * 0.6) as usize,
             buffer_capacity: (total_buffer_size as f64 * 0.4) as usize,
@@ -279,7 +283,46 @@ pub enum BufferedData {
     Batched(BatchedBufferedData),
 }
 
+/// Before a pending streaming result is fetched, the first chunk stays
+/// with its producing task. No output is consumed until the caller starts
+/// draining. An abandoned handle simply cancels those tasks.
+#[derive(Debug, Default)]
+struct StreamDecision {
+    draining: std::sync::atomic::AtomicBool,
+    waiting: Mutex<Vec<InterruptState>>,
+}
+
 impl BufferedData {
+    fn decision(&self) -> &StreamDecision {
+        match self {
+            Self::Simple(data) => &data.decision,
+            Self::Batched(data) => &data.decision,
+        }
+    }
+
+    pub(crate) fn park_undecided(&self, interrupt: &InterruptState) -> bool {
+        let decision = self.decision();
+        if decision.draining.load(Ordering::Acquire) || !interrupt.can_block() {
+            return false;
+        }
+        let mut waiting = lock(&decision.waiting);
+        if decision.draining.load(Ordering::Acquire) {
+            return false;
+        }
+        waiting.push(interrupt.clone());
+        true
+    }
+
+    pub fn decide_draining(&self) {
+        let decision = self.decision();
+        if !decision.draining.swap(true, Ordering::AcqRel) {
+            let waiting = std::mem::take(&mut *lock(&decision.waiting));
+            for task in waiting {
+                task.callback();
+            }
+        }
+    }
+
     /// A buffer for a collector that keeps arrival order (`SimpleBufferedData`).
     pub fn simple(buffer_size: usize) -> Self {
         Self::Simple(SimpleBufferedData::new(buffer_size))

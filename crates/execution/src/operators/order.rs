@@ -262,6 +262,14 @@ impl Source for PhysicalOrder {
         Ok(Mutex::new(None))
     }
 
+    fn progress(&self, global: &OrderSourceState) -> Option<f64> {
+        let source = global.sink.downcast_ref::<OrderGlobalState>()?.source.as_ref()?;
+        Some(crate::operator::progress_fraction(
+            source.scanned(),
+            source.count(),
+        ))
+    }
+
     fn get_data(
         &self,
         _: &ExecutionContext,

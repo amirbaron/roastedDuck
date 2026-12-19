@@ -48,6 +48,7 @@ fn repeat_scan(
     #[allow(clippy::cast_possible_truncation, reason = "at most STANDARD_VECTOR_SIZE")]
     chunk.set_columns(columns, remaining as usize);
     state.position += remaining;
+    state.progress = Some((state.position, data.target_count));
     Ok(state.position < data.target_count)
 }
 

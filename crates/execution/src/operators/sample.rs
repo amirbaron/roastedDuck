@@ -1,4 +1,5 @@
 use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use roastedduck_ast::{SampleMethod, SampleOptions};
 use roastedduck_common::tree_renderer::RenderParams;
@@ -151,23 +152,38 @@ impl Sink for PhysicalReservoirSample {
 }
 
 impl Source for PhysicalReservoirSample {
-    type Global = SinkState;
+    type Global = (SinkState, usize, AtomicUsize);
     type Local = ();
 
-    fn global_source_state(&self, _: &ExecutionContext, sink: Option<&SinkState>) -> Result<SinkState> {
-        sink.cloned()
-            .ok_or_else(|| Error::internal("reservoir sample source without its sink state"))
+    fn global_source_state(&self, _: &ExecutionContext, sink: Option<&SinkState>) -> Result<Self::Global> {
+        let sink = sink.ok_or_else(|| Error::internal("reservoir sample source without its sink state"))?;
+        let sample = sink
+            .downcast_ref::<Mutex<Option<BlockingSample>>>()
+            .ok_or_else(|| Error::internal("reservoir sample sink state has the wrong type"))?;
+        let count = match &mut *sample.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(BlockingSample::Rows(sample)) => sample.active_sample_count(),
+            Some(BlockingSample::Percentage(sample)) => sample.output_count()?,
+            None => 0,
+        };
+        Ok((sink.clone(), count, AtomicUsize::new(0)))
     }
 
-    fn local_source_state(&self, _: &ExecutionContext, _: &SinkState) -> Result<()> {
+    fn local_source_state(&self, _: &ExecutionContext, _: &Self::Global) -> Result<()> {
         Ok(())
+    }
+
+    fn progress(&self, (_, count, done): &Self::Global) -> Option<f64> {
+        Some(crate::operator::progress_fraction(
+            done.load(Ordering::Relaxed),
+            *count,
+        ))
     }
 
     fn get_data(
         &self,
         _: &ExecutionContext,
         chunk: &mut DataChunk,
-        sink: &SinkState,
+        (sink, _, done): &Self::Global,
         (): &mut (),
     ) -> Result<SourceResult> {
         let sample = sink
@@ -179,6 +195,7 @@ impl Source for PhysicalReservoirSample {
         };
         match sample.get_chunk()? {
             Some(result) => {
+                done.fetch_add(result.len(), Ordering::Relaxed);
                 chunk.set_columns(result.columns().to_vec(), result.len());
                 Ok(SourceResult::HaveMoreOutput)
             }

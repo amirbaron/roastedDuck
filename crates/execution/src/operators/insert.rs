@@ -285,6 +285,14 @@ impl Source for PhysicalInsert {
         Ok(())
     }
 
+    fn progress(&self, (sink, next): &Self::Global) -> Option<f64> {
+        Some(
+            sink.downcast_ref::<InsertGlobal>()?
+                .result
+                .progress(self.return_chunk, next),
+        )
+    }
+
     fn get_data(
         &self,
         _: &ExecutionContext,

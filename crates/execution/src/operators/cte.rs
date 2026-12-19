@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use roastedduck_buffer::MemoryTag;
@@ -505,6 +505,13 @@ impl Source for PhysicalCteScan {
         })
     }
 
+    fn progress(&self, (rows, next): &Self::Global) -> Option<f64> {
+        Some(crate::operator::progress_fraction(
+            next.load(Ordering::Relaxed),
+            rows.chunk_count(),
+        ))
+    }
+
     fn get_data(
         &self,
         _: &ExecutionContext,
@@ -684,11 +691,53 @@ impl PhysicalOperator for PhysicalRecursiveCte {
 #[derive(Debug, Default)]
 pub struct RecursiveCteState {
     iteration: Mutex<Option<Iteration>>,
+    // The iteration lock remains held during recursive execution. A progress
+    // poll must not block on the inner query or hold it up.
+    progress: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct RecursiveProgress {
+    anchor: usize,
+    previous: usize,
+    current: usize,
+    start: usize,
+    emitted: usize,
+}
+
+impl RecursiveProgress {
+    fn begin(&mut self, chunks: &[DataChunk]) {
+        self.previous = self.current;
+        self.current = chunks.iter().map(DataChunk::len).sum();
+        self.start = self.emitted;
+    }
+
+    /// DuckDB's `RecursiveCTEGlobalSourceState::GetProgress`. A shrinking
+    /// iteration can predict the remaining work as a geometric series.
+    #[allow(clippy::cast_precision_loss, reason = "estimated progress")]
+    fn fraction(&self, draining: bool) -> f64 {
+        if draining {
+            return crate::operator::progress_fraction(self.emitted, self.start.saturating_add(self.current));
+        }
+        let emitted = self.emitted as f64;
+        let anchor = self.anchor.max(1) as f64;
+        let mut fraction = 1.0 - 1.0 / (1.0 + (1.0 + emitted / anchor).log2());
+        if self.current < self.previous {
+            let current = self.current as f64;
+            let ratio = current / self.previous as f64;
+            let total = self.start as f64 + current / (1.0 - ratio);
+            if total > 0.0 {
+                fraction = fraction.max(emitted / total);
+            }
+        }
+        fraction.min(0.999)
+    }
 }
 
 /// An iteration's result being returned (DuckDB's `RecursiveCTEState`).
 #[derive(Debug)]
 struct Iteration {
+    progress: RecursiveProgress,
     /// Every row produced so far, to discard duplicates (UNION without ALL).
     seen: GroupedAggregateHashTable,
     /// The non-empty chunks this iteration produced; the next iteration's working table.
@@ -833,6 +882,10 @@ impl Source for PhysicalRecursiveCte {
 
     /// Returns each iteration's rows before running the next one, so a `LIMIT` above
     /// stops an unbounded recursion (`PhysicalRecursiveCTE::GetData`).
+    fn progress(&self, global: &RecursiveCteState) -> Option<f64> {
+        Some(f64::from_bits(global.progress.load(Ordering::Relaxed)))
+    }
+
     fn get_data(
         &self,
         ctx: &ExecutionContext,
@@ -852,7 +905,11 @@ impl Source for PhysicalRecursiveCte {
             let mut keyed = KeyedRows::default();
             let anchor = Self::run(&self.parts[0], &ctx.env)?;
             let chunks = self.iteration_rows(&mut seen, &mut keyed, anchor)?;
+            let mut progress = RecursiveProgress::default();
+            progress.begin(&chunks);
+            progress.anchor = progress.current;
             *guard = Some(Iteration {
+                progress,
                 seen,
                 chunks,
                 next: 0,
@@ -871,16 +928,22 @@ impl Source for PhysicalRecursiveCte {
                 && let Some(source) = iteration.chunks.get(iteration.next)
             {
                 iteration.next += 1;
+                iteration.progress.emitted += source.len();
+                let fraction = iteration.progress.fraction(iteration.finished);
+                // Positive IEEE fractions have the same bit ordering as u64.
+                state.progress.fetch_max(fraction.to_bits(), Ordering::Relaxed);
                 chunk.set_columns(source.columns().to_vec(), source.len());
                 return Ok(SourceResult::HaveMoreOutput);
             }
             if iteration.finished {
+                state.progress.store(1.0_f64.to_bits(), Ordering::Relaxed);
                 return Ok(SourceResult::Finished);
             }
             if iteration.chunks.is_empty() {
                 iteration.finished = true;
                 if !returns_iterations {
                     iteration.chunks = iteration.keyed.chunks(&self.types)?;
+                    iteration.progress.begin(&iteration.chunks);
                     iteration.next = 0;
                 }
                 continue;
@@ -896,6 +959,7 @@ impl Source for PhysicalRecursiveCte {
             self.working_table.set(std::mem::take(&mut iteration.chunks));
             let produced = Self::run(&self.parts[1], &ctx.env)?;
             iteration.chunks = self.iteration_rows(&mut iteration.seen, &mut iteration.keyed, produced)?;
+            iteration.progress.begin(&iteration.chunks);
             iteration.next = 0;
         }
     }

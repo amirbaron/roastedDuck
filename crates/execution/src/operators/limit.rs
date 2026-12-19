@@ -425,6 +425,13 @@ impl Source for PhysicalLimit {
         Ok(())
     }
 
+    fn progress(&self, global: &BufferedChunks) -> Option<f64> {
+        Some(crate::operator::progress_fraction(
+            global.next.load(Ordering::Relaxed),
+            global.chunks.len(),
+        ))
+    }
+
     fn get_data(
         &self,
         _: &ExecutionContext,
@@ -625,6 +632,13 @@ impl Source for PhysicalLimitPercent {
 
     fn local_source_state(&self, _: &ExecutionContext, _: &BufferedChunks) -> Result<()> {
         Ok(())
+    }
+
+    fn progress(&self, global: &BufferedChunks) -> Option<f64> {
+        Some(crate::operator::progress_fraction(
+            global.next.load(Ordering::Relaxed),
+            global.chunks.len(),
+        ))
     }
 
     fn get_data(

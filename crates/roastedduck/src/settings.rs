@@ -424,10 +424,6 @@ fn check_external_file_cache_block_size(option: &str, value: &Value) -> Result<(
     Ok(())
 }
 
-/// The debug options that switch on a verification roastedDuck does not perform yet, with
-/// the value that leaves it off. Turning one on fails instead of running unverified.
-const UNSUPPORTED_VERIFICATIONS: [(&str, &str); 1] = [("debug_verify_progress", "NONE")];
-
 /// The values of debug options that switch on a verification roastedDuck does not perform
 /// yet, while the option's other values are performed.
 const UNSUPPORTED_VERIFICATION_MODES: [(&str, &[&str]); 1] = [
@@ -436,7 +432,7 @@ const UNSUPPORTED_VERIFICATION_MODES: [(&str, &[&str]); 1] = [
 ];
 
 /// Refuses to switch on a verification roastedDuck does not perform (see
-/// [`UNSUPPORTED_VERIFICATIONS`] and [`UNSUPPORTED_VERIFICATION_MODES`]).
+/// [`UNSUPPORTED_VERIFICATION_MODES`]).
 fn check_supported_verification(option: &str, value: &Value) -> Result<()> {
     if value.is_null() {
         return Ok(());
@@ -450,13 +446,6 @@ fn check_supported_verification(option: &str, value: &Value) -> Result<()> {
         if !values.contains(&text.as_str()) {
             return Err(enum_value_error(&text, enum_name, values));
         }
-    }
-    if let Some((_, off)) = UNSUPPORTED_VERIFICATIONS.iter().find(|(name, _)| *name == option)
-        && !value.to_varchar()?.eq_ignore_ascii_case(off)
-    {
-        return Err(Error::not_implemented(format!(
-            "{option} is not supported yet: roastedDuck does not perform this verification"
-        )));
     }
     if let Some((_, modes)) = UNSUPPORTED_VERIFICATION_MODES
         .iter()

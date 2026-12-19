@@ -128,6 +128,17 @@ pub struct OperatorPartitionData {
     pub partition_data: Vec<Value>,
 }
 
+/// Fraction of the available units consumed by a source. Claim counters
+/// can run past the end when the remaining workers all observe exhaustion.
+#[allow(clippy::cast_precision_loss, reason = "a progress fraction")]
+pub(crate) fn progress_fraction(done: usize, total: usize) -> f64 {
+    if total == 0 {
+        1.0
+    } else {
+        done.min(total) as f64 / total as f64
+    }
+}
+
 /// A node of a physical plan. Its roles (source, streaming operator, sink) are exposed
 /// through the typed traits below and erased for the executor.
 ///
@@ -193,6 +204,11 @@ pub trait PhysicalOperator: OperatorAny + Send + Sync + fmt::Debug + 'static {
     fn supports_partitioning(&self, partition_info: &OperatorPartitionInfo) -> bool {
         let _ = partition_info;
         false
+    }
+    /// A sink normally reports the normalized progress of its input
+    /// (`PhysicalOperator::GetSinkProgress`).
+    fn sink_progress(&self, source: f64) -> Option<f64> {
+        Some(source)
     }
     /// What the sink role needs to know about the batches of its input
     /// (`RequiredPartitionInfo`).
@@ -485,6 +501,10 @@ pub trait Sink: PhysicalOperator {
     ) -> Result<SinkResult>;
     /// Merges a thread's local state into the global state.
     fn combine(&self, ctx: &ExecutionContext, global: &Self::Global, local: Self::Local) -> Result<()>;
+    /// Runs after all input tasks combine, before sibling sinks may finalize.
+    fn prepare_finalize(&self, _ctx: &ExecutionContext, _global: &Self::Global) -> Result<()> {
+        Ok(())
+    }
     /// Called once after every thread has combined.
     fn finalize(&self, ctx: &ExecutionContext, global: &mut Self::Global) -> Result<SinkFinalize> {
         let _ = (ctx, global);
@@ -785,6 +805,7 @@ pub trait ErasedSink {
         global: &(dyn Any + Send + Sync),
         local: AnyLocal,
     ) -> Result<()>;
+    fn prepare_finalize(&self, ctx: &ExecutionContext, global: &(dyn Any + Send + Sync)) -> Result<()>;
     fn finalize(&self, ctx: &ExecutionContext, global: &mut (dyn Any + Send + Sync)) -> Result<SinkFinalize>;
     fn max_threads(&self, global: &(dyn Any + Send + Sync), source_max: usize) -> Result<usize>;
     fn next_batch(
@@ -840,6 +861,9 @@ impl<T: Sink> ErasedSink for T {
             .downcast::<T::Local>()
             .map_err(|_| state_type_error(self.name()))?;
         Sink::combine(self, ctx, downcast(global, self.name())?, *local)
+    }
+    fn prepare_finalize(&self, ctx: &ExecutionContext, global: &(dyn Any + Send + Sync)) -> Result<()> {
+        Sink::prepare_finalize(self, ctx, downcast(global, self.name())?)
     }
     fn finalize(&self, ctx: &ExecutionContext, global: &mut (dyn Any + Send + Sync)) -> Result<SinkFinalize> {
         let name = self.name();

@@ -306,6 +306,7 @@ fn scan(
     };
     chunk.set_columns(columns, rows);
     state.position += 1;
+    state.progress = Some((state.position, data.chunks.len() as u64));
     Ok(state.position < data.chunks.len() as u64)
 }
 

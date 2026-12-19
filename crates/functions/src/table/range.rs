@@ -95,6 +95,7 @@ fn range_scan(
     let data = range_parameters(&bind_data.inputs, bind_data.generate_series)?;
     let mut output = Vector::flat(LogicalType::BIGINT, STANDARD_VECTOR_SIZE);
     if data.empty {
+        state.progress = Some((0, 0));
         chunk.set_columns(vec![output], 0);
         return Ok(false);
     }
@@ -121,6 +122,12 @@ fn range_scan(
         }
     }
     state.position += count as u64;
+    // The normalized end already accounts for descending generate_series.
+    let total = data
+        .end
+        .abs_diff(data.start)
+        .div_ceil(data.increment.unsigned_abs());
+    state.progress = Some((state.position, u64::try_from(total).unwrap_or(u64::MAX)));
     chunk.set_columns(vec![output], count);
     Ok(count == STANDARD_VECTOR_SIZE)
 }
@@ -302,6 +309,12 @@ fn timestamp_range_scan(
         }
     }
     state.local = Some(Box::new(current));
+    // Months are not a fixed number of microseconds. Measure the actual
+    // interval covered rather than dividing by the estimated cardinality.
+    state.progress = Some((
+        current.0.abs_diff(range.start.0),
+        range.end.0.abs_diff(range.start.0),
+    ));
     state.position += count as u64;
     chunk.set_columns(vec![output], count);
     Ok(count == STANDARD_VECTOR_SIZE)

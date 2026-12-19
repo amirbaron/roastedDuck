@@ -245,7 +245,7 @@ impl ReservoirSample {
         !self.base.weights.is_empty()
     }
 
-    fn active_sample_count(&self) -> usize {
+    pub(crate) fn active_sample_count(&self) -> usize {
         if self.is_weighted() {
             self.base.weights.len()
         } else {
@@ -637,6 +637,18 @@ impl ReservoirSamplePercentage {
         }
         self.finalized = true;
         Ok(())
+    }
+
+    /// Finalize the last reservoir before measuring the output cardinality.
+    pub(crate) fn output_count(&mut self) -> Result<usize> {
+        if !self.finalized {
+            self.finalize()?;
+        }
+        Ok(self
+            .finished_samples
+            .iter()
+            .map(ReservoirSample::active_sample_count)
+            .sum())
     }
 
     pub fn get_chunk(&mut self) -> Result<Option<DataChunk>> {

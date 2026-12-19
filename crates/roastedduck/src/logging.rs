@@ -711,6 +711,16 @@ fn default_log_types() -> Vec<LogTypeInfo> {
         ),
         simple("QueryLog", LogLevel::Info),
         structured(
+            "ProgressVerification",
+            LogLevel::Info,
+            vec![
+                ("invariant", LogicalType::VARCHAR),
+                ("operator", LogicalType::VARCHAR),
+                ("pipeline", LogicalType::VARCHAR),
+                ("detail", LogicalType::VARCHAR),
+            ],
+        ),
+        structured(
             "PhysicalOperator",
             LogLevel::Debug,
             vec![

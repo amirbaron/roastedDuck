@@ -283,6 +283,9 @@ pub type TableFunctionStaticExplain = Arc<
 /// Per-scan state of a [`TableFunctionScan`] (cursor position and similar).
 #[derive(Debug, Default)]
 pub struct TableScanState {
+    /// Completed and total work for functions that report progress.
+    /// A timestamp range measures elapsed time, other scans use rows or chunks.
+    pub progress: Option<(u64, u64)>,
     pub position: u64,
     pub local: Option<Box<dyn std::any::Any + Send>>,
     /// The columns an in-out function produces, virtual ones included

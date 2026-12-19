@@ -153,6 +153,7 @@ fn rows_scan(
     }
     *chunk = DataChunk::new(columns, end - start);
     state.position = end as u64;
+    state.progress = Some((state.position, data.rows.len() as u64));
     Ok(end < data.rows.len())
 }
 

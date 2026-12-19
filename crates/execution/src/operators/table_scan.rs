@@ -397,6 +397,22 @@ impl Source for PhysicalTableScan {
         })
     }
 
+    #[allow(clippy::cast_precision_loss, reason = "a progress fraction")]
+    fn progress(&self, global: &TableScanGlobal) -> Option<f64> {
+        let state = global.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (done, total) = state.0.progress?;
+        Some(if total == 0 {
+            0.0
+        } else {
+            // The table callback reports percent. PhysicalTableScan normalizes
+            // to 1,000 units before Pipeline rescales to its estimate. Keep
+            // that order because the C API truncates fractional row counts.
+            let percentage = 100.0 * done.min(total) as f64 / total as f64;
+            let normalized = (percentage / 100.0) * 1_000.0;
+            normalized / 1_000.0
+        })
+    }
+
     fn get_data(
         &self,
         _: &ExecutionContext,

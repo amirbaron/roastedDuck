@@ -3,7 +3,7 @@
 //! callback reschedules the task when a batch or space becomes available.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use roastedduck_common::{Error, Result};
@@ -41,6 +41,7 @@ struct State {
     sequence: u64,
     readers: Vec<Reader>,
     producers: usize,
+    produced_rows: u64,
     /// First source batch that may still submit a chunk. Later workers
     /// keep their own chunk until earlier source batches have drained.
     minimum: u64,
@@ -97,6 +98,7 @@ pub(super) struct CteExchange {
     pub batch_scan: bool,
     target_rows: u64,
     closed: AtomicBool,
+    rows_read: Vec<AtomicU64>,
     state: Mutex<State>,
 }
 
@@ -106,6 +108,7 @@ impl CteExchange {
             count,
             batch_scan,
             closed: AtomicBool::new(false),
+            rows_read: (0..count).map(|_| AtomicU64::default()).collect(),
             target_rows: if batch_scan {
                 preferred.unwrap_or(STANDARD_VECTOR_SIZE as u64)
             } else {
@@ -166,6 +169,7 @@ impl CteExchange {
         }
         // Keep a single packet in flight. For wide rows bound it by bytes
         // as well as by the downstream sink's preferred row group size.
+        state.produced_rows += chunk.len() as u64;
         state.batch.rows += chunk.len() as u64;
         state.batch.bytes = state.batch.bytes.saturating_add(chunk.allocation_size());
         state.batch.chunks.push_back(chunk.clone());
@@ -186,6 +190,7 @@ impl CteExchange {
     ) -> Result<SourceResult> {
         if let Some(chunk) = cursor.chunks.pop_front() {
             *output = chunk;
+            self.rows_read[index].fetch_add(output.len() as u64, Ordering::Relaxed);
             return Ok(SourceResult::HaveMoreOutput);
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -213,7 +218,25 @@ impl CteExchange {
             .chunks
             .pop_front()
             .ok_or_else(|| Error::internal("Published an empty CTE batch"))?;
+        self.rows_read[index].fetch_add(output.len() as u64, Ordering::Relaxed);
         Ok(SourceResult::HaveMoreOutput)
+    }
+
+    /// `PipelineBroadcastExchange::ScanProgress`. Once the last producer
+    /// finishes we know the actual total, including partial batches.
+    #[allow(clippy::cast_precision_loss, reason = "estimated scan progress")]
+    pub fn progress(&self, index: usize, estimate: u64) -> f64 {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let done = self.rows_read[index].load(Ordering::Relaxed);
+        let mut total = state.produced_rows.max(1);
+        if state.producers > 0 {
+            total = total.max(if (1..1 << 48).contains(&estimate) {
+                estimate
+            } else {
+                done.saturating_add(1)
+            });
+        }
+        done.min(total) as f64 / total as f64
     }
 
     pub fn is_closed(&self) -> bool {

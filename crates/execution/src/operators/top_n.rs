@@ -620,6 +620,12 @@ impl Source for PhysicalTopN {
         Ok(())
     }
 
+    fn progress(&self, global: &TopNSourceState) -> Option<f64> {
+        let result = global.sink.downcast_ref::<TopNGlobalState>()?.result.as_ref()?;
+        let position = *global.position.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(crate::operator::progress_fraction(position, result.order.len()))
+    }
+
     fn get_data(
         &self,
         _: &ExecutionContext,

@@ -662,6 +662,14 @@ impl Source for PhysicalPerfectHashAggregate {
         Ok(())
     }
 
+    fn progress(&self, (sink, next): &Self::Global) -> Option<f64> {
+        let state = sink.downcast_ref::<PerfectHashAggregateGlobal>()?;
+        Some(crate::operator::progress_fraction(
+            next.load(std::sync::atomic::Ordering::Relaxed),
+            state.results.len(),
+        ))
+    }
+
     fn get_data(
         &self,
         _: &ExecutionContext,

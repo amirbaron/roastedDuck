@@ -516,6 +516,9 @@ pub struct WindowGlobalSourceState {
     changed: Condvar,
     total_blocks: usize,
     total_tasks: usize,
+    /// Completed work is visible before handing off the last chunk. The
+    /// scheduler separately retains its backing buffers until the next fetch.
+    executed: AtomicUsize,
     started: AtomicUsize,
     finished: AtomicUsize,
     stopped: AtomicBool,
@@ -1072,6 +1075,7 @@ impl Source for PhysicalWindow {
             changed: Condvar::new(),
             total_blocks,
             total_tasks,
+            executed: AtomicUsize::new(0),
             started: AtomicUsize::new(0),
             finished: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
@@ -1114,6 +1118,9 @@ impl Source for PhysicalWindow {
                     gsource.changed.notify_all();
                     return Err(error);
                 }
+                if local.task_finished() {
+                    gsource.executed.fetch_add(1, Ordering::Relaxed);
+                }
                 continue;
             }
             let schedule = lock(&gsource.schedule);
@@ -1143,7 +1150,7 @@ impl Source for PhysicalWindow {
 
     fn progress(&self, global: &Arc<WindowGlobalSourceState>) -> Option<f64> {
         (global.total_tasks > 0)
-            .then(|| global.finished.load(Ordering::Relaxed) as f64 / global.total_tasks as f64)
+            .then(|| global.executed.load(Ordering::Relaxed) as f64 / global.total_tasks as f64)
     }
 
     /// The batch index of the last chunk: its group's base plus its block

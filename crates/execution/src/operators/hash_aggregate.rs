@@ -1021,6 +1021,9 @@ impl PhysicalHashAggregate {
 /// empty-set row) to hand out.
 #[derive(Debug)]
 pub struct HashAggregateSourceState {
+    /// Each partition contributes one unit, spread across its output
+    /// chunks to make progress visible inside a large partition.
+    emitted: Mutex<f64>,
     sink: SinkState,
     next: AtomicUsize,
     /// The `threads` setting, which bounds how many partitions are combined at once.
@@ -1030,6 +1033,7 @@ pub struct HashAggregateSourceState {
 /// A source task's emitted partition: its finalized chunks, in order.
 #[derive(Debug, Default)]
 pub struct HashAggregateSourceLocal {
+    chunk_weight: f64,
     pending: VecDeque<DataChunk>,
 }
 
@@ -1082,6 +1086,7 @@ impl Source for PhysicalHashAggregate {
     fn global_source_state(&self, ctx: &ExecutionContext, sink: Option<&SinkState>) -> Result<Self::Global> {
         let sink = sink.ok_or_else(|| Error::internal("hash aggregate source requires its sink state"))?;
         Ok(HashAggregateSourceState {
+            emitted: Mutex::default(),
             sink: Arc::clone(sink),
             next: AtomicUsize::new(0),
             threads: ctx.env.threads().max(1),
@@ -1090,6 +1095,18 @@ impl Source for PhysicalHashAggregate {
 
     fn local_source_state(&self, _: &ExecutionContext, _: &Self::Global) -> Result<Self::Local> {
         Ok(HashAggregateSourceLocal::default())
+    }
+
+    #[allow(clippy::cast_precision_loss, reason = "a progress fraction")]
+    fn progress(&self, global: &Self::Global) -> Option<f64> {
+        let state = global.sink.downcast_ref::<HashAggregateGlobal>()?;
+        let total = state.partitions().len() + state.results().len();
+        let emitted = *global.emitted.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(if total == 0 {
+            1.0
+        } else {
+            (emitted / total as f64).min(1.0)
+        })
     }
 
     fn get_data(
@@ -1105,18 +1122,27 @@ impl Source for PhysicalHashAggregate {
             .ok_or_else(|| Error::internal("hash aggregate sink state has the wrong type"))?;
         loop {
             if let Some(result) = local.pending.pop_front() {
+                *global.emitted.lock().unwrap_or_else(PoisonError::into_inner) += local.chunk_weight;
                 chunk.set_columns(result.columns().to_vec(), result.len());
                 return Ok(SourceResult::HaveMoreOutput);
             }
             let index = global.next.fetch_add(1, Ordering::Relaxed);
             if let Some(partition) = state.partitions().get(index) {
                 local.pending = self.finalize_partition(ctx, partition)?.into();
+                if local.pending.is_empty() {
+                    *global.emitted.lock().unwrap_or_else(PoisonError::into_inner) += 1.0;
+                } else {
+                    #[allow(clippy::cast_precision_loss, reason = "a progress fraction")]
+                    let weight = 1.0 / local.pending.len() as f64;
+                    local.chunk_weight = weight;
+                }
                 if !partition.combined
                     && let Some(memory) = &state.memory
                 {
                     memory.partition_finalized();
                 }
             } else if let Some(result) = state.results().get(index - state.partitions().len()) {
+                *global.emitted.lock().unwrap_or_else(PoisonError::into_inner) += 1.0;
                 chunk.set_columns(result.columns().to_vec(), result.len());
                 return Ok(SourceResult::HaveMoreOutput);
             } else {

@@ -33,6 +33,15 @@ impl ModifyResult {
         }
     }
 
+    pub fn progress(&self, return_chunk: bool, next: &AtomicUsize) -> f64 {
+        let count = if return_chunk {
+            self.returned.lock().unwrap_or_else(PoisonError::into_inner).len()
+        } else {
+            1
+        };
+        crate::operator::progress_fraction(next.load(Ordering::Relaxed), count)
+    }
+
     /// Emits the result for the operator's source role: the count as one BIGINT row, or
     /// the returned chunks one per call. `next` tracks the position across calls.
     pub fn emit(&self, return_chunk: bool, next: &AtomicUsize, chunk: &mut DataChunk) -> Result<bool> {

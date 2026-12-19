@@ -314,6 +314,7 @@ impl PlanExecution {
                     "Interrupted!",
                 ));
             }
+            buffered.decide_draining();
             if buffered.chunk_ready_before_execution() {
                 return Ok(StreamExecutionResult::ChunkReady);
             }
@@ -724,7 +725,10 @@ impl Connection {
         match step {
             Ok(step) => {
                 if progress_bar {
-                    self.update_progress();
+                    self.update_progress(matches!(
+                        step,
+                        ExecutionStep::Finished | ExecutionStep::ResultReady
+                    ));
                 }
                 Ok(match step {
                     ExecutionStep::Finished | ExecutionStep::ResultReady => {
@@ -848,6 +852,9 @@ impl Connection {
             return Err(closed_stream_error());
         };
         let fetched = run.next_chunk(interrupted);
+        if active.progress_bar && matches!(fetched, Ok(Some(_))) {
+            self.update_progress(true);
+        }
         drop(scope);
         match fetched {
             Ok(Some(chunk)) => Ok(Some(chunk)),
@@ -886,31 +893,34 @@ impl Connection {
     /// ends (`PendingQueryResult::Close`, `StreamQueryResult::Close`).
     pub fn close_query(&mut self, id: QueryId) {
         if self.active_query.as_ref().is_some_and(|active| active.id == id.0) {
-            // Closing the result preserves C++'s last public progress snapshot.
-            // Keep only that metadata; cleanup still releases the query resources.
-            let progress = self.client.query_progress();
             self.cleanup_active_query();
-            self.client.set_progress(progress);
         }
     }
 
     /// Updates the progress of the active query after a step (`ProgressBar::Update`).
-    fn update_progress(&mut self) {
+    fn update_progress(&mut self, observable: bool) {
         let Some(active) = &mut self.active_query else {
             return;
         };
         let ActiveState::Running(run) = &active.state else {
             return;
         };
+        if run.finished && !run.streaming {
+            self.client.set_progress(QueryProgress::NONE);
+            return;
+        }
         if let Some(progress) = run.execution().progress() {
             active.progress.rows_processed = progress.done as u64;
             active.progress.total_rows_to_process = progress.total as u64;
-            // An empty completed pipeline set has0/0 progress, like C++: NaN
-            // does not replace the highest known percentage.
-            let percentage = progress.done / progress.total * 100.0;
+            let percentage = progress.percentage();
             if percentage > active.progress.percentage {
                 active.progress.percentage = percentage;
             }
+        }
+        // Observable results have at least zero progress, including a
+        // stream whose source had no progress callback.
+        if observable {
+            active.progress.percentage = active.progress.percentage.max(0.0);
         }
         self.client.set_progress(active.progress);
     }

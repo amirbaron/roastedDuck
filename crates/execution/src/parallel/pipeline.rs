@@ -44,6 +44,7 @@ pub(crate) struct Pipeline {
     pub intra_dependencies: Vec<usize>,
     /// The source's global state, created when the pipeline is scheduled.
     source_state: Mutex<Option<SharedState>>,
+    pub(super) progress_trace: std::sync::OnceLock<Mutex<super::progress::Run>>,
     /// The batch index every thread is working on, with multiplicity (`batch_indexes`).
     batch_indexes: Mutex<BTreeMap<u64, usize>>,
 }
@@ -72,6 +73,7 @@ impl Pipeline {
             dependencies,
             intra_dependencies,
             source_state: Mutex::new(None),
+            progress_trace: std::sync::OnceLock::new(),
             batch_indexes: Mutex::default(),
         }
     }

@@ -393,16 +393,18 @@ impl SortedRunMerger {
                 let key_type = self.layouts.key_type;
                 let done = if let Some(chunk) = chunk {
                     dispatch_sort_key!(key_type, K => self.scan_partition::<K>(local, chunk))?;
+                    // Even a single partition may produce hundreds of vectors.
+                    self.total_scanned.fetch_add(chunk.len(), Ordering::Relaxed);
                     chunk.is_empty()
                 } else {
                     dispatch_sort_key!(key_type, K => self.materialize_partition::<K>(local, partition))?;
+                    self.total_scanned
+                        .fetch_add(local.merged_count, Ordering::Relaxed);
                     true
                 };
                 if done {
                     self.destroy_scanned_data();
                     self.partitions[partition].scanned.store(true, Ordering::Release);
-                    self.total_scanned
-                        .fetch_add(local.merged_count, Ordering::Relaxed);
                     local.partition = None;
                     local.task = Task::Finished;
                     local.pins.clear();

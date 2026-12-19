@@ -683,6 +683,10 @@ impl Source for PhysicalUngroupedAggregate {
         Ok(())
     }
 
+    fn progress(&self, (_, emitted): &Self::Global) -> Option<f64> {
+        Some(f64::from(emitted.load(Ordering::Relaxed)))
+    }
+
     fn get_data(
         &self,
         _: &ExecutionContext,

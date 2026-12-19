@@ -34,6 +34,8 @@ use crate::{CardinalityEstimates, ClientEnv, ExecutionContext, QueryClient, Quer
     reason = "independent client flags, as in DuckDB's ClientConfig"
 )]
 pub struct QueryOptions {
+    /// Verify the progress sampled during this execution.
+    pub progress_verification: Option<super::ProgressVerification>,
     /// Records every operator's rows and time (`EXPLAIN ANALYZE`).
     pub profiler: Option<Arc<QueryProfiler>>,
     /// The `preserve_insertion_order` setting.
@@ -72,6 +74,7 @@ pub struct QueryOptions {
 impl Default for QueryOptions {
     fn default() -> Self {
         Self {
+            progress_verification: None,
             profiler: None,
             preserve_insertion_order: true,
             client_interrupted: None,
@@ -142,6 +145,7 @@ struct BlockedTasks {
 /// are scheduled, and [`QueryExecution::execute_task`] works on the query's tasks on the
 /// calling thread while the scheduler's workers help. Dropping it cancels the query.
 pub struct QueryExecution {
+    progress_verification: Option<super::ProgressVerification>,
     root: PhysicalRef,
     shared: Arc<ExecutorShared>,
     /// The task the calling thread works on (`Executor::task`). Only accessed through
@@ -196,8 +200,14 @@ impl QueryExecution {
             streaming_result: options.streaming_result,
         });
         super::cte_delivery::log_consumers(&shared.context(0), &graph.pipelines)?;
+        if options.progress_verification.is_some() {
+            for pipeline in &graph.pipelines {
+                pipeline.enable_progress_trace();
+            }
+        }
         shared.schedule(&graph);
         Ok(Self {
+            progress_verification: options.progress_verification.clone(),
             root,
             shared,
             current: Mutex::new(None),
@@ -220,6 +230,11 @@ impl QueryExecution {
             return Err(self.fail(error));
         }
         if self.shared.is_complete() {
+            if let Some(verification) = self.progress_verification.take()
+                && let Err(error) = verification.verify(&self.shared.pipelines, &self.shared.client)
+            {
+                return Err(self.fail(error));
+            }
             self.done = true;
             return Ok(ExecutionStep::Finished);
         }
@@ -341,10 +356,9 @@ impl QueryExecution {
         }
         let mut progress = ProgressData {
             done: 0.0,
-            // C++ also counts the root pull pipeline whose source is the result
-            // collector. It stays uninitialized until the push pipelines finish.
-            // Rust fetches that sink directly, so account for it without a task.
-            total: self.shared.client.estimates.get(&self.root).clamp(1, 1 << 48) as f64,
+            // DuckDB 2.0.1 excludes the result collector's non-executing
+            // pull pipeline. Only the push pipelines below contribute.
+            total: 0.0,
         };
         for pipeline in &self.shared.pipelines {
             let cardinality = self
@@ -354,7 +368,8 @@ impl QueryExecution {
                 .get(&pipeline.source)
                 .clamp(1, 1 << 48) as f64;
             if let Some(state) = pipeline.source_state() {
-                let done = pipeline.source.as_source()?.progress(state.as_ref()).ok()??;
+                let source = pipeline.source_progress(&state, &self.shared.client).ok()??;
+                let done = pipeline.sink.sink_progress(source)?;
                 progress.done += done.clamp(0.0, 1.0) * cardinality;
             }
             progress.total += cardinality;
@@ -700,7 +715,7 @@ impl ExecutorShared {
             let base = PipelineEventStack {
                 initialize: Event::new(self, EventKind::PipelineInitialize(Arc::clone(base_pipeline))),
                 pipeline: Event::new(self, EventKind::Pipeline(Arc::clone(base_pipeline))),
-                prepare_finish: Event::new(self, EventKind::PipelinePrepareFinish),
+                prepare_finish: Event::new(self, EventKind::PipelinePrepareFinish(Arc::clone(base_pipeline))),
                 finish: Event::new(
                     self,
                     EventKind::PipelineFinish {
@@ -742,7 +757,8 @@ impl ExecutorShared {
                 } else if meta_pipeline.has_finish_event(id) {
                     // Its own finish event, despite going into the same sink: the sink is
                     // finalized after the base pipeline and again after this one.
-                    let prepare_finish = Event::new(self, EventKind::PipelinePrepareFinish);
+                    let prepare_finish =
+                        Event::new(self, EventKind::PipelinePrepareFinish(Arc::clone(pipeline)));
                     let finish = Event::new(
                         self,
                         EventKind::PipelineFinish {
@@ -1126,6 +1142,8 @@ pub(crate) enum TaskKind {
         pipeline: Arc<Pipeline>,
         executor: Option<Box<PipelineExecutor>>,
     },
+    /// `PipelinePreFinishTask`.
+    PipelinePrepareFinish(Arc<Pipeline>),
     /// `PipelineFinishTask`.
     PipelineFinish {
         pipeline: Arc<Pipeline>,
@@ -1191,6 +1209,14 @@ impl ExecutorTask {
                 // The executor holds the sink state: release it before the event can
                 // finalize the sink.
                 *executor = None;
+            }
+            TaskKind::PipelinePrepareFinish(pipeline) => {
+                let state = self.executor.building_sink_state(pipeline)?;
+                let sink = pipeline
+                    .sink
+                    .as_sink()
+                    .ok_or_else(|| Error::internal("Sink of pipeline does not have IsSink set"))?;
+                sink.prepare_finalize(&self.executor.context(self.thread_index), state.as_ref())?;
             }
             TaskKind::PipelineFinish {
                 pipeline,

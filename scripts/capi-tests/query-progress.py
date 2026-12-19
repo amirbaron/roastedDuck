@@ -19,6 +19,8 @@ class Progress(C.Structure):
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("library", type=Path)
 parser.add_argument("output", type=Path)
+parser.add_argument("--reference", type=Path,
+                    help="compare every single-thread task and lifecycle snapshot with a C++ trace")
 parser.add_argument("--exhaust", action="store_true", help="also fetch EOF before closing the result")
 args = parser.parse_args()
 if args.output.exists():
@@ -126,4 +128,21 @@ args.output.write_text(json.dumps({"library": str(library),
                                   "sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
                                   "threads": 1, "fetch_eof_before_close": args.exhaust,
                                   "cases": rows, "reuse": True}, indent=2) + "\n")
+if args.reference:
+    oracle = json.loads(args.reference.read_text())
+    if oracle["threads"] != 1 or oracle["fetch_eof_before_close"] != args.exhaust or not oracle["reuse"]:
+        raise SystemExit("reference must use the same fetch mode, one thread and successful reuse")
+    if len(oracle["cases"]) != len(rows):
+        raise SystemExit("different number of query progress cases")
+    for expected, actual in zip(oracle["cases"], rows):
+        if expected == actual:
+            continue
+        case = actual["case"]
+        if len(expected["steps"]) != len(actual["steps"]):
+            raise SystemExit(f"{case} expected {len(expected['steps'])} snapshots, got {len(actual['steps'])}")
+        for index, (left, right) in enumerate(zip(expected["steps"], actual["steps"])):
+            if left != right:
+                raise SystemExit(f"{case} snapshot {index} expected {left!r}, got {right!r}")
+        raise SystemExit(f"{case} result metadata differs from the reference")
+    print(f"{len(rows)} cases matched, including every progress snapshot")
 print(json.dumps({"cases": len(rows), "all_scalars_and_reuse": True}))

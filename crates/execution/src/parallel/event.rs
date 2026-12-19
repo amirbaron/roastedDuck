@@ -20,9 +20,8 @@ pub(crate) enum EventKind {
     PipelineInitialize(Arc<Pipeline>),
     /// Runs the pipeline on as many threads as it allows (`PipelineEvent`).
     Pipeline(Arc<Pipeline>),
-    /// All input of the sink has arrived (`PipelinePrepareFinishEvent`); a no-op, as no
-    /// sink negotiates memory before finalizing yet.
-    PipelinePrepareFinish,
+    /// All input of the sink has arrived (`PipelinePrepareFinishEvent`).
+    PipelinePrepareFinish(Arc<Pipeline>),
     /// Finalizes the sink (`PipelineFinishEvent`). With `finalizes_again`, another
     /// pipeline sinks into it afterwards and finalizes it once more (`AddFinishEvent`).
     PipelineFinish {
@@ -152,7 +151,10 @@ impl Event {
                     task,
                 })
                 .collect(),
-            EventKind::PipelinePrepareFinish | EventKind::PipelineComplete { .. } => Vec::new(),
+            EventKind::PipelinePrepareFinish(pipeline) => {
+                vec![TaskKind::PipelinePrepareFinish(Arc::clone(pipeline))]
+            }
+            EventKind::PipelineComplete { .. } => Vec::new(),
         };
         self.set_tasks(&executor, tasks);
         true

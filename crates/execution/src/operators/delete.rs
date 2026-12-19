@@ -196,6 +196,14 @@ impl Source for PhysicalDelete {
         Ok(())
     }
 
+    fn progress(&self, (sink, next): &Self::Global) -> Option<f64> {
+        Some(
+            sink.downcast_ref::<DeleteGlobal>()?
+                .result
+                .progress(self.return_chunk, next),
+        )
+    }
+
     fn get_data(
         &self,
         _: &ExecutionContext,

@@ -357,6 +357,9 @@ impl Sink for PhysicalResultCollector {
         local: &mut Self::Local,
     ) -> Result<SinkResult> {
         if let Some(buffered) = &local.buffered {
+            if buffered.park_undecided(&ctx.interrupt_state) {
+                return Ok(SinkResult::Blocked);
+            }
             let appended = match buffered.as_ref() {
                 // `PhysicalBufferedCollector::Sink`.
                 BufferedData::Simple(data) => data.sink(chunk, &ctx.interrupt_state),

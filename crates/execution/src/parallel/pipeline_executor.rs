@@ -567,6 +567,7 @@ impl PipelineExecutor {
                             if self.direct_consumers.is_empty()
                                 && self.pipeline.materialized_consumers == 0 =>
                         {
+                            self.pipeline.early_exit();
                             self.finish_processing(None);
                             return Ok(PushResult::Finished);
                         }
@@ -725,6 +726,7 @@ impl PipelineExecutor {
         // UNION arm or another worker of this arm starts pulling rows.
         if self.direct_consumers.is_empty() && self.pipeline.materialized_consumers == 0
             && self.pipeline.buffered_output.as_ref().is_some_and(|exchange| exchange.is_closed()) {
+            self.pipeline.early_exit();
             return Ok(SourceResult::Finished);
         }
         let started = self.start_timer();
@@ -744,11 +746,16 @@ impl PipelineExecutor {
             )?
         };
         self.record(|p| p.source, Some(0), started);
+        self.pipeline
+            .sample_progress(&self.states.source, &self.ctx.client, self.chunks[0].len())?;
         Ok(result)
     }
 
     /// Combines the thread's sink state into the global one (`PushFinalize`).
     fn push_finalize(&mut self) -> Result<()> {
+        if !self.exhausted_source && !self.pipeline.external_input {
+            self.pipeline.early_exit();
+        }
         if self.required_partition_info.batch_index
             && (self.pipeline.buffered_output.is_some()
                 || self.pipeline.buffered_input.is_some()

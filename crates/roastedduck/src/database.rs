@@ -6705,7 +6705,22 @@ impl Connection {
             .map(|(_, value)| crate::settings::optional_memory_limit(&value.to_varchar()?))
             .transpose()?
             .flatten();
+        let assigned_text = |option: &str| {
+            self.settings
+                .assigned()
+                .find(|(name, _)| *name == option)
+                .and_then(|(_, value)| value.as_str())
+        };
+        let progress_verification = assigned_text("debug_verify_progress")
+            .filter(|mode| !mode.eq_ignore_ascii_case("none"))
+            .map(|mode| {
+                roastedduck_execution::ProgressVerification::new(
+                    mode.eq_ignore_ascii_case("error"),
+                    assigned_text("debug_verify_progress_ignore").unwrap_or_default(),
+                )
+            });
         let options = roastedduck_execution::QueryOptions {
+            progress_verification,
             operator_memory_limit,
             profiler: profiler.clone(),
             preserve_insertion_order,

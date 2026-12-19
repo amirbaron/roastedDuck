@@ -275,6 +275,14 @@ impl Source for PhysicalUpdate {
         Ok(())
     }
 
+    fn progress(&self, (sink, next): &Self::Global) -> Option<f64> {
+        Some(
+            sink.downcast_ref::<UpdateGlobal>()?
+                .result
+                .progress(self.return_chunk, next),
+        )
+    }
+
     fn get_data(
         &self,
         _: &ExecutionContext,
