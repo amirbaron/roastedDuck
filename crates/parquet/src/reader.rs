@@ -1,6 +1,8 @@
 //! The reader of one Parquet file (DuckDB's `ParquetReader`): its metadata and schema,
 //! and scans of row groups into DuckDB vectors.
 
+mod prefetch;
+
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
@@ -344,6 +346,7 @@ impl ParquetReader {
             column_ids,
             prefetch: self.options.prefetch,
             read_ahead: crate::file::ReadAheadBuffer::with_gap(self.options.prefetch_column_gap),
+            metrics: prefetch::Metrics::new(filters.len(), self.options.prefetch_column_gap),
             filters,
             page_index_schemas,
             page_index_scan: None,
@@ -447,7 +450,7 @@ fn column_definition(metadata: &FileMetaData, column: &ColumnSchema) -> ColumnDe
 #[derive(Clone, Debug)]
 pub struct ScanColumn {
     pub(crate) byte_length: bool,
-    /// Only read the typed_value tree of a proven fully shredded path.
+    /// Only read the `typed_value` tree of a proven fully shredded path.
     pub(crate) typed_variant: bool,
     /// The index of the column in the file, `None` for `file_row_number`.
     pub file_index: Option<usize>,
@@ -491,6 +494,7 @@ pub struct ReaderScanState {
     column_ids: Vec<usize>,
     /// Whether the row groups are prefetched (DuckDB's `prefetch_mode`).
     prefetch: bool,
+    metrics: prefetch::Metrics,
     /// The prefetched ranges of the current row group.
     read_ahead: crate::file::ReadAheadBuffer,
     /// The filters to apply, by output column (`ScanFilter`s); evaluated first, so the
@@ -823,6 +827,7 @@ impl ReaderScanState {
                 return Ok(0);
             }
             if self.current_group.is_none() || self.offset_in_group >= self.group_rows {
+                self.finish_prefetch()?;
                 let next = self.current_group.map_or(0, |group| group + 1);
                 self.current_group = Some(next);
                 self.offset_in_group = 0;
@@ -836,6 +841,10 @@ impl ReaderScanState {
                     .get(group_index)
                     .ok_or_else(|| Error::internal("row group index out of range"))?;
                 self.read_ahead.clear();
+                if self.prefetch {
+                    self.read_ahead
+                        .set_gap(self.metrics.gap(self.context.file.handle().read_throughput()));
+                }
                 if group.num_rows < 0 {
                     return Err(Error::invalid_input(roastedduck_common::byte_format!(
                         "Failed to read file \"{}\": metadata is corrupt. Row group has invalid number of rows ({})",
@@ -865,7 +874,7 @@ impl ReaderScanState {
                     )?;
                 }
                 if self.prefetch && self.group_rows > 0 && self.offset_in_group < self.group_rows {
-                    self.prefetch_row_group(group, to_scan)?;
+                    self.plan_prefetch(group, to_scan)?;
                 }
                 continue;
             }
@@ -896,6 +905,7 @@ impl ReaderScanState {
                     rows,
                 )?;
                 self.columns[position] = Some(vector);
+                self.metrics.filter_result(filter_index, rows.is_empty());
                 if rows.is_empty() {
                     break;
                 }
@@ -909,6 +919,7 @@ impl ReaderScanState {
                 }
                 continue;
             }
+            self.metrics.matched();
             for position in 0..self.column_ids.len() {
                 if self.columns[position].is_none() {
                     let vector = self.read_column(position, count)?;
@@ -930,62 +941,6 @@ impl ReaderScanState {
             }
             return Ok(selection.map_or(count, |selection| selection.len()));
         }
-    }
-
-    /// The prefetch of a row group about to be read, of which the scanned columns span
-    /// `to_scan` compressed bytes (`ParquetReader::Scan` in the prefetch mode): the whole
-    /// group when nearly all of it is read and nothing is filtered, else each column
-    /// (consecutive unfiltered ones merged), fetched on first use when a filter may make
-    /// some unnecessary.
-    fn prefetch_row_group(&mut self, group: &crate::thrift::RowGroup, to_scan: u64) -> Result<()> {
-        /// `ParquetReaderPrefetchConfig::WHOLE_GROUP_PREFETCH_MINIMUM_SCAN`.
-        const WHOLE_GROUP_PREFETCH_MINIMUM_SCAN: f64 = 0.95;
-        let span = group_span(group);
-        if to_scan > span {
-            return Err(Error::new_bytes(
-                roastedduck_common::ErrorKind::Io,
-                roastedduck_common::byte_format!(
-                    "The parquet file '{}' seems to have incorrectly set page offsets. This interferes with DuckDB's prefetching optimization. DuckDB may still be able to scan this file by manually disabling the prefetching mechanism using: 'SET disable_parquet_prefetching=true'.",
-                    self.context.file_name
-                ),
-            ));
-        }
-        let file = Arc::clone(&self.context.file);
-        let scan_percentage = to_scan as f64 / span as f64;
-        if self.force_whole_group
-            || (self.filters.is_empty() && scan_percentage > WHOLE_GROUP_PREFETCH_MINIMUM_SCAN)
-        {
-            if group_compressed_size(group) > 0 {
-                self.read_ahead.prefetch_range(&file, group_offset(group), span)?;
-            }
-        } else {
-            let is_filter = |filter: &TableFilter| {
-                !matches!(
-                    filter,
-                    TableFilter::Optional(_) | TableFilter::SelectivityOptional(_)
-                )
-            };
-            // Lazy fetching: a range is read on first use, so columns all of whose rows
-            // a filter removes are never read.
-            let lazy_fetch = self.filters.iter().any(|(_, filter)| is_filter(filter));
-            for (position, &column) in self.column_ids.iter().enumerate() {
-                let has_filter = self
-                    .filters
-                    .iter()
-                    .any(|(filtered, filter)| *filtered == position && is_filter(filter));
-                self.root
-                    .child_mut(column)?
-                    .register_prefetch(&mut self.read_ahead, &file, !has_filter)?;
-            }
-            self.read_ahead.finalize_registration();
-            if !lazy_fetch || self.page_index.is_some() {
-                self.read_ahead.prefetch(&file)?;
-            }
-        }
-        for &column in &self.column_ids {
-            self.root.child_mut(column)?.attach_read_heads(&self.read_ahead);
-        }
-        Ok(())
     }
 
     /// Reads the next `count` rows of output column `position`.

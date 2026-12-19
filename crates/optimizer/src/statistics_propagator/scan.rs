@@ -261,15 +261,15 @@ pub fn check_scan_filter(expr: &Expression, input: &[BaseStatistics], settings: 
         && let Some(value) = constant.as_constant().and_then(Value::as_bool)
         && let Some(stats) = derive(source, input, settings)
     {
-        return if !stats.can_have_no_null() {
-            Prune::FilterFalseOrNull
-        } else {
+        return if stats.can_have_no_null() {
             match (value, stats.can_have_null()) {
                 (true, true) => Prune::FilterTrueOrNull,
                 (false, true) => Prune::FilterFalseOrNull,
                 (true, false) => Prune::FilterAlwaysTrue,
                 (false, false) => Prune::FilterAlwaysFalse,
             }
+        } else {
+            Prune::FilterFalseOrNull
         };
     }
     if let ExpressionKind::Operator(op) = &expr.kind

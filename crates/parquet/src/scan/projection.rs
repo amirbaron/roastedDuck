@@ -153,7 +153,7 @@ impl ReadProjection {
     }
 }
 
-/// Resolve a field path to the alternating field/typed_value indices in a
+/// Resolve a field path to the alternating field and `typed_value` indices in a
 /// shredded Parquet object. Every ancestor and the leaf must be fully typed
 /// across all row groups. Otherwise some rows could reside in the binary pool.
 fn typed_path(

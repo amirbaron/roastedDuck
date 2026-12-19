@@ -908,7 +908,7 @@ fn try_pushdown_like_filter(
             .iter()
             .map(|ch| match ch.to_ascii_lowercase() {
                 b'i' => 'İ',
-                b'k' => 'K',
+                b'k' => '\u{212a}',
                 other => char::from(other),
             })
             .collect();

@@ -264,10 +264,50 @@ impl CachedRead {
     }
 }
 
+/// Sufficient statistics for fitting fixed read latency and seconds/byte.
+/// Cache hits never reach the physical handle and contribute no samples.
+#[derive(Default, Debug)]
+struct ReadThroughput {
+    samples: u64,
+    bytes: f64,
+    seconds: f64,
+    squares: f64,
+    products: f64,
+}
+
+impl ReadThroughput {
+    fn record(&mut self, bytes: usize, seconds: f64) {
+        if bytes == 0 || seconds <= 0.0 {
+            return;
+        }
+        let bytes = bytes as f64;
+        self.samples += 1;
+        self.bytes += bytes;
+        self.seconds += seconds;
+        self.squares += bytes * bytes;
+        self.products += bytes * seconds;
+    }
+
+    fn estimate(&self) -> Option<(f64, f64)> {
+        if self.samples < 2 {
+            return None;
+        }
+        let n = self.samples as f64;
+        let variance = self.squares - self.bytes * self.bytes / n;
+        if variance <= 0.0 {
+            return None;
+        }
+        let slope = (self.products - self.bytes * self.seconds / n) / variance;
+        let latency = (self.seconds - slope * self.bytes) / n;
+        (slope > 0.0 && latency > 0.0).then(|| (latency, 1.0 / slope))
+    }
+}
+
 /// A file read through the external file cache (DuckDB's `CachingFileHandle`). Every
 /// method takes `&self`: threads share a handle and read positionally.
 #[derive(Debug)]
 pub struct CachingFileHandle {
+    throughput: Mutex<ReadThroughput>,
     direct_io: bool,
     /// The database's cache; `None` outside a database, where reads go to the file.
     cache: Option<Arc<ExternalFileCache>>,
@@ -327,6 +367,7 @@ impl CachingFileHandle {
             .filter(|cache| cache.should_cache_file(path))
             .map(|cache| cache.get_or_create_cached_file(path));
         let handle = Self {
+            throughput: Mutex::default(),
             direct_io,
             validate: validation.should_validate(path),
             path: path.into(),
@@ -451,7 +492,26 @@ impl CachingFileHandle {
     /// Reads `buffer.len()` bytes at `location` from the file, bypassing the cache
     /// (`GetFileHandle().Read`).
     pub fn read_direct(&self, buffer: &mut [u8], location: u64) -> Result<()> {
-        self.file_handle()?.read_exact_at(&self.path, buffer, location)
+        let file = self.file_handle()?;
+        if matches!(file.file, ReadFile::Local { .. }) {
+            // Fault in output pages before timing the filesystem request.
+            for byte in buffer.iter_mut().step_by(4096) {
+                *byte = 0;
+            }
+        }
+        let started = std::time::Instant::now();
+        file.read_exact_at(&self.path, buffer, location)?;
+        if !matches!(file.file, ReadFile::Memory(_)) {
+            let seconds = started.elapsed().as_secs_f64();
+            lock(&self.throughput).record(buffer.len(), seconds);
+        }
+        Ok(())
+    }
+
+    /// Fixed latency in seconds and throughput in bytes per second for
+    /// physical requests on this handle, once both can be estimated.
+    pub fn read_throughput(&self) -> Option<(f64, f64)> {
+        lock(&self.throughput).estimate()
     }
 
     /// The `nr_bytes` bytes at `location`, from the cache or the file (`Read`).
@@ -726,6 +786,22 @@ mod tests {
         let cache = Arc::new(ExternalFileCache::new(buffer_manager, true));
         cache.set_cache_local_files(true);
         cache
+    }
+
+    #[test]
+    fn throughput_needs_different_sizes_and_positive_costs() {
+        let mut model = ReadThroughput::default();
+        model.record(4096, 0.003);
+        model.record(4096, 0.003);
+        assert!(model.estimate().is_none());
+        model.record(8192, 0.005);
+        let (latency, bytes_per_second) = model.estimate().unwrap();
+        assert!((latency - 0.001).abs() < 1e-9);
+        assert!((bytes_per_second - 2_048_000.0).abs() < 1e-5);
+        let mut negative = ReadThroughput::default();
+        negative.record(4096, 0.03);
+        negative.record(8192, 0.01);
+        assert!(negative.estimate().is_none());
     }
 
     #[test]

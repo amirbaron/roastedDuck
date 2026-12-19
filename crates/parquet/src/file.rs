@@ -139,6 +139,14 @@ impl ReadAheadBuffer {
         self.gap.unwrap_or(Self::ALLOW_GAP)
     }
 
+    pub(crate) fn set_gap(&mut self, bytes: u64) {
+        self.gap = Some(bytes);
+    }
+
+    pub(crate) fn heads(&self) -> &[Arc<ReadHead>] {
+        &self.heads
+    }
+
     /// Whether neither of two ranges lies wholly before the other, gap included (the
     /// equivalence of `ReadHeadComparator`).
     fn mergeable(a: (u64, u64), b: (u64, u64), gap: u64) -> bool {

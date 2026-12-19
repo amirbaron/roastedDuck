@@ -1935,6 +1935,9 @@ fn read_parquet_parallel_scan(
                             state.use_page_index(page_index_scan(data));
                         }
                         state.set_logger(logger);
+                        if let Some(previous) = &local.state {
+                            state.inherit_prefetch(previous);
+                        }
                         local.state = Some(state);
                     }
                 }

@@ -721,6 +721,22 @@ fn default_log_types() -> Vec<LogTypeInfo> {
             ],
         ),
         structured(
+            "ParquetPrefetch",
+            LogLevel::Debug,
+            vec![
+                ("file_path", LogicalType::VARCHAR),
+                ("row_group_id", LogicalType::BIGINT),
+                ("fully_filtered", LogicalType::BOOLEAN),
+                ("strategy", LogicalType::VARCHAR),
+                (
+                    "prefetch_groups",
+                    LogicalType::list(LogicalType::list(LogicalType::VARCHAR)),
+                ),
+                ("minimal_filters", LogicalType::list(LogicalType::VARCHAR)),
+                ("accepted_column_gap", LogicalType::UBIGINT),
+            ],
+        ),
+        structured(
             "PhysicalOperator",
             LogLevel::Debug,
             vec![
