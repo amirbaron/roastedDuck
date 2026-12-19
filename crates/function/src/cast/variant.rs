@@ -623,7 +623,7 @@ impl<'c> Converter<'c> {
     }
 
     /// Check keys after conversion, since distinct inputs can cast to the
-    /// same key. Preserve both entry order and the other rows of a TRY_CAST.
+    /// same key. Preserve both entry order and the other rows of a `TRY_CAST`.
     fn verify_maps(&mut self, maps: &mut [Value]) -> bool {
         let mut valid = true;
         for map in maps {
@@ -640,9 +640,7 @@ impl<'c> Converter<'c> {
                 }
                 keys.push(key);
             }
-            if keys.len() != entries.len() {
-                self.set_error_if_empty("Map keys can not be NULL.".into());
-            } else {
+            if keys.len() == entries.len() {
                 // SQL equality treats both signs of zero as one key. Value's
                 // structural equality compares their bit patterns instead.
                 keys.sort_unstable_by(|a, b| a.compare_not_distinct(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -653,6 +651,8 @@ impl<'c> Converter<'c> {
                     continue;
                 }
                 self.set_error_if_empty("Map keys must be unique.".into());
+            } else {
+                self.set_error_if_empty("Map keys can not be NULL.".into());
             }
             *map = Value::null(map.logical_type().clone());
             valid = false;

@@ -109,7 +109,7 @@ fn format_kind(vector: &Vector) -> Result<FormatKind> {
 
 impl<'a> VectorFormat<'a> {
     /// A view of the first `count` rows. Sequence vectors provide their
-    /// shared expansion through data_bytes(), including inside a struct.
+    /// shared expansion through `data_bytes()`, including inside a struct.
     pub fn new(vector: &'a Vector, count: usize) -> Result<Self> {
         Self::build(vector, SlotMap::from_sel(vector.sel()), count)
     }

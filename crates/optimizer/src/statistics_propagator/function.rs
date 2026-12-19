@@ -182,6 +182,15 @@ pub(super) fn propagate_scalar_function(
         b"struct_extract" | b"struct_extract_at" | b"array_extract" if child_stats.len() == 2 => {
             Ok(propagate_struct_extract(expression, &child_stats[0]))
         }
+        b"variant_comparator"
+            if child_stats.len() == 1 && expression.return_type.id() == LogicalTypeId::Blob =>
+        {
+            Ok(Some(propagate_variant_comparator(
+                propagator,
+                expression,
+                &child_stats[0],
+            )))
+        }
         b"variant_extract" if child_stats.len() == 2 => {
             Ok(propagate_variant_extract(expression, child_stats))
         }
@@ -483,6 +492,116 @@ pub(super) fn propagate_struct_extract(
     Some(result)
 }
 
+/// Convert a VARCHAR prefix to a valid bound before passing it to the
+/// comparator. For the upper bound, complete a split code point with the
+/// largest continuation bytes and advance to the next Unicode scalar.
+fn variant_string_bound(bytes: &[u8], truncated: bool, upper: bool) -> Option<Value> {
+    if !truncated {
+        return Value::try_varchar(bytes).ok();
+    }
+    let mut text = match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(error) if error.error_len().is_none() => {
+            let start = error.valid_up_to();
+            let prefix = std::str::from_utf8(&bytes[..start]).ok()?;
+            if !upper {
+                return Some(Value::varchar(format!("{prefix}\0")));
+            }
+            let mut suffix = bytes[start..].to_vec();
+            let width = match suffix[0] {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return None,
+            };
+            suffix.resize(width, 0xbf);
+            let mut text = prefix.to_owned();
+            // If the completed character is out of range, advance the
+            // preceding scalar instead.
+            if let Ok(last) = std::str::from_utf8(&suffix) {
+                text.push_str(last);
+            }
+            text
+        }
+        Err(_) => return None,
+    };
+    if !upper {
+        return Some(Value::varchar(text));
+    }
+    while let Some(last) = text.pop() {
+        let next = if last == '\u{d7ff}' {
+            0xe000
+        } else {
+            u32::from(last) + 1
+        };
+        if let Some(next) = char::from_u32(next) {
+            text.push(next);
+            return Some(Value::varchar(text));
+        }
+    }
+    None
+}
+
+/// `VariantComparatorStats` only derives bounds for a single fully shredded
+/// primitive. Encode them with the bound comparator itself so the optimizer
+/// uses the runtime type rank and ordering, and keep SQL validity unknown.
+fn propagate_variant_comparator(
+    propagator: &StatisticsPropagator<'_>,
+    expression: &Expression,
+    input: &BaseStatistics,
+) -> BaseStatistics {
+    use roastedduck_storage::statistics::{StringStatsType, typed_stats};
+    let mut result = BaseStatistics::create_unknown(expression.return_type.clone());
+    let Some(level) = input
+        .variant()
+        .and_then(|stats| stats.shredded_stats())
+        .filter(|stats| is_fully_shredded(stats))
+    else {
+        return result;
+    };
+    let typed = typed_stats(level);
+    let ty = typed.logical_type();
+    if ty.is_nested() {
+        return result;
+    }
+    let encode = |upper: bool| -> Option<Value> {
+        let bound = if ty.id() == LogicalTypeId::Varchar {
+            let stats = typed.string()?;
+            let (bytes, kind) = if upper {
+                (stats.max()?, stats.max_type())
+            } else {
+                (stats.min()?, stats.min_type())
+            };
+            variant_string_bound(bytes, kind == StringStatsType::TruncatedStats, upper)?
+        } else {
+            let number = if upper {
+                numeric_max(typed)?
+            } else {
+                numeric_min(typed)?
+            };
+            number.to_value(ty)
+        };
+        let variant = roastedduck_types::variant::encode_value(&bound).ok()??;
+        let mut call = expression.clone();
+        let ExpressionKind::Function(function) = &mut call.kind else { return None };
+        function.children[0] = Expression::constant(variant);
+        try_evaluate_scalar(propagator.optimizer.context(), &call)
+    };
+    if let Some(output) = result.string_mut() {
+        if let Some(key) = encode(false)
+            && let Some(bytes) = key.as_bytes()
+        {
+            output.set_min(bytes, StringStatsType::TruncatedStats);
+        }
+        if let Some(key) = encode(true)
+            && let Some(bytes) = key.as_bytes()
+        {
+            output.set_max(bytes, StringStatsType::TruncatedStats);
+        }
+    }
+    result
+}
+
 /// DuckDB's `VariantExtractPropagateStats`: the statistics of the field (by name) or
 /// element (by 1-based index) of a fully shredded VARIANT, when that is fully shredded too.
 fn propagate_variant_extract(
@@ -736,4 +855,24 @@ fn sum_no_overflow(
     // The function object itself, not its catalog entry's.
     function.clear_catalog_entry();
     Ok(function)
+}
+
+#[cfg(test)]
+mod variant_bound_tests {
+    use super::variant_string_bound;
+
+    #[test]
+    fn truncated_utf8_bounds_contain_all_extensions() {
+        for text in ["a,", "az", "éclair", "ñ漢🦆", "a\u{d7ff}", "a\u{10ffff}"] {
+            for cut in 1..=text.len() {
+                let bytes = &text.as_bytes()[..cut];
+                let lower = variant_string_bound(bytes, true, false).unwrap();
+                assert!(lower.as_bytes().unwrap() <= text.as_bytes());
+                if let Some(upper) = variant_string_bound(bytes, true, true) {
+                    assert!(upper.as_bytes().unwrap() > text.as_bytes());
+                }
+            }
+        }
+        assert!(variant_string_bound("\u{10ffff}".as_bytes(), true, true).is_none());
+    }
 }

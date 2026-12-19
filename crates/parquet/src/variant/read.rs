@@ -1,10 +1,10 @@
-//! Convert Parquet's value/typed_value groups into the same column tree
+//! Convert Parquet's `value/typed_value` groups into the same column tree
 //! and row-local VARIANT pools used by native storage.
 
 use roastedduck_common::{Error, Result};
 use roastedduck_storage::table::variant_column_data::from_shredded_columns;
-use roastedduck_types::variant::{VariantData, VariantNormalizer, unshredded_type};
-use roastedduck_types::variant_value::to_variant_data;
+use roastedduck_types::variant::{VariantData, unshredded_type};
+use roastedduck_types::variant_value::append_value;
 use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, PhysicalType, Vector};
 
 use super::{VariantMetadata, VariantValue, decode};
@@ -111,7 +111,7 @@ fn structure(fields: Vec<(roastedduck_common::ByteString, Vector)>, count: usize
 
 struct Shredder {
     metadata: Vec<Option<VariantMetadata>>,
-    pools: Vec<VariantNormalizer>,
+    pools: Vec<VariantData>,
 }
 
 impl Shredder {
@@ -139,19 +139,21 @@ impl Shredder {
             }
             _ => {}
         }
-        let Some(data) = to_variant_data(std::slice::from_ref(&value))?.pop().flatten() else {
+        if value.is_null() {
             return Ok(None);
-        };
+        }
         let pool = &mut self.pools[root];
-        let index = u32::try_from(pool.value_count() + 1)
+        let index = u32::try_from(pool.values.len() + 1)
             .map_err(|_| Error::invalid_input("VARIANT exceeds 4 GiB"))?;
-        pool.visit(&data, 0)?;
+        // The decoded object already has unique, ordered keys. Append
+        // directly so deep binary subtrees never re-enter a recursive visitor.
+        append_value(&value, pool)?;
         Ok(Some(index))
     }
 
     /// Each element of a nested list uses its top-level row's dictionary
     /// and pool. A None root masks descendants of an absent parent.
-    fn node(&mut self, group: Group<'_>, roots: &[Option<usize>], object_field: bool) -> Result<Vector> {
+    fn node(&mut self, group: &Group<'_>, roots: &[Option<usize>], object_field: bool) -> Result<Vector> {
         let count = roots.len();
         let typed = group.typed_value;
         if let Some(leaf) = typed.filter(|v| !v.logical_type().is_nested()) {
@@ -196,7 +198,7 @@ impl Shredder {
                     .collect();
                 let mut fields = Vec::with_capacity(names.len());
                 for ((name, _), field) in names.iter().zip(children) {
-                    fields.push((name.clone(), self.node(group_of(field)?, &active, true)?));
+                    fields.push((name.clone(), self.node(&group_of(field)?, &active, true)?));
                 }
                 let mut result = structure(fields, count)?;
                 for (i, root) in active.iter().enumerate() {
@@ -221,7 +223,7 @@ impl Shredder {
                             .fill(*root);
                     }
                 }
-                let elements = self.node(group_of(child)?, &active, false)?;
+                let elements = self.node(&group_of(child)?, &active, false)?;
                 let mut result = Vector::flat(LogicalType::list(elements.logical_type().clone()), count);
                 result.values_mut::<ListEntry>()[..count].copy_from_slice(&entries[..count]);
                 result.set_validity(v.validity().clone());
@@ -260,14 +262,14 @@ pub fn convert_column(
         .collect::<Result<Vec<_>>>()?;
     let mut shredder = Shredder {
         metadata: entries,
-        pools: (0..count).map(|_| VariantNormalizer::default()).collect(),
+        pools: (0..count).map(|_| VariantData::default()).collect(),
     };
     let roots: Vec<_> = (0..count).map(Some).collect();
-    let tree = shredder.node(Group { value, typed_value }, &roots, false)?;
+    let tree = shredder.node(&Group { value, typed_value }, &roots, false)?;
     let rows: Vec<_> = shredder
         .pools
         .into_iter()
-        .map(|pool| (pool.value_count() != 0).then(|| pool.finish()))
+        .map(|pool| (!pool.values.is_empty()).then_some(pool))
         .collect();
     let pool = if rows.iter().all(Option::is_none) {
         Vector::constant_null(unshredded_type())

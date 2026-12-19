@@ -221,8 +221,8 @@ struct TimestampRange {
 }
 
 impl TimestampRange {
-    /// The table function uses Interval::TryAdd. An unrepresentable next
-    /// timestamp ends this series, including when the bound is INT64_MIN
+    /// The table function uses `Interval::TryAdd`. An unrepresentable next
+    /// timestamp ends this series, including when the bound is `INT64_MIN`
     /// (below the negative infinity sentinel).
     fn next(&self, current: Timestamp) -> Result<Option<Timestamp>> {
         let (date, time) = timestamp_to_datetime(current)?;

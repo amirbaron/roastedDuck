@@ -193,7 +193,7 @@ pub(crate) fn activate_vector_verification(client: &crate::context::QueryClient)
     )
 }
 
-/// ExpressionExecutor::Verify preserves constants and excludes types with
+/// `ExpressionExecutor::Verify` preserves constants and excludes types with
 /// no reversible conversion to VARIANT, including nested occurrences.
 fn verify_variant_roundtrip(vector: &mut Vector, count: usize) -> Result<()> {
     use LogicalTypeId as L;

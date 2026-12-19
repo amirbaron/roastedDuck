@@ -1212,33 +1212,60 @@ fn unshred_typed_value(
 /// `UnshreddedVariantValue`: value `values_index - 1` of the unshredded VARIANT of a row
 /// (0 is a missing value).
 fn unshredded_value(variant: Option<&VariantData>, values_index: u32) -> Result<VariantValue> {
+    // A single binary leftover can be tens of thousands of levels deep.
+    // Visit children first, then consume their completed values as a group.
+    enum Task {
+        Visit(u32),
+        Assemble(V, roastedduck_types::variant::VariantNested),
+    }
     let Some(data) = variant else {
         return Ok(VariantValue::null());
     };
     if values_index == 0 {
         return Ok(VariantValue::Missing);
     }
-    let index = values_index - 1;
-    match data.type_id(index)? {
-        V::Object => {
-            let nested = data.nested(index)?;
-            let mut fields = BTreeMap::new();
-            for position in 0..nested.child_count {
-                let child = data.child(nested, position)?;
-                let value = unshredded_value(variant, child.values_index + 1)?;
-                VariantValue::add_child(&mut fields, data.child_key(child)?, value);
+    let mut pending = vec![Task::Visit(values_index - 1)];
+    let mut values = Vec::new();
+    let mut remaining = data.values.len();
+    while let Some(task) = pending.pop() {
+        match task {
+            Task::Visit(index) => {
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or_else(|| Error::invalid_input("Cyclic VARIANT data"))?;
+                let kind = data.type_id(index)?;
+                if !matches!(kind, V::Object | V::Array) {
+                    values.push(VariantValue::Primitive(data.to_sql_value(index)?));
+                    continue;
+                }
+                let nested = data.nested(index)?;
+                if nested.child_count as usize > remaining {
+                    return Err(Error::invalid_input("Invalid VARIANT child count"));
+                }
+                pending.push(Task::Assemble(kind, nested));
+                for i in (0..nested.child_count).rev() {
+                    pending.push(Task::Visit(data.child(nested, i)?.values_index));
+                }
             }
-            Ok(VariantValue::Object(fields))
+            Task::Assemble(kind, nested) => {
+                let first = values.len() - nested.child_count as usize;
+                let value = if kind == V::Object {
+                    let mut fields = BTreeMap::new();
+                    for (i, field) in (0..nested.child_count).zip(values.drain(first..)) {
+                        let child = data.child(nested, i)?;
+                        VariantValue::add_child(&mut fields, data.child_key(child)?, field);
+                    }
+                    VariantValue::Object(fields)
+                } else {
+                    VariantValue::array(values.split_off(first))
+                };
+                values.push(value);
+            }
         }
-        V::Array => {
-            let nested = data.nested(index)?;
-            let items = (0..nested.child_count)
-                .map(|position| unshredded_value(variant, data.child(nested, position)?.values_index + 1))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(VariantValue::array(items))
-        }
-        _ => Ok(VariantValue::Primitive(data.to_sql_value(index)?)),
     }
+    values
+        .pop()
+        .ok_or_else(|| Error::internal("missing unshredded VARIANT value"))
 }
 
 #[cfg(test)]
@@ -1280,6 +1307,36 @@ mod tests {
                 .map(|(name, value)| (ByteString::from(name), value))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn sliced_shredded_vectors_keep_overlay_indices_and_detach_on_write() -> Result<()> {
+        use roastedduck_types::{SelectionVector, VectorKind};
+
+        let rows = [
+            variant(&object(vec![("a", Value::integer(7))])),
+            variant(&object(vec![("a", Value::varchar("text")), ("A", Value::integer(9))])),
+            None,
+            variant(&object(vec![("b", Value::integer(4))])),
+        ];
+        let mut input = VariantData::write_vector(&rows, &LogicalType::variant())?;
+        debug_shred(&mut input, rows.len())?;
+        let mut selected = input.slice(&SelectionVector::new(vec![1, 0, 2, 3, 1]));
+        assert_eq!(selected.kind(), VectorKind::Shredded);
+        let lower = extract_path(&selected, &["a"], 5)?;
+        let upper = extract_path(&selected, &["A"], 5)?;
+        assert_eq!(lower.get_value(0).to_varchar()?, "text");
+        assert_eq!(lower.get_value(1).to_varchar()?, "7");
+        assert!(lower.is_null(2) && lower.is_null(3) && upper.is_null(1));
+        assert_eq!(upper.get_value(4).to_varchar()?, "9");
+        let original = selected.get_value(0);
+        selected.set_null(0);
+        assert_eq!(selected.kind(), VectorKind::Flat);
+        assert!(selected.is_null(0));
+        assert_eq!(selected.get_value(4), original);
+        assert_eq!(input.get_value(1), original);
+        assert_eq!(input.kind(), VectorKind::Shredded);
+        Ok(())
     }
 
     #[test]

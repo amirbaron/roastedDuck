@@ -315,7 +315,7 @@ pub fn is_fully_shredded(stats: &BaseStatistics) -> bool {
 }
 
 /// `VariantShreddedStats::FindChildStats`: the statistics of the element (by index) or
-/// field (by name, case-insensitively) of a shredded level.
+/// field (by exact key) of a shredded level.
 pub fn find_child_stats<'a>(
     stats: &'a BaseStatistics,
     component: &VariantPathComponent,
@@ -339,7 +339,7 @@ pub fn find_child_stats<'a>(
             let fields = typed.logical_type().struct_children()?;
             let index = fields
                 .iter()
-                .position(|(name, _)| name.eq_ignore_ascii_case(key))?;
+                .position(|(name, _)| name == key)?;
             typed.struct_children()?.get(index)
         }
     }
@@ -460,10 +460,10 @@ fn merge_shredding(stats: &BaseStatistics, other: &BaseStatistics) -> Option<Bas
             let mut new_fields = Vec::new();
             let mut new_stats = Vec::new();
             for ((name, field_type), field) in fields.iter().zip(field_stats) {
-                // The first field of `other` with this name, case-insensitively.
+                // VARIANT field names match byte for byte across row groups.
                 let Some(other_index) = other_fields
                     .iter()
-                    .position(|(other_name, _)| other_name.eq_ignore_ascii_case(name))
+                    .position(|(other_name, _)| other_name == name)
                 else {
                     continue;
                 };

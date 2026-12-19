@@ -1,4 +1,4 @@
-//! The two physical components of a SHREDDED_VECTOR use the same layout
+//! The two physical components of a `SHREDDED_VECTOR` use the same layout
 //! in the storage reader, Parquet reader and expression verifier.
 
 use std::sync::Arc;
@@ -30,7 +30,7 @@ pub fn from_shredded_columns(pool: Vector, tree: Vector, count: usize) -> Result
     Ok(Vector::shredded(Arc::new(Shredded { pool, tree, resolved })))
 }
 
-/// DebugShred derives a schema from row zero and keeps overlay indices at
+/// `DebugShred` derives a schema from row zero and keeps overlay indices at
 /// every level. An empty object gives no fields, leaving the full copy intact.
 pub fn debug_shred(input: &mut Vector, count: usize) -> Result<()> {
     if count == 0 || input.shredded_data().is_some() || input.is_constant() {
@@ -53,7 +53,7 @@ pub fn debug_shred(input: &mut Vector, count: usize) -> Result<()> {
 }
 
 impl Shredded {
-    /// TryShreddedExtractRecursive references only fully typed primitive
+    /// `TryShreddedExtractRecursive` references only fully typed primitive
     /// fields reached by key. Lists and partially shredded objects use the
     /// resolved layout, where a key may live in either component.
     fn project(&self, path: &[VariantPathComponent]) -> Option<&Vector> {

@@ -109,7 +109,7 @@ pub fn to_variant_data(values: &[VariantValue]) -> Result<Vec<Option<VariantData
                 return Ok(None);
             }
             let mut data = VariantData::default();
-            convert_value(value, &mut data)?;
+            append_value(value, &mut data)?;
             Ok(Some(data))
         })
         .collect()
@@ -120,7 +120,7 @@ fn u32_of(value: usize) -> Result<u32> {
 }
 
 /// `ConvertValue`: appends `value` (and its children) to the row's lists.
-fn convert_value(value: &VariantValue, data: &mut VariantData) -> Result<()> {
+pub fn append_value(value: &VariantValue, data: &mut VariantData) -> Result<()> {
     // The dictionary follows depth-first traversal. Reserve the sibling
     // slots together but assign keys and value indices only on entry.
     let mut pending = Vec::new();

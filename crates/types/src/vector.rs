@@ -491,7 +491,7 @@ impl Vector {
         Self::sequence_with_count(ty, start, increment, crate::STANDARD_VECTOR_SIZE)
     }
 
-    /// A sequence with a known cardinality, e.g. the final chunk of range().
+    /// A sequence with a known cardinality, e.g. the final chunk of `range()`.
     pub fn sequence_with_count(ty: LogicalType, start: i64, increment: i64, count: usize) -> Self {
         Self {
             ty,
@@ -535,7 +535,8 @@ impl Vector {
         })
     }
 
-    /// A vector whose row `i` is row `sel[i]` of `self`, without copying data.
+    /// A vector whose row `i` is row `sel[i]` of `self`. Plain columns share
+    /// their data. Struct slots and shredded components are gathered.
     #[must_use]
     pub fn slice(&self, sel: &SelectionVector) -> Self {
         let repr = match &self.repr {
@@ -555,6 +556,9 @@ impl Vector {
                 child: Arc::clone(child),
                 info: info.clone(),
             },
+            // A STRUCT owns its sliced validity and selects the fields.
+            // Keep the parent flat as in VectorStructBuffer::SliceInternal.
+            Repr::Flat(flat) if matches!(flat.aux, Aux::Struct(_)) => return self.gather(sel),
             Repr::Flat(_) => Repr::Dictionary {
                 sel: sel.clone(),
                 child: Arc::new(self.clone()),
@@ -783,10 +787,9 @@ impl Vector {
     #[inline]
     pub fn sel(&self) -> Sel<'_> {
         match &self.repr {
-            Repr::Flat(_) | Repr::Shredded(_) => Sel::Identity,
+            Repr::Flat(_) | Repr::Shredded(_) | Repr::Sequence { .. } => Sel::Identity,
             Repr::Constant(_) => Sel::Constant,
             Repr::Dictionary { sel, .. } => Sel::Indices(sel.as_slice()),
-            Repr::Sequence { .. } => Sel::Identity,
         }
     }
 

@@ -1,0 +1,88 @@
+# name: conformance/regressions/variant_bounds.test
+# description: Check primitive VARIANT bounds, mixed types, exact keys and constant path errors.
+# group: [regressions]
+
+load {TEST_DIR}/variant_bounds.db readwrite v1.5.0
+
+statement ok
+SET variant_minimum_shredding_size = 0;
+
+statement ok
+SET force_variant_shredding = 'VARCHAR';
+
+statement ok
+CREATE TABLE strs(v VARIANT);
+
+statement ok
+INSERT INTO strs VALUES (repeat('🦆',18)::VARIANT), (repeat('é',22)::VARIANT),
+ ('aaaaaaaaaaaaaaa漢字'::VARIANT), (NULL);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+SET force_variant_shredding = 'INTEGER';
+
+statement ok
+CREATE TABLE nums(v VARIANT);
+
+statement ok
+INSERT INTO nums VALUES ((-123)::INT::VARIANT),(456::INT::VARIANT),(NULL);
+
+statement ok
+CREATE TABLE mixed(v VARIANT);
+
+statement ok
+INSERT INTO mixed VALUES (1::INT::VARIANT),('a'::VARIANT),(NULL);
+
+statement ok
+CHECKPOINT;
+
+restart
+
+query II
+SELECT s.min IS NOT NULL, s.max IS NOT NULL FROM (SELECT stats(variant_comparator(v)) s FROM strs LIMIT 1);
+----
+true	true
+
+query III
+SELECT count(*) FILTER (WHERE v >= 'aaaaaaaaaaaaaaa漢字'::VARIANT),
+       count(*) FILTER (WHERE v <= repeat('🦆',18)::VARIANT),count(*) FILTER (WHERE v IS NULL) FROM strs;
+----
+3	3	1
+
+query II
+SELECT s.min::VARCHAR = variant_comparator((-123)::INT::VARIANT)::VARCHAR,
+       s.max::VARCHAR = variant_comparator(456::INT::VARIANT)::VARCHAR
+FROM (SELECT stats(variant_comparator(v)) s FROM nums LIMIT 1);
+----
+true	true
+
+query II
+SELECT s.min IS NULL,s.max IS NULL FROM (SELECT stats(variant_comparator(v)) s FROM mixed LIMIT 1);
+----
+true	true
+
+statement error
+SELECT variant_extract([1]::VARIANT,4294967296::UINTEGER);
+----
+Conversion Error
+
+statement error
+SELECT ([1,2,3]::VARIANT)[1.5];
+----
+No function matches
+
+query III
+SELECT ['a, b'::UNION(s VARCHAR,i INT)]::VARCHAR,
+       ['NULL'::UNION(s VARCHAR,i INT)]::VARCHAR,
+       [union_value(s := NULL::VARCHAR)::UNION(s VARCHAR,i INT)]::VARCHAR;
+----
+['a, b']	['NULL']	[NULL]
+
+require json
+
+statement error
+EXPLAIN (SQL) SELECT '{"outer":[{"Foo":1,"foo":2}]}'::JSON::VARIANT;
+----
+VARIANT object keys cannot be represented by a struct literal
