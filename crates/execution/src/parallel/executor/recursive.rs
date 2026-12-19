@@ -101,6 +101,7 @@ pub(super) struct Epoch {
     work: Option<Work>,
     table_index: u64,
     frontier_limit: usize,
+    source_limit: usize,
     input_rows: usize,
 }
 
@@ -110,15 +111,15 @@ impl Epoch {
     }
 
     pub(super) fn limit_workers(&self, pipeline: &Pipeline, available: usize) -> usize {
-        if pipeline
-            .source
-            .cast::<PhysicalCteScan>()
-            .is_some_and(|scan| scan.recursive_input(self.table_index).is_some())
-        {
-            available.min(self.frontier_limit)
+        // Narrow recursive inputs also limit downstream aggregation
+        // and joins. Only invariant builds have independent source work.
+        if self.preserve(operator_key(&pipeline.sink)) {
+            return available;
+        }
+        if matches!(pipeline.source.name(), "WINDOW" | "IE_JOIN" | "ASOF_JOIN") {
+            available.min(self.source_limit)
         } else {
-            // Independent builds and materialized sources expose their own work.
-            available
+            available.min(self.frontier_limit)
         }
     }
 
@@ -308,13 +309,15 @@ impl RecursiveExecution {
             fixed += 1;
         }
         let row_limit = input_rows.div_ceil(roastedduck_types::STANDARD_VECTOR_SIZE / 2);
-        let mut frontier_limit = units.min(row_limit);
+        let source_limit = units.min(row_limit).max(1);
+        let mut frontier_limit = source_limit;
         if self.ordinary_all {
             let work = units + self.frontier_chunks * materialized_scans;
             frontier_limit = frontier_limit.min(work / fixed.max(2));
         }
         Epoch {
             frontier_limit: frontier_limit.max(1),
+            source_limit,
             input_rows,
             retained,
             work: self.logger.as_ref().map(|_| Work::default()),

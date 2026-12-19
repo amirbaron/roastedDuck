@@ -187,6 +187,9 @@ impl PhysicalOperator for PhysicalCte {
         result.insert("CTE Name".to_owned(), self.ctename.clone());
         result.insert("Table Index".to_owned(), self.table_index.to_string());
         result.insert("Execution Mode".to_owned(), "PIPELINE_DEPENDENT".to_owned());
+        if self.body_has_side_effects {
+            result.insert("Run To Completion".to_owned(), "true");
+        }
         set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
@@ -203,6 +206,30 @@ pub struct CteLocal {
 }
 
 impl CteLocal {
+    /// A recursive scan reads collection-sized chunks. Partition
+    /// boundaries in the previous aggregation must not turn into
+    /// separate tiny inputs to the next join.
+    fn pack_frontier(chunks: Vec<DataChunk>) -> Result<Vec<DataChunk>> {
+        if !chunks
+            .windows(2)
+            .any(|pair| pair.iter().all(|chunk| chunk.len() <= STANDARD_VECTOR_SIZE / 2))
+        {
+            return Ok(chunks);
+        }
+        let types: Vec<_> = chunks[0]
+            .columns()
+            .iter()
+            .map(|column| column.logical_type().clone())
+            .collect();
+        let mut packed = Self::default();
+        for chunk in &chunks {
+            packed.push(chunk, &types)?;
+        }
+        packed.flush();
+        Ok(packed.chunks)
+    }
+
+
     /// Adds the rows of `chunk`, whose columns have `types`.
     fn push(&mut self, chunk: &DataChunk, types: &[LogicalType]) -> Result<()> {
         let count = chunk.len();
@@ -231,7 +258,17 @@ impl CteLocal {
         // packed chunk then references (rather than the input's, e.g. a table block's).
         let compacted = chunk.compacted();
         for (index, column) in compacted.columns().iter().enumerate() {
-            copy_into(column, count, packing.column_mut(index), offset)?;
+            if column.logical_type().is_nested() {
+                roastedduck_types::vector_ops::copy_rows(
+                    column,
+                    0,
+                    count,
+                    packing.column_mut(index),
+                    offset,
+                )?;
+            } else {
+                copy_into(column, count, packing.column_mut(index), offset)?;
+            }
         }
         packing.set_len(offset + count);
         Ok(())
@@ -686,7 +723,7 @@ impl PhysicalRecursiveCte {
         let collected = state
             .downcast_ref::<Mutex<CollectedResult>>()
             .ok_or_else(|| Error::internal("recursive CTE result has the wrong type"))?;
-        Ok(std::mem::take(
+        CteLocal::pack_frontier(std::mem::take(
             &mut collected.lock().unwrap_or_else(PoisonError::into_inner).chunks,
         ))
     }
