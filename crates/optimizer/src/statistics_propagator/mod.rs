@@ -10,7 +10,10 @@
 mod compressed_materialization;
 mod execute_aggregates;
 mod expression;
+mod filter_statistics;
 mod function;
+
+pub(crate) use filter_statistics::needs_filter_statistics;
 
 pub(crate) use expression::pushdown_extract_statistics;
 pub use function::WithoutStatistics;
@@ -46,6 +49,8 @@ impl NodeStatistics {
 /// Propagates statistics through a plan (DuckDB's `StatisticsPropagator`).
 pub struct StatisticsPropagator<'a> {
     optimizer: &'a Optimizer,
+    simplify_filters: bool,
+    filter_bindings_changed: bool,
     /// The statistics of every column binding seen so far.
     statistics_map: HashMap<ColumnBinding, BaseStatistics>,
     /// Whether propagated statistics are attached to their expressions under
@@ -73,10 +78,19 @@ impl<'a> StatisticsPropagator<'a> {
         Ok(Self {
             optimizer,
             statistics_map: HashMap::new(),
+            simplify_filters: false,
+            filter_bindings_changed: false,
             attach_verification_stats: true,
             node_stats: None,
             replacements: Vec::new(),
         })
+    }
+
+    /// Run the early pass without inserting compression projections or join filters.
+    pub(crate) fn simplify_filters(mut self, plan: &mut LogicalOperator) -> Result<bool> {
+        self.simplify_filters = true;
+        self.propagate_statistics(plan)?;
+        Ok(self.filter_bindings_changed)
     }
 
     /// Propagates statistics through child `index` of `node`, then rewrites the bindings

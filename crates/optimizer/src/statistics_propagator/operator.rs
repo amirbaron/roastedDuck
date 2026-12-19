@@ -118,7 +118,9 @@ impl StatisticsPropagator<'_> {
     pub fn propagate_statistics(&mut self, node: &mut LogicalOperator) -> Result<Option<NodeStatistics>> {
         let result = self.propagate_node(node)?;
         // Materializing operators store their inputs compressed where statistics allow.
-        self.compress_materialization(node)?;
+        if !self.simplify_filters {
+            self.compress_materialization(node)?;
+        }
         Ok(result)
     }
 
@@ -198,7 +200,7 @@ impl StatisticsPropagator<'_> {
     }
 
     /// Whether `expression` is (or folds to) `value` (DuckDB's `ExpressionIsConstant`).
-    fn expression_is_constant(&self, expression: &Expression, value: &Value) -> bool {
+    pub(super) fn expression_is_constant(&self, expression: &Expression, value: &Value) -> bool {
         let constant = if let Some(constant) = expression.as_constant() {
             constant.clone()
         } else if expression.is_foldable() {
@@ -215,7 +217,14 @@ impl StatisticsPropagator<'_> {
     /// DuckDB's `HandleFilter`: what the statistics say about a filter condition; the
     /// statistics are narrowed by conditions that cannot be decided.
     fn handle_filter(&mut self, condition: &mut Expression) -> Result<FilterPropagateResult> {
+        let before = self
+            .simplify_filters
+            .then(|| super::filter_statistics::bindings(condition));
         self.propagate_expression(condition)?;
+        if let Some(before) = before {
+            self.simplify_filter(condition);
+            self.filter_bindings_changed |= before != super::filter_statistics::bindings(condition);
+        }
         if self.expression_is_constant(condition, &Value::boolean(true)) {
             return Ok(FilterPropagateResult::FilterAlwaysTrue);
         }
@@ -915,7 +924,8 @@ impl StatisticsPropagator<'_> {
         before: &BaseStatistics,
         after: &BaseStatistics,
     ) -> Result<()> {
-        if !matches!(expression.kind, ExpressionKind::ColumnRef(_))
+        if self.simplify_filters
+            || !matches!(expression.kind, ExpressionKind::ColumnRef(_))
             || !is_integral(&expression.return_type)
             || !has_min_max(before)
             || !has_min_max(after)

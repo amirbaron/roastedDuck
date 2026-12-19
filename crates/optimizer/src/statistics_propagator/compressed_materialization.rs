@@ -1,8 +1,8 @@
 //! Compressed materialization (DuckDB's `CompressedMaterialization`): the inputs of
 //! materializing operators (aggregates, joins, DISTINCT, ORDER BY) whose statistics allow
-//! it are compressed by a projection below the operator, integers to the offset from the
-//! column minimum in a smaller type and short strings into an integer, and decompressed by
-//! a projection above it.
+//! it are compressed by a projection below the operator and decompressed by a
+//! projection above it. Integers use narrow casts or offsets from the column
+//! minimum. Short strings are packed into integers.
 //!
 //! DuckDB rewrites the bindings of the whole plan with a `ColumnBindingReplacer` that
 //! stops at the new projection. Here the operator's own expressions are rewritten at
@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use roastedduck_ast::JoinType;
 use roastedduck_common::{Error, Result};
 use roastedduck_function::ScalarFunction;
+use roastedduck_planner::function_binder::add_cast_to_type;
 use roastedduck_planner::operator::LogicalAggregate;
 use roastedduck_planner::{
     ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType,
@@ -80,13 +81,32 @@ impl ChildInfo {
     }
 }
 
+/// Decompress using the inverse of the chosen representation. A narrow
+/// integer cast preserves the value, while the offset function shifts it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compression {
+    None,
+    Cast,
+    Function,
+}
+
+impl Compression {
+    fn of(compressed: &CompressExpression) -> Self {
+        if matches!(compressed.expression.kind, ExpressionKind::Cast(_)) {
+            Self::Cast
+        } else {
+            Self::Function
+        }
+    }
+}
+
 /// What becomes of an incoming binding (DuckDB's `CMBindingInfo`).
 struct BindingInfo {
     /// The operator's output binding.
     binding: ColumnBinding,
     /// The type before compressing.
     ty: LogicalType,
-    needs_decompression: bool,
+    compression: Compression,
     stats: Option<BaseStatistics>,
 }
 
@@ -95,7 +115,7 @@ impl BindingInfo {
         Self {
             binding,
             ty,
-            needs_decompression: false,
+            compression: Compression::None,
             stats: None,
         }
     }
@@ -259,7 +279,7 @@ impl StatisticsPropagator<'_> {
         let group_count = aggregate.groups.len();
         let mut referenced_bindings = HashSet::new();
         let mut group_bindings: Vec<Option<ColumnBinding>> = vec![None; group_count];
-        let mut needs_decompression = vec![false; group_count];
+        let mut compression = vec![Compression::None; group_count];
         let mut stored_group_stats: Vec<Option<BaseStatistics>> = vec![None; group_count];
         for group_idx in 0..group_count {
             let LogicalKind::Aggregate(aggregate) = &mut op.kind else {
@@ -276,7 +296,7 @@ impl StatisticsPropagator<'_> {
                 continue;
             };
             if let Some(compressed) = self.compress_expression(group.clone(), &group_stats)? {
-                needs_decompression[group_idx] = true;
+                compression[group_idx] = Compression::of(&compressed);
                 stored_group_stats[group_idx] = Some(group_stats);
                 aggregate.groups[group_idx] = compressed.expression;
                 aggregate.group_stats[group_idx] = compressed.stats;
@@ -305,8 +325,8 @@ impl StatisticsPropagator<'_> {
         let bindings_out = op.column_bindings();
         for group_idx in 0..group_count {
             let mut binding_info = BindingInfo::new(bindings_out[group_idx], op.types[group_idx].clone());
-            binding_info.needs_decompression = needs_decompression[group_idx];
-            if needs_decompression[group_idx] {
+            binding_info.compression = compression[group_idx];
+            if compression[group_idx] != Compression::None {
                 binding_info.stats = stored_group_stats[group_idx].take();
                 info.binding_map
                     .entry(bindings_out[group_idx])
@@ -494,14 +514,9 @@ impl StatisticsPropagator<'_> {
     }
 
     /// DuckDB's `UpdateBindingInfo`.
-    fn update_binding_info(
-        &self,
-        info: &mut CompressInfo,
-        binding: ColumnBinding,
-        needs_decompression: bool,
-    ) {
+    fn update_binding_info(&self, info: &mut CompressInfo, binding: ColumnBinding, compression: Compression) {
         if let Some(binding_info) = info.binding_map.get_mut(&binding) {
-            binding_info.needs_decompression = needs_decompression;
+            binding_info.compression = compression;
             if let Some(stats) = self.statistics_map.get(&binding) {
                 binding_info.stats = Some(stats.clone());
             }
@@ -553,20 +568,20 @@ impl StatisticsPropagator<'_> {
                 }
                 _ => None,
             };
-            let is_compressed = compressed.is_some();
+            let compression = compressed.as_ref().map_or(Compression::None, Compression::of);
             compress_exprs.push(compressed.unwrap_or_else(|| CompressExpression {
                 expression: Expression::column_ref(String::new(), ty, binding, 0),
                 stats: self.statistics_map.get(&binding).cloned(),
             }));
-            self.update_binding_info(info, binding, is_compressed);
-            compressed_anything |= is_compressed;
+            self.update_binding_info(info, binding, compression);
+            compressed_anything |= compression != Compression::None;
         }
         if !compressed_anything {
             // Groups compressed directly still need decompressing.
             compressed_anything = info
                 .binding_map
                 .values()
-                .any(|binding| binding.needs_decompression);
+                .any(|binding| binding.compression != Compression::None);
         }
         Ok(compressed_anything.then_some(compress_exprs))
     }
@@ -647,7 +662,10 @@ impl StatisticsPropagator<'_> {
                 .filter(|entry| entry.binding == *binding)
             {
                 stats = binding_info.stats.as_ref();
-                if binding_info.needs_decompression {
+                if binding_info.compression == Compression::Cast {
+                    expression =
+                        add_cast_to_type(self.optimizer.context(), expression, &binding_info.ty, false)?;
+                } else if binding_info.compression == Compression::Function {
                     let input_stats = stats.ok_or_else(|| {
                         Error::internal("compressed materialization: decompression without statistics")
                     })?;
@@ -735,8 +753,9 @@ impl StatisticsPropagator<'_> {
         }
     }
 
-    /// DuckDB's `GetIntegralCompress`: the offset from the minimum in the smallest type
-    /// holding the range.
+    /// Prefer a value-preserving cast of the same width as the smallest
+    /// offset representation. Check both bounds in both directions, since
+    /// a narrowing cast that loses values would corrupt groups and joins.
     fn integral_compress(
         &self,
         input: Expression,
@@ -777,6 +796,36 @@ impl StatisticsPropagator<'_> {
             return Ok(None);
         }
         debug_assert!(integral_types().contains(&cast_type));
+        let signed_type = match cast_type.id() {
+            LogicalTypeId::UTinyInt => LogicalType::TINYINT,
+            LogicalTypeId::USmallInt => LogicalType::SMALLINT,
+            LogicalTypeId::UInteger => LogicalType::INTEGER,
+            _ => LogicalType::BIGINT,
+        };
+        let signed = matches!(
+            ty.id(),
+            LogicalTypeId::SmallInt | LogicalTypeId::Integer | LogicalTypeId::BigInt | LogicalTypeId::HugeInt
+        );
+        let candidates = if signed {
+            [&signed_type, &cast_type]
+        } else {
+            [&cast_type, &signed_type]
+        };
+        for target in candidates {
+            let Some(narrow) = super::expression::try_propagate_cast(stats, &ty, target) else {
+                continue;
+            };
+            let Some(restored) = super::expression::try_propagate_cast(&narrow, target, &ty) else {
+                continue;
+            };
+            if stats.numeric_min() == restored.numeric_min() && stats.numeric_max() == restored.numeric_max()
+            {
+                return Ok(Some(CompressExpression {
+                    expression: add_cast_to_type(self.optimizer.context(), input, target, false)?,
+                    stats: Some(narrow),
+                }));
+            }
+        }
         let name = format!(
             "__internal_compress_integral_{}",
             cast_type.to_string().to_lowercase()

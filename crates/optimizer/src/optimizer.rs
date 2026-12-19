@@ -12,6 +12,7 @@ use roastedduck_common::{Error, Result};
 use roastedduck_planner::function_binder::FunctionBinder;
 use roastedduck_planner::{ClientContext, Expression, LogicalKind, LogicalOperator, LogicalOperatorType};
 
+use crate::aggregate_rewrite::{self, Phase};
 use crate::build_probe_side::optimize_build_probe_side;
 use crate::column_lifetime_analyzer::analyze_column_lifetime;
 use crate::expression_rewriter::ExpressionRewriter;
@@ -437,10 +438,25 @@ impl Optimizer {
         let plan = self.run(OptimizerType::FilterPullup, plan, |_, plan| {
             FilterPullup::default().rewrite(plan)
         })?;
-        let plan = self.run(OptimizerType::FilterPushdown, plan, |optimizer, mut plan| {
+        let push_filters = |optimizer: &mut Self, mut plan: LogicalOperator| {
             FilterPushdown::check_mark_to_semi(&mut plan, &BTreeSet::new());
             FilterPushdown::new(optimizer, true).rewrite(plan)
-        })?;
+        };
+        let mut plan = self.run(OptimizerType::FilterPushdown, plan, push_filters)?;
+        if crate::statistics_propagator::needs_filter_statistics(&plan) && !cte_contains_dml(&plan) {
+            let mut changed = false;
+            plan = self.run(
+                OptimizerType::StatisticsPropagation,
+                plan,
+                |optimizer, mut plan| {
+                    changed = StatisticsPropagator::new(optimizer, &mut plan)?.simplify_filters(&mut plan)?;
+                    Ok(plan)
+                },
+            )?;
+            if changed {
+                plan = self.run(OptimizerType::FilterPushdown, plan, push_filters)?;
+            }
+        }
         // Filters on every reference of a materialized CTE also filter its definition.
         let mut plan = self.run(OptimizerType::CteFilterPusher, plan, |optimizer, plan| {
             crate::cte_filter_pusher::push_cte_filters(optimizer, plan)
@@ -456,6 +472,18 @@ impl Optimizer {
             crate::deliminator::deliminate(&mut plan);
             Ok(plan)
         })?;
+        let plan = self.run(OptimizerType::GroupingSets, plan, |optimizer, mut plan| {
+            aggregate_rewrite::rewrite(optimizer, &mut plan, Phase::GroupingSets)?;
+            Ok(plan)
+        })?;
+        let plan = self.run(
+            OptimizerType::DistinctAggregateRewrite,
+            plan,
+            |optimizer, mut plan| {
+                aggregate_rewrite::rewrite(optimizer, &mut plan, Phase::Distinct)?;
+                Ok(plan)
+            },
+        )?;
         let plan = self.run(OptimizerType::CteInlining, plan, |optimizer, plan| {
             Ok(crate::cte_inlining::inline_ctes(optimizer, plan))
         })?;

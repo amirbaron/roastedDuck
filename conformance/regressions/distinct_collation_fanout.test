@@ -1,0 +1,196 @@
+# name: conformance/regressions/distinct_collation_fanout.test
+# description: Separate comparison keys, representative values and shared aggregate input
+# group: [regressions]
+
+statement ok
+SET debug_verify_serializer=true
+
+statement ok
+CREATE TABLE words(g INTEGER, s VARCHAR, keep BOOLEAN)
+
+statement ok
+INSERT INTO words VALUES
+    (1,'x',true),(1,'X',false),(1,'Z',true),(1,NULL,NULL),
+    (NULL,'a',false),(NULL,'A',NULL)
+
+# A comparison key can be shared only by aggregates with the same
+# equality rules. One group has no qualifying rows.
+query IIIIII
+SELECT g, count(DISTINCT s COLLATE nocase), len(list(DISTINCT s COLLATE nocase)),
+       count(DISTINCT s), count(*),
+       len(list(DISTINCT s COLLATE nocase) FILTER (WHERE keep))
+FROM words GROUP BY g ORDER BY g NULLS LAST
+----
+1	2	3	3	4	2
+NULL	1	1	2	2	NULL
+
+# The order uses comparison keys while the payload keeps its case.
+query TT
+SELECT list_sort(list(DISTINCT s COLLATE nocase)),
+       string_agg(DISTINCT s COLLATE nocase, '!' ORDER BY s COLLATE nocase)
+FROM words WHERE keep
+----
+[x, Z]	x!Z
+
+query I
+SELECT string_agg(DISTINCT s, NULL) FROM words
+----
+NULL
+
+query III
+SELECT count(DISTINCT x), count(DISTINCT y), count(*)
+FROM (VALUES ([1::INTEGER::VARIANT], ['a' COLLATE nocase]),
+             ([1::BIGINT::VARIANT], ['A' COLLATE nocase]),
+             ([NULL::VARIANT], [NULL::VARCHAR COLLATE nocase]),
+             (NULL::VARIANT[], NULL::VARCHAR[])) t(x,y)
+----
+2	2	4
+
+statement ok
+CREATE SEQUENCE observed START 1
+
+query III
+SELECT len(list(DISTINCT nextval('observed')::VARCHAR COLLATE nocase)),
+       sum(i), count(DISTINCT i % 3) FROM range(12000) t(i)
+----
+12000	71994000	3
+
+query I
+SELECT currval('observed')
+----
+12000
+
+# A streaming consumer may close before a direct consumer of the
+# same CTE. A retried broadcast must never double-count an input.
+statement ok
+SET threads=1
+
+query II
+WITH d AS MATERIALIZED (SELECT i FROM range(100000) t(i))
+SELECT (SELECT sum(i) FROM d), (SELECT i FROM d LIMIT 1)
+----
+4999950000	0
+
+query I
+WITH d AS MATERIALIZED (
+    SELECT CASE WHEN i > 80000 THEN error('read too far') ELSE i END AS i
+    FROM range(1000000) t(i)
+)
+SELECT sum(i) FROM (SELECT i FROM d LIMIT 7)
+----
+21
+
+# Separate absent groups from a NULL group, preserve duplicate sets and
+# compute GROUPING bits in argument order.
+query IIIII
+SELECT grouping(g), g, len(list(DISTINCT s COLLATE nocase)),
+       len(list(DISTINCT s COLLATE nocase) FILTER (WHERE keep)), count(*)
+FROM words GROUP BY CUBE(g) ORDER BY 1, 2 NULLS LAST
+----
+0	1	3	2	4
+0	NULL	1	NULL	2
+1	NULL	4	2	6
+
+query IITI
+SELECT grouping(g, keep), g, keep, len(list(DISTINCT s COLLATE nocase))
+FROM words GROUP BY GROUPING SETS ((g),(keep),(),()) ORDER BY 1,2,3
+----
+1	1	NULL	3
+1	NULL	NULL	1
+2	NULL	false	2
+2	NULL	true	2
+2	NULL	NULL	2
+3	NULL	NULL	4
+3	NULL	NULL	4
+
+query III
+SELECT grouping(g), g, count(DISTINCT s COLLATE nocase)
+FROM words WHERE false GROUP BY ROLLUP(g)
+----
+1	NULL	0
+
+# Volatile arguments are staged before the grouping sets split.
+query III
+SELECT grouping(g), g, count(DISTINCT nextval('observed'))
+FROM words GROUP BY ROLLUP(g) ORDER BY 1, 2 NULLS LAST
+----
+0	1	4
+0	NULL	2
+1	NULL	6
+
+query I
+SELECT currval('observed')
+----
+12006
+
+# A comparison-key lambda may see more than one execution vector's worth
+# of children. The returned list must keep the original spelling.
+query TTI
+SELECT xs[1], xs[9000], len(xs) FROM (
+    SELECT list_sort(list((CASE WHEN i%2=0 THEN 'a' ELSE 'Z' END) COLLATE nocase)) xs
+    FROM range(9000) t(i)
+)
+----
+a	Z	9000
+
+# An early statistics pass specializes SUM before the grouping-set pass.
+# DECIMALs and integer arguments share a physical width but not a scale.
+statement ok
+CREATE TABLE prices AS
+SELECT i, i % 2 AS g, (i / 4)::DECIMAL(9,2) AS price FROM range(6) t(i)
+
+query IIIR
+SELECT grouping(g), g, sum(i::INTEGER), sum(price)
+FROM prices GROUP BY ROLLUP(g) HAVING sum(i)>1 OR g IS NULL ORDER BY 1,2
+----
+0	0	6	1.50
+0	1	9	2.25
+1	NULL	15	3.75
+
+# Test signed, alternate unsigned and offset encodings at the same width.
+statement ok
+CREATE TABLE keys AS SELECT i::INTEGER - 128 AS a, i::INTEGER AS b, i::INTEGER + 900 AS c
+FROM range(256) t(i)
+
+query IIIIII
+SELECT min(a),max(a),min(b),max(b),min(c),max(c)
+FROM (SELECT a,b,c FROM keys GROUP BY a,b,c)
+----
+-128	127	0	255	900	1155
+
+# Repeated prepared executions must bind the parameter to the current query,
+# including when the result of the previous execution had no input.
+statement ok
+PREPARE dedup AS SELECT count(DISTINCT s COLLATE nocase),
+    len(list(DISTINCT s COLLATE nocase)), count(*)
+FROM words WHERE g IS NOT DISTINCT FROM $1::INTEGER
+
+query III
+EXECUTE dedup(7)
+----
+0	NULL	0
+
+query III
+EXECUTE dedup(1)
+----
+2	3	4
+
+query III
+EXECUTE dedup(NULL)
+----
+1	1	2
+
+# With the rewrite disabled, COUNT still uses the binder's comparison
+# key. DuckDB 2.0.1's native list aggregate sees the original values.
+statement ok
+SET disabled_optimizers='distinct_aggregate_rewrite'
+
+query III
+SELECT g, count(DISTINCT s COLLATE nocase), len(list(DISTINCT s COLLATE nocase))
+FROM words GROUP BY g ORDER BY g NULLS LAST
+----
+1	2	4
+NULL	1	2
+
+statement ok
+SET disabled_optimizers=''

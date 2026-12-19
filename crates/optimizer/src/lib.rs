@@ -16,6 +16,7 @@
 //! - [`topn`]: `ORDER BY` + `LIMIT` as a Top-N;
 //! - [`expression_util`]: helpers on bound expressions shared by the passes.
 
+mod aggregate_rewrite;
 pub mod build_probe_side;
 pub mod column_binding_replacer;
 pub mod column_lifetime_analyzer;
