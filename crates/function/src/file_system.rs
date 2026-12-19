@@ -100,11 +100,13 @@ pub fn home_directory_bytes() -> roastedduck_common::ByteString {
         .filter(|value| !value.is_null())
         .and_then(|value| value.to_varchar_bytes().ok())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME").map_or_else(roastedduck_common::ByteString::new, |path| {
-                path.as_encoded_bytes().into()
-            })
-        })
+        .unwrap_or_else(process_home)
+}
+
+fn process_home() -> roastedduck_common::ByteString {
+    std::env::var_os("HOME").map_or_else(roastedduck_common::ByteString::new, |path| {
+        path.as_encoded_bytes().into()
+    })
 }
 
 fn file_url_offset_bytes(path: &[u8]) -> usize {
@@ -133,6 +135,16 @@ pub fn expand_path_bytes(path: &[u8]) -> roastedduck_common::ByteString {
     }
     path[file_url_offset_bytes(path)..].into()
 }
+/// Resolve a local reader path against the same opener used for permission
+/// checks. The reader keeps the original name for diagnostics and output.
+pub fn local_reader_path(path: &[u8]) -> roastedduck_common::Result<std::path::PathBuf> {
+    if path.starts_with(b"~") {
+        native_path(&expand_path_bytes(path))
+    } else {
+        native_path(strip_file_url(path))
+    }
+}
+
 pub fn canonicalize_path_bytes(path: &[u8]) -> roastedduck_common::ByteString {
     use roastedduck_common::ByteString;
     if REMOTE_PREFIXES
@@ -222,6 +234,79 @@ pub fn sanitize_allowed_path_bytes(path: &[u8]) -> roastedduck_common::ByteStrin
         canonicalize_local_path_bytes(path)
     }
 }
+/// The database allowlist is global. Resolve it once at assignment
+/// without an opener, independently of any connection's `home_directory`.
+pub fn configured_access_paths(
+    value: &roastedduck_types::Value,
+    directory: bool,
+) -> roastedduck_common::Result<roastedduck_types::Value> {
+    use roastedduck_types::{LogicalType, Value};
+    let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in value.children().unwrap_or_default() {
+        let raw = entry.to_varchar_bytes()?;
+        let mut path = if let Some(rest) = raw.strip_prefix(b"~") {
+            sanitize_allowed_path_bytes(&roastedduck_common::byte_format!("{}{rest}", process_home()))
+        } else {
+            sanitize_allowed_path_bytes(&raw)
+        };
+        if directory && !path.ends_with(b"/") {
+            path.push(b'/');
+        }
+        if seen.insert(path.clone()) {
+            paths.push(Value::bytes(LogicalType::VARCHAR, &path));
+        }
+    }
+    paths.reverse();
+    Ok(Value::list(LogicalType::VARCHAR, paths))
+}
+
+/// Match DuckDB's restricted remote path check on bytes. Decode only
+/// separators and dots, once. HTTP query and fragment data are not paths.
+fn has_remote_parent(path: &[u8]) -> bool {
+    let Some(scheme) = path.windows(3).position(|part| part == b"://") else {
+        return false;
+    };
+    if file_url_offset_bytes(path) != 0
+        || !path[..scheme]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let mut tail = &path[scheme + 3..];
+    if path[..scheme].eq_ignore_ascii_case(b"http") || path[..scheme].eq_ignore_ascii_case(b"https") {
+        tail = tail
+            .split(|c| matches!(c, b'?' | b'#'))
+            .next()
+            .unwrap_or_default();
+    }
+    let Some(start) = tail.iter().position(|c| matches!(c, b'/' | b'\\')) else {
+        return false;
+    };
+    let mut segment = &tail[start..];
+    let mut dots = 0;
+    while let Some((&byte, rest)) = segment.split_first() {
+        let (ch, rest) = match (byte, rest) {
+            (b'%', [b'2', b'e' | b'E', rest @ ..]) => (b'.', rest),
+            (b'%', [b'2', b'f' | b'F', rest @ ..] | [b'5', b'c' | b'C', rest @ ..]) => (b'/', rest),
+            _ => (byte, rest),
+        };
+        match ch {
+            b'/' | b'\\' => {
+                if dots == 2 {
+                    return true;
+                }
+                dots = 0;
+            }
+            b'.' if dots < 2 => dots += 1,
+            _ => dots = 3,
+        }
+        segment = rest;
+    }
+    dots == 2
+}
+
 fn can_access_bytes(settings: &dyn crate::client::SettingsSource, path: &[u8], directory: bool) -> bool {
     if settings
         .current_setting("enable_external_access")
@@ -230,6 +315,9 @@ fn can_access_bytes(settings: &dyn crate::client::SettingsSource, path: &[u8], d
         .unwrap_or(true)
     {
         return true;
+    }
+    if has_remote_parent(path) {
+        return false;
     }
     let paths = |name| {
         settings
@@ -246,17 +334,13 @@ fn can_access_bytes(settings: &dyn crate::client::SettingsSource, path: &[u8], d
             .unwrap_or_default()
     };
     let mut path = sanitize_allowed_path_bytes(path);
-    if paths("allowed_paths")
-        .iter()
-        .any(|allowed| sanitize_allowed_path_bytes(allowed) == path)
-    {
+    if paths("allowed_paths").contains(&path) {
         return true;
     }
     if directory && !path.ends_with(b"/") {
         path.push(b'/');
     }
-    paths("allowed_directories").iter().any(|allowed| {
-        let mut allowed = sanitize_allowed_path_bytes(allowed);
+    paths("allowed_directories").into_iter().any(|mut allowed| {
         if !allowed.ends_with(b"/") {
             allowed.push(b'/');
         }

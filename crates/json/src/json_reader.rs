@@ -134,7 +134,7 @@ impl std::fmt::Debug for JsonFileHandle {
 /// Whether `path` is a pipe (`LocalFileSystem::IsPipe`: a FIFO).
 pub(crate) fn is_pipe(path: &[u8]) -> bool {
     use std::os::unix::fs::FileTypeExt;
-    roastedduck_function::file_system::native_path(path)
+    roastedduck_function::file_system::local_reader_path(path)
         .ok()
         .and_then(|path| std::fs::metadata(path).ok())
         .is_some_and(|metadata| metadata.file_type().is_fifo())
@@ -148,7 +148,7 @@ pub(crate) fn file_size(path: &[u8]) -> u64 {
     if let Some(file) = roastedduck_function::object_store::lookup(path) {
         return file.bytes.len() as u64;
     }
-    roastedduck_function::file_system::native_path(path)
+    roastedduck_function::file_system::local_reader_path(path)
         .ok()
         .and_then(|p| std::fs::metadata(p).ok())
         .map_or(0, |m| m.len())
@@ -157,7 +157,7 @@ pub(crate) fn file_size(path: &[u8]) -> u64 {
 /// Reads the whole pipe at `path`, still compressed.
 pub(crate) fn read_pipe(path: &[u8]) -> Result<Vec<u8>> {
     roastedduck_function::file_system::verify_can_access_file(path)?;
-    let mut file = File::open(roastedduck_function::file_system::native_path(path)?)
+    let mut file = File::open(roastedduck_function::file_system::local_reader_path(path)?)
         .map_err(|error| roastedduck_csv::buffer::open_error(path, &error))?;
     let mut contents = Vec::new();
     file.read_to_end(&mut contents)
@@ -271,7 +271,7 @@ impl JsonFileHandle {
                 plain_remote: None,
             });
         }
-        let mut file = File::open(roastedduck_function::file_system::native_path(path)?)
+        let mut file = File::open(roastedduck_function::file_system::local_reader_path(path)?)
             .map_err(|error| roastedduck_csv::buffer::open_error(path, &error))?;
         let metadata = file
             .metadata()

@@ -1116,6 +1116,12 @@ impl Settings {
         let value = if option == "preserve_identifier_case" {
             normalized = identifier_case_value(&cast)?;
             &normalized
+        } else if matches!(option, "allowed_paths" | "allowed_directories") {
+            normalized = roastedduck_function::file_system::configured_access_paths(
+                &cast,
+                option == "allowed_directories",
+            )?;
+            &normalized
         } else {
             &cast
         };

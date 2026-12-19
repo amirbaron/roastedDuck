@@ -238,7 +238,7 @@ impl CsvFileHandle {
                 true,
             )
         } else {
-            let file = File::open(roastedduck_function::file_system::native_path(path)?)
+            let file = File::open(roastedduck_function::file_system::local_reader_path(path)?)
                 .map_err(|error| open_error(path, &error))?;
             let metadata = file.metadata().map_err(|error| open_error(path, &error))?;
             if metadata.is_dir() {

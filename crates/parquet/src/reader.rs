@@ -387,6 +387,7 @@ pub struct CachedMetadata {
 impl CachedMetadata {
     /// The object cache key of the footer of `path` (`GetWithTypePrefix`).
     pub fn key(path: &[u8]) -> roastedduck_common::ByteString {
+        let path = roastedduck_function::file_system::expand_path_bytes(path);
         roastedduck_common::byte_format!("parquet_metadata{path}")
     }
 
@@ -410,7 +411,8 @@ impl CachedMetadata {
     /// The cached footer of `path`, if the file has not changed since (`TryLoadCaches`).
     pub fn lookup(cache: &roastedduck_function::ObjectCache, path: &[u8]) -> Option<Arc<Self>> {
         let entry = cache.get::<Self>(&Self::key(path))?;
-        let metadata = std::fs::metadata(roastedduck_function::file_system::native_path(path).ok()?).ok()?;
+        let metadata =
+            std::fs::metadata(roastedduck_function::file_system::local_reader_path(path).ok()?).ok()?;
         let (last_modified, version_tag) = roastedduck_function::caching_file_system::file_version(&metadata);
         roastedduck_function::external_file_cache::ExternalFileCache::is_valid(
             entry.validate,

@@ -378,6 +378,11 @@ impl CachingFileHandle {
         validation: CacheValidationMode,
         direct_io: bool,
     ) -> Result<Self> {
+        // A validated cache hit can avoid opening the file. Check access
+        // before looking it up and keep different connection homes apart.
+        crate::file_system::verify_access_settings(path, false)?;
+        let resolved = crate::file_system::expand_path_bytes(path);
+        let path = resolved.as_bytes();
         let cached_file = cache
             .as_ref()
             .filter(|cache| cache.should_cache_file(path))
