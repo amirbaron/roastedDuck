@@ -187,30 +187,8 @@ impl PhysicalOperator for PhysicalTableScan {
             );
         }
         if self.function.filter_pushdown {
-            let mut add_filters = |label: &str, filters: &roastedduck_storage::TableFilterSet| {
-                let info: Vec<roastedduck_common::ByteString> = filters
-                    .filters
-                    .iter()
-                    .filter_map(|(&column, filter)| {
-                        self.explain
-                            .column_names
-                            .get(column)
-                            .map(|name| filter.to_explain_string(name))
-                    })
-                    .collect();
-                result.insert(
-                    label.to_owned(),
-                    roastedduck_common::ByteString::join(&info, b"\n"),
-                );
-            };
             if let Some(filters) = &self.filters {
-                add_filters("Filters", filters);
-            }
-            if let Some(dynamic) = &self.dynamic_filters
-                && dynamic.has_filters()
-                && let Some(filters) = dynamic.final_table_filters(None)
-            {
-                add_filters("Dynamic Filters", &filters);
+                result.insert("Filters".to_owned(), self.explain.filter_info(filters));
             }
         }
         for (key, value) in &self.explain.file_filters {
@@ -284,13 +262,8 @@ impl Source for PhysicalTableScan {
 
     fn global_source_state(&self, ctx: &ExecutionContext, _: Option<&SinkState>) -> Result<TableScanGlobal> {
         let mut bind_data = self.bind_data.clone();
-        if let Some(dynamic) = &self.dynamic_filters
-            && dynamic.has_filters()
-            && let (Some(pushdown), Some(data), Some(filters)) = (
-                &self.function.pushdown_filters,
-                &bind_data,
-                dynamic.final_table_filters(self.filters.as_ref()),
-            )
+        if let (Some(pushdown), Some(data)) = (&self.function.pushdown_filters, &bind_data)
+            && let Some(filters) = self.explain.applied_filters(ctx, self)
         {
             bind_data = Some(pushdown(data.as_ref(), &self.column_ids, &filters)?);
         }

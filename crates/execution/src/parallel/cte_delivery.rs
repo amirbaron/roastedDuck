@@ -22,9 +22,13 @@ fn hash_consumer(p: &Pipeline) -> bool {
     hash_join(&p.sink) || p.operators.iter().any(hash_join)
 }
 
-fn build_barriers(pipelines: &[Arc<Pipeline>], metas: &[MetaPipeline]) -> HashSet<usize> {
-    // Sibling hash builds synchronize their finalization. Do not move
-    // one build ahead of a CTE while its sibling could wait on the CTE.
+fn build_barriers(
+    pipelines: &[Arc<Pipeline>],
+    metas: &[MetaPipeline],
+    estimates: &CardinalityEstimates,
+) -> HashSet<usize> {
+    // Mirror the schedule's one-way sibling barriers. Do not move a
+    // coordinating build ahead of a CTE while a sibling could wait on it.
     let mut barriers = HashSet::new();
     for meta in metas {
         let joins: Vec<_> = meta
@@ -38,7 +42,12 @@ fn build_barriers(pipelines: &[Arc<Pipeline>], metas: &[MetaPipeline]) -> HashSe
                 build.pipelines.len() != 1 || !pipelines[build.base()].dependencies.is_empty()
             })
         {
-            barriers.extend(joins.into_iter().map(|&i| metas[i].base()));
+            barriers.extend(
+                joins
+                    .into_iter()
+                    .filter(|&&i| metas[i].coordinates_build(pipelines, estimates))
+                    .map(|&i| metas[i].base()),
+            );
         }
     }
 
@@ -238,7 +247,7 @@ pub(super) fn select_cte_consumers(
         return Ok(());
     }
     release_unordered_siblings(pipelines)?;
-    let barriers = build_barriers(pipelines, metas);
+    let barriers = build_barriers(pipelines, metas, estimates);
     let mut inputs = HashMap::new();
     for pipeline in pipelines.iter() {
         *inputs.entry(operator_key(&pipeline.sink)).or_insert(0_usize) += 1;

@@ -813,13 +813,14 @@ impl ExecutorShared {
             }
         }
 
-        // Sibling join builds finalize together: every build's prepare-finish waits for
-        // all siblings to have combined, and every finalize for all prepare-finishes.
+        // A large build waits for all its siblings to combine before preparing,
+        // and for them to prepare before finalizing. Small builds may finish
+        // independently, even if another sibling is large.
         for &meta in &order {
             let children = &graph.meta_pipelines[meta].children;
             for &child1 in children {
                 let child1_meta = &graph.meta_pipelines[child1];
-                if child1_meta.kind != MetaPipelineType::JoinBuild {
+                if !child1_meta.coordinates_build(&graph.pipelines, &self.client.estimates) {
                     continue;
                 }
                 let first = &event_map[&child1_meta.base()];

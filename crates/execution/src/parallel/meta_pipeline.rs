@@ -54,6 +54,22 @@ pub(crate) struct MetaPipeline {
 }
 
 impl MetaPipeline {
+    /// DuckDB 2.0.1's pipeline schedule lets small joins publish their
+    /// runtime filters without waiting for sibling builds. Large builds
+    /// still coordinate memory requirements before they finalize.
+    pub(super) fn coordinates_build(
+        &self,
+        pipelines: &[Arc<Pipeline>],
+        estimates: &crate::CardinalityEstimates,
+    ) -> bool {
+        self.kind == MetaPipelineType::JoinBuild
+            && pipelines[self.base()]
+                .sink
+                .children()
+                .get(1)
+                .is_some_and(|build| estimates.get(build) >= 1_000_000)
+    }
+
     /// The base pipeline.
     pub fn base(&self) -> usize {
         self.pipelines[0]

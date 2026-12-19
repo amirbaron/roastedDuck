@@ -123,6 +123,46 @@ impl ScanExplainInfo {
             .map(roastedduck_common::ByteString::as_bytes)
     }
 
+    pub(super) fn filter_info(&self, filters: &TableFilterSet) -> roastedduck_common::ByteString {
+        roastedduck_common::ByteString::join(
+            &filters
+                .filters
+                .iter()
+                .filter_map(|(&column, filter)| {
+                    self.column_names
+                        .get(column)
+                        .map(|name| filter.to_explain_string(name))
+                })
+                .collect::<Vec<_>>(),
+            b"\n",
+        )
+    }
+
+    /// Take the publication snapshot once. A sibling may publish more
+    /// filters after this point. They were never used by this scan and
+    /// must not appear in its runtime profile.
+    pub(super) fn applied_filters(
+        &self,
+        ctx: &ExecutionContext,
+        scan: &dyn PhysicalOperator,
+    ) -> Option<TableFilterSet> {
+        let dynamic = scan.dynamic_filters()?.final_table_filters(None)?;
+        if let Some(profiler) = &ctx.profiler {
+            profiler.record_extra_info(
+                crate::profiler::operator_key(scan),
+                vec![("Dynamic Filters".into(), self.filter_info(&dynamic))],
+            );
+        }
+        let Some(existing) = scan.table_filters() else {
+            return Some(dynamic);
+        };
+        let mut filters = existing.clone();
+        for (column, filter) in dynamic.filters {
+            filters.push_filter(column, filter);
+        }
+        Some(filters)
+    }
+
     /// DuckDB's `PhysicalTableScan::ParamsToString` for a scan with projection and filter
     /// pushdown.
     pub fn params(
@@ -154,24 +194,11 @@ impl ScanExplainInfo {
             "Projections".to_owned(),
             roastedduck_common::ByteString::join(&projected, b"\n"),
         );
-        // DuckDB's `GetFilterInfo`.
-        let filter_info = |filters: &TableFilterSet| {
-            roastedduck_common::ByteString::join(
-                &filters
-                    .filters
-                    .iter()
-                    .filter_map(|(&column, filter)| {
-                        self.column_names.get(column).map(|name| filter.to_explain_string(name))
-                    })
-                    .collect::<Vec<_>>(),
-                b"\n",
-            )
-        };
         if let Some(filters) = filters {
-            result.insert("Filters".to_owned(), filter_info(filters));
+            result.insert("Filters".to_owned(), self.filter_info(filters));
         }
         if let Some(dynamic_filters) = dynamic_filters {
-            result.insert("Dynamic Filters".to_owned(), filter_info(dynamic_filters));
+            result.insert("Dynamic Filters".to_owned(), self.filter_info(dynamic_filters));
         }
         if let Some(sample) = &self.sample_method {
             result.insert("Sample Method".to_owned(), sample.clone());
@@ -238,15 +265,6 @@ impl PhysicalSeqScan {
     pub fn with_dynamic_filters(mut self, dynamic: Option<Arc<DynamicTableFilterSet>>) -> Self {
         self.dynamic_filters = dynamic;
         self
-    }
-
-    /// The filters a scan starting now applies: `filters` with the run-time filters set
-    /// so far (`TableScanGlobalSourceState`'s `GetFinalTableFilters`).
-    fn scan_filters(&self) -> Option<TableFilterSet> {
-        match &self.dynamic_filters {
-            Some(dynamic) if dynamic.has_filters() => dynamic.final_table_filters(self.filters.as_ref()),
-            _ => self.filters.clone(),
-        }
     }
 
     /// Sets what `EXPLAIN` shows about the scan.
@@ -352,15 +370,10 @@ impl PhysicalOperator for PhysicalSeqScan {
         "TABLE_SCAN".to_owned()
     }
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
-        let dynamic = self
-            .dynamic_filters
-            .as_ref()
-            .filter(|dynamic| dynamic.has_filters())
-            .and_then(|dynamic| dynamic.final_table_filters(None));
         let mut result = self.explain.params(
             &self.projection,
             self.filters.as_ref(),
-            dynamic.as_ref(),
+            None,
             estimated_cardinality,
         );
         if self.is_index_scan.load(Ordering::Relaxed)
@@ -417,7 +430,10 @@ impl Source for PhysicalSeqScan {
 
     fn global_source_state(&self, ctx: &ExecutionContext, _: Option<&SinkState>) -> Result<Self::Global> {
         let verify_parallelism = ctx.verify_parallelism();
-        let filters = self.scan_filters();
+        let filters = self
+            .explain
+            .applied_filters(ctx, self)
+            .or_else(|| self.filters.clone());
         let total_row_groups = self.table.row_group_count_with_local_storage(&self.transaction) as u64;
         let total_rows = self.table.total_rows();
         // Taken before the index is read, so the row ids match the row groups they are

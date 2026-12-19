@@ -99,7 +99,10 @@ impl<'a> PlanEnumerator<'a> {
     fn compute_cost(&mut self, left: &DpJoinNode, right: &DpJoinNode) -> f64 {
         let combination = left.set.union(&right.set);
         let join_cardinality = self.estimator.estimate_cardinality(&combination, self.filters);
-        join_cardinality + left.cost + right.cost
+        // Keep DuckDB's addition order. Adding a small fractional result
+        // before the child costs can round two otherwise equal plans to
+        // different costs and displace the first plan in EmitPair.
+        left.cost + right.cost + join_cardinality
     }
 
     /// DuckDB's `CreateJoinTree`: the connection with a join filter is preferred over a
