@@ -475,6 +475,19 @@ impl TableFilter {
         }
     }
 
+    /// A dynamic boundary can tighten after a row group has been scheduled.
+    /// Keep its enclosing predicate intact, including NULLS FIRST alternatives.
+    pub fn has_dynamic_filter(&self) -> bool {
+        match self {
+            Self::Dynamic(_) => true,
+            Self::Or(children) | Self::And(children) => children.iter().any(Self::has_dynamic_filter),
+            Self::StructExtract { child_filter, .. } => child_filter.has_dynamic_filter(),
+            Self::Optional(child) => child.as_deref().is_some_and(Self::has_dynamic_filter),
+            Self::SelectivityOptional(filter) => filter.child.has_dynamic_filter(),
+            _ => false,
+        }
+    }
+
     /// Whether this filter is only used for pruning (`OPTIONAL_FILTER`).
     pub fn is_optional(&self) -> bool {
         matches!(self, Self::Optional(_) | Self::SelectivityOptional(_))

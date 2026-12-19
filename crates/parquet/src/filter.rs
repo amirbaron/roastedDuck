@@ -246,6 +246,49 @@ pub fn bloom_excludes_constant(
     value_xxh64(constant, schema, strategy).is_some_and(|hash| !bloom.check(hash))
 }
 
+/// Consult only the footer. A queued group can be rechecked after its I/O
+/// without repeating bloom probes or reading another page.
+pub(crate) fn check_column_stats(
+    reader: &ParquetReader,
+    schema: &ColumnSchema,
+    group: &crate::thrift::RowGroup,
+    filter: &TableFilter,
+    can_have_nan: bool,
+    casts: &CastFunctionSet,
+) -> Result<FilterPropagateResult> {
+    let repairs_invalid_utf8 = reader.options.utf8_validation != crate::schema::Utf8Validation::Strict;
+    let Some(stats) =
+        crate::statistics::row_group_statistics(schema, group, can_have_nan, repairs_invalid_utf8, casts)?
+    else {
+        return Ok(FilterPropagateResult::NoPruningPossible);
+    };
+    let is_leaf = schema.kind == SchemaKind::Column && schema.children.is_empty();
+    let meta = group
+        .columns
+        .get(schema.column_index)
+        .and_then(|column| column.meta_data.as_ref());
+    let parquet_stats = meta.and_then(|meta| meta.statistics.as_ref());
+    let has_min_max =
+        parquet_stats.is_some_and(|stats| stats.min_value.is_some() && stats.max_value.is_some());
+    let type_id = schema.logical_type.id();
+    Ok(match parquet_stats {
+        Some(parquet)
+            if is_leaf
+                && has_min_max
+                && matches!(type_id, LogicalTypeId::Float | LogicalTypeId::Double)
+                && crate::statistics::can_have_nan(parquet, can_have_nan) =>
+        {
+            // A positive nan_count overrides the scan option. Read the
+            // finite bounds directly here since the NaN bucket is tested
+            // separately, including for compound predicates.
+            let min_max =
+                crate::statistics::numeric_stats(&schema.logical_type, schema, parquet, false, casts)?;
+            check_float_filter(&min_max, filter, &schema.logical_type)
+        }
+        _ => filter.check_statistics(&stats),
+    })
+}
+
 /// Whether the statistics of row group `group_index` show that no row passes `filters`
 /// (pairs of a file column and the filter on it).
 pub fn prune_row_group(
@@ -271,43 +314,7 @@ pub fn prune_row_group(
         let Some(schema) = reader.root_schema.children.get(file_column) else {
             continue;
         };
-        let repairs_invalid_utf8 = reader.options.utf8_validation != crate::schema::Utf8Validation::Strict;
-        let Some(stats) = crate::statistics::row_group_statistics(
-            schema,
-            group,
-            can_have_nan,
-            repairs_invalid_utf8,
-            casts,
-        )?
-        else {
-            bloom_candidates.push((schema, filter));
-            continue;
-        };
-        let is_leaf = schema.kind == SchemaKind::Column && schema.children.is_empty();
-        let meta = group
-            .columns
-            .get(schema.column_index)
-            .and_then(|column| column.meta_data.as_ref());
-        let parquet_stats = meta.and_then(|meta| meta.statistics.as_ref());
-        let has_min_max =
-            parquet_stats.is_some_and(|stats| stats.min_value.is_some() && stats.max_value.is_some());
-        let type_id = schema.logical_type.id();
-        let result = match parquet_stats {
-            Some(parquet)
-                if is_leaf
-                    && has_min_max
-                    && matches!(type_id, LogicalTypeId::Float | LogicalTypeId::Double)
-                    && crate::statistics::can_have_nan(parquet, can_have_nan) =>
-            {
-                // A positive nan_count overrides the scan option. Read the
-                // finite bounds directly here since the NaN bucket is tested
-                // separately, including for compound predicates.
-                let min_max =
-                    crate::statistics::numeric_stats(&schema.logical_type, schema, parquet, false, casts)?;
-                check_float_filter(&min_max, filter, &schema.logical_type)
-            }
-            _ => filter.check_statistics(&stats),
-        };
+        let result = check_column_stats(reader, schema, group, filter, can_have_nan, casts)?;
         if matches!(
             result,
             FilterPropagateResult::FilterAlwaysFalse | FilterPropagateResult::FilterFalseOrNull

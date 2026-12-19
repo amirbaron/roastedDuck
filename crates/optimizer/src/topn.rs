@@ -116,7 +116,7 @@ pub fn optimize(mut op: LogicalOperator) -> LogicalOperator {
 
 /// Pushes a run-time filter on the first ORDER BY column into the scans below a Top-N:
 /// once the heap is full, rows beyond its boundary cannot be in the result (DuckDB's
-/// `TopN::PushdownDynamicFilters`). Integral and VARCHAR column references only.
+/// `TopN::PushdownDynamicFilters`). Numeric and VARCHAR column references only.
 fn pushdown_dynamic_filters(op: &mut LogicalOperator) {
     let LogicalKind::TopN {
         orders,
@@ -130,7 +130,7 @@ fn pushdown_dynamic_filters(op: &mut LogicalOperator) {
         return;
     };
     let ty = &first.expression.return_type;
-    let integral = matches!(
+    let numeric = matches!(
         ty.physical_type(),
         PhysicalType::Int8
             | PhysicalType::Int16
@@ -142,8 +142,10 @@ fn pushdown_dynamic_filters(op: &mut LogicalOperator) {
             | PhysicalType::UInt32
             | PhysicalType::UInt64
             | PhysicalType::UInt128
+            | PhysicalType::Float
+            | PhysicalType::Double
     );
-    if !integral && ty.id() != LogicalTypeId::Varchar {
+    if !numeric && ty.id() != LogicalTypeId::Varchar {
         return;
     }
     let ExpressionKind::ColumnRef(column) = &first.expression.kind else {

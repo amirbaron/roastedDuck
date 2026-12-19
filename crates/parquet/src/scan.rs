@@ -45,6 +45,8 @@ pub(crate) fn client_context<'a>(input: &TableFunctionBindInput<'a>) -> Result<&
 /// Configure the file cache and the seekable-file prefetch policy.
 /// `prefetch_all_parquet_files` is retained for compatibility in 2.0.
 pub(crate) fn set_file_cache_options(context: &ClientContext, options: &mut ParquetOptions) -> Result<()> {
+    // A scan-local can_have_nan option is applied after the session default.
+    options.can_have_nan = setting_bool_checked(context, "parquet_can_have_nan")?;
     options.disable_prefetch = setting_bool_checked(context, "disable_parquet_prefetching")?;
     options.prefetch = !options.disable_prefetch;
     options.prefetch_column_gap = context
@@ -1259,12 +1261,40 @@ struct PreparedFile {
     mapping: OutputMapping,
     /// The filters the reader applies, by scan column.
     reader_filters: Vec<(usize, TableFilter)>,
+    /// File columns whose filters depend on a live Top-N boundary.
+    dynamic_filters: Vec<(usize, TableFilter)>,
     row_groups: Vec<usize>,
     /// The row count to emit when no column is read from the file.
     rows_only: Option<u64>,
     /// Whether a filter on a constant column (such as a hive partition) skips the whole
     /// file, which is then not read at all.
     skipped: bool,
+}
+
+impl PreparedFile {
+    fn excluded_by_boundary(&self, group: usize, casts: &CastFunctionSet) -> Result<bool> {
+        use roastedduck_storage::statistics::FilterPropagateResult;
+        for (index, filter) in &self.dynamic_filters {
+            let Some(schema) = self.reader.root_schema.children.get(*index) else {
+                continue;
+            };
+            let result = crate::filter::check_column_stats(
+                &self.reader,
+                schema,
+                &self.reader.metadata().row_groups[group],
+                filter,
+                self.reader.options.can_have_nan,
+                casts,
+            )?;
+            if matches!(
+                result,
+                FilterPropagateResult::FilterAlwaysFalse | FilterPropagateResult::FilterFalseOrNull
+            ) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Map global struct-field indexes to a file's schema before creating its readers.
@@ -1619,6 +1649,11 @@ fn prepare_file(
         scan_columns,
         mapping,
         reader_filters: reader_filters.filters.into_iter().collect(),
+        dynamic_filters: prune_filters
+            .into_iter()
+            .filter(|(_, filter)| filter.has_dynamic_filter())
+            .map(|(index, filter)| (index, filter.clone()))
+            .collect(),
         row_groups,
         rows_only,
         skipped: skip_file,
@@ -1910,7 +1945,10 @@ fn read_parquet_parallel_scan(
             .clone();
         local.batch_index = batch_index;
         local.file_index = file_index;
-        if group.is_some() {
+        if let Some(group) = group {
+            if file.excluded_by_boundary(group, &data.casts)? {
+                continue;
+            }
             local.row_groups_scanned += 1;
         }
         match group {
