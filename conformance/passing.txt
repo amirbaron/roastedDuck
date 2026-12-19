@@ -541,6 +541,7 @@ test/issues/rigger/timestamp_overflow.test
 test/issues/rigger/zonemap_column_out_of_range.test
 test/ldbc/ldbc-empty.test
 test/optimizer/aggregate_reuse.test
+test/optimizer/any_join_condition_pruning.test
 test/optimizer/avg_rewrite_profitability.test
 test/optimizer/case_simplification.test
 test/optimizer/case_simplification_errors.test
@@ -584,6 +585,7 @@ test/optimizer/filter_pushdown/filter_pushdown_into_subquery.test
 test/optimizer/filter_pushdown/like_prefix_boundary.test
 test/optimizer/grouping_expression_simplification.test
 test/optimizer/grouping_sets_optimizer.test
+test/optimizer/in_clause_rewriter_join.test
 test/optimizer/index_optimizer.test
 test/optimizer/instr_prefix_null_needle.test
 test/optimizer/issue_12181.test
@@ -593,6 +595,7 @@ test/optimizer/issue_23294.test
 test/optimizer/issue_25819.test
 test/optimizer/issue_topn_window_elimination_cte_mixed_partition_types.test
 test/optimizer/join_dependent_filter.test
+test/optimizer/join_elimination.test
 test/optimizer/join_parquet_with_base.test_slow
 test/optimizer/join_reorder_optimizer.test
 test/optimizer/joins/always_true_scan_filter_estimate.test
@@ -617,6 +620,8 @@ test/optimizer/joins/join_on_floats.test
 test/optimizer/joins/joins_with_correlated_subqueries.test
 test/optimizer/joins/lateral_cross_join.test
 test/optimizer/joins/left_join_reordering/complex_left_joins.test
+test/optimizer/joins/left_join_reordering/left_join_cardinality_estimation.test
+test/optimizer/joins/left_join_reordering/left_join_composite_domain.test
 test/optimizer/joins/left_join_reordering/non_inner_join_edge_constraints.test
 test/optimizer/joins/left_join_reordering/test_reordering_left_joins.test
 test/optimizer/joins/many_joins_and_one_non_reorderable_join.test_slow
@@ -626,6 +631,7 @@ test/optimizer/joins/not_equal_join_cardinality_estimation.test
 test/optimizer/joins/order_optimizer_bindings.test
 test/optimizer/joins/parquet_minmax_cardinality_estimation.test
 test/optimizer/joins/pushdown_semi_anti.test
+test/optimizer/joins/range_join_cardinality_estimation.test
 test/optimizer/joins/relation_statistics_bindings.test
 test/optimizer/joins/required_cross_product_activation.test
 test/optimizer/joins/single_sided_predicate_reconstruction.test
@@ -638,6 +644,7 @@ test/optimizer/joins/tpcds_nofail.test
 test/optimizer/joins/update_nodes_in_full_path.test_slow
 test/optimizer/joins/updating_the_join_node_hash_map_has_no_errors.test_slow
 test/optimizer/joins/wide_build_skinny_probe.test
+test/optimizer/joins/zero_column_filter_reconstruction.test
 test/optimizer/like_optimizer.test
 test/optimizer/limit_pushdown.test
 test/optimizer/materialized_cte_sibling_column_pruning.test
@@ -645,6 +652,7 @@ test/optimizer/misc/test_count_and_sum.test
 test/optimizer/needle_optimizer.test
 test/optimizer/optimize_unsigned_vs_signed_ints.test
 test/optimizer/ordered_aggregate.test
+test/optimizer/outer_join_simplification.test
 test/optimizer/outer_join_simplification_anti_on_filter.test
 test/optimizer/partial_aggregate_precomputation.test
 test/optimizer/partial_aggregate_pushdown.test
@@ -661,6 +669,7 @@ test/optimizer/pullup_filters.test
 test/optimizer/pullup_join_expression.test
 test/optimizer/pullup_join_expression_errors.test
 test/optimizer/pullup_join_expression_semantics.test
+test/optimizer/pushdown/cte_domain_join_filter.test
 test/optimizer/pushdown/distinct_from_pushdown.test
 test/optimizer/pushdown/filter_cannot_pushdown.test
 test/optimizer/pushdown/filter_pushdown_compressed_projection.test
@@ -680,6 +689,7 @@ test/optimizer/pushdown/join_filter_pushdown_cast.test
 test/optimizer/pushdown/join_filter_pushdown_cast_variant.test
 test/optimizer/pushdown/join_filter_pushdown_integer_chain.test
 test/optimizer/pushdown/join_filter_pushdown_sample.test
+test/optimizer/pushdown/join_filter_target_cardinality.test
 test/optimizer/pushdown/lateral_projection_evaluation.test
 test/optimizer/pushdown/mark_to_semi_projection_map.test
 test/optimizer/pushdown/no_mark_to_semi_if_mark_index_is_projected.test
@@ -717,12 +727,15 @@ test/optimizer/statistics/current_domain_join.test
 test/optimizer/statistics/current_domain_semi_anti.test
 test/optimizer/statistics/large_join_cardinality.test
 test/optimizer/statistics/positive_join_cardinality.test
+test/optimizer/statistics/right_semi_join_filter.test
 test/optimizer/statistics/shared_join_filter_domain.test
 test/optimizer/statistics/statistics_additive_duplication.test
 test/optimizer/statistics/statistics_aggregate.test
 test/optimizer/statistics/statistics_between.test
 test/optimizer/statistics/statistics_case.test
 test/optimizer/statistics/statistics_coalesce.test
+test/optimizer/statistics/statistics_count_not_null_join_pruning.test
+test/optimizer/statistics/statistics_count_not_null_pruning.test
 test/optimizer/statistics/statistics_early_join_range.test
 test/optimizer/statistics/statistics_exp_libm.test
 test/optimizer/statistics/statistics_filter.test_slow
@@ -2486,6 +2499,7 @@ test/sql/error/mix_aggregate_and_non_aggregate.test
 test/sql/error/qualified_column_error.test
 test/sql/error/subquery_single_column.test
 test/sql/error/table_function_as_scalar_function.test
+test/sql/error/test_try_in_clause.test
 test/sql/error/test_try_nested_conditional.test
 test/sql/error/unknown_window_function.test
 test/sql/execution/column_binding_resolver.test
@@ -2562,6 +2576,7 @@ test/sql/function/array/array_cosine_similarity.test
 test/sql/function/array/array_cross_product.test
 test/sql/function/array/array_distance.test
 test/sql/function/array/array_flatten.test
+test/sql/function/array/array_inner_product.test
 test/sql/function/array/array_list_functions.test
 test/sql/function/array/array_size_mismatch_argument.test
 test/sql/function/array/array_value_size_mismatch.test
@@ -3273,6 +3288,7 @@ test/sql/join/hash_join/hash_join_dict_surviving_reinterpret.test
 test/sql/join/hash_join/hash_join_dictionary_emission.test_slow
 test/sql/join/hash_join/hash_join_dictionary_probe.test
 test/sql/join/hash_join/hash_join_nested_key_after_constant_key.test
+test/sql/join/hash_join/hash_join_residual_predicates.test
 test/sql/join/iejoin/iejoin_issue_6314.test_slow
 test/sql/join/iejoin/iejoin_issue_6861.test
 test/sql/join/iejoin/iejoin_issue_7278.test
@@ -6109,6 +6125,7 @@ test/sql/window/test_value_orderby.test
 test/sql/window/test_volatile_independence.test
 test/sql/window/test_wide_orderby.test
 test/sql/window/test_window_1367.test_slow
+test/sql/window/test_window_agg_stats_propagation.test
 test/sql/window/test_window_aggregate_macro.test
 test/sql/window/test_window_binding_ctes.test
 test/sql/window/test_window_bool.test
