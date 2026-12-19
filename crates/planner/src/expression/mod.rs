@@ -419,6 +419,17 @@ impl Expression {
         )
     }
 
+    /// Change type metadata without changing the physical value. A
+    /// constant serializes its value alone, so it must carry the same
+    /// collation as the expression (`BoundConstantExpression::SetReturnType`).
+    pub fn set_return_type(&mut self, ty: LogicalType) {
+        if let ExpressionKind::Constant(constant) = &mut self.kind {
+            debug_assert_eq!(constant.value.logical_type().physical_type(), ty.physical_type());
+            constant.value = constant.value.clone().reinterpret(ty.clone());
+        }
+        self.return_type = ty;
+    }
+
     /// A reference to `binding` (`BOUND_COLUMN_REF`).
     pub fn column_ref(
         alias: impl Into<roastedduck_common::ByteString>,

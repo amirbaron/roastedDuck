@@ -434,7 +434,7 @@ impl Planner {
             None,
             BindingMode::Prepare,
         )?;
-        let mut prepared = Self::prepared_data(statement, &planned);
+        let mut prepared = self.prepared_data(statement, &planned);
         prepared.preparation_plan = planned.plan.take();
         Ok(prepared)
     }
@@ -446,15 +446,17 @@ impl Planner {
         values: CaseInsensitiveMap<BoundParameterData, roastedduck_common::ByteString>,
     ) -> Result<(PreparedStatementData, LogicalOperator)> {
         let planned = self.create_plan_with_values(statement.clone(), values)?;
-        let prepared = Self::prepared_data(statement, &planned);
+        let prepared = self.prepared_data(statement, &planned);
         let plan = planned
             .plan
             .ok_or_else(|| Error::internal("prepared statement without a plan"))?;
         Ok((prepared, plan))
     }
 
-    fn prepared_data(statement: SqlStatement, planned: &PlannedStatement) -> PreparedStatementData {
+    fn prepared_data(&self, statement: SqlStatement, planned: &PlannedStatement) -> PreparedStatementData {
         PreparedStatementData {
+            default_collation: (planned.plan.is_some() && !planned.properties.always_require_rebind)
+                .then(|| self.context.config.default_collation.clone()),
             statement_type: statement.statement_type(),
             unbound_statement: statement,
             names: planned.names.clone(),

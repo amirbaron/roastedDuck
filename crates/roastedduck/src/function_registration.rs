@@ -155,7 +155,7 @@ fn bind_cast_to_type(
         .return_type;
     let mut result = roastedduck_planner::function_binder::add_cast_to_type(context, source, &target, false)?;
     // The physical types can be identical even when collations differ.
-    result.return_type = target;
+    result.set_return_type(target);
     Ok(result)
 }
 

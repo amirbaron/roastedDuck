@@ -620,7 +620,7 @@ fn bind_collate<B: ExpressionBinder + ?Sized>(
         Expression::constant(roastedduck_types::Value::varchar("")),
         &collation_type,
     )?;
-    child.return_type = collation_type;
+    child.set_return_type(collation_type);
     Ok(child.into())
 }
 

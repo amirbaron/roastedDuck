@@ -58,6 +58,8 @@ impl Default for StatementProperties {
 /// A statement prepared with `PREPARE` (DuckDB's `PreparedStatementData`).
 #[derive(Clone, Debug)]
 pub struct PreparedStatementData {
+    /// Default used by the bound comparisons in a reusable prepared plan.
+    pub default_collation: Option<String>,
     pub statement_type: StatementType,
     /// The statement as parsed, bound again for each execution.
     pub unbound_statement: SqlStatement,
@@ -72,6 +74,21 @@ pub struct PreparedStatementData {
 }
 
 impl PreparedStatementData {
+    /// Rust rebuilds the plan at execution to see current catalog entries.
+    /// Preserve the comparisons bound at PREPARE without changing the
+    /// session default for other statements.
+    pub fn binding_context(&self, mut context: Arc<crate::ClientContext>) -> Arc<crate::ClientContext> {
+        if let Some(collation) = &self.default_collation
+            && context.config.default_collation != *collation
+        {
+            Arc::make_mut(&mut context)
+                .config
+                .default_collation
+                .clone_from(collation);
+        }
+        context
+    }
+
     /// Checks the number of supplied values (DuckDB's `CheckParameterCount`).
     pub fn check_parameter_count(&self, count: usize) -> Result<()> {
         let required = self.properties.parameter_count;

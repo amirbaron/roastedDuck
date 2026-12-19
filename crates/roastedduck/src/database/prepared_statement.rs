@@ -418,7 +418,7 @@ impl Connection {
             parameters.insert(identifier.clone(), parameter_data(value.clone()));
         }
         let transaction = self.transactions.current();
-        let planner = Planner::new(self.client_context(transaction));
+        let planner = Planner::new(prepared.binding_context(self.client_context(transaction)));
         self.profiler
             .start_phase(&self.settings.profiler, MetricType::Planner);
         self.profiler

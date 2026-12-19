@@ -727,7 +727,7 @@ fn bind_execute(scope: &mut BindScope<'_>, execute: &mut ExecuteStatement) -> Re
         };
         values.insert(name.to_owned(), data);
     }
-    let planner = Planner::new(Arc::clone(&scope.context));
+    let planner = Planner::new(prepared.binding_context(Arc::clone(&scope.context)));
     let (rebound, plan) = planner.prepare_with_values(prepared.unbound_statement.clone(), values)?;
     let parameter_count = execute.named_values.len();
     scope.with_properties(|properties| {

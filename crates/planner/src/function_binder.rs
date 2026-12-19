@@ -774,7 +774,7 @@ impl<'a> FunctionBinder<'a> {
                 let ty = collations.apply(&target);
                 let mut child = add_cast_to_type(self.context, child, &ty, false)?;
                 if requires_collation_propagation(&child.return_type) {
-                    child.return_type = ty.clone();
+                    child.set_return_type(ty.clone());
                 }
                 let (child, pushed) = crate::collation_binding::push_collation_with(
                     self.context,
