@@ -606,7 +606,7 @@ pub(crate) fn json_copy_from_bind(
         ..MultiFileOptions::default()
     };
     for (key, values) in copy_options.iter() {
-        if options.parse_copy_option(key, values)? {
+        if options.bind_copy_option(Some(context), key, values)? {
             continue;
         }
         return Err(Error::not_implemented(roastedduck_common::byte_format!(
@@ -616,8 +616,12 @@ pub(crate) fn json_copy_from_bind(
     // `FinalizeCopyBind`.
     options.name_list = expected_names.to_vec();
     options.sql_type_list = expected_types.to_vec();
-    if options.auto_detect && options.format != JsonFormat::Array {
-        options.format = JsonFormat::AutoDetect;
+    if !options.auto_detect
+        && copy_options.contains_key("auto_detect")
+        && !copy_options.contains_key("array")
+        && options.format == JsonFormat::AutoDetect
+    {
+        options.format = JsonFormat::NewlineDelimited;
     }
     bind_json_files(
         context,

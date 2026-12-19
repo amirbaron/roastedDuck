@@ -2620,6 +2620,7 @@ dependencies = [
  "flate2",
  "memchr",
  "roastedduck-ast",
+ "roastedduck-buffer",
  "roastedduck-catalog",
  "roastedduck-common",
  "roastedduck-csv",

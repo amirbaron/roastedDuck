@@ -31,7 +31,7 @@ fn default_parameters() -> Vec<(String, LogicalType)> {
 }
 
 /// The parameters of `read_json` (`GetReadJSONTableFunction` + `CreateJSONFunctionInfo`).
-fn read_json_parameters() -> Vec<(String, LogicalType)> {
+pub(crate) fn read_json_parameters() -> Vec<(String, LogicalType)> {
     let mut parameters = default_parameters();
     parameters.extend(
         [

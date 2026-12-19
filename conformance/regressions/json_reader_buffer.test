@@ -1,0 +1,47 @@
+# name: conformance/regressions/json_reader_buffer.test
+# description: Charge the JSON input window during the read and release it between files and queries.
+# group: [regressions]
+
+require json
+
+statement ok
+SET threads=1;
+
+statement ok
+COPY (SELECT i FROM range(4) t(i)) TO '{TEST_DIR}/window.ndjson' (FORMAT json);
+
+statement ok
+SET memory_limit='20MiB';
+
+statement error
+SELECT count(*) FROM read_json_objects('{TEST_DIR}/window.ndjson',format='nd');
+----
+Out of Memory Error
+
+statement ok
+SET memory_limit='50MiB';
+
+query I
+SELECT count(*) FROM read_json_objects('{TEST_DIR}/window.ndjson',format='nd');
+----
+4
+
+query I
+SELECT count(*) FROM read_json(list_transform(range(8),lambda i:'{TEST_DIR}/window.ndjson'),union_by_name=true);
+----
+32
+
+statement error
+SELECT count(*) FROM read_json_objects('{TEST_DIR}/window.ndjson',format='nd',maximum_object_size=33554432);
+----
+Out of Memory Error
+
+query I
+SELECT sum(i) FROM read_json('{TEST_DIR}/window.ndjson');
+----
+6
+
+statement error
+COPY (SELECT 1) TO '{TEST_DIR}/junk.json' (FORMAT JSON, ignore_errors);
+----
+Unknown option

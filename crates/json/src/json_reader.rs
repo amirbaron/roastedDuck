@@ -541,6 +541,9 @@ pub(crate) struct JsonReader {
     /// The data (`buffer_size` bytes) followed by zero padding.
     buffer: Vec<u8>,
     buffer_capacity: usize,
+    /// The reader and automatic format detection reuse one logical buffer.
+    /// Its reservation ends with this open reader, including on errors.
+    buffer_reservation: Option<roastedduck_buffer::MemoryReservation>,
     buffer_size: usize,
     buffer_offset: usize,
     /// Unparsed bytes at the end of the buffer, moved to the next one.
@@ -590,6 +593,7 @@ impl JsonReader {
             buffer: Vec::new(),
             buffer_capacity: usize::try_from(options.maximum_object_size.saturating_mul(2))
                 .unwrap_or(usize::MAX),
+            buffer_reservation: None,
             buffer_size: 0,
             buffer_offset: 0,
             remainder: None,
@@ -624,6 +628,17 @@ impl JsonReader {
             start,
             self.pipe_contents.clone(),
         )?);
+        // Like JSONReaderScanState's BufferAllocator, account for the full
+        // double-sized input window before reading any bytes. The Vec grows
+        // lazily for short files. Never keep this charge in the bind data.
+        if let Some(cache) =
+            roastedduck_function::file_system::opener().and_then(|client| client.external_file_cache())
+        {
+            self.buffer_reservation = Some(cache.buffer_manager().reserve_tagged(
+                roastedduck_buffer::MemoryTag::Allocator,
+                self.buffer_capacity as u64,
+            )?);
+        }
         self.buffer_file_offset = start;
         if self.range.is_none()
             && (self.record_type == JsonRecordType::AutoDetect || self.format == JsonFormat::AutoDetect)
