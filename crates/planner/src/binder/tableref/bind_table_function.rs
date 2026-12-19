@@ -233,7 +233,9 @@ fn bind_parameters(
         if !bound.is_scalar() {
             return Err(Error::internal("Table function requires a constant parameter"));
         }
-        let sql_type = bound.return_type.clone();
+        // Overload selection sees literal types and explicitly typed NULLs
+        // before evaluation (`FunctionBinder::GetArgumentsFromExpressions`).
+        let sql_type = crate::expression_binder::expression_return_type(&bound);
         let constant = scope.context.evaluator.evaluate_scalar(&bound)?;
         if parameter_name.is_empty() {
             if !named.is_empty() {
@@ -243,11 +245,7 @@ fn bind_parameters(
                 )
                 .with_position(location));
             }
-            arguments.push(if constant.is_null() {
-                LogicalType::SQLNULL
-            } else {
-                sql_type
-            });
+            arguments.push(sql_type);
             parameters.push(constant);
         } else {
             named.insert(parameter_name, constant);
