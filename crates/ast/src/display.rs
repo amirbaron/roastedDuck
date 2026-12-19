@@ -897,8 +897,7 @@ impl QueryNode {
             QueryNodeKind::Update(update) => f.write_bytes(update_to_sql(self, update)),
             QueryNodeKind::Delete(delete) => f.write_bytes(delete_to_sql(self, delete)),
             QueryNodeKind::Merge(merge) => f.write_bytes(merge_to_sql(self, merge)),
-            // TODO(M3): `CopyInfo::ToString` (data-modifying CTEs with COPY).
-            QueryNodeKind::Copy(_) => f.write_bytes("COPY"),
+            QueryNodeKind::Copy(copy) => f.write_bytes(copy.info.to_sql_bytes()),
         }
     }
 }

@@ -53,6 +53,12 @@ fn statement_to_sql(statement: &SqlStatement) -> Option<ByteString> {
         SqlStatementKind::Select(select) => Some(select.to_sql_bytes()),
         SqlStatementKind::Insert(insert) => Some(insert.to_sql_bytes()),
         SqlStatementKind::Set(set) => Some(set_to_sql(set)),
+        SqlStatementKind::Create(info) => info.to_sql(),
+        SqlStatementKind::Load(info) => Some(info.to_sql_bytes()),
+        SqlStatementKind::Copy(info) => Some(info.to_sql_bytes()),
+        SqlStatementKind::Export(export) => Some(export.to_sql_bytes()),
+        SqlStatementKind::Attach(attach) => attach.file_sql(),
+        SqlStatementKind::Detach(detach) => Some(detach.to_sql_bytes()),
         SqlStatementKind::ExternalResource(statement) => Some(statement.to_sql_bytes()),
         _ => None,
     }

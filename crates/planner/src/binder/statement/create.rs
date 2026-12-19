@@ -31,7 +31,12 @@ pub fn bind_create(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<B
         bind_schema_path(scope, info)?;
     }
     let plan = match &info.kind {
-        CreateInfoKind::Schema(_) => {
+        CreateInfoKind::Schema(schema) => {
+            if !schema.options.is_empty() {
+                return Err(Error::catalog(
+                    "WITH clause is not supported for schemas in a duckdb catalog",
+                ));
+            }
             let catalog = bind_catalog(scope, &info.catalog);
             // `PhysicalCreateSchema` and `CatalogSet::CheckCatalogEntryInvariants`.
             if catalog.eq_ignore_ascii_case("system") {
@@ -70,8 +75,23 @@ pub fn bind_create(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<B
             })
         }
         CreateInfoKind::Index(_) => super::create_index::bind_create_index(scope, info)?,
-        CreateInfoKind::Table(_) => {
+        CreateInfoKind::Table(table) => {
             let (bound, query) = bind_create_table_info(scope, info.clone())?;
+            if !table.partition_keys.is_empty() {
+                return Err(Error::catalog(
+                    "PARTITIONED BY is not supported for tables in a duckdb catalog",
+                ));
+            }
+            if !table.sort_keys.is_empty() {
+                return Err(Error::catalog(
+                    "SORTED BY is not supported for tables in a duckdb catalog",
+                ));
+            }
+            if !table.options.is_empty() {
+                return Err(Error::catalog(
+                    "WITH clause is not supported for tables in a duckdb catalog",
+                ));
+            }
             let mut plan = LogicalOperator::new(LogicalKind::CreateTable(Box::new(bound)));
             if let Some(query) = query {
                 // DuckDB marks `CREATE TABLE AS` as changing rows, but `BindCreate` ends

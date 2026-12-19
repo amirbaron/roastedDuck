@@ -17,7 +17,7 @@ impl PegTransformer {
         let mut path = self.qualified_name_path(list.child(2)?)?;
         let mut info = create_info(
             SchemaKey::new(DEFAULT_SCHEMA),
-            CreateInfoKind::Schema(CreateSchemaInfo::default()),
+            CreateInfoKind::Schema(CreateSchemaInfo {options:self.transform_optional(list,3)?.unwrap_or_default()}),
         );
         info.on_conflict = on_create_conflict(if_not_exists);
         if path.len() > 1 {

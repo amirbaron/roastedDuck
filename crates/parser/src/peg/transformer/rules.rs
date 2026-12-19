@@ -522,6 +522,7 @@ transform_rules! {
     }
     CaseInsensitiveMap<ParsedExpression, roastedduck_common::ByteString> [] {
         "WithList" => transform_with_list,
+        "WithOptionList" => transform_with_list,
         "RelOptionOrOids" => transform_rel_option_or_oids,
         "RelOptionList" => transform_rel_option_list,
         "Oids" => transform_oids,

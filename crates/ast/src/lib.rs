@@ -27,6 +27,7 @@ mod dependency;
 mod display;
 mod explain_format;
 mod expression;
+mod file_sql;
 mod generated;
 pub mod json;
 pub mod keyword;

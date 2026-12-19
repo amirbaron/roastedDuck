@@ -282,14 +282,16 @@ impl CreateInfo {
             }
             CreateInfoKind::Index(index) => Some(self.index_to_sql(index)),
             CreateInfoKind::Sequence(sequence) => Some(self.sequence_info_to_sql(sequence)),
-            CreateInfoKind::Schema(_) => {
-                // A nested schema by its path (`GetQualifiedName().Parent()`).
-                let path: Vec<ByteString> = self.schema.path().iter().map(write_optionally_quoted).collect();
-                Some(format!(
-                    "{}{};",
-                    self.create_prefix("SCHEMA"),
-                    ByteString::join(&path, ".")
-                ))
+            CreateInfoKind::Schema(schema) => {
+                let mut path = Vec::new();
+                if !self.catalog.is_empty() {
+                    path.push(write_optionally_quoted(&self.catalog));
+                }
+                path.extend(self.schema.path().iter().map(write_optionally_quoted));
+                let mut result = format!("{}{}", self.create_prefix("SCHEMA"), ByteString::join(&path, "."));
+                append_options(&mut result, schema.options.iter());
+                result.push(b';');
+                Some(result)
             }
             CreateInfoKind::Type(info) => Some(self.type_to_sql(info)),
             CreateInfoKind::Macro(info) | CreateInfoKind::TableMacro(info) => {
@@ -406,15 +408,20 @@ fn extra_options_to_sql(table: &CreateTableInfo) -> ByteString {
     if !table.sort_keys.is_empty() {
         let _ = write!(result, " SORTED BY ({})", join(&table.sort_keys));
     }
-    if !table.options.is_empty() {
-        let options: Vec<ByteString> = table
-            .options
-            .iter()
-            .map(|(name, value)| format!("'{name}'={value}"))
-            .collect();
+    append_options(&mut result, table.options.iter());
+    result
+}
+
+fn append_options<'a>(
+    result: &mut ByteString,
+    options: impl Iterator<Item = (&'a ByteString, &'a ParsedExpression)>,
+) {
+    let options: Vec<_> = options
+        .map(|(key, value)| format!("{}={value}", crate::keyword::sql_string_bytes(key)))
+        .collect();
+    if !options.is_empty() {
         let _ = write!(result, " WITH ({})", ByteString::join(&options, ","));
     }
-    result
 }
 
 /// `CreateIndexInfo::ExpressionsToList`: key expressions without their table qualifier;
@@ -482,7 +489,7 @@ fn macro_to_sql(function: &crate::MacroFunction) -> ByteString {
             }
             _ => parameter.to_sql_bytes(),
         };
-        let mut text = name.clone();
+        let mut text = write_optionally_quoted(&name);
         if let Some(ty) = function.types.get(index)
             && ty.id() != roastedduck_types::LogicalTypeId::Unknown
         {
