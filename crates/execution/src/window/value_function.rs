@@ -1099,11 +1099,49 @@ fn fill_interpolate(
             };
             if let Some(value) = value {
                 result.values_mut::<T>()[i] = value;
-                result.validity_mut().set_valid(i);
+                if fill_in_range(result, i) {
+                    result.validity_mut().set_valid(i);
+                }
             }
             Ok(())
         }
     )
+}
+
+/// A physically representable interpolation may still be outside the
+/// declared decimal precision, a clock day, or the finite temporal range.
+fn fill_in_range(result: &Vector, row: usize) -> bool {
+    use roastedduck_types::{Interval, LogicalTypeId as L, Timestamp};
+    let ty = result.logical_type();
+    let raw = || result.values::<i64>()[row];
+    match ty.id() {
+        L::Time => (0..=Interval::MICROS_PER_DAY).contains(&raw()),
+        L::TimeNs => (0..=Interval::MICROS_PER_DAY * Interval::NANOS_PER_MICRO).contains(&raw()),
+        L::Date => roastedduck_types::Date(result.values::<i32>()[row]).is_finite(),
+        L::Timestamp | L::TimestampTz | L::TimestampNs | L::TimestampTzNs => Timestamp::is_finite_raw(raw()),
+        L::TimestampSec | L::TimestampMs => {
+            let scale = if ty.id() == L::TimestampSec {
+                Interval::MICROS_PER_SEC
+            } else {
+                Interval::MICROS_PER_MSEC
+            };
+            raw().checked_mul(scale).is_some_and(Timestamp::is_finite_raw)
+        }
+        L::Decimal => {
+            let Some((width, _)) = ty.decimal_properties() else {
+                return false;
+            };
+            let value = match ty.physical_type() {
+                PhysicalType::Int16 => i128::from(result.values::<i16>()[row]),
+                PhysicalType::Int32 => i128::from(result.values::<i32>()[row]),
+                PhysicalType::Int64 => i128::from(raw()),
+                PhysicalType::Int128 => result.values::<i128>()[row],
+                _ => return false,
+            };
+            value.unsigned_abs() < 10_u128.pow(u32::from(width))
+        }
+        _ => true,
+    }
 }
 
 /// Copies row `row` of `column` into row `i` of `result`.

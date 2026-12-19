@@ -515,16 +515,15 @@ impl Interval {
         }
     }
 
-    /// The `(months, days, micros)` DuckDB compares intervals by: microseconds carried into
-    /// days, then days into 30-day months, each truncating towards zero
-    /// (`interval_t::Normalize`).
+    /// DuckDB 2.0 carries into 30-day months with nonnegative remainders.
+    /// This makes one month minus four days compare equal to 26 days.
     pub const fn normalized_parts(self) -> (i64, i64, i64) {
-        let carry_days = self.micros / Self::MICROS_PER_DAY;
-        let micros = self.micros - carry_days * Self::MICROS_PER_DAY;
-        let days = self.days as i64 + carry_days;
-        let carry_months = days / Self::DAYS_PER_MONTH;
-        let days = days - carry_months * Self::DAYS_PER_MONTH;
-        (self.months as i64 + carry_months, days, micros)
+        let days = self.days as i64 + self.micros.div_euclid(Self::MICROS_PER_DAY);
+        (
+            self.months as i64 + days.div_euclid(Self::DAYS_PER_MONTH),
+            days.rem_euclid(Self::DAYS_PER_MONTH),
+            self.micros.rem_euclid(Self::MICROS_PER_DAY),
+        )
     }
 
     /// The normalised interval, borrowing back into smaller fields where a carried value
@@ -605,8 +604,18 @@ const fn borrow(most: i64, least: i64, scale: i64) -> (i32, i64) {
     } else {
         most as i32
     };
-    let excess = most.wrapping_sub(clamped as i64);
-    (clamped, least.wrapping_add(excess.wrapping_mul(scale)))
+    let excess = most - clamped as i64;
+    // Keep a unit of headroom for the nonnegative remainder, as in
+    // interval_t::Borrow. An unrepresentable duration saturates.
+    let max_units = i64::MAX / scale - 1;
+    let borrowed = if excess > max_units {
+        i64::MAX
+    } else if excess < -max_units {
+        i64::MIN
+    } else {
+        least + excess * scale
+    };
+    (clamped, borrowed)
 }
 
 /// Parses a non-empty run of ASCII digits as an `i64` (`TryCast` to `int64_t`).
@@ -937,7 +946,7 @@ mod tests {
         assert_eq!(out, b"x1 month 1 day 00:00:00.000001");
     }
 
-    /// Interval comparisons in DuckDB 1.5.6.
+    /// Interval comparisons in DuckDB 2.0.1.
     #[test]
     fn normalized_comparison_matches_duckdb() {
         assert!(parse("1 month").normalized_eq(parse("30 days")));
@@ -948,8 +957,14 @@ mod tests {
         assert!(parse("-1 month") < parse("-29 days"));
         assert!(parse("1 month 1 day") <= parse("31 days"));
         assert!(parse("25 hours") > parse("1 day"));
-        // Mixed signs are not reconciled: 1 month -1 day sorts after 29 days.
-        assert!(Interval::new(1, -1, 0) > Interval::new(0, 29, 0));
+        assert!(Interval::new(1, -1, 0).normalized_eq(Interval::new(0, 29, 0)));
+        let before_zero = Interval::new(0, 0, -1);
+        assert_eq!(before_zero.normalized_parts(), (-1, 29, Interval::MICROS_PER_DAY - 1));
+        assert!(before_zero < Interval::new(0, 0, 0));
+        for (field, micros) in [(i32::MIN, i64::MIN), (i32::MAX, i64::MAX)] {
+            let extreme = Interval::new(field, field, micros);
+            assert_eq!(extreme.normalize(), extreme);
+        }
     }
 
     #[test]

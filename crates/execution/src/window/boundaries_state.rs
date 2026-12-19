@@ -183,6 +183,30 @@ impl<'a> WindowInputExpression<'a> {
         self.column.as_deref()
     }
 
+    /// ROWS offsets count rows from the current position. Both ends
+    /// use the same validation, with an exclusive position for the end.
+    fn rows_bound(&self, i: usize, position: usize, preceding: bool) -> Result<usize> {
+        let direction = if preceding { "PRECEDING" } else { "FOLLOWING" };
+        if self.cell_is_null(i) {
+            return Err(Error::invalid_input(format!(
+                "Window ROWS {direction} expression cannot be NULL"
+            )));
+        }
+        let offset = self.cell::<i64>(i);
+        if offset < 0 {
+            return Err(Error::invalid_input(format!(
+                "Window ROWS {direction} expression cannot be negative"
+            )));
+        }
+        let delta = usize::try_from(offset).unwrap_or(usize::MAX);
+        // The caller clamps both ends to the current partition.
+        Ok(if preceding {
+            position.saturating_sub(delta)
+        } else {
+            position.saturating_add(delta)
+        })
+    }
+
     /// Whether the column is a constant (DuckDB's `scalar`).
     pub(crate) const fn is_scalar(&self) -> bool {
         self.scalar
@@ -774,14 +798,7 @@ impl WindowBoundariesState {
             WindowBoundary::ExprPrecedingRows | WindowBoundary::ExprFollowingRows => {
                 let preceding = self.start_boundary == WindowBoundary::ExprPrecedingRows;
                 for (i, value) in frame[..count].iter_mut().enumerate() {
-                    let row = (row_idx + i) as i64;
-                    let delta = boundary.cell::<i64>(i);
-                    let computed = if preceding {
-                        row.checked_sub(delta)
-                    } else {
-                        row.checked_add(delta)
-                    };
-                    *value = computed.map_or(partition_begins[i], |start| start.max(0) as usize);
+                    *value = boundary.rows_bound(i, row_idx + i, preceding)?;
                 }
             }
             WindowBoundary::ExprPrecedingRange => {
@@ -929,14 +946,7 @@ impl WindowBoundariesState {
             WindowBoundary::ExprPrecedingRows | WindowBoundary::ExprFollowingRows => {
                 let preceding = self.end_boundary == WindowBoundary::ExprPrecedingRows;
                 for (i, value) in frame[..count].iter_mut().enumerate() {
-                    let row = (row_idx + i + 1) as i64;
-                    let delta = boundary.cell::<i64>(i);
-                    let computed = if preceding {
-                        row.checked_sub(delta)
-                    } else {
-                        row.checked_add(delta)
-                    };
-                    *value = computed.map_or(partition_ends[i], |end| end.max(0) as usize);
+                    *value = boundary.rows_bound(i, row_idx + i + 1, preceding)?;
                 }
             }
             WindowBoundary::ExprPrecedingRange => {

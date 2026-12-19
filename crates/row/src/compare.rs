@@ -20,9 +20,6 @@ pub(crate) struct Interval {
     pub(crate) micros: i64,
 }
 
-const MICROS_PER_DAY: i64 = 86_400_000_000;
-const DAYS_PER_MONTH: i64 = 30;
-
 impl Interval {
     pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
         let mut months = [0; 4];
@@ -41,12 +38,7 @@ impl Interval {
     /// `(months, days, micros)` with micros carried into days and days into months
     /// (`interval_t::Normalize`).
     pub(crate) fn normalize(self) -> (i64, i64, i64) {
-        let carry_days = self.micros / MICROS_PER_DAY;
-        let micros = self.micros - carry_days * MICROS_PER_DAY;
-        let days = i64::from(self.days) + carry_days;
-        let carry_months = days / DAYS_PER_MONTH;
-        let days = days - carry_months * DAYS_PER_MONTH;
-        (i64::from(self.months) + carry_months, days, micros)
+        roastedduck_types::Interval::new(self.months, self.days, self.micros).normalized_parts()
     }
 }
 
