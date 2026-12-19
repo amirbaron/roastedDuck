@@ -189,6 +189,9 @@ pub struct CopyPlanRewrite {
     pub format: roastedduck_common::ByteString,
     pub options: CaseInsensitiveMap<Vec<Value>, roastedduck_common::ByteString>,
     pub select_list: Vec<roastedduck_ast::ParsedExpression>,
+    /// Optional private writer for the first projected function, bound to
+    /// its payload and these extra constants once column types are known.
+    pub payload_writer: Option<(crate::ScalarFunction, Vec<Value>)>,
 }
 
 /// `copy_to_plan_t`: rewrites a `COPY ... TO` into another COPY (DuckDB's `CopyFunction::plan`).

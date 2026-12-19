@@ -873,6 +873,25 @@ fn bind_copy_plan(
             info.format
         )));
     }
+    // JSON COPY needs the resolved types inside the struct_pack. Rebind
+    // only the generated payload call, leaving partition keys untouched.
+    if let Some((writer, constants)) = rewrite.payload_writer {
+        let payload = result
+            .plan
+            .children
+            .first_mut()
+            .and_then(|projection| projection.expressions.first_mut())
+            .ok_or_else(|| Error::internal("Missing COPY payload projection"))?;
+        let ExpressionKind::Function(call) = &mut payload.kind else {
+            return Err(Error::internal("Expected a function in COPY payload projection"));
+        };
+        let mut children = std::mem::take(&mut call.children);
+        children.extend(constants.into_iter().map(Expression::constant));
+        let mut bound_payload = crate::function_binder::FunctionBinder::new(&scope.context)
+            .bind_scalar_overload(writer, children, false)?;
+        bound_payload.alias.clone_from(&payload.alias);
+        *payload = bound_payload;
+    }
     // `RETURN_COLUMN_TYPES` describes the query the rewrite wraps (`SetJSONCopyQueryColumns`).
     if let LogicalKind::CopyToFile(copy) = &mut result.plan.kind
         && copy.return_type.returns_column_types()

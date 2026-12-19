@@ -21,6 +21,7 @@ pub(crate) const NAME: &str = "__internal_json_copy_to_geojson";
 #[derive(Debug)]
 struct FeatureData {
     casts: Arc<CastFunctionSet>,
+    formats: super::formats::Formats,
     geometry: Option<usize>,
     id: Option<usize>,
     bbox: bool,
@@ -112,6 +113,7 @@ fn bind(function: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<A
     function.arguments[0] = get_json_type(ty)?;
     Ok(Some(Arc::new(FeatureData {
         casts: context_casts(input),
+        formats: super::formats::Formats::bind(input)?,
         geometry,
         id,
         bbox,
@@ -162,7 +164,7 @@ fn write_features(args: &DataChunk, state: &mut FunctionState, result: &mut Vect
         .filter(|_| data.bbox)
         .and_then(|i| payload.struct_children()?.get(i))
         .map(StrInput::new);
-    let node = convert(&data.casts, &payload, count, true)?;
+    let node = convert(&data.casts, &payload, count, true, Some(&data.formats))?;
     let Prepared::Struct(_, _, fields) = Prepared::new(&node) else {
         return Err(Error::internal("Expected a GeoJSON payload struct"));
     };

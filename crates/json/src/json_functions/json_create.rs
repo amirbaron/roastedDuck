@@ -8,6 +8,7 @@
 //! `CreateValues`), then every row is serialized by walking the converted vectors.
 
 pub(crate) mod feature;
+pub(crate) mod formats;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -108,7 +109,7 @@ pub(crate) fn get_json_type(ty: &LogicalType) -> Result<LogicalType> {
                 .collect::<Result<_>>()?,
         ),
         L::Map => match ty.map_key_value() {
-            Some((_, value)) => LogicalType::map(LogicalType::VARCHAR, get_json_type(value)?),
+            Some((key, value)) => LogicalType::map(key.clone(), get_json_type(value)?),
             None => ty.clone(),
         },
         L::Union => LogicalType::union_type(
@@ -248,7 +249,13 @@ fn flat_parent(vector: Vector, count: usize) -> Vector {
 }
 
 /// `CreateValues`: converts `vector` (first `count` rows).
-fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize, geojson: bool) -> Result<Node> {
+fn convert(
+    casts: &CastFunctionSet,
+    vector: &Vector,
+    count: usize,
+    geojson: bool,
+    formats: Option<&formats::Formats>,
+) -> Result<Node> {
     use LogicalTypeId as L;
     let ty = vector.logical_type().clone();
     let vector = if vector.kind() == VectorKind::Sequence {
@@ -258,6 +265,11 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize, geojson: bool
     };
     if is_json_type(&ty) {
         return Ok(Node::Json(vector));
+    }
+    if let Some(formats) = formats
+        && let Some(text) = formats.apply(casts, &vector, count)?
+    {
+        return Ok(Node::Str(text));
     }
     Ok(match ty.id() {
         L::SqlNull => Node::Null,
@@ -298,7 +310,7 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize, geojson: bool
                 .collect();
             let mut fields = Vec::with_capacity(names.len());
             for (name, child) in names.iter().zip(vector.struct_children().unwrap_or_default()) {
-                fields.push((object_key(name), convert(casts, child, count, geojson)?));
+                fields.push((object_key(name), convert(casts, child, count, geojson, formats)?));
             }
             Node::Struct(vector, fields)
         }
@@ -309,13 +321,13 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize, geojson: bool
                 .struct_children()
                 .unwrap_or_default()
                 .iter()
-                .map(|child| convert(casts, child, count, geojson))
+                .map(|child| convert(casts, child, count, geojson, formats))
                 .collect::<Result<Vec<_>>>()?;
             Node::Tuple(vector, members)
         }
         L::List => {
             let child = match vector.list_child() {
-                Some((child, size)) => convert(casts, child, size, geojson)?,
+                Some((child, size)) => convert(casts, child, size, geojson, formats)?,
                 None => Node::Null,
             };
             Node::List(vector, Box::new(child))
@@ -327,8 +339,13 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize, geojson: bool
                 .and_then(|(entries, _)| entries.struct_children())
             {
                 Some([keys, values]) => (
-                    Node::Str(cast(casts, keys, &LogicalType::VARCHAR, size)?),
-                    convert(casts, values, size, geojson)?,
+                    Node::Str(
+                        match formats.map(|f| f.apply(casts, keys, size)).transpose()?.flatten() {
+                            Some(keys) => keys,
+                            None => cast(casts, keys, &LogicalType::VARCHAR, size)?,
+                        },
+                    ),
+                    convert(casts, values, size, geojson, formats)?,
                 ),
                 _ => (Node::Null, Node::Null),
             };
@@ -338,7 +355,7 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize, geojson: bool
             let flat = vector.flattened(count);
             let size = ty.array_child().map_or(0, |(_, size)| size);
             let child = match flat.array_child() {
-                Some(child) => convert(casts, child, count * size as usize, geojson)?,
+                Some(child) => convert(casts, child, count * size as usize, geojson, formats)?,
                 None => Node::Null,
             };
             Node::Array(flat, size, Box::new(child))
@@ -354,7 +371,7 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize, geojson: bool
             let children = vector.struct_children().unwrap_or_default();
             let mut members = Vec::with_capacity(names.len());
             for (name, member) in names.iter().zip(children.iter().skip(1)) {
-                members.push((object_key(name), convert(casts, member, count, geojson)?));
+                members.push((object_key(name), convert(casts, member, count, geojson, formats)?));
             }
             Node::Union(vector, members)
         }
@@ -570,10 +587,11 @@ fn to_json_internal(
     count: usize,
     result: &mut Vector,
     arena: &mut JsonArena,
+    formats: Option<&formats::Formats>,
 ) -> Result<()> {
     let constant = input.is_constant() || count == 1;
     let rows = if input.is_constant() { 1 } else { count };
-    let node = convert(casts, input, rows, false)?;
+    let node = convert(casts, input, rows, false, formats)?;
     let prepared = Prepared::new(&node);
     let mut builder = StrBuilder::default();
     let mut buf = Vec::new();
@@ -597,7 +615,7 @@ fn to_json_internal(
 fn to_json(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
     let casts = bound_casts(state);
     let arena = local_arena(state);
-    to_json_internal(&casts, args.column(0), args.len(), result, arena)
+    to_json_internal(&casts, args.column(0), args.len(), result, arena, None)
 }
 
 /// `ObjectFunction` / `ArrayFunction`.
@@ -608,7 +626,7 @@ fn create_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vector,
     let nodes = args
         .columns()
         .iter()
-        .map(|column| convert(&casts, column, rows, false))
+        .map(|column| convert(&casts, column, rows, false, None))
         .collect::<Result<Vec<_>>>()?;
     let prepared: Vec<Prepared<'_>> = nodes.iter().map(Prepared::new).collect();
     let arena = local_arena(state);
@@ -778,7 +796,7 @@ pub(crate) fn any_to_json_cast(casts: &CastFunctionSet) -> BoundCastInfo {
     let casts = casts.clone();
     BoundCastInfo::new(move |source, result, count, _params| {
         let mut arena = JsonArena::default();
-        to_json_internal(&casts, source, count, result, &mut arena)?;
+        to_json_internal(&casts, source, count, result, &mut arena, None)?;
         Ok(true)
     })
 }

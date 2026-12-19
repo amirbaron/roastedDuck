@@ -165,7 +165,12 @@ fn formatted_column(
     } else if !timestamp_format.is_empty()
         && matches!(
             ty.id(),
-            LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs
+            LogicalTypeId::Timestamp
+                | LogicalTypeId::TimestampNs
+                | LogicalTypeId::TimestampMs
+                | LogicalTypeId::TimestampSec
+                | LogicalTypeId::TimestampTz
+                | LogicalTypeId::TimestampTzNs
         )
     {
         Some(timestamp_format)
@@ -334,6 +339,10 @@ fn copy_to_json_plan(format: Format, input: &CopyPlanInput<'_>) -> Result<CopyPl
         format: "csv".into(),
         options: csv_options,
         select_list,
+        payload_writer: (!geojson && (!date_format.is_empty() || !timestamp_format.is_empty())).then(|| (
+            super::json_create::formats::writer(),
+            vec![Value::varchar(date_format),Value::varchar(timestamp_format)]
+        )),
     })
 }
 
