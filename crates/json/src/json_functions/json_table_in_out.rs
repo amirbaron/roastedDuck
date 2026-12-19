@@ -139,6 +139,29 @@ struct InOutState {
     total_count: i64,
 }
 
+/// A bare path component must start with an ASCII letter and contain
+/// only letters, digits or underscores. Quote and escape all other keys.
+fn object_path(key: &[u8]) -> String {
+    let mut path = String::with_capacity(key.len() + 3);
+    path.push('.');
+    let text = String::from_utf8_lossy(key);
+    if key.first().is_some_and(u8::is_ascii_alphabetic)
+        && key.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    {
+        path.push_str(&text);
+    } else {
+        path.push('"');
+        for ch in text.chars() {
+            if matches!(ch, '"' | '\\') {
+                path.push('\\');
+            }
+            path.push(ch);
+        }
+        path.push('"');
+    }
+    path
+}
+
 impl InOutState {
     /// `GetPath`.
     fn current_path(&self) -> String {
@@ -190,7 +213,7 @@ impl Output {
         }
         let path = state.current_path();
         let fullkey = match key {
-            Some(key) => format!("{path}.{}", String::from_utf8_lossy(doc.str(key))),
+            Some(key) => format!("{path}{}", object_path(doc.str(key))),
             None if array_element => format!("{path}[{child_index}]"),
             None => path.clone(),
         };
@@ -354,7 +377,7 @@ fn walk(kind: InOutType, state: &mut InOutState, out: &mut Output) {
             }
             if kind == InOutType::Tree && doc.is_ctn(value) {
                 let path = match key {
-                    Some(key) => format!(".{}", String::from_utf8_lossy(doc.str(key))),
+                    Some(key) => object_path(doc.str(key)),
                     None => format!("[{idx}]"),
                 };
                 state.nodes.push(RecursionNode {

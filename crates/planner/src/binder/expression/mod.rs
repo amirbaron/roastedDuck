@@ -118,12 +118,8 @@ fn bind_expression_kind<B: ExpressionBinder + ?Sized>(
             if lambda.syntax_type == roastedduck_ast::LambdaSyntaxType::LambdaKeyword {
                 return Ok(BindResult::error("invalid lambda expression"));
             }
-            // The PEG parser produces `A -> (B ->> C)` where the Postgres parser
-            // left-associates to `(A -> B) ->> C`: restructure before binding.
-            if is_double_arrow_rhs(&lambda.expr) {
-                restructure_arrow_chain(expr)?;
-                return binder.bind_expression(expr, depth, false);
-            }
+            // The 2.0 PEG parser already associates arrow chains. A
+            // double arrow still on the right was explicitly grouped.
             let location = expr.query_location;
             let ParsedExpressionKind::Lambda(lambda) = &mut expr.kind else {
                 return Err(Error::internal("expected a lambda expression"));
@@ -183,60 +179,6 @@ fn bind_expression_kind<B: ExpressionBinder + ?Sized>(
 }
 
 /// Binds the children named by `select`, in order, keeping the first error.
-/// DuckDB's `IsDoubleArrowRHS`: whether a lambda body is a `->>` operator call.
-fn is_double_arrow_rhs(expr: &ParsedExpression) -> bool {
-    matches!(
-        &expr.kind,
-        ParsedExpressionKind::Function(function)
-            if function.is_operator && function.function_name().clone() == "->>" && function.arguments.len() == 2
-    )
-}
-
-/// DuckDB's `RestructureArrowChain`: `A -> (B ->> C)` becomes `(A -> B) ->> C`.
-fn restructure_arrow_chain(expr: &mut ParsedExpression) -> Result<()> {
-    let placeholder = ParsedExpression::constant(roastedduck_types::Value::null(LogicalType::SQLNULL));
-    let ParsedExpressionKind::Lambda(lambda) = std::mem::replace(&mut expr.kind, placeholder.kind) else {
-        return Err(Error::internal("expected a lambda expression"));
-    };
-    let roastedduck_ast::LambdaExpression {
-        lhs,
-        expr: body,
-        syntax_type,
-    } = lambda;
-    let ParsedExpressionKind::Function(function) = body.kind else {
-        return Err(Error::internal("expected a ->> operator"));
-    };
-    let mut operands = function
-        .arguments
-        .into_iter()
-        .map(|argument| *argument.expression);
-    let (Some(middle), Some(right)) = (operands.next(), operands.next()) else {
-        return Err(Error::internal("expected a ->> operator with two operands"));
-    };
-    let inner_lambda = ParsedExpression::new(
-        ExpressionType::Lambda,
-        ParsedExpressionKind::Lambda(roastedduck_ast::LambdaExpression {
-            lhs,
-            expr: Box::new(middle),
-            syntax_type,
-        }),
-    );
-    *expr = ParsedExpression::new(
-        ExpressionType::Function,
-        ParsedExpressionKind::Function(Box::new(roastedduck_ast::FunctionExpression {
-            is_operator: true,
-            ..roastedduck_ast::FunctionExpression::new(
-                roastedduck_ast::QualifiedName::new("->>"),
-                vec![
-                    roastedduck_ast::FunctionArgument::from_child(inner_lambda),
-                    roastedduck_ast::FunctionArgument::from_child(right),
-                ],
-            )
-        })),
-    );
-    Ok(())
-}
-
 fn bind_children<B: ExpressionBinder + ?Sized>(
     binder: &mut B,
     children: Vec<&mut ParsedExpression>,

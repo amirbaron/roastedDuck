@@ -112,6 +112,7 @@ fn path_error(path: &[u8], pos: usize, binder: bool) -> Error {
 struct KeyReadResult<'a> {
     chars_read: usize,
     recursive: bool,
+    wildcard: bool,
     /// Borrowed from the path unless it had escapes.
     key: Cow<'a, [u8]>,
 }
@@ -121,6 +122,7 @@ impl KeyReadResult<'_> {
         Self {
             chars_read: 0,
             recursive: false,
+            wildcard: false,
             key: Cow::Borrowed(&[]),
         }
     }
@@ -129,6 +131,7 @@ impl KeyReadResult<'_> {
         Self {
             chars_read: 1,
             recursive: false,
+            wildcard: true,
             key: Cow::Borrowed(b"*"),
         }
     }
@@ -137,6 +140,7 @@ impl KeyReadResult<'_> {
         Self {
             chars_read: 2,
             recursive: true,
+            wildcard: true,
             key: Cow::Borrowed(b"*"),
         }
     }
@@ -145,6 +149,7 @@ impl KeyReadResult<'_> {
         Self {
             chars_read: 1,
             recursive: true,
+            wildcard: true,
             key: Cow::Borrowed(b"*"),
         }
     }
@@ -154,7 +159,7 @@ impl KeyReadResult<'_> {
     }
 
     fn is_wildcard(&self) -> bool {
-        *self.key == *b"*"
+        self.wildcard
     }
 }
 
@@ -168,6 +173,7 @@ fn read_path_string(path: &[u8], escaped: bool) -> KeyReadResult<'_> {
             return KeyReadResult {
                 chars_read: close,
                 recursive: false,
+                wildcard: false,
                 key: Cow::Borrowed(&path[..close]),
             };
         }
@@ -197,6 +203,7 @@ fn read_path_string(path: &[u8], escaped: bool) -> KeyReadResult<'_> {
         KeyReadResult {
             chars_read: i,
             recursive: false,
+            wildcard: false,
             key: Cow::Owned(key),
         }
     } else {
@@ -207,6 +214,7 @@ fn read_path_string(path: &[u8], escaped: bool) -> KeyReadResult<'_> {
         KeyReadResult {
             chars_read: len,
             recursive: false,
+            wildcard: false,
             key: Cow::Borrowed(&path[..len]),
         }
     }
