@@ -829,9 +829,33 @@ impl ReaderScanState {
         Ok((STANDARD_VECTOR_SIZE as u64).min(range.end - self.offset_in_group) as usize)
     }
 
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// A metadata-only rejection still owns a batch slot. It contributes
+    /// neither range reads nor a decoding outcome.
+    pub(crate) fn skip_group(&mut self, group: usize) -> Result<()> {
+        self.finished = true;
+        if let Some(logger) = &self.logger {
+            logger.log_bytes(
+                "ParquetReader",
+                "SkipRowGroup",
+                &[
+                    ("file", self.context.file_name.as_ref().into()),
+                    ("row_group_id", group.to_string().into()),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Prepare the page indexes, column readers and ranges before any values
     /// are decoded. A synchronous scan executes these requests immediately.
     pub(crate) fn prepare_next_group(&mut self) -> Result<Vec<PendingRead>> {
+        if self.finished {
+            return Ok(Vec::new());
+        }
         self.finish_prefetch()?;
         let next = self.current_group.map_or(0, |group| group + 1);
         self.current_group = Some(next);
@@ -857,7 +881,6 @@ impl ReaderScanState {
                 group.num_rows
             )));
         }
-        self.order.start(&self.context.file_name)?;
         self.group_rows = group.num_rows as u64;
         let mut to_scan = 0;
         for &column in &self.column_ids {

@@ -1253,8 +1253,8 @@ fn column_not_found(data: &ParquetBindData, reader: &ParquetReader, name: &[u8])
     ))
 }
 
-/// A file ready to be scanned: its reader, how its columns map onto the output and the
-/// row groups left after pruning.
+/// A file ready for row-group assignments. Filter columns use the file's
+/// own layout even when `union_by_name` remaps the scan.
 #[derive(Debug)]
 struct PreparedFile {
     reader: Arc<ParquetReader>,
@@ -1266,7 +1266,8 @@ struct PreparedFile {
     filter_ids: Vec<usize>,
     /// File columns whose filters depend on a live Top-N boundary.
     dynamic_filters: Vec<(usize, TableFilter)>,
-    row_groups: Vec<usize>,
+    /// Predicates on the virtual `file_row_group_number` column.
+    group_filters: Vec<TableFilter>,
     /// The row count to emit when no column is read from the file.
     rows_only: Option<u64>,
     /// Whether a filter on a constant column (such as a hive partition) skips the whole
@@ -1275,6 +1276,36 @@ struct PreparedFile {
 }
 
 impl PreparedFile {
+    /// Check only the current assignment, so a LIMIT need not probe bloom
+    /// filters of groups that the scan never schedules.
+    fn excluded(&self, group: usize, permutation: &[usize], casts: &CastFunctionSet) -> Result<bool> {
+        use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult};
+        for filter in &self.group_filters {
+            let value = Value::ubigint(group as u64);
+            if matches!(
+                filter.check_statistics(&BaseStatistics::from_constant(&value)),
+                FilterPropagateResult::FilterAlwaysFalse | FilterPropagateResult::FilterFalseOrNull
+            ) || !crate::filter::constant_passes(filter, &value)?
+            {
+                return Ok(true);
+            }
+        }
+        let filters: Vec<_> = permutation
+            .iter()
+            .filter_map(|&index| {
+                let (position, filter) = &self.reader_filters[index];
+                Some((self.scan_columns.get(*position)?.file_index?, filter))
+            })
+            .collect();
+        crate::filter::prune_row_group(
+            &self.reader,
+            group,
+            &filters,
+            self.reader.options.can_have_nan,
+            casts,
+        )
+    }
+
     fn excluded_by_boundary(&self, group: usize, casts: &CastFunctionSet) -> Result<bool> {
         use roastedduck_storage::statistics::FilterPropagateResult;
         for (index, filter) in &self.dynamic_filters {
@@ -1379,9 +1410,21 @@ fn page_index_scan(data: &ParquetBindData) -> crate::reader::PageIndexScan {
 /// (`CreateReader` + `CreateMapping` + `PrepareReader` + `InitializeScan`).
 fn open_file(data: &ParquetBindData, file_index: usize, column_ids: &[u64]) -> Result<FileScan> {
     let file = prepare_file(data, file_index, column_ids, &[])?;
+    // The non-parallel API hands a single reader all surviving groups.
+    let mut groups = Vec::new();
+    if !file.skipped {
+        let mut order = crate::reader::adaptive::Order::new(&file.reader_filters);
+        order.identities.clone_from(&file.filter_ids);
+        for group in 0..file.reader.num_row_groups() {
+            order.start(file.reader.file_name())?;
+            if !file.excluded(group, &order.filter.permutation, &data.casts)? {
+                groups.push(group);
+            }
+        }
+    }
     let mut state = file
         .reader
-        .initialize_scan(file.row_groups, &file.scan_columns, file.reader_filters)?;
+        .initialize_scan(groups, &file.scan_columns, file.reader_filters)?;
     state.order.identities = file.filter_ids;
     if data.options.use_page_index {
         state.use_page_index(page_index_scan(data));
@@ -1601,7 +1644,7 @@ fn prepare_file(
     if let Some(filters) = &data.filters {
         for (&position, filter) in &filters.filters {
             match mapping.direct_source(position) {
-                Some(ColumnSource::RowGroupNumber) => group_filters.push(filter),
+                Some(ColumnSource::RowGroupNumber) => group_filters.push(filter.clone()),
                 Some(ColumnSource::Constant(value)) => {
                     if !crate::filter::constant_passes(filter, value)? {
                         skip_file = true;
@@ -1617,48 +1660,14 @@ fn prepare_file(
             }
         }
     }
-    // Pruning also needs a filter order. A group excluded here will never
-    // get a decoder, so its initialization belongs to this metadata pass.
     let reader_filters: Vec<_> = reader_filters.filters.into_iter().collect();
-    let mut order = crate::reader::adaptive::Order::new(&reader_filters);
-    order.identities = reader_filters.iter().map(|(i, _)| global_positions[i]).collect();
-    let prune_filters: Vec<_> = order
-        .filter
-        .permutation
-        .iter()
-        .filter_map(|&i| {
-            let (position, filter) = &reader_filters[i];
-            Some((scan_columns.get(*position)?.file_index?, filter))
-        })
-        .collect();
-    let mut row_groups = Vec::new();
-    if !skip_file {
-        'groups: for group in 0..reader.num_row_groups() {
-            for filter in &group_filters {
-                // Optional IN filters only participate in statistics pruning.
-                // The value is exact, even for a partial final row group.
-                use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult};
-                let value = Value::ubigint(group as u64);
-                if matches!(
-                    filter.check_statistics(&BaseStatistics::from_constant(&value)),
-                    FilterPropagateResult::FilterAlwaysFalse | FilterPropagateResult::FilterFalseOrNull
-                ) || !crate::filter::constant_passes(filter, &value)? {
-                    continue 'groups;
-                }
-            }
-            if !crate::filter::prune_row_group(
-                &reader,
-                group,
-                &prune_filters,
-                data.options.can_have_nan,
-                &data.casts,
-            )? {
-                row_groups.push(group);
-            } else {
-                order.start(reader.file_name())?;
-            }
+    let filter_ids = reader_filters.iter().map(|(i, _)| global_positions[i]).collect();
+    let dynamic_filters = reader_filters.iter().filter_map(|(position, filter)| {
+        if !filter.has_dynamic_filter() {
+            return None;
         }
-    }
+        Some((scan_columns.get(*position)?.file_index?, filter.clone()))
+    }).collect();
     // A row-group-only projection still needs the boundaries of each group.
     let rows_only = (scan_columns.is_empty() && !mapping.sources.iter().any(|source| matches!(source,ColumnSource::RowGroupNumber)))
         .then(|| if skip_file { 0 } else { reader.num_rows() });
@@ -1666,14 +1675,10 @@ fn prepare_file(
         reader,
         scan_columns,
         mapping,
-        filter_ids: order.identities,
-        dynamic_filters: prune_filters
-            .into_iter()
-            .filter(|(_, filter)| filter.has_dynamic_filter())
-            .map(|(index, filter)| (index, filter.clone()))
-            .collect(),
+        filter_ids,
+        dynamic_filters,
         reader_filters,
-        row_groups,
+        group_filters,
         rows_only,
         skipped: skip_file,
     })
@@ -1748,9 +1753,6 @@ struct Cursor {
     batch_index: u64,
     /// Whether a thread failed, so the others stop.
     failed: bool,
-    /// The current file's row groups handed out so far, pruned ones included
-    /// (`TryInitializeScan` hands out every row group; the reader skips pruned ones).
-    claimed_groups: usize,
     /// `total_row_groups_to_scan`: the row groups of all files handed out so far.
     total_row_groups: u64,
     /// Logs the row groups read and skipped, for the scan's operator (`op`), if the
@@ -1763,73 +1765,40 @@ struct Cursor {
 type Morsel = (Arc<PreparedFile>, usize, Option<usize>, u64);
 
 impl Cursor {
-    /// Logs the row groups of `file` handed out up to `end` that were not logged yet, as
-    /// `ParquetReader::Scan` does when it starts each: the ones before `read` are skipped
-    /// by their statistics; `read` itself is logged by its reader once its page index has
-    /// been consulted; with `all_read` (no column is read) all of them are read.
-    fn log_row_groups(
-        &self,
-        file: &PreparedFile,
-        end: usize,
-        read: Option<usize>,
-        all_read: bool,
-    ) -> Result<()> {
-        let Some(logger) = &self.logger else {
-            return Ok(());
-        };
-        if file.skipped {
-            return Ok(());
-        }
-        for group in self.claimed_groups..end {
-            if !all_read && read == Some(group) {
-                continue;
-            }
-            let event = if all_read { "ReadRowGroup" } else { "SkipRowGroup" };
-            logger.log_bytes(
-                "ParquetReader",
-                event,
-                &[
-                    ("file", file.reader.file_name().into()),
-                    ("row_group_id", group.to_string().into()),
-                ],
-            )?;
-        }
-        Ok(())
-    }
-
-    /// The next morsel, opening files as needed; `None` once all are handed out.
     fn next(&mut self, data: &ParquetBindData, column_ids: &[u64]) -> Result<Option<Morsel>> {
         loop {
             if let Some(file) = &self.file {
+                let groups = file.reader.num_row_groups();
                 let group = match file.rows_only {
                     Some(rows) => (self.next_group == 0 && rows > 0).then_some(None),
-                    None => file.row_groups.get(self.next_group).map(|&group| Some(group)),
+                    None => (!file.skipped && self.next_group < groups).then_some(Some(self.next_group)),
                 };
                 if let Some(group) = group {
                     self.next_group += 1;
-                    // The pruned row groups before this one were handed out too.
-                    let claimed = match (group, file.rows_only) {
-                        (Some(group), _) => group + 1,
-                        (None, _) => file.reader.num_row_groups(),
-                    };
-                    let excluded = match group {
-                        Some(index) => file.excluded_by_boundary(index, &data.casts)?,
-                        None => false,
-                    };
-                    self.log_row_groups(file, claimed, group.filter(|_| !excluded), group.is_none())?;
-                    self.total_row_groups += claimed.saturating_sub(self.claimed_groups) as u64;
-                    self.claimed_groups = self.claimed_groups.max(claimed);
-                    if excluded {
-                        continue;
+                    if group.is_some() {
+                        self.total_row_groups += 1;
+                    } else {
+                        self.total_row_groups += groups as u64;
+                        if let Some(logger) = &self.logger {
+                            for index in 0..groups {
+                                logger.log_bytes(
+                                    "ParquetReader",
+                                    "ReadRowGroup",
+                                    &[
+                                        ("file", file.reader.file_name().into()),
+                                        ("row_group_id", index.to_string().into()),
+                                    ],
+                                )?;
+                            }
+                        }
                     }
                     let batch = self.batch_index;
                     self.batch_index += 1;
                     return Ok(Some((Arc::clone(file), self.file_index, group, batch)));
                 }
-                let groups = file.reader.num_row_groups();
-                self.log_row_groups(file, groups, None, false)?;
-                self.total_row_groups += groups.saturating_sub(self.claimed_groups) as u64;
-                self.claimed_groups = 0;
+                if file.skipped {
+                    self.total_row_groups += groups as u64;
+                }
                 self.file = None;
                 self.file_index += 1;
                 self.next_group = 0;
@@ -1890,25 +1859,31 @@ impl ParallelLocal {
             return Ok(None);
         };
         let previous = self.state.take();
-        if self
+        let mut state = if self
             .file
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, file))
             && let Some(mut state) = previous
         {
             state.restart(vec![group]);
-            return Ok(Some(state));
-        }
-        let mut state =
-            file.reader
-                .initialize_scan(vec![group], &file.scan_columns, file.reader_filters.clone())?;
-        if data.options.use_page_index {
-            state.use_page_index(page_index_scan(data));
-        }
-        state.set_logger(logger);
-        state.order.identities.clone_from(&file.filter_ids);
-        if let Some(previous) = previous {
-            state.inherit_prefetch(previous);
+            state
+        } else {
+            let mut state =
+                file.reader
+                    .initialize_scan(vec![group], &file.scan_columns, file.reader_filters.clone())?;
+            if data.options.use_page_index {
+                state.use_page_index(page_index_scan(data));
+            }
+            state.set_logger(logger);
+            state.order.identities.clone_from(&file.filter_ids);
+            if let Some(previous) = previous {
+                state.inherit_prefetch(previous);
+            }
+            state
+        };
+        state.order.start(file.reader.file_name())?;
+        if file.excluded(group, &state.order.filter.permutation, &data.casts)? {
+            state.skip_group(group)?;
         }
         Ok(Some(state))
     }
@@ -1939,14 +1914,14 @@ fn read_parquet_init_global(
         0 => 1,
         1 => {
             let file = prepare_file(data, 0, column_ids, &cursor.columns)?;
-            let threads = file.row_groups.len().max(1);
+            let threads = file.reader.num_row_groups().max(1);
             cursor.file = Some(Arc::new(file));
             threads
         }
         _ => usize::MAX,
     };
     Ok(Arc::new(ParallelGlobal {
-        read_ahead: read_ahead::ReadAhead::new(data, max_threads),
+        read_ahead: read_ahead::ReadAhead::new(data),
         logger: op.cloned(),
         cursor: Mutex::new(cursor),
         max_threads,
@@ -2014,6 +1989,10 @@ fn read_parquet_parallel_scan(
             return Ok(false);
         };
         if let Some(group) = group {
+            if local.state.as_ref().is_some_and(ReaderScanState::is_finished) {
+                local.file = Some(file);
+                continue;
+            }
             // A boundary may have been published while the job was queued.
             // Discard its ranges before preparing another group, without
             // recording a selectivity outcome for a group we never decoded.

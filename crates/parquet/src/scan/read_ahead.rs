@@ -44,12 +44,12 @@ pub(super) struct ReadAhead {
 }
 
 impl ReadAhead {
-    pub(super) fn new(data: &ParquetBindData, max_threads: usize) -> Option<Self> {
+    pub(super) fn new(data: &ParquetBindData) -> Option<Self> {
         let settings = data.client.settings()?;
         let value = |name: &str| settings.current_setting(name).ok();
         let depth = value("read_ahead_depth")?.as_i64()?;
         let workers = value("async_threads")?.as_i64()?;
-        if workers <= 0 || depth == 0 || max_threads == 1 {
+        if workers <= 0 || depth == 0 {
             return None;
         }
         let regular = value("threads")?.as_i64()?.max(1).unsigned_abs();
