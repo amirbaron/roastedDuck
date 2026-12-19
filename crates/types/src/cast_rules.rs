@@ -592,17 +592,33 @@ fn combine_equal(left: &LogicalType, right: &LogicalType, mode: Unify) -> Option
             _ => left.clone(),
         }),
         L::Struct | L::Tuple => combine_structs(left, right, mode),
-        L::Union => {
-            let left_count = left.union_members().map_or(0, <[_]>::len);
-            let right_count = right.union_members().map_or(0, <[_]>::len);
-            Some(if right_count > left_count {
-                right.clone()
-            } else {
-                left.clone()
-            })
-        }
+        L::Union => combine_unions(left, right, mode),
         _ => Some(left.clone()),
     }
+}
+
+/// Keep the larger union's tag order (left wins ties), but widen
+/// same-name members using the normal nested type resolution rules.
+fn combine_unions(left: &LogicalType, right: &LogicalType, mode: Unify) -> Option<LogicalType> {
+    let (left_members, right_members) = (left.union_members()?, right.union_members()?);
+    let (base, mut members, other) = if right_members.len() > left_members.len() {
+        (right, right_members.to_vec(), left_members)
+    } else {
+        (left, left_members.to_vec(), right_members)
+    };
+    for (name, ty) in other {
+        if let Some((_, member)) = members.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case(name)) {
+            let Some(common) = unify_child(member, ty, mode) else {
+                return Some(base.clone());
+            };
+            *member = common;
+        } else if members.len() < LogicalType::MAX_UNION_MEMBERS {
+            members.push((name.clone(), ty.clone()));
+        } else {
+            return Some(base.clone());
+        }
+    }
+    Some(LogicalType::union_type(members))
 }
 
 fn unify(left: &LogicalType, right: &LogicalType, mode: Unify) -> Option<LogicalType> {

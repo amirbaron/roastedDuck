@@ -382,6 +382,7 @@ impl UnionCastPlan {
             .ok_or_else(|| missing_child(&target))?;
         let mut out = Vector::flat(target.clone(), input.rows);
         let mut all_converted = true;
+        let mut failed_rows = Vec::new();
         {
             let out_children = out.struct_children_mut().ok_or_else(|| missing_child(&target))?;
             let mut mapped = vec![false; target_fields.len()];
@@ -394,6 +395,13 @@ impl UnionCastPlan {
                     input.rows,
                     params,
                 )?;
+                if !converted {
+                    // A valid member that became NULL failed its cast. A
+                    // member already NULL must retain its original tag.
+                    let from = &source_children[member + 1];
+                    failed_rows
+                        .extend((0..input.rows).filter(|&row| !from.is_null(row) && child.is_null(row)));
+                }
                 out_children[target_member + 1] = child;
                 mapped[target_member + 1] = true;
                 all_converted &= converted;
@@ -428,6 +436,9 @@ impl UnionCastPlan {
             }
         }
         out.set_validity(validity);
+        for row in failed_rows {
+            out.set_null(row);
+        }
         *result = input.finish(out);
         Ok(all_converted)
     }
@@ -512,6 +523,29 @@ fn struct_matches_union(source: &LogicalType, target: &LogicalType) -> bool {
         })
 }
 
+/// A tag may select a NULL member. Other members must all be NULL.
+fn invalid_union_row(tag: usize, members: &[Vector], row: usize) -> Option<&'static str> {
+    if tag >= members.len() {
+        return Some("One or more of the tags do not point to a valid union member");
+    }
+    let mut found = false;
+    for (member, child) in members.iter().enumerate() {
+        if child.is_null(row) {
+            continue;
+        }
+        if found {
+            return Some("One or more rows in the produced UNION have validity set for more than 1 member");
+        }
+        if tag != member {
+            return Some(
+                "One or more rows in the produced UNION have tags that don't point to the valid member",
+            );
+        }
+        found = true;
+    }
+    None
+}
+
 /// `StructToUnionCast::Cast`: the fields cast one by one, then the union checked
 /// (`UnionVector::CheckUnionValidity`).
 fn struct_to_union(
@@ -528,63 +562,37 @@ fn struct_to_union(
         .map(|((_, from), (_, to))| set.get_cast_function(from, to))
         .collect::<Result<Vec<_>>>()?;
     Ok(BoundCastInfo::new(move |source, result, count, params| {
+        let input = NestedInput::new(source, count);
         let target = result.logical_type().clone();
-        let source = source.flattened(count);
-        let target_fields = target
+        let target_fields = target.struct_children().ok_or_else(|| missing_child(&target))?;
+        let source_children = input
+            .vector
             .struct_children()
-            .ok_or_else(|| missing_child(&target))?
-            .to_vec();
-        let source_children = source.struct_children().ok_or_else(|| missing_child(&target))?;
-        let mut children = Vec::with_capacity(child_casts.len());
-        for ((cast, child), (_, ty)) in child_casts.iter().zip(source_children).zip(&target_fields) {
-            let (converted, _) = cast_child(cast, child, ty, count, params)?;
-            children.push(converted.flattened(count));
+            .ok_or_else(|| missing_child(&target))?;
+        let mut out = Vector::flat(target.clone(), input.rows.max(1));
+        let slots = out.struct_children_mut().ok_or_else(|| missing_child(&target))?;
+        let mut all_converted = true;
+        for (i, cast) in child_casts.iter().enumerate() {
+            let (child, converted) =
+                cast_child(cast, &source_children[i], &target_fields[i].1, input.rows, params)?;
+            slots[i] = child.flattened(input.rows);
+            all_converted &= converted;
         }
-        let null_rows: Vec<usize> = (0..count)
-            .filter(|&row| source.is_null(row) || children[0].is_null(row))
-            .collect();
-        let mut out = Vector::flat(target.clone(), count.max(1));
-        if let Some(slots) = out.struct_children_mut() {
-            for (slot, child) in slots.iter_mut().zip(&children) {
-                *slot = child.clone();
-            }
-        }
-        // `FlatVector::SetNull`: the members of a NULL union row are NULL too.
-        for row in null_rows {
-            out.set_null(row);
-        }
-        // `CheckUnionValidity`.
-        let members = children.len() - 1;
-        for row in 0..count {
-            if out.is_null(row) {
+        for row in 0..input.rows {
+            let children = out.struct_children().ok_or_else(|| missing_child(&target))?;
+            if input.vector.is_null(row) || children[0].is_null(row) {
+                out.set_null(row);
                 continue;
             }
-            let tag = children[0].get_value(row).as_i128().unwrap_or(-1);
-            if tag < 0 || tag as usize >= members {
-                return Err(Error::conversion(
-                    "One or more of the tags do not point to a valid union member",
-                ));
-            }
-            let mut found = false;
-            for (member, child) in children.iter().enumerate().skip(1) {
-                if child.is_null(row) {
-                    continue;
-                }
-                if found {
-                    return Err(Error::conversion(
-                        "One or more rows in the produced UNION have validity set for more than 1 member",
-                    ));
-                }
-                found = true;
-                if tag as usize != member - 1 {
-                    return Err(Error::conversion(
-                        "One or more rows in the produced UNION have tags that don't point to the valid member",
-                    ));
-                }
+            let tag = usize::from(children[0].values::<u8>()[row]);
+            if let Some(reason) = invalid_union_row(tag, &children[1..], row) {
+                params.assign_error(reason.to_owned())?;
+                out.set_null(row);
+                all_converted = false;
             }
         }
-        *result = out;
-        Ok(true)
+        *result = input.finish(out);
+        Ok(all_converted)
     }))
 }
 

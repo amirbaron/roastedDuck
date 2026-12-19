@@ -15,7 +15,7 @@ const MAX_DECIMAL_WIDTH: u8 = 38;
 /// The largest fixed-size ARRAY (`ArrayType::MAX_ARRAY_SIZE`).
 const MAX_ARRAY_SIZE: i64 = 100_000;
 /// The most members a UNION may have (`UnionType::MAX_UNION_MEMBERS`).
-const MAX_UNION_MEMBERS: usize = 255;
+const MAX_UNION_MEMBERS: usize = crate::LogicalType::MAX_UNION_MEMBERS;
 
 /// A type modifier with nested types bound (DuckDB's `TypeArgument`).
 struct TypeArgument {

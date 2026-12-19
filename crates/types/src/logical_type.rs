@@ -126,6 +126,9 @@ impl LogicalType {
     pub const BIGNUM: Self = Self::simple(LogicalTypeId::Bignum);
     pub const POINTER: Self = Self::simple(LogicalTypeId::Pointer);
 
+    /// Maximum number of members in a tagged union.
+    pub const MAX_UNION_MEMBERS: usize = 255;
+
     /// DuckDB's maximum DECIMAL width.
     pub const MAX_DECIMAL_WIDTH: u8 = 38;
 
