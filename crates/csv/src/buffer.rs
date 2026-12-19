@@ -174,6 +174,9 @@ pub fn open_error(path: &[u8], error: &std::io::Error) -> Error {
 }
 
 fn io_error(error: &std::io::Error) -> Error {
+    if let Some(cause) = roastedduck_function::registered_files::callback_error(error) {
+        return cause;
+    }
     let message = error.to_string();
     if message.starts_with("File is not") {
         return Error::invalid_input(message);
@@ -209,7 +212,7 @@ impl CsvFileHandle {
             return Err(Error::invalid_input(error));
         }
         roastedduck_function::file_system::verify_can_access_file(path)?;
-        let compression = options.compression.resolve(path);
+        let compression = options.compression.for_open(path, false)?;
         let mut kept = None;
         let (file, size, seekable): (Box<dyn Read + Send>, u64, bool) = if let Some(fs) =
             roastedduck_function::registered_files::lookup(path)
@@ -254,9 +257,6 @@ impl CsvFileHandle {
                 metadata.is_file(),
             )
         };
-        if compression == FileCompressionType::Zstd {
-            roastedduck_function::file_system::verify_zstd_file_system()?;
-        }
         // CSV buffers already batch plain UTF-8 reads. An additional BufReader
         // would read ahead across the original file-size boundary (notably when
         // reading a CSV log that grows as its own reads are logged).
@@ -271,7 +271,7 @@ impl CsvFileHandle {
                 Box::new(buffered)
             };
         let decompressed: Box<dyn Read + Send> = match compression {
-            FileCompressionType::Gzip => Box::new(flate2::read::MultiGzDecoder::new(raw)),
+            FileCompressionType::Gzip => Box::new(crate::gzip::Members::new(raw)),
             FileCompressionType::Zstd => Box::new(roastedduck_zstd::StreamDecoder::new(raw)),
             _ => raw,
         };
@@ -282,7 +282,6 @@ impl CsvFileHandle {
         };
         Ok(Self {
             path: path.into(),
-            compression,
             encoding,
             reader,
             file_size: size,
@@ -290,6 +289,7 @@ impl CsvFileHandle {
             is_pipe: !seekable,
             finished: false,
             can_seek: seekable && compression == FileCompressionType::Uncompressed,
+            compression,
             remote: kept,
         })
     }
@@ -307,7 +307,7 @@ impl CsvFileHandle {
     }
 
     pub fn compression(&self) -> FileCompressionType {
-        self.compression
+        self.compression.clone()
     }
 
     pub fn encoding(&self) -> &str {
@@ -345,7 +345,7 @@ impl CsvFileHandle {
     /// Reads the file from the start again (`Reset`).
     pub fn reset(&mut self, options: &CsvReaderOptions) -> Result<()> {
         let mut reopened = Self::open_with(&self.path, options, self.remote.take())?;
-        reopened.compression = self.compression;
+        reopened.compression.clone_from(&self.compression);
         *self = reopened;
         Ok(())
     }

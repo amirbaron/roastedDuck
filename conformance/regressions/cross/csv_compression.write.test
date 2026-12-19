@@ -1,0 +1,18 @@
+# name: conformance/regressions/cross/csv_compression.write.test
+# description: Rotate CSV using the physical bytes written by the compressor.
+# group: [regressions]
+
+require parquet
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+SET threads=1;
+
+statement ok
+COPY (SELECT i, md5(i::VARCHAR)||'|'||md5((i+100)::VARCHAR) AS payload FROM range(50000) t(i))
+TO '${REGRESSION_CROSS_DIR}/gzip' (FORMAT csv, COMPRESSION gzip, FILE_SIZE_BYTES '300kb');
+
+statement ok
+COPY (SELECT i, md5(i::VARCHAR)||'|'||md5((i+100)::VARCHAR) AS payload FROM range(50000) t(i))
+TO '${REGRESSION_CROSS_DIR}/zstd' (FORMAT csv, COMPRESSION zstd, FILE_SIZE_BYTES '300kb');

@@ -174,11 +174,11 @@ impl JsonFileHandle {
         start: u64,
         contents: Option<Arc<[u8]>>,
     ) -> Result<Self> {
+        let compression = compression.for_open(path, false)?;
         if let Some(contents) = contents {
-            let compression = compression.resolve(path);
             let raw: Box<dyn Read + Send> = Box::new(std::io::Cursor::new(contents));
             let reader: Box<dyn Read + Send> = match compression {
-                FileCompressionType::Gzip => Box::new(flate2::read::MultiGzDecoder::new(raw)),
+                FileCompressionType::Gzip => Box::new(roastedduck_csv::gzip::Members::new(raw)),
                 FileCompressionType::Zstd => Box::new(roastedduck_zstd::StreamDecoder::new(raw)),
                 _ => raw,
             };
@@ -191,7 +191,6 @@ impl JsonFileHandle {
         }
         roastedduck_function::file_system::verify_can_access_file(path)?;
         if let Some(fs) = roastedduck_function::registered_files::lookup(path) {
-            let compression = compression.resolve(path);
             let gzip_from_start = compression == FileCompressionType::Gzip && start == 0;
             let (cursor, file_size): (Box<dyn Read + Send>, u64) = if fs.is_remote() {
                 use roastedduck_function::caching_file_system::CachingFileHandle;
@@ -227,9 +226,6 @@ impl JsonFileHandle {
                     .map_err(|e| Error::new(ErrorKind::Io, e.to_string()))?;
                 (Box::new(cursor), size)
             };
-            if compression == FileCompressionType::Zstd {
-                roastedduck_function::file_system::verify_zstd_file_system()?;
-            }
             if fs.is_remote() && compression == FileCompressionType::Uncompressed {
                 return Ok(Self {
                     reader: cursor,
@@ -243,7 +239,7 @@ impl JsonFileHandle {
             }
             let raw: Box<dyn Read + Send> = Box::new(buffered);
             let reader: Box<dyn Read + Send> = match compression {
-                FileCompressionType::Gzip => Box::new(flate2::read::MultiGzDecoder::new(raw)),
+                FileCompressionType::Gzip => Box::new(roastedduck_csv::gzip::Members::new(raw)),
                 FileCompressionType::Zstd => Box::new(roastedduck_zstd::StreamDecoder::new(raw)),
                 _ => raw,
             };
@@ -259,17 +255,13 @@ impl JsonFileHandle {
             cursor
                 .seek(SeekFrom::Start(start))
                 .map_err(|e| Error::new(ErrorKind::Io, e.to_string()))?;
-            let compression = compression.resolve(path);
-            if compression == FileCompressionType::Zstd {
-                roastedduck_function::file_system::verify_zstd_file_system()?;
-            }
             let mut buffered = BufReader::with_capacity(1 << 16, cursor);
             if compression == FileCompressionType::Gzip && start == 0 {
                 roastedduck_csv::buffer::verify_gzip_header(&mut buffered, path)?;
             }
             let raw: Box<dyn Read + Send> = Box::new(buffered);
             let reader: Box<dyn Read + Send> = match compression {
-                FileCompressionType::Gzip => Box::new(flate2::read::MultiGzDecoder::new(raw)),
+                FileCompressionType::Gzip => Box::new(roastedduck_csv::gzip::Members::new(raw)),
                 FileCompressionType::Zstd => Box::new(roastedduck_zstd::StreamDecoder::new(raw)),
                 _ => raw,
             };
@@ -290,10 +282,6 @@ impl JsonFileHandle {
                 roastedduck_common::byte_format!("Could not read from file \"{path}\": Is a directory"),
             ));
         }
-        let compression = compression.resolve(path);
-        if compression == FileCompressionType::Zstd {
-            roastedduck_function::file_system::verify_zstd_file_system()?;
-        }
         if start > 0 {
             file.seek(SeekFrom::Start(start))
                 .map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
@@ -304,7 +292,7 @@ impl JsonFileHandle {
         }
         let raw: Box<dyn Read + Send> = Box::new(buffered);
         let reader: Box<dyn Read + Send> = match compression {
-            FileCompressionType::Gzip => Box::new(flate2::read::MultiGzDecoder::new(raw)),
+            FileCompressionType::Gzip => Box::new(roastedduck_csv::gzip::Members::new(raw)),
             FileCompressionType::Zstd => Box::new(roastedduck_zstd::StreamDecoder::new(raw)),
             _ => raw,
         };
@@ -327,7 +315,10 @@ impl JsonFileHandle {
                 Ok(0) => break,
                 Ok(read) => total += read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(Error::new(ErrorKind::Io, error.to_string())),
+                Err(error) => {
+                    return Err(roastedduck_function::registered_files::callback_error(&error)
+                        .unwrap_or_else(|| Error::new(ErrorKind::Io, error.to_string())));
+                }
             }
         }
         if let Some(position) = &mut self.plain_remote {
@@ -550,7 +541,7 @@ impl JsonReader {
             scan_type: options.scan_type,
             ignore_errors: options.ignore_errors,
             maximum_object_size: options.maximum_object_size,
-            compression: options.compression,
+            compression: options.compression.clone(),
             format: options.format,
             record_type: options.record_type,
             handle: None,
@@ -587,7 +578,7 @@ impl JsonReader {
         let start = self.range.map_or(0, |range| range.start.saturating_sub(1));
         self.handle = Some(JsonFileHandle::open(
             &self.path,
-            self.compression,
+            self.compression.clone(),
             start,
             self.pipe_contents.clone(),
         )?);

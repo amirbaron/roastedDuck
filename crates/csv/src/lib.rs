@@ -6,6 +6,7 @@ pub mod copy_blob;
 pub mod copy_csv;
 pub mod error;
 pub mod file_scan;
+pub mod gzip;
 pub mod multi_file;
 pub mod options;
 pub mod read_csv;

@@ -279,12 +279,55 @@ impl Drop for LoggedFile {
     }
 }
 
+/// Feed the frame incrementally so file rotation sees physical output
+/// and an open writer need not retain a copy of every uncompressed row.
+pub(crate) struct ZstdWriter {
+    encoder: roastedduck_zstd::Compressor,
+    output: Vec<u8>,
+    filled: usize,
+    file: BufWriter<LoggedFile>,
+}
+
+impl ZstdWriter {
+    fn new(file: BufWriter<LoggedFile>) -> Self {
+        Self {
+            encoder: roastedduck_zstd::Compressor::new(roastedduck_zstd::DEFAULT_LEVEL),
+            // ZSTD_DStreamOutSize: only complete output blocks are visible
+            // to FILE_SIZE_BYTES before the frame ends.
+            output: vec![0; 128 * 1024],
+            filled: 0,
+            file,
+        }
+    }
+
+    fn encode(&mut self, data: &[u8], finish: bool) -> std::io::Result<()> {
+        use roastedduck_zstd::EndDirective;
+        let mut pos = 0;
+        loop {
+            let mode = if finish {
+                EndDirective::End
+            } else {
+                EndDirective::Continue
+            };
+            let remaining =
+                self.encoder
+                    .compress_stream(&mut self.output, &mut self.filled, data, &mut pos, mode);
+            if self.filled == self.output.len() || (finish && remaining == 0) {
+                self.file.write_all(&self.output[..self.filled])?;
+                self.filled = 0;
+            }
+            if pos == data.len() && (!finish || remaining == 0) {
+                return Ok(());
+            }
+        }
+    }
+}
+
 /// Where the writer's bytes go: a plain or compressed file.
 pub(crate) enum CsvSink {
     Plain(BufWriter<LoggedFile>),
     Gzip(flate2::write::GzEncoder<BufWriter<LoggedFile>>),
-    /// Zstandard output is compressed when the file is closed.
-    Zstd(Vec<u8>, BufWriter<LoggedFile>),
+    Zstd(Box<ZstdWriter>),
     Closed,
 }
 
@@ -293,13 +336,10 @@ impl CsvSink {
     /// (`FileSystem::OpenFile` with `FILE_FLAGS_FILE_CREATE_NEW` and the compression).
     pub(crate) fn create(
         path: &[u8],
-        compression: FileCompressionType,
+        compression: &FileCompressionType,
         client: Option<&roastedduck_function::FunctionClient>,
     ) -> Result<Self> {
-        let compression = compression.resolve(path);
-        if compression == FileCompressionType::Zstd {
-            roastedduck_function::file_system::verify_zstd_file_system()?;
-        }
+        let compression = compression.for_open(path, true)?;
         roastedduck_function::file_system::verify_can_write(path)?;
         let file = if roastedduck_function::registered_files::lookup(path).is_some() {
             roastedduck_function::registered_files::Output::create(path)?
@@ -320,7 +360,7 @@ impl CsvSink {
                 file,
                 flate2::Compression::default(),
             )),
-            FileCompressionType::Zstd => Self::Zstd(Vec::new(), file),
+            FileCompressionType::Zstd => Self::Zstd(Box::new(ZstdWriter::new(file))),
             _ => Self::Plain(file),
         })
     }
@@ -328,11 +368,14 @@ impl CsvSink {
     pub(crate) fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
         match self {
             Self::Plain(file) => file.write_all(data),
-            Self::Gzip(encoder) => encoder.write_all(data),
-            Self::Zstd(buffer, _) => {
-                buffer.extend_from_slice(data);
-                Ok(())
+            Self::Gzip(encoder) => {
+                encoder.write_all(data)?;
+                // The adapter hands compressed bytes to the underlying
+                // writer at the start of its next write. Drain those bytes
+                // now, without forcing a deflate sync marker into the frame.
+                encoder.write(&[]).map(|_| ())
             }
+            Self::Zstd(writer) => writer.encode(data, false),
             Self::Closed => Ok(()),
         }
     }
@@ -341,13 +384,9 @@ impl CsvSink {
         match std::mem::replace(self, Self::Closed) {
             Self::Plain(file) => Self::close_file(file),
             Self::Gzip(encoder) => Self::close_file(encoder.finish()?),
-            Self::Zstd(buffer, mut file) => {
-                // `ZstdStreamWrapper`: a stream at the default level, ended at the close.
-                file.write_all(&roastedduck_zstd::compress_streamed(
-                    &buffer,
-                    roastedduck_zstd::DEFAULT_LEVEL,
-                ))?;
-                Self::close_file(file)
+            Self::Zstd(mut writer) => {
+                writer.encode(&[], true)?;
+                Self::close_file(writer.file)
             }
             Self::Closed => Ok(()),
         }
@@ -511,7 +550,7 @@ fn write_csv_initialize_global(bind_data: &dyn FunctionData, path: &[u8]) -> Res
         .as_any()
         .downcast_ref::<WriteCsvData>()
         .ok_or_else(|| Error::internal("csv write without bind data"))?;
-    let sink = CsvSink::create(path, data.options.compression, data.client.as_deref())?;
+    let sink = CsvSink::create(path, &data.options.compression, data.client.as_deref())?;
     let mut writer = CsvWriter {
         sink,
         path: path.into(),
@@ -734,11 +773,12 @@ fn write_csv_finalize(bind_data: &dyn FunctionData, state: &CopyGlobalState) -> 
 /// The bytes written to a file so far (`WriteCSVRotateNextFile`).
 fn write_csv_file_size(state: &CopyGlobalState) -> u64 {
     state.downcast_ref::<GlobalWriteCsvData>().map_or(0, |global| {
-        global
-            .writer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .bytes_written
+        let writer = global.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        match &writer.sink {
+            CsvSink::Gzip(encoder) => encoder.get_ref().get_ref().position,
+            CsvSink::Zstd(stream) => stream.file.get_ref().position,
+            CsvSink::Plain(_) | CsvSink::Closed => writer.bytes_written,
+        }
     })
 }
 

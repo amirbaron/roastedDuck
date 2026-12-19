@@ -84,22 +84,8 @@ impl Default for JsonReaderOptions {
     }
 }
 
-/// `EnumUtil::FromString<FileCompressionType>` of an upper-cased name.
 pub(crate) fn parse_compression(text: &str) -> Result<FileCompressionType> {
-    let upper = text.to_uppercase();
-    Ok(match upper.as_str() {
-        "AUTO_DETECT" => FileCompressionType::AutoDetect,
-        "UNCOMPRESSED" => FileCompressionType::Uncompressed,
-        "GZIP" => FileCompressionType::Gzip,
-        "ZSTD" => FileCompressionType::Zstd,
-        _ => {
-            return Err(roastedduck_function::logging::enum_error(
-                &upper,
-                "FileCompressionType",
-                &["AUTO_DETECT", "UNCOMPRESSED", "GZIP", "ZSTD"],
-            ));
-        }
-    })
+    FileCompressionType::from_string(text)
 }
 
 fn as_bool(value: &Value) -> bool {

@@ -97,6 +97,13 @@ impl PhysicalExport {
             );
             let mut options = export.options.clone();
             if export.format == "csv" {
+                // The writer quotes empty strings, leaving SQL NULL unquoted.
+                if !options
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("allow_quoted_nulls"))
+                {
+                    result.push_bytes(", allow_quoted_nulls false");
+                }
                 options.retain(|(name, _)| !name.eq_ignore_ascii_case("force_not_null"));
                 if !table.not_null_columns.is_empty() {
                     options.push((

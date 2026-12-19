@@ -274,50 +274,109 @@ impl DialectOptions {
 }
 
 /// How a file is compressed (DuckDB's `FileCompressionType`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum FileCompressionType {
     #[default]
     AutoDetect,
     Uncompressed,
     Gzip,
     Zstd,
+    /// Keep the name until the file is opened, like `FileCompressionType` in 2.0.
+    Named(String),
 }
 
 impl FileCompressionType {
-    /// `FileCompressionTypeFromString`.
     pub fn from_string(input: &str) -> Result<Self> {
-        Ok(match input.to_lowercase().as_str() {
-            "infer" | "auto" => Self::AutoDetect,
+        Ok(match input.to_ascii_lowercase().as_str() {
+            "infer" | "auto" | "auto_detect" => Self::AutoDetect,
             "gzip" => Self::Gzip,
             "zstd" => Self::Zstd,
             "uncompressed" | "none" | "" => Self::Uncompressed,
-            _ => {
-                return Err(Error::parser(format!(
-                    "Unrecognized file compression type \"{input}\""
-                )));
-            }
+            name => Self::Named(name.to_owned()),
         })
     }
 
-    /// The compression of `path` under `self` (`VirtualFileSystem::OpenFileExtended`).
-    #[must_use]
-    pub fn resolve(self, path: impl AsRef<[u8]>) -> Self {
-        if self != Self::AutoDetect {
-            return self;
+    /// Use only the path component of a URL. An extension on a host,
+    /// query parameter or fragment does not identify the file's format.
+    fn extension(mut path: &[u8]) -> &[u8] {
+        if path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(b".tmp") {
+            path = &path[..path.len() - 4];
         }
-        let path = path.as_ref();
-        let path = path.split(|byte| *byte == b'?').next().unwrap_or(path);
-        let extension = path
-            .iter()
-            .rposition(|byte| *byte == b'.')
-            .map(|dot| &path[dot + 1..]);
-        if extension.is_some_and(|extension| extension == b"gz") {
+        if let Some(scheme) = path.windows(3).position(|s| s == b"://") {
+            let host = &path[scheme + 3..];
+            let Some(start) = host.iter().position(|b| matches!(b, b'/' | b'?' | b'#')) else {
+                return &[];
+            };
+            if host[start] != b'/' {
+                return &[];
+            }
+            path = host[start..]
+                .split(|b| matches!(b, b'?' | b'#'))
+                .next()
+                .unwrap_or_default();
+        } else if !path.starts_with(b"\\\\?\\") {
+            path = path.split(|b| *b == b'?').next().unwrap_or_default();
+        }
+        path.iter()
+            .rposition(|&b| b == b'.')
+            .map_or(&[], |dot| &path[dot + 1..])
+    }
+
+    /// Writers infer only registered formats. A BLOB named `archive.zip`
+    /// can already contain compressed bytes.
+    #[must_use]
+    pub fn resolve(&self, path: impl AsRef<[u8]>) -> Self {
+        if *self != Self::AutoDetect {
+            return self.clone();
+        }
+        let ext = Self::extension(path.as_ref());
+        if ext.eq_ignore_ascii_case(b"gz") {
             Self::Gzip
-        } else if extension.is_some_and(|extension| extension == b"zst") {
+        } else if ext.eq_ignore_ascii_case(b"zst") {
             Self::Zstd
         } else {
             Self::Uncompressed
         }
+    }
+
+    /// `VirtualFileSystem::FindCompressionFileSystem` distinguishes an
+    /// unsupported explicit request from a name-based guess on reads.
+    pub fn for_open(&self, path: &[u8], writing: bool) -> Result<Self> {
+        let resolved = self.resolve(path);
+        let name = match &resolved {
+            Self::Named(name) => name,
+            Self::Uncompressed if *self == Self::AutoDetect && !writing => {
+                let ext = Self::extension(path);
+                let Some((_, name)) = [
+                    ("bz2", "bzip2"),
+                    ("xz", "xz"),
+                    ("lz4", "lz4"),
+                    ("br", "brotli"),
+                    ("lzma", "lzma"),
+                    ("zip", "zip"),
+                ]
+                .into_iter()
+                .find(|(suffix, _)| ext.eq_ignore_ascii_case(suffix.as_bytes())) else {
+                    return Ok(resolved);
+                };
+                name
+            }
+            Self::Zstd if roastedduck_function::file_system::verify_zstd_file_system().is_err() => "zstd",
+            _ => return Ok(resolved),
+        };
+        let mut error = roastedduck_common::byte_format!(
+            "Attempting to open a compressed file, but the compression type is not supported (compression type \"{name}\")"
+        );
+        if name == "zstd" {
+            error +=
+                "\nConsider explicitly \"INSTALL parquet; LOAD parquet;\" to support this compression scheme";
+        }
+        if *self == Self::AutoDetect {
+            error.push_bytes(roastedduck_common::byte_format!(
+                "\nThe compression was detected from the name of \"{path}\"; set compression = 'none' to treat it as uncompressed"
+            ));
+        }
+        Err(Error::not_implemented(error))
     }
 }
 

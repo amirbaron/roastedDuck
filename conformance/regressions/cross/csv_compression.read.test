@@ -1,0 +1,19 @@
+# name: conformance/regressions/cross/csv_compression.read.test
+# description: Read every row across compressed streams, including the final partial buffers.
+# group: [regressions]
+
+require parquet
+
+require-env REGRESSION_CROSS_DIR
+
+query IIII
+SELECT count(DISTINCT filename),count(DISTINCT i),sum(i),countif(payload<>md5(i::VARCHAR)||'|'||md5((i+100)::VARCHAR))
+FROM read_csv('${REGRESSION_CROSS_DIR}/gzip/*.csv.gz',filename=true);
+----
+4	50000	1249975000	0
+
+query IIII
+SELECT count(DISTINCT filename),count(DISTINCT i),sum(i),countif(payload<>md5(i::VARCHAR)||'|'||md5((i+100)::VARCHAR))
+FROM read_csv('${REGRESSION_CROSS_DIR}/zstd/*.csv.zst',filename=true);
+----
+3	50000	1249975000	0

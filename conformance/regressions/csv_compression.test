@@ -1,0 +1,45 @@
+# name: conformance/regressions/csv_compression.test
+# description: Compression checks cover later gzip members and unsupported filename suffixes.
+# group: [regressions]
+
+require json
+
+statement ok
+COPY (SELECT from_hex('1f8b08000000000000ff010300fcff666f6f2165738c030000001f8b08040000000000ffffff'))
+TO '{TEST_DIR}/members.bin' (FORMAT BLOB);
+
+statement error
+SELECT * FROM read_csv('{TEST_DIR}/members.bin', compression='gzip');
+----
+Data Corruption Error: Extra field resulting in GZIP header larger than defined maximum
+
+query I
+SELECT 42;
+----
+42
+
+statement ok
+COPY (SELECT 42 AS i) TO '{TEST_DIR}/named.csv.XZ' (FORMAT CSV, COMPRESSION none);
+
+statement error
+SELECT * FROM read_csv('{TEST_DIR}/named.csv.XZ');
+----
+compression type "xz"
+
+query I
+FROM read_csv('{TEST_DIR}/named.csv.XZ', compression='none');
+----
+42
+
+statement ok
+COPY (SELECT 7 AS v) TO '{TEST_DIR}/named.json.bz2' (FORMAT JSON, COMPRESSION none);
+
+statement error
+SELECT * FROM read_json('{TEST_DIR}/named.json.bz2');
+----
+compression type "bzip2"
+
+query I
+FROM read_json('{TEST_DIR}/named.json.bz2', compression='none');
+----
+7

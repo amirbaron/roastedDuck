@@ -60,11 +60,14 @@ fn write_blob_bind(
     let mut compression = FileCompressionType::AutoDetect;
     for (name, values) in input.options.iter() {
         if name.eq_ignore_ascii_case("compression") {
-            let value = values.first().cloned().unwrap_or_default();
-            compression = FileCompressionType::from_string(&parse_string_option(&value, name)?)?;
+            let value = values.first().ok_or_else(|| Error::binder(roastedduck_common::byte_format!(
+                "COPY (FORMAT BLOB) option {} requires a value", roastedduck_ast::keyword::sql_identifier_bytes(name)
+            )))?;
+            compression = FileCompressionType::from_string(&parse_string_option(value, name)?)?;
         } else {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Unrecognized option for COPY (FORMAT BLOB): \"{name}\""
+                "Unrecognized option for COPY (FORMAT BLOB): {}",
+                roastedduck_ast::keyword::sql_identifier_bytes(name)
             )));
         }
     }
@@ -106,7 +109,7 @@ pub fn blob_copy_function() -> CopyFunction {
             .as_any()
             .downcast_ref::<WriteBlobData>()
             .ok_or_else(|| Error::internal("blob write without bind data"))?;
-        let sink = CsvSink::create(path, data.compression, data.client.as_deref())?;
+        let sink = CsvSink::create(path, &data.compression, data.client.as_deref())?;
         Ok(Box::new(WriteBlobGlobal {
             sink: Mutex::new(sink),
             path: path.into(),

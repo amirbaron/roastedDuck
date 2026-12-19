@@ -1483,7 +1483,7 @@ impl StringValueScanner {
         if self.result.number_of_columns == 1 {
             // One line can contribute at most one row, regardless of how
             // many configured null markers match the empty field.
-            if self.result.null_str.iter().any(|null| null.is_empty()) {
+            if self.result.null_str.iter().any(Vec::is_empty) {
                 let empty = self
                     .base
                     .state_machine
