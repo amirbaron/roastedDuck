@@ -11,6 +11,24 @@ use super::{ReaderScanState, group_compressed_size, group_offset, group_span};
 use crate::file::ReadHead;
 use crate::thrift::{ColumnMetaData, RowGroup};
 
+/// Own the range and the file until I/O finishes, independently of the
+/// decoder and its scan state. Only the owning job consumes these bytes.
+#[derive(Debug)]
+pub(crate) struct PendingRead {
+    head: Arc<ReadHead>,
+    file: Arc<crate::file::ParquetFile>,
+}
+
+impl PendingRead {
+    pub(crate) fn size(&self) -> u64 {
+        self.head.size
+    }
+
+    pub(crate) fn execute(self) -> Result<()> {
+        self.head.bytes(&self.file).map(|_| ())
+    }
+}
+
 const LOG_TYPE: &str = "ParquetPrefetch";
 
 #[derive(Debug, Default, Clone)]
@@ -233,12 +251,12 @@ impl ReaderScanState {
 
     /// A first group with a cheap filter can avoid reading the payload.
     /// Subsequent groups use the observed fraction with any surviving row.
-    pub(super) fn plan_prefetch(&mut self, group: &RowGroup, to_scan: u64) -> Result<()> {
+    pub(super) fn plan_prefetch(&mut self, group: &RowGroup, to_scan: u64) -> Result<Vec<PendingRead>> {
         let span = group_span(group);
         if to_scan > span {
             if self.context.file.handle().on_disk_file()? {
                 self.prefetch = false;
-                return Ok(());
+                return Ok(Vec::new());
             }
             return Err(roastedduck_common::Error::new_bytes(
                 roastedduck_common::ErrorKind::Io,
@@ -267,11 +285,12 @@ impl ReaderScanState {
         } else {
             true
         };
-        if self.force_whole_group || (almost_all && eager && !pages) {
+        let eager_count = if self.force_whole_group || (almost_all && eager && !pages) {
             self.metrics.strategy = "whole_group";
             if group_compressed_size(group) > 0 {
                 self.read_ahead
-                    .prefetch_range(&self.context.file, group_offset(group), span)?;
+                    .add_read_head(&self.context.file, group_offset(group), span, false)?;
+                self.read_ahead.finalize_registration();
                 if self.metrics.logger.is_some() {
                     self.metrics.record(
                         group,
@@ -280,6 +299,7 @@ impl ReaderScanState {
                     );
                 }
             }
+            self.read_ahead.heads().len()
         } else {
             let lazy = !eager
                 && self.filters.iter().any(|(_, filter)| {
@@ -307,20 +327,31 @@ impl ReaderScanState {
                     scheduled[pos] = true;
                 }
                 self.register_columns(&phase, group)?;
-                self.read_ahead.prefetch(&self.context.file)?;
             }
+            // Newly registered payload heads are prepended, so the filter
+            // ranges stay at the end of the list even when they overlap.
+            let filter_heads = self.read_ahead.heads().len();
             let rest = (0..self.column_ids.len())
                 .filter(|&i| !scheduled[i])
                 .collect::<Vec<_>>();
             self.register_columns(&rest, group)?;
-            if !lazy {
-                self.read_ahead.prefetch(&self.context.file)?;
+            if lazy {
+                filter_heads
+            } else {
+                self.read_ahead.heads().len()
             }
-        }
+        };
         for &column in &self.column_ids {
             self.root.child_mut(column)?.attach_read_heads(&self.read_ahead);
         }
-        Ok(())
+        let heads = self.read_ahead.heads();
+        Ok(heads[heads.len() - eager_count..]
+            .iter()
+            .map(|head| PendingRead {
+                head: Arc::clone(head),
+                file: Arc::clone(&self.context.file),
+            })
+            .collect())
     }
 }
 

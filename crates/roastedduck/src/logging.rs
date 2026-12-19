@@ -721,6 +721,20 @@ fn default_log_types() -> Vec<LogTypeInfo> {
             ],
         ),
         structured(
+            "ReadAheadBudget",
+            LogLevel::Debug,
+            vec![
+                ("pending_bytes", LogicalType::UBIGINT),
+                ("budget_bytes", LogicalType::UBIGINT),
+                ("active_jobs", LogicalType::UBIGINT),
+            ],
+        ),
+        structured(
+            "AsyncTaskSchedule",
+            LogLevel::Debug,
+            vec![("pool", LogicalType::VARCHAR), ("task_count", LogicalType::BIGINT)],
+        ),
+        structured(
             "ParquetPrefetch",
             LogLevel::Debug,
             vec![

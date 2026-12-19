@@ -8,6 +8,7 @@ mod deserialize;
 mod given_statistics;
 mod input;
 mod projection;
+mod read_ahead;
 use projection::{OutputMapping, ReadProjection};
 use input::FileHints;
 
@@ -1710,6 +1711,8 @@ fn assemble_chunk(
 /// row groups (DuckDB's `MultiFileGlobalState` with `TryInitializeNextBatch`).
 #[derive(Debug)]
 struct ParallelGlobal {
+    read_ahead: Option<read_ahead::ReadAhead>,
+    logger: Option<roastedduck_function::logging::OperatorLogger>,
     cursor: Mutex<Cursor>,
     max_threads: usize,
 }
@@ -1791,9 +1794,16 @@ impl Cursor {
                         (Some(group), _) => group + 1,
                         (None, _) => file.reader.num_row_groups(),
                     };
-                    self.log_row_groups(file, claimed, group, group.is_none())?;
+                    let excluded = match group {
+                        Some(index) => file.excluded_by_boundary(index, &data.casts)?,
+                        None => false,
+                    };
+                    self.log_row_groups(file, claimed, group.filter(|_| !excluded), group.is_none())?;
                     self.total_row_groups += claimed.saturating_sub(self.claimed_groups) as u64;
                     self.claimed_groups = self.claimed_groups.max(claimed);
+                    if excluded {
+                        continue;
+                    }
                     let batch = self.batch_index;
                     self.batch_index += 1;
                     return Ok(Some((Arc::clone(file), self.file_index, group, batch)));
@@ -1836,6 +1846,55 @@ struct ParallelLocal {
     row_groups_scanned: u64,
 }
 
+impl ParallelGlobal {
+    fn next_morsel(&self, data: &ParquetBindData, column_ids: &[u64]) -> Result<Option<Morsel>> {
+        let mut cursor = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        if cursor.failed {
+            return Ok(None);
+        }
+        cursor
+            .next(data, column_ids)
+            .inspect_err(|_| cursor.failed = true)
+    }
+}
+
+impl ParallelLocal {
+    /// Reuse a completed decoder once, when scheduling the next group. Other
+    /// jobs in the initial window need independent readers and histories.
+    fn take_reader(
+        &mut self,
+        data: &ParquetBindData,
+        (file, _, group, _): &Morsel,
+        logger: Option<roastedduck_function::logging::OperatorLogger>,
+    ) -> Result<Option<ReaderScanState>> {
+        let Some(group) = *group else {
+            self.state = None;
+            return Ok(None);
+        };
+        let previous = self.state.take();
+        if self
+            .file
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, file))
+            && let Some(mut state) = previous
+        {
+            state.restart(vec![group]);
+            return Ok(Some(state));
+        }
+        let mut state =
+            file.reader
+                .initialize_scan(vec![group], &file.scan_columns, file.reader_filters.clone())?;
+        if data.options.use_page_index {
+            state.use_page_index(page_index_scan(data));
+        }
+        state.set_logger(logger);
+        if let Some(previous) = previous {
+            state.inherit_prefetch(&previous);
+        }
+        Ok(Some(state))
+    }
+}
+
 /// The bind data of a `read_parquet` scan.
 fn parquet_bind_data(bind_data: Option<&dyn FunctionData>) -> Result<&ParquetBindData> {
     bind_data
@@ -1868,6 +1927,8 @@ fn read_parquet_init_global(
         _ => usize::MAX,
     };
     Ok(Arc::new(ParallelGlobal {
+        read_ahead: read_ahead::ReadAhead::new(data, max_threads),
+        logger: op.cloned(),
         cursor: Mutex::new(cursor),
         max_threads,
     }))
@@ -1921,66 +1982,32 @@ fn read_parquet_parallel_scan(
             }
             local.active = false;
         }
-        let next = {
-            let mut cursor = global.cursor.lock().unwrap_or_else(PoisonError::into_inner);
-            if cursor.failed {
-                return Ok(false);
+        let next = if let Some(ahead) = &global.read_ahead {
+            ahead.acquire(global, local, data, column_ids)?
+        } else {
+            let next = global.next_morsel(data, column_ids)?;
+            if let Some(morsel) = &next {
+                local.state = local.take_reader(data, morsel, global.logger.clone())?;
             }
-            match cursor.next(data, column_ids) {
-                Ok(next) => next,
-                Err(error) => {
-                    cursor.failed = true;
-                    return Err(error);
-                }
-            }
+            next
         };
         let Some((file, file_index, group, batch_index)) = next else {
             return Ok(false);
         };
-        let logger = global
-            .cursor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .logger
-            .clone();
-        local.batch_index = batch_index;
-        local.file_index = file_index;
         if let Some(group) = group {
-            if file.excluded_by_boundary(group, &data.casts)? {
+            // A boundary may have been published while the job was queued.
+            // Discard its ranges before preparing another group, without
+            // recording a selectivity outcome for a group we never decoded.
+            if global.read_ahead.is_some() && file.excluded_by_boundary(group, &data.casts)? {
+                local.state = None;
                 continue;
             }
             local.row_groups_scanned += 1;
+        } else {
+            local.rows_remaining = file.rows_only.unwrap_or(0);
         }
-        match group {
-            None => {
-                local.state = None;
-                local.rows_remaining = file.rows_only.unwrap_or(0);
-            }
-            Some(group) => {
-                let same_file = local
-                    .file
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &file));
-                match &mut local.state {
-                    Some(state) if same_file => state.restart(vec![group]),
-                    _ => {
-                        let mut state = file.reader.initialize_scan(
-                            vec![group],
-                            &file.scan_columns,
-                            file.reader_filters.clone(),
-                        )?;
-                        if data.options.use_page_index {
-                            state.use_page_index(page_index_scan(data));
-                        }
-                        state.set_logger(logger);
-                        if let Some(previous) = &local.state {
-                            state.inherit_prefetch(previous);
-                        }
-                        local.state = Some(state);
-                    }
-                }
-            }
-        }
+        local.batch_index = batch_index;
+        local.file_index = file_index;
         local.file = Some(file);
         local.active = true;
     }

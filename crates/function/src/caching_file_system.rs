@@ -60,10 +60,29 @@ struct OpenFile {
 enum ReadFile {
     Local {
         file: File,
+        delay_ms: u64,
         logger: Option<crate::logging::FileSystemLogger>,
     },
     Memory(Arc<[u8]>),
     Registered(Arc<dyn crate::registered_files::FileHandle>),
+}
+
+/// Apply the local filesystem test delay to physical operations only.
+/// A statement deadline can expire while the underlying call is delayed.
+fn local_delay(mut millis: u64) -> Result<()> {
+    if millis == 0 {
+        return Ok(());
+    }
+    let client = crate::file_system::opener();
+    while millis != 0 {
+        let step = millis.min(10);
+        std::thread::sleep(std::time::Duration::from_millis(step));
+        millis -= step;
+        if let Some(client) = &client {
+            client.interrupt_check()?;
+        }
+    }
+    Ok(())
 }
 
 impl OpenFile {
@@ -94,6 +113,12 @@ impl OpenFile {
                 version_tag: String::new(),
             });
         }
+        let delay_ms = crate::file_system::opener()
+            .and_then(|client| client.settings())
+            .and_then(|settings| settings.current_setting("debug_local_file_system_delay_ms").ok())
+            .and_then(|value| value.as_u64())
+            .unwrap_or_default();
+        local_delay(delay_ms)?;
         // POSIX open receives path.c_str(); retain the full native path in diagnostics.
         let local = path.split(|byte| *byte == 0).next().unwrap_or_default();
         let file = File::open(crate::file_system::native_path(local)?).map_err(|error| {
@@ -115,6 +140,7 @@ impl OpenFile {
         Ok(Self {
             file: ReadFile::Local {
                 file,
+                delay_ms,
                 logger: crate::logging::FileSystemLogger::open(path),
             },
             size: metadata.len(),
@@ -145,9 +171,10 @@ impl OpenFile {
             buffer.copy_from_slice(&bytes[start..start + buffer.len()]);
             return Ok(());
         }
-        let ReadFile::Local { file, logger } = &self.file else {
+        let ReadFile::Local { file, logger, delay_ms } = &self.file else {
             return Err(Error::internal("Missing local file handle"));
         };
+        local_delay(*delay_ms)?;
         read_exact_at(file, buffer, location).map_err(|error| {
             io_error(roastedduck_common::byte_format!(
                 "Could not read from file \"{path}\": {error}"

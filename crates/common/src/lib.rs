@@ -71,6 +71,22 @@ pub fn release_codename() -> &'static str {
     }
 }
 
+/// Process soft limit on concurrently open files, when the OS exposes it.
+pub fn file_descriptor_limit() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: getrlimit writes one rlimit on success and retains no pointer.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } == 0 {
+            // SAFETY: getrlimit just initialized the struct.
+            let soft = unsafe { limit.assume_init() }.rlim_cur;
+            #[allow(clippy::unnecessary_cast, reason = "rlim_t can be narrower than u64")]
+            return (soft != libc::RLIM_INFINITY).then_some(soft as u64);
+        }
+    }
+    None
+}
+
 /// Local file path at the native OS boundary. POSIX APIs receive `path.c_str()`.
 pub fn native_file_path(bytes: &[u8]) -> Result<std::path::PathBuf> {
     let bytes = bytes.split(|byte| *byte == 0).next().unwrap_or_default();

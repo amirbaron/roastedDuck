@@ -55,7 +55,7 @@ struct MinMax {
     is_min: bool,
 }
 
-/// DuckDB's `IsSafeMinMaxCast`. Both CAST and TRY_CAST preserve every value
+/// DuckDB's `IsSafeMinMaxCast`. Both `CAST` and `TRY_CAST` preserve every value
 /// and its order for an integral widening. An endpoint check alone is insufficient.
 fn safe_min_max_cast(source: &LogicalType, target: &LogicalType) -> bool {
     source == target

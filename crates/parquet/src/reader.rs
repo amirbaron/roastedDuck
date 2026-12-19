@@ -2,6 +2,7 @@
 //! and scans of row groups into DuckDB vectors.
 
 mod prefetch;
+pub(crate) use prefetch::PendingRead;
 
 use std::sync::Arc;
 
@@ -31,6 +32,8 @@ type SharedPageIndex = Arc<std::sync::OnceLock<Result<Option<crate::page_index::
 /// An open Parquet file with its parsed schema.
 #[derive(Debug)]
 pub struct ParquetReader {
+    // Read-ahead states for the same remote file share a single scan handle.
+    scan_file: std::sync::OnceLock<Result<Arc<ParquetFile>>>,
     shared_index: SharedPageIndex,
     pub context: ReaderContext,
     pub options: ParquetOptions,
@@ -132,6 +135,7 @@ impl ParquetReader {
             .map(|column| column_definition(&metadata, column))
             .collect();
         Ok(Self {
+            scan_file: std::sync::OnceLock::new(),
             shared_index: Arc::default(),
             context: ReaderContext {
                 file_name: Arc::from(path.as_bytes()),
@@ -271,19 +275,22 @@ impl ParquetReader {
         // so the provider's own read-ahead buffer is bypassed for that handle.
         let mut context = self.context.clone();
         if !context.file.handle().on_disk_file()? {
-            context.file = Arc::new(if self.options.prefetch {
-                ParquetFile::open_direct(
-                    self.file_name(),
-                    self.options.file_cache.clone(),
-                    self.options.cache_validation,
-                )?
-            } else {
-                ParquetFile::open(
-                    self.file_name(),
-                    self.options.file_cache.clone(),
-                    self.options.cache_validation,
-                )?
-            });
+            context.file = self
+                .scan_file
+                .get_or_init(|| {
+                    let open = if self.options.prefetch {
+                        ParquetFile::open_direct
+                    } else {
+                        ParquetFile::open
+                    };
+                    open(
+                        self.file_name(),
+                        self.options.file_cache.clone(),
+                        self.options.cache_validation,
+                    )
+                    .map(Arc::new)
+                })
+                .clone()?;
         }
         let file_columns = self.root_schema.children.len();
         let mut children: Vec<Option<ColumnReader>> = Vec::new();
@@ -819,6 +826,61 @@ impl ReaderScanState {
         Ok((STANDARD_VECTOR_SIZE as u64).min(range.end - self.offset_in_group) as usize)
     }
 
+    /// Prepare the page indexes, column readers and ranges before any values
+    /// are decoded. A synchronous scan executes these requests immediately.
+    pub(crate) fn prepare_next_group(&mut self) -> Result<Vec<PendingRead>> {
+        self.finish_prefetch()?;
+        let next = self.current_group.map_or(0, |group| group + 1);
+        self.current_group = Some(next);
+        self.offset_in_group = 0;
+        let Some(&group_index) = self.group_indexes.get(next) else {
+            self.finished = true;
+            return Ok(Vec::new());
+        };
+        let metadata = Arc::clone(&self.context.metadata);
+        let group = metadata
+            .row_groups
+            .get(group_index)
+            .ok_or_else(|| Error::internal("row group index out of range"))?;
+        self.read_ahead.clear();
+        if self.prefetch {
+            self.read_ahead
+                .set_gap(self.metrics.gap(self.context.file.handle().read_throughput()));
+        }
+        if group.num_rows < 0 {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Failed to read file \"{}\": metadata is corrupt. Row group has invalid number of rows ({})",
+                self.context.file_name,
+                group.num_rows
+            )));
+        }
+        self.group_rows = group.num_rows as u64;
+        let mut to_scan = 0;
+        for &column in &self.column_ids {
+            let reader = self.root.child_mut(column)?;
+            reader.initialize_read(group_index, group, &self.context)?;
+            to_scan += reader.total_compressed_size();
+        }
+        // The row group statistics could not rule the row group out: the page index
+        // may still rule out pages.
+        self.prepare_page_index(group_index, group)?;
+        if let Some(logger) = &self.logger {
+            let skipped = self.offset_in_group == self.group_rows;
+            logger.log_bytes(
+                "ParquetReader",
+                if skipped { "SkipRowGroup" } else { "ReadRowGroup" },
+                &[
+                    ("file", self.context.file_name.as_ref().into()),
+                    ("row_group_id", group_index.to_string().into()),
+                ],
+            )?;
+        }
+        if self.prefetch && self.group_rows > 0 && self.offset_in_group < self.group_rows {
+            return self.plan_prefetch(group, to_scan);
+        }
+        Ok(Vec::new())
+    }
+
     /// Reads the next chunk of the scanned columns into `output` (one vector per scan
     /// column); returns its row count, 0 once the scan is done (`ParquetReader::Scan`).
     pub fn scan(&mut self, output: &mut Vec<Vector>) -> Result<usize> {
@@ -827,54 +889,8 @@ impl ReaderScanState {
                 return Ok(0);
             }
             if self.current_group.is_none() || self.offset_in_group >= self.group_rows {
-                self.finish_prefetch()?;
-                let next = self.current_group.map_or(0, |group| group + 1);
-                self.current_group = Some(next);
-                self.offset_in_group = 0;
-                let Some(&group_index) = self.group_indexes.get(next) else {
-                    self.finished = true;
-                    return Ok(0);
-                };
-                let metadata = Arc::clone(&self.context.metadata);
-                let group = metadata
-                    .row_groups
-                    .get(group_index)
-                    .ok_or_else(|| Error::internal("row group index out of range"))?;
-                self.read_ahead.clear();
-                if self.prefetch {
-                    self.read_ahead
-                        .set_gap(self.metrics.gap(self.context.file.handle().read_throughput()));
-                }
-                if group.num_rows < 0 {
-                    return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                        "Failed to read file \"{}\": metadata is corrupt. Row group has invalid number of rows ({})",
-                        self.context.file_name,
-                        group.num_rows
-                    )));
-                }
-                self.group_rows = group.num_rows as u64;
-                let mut to_scan = 0;
-                for &column in &self.column_ids {
-                    let reader = self.root.child_mut(column)?;
-                    reader.initialize_read(group_index, group, &self.context)?;
-                    to_scan += reader.total_compressed_size();
-                }
-                // The row group statistics could not rule the row group out: the page index
-                // may still rule out pages.
-                self.prepare_page_index(group_index, group)?;
-                if let Some(logger) = &self.logger {
-                    let skipped = self.offset_in_group == self.group_rows;
-                    logger.log_bytes(
-                        "ParquetReader",
-                        if skipped { "SkipRowGroup" } else { "ReadRowGroup" },
-                        &[
-                            ("file", self.context.file_name.as_ref().into()),
-                            ("row_group_id", group_index.to_string().into()),
-                        ],
-                    )?;
-                }
-                if self.prefetch && self.group_rows > 0 && self.offset_in_group < self.group_rows {
-                    self.plan_prefetch(group, to_scan)?;
+                for request in self.prepare_next_group()? {
+                    request.execute()?;
                 }
                 continue;
             }
