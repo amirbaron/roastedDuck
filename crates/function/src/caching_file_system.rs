@@ -1,7 +1,6 @@
 //! Reading files through the external file cache (DuckDB's `CachingFileSystem` and
-//! `CachingFileHandle`, `caching_file_system.cpp`): a read of a range returns the bytes
-//! from the cache when a cached range holds them, else reads them (copying the parts
-//! cached ranges hold) into a new buffer-managed range of the cache.
+//! `CachingFileHandle`, `caching_file_system.cpp`). A range read pins the
+//! relevant blocks and fills only missing or dropped blocks.
 //!
 //! The handle opens the file lazily: with validation off and the file cached, it serves
 //! reads, size and modification time from the cache without touching the file.
@@ -9,11 +8,11 @@
 use std::fs::File;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use roastedduck_buffer::{BufferHandle, MemoryTag};
+use roastedduck_buffer::{BufferHandle, DestroyBufferUpon, MemoryTag};
 use roastedduck_common::{Error, ErrorKind, Result};
 
 use crate::external_file_cache::{
-    CacheValidationMode, CachedFile, CachedFileRange, ExternalFileCache, Overlap,
+    CacheValidationMode, CachedFile, ExternalFileCache,
 };
 
 fn io_error(message: impl Into<roastedduck_common::ByteString>) -> Error {
@@ -228,9 +227,8 @@ fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> std::io
     Ok(())
 }
 
-/// Bytes a [`CachingFileHandle`] read: a pinned range of the cache (kept in memory while
-/// the read lives, the `BufferHandle` DuckDB's `Read` returns), or bytes of its own when
-/// the cache is off.
+/// A read pins its cache blocks and, for reads spanning multiple blocks,
+/// the contiguous view. Uncached reads release their charge on unpin.
 #[derive(Debug)]
 pub struct CachedRead {
     data: ReadData,
@@ -241,6 +239,7 @@ pub struct CachedRead {
 #[derive(Debug)]
 enum ReadData {
     Pinned(BufferHandle),
+    Combined { merged: BufferHandle, _pins: Vec<BufferHandle> },
     Owned(Vec<u8>),
 }
 
@@ -258,7 +257,9 @@ impl CachedRead {
         match &self.data {
             // SAFETY: a cached range is written only before it enters the cache, by the
             // thread that allocated it; afterwards every pin only reads it.
-            ReadData::Pinned(handle) => unsafe { &handle.as_slice()[self.offset..self.offset + self.len] },
+            ReadData::Pinned(handle) | ReadData::Combined { merged: handle, .. } => unsafe {
+                &handle.as_slice()[self.offset..self.offset + self.len]
+            },
             ReadData::Owned(bytes) => &bytes[self.offset..self.offset + self.len],
         }
     }
@@ -308,6 +309,7 @@ impl ReadThroughput {
 #[derive(Debug)]
 pub struct CachingFileHandle {
     throughput: Mutex<ReadThroughput>,
+    reader_sized: bool,
     direct_io: bool,
     /// The database's cache; `None` outside a database, where reads go to the file.
     cache: Option<Arc<ExternalFileCache>>,
@@ -318,19 +320,6 @@ pub struct CachingFileHandle {
     cached_file: Mutex<Option<Arc<CachedFile>>>,
     /// The file, once opened (`file_handle`).
     file: Mutex<Option<Arc<OpenFile>>>,
-}
-
-/// The block header DuckDB's temporary buffers carry (`Storage::DEFAULT_BLOCK_HEADER_SIZE`,
-/// in `AllocateTemporaryMemory`); roastedduck's have none, so a cached range reserves its
-/// bytes to take the same memory (its size plus the header, rounded to sectors).
-const DEFAULT_BLOCK_HEADER_SIZE: usize = 8;
-
-/// Grow a read to the next cached range when the gap is at most this many bytes (and at
-/// most the read's own size) (`ShouldExpandToFillGap`).
-const MAX_BOUND_TO_BE_ADDED_LENGTH: u64 = 1_048_576;
-
-fn should_expand_to_fill_gap(current_length: u64, added_length: u64) -> bool {
-    added_length <= MAX_BOUND_TO_BE_ADDED_LENGTH && added_length <= current_length
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -368,6 +357,7 @@ impl CachingFileHandle {
             .map(|cache| cache.get_or_create_cached_file(path));
         let handle = Self {
             throughput: Mutex::default(),
+            reader_sized: false,
             direct_io,
             validate: validation.should_validate(path),
             path: path.into(),
@@ -380,6 +370,13 @@ impl CachingFileHandle {
             handle.file_handle()?;
         }
         Ok(handle)
+    }
+
+    /// Use the reader's coalesced ranges under automatic request sizing.
+    #[must_use]
+    pub fn with_reader_sizing(mut self) -> Self {
+        self.reader_sized = true;
+        self
     }
 
     pub fn path(&self) -> &[u8] {
@@ -417,7 +414,7 @@ impl CachingFileHandle {
         if let Some(cached_file) = cached_file {
             let mut state = cached_file.write();
             if !CachedFile::is_valid(&state, self.validate(), &open.version_tag, open.last_modified) {
-                state.ranges.clear();
+                state.drop_blocks();
             }
             state.file_size = open.size;
             state.last_modified = open.last_modified;
@@ -546,225 +543,115 @@ impl CachingFileHandle {
 
     fn read_internal(&self, nr_bytes: u64, location: u64, source: Option<&[u8]>) -> Result<CachedRead> {
         let len = usize::try_from(nr_bytes).map_err(|_| Error::internal("read larger than memory"))?;
-        let (version_tag, no_validation_metadata) = self.validation_metadata();
-        let cache = match &self.cache {
-            Some(cache) if self.cache_enabled() && !no_validation_metadata => cache,
-            // Only cache when the cache is on and the file can be validated.
-            _ => {
-                let mut bytes = vec![0; len];
-                match source {
-                    Some(source) if source.len() >= len => bytes.copy_from_slice(&source[..len]),
-                    _ => self.read_direct(&mut bytes, location)?,
-                }
-                return Ok(CachedRead {
-                    data: ReadData::Owned(bytes),
-                    offset: 0,
-                    len,
-                });
-            }
-        };
-        let Some(cached_file) = self.ensure_cached_file_current()? else {
-            return Err(Error::internal("caching file handle without a cache entry"));
-        };
-        let mut overlapping = Vec::new();
-        let mut next_range = None;
-        if let Some(read) = self.try_read_from_cache(
-            &cached_file,
-            nr_bytes,
-            location,
-            &mut overlapping,
-            &mut next_range,
-        )? {
-            return Ok(read);
+        let end = location
+            .checked_add(nr_bytes)
+            .ok_or_else(|| io_error("Read offset exceeds file size"))?;
+        if nr_bytes == 0 {
+            return Ok(CachedRead { data: ReadData::Owned(Vec::new()), offset: 0, len });
         }
-        let mut new_nr_bytes = nr_bytes;
-        if let Some(next) = next_range {
-            let added = next - location - nr_bytes;
-            if should_expand_to_fill_gap(nr_bytes, added) {
-                new_nr_bytes = nr_bytes + added;
-            }
-        }
-        let new_len =
-            usize::try_from(new_nr_bytes).map_err(|_| Error::internal("read larger than memory"))?;
-        let buffer_manager = cache.buffer_manager();
-        let handle = buffer_manager.allocate(
-            MemoryTag::ExternalFileCache,
-            new_len + DEFAULT_BLOCK_HEADER_SIZE,
-            true,
-        )?;
-        {
-            // SAFETY: the buffer was just allocated: only this pin exists, and the range
-            // enters the cache only after it is filled.
-            let buffer = unsafe { &mut handle.as_mut_slice()[..new_len] };
-            match source {
-                Some(source) if source.len() >= new_len => buffer.copy_from_slice(&source[..new_len]),
-                _ => self.read_and_copy_interleaved(&overlapping, buffer, location)?,
-            }
-        }
-        let range = Arc::new(CachedFileRange {
-            block: Arc::clone(handle.block()),
-            nr_bytes: new_nr_bytes,
-            location,
-            version_tag,
-        });
-        self.try_insert_file_range(&cached_file, handle, len, location, range)
-    }
-
-    /// The bytes from a cached range that holds them all, collecting the ranges that
-    /// hold some in `overlapping` and the start of the first range after the read in
-    /// `next_range` (`TryReadFromCache`).
-    fn try_read_from_cache(
-        &self,
-        cached_file: &CachedFile,
-        nr_bytes: u64,
-        location: u64,
-        overlapping: &mut Vec<Arc<CachedFileRange>>,
-        next_range: &mut Option<u64>,
-    ) -> Result<Option<CachedRead>> {
-        let state = cached_file.read();
-        if let Some(range) = state.ranges.get(&location)
-            && range.overlap(nr_bytes, location) == Overlap::Full
-            && let Some(read) = self.try_read_from_file_range(range, nr_bytes, location)?
-        {
-            return Ok(Some(read));
-        }
-        let this_end = location + nr_bytes;
-        // From the last range before `location` on: ranges never contain one another.
-        let start = state
-            .ranges
-            .range(..location)
-            .next_back()
-            .map_or(location, |(&start, _)| start);
-        for range in state.ranges.range(start..).map(|(_, range)| range) {
-            if range.location >= this_end {
-                *next_range = Some(range.location);
-                break;
-            }
-            match range.overlap(nr_bytes, location) {
-                Overlap::None => {}
-                Overlap::Partial => overlapping.push(Arc::clone(range)),
-                Overlap::Full => {
-                    if let Some(read) = self.try_read_from_file_range(range, nr_bytes, location)? {
-                        return Ok(Some(read));
-                    }
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// The bytes of a range that holds them all, unless it was evicted
-    /// (`TryReadFromFileRange`).
-    fn try_read_from_file_range(
-        &self,
-        range: &CachedFileRange,
-        nr_bytes: u64,
-        location: u64,
-    ) -> Result<Option<CachedRead>> {
         let Some(cache) = &self.cache else {
-            return Ok(None);
+            let mut bytes = vec![0; len];
+            self.fill(&mut bytes, location, source)?;
+            return Ok(CachedRead { data: ReadData::Owned(bytes), offset: 0, len });
         };
-        Ok(cache.buffer_manager().try_pin(&range.block)?.map(|handle| {
-            CachedRead::pinned(handle, (location - range.location) as usize, nr_bytes as usize)
-        }))
+        let manager = cache.buffer_manager();
+        if !self.caches_reads() {
+            // Charge uncached reads too, and release the memory immediately
+            // when the last reader drops its pin.
+            let pin = manager.allocate(MemoryTag::ExternalFileCache, len, true)?;
+            pin.block().set_destroy_buffer_upon(DestroyBufferUpon::Unpin);
+            // SAFETY: this unpublished buffer is held by just this pin.
+            self.fill(unsafe { &mut pin.as_mut_slice()[..len] }, location, source)?;
+            return Ok(CachedRead::pinned(pin, 0, len));
+        }
+        let file = self
+            .ensure_cached_file_current()?
+            .ok_or_else(|| Error::internal("missing cached file"))?;
+        let size = self.file_size()?;
+        if end > size {
+            return Err(io_error(roastedduck_common::byte_format!(
+                "Could not read {nr_bytes} bytes from file \"{}\" at location {location}",
+                self.path
+            )));
+        }
+        let (alignment, max) = cache.block_sizes(&self.path, self.reader_sized);
+        let (begin, limit) = if size <= max {
+            (0, size)
+        } else {
+            (
+                location - location % alignment,
+                end.div_ceil(alignment).saturating_mul(alignment).min(size),
+            )
+        };
+        let blocks = cache.acquire_blocks(&file, begin, limit, max);
+        let mut pins = Vec::with_capacity(blocks.len());
+        for block in &blocks {
+            let mut slot = lock(&block.block);
+            if let Some(handle) = slot.as_ref()
+                && let Some(pin) = manager.try_pin(handle)?
+            {
+                pins.push(pin);
+                continue;
+            }
+            let bytes =
+                usize::try_from(block.nr_bytes).map_err(|_| Error::internal("cache block too large"))?;
+            // DuckDB's external cache blocks include the eight-byte storage
+            // header before alignment. Rust temporary buffers have no header.
+            let allocation = bytes
+                .checked_add(8)
+                .ok_or_else(|| Error::internal("cache block too large"))?;
+            let pin = manager.allocate(
+                MemoryTag::ExternalFileCache,
+                allocation,
+                !cache.can_spill(&self.path, block.nr_bytes),
+            )?;
+            let supplied = source.and_then(|input| {
+                let offset = usize::try_from(block.location.checked_sub(location)?).ok()?;
+                input.get(offset..offset.checked_add(bytes)?)
+            });
+            // SAFETY: this is a fresh allocation and no other reader can
+            // see its block handle until this fill succeeds.
+            self.fill(
+                unsafe { &mut pin.as_mut_slice()[..bytes] },
+                block.location,
+                supplied,
+            )?;
+            *slot = Some(Arc::clone(pin.block()));
+            pins.push(pin);
+        }
+        if pins.len() == 1 {
+            let offset = (location - blocks[0].location) as usize;
+            return Ok(CachedRead::pinned(pins.remove(0), offset, len));
+        }
+        // Parquet decoders need contiguous bytes. Keep the underlying blocks
+        // pinned for the lifetime of this read, as in FileBufferHandleGroup.
+        let merged = manager.allocate(MemoryTag::Allocator, len, true)?;
+        merged.block().set_destroy_buffer_upon(DestroyBufferUpon::Unpin);
+        // SAFETY: merged is newly allocated and immutable after this copy.
+        let target = unsafe { &mut merged.as_mut_slice()[..len] };
+        for (block, pin) in blocks.iter().zip(&pins) {
+            let start = block.location.max(location);
+            let stop = block.end().min(end);
+            if start >= stop {
+                continue;
+            }
+            let dest = (start - location) as usize;
+            let src = (start - block.location) as usize;
+            let count = (stop - start) as usize;
+            // SAFETY: every pin references a completed block. Its contents
+            // are immutable while in the cache.
+            target[dest..dest + count].copy_from_slice(unsafe { &pin.as_slice()[src..src + count] });
+        }
+        Ok(CachedRead { data: ReadData::Combined { merged, _pins: pins }, offset: 0, len })
     }
 
-    /// Adds `range` (pinned by `pin`) to the cache, dropping the ranges it contains;
-    /// returns the first `len` bytes, or those of a range another thread added meanwhile
-    /// that holds them all (`TryInsertFileRange`).
-    fn try_insert_file_range(
-        &self,
-        cached_file: &CachedFile,
-        pin: BufferHandle,
-        len: usize,
-        location: u64,
-        range: Arc<CachedFileRange>,
-    ) -> Result<CachedRead> {
-        let mut state = cached_file.write();
-        let this_end = location + range.nr_bytes;
-        let start = state
-            .ranges
-            .range(..location)
-            .next_back()
-            .map_or(location, |(&start, _)| start);
-        let candidates: Vec<u64> = state
-            .ranges
-            .range(start..)
-            .take_while(|(_, existing)| existing.location < this_end)
-            .map(|(&key, _)| key)
-            .collect();
-        for key in candidates {
-            let Some(existing) = state.ranges.get(&key).map(Arc::clone) else {
-                continue;
-            };
-            if existing.overlap(range.nr_bytes, range.location) == Overlap::Full {
-                // Another thread read a range holding this one in the meantime.
-                if let Some(read) = self.try_read_from_file_range(&existing, len as u64, location)? {
-                    return Ok(read);
-                }
-                state.ranges.remove(&key);
-                continue;
-            }
-            if range.overlap(existing.nr_bytes, existing.location) == Overlap::Full {
-                // The new range makes this one obsolete.
-                state.ranges.remove(&key);
-            }
+    fn fill(&self, buffer: &mut [u8], location: u64, source: Option<&[u8]>) -> Result<()> {
+        if let Some(source) = source.and_then(|bytes| bytes.get(..buffer.len())) {
+            buffer.copy_from_slice(source);
+            Ok(())
+        } else {
+            self.read_direct(buffer, location)
         }
-        state.ranges.insert(location, range);
-        Ok(CachedRead::pinned(pin, 0, len))
-    }
-
-    /// Fills `buffer` with the file's bytes at `location`: the parts `overlapping` hold
-    /// are copied from them, the rest is read from the file (`ReadAndCopyInterleaved`
-    /// with `actually_read`, as a local file always prefers).
-    fn read_and_copy_interleaved(
-        &self,
-        overlapping: &[Arc<CachedFileRange>],
-        buffer: &mut [u8],
-        location: u64,
-    ) -> Result<()> {
-        let nr_bytes = buffer.len() as u64;
-        let mut current_location = location;
-        let mut remaining_bytes = nr_bytes;
-        for range in overlapping {
-            if remaining_bytes == 0 {
-                break;
-            }
-            if range.location > current_location {
-                // Read from the file up to the range.
-                let offset = (nr_bytes - remaining_bytes) as usize;
-                let bytes_to_read = (range.location - current_location).min(remaining_bytes);
-                if bytes_to_read > 0 {
-                    self.read_direct(
-                        &mut buffer[offset..offset + bytes_to_read as usize],
-                        current_location,
-                    )?;
-                }
-                current_location += bytes_to_read;
-                remaining_bytes -= bytes_to_read;
-            }
-            if range.overlap(remaining_bytes, current_location) == Overlap::None {
-                continue;
-            }
-            let Some(pin) = self.try_read_from_file_range(range, range.nr_bytes, range.location)? else {
-                continue;
-            };
-            let range_offset = current_location - range.location;
-            if range_offset >= range.nr_bytes {
-                continue;
-            }
-            let bytes_to_copy = (range.nr_bytes - range_offset).min(remaining_bytes);
-            let offset = (nr_bytes - remaining_bytes) as usize;
-            let source = &pin.bytes()[range_offset as usize..(range_offset + bytes_to_copy) as usize];
-            buffer[offset..offset + bytes_to_copy as usize].copy_from_slice(source);
-            current_location += bytes_to_copy;
-            remaining_bytes -= bytes_to_copy;
-        }
-        if remaining_bytes != 0 {
-            let offset = (nr_bytes - remaining_bytes) as usize;
-            self.read_direct(&mut buffer[offset..], current_location)?;
-        }
-        Ok(())
     }
 }
 
@@ -853,31 +740,37 @@ mod tests {
     }
 
     #[test]
-    fn reads_are_cached_and_merged() {
-        let path = test_file("merge", 100_000);
+    fn overlapping_reads_share_blocks_and_preserve_existing_sizes() {
+        let path = test_file("blocks", 100_000);
         let cache = cache();
         let handle = open(&cache, &path, CacheValidationMode::ValidateAll);
         assert_eq!(handle.read(1000, 0).unwrap().bytes(), expected(0, 1000));
         assert_eq!(handle.read(1000, 50_000).unwrap().bytes(), expected(50_000, 1000));
-        assert_eq!(ranges(&cache), vec![(0, 1000), (50_000, 1000)]);
-        // A read inside a cached range is served from it.
-        assert_eq!(handle.read(100, 200).unwrap().bytes(), expected(200, 100));
-        assert_eq!(ranges(&cache), vec![(0, 1000), (50_000, 1000)]);
-        // A read covering both replaces them, copying the cached parts.
+        assert_eq!(ranges(&cache), vec![(0, 16_384), (49_152, 16_384)]);
+        let inside = handle.read(100, 200).unwrap();
+        cache.set_max_block_size(false, 4096);
         assert_eq!(handle.read(60_000, 0).unwrap().bytes(), expected(0, 60_000));
-        assert_eq!(ranges(&cache), vec![(0, 60_000)]);
-        std::fs::remove_file(&path).unwrap();
+        let blocks = ranges(&cache);
+        assert_eq!(blocks.len(), 10);
+        assert_eq!(blocks[0], (0, 16_384));
+        assert_eq!(blocks[9], (49_152, 16_384));
+        for pair in blocks.windows(2) {
+            assert_eq!(pair[0].0 + pair[0].1, pair[1].0);
+        }
+        assert_eq!(inside.bytes(), expected(200, 100));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
-    fn small_gaps_to_the_next_range_are_filled() {
-        let path = test_file("gap", 10_000);
+    fn exact_requests_absorb_a_small_block_only_when_saving_a_read() {
+        let path = test_file("gap", 100_000);
         let cache = cache();
-        let handle = open(&cache, &path, CacheValidationMode::ValidateAll);
+        let handle = open(&cache, &path, CacheValidationMode::ValidateAll).with_reader_sizing();
         handle.read(100, 1000).unwrap();
-        // 500 bytes up to the cached range, no more than the read itself: filled.
         assert_eq!(handle.read(500, 0).unwrap().bytes(), expected(0, 500));
-        assert_eq!(ranges(&cache), vec![(0, 1000), (1000, 100)]);
+        assert_eq!(ranges(&cache), vec![(0, 500), (1000, 100)]);
+        assert_eq!(handle.read(4000, 0).unwrap().bytes(), expected(0, 4000));
+        assert_eq!(ranges(&cache), vec![(0, 500), (500, 3500)]);
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -899,6 +792,31 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_overlapping_block_reads_keep_their_bytes() {
+        let path = test_file("concurrent", 131_072);
+        let cache = cache();
+        cache.set_max_block_size(false, 4096);
+        let handle = open(&cache, &path, CacheValidationMode::ValidateAll);
+        std::thread::scope(|scope| {
+            for task in 0..4 {
+                let handle = &handle;
+                scope.spawn(move || {
+                    for i in 0..16 {
+                        let start = (task * 179 + i * 997) % 16_384;
+                        let read = handle.read(32_768, start).unwrap();
+                        assert_eq!(read.bytes(), expected(start, 32_768));
+                    }
+                });
+            }
+        });
+        let blocks = ranges(&cache);
+        assert!(blocks.len() >= 8);
+        assert!(blocks.windows(2).all(|pair| pair[0].0 + pair[0].1 <= pair[1].0));
+        assert!(blocks.iter().all(|&(_, size)| size <= 4096));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn a_disabled_cache_keeps_nothing() {
         let path = test_file("disabled", 4096);
         let cache = cache();
@@ -912,7 +830,7 @@ mod tests {
         assert_eq!(ranges(&cache), Vec::new());
         cache.set_enabled(true);
         assert_eq!(handle.read(100, 100).unwrap().bytes(), expected(100, 100));
-        assert_eq!(ranges(&cache), vec![(100, 100)]);
+        assert_eq!(ranges(&cache), vec![(0, 4096)]);
         std::fs::remove_file(&path).unwrap();
     }
 

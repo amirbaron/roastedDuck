@@ -13,6 +13,7 @@ use crate::thrift::{FileMetaData, ThriftValue};
 /// An open Parquet file. Reads are positional, so one handle serves every thread.
 #[derive(Debug)]
 pub struct ParquetFile {
+    manager: Option<roastedduck_buffer::BufferManager>,
     handle: CachingFileHandle,
     size: u64,
 }
@@ -24,9 +25,16 @@ impl ParquetFile {
         cache: Option<Arc<ExternalFileCache>>,
         validation: CacheValidationMode,
     ) -> Result<Self> {
-        let handle = CachingFileHandle::open(cache, path, validation)?;
+        let manager = cache.as_ref().map(|cache| cache.buffer_manager().clone());
+        let handle = CachingFileHandle::open(cache, path, validation)?.with_reader_sizing();
         let size = handle.file_size()?;
-        Ok(Self { handle, size })
+        Ok(Self { manager, handle, size })
+    }
+
+    pub(crate) fn reserve_page(&self, bytes: usize) -> Result<Option<roastedduck_buffer::MemoryReservation>> {
+        self.manager.as_ref().map(|manager| {
+            manager.reserve_tagged(roastedduck_buffer::MemoryTag::Allocator, bytes as u64)
+        }).transpose()
     }
 
     pub fn path(&self) -> &[u8] {
@@ -38,9 +46,10 @@ impl ParquetFile {
         cache: Option<Arc<ExternalFileCache>>,
         validation: CacheValidationMode,
     ) -> Result<Self> {
-        let handle = CachingFileHandle::open_direct(cache, path, validation)?;
+        let manager = cache.as_ref().map(|cache| cache.buffer_manager().clone());
+        let handle = CachingFileHandle::open_direct(cache, path, validation)?.with_reader_sizing();
         let size = handle.file_size()?;
-        Ok(Self { handle, size })
+        Ok(Self { manager, handle, size })
     }
 
     pub fn size(&self) -> u64 {

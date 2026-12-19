@@ -124,8 +124,35 @@ impl<'a> ByteBuffer<'a> {
     }
 }
 
-/// A decompressed page; vectors whose strings point into it keep it alive.
-pub type PageBlock = std::sync::Arc<Vec<u8>>;
+/// A decompressed page and its allocation charge. String vectors keep
+/// the charge alive for as long as they retain pointers into the page.
+#[derive(Debug, Default)]
+pub struct PageData {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) reservation: Option<roastedduck_buffer::MemoryReservation>,
+}
+
+impl std::ops::Deref for PageData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl std::ops::DerefMut for PageData {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+impl From<Vec<u8>> for PageData {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self { bytes, reservation: None }
+    }
+}
+
+pub type PageBlock = std::sync::Arc<PageData>;
 
 /// A position inside a shared page block, for decoders that outlive one call.
 #[derive(Clone, Debug, Default)]
@@ -726,7 +753,7 @@ mod tests {
     use super::*;
 
     fn cursor(data: &[u8]) -> BlockCursor {
-        BlockCursor::new(std::sync::Arc::new(data.to_vec()), 0..data.len())
+        BlockCursor::new(std::sync::Arc::new(data.to_vec().into()), 0..data.len())
     }
 
     #[test]

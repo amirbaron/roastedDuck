@@ -401,6 +401,12 @@ impl std::fmt::Debug for BlockHandle {
 }
 
 impl BlockHandle {
+    /// Heap storage of a block descriptor and the shared memory state
+    /// it owns. The buffer contents are charged independently.
+    pub const fn metadata_size() -> usize {
+        size_of::<Self>() + size_of::<BlockMemory>()
+    }
+
     pub(crate) fn new(
         block_id: BlockId,
         block_manager: Option<Arc<dyn BlockManager>>,

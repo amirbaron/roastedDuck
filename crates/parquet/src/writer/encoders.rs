@@ -326,7 +326,7 @@ mod tests {
 
     fn cursor(data: Vec<u8>) -> BlockCursor {
         let len = data.len();
-        BlockCursor::new(Arc::new(data), 0..len)
+        BlockCursor::new(Arc::new(data.into()), 0..len)
     }
 
     #[test]

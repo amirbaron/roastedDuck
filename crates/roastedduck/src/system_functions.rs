@@ -2093,6 +2093,7 @@ const EXTERNAL_FILE_CACHE_COLUMNS: Columns = &[
     ("nr_bytes", bigint),
     ("location", bigint),
     ("loaded", boolean),
+    ("spilled", boolean),
 ];
 
 /// `duckdb_external_file_cache()` (`DuckDBExternalFileCacheFunction`): the cached ranges
@@ -2111,6 +2112,7 @@ fn external_file_cache_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> 
                 bigint(entry.nr_bytes),
                 bigint(entry.location),
                 Value::boolean(entry.loaded),
+                Value::boolean(entry.spilled),
             ])
         })
         .collect::<Result<_>>()

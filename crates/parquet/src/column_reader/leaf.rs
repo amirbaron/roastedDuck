@@ -15,7 +15,7 @@ use super::values::{
 };
 use crate::compression::decompress;
 use crate::decode::{
-    BlockCursor, BssDecoder, ByteBuffer, DbpDecoder, PageBlock, RleBpDecoder, compute_bit_width,
+    BlockCursor, BssDecoder, ByteBuffer, DbpDecoder, PageBlock, PageData, RleBpDecoder, compute_bit_width,
     runtime_error,
 };
 use crate::file::{ParquetFile, ReadHead};
@@ -34,6 +34,7 @@ struct ChunkBuffer {
     /// The file offset of `data[0]`.
     start: u64,
     data: Vec<u8>,
+    reservation: Option<roastedduck_buffer::MemoryReservation>,
     /// The chunk, or the selected page runs when a page index is active.
     heads: Vec<Arc<ReadHead>>,
 }
@@ -63,6 +64,14 @@ impl ChunkBuffer {
 
     /// Loads `len` bytes at `offset`, reusing the buffer's allocation.
     fn load(&mut self, file: &ParquetFile, offset: u64, len: usize) -> Result<()> {
+        if self.data.capacity() < len {
+            self.data = Vec::new();
+            self.reservation = None;
+            self.reservation = file.reserve_page(len)?;
+            self.data.try_reserve_exact(len).map_err(|_| Error::new(
+                roastedduck_common::ErrorKind::OutOfMemory, format!("Failed to allocate read buffer of size {len}"),
+            ))?;
+        }
         resize_uninitialized(&mut self.data, len);
         self.start = offset;
         let result = file.read_exact_at(&mut self.data, offset);
@@ -118,9 +127,12 @@ impl ChunkBuffer {
                 return Ok((header, reader.position()));
             }
         }
-        // Load the rest of the chunk (or file) from the header on.
+        // A synchronous read starts with a bounded header request. Grow
+        // only when this header straddles the previous read, never based
+        // on the size of an unrelated compressed page.
         let available = file.size().saturating_sub(offset) as usize;
-        let len = available.min(MIN_FETCH.max(self.data.len() * 2));
+        let partial = loaded_end.saturating_sub(offset).min(self.data.len() as u64) as usize;
+        let len = available.min(MIN_FETCH.max(partial.saturating_mul(2)));
         self.bytes(file, offset, len)?;
         let mut reader = CompactReader::new(&self.data[..]);
         let header = PageHeader::read(&mut reader)?;
@@ -551,25 +563,6 @@ impl LeafReader {
         Ok(())
     }
 
-    /// Loads the chunk bytes on the first page read, unless a prefetched range holds
-    /// them. With a page index the pages are loaded as they are read, so that the
-    /// skipped ones are not.
-    fn ensure_chunk_loaded(&mut self) -> Result<()> {
-        if !self.chunk.data.is_empty()
-            || self.chunk.head_holds(self.chunk.start, self.chunk_len)
-            || self.page_index.is_some()
-        {
-            return Ok(());
-        }
-        let start = self.chunk.start;
-        let len = self.chunk_len as usize;
-        if len > 0 {
-            let file = Arc::clone(&self.context.file);
-            self.chunk.load(&file, start, len)?;
-        }
-        Ok(())
-    }
-
     /// Registers the column chunk for prefetching (`ColumnReader::RegisterPrefetch` at
     /// `FileOffset()`).
     pub fn register_prefetch(
@@ -639,7 +632,6 @@ impl LeafReader {
         self.decoding = PageDecoding::Invalid;
         self.defines = None;
         self.repeats = None;
-        self.ensure_chunk_loaded()?;
         self.cache_page_header_range(self.chunk_read_offset)?;
         let file = Arc::clone(&self.context.file);
         let header_location = self.chunk_read_offset;
@@ -768,7 +760,7 @@ impl LeafReader {
         let uncompressed = header.uncompressed_page_size as usize;
         let compressed = self.payload_size(header);
         let codec = self.codec;
-        let mut block = self.take_block(uncompressed + 1);
+        let mut block = self.take_block(uncompressed + 1)?;
         if codec == CompressionCodec::UNCOMPRESSED {
             if compressed != uncompressed {
                 return Err(self.page_size_mismatch(uncompressed, compressed));
@@ -797,7 +789,7 @@ impl LeafReader {
         let v2 = header.data_page_header_v2.clone().unwrap_or_default();
         let uncompressed_size = header.uncompressed_page_size as usize;
         let compressed_size = self.payload_size(header);
-        let mut block = self.take_block(uncompressed_size + 1);
+        let mut block = self.take_block(uncompressed_size + 1)?;
         let is_uncompressed = v2.is_compressed == Some(false) || self.codec == CompressionCodec::UNCOMPRESSED;
         if is_uncompressed {
             if compressed_size != uncompressed_size {
@@ -857,20 +849,32 @@ impl LeafReader {
     /// A buffer of `len` bytes for the next page, reusing the current page's when no
     /// vector references it any more (DuckDB's `ResizeableBuffer`). Its content is
     /// unspecified, except for the last byte (the padding), which is zero.
-    fn take_block(&mut self, len: usize) -> Vec<u8> {
+    fn take_block(&mut self, len: usize) -> Result<PageData> {
         let mut block = Arc::try_unwrap(std::mem::take(&mut self.block)).unwrap_or_default();
         self.block_position = 0;
         self.block_end = 0;
-        resize_uninitialized(&mut block, len);
+        if block.bytes.capacity() < len {
+            // Reset before growing and charge the actual power-of-two
+            // allocation, including the decoder's lookahead byte.
+            block = PageData::default();
+            let capacity = len
+                .checked_next_power_of_two()
+                .ok_or_else(|| Error::invalid_input("Parquet page too large"))?;
+            block.reservation = self.context.file.reserve_page(capacity)?;
+            block.bytes.try_reserve_exact(capacity).map_err(|_| Error::new(
+                roastedduck_common::ErrorKind::OutOfMemory, format!("Failed to allocate page of size {capacity}"),
+            ))?;
+        }
+        resize_uninitialized(&mut block.bytes, len);
         if let Some(last) = block.last_mut() {
             *last = 0;
         }
-        block
+        Ok(block)
     }
 
     /// Makes `block` the current page. Its last byte is a zeroed guard for lookahead and
     /// not part of the payload (`AllocateBlock`).
-    fn set_block(&mut self, block: Vec<u8>) {
+    fn set_block(&mut self, block: PageData) {
         self.block_end = block.len().saturating_sub(1);
         self.block = Arc::new(block);
         self.block_position = 0;
@@ -1066,6 +1070,7 @@ impl LeafReader {
         if !is_fixed {
             total = total.checked_add(prefixes.len() * 4).ok_or_else(too_large)?;
         }
+        let reservation = self.context.file.reserve_page(total)?;
         let mut output = Vec::new();
         output
             .try_reserve_exact(total)
@@ -1093,7 +1098,7 @@ impl LeafReader {
         }
         self.block_position = position;
         Ok(PageDecoding::DeltaByteArray {
-            block: Arc::new(output),
+            block: Arc::new(PageData { bytes: output, reservation }),
             position: 0,
         })
     }

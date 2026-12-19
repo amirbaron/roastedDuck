@@ -1384,6 +1384,40 @@ impl DatabaseInstance {
                 buffer_manager.set_enable_fsst_vectors(enable);
                 Ok(())
             }
+            "external_file_cache_local_max_block_size"
+            | "external_file_cache_remote_max_block_size"
+            | "external_file_cache_remote_min_block_size" => {
+                let bytes = value
+                    .map(|value| ValueCast::default_cast_as(value, &LogicalType::UBIGINT))
+                    .transpose()?
+                    .and_then(|value| value.as_u64());
+                match name.as_str() {
+                    "external_file_cache_local_max_block_size" => self
+                        .external_file_cache
+                        .set_max_block_size(false, bytes.unwrap_or(16 << 10)),
+                    "external_file_cache_remote_max_block_size" => self
+                        .external_file_cache
+                        .set_max_block_size(true, bytes.unwrap_or(2 << 20)),
+                    _ => self
+                        .external_file_cache
+                        .set_remote_min_block_size(bytes.unwrap_or(4096)),
+                }
+                Ok(())
+            }
+            "external_file_cache_request_sizing" => {
+                self.external_file_cache
+                    .set_request_sizing(value.and_then(Value::as_str).unwrap_or("AUTO"));
+                Ok(())
+            }
+            "external_file_cache_spill" => {
+                let enable = value
+                    .map(|value| ValueCast::default_cast_as(value, &LogicalType::BOOLEAN))
+                    .transpose()?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                self.external_file_cache.set_spill(enable);
+                Ok(())
+            }
             "cache_local_files" => {
                 let enable = value
                     .map(|value| ValueCast::default_cast_as(value, &LogicalType::BOOLEAN))
