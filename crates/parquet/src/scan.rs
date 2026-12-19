@@ -82,6 +82,9 @@ pub use roastedduck_csv::multi_file::{
     COLUMN_IDENTIFIER_FILE_INDEX, COLUMN_IDENTIFIER_FILE_ROW_NUMBER, COLUMN_IDENTIFIER_FILENAME,
 };
 
+/// DuckDB's Parquet-specific virtual column identifier.
+pub const COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER: u64 = (1 << 63) + 12;
+
 /// `MultiFileScanStats`: the statistics of a column from the metadata already read
 /// while binding: of the single file, or merged over all files with `union_by_name`.
 fn read_parquet_statistics(bind_data: Option<&dyn FunctionData>, column: u64) -> Result<Option<Box<dyn Any + Send>>> {
@@ -252,7 +255,7 @@ fn read_parquet_partition_stats(
 }
 
 /// `MultiFileGetVirtualColumns`: `filename` (unless the `filename` option names a real
-/// column), `file_index` and Parquet's `file_row_number`.
+/// column), `file_index` and Parquet's file-relative row and row group numbers.
 fn read_parquet_virtual_columns(
     bind_data: Option<&dyn FunctionData>,
 ) -> Vec<(u64, roastedduck_common::ByteString, LogicalType)> {
@@ -264,6 +267,11 @@ fn read_parquet_virtual_columns(
         COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
         "file_row_number".into(),
         LogicalType::BIGINT,
+    ));
+    result.push((
+        COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER,
+        "file_row_group_number".into(),
+        LogicalType::UBIGINT,
     ));
     result
 }
@@ -364,7 +372,7 @@ impl ParquetBindData {
     fn column_type(&self, id: u64) -> LogicalType {
         match id {
             COLUMN_IDENTIFIER_FILENAME => LogicalType::VARCHAR,
-            COLUMN_IDENTIFIER_FILE_INDEX => LogicalType::UBIGINT,
+            COLUMN_IDENTIFIER_FILE_INDEX | COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER => LogicalType::UBIGINT,
             COLUMN_IDENTIFIER_FILE_ROW_NUMBER => LogicalType::BIGINT,
             _ => usize::try_from(id)
                 .ok()
@@ -694,6 +702,8 @@ pub(crate) fn bind_files_with_client(
 /// `MultiFileColumnMapper::CreateMapping`).
 #[derive(Debug)]
 enum ColumnSource {
+    /// Constant within a row group, including every page of that group.
+    RowGroupNumber,
     /// Output `index` of the reader scan, cast to the global type if needed.
     Reader {
         index: usize,
@@ -1113,6 +1123,10 @@ fn prepare_file(
                 sources.push(ColumnSource::Constant(Value::ubigint(file_index as u64)));
                 continue;
             }
+            COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER => {
+                sources.push(ColumnSource::RowGroupNumber);
+                continue;
+            }
             COLUMN_IDENTIFIER_FILE_ROW_NUMBER => true,
             _ => usize::try_from(global_id).is_ok_and(|global| data.file_row_number_idx == Some(global)),
         };
@@ -1253,11 +1267,13 @@ fn prepare_file(
     // columns) on the chunks it returns.
     let mut skip_file = false;
     let mut prune_filters = Vec::new();
+    let mut group_filters = Vec::new();
     let mut reader_filters = TableFilterSet::default();
     let mut chunk_filters = Vec::new();
     if let Some(filters) = &data.filters {
         for (&position, filter) in &filters.filters {
             match sources.get(position) {
+                Some(ColumnSource::RowGroupNumber) => group_filters.push(filter),
                 Some(ColumnSource::Constant(value)) => {
                     if !crate::filter::constant_passes(filter, value)? {
                         skip_file = true;
@@ -1277,7 +1293,19 @@ fn prepare_file(
     }
     let mut row_groups = Vec::new();
     if !skip_file {
-        for group in 0..reader.num_row_groups() {
+        'groups: for group in 0..reader.num_row_groups() {
+            for filter in &group_filters {
+                // Optional IN filters only participate in statistics pruning.
+                // The value is exact, even for a partial final row group.
+                use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult};
+                let value = Value::ubigint(group as u64);
+                if matches!(
+                    filter.check_statistics(&BaseStatistics::from_constant(&value)),
+                    FilterPropagateResult::FilterAlwaysFalse | FilterPropagateResult::FilterFalseOrNull
+                ) || !crate::filter::constant_passes(filter, &value)? {
+                    continue 'groups;
+                }
+            }
             if !crate::filter::prune_row_group(
                 &reader,
                 group,
@@ -1289,8 +1317,8 @@ fn prepare_file(
             }
         }
     }
-    let rows_only = scan_columns
-        .is_empty()
+    // A row-group-only projection still needs the boundaries of each group.
+    let rows_only = (scan_columns.is_empty() && !sources.iter().any(|source| matches!(source,ColumnSource::RowGroupNumber)))
         .then(|| if skip_file { 0 } else { reader.num_rows() });
     Ok(PreparedFile {
         reader,
@@ -1310,6 +1338,7 @@ fn prepare_file(
 fn assemble_chunk(
     data: &ParquetBindData,
     file_index: usize,
+    row_group: Option<usize>,
     sources: &[ColumnSource],
     filters: &[(usize, TableFilter)],
     scan_output: &[Vector],
@@ -1333,6 +1362,9 @@ fn assemble_chunk(
                     )?,
                 }
             }
+            ColumnSource::RowGroupNumber => Vector::constant(&Value::ubigint(
+                row_group.ok_or_else(|| Error::internal("Missing current Parquet row group"))? as u64,
+            ))?,
             ColumnSource::Constant(value) => Vector::constant(value)?,
         });
     }
@@ -1548,6 +1580,7 @@ fn read_parquet_parallel_scan(
                 if let Some(output) = assemble_chunk(
                     data,
                     local.file_index,
+                    local.state.as_ref().and_then(ReaderScanState::file_row_group),
                     &file.sources,
                     &file.chunk_filters,
                     &local.scan_output,
@@ -1765,6 +1798,7 @@ fn read_parquet_scan(
         if let Some(output) = assemble_chunk(
             data,
             state.file_index,
+            file.state.file_row_group(),
             &file.sources,
             &file.filters,
             &state.scan_output,

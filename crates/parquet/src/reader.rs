@@ -487,6 +487,12 @@ pub struct PageIndexScan {
 }
 
 impl ReaderScanState {
+    /// The ordinal in the file, independent of pruning and scan restarts.
+    pub(crate) fn file_row_group(&self) -> Option<usize> {
+        self.group_indexes.get(self.current_group?).copied()
+    }
+
+
     /// Restarts the scan on `row_groups`, reusing the column readers.
     pub fn restart(&mut self, row_groups: Vec<usize>) {
         self.group_indexes = row_groups;
