@@ -540,6 +540,8 @@ test/issues/rigger/test_value_binop.test
 test/issues/rigger/timestamp_overflow.test
 test/issues/rigger/zonemap_column_out_of_range.test
 test/ldbc/ldbc-empty.test
+test/optimizer/aggregate_reuse.test
+test/optimizer/avg_rewrite_profitability.test
 test/optimizer/case_simplification.test
 test/optimizer/case_simplification_errors.test
 test/optimizer/catalog_function_binding.test
@@ -568,6 +570,7 @@ test/optimizer/constant_order_normalization.test
 test/optimizer/contains_to_in_clause.test
 test/optimizer/csv_pushdown.test
 test/optimizer/cte_inlining.test
+test/optimizer/cte_statistics_propagation.test
 test/optimizer/deliminator.test
 test/optimizer/deliminator_nullability.test
 test/optimizer/distributivity_rule.test
@@ -644,6 +647,9 @@ test/optimizer/optimize_unsigned_vs_signed_ints.test
 test/optimizer/ordered_aggregate.test
 test/optimizer/outer_join_simplification_anti_on_filter.test
 test/optimizer/partial_aggregate_precomputation.test
+test/optimizer/partial_aggregate_pushdown.test
+test/optimizer/partial_aggregate_pushdown_serialized_plan.test
+test/optimizer/partial_aggregate_pushdown_throwing_argument.test
 test/optimizer/partition_stats_prepared.test
 test/optimizer/perfect_ht.test
 test/optimizer/prefer_final_projected_columns_on_probe_side.test
@@ -692,6 +698,7 @@ test/optimizer/pushdown/timestamp_to_date_infinity_pushdown.test
 test/optimizer/pushdown/timestamp_to_date_pushdown.test
 test/optimizer/pushdown/type_pushdown_projection_index.test
 test/optimizer/pushdown/type_pushdown_virtual_column.test
+test/optimizer/pushdown/volatile_filter_aggregate_distinct.test
 test/optimizer/pushdown_semi_anti_join.test
 test/optimizer/pushdown_set_op.test
 test/optimizer/recursive_cte_projection_join_order.test
@@ -738,6 +745,7 @@ test/optimizer/statistics/string_expression_filter_pruning.test
 test/optimizer/statistics/union_group_cardinality.test
 test/optimizer/stats_non_numeric_cast.test
 test/optimizer/struct_cast_can_throw_reordering.test
+test/optimizer/test_aggregate_function_rewrite.test
 test/optimizer/test_try_cast_decimal.test
 test/optimizer/timestamp_comparisons.test
 test/optimizer/topn/complex_top_n.test
@@ -3617,6 +3625,7 @@ test/sql/optimizer/secure_view_join_order.test
 test/sql/optimizer/secure_view_pushdown.test
 test/sql/optimizer/secure_view_pushdown_compression.test
 test/sql/optimizer/secure_view_statistics.test
+test/sql/optimizer/self_join_aggregate.test
 test/sql/optimizer/string_stats_merge_truncated_prefix.test
 test/sql/optimizer/struct_extract_cast_filter.test
 test/sql/optimizer/struct_extract_struct_pack_collation.test
@@ -4241,6 +4250,7 @@ test/sql/show_select/test_summarize_quoted.test
 test/sql/show_select/test_summarize_temporal_ns.test
 test/sql/sql_export/aggregate_literals.test
 test/sql/sql_export/aggregate_results.test
+test/sql/sql_export/aggregate_topn_rewrites.test
 test/sql/sql_export/alias.test
 test/sql/sql_export/basic_plan_shapes.test
 test/sql/sql_export/call_values.test
