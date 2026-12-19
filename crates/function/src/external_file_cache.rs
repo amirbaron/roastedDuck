@@ -170,6 +170,7 @@ pub struct ExternalFileCache {
     buffer_manager: BufferManager,
     /// `enable_external_file_cache`.
     enable: AtomicBool,
+    cache_local_files: AtomicBool,
     /// Incremented whenever the cache is enabled or disabled.
     generation: AtomicU64,
     /// The cached files by path (the object cache entries of DuckDB's cache).
@@ -182,6 +183,7 @@ impl ExternalFileCache {
         Self {
             buffer_manager,
             enable: AtomicBool::new(enable),
+            cache_local_files: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             files: Mutex::default(),
         }
@@ -194,6 +196,16 @@ impl ExternalFileCache {
     /// `IsEnabled`.
     pub fn is_enabled(&self) -> bool {
         self.enable.load(Ordering::Acquire)
+    }
+
+    /// `ExternalFileCache::ShouldCacheFile`. The OS normally caches local
+    /// files. The database cache can opt in independently of remote IO.
+    pub fn should_cache_file(&self, path: &[u8]) -> bool {
+        self.cache_local_files.load(Ordering::Acquire) || crate::file_system::is_remote_file(path)
+    }
+
+    pub fn set_cache_local_files(&self, enable: bool) {
+        self.cache_local_files.store(enable, Ordering::Release);
     }
 
     /// `SetEnabled`: disabling drops every cached file.

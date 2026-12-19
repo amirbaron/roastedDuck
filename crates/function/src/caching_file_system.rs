@@ -51,8 +51,7 @@ fn native_io_reason(error: &std::io::Error) -> roastedduck_common::ByteString {
 struct OpenFile {
     file: ReadFile,
     size: u64,
-    /// Microseconds since the epoch, at a resolution of seconds (`Timestamp::FromEpochSeconds`
-    /// of `st_mtime`).
+    /// Microseconds since the Unix epoch, including the fraction of the second.
     last_modified: i64,
     /// The device, inode, size and modification time (`GetPosixVersionTag`), hex-encoded.
     version_tag: String,
@@ -60,7 +59,10 @@ struct OpenFile {
 
 #[derive(Debug)]
 enum ReadFile {
-    Local(File),
+    Local {
+        file: File,
+        logger: Option<crate::logging::FileSystemLogger>,
+    },
     Memory(Arc<[u8]>),
     Registered(Arc<dyn crate::registered_files::FileHandle>),
 }
@@ -112,7 +114,10 @@ impl OpenFile {
         })?;
         let (last_modified, version_tag) = file_version(&metadata);
         Ok(Self {
-            file: ReadFile::Local(file),
+            file: ReadFile::Local {
+                file,
+                logger: crate::logging::FileSystemLogger::open(path),
+            },
             size: metadata.len(),
             last_modified,
             version_tag,
@@ -141,23 +146,43 @@ impl OpenFile {
             buffer.copy_from_slice(&bytes[start..start + buffer.len()]);
             return Ok(());
         }
-        let ReadFile::Local(file) = &self.file else {
+        let ReadFile::Local { file, logger } = &self.file else {
             return Err(Error::internal("Missing local file handle"));
         };
         read_exact_at(file, buffer, location).map_err(|error| {
             io_error(roastedduck_common::byte_format!(
                 "Could not read from file \"{path}\": {error}"
             ))
-        })
+        })?;
+        // Log the actual local read, after cache lookup and any gap
+        // expansion. Registered handles are responsible for their own IO.
+        if let Some(logger) = logger {
+            logger.read(buffer.len() as u64, location);
+        }
+        Ok(())
     }
 }
 
-/// The modification time (microseconds, whole seconds) and version tag of a file.
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        if let ReadFile::Local {
+            logger: Some(logger), ..
+        } = &self.file
+        {
+            logger.close();
+        }
+    }
+}
+
+/// The modification time in microseconds and the version tag of a file.
 #[cfg(unix)]
 pub fn file_version(metadata: &std::fs::Metadata) -> (i64, String) {
     use std::fmt::Write as _;
     use std::os::unix::fs::MetadataExt;
-    let last_modified = metadata.mtime().saturating_mul(1_000_000);
+    let last_modified = metadata
+        .mtime()
+        .saturating_mul(1_000_000)
+        .saturating_add(metadata.mtime_nsec() / 1_000);
     let mut version_tag = String::with_capacity(64);
     for part in [
         metadata.dev(),
@@ -297,7 +322,10 @@ impl CachingFileHandle {
         validation: CacheValidationMode,
         direct_io: bool,
     ) -> Result<Self> {
-        let cached_file = cache.as_ref().map(|cache| cache.get_or_create_cached_file(path));
+        let cached_file = cache
+            .as_ref()
+            .filter(|cache| cache.should_cache_file(path))
+            .map(|cache| cache.get_or_create_cached_file(path));
         let handle = Self {
             direct_io,
             validate: validation.should_validate(path),
@@ -307,7 +335,7 @@ impl CachingFileHandle {
             cache,
         };
         let cached_ranges = cached_file.is_some_and(|file| !file.read().ranges.is_empty());
-        if !handle.cache_enabled() || handle.validate || !cached_ranges {
+        if !handle.cache_enabled() || handle.validate() || !cached_ranges {
             handle.file_handle()?;
         }
         Ok(handle)
@@ -318,12 +346,18 @@ impl CachingFileHandle {
     }
 
     fn cache_enabled(&self) -> bool {
-        self.cache.as_ref().is_some_and(|cache| cache.is_enabled())
+        self.cache
+            .as_ref()
+            .is_some_and(|cache| cache.is_enabled() && cache.should_cache_file(&self.path))
     }
 
     /// Whether cached data is checked against the file (`Validate`).
     pub fn validate(&self) -> bool {
         self.validate
+            || self
+                .cache
+                .as_ref()
+                .is_none_or(|cache| !cache.should_cache_file(&self.path))
     }
 
     fn current_cached_file(&self) -> Option<Arc<CachedFile>> {
@@ -341,14 +375,14 @@ impl CachingFileHandle {
         let open = Arc::new(OpenFile::open(&self.path, self.direct_io)?);
         if let Some(cached_file) = cached_file {
             let mut state = cached_file.write();
-            if !CachedFile::is_valid(&state, self.validate, &open.version_tag, open.last_modified) {
+            if !CachedFile::is_valid(&state, self.validate(), &open.version_tag, open.last_modified) {
                 state.ranges.clear();
             }
             state.file_size = open.size;
             state.last_modified = open.last_modified;
             state.version_tag.clone_from(&open.version_tag);
             state.can_seek = true;
-            state.on_disk_file = matches!(open.file, ReadFile::Local(_));
+            state.on_disk_file = matches!(open.file, ReadFile::Local { .. });
         }
         *file = Some(Arc::clone(&open));
         Ok(open)
@@ -380,7 +414,7 @@ impl CachingFileHandle {
         cached: impl Fn(&crate::external_file_cache::CachedFileState) -> T,
         file: impl Fn(&OpenFile) -> T,
     ) -> Result<T> {
-        if !self.validate
+        if !self.validate()
             && let Some(cached_file) = self.ensure_cached_file_current()?
         {
             return Ok(cached(&cached_file.read()));
@@ -396,7 +430,7 @@ impl CachingFileHandle {
     pub fn on_disk_file(&self) -> Result<bool> {
         self.property(
             |state| state.on_disk_file,
-            |file| matches!(file.file, ReadFile::Local(_)),
+            |file| matches!(file.file, ReadFile::Local { .. }),
         )
     }
 
@@ -438,9 +472,9 @@ impl CachingFileHandle {
         match &*lock(&self.file) {
             Some(open) => (
                 open.version_tag.clone(),
-                self.validate && open.version_tag.is_empty() && open.last_modified == 0,
+                self.validate() && open.version_tag.is_empty() && open.last_modified == 0,
             ),
-            None => (String::new(), self.validate),
+            None => (String::new(), self.validate()),
         }
     }
 
@@ -454,7 +488,7 @@ impl CachingFileHandle {
         let len = usize::try_from(nr_bytes).map_err(|_| Error::internal("read larger than memory"))?;
         let (version_tag, no_validation_metadata) = self.validation_metadata();
         let cache = match &self.cache {
-            Some(cache) if cache.is_enabled() && !no_validation_metadata => cache,
+            Some(cache) if self.cache_enabled() && !no_validation_metadata => cache,
             // Only cache when the cache is on and the file can be validated.
             _ => {
                 let mut bytes = vec![0; len];
@@ -689,7 +723,35 @@ mod tests {
 
     fn cache() -> Arc<ExternalFileCache> {
         let buffer_manager = BufferManager::new(BufferManagerConfig::default()).unwrap();
-        Arc::new(ExternalFileCache::new(buffer_manager, true))
+        let cache = Arc::new(ExternalFileCache::new(buffer_manager, true));
+        cache.set_cache_local_files(true);
+        cache
+    }
+
+    #[test]
+    fn local_files_require_opt_in_and_fresh_metadata_when_uncached() -> Result<()> {
+        let cache = Arc::new(ExternalFileCache::new(
+            BufferManager::new(BufferManagerConfig::default())?,
+            true,
+        ));
+        let path = test_file("local-opt-in", 4096);
+        assert!(cache.should_cache_file(b"https://example.org/data.parquet"));
+        let file = CachingFileHandle::open(Some(cache.clone()), &path, CacheValidationMode::NoValidation)?;
+        assert!(file.validate());
+        assert!(!file.caches_reads());
+        assert_eq!(file.read(32, 17)?.bytes()[0], 17);
+        assert!(cache.cached_file_information().is_empty());
+        cache.set_cache_local_files(true);
+        assert!(file.caches_reads());
+        assert_eq!(file.read(32, 17)?.bytes()[0], 17);
+        assert_eq!(cache.cached_file_information().len(), 1);
+        cache.set_cache_local_files(false);
+        std::fs::write(&path, [5u8; 128]).unwrap();
+        let reopened = CachingFileHandle::open(Some(cache), &path, CacheValidationMode::NoValidation)?;
+        assert_eq!(reopened.file_size()?, 128);
+        assert_eq!(reopened.read(32, 17)?.bytes(), &[5u8; 32]);
+        std::fs::remove_file(path).unwrap();
+        Ok(())
     }
 
     fn open(

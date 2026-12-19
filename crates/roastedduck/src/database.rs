@@ -1384,6 +1384,15 @@ impl DatabaseInstance {
                 buffer_manager.set_enable_fsst_vectors(enable);
                 Ok(())
             }
+            "cache_local_files" => {
+                let enable = value
+                    .map(|value| ValueCast::default_cast_as(value, &LogicalType::BOOLEAN))
+                    .transpose()?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                self.external_file_cache.set_cache_local_files(enable);
+                Ok(())
+            }
             "enable_external_file_cache" => {
                 // `EnableExternalFileCacheSetting::OnSet`.
                 let enable = match value {
