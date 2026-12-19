@@ -38,6 +38,7 @@ pub struct PhysicalPiecewiseMergeJoin {
     join_type: JoinType,
     /// The conditions, range conditions first.
     conditions: Vec<JoinCondition>,
+    predicate: Option<Expression>,
     /// Whether the first condition sorts descending (`>`/`>=`).
     descending: bool,
     left_types: Vec<LogicalType>,
@@ -89,11 +90,17 @@ impl PhysicalPiecewiseMergeJoin {
             filters,
             join_type,
             conditions,
+            predicate: None,
             descending,
             left_types: left.types().to_vec(),
             right_types: right.types().to_vec(),
             children: [left, right],
         })
+    }
+
+    pub(crate) fn with_predicate(mut self, predicate: Option<Expression>) -> Self {
+        self.predicate = predicate;
+        self
     }
 
     fn left_expressions(&self) -> Vec<Expression> {
@@ -345,6 +352,15 @@ impl PhysicalPiecewiseMergeJoin {
                     sel = passing.iter().map(|&i| sel[i as usize]).collect();
                 }
             }
+            if let Some(predicate) = &mut state.predicate {
+                super::range_join::filter_candidate_pairs(
+                    predicate,
+                    &state.lhs_payload,
+                    Some(&state.lsel),
+                    &rhs_input,
+                    &mut sel,
+                )?;
+            }
             let left_rows: Vec<u32> = sel.iter().map(|&i| state.lsel[i as usize]).collect();
             for &row in &left_rows {
                 state.left_outer.set_match(row as usize);
@@ -522,7 +538,12 @@ impl PhysicalOperator for PhysicalPiecewiseMergeJoin {
     }
 
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
-        super::comparison_join_params(self.join_type, &self.conditions, estimated_cardinality)
+        super::comparison_join_params_with_predicate(
+            self.join_type,
+            &self.conditions,
+            self.predicate.as_ref(),
+            estimated_cardinality,
+        )
     }
 }
 
@@ -622,6 +643,7 @@ pub struct MergeJoinProbeState {
     lsel: Vec<u32>,
     rsel: Vec<u32>,
     rhs_executor: ExpressionExecutor,
+    predicate: Option<ExpressionExecutor>,
     decode_buffer: Vec<u8>,
 }
 
@@ -668,6 +690,10 @@ impl Operator for PhysicalPiecewiseMergeJoin {
             lsel: Vec::with_capacity(STANDARD_VECTOR_SIZE),
             rsel: Vec::with_capacity(STANDARD_VECTOR_SIZE),
             rhs_executor: ExpressionExecutor::new(self.right_expressions()),
+            predicate: self
+                .predicate
+                .clone()
+                .map(|expr| ExpressionExecutor::new(vec![expr])),
             decode_buffer: Vec::new(),
         })
     }

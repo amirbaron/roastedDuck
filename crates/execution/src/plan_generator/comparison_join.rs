@@ -130,6 +130,16 @@ fn has_equality(conditions: &[JoinCondition]) -> Result<(bool, usize)> {
     Ok((equality, ranges))
 }
 
+/// Maps the column references of `expression` through `map`.
+pub(super) fn remap_references(expression: &mut Expression, map: &[u64]) {
+    if let ExpressionKind::Reference(reference) = &mut expression.kind
+        && let Some(&index) = map.get(reference.index as usize)
+    {
+        reference.index = index;
+    }
+    expression.for_each_child_mut(|child| remap_references(child, map));
+}
+
 /// Adds `offset` to every column reference in `expression` (`RewriteJoinCondition`).
 fn rewrite_join_condition(expression: &mut Expression, offset: u64) {
     if let ExpressionKind::Reference(reference) = &mut expression.kind {
@@ -196,46 +206,57 @@ pub(crate) fn create_comparison_join(
     cardinalities: (u64, u64),
 ) -> Result<PhysicalRef> {
     let settings = generator.join_settings();
-    let has_projection_maps = !join.left_projection_map.is_empty() || !join.right_projection_map.is_empty();
-    if has_projection_maps {
-        let uses_hash_join = !join.conditions.is_empty() && {
-            let (equality, ranges) = has_equality(&join.conditions)?;
-            let can_iejoin = ranges >= 2
-                && generator.working_tables.is_empty()
-                && !matches!(
-                    join.join_type,
-                    JoinType::Semi | JoinType::Anti | JoinType::RightAnti | JoinType::RightSemi | JoinType::Mark
-                );
-            equality && (join.predicate.is_some() || !(settings.prefer_range_joins && can_iejoin))
-        };
-        if !uses_hash_join {
-            // Only the hash join selects columns by projection map: plan the join over whole
-            // rows and project the mapped columns.
-            let (join_types, select_list) = projection_map_selection(
-                join.join_type,
-                left.types(),
-                right.types(),
-                &std::mem::take(&mut join.left_projection_map),
-                &std::mem::take(&mut join.right_projection_map),
-            )?;
-            let plan = create_comparison_join(generator, join, join_types, left, right, cardinalities)?;
-            return Ok(Arc::new(crate::operators::PhysicalProjection::new(types, select_list, plan)));
-        }
-    }
-    if join.conditions.is_empty() {
-        return Ok(Arc::new(PhysicalCrossProduct::new(types, left, right)));
-    }
     let (equality, ranges) = has_equality(&join.conditions)?;
     let mut can_merge = ranges > 0;
     let mut can_iejoin = ranges >= 2 && generator.working_tables.is_empty();
-    if matches!(
-        join.join_type,
-        JoinType::Semi | JoinType::Anti | JoinType::RightAnti | JoinType::RightSemi | JoinType::Mark
-    ) {
-        can_merge = can_merge && join.conditions.len() == 1;
-        can_iejoin = false;
+    match join.join_type {
+        JoinType::Semi | JoinType::Anti => {
+            can_merge &= join.conditions.len() == 1 && join.predicate.is_none();
+        }
+        JoinType::RightAnti | JoinType::RightSemi | JoinType::Mark => {
+            can_merge &= join.conditions.len() == 1 && join.predicate.is_none();
+            can_iejoin = false;
+        }
+        _ => {}
     }
-    let prefer_range_joins = settings.prefer_range_joins && can_iejoin && join.predicate.is_none();
+    let prefer_range_joins = settings.prefer_range_joins && can_iejoin;
+    let has_projection_maps = !join.left_projection_map.is_empty() || !join.right_projection_map.is_empty();
+    if has_projection_maps && (!equality || prefer_range_joins) {
+        // A non-hash join works on complete rows. Restore the candidate
+        // columns used by the predicate before projecting the result.
+        if let Some(predicate) = &mut join.predicate {
+            let columns = |width: usize, map: &[u64]| {
+                if map.is_empty() {
+                    (0..width as u64).collect::<Vec<_>>()
+                } else {
+                    map.to_vec()
+                }
+            };
+            let mut map = columns(left.types().len(), &join.left_projection_map);
+            map.extend(
+                columns(right.types().len(), &join.right_projection_map)
+                    .into_iter()
+                    .map(|i| i + left.types().len() as u64),
+            );
+            remap_references(predicate, &map);
+        }
+        let (join_types, select_list) = projection_map_selection(
+            join.join_type,
+            left.types(),
+            right.types(),
+            &std::mem::take(&mut join.left_projection_map),
+            &std::mem::take(&mut join.right_projection_map),
+        )?;
+        let plan = create_comparison_join(generator, join, join_types, left, right, cardinalities)?;
+        return Ok(Arc::new(crate::operators::PhysicalProjection::new(
+            types,
+            select_list,
+            plan,
+        )));
+    }
+    if join.conditions.is_empty() && join.predicate.is_none() {
+        return Ok(Arc::new(PhysicalCrossProduct::new(types, left, right)));
+    }
     if equality && !prefer_range_joins {
         return Ok(Arc::new(
             PhysicalHashJoin::new_with_residual(
@@ -272,25 +293,30 @@ pub(crate) fn create_comparison_join(
         can_iejoin = false;
     }
     if can_iejoin {
-        return Ok(Arc::new(PhysicalIEJoin::new(
-            types,
-            join.join_type,
-            join.conditions,
-            left,
-            right,
-        )?));
+        return Ok(Arc::new(
+            PhysicalIEJoin::new(types, join.join_type, join.conditions, left, right)?
+                .with_predicate(join.predicate),
+        ));
     }
     if can_merge {
-        return Ok(Arc::new(PhysicalPiecewiseMergeJoin::with_filters(
-            types,
-            join.join_type,
-            join.conditions,
-            left,
-            right,
-            join.join_filters,
-        )?));
+        return Ok(Arc::new(
+            PhysicalPiecewiseMergeJoin::with_filters(
+                types,
+                join.join_type,
+                join.conditions,
+                left,
+                right,
+                join.join_filters,
+            )?
+            .with_predicate(join.predicate),
+        ));
     }
-    if PhysicalNestedLoopJoin::is_supported(&join.conditions, join.join_type) {
+    let needs_pair_filter =
+        join.predicate.is_some() && matches!(join.join_type, JoinType::Semi | JoinType::Anti);
+    if !join.conditions.is_empty()
+        && !needs_pair_filter
+        && PhysicalNestedLoopJoin::is_supported(&join.conditions, join.join_type)
+    {
         return Ok(Arc::new(
             PhysicalNestedLoopJoin::new(
                 types,
@@ -311,6 +337,7 @@ pub(crate) fn create_comparison_join(
     let condition = conditions
         .into_iter()
         .map(JoinCondition::into_expression)
+        .chain(join.predicate)
         .reduce(|left, right| Expression::conjunction(ExpressionType::ConjunctionAnd, vec![left, right]))
         .ok_or_else(|| Error::internal("blockwise join without conditions"))?;
     Ok(Arc::new(PhysicalBlockwiseNLJoin::new(

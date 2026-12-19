@@ -18,6 +18,7 @@ use roastedduck_planner::operator::{JoinCondition, LogicalComparisonJoin};
 use roastedduck_planner::{Expression, ExpressionKind, LogicalOperator};
 use roastedduck_types::{LogicalType, LogicalTypeId};
 
+use super::comparison_join::remap_references;
 use super::PlanGenerator;
 use super::comparison_join::estimate_cardinality;
 use crate::operator::PhysicalRef;
@@ -46,16 +47,6 @@ const fn flip_comparison(comparison: ExpressionType) -> ExpressionType {
         ExpressionType::CompareGreaterthanorequalto => ExpressionType::CompareLessthanorequalto,
         other => other,
     }
-}
-
-/// Maps the column references of `expression` through `map`.
-fn remap_references(expression: &mut Expression, map: &[u64]) {
-    if let ExpressionKind::Reference(reference) = &mut expression.kind
-        && let Some(&index) = map.get(reference.index as usize)
-    {
-        reference.index = index;
-    }
-    expression.for_each_child_mut(|child| remap_references(child, map));
 }
 
 /// The overload of `functions` for `arguments`, bound (`BindFunction` +

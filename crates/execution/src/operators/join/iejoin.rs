@@ -50,6 +50,7 @@ pub struct PhysicalIEJoin {
     join_type: JoinType,
     /// The conditions, range conditions first.
     conditions: Vec<JoinCondition>,
+    predicate: Option<Expression>,
     /// Sort direction of the first two conditions (`lhs_orders`/`rhs_orders`).
     descending: [bool; 2],
     left_types: Vec<LogicalType>,
@@ -87,11 +88,17 @@ impl PhysicalIEJoin {
             types,
             join_type,
             conditions,
+            predicate: None,
             descending,
             left_types: left.types().to_vec(),
             right_types: right.types().to_vec(),
             children: [left, right],
         })
+    }
+
+    pub(crate) fn with_predicate(mut self, predicate: Option<Expression>) -> Self {
+        self.predicate = predicate;
+        self
     }
 
     fn side_expressions(&self, child: usize) -> Vec<Expression> {
@@ -135,7 +142,12 @@ impl PhysicalOperator for PhysicalIEJoin {
     }
 
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
-        super::comparison_join_params(self.join_type, &self.conditions, estimated_cardinality)
+        super::comparison_join_params_with_predicate(
+            self.join_type,
+            &self.conditions,
+            self.predicate.as_ref(),
+            estimated_cardinality,
+        )
     }
 }
 
@@ -217,9 +229,11 @@ impl Sink for PhysicalIEJoin {
         let child = global.child.load(Ordering::Acquire);
         let table = &mut global.tables[child];
         if (child == 1 && propagates_build_side(self.join_type))
-            || (child == 0 && is_left_outer_join(self.join_type))
+            || (child == 0
+                && (is_left_outer_join(self.join_type)
+                    || matches!(self.join_type, JoinType::Semi | JoinType::Anti)))
         {
-            // FULL/LEFT/RIGHT OUTER joins mark every row's matches.
+            // SEMI and ANTI, like outer joins, need matches across all block pairs.
             table.initialize_matches();
         }
         let result = if child == 1 && table.count() == 0 && empty_result_if_rhs_is_empty(self.join_type) {
@@ -742,6 +756,7 @@ pub struct IEJoinLocalSourceState {
     rsel: Vec<u32>,
     left_executor: ExpressionExecutor,
     right_executor: ExpressionExecutor,
+    predicate: Option<ExpressionExecutor>,
     decode_buffer: Vec<u8>,
 }
 
@@ -921,6 +936,13 @@ impl PhysicalIEJoin {
                 local.joiner = None;
                 return Ok(());
             }
+            let existence = matches!(self.join_type, JoinType::Semi | JoinType::Anti);
+            if existence && self.conditions.len() == 2 && self.predicate.is_none() {
+                for &row in &local.lsel {
+                    left_table.set_match(row as usize);
+                }
+                continue;
+            }
             // Found matches: extract them.
             let left_iterator = iterator_state(&mut local.left_iterator, left_table)?;
             left_iterator.repin();
@@ -956,6 +978,16 @@ impl PhysicalIEJoin {
                     let passing = select_join_tail(condition.comparison, &left, &right, sel.len())?;
                     sel = passing.iter().map(|&i| sel[i as usize]).collect();
                 }
+            }
+            if let Some(predicate) = &mut local.predicate {
+                super::range_join::filter_candidate_pairs(predicate, &lpayload, None, &rpayload, &mut sel)?;
+            }
+            if existence {
+                // Emit a probe at most once, after all candidate pairs are known.
+                for &i in &sel {
+                    left_table.set_match(local.lsel[i as usize] as usize);
+                }
+                continue;
             }
             let count = sel.len();
             // Merge the payloads.
@@ -1009,7 +1041,8 @@ impl PhysicalIEJoin {
         while outer.outer_idx < outer.outer_count {
             let row = outer.base + outer.outer_idx;
             outer.outer_idx += 1;
-            if !table.found_match[row].load(Ordering::Relaxed) {
+            let matched = table.found_match[row].load(Ordering::Relaxed);
+            if matched == (self.join_type == JoinType::Semi) {
                 outer_sel.push(row as u32);
                 if outer_sel.len() >= STANDARD_VECTOR_SIZE {
                     break;
@@ -1036,7 +1069,9 @@ impl PhysicalIEJoin {
             &mut local.decode_buffer,
         )?;
         let count = outer_sel.len();
-        let columns = if left {
+        let columns = if matches!(self.join_type, JoinType::Semi | JoinType::Anti) {
+            payload.into_columns()
+        } else if left {
             // Fill in NULLs to the right.
             let mut columns = payload.into_columns();
             columns.extend(null_columns(&self.right_types));
@@ -1180,6 +1215,10 @@ impl Source for PhysicalIEJoin {
             rsel: Vec::with_capacity(STANDARD_VECTOR_SIZE),
             left_executor: ExpressionExecutor::new(tail_expressions(0)),
             right_executor: ExpressionExecutor::new(tail_expressions(1)),
+            predicate: self
+                .predicate
+                .clone()
+                .map(|expr| ExpressionExecutor::new(vec![expr])),
             decode_buffer: Vec::new(),
         })
     }

@@ -1,4 +1,4 @@
-//! Join results checked against DuckDB 1.5.6 (`SET threads=1`), including row order where
+//! Join results from DuckDB 1.5.6 with 2.0.1 corrections (`SET threads=1`), including row order where
 //! DuckDB's is deterministic and the plans match.
 #![allow(clippy::unwrap_used)]
 
@@ -162,7 +162,7 @@ fn asof_join_nulls() {
 fn asof_join_not_distinct() {
     expect(
         "SELECT t.*, p.v FROM trades t ASOF JOIN prices p ON t.g IS NOT DISTINCT FROM p.g AND t.ts > p.ts ORDER BY ALL",
-        "1,3,a\n1,10,b\n1,NULL,b\n2,5,c",
+        "1,3,a\n1,10,b\n2,5,c\nNULL,7,d",
     );
 }
 
@@ -188,4 +188,53 @@ fn positional_join() {
         "SELECT * FROM (SELECT i FROM range(3) t(i)) POSITIONAL JOIN (SELECT s FROM r WHERE i < 5)",
         "0,r0\n1,r1\n2,r2\nNULL,r3\nNULL,r4",
     );
+}
+
+/// Keep the truth of the full predicate when the physical plan switches.
+/// DuckDB 2.0.1's blockwise and hash plans agree with these explicit pairs.
+#[test]
+fn range_join_keeps_later_candidates_and_null_safe_keys() {
+    let mut connection = connect();
+    connection
+        .query(
+            "SET threads=1; SET merge_join_threshold=0;
+        CREATE TABLE probes AS SELECT * FROM (VALUES (1,0,10,1),(2,11,13,2)) t(id,lo,hi,k);
+        CREATE TABLE candidates AS SELECT * FROM (VALUES (11,1,3,2),(12,2,4,3),(13,15,21,1)) t(id,lo,hi,k);",
+        )
+        .unwrap();
+    for threshold in [0, 10000] {
+        connection
+            .query(&format!("SET nested_loop_join_threshold={threshold}"))
+            .unwrap();
+        for (join, id) in [("SEMI", "1"), ("ANTI", "2")] {
+            let sql = format!(
+                "SELECT l.id FROM probes l {join} JOIN candidates r
+                ON l.lo<r.hi AND r.lo<=l.hi AND l.k<>r.k AND l.k+r.k=4"
+            );
+            let result = connection.query(&sql).unwrap();
+            assert_eq!(result.row_count(), 1, "{sql}");
+            assert_eq!(result.value(0, 0).to_varchar().unwrap(), id, "{sql}");
+        }
+    }
+    connection
+        .query(
+            "SET nested_loop_join_threshold=0;
+        UPDATE probes SET k=NULL WHERE id=1;
+        UPDATE candidates SET k=NULL WHERE id=11;",
+        )
+        .unwrap();
+    for prefer in [true, false] {
+        connection
+            .query(&format!("SET prefer_range_joins={prefer}"))
+            .unwrap();
+        let result = connection
+            .query(
+                "SELECT l.id,r.id FROM probes l JOIN candidates r
+            ON l.lo<r.hi AND r.lo<=l.hi AND l.k IS NOT DISTINCT FROM r.k",
+            )
+            .unwrap();
+        assert_eq!(result.row_count(), 1);
+        assert_eq!(result.value(0, 0).to_varchar().unwrap(), "1");
+        assert_eq!(result.value(1, 0).to_varchar().unwrap(), "11");
+    }
 }

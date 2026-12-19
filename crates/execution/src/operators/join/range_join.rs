@@ -99,7 +99,15 @@ fn merge_nulls(keys: &DataChunk, conditions: &[JoinCondition]) -> (Vector, usize
     let mut nulls = 0;
     let mut merged = false;
     for (index, column) in keys.columns().iter().enumerate() {
-        if index > 0 && conditions[index].comparison == ExpressionType::CompareDistinctFrom {
+        // Both DISTINCT comparisons have a defined result on NULLs.
+        // Leave them to the pairwise comparison instead of excluding
+        // their rows from the primary range search.
+        if index > 0
+            && matches!(
+                conditions[index].comparison,
+                ExpressionType::CompareDistinctFrom | ExpressionType::CompareNotDistinctFrom
+            )
+        {
             continue;
         }
         if column.validity().is_all_valid() {
@@ -564,4 +572,35 @@ pub(crate) fn select_join_tail(
     Ok((0..count as u32)
         .filter(|&row| values.get(row as usize) == Some(true))
         .collect())
+}
+
+/// Filter the pairs left by the range comparisons. Selection entries are
+/// positions in the original candidate batch, including after a preceding
+/// comparison discarded some pairs. The merge join's left payload still
+/// needs its match selection, while `IEJoin` already gathered both sides.
+pub(crate) fn filter_candidate_pairs(
+    predicate: &mut ExpressionExecutor,
+    left: &DataChunk,
+    left_rows: Option<&[u32]>,
+    right: &DataChunk,
+    candidates: &mut Vec<u32>,
+) -> Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut columns = if let Some(rows) = left_rows {
+        let selected: Vec<u32> = candidates.iter().map(|&idx| rows[idx as usize]).collect();
+        super::slice_columns(left, &selected)
+    } else {
+        super::slice_columns(left, candidates)
+    };
+    columns.extend(super::slice_columns(right, candidates));
+    let pairs = DataChunk::new(columns, candidates.len());
+    let mut matches = Vec::new();
+    predicate.select(&pairs, &mut matches)?;
+    for index in &mut matches {
+        *index = candidates[*index as usize];
+    }
+    *candidates = matches;
+    Ok(())
 }

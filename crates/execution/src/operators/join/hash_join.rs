@@ -408,14 +408,12 @@ impl PhysicalOperator for PhysicalHashJoin {
     }
 
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
-        let mut params =
-            super::comparison_join_params(self.join_type, &self.conditions, estimated_cardinality);
-        if let Some(residual) = &self.residual
-            && let Some(text) = params.get_mut("Conditions")
-        {
-            *text = roastedduck_common::byte_format!("{}\n{}", text, residual.to_bytes());
-        }
-        params
+        super::comparison_join_params_with_predicate(
+            self.join_type,
+            &self.conditions,
+            self.residual.as_ref(),
+            estimated_cardinality,
+        )
     }
 }
 

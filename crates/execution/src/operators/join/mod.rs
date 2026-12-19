@@ -215,6 +215,21 @@ pub(crate) fn construct_mark_join_result(
     result.set_columns(columns, count);
 }
 
+fn comparison_join_params_with_predicate(
+    join_type: JoinType,
+    conditions: &[JoinCondition],
+    predicate: Option<&roastedduck_planner::Expression>,
+    estimated_cardinality: u64,
+) -> RenderParams {
+    let mut params = comparison_join_params(join_type, conditions, estimated_cardinality);
+    if let Some(residual) = predicate
+        && let Some(text) = params.get_mut("Conditions")
+    {
+        *text = roastedduck_common::byte_format!("{}\n{}", text, residual.to_bytes());
+    }
+    params
+}
+
 /// The `EXPLAIN` lines of a comparison join (DuckDB's `PhysicalComparisonJoin::ParamsToString`).
 fn comparison_join_params(
     join_type: JoinType,

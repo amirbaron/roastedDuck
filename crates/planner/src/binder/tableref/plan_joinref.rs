@@ -444,7 +444,7 @@ pub fn create_join(
             .with_children(vec![join]));
         }
         // A residual ON expression must be evaluated before null extension.
-        // Keep hashable keys separate so it only sees matching pairs.
+        // Keep hash and range keys separate so it only sees candidate pairs.
         if matches!(
             join_type,
             JoinType::Left | JoinType::Right | JoinType::Outer | JoinType::Semi | JoinType::Anti
@@ -452,6 +452,8 @@ pub fn create_join(
             matches!(
                 c.comparison,
                 ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom
+                    | ExpressionType::CompareLessthan | ExpressionType::CompareLessthanorequalto
+                    | ExpressionType::CompareGreaterthan | ExpressionType::CompareGreaterthanorequalto
             )
         }) && !arbitrary_expressions.iter().any(Expression::has_subquery)
         {
