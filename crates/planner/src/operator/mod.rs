@@ -365,6 +365,69 @@ impl JoinCondition {
 }
 
 impl LogicalComparisonJoin {
+    /// An explicit MARK can reconstruct a correlated quantifier when its
+    /// leading conditions identify groups and the final one compares values.
+    /// Keep the group types so empty groups and NULLs are local to each probe.
+    pub(crate) fn mark_group_types(&self) -> Option<Vec<LogicalType>> {
+        use roastedduck_types::LogicalTypeId as L;
+        if self.join_type != JoinType::Mark || self.predicate.is_some() {
+            return None;
+        }
+        let (value, groups) = self.conditions.split_last()?;
+        if groups.is_empty()
+            || !groups.iter().all(|condition| {
+                condition.comparison == ExpressionType::CompareNotDistinctFrom
+                    && condition
+                        .left
+                        .return_type
+                        .equals_including_collation(&condition.right.return_type)
+            })
+        {
+            return None;
+        }
+        let ty = &value.left.return_type;
+        if ty != &value.right.return_type || ty.id() == L::Union {
+            return None;
+        }
+        match value.comparison {
+            ExpressionType::CompareEqual => {}
+            ExpressionType::CompareNotequal if ty.id() != L::Tuple => {}
+            ExpressionType::CompareLessthan
+            | ExpressionType::CompareLessthanorequalto
+            | ExpressionType::CompareGreaterthan
+            | ExpressionType::CompareGreaterthanorequalto
+                if !ty.is_nested() => {}
+            _ => return None,
+        }
+        Some(
+            groups
+                .iter()
+                .map(|condition| condition.left.return_type.clone())
+                .collect(),
+        )
+    }
+
+    /// Single comparisons, row equality and NULL-safe conjunctions with
+    /// a hash key can be evaluated without reconstructing group metadata.
+    pub(crate) fn supports_plain_mark(&self) -> bool {
+        if self.predicate.is_some() || self.conditions.is_empty() {
+            return false;
+        }
+        let is = |op| self.conditions.iter().any(|c| c.comparison == op);
+        self.conditions.len() == 1
+            || self
+                .conditions
+                .iter()
+                .all(|c| c.comparison == ExpressionType::CompareEqual)
+            || (is(ExpressionType::CompareNotDistinctFrom)
+                && self.conditions.iter().all(|c| {
+                    matches!(
+                        c.comparison,
+                        ExpressionType::CompareNotDistinctFrom | ExpressionType::CompareDistinctFrom
+                    )
+                }))
+    }
+
     /// A join without conditions (DuckDB's `LogicalComparisonJoin(type, logical_type)`).
     pub fn new(join_type: JoinType, operator_type: LogicalOperatorType) -> Self {
         Self {

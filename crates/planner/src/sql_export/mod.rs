@@ -1709,23 +1709,19 @@ fn has_safe_predicates(op: &LogicalOperator) -> bool {
     }
 }
 
-/// The MARK join checks of `ExportJoinCondition`: single comparisons or conjunctions of
-/// equalities, without the group metadata of grouped quantified comparisons.
+/// A grouped quantifier can be exported only if rebinding the comparisons
+/// recovers exactly the original group types, including nested collations.
 fn check_mark_conditions(join: &crate::operator::LogicalComparisonJoin) -> ExportResult<()> {
-    if join.predicate.is_some() || join.conditions.is_empty() {
-        return Err(unsupported_feature(
-            "The MARK condition requires conjunction execution semantics",
-        ));
+    if let Some(groups) = join.mark_group_types()
+        && groups.len() == join.mark_types.len()
+        && groups
+            .iter()
+            .zip(&join.mark_types)
+            .all(|(a, b)| a.equals_including_collation(b))
+    {
+        return Ok(());
     }
-    let all_equal = join
-        .conditions
-        .iter()
-        .all(|condition| condition.comparison == ExpressionType::CompareEqual);
-    let all_null_safe = join
-        .conditions
-        .iter()
-        .all(|condition| condition.comparison == ExpressionType::CompareNotDistinctFrom);
-    if join.conditions.len() != 1 && !all_equal && !all_null_safe {
+    if !join.supports_plain_mark() {
         return Err(unsupported_feature(
             "The MARK condition requires conjunction execution semantics",
         ));
@@ -1735,6 +1731,10 @@ fn check_mark_conditions(join: &crate::operator::LogicalComparisonJoin) -> Expor
             .conditions
             .iter()
             .any(|condition| condition.left.return_type.id() == roastedduck_types::LogicalTypeId::Tuple);
+        let all_equal = join
+            .conditions
+            .iter()
+            .all(|c| c.comparison == ExpressionType::CompareEqual);
         if join.conditions.len() == join.mark_types.len() + 1
             || ((join.conditions.len() > 1 || tuple_comparison) && all_equal)
         {

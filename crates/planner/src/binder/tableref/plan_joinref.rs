@@ -622,11 +622,19 @@ pub fn create_join_plan(scope: &mut BindScope<'_>, bound: BoundJoinRef) -> Resul
         &mut result
     };
     if join_type == JoinType::Mark {
-        match &mut join.kind {
-            LogicalKind::ComparisonJoin(comparison_join) => comparison_join.mark_index = mark_index,
-            LogicalKind::AnyJoin { mark_index: index, .. } => *index = mark_index,
-            _ => {}
+        let LogicalKind::ComparisonJoin(mark) = &mut join.kind else {
+            return Err(Error::not_implemented(
+                "Unsupported explicit MARK join conditions",
+            ));
+        };
+        if let Some(groups) = mark.mark_group_types() {
+            mark.mark_types = groups;
+        } else if !mark.supports_plain_mark() {
+            return Err(Error::not_implemented(
+                "Unsupported explicit MARK join conditions",
+            ));
         }
+        mark.mark_index = mark_index;
     }
     Ok(result)
 }
