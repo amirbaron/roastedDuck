@@ -41,6 +41,10 @@ pub(super) fn logged_file(
 }
 
 impl FileHandle for LoggedFile {
+    fn network_throughput(&self) -> Option<(f64, f64)> {
+        self.inner.network_throughput()
+    }
+
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
         let count = self.inner.read_at(offset, buffer)?;
         self.log.0.read(count as u64, offset);

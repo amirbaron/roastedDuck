@@ -18,6 +18,11 @@ pub struct OpenFlags {
 }
 pub trait FileHandle: std::fmt::Debug + Send + Sync {
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize>;
+    /// Measured request latency in seconds and transfer rate in bytes per second.
+    /// Remote files can time the response separately from its body.
+    fn network_throughput(&self) -> Option<(f64, f64)> {
+        None
+    }
     /// Optional forward-only input, without retaining file contents. Consumers
     /// that need seeking continue to use `read_at` through `Cursor`.
     fn read_stream(&self) -> Result<Option<Box<dyn Read + Send>>> {

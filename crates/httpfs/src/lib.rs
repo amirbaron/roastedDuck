@@ -388,8 +388,46 @@ impl Parameters {
     }
 }
 
+/// Per-handle timing of successful range requests (`HTTPFileHandle::RecordNetworkSample`).
+#[derive(Debug, Default)]
+struct NetworkThroughput {
+    samples: u64,
+    latency: f64,
+    bandwidth: f64,
+}
+
+impl NetworkThroughput {
+    fn record(&mut self, bytes: usize, latency: f64, total: f64) {
+        const MIN_BANDWIDTH_SAMPLE_BYTES: usize = 1 << 16;
+        if total <= 0.0 {
+            return;
+        }
+        self.samples += 1;
+        let weight = (1.0 / self.samples as f64).max(0.2);
+        let update = |previous: f64, sample: f64| {
+            if previous <= 0.0 {
+                sample
+            } else {
+                weight * sample + (1.0 - weight) * previous
+            }
+        };
+        if latency > 0.0 {
+            self.latency = update(self.latency, latency);
+        }
+        let transfer = total - latency;
+        if bytes >= MIN_BANDWIDTH_SAMPLE_BYTES && transfer > 0.0 {
+            self.bandwidth = update(self.bandwidth, bytes as f64 / transfer);
+        }
+    }
+
+    fn estimate(&self) -> Option<(f64, f64)> {
+        (self.latency > 0.0 && self.bandwidth > 0.0).then_some((self.latency, self.bandwidth))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct HttpFile {
+    throughput: Arc<std::sync::Mutex<NetworkThroughput>>,
     url: String,
     display_url: String,
     size: u64,
@@ -1108,6 +1146,7 @@ impl HttpFile {
             .as_ref()
             .map_or_else(|| url.clone(), |s| s.original_path.clone());
         Self {
+            throughput: Arc::default(),
             download: download::State::current(&display_url),
             display_url,
             url,
@@ -1383,9 +1422,12 @@ impl HttpFile {
     /// the server does not support ranges and the file was downloaded instead.
     fn read_range(&self, offset: u64, out: &mut [u8]) -> Result<bool> {
         let end = offset + out.len() as u64 - 1;
+        let start = std::time::Instant::now();
         let Some(mut response) = self.range_response(offset, end)? else {
             return Ok(false);
         };
+        // ureq returns once response headers have arrived, before streaming the body.
+        let latency = start.elapsed().as_secs_f64();
         let status = response.status().as_u16();
         let mut body = response.body_mut().as_reader();
         if status == 200 && offset != 0 {
@@ -1396,11 +1438,23 @@ impl HttpFile {
         }
         body.read_exact(out).map_err(io_error)?;
         finish_range(&mut body)?;
+        let total = start.elapsed().as_secs_f64();
+        self.throughput
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(out.len(), latency, total);
         Ok(true)
     }
 }
 
 impl FileHandle for HttpFile {
+    fn network_throughput(&self) -> Option<(f64, f64)> {
+        self.throughput
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .estimate()
+    }
+
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
         if let Some(file) = self.download.get() {
             return file.read_at(offset, buffer);
@@ -1527,6 +1581,23 @@ mod response_header_order;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_estimates_separate_response_latency_from_transfer_time() {
+        let mut measurements = NetworkThroughput::default();
+        measurements.record(65_535, 0.25, 0.5);
+        assert_eq!(measurements.estimate(), None);
+        measurements.record(65_536, 0.75, 1.0);
+        assert_eq!(measurements.estimate(), Some((0.5, 262_144.0)));
+        // Three short reads refine latency but cannot lower the bandwidth estimate.
+        for _ in 0..3 {
+            measurements.record(1024, 0.5, 2.0);
+        }
+        measurements.record(65_536, 0.25, 0.75);
+        let (latency, bandwidth) = measurements.estimate().unwrap();
+        assert!((latency - 0.45).abs() < 1e-12);
+        assert!((bandwidth - 235_929.6).abs() < 1e-8);
+    }
 
     const MB: u64 = 1 << 20;
 

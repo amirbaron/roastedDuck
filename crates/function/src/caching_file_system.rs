@@ -498,7 +498,7 @@ impl CachingFileHandle {
         }
         let started = std::time::Instant::now();
         file.read_exact_at(&self.path, buffer, location)?;
-        if !matches!(file.file, ReadFile::Memory(_)) {
+        if !matches!(file.file, ReadFile::Memory(_)) && !crate::file_system::is_remote_file(&self.path) {
             let seconds = started.elapsed().as_secs_f64();
             lock(&self.throughput).record(buffer.len(), seconds);
         }
@@ -508,6 +508,15 @@ impl CachingFileHandle {
     /// Fixed latency in seconds and throughput in bytes per second for
     /// physical requests on this handle, once both can be estimated.
     pub fn read_throughput(&self) -> Option<(f64, f64)> {
+        // Remote providers measure their actual requests, excluding cache hits
+        // and distinguishing time to first byte from data transfer.
+        let open = lock(&self.file).clone();
+        if let Some(file) = open
+            && let ReadFile::Registered(handle) = &file.file
+            && let Some(estimate) = handle.network_throughput()
+        {
+            return Some(estimate);
+        }
         lock(&self.throughput).estimate()
     }
 
