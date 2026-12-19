@@ -1,0 +1,61 @@
+# name: conformance/regressions/numeric_bounds.test
+# description: Checked ranges, integer division, floating identities and out-of-domain comparisons.
+# group: [regressions]
+
+statement ok
+CREATE TABLE numbers AS SELECT * FROM (VALUES (0::INT),(42),(-5),(NULL)) t(n);
+
+statement ok
+CREATE TABLE large AS SELECT * FROM (VALUES (9007199254740992::BIGINT),(9007199254740993)) t(n);
+
+foreach mode enable disable
+
+statement ok
+PRAGMA {mode}_optimizer;
+
+query III
+SELECT n, -1*n <> (-2147483648)::INT, n*(-1) >= (-2147483648)::INT
+FROM numbers ORDER BY n NULLS LAST;
+----
+-5	true	true
+0	true	true
+42	true	true
+NULL	NULL	NULL
+
+# Both integers round to the same DOUBLE. Removing the division must
+# preserve its cast.
+query I
+SELECT count(*) FROM large WHERE n / 1 = 9007199254740992::DOUBLE;
+----
+2
+
+statement error
+SELECT n // 0 FROM numbers;
+----
+<REGEX>:.*(Division by zero|division by zero).*
+
+query II
+SELECT signbit(x/1),isnan(x/1) FROM (VALUES ('-0'::DOUBLE),('NaN')) t(x) ORDER BY x;
+----
+true	false
+false	true
+
+endloop
+
+statement ok
+PRAGMA enable_optimizer;
+
+statement ok
+CREATE TABLE u AS SELECT * FROM (VALUES
+    (0::UHUGEINT), ('340282366920938463463374607431768211455'::UHUGEINT)
+) t(x);
+
+query II
+SELECT s.min,s.max FROM (SELECT stats(x // '340282366920938463463374607431768211455'::UHUGEINT) s FROM u LIMIT 1);
+----
+0	1
+
+statement error
+SELECT x+1::UHUGEINT FROM u;
+----
+<REGEX>:.*Overflow.*

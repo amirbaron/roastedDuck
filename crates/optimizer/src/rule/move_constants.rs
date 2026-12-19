@@ -156,7 +156,17 @@ pub fn move_constants(
             }
             match try_cast(outer_value / inner_value, &constant_type) {
                 Some(value) => value,
-                None => return impossible(function, false),
+                None if matches!(
+                    comparison_type,
+                    ExpressionType::CompareEqual | ExpressionType::CompareNotequal
+                ) =>
+                {
+                    return impossible(function, comparison_type == ExpressionType::CompareNotequal);
+                }
+                // Division by -1 can move the constant above the type's
+                // maximum. An ordered comparison must keep its direction
+                // and still raise any overflow of the original product.
+                None => return Ok(RuleOutcome::Unchanged),
             }
         }
     };

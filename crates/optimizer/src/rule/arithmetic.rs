@@ -3,7 +3,7 @@
 
 use roastedduck_common::Result;
 use roastedduck_planner::{Expression, ExpressionKind};
-use roastedduck_types::Value;
+use roastedduck_types::{LogicalTypeId, Value};
 
 use super::RuleOutcome;
 use crate::expression_rewriter::RuleContext;
@@ -25,14 +25,27 @@ pub fn arithmetic_simplification(
     expression: &mut Expression,
     _: bool,
 ) -> Result<RuleOutcome> {
-    if !expression.return_type.is_integral() {
-        return Ok(RuleOutcome::Unchanged);
-    }
     let ExpressionKind::Function(function) = &mut expression.kind else {
         return Ok(RuleOutcome::Unchanged);
     };
     let name = function.function.name.clone();
-    if !matches!(&*name, b"+" | b"-" | b"*" | b"//") || function.children.len() != 2 {
+    if &*name == b"/"
+        && let [input, divisor] = function.children.as_slice()
+        && matches!(
+            input.return_type.id(),
+            LogicalTypeId::Float | LogicalTypeId::Double
+        )
+        && input.return_type == expression.return_type
+        && divisor.as_constant().and_then(Value::as_f64) == Some(1.0)
+    {
+        // Preserve implicit input casts, including the loss of precision
+        // when a BIGINT is divided as a DOUBLE.
+        return Ok(RuleOutcome::Replaced(function.children.swap_remove(0)));
+    }
+    if !expression.return_type.is_integral()
+        || !matches!(&*name, b"+" | b"-" | b"*" | b"//")
+        || function.children.len() != 2
+    {
         return Ok(RuleOutcome::Unchanged);
     }
     // SOME policy: the first integral constant child, then any other integral child.
@@ -69,7 +82,14 @@ pub fn arithmetic_simplification(
         }
         b"//" if constant_child == 1 && value == Some(1) => Some(other()),
         b"//" if constant_child == 1 && value == Some(0) => {
-            Some(Expression::constant(Value::null(return_type)))
+            let null_on_zero = context
+                .client
+                .function_client
+                .settings()
+                .and_then(|s| s.current_setting("error_on_division_by_zero").ok())
+                .and_then(|v| v.as_bool())
+                == Some(false);
+            null_on_zero.then(|| Expression::constant(Value::null(return_type)))
         }
         _ => None,
     };
