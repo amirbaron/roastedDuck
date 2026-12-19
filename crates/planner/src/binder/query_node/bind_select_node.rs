@@ -168,6 +168,7 @@ pub fn bind_select_node(
         scope.binder.can_contain_nulls = previous_can_contain_nulls;
         for (i, mut unbound) in unbound_groups.into_iter().enumerate() {
             qualify_column_names(scope.binder, &mut unbound)?;
+            info.has_compound_groups |= crate::expression_binder::scope_resolution::can_match_group(&unbound);
             info.map.insert(&unbound, i);
         }
         // Push collations: group by the collated expression, and keep a `first(x)`

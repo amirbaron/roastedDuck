@@ -112,6 +112,7 @@ impl SelectBindState {
 /// The bound GROUP BY terms other clauses can refer to (DuckDB's `BoundGroupInformation`).
 #[derive(Clone, Debug, Default)]
 pub struct BoundGroupInformation {
+    pub(crate) has_compound_groups: bool,
     /// Unbound (qualified) group expressions and their indexes.
     pub map: ParsedExpressionMap<usize>,
     /// Select-list aliases used as groups.
@@ -699,6 +700,37 @@ expression_binder_base!(SelectBinder {
 
 impl ExpressionBinder for SelectBinder<'_> {
     expression_binder_accessors!();
+
+    fn has_compound_groups(&self) -> bool {
+        self.info.has_compound_groups
+    }
+
+    fn is_group_alias(&self, names: &[roastedduck_common::ByteString]) -> bool {
+        matches!(names, [name] if self.info.alias_map.contains_key(name))
+    }
+
+    fn bind_group_reference(&self, expr: &ParsedExpression, depth: u64) -> Result<Option<BindResult>> {
+        if !self.has_compound_groups() {
+            return Ok(None);
+        }
+        let mut qualified = expr.clone();
+        super::qualify_column_names(self.base.binder, &mut qualified)?;
+        let Some(index) = self.try_bind_group(&qualified) else {
+            return Ok(None);
+        };
+        // A subquery, including one hidden in a macro, might resolve
+        // its columns differently at this level.
+        if self
+            .node
+            .groups
+            .group_expressions
+            .get(index)
+            .is_none_or(Expression::has_subquery)
+        {
+            return Ok(None);
+        }
+        self.bind_group(&qualified, depth, index).map(Some)
+    }
 
     fn bind_expression(
         &mut self,

@@ -54,6 +54,11 @@ pub fn bind_expression_base<B: ExpressionBinder + ?Sized>(
     // bound expression is not the parsed one: grow the stack here when it runs low.
     roastedduck_common::stack::grow(|| {
         with_stack_check(binder, 1, |binder| {
+            if let Some(group) =
+                crate::expression_binder::scope_resolution::bind_outer_group(binder, expr, depth)?
+            {
+                return Ok(group);
+            }
             bind_expression_kind(binder, expr, depth, root_expression)
         })
     })

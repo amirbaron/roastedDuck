@@ -202,23 +202,23 @@ pub fn bind_macro_function(
     let mut positional_types = Vec::new();
     let mut named: CaseInsensitiveMap<ParsedExpression, ByteString> = CaseInsensitiveMap::default();
     let mut named_types: CaseInsensitiveMap<LogicalType, ByteString> = CaseInsensitiveMap::default();
-    for argument in std::mem::take(&mut function.arguments)
-        .into_iter()
-        .map(|argument| *argument.expression)
-    {
+    for arg in std::mem::take(&mut function.arguments) {
+        // Only an explicit argument name changes parameter binding.
+        // A positional column reference may have an inferred display alias.
+        let argument = *arg.expression;
         let argument_type = match &mut scopes {
             Some(levels) => ArgumentScope::infer(levels, None, &mut argument.clone(), depth)?,
             None => LogicalType::UNKNOWN,
         };
-        if !argument.alias.is_empty() {
-            if named.contains_key(&argument.alias) {
+        if !arg.name.is_empty() {
+            if named.contains_key(&arg.name) {
                 return Ok(Err(roastedduck_common::byte_format!(
                     "Macro {name}() has named argument repeated '{}'",
-                    argument.alias
+                    arg.name
                 )));
             }
-            named_types.insert(argument.alias.clone(), argument_type);
-            named.insert(argument.alias.clone(), argument);
+            named_types.insert(arg.name.clone(), argument_type);
+            named.insert(arg.name, argument);
         } else if !named.is_empty() {
             return Ok(Err(roastedduck_common::byte_format!(
                 "Macro {name}() has positional argument following named argument"

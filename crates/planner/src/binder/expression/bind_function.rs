@@ -58,7 +58,7 @@ pub fn bind_function_expression<B: ExpressionBinder + ?Sized>(
         )),
         EntryKind::AggregateFunction(functions) => {
             let functions = functions.clone();
-            binder.bind_aggregate(expr, &functions, depth)
+            crate::expression_binder::scope_resolution::bind_aggregate(binder, expr, &functions, depth)
         }
         EntryKind::Macro(macro_entry) => {
             // Expanding the macro copies, walks, binds and drops its body, as deep as the

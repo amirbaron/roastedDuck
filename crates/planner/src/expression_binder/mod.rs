@@ -20,6 +20,7 @@ mod lateral_binder;
 mod lateral_scope;
 mod order_binder;
 mod qualify;
+pub(crate) mod scope_resolution;
 mod simple_binders;
 mod window_arguments;
 
@@ -449,6 +450,19 @@ pub trait ExpressionBinder: ColumnQualifier {
         root_expression: bool,
     ) -> Result<BindResult> {
         crate::binder::expression::bind_expression_base(self, expr, depth, root_expression)
+    }
+
+    /// Only query levels with GROUP BY expressions can own an outer group.
+    fn has_compound_groups(&self) -> bool {
+        false
+    }
+
+    fn is_group_alias(&self, _names: &[ByteString]) -> bool {
+        false
+    }
+
+    fn bind_group_reference(&self, _expr: &ParsedExpression, _depth: u64) -> Result<Option<BindResult>> {
+        Ok(None)
     }
 
     /// Resolves a column reference that names a select-list alias (DuckDB's

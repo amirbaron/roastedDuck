@@ -123,6 +123,7 @@ fn qualify_recursive<Q: ColumnQualifier + ?Sized>(
         }
         ExpressionType::PositionalReference => {
             if let ParsedExpressionKind::PositionalReference(reference) = &expr.kind
+                && !within_function
                 && expr.alias.is_empty()
                 && let Ok((_, column)) = qualifier.binder_ref().bind_context.positional_column(reference)
             {
