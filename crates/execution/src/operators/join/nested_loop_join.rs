@@ -6,7 +6,7 @@ use roastedduck_common::tree_renderer::RenderParams;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use roastedduck_ast::JoinType;
+use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_planner::Expression;
 use roastedduck_planner::operator::{JoinCondition, JoinFilter};
@@ -129,7 +129,14 @@ impl PhysicalNestedLoopJoin {
         state.lhs_executor.execute(input, &mut state.left_condition)?;
         flatten_sequences(&mut state.left_condition);
         let mut found_match = vec![false; input.len()];
-        let mut found_unknown = vec![false; input.len()];
+        // Tuple comparisons can have an unknown result for only some
+        // probes. DISTINCT FROM handles NULLs inside the comparison.
+        let track_unknown = self.join_type == JoinType::Mark
+            && self.conditions.first().is_some_and(|condition| {
+                condition.left.return_type.is_unnamed_struct()
+                    || condition.comparison == ExpressionType::CompareDistinctFrom
+            });
+        let mut found_unknown = track_unknown.then(|| vec![false; input.len()]);
         let columns = self.condition_columns();
         let mut right = DataChunk::default();
         for chunk in 0..global.data.chunk_count() {
@@ -138,7 +145,7 @@ impl PhysicalNestedLoopJoin {
                 &state.left_condition,
                 &right,
                 &mut found_match,
-                &mut found_unknown,
+                found_unknown.as_deref_mut(),
                 &self.conditions,
             )?;
         }
@@ -148,7 +155,7 @@ impl PhysicalNestedLoopJoin {
                 input,
                 output,
                 Some(&found_match),
-                Some(&found_unknown),
+                found_unknown.as_deref(),
                 global.has_null.load(Ordering::Relaxed),
             ),
             JoinType::Semi => construct_semi_or_anti_join_result(input, output, &found_match, true),

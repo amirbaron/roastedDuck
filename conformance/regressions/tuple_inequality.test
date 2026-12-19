@@ -38,3 +38,26 @@ SELECT ((NULL::INT,2), 3) <> ANY(SELECT (1,2),3),
 NULL	true
 
 endloop
+
+# Width errors precede type coercion unless the RHS itself is one tuple.
+statement error
+SELECT (1,2) = ALL(SELECT 2);
+----
+Subquery returns 1 columns - expected 2
+
+statement error
+SELECT (1,2,3) < ANY(SELECT 1,2);
+----
+Subquery returns 2 columns - expected 3
+
+# A NULL tuple is distinct from a non-NULL tuple. Nested NULL fields
+# compare as equal in this predicate.
+query II
+SELECT id, __mark_join_marker
+FROM (VALUES (1,NULL::TUPLE(INTEGER,INTEGER)),(2,row(1,NULL::INTEGER)),(3,row(2,3))) p(id,k)
+JOIN BY(TYPE MARK) (VALUES (row(1,NULL::INTEGER))) b(k) ON p.k IS DISTINCT FROM b.k
+ORDER BY id;
+----
+1	true
+2	false
+3	true

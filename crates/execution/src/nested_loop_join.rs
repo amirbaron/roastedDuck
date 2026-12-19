@@ -378,7 +378,7 @@ fn mark_join_nested(
     left_count: usize,
     right_count: usize,
     found_match: &mut [bool],
-    found_unknown: &mut [bool],
+    mut found_unknown: Option<&mut [bool]>,
     comparison: ExpressionType,
 ) -> Result<()> {
     let tuple = left.logical_type().is_unnamed_struct()
@@ -404,8 +404,12 @@ fn mark_join_nested(
                     *found = true;
                     break;
                 }
-                None if tuple => found_unknown[i] = true,
-                _ => {}
+                None => {
+                    if let Some(unknown) = &mut found_unknown {
+                        unknown[i] = true;
+                    }
+                }
+                Some(_) => {}
             }
         }
     }
@@ -418,7 +422,7 @@ pub fn perform_mark(
     left: &DataChunk,
     right: &DataChunk,
     found_match: &mut [bool],
-    found_unknown: &mut [bool],
+    mut found_unknown: Option<&mut [bool]>,
     conditions: &[JoinCondition],
 ) -> Result<()> {
     for (index, condition) in conditions.iter().enumerate() {
@@ -433,7 +437,7 @@ pub fn perform_mark(
                 left.len(),
                 right.len(),
                 found_match,
-                found_unknown,
+                found_unknown.as_deref_mut(),
                 condition.comparison,
             )?;
             continue;

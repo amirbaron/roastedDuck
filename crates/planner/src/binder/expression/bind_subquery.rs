@@ -127,10 +127,16 @@ pub fn bind_subquery_expression<B: ExpressionBinder + ?Sized>(
         }
         if has_unexpanded_struct
             && expected_columns == 1
-            && types.len() > 1
             && is_unnamed_struct(&child_expressions[0].return_type)
+            && !matches!(types.as_slice(), [ty] if is_unnamed_struct(ty))
         {
-            expected_columns = types.len();
+            // An intact tuple can be compared with a single tuple or with
+            // one subquery column per field. Check width before coercion.
+            expected_columns = child_expressions[0]
+                .return_type
+                .struct_children()
+                .ok_or_else(|| Error::internal("tuple without fields"))?
+                .len();
         }
         if types.len() != expected_columns {
             return Err(Error::binder(format!(
