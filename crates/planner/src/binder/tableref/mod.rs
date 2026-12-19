@@ -65,7 +65,16 @@ fn bind_table_ref_here(scope: &mut BindScope<'_>, table_ref: &mut TableRef) -> R
             function,
             &table_ref.alias,
             table_ref.query_location,
-        ),
+        )
+        .map_err(|error| {
+            // A bind error positioned at this table function also carries its
+            // source span in 2.0. Keep any position from an inner expression.
+            if error.position().is_some() && error.position() == table_ref.query_location {
+                error.with_source_range(table_ref.query_location, table_ref.query_location_length)
+            } else {
+                error
+            }
+        }),
         TableRefKind::Pivot(pivot) => bind_pivot::bind_pivot(scope, pivot, &table_ref.alias),
         TableRefKind::Show(show) => bind_showref::bind_show(scope, show),
         TableRefKind::ColumnData(column_data) => bind_column_data(scope, column_data, &table_ref.alias),

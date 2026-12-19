@@ -60,6 +60,16 @@ fn response_metadata_survives_normalization_and_response_drop() {
 }
 
 #[test]
+fn httplib_keeps_interleaved_duplicate_header_order() {
+    let headers = vec![
+        ("First".to_owned(), b"a".to_vec()),
+        ("Second".to_owned(), b"b".to_vec()),
+        ("fIRST".to_owned(), b"c".to_vec()),
+    ];
+    assert_eq!(super::extension_headers(headers.clone(), true), headers);
+}
+
+#[test]
 fn capturing_headers_does_not_wait_for_or_consume_the_success_body() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
@@ -93,7 +103,7 @@ fn capturing_headers_does_not_wait_for_or_consume_the_success_body() {
 
 // Golden JSON payloads are captured from authenticated C++934/API in evidence1603.
 #[cfg(target_vendor = "apple")]
-fn http_json_profile(httplib: bool, positioned: bool, expected: &[u8]) {
+fn http_json_profile(httplib: bool, positioned: bool, expected: &str) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -109,24 +119,36 @@ fn http_json_profile(httplib: bool, positioned: bool, expected: &[u8]) {
     };
     let mut error = super::response_error(Error::new(ErrorKind::Http, "m"), &response, body, httplib);
     // The file bind catches before AddQueryLocation; PhysicalLoad instead
-    // reaches the executor-task catch. Constructing HTTPException does neither.
+    // reaches the executor-task catch. The 2.0.1 expected bytes include
+    // ErrorData::Throw, the client catch and ConvertErrorToJSON.
     error = error.caught();
     if positioned {
-        error = error.with_position(Some(14));
+        error = error.with_source_range(Some(14), 0);
     }
     drop(response);
     server.join().unwrap();
-    assert_eq!(error.into_json().to_bytes(), expected);
+    assert_eq!(
+        std::str::from_utf8(&error.into_json().to_bytes()).unwrap(),
+        expected
+    );
 }
 
 #[test]
 #[cfg(target_vendor = "apple")]
 fn file_response_json_matches_native_cpp_metadata_order() {
-    http_json_profile(false, true, b"{\"exception_type\":\"HTTP\",\"exception_message\":\"m\",\"response_body\":\"\",\"header_Server\":\"BaseHTTP/0.6 Python/3.10.16\",\"header_Date\":\"Wed, 01 Jan 2020 00:00:00 GMT\",\"header_Content-Length\":\"33\",\"header_X-Parity-Fixture\":\"1522\",\"status_code\":\"404\",\"reason\":\"Not Found\",\"header_ETag\":\"\\\"duckdb-python-extension-fixture-v1\\\"\",\"position\":\"14\"}");
+    http_json_profile(
+        false,
+        true,
+        r#"{"exception_type":"HTTP","exception_message":"m","position":"14","location":"[14,0]","reason":"Not Found","header_ETag":"\"duckdb-python-extension-fixture-v1\"","header_X-Parity-Fixture":"1522","header_Content-Length":"33","status_code":"404","header_Date":"Wed, 01 Jan 2020 00:00:00 GMT","header_Server":"BaseHTTP/0.6 Python/3.10.16","response_body":""}"#,
+    );
 }
 
 #[test]
 #[cfg(target_vendor = "apple")]
 fn installer_response_json_matches_native_cpp_metadata_order() {
-    http_json_profile(true, false, b"{\"exception_type\":\"HTTP\",\"exception_message\":\"m\",\"response_body\":\"The extension fixture is missing\\n\",\"header_Server\":\"BaseHTTP/0.6 Python/3.10.16\",\"header_Date\":\"Wed, 01 Jan 2020 00:00:00 GMT\",\"header_X-Parity-Fixture\":\"1522\",\"status_code\":\"404\",\"header_Content-Length\":\"33\",\"header_ETag\":\"\\\"duckdb-python-extension-fixture-v1\\\"\",\"reason\":\"Not Found\"}");
+    http_json_profile(
+        true,
+        false,
+        r#"{"exception_type":"HTTP","exception_message":"m","header_Date":"Wed, 01 Jan 2020 00:00:00 GMT","header_Server":"BaseHTTP/0.6 Python/3.10.16","reason":"Not Found","header_ETag":"\"duckdb-python-extension-fixture-v1\"","header_Content-Length":"33","status_code":"404","header_X-Parity-Fixture":"1522","response_body":"The extension fixture is missing\n"}"#,
+    );
 }

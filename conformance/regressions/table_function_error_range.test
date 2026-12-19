@@ -1,0 +1,18 @@
+# name: conformance/regressions/table_function_error_range.test
+# description: The file bind error identifies the table function in the original SQL.
+# group: [regressions]
+
+require parquet
+
+statement ok
+SET errors_as_json = true;
+
+statement error
+SELECT * FROM read_parquet('missing-file-2879.parquet');
+----
+<REGEX>:.*"location":"\[14,41\]".*
+
+statement error
+SELECT * FROM read_parquet('missing-file-2879.parquet');
+----
+<REGEX>:.*"position":"14".*
