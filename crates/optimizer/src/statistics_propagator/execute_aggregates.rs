@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use roastedduck_catalog::EntryKind;
+use roastedduck_function::cast::ValueCast as _;
 use roastedduck_planner::{
     ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType,
 };
@@ -46,11 +47,42 @@ impl Partition {
     }
 }
 
-/// Whether an aggregate is `min` (or `max`) of a column.
-#[derive(Clone, Copy)]
+/// Track the stored type separately from the type requested by the aggregate.
 struct MinMax {
     binding: ColumnBinding,
+    input_type: LogicalType,
+    result_type: LogicalType,
     is_min: bool,
+}
+
+/// DuckDB's `IsSafeMinMaxCast`. Both CAST and TRY_CAST preserve every value
+/// and its order for an integral widening. An endpoint check alone is insufficient.
+fn safe_min_max_cast(source: &LogicalType, target: &LogicalType) -> bool {
+    source == target
+        || (source.is_integral()
+            && target.is_integral()
+            && LogicalType::try_max_logical_type(source, target).as_ref() == Some(target))
+}
+
+impl MinMax {
+    fn from_expression(expression: &Expression, is_min: bool) -> Option<Self> {
+        let input = match &expression.kind {
+            ExpressionKind::Cast(cast) => &cast.child,
+            _ => expression,
+        };
+        let ExpressionKind::ColumnRef(column) = &input.kind else {
+            return None;
+        };
+        if !safe_min_max_cast(&input.return_type, &expression.return_type) {
+            return None;
+        }
+        Some(Self {
+            binding: column.binding,
+            input_type: input.return_type.clone(),
+            result_type: expression.return_type.clone(),
+            is_min,
+        })
+    }
 }
 
 /// Whether min/max statistics of `ty` can answer the aggregate (DuckDB's `GetComparator`).
@@ -73,8 +105,11 @@ fn has_comparator(ty: &LogicalType) -> bool {
 }
 
 /// The exact minimum or maximum of a row group's column (DuckDB's `TryGetValueFromStats`).
-fn value_from_stats(partition: &Partition, column: usize, is_min: bool) -> Option<Value> {
+fn value_from_stats(partition: &Partition, column: usize, entry: &MinMax) -> Option<Value> {
     let stats = partition.column_statistics(column)?;
+    if stats.logical_type() != &entry.input_type {
+        return None;
+    }
     let exact = match &partition.source {
         PartitionSource::RowGroup(_) => min_max_is_exact(partition, &stats),
         PartitionSource::Function(row_group) => {
@@ -84,19 +119,22 @@ fn value_from_stats(partition: &Partition, column: usize, is_min: bool) -> Optio
     if !exact {
         return None;
     }
-    if let Some(numeric) = stats.numeric() {
-        if !numeric.has_min_max() {
-            return None;
-        }
-        return if is_min {
-            stats.numeric_min()
+    let value = if stats.numeric().is_some() {
+        if entry.is_min {
+            stats.numeric_min()?
         } else {
-            stats.numeric_max()
-        };
+            stats.numeric_max()?
+        }
+    } else {
+        let string = stats.string()?;
+        let bytes = if entry.is_min { string.min() } else { string.max() }?;
+        Value::try_varchar(bytes).ok()?
+    };
+    if value.logical_type() == &entry.result_type {
+        Some(value)
+    } else {
+        value.default_cast_as(&entry.result_type).ok()
     }
-    let string = stats.string()?;
-    let bytes = if is_min { string.min() } else { string.max() }?;
-    Some(Value::varchar(&*String::from_utf8_lossy(bytes)))
 }
 
 /// DuckDB's `DuckDBPartitionRowGroup::MinMaxIsExact`: no version information or updates,
@@ -142,7 +180,7 @@ impl StatisticsPropagator<'_> {
         let LogicalKind::Aggregate(aggregate) = &node.kind else {
             return;
         };
-        if !aggregate.groups.is_empty() {
+        if !aggregate.groups.is_empty() || node.expressions.is_empty() {
             return;
         }
         let (group_index, aggregate_index) = (aggregate.group_index, aggregate.aggregate_index);
@@ -164,16 +202,13 @@ impl StatisticsPropagator<'_> {
                     let [child] = aggregate.children.as_slice() else {
                         return;
                     };
-                    let ExpressionKind::ColumnRef(column) = &child.kind else {
+                    let Some(entry) = MinMax::from_expression(child, name == "min") else {
                         return;
                     };
-                    if !has_comparator(&child.return_type) {
+                    if !has_comparator(&entry.input_type) {
                         return;
                     }
-                    min_max.push(MinMax {
-                        binding: column.binding,
-                        is_min: name == "min",
-                    });
+                    min_max.push(entry);
                 }
                 "count_star" => count_star.push(index),
                 _ => return,
@@ -185,14 +220,18 @@ impl StatisticsPropagator<'_> {
         };
         while child.operator_type() == LogicalOperatorType::LogicalProjection {
             for entry in &mut min_max {
-                let Some(ExpressionKind::ColumnRef(column)) = child
+                let Some(source) = child
                     .expressions
                     .get(entry.binding.column_index as usize)
-                    .map(|expression| &expression.kind)
+                    .and_then(|expr| MinMax::from_expression(expr, entry.is_min))
                 else {
                     return;
                 };
-                entry.binding = column.binding;
+                if !safe_min_max_cast(&source.result_type, &entry.input_type) {
+                    return;
+                }
+                entry.binding = source.binding;
+                entry.input_type = source.input_type;
             }
             let Some(next) = child.children.first() else {
                 return;
@@ -341,7 +380,7 @@ impl StatisticsPropagator<'_> {
         for (entry, &column) in min_max.iter().zip(min_max_columns) {
             let mut result: Option<Value> = None;
             for partition in &partitions {
-                let Some(value) = value_from_stats(partition, column, entry.is_min) else {
+                let Some(value) = value_from_stats(partition, column, entry) else {
                     return;
                 };
                 result = match result {

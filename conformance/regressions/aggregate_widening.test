@@ -1,0 +1,56 @@
+# name: conformance/regressions/aggregate_widening.test
+# description: Exact integer endpoints survive widening but a lossy cast must inspect the rows.
+# group: [regressions]
+
+require parquet
+
+statement ok
+SET threads=1;
+
+statement ok
+COPY (SELECT (i-4096)::INTEGER AS s, (4294967295-i)::UINTEGER AS u
+      FROM range(8192) r(i))
+TO '{TEST_DIR}/widen.parquet' (ROW_GROUP_SIZE 2048);
+
+statement ok
+CALL enable_logging('PhysicalOperator', storage='memory');
+
+query IIIIII
+SELECT min(s::BIGINT),max(try_cast(s AS BIGINT)),count(*),min(u::BIGINT),max(u::HUGEINT),typeof(max(u::HUGEINT))
+FROM read_parquet('{TEST_DIR}/widen.parquet');
+----
+-4096	4095	8192	4294959104	4294967295	HUGEINT
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PhysicalOperator')
+WHERE class='ParquetReader' AND event='ReadRowGroup';
+----
+0
+
+query II
+SELECT min(try_cast(s AS SMALLINT)),max(try_cast(s AS TINYINT))
+FROM read_parquet('{TEST_DIR}/widen.parquet');
+----
+-4096	127
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs_parsed('PhysicalOperator')
+WHERE class='ParquetReader' AND event='ReadRowGroup';
+----
+true
+
+statement error
+SELECT min(s::TINYINT) FROM read_parquet('{TEST_DIR}/widen.parquet');
+----
+out of range
+
+query III
+SELECT max(w),count(*),min(w) FROM (SELECT s::BIGINT AS w FROM read_parquet('{TEST_DIR}/widen.parquet') WHERE s>=0);
+----
+4095	4096	0
+
+query II
+SELECT min(try_cast(s AS UINTEGER)),max(try_cast(s AS UINTEGER))
+FROM read_parquet('{TEST_DIR}/widen.parquet');
+----
+0	4095
