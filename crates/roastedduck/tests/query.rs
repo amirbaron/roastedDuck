@@ -67,7 +67,7 @@ fn binder_errors_carry_query_context() {
     );
     assert_eq!(
         error(&mut con, "SELECT 'abc'::INT"),
-        "Conversion Error: Could not convert string 'abc' to INT32\n\nLINE 1: SELECT 'abc'::INT\n                    ^"
+        "Conversion Error: Could not convert string 'abc' to INT32\n\nLINE 1: SELECT 'abc'::INT\n                    ^^^^^"
     );
 }
 
