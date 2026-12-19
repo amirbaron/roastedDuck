@@ -155,6 +155,12 @@ pub trait PhysicalOperator: OperatorAny + Send + Sync + fmt::Debug + 'static {
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         None
     }
+    /// Whether this pipeline role accepts a chunk pushed by another pipeline.
+    /// The direct path requires synchronous consumption, with no blocking or
+    /// final flush, and a local state per producer task.
+    fn supports_external_input(&self) -> bool {
+        false
+    }
     /// Whether several threads may read from the source role at once, each with its own
     /// local state (DuckDB's `ParallelSource`).
     fn parallel_source(&self) -> bool {

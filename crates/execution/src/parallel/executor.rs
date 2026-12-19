@@ -42,6 +42,9 @@ pub struct QueryOptions {
     /// The planner's estimated cardinality of the plan's operators, which weighs the
     /// pipelines' progress.
     pub estimates: CardinalityEstimates,
+    /// Optional operator budget used to choose between storing a shared
+    /// relation and streaming its chunks through multiple consumers.
+    pub operator_memory_limit: Option<u64>,
     /// Whether the plan's root is a streaming result collector, whose sink blocks until
     /// the client fetches (`HasStreamingResultCollector`).
     pub streaming_result: bool,
@@ -71,6 +74,7 @@ impl Default for QueryOptions {
             preserve_insertion_order: true,
             client_interrupted: None,
             estimates: CardinalityEstimates::default(),
+            operator_memory_limit: None,
             streaming_result: false,
             stack: 0,
             force_external: false,
@@ -149,7 +153,15 @@ impl QueryExecution {
     /// Builds the pipelines of the plan rooted at `root` (a sink, e.g. a result collector)
     /// and schedules the events whose dependencies are met (`Executor::Initialize`).
     pub fn new(root: PhysicalRef, env: Arc<ClientEnv>, options: &QueryOptions) -> Result<Self> {
-        let graph = PipelineBuilder::build(&root, options.preserve_insertion_order)?;
+        let operator_limit = options
+            .operator_memory_limit
+            .unwrap_or_else(|| env.buffer_manager.query_max_memory());
+        let graph = PipelineBuilder::build(
+            &root,
+            options.preserve_insertion_order,
+            &options.estimates,
+            operator_limit,
+        )?;
         let producer = env.scheduler.create_producer(options.stack);
         let opener = roastedduck_function::file_system::opener();
         let client = Arc::new(QueryClient {
@@ -638,12 +650,8 @@ impl ExecutorShared {
         if !self.streaming_result {
             return false;
         }
-        // The result collector is always in the last pipeline.
-        if self.completed_pipelines.load(Ordering::Acquire) + 1
-            != self.total_pipelines.load(Ordering::Acquire)
-        {
-            return false;
-        }
+        // A producer can still be running when its buffered consumer is
+        // blocked on the result collector. Identify that sink directly.
         blocked.tasks.values().any(|task| task.task_blocked_on_result())
     }
 
@@ -830,6 +838,35 @@ impl ExecutorShared {
     /// Creates the pipeline's operator and source states (`Pipeline::Reset`) and decides
     /// on how many threads it runs (`ScheduleParallel`).
     pub fn pipeline_task_count(&self, pipeline: &Pipeline) -> Result<usize> {
+        if pipeline.external_input {
+            // The CTE's tasks already supplied and combined the inputs. The
+            // zero-task event still schedules this sink's normal finish stage.
+            return Ok(0);
+        }
+        let mut count = self.initialize_pipeline(pipeline)?;
+        for consumer in &pipeline.direct_consumers {
+            count = count.min(self.initialize_pipeline(consumer)?);
+        }
+        if let Some(profiler) = &self.profiler {
+            if pipeline.sink.is_cte() {
+                pipeline.profile_cte(profiler);
+            }
+            if pipeline.buffered_input.is_some() {
+                profiler.record_extra_info(
+                    operator_key(&pipeline.source),
+                    vec![("CTE Mode".into(), "BUFFERED".into())],
+                );
+            }
+        }
+        // A buffered stream has one ordered producer and one task per
+        // reader. Purely direct exchanges retain the producer parallelism.
+        if pipeline.buffered_input.is_some() || pipeline.buffered_output.is_some() {
+            count = 1;
+        }
+        Ok(count)
+    }
+
+    fn initialize_pipeline(&self, pipeline: &Pipeline) -> Result<usize> {
         self.reset_sink(pipeline)?;
         let ctx = self.context(0);
         for op in &pipeline.operators {
@@ -874,7 +911,11 @@ impl ExecutorShared {
             ));
         }
         let active_threads = self.env.threads();
-        let mut max_threads = source.max_threads(source_state.as_ref())?.min(active_threads);
+        let mut max_threads = if pipeline.external_input {
+            active_threads
+        } else {
+            source.max_threads(source_state.as_ref())?.min(active_threads)
+        };
         let sink_state = self.building_sink_state(pipeline)?;
         let sink = pipeline
             .sink
@@ -1106,11 +1147,12 @@ impl ExecutorTask {
                     // `SetTaskForInterrupts`: a blocked sink reschedules this task.
                     let mut ctx = self.executor.context(self.thread_index);
                     ctx.interrupt_state = InterruptState::task(Arc::downgrade(&self.executor), self.task_id);
-                    *executor = Some(Box::new(PipelineExecutor::new(
-                        ctx,
-                        Arc::clone(pipeline),
-                        states,
-                    )?));
+                    let mut runner = PipelineExecutor::new(ctx, Arc::clone(pipeline), states)?;
+                    for consumer in &pipeline.direct_consumers {
+                        let states = self.executor.pipeline_states(consumer)?;
+                        runner.add_consumer(Arc::clone(consumer), states)?;
+                    }
+                    *executor = Some(Box::new(runner));
                 }
                 let pipeline_executor = executor
                     .as_mut()
@@ -1156,7 +1198,8 @@ impl Task for ExecutorTask {
 
     fn task_blocked_on_result(&self) -> bool {
         // A pipeline task whose sink blocked keeps the chunk it could not sink.
-        matches!(&self.kind, TaskKind::Pipeline { executor: Some(executor), .. } if executor.remaining_sink_chunk())
+        matches!(&self.kind, TaskKind::Pipeline { executor: Some(executor), pipeline }
+            if executor.remaining_sink_chunk() && pipeline.sink.as_ref().as_any().is::<crate::operators::PhysicalResultCollector>())
     }
 
     fn execute(&mut self, mode: TaskExecutionMode) -> TaskExecutionResult {

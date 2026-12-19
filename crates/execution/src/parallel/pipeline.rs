@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_common::{Error, Result};
 
+use super::cte_exchange::CteExchange;
 use crate::operator::{OrderPreservationType, PhysicalRef};
 
 /// A type-erased operator state shared by the threads of a pipeline.
@@ -25,6 +26,13 @@ pub(crate) struct Pipeline {
     /// Streaming operators in execution order (source side first).
     pub operators: Vec<PhysicalRef>,
     pub sink: PhysicalRef,
+    /// Direct CTE consumers use their producer's tasks. Their own pipeline
+    /// events stay in the graph to finalize the sinks after the producer.
+    pub direct_consumers: Vec<Arc<Pipeline>>,
+    pub materialized_consumers: usize,
+    pub external_input: bool,
+    pub(super) buffered_output: Option<Arc<CteExchange>>,
+    pub(super) buffered_input: Option<(Arc<CteExchange>, usize)>,
     /// The first batch index of this pipeline's batches.
     pub base_batch_index: u64,
     /// Pipelines of other meta pipelines that must be complete before this one starts.
@@ -51,12 +59,98 @@ impl Pipeline {
             source,
             operators,
             sink,
+            direct_consumers: Vec::new(),
+            materialized_consumers: 0,
+            external_input: false,
+            buffered_input: None,
+            buffered_output: None,
             base_batch_index,
             dependencies,
             intra_dependencies,
             source_state: Mutex::new(None),
             batch_indexes: Mutex::default(),
         }
+    }
+
+    /// Only advertise fan-out after resolving actual pipeline dependencies.
+    pub fn profile_cte(&self, profiler: &crate::QueryProfiler) {
+        let direct = self.direct_consumers.len();
+        let buffered = self.buffered_output.as_ref().map_or(0, |exchange| exchange.count);
+        let count = direct + buffered;
+        let materialized = self.materialized_consumers;
+        let mode = if count == 0 {
+            "MATERIALIZED"
+        } else if materialized == 0 {
+            "STREAMING_FANOUT"
+        } else {
+            "HYBRID_FANOUT"
+        };
+        let mut params = vec![("Execution Mode".into(), mode.into())];
+        if count > 0 {
+            let mode = if direct == 0 {
+                "BUFFERED"
+            } else if buffered == 0 {
+                "DIRECT"
+            } else {
+                "MIXED"
+            };
+            params.extend([
+                ("Fanout Mode".into(), mode.into()),
+                ("Consumers".into(), count.to_string().into()),
+                ("Direct Consumers".into(), direct.to_string().into()),
+                ("Buffered Consumers".into(), buffered.to_string().into()),
+                (
+                    "Chunk Storage".into(),
+                    if buffered == 0 { "NONE" } else { "CHUNK" }.into(),
+                ),
+            ]);
+            for consumer in &self.direct_consumers {
+                profiler.record_extra_info(
+                    crate::profiler::operator_key(consumer.source.as_ref()),
+                    vec![("CTE Mode".into(), "DIRECT".into())],
+                );
+            }
+        }
+        if materialized > 0 {
+            params.push(("Materialized Consumers".into(), materialized.to_string().into()));
+        }
+        profiler.record_extra_info(crate::profiler::operator_key(self.sink.as_ref()), params);
+    }
+
+    /// A single reader can stream even when its sink needs its own task.
+    /// For shared scans buffer only readers that may stop early.
+    pub fn can_buffer_cte(&self, single_reader: bool) -> bool {
+        use crate::operators::{
+            PhysicalCrossProduct, PhysicalResultCollector, PhysicalStreamingLimit, PhysicalTopN,
+        };
+        let sink = self.sink.as_ref().as_any();
+        let limit = |op: &PhysicalRef| op.as_ref().as_any().is::<PhysicalStreamingLimit>();
+        (single_reader || self.operators.iter().any(limit))
+            && !self.sink.required_partition_info().any_required()
+            && self.intra_dependencies.is_empty()
+            && (self.sink.supports_external_input()
+                || sink.is::<PhysicalTopN>()
+                || sink.is::<PhysicalCrossProduct>()
+                || sink.is::<PhysicalResultCollector>())
+            && self
+                .operators
+                .iter()
+                .all(|op| op.supports_external_input() || limit(op))
+    }
+
+    pub fn can_use_external_input(&self) -> bool {
+        self.sink.supports_external_input()
+            && self.sink.parallel_sink()
+            && !self.sink.sink_order_dependent()
+            && !self.sink.required_partition_info().any_required()
+            && self.intra_dependencies.is_empty()
+            && self.operators.iter().all(|op| {
+                op.supports_external_input()
+                    && op.parallel_operator()
+                    && op
+                        .as_operator()
+                        .is_some_and(|role| !role.requires_final_execute())
+            })
     }
 
     /// The source's global state, if the pipeline was scheduled.

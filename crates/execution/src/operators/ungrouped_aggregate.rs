@@ -267,6 +267,9 @@ impl PhysicalUngroupedAggregate {
 }
 
 impl PhysicalOperator for PhysicalUngroupedAggregate {
+    fn supports_external_input(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "UNGROUPED_AGGREGATE"
     }

@@ -225,6 +225,9 @@ impl PhysicalHashJoin {
 }
 
 impl PhysicalOperator for PhysicalHashJoin {
+    fn supports_external_input(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "HASH_JOIN"
     }

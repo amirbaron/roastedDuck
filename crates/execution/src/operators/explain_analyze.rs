@@ -18,6 +18,21 @@ use crate::{
     CardinalityEstimates, ExecutionContext, QueryProfiler, Sink, SinkFinalize, SinkResult, Source, SourceResult,
 };
 
+/// The CTE mode is unresolved when the physical tree is built. Replace
+/// its placeholder with the mode chosen by the execution graph.
+fn add_runtime_params(params: &mut RenderParams, op: &dyn PhysicalOperator, profiler: &QueryProfiler) {
+    for (key, value) in profiler.extra_info(op) {
+        if op.is_cte()
+            && key == "Execution Mode"
+            && let Some(mode) = params.get_mut(&key)
+        {
+            *mode = value;
+        } else {
+            params.insert(key, value);
+        }
+    }
+}
+
 /// The root of an `EXPLAIN ANALYZE` plan (DuckDB's `PhysicalExplainAnalyze`).
 #[derive(Debug)]
 pub struct PhysicalExplainAnalyze {
@@ -411,9 +426,7 @@ fn operator_json(
     }
     // The plan's estimate is part of the extra information, as in `OperatorToResultTree`.
     let mut params = op.params_to_string(estimates.get_by_key(operator_key(op)));
-    for (key, value) in profiler.extra_info(op) {
-        params.insert(key, value);
-    }
+    add_runtime_params(&mut params, op, profiler);
     let extra_info = params
         .iter()
         .map(|(key, value)| (sanitize_key(key), value.clone()))
@@ -517,9 +530,7 @@ impl RenderSource for ProfileNode<'_> {
                     profile.rows = 0;
                 }
                 let mut params = op.params_to_string(estimates.get_by_key(operator_key(op)));
-                for (key, value) in profiler.extra_info(op) {
-                    params.insert(key, value);
-                }
+                add_runtime_params(&mut params, op, profiler);
                 // `CreateNode(ProfilingNode)`: the row groups a scan read.
                 if let Some(scan) = profiler.scan_by_key(operator_key(op))
                     && let Some(total) = scan.total_row_groups.filter(|total| *total > 0)

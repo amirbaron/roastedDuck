@@ -31,6 +31,9 @@ impl PhysicalProjection {
 }
 
 impl PhysicalOperator for PhysicalProjection {
+    fn supports_external_input(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "PROJECTION"
     }

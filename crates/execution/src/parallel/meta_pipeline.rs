@@ -128,7 +128,12 @@ pub(crate) fn operator_key(op: &PhysicalRef) -> usize {
 
 impl PipelineBuilder {
     /// Splits the plan below `root` (a sink, e.g. a result collector) into pipelines.
-    pub fn build(root: &PhysicalRef, preserve_insertion_order: bool) -> Result<PipelineGraph> {
+    pub fn build(
+        root: &PhysicalRef,
+        preserve_insertion_order: bool,
+        estimates: &crate::CardinalityEstimates,
+        operator_limit: u64,
+    ) -> Result<PipelineGraph> {
         let mut builder = Self {
             pipelines: Vec::new(),
             meta_pipelines: Vec::new(),
@@ -142,12 +147,17 @@ impl PipelineBuilder {
         let meta = builder.create_meta_pipeline(Arc::clone(root), MetaPipelineType::Regular, None);
         let base = builder.meta_pipelines[meta].base();
         builder.build_operator(input, base, meta)?;
-        builder.finish(meta)
+        builder.finish(meta, estimates, operator_limit)
     }
 
     /// Freezes the pipelines: operators in execution order (`MetaPipeline::Ready`).
-    fn finish(self, root: usize) -> Result<PipelineGraph> {
-        let pipelines = self
+    fn finish(
+        self,
+        root: usize,
+        estimates: &crate::CardinalityEstimates,
+        operator_limit: u64,
+    ) -> Result<PipelineGraph> {
+        let mut pipelines = self
             .pipelines
             .into_iter()
             .map(|mut build| {
@@ -165,6 +175,12 @@ impl PipelineBuilder {
                 )))
             })
             .collect::<Result<Vec<_>>>()?;
+        super::cte_delivery::select_cte_consumers(
+            &mut pipelines,
+            &self.meta_pipelines,
+            estimates,
+            operator_limit,
+        )?;
         Ok(PipelineGraph {
             pipelines,
             meta_pipelines: self.meta_pipelines,

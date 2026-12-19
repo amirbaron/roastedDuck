@@ -1350,7 +1350,11 @@ impl PlanGenerator {
             LogicalKind::MaterializedCte {
                 table_index, ctename, ..
             } => {
-                let [definition, query] = two_children(children, "CTE")?;
+                let [mut definition, query] = two_children(children, "CTE")?;
+                // EXPLAIN has its own fixed cardinality. The CTE producer's
+                // estimate is still needed to select the execution mode.
+                let estimate = definition.estimate_cardinality();
+                definition.estimated_cardinality = Some(estimate);
                 let body_has_side_effects = definition.has_side_effects();
                 let definition = self.plan(definition)?;
                 let data = Arc::new(CteData::default());

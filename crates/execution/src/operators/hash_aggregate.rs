@@ -136,6 +136,9 @@ impl PhysicalHashAggregate {
 }
 
 impl PhysicalOperator for PhysicalHashAggregate {
+    fn supports_external_input(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "HASH_GROUP_BY"
     }

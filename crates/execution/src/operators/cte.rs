@@ -50,6 +50,8 @@ impl CteRows {
 #[derive(Debug, Default)]
 pub struct CteData {
     rows: Mutex<Arc<CteRows>>,
+    /// Includes scans in other pipeline graphs (e.g. a recursive CTE).
+    consumers: AtomicUsize,
     /// The CTE operator materialising these rows (unset for recursive working tables),
     /// so scans can make their pipelines wait for it.
     sink: OnceLock<Weak<PhysicalCte>>,
@@ -94,6 +96,10 @@ pub struct PhysicalCte {
 }
 
 impl PhysicalCte {
+    pub(crate) fn consumer_count(&self) -> usize {
+        self.data.consumers.load(Ordering::Relaxed)
+    }
+
     pub fn new(
         ctename: roastedduck_common::ByteString,
         table_index: u64,
@@ -141,6 +147,7 @@ impl PhysicalOperator for PhysicalCte {
         let mut result = RenderParams::new();
         result.insert("CTE Name".to_owned(), self.ctename.clone());
         result.insert("Table Index".to_owned(), self.table_index.to_string());
+        result.insert("Execution Mode".to_owned(), "PIPELINE_DEPENDENT".to_owned());
         set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
@@ -203,11 +210,9 @@ impl PhysicalCte {
     /// hold the columns (none, or a type without a copy function), or blocks cannot be spilled
     /// (no temporary directory).
     ///
-    /// Without a temporary directory 2.0.1 does not materialise such a CTE where it would not fit:
-    /// its consumers read it through a streaming exchange (`PipelineBroadcastExchange`, a CTE
-    /// `Execution Mode` other than `MATERIALIZED`), which roastedDuck does not have yet (M6). Until
-    /// then a CTE that cannot spill keeps its rows on the heap as before, so that queries 2.0.1
-    /// streams (`cte_streaming_over_materialization.test`) do not fail on the memory limit.
+    /// Direct consumers receive the input chunks synchronously. If other
+    /// readers require a copy and spilling is unavailable, retain the existing
+    /// in-memory chunk fallback for those readers.
     fn buffer_managed(&self, ctx: &ExecutionContext) -> bool {
         let types = self.children[0].types();
         !types.is_empty()
@@ -309,6 +314,7 @@ pub struct PhysicalCteScan {
 
 impl PhysicalCteScan {
     pub fn new(types: Vec<LogicalType>, data: Arc<CteData>, external: bool, cte_index: u64) -> Self {
+        data.consumers.fetch_add(1, Ordering::Relaxed);
         Self {
             types,
             data,

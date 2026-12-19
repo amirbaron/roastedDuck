@@ -27,6 +27,9 @@ impl PhysicalFilter {
 }
 
 impl PhysicalOperator for PhysicalFilter {
+    fn supports_external_input(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "FILTER"
     }

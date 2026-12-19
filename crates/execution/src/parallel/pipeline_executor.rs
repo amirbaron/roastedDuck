@@ -144,6 +144,8 @@ pub(crate) struct PipelineExecutor {
     remaining_sink_chunk: bool,
     flush: FlushState,
     profiling: Option<Profiling>,
+    /// A producer task owns one local state of each synchronous consumer.
+    direct_consumers: Vec<PipelineExecutor>,
 }
 
 fn role<'a, T: ?Sized>(
@@ -234,7 +236,32 @@ impl PipelineExecutor {
             remaining_sink_chunk: false,
             flush: FlushState::NotStarted,
             profiling,
+            direct_consumers: Vec::new(),
         })
+    }
+
+    pub fn add_consumer(&mut self, pipeline: Arc<Pipeline>, states: PipelineStates) -> Result<()> {
+        let mut ctx = self.ctx.clone();
+        ctx.partition_info = PartitionInfo::default();
+        self.direct_consumers.push(Self::new(ctx, pipeline, states)?);
+        Ok(())
+    }
+
+    /// Push the producer's chunk through our ordinary operator and sink
+    /// implementations, without fetching it from a materialized CTE scan.
+    fn consume(&mut self, chunk: &DataChunk) -> Result<()> {
+        if self.is_finished() {
+            return Ok(());
+        }
+        let started = self.start_timer();
+        self.chunks[0].clone_from(chunk);
+        self.record(|p| p.source, Some(0), started);
+        match self.execute_push_internal(0, &mut ExecutionBudget::new(usize::MAX))? {
+            PushResult::NeedMoreInput | PushResult::Finished => Ok(()),
+            _ => Err(Error::internal(
+                "Direct CTE consumer did not consume its input synchronously",
+            )),
+        }
     }
 
     fn source(&self) -> Result<&dyn ErasedSource> {
@@ -491,7 +518,28 @@ impl PipelineExecutor {
             }
             if !self.chunks[final_index].is_empty() {
                 let started = self.start_timer();
-                let sink_result = {
+                if let Some(exchange) = &self.pipeline.buffered_output {
+                    match exchange.send(&self.chunks[final_index], &self.ctx.interrupt_state) {
+                        SinkResult::Blocked => return Ok(PushResult::Blocked),
+                        SinkResult::Finished
+                            if self.direct_consumers.is_empty()
+                                && self.pipeline.materialized_consumers == 0 =>
+                        {
+                            self.finish_processing(None);
+                            return Ok(PushResult::Finished);
+                        }
+                        _ => {}
+                    }
+                }
+                for consumer in &mut self.direct_consumers {
+                    consumer.consume(&self.chunks[final_index])?;
+                }
+                let sink_result = if (!self.direct_consumers.is_empty()
+                    || self.pipeline.buffered_output.is_some())
+                    && self.pipeline.materialized_consumers == 0
+                {
+                    SinkResult::NeedMoreInput
+                } else {
                     let local = self
                         .local_sink_state
                         .as_mut()
@@ -630,18 +678,31 @@ impl PipelineExecutor {
     /// Fetches the next chunk from the source into `chunks[0]` (`FetchFromSource`).
     fn fetch_from_source(&mut self) -> Result<SourceResult> {
         let started = self.start_timer();
-        let result = role(&self.pipeline.source, |op| op.as_source())?.get_data(
-            &self.ctx,
-            &mut self.chunks[0],
-            self.states.source.as_ref(),
-            self.local_source_state.as_mut(),
-        )?;
+        let result = if let Some((exchange, index)) = &self.pipeline.buffered_input {
+            exchange.receive(*index, &mut self.chunks[0], &self.ctx.interrupt_state)
+        } else {
+            role(&self.pipeline.source, |op| op.as_source())?.get_data(
+                &self.ctx,
+                &mut self.chunks[0],
+                self.states.source.as_ref(),
+                self.local_source_state.as_mut(),
+            )?
+        };
         self.record(|p| p.source, Some(0), started);
         Ok(result)
     }
 
     /// Combines the thread's sink state into the global one (`PushFinalize`).
     fn push_finalize(&mut self) -> Result<()> {
+        if let Some((exchange, index)) = &self.pipeline.buffered_input {
+            exchange.close(*index);
+        }
+        if let Some(exchange) = &self.pipeline.buffered_output {
+            exchange.finish();
+        }
+        for mut consumer in std::mem::take(&mut self.direct_consumers) {
+            consumer.push_finalize()?;
+        }
         let local = self.local_sink_state.take().ok_or_else(|| {
             Error::internal("Calling PushFinalize on a pipeline that has been finalized already")
         })?;

@@ -6698,7 +6698,15 @@ impl Connection {
             )
         });
         let stack = self.statement_stack;
+        let operator_memory_limit = self
+            .settings
+            .assigned()
+            .find(|(name, value)| *name == "operator_memory_limit" && !value.is_null())
+            .map(|(_, value)| crate::settings::optional_memory_limit(&value.to_varchar()?))
+            .transpose()?
+            .flatten();
         let options = roastedduck_execution::QueryOptions {
+            operator_memory_limit,
             profiler: profiler.clone(),
             preserve_insertion_order,
             client_interrupted: Some(self.client.interrupt_flag()),

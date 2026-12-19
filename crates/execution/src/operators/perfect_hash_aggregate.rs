@@ -482,6 +482,9 @@ impl PhysicalPerfectHashAggregate {
 }
 
 impl PhysicalOperator for PhysicalPerfectHashAggregate {
+    fn supports_external_input(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "PERFECT_HASH_GROUP_BY"
     }
