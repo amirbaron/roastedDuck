@@ -12,6 +12,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt::Debug;
 
+use roastedduck_buffer::{BufferManager, MemoryReservation, MemoryTag};
 use roastedduck_common::{Error, Result};
 use roastedduck_planner::expression::BoundOrderByNode;
 use roastedduck_row::sort::{
@@ -65,10 +66,28 @@ impl TreeIndex for u64 {
 }
 
 /// One level: its elements and the cascading pointers into the level below.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Level<E, O> {
     pub elements: Vec<E>,
     pub cascades: Vec<O>,
+    pub _element_memory: MemoryReservation,
+    pub cascade_memory: MemoryReservation,
+}
+
+/// Reserve before allocating. The reservation follows its vector, including
+/// when a DISTINCT tree moves the cascading pointers to its final index.
+pub(crate) fn reserve_window(
+    manager: &BufferManager,
+    count: usize,
+    width: usize,
+) -> Result<MemoryReservation> {
+    let bytes = count.checked_mul(width).ok_or_else(|| {
+        Error::new(
+            roastedduck_common::ErrorKind::OutOfMemory,
+            "window buffer exceeds address space",
+        )
+    })?;
+    manager.reserve_tagged(MemoryTag::Window, bytes as u64)
 }
 
 /// A merge sort tree over elements `E` with offsets `O` (DuckDB's `MergeSortTree`).
@@ -90,28 +109,28 @@ pub(crate) const fn lowest_cascading_level() -> usize {
 
 impl<E: TreeElement, O: TreeIndex> MergeSortTree<E, O> {
     /// Allocates the levels for `count` elements and returns the (unset) lowest level.
-    pub(crate) fn allocate(&mut self, count: usize) -> &mut Vec<E> {
-        self.tree.push(Level {
-            elements: vec![E::default(); count],
-            cascades: Vec::new(),
-        });
-        let mut child_run_length = 1;
-        while child_run_length < count {
-            let run_length = child_run_length * FANOUT;
-            let num_runs = count.div_ceil(run_length);
-            // Cascading pointers only if there is room for them.
-            let cascades = if run_length > CASCADING {
-                vec![O::default(); FANOUT * num_runs * (run_length / CASCADING + 2)]
+    pub(crate) fn allocate(&mut self, manager: &BufferManager, count: usize) -> Result<&mut Vec<E>> {
+        let mut run_length = 1_usize;
+        loop {
+            let offsets = if run_length > CASCADING {
+                FANOUT * count.div_ceil(run_length) * (run_length / CASCADING + 2)
             } else {
-                Vec::new()
+                0
             };
+            let element_memory = reserve_window(manager, count, size_of::<E>())?;
+            let cascade_memory = reserve_window(manager, offsets, size_of::<O>())?;
             self.tree.push(Level {
                 elements: vec![E::default(); count],
-                cascades,
+                cascades: vec![O::default(); offsets],
+                _element_memory: element_memory,
+                cascade_memory,
             });
-            child_run_length = run_length;
+            if run_length >= count {
+                break;
+            }
+            run_length *= FANOUT;
         }
-        &mut self.tree[0].elements
+        Ok(&mut self.tree[0].elements)
     }
 
     /// The elements in row order.
@@ -152,7 +171,9 @@ impl<E: TreeElement, O: TreeIndex> MergeSortTree<E, O> {
         }
         let (lower, upper) = self.tree.split_at_mut(level_idx);
         let child = &lower[level_idx - 1].elements;
-        let Level { elements, cascades } = &mut upper[0];
+        let Level {
+            elements, cascades, ..
+        } = &mut upper[0];
         let count = elements.len();
 
         // Position markers for scanning the children.
@@ -472,6 +493,7 @@ pub(crate) enum IndexTree {
 /// (DuckDB's `WindowMergeSortTree`). The sort payload is the row index.
 #[derive(Debug)]
 pub(crate) struct WindowMergeSortTree {
+    manager: BufferManager,
     /// Sink chunk columns of the ORDER BY expressions.
     order_idx: Vec<usize>,
     /// Types of the sorted data: the ORDER BY columns, then the row index.
@@ -533,6 +555,7 @@ impl WindowMergeSortTree {
         let global = sort.global_sink_state(config);
         let local = sort.local_sink_state();
         Ok(Self {
+            manager: ctx.env.buffer_manager.clone(),
             order_idx: order_idx.to_vec(),
             scan_types,
             key_count,
@@ -602,7 +625,7 @@ impl WindowMergeSortTree {
         let count: usize = sorted.iter().map(DataChunk::len).sum();
         match &mut self.tree {
             IndexTree::U32(tree) => {
-                let leaves = tree.allocate(count);
+                let leaves = tree.allocate(&self.manager, count)?;
                 let mut offset = 0;
                 for chunk in &sorted {
                     let indices = index_column(chunk)?;
@@ -617,7 +640,7 @@ impl WindowMergeSortTree {
                 tree.build();
             }
             IndexTree::U64(tree) => {
-                let leaves = tree.allocate(count);
+                let leaves = tree.allocate(&self.manager, count)?;
                 let mut offset = 0;
                 for chunk in &sorted {
                     let indices = index_column(chunk)?;
@@ -656,12 +679,12 @@ impl WindowMergeSortTree {
         }
         match &mut self.tree {
             IndexTree::U32(tree) => {
-                let tokens = tree.allocate(count);
+                let tokens = tree.allocate(&self.manager, count)?;
                 assign_tokens(&sorted, &deltas, tokens)?;
                 tree.build();
             }
             IndexTree::U64(tree) => {
-                let tokens = tree.allocate(count);
+                let tokens = tree.allocate(&self.manager, count)?;
                 assign_tokens(&sorted, &deltas, tokens)?;
                 tree.build();
             }
@@ -777,18 +800,40 @@ fn assign_tokens<T: TreeIndex>(sorted: &[DataChunk], deltas: &[bool], tokens: &m
 mod tests {
     use super::*;
 
-    fn tree_of(values: &[u32]) -> MergeSortTree<u32, u32> {
+    fn tree_of(values: &[u32]) -> Result<MergeSortTree<u32, u32>> {
+        let manager = BufferManager::new(roastedduck_buffer::BufferManagerConfig::default())?;
         let mut tree = MergeSortTree::default();
-        tree.allocate(values.len()).copy_from_slice(values);
+        tree.allocate(&manager, values.len())?.copy_from_slice(values);
         tree.build();
-        tree
+        Ok(tree)
     }
 
     #[test]
-    fn select_nth_finds_rows_in_sorted_order() {
+    fn failed_tree_build_releases_all_levels() -> Result<()> {
+        let manager = BufferManager::new(roastedduck_buffer::BufferManagerConfig {
+            memory_limit: Some(256 * 1024),
+            ..Default::default()
+        })?;
+        let before = manager.used_memory();
+        {
+            let mut tree = MergeSortTree::<u64, u64>::default();
+            assert!(tree.allocate(&manager, 20_000).is_err());
+            assert!(!tree.tree.is_empty());
+        }
+        assert_eq!(manager.used_memory(), before);
+        let mut small = MergeSortTree::<u64, u64>::default();
+        small.allocate(&manager, 100)?;
+        assert!(manager.used_memory() > before);
+        drop(small);
+        assert_eq!(manager.used_memory(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn select_nth_finds_rows_in_sorted_order() -> Result<()> {
         // Leaves are row numbers in a secondary order; select the n-th visible one.
         let values: Vec<u32> = (0..5000u32).map(|i| (i * 7919) % 5000).collect();
-        let tree = tree_of(&values);
+        let tree = tree_of(&values)?;
         let frames = [FrameBounds::new(100, 3000)];
         for n in [0, 1, 17, 1000, 2899] {
             let expected = values
@@ -802,17 +847,19 @@ mod tests {
             assert_eq!(Some(position), expected);
         }
         assert_ne!(tree.select_nth(&frames, 2900).1, 0);
+        Ok(())
     }
 
     #[test]
-    fn aggregate_lower_bound_counts_smaller_elements() {
+    fn aggregate_lower_bound_counts_smaller_elements() -> Result<()> {
         let values: Vec<u32> = (0..3000u32).map(|i| (i * 31 + 7) % 1000).collect();
-        let tree = tree_of(&values);
+        let tree = tree_of(&values)?;
         for (lower, upper, needle) in [(0, 3000, 500), (17, 2047, 3), (1023, 1025, 999), (5, 6, 1000)] {
             let mut counted = 0;
             tree.aggregate_lower_bound(lower, upper, needle, |_, begin, pos| counted += pos - begin);
             let expected = values[lower..upper].iter().filter(|&&v| v < needle).count();
             assert_eq!(counted, expected, "[{lower}, {upper}) < {needle}");
         }
+        Ok(())
     }
 }

@@ -7,7 +7,9 @@
 //! SIGMOD 2022, algorithm 2).
 
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_buffer::{BufferManager, MemoryReservation};
 use roastedduck_function::StatePtr;
+use roastedduck_function::aggregate::StateMemory;
 use roastedduck_row::sort::{
     NullOrder, OrderModifiers, OrderType as SortOrder, Sort, SortColumn, SortConfig,
 };
@@ -17,7 +19,7 @@ use super::aggregate_states::{ScratchStates, WindowAggregateStates};
 use super::aggregator::{WindowAggregator, evaluate_subframes, init_subframes};
 use super::boundaries_state::{FrameBounds, WindowBounds};
 use super::collection::delta_flags;
-use super::merge_sort_tree::{Level, MergeSortTree};
+use super::merge_sort_tree::{Level, MergeSortTree, reserve_window};
 use crate::ExecutionContext;
 
 /// Whether the distinct strategy applies (DuckDB's `CanAggregate`).
@@ -31,6 +33,7 @@ pub(crate) fn can_aggregate(aggregator: &WindowAggregator, has_arg_orders: bool)
 /// The sort of `(arguments, row)` pairs feeding the previous-occurrence pointers.
 #[derive(Debug)]
 pub(crate) struct DistinctSink {
+    manager: BufferManager,
     sort: Sort,
     global: roastedduck_row::sort::SortGlobalSinkState,
     local: roastedduck_row::sort::SortLocalSinkState,
@@ -59,6 +62,7 @@ impl DistinctSink {
         });
         let local = sort.local_sink_state();
         Ok(Self {
+            manager: ctx.env.buffer_manager.clone(),
             sort,
             global,
             local,
@@ -110,6 +114,10 @@ pub(crate) struct DistinctGlobalState {
     /// One running aggregate per element per level.
     levels_flat_native: WindowAggregateStates,
     levels_flat_start: Vec<usize>,
+    // Keep the state block, pointer table and variable-size state charges
+    // until the running aggregates are destroyed.
+    _state_memory: MemoryReservation,
+    _arena: StateMemory,
 }
 
 /// Pending updates and combines, applied updates first like DuckDB's `BuildRun`.
@@ -122,7 +130,9 @@ struct BuildBuffer {
 }
 
 impl BuildBuffer {
-    fn flush(&mut self, aggregator: &WindowAggregator, inputs: &[Vector]) -> Result<()> {
+    fn flush(&mut self, aggregator: &WindowAggregator, inputs: &[Vector], arena: &StateMemory) -> Result<()> {
+        let mut input = aggregator.input();
+        input.memory = Some(arena);
         let ops = &aggregator.function.ops;
         if !self.update_targets.is_empty() {
             let sel = SelectionVector::new(std::mem::take(&mut self.update_rows));
@@ -131,7 +141,7 @@ impl BuildBuffer {
             unsafe {
                 ops.update(
                     &leaves,
-                    aggregator.input(),
+                    input,
                     &self.update_targets,
                     self.update_targets.len(),
                 )?;
@@ -140,7 +150,7 @@ impl BuildBuffer {
         }
         if !self.combine_targets.is_empty() {
             // SAFETY: sources and targets are distinct initialised tree states.
-            unsafe { ops.combine(&self.combine_sources, &self.combine_targets, aggregator.input())? };
+            unsafe { ops.combine(&self.combine_sources, &self.combine_targets, input)? };
             self.combine_sources.clear();
             self.combine_targets.clear();
         }
@@ -158,6 +168,7 @@ impl DistinctGlobalState {
         group_count: usize,
     ) -> Result<Self> {
         let DistinctSink {
+            manager,
             sort,
             global,
             local,
@@ -172,7 +183,7 @@ impl DistinctGlobalState {
         // prevIdcs: (previous occurrence + 1 or 0, row). Filtered rows point to themselves
         // so they are never counted.
         let mut zipped: MergeSortTree<(u64, u64), u64> = MergeSortTree::default();
-        let prev_idcs = zipped.allocate(group_count);
+        let prev_idcs = zipped.allocate(&manager, group_count)?;
         for (i, entry) in prev_idcs.iter_mut().enumerate() {
             *entry = (i as u64 + 1, i as u64);
         }
@@ -211,14 +222,19 @@ impl DistinctGlobalState {
             internal_nodes += level.elements.len();
             levels_flat_start.push(internal_nodes);
         }
-        let levels_flat_native = WindowAggregateStates::new(aggregator.function.ops.clone(), internal_nodes)?;
+        let ops = &aggregator.function.ops;
+        let width = ops.state_layout().pad_to_align().size() + size_of::<StatePtr>();
+        let state_memory = reserve_window(&manager, internal_nodes, width)?;
+        let arena = StateMemory::new(manager.clone());
+        let levels_flat_native = WindowAggregateStates::new(ops.clone(), internal_nodes)?;
 
         let mut merge_sort_tree: MergeSortTree<u64, u64> = MergeSortTree::default();
         let mut buffer = BuildBuffer::default();
         let mut run_length = 1;
-        for (level_nr, zipped_level) in zipped.tree.iter_mut().enumerate() {
+        for (level_nr, zipped_level) in zipped.tree.into_iter().enumerate() {
             let size = zipped_level.elements.len();
             // The tree only keeps the previous-occurrence pointers.
+            let element_memory = reserve_window(&manager, size, size_of::<u64>())?;
             let level: Vec<u64> = zipped_level
                 .elements
                 .iter()
@@ -247,14 +263,16 @@ impl DistinctGlobalState {
                     }
                     prev_state = Some(curr_state);
                     if buffer.update_targets.len().max(buffer.combine_targets.len()) >= STANDARD_VECTOR_SIZE {
-                        buffer.flush(aggregator, inputs)?;
+                        buffer.flush(aggregator, inputs, &arena)?;
                     }
                 }
-                buffer.flush(aggregator, inputs)?;
+                buffer.flush(aggregator, inputs, &arena)?;
             }
             merge_sort_tree.tree.push(Level {
                 elements: level,
-                cascades: std::mem::take(&mut zipped_level.cascades),
+                cascades: zipped_level.cascades,
+                _element_memory: element_memory,
+                cascade_memory: zipped_level.cascade_memory,
             });
             run_length *= super::merge_sort_tree::FANOUT;
         }
@@ -262,6 +280,8 @@ impl DistinctGlobalState {
             merge_sort_tree,
             levels_flat_native,
             levels_flat_start,
+            _state_memory: state_memory,
+            _arena: arena,
         })
     }
 }
