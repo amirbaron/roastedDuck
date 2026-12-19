@@ -1362,15 +1362,15 @@ fn prune_cte_refs(
     Ok(())
 }
 
-/// Whether a scan can emit the fields of column `column` itself (DuckDB's
-/// `TableFunction::supports_pushdown_extract`, which only the table scan has:
-/// `TableSupportsPushdownExtract`, for STRUCT and VARIANT columns that are not
-/// generated).
+/// DuckDB's `TableFunction::supports_pushdown_extract`. External scans opt
+/// in explicitly. A catalog entry alone does not imply a native scan.
 fn supports_pushdown_extract(get: &LogicalGet, column: u64) -> bool {
-    // A remote table retains catalog identity, but its scan supplies whole
-    // columns. Only the native scan implements extracted-field column indexes.
     if !get.is_native_table() {
-        return false;
+        return get
+            .function
+            .supports_pushdown_extract
+            .zip(get.bind_data.as_deref())
+            .is_some_and(|(supports, data)| supports(data, column));
     }
     let Some(entry) = &get.table else {
         return false;

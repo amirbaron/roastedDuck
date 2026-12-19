@@ -296,6 +296,15 @@ impl ParquetReader {
                 .get(index)
                 .ok_or_else(|| Error::internal("scanned column index out of range"))?;
             if children[index].is_none() {
+                let schema = if column.typed_variant {
+                    schema
+                        .children
+                        .get(2)
+                        .filter(|c| c.name == "typed_value")
+                        .ok_or_else(|| Error::internal("Missing typed_value in projected VARIANT"))?
+                } else {
+                    schema
+                };
                 let mut reader = ColumnReader::create(&context, schema, &column.children)?;
                 if let ColumnReader::Leaf(leaf) = &mut reader {
                     if column.byte_length {
@@ -432,6 +441,8 @@ fn column_definition(metadata: &FileMetaData, column: &ColumnSchema) -> ColumnDe
 #[derive(Clone, Debug)]
 pub struct ScanColumn {
     pub(crate) byte_length: bool,
+    /// Only read the typed_value tree of a proven fully shredded path.
+    pub(crate) typed_variant: bool,
     /// The index of the column in the file, `None` for `file_row_number`.
     pub file_index: Option<usize>,
     pub children: Vec<ChildProjection>,
@@ -443,6 +454,7 @@ impl ScanColumn {
         Self {
             file_index: Some(index),
             byte_length: false,
+            typed_variant: false,
             children: Vec::new(),
         }
     }
@@ -452,6 +464,7 @@ impl ScanColumn {
         Self {
             file_index: None,
             byte_length: false,
+            typed_variant: false,
             children: Vec::new(),
         }
     }

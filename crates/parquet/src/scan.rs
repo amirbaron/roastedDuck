@@ -7,6 +7,8 @@ mod bound_schema;
 mod deserialize;
 mod given_statistics;
 mod input;
+mod projection;
+use projection::{OutputMapping, ReadProjection};
 use input::FileHints;
 
 use std::any::Any;
@@ -1210,11 +1212,9 @@ impl ColumnCast {
 #[derive(Debug)]
 struct FileScan {
     state: ReaderScanState,
-    sources: Vec<ColumnSource>,
+    mapping: OutputMapping,
     /// Whether no column is read from the file (only its row count matters).
     rows_only: Option<RowsOnly>,
-    /// The filters the reader does not apply, by output column.
-    filters: Vec<(usize, TableFilter)>,
 }
 
 /// Emitting the row count of a file without reading any column.
@@ -1250,11 +1250,9 @@ fn column_not_found(data: &ParquetBindData, reader: &ParquetReader, name: &[u8])
 struct PreparedFile {
     reader: Arc<ParquetReader>,
     scan_columns: Vec<ScanColumn>,
-    sources: Vec<ColumnSource>,
+    mapping: OutputMapping,
     /// The filters the reader applies, by scan column.
     reader_filters: Vec<(usize, TableFilter)>,
-    /// The filters the reader does not apply, by output column.
-    chunk_filters: Vec<(usize, TableFilter)>,
     row_groups: Vec<usize>,
     /// The row count to emit when no column is read from the file.
     rows_only: Option<u64>,
@@ -1350,9 +1348,8 @@ fn open_file(data: &ParquetBindData, file_index: usize, column_ids: &[u64]) -> R
     }
     Ok(FileScan {
         state,
-        sources: file.sources,
+        mapping: file.mapping,
         rows_only: file.rows_only.map(|remaining| RowsOnly { remaining }),
-        filters: file.chunk_filters,
     })
 }
 
@@ -1377,8 +1374,10 @@ fn prepare_file(
     data: &ParquetBindData,
     file_index: usize,
     column_ids: &[u64],
-    children: &[Vec<ChildProjection>],
+    columns: &[ColumnIndex],
 ) -> Result<PreparedFile> {
+    let ReadProjection { roots, children, fields } = ReadProjection::new(column_ids, columns)?;
+    let column_ids = roots.as_slice();
     let reader = data.open_reader(file_index)?;
     let path = data.files.files[file_index].clone();
     let hive_partitions = if data.reader_bind.hive_partitioning_indexes.is_empty() {
@@ -1557,10 +1556,11 @@ fn prepare_file(
     let mut prune_filters = Vec::new();
     let mut group_filters = Vec::new();
     let mut reader_filters = TableFilterSet::default();
-    let mut chunk_filters = Vec::new();
+    let mut mapping = OutputMapping { sources, fields, filters: Vec::new() };
+    mapping.project_typed_variants(&reader, &mut scan_columns, &data.casts)?;
     if let Some(filters) = &data.filters {
         for (&position, filter) in &filters.filters {
-            match sources.get(position) {
+            match mapping.direct_source(position) {
                 Some(ColumnSource::RowGroupNumber) => group_filters.push(filter),
                 Some(ColumnSource::Constant(value)) => {
                     if !crate::filter::constant_passes(filter, value)? {
@@ -1575,7 +1575,7 @@ fn prepare_file(
                     }
                     reader_filters.push_filter(*index, filter.clone());
                 }
-                _ => chunk_filters.push((position, filter.clone())),
+                _ => mapping.filters.push((position, filter.clone())),
             }
         }
     }
@@ -1606,14 +1606,13 @@ fn prepare_file(
         }
     }
     // A row-group-only projection still needs the boundaries of each group.
-    let rows_only = (scan_columns.is_empty() && !sources.iter().any(|source| matches!(source,ColumnSource::RowGroupNumber)))
+    let rows_only = (scan_columns.is_empty() && !mapping.sources.iter().any(|source| matches!(source,ColumnSource::RowGroupNumber)))
         .then(|| if skip_file { 0 } else { reader.num_rows() });
     Ok(PreparedFile {
         reader,
         scan_columns,
-        sources,
+        mapping,
         reader_filters: reader_filters.filters.into_iter().collect(),
-        chunk_filters,
         row_groups,
         rows_only,
         skipped: skip_file,
@@ -1627,12 +1626,12 @@ fn assemble_chunk(
     data: &ParquetBindData,
     file_index: usize,
     row_group: Option<usize>,
-    sources: &[ColumnSource],
-    filters: &[(usize, TableFilter)],
+    mapping: &OutputMapping,
     scan_output: &[Vector],
     count: usize,
 ) -> Result<Option<DataChunk>> {
     // One output column per scanned column id (`projected_output`).
+    let sources = &mapping.sources;
     let mut output = Vec::with_capacity(sources.len());
     for (position, source) in sources.iter().enumerate() {
         output.push(match source {
@@ -1656,8 +1655,9 @@ fn assemble_chunk(
             ColumnSource::Constant(value) => Vector::constant(value)?,
         });
     }
+    let mut output = mapping.project(data, output, count)?;
     let mut count = count;
-    match apply_filters(filters, &mut output, count)? {
+    match apply_filters(&mapping.filters, &mut output, count)? {
         Some(0) => return Ok(None),
         Some(passed) => count = passed,
         None => {}
@@ -1676,8 +1676,8 @@ struct ParallelGlobal {
 /// The position of a parallel scan.
 #[derive(Debug, Default)]
 struct Cursor {
-    /// The struct fields to read of each scanned column.
-    children: Vec<Vec<ChildProjection>>,
+    /// Logical paths requested by the optimizer, before file-specific mapping.
+    columns: Vec<ColumnIndex>,
     file_index: usize,
     file: Option<Arc<PreparedFile>>,
     /// The position in the current file's row groups of the next morsel.
@@ -1772,7 +1772,7 @@ impl Cursor {
                 data,
                 self.file_index,
                 column_ids,
-                &self.children,
+                &self.columns,
             )?));
         }
     }
@@ -1812,14 +1812,14 @@ fn read_parquet_init_global(
 ) -> Result<ParallelScanGlobal> {
     let data = parquet_bind_data(bind_data)?;
     let mut cursor = Cursor {
-        children: column_indexes.iter().map(child_projections).collect(),
+        columns: column_indexes.to_vec(),
         logger: op.cloned(),
         ..Cursor::default()
     };
     let max_threads = match data.files.files.len() {
         0 => 1,
         1 => {
-            let file = prepare_file(data, 0, column_ids, &cursor.children)?;
+            let file = prepare_file(data, 0, column_ids, &cursor.columns)?;
             let threads = file.row_groups.len().max(1);
             cursor.file = Some(Arc::new(file));
             threads
@@ -1869,8 +1869,7 @@ fn read_parquet_parallel_scan(
                     data,
                     local.file_index,
                     local.state.as_ref().and_then(ReaderScanState::file_row_group),
-                    &file.sources,
-                    &file.chunk_filters,
+                    &file.mapping,
                     &local.scan_output,
                     count,
                 )? {
@@ -2027,7 +2026,7 @@ fn read_parquet_partition_data(
         .ok_or_else(|| Error::internal("read_parquet partition data requested before any output"))?;
     partition_columns
         .iter()
-        .map(|&column| match file.sources.get(column as usize) {
+        .map(|&column| match file.mapping.direct_source(column as usize) {
             Some(ColumnSource::Constant(value)) => Ok(value.clone()),
             _ => Err(Error::internal(
                 "MultiFileReader::GetPartitionData - did not find constant for the given partition",
@@ -2104,8 +2103,7 @@ fn read_parquet_scan(
             data,
             state.file_index,
             file.state.file_row_group(),
-            &file.sources,
-            &file.filters,
+            &file.mapping,
             &state.scan_output,
             count,
         )? {
@@ -2416,6 +2414,12 @@ fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunc
     function.serialize = Some(Arc::new(serialize_parquet_scan));
     function.deserialize = Some(deserialize::scan);
     function.projection_pushdown = true;
+    function.supports_pushdown_extract = Some(|data, column| {
+        data.as_any()
+            .downcast_ref::<ParquetBindData>()
+            .and_then(|data| data.types.get(column as usize))
+            .is_some_and(|ty| matches!(ty.id(), LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Variant))
+    });
     function.filter_pushdown = true;
     function.filter_prune = true;
     function.pushdown_filters = Some(Arc::new(read_parquet_pushdown_filters));

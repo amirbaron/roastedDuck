@@ -18,6 +18,7 @@ pub mod log;
 pub mod map;
 pub mod math;
 pub(crate) mod nested;
+pub use nested::struct_field;
 pub mod operator;
 pub mod random;
 pub mod string;

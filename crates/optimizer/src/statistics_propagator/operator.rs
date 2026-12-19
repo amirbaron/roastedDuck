@@ -488,7 +488,7 @@ impl StatisticsPropagator<'_> {
             {
                 table_column_statistics(self.optimizer.context(), get, column)
             } else {
-                try_table_function_statistics(get, column.index)?
+                try_table_function_statistics(get, column)?
             };
             if let Some(stats) = stats {
                 self.statistics_map

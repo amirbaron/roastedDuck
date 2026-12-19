@@ -346,6 +346,8 @@ pub struct TableFunction {
     pub is_repeatable: Option<fn(Option<&dyn FunctionData>) -> bool>,
     /// Whether the scan can produce only the requested columns.
     pub projection_pushdown: bool,
+    /// Whether a scan can return an extracted field as a column on its own.
+    pub supports_pushdown_extract: Option<fn(&dyn FunctionData, u64) -> bool>,
     /// Whether the scan can apply filters itself.
     pub filter_pushdown: bool,
     /// Whether the scan can leave out columns read only for its filters (DuckDB's
@@ -434,6 +436,7 @@ impl TableFunction {
             scan: None,
             is_repeatable: None,
             projection_pushdown: false,
+            supports_pushdown_extract: None,
             filter_pushdown: false,
             filter_prune: false,
             in_out: false,

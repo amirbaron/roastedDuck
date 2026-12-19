@@ -19,24 +19,35 @@ use roastedduck_types::{PhysicalType, Value};
 /// `RelationStatisticsHelper::DEFAULT_SELECTIVITY`).
 pub const DEFAULT_SELECTIVITY: f64 = 0.2;
 
-/// The statistics of a scanned column of a base table (DuckDB's table scan
-/// `statistics_extended`): none while the transaction has uncommitted changes to the
-/// table, none for the row id and generated columns.
 /// A table function's statistics of `column` (`get.function.statistics(context, bind_data,
 /// column)`), with its error: corrupt statistics in a file fail the query, as C++'s callback
 /// throws.
 pub fn try_table_function_statistics(
     get: &LogicalGet,
-    column: u64,
+    column: &ColumnIndex,
 ) -> roastedduck_common::Result<Option<BaseStatistics>> {
     let Some(statistics) = get.function.statistics.as_ref() else {
         return Ok(None);
     };
-    Ok(statistics(get.bind_data.as_deref(), column)?
+    let stats = statistics(get.bind_data.as_deref(), column.index)?
         .and_then(|stats| stats.downcast::<BaseStatistics>().ok())
-        .map(|stats| *stats))
+        .map(|stats| *stats);
+    Ok(stats.and_then(|stats| projected_statistics(stats, column)))
 }
 
+/// Both storage and table functions report statistics for a root column.
+/// Once the scan produces a field, its bounds must follow the same path.
+fn projected_statistics(stats: BaseStatistics, column: &ColumnIndex) -> Option<BaseStatistics> {
+    if column.is_pushdown_extract() {
+        return crate::statistics_propagator::pushdown_extract_statistics(
+            &stats,
+            column.child_indexes.first()?,
+        );
+    }
+    Some(stats)
+}
+
+/// Statistics of a scanned column, excluding row identifiers and generated columns.
 pub fn table_column_statistics(
     context: &ClientContext,
     get: &LogicalGet,
@@ -50,7 +61,7 @@ pub fn table_column_statistics(
         // A table function's own statistics (`get.function.statistics`). Join ordering only
         // estimates with them; the statistics propagator, which runs on every plan with
         // such a scan, raises their errors (`try_table_function_statistics`).
-        return try_table_function_statistics(get, column).ok().flatten();
+        return try_table_function_statistics(get, column_index).ok().flatten();
     }
     let entry = get.table.as_ref()?;
     let EntryKind::Table(table) = &entry.kind else {
@@ -59,14 +70,7 @@ pub fn table_column_statistics(
     let storage = table.storage.as_ref()?;
     let physical = table.logical_to_physical(usize::try_from(column).ok()?)?;
     let stats = storage.visible_column_statistics(context.transaction.local_storage(), physical)?;
-    if column_index.is_pushdown_extract() {
-        // The statistics of the extracted field (`TableStatistics::CopyStats`).
-        return crate::statistics_propagator::pushdown_extract_statistics(
-            &stats,
-            column_index.child_indexes.first()?,
-        );
-    }
-    Some(stats)
+    projected_statistics(stats, column_index)
 }
 
 /// DuckDB's DistinctCountSource. An observed domain takes precedence over a
