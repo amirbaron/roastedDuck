@@ -58,6 +58,7 @@ pub mod topn;
 pub mod topn_window_elimination;
 pub mod unnest_rewriter;
 mod row_number_rewriter;
+mod scalar_fn_pushdown;
 pub mod window_self_join;
 
 #[doc(hidden)]

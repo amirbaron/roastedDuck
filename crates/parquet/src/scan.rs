@@ -3,6 +3,7 @@
 //! it relies on): binding the files' schema, mapping each file's columns onto it and
 //! scanning row groups.
 
+mod bound_schema;
 mod deserialize;
 mod given_statistics;
 mod input;
@@ -169,6 +170,8 @@ fn read_parquet_statistics(bind_data: Option<&dyn FunctionData>, column: u64) ->
 struct ParquetPartitionRowGroup {
     reader: Arc<ParquetReader>,
     row_group: usize,
+    /// A partition accessor addresses physical columns by position.
+    compatible: Arc<Vec<bool>>,
     /// The `file_row_number` column of the scan, if requested.
     file_row_number_idx: Option<usize>,
     casts: Arc<CastFunctionSet>,
@@ -182,6 +185,9 @@ impl roastedduck_function::PartitionRowGroup for ParquetPartitionRowGroup {
                 .reader
                 .row_number_statistics_of(self.row_group)
                 .map(|stats| Box::new(stats) as Box<dyn Any + Send>);
+        }
+        if !self.compatible.get(column).copied().unwrap_or(false) {
+            return None;
         }
         let schema = self.reader.root_schema.children.get(column)?;
         let group = self.reader.context.metadata.row_groups.get(self.row_group)?;
@@ -204,7 +210,7 @@ impl roastedduck_function::PartitionRowGroup for ParquetPartitionRowGroup {
         if self.file_row_number_idx == Some(column) {
             return true;
         }
-        if column >= self.reader.root_schema.children.len() {
+        if !self.compatible.get(column).copied().unwrap_or(false) {
             return false;
         }
         // Like DuckDB, the column chunk at the column's (top-level) index.
@@ -264,6 +270,12 @@ fn read_parquet_partition_stats(
     else {
         return Vec::new();
     };
+    let compatible=Arc::new(data.names.iter().enumerate().map(|(i,name)| {
+        data.reader_bind.filename_idx != Some(i)
+            && !data.reader_bind.hive_partitioning_indexes.iter().any(|(_,idx)|*idx==i)
+            && !data.supplied_stats.contains_key(&i)
+            && reader.columns.get(i).is_some_and(|c|c.name.eq_ignore_ascii_case(name) && c.logical_type.equals_including_collation(&data.types[i]))
+    }).collect::<Vec<_>>());
     let row_groups = reader.context.metadata.row_groups.len();
     (0..row_groups)
         .map(|row_group| roastedduck_function::PartitionStatistics {
@@ -271,6 +283,7 @@ fn read_parquet_partition_stats(
             exact: true,
             row_group: Some(Arc::new(ParquetPartitionRowGroup {
                 reader: Arc::clone(&reader),
+                compatible: Arc::clone(&compatible),
                 row_group,
                 file_row_number_idx: data.file_row_number_idx,
                 casts: Arc::clone(&data.casts),
@@ -304,6 +317,7 @@ fn read_parquet_virtual_columns(
 /// The bind data of `read_parquet` (`MultiFileBindData` with `ParquetReadBindData`).
 #[derive(Debug)]
 pub struct ParquetBindData {
+    byte_lengths: Vec<usize>,
     pub files: FileList,
     hints: Vec<FileHints>,
     supplied_stats: Arc<HashMap<usize, roastedduck_storage::statistics::BaseStatistics>>,
@@ -333,6 +347,11 @@ pub struct ParquetBindData {
 }
 
 impl FunctionData for ParquetBindData {
+    fn has_pushed_projection(&self) -> bool {
+        !self.byte_lengths.is_empty()
+    }
+
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -375,6 +394,7 @@ impl ParquetBindData {
         Self {
             files: self.files.clone(),
             hints: self.hints.clone(),
+            byte_lengths: self.byte_lengths.clone(),
             supplied_stats: Arc::clone(&self.supplied_stats),
             display_paths: self.display_paths.clone(),
             names: self.names.clone(),
@@ -450,6 +470,10 @@ fn parse_options(
             continue;
         }
         let lower = key.to_ascii_lowercase();
+        if lower == "bound_schema" {
+            options.bound_schema = bound_schema::parse(value, context)?;
+            continue;
+        }
         if lower == "column_statistics" {
             options.column_statistics = given_statistics::parse(value)?;
             continue;
@@ -688,6 +712,7 @@ fn read_parquet_bind(
     };
     set_file_cache_options(context, &mut options)?;
     parse_options(input, &mut file_options, &mut options, context)?;
+    bound_schema::validate(&options, &file_options)?;
     let input::Inputs { paths, files, hints } =
         input::expand(function_name, first, single, file_options.allow_empty)?;
     if single || (!options.schema.is_empty() && file_options.hive_types_schema.is_empty()) {
@@ -823,7 +848,7 @@ fn bind_inputs(
         initial_reader = Some(Arc::new(reader));
     }
     let mut file_row_number_idx = None;
-    if options.file_row_number {
+    if options.file_row_number && options.bound_schema.is_empty() {
         if names
             .iter()
             .any(|name| name.eq_ignore_ascii_case("file_row_number"))
@@ -836,7 +861,13 @@ fn bind_inputs(
         names.push("file_row_number".to_owned().into());
         types.push(LogicalType::BIGINT);
     }
-    let reader_bind = bind_options(&file_options, &files, &mut types, &mut names)?;
+    let reader_bind = if options.bound_schema.is_empty() {
+        bind_options(&file_options, &files, &mut types, &mut names)?
+    } else {
+        let (bind, number) = bound_schema::bind(options, &file_options, &files, &mut names, &mut types)?;
+        file_row_number_idx = number;
+        bind
+    };
     for (key, index) in &reader_bind.hive_partitioning_indexes {
         if let Some(field) = options.schema.get(*index)
             && !field.logical_type.equals_including_collation(&types[*index])
@@ -855,6 +886,7 @@ fn bind_inputs(
         casts,
     )?);
     Ok(ParquetBindData {
+        byte_lengths: Vec::new(),
         supplied_stats,
         files,
         hints,
@@ -984,6 +1016,20 @@ fn nested_mapping(
             // into a struct would manufacture a valid parent with NULL fields.
             defaults.push((name, Value::null(ty)));
         } else if remappable(&ty) {
+            // Without child definitions a list or map member must be
+            // castable as a whole. A struct at the root can instead be
+            // reconstructed from defaults and its own validity.
+            if definition.is_none()
+                && matches!(local.id(), LogicalTypeId::Map | LogicalTypeId::List)
+                && let (Some(source), Some(target)) = (local_type.struct_children(), ty.struct_children())
+                && !target
+                    .iter()
+                    .any(|(field, _)| source.iter().any(|(other, _)| other.eq_ignore_ascii_case(field)))
+            {
+                return Err(Error::binder(format!(
+                    "STRUCT to STRUCT cast must have at least one matching member, inputs are ({local_type}) and ({ty})"
+                )));
+            }
             let (child_mapping, child_defaults) = nested_mapping(
                 local_type,
                 local_columns
@@ -1397,6 +1443,17 @@ fn prepare_file(
             continue;
         }
         let global_type = &data.types[global];
+        if data.byte_lengths.contains(&global) {
+            let mut column = ScanColumn::column(global);
+            column.byte_length = true;
+            scan_columns.push(column);
+            sources.push(ColumnSource::Reader {
+                index: scan_columns.len() - 1,
+                cast: None,
+                target: LogicalType::BIGINT,
+            });
+            continue;
+        }
         if let Some(column) = data.options.schema.get(global) {
             // `MultiFileColumnMapper` with the `schema` parameter: by field id or name.
             let local = column_index(&reader.columns, &column.identifier);
@@ -1910,7 +1967,24 @@ pub(crate) fn read_parquet_file_filter_pushdown() -> roastedduck_function::FileF
             let Some(data) = bind_data.as_any().downcast_ref::<ParquetBindData>() else {
                 return Ok(None);
             };
-            roastedduck_csv::multi_file::known_column_value(&data.file_options, &data.casts, path, name, ty)
+            if data.file_options.filename && data.file_options.filename_column.eq_ignore_ascii_case(name) {
+                return Ok(Some(Value::try_varchar(path)?));
+            }
+            let partition = data
+                .reader_bind
+                .hive_partitioning_indexes
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name));
+            if let Some((key, _)) = partition {
+                return roastedduck_csv::multi_file::known_column_value(
+                    &data.file_options,
+                    &data.casts,
+                    path,
+                    key,
+                    ty,
+                );
+            }
+            Ok(None)
         }),
         with_files: Arc::new(|bind_data, keep| {
             let data = bind_data
@@ -2096,6 +2170,7 @@ fn read_parquet_parameters() -> Vec<(String, LogicalType)> {
             ("binary_as_string", LogicalType::BOOLEAN),
             ("file_row_number", LogicalType::BOOLEAN),
             ("column_statistics", LogicalType::ANY),
+            ("bound_schema", LogicalType::ANY),
             ("debug_use_openssl", LogicalType::BOOLEAN),
             ("compression", LogicalType::VARCHAR),
             ("explicit_cardinality", LogicalType::UBIGINT),
@@ -2236,6 +2311,63 @@ fn serialize_multi_file_options(
     Ok(())
 }
 
+/// The decoder reads physical columns by ordinal. A remapped,
+/// generated, converted or collated input cannot use that shortcut.
+fn project_byte_length(
+    bind_data: &dyn FunctionData,
+    index: usize,
+    name: &[u8],
+    ty: &LogicalType,
+) -> Option<Arc<dyn FunctionData>> {
+    use crate::thrift::{Encoding, Type};
+    if !matches!(name, b"strlen" | b"octet_length") || ty != &LogicalType::BIGINT {
+        return None;
+    }
+    let data = bind_data.as_any().downcast_ref::<ParquetBindData>()?;
+    if !data.options.schema.is_empty()
+        || !data.union_readers.is_empty()
+        || data.files.expand_result() != FileExpandResult::SingleFile
+        || data.reader_bind.filename_idx == Some(index)
+        || data.file_row_number_idx == Some(index)
+        || data
+            .reader_bind
+            .hive_partitioning_indexes
+            .iter()
+            .any(|(_, i)| *i == index)
+    {
+        return None;
+    }
+    let reader = data
+        .initial_reader
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()?;
+    let column = reader.root_schema.children.get(index)?;
+    if !matches!(column.parquet_type, Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY)
+        || !matches!(
+            column.logical_type.id(),
+            LogicalTypeId::Varchar | LogicalTypeId::Blob
+        )
+        || !column.name.eq_ignore_ascii_case(&data.names[index])
+        || !column.logical_type.equals_including_collation(&data.types[index])
+    {
+        return None;
+    }
+    for group in &reader.context.metadata.row_groups {
+        let metadata = group
+            .columns
+            .get(column.column_index)
+            .and_then(|c| c.meta_data.as_ref())?;
+        if metadata.encodings.contains(&Encoding::DELTA_LENGTH_BYTE_ARRAY) {
+            return None;
+        }
+    }
+    let mut projected = data.with_filters_opt(data.filters.clone());
+    projected.byte_lengths.push(index);
+    projected.types[index] = LogicalType::BIGINT;
+    Some(Arc::new(projected))
+}
+
 /// One overload of `read_parquet` / `parquet_scan`.
 fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunction {
     let single = name == "read_single_parquet_file";
@@ -2272,7 +2404,7 @@ fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunc
     if single {
         let multi = multi_file_parameters();
         function.named_parameters.retain(|(name, _)| {
-            !matches!(name.as_str(), "file_row_number" | "schema" | "column_statistics")
+            !matches!(name.as_str(), "file_row_number" | "schema" | "column_statistics" | "bound_schema")
                 && !multi.iter().any(|(key, _)| key == name)
         });
     }
@@ -2313,6 +2445,7 @@ fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunc
         function.get_partition_info = None;
         return function;
     }
+    function.projection_expression_pushdown = Some(Arc::new(project_byte_length));
     function.file_filter_pushdown = Some(read_parquet_file_filter_pushdown());
     // `ParquetGetRowIdColumns`.
     function.get_row_id_columns = Some(Arc::new(|_| {

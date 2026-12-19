@@ -298,6 +298,9 @@ impl ParquetReader {
             if children[index].is_none() {
                 let mut reader = ColumnReader::create(&context, schema, &column.children)?;
                 if let ColumnReader::Leaf(leaf) = &mut reader {
+                    if column.byte_length {
+                        leaf.project_byte_length()?;
+                    }
                     leaf.set_root();
                 }
                 children[index] = Some(reader);
@@ -428,6 +431,7 @@ fn column_definition(metadata: &FileMetaData, column: &ColumnSchema) -> ColumnDe
 /// A file column a scan reads, with the struct fields to read below it.
 #[derive(Clone, Debug)]
 pub struct ScanColumn {
+    pub(crate) byte_length: bool,
     /// The index of the column in the file, `None` for `file_row_number`.
     pub file_index: Option<usize>,
     pub children: Vec<ChildProjection>,
@@ -438,6 +442,7 @@ impl ScanColumn {
     pub fn column(index: usize) -> Self {
         Self {
             file_index: Some(index),
+            byte_length: false,
             children: Vec::new(),
         }
     }
@@ -446,6 +451,7 @@ impl ScanColumn {
     pub fn file_row_number() -> Self {
         Self {
             file_index: None,
+            byte_length: false,
             children: Vec::new(),
         }
     }

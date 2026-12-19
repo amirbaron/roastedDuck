@@ -326,6 +326,16 @@ impl LeafReader {
         })
     }
 
+    pub(crate) fn project_byte_length(&mut self) -> Result<()> {
+        let strings = self
+            .strings
+            .take()
+            .ok_or_else(|| Error::internal("Expected a byte array for Parquet length projection"))?;
+        self.decoder = Box::new(super::values::ByteLengthDecoder(strings));
+        self.logical_type = LogicalType::BIGINT;
+        Ok(())
+    }
+
     pub fn logical_type(&self) -> &LogicalType {
         &self.logical_type
     }

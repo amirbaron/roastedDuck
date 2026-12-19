@@ -784,6 +784,45 @@ fn store_string(values: &mut [StringT], row: usize, bytes: &[u8]) {
     values[row] = unsafe { StringT::from_raw(bytes) };
 }
 
+/// Read a byte array's length directly from the page. No string heap,
+/// UTF-8 conversion or materialized string is needed for this projection.
+pub(super) struct ByteLengthDecoder(pub StringDecoder);
+
+impl PlainDecoder for ByteLengthDecoder {
+    fn plain(
+        &mut self,
+        source: &mut PlainSource<'_>,
+        defines: Option<&[u8]>,
+        max_define: u8,
+        num_values: usize,
+        offset: usize,
+        result: &mut Vector,
+    ) -> Result<()> {
+        if let Some(defines) = defines {
+            set_nulls(result, defines, max_define, offset, num_values);
+        }
+        let values = result.values_mut::<i64>();
+        for row in offset..offset + num_values {
+            if defines.is_none_or(|levels| levels[row] == max_define) {
+                values[row] = self.0.next(&mut source.buffer)?.len() as i64;
+            }
+        }
+        Ok(())
+    }
+    fn skip(
+        &mut self,
+        source: &mut PlainSource<'_>,
+        defines: Option<&[u8]>,
+        max_define: u8,
+        num_values: usize,
+    ) -> Result<()> {
+        self.0.skip(source, defines, max_define, num_values)
+    }
+    fn fixed_width(&self) -> Option<usize> {
+        self.0.fixed_width()
+    }
+}
+
 impl PlainDecoder for StringDecoder {
     fn plain(
         &mut self,

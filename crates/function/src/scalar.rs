@@ -69,6 +69,12 @@ pub trait FunctionData: Any + Send + Sync + fmt::Debug {
         None
     }
 
+    /// Whether a reader has replaced an input with an expression
+    /// whose original SQL is no longer present in the logical plan.
+    fn has_pushed_projection(&self) -> bool {
+        false
+    }
+
     /// The binding depends on catalog state even without a table scan.
     fn requires_rebind(&self) -> bool {
         false

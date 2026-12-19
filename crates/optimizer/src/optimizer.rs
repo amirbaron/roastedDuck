@@ -675,8 +675,12 @@ impl Optimizer {
             crate::join_filter_pushdown::push_join_filters(&mut plan, &optimizer.context().casts)?;
             Ok(plan)
         })?;
-        self.run(OptimizerType::RowNumberRewriter, plan, |_, mut plan| {
+        let plan = self.run(OptimizerType::RowNumberRewriter, plan, |_, mut plan| {
             crate::row_number_rewriter::rewrite(&mut plan);
+            Ok(plan)
+        })?;
+        self.run(OptimizerType::ScalarFnPushdown, plan, |_, mut plan| {
+            crate::scalar_fn_pushdown::optimize(&mut plan)?;
             Ok(plan)
         })
     }

@@ -40,6 +40,8 @@ pub enum ExtraTypeInfo {
 #[derive(Clone, Debug, Default)]
 #[allow(clippy::struct_excessive_bools, reason = "DuckDB's ParquetOptions flags")]
 pub struct ParquetOptions {
+    /// The final output schema requested by a split Parquet scan.
+    pub bound_schema: Vec<(roastedduck_common::ByteString, LogicalType)>,
     /// Statistics supplied for the scan's result columns.
     pub column_statistics: roastedduck_types::Value,
     /// The database's object cache when footers are cached (`parquet_metadata_cache`).

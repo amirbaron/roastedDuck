@@ -633,6 +633,13 @@ impl<'a> ExportContext<'a> {
     /// `LogicalGet::ExportSQLSource`.
     fn export_get(&mut self, op: &LogicalOperator, get: &LogicalGet) -> ExportResult<ExportRelation> {
         let function_name = String::from_utf8_lossy(get.function.name.as_bytes()).into_owned();
+        if get
+            .bind_data
+            .as_ref()
+            .is_some_and(|data| data.has_pushed_projection())
+        {
+            return Err(unsupported_source(&function_name, "projection_expression"));
+        }
         if !op.children.is_empty() {
             return Err(unsupported_source(&function_name, "input_child"));
         }
@@ -732,6 +739,12 @@ impl<'a> ExportContext<'a> {
             } else if column_index.index == crate::operator::COLUMN_IDENTIFIER_EMPTY {
                 // Nothing reads the column of a scan that only counts rows.
                 export_constant(&ty, &Value::null(ty.clone()))?
+            } else if let Some((name, virtual_type)) = get.virtual_column(column_index.index) {
+                // A virtual column is outside the positional alias list.
+                if !virtual_type.equals_including_collation(&ty) || column_index.is_pushdown_extract() {
+                    return Err(unsupported_source(&function_name, "virtual_column_type"));
+                }
+                column(vec![relation_alias.clone(), name])
             } else {
                 let Some(source_type) = get.returned_types.get(column_index.index as usize) else {
                     return Err(unsupported_source(&function_name, "column_index"));

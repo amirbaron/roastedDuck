@@ -70,6 +70,14 @@ pub type TableFunctionScan = Arc<
         + Sync,
 >;
 
+/// Ask a reader to replace a physical input column with the result of
+/// a unary function. None keeps both the original scan and expression.
+pub type ProjectionExpressionPushdown = Arc<
+    dyn Fn(&dyn FunctionData, usize, &[u8], &LogicalType) -> Option<Arc<dyn FunctionData>>
+        + Send
+        + Sync,
+>;
+
 /// Makes the function produce other types for some of its columns (DuckDB's
 /// `table_function_type_pushdown_t`): the bind data with column index -> type applied.
 pub type TableFunctionTypePushdown =
@@ -348,6 +356,7 @@ pub struct TableFunction {
     pub in_out: bool,
     /// Reads columns directly as the types an INSERT needs (`type_pushdown`).
     pub type_pushdown: Option<TableFunctionTypePushdown>,
+    pub projection_expression_pushdown: Option<ProjectionExpressionPushdown>,
     /// The table-in/table-out form (DuckDB's `in_out_function`): used when the arguments
     /// are not constants (e.g. LATERAL column references); they are then bound as a
     /// subquery whose rows are the function's input, and `bind` sees their types in
@@ -429,6 +438,7 @@ impl TableFunction {
             filter_prune: false,
             in_out: false,
             type_pushdown: None,
+            projection_expression_pushdown: None,
             in_out_function: None,
             in_out_explain: None,
             static_explain: None,

@@ -156,6 +156,7 @@ pub(super) fn scan(d: &mut dyn Deserializer, binder: &dyn Any) -> Result<TableFu
         ParquetBindData {
             files,
             hints: Vec::new(),
+            byte_lengths: Vec::new(),
             supplied_stats: Arc::new(super::given_statistics::bind(
                 &names,
                 &types,
