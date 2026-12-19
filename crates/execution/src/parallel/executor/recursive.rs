@@ -91,7 +91,6 @@ struct Work {
     cte: AtomicU64,
     recursive: AtomicU64,
     max_workers: AtomicUsize,
-    frontier_workers: AtomicUsize,
     tasks: AtomicUsize,
 }
 
@@ -99,7 +98,7 @@ struct Work {
 pub(super) struct Epoch {
     retained: HashMap<usize, Kind>,
     work: Option<Work>,
-    table_index: u64,
+    worker_limit: usize,
     frontier_limit: usize,
     source_limit: usize,
     input_rows: usize,
@@ -123,15 +122,10 @@ impl Epoch {
         }
     }
 
-    pub(super) fn scheduled(&self, pipeline: &Pipeline, count: usize) {
+    pub(super) fn scheduled(&self, count: usize) {
         if let Some(work) = &self.work {
             work.max_workers.fetch_max(count, Ordering::Relaxed);
             work.tasks.fetch_add(count, Ordering::Relaxed);
-            if let Some(scan) = pipeline.source.cast::<PhysicalCteScan>()
-                && scan.recursive_input(self.table_index).is_some()
-            {
-                work.frontier_workers.fetch_max(count, Ordering::Relaxed);
-            }
         }
     }
 
@@ -192,6 +186,14 @@ struct Metrics {
     final_rows: usize,
     hash_rows: usize,
     distinct_ns: u64,
+    commit_ns: u64,
+    delta_ns: u64,
+    delta_candidates: usize,
+    touched: usize,
+    new_keys: usize,
+    changed: usize,
+    unchanged: usize,
+    drain_ns: u64,
     distinct_candidates: usize,
     distinct_insertions: usize,
     storage: usize,
@@ -212,6 +214,8 @@ struct Metrics {
 
 #[derive(Debug)]
 pub(crate) struct RecursiveExecution {
+    pub(crate) preaggregation: crate::operators::Preaggregation,
+    pub(crate) frontier_rows: usize,
     changing: Option<Arc<HashSet<usize>>>,
     slots: HashMap<usize, SinkSlot>,
     table_index: u64,
@@ -221,6 +225,7 @@ pub(crate) struct RecursiveExecution {
     metrics: Metrics,
     started: Instant,
     frontier_chunks: usize,
+    last_limit: usize,
 }
 
 impl RecursiveExecution {
@@ -238,6 +243,8 @@ impl RecursiveExecution {
             .unwrap_or(true);
         Self {
             changing: enabled.then_some(changing),
+            preaggregation: crate::operators::Preaggregation::default(),
+            frontier_rows: 0,
             slots: HashMap::new(),
             table_index,
             ordinary_all,
@@ -246,16 +253,18 @@ impl RecursiveExecution {
             metrics: Metrics::default(),
             started: Instant::now(),
             frontier_chunks: 0,
+            last_limit: 1,
         }
     }
 
     pub(crate) fn begin(&mut self, chunks: &[DataChunk]) {
         self.frontier_chunks = chunks.len();
+        self.frontier_rows = chunks.iter().map(DataChunk::len).sum();
         if self.logger.is_none() {
             return;
         }
         self.started = Instant::now();
-        let frontier: usize = chunks.iter().map(DataChunk::len).sum();
+        let frontier = self.frontier_rows;
         self.metrics.epochs.add(frontier as u64);
         self.metrics.rows += frontier;
         self.metrics.chunks += chunks.len();
@@ -271,7 +280,12 @@ impl RecursiveExecution {
         self.metrics.peak_bytes = self.metrics.peak_bytes.max(bytes);
     }
 
-    pub(super) fn prepare(&mut self, graph: &PipelineGraph, states: &mut OperatorStates) -> Epoch {
+    pub(super) fn prepare(
+        &mut self,
+        graph: &PipelineGraph,
+        states: &mut OperatorStates,
+        threads: usize,
+    ) -> Epoch {
         let retained = self
             .changing
             .as_deref()
@@ -293,10 +307,12 @@ impl RecursiveExecution {
         let mut input_rows = 0;
         let mut fixed = 0;
         let mut materialized_scans = 0;
+        let mut source_tasks = false;
         for pipeline in &graph.pipelines {
             if states.finalized(&pipeline.sink).is_some() {
                 continue;
             }
+            source_tasks |= matches!(pipeline.source.name(), "WINDOW" | "IE_JOIN" | "ASOF_JOIN");
             if let Some(scan) = pipeline.source.cast::<PhysicalCteScan>() {
                 if let Some((chunks, rows)) = scan.recursive_input(self.table_index) {
                     units += chunks;
@@ -315,13 +331,20 @@ impl RecursiveExecution {
             let work = units + self.frontier_chunks * materialized_scans;
             frontier_limit = frontier_limit.min(work / fixed.max(2));
         }
+        // Record the scheduled per-epoch limit separately from the
+        // observed maximum pipeline width (an invariant build can exceed it).
+        self.last_limit = threads.min(if source_tasks {
+            source_limit
+        } else {
+            frontier_limit.max(1)
+        });
         Epoch {
             frontier_limit: frontier_limit.max(1),
             source_limit,
             input_rows,
             retained,
             work: self.logger.as_ref().map(|_| Work::default()),
-            table_index: self.table_index,
+            worker_limit: self.last_limit,
         }
     }
 
@@ -332,7 +355,7 @@ impl RecursiveExecution {
             m.elapsed_us += elapsed;
             m.elapsed.add(elapsed);
             m.max_workers = m.max_workers.max(work.max_workers.load(Ordering::Relaxed));
-            let workers = work.frontier_workers.load(Ordering::Relaxed);
+            let workers = epoch.worker_limit;
             m.workers.add(workers as u64);
             m.scheduled_workers += workers;
             let tasks = work.tasks.load(Ordering::Relaxed);
@@ -366,6 +389,31 @@ impl RecursiveExecution {
         }
     }
 
+    pub(crate) fn frontier_workers(&self) -> usize {
+        self.last_limit
+    }
+
+    pub(crate) fn promoted(
+        &self,
+        partitions: usize,
+        migrated: usize,
+        elapsed: std::time::Duration,
+    ) -> Result<()> {
+        if let Some(logger) = &self.logger {
+            logger.log(
+                "PhysicalRecursiveCTE",
+                "DistinctPromoted",
+                &[
+                    ("invocation_id", self.invocation.to_string()),
+                    ("partitions", partitions.to_string()),
+                    ("migrated_rows", migrated.to_string()),
+                    ("elapsed_us", elapsed.as_micros().to_string()),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn hash_input(&mut self, chunks: &[DataChunk]) -> Option<Instant> {
         self.logger.as_ref()?;
         self.metrics.hash_rows += chunks.iter().map(DataChunk::len).sum::<usize>();
@@ -378,11 +426,40 @@ impl RecursiveExecution {
         self.metrics.distinct_insertions += inserted.iter().map(DataChunk::len).sum::<usize>();
     }
 
+    pub(crate) fn commit(&mut self, start: Instant) {
+        self.metrics.commit_ns += start.elapsed().as_nanos() as u64;
+    }
+
+    pub(crate) fn delta(
+        &mut self,
+        start: Instant,
+        candidates: usize,
+        touched: usize,
+        new_keys: usize,
+        emitted: usize,
+    ) {
+        let m = &mut self.metrics;
+        m.delta_ns += start.elapsed().as_nanos() as u64;
+        m.delta_candidates += candidates;
+        m.touched += touched;
+        m.new_keys += new_keys;
+        m.changed += emitted - new_keys;
+        m.unchanged += touched - emitted;
+    }
+
+    pub(crate) fn timer(&self) -> Option<Instant> {
+        self.logger.as_ref().map(|_| Instant::now())
+    }
+
+    pub(crate) fn finish_drain(&mut self, start: Instant) {
+        self.metrics.drain_ns += start.elapsed().as_nanos() as u64;
+    }
+
     pub(crate) fn drained(&mut self, rows: usize) {
         self.metrics.final_rows += rows;
     }
 
-    pub(crate) fn complete(&mut self) -> Result<()> {
+    pub(crate) fn complete(&mut self, probes: &crate::operators::ProbeMetrics) -> Result<()> {
         self.slots.clear();
         let Some(logger) = self.logger.take() else {
             return Ok(());
@@ -402,6 +479,33 @@ impl RecursiveExecution {
                 ("frontier_chunks", m.chunks.to_string()),
                 ("scheduler_input_rows", m.scheduler_rows.to_string()),
                 ("scheduled_workers", m.scheduled_workers.to_string()),
+                (
+                    "direct_probe_rows",
+                    probes.direct_probe_rows.load(Ordering::Relaxed).to_string(),
+                ),
+                (
+                    "direct_probe_matches",
+                    probes.direct_probe_matches.load(Ordering::Relaxed).to_string(),
+                ),
+                (
+                    "partial_probe_chain_visits",
+                    probes
+                        .partial_probe_chain_visits
+                        .load(Ordering::Relaxed)
+                        .to_string(),
+                ),
+                (
+                    "recurring_scan_rows",
+                    probes.recurring_scan_rows.load(Ordering::Relaxed).to_string(),
+                ),
+                (
+                    "partial_index_rows",
+                    probes.partial_index_rows.load(Ordering::Relaxed).to_string(),
+                ),
+                (
+                    "partial_index_bytes",
+                    probes.partial_index_bytes.load(Ordering::Relaxed).to_string(),
+                ),
                 ("retained_build_executions", m.builds.to_string()),
                 ("retained_cte_materializations", m.materializations.to_string()),
                 ("retained_cte_reuses", m.reuses.to_string()),
@@ -427,6 +531,90 @@ impl RecursiveExecution {
                 ("elapsed_us_max", m.elapsed.maximum.to_string()),
                 ("frontier_storage_byte_epochs", m.storage.to_string()),
                 ("peak_frontier_storage_bytes", m.peak_storage.to_string()),
+                (
+                    "direct_probe_lookup_work_ns",
+                    probes
+                        .direct_probe_lookup_work_ns
+                        .load(Ordering::Relaxed)
+                        .to_string(),
+                ),
+                (
+                    "direct_probe_key_gather_work_ns",
+                    probes
+                        .direct_probe_key_gather_work_ns
+                        .load(Ordering::Relaxed)
+                        .to_string(),
+                ),
+                (
+                    "direct_probe_payload_finalize_work_ns",
+                    probes
+                        .direct_probe_payload_finalize_work_ns
+                        .load(Ordering::Relaxed)
+                        .to_string(),
+                ),
+                (
+                    "partial_index_maintenance_work_ns",
+                    probes
+                        .partial_index_maintenance_work_ns
+                        .load(Ordering::Relaxed)
+                        .to_string(),
+                ),
+                (
+                    "recurring_scan_work_ns",
+                    probes.recurring_scan_work_ns.load(Ordering::Relaxed).to_string(),
+                ),
+                (
+                    "key_preaggregation_classification_work_ns",
+                    self.preaggregation.classification_ns.to_string(),
+                ),
+                (
+                    "key_preaggregation_work_ns",
+                    self.preaggregation.work_ns.to_string(),
+                ),
+                (
+                    "key_preaggregation_combine_work_ns",
+                    self.preaggregation.combine_ns.to_string(),
+                ),
+                (
+                    "key_preaggregation_candidate_rows",
+                    self.preaggregation.candidates.to_string(),
+                ),
+                (
+                    "key_preaggregation_groups",
+                    self.preaggregation.groups.to_string(),
+                ),
+                (
+                    "local_key_preaggregation_classification_work_ns",
+                    self.preaggregation.local_classification_ns.to_string(),
+                ),
+                (
+                    "local_key_preaggregation_work_ns",
+                    self.preaggregation.local_ns.to_string(),
+                ),
+                (
+                    "local_key_preaggregation_candidate_rows",
+                    self.preaggregation.local_candidates.to_string(),
+                ),
+                (
+                    "local_key_preaggregation_groups",
+                    self.preaggregation.local_groups.to_string(),
+                ),
+                (
+                    "local_key_preaggregation_states",
+                    self.preaggregation.local_states.to_string(),
+                ),
+                (
+                    "local_key_preaggregation_residual_rows",
+                    self.preaggregation.residual.to_string(),
+                ),
+                ("keyed_hash_commit_work_ns", m.commit_ns.to_string()),
+                ("key_delta_work_ns", m.delta_ns.to_string()),
+                ("key_delta_candidate_rows", m.delta_candidates.to_string()),
+                ("key_delta_touched_keys", m.touched.to_string()),
+                ("key_delta_new_keys", m.new_keys.to_string()),
+                ("key_delta_changed_keys", m.changed.to_string()),
+                ("key_delta_unchanged_keys", m.unchanged.to_string()),
+                ("final_state_drain_work_ns", m.drain_ns.to_string()),
                 ("distinct_grouping_work_ns", m.distinct_ns.to_string()),
                 ("distinct_candidate_rows", m.distinct_candidates.to_string()),
                 ("distinct_inserted_rows", m.distinct_insertions.to_string()),

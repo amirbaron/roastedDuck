@@ -191,7 +191,7 @@ impl QueryExecution {
             debug_verify_vector: options.debug_verify_vector,
         });
         let mut states = OperatorStates::default();
-        let epoch = recursive.map(|recursive| recursive.prepare(&graph, &mut states));
+        let epoch = recursive.map(|recursive| recursive.prepare(&graph, &mut states, env.threads()));
         let shared = Arc::new(ExecutorShared {
             epoch,
             env,
@@ -938,7 +938,7 @@ impl ExecutorShared {
             count = 1;
         }
         if let Some(epoch) = &self.epoch {
-            epoch.scheduled(pipeline, count);
+            epoch.scheduled(count);
         }
         pipeline.reserve_exchange_workers(count);
         for consumer in &pipeline.direct_consumers {

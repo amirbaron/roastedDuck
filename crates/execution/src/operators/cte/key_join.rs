@@ -5,8 +5,9 @@
 use roastedduck_row::hash::hash_columns;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Instant;
 
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::tree_renderer::RenderParams;
@@ -67,7 +68,36 @@ fn keys_for(columns: &[&Vector], count: usize) -> Result<Vec<Key>> {
 }
 
 #[derive(Debug, Default)]
+pub(crate) struct ProbeMetrics {
+    pub(super) enabled: bool,
+    pub(crate) direct_probe_rows: AtomicU64,
+    pub(crate) direct_probe_matches: AtomicU64,
+    pub(crate) partial_probe_chain_visits: AtomicU64,
+    pub(crate) recurring_scan_rows: AtomicU64,
+    pub(crate) partial_index_rows: AtomicU64,
+    pub(crate) partial_index_bytes: AtomicU64,
+    pub(crate) direct_probe_lookup_work_ns: AtomicU64,
+    pub(crate) direct_probe_key_gather_work_ns: AtomicU64,
+    pub(crate) direct_probe_payload_finalize_work_ns: AtomicU64,
+    pub(crate) partial_index_maintenance_work_ns: AtomicU64,
+    pub(crate) recurring_scan_work_ns: AtomicU64,
+}
+
+impl ProbeMetrics {
+    fn timer(&self) -> Option<Instant> {
+        self.enabled.then(Instant::now)
+    }
+
+    pub(super) fn record_scan(&self, rows: usize, start: Instant) {
+        self.recurring_scan_rows.fetch_add(rows as u64, Ordering::Relaxed);
+        self.recurring_scan_work_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Default)]
 pub(super) struct IndexedRows {
+    pub(super) metrics: ProbeMetrics,
     index: HashMap<Key, usize>,
     pub(super) rows: Vec<Vec<Value>>,
     subsets: Vec<PartialIndex>,
@@ -110,6 +140,7 @@ impl IndexedRows {
             slots.push(*slot);
         }
         if !added.is_empty() && !self.subsets.is_empty() {
+            let start = self.metrics.timer();
             let selection =
                 SelectionVector::new(added.iter().map(|&(row, _)| row as u32).collect::<Vec<_>>());
             for subset in &mut self.subsets {
@@ -123,8 +154,36 @@ impl IndexedRows {
                     subset.slots.entry(key).or_default().push(slot);
                 }
             }
+            if let Some(start) = start {
+                self.metrics
+                    .partial_index_maintenance_work_ns
+                    .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
         Ok(slots)
+    }
+
+    /// Estimate retained index storage separately from the shared rows.
+    pub(super) fn finish_metrics(&self) {
+        if !self.metrics.enabled {
+            return;
+        }
+        let mut bytes = 0;
+        let mut rows = 0;
+        for subset in &self.subsets {
+            bytes += subset.slots.capacity() * std::mem::size_of::<(Key, Vec<usize>)>();
+            for (key, slots) in &subset.slots {
+                bytes += key.values.capacity() * std::mem::size_of::<Value>()
+                    + slots.capacity() * std::mem::size_of::<usize>();
+                rows += slots.len();
+            }
+        }
+        self.metrics
+            .partial_index_bytes
+            .store(bytes as u64, Ordering::Relaxed);
+        self.metrics
+            .partial_index_rows
+            .store(rows as u64, Ordering::Relaxed);
     }
 
     fn matches(&self, key: &Key, subset: Option<usize>) -> &[usize] {
@@ -144,6 +203,14 @@ pub(super) struct RecurringLookup {
 }
 
 impl RecurringLookup {
+    pub(super) fn record_scan(&self, count: usize, start: Instant) {
+        self.frozen
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .metrics
+            .record_scan(count, start);
+    }
+
     pub(super) fn new(plan: &RecursiveKeys) -> Self {
         Self {
             columns: plan.columns.clone(),
@@ -378,12 +445,23 @@ impl Operator for KeyJoin {
         (): &(),
         cursor: &mut ProbeCursor,
     ) -> Result<OperatorResult> {
+        let state = self.lookup.frozen.read().unwrap_or_else(PoisonError::into_inner);
+        let metrics = &state.metrics;
         if cursor.row == 0 && cursor.offset == 0 {
+            let start = metrics.timer();
             let mut normalized = DataChunk::default();
             cursor.executor.execute(input, &mut normalized)?;
             cursor.normalized = keys_for(&normalized.columns().iter().collect::<Vec<_>>(), input.len())?;
+            if let Some(start) = start {
+                metrics
+                    .direct_probe_rows
+                    .fetch_add(input.len() as u64, Ordering::Relaxed);
+                metrics
+                    .direct_probe_key_gather_work_ns
+                    .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
-        let state = self.lookup.frozen.read().unwrap_or_else(PoisonError::into_inner);
+        let start = metrics.timer();
         let mut selection = Vec::new();
         let mut slots = Vec::new();
         while cursor.row < input.len() && slots.len() < STANDARD_VECTOR_SIZE {
@@ -409,6 +487,20 @@ impl Operator for KeyJoin {
             cursor.offset = 0;
             cursor.row += 1;
         }
+        if let Some(start) = start {
+            metrics
+                .direct_probe_lookup_work_ns
+                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            metrics
+                .direct_probe_matches
+                .fetch_add(slots.len() as u64, Ordering::Relaxed);
+            if self.subset.is_some() {
+                metrics
+                    .partial_probe_chain_visits
+                    .fetch_add(slots.len() as u64, Ordering::Relaxed);
+            }
+        }
+        let start = metrics.timer();
         let sel = SelectionVector::new(selection);
         let mut columns = Vec::with_capacity(self.output.len());
         for (column, ty) in self.output.iter().zip(&self.types) {
@@ -424,6 +516,11 @@ impl Operator for KeyJoin {
             });
         }
         output.set_columns(columns, slots.len());
+        if let Some(start) = start {
+            metrics
+                .direct_probe_payload_finalize_work_ns
+                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         if cursor.row < input.len() {
             Ok(OperatorResult::HaveMoreOutput)
         } else {

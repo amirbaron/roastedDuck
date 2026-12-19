@@ -1,7 +1,12 @@
+mod preaggregate;
+pub(crate) use preaggregate::Preaggregation;
+mod distinct;
 mod key_join;
 
+use distinct::Groups;
+
 use key_join::{IndexedRows, RecurringLookup};
-pub(crate) use key_join::try_key_join;
+pub(crate) use key_join::{ProbeMetrics, try_key_join};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -10,7 +15,7 @@ use roastedduck_buffer::MemoryTag;
 use roastedduck_common::{Error, Result};
 use roastedduck_row::hash::hash_columns;
 use roastedduck_row::{ColumnDataAppendState, ColumnDataCollection, ColumnDataScanState};
-use roastedduck_types::{DataChunk, LogicalType, STANDARD_VECTOR_SIZE, SelectionVector, Value, Vector};
+use roastedduck_types::{DataChunk, LogicalType, STANDARD_VECTOR_SIZE, Value, Vector};
 
 use crate::aggregate_hashtable::{AggregateObject, GroupedAggregateHashTable, initial_capacity};
 use roastedduck_planner::{Expression, ExpressionKind};
@@ -599,8 +604,16 @@ impl Source for PhysicalCteScan {
         if let Some(index) = local.claimed.next() {
             match &**rows {
                 CteRows::Chunks(chunks) => {
+                    let start = self
+                        .data
+                        .lookup
+                        .as_ref()
+                        .map(|lookup| (lookup, std::time::Instant::now()));
                     let source = &chunks[index];
                     chunk.set_columns(source.columns().to_vec(), source.len());
+                    if let Some((lookup, start)) = start {
+                        lookup.record_scan(source.len(), start);
+                    }
                 }
                 CteRows::Collection(collection) => {
                     collection.fetch_chunk(&mut local.scan, index, &local.columns, chunk)?;
@@ -728,32 +741,7 @@ impl PhysicalRecursiveCte {
         ))
     }
 
-    /// Keeps only rows not produced before (UNION without ALL).
-    fn new_rows(seen: &mut GroupedAggregateHashTable, chunks: Vec<DataChunk>) -> Result<Vec<DataChunk>> {
-        let mut result = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            if chunk.is_empty() {
-                continue;
-            }
-            let hashes = if chunk.column_count() == 0 {
-                Vector::constant(&Value::ubigint(0))?
-            } else {
-                let columns: Vec<&Vector> = chunk.columns().iter().collect();
-                hash_columns(&columns, chunk.len())?
-            };
-            if seen.find_or_create_groups(&chunk, &hashes)? == 0 {
-                continue;
-            }
-            let kept = seen.new_group_rows().to_vec();
-            let len = kept.len();
-            let sel = SelectionVector::new(kept);
-            result.push(DataChunk::new(
-                chunk.columns().iter().map(|c| c.slice(&sel)).collect(),
-                len,
-            ));
-        }
-        Ok(result)
-    }
+
 }
 
 impl PhysicalOperator for PhysicalRecursiveCte {
@@ -840,7 +828,7 @@ struct Iteration {
     execution: RecursiveExecution,
     progress: RecursiveProgress,
     /// Distinct rows for UNION or persistent aggregate states by key slot.
-    seen: GroupedAggregateHashTable,
+    seen: Groups,
     /// The non-empty chunks this iteration produced; the next iteration's working table.
     chunks: Vec<DataChunk>,
     /// The next chunk of `chunks` to return.
@@ -1006,13 +994,12 @@ fn slot_groups(slots: &[usize]) -> Result<(DataChunk, Vector)> {
 impl KeyedRows {
     /// Capture a slot's previous value once, even if many candidates
     /// update it across input chunks. Keep the first spelling of its keys.
-    fn upsert(
+    fn assign(
         &mut self,
-        table: &mut GroupedAggregateHashTable,
         chunk: &DataChunk,
         plan: &RecursiveKeys,
         mut delta: Option<&mut KeyDelta>,
-    ) -> Result<()> {
+    ) -> Result<Vec<usize>> {
         let mut keys = DataChunk::default();
         self.keys.execute(chunk, &mut keys)?;
         let slots = self.state.assign_slots(&keys)?;
@@ -1039,17 +1026,7 @@ impl KeyedRows {
                 }
             }
         }
-        if !plan.aggregates.is_empty() {
-            let (groups, hashes) = slot_groups(&slots)?;
-            let mut inputs = Vec::with_capacity(self.arguments.len());
-            for executor in &mut self.arguments {
-                let mut arguments = DataChunk::default();
-                executor.execute(chunk, &mut arguments)?;
-                inputs.push(arguments.into_columns());
-            }
-            table.add_chunk(&groups, &hashes, &inputs, &[])?;
-        }
-        Ok(())
+        Ok(slots)
     }
 
     fn materialize(
@@ -1103,22 +1080,48 @@ impl PhysicalRecursiveCte {
     /// unless `ALL`.
     fn iteration_rows(
         &self,
-        seen: &mut GroupedAggregateHashTable,
+        ctx: &ExecutionContext,
+        seen: &mut Groups,
         keyed: &mut KeyedRows,
         produced: Vec<DataChunk>,
         execution: &mut RecursiveExecution,
     ) -> Result<Vec<DataChunk>> {
         if let Some(keys) = &self.key_columns {
             let produced: Vec<DataChunk> = produced.into_iter().filter(|chunk| !chunk.is_empty()).collect();
-            execution.hash_input(&produced);
+            let seen = seen.single()?;
+            let start = execution.hash_input(&produced);
             let mut delta = (!self.union_all || self.recurring_table.is_some()).then(KeyDelta::default);
-            for chunk in &produced {
-                keyed.upsert(seen, chunk, keys, delta.as_mut())?;
+            keyed.apply_candidates(
+                ctx,
+                seen,
+                &produced,
+                keys,
+                delta.as_mut(),
+                (!self.union_all).then_some(&mut *execution),
+            )?;
+            if let Some(start) = start {
+                execution.commit(start);
             }
             if let Some(changes) = delta {
                 keyed.materialize(seen, keys, &changes.slots)?;
                 if !self.union_all {
-                    return keyed.selected_chunks(&self.types, changes.changed(keyed, keys)?.into_iter());
+                    let touched = changes.slots.len();
+                    let new_keys = if start.is_some() {
+                        changes.before.values().filter(|old| old.is_none()).count()
+                    } else {
+                        0
+                    };
+                    let changed = changes.changed(keyed, keys)?;
+                    if let Some(start) = start {
+                        execution.delta(
+                            start,
+                            produced.iter().map(DataChunk::len).sum(),
+                            touched,
+                            new_keys,
+                            changed.len(),
+                        );
+                    }
+                    return keyed.selected_chunks(&self.types, changed.into_iter());
                 }
             }
             return Ok(produced);
@@ -1127,7 +1130,7 @@ impl PhysicalRecursiveCte {
             Ok(produced.into_iter().filter(|chunk| !chunk.is_empty()).collect())
         } else {
             let start = execution.hash_input(&produced);
-            let rows = Self::new_rows(seen, produced)?;
+            let rows = seen.new_rows(ctx, &self.types, produced, execution)?;
             if let Some(start) = start {
                 execution.distinct(start, &rows);
             }
@@ -1167,13 +1170,13 @@ impl Source for PhysicalRecursiveCte {
                 Some(plan) => (vec![LogicalType::UBIGINT], plan.aggregates.as_slice()),
                 None => (self.types.clone(), &[][..]),
             };
-            let mut seen = GroupedAggregateHashTable::new(
+            let mut seen = Groups::Single(Box::new(GroupedAggregateHashTable::new(
                 ctx.env.buffer_manager.clone(),
                 groups,
                 aggregates,
                 initial_capacity(),
                 0,
-            )?;
+            )?));
             let mut keyed = KeyedRows {
                 keys: ExpressionExecutor::new(
                     self.key_columns
@@ -1200,8 +1203,9 @@ impl Source for PhysicalRecursiveCte {
                 self.invocations.fetch_add(1, Ordering::Relaxed) + 1,
                 ctx.operator_logger(self),
             );
+            keyed.state.metrics.enabled = execution.timer().is_some();
             let anchor = Self::run(&self.parts[0], ctx, None)?;
-            let chunks = self.iteration_rows(&mut seen, &mut keyed, anchor, &mut execution)?;
+            let chunks = self.iteration_rows(ctx, &mut seen, &mut keyed, anchor, &mut execution)?;
             let mut progress = RecursiveProgress::default();
             progress.begin(&chunks);
             progress.anchor = progress.current;
@@ -1237,24 +1241,29 @@ impl Source for PhysicalRecursiveCte {
                 return Ok(SourceResult::HaveMoreOutput);
             }
             if iteration.finished {
-                iteration.execution.complete()?;
+                iteration.keyed.state.finish_metrics();
+                iteration.execution.complete(&iteration.keyed.state.metrics)?;
                 state.progress.store(1.0_f64.to_bits(), Ordering::Relaxed);
                 return Ok(SourceResult::Finished);
             }
             if iteration.chunks.is_empty() {
                 iteration.finished = true;
                 if let Some(plan) = &self.key_columns {
+                    let start = iteration.execution.timer();
                     if self.union_all && self.recurring_table.is_none() && !plan.aggregates.is_empty() {
                         for start in (0..iteration.keyed.state.rows.len()).step_by(STANDARD_VECTOR_SIZE) {
                             let end = (start + STANDARD_VECTOR_SIZE).min(iteration.keyed.state.rows.len());
                             iteration.keyed.materialize(
-                                &mut iteration.seen,
+                                iteration.seen.single()?,
                                 plan,
                                 &(start..end).collect::<Vec<_>>(),
                             )?;
                         }
                     }
                     iteration.chunks = iteration.keyed.chunks(&self.types)?;
+                    if let Some(start) = start {
+                        iteration.execution.finish_drain(start);
+                    }
                     iteration.progress.begin(&iteration.chunks);
                     iteration.next = 0;
                 }
@@ -1280,6 +1289,7 @@ impl Source for PhysicalRecursiveCte {
                 None => run()?,
             };
             iteration.chunks = self.iteration_rows(
+                ctx,
                 &mut iteration.seen,
                 &mut iteration.keyed,
                 produced,

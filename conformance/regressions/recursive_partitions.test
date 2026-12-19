@@ -1,0 +1,42 @@
+# name: conformance/regressions/recursive_partitions.test
+# description: Preserve old groups on migration and fold local and residual candidates once.
+# group: [regressions]
+
+statement ok
+SET threads=4;
+
+statement ok
+SET enable_caching_operators=true;
+
+query III
+WITH RECURSIVE t(i,depth) AS (
+ SELECT i,0 FROM range(2049) s(i)
+ UNION SELECT t.i,depth+1 FROM t,range(2) WHERE depth<3
+) SELECT count(*),count(DISTINCT (i,depth)),sum(i) FROM t;
+----
+8196	8196	8392704
+
+query II
+WITH RECURSIVE t(i) AS (
+ SELECT i FROM range(8193) s(i)
+ UNION SELECT t.i FROM t,range(2)
+) SELECT count(*), count(DISTINCT i) FROM t;
+----
+8193	8193
+
+query IIIII
+WITH RECURSIVE t(k,id,level,x) USING KEY(k,id,max(level),sum(x)) AS (
+ SELECT i%7,i,0,1::BIGINT FROM range(2049) a(i),range(8)
+ UNION SELECT r.k,r.id,n.level+1,1 FROM t n JOIN recurring.t r ON n.id=r.id AND n.k=r.k WHERE n.level<2
+) SELECT count(*),max(level),min(x),max(x),sum(x) FROM t;
+----
+2049	2	10	10	20490
+
+query III
+WITH RECURSIVE t(k,v) USING KEY(k,min(v)) AS (
+ (SELECT i,2 FROM range(2048) t(i),range(32))
+ UNION ALL (VALUES(2048,2))
+ UNION SELECT k,v-1 FROM t WHERE v>0
+) SELECT count(*),min(v),max(v) FROM t;
+----
+2049	0	0
