@@ -4,6 +4,8 @@
 //! is filtered takes the row scan's filter alone: its other consumer only deduplicates the
 //! rows the row scan reads (`CTEFilterDependency`).
 
+mod join_filter;
+
 use std::collections::BTreeSet;
 
 use roastedduck_ast::ExpressionType;
@@ -55,8 +57,8 @@ pub fn push_cte_filters(optimizer: &Optimizer, mut plan: LogicalOperator) -> Res
             push_filter_into_cte(optimizer, &mut plan, &info)?;
         }
     }
-    // DuckDB 2.0.1 then runs its `CTEJoinFilterPusher`, a cost-based semi-join reduction of
-    // delim-join CTEs from 2.0.1's relation statistics, which roastedDuck does not have.
+    // Scalar filter pushdown gives the join reducer its input cardinalities.
+    join_filter::push(optimizer,&mut plan)?;
     Ok(plan)
 }
 

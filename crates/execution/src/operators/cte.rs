@@ -673,6 +673,9 @@ impl PhysicalOperator for PhysicalRecursiveCte {
     fn name(&self) -> &'static str {
         "REC_CTE"
     }
+    fn profiler_name(&self) -> String {
+        "RECURSIVE_CTE".to_owned()
+    }
     fn explain_children(&self) -> &[PhysicalRef] {
         &self.parts
     }
