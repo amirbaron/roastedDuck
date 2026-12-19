@@ -156,7 +156,7 @@ fn physical_export_writes_native_sql_files() {
     assert_eq!(std::fs::read(directory.join("schema.sql")).unwrap(), b"\n");
     assert_eq!(
         std::fs::read(directory.join("load.sql")).unwrap(),
-        b"COPY \"t\xff\" FROM 'raw\xff''/file.csv' (FORMAT 'csv');\n"
+        b"COPY \"t\xff\" FROM 'raw\xff''/file.csv' (FORMAT 'csv', allow_quoted_nulls false);\n"
     );
     std::fs::remove_dir_all(directory).unwrap();
 }

@@ -1,0 +1,30 @@
+# name: conformance/regressions/export_csv_format_case.test
+# description: Mixed-case CSV exports include the reader defaults in the generated import script.
+# group: [regressions]
+
+statement ok
+CREATE TABLE t(v VARCHAR);
+
+statement ok
+INSERT INTO t VALUES (''), (NULL);
+
+statement ok
+EXPORT DATABASE '{TEST_DIR}/mixed' (FORMAT CsV);
+
+query IIIII
+SELECT contains(content, 'FORMAT ''csv'''), contains(content,'allow_quoted_nulls false'),
+       contains(content, 'quote ''"'''), contains(content,'delimiter '','''), contains(content,'header 1')
+FROM read_text('{TEST_DIR}/mixed/load.sql');
+----
+true	true	true	true	true
+
+statement ok
+DROP TABLE t;
+
+statement ok
+IMPORT DATABASE '{TEST_DIR}/mixed';
+
+query III
+SELECT count(*), count(v), countif(v='') FROM t;
+----
+2	1	1
