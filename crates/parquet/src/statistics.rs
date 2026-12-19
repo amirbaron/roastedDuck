@@ -288,7 +288,7 @@ pub fn transform_parquet_statistics(
             self::can_have_nan(parquet_stats, can_have_nan),
             casts,
         )?,
-        L::Varchar if repairs_invalid_utf8 => {
+        L::Varchar if repairs_invalid_utf8 && !ty.is_json_type() => {
             // A repaired value can lie below the minimum or above the maximum of the
             // stored bytes.
             BaseStatistics::create_unknown(ty.clone())

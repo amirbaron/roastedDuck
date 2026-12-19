@@ -86,18 +86,11 @@ fn make_valid(input: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Drops invalid start bytes (DuckDB's `Utf8Proc::RemoveInvalid`). Like DuckDB, the bytes
-/// of a multi-byte sequence are kept even when the sequence turns out to be invalid.
+/// Keep valid runs, including a new character beginning where a
+/// malformed sequence ended (DuckDB 2.0.1's `Utf8Proc::RemoveInvalid`).
 fn remove_invalid(input: &[u8], out: &mut Vec<u8>) {
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] & 0x80 == 0 {
-            out.push(input[i]);
-        } else if let Some((_, end)) = extra_byte_loop(input, i) {
-            out.extend_from_slice(&input[i..=end]);
-            i = end;
-        }
-        i += 1;
+    for chunk in input.utf8_chunks() {
+        out.extend_from_slice(chunk.valid().as_bytes());
     }
 }
 
@@ -166,7 +159,10 @@ mod tests {
         assert_eq!(out, b"??a???");
         out.clear();
         remove_invalid(b"\xC3\x28a\xE2\x82", &mut out);
-        assert_eq!(out, b"\xC3\x28a\xE2");
+        assert_eq!(out, b"(a");
+        out.clear();
+        remove_invalid(b"\xE1\xC3\xA9", &mut out);
+        assert_eq!(out, "é".as_bytes());
         out.clear();
         make_valid("é\u{10000}".as_bytes(), &mut out);
         assert_eq!(out, "é\u{10000}".as_bytes());
