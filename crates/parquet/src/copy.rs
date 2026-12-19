@@ -915,16 +915,11 @@ fn parquet_copy_from_bind(
             b"compression" | b"codec" | b"row_group_size" | b"debug_use_openssl" => {}
             b"binary_as_string" => options.binary_as_string = boolean()?,
             b"file_row_number" => options.file_row_number = boolean()?,
-            b"can_have_nan" => {
-                if values.len() != 1 {
-                    return Err(Error::binder("Parquet can_have_nan cannot be empty!"));
-                }
-                options.can_have_nan = boolean()?;
-            }
+            b"can_have_nan" => options.can_have_nan = boolean()?,
             b"encryption_config" => {
                 let value = values
                     .first()
-                    .ok_or_else(|| Error::binder("Parquet encryption_config cannot be empty"))?;
+                    .ok_or_else(|| Error::binder("Parquet encryption_config must be of type STRUCT"))?;
                 let cache = context.function_client.object_cache();
                 options.encryption = Some(crate::crypto::parse_encryption_config(value, cache.as_deref())?);
             }

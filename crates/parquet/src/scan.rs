@@ -93,14 +93,6 @@ fn read_parquet_statistics(bind_data: Option<&dyn FunctionData>, column: u64) ->
     let Some(data) = bind_data.and_then(|data| data.as_any().downcast_ref::<ParquetBindData>()) else {
         return Ok(None);
     };
-    let Some(reader) = data
-        .initial_reader
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-    else {
-        return Ok(None);
-    };
     let Some(index) = usize::try_from(column)
         .ok()
         .filter(|&index| index < data.names.len())
@@ -108,37 +100,64 @@ fn read_parquet_statistics(bind_data: Option<&dyn FunctionData>, column: u64) ->
         return Ok(None);
     };
     let name = &data.names[index];
-    let column_statistics = |reader: &ParquetReader| {
-        if data.file_row_number_idx == Some(index) {
-            Ok(reader.row_number_statistics())
-        } else {
-            reader.read_statistics(name, &data.casts)
-        }
+    // Statistics apply only to columns mapped directly from an
+    // equivalent file type. A coincidental output name is insufficient
+    // when a supplied schema renamed or converted the input.
+    if data.reader_bind.filename_idx == Some(index)
+        || data
+            .reader_bind
+            .hive_partitioning_indexes
+            .iter()
+            .any(|(_, i)| *i == index)
+        || data.options.schema.get(index).is_some_and(|field| {
+            field
+                .identifier
+                .as_bytes()
+                .is_none_or(|source| !name.eq_ignore_ascii_case(source))
+        })
+    {
+        return Ok(None);
+    }
+    let mut merged: Option<roastedduck_storage::statistics::BaseStatistics> = None;
+    let initial = data
+        .initial_reader
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let readers = if !data.union_readers.is_empty() {
+        data.union_readers.as_slice()
+    } else if data.files.expand_result() == FileExpandResult::SingleFile {
+        initial.as_slice()
+    } else {
+        return Ok(None);
     };
-    let stats = if data.files.expand_result() == FileExpandResult::MultipleFiles {
-        if !data.file_options.union_by_name {
-            return Ok(None);
+    for reader in readers {
+        if reader.num_rows() == 0 {
+            continue;
         }
-        let Some(mut merged) = column_statistics(&reader)? else {
-            return Ok(None);
-        };
-        for union_reader in data.union_readers.iter().skip(1) {
-            let Some(stats) = column_statistics(union_reader)? else {
+        let stats = if data.file_row_number_idx == Some(index) {
+            reader.row_number_statistics()
+        } else {
+            let Some(local) = reader
+                .columns
+                .iter()
+                .find(|field| field.name.eq_ignore_ascii_case(name))
+            else {
                 return Ok(None);
             };
-            if merged.logical_type() != stats.logical_type() {
+            if !local.logical_type.equals_including_collation(&data.types[index]) {
                 return Ok(None);
             }
-            merged.merge(&stats);
-        }
-        merged
-    } else {
-        let Some(stats) = column_statistics(&reader)? else {
-            return Ok(None);
+            reader.read_statistics(&local.name, &data.casts)?
         };
-        stats
-    };
-    Ok(Some(Box::new(stats)))
+        let Some(stats) = stats else { return Ok(None) };
+        if let Some(result) = &mut merged {
+            result.merge(&stats);
+        } else {
+            merged = Some(stats);
+        }
+    }
+    Ok(merged.map(|stats| Box::new(stats) as Box<dyn Any + Send>))
 }
 
 /// A row group of the file of a single-file scan (`ParquetPartitionRowGroup`).
@@ -439,7 +458,6 @@ fn parse_options(
             }
             b"schema" => {
                 options.schema = parse_schema_parameter(value, context)?;
-                file_options.auto_detect_hive_partitioning = false;
             }
             b"encryption_config" => {
                 let cache = context.function_client.object_cache();
@@ -588,7 +606,7 @@ fn read_parquet_bind(
     parse_options(input, &mut file_options, &mut options, context)?;
     let input::Inputs { paths, files, hints } =
         input::expand(function_name, first, single, file_options.allow_empty)?;
-    if single {
+    if single || (!options.schema.is_empty() && file_options.hive_types_schema.is_empty()) {
         file_options.auto_detect_hive_partitioning = false;
     }
     let mut data = bind_inputs(
@@ -599,6 +617,24 @@ fn read_parquet_bind(
         file_options,
         &options,
     )?;
+    // Read every footer or use no merged statistics. A missing file is
+    // reported by the scan, not by optional metadata collection.
+    let limit = input
+        .named_parameters
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("maximum_files_for_stats"))
+        .and_then(|(_, v)| v.as_u64())
+        .unwrap_or_default();
+    if limit > 0
+        && !single
+        && data.union_readers.is_empty()
+        && data.files.files.len() as u64 <= limit
+        && let Ok(readers) = (0..data.files.files.len())
+            .map(|i| data.open_reader(i))
+            .collect::<Result<Vec<_>>>()
+    {
+        data.union_readers = readers;
+    }
     data.display_paths = Some(paths);
     Ok(TableFunctionBindOutput {
         return_types: data.types.clone(),
@@ -657,9 +693,9 @@ fn bind_inputs(
         types.push(LogicalType::BOOLEAN);
     } else if !options.schema.is_empty() {
         // `BindSchema`: the columns come from the parameter, not from the files.
-        if file_options.union_by_name || file_options.hive_partitioning {
+        if file_options.union_by_name {
             return Err(Error::binder(
-                "Parquet schema cannot be combined with union_by_name=true or hive_partitioning=true",
+                "'schema' cannot be combined with union_by_name=true",
             ));
         }
         for column in &options.schema {
@@ -717,6 +753,17 @@ fn bind_inputs(
         types.push(LogicalType::BIGINT);
     }
     let reader_bind = bind_options(&file_options, &files, &mut types, &mut names)?;
+    for (key, index) in &reader_bind.hive_partitioning_indexes {
+        if let Some(field) = options.schema.get(*index)
+            && !field.logical_type.equals_including_collation(&types[*index])
+        {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "'schema' declares column \"{key}\" as {}, but its hive partition type is {} - set the partition type with hive_types",
+                field.logical_type,
+                types[*index]
+            )));
+        }
+    }
     Ok(ParquetBindData {
         files,
         hints,
@@ -1914,6 +1961,7 @@ fn read_parquet_parameters() -> Vec<(String, LogicalType)> {
             ("prefetch_strategy", LogicalType::VARCHAR),
             ("utf8_validation", LogicalType::VARCHAR),
             ("int96_as", LogicalType::VARCHAR),
+            ("maximum_files_for_stats", LogicalType::UBIGINT),
         ]
         .into_iter()
         .map(|(name, ty)| (name.to_owned(), ty)),
@@ -2047,6 +2095,12 @@ fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunc
             let data = bind_data?.as_any().downcast_ref::<ParquetBindData>()?;
             if data.options.explicit_cardinality > 0 {
                 return Some(data.options.explicit_cardinality);
+            }
+            if !data.union_readers.is_empty() {
+                return data
+                    .union_readers
+                    .iter()
+                    .try_fold(0u64, |n, reader| n.checked_add(reader.num_rows()));
             }
             if !data.options.schema.is_empty()
                 && let Some(bytes) = data
