@@ -246,6 +246,7 @@ fn configure_decimal_arithmetic(function: &mut ScalarFunction, op: Arith, check_
 fn deserialize_decimal_arithmetic(
     d: &mut dyn roastedduck_serde::Deserializer,
     function: &mut ScalarFunction,
+    _: &dyn std::any::Any,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
     let check_overflow = d.read_property(100, "check_overflow")?;
     let target: LogicalType = d.read_property(101, "return_type")?;

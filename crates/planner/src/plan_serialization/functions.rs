@@ -87,7 +87,8 @@ impl PlanReader<'_> {
             let mut function = functions.functions[index].clone();
             function.return_type = target;
             function.arguments = call.arguments;
-            let data = d.read_object_property(504, "function_data", |d| deserialize(d, &mut function))?;
+            let data =
+                d.read_object_property(504, "function_data", |d| deserialize(d, &mut function, context))?;
             let is_operator = d.read_property(202, "is_operator")?;
             if function.arguments.len() != children.len()
                 || function

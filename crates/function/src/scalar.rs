@@ -404,9 +404,12 @@ pub struct ScalarFunction {
     pub derived_lambda: Option<Arc<dyn Any + Send + Sync>>,
 }
 
+/// The final argument is the active planner client context, passed as in
+/// `BindInput::binder` for types that need connection-specific functions.
 pub type ScalarDeserialize = fn(
     &mut dyn roastedduck_serde::Deserializer,
     &mut ScalarFunction,
+    &dyn Any,
 ) -> Result<Option<Arc<dyn FunctionData>>>;
 
 /// See [`ScalarFunction::serialize`] (DuckDB's `scalar_serialize_t`).

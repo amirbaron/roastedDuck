@@ -33,11 +33,29 @@ pub(super) struct Formats(Vec<Formatter>);
 
 impl Formats {
     pub(super) fn bind(input: &BindInput<'_>) -> Result<Self> {
+        let context = input
+            .binder
+            .and_then(|b| b.downcast_ref::<ClientContext>())
+            .ok_or_else(|| Error::internal("JSON COPY format without a client context"))?;
+        let option = |index| -> Result<Option<String>> {
+            let pattern = input
+                .constant_argument(index)?
+                .ok_or_else(|| Error::binder("JSON COPY formats must be constant expressions"))?;
+            Ok(pattern.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+        };
+        Self::new(context, option(1)?, option(2)?)
+    }
+
+    fn pattern(&self, id: LogicalTypeId) -> Option<&str> {
+        self.0.iter().find(|f| f.ty.id() == id)?.pattern.as_str()
+    }
+
+    fn new(context: &ClientContext, date: Option<String>, timestamp: Option<String>) -> Result<Self> {
         let mut result = Self::default();
-        for (index, types) in [
-            (1, &[LogicalType::DATE][..]),
+        for (pattern, types) in [
+            (date, &[LogicalType::DATE][..]),
             (
-                2,
+                timestamp,
                 &[
                     LogicalType::TIMESTAMP,
                     LogicalType::TIMESTAMP_NS,
@@ -46,16 +64,10 @@ impl Formats {
                 ][..],
             ),
         ] {
-            let Some(pattern) = input.constant_argument(index)? else {
-                return Err(Error::binder("JSON COPY formats must be constant expressions"));
-            };
-            if pattern.is_null() || pattern.as_bytes() == Some(b"") {
+            let Some(pattern) = pattern else {
                 continue;
-            }
-            let context = input
-                .binder
-                .and_then(|b| b.downcast_ref::<ClientContext>())
-                .ok_or_else(|| Error::internal("JSON COPY format without a client context"))?;
+            };
+            let pattern = Value::varchar(pattern);
             let entry = context
                 .get_entry(
                     "system",
@@ -151,6 +163,52 @@ fn write_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) 
     )
 }
 
+fn serialize(
+    serializer: &mut dyn roastedduck_serde::Serializer,
+    bind: Option<&dyn FunctionData>,
+    _: &ScalarFunction,
+) -> Result<()> {
+    let data = bind
+        .and_then(|b| b.as_any().downcast_ref::<CopyData>())
+        .ok_or_else(|| Error::internal("Missing JSON COPY format data during serialization"))?;
+    let date = data.formats.pattern(LogicalTypeId::Date);
+    let timestamp = data.formats.pattern(LogicalTypeId::Timestamp);
+    serializer.write_property(100, "has_date_format", &date.is_some())?;
+    serializer.write_property(101, "date_format", &date.unwrap_or_default().to_owned())?;
+    serializer.write_property(102, "has_timestamp_format", &timestamp.is_some())?;
+    serializer.write_property(103, "timestamp_format", &timestamp.unwrap_or_default().to_owned())
+}
+
+fn deserialize(
+    d: &mut dyn roastedduck_serde::Deserializer,
+    function: &mut ScalarFunction,
+    binder: &dyn Any,
+) -> Result<Option<Arc<dyn FunctionData>>> {
+    let context = binder
+        .downcast_ref::<ClientContext>()
+        .ok_or_else(|| Error::internal("Missing context for JSON COPY"))?;
+    let has_date: bool = d.read_property(100, "has_date_format")?;
+    let date: String = d.read_property(101, "date_format")?;
+    let has_timestamp: bool = d.read_property(102, "has_timestamp_format")?;
+    let timestamp: String = d.read_property(103, "timestamp_format")?;
+    if function.arguments.len() != 3
+        || function.arguments[0].id() != LogicalTypeId::Struct
+        || function.arguments[1..] != [LogicalType::VARCHAR, LogicalType::VARCHAR]
+        || function.return_type != json_type()
+    {
+        return Err(Error::serialization("Inconsistent JSON COPY writer signature"));
+    }
+    let formats = Formats::new(
+        context,
+        has_date.then_some(date),
+        has_timestamp.then_some(timestamp),
+    )?;
+    Ok(Some(Arc::new(CopyData {
+        casts: Arc::clone(&context.casts),
+        formats,
+    })))
+}
+
 pub(crate) fn writer() -> ScalarFunction {
     let mut function = ScalarFunction::new(
         NAME,
@@ -166,6 +224,8 @@ pub(crate) fn writer() -> ScalarFunction {
         })))
     })
     .fallible();
+    function.serialize = Some(Arc::new(serialize));
+    function.deserialize = Some(deserialize);
     function.null_handling = NullHandling::Special;
     function
 }
