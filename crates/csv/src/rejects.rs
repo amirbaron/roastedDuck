@@ -50,10 +50,13 @@ impl CsvRejectsTable {
                  for these tables.",
             ));
         }
+        // The length separates names even when both include underscores.
+        // DuckDB normalizes identifiers with byte-wise ASCII case folding.
+        let scan = rejects_scan.to_ascii_uppercase();
         let key = format!(
-            "CSV_REJECTS_TABLE_CACHE_ENTRY_{}_{}",
-            rejects_scan.to_uppercase(),
-            rejects_error.to_uppercase()
+            "CSV_REJECTS_TABLE_CACHE_ENTRY_{}_{scan}_{}",
+            scan.len(),
+            rejects_error.to_ascii_uppercase()
         );
         let cache = client
             .object_cache()
@@ -81,16 +84,11 @@ impl CsvRejectsTable {
             );
             return Err(Error::binder(message));
         }
-        if let Some(cached) = cached {
-            return Ok(cached);
-        }
-        let table = Arc::new(Self {
+        Ok(cache.get_or_insert_with(key, || Self {
             scan_table: rejects_scan.to_owned(),
             errors_table: rejects_error.to_owned(),
             state: Mutex::default(),
-        });
-        cache.put(key, Arc::clone(&table));
-        Ok(table)
+        }))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RejectsState> {

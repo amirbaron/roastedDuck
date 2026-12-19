@@ -46,7 +46,7 @@ fn sniff_columns() -> Vec<(&'static str, LogicalType)> {
         ("Escape", LogicalType::VARCHAR),
         ("NewLineDelimiter", LogicalType::VARCHAR),
         ("Comment", LogicalType::VARCHAR),
-        ("SkipRows", LogicalType::UINTEGER),
+        ("SkipRows", LogicalType::UBIGINT),
         ("HasHeader", LogicalType::BOOLEAN),
         ("Columns", LogicalType::list(column)),
         ("DateFormat", LogicalType::VARCHAR),
@@ -180,7 +180,7 @@ fn sniff_csv_row(data: &CsvSniffFunctionData) -> Result<Vec<Value>> {
         Value::varchar(sm.escape.format_value()),
         Value::varchar(new_line),
         Value::varchar(sm.comment.format_value()),
-        Value::uinteger(u32::try_from(options.dialect_options.skip_rows.value()).unwrap_or(u32::MAX)),
+        Value::ubigint(options.dialect_options.skip_rows.value()),
         Value::boolean(has_header),
     ];
     let mut columns = ByteString::from("{");

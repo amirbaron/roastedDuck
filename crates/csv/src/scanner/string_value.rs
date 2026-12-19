@@ -1481,8 +1481,9 @@ impl StringValueScanner {
             self.result.last_position.buffer_pos += 1;
         }
         if self.result.number_of_columns == 1 {
-            let null_count = self.result.null_str.iter().filter(|null| null.is_empty()).count();
-            for _ in 0..null_count {
+            // One line can contribute at most one row, regardless of how
+            // many configured null markers match the empty field.
+            if self.result.null_str.iter().any(|null| null.is_empty()) {
                 let empty = self
                     .base
                     .state_machine

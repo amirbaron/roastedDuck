@@ -19,73 +19,83 @@ struct Transcoder<R> {
     utf16: bool,
     pending: Vec<u8>,
     pending_pos: usize,
-    /// A leftover odd byte of UTF-16 input.
-    carry: Option<u8>,
+    /// A partial UTF-16 code unit or a high surrogate and up to one byte
+    /// of its low surrogate. Never decode that prefix as an isolated value.
+    carry: [u8; 3],
+    carry_len: usize,
 }
 
 impl<R: Read> Transcoder<R> {
+    fn new(inner: R, utf16: bool) -> Self {
+        Self {
+            inner,
+            utf16,
+            pending: Vec::new(),
+            pending_pos: 0,
+            carry: [0; 3],
+            carry_len: 0,
+        }
+    }
+
+    fn decode_utf16(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut end = bytes.len() & !1;
+        if end >= 2 && matches!(bytes[end - 1], 0xD8..=0xDB) {
+            end -= 2;
+        }
+        self.carry_len = bytes.len() - end;
+        self.carry[..self.carry_len].copy_from_slice(&bytes[end..]);
+        let units = bytes[..end]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes);
+        for scalar in char::decode_utf16(units) {
+            let ch = scalar.map_err(|_| std::io::Error::other("File is not utf-16 encoded"))?;
+            self.pending
+                .extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        Ok(())
+    }
+
     fn fill(&mut self) -> std::io::Result<bool> {
         let mut raw = vec![0u8; 64 * 1024];
-        let mut start = 0;
-        if let Some(byte) = self.carry.take() {
-            raw[0] = byte;
-            start = 1;
-        }
-        let read = self.inner.read(&mut raw[start..])?;
-        let total = start + read;
-        if total == 0 {
-            return Ok(false);
-        }
         self.pending.clear();
         self.pending_pos = 0;
-        if self.utf16 {
-            let even = total - total % 2;
-            if even < total {
-                if read == 0 {
-                    // A trailing odd byte is dropped like DuckDB's two-byte lookups do.
-                } else {
-                    self.carry = Some(raw[even]);
-                }
-            }
-            for pair in raw[..even].as_chunks::<2>().0 {
-                let ch = u16::from(pair[0]) | (u16::from(pair[1]) << 8);
-                if (0xD800..=0xDFFF).contains(&ch) {
+        while self.pending.is_empty() {
+            let start = self.carry_len;
+            raw[..start].copy_from_slice(&self.carry[..start]);
+            let read = self.inner.read(&mut raw[start..])?;
+            if read == 0 {
+                if start != 0 {
                     return Err(std::io::Error::other("File is not utf-16 encoded"));
                 }
-                if ch <= 0x7F {
-                    self.pending.push(ch as u8);
-                } else if ch <= 0x07FF {
-                    self.pending.push(0xC0 | (ch >> 6) as u8);
-                    self.pending.push(0x80 | (ch & 0x3F) as u8);
-                } else {
-                    self.pending.push(0xE0 | (ch >> 12) as u8);
-                    self.pending.push(0x80 | ((ch >> 6) & 0x3F) as u8);
-                    self.pending.push(0x80 | (ch & 0x3F) as u8);
-                }
+                return Ok(false);
             }
-            if self.pending.is_empty() && read != 0 {
-                return self.fill();
-            }
-        } else {
-            for &ch in &raw[..total] {
-                if ch > 0x7F && ch <= 0x9F {
-                    return Err(std::io::Error::other("File is not latin-1 encoded"));
-                }
-                if ch <= 0x7F {
-                    self.pending.push(ch);
-                } else {
-                    self.pending.push(0xC2 + u8::from(ch > 0xBF));
-                    self.pending.push((ch & 0x3F) + 0x80);
+            let total = start + read;
+            if self.utf16 {
+                self.decode_utf16(&raw[..total])?;
+            } else {
+                for &ch in &raw[..total] {
+                    if ch > 0x7F && ch <= 0x9F {
+                        return Err(std::io::Error::other("File is not latin-1 encoded"));
+                    }
+                    if ch <= 0x7F {
+                        self.pending.push(ch);
+                    } else {
+                        self.pending.push(0xC2 + u8::from(ch > 0xBF));
+                        self.pending.push((ch & 0x3F) + 0x80);
+                    }
                 }
             }
         }
-        Ok(!self.pending.is_empty())
+        Ok(true)
     }
 }
 
 impl<R: Read> Read for Transcoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.pending_pos >= self.pending.len() && !self.fill()? {
+        if buf.is_empty() || (self.pending_pos >= self.pending.len() && !self.fill()?) {
             return Ok(0);
         }
         let available = &self.pending[self.pending_pos..];
@@ -266,20 +276,8 @@ impl CsvFileHandle {
             _ => raw,
         };
         let reader: Box<dyn Read + Send> = match encoding.as_str() {
-            "utf-16" => Box::new(Transcoder {
-                inner: decompressed,
-                utf16: true,
-                pending: Vec::new(),
-                pending_pos: 0,
-                carry: None,
-            }),
-            "latin-1" => Box::new(Transcoder {
-                inner: decompressed,
-                utf16: false,
-                pending: Vec::new(),
-                pending_pos: 0,
-                carry: None,
-            }),
+            "utf-16" => Box::new(Transcoder::new(decompressed, true)),
+            "latin-1" => Box::new(Transcoder::new(decompressed, false)),
             _ => decompressed,
         };
         Ok(Self {
@@ -661,4 +659,65 @@ pub fn verify_gzip_header(reader: &mut impl std::io::BufRead, path: &[u8]) -> Re
         return Err(error("Unsupported GZIP archive"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Read};
+
+    use super::Transcoder;
+
+    #[test]
+    fn utf16_short_reads_and_small_destinations() -> std::io::Result<()> {
+        let text = "\u{feff}aé界😀\u{10000}\u{10ffff}z";
+        let bytes: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for split in 0..=bytes.len() {
+            let (left, right) = bytes.split_at(split);
+            for capacity in 1..=5 {
+                let mut source = Transcoder::new(left.chain(right), true);
+                assert_eq!(source.read(&mut [])?, 0);
+                let mut result = Vec::new();
+                let mut buffer = [0u8; 5];
+                loop {
+                    let count = source.read(&mut buffer[..capacity])?;
+                    if count == 0 {
+                        break;
+                    }
+                    result.extend_from_slice(&buffer[..count]);
+                }
+                assert_eq!(result, text.as_bytes(), "split={split}, capacity={capacity}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn utf16_surrogate_at_raw_buffer_end() -> std::io::Result<()> {
+        let text = "x".repeat(32767) + "😀a";
+        let input: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut output = String::new();
+        Transcoder::new(Cursor::new(input), true).read_to_string(&mut output)?;
+        assert_eq!(output, text);
+        Ok(())
+    }
+
+    #[test]
+    fn utf16_malformed_at_every_split() {
+        for input in [
+            &[0x41][..],
+            &[0x41, 0, 0x42],
+            &[0, 0xd8],
+            &[0, 0xd8, 0],
+            &[0, 0xdc],
+            &[0, 0xd8, 0, 0xd8],
+            &[0, 0xd8, 0x41, 0],
+        ] {
+            for split in 0..=input.len() {
+                let (left, right) = input.split_at(split);
+                let mut source = Transcoder::new(left.chain(right), true);
+                let result = source.read_to_end(&mut Vec::new());
+                assert!(result.is_err(), "split={split}, input={input:?}");
+            }
+        }
+    }
 }
