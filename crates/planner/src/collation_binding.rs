@@ -427,6 +427,120 @@ fn push_nested(
     key_lambda(context, source, body, false)
 }
 
+/// Collations shared by function arguments at corresponding string
+/// leaves. A list and its search needle share a level, whereas separate
+/// struct fields can legitimately have different collations.
+#[derive(Default)]
+pub(crate) struct FunctionCollations {
+    name: ByteString,
+    fields: std::collections::HashMap<Vec<u8>, Self>,
+}
+
+impl FunctionCollations {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_empty() && self.fields.is_empty()
+    }
+
+    fn key(ty: &LogicalType, index: usize, name: &ByteString) -> Vec<u8> {
+        if ty.is_unnamed_struct() {
+            index.to_string().into_bytes()
+        } else {
+            name.as_bytes().to_ascii_lowercase()
+        }
+    }
+
+    /// Match by name if both sides have names. Type resolution can
+    /// reorder fields or introduce fields absent in one source.
+    pub fn extract(&mut self, source: &LogicalType, target: &LogicalType) -> Result<()> {
+        use LogicalTypeId as L;
+        if source.alias().is_some() || target.alias().is_some() {
+            return Ok(());
+        }
+        match source.id() {
+            L::Varchar => {
+                let collation = type_collation(source);
+                if self.name.is_empty() {
+                    self.name = collation.into();
+                } else if !collation.is_empty() && self.name.as_bytes() != collation {
+                    return Err(Error::binder("Cannot combine types with different collation"));
+                }
+            }
+            L::List | L::Array => {
+                if let Some(child) = source.child_type() {
+                    let other = if matches!(target.id(), L::List | L::Array) {
+                        target.child_type().unwrap_or(child)
+                    } else {
+                        child
+                    };
+                    self.extract(child, other)?;
+                }
+            }
+            L::Struct | L::Tuple => {
+                let target = if target.is_struct() && target.struct_children().is_some() {
+                    target
+                } else {
+                    source
+                };
+                let fields = source.struct_children().unwrap_or_default();
+                let by_name = !source.is_unnamed_struct() && !target.is_unnamed_struct();
+                let mut indices = roastedduck_common::CaseInsensitiveMap::<usize, ByteString>::default();
+                if by_name {
+                    for (i, (name, _)) in fields.iter().enumerate() {
+                        indices.insert(name.clone(), i);
+                    }
+                }
+                for (index, (name, ty)) in target.struct_children().unwrap_or_default().iter().enumerate() {
+                    let field = if by_name {
+                        indices.get(name).and_then(|&i| fields.get(i))
+                    } else {
+                        fields.get(index)
+                    };
+                    if let Some((_, child)) = field {
+                        self.fields
+                            .entry(Self::key(target, index, name))
+                            .or_default()
+                            .extract(child, ty)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn apply(&self, ty: &LogicalType) -> LogicalType {
+        use LogicalTypeId as L;
+        if self.is_empty() || ty.alias().is_some() {
+            return ty.clone();
+        }
+        match ty.id() {
+            L::Varchar if !self.name.is_empty() => LogicalType::with_info(
+                L::Varchar,
+                TypeInfo::String(roastedduck_types::StringTypeInfo { collation: self.name.clone() }),
+            ),
+            L::List => ty
+                .child_type()
+                .map_or_else(|| ty.clone(), |child| LogicalType::list(self.apply(child))),
+            L::Array => ty.array_child().map_or_else(
+                || ty.clone(),
+                |(child, len)| LogicalType::array(self.apply(child), len),
+            ),
+            L::Struct | L::Tuple if !self.fields.is_empty() => {
+                let Some(fields) = ty.struct_children() else { return ty.clone() };
+                let children = fields.iter().enumerate().map(|(i,(name,ty_child))| {
+                    let child = match self.fields.get(&Self::key(ty,i,name)) {
+                        Some(field) => field.apply(ty_child),
+                        None => ty_child.clone(),
+                    };
+                    (name.clone(),child)
+                }).collect();
+                ty.with_struct_children(children)
+            }
+            _ => ty.clone(),
+        }
+    }
+}
+
 /// Applies the collation `ty` calls for to `source` (DuckDB's
 /// `ExpressionBinder::PushCollation`); the flag tells whether one was applied.
 pub fn push_collation_with(

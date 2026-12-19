@@ -136,10 +136,33 @@ impl CoreFunctions {
     }
 }
 
+/// Bind `cast_to_type` as a cast of its first child. The second child
+/// supplies only a type and must never be evaluated.
+fn bind_cast_to_type(
+    context: &roastedduck_planner::ClientContext,
+    bound: roastedduck_planner::Expression,
+) -> Result<roastedduck_planner::Expression> {
+    let roastedduck_planner::ExpressionKind::Function(function) = bound.kind else {
+        return Err(Error::internal("expected cast_to_type function"));
+    };
+    let mut children = function.children.into_iter();
+    let source = children
+        .next()
+        .ok_or_else(|| Error::internal("missing cast_to_type source"))?;
+    let target = children
+        .next()
+        .ok_or_else(|| Error::internal("missing cast_to_type target"))?
+        .return_type;
+    let mut result = roastedduck_planner::function_binder::add_cast_to_type(context, source, &target, false)?;
+    // The physical types can be identical even when collations differ.
+    result.return_type = target;
+    Ok(result)
+}
+
 impl StartupFunctions {
     pub(crate) fn new() -> Result<Self> {
         let mut scalars = BTreeMap::new();
-        for set in roastedduck_functions::builtin_scalar_functions()
+        for mut set in roastedduck_functions::builtin_scalar_functions()
             .into_iter()
             .chain(crate::sequence::sequence_functions())
             .chain([crate::switch::switch_functions(), crate::index_key::functions()])
@@ -148,6 +171,14 @@ impl StartupFunctions {
             .chain(crate::system_functions::context_scalar_functions())
         {
             let name = set.name.clone();
+            if name == "cast_to_type" {
+                for function in &mut set.functions {
+                    function.collation_handling = roastedduck_function::CollationHandling::IgnoreCollations;
+                    function.rewrite_expression = Some(
+                        roastedduck_planner::function_binder::RewriteExpression::erased(bind_cast_to_type),
+                    );
+                }
+            }
             if scalars.insert(name.clone(), set).is_some() {
                 return Err(Error::internal(roastedduck_common::byte_format!(
                     "Duplicate startup scalar function: {name}"

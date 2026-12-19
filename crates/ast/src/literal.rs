@@ -540,6 +540,9 @@ impl ParsedExpression {
                 "The value type {ty} has no SQL constructor yet"
             )));
         }
+        if requires_nested_constructor(ty) {
+            return nested_value_expression(ty, Some(value));
+        }
         if !value.is_null() && ty.id() == LogicalTypeId::Interval {
             let interval = value
                 .as_interval()
@@ -651,6 +654,109 @@ impl ParsedExpression {
             }
             _ => string_cast(value),
         }
+    }
+}
+
+fn requires_nested_constructor(ty: &LogicalType) -> bool {
+    ty.id() == LogicalTypeId::Tuple
+        || (ty.is_nested()
+            && ty.contains_type(|child| {
+                child.id() == LogicalTypeId::Type
+                    || matches!(child.info(), Some(TypeInfo::String(info)) if !info.collation.is_empty())
+            }))
+}
+
+/// Type syntax cannot express a collation inside a composite type.
+/// Construct the leaves with their own types. A typed NULL or empty
+/// list obtains its type from an unreachable branch of CASE.
+fn nested_value_expression(ty: &LogicalType, value: Option<&Value>) -> Result<ParsedExpression> {
+    use LogicalTypeId as L;
+    if !requires_nested_constructor(ty) {
+        let typed = value.map_or_else(|| Value::null(ty.clone()), |v| v.clone().reinterpret(ty.clone()));
+        return ParsedExpression::from_value(&typed);
+    }
+    let children = value.and_then(Value::children);
+    let empty = ty.id() == L::List && children.is_some_and(<[Value]>::is_empty);
+    if empty || value.is_some_and(Value::is_null) {
+        let check = CaseCheck {
+            when_expr: Box::new(ParsedExpression::boolean_constant(false)),
+            then_expr: Box::new(nested_value_expression(ty, None)?),
+        };
+        let fallback = if empty {
+            list_value_expression(Vec::new())
+        } else {
+            ParsedExpression::null_constant()
+        };
+        return Ok(ParsedExpression::new(
+            ExpressionType::CaseExpr,
+            ParsedExpressionKind::Case(CaseExpression::new(vec![check], fallback)),
+        ));
+    }
+    let mut arguments = Vec::new();
+    let constructor = match ty.id() {
+        L::List | L::Array => {
+            let child = ty
+                .child_type()
+                .ok_or_else(|| Error::internal("missing nested child type"))?;
+            let size = ty
+                .array_child()
+                .map_or_else(|| children.map_or(1, <[Value]>::len), |(_, len)| len as usize);
+            for i in 0..size {
+                arguments.push(FunctionArgument::new(nested_value_expression(
+                    child,
+                    children.and_then(|v| v.get(i)),
+                )?));
+            }
+            if ty.id() == L::List {
+                "list_value"
+            } else {
+                "array_value"
+            }
+        }
+        L::Struct | L::Tuple => {
+            for (i, (name, child)) in ty.struct_children().unwrap_or_default().iter().enumerate() {
+                let expr = nested_value_expression(child, children.and_then(|v| v.get(i)))?;
+                arguments.push(FunctionArgument::named(
+                    name.clone(),
+                    expr.with_alias(name.clone()),
+                ));
+            }
+            if ty.id() == L::Tuple { "row" } else { "struct_pack" }
+        }
+        L::Union if ty.union_members().is_some_and(|members| members.len() == 1) => {
+            let (name, child) = &ty.union_members().unwrap_or_default()[0];
+            let member = value.and_then(Value::union_tag_and_value).map(|(_, v)| v);
+            arguments.push(FunctionArgument::named(
+                name.clone(),
+                nested_value_expression(child, member)?,
+            ));
+            "union_value"
+        }
+        L::Map => {
+            let (key, val) = ty
+                .map_key_value()
+                .ok_or_else(|| Error::internal("missing map types"))?;
+            for (idx, field) in [key, val].into_iter().enumerate() {
+                let entries = children
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|pair| pair.children()?.get(idx).cloned())
+                    .collect();
+                let list = Value::list(field.clone(), entries);
+                arguments.push(FunctionArgument::new(ParsedExpression::from_value(&list)?));
+            }
+            "map"
+        }
+        _ => return Err(Error::not_implemented("The nested value type has no SQL constructor")),
+    };
+    let result = ParsedExpression::function_with_arguments(
+        QualifiedName::from_parts("system", &crate::SchemaKey::new("main"), constructor),
+        arguments,
+    );
+    if ty.alias().is_some() {
+        cast_to(ty, result)
+    } else {
+        Ok(result)
     }
 }
 

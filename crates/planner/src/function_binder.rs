@@ -732,73 +732,62 @@ impl<'a> FunctionBinder<'a> {
         if function.collation_handling == CollationHandling::IgnoreCollations {
             return Ok(children);
         }
-        // `ExtractCollation`.
-        let mut collation = roastedduck_common::ByteString::new();
-        for child in &children {
-            if !requires_collation_propagation(&child.return_type) {
-                continue;
-            }
-            let child_collation = collation_of(&child.return_type);
-            if collation.is_empty() {
-                collation = child_collation.into();
-            } else if !child_collation.is_empty() && collation.as_bytes() != child_collation {
-                return Err(Error::binder("Cannot combine types with different collation!"));
-            }
-        }
+        let mut collations = crate::collation_binding::FunctionCollations::default();
         if function.collation_handling == CollationHandling::PropagateCollations {
-            if !collation.is_empty() && requires_collation_propagation(&function.return_type) {
-                function.return_type = LogicalType::with_info(
-                    LogicalTypeId::Varchar,
-                    roastedduck_types::TypeInfo::String(roastedduck_types::StringTypeInfo { collation }),
-                );
+            if requires_collation_propagation(&function.return_type) {
+                for child in &children {
+                    if requires_collation_propagation(&child.return_type) {
+                        collations.extract(&child.return_type, &child.return_type)?;
+                    }
+                }
+                function.return_type = collations.apply(&function.return_type);
             }
             return Ok(children);
         }
-        // 2.0.1 `PushCollations`: the collations are pushed into every argument, also without an
-        // explicit VARCHAR collation (the default collation, and the collations of TIMETZ,
-        // INTERVAL and VARIANT) - except into index keys, which use explicit collations only.
-        if collation.is_empty() && BINDING_INDEX_KEY.with(std::cell::Cell::get) {
-            return Ok(children);
-        }
-        let collation_type = (!collation.is_empty()).then(|| {
-            LogicalType::with_info(
-                LogicalTypeId::Varchar,
-                roastedduck_types::TypeInfo::String(roastedduck_types::StringTypeInfo { collation }),
-            )
-        });
-        if let Some(collation_type) = &collation_type
-            && requires_collation_propagation(&function.return_type)
-        {
-            function.return_type = collation_type.clone();
-        }
-        children
-            .into_iter()
+        let targets = children
+            .iter()
             .enumerate()
-            .map(|(index, mut child)| {
-                // The argument is first cast to the function's (complete) argument type, so the
-                // collation of that type applies (`target_type` of `PushCollations`).
-                let argument = function
+            .map(|(index, child)| {
+                function
                     .arguments
                     .get(index)
                     .or(function.varargs.as_ref())
-                    .filter(|argument| argument.is_complete() && **argument != child.return_type)
-                    .cloned();
-                if let Some(argument) = argument {
-                    child = add_cast_to_type(self.context, child, &argument, false)?;
+                    .filter(|ty| ty.is_complete())
+                    .unwrap_or(&child.return_type)
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        for (child, target) in children.iter().zip(&targets) {
+            collations.extract(&child.return_type, target)?;
+        }
+        if collations.is_empty() && BINDING_INDEX_KEY.with(std::cell::Cell::get) {
+            return Ok(children);
+        }
+        if requires_collation_propagation(&function.return_type) {
+            function.return_type = collations.apply(&function.return_type);
+        }
+        children
+            .into_iter()
+            .zip(targets)
+            .enumerate()
+            .map(|(index, (child, target))| {
+                let ty = collations.apply(&target);
+                let mut child = add_cast_to_type(self.context, child, &ty, false)?;
+                if requires_collation_propagation(&child.return_type) {
+                    child.return_type = ty.clone();
                 }
-                if let Some(collation_type) = &collation_type
-                    && requires_collation_propagation(&child.return_type)
-                {
-                    child.return_type = collation_type.clone();
-                }
-                let ty = child.return_type.clone();
-                crate::collation_binding::push_collation_with(
+                let (child, pushed) = crate::collation_binding::push_collation_with(
                     self.context,
                     child,
                     &ty,
                     crate::collation_binding::CollationType::CombinableCollations,
-                )
-                .map(|(child, _)| child)
+                )?;
+                // A comparison key can change the physical representation
+                // (for example VARIANT becomes BLOB). Do not cast it back.
+                if pushed && let Some(argument) = function.arguments.get_mut(index) {
+                    *argument = child.return_type.clone();
+                }
+                Ok(child)
             })
             .collect()
     }

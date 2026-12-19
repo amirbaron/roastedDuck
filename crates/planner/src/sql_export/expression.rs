@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use roastedduck_ast::{
     BetweenExpression, CaseCheck, CaseExpression, CollateExpression, ExpressionType, FunctionArgument,
-    FunctionExpression, OrderByNode, OrderModifier, ParsedExpression,
+    FunctionExpression, LambdaExpression, LambdaSyntaxType, OrderByNode, OrderModifier, ParsedExpression,
     ParsedExpressionKind, QualifiedName, TypeExpression, WindowExpression,
 };
 use roastedduck_common::ByteString;
@@ -485,6 +485,77 @@ impl<'a> ExpressionExporter<'a> {
         Ok(sql_cast(&expression.return_type, exported, try_cast))
     }
 
+    /// Rebuild the parameter and capture slots used by the lambda executor.
+    /// Distinct names per nesting level keep a captured outer parameter
+    /// separate from any parameter of the inner call.
+    fn export_lambda_call(
+        &mut self,
+        function: &BoundFunctionExpression,
+        body: &Expression,
+    ) -> ExportResult<ParsedExpression> {
+        let unsupported =
+            || unsupported_feature("The bound lambda does not retain its SQL parameter binding");
+        let data = function.bind_info.as_ref().ok_or_else(unsupported)?.as_any();
+        let name = function.function.name.as_bytes();
+        let (parameter_count, argument_count, position) =
+            if let Some(invoke) = data.downcast_ref::<roastedduck_function::InvokeBindData>() {
+                (invoke.parameter_count, invoke.parameter_count, 0)
+            } else if let Some(list) = data.downcast_ref::<roastedduck_function::ListLambdaBindData>() {
+                let reduce = matches!(name, b"list_reduce" | b"array_reduce" | b"reduce");
+                (
+                    1 + usize::from(reduce) + usize::from(list.has_index),
+                    1 + usize::from(list.has_initial),
+                    1,
+                )
+            } else {
+                return Err(unsupported());
+            };
+        if parameter_count == 0
+            || !function.dropped_arguments.is_empty()
+            || !function.named_arguments.is_empty()
+        {
+            return Err(unsupported());
+        }
+        let (inputs, captures) = function
+            .children
+            .split_at_checked(argument_count)
+            .ok_or_else(unsupported)?;
+        let depth = self.lambda_scopes.len();
+        let mut parameters: Vec<_> = (0..parameter_count)
+            .map(|index| ParsedExpression::column_ref([format!("__lambda_{depth}_{index}")]))
+            .collect();
+        let mut references: Vec<_> = parameters.iter().rev().cloned().collect();
+        // Captures are evaluated in the surrounding scope.
+        for capture in captures {
+            references.push(self.export(capture)?);
+        }
+        self.lambda_scopes.push(references);
+        let exported = self.export(body);
+        self.lambda_scopes.pop();
+        let lhs = if parameters.len() == 1 {
+            parameters.remove(0)
+        } else {
+            ParsedExpression::function("row", parameters)
+        };
+        let lambda = ParsedExpression::new(
+            ExpressionType::Lambda,
+            ParsedExpressionKind::Lambda(LambdaExpression {
+                lhs: Box::new(lhs),
+                expr: Box::new(exported?),
+                syntax_type: LambdaSyntaxType::LambdaKeyword,
+            }),
+        );
+        let mut arguments: Vec<_> = inputs
+            .iter()
+            .map(|input| self.export(input).map(FunctionArgument::from_child))
+            .collect::<ExportResult<_>>()?;
+        arguments.insert(position, FunctionArgument::from_child(lambda));
+        Ok(ParsedExpression::function_with_arguments(
+            system_name(name),
+            arguments,
+        ))
+    }
+
     /// `ExportScalarFunction`.
     fn export_scalar_function(
         &mut self,
@@ -512,11 +583,10 @@ impl<'a> ExpressionExporter<'a> {
                 "The retained scalar function definition is not representable as SQL",
             ));
         }
-        // A lambda body references its parameters by position in the lambda's input chunk;
-        // without the parameter names (DuckDB 2.0.1 keeps them on `BoundLambdaExpression`)
-        // it has no SQL spelling (`ExportLambda`'s "lambda_binding").
-        if function.lambda.is_some() || function.children.iter().any(|child| matches!(child.kind, ExpressionKind::Lambda(_)))
-        {
+        if let Some(body) = function.lambda.as_deref() {
+            return self.export_lambda_call(function, body);
+        }
+        if function.children.iter().any(|child| matches!(child.kind, ExpressionKind::Lambda(_))) {
             return Err(unsupported_feature("The bound lambda does not retain its SQL parameter binding"));
         }
         // `AliasUnbind`: the name `alias(x)` returns does not survive a rebinding (the

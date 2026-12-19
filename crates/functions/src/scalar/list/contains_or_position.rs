@@ -110,6 +110,7 @@ pub(crate) fn list_contains_function(name: &str) -> ScalarFunction {
         |args, _, result| list_search_function(args, result, false),
     );
     function.null_handling = NullHandling::Special;
+    function.collation_handling = roastedduck_function::CollationHandling::PushCombinableCollations;
     function
 }
 
@@ -130,6 +131,7 @@ pub fn list_position_functions() -> ScalarFunctionSet {
         |args, _, result| list_search_function(args, result, true),
     );
     function.null_handling = NullHandling::Special;
+    function.collation_handling = roastedduck_function::CollationHandling::PushCombinableCollations;
     let mut set = ScalarFunctionSet::new("list_position");
     set.add(function);
     set
