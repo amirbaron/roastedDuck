@@ -226,18 +226,20 @@ pub(crate) fn write_drop(batch: &mut WalBatch, schema: &SchemaKey, entry: &Catal
     }
 }
 
-/// The name of the index an `ADD PRIMARY KEY` creates (`UniqueConstraint::GetName`).
-fn primary_key_index_name(info: &AlterInfo) -> Option<ByteString> {
+/// The name of the index an `ADD PRIMARY KEY or ADD UNIQUE` creates (`UniqueConstraint::GetName`).
+fn unique_index_name(info: &AlterInfo) -> Option<ByteString> {
     let AlterInfoKind::AlterTable(AlterTableInfo::AddConstraint(add)) = &info.kind else {
         return None;
     };
     let Constraint::Unique(unique) = add.constraint.as_ref() else {
         return None;
     };
-    if !unique.is_primary_key {
-        return None;
-    }
-    let mut name = roastedduck_common::byte_format!("PRIMARY_{}", info.name);
+    let kind = if unique.is_primary_key {
+        "PRIMARY"
+    } else {
+        "UNIQUE"
+    };
+    let mut name = roastedduck_common::byte_format!("{kind}_{}", info.name);
     for column in &unique.columns {
         name.push(b'_');
         name.push_bytes(column);
@@ -245,7 +247,7 @@ fn primary_key_index_name(info: &AlterInfo) -> Option<ByteString> {
     Some(name)
 }
 
-/// Logs an `ALTER` (`WriteAlter`); `ADD PRIMARY KEY` also logs the new index of the
+/// Logs an `ALTER` (`WriteAlter`); `ADD PRIMARY KEY or ADD UNIQUE` also logs the new index of the
 /// altered entry `altered`.
 pub(crate) fn write_alter(
     batch: &mut WalBatch,
@@ -253,7 +255,7 @@ pub(crate) fn write_alter(
     altered: Option<&CatalogEntry>,
 ) -> Result<()> {
     let parse_info = ParseInfo::Alter(Box::new(info.clone()));
-    let index = match primary_key_index_name(info) {
+    let index = match unique_index_name(info) {
         Some(name) => {
             let table = altered.and_then(|entry| match &entry.kind {
                 EntryKind::Table(table) => table.storage.as_ref().map(|storage| Arc::clone(storage.info())),

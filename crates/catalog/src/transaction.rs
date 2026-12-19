@@ -35,9 +35,9 @@ pub enum StorageHook {
         Arc<roastedduck_storage::DataTableInfo>,
         roastedduck_common::ByteString,
     ),
-    /// The previous storage of a table given a primary key and the key's index: the
+    /// The previous storage of a table given a unique constraint and the key's index: the
     /// storage is made the main table again and the index removed on rollback.
-    AddedPrimaryKey(
+    AddedUniqueConstraint(
         Arc<roastedduck_storage::DataTable>,
         roastedduck_common::ByteString,
     ),
@@ -87,7 +87,7 @@ impl CatalogUndo for CatalogChange {
             StorageHook::CreatedIndex(info, name) => {
                 info.indexes().remove(name);
             }
-            StorageHook::AddedPrimaryKey(table, name) => {
+            StorageHook::AddedUniqueConstraint(table, name) => {
                 table.set_as_main_table();
                 table.info().indexes().remove(name);
             }

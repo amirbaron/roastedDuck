@@ -204,6 +204,8 @@ pub(crate) struct ColumnElements {
 /// The column of `ALTER TABLE ... ADD COLUMN` (DuckDB's `AddColumnEntry`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AddColumnEntry {
+    pub add_not_null: bool,
+    pub add_unique: bool,
     pub ty: LogicalType,
     pub column_path: Vec<ByteString>,
     pub default_value: Option<ParsedExpression>,

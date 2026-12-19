@@ -1035,14 +1035,9 @@ fn bind_new_constraints(
                             )));
                         };
                         if columns[index].category == TableColumnType::Generated {
-                            return Err(Error::new_bytes(
-                                roastedduck_common::ErrorKind::Binder,
-                                [
-                                    "cannot create a PRIMARY KEY on a generated column: ".as_bytes(),
-                                    columns[index].name.as_bytes(),
-                                    "".as_bytes(),
-                                ]
-                                .concat(),
+                            return Err(super::table::generated_key_error(
+                                unique.is_primary_key,
+                                &columns[index].name,
                             ));
                         }
                         if keys.contains(&index) {

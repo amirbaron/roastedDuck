@@ -44,9 +44,9 @@ fn evaluate(expression: &Expression, input: &DataChunk) -> Result<Vector> {
 }
 
 impl AlterEntryAction {
-    /// Restores an ADD PRIMARY KEY WAL tree and changes the table definition.
+    /// Restores an ADD PRIMARY KEY or ADD UNIQUE WAL tree and changes the table definition.
     /// The caller publishes the returned index only after replay commit.
-    pub fn execute_replayed_primary_key(
+    pub fn execute_replayed_unique_constraint(
         &self,
         transaction: &Transaction,
         stored: &roastedduck_storage::index::art::ArtStorageInfo,
@@ -54,14 +54,17 @@ impl AlterEntryAction {
         Arc<roastedduck_storage::DataTableInfo>,
         roastedduck_storage::index::IndexSlot,
     )> {
-        let AlterAction::AddPrimaryKey {
+        let AlterAction::AddUniqueConstraint {
+            is_primary,
             definition,
             keys,
             index_name,
             ..
         } = &self.action
         else {
-            return Err(Error::internal("primary-key WAL replay requires ADD PRIMARY KEY"));
+            return Err(Error::internal(
+                "unique constraint WAL replay requires ADD PRIMARY KEY or ADD UNIQUE",
+            ));
         };
         let storage = self
             .entry
@@ -70,11 +73,11 @@ impl AlterEntryAction {
                 EntryKind::Table(table) => table.storage.as_ref(),
                 _ => None,
             })
-            .ok_or_else(|| Error::internal("primary-key WAL replay without table storage"))?;
-        let mut art = primary_key_art(storage, definition, keys, index_name)?;
+            .ok_or_else(|| Error::internal("unique constraint WAL replay without table storage"))?;
+        let mut art = unique_constraint_art(storage, definition, keys, index_name, *is_primary)?;
         if !storage.restore_index(&mut art, stored)? {
             return Err(Error::serialization(
-                "primary-key WAL entry without native allocator metadata",
+                "unique constraint WAL entry without native allocator metadata",
             ));
         }
         self.execute_internal(transaction, true)?;
@@ -118,13 +121,7 @@ impl AlterEntryAction {
         {
             return Ok(());
         }
-        Err(Error::new_bytes(
-            ErrorKind::Dependency,
-            roastedduck_common::byte_format!(
-                "Cannot alter entry \"{}\" because there are entries that depend on it.",
-                entry.name()
-            ),
-        ))
+        Err(dependency_error(entry))
     }
 
     /// Replaces the table entry by `definition` stored in `storage`.
@@ -215,11 +212,38 @@ impl DdlAction for AlterEntryAction {
     }
 }
 
-fn primary_key_art(
+fn dependency_error(entry: &CatalogEntry) -> Error {
+    Error::new_bytes(
+        ErrorKind::Dependency,
+        roastedduck_common::byte_format!(
+            "Cannot alter entry \"{}\" because there are entries that depend on it.",
+            entry.name()
+        ),
+    )
+}
+
+fn constraint_index_count(table: &TableEntry) -> usize {
+    use roastedduck_ast::{Constraint, ForeignKeyType};
+    table
+        .constraints
+        .iter()
+        .filter(|constraint| match constraint {
+            Constraint::Unique(_) => true,
+            Constraint::ForeignKey(fk) => matches!(
+                fk.fk_type,
+                ForeignKeyType::FkTypeForeignKeyTable | ForeignKeyType::FkTypeSelfReferenceTable
+            ),
+            _ => false,
+        })
+        .count()
+}
+
+fn unique_constraint_art(
     storage: &Arc<DataTable>,
     definition: &TableEntry,
     keys: &[usize],
     index_name: &roastedduck_common::ByteString,
+    is_primary: bool,
 ) -> Result<roastedduck_storage::index::Art> {
     let names: Vec<_> = definition
         .physical_columns()
@@ -232,7 +256,11 @@ fn primary_key_art(
         .collect();
     storage.new_art_with_expressions(
         index_name,
-        IndexConstraintType::Primary,
+        if is_primary {
+            IndexConstraintType::Primary
+        } else {
+            IndexConstraintType::Unique
+        },
         keys,
         key_types,
         IndexKeyExpressions::Columns(key_names),
@@ -240,7 +268,7 @@ fn primary_key_art(
 }
 
 impl AlterEntryAction {
-    fn execute_internal(&self, transaction: &Transaction, replayed_primary: bool) -> Result<()> {
+    fn execute_internal(&self, transaction: &Transaction, replayed_unique: bool) -> Result<()> {
         let Some(entry) = &self.entry else {
             return Ok(());
         };
@@ -395,40 +423,58 @@ impl AlterEntryAction {
                     storage.add_not_null_constraint_named(transaction, *column, &names)
                 })
             }
-            AlterAction::AddPrimaryKey {
+            AlterAction::AddUniqueConstraint {
+                is_primary,
                 definition,
                 keys,
                 index_name,
                 existing,
             } => {
                 let storage = storage.ok_or_else(|| Error::internal("ALTER of a table without storage"))?;
-                let art = if replayed_primary {
+                let art = if replayed_unique {
                     None
                 } else {
-                    let mut art = primary_key_art(&storage, definition, keys, index_name)?;
-                    storage.build_index(transaction, &mut art, true)?;
+                    let mut art = unique_constraint_art(&storage, definition, keys, index_name, *is_primary)?;
+                    storage.build_index(transaction, &mut art, *is_primary)?;
                     Some(art)
                 };
                 storage.check_main_table_for_index_creation()?;
+                if let Some(existing) = existing {
+                    let reason = if *is_primary {
+                        "can have only one primary key:"
+                    } else {
+                        "already has the constraint"
+                    };
+                    return Err(Error::catalog(roastedduck_common::byte_format!(
+                        "table \"{}\" {reason} {existing}",
+                        entry.name()
+                    )));
+                }
+                // A concurrent CREATE INDEX can be registered in storage
+                // before the catalog dependency is visible to this transaction.
+                if let EntryKind::Table(table) = &entry.kind
+                    && storage.indexes().len() > constraint_index_count(table)
+                {
+                    return Err(dependency_error(entry));
+                }
                 if storage.indexes().contains(index_name) {
                     return Err(Error::catalog(roastedduck_common::byte_format!(
                         "an index with that name already exists for this table: {index_name}"
                     )));
                 }
-                if let Some(existing) = existing {
-                    return Err(Error::catalog(roastedduck_common::byte_format!(
-                        "table \"{}\" can have only one primary key: {existing}",
-                        entry.name()
-                    )));
-                }
                 self.check_dependents(transaction, entry)?;
                 // `DuckTableEntry::AddConstraint`: a new version of the storage, sharing
                 // the indexes, to which the key's index is added.
-                let new_storage = storage.add_unique_constraint(transaction);
+                let required: &[usize] = if *is_primary { keys } else { &[] };
+                let names: Vec<_> = definition
+                    .physical_columns()
+                    .map(|(_, _, col)| col.name.clone())
+                    .collect();
+                let new_storage = storage.add_constraint(transaction, required, &names)?;
                 if let Some(art) = art {
                     new_storage.add_index(art)?;
                 }
-                let hook = StorageHook::AddedPrimaryKey(Arc::clone(&storage), index_name.clone());
+                let hook = StorageHook::AddedUniqueConstraint(Arc::clone(&storage), index_name.clone());
                 let result = self.replace(transaction, entry, definition.clone(), Some(new_storage), hook);
                 if result.is_err() {
                     storage.set_as_main_table();

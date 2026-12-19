@@ -7,7 +7,7 @@ use roastedduck_common::LogicalIndex;
 use super::prelude::*;
 
 /// `DConstants::INVALID_INDEX`: the column index of table-level `UNIQUE` constraints.
-const INVALID_INDEX: u64 = u64::MAX;
+pub(super) const INVALID_INDEX: u64 = u64::MAX;
 
 /// A `CreateInfo` with the defaults of DuckDB's `CreateInfo(type, schema)`.
 pub(super) fn create_info(schema: SchemaKey, kind: CreateInfoKind) -> CreateInfo {

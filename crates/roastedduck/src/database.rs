@@ -3940,9 +3940,9 @@ impl Connection {
         )
     }
 
-    /// Binds an ADD PRIMARY KEY WAL entry while restoring its native tree. Its
+    /// Binds an ADD PRIMARY KEY or ADD UNIQUE WAL entry while restoring its native tree. Its
     /// index stays staged until the creating replay transaction commits.
-    pub(crate) fn replay_primary_key(
+    pub(crate) fn replay_unique_constraint(
         &mut self,
         info: roastedduck_ast::AlterInfo,
         stored: &roastedduck_storage::index::art::ArtStorageInfo,
@@ -3957,16 +3957,18 @@ impl Connection {
         ))?;
         let roastedduck_planner::operator::LogicalKind::Alter(alter) = planned
             .plan
-            .ok_or_else(|| Error::internal("primary-key WAL replay without logical plan"))?
+            .ok_or_else(|| Error::internal("unique constraint WAL replay without logical plan"))?
             .kind
         else {
-            return Err(Error::internal("primary-key WAL replay produced another plan"));
+            return Err(Error::internal(
+                "unique constraint WAL replay produced another plan",
+            ));
         };
         roastedduck_execution::operators::AlterEntryAction {
             catalog: client
                 .catalog(&alter.catalog)
                 .cloned()
-                .ok_or_else(|| Error::internal("primary-key WAL replay catalog is missing"))?,
+                .ok_or_else(|| Error::internal("unique constraint WAL replay catalog is missing"))?,
             schema: alter.schema,
             entry: alter.entry,
             action: alter.action,
@@ -3974,7 +3976,7 @@ impl Connection {
             info: alter.info,
             dependencies: alter.dependencies,
         }
-        .execute_replayed_primary_key(&transaction, stored)
+        .execute_replayed_unique_constraint(&transaction, stored)
     }
 
     /// Executes a checkpoint table function's request while its query metrics and

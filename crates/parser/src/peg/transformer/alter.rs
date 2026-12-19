@@ -6,9 +6,10 @@
 //! fills in.
 
 use crate::hash_order::CiHashMap;
+use roastedduck_common::LogicalIndex;
 
 use super::common::{simple_type_expression, type_expression_of, unbound_type};
-use super::create_table::{base_table_ref, column_definition, on_entry_not_found};
+use super::create_table::{INVALID_INDEX, base_table_ref, column_definition, on_entry_not_found};
 
 /// `ApplyColumnCollation`: the type with a collation; only the builtin VARCHAR type (or one
 /// of its aliases, `DefaultTypeGenerator::GetDefaultType`) takes one.
@@ -145,7 +146,7 @@ fn transform_and_materialize_alter(
     info_with_null_placeholder: AlterInfo,
     column_name: &[u8],
     expression: ParsedExpression,
-) -> SqlStatement {
+) -> Vec<SqlStatement> {
     let mut multi_statement = Vec::new();
     // 1. `ALTER TABLE t ADD COLUMN col <type> DEFAULT NULL;`
     add_to_multi_statement(&mut multi_statement, info_with_null_placeholder);
@@ -161,47 +162,70 @@ fn transform_and_materialize_alter(
             },
         ))),
     );
-    SqlStatement::new(SqlStatementKind::Multi(multi_statement))
+    multi_statement
 }
 
 impl PegTransformer {
-    /// `TransformAlterStatement`: `ALTER ...`; adding a column with a non-constant
-    /// default becomes a multi-statement (`TransformAndMaterializeAlter`).
+    /// Expand ADD COLUMN in one transaction. Materialize the default before
+    /// validating the rows, and apply NOT NULL before building a unique index.
     pub(super) fn transform_alter_statement(&mut self, parse_result: &ParseResult) -> Result<SqlStatement> {
-        let info: AlterInfo = self.transform_child(parse_result.list()?, 1)?;
-        let AlterInfoKind::AlterTable(AlterTableInfo::AddColumn(add_column)) = &info.kind else {
+        let mut info: AlterInfo = self.transform_child(parse_result.list()?, 1)?;
+        let AlterInfoKind::AlterTable(AlterTableInfo::AddColumn(add)) = &mut info.kind else {
             return Ok(alter_statement(info));
         };
-        let column_entry = &add_column.new_column;
-        // `ColumnDefinition::HasDefaultValue` / `DefaultValue`.
-        let default_value = column_entry
-            .expression
-            .as_deref()
-            .filter(|_| column_entry.category != TableColumnType::Generated);
-        let Some(default_value) = default_value else {
-            return Ok(alter_statement(info));
-        };
-        // IF NOT EXISTS keeps the plain ALTER, which fills the column with its default directly.
-        if is_simple_default_value(default_value) || add_column.if_column_not_exists {
+        let not_null = std::mem::take(&mut add.add_not_null);
+        let unique = std::mem::take(&mut add.add_unique);
+        if add.if_column_not_exists {
+            if not_null {
+                return Err(Error::not_implemented(
+                    "Adding a NOT NULL column with IF NOT EXISTS is not supported",
+                ));
+            }
+            if unique {
+                return Err(Error::not_implemented(
+                    "Adding a UNIQUE column with IF NOT EXISTS is not supported",
+                ));
+            }
             return Ok(alter_statement(info));
         }
-        let mut null_column = column_entry.clone();
-        null_column.expression = Some(Box::new(ParsedExpression::constant(Value::default())));
-        let alter_entry_data = AlterEntryData::of(&info);
-        let null_placeholder = alter_entry_data.alter_info(AlterInfoKind::AlterTable(
-            AlterTableInfo::AddColumn(Box::new(AddColumnInfo {
-                new_column: null_column,
-                if_column_not_exists: false,
-                add_not_null: false,
-                add_unique: false,
-            })),
-        ));
-        Ok(transform_and_materialize_alter(
-            &alter_entry_data,
-            null_placeholder,
-            &column_entry.name,
-            default_value.clone(),
-        ))
+        let column = &mut add.new_column;
+        let materialize = column.category != TableColumnType::Generated
+            && column
+                .expression
+                .as_deref()
+                .is_some_and(|expr| !is_simple_default_value(expr));
+        if !materialize && !not_null && !unique {
+            return Ok(alter_statement(info));
+        }
+        let name = column.name.clone();
+        let default = if materialize {
+            column
+                .expression
+                .replace(Box::new(ParsedExpression::constant(Value::default())))
+        } else {
+            None
+        };
+        let data = AlterEntryData::of(&info);
+        let mut statements = if let Some(expression) = default {
+            transform_and_materialize_alter(&data, info, &name, *expression)
+        } else {
+            vec![alter_statement(info)]
+        };
+        if not_null {
+            let alter = AlterTableInfo::SetNotNull(SetNotNullInfo { column_path: vec![name.clone()] });
+            add_to_multi_statement(&mut statements, data.alter_info(AlterInfoKind::AlterTable(alter)));
+        }
+        if unique {
+            let alter = AlterTableInfo::AddConstraint(AddConstraintInfo {
+                constraint: Box::new(Constraint::Unique(UniqueConstraint {
+                    is_primary_key: false,
+                    index: LogicalIndex(INVALID_INDEX),
+                    columns: vec![name],
+                })),
+            });
+            add_to_multi_statement(&mut statements, data.alter_info(AlterInfoKind::AlterTable(alter)));
+        }
+        Ok(SqlStatement::new(SqlStatementKind::Multi(statements)))
     }
 
     /// `TransformAlterOptions`: what is altered.
@@ -416,6 +440,16 @@ impl PegTransformer {
             column.expression = Some(Box::new(default_value));
         }
         column.compression_type = new_column.compression_type;
+        if !parent_path.is_empty() && new_column.add_not_null {
+            return Err(Error::not_implemented(
+                "Adding NOT NULL constraints to nested fields is not supported",
+            ));
+        }
+        if !parent_path.is_empty() && new_column.add_unique {
+            return Err(Error::not_implemented(
+                "Adding UNIQUE constraints to nested fields is not supported",
+            ));
+        }
         if !parent_path.is_empty() && new_column.compression_type != CompressionType::CompressionAuto {
             return Err(Error::not_implemented("Adding compression to nested fields is not supported"));
         }
@@ -424,8 +458,8 @@ impl PegTransformer {
                 AddColumnInfo {
                     new_column: column,
                     if_column_not_exists: if_not_exists,
-                    add_not_null: false,
-                    add_unique: false,
+                    add_not_null: new_column.add_not_null,
+                    add_unique: new_column.add_unique,
                 },
             ))));
         }
@@ -438,16 +472,15 @@ impl PegTransformer {
         ))))
     }
 
-    /// `TransformAddColumnEntry`: `name [type] [constraints]`. A default value, compression
-    /// and collation are kept; `NOT NULL` / `UNIQUE` on the new column (2.0 adds them with
-    /// the column) are not supported by roastedDuck's `AddColumnInfo` yet; the other
-    /// constraints are rejected as in DuckDB.
+    /// Keep NOT NULL and UNIQUE for the top-level ALTER rewrite.
     pub(super) fn transform_add_column_entry(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<AddColumnEntry> {
         let list = parse_result.list()?;
         let mut new_column = AddColumnEntry {
+            add_not_null: false,
+            add_unique: false,
             ty: LogicalType::INVALID,
             column_path: self.transform_child(list, 0)?,
             default_value: None,
@@ -486,17 +519,9 @@ impl PegTransformer {
                 }
                 "NotNullConstraint" => {
                     let (_, constraint_type): (bool, ConstraintType) = self.transform(constraint)?;
-                    if constraint_type == ConstraintType::NotNull {
-                        return Err(Error::not_implemented(
-                            "Adding columns with NOT NULL constraints is not supported yet",
-                        ));
-                    }
+                    new_column.add_not_null |= constraint_type == ConstraintType::NotNull;
                 }
-                "UniqueConstraint" => {
-                    return Err(Error::not_implemented(
-                        "Adding columns with UNIQUE constraints is not supported yet",
-                    ));
-                }
+                "UniqueConstraint" => new_column.add_unique = true,
                 "PrimaryKeyConstraint" => {
                     return Err(Error::parser(
                         "Adding columns with PRIMARY KEY constraints is not supported yet",

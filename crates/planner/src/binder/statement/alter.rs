@@ -182,7 +182,7 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
                 },
                 AlterInfoKind::AlterTable(alter) => {
                     let EntryKind::Table(table) = &found.entry.kind else {
-                        if is_add_primary_key(alter) {
+                        if is_add_unique_constraint(alter) {
                             // `Binder::BindAlterAddIndex`.
                             return Err(Error::binder(roastedduck_common::byte_format!(
                                 "Cannot execute the `ALTER TABLE` statement on `{}`, only `Table` entries are accepted.",
@@ -285,9 +285,9 @@ fn alter_dependencies(
 ) -> Result<Option<AlterDependencies>> {
     let (definition, replace_manager) = match (action, &entry.kind) {
         (AlterAction::SetColumnComment { .. }, EntryKind::Table(table)) => (table, false),
-        // A second primary key fails before the table is bound again (`AddConstraint`).
+        // A duplicate constraint fails before the table is bound again (`AddConstraint`).
         (
-            AlterAction::AddPrimaryKey {
+            AlterAction::AddUniqueConstraint {
                 existing: Some(_), ..
             },
             _,
@@ -955,13 +955,13 @@ fn unique_to_string(table: &TableEntry, unique: &UniqueConstraint) -> ByteString
     roastedduck_common::byte_format!("{base}{})", ByteString::join(&names, ", "))
 }
 
-/// `AlterInfo::IsAddPrimaryKey`.
-fn is_add_primary_key(alter: &AlterTableInfo) -> bool {
+/// `AlterInfo::IsAddUniqueConstraint`.
+fn is_add_unique_constraint(alter: &AlterTableInfo) -> bool {
     matches!(alter, AlterTableInfo::AddConstraint(add)
-        if matches!(&*add.constraint, Constraint::Unique(unique) if unique.is_primary_key))
+        if matches!(&*add.constraint, Constraint::Unique(_)))
 }
 
-/// `ALTER TABLE ... ADD PRIMARY KEY` (`Binder::BindAlterAddIndex` with
+/// `ALTER TABLE ... ADD PRIMARY KEY or ADD UNIQUE` (`Binder::BindAlterAddIndex` with
 /// `DuckTableEntry::AddConstraint`).
 fn add_constraint(table: &TableEntry, table_name: &[u8], constraint: &Constraint) -> Result<AlterAction> {
     let Constraint::Unique(unique) = constraint else {
@@ -985,10 +985,18 @@ fn add_constraint(table: &TableEntry, table_name: &[u8], constraint: &Constraint
     };
     let index_name =
         roastedduck_common::byte_format!("{kind}_{table_name}_{}", ByteString::join(&names, "_"));
-    let existing = table.constraints.iter().find_map(|constraint| match constraint {
-        Constraint::Unique(existing) if existing.is_primary_key => Some(unique_to_string(table, existing)),
-        _ => None,
-    });
+    // Compare the ordered keys, not the index name. A primary key and a
+    // UNIQUE constraint may cover the same columns.
+    let mut existing = None;
+    for constraint in &table.constraints {
+        if let Constraint::Unique(other) = constraint
+            && other.is_primary_key == unique.is_primary_key
+            && (unique.is_primary_key || unique_keys(table_name, table, other)? == keys)
+        {
+            existing = Some(unique_to_string(table, other));
+            break;
+        }
+    }
     let mut constraints = table.constraints.clone();
     constraints.push(constraint.clone());
     if unique.is_primary_key {
@@ -1003,11 +1011,12 @@ fn add_constraint(table: &TableEntry, table_name: &[u8], constraint: &Constraint
             }
         }
     }
-    Ok(AlterAction::AddPrimaryKey {
+    Ok(AlterAction::AddUniqueConstraint {
+        is_primary: unique.is_primary_key,
         definition: definition(table.columns.clone(), constraints),
         keys,
         index_name,
-        existing: if unique.is_primary_key { existing } else { None },
+        existing,
     })
 }
 

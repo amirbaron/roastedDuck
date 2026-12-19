@@ -1384,17 +1384,6 @@ impl DataTable {
         Ok(table)
     }
 
-    /// `ALTER TABLE ADD PRIMARY KEY`: the new version of the table, whose index the
-    /// caller adds (`DataTable(parent, constraint)` with a UNIQUE constraint, which is
-    /// verified by building the index).
-    pub fn add_unique_constraint(self: &Arc<Self>, transaction: &Transaction) -> Arc<Self> {
-        let _lock = self.append_lock();
-        let table = Self::derived(self, self.columns.clone(), Arc::clone(&self.row_groups));
-        transaction.local_storage().move_storage(self, &table);
-        self.set_as_altered();
-        table
-    }
-
     /// `ALTER TABLE ALTER COLUMN SET NOT NULL`: verifies that column `column` holds no
     /// NULLs and returns the new version of the table (`DataTable(parent, constraint)`).
     pub fn add_not_null_constraint(
@@ -1413,14 +1402,28 @@ impl DataTable {
         column: usize,
         names: &[roastedduck_common::ByteString],
     ) -> Result<Arc<Self>> {
+        self.add_constraint(transaction, &[column], names)
+    }
+
+    /// Publish a new version after validating the required columns under
+    /// the append lock. An earlier index build cannot see transaction-local
+    /// rows or rows committed during the build. UNIQUE alone allows NULLs.
+    pub fn add_constraint(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        required: &[usize],
+        names: &[roastedduck_common::ByteString],
+    ) -> Result<Arc<Self>> {
         let _lock = self.append_lock();
         let local = transaction.local_storage().storage(self);
-        let local_has_null = match &local {
-            Some(storage) => storage.collection().column_has_null(transaction.data(), column)?,
-            None => false,
-        };
-        if local_has_null || self.row_groups.column_has_null(transaction.data(), column)? {
-            return Err(self.not_null_error(column, names));
+        for &column in required {
+            let local_has_null = match &local {
+                Some(storage) => storage.collection().column_has_null(transaction.data(), column)?,
+                None => false,
+            };
+            if local_has_null || self.row_groups.column_has_null(transaction.data(), column)? {
+                return Err(self.not_null_error(column, names));
+            }
         }
         let table = Self::derived(self, self.columns.clone(), Arc::clone(&self.row_groups));
         transaction.local_storage().move_storage(self, &table);

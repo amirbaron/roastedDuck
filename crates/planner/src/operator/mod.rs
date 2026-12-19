@@ -960,12 +960,13 @@ pub enum AlterAction {
         definition: roastedduck_catalog::TableEntry,
         column: usize,
     },
-    /// `ADD PRIMARY KEY`: an index named `index_name` over the physical `keys`.
-    AddPrimaryKey {
+    /// `ADD PRIMARY KEY or ADD UNIQUE`: an index named `index_name` over the physical `keys`.
+    AddUniqueConstraint {
+        is_primary: bool,
         definition: roastedduck_catalog::TableEntry,
         keys: Vec<usize>,
         index_name: roastedduck_common::ByteString,
-        /// The existing primary key, as `PRIMARY KEY(a, b)`, if any.
+        /// The conflicting constraint, if any. Report it after index validation.
         existing: Option<roastedduck_common::ByteString>,
     },
 }
@@ -979,7 +980,7 @@ impl AlterAction {
             | Self::RemoveColumn { definition, .. }
             | Self::AlterType { definition, .. }
             | Self::SetNotNull { definition, .. }
-            | Self::AddPrimaryKey { definition, .. } => Some(definition),
+            | Self::AddUniqueConstraint { definition, .. } => Some(definition),
             _ => None,
         }
     }

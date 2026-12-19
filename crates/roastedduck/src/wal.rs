@@ -878,7 +878,7 @@ fn parse_entry(
                 return Err(Error::serialization("ALTER entry with another statement"));
             };
             // An index kept in memory (a read-only database) is built from the table again.
-            let index = if is_add_primary_key(&alter) {
+            let index = if is_add_unique_constraint(&alter) {
                 match read_index_storage(d, storage)? {
                     UnboundIndexStorage::Disk(info) => Some(info),
                     _ => None,
@@ -1227,7 +1227,7 @@ impl Replayer {
         }
         // Missing legacy storage retains the ordinary rebuild/commit append path.
         if let Some(index) = index.filter(|index| !index.allocator_infos.is_empty()) {
-            let (table, index) = connection.replay_primary_key(info.clone(), &index)?;
+            let (table, index) = connection.replay_unique_constraint(info.clone(), &index)?;
             self.pending_indexes.push(PendingIndex {
                 table,
                 index,
@@ -1242,12 +1242,12 @@ impl Replayer {
     }
 }
 
-/// Whether `info` is `ADD PRIMARY KEY` (`AlterInfo::IsAddPrimaryKey`).
-fn is_add_primary_key(info: &AlterInfo) -> bool {
+/// Whether `info` is `ADD PRIMARY KEY or ADD UNIQUE` (`AlterInfo::IsAddUniqueConstraint`).
+fn is_add_unique_constraint(info: &AlterInfo) -> bool {
     matches!(
         &info.kind,
         AlterInfoKind::AlterTable(AlterTableInfo::AddConstraint(add))
-            if matches!(add.constraint.as_ref(), roastedduck_ast::Constraint::Unique(unique) if unique.is_primary_key)
+            if matches!(add.constraint.as_ref(), roastedduck_ast::Constraint::Unique(_))
     )
 }
 

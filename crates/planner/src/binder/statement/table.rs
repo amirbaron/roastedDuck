@@ -215,15 +215,7 @@ pub fn unique_keys(
             )));
         };
         if column.generated.is_some() {
-            return Err(Error::new_bytes(
-                roastedduck_common::ErrorKind::Binder,
-                [
-                    "cannot create a PRIMARY KEY on a generated column: ".as_bytes(),
-                    column.name.as_bytes(),
-                    "".as_bytes(),
-                ]
-                .concat(),
-            ));
+            return Err(generated_key_error(unique.is_primary_key, &column.name));
         }
         let physical = table
             .logical_to_physical(logical)
@@ -236,6 +228,18 @@ pub fn unique_keys(
         keys.push(physical);
     }
     Ok(keys)
+}
+
+pub(super) fn generated_key_error(primary: bool, name: &[u8]) -> Error {
+    let kind = if primary {
+        "PRIMARY KEY"
+    } else {
+        "UNIQUE constraint"
+    };
+    Error::binder(roastedduck_common::byte_format!(
+        "cannot create a {kind} on a generated column: {}",
+        roastedduck_ast::keyword::write_optionally_quoted_bytes(name)
+    ))
 }
 
 /// Binds the default value of every stored column (DuckDB's `BindDefaultValues`); columns
