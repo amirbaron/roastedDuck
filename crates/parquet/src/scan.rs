@@ -42,15 +42,21 @@ pub(crate) fn client_context<'a>(input: &TableFunctionBindInput<'a>) -> Result<&
         .ok_or_else(|| Error::internal("parquet function bound without a client context"))
 }
 
-/// How the client reads files: through the database's external file cache
-/// (`CachingFileSystem::Get(context)`), validated per `validate_external_file_cache`,
-/// prefetching per `ShouldAndCanPrefetch` (local files only with
-/// `prefetch_all_parquet_files`).
+/// Configure the file cache and the seekable-file prefetch policy.
+/// `prefetch_all_parquet_files` is retained for compatibility in 2.0.
 pub(crate) fn set_file_cache_options(context: &ClientContext, options: &mut ParquetOptions) -> Result<()> {
-    let prefetch_all = setting_bool_checked(context, "prefetch_all_parquet_files")?;
-    let disable_prefetch = setting_bool_checked(context, "disable_parquet_prefetching")?;
-    options.prefetch = prefetch_all && !disable_prefetch;
-    options.disable_prefetch = disable_prefetch;
+    options.disable_prefetch = setting_bool_checked(context, "disable_parquet_prefetching")?;
+    options.prefetch = !options.disable_prefetch;
+    options.prefetch_column_gap = context
+        .function_client
+        .settings()
+        .and_then(|settings| settings.current_setting("parquet_prefetch_column_gap").ok())
+        .filter(|value| !value.is_null())
+        .map(|value| value.to_varchar()?.parse::<u64>().map_err(|_| Error::invalid_input(
+            "parquet_prefetch_column_gap must be a nonnegative byte count",
+        )))
+        .transpose()?
+        .map(|gap| gap.min(32 << 20));
     options.use_page_index = setting_bool_checked(context, "parquet_use_page_index")?;
     options.file_cache = context.function_client.external_file_cache();
     options.cache_validation = roastedduck_function::external_file_cache::CacheValidationMode::of_client(

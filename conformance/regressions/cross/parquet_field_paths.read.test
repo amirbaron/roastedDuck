@@ -1,0 +1,62 @@
+# name: conformance/regressions/cross/parquet_field_paths.read.test
+# description: Extract more than one path from the same root with filters and evolving schemas.
+# group: [regressions]
+
+require parquet
+
+require json
+
+require-env REGRESSION_CROSS_DIR
+
+query III
+SELECT count(*),count(v),count(v[1]) FROM '${REGRESSION_CROSS_DIR}/returns.parquet';
+----
+5	4	1
+
+query IIIIII
+SELECT count(*),count(v.k),sum(v.n.i::INT),count(v.n.s),sum(length(v.n.s::VARCHAR)),count(distinct v.k::JSON)
+FROM '${REGRESSION_CROSS_DIR}/typed.parquet';
+----
+4207	3278	8044930	3825	18116	10
+
+query ITIIIII
+SELECT i,(v.k::JSON)::VARCHAR,v.n.i,v.n.s,s.x,s.nest.j,s.nest.s
+FROM '${REGRESSION_CROSS_DIR}/typed.parquet' WHERE i IN (0,1,5,7,2048,4096,4206) ORDER BY i;
+----
+0	NULL	0	t0	0	3	s0
+1	"1"	1	t1	1	4	s1
+5	NULL	NULL	NULL	5	8	s5
+7	NULL	7	t7	NULL	NULL	NULL
+2048	"8"	2048	t2048	NULL	NULL	NULL
+4096	"6"	4096	t4096	4096	4099	s4096
+4206	"6"	4206	t4206	NULL	NULL	NULL
+
+query IIIIII
+SELECT count(*),count(v.k),count(v.K),count(v.left),sum(try_cast(v.k AS BIGINT)),sum(v.K::INT)
+FROM '${REGRESSION_CROSS_DIR}/overlay.parquet';
+----
+4111	3079	1032	2063	2096128	3177528
+
+query IIIII
+SELECT count(*),count(v.k),sum(v.n.i::INT),count(v.n.s),count(distinct v.k::JSON)
+FROM read_parquet(['${REGRESSION_CROSS_DIR}/typed.parquet','${REGRESSION_CROSS_DIR}/binary.parquet'],union_by_name=true);
+----
+4219	3290	8044996	3837	22
+
+query IIIIII
+SELECT count(*),count(s.x),sum(s.nest.j),count(s.nest.extra),count(s.nest.s),sum(s.x)
+FROM read_parquet(['${REGRESSION_CROSS_DIR}/typed.parquet','${REGRESSION_CROSS_DIR}/added.parquet'],union_by_name=true);
+----
+4217	3893	8176914	10	3883	8164860
+
+query IIIII
+SELECT count(*),sum(v.n.i::INT),count(v.k),count(v.n.s),sum(i)
+FROM '${REGRESSION_CROSS_DIR}/typed.parquet' WHERE v.k::VARCHAR='3';
+----
+329	689587	329	329	689587
+
+query IIII
+SELECT count(*),sum(s.x),count(s.nest.s),sum(i)
+FROM '${REGRESSION_CROSS_DIR}/typed.parquet' WHERE s.nest.j>=4132;
+----
+72	300024	72	300024

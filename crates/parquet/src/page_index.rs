@@ -5,6 +5,7 @@
 use roastedduck_common::{Error, Result};
 
 use roastedduck_function::cast::CastFunctionSet;
+use roastedduck_function::caching_file_system::CachedRead;
 use roastedduck_storage::TableFilter;
 use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult};
 
@@ -80,18 +81,16 @@ fn validate_index_location(file_size: u64, offset: i64, length: i32, index_name:
 #[derive(Debug)]
 pub struct IndexBuffer {
     begin: u64,
-    bytes: Vec<u8>,
+    bytes: CachedRead,
 }
 
 impl IndexBuffer {
     /// Reads `[begin, end)` of `file`.
     pub fn read(file: &ParquetFile, begin: u64, end: u64) -> Result<Self> {
-        let len = usize::try_from(end.saturating_sub(begin))
-            .map_err(|_| Error::invalid_input("Parquet page index is too large"))?;
-        Ok(Self {
-            begin,
-            bytes: file.read_range(begin, len)?,
-        })
+        if end < begin || end > file.size() {
+            return Err(Error::invalid_input("Parquet page index is outside the file"));
+        }
+        Ok(Self { begin, bytes: file.read_cached(begin, end - begin)? })
     }
 
     /// Decodes the structure at `offset`. Like the C++ transport, a structure that runs
@@ -100,9 +99,9 @@ impl IndexBuffer {
         if let Some(start) = offset
             .checked_sub(self.begin)
             .and_then(|start| usize::try_from(start).ok())
-            .filter(|&start| start <= self.bytes.len())
+            .filter(|&start| start <= self.bytes.bytes().len())
         {
-            let mut reader = CompactReader::new(&self.bytes[start..]);
+            let mut reader = CompactReader::new(&self.bytes.bytes()[start..]);
             if let Ok(value) = T::read(&mut reader) {
                 return Ok(value);
             }

@@ -58,10 +58,9 @@ pub struct ParquetOptions {
     pub explicit_cardinality: u64,
     /// Whether `GeoParquet` columns read as GEOMETRY (`enable_geoparquet_conversion`).
     pub geoparquet_conversion: bool,
-    /// Whether files are read in the prefetch mode (`ShouldAndCanPrefetch`:
-    /// `prefetch_all_parquet_files` without `disable_parquet_prefetching`): the footer's
-    /// end of the file and the scanned row groups (or columns) are read whole, through
-    /// the external file cache.
+    /// Maximum coalescing gap in bytes, if pinned.
+    pub prefetch_column_gap: Option<u64>,
+    /// Seekable files prefetch by default unless explicitly disabled.
     pub prefetch: bool,
     /// The explicit setting also disables the bounded remote-footer prefetch.
     pub disable_prefetch: bool,

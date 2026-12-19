@@ -34,24 +34,28 @@ struct ChunkBuffer {
     /// The file offset of `data[0]`.
     start: u64,
     data: Vec<u8>,
-    /// In the prefetch mode, the prefetched range holding the chunk: bytes it holds are
-    /// read from it instead of `data` (`ThriftFileTransport::read` from a read head).
-    head: Option<Arc<ReadHead>>,
+    /// The chunk, or the selected page runs when a page index is active.
+    heads: Vec<Arc<ReadHead>>,
 }
 
 impl ChunkBuffer {
-    /// Whether the prefetched range holds the `len` bytes at `offset`.
+    fn head(&self, offset: u64) -> Option<&ReadHead> {
+        let end = self.heads.partition_point(|head| head.location <= offset);
+        self.heads[..end]
+            .last()
+            .filter(|head| offset < head.end())
+            .map(AsRef::as_ref)
+    }
+
     fn head_holds(&self, offset: u64, len: u64) -> bool {
-        self.head
-            .as_ref()
-            .is_some_and(|head| offset >= head.location && offset.saturating_add(len) <= head.end())
+        self.head(offset)
+            .is_some_and(|head| offset.saturating_add(len) <= head.end())
     }
 
     /// The `len` bytes at `offset` of the prefetched range, which holds them.
     fn head_bytes(&self, file: &ParquetFile, offset: u64, len: usize) -> Result<&[u8]> {
         let head = self
-            .head
-            .as_ref()
+            .head(offset)
             .ok_or_else(|| Error::internal("column chunk without a prefetched range"))?;
         let begin = (offset - head.location) as usize;
         Ok(&head.bytes(file)?[begin..begin + len])
@@ -93,7 +97,7 @@ impl ChunkBuffer {
     /// Parses a page header at `offset`, returning it and its encoded length.
     fn page_header(&mut self, file: &ParquetFile, offset: u64) -> Result<(PageHeader, usize)> {
         if self.head_holds(offset, 1) {
-            let head_end = self.head.as_ref().map_or(offset, |head| head.end());
+            let head_end = self.head(offset).map_or(offset, ReadHead::end);
             let bytes = self.head_bytes(file, offset, (head_end - offset) as usize)?;
             let mut reader = CompactReader::new(bytes);
             if let Ok(header) = PageHeader::read(&mut reader) {
@@ -435,7 +439,7 @@ impl LeafReader {
         // Keep the allocation of the previous chunk.
         self.chunk.start = start;
         self.chunk.data.clear();
-        self.chunk.head = None;
+        self.chunk.heads.clear();
         // From the first page to the end of the chunk, as far as the file goes.
         let available = self.context.file.size().saturating_sub(start);
         self.chunk_len = self
@@ -574,12 +578,37 @@ impl LeafReader {
         file: &ParquetFile,
         allow_merge: bool,
     ) -> Result<()> {
+        if let Some(pages) = &self.page_index
+            && let Some(offsets) = self.offset_index()
+        {
+            // The dictionary is needed even when the first data page is skipped.
+            // Register just that prefix and runs overlapping the surviving rows.
+            let mut start = self.chunk.start;
+            let mut end = offsets.page_locations[0].offset as u64;
+            for (i, page) in offsets.page_locations.iter().enumerate() {
+                let row = page.first_row_index as u64;
+                let next = offsets.page_locations.get(i + 1).map_or_else(
+                    || pages.chunk_rows(self.column_index),
+                    |p| p.first_row_index as u64,
+                );
+                if !crate::page_index::page_overlaps_row_ranges(&pages.row_ranges, row, next) {
+                    continue;
+                }
+                let offset = page.offset as u64;
+                if offset > end.saturating_add(buffer.column_gap()) {
+                    buffer.add_read_head(file, start, end - start, allow_merge)?;
+                    start = offset;
+                }
+                end = offset + page.compressed_page_size as u64;
+            }
+            return buffer.add_read_head(file, start, end - start, allow_merge);
+        }
         buffer.add_read_head(file, self.chunk.start, self.total_compressed_size, allow_merge)
     }
 
-    /// Reads the chunk from the prefetched range holding its start, if any.
+    /// Keep the dictionary and every selected page run alive during decoding.
     pub fn attach_read_head(&mut self, buffer: &crate::file::ReadAheadBuffer) {
-        self.chunk.head = buffer.read_head(self.chunk.start).cloned();
+        self.chunk.heads = buffer.column_heads(self.chunk.start, self.chunk_len);
     }
 
     /// Outside the prefetch mode, DuckDB reads every page header through the external

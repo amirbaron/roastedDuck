@@ -116,6 +116,7 @@ impl ReadHead {
 /// `ReadAheadBuffer`: register the ranges, then prefetch them).
 #[derive(Debug, Default)]
 pub struct ReadAheadBuffer {
+    gap: Option<u64>,
     /// The read heads, the newest first (`read_heads`).
     heads: Vec<Arc<ReadHead>>,
     /// The ranges registered since the last `finalize_registration`, the newest first,
@@ -127,13 +128,24 @@ impl ReadAheadBuffer {
     /// Ranges within this many bytes of each other merge (`ReadHeadComparator::ALLOW_GAP`).
     const ALLOW_GAP: u64 = 1 << 14;
 
+    pub(crate) fn with_gap(gap: Option<u64>) -> Self {
+        Self {
+            gap,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn column_gap(&self) -> u64 {
+        self.gap.unwrap_or(Self::ALLOW_GAP)
+    }
+
     /// Whether neither of two ranges lies wholly before the other, gap included (the
     /// equivalence of `ReadHeadComparator`).
-    fn mergeable(a: (u64, u64), b: (u64, u64)) -> bool {
+    fn mergeable(a: (u64, u64), b: (u64, u64), gap: u64) -> bool {
         let before = |a: (u64, u64), b: (u64, u64)| {
             let a_end = a.0 + a.1;
-            let a_end = if a_end <= u64::MAX - Self::ALLOW_GAP {
-                a_end + Self::ALLOW_GAP
+            let a_end = if a_end <= u64::MAX - gap {
+                a_end + gap
             } else {
                 a_end
             };
@@ -145,25 +157,23 @@ impl ReadAheadBuffer {
     /// Registers `len` bytes at `pos` (`AddReadHead`); with `merge`, into a registered
     /// range it touches or overlaps.
     pub fn add_read_head(&mut self, file: &ParquetFile, pos: u64, len: u64, merge: bool) -> Result<()> {
-        if merge
-            && let Some(existing) = self
-                .registered
-                .iter_mut()
-                .find(|(start, size, mergeable)| *mergeable && Self::mergeable((*start, *size), (pos, len)))
+        if pos > file.size() || len > file.size() - pos {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Prefetch registered for bytes outside file: {}, attempted range: [{pos}, {}), file size: {}",
+                file.path(),
+                pos.saturating_add(len),
+                file.size()
+            )));
+        }
+        let gap = self.column_gap();
+        if merge && let Some(existing) = self.registered.iter_mut()
+            .find(|(start, size, mergeable)| *mergeable && Self::mergeable((*start, *size), (pos, len), gap))
         {
             let new_start = existing.0.min(pos);
             let new_end = (existing.0 + existing.1).max(pos + len);
             *existing = (new_start, new_end - new_start, true);
-            return Ok(());
-        }
-        self.registered.insert(0, (pos, len, merge));
-        if pos + len > file.size() {
-            return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                "Prefetch registered for bytes outside file: {}, attempted range: [{pos}, {}), file size: {}",
-                file.path(),
-                pos + len,
-                file.size()
-            )));
+        } else if len > 0 {
+            self.registered.insert(0, (pos, len, merge));
         }
         Ok(())
     }
@@ -203,6 +213,19 @@ impl ReadAheadBuffer {
         self.heads
             .iter()
             .find(|head| pos >= head.location && pos < head.end())
+    }
+
+    /// Read heads that overlap a column's byte interval, in file order.
+    pub(crate) fn column_heads(&self, start: u64, length: u64) -> Vec<Arc<ReadHead>> {
+        let end = start.saturating_add(length);
+        let mut heads: Vec<_> = self
+            .heads
+            .iter()
+            .filter(|head| head.location < end && start < head.end())
+            .cloned()
+            .collect();
+        heads.sort_unstable_by_key(|head| head.location);
+        heads
     }
 
     /// Drops the ranges (`ClearPrefetch`): they stay cached, but unpinned.

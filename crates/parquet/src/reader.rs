@@ -22,9 +22,14 @@ pub struct ColumnDefinition {
     pub children: Vec<ColumnDefinition>,
 }
 
+/// Compute and fetch the complete index at most once per open reader.
+/// An index larger than the coalescing gap is fetched per group instead.
+type SharedPageIndex = Arc<std::sync::OnceLock<Result<Option<crate::page_index::IndexBuffer>>>>;
+
 /// An open Parquet file with its parsed schema.
 #[derive(Debug)]
 pub struct ParquetReader {
+    shared_index: SharedPageIndex,
     pub context: ReaderContext,
     pub options: ParquetOptions,
     pub root_schema: ColumnSchema,
@@ -52,9 +57,7 @@ impl ParquetReader {
             options.file_cache.clone(),
             options.cache_validation,
         )?);
-        options.prefetch = !options.disable_prefetch
-            && (options.prefetch || !file.handle().on_disk_file()?)
-            && file.handle().can_seek()?;
+        options.prefetch = !options.disable_prefetch && file.handle().can_seek()?;
         let prefetch_footer = options.prefetch;
         if let Some(key) = &options.encryption {
             let loaded = load_metadata_with_size(&file, Some(key), prefetch_footer, footer_size)?;
@@ -127,6 +130,7 @@ impl ParquetReader {
             .map(|column| column_definition(&metadata, column))
             .collect();
         Ok(Self {
+            shared_index: Arc::default(),
             context: ReaderContext {
                 file_name: Arc::from(path.as_bytes()),
                 file,
@@ -339,10 +343,12 @@ impl ParquetReader {
             root: StructReader::new(&self.root_schema, children),
             column_ids,
             prefetch: self.options.prefetch,
-            read_ahead: crate::file::ReadAheadBuffer::default(),
+            read_ahead: crate::file::ReadAheadBuffer::with_gap(self.options.prefetch_column_gap),
             filters,
             page_index_schemas,
             page_index_scan: None,
+            shared_index: Arc::clone(&self.shared_index),
+            force_whole_group: self.options.prefetch_strategy == crate::schema::PrefetchStrategy::WholeGroup,
             logger: None,
             page_index: None,
             page_index_range: 0,
@@ -494,6 +500,8 @@ pub struct ReaderScanState {
     page_index_schemas: Vec<Option<ColumnSchema>>,
     /// How the page index is used, if it is (`use_page_index`).
     page_index_scan: Option<PageIndexScan>,
+    shared_index: SharedPageIndex,
+    force_whole_group: bool,
     /// Logs the row groups read and the pages skipped, for the scan's operator.
     logger: Option<roastedduck_function::logging::OperatorLogger>,
     /// The page index of the current row group when it rules out pages
@@ -632,15 +640,45 @@ impl ReaderScanState {
                 self.context.file_name
             )));
         }
-        // The indexes are stored next to each other: one read covers them.
-        let index_begin = column_index_begin.min(offset_index_begin);
-        let index_end = column_index_end.max(offset_index_end);
-        let buffer = IndexBuffer::read(&file, index_begin, index_end)?;
+        let shared = self
+            .shared_index
+            .get_or_init(|| {
+                let (start, end) = self
+                    .context
+                    .metadata
+                    .row_groups
+                    .iter()
+                    .map(|group| crate::page_index::index_range(&group.columns))
+                    .fold((u64::MAX, 0), |(start, end), (a, b)| (start.min(a), end.max(b)));
+                if end > start && end <= file_size && end - start <= self.read_ahead.column_gap() {
+                    return IndexBuffer::read(&file, start, end).map(Some);
+                }
+                Ok(None)
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let begin = column_index_begin.min(offset_index_begin);
+        let end = column_index_end.max(offset_index_end);
+        let gap = column_index_begin
+            .saturating_sub(offset_index_end)
+            .max(offset_index_begin.saturating_sub(column_index_end));
+        let together = gap <= self.read_ahead.column_gap();
+        let local;
+        let buffer = if let Some(shared) = shared {
+            shared
+        } else {
+            local = if together {
+                IndexBuffer::read(&file, begin, end)?
+            } else {
+                IndexBuffer::read(&file, column_index_begin, column_index_end)?
+            };
+            &local
+        };
         let mut page_may_match = Vec::with_capacity(filter_columns.len());
         let mut any_page_pruned = false;
         for &(filter_index, chunk_index) in &filter_columns {
             let chunk = &group.columns[chunk_index];
-            let column_index = read_column_index(&file, &buffer, chunk)?;
+            let column_index = read_column_index(&file, buffer, chunk)?;
             if !column_index_is_valid(&column_index, column_index.null_pages.len()) {
                 page_may_match.push(Vec::new());
                 continue;
@@ -668,6 +706,15 @@ impl ReaderScanState {
             // Every page may match: the OffsetIndex is not needed.
             return Ok(());
         }
+        // Defer a disjoint offset index until we know that the filter
+        // removes at least one page.
+        let offsets;
+        let buffer = if shared.is_none() && !together {
+            offsets = IndexBuffer::read(&file, offset_index_begin, offset_index_end)?;
+            &offsets
+        } else {
+            buffer
+        };
         let mut page_index = RowGroupPageIndex {
             offset_indexes: Vec::new(),
             chunk_rows: group
@@ -685,7 +732,7 @@ impl ReaderScanState {
             if !has_offset_index(chunk) {
                 continue;
             }
-            let offset_index = read_offset_index(&file, &buffer, chunk)?;
+            let offset_index = read_offset_index(&file, buffer, chunk)?;
             if !offset_index_is_valid(&offset_index, row_group_num_rows, file_size, chunk) {
                 continue;
             }
@@ -905,7 +952,9 @@ impl ReaderScanState {
         }
         let file = Arc::clone(&self.context.file);
         let scan_percentage = to_scan as f64 / span as f64;
-        if self.filters.is_empty() && scan_percentage > WHOLE_GROUP_PREFETCH_MINIMUM_SCAN {
+        if self.force_whole_group
+            || (self.filters.is_empty() && scan_percentage > WHOLE_GROUP_PREFETCH_MINIMUM_SCAN)
+        {
             if group_compressed_size(group) > 0 {
                 self.read_ahead.prefetch_range(&file, group_offset(group), span)?;
             }
@@ -929,7 +978,7 @@ impl ReaderScanState {
                     .register_prefetch(&mut self.read_ahead, &file, !has_filter)?;
             }
             self.read_ahead.finalize_registration();
-            if !lazy_fetch {
+            if !lazy_fetch || self.page_index.is_some() {
                 self.read_ahead.prefetch(&file)?;
             }
         }

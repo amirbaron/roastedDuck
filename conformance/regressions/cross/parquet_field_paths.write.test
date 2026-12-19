@@ -1,0 +1,48 @@
+# name: conformance/regressions/cross/parquet_field_paths.write.test
+# description: Preserve SQL nulls, typed VARIANT fields and untyped leftovers across files.
+# group: [regressions]
+
+require parquet
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+SET threads=1;
+
+statement ok
+COPY (SELECT i,
+ CASE WHEN i%11=5 THEN NULL ELSE {'k': CASE WHEN i%7=0 THEN NULL ELSE (i%10)::VARCHAR END,
+ 'n':{'i':i::INTEGER,'s':'t'||i},'noise':repeat('big',50)||i}::VARIANT END v,
+ CASE WHEN i%13=7 THEN NULL ELSE {'x':i,'nest':{'s':'s'||i,'j':i+3},'noise':repeat('z',60)} END s
+ FROM range(4207)t(i))
+TO '${REGRESSION_CROSS_DIR}/typed.parquet'
+(FORMAT parquet, ROW_GROUP_SIZE 2048, SHREDDING {v:'STRUCT(k VARCHAR,n STRUCT(i INTEGER,s VARCHAR),noise VARCHAR)'});
+
+statement ok
+COPY (SELECT i,CASE WHEN i < 2048 THEN {'k':i::INTEGER}::VARIANT WHEN i%2=1 THEN {'k':'a'||i,'left':true}::VARIANT
+ ELSE {'K':i,'left':false}::VARIANT END v FROM range(4111)t(i))
+TO '${REGRESSION_CROSS_DIR}/overlay.parquet'
+(FORMAT parquet, ROW_GROUP_SIZE 2048, SHREDDING {v:'STRUCT(k INTEGER)'});
+
+statement ok
+COPY (SELECT i,{'k':i::INTEGER,'n':{'i':i::INTEGER,'s':'b'||i}}::VARIANT v FROM range(12)t(i))
+TO '${REGRESSION_CROSS_DIR}/binary.parquet' (FORMAT parquet, SHREDDING {v:'NULL'});
+
+statement ok
+COPY (SELECT i, {'nest':{'j':i*10,'extra':5::INT},'x':i::SMALLINT} s FROM range(10)t(i))
+TO '${REGRESSION_CROSS_DIR}/added.parquet' (FORMAT parquet);
+
+query II
+WITH stats AS (
+ COPY (SELECT v FROM (VALUES
+ (NULL::VARIANT),([]::INTEGER[]::VARIANT),([NULL]::INTEGER[]::VARIANT),
+ ([1,NULL]::VARIANT),('fallback'::VARIANT)
+ ) t(v)) TO '${REGRESSION_CROSS_DIR}/returns.parquet'
+ (FORMAT parquet,SHREDDING {v:'INTEGER[]'},RETURN_STATS)
+)
+SELECT entry.key,entry.value FROM stats,UNNEST(map_entries(column_statistics)) t(entry)
+WHERE NOT map_contains(entry.value,'column_size_bytes') ORDER BY entry.key;
+----
+"v"	{null_count=1, num_values=5}
+"v"."typed_value"	{null_count=1, num_values=4}
+"v"."typed_value"."element"	{null_count=0, num_values=3}
