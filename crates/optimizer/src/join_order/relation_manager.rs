@@ -68,9 +68,14 @@ const fn operator_needs_relation(op_type: LogicalOperatorType) -> bool {
 }
 
 /// Operators whose inputs are optimized separately (DuckDB's `OperatorIsNonReorderable`).
-const fn operator_is_non_reorderable(op_type: LogicalOperatorType) -> bool {
+fn operator_is_non_reorderable(op: &LogicalOperator) -> bool {
+    // Reordering joins across this filter could change how many times a
+    // volatile predicate runs. Its child joins can still be optimized.
+    if matches!(op.kind, LogicalKind::Filter { .. }) {
+        return op.expressions.iter().any(Expression::is_volatile);
+    }
     matches!(
-        op_type,
+        op.operator_type(),
         LogicalOperatorType::LogicalUnion
             | LogicalOperatorType::LogicalExcept
             | LogicalOperatorType::LogicalIntersect
@@ -118,7 +123,7 @@ fn recursive_input(op: &LogicalOperator, optimizer: &JoinOrderOptimizer<'_>) -> 
     let mut source = op;
     while let [child] = source.children.as_slice() {
         let ty = source.operator_type();
-        if operator_is_non_reorderable(ty)
+        if operator_is_non_reorderable(source)
             || (operator_needs_relation(ty) && ty != LogicalOperatorType::LogicalProjection)
         {
             return false;
@@ -273,7 +278,7 @@ impl RelationManager {
             // its own relation rather than being skipped and dropped by the reconstruction.
             if op.children.len() != 1
                 || operator_needs_relation(op.operator_type())
-                || operator_is_non_reorderable(op.operator_type())
+                || operator_is_non_reorderable(op)
             {
                 break;
             }
@@ -287,7 +292,7 @@ impl RelationManager {
         filter_operators[chain_start..].reverse();
         let op = node_mut(root, &path);
         let op_type = op.operator_type();
-        let mut non_reorderable_operation = operator_is_non_reorderable(op_type);
+        let mut non_reorderable_operation = operator_is_non_reorderable(op);
         if op_type == LogicalOperatorType::LogicalComparisonJoin {
             if join_is_reorderable(op) {
                 filter_operators.push(path.clone());
@@ -680,16 +685,19 @@ impl RelationManager {
                         leftover.push(expression);
                         continue;
                     }
+                    let mut bindings = BTreeSet::new();
+                    let can_reorder = self.extract_bindings(&expression, &mut bindings);
+                    if bindings.is_empty() && (!can_reorder || contains_column_ref(&expression)) {
+                        leftover.push(expression);
+                        continue;
+                    }
+                    // An empty relation set keeps a constant predicate at
+                    // the root of the reconstructed join tree. Leaving it
+                    // on an intermediate filter would lose it with that tree.
                     if filter_set.iter().any(|existing| existing.equals(&expression)) {
                         continue;
                     }
                     filter_set.push(expression.clone());
-                    let mut bindings = BTreeSet::new();
-                    self.extract_bindings(&expression, &mut bindings);
-                    if bindings.is_empty() {
-                        leftover.push(expression);
-                        continue;
-                    }
                     filters.push(FilterInfo::new(
                         expression,
                         RelationSet::new(bindings),

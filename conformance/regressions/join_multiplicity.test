@@ -1,0 +1,70 @@
+# name: conformance/regressions/join_multiplicity.test
+# description: Join reconstruction preserves zero-column filters and row counts at operator boundaries.
+# group: [regressions]
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET disabled_optimizers = 'filter_pushdown';
+
+statement ok
+CREATE TABLE keys AS SELECT k FROM (VALUES (1), (1), (2)) data(k);
+
+query II
+SELECT (SELECT 1), (SELECT 2) FROM keys WHERE NULL;
+----
+
+statement ok
+CREATE SEQUENCE calls;
+
+# Two syntactically identical predicates both execute for every pair.
+query I
+SELECT count(*) FROM keys a, keys b WHERE nextval('calls') > 0 AND nextval('calls') > 0;
+----
+9
+
+query I
+SELECT currval('calls');
+----
+18
+
+statement ok
+RESET disabled_optimizers;
+
+statement ok
+CREATE SEQUENCE leaf;
+
+# Two matches for the one surviving left input must see the same filter decision.
+query I
+SELECT count(*) FROM (SELECT 1 AS k FROM keys WHERE nextval('leaf') = 1) a JOIN keys b USING(k);
+----
+2
+
+query I
+SELECT currval('leaf');
+----
+3
+
+foreach mode enable disable
+
+statement ok
+PRAGMA {mode}_optimizer;
+
+# An unused side may still multiply rows. The DISTINCT is below UNNEST.
+query I
+SELECT count(*) FROM keys l LEFT JOIN (
+    SELECT k, unnest([10, 20, 30]) FROM (SELECT DISTINCT k FROM keys)
+) r USING(k);
+----
+9
+
+# OFFSET and LIMIT select the two copies of the first key before deduplication.
+query I
+SELECT DISTINCT k FROM (
+    SELECT l.k FROM keys l LEFT JOIN keys r ON l.k = r.k ORDER BY l.k LIMIT 2 OFFSET 1
+) s;
+----
+1
+
+endloop

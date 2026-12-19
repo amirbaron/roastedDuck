@@ -132,10 +132,22 @@ fn walk_chain(
             }
         }
         LogicalKind::Get(get) if !get.table_filters.is_empty() => info.has_filter = true,
+        // Row selection and window results depend on multiplicity before
+        // any DISTINCT above this operator can remove duplicates.
+        LogicalKind::Limit { .. }
+        | LogicalKind::TopN { .. }
+        | LogicalKind::Sample { .. }
+        | LogicalKind::Window { .. } => info.distinct_groups.clear(),
         _ => {}
     }
     if op.children.len() == 1 {
+        // UNNEST may emit several rows for one key. Only uniqueness
+        // established above it remains valid for its parent.
+        let above = matches!(op.kind, LogicalKind::Unnest { .. }).then(|| info.distinct_groups.clone());
         walk_chain(&mut op.children[0], info, depth + 1, join_point);
+        if let Some(groups) = above {
+            info.distinct_groups = groups;
+        }
     } else {
         for child in &mut op.children {
             process_pipe(child, info.child());
