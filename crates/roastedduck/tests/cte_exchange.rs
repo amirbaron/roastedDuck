@@ -74,3 +74,49 @@ fn producer_and_reader_errors_leave_the_connection_reusable() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn interrupt_ordered_union_then_drain_another_query() -> Result<()> {
+    for threads in [1, 4] {
+        let mut con = connection(threads)?;
+        con.query("CREATE TABLE items AS SELECT i FROM range(500003) r(i)")?;
+        let sql = "WITH d AS MATERIALIZED (
+                       SELECT i FROM items UNION ALL SELECT i+500003 FROM items
+                   ) SELECT i FROM d";
+        let result = stream(&mut con, sql)?;
+        let first = con.fetch(&result)?.expect("first batch");
+        assert_eq!(first.column(0).get_value(0).as_i64(), Some(0));
+        con.client_handle().interrupt();
+        let error = loop {
+            match con.fetch(&result) {
+                Err(error) => break error,
+                Ok(None) => panic!("interrupted stream unexpectedly drained"),
+                Ok(Some(_)) => {}
+            }
+        };
+        assert!(error.to_string().contains("Interrupted"), "{error}");
+        read_all(&mut con)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_ordered_batches_and_early_limits_survive_reexecution() -> Result<()> {
+    let mut con = connection(4)?;
+    con.query("PRAGMA verify_parallelism; CREATE TABLE items AS SELECT i FROM range(500003) r(i)")?;
+    for limit in [1_i64, 2047, 122881, 500004, 1, 500004] {
+        con.query(&format!(
+            "CREATE OR REPLACE TABLE retained AS
+             WITH source AS MATERIALIZED (
+                SELECT i FROM items UNION ALL SELECT i+500003 FROM items
+             ), filtered AS MATERIALIZED (
+                SELECT i FROM source WHERE i%2=0
+             )
+             SELECT i FROM filtered LIMIT {limit}"
+        ))?;
+        let result = con.query("SELECT count(*),count(*) FILTER (WHERE i != 2 * rowid) FROM retained")?;
+        assert_eq!(result.value(0, 0).as_i64(), Some(limit.min(500003)));
+        assert_eq!(result.value(1, 0).as_i64(), Some(0));
+    }
+    Ok(())
+}

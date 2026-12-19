@@ -30,6 +30,8 @@ pub(crate) struct Pipeline {
     /// events stay in the graph to finalize the sinks after the producer.
     pub direct_consumers: Vec<Arc<Pipeline>>,
     pub materialized_consumers: usize,
+    pub preferred_batch_size: Option<u64>,
+    pub(super) cte_materialization: Option<super::cte_delivery::Reason>,
     pub external_input: bool,
     pub(super) buffered_output: Option<Arc<CteExchange>>,
     pub(super) buffered_input: Option<(Arc<CteExchange>, usize)>,
@@ -61,6 +63,8 @@ impl Pipeline {
             sink,
             direct_consumers: Vec::new(),
             materialized_consumers: 0,
+            preferred_batch_size: None,
+            cte_materialization: None,
             external_input: false,
             buffered_input: None,
             buffered_output: None,
@@ -104,6 +108,12 @@ impl Pipeline {
                     if buffered == 0 { "NONE" } else { "CHUNK" }.into(),
                 ),
             ]);
+            if self.sink.required_partition_info().batch_index {
+                params.push(("Order Mode".into(), "BATCH_INDEX".into()));
+                if let Some(size) = self.preferred_batch_size {
+                    params.push(("Preferred Batch Size".into(), size.to_string().into()));
+                }
+            }
             for consumer in &self.direct_consumers {
                 profiler.record_extra_info(
                     crate::profiler::operator_key(consumer.source.as_ref()),
@@ -117,20 +127,58 @@ impl Pipeline {
         profiler.record_extra_info(crate::profiler::operator_key(self.sink.as_ref()), params);
     }
 
+    pub fn batch_insert_size(&self) -> Option<u64> {
+        self.sink
+            .as_ref()
+            .as_any()
+            .downcast_ref::<crate::operators::PhysicalBatchInsert>()
+            .map(crate::operators::PhysicalBatchInsert::preferred_batch_size)
+    }
+
+    /// A batch insert can block. It can be attached directly only when
+    /// retrying a push cannot repeat delivery to any other consumer.
+    pub fn can_push_batches(&self) -> bool {
+        self.batch_insert_size().is_some()
+            && self.intra_dependencies.is_empty()
+            && self
+                .operators
+                .iter()
+                .all(|op| op.supports_external_input() && op.parallel_operator())
+    }
+
+    pub fn can_stop_source_early(&self) -> bool {
+        self.sink
+            .as_ref()
+            .as_any()
+            .is::<crate::operators::PhysicalLimit>()
+            || self.operators.iter().any(|op| {
+                op.as_ref()
+                    .as_any()
+                    .is::<crate::operators::PhysicalStreamingLimit>()
+            })
+    }
+
     /// A single reader can stream even when its sink needs its own task.
     /// For shared scans buffer only readers that may stop early.
     pub fn can_buffer_cte(&self, single_reader: bool) -> bool {
         use crate::operators::{
-            PhysicalCrossProduct, PhysicalResultCollector, PhysicalStreamingLimit, PhysicalTopN,
+            PhysicalBatchInsert, PhysicalCrossProduct, PhysicalExplainAnalyze, PhysicalInsert, PhysicalLimit,
+            PhysicalResultCollector, PhysicalStreamingLimit, PhysicalTopN,
         };
         let sink = self.sink.as_ref().as_any();
         let limit = |op: &PhysicalRef| op.as_ref().as_any().is::<PhysicalStreamingLimit>();
-        (single_reader || self.operators.iter().any(limit))
-            && !self.sink.required_partition_info().any_required()
+        (single_reader || self.can_stop_source_early())
+            && !self.sink.required_partition_info().requires_partition_columns()
             && self.intra_dependencies.is_empty()
             && (self.sink.supports_external_input()
                 || sink.is::<PhysicalTopN>()
+                || sink.is::<crate::operators::PhysicalWindow>()
                 || sink.is::<PhysicalCrossProduct>()
+                || sink.is::<PhysicalLimit>()
+                || sink.is::<PhysicalBatchInsert>()
+                || sink.is::<PhysicalInsert>()
+                || sink.is::<PhysicalExplainAnalyze>()
+                || self.sink.is_cte()
                 || sink.is::<PhysicalResultCollector>())
             && self
                 .operators
@@ -183,9 +231,30 @@ impl Pipeline {
         Ok(created)
     }
 
+    fn uses_exchange_batches(&self) -> bool {
+        self.external_input
+            || self.buffered_input.is_some()
+            || self.buffered_output.is_some()
+            || !self.direct_consumers.is_empty()
+    }
+
+    /// Reserve all batch claims before scheduling an exchange. An early
+    /// LIMIT may finish one task before another has even been constructed.
+    /// Without its reservation the late task can start at the end marker.
+    pub fn reserve_exchange_workers(&self, count: usize) {
+        if self.uses_exchange_batches() && self.sink.required_partition_info().batch_index {
+            let mut indexes = self.batch_indexes.lock().unwrap_or_else(PoisonError::into_inner);
+            debug_assert!(indexes.is_empty());
+            indexes.insert(self.base_batch_index, count);
+        }
+    }
+
     /// Registers a thread starting on the pipeline and returns its first batch index:
     /// the lowest one still in flight (`RegisterNewBatchIndex`).
     pub fn register_new_batch_index(&self) -> u64 {
+        if self.uses_exchange_batches() {
+            return self.base_batch_index;
+        }
         let mut indexes = self.batch_indexes.lock().unwrap_or_else(PoisonError::into_inner);
         let minimum = indexes.keys().next().copied().unwrap_or(self.base_batch_index);
         *indexes.entry(minimum).or_default() += 1;

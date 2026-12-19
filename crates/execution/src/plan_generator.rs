@@ -1357,7 +1357,19 @@ impl PlanGenerator {
                 definition.estimated_cardinality = Some(estimate);
                 let body_has_side_effects = definition.has_side_effects();
                 let definition = self.plan(definition)?;
-                let data = Arc::new(CteData::default());
+                // Plan the definition first. The consumers use its ordering
+                // and batch capabilities when choosing LIMIT and insert sinks.
+                let (threads, preserve) = self.context.as_ref().map_or((1, true), |ctx| {
+                    (ctx.threads, ctx.preserve_insertion_order)
+                });
+                let ordered = order_preservation::preserve_insertion_order(definition.as_ref(), preserve);
+                let order = if ordered {
+                    order_preservation::order_preservation_recursive(definition.as_ref())
+                } else {
+                    crate::operator::OrderPreservationType::NoOrder
+                };
+                let batches = ordered && order_preservation::use_batch_index(definition.as_ref(), threads);
+                let data = Arc::new(CteData::materialized(order, batches));
                 self.materialized
                     .insert(table_index, (Arc::clone(&data), self.external.len()));
                 let query = self.plan(query)?;

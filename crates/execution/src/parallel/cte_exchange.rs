@@ -1,124 +1,260 @@
-//! Bounded broadcast between one producer and independently scheduled CTE
-//! readers. No task waits on a condition variable: the executor parks blocked
-//! tasks and an interrupt callback reschedules them when the slot changes.
+//! Bounded broadcast between CTE producers and independently scheduled
+//! readers. A worker never waits on a condition variable. Its interrupt
+//! callback reschedules the task when a batch or space becomes available.
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use roastedduck_types::DataChunk;
+use roastedduck_common::{Error, Result};
+use roastedduck_types::{DataChunk, STANDARD_VECTOR_SIZE};
 
 use super::InterruptState;
 use crate::{SinkResult, SourceResult};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Reader {
+    /// A reader owns one claim per published batch, shared by its workers.
     pending: bool,
-    closed: bool,
-    waiting: Option<InterruptState>,
+    tasks: usize,
+    waiting: Vec<InterruptState>,
+}
+
+#[derive(Debug, Default)]
+struct Batch {
+    chunks: VecDeque<DataChunk>,
+    rows: u64,
+    bytes: usize,
+}
+
+/// The unconsumed part of a batch belongs to exactly one worker. The
+/// sequence number is dense even for filtered inputs and UNION ALL arms.
+#[derive(Debug, Default)]
+pub(super) struct BatchCursor {
+    pub index: u64,
+    chunks: VecDeque<DataChunk>,
 }
 
 #[derive(Debug, Default)]
 struct State {
-    chunk: Option<DataChunk>,
+    batch: Batch,
+    sequence: u64,
     readers: Vec<Reader>,
-    producer: Option<InterruptState>,
-    done: bool,
+    producers: usize,
+    /// First source batch that may still submit a chunk. Later workers
+    /// keep their own chunk until earlier source batches have drained.
+    minimum: u64,
+    waiting: Vec<(u64, InterruptState)>,
+}
+
+fn wake(tasks: Vec<InterruptState>) {
+    for task in tasks {
+        task.callback();
+    }
 }
 
 impl State {
-    fn release_if_consumed(&mut self) -> Option<InterruptState> {
-        if self.readers.iter().any(|r| r.pending) {
-            return None;
-        }
-        self.chunk = None;
-        self.producer.take()
+    fn pending(&self) -> bool {
+        self.readers.iter().any(|reader| reader.pending)
     }
 
-    fn waiting_readers(&mut self) -> Vec<InterruptState> {
-        self.readers.iter_mut().filter_map(|r| r.waiting.take()).collect()
+    fn publish(&mut self) -> Vec<InterruptState> {
+        self.sequence += 1;
+        let mut waiting = Vec::new();
+        for reader in &mut self.readers {
+            reader.pending = reader.tasks > 0;
+            waiting.append(&mut reader.waiting);
+        }
+        waiting
+    }
+
+    fn release(&mut self) -> Vec<InterruptState> {
+        if self.pending() {
+            return Vec::new();
+        }
+        self.batch = Batch::default();
+        self.ready_producers()
+    }
+
+    fn ready_producers(&mut self) -> Vec<InterruptState> {
+        let closed = self.readers.iter().all(|reader| reader.tasks == 0);
+        let mut wake = Vec::new();
+        let mut i = 0;
+        while i < self.waiting.len() {
+            if closed || self.waiting[i].0 <= self.minimum {
+                wake.push(self.waiting.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        wake
     }
 }
 
 #[derive(Debug)]
 pub(super) struct CteExchange {
     pub count: usize,
+    pub batch_scan: bool,
+    target_rows: u64,
+    closed: AtomicBool,
     state: Mutex<State>,
 }
 
 impl CteExchange {
-    pub fn new(count: usize) -> Self {
+    pub fn new(count: usize, pipelines: usize, batch_scan: bool, preferred: Option<u64>) -> Self {
         Self {
             count,
+            batch_scan,
+            closed: AtomicBool::new(false),
+            target_rows: if batch_scan {
+                preferred.unwrap_or(STANDARD_VECTOR_SIZE as u64)
+            } else {
+                1
+            },
             state: Mutex::new(State {
-                readers: (0..count).map(|_| Reader::default()).collect(),
+                readers: (0..count)
+                    .map(|_| Reader {
+                        tasks: 1,
+                        pending: false,
+                        waiting: Vec::new(),
+                    })
+                    .collect(),
+                // Count each pipeline once now, including UNION arms that
+                // won't be scheduled until the earlier ones finish.
+                producers: pipelines,
                 ..State::default()
             }),
         }
     }
 
+    pub fn start_producer(&self, tasks: usize) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .producers += tasks - 1;
+    }
+
+    pub fn start_reader(&self, index: usize, tasks: usize) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).readers[index].tasks = tasks;
+    }
+
+    /// Also called for source batches with no surviving output rows.
+    pub fn advance(&self, minimum: u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if minimum <= state.minimum {
+            return;
+        }
+        state.minimum = minimum;
+        if !state.pending() {
+            let ready = state.ready_producers();
+            drop(state);
+            wake(ready);
+        }
+    }
+
     /// A blocked push has no effects. The same chunk is retried, so delivery
     /// to direct consumers and materialization must happen only after success.
-    pub fn send(&self, chunk: &DataChunk, interrupt: &InterruptState) -> SinkResult {
+    pub fn send(&self, chunk: &DataChunk, index: u64, interrupt: &InterruptState) -> SinkResult {
+        const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.readers.iter().all(|r| r.closed) {
+        if state.readers.iter().all(|reader| reader.tasks == 0) {
             return SinkResult::Finished;
         }
-        if state.chunk.is_some() {
-            state.producer = Some(interrupt.clone());
+        if state.pending() || index > state.minimum {
+            state.waiting.push((index, interrupt.clone()));
             return SinkResult::Blocked;
         }
-        state.chunk = Some(chunk.clone());
-        for reader in &mut state.readers {
-            reader.pending = !reader.closed;
-        }
-        let waiting = state.waiting_readers();
-        drop(state);
-        for task in waiting {
-            task.callback();
+        // Keep a single packet in flight. For wide rows bound it by bytes
+        // as well as by the downstream sink's preferred row group size.
+        state.batch.rows += chunk.len() as u64;
+        state.batch.bytes = state.batch.bytes.saturating_add(chunk.allocation_size());
+        state.batch.chunks.push_back(chunk.clone());
+        if state.batch.rows >= self.target_rows || state.batch.bytes >= MAX_BATCH_BYTES {
+            let waiting = state.publish();
+            drop(state);
+            wake(waiting);
         }
         SinkResult::NeedMoreInput
     }
 
-    pub fn receive(&self, index: usize, output: &mut DataChunk, interrupt: &InterruptState) -> SourceResult {
+    pub fn receive(
+        &self,
+        index: usize,
+        cursor: &mut BatchCursor,
+        output: &mut DataChunk,
+        interrupt: &InterruptState,
+    ) -> Result<SourceResult> {
+        if let Some(chunk) = cursor.chunks.pop_front() {
+            *output = chunk;
+            return Ok(SourceResult::HaveMoreOutput);
+        }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.readers[index].pending {
-            if state.done || state.readers[index].closed {
-                return SourceResult::Finished;
+            if state.producers == 0 || state.readers[index].tasks == 0 {
+                return Ok(SourceResult::Finished);
             }
-            state.readers[index].waiting = Some(interrupt.clone());
-            return SourceResult::Blocked;
+            // An idle worker must retire its previous batch. The earliest
+            // it could claim next is the first unpublished sequence.
+            cursor.index = state.sequence + 1;
+            state.readers[index].waiting.push(interrupt.clone());
+            return Ok(SourceResult::Blocked);
         }
-        if let Some(chunk) = &state.chunk {
-            output.clone_from(chunk);
-        }
+        cursor.index = state.sequence;
         state.readers[index].pending = false;
-        let producer = state.release_if_consumed();
+        cursor.chunks = if state.pending() {
+            state.batch.chunks.clone()
+        } else {
+            std::mem::take(&mut state.batch.chunks)
+        };
+        let ready = state.release();
         drop(state);
-        if let Some(task) = producer {
-            task.callback();
-        }
-        SourceResult::HaveMoreOutput
+        wake(ready);
+        *output = cursor
+            .chunks
+            .pop_front()
+            .ok_or_else(|| Error::internal("Published an empty CTE batch"))?;
+        Ok(SourceResult::HaveMoreOutput)
     }
 
-    /// A LIMIT can close a reader while the producer is waiting for it.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// A LIMIT can close a reader while a producer is waiting for it.
     pub fn close(&self, index: usize) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let reader = &mut state.readers[index];
-        reader.closed = true;
-        reader.pending = false;
-        let producer = state.release_if_consumed();
-        drop(state);
-        if let Some(task) = producer {
-            task.callback();
+        reader.tasks -= 1;
+        if reader.tasks != 0 {
+            return;
         }
+        let claimed = std::mem::take(&mut reader.pending);
+        if state.readers.iter().all(|reader| reader.tasks == 0) {
+            self.closed.store(true, Ordering::Release);
+        } else if !claimed {
+            return;
+        }
+        let ready = state.release();
+        drop(state);
+        wake(ready);
     }
 
     pub fn finish(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.done = true;
-        let waiting = state.waiting_readers();
-        drop(state);
-        for task in waiting {
-            task.callback();
+        state.producers -= 1;
+        if state.producers > 0 {
+            return;
         }
+        let waiting = if !state.pending() && !state.batch.chunks.is_empty() {
+            state.publish()
+        } else {
+            state
+                .readers
+                .iter_mut()
+                .flat_map(|reader| std::mem::take(&mut reader.waiting))
+                .collect()
+        };
+        drop(state);
+        wake(waiting);
     }
 }

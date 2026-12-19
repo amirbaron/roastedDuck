@@ -115,6 +115,119 @@ fn streaming_hash_inputs(
     streaming
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Reason {
+    Cost,
+    Cycle,
+    Gated,
+}
+
+/// Check the remaining prerequisites of a consumer before replacing its
+/// materialized scan. In particular a join build can itself use this CTE,
+/// possibly through another CTE. Pushing into that probe or waiting on its
+/// full buffer would prevent the producer from completing.
+fn gated_by_producer(pipelines: &[Arc<Pipeline>], consumer: &Pipeline, producer: usize) -> bool {
+    let mut pending: Vec<_> = consumer
+        .dependencies
+        .iter()
+        .copied()
+        .filter(|&i| i != producer)
+        .collect();
+    pending.extend_from_slice(&consumer.intra_dependencies);
+    let mut seen = HashSet::new();
+    while let Some(index) = pending.pop() {
+        if index == producer {
+            return true;
+        }
+        if seen.insert(index) {
+            pending.extend_from_slice(&pipelines[index].dependencies);
+            pending.extend_from_slice(&pipelines[index].intra_dependencies);
+        }
+    }
+    false
+}
+
+/// A parallel LIMIT explicitly permits unordered input. When two such
+/// UNION arms read the same broadcast, gating the second on the first can
+/// stall both readers. Retain all required order and batch dependencies.
+fn release_unordered_siblings(pipelines: &mut [Arc<Pipeline>]) -> Result<()> {
+    for index in 0..pipelines.len() {
+        let p = &pipelines[index];
+        if p.intra_dependencies.is_empty()
+            || !p.source.as_ref().as_any().is::<PhysicalCteScan>()
+            || !p.can_stop_source_early()
+            || !p.sink.parallel_sink()
+            || p.sink.sink_order_dependent()
+            || p.sink.required_partition_info().any_required()
+            || !p.operators.iter().all(|op| op.parallel_operator())
+        {
+            continue;
+        }
+        let deps = p.source.source_dependencies();
+        let [cte] = deps.as_slice() else { continue };
+        if !p.intra_dependencies.iter().all(|&sibling| {
+            let other = &pipelines[sibling];
+            Arc::ptr_eq(&p.sink, &other.sink)
+                && other.can_stop_source_early()
+                && other.operators.iter().all(|op| op.parallel_operator())
+                && other
+                    .source
+                    .source_dependencies()
+                    .iter()
+                    .any(|source| Arc::ptr_eq(source, cte))
+        }) {
+            continue;
+        }
+        Arc::get_mut(&mut pipelines[index])
+            .ok_or_else(|| Error::internal("CTE pipeline already shared"))?
+            .intra_dependencies
+            .clear();
+    }
+    Ok(())
+}
+
+pub(super) fn log_consumers(ctx: &crate::ExecutionContext, pipelines: &[Arc<Pipeline>]) -> Result<()> {
+    if ctx.client.logger.is_none() {
+        return Ok(());
+    }
+    for pipeline in pipelines {
+        let Some(scan) = pipeline
+            .source
+            .as_ref()
+            .as_any()
+            .downcast_ref::<PhysicalCteScan>()
+        else {
+            continue;
+        };
+        let deps = pipeline.source.source_dependencies();
+        let [cte] = deps.as_slice() else { continue };
+        let Some(logger) = ctx.operator_logger(cte.as_ref()) else {
+            continue;
+        };
+        let mode = if pipeline.external_input {
+            "DIRECT"
+        } else if pipeline.buffered_input.is_some() {
+            "BUFFERED"
+        } else {
+            "MATERIALIZED"
+        };
+        let mut info = vec![
+            ("consumer", scan.consumer_index.to_string()),
+            ("mode", mode.to_owned()),
+        ];
+        if let Some(reason) = pipeline.cte_materialization {
+            let reason = match reason {
+                Reason::Cost => "COST",
+                Reason::Cycle => "CYCLE",
+                Reason::Gated => "GATED",
+            };
+            info.push(("reason", reason.to_owned()));
+        }
+        logger.log("PhysicalCTE", "SelectConsumer", &info)?;
+    }
+    Ok(())
+}
+
 pub(super) fn select_cte_consumers(
     pipelines: &mut [Arc<Pipeline>],
     metas: &[MetaPipeline],
@@ -124,6 +237,7 @@ pub(super) fn select_cte_consumers(
     if !pipelines.iter().any(|pipeline| pipeline.sink.is_cte()) {
         return Ok(());
     }
+    release_unordered_siblings(pipelines)?;
     let barriers = build_barriers(pipelines, metas);
     let mut inputs = HashMap::new();
     for pipeline in pipelines.iter() {
@@ -131,11 +245,18 @@ pub(super) fn select_cte_consumers(
     }
 
     let streaming = streaming_hash_inputs(pipelines, &inputs, estimates, operator_limit);
-    let mut selected: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut definitions = HashMap::<usize, Vec<usize>>::new();
     for (i, pipeline) in pipelines.iter().enumerate() {
         if pipeline.sink.is_cte() {
-            selected.entry(i).or_default();
+            definitions
+                .entry(operator_key(&pipeline.sink))
+                .or_default()
+                .push(i);
         }
+    }
+    let mut retained = Vec::new();
+    let mut selected: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, pipeline) in pipelines.iter().enumerate() {
         if !pipeline.source.as_ref().as_any().is::<PhysicalCteScan>() {
             continue;
         }
@@ -148,11 +269,34 @@ pub(super) fn select_cte_consumers(
         else {
             continue;
         };
-        if !sink.is_cte() || sink.cte_body_has_side_effects() || inputs[&operator_key(sink)] != 1 {
+        if !sink.is_cte() || sink.cte_body_has_side_effects() {
             continue;
         }
+        let producers = &definitions[&operator_key(sink)];
+        if producers.len() > 1 {
+            // Only UNION arms in source order may share this exchange.
+            // Unmatched build rows and spill pipelines require their own
+            // finalization phases and cannot be interleaved here.
+            if !sink.sink_order_dependent()
+                || producers[0] != producer
+                || producers.iter().skip(1).any(|&id| {
+                    pipelines[id].base_batch_index == 0 || pipelines[id].intra_dependencies.is_empty()
+                })
+            {
+                continue;
+            }
+        }
         let probe = pipeline.operators.iter().any(hash_join);
-        if hash_consumer(pipeline) && (!streaming.contains(&producer) || !pipeline.can_use_external_input()) {
+        let direct = pipeline.can_use_external_input();
+        if hash_consumer(pipeline) && direct && !streaming.contains(&producer) {
+            retained.push((i, Reason::Cost));
+            continue;
+        }
+        if (direct || pipeline.can_stop_source_early()) && gated_by_producer(pipelines, pipeline, producer) {
+            retained.push((i, if direct { Reason::Cycle } else { Reason::Gated }));
+            continue;
+        }
+        if hash_consumer(pipeline) && !direct {
             continue;
         }
         // Probes of independent UNION ALL arms may share a parallel
@@ -170,7 +314,11 @@ pub(super) fn select_cte_consumers(
                                 && p.dependencies.contains(&producer)
                                 && p.can_use_external_input())
                     });
-            if !compatible {
+            let independent_reader = pipeline.can_buffer_cte(false)
+                && pipeline.sink.parallel_sink()
+                && !pipeline.sink.sink_order_dependent()
+                && !pipeline.sink.required_partition_info().any_required();
+            if !compatible && !independent_reader {
                 continue;
             }
         }
@@ -198,13 +346,25 @@ pub(super) fn select_cte_consumers(
         }
         selected.entry(producer).or_default().push(i);
     }
-    for (producer, consumers) in selected {
-        attach_consumers(pipelines, producer, consumers)?;
+    for (index, reason) in retained {
+        Arc::get_mut(&mut pipelines[index])
+            .ok_or_else(|| Error::internal("CTE pipeline already shared"))?
+            .cte_materialization = Some(reason);
+    }
+    for producers in definitions.values() {
+        let consumers = selected.remove(&producers[0]).unwrap_or_default();
+        attach_consumers(pipelines, producers, consumers)?;
     }
     Ok(())
 }
 
-fn attach_consumers(pipelines: &mut [Arc<Pipeline>], producer: usize, consumers: Vec<usize>) -> Result<()> {
+fn attach_consumers(
+    pipelines: &mut [Arc<Pipeline>],
+    producers: &[usize],
+    consumers: Vec<usize>,
+) -> Result<()> {
+    let producer = producers[0];
+    let ordered = pipelines[producer].sink.required_partition_info().batch_index;
     let count = pipelines[producer]
         .sink
         .as_ref()
@@ -215,10 +375,14 @@ fn attach_consumers(pipelines: &mut [Arc<Pipeline>], producer: usize, consumers:
     let mut direct = Vec::new();
     let mut prerequisites = Vec::new();
     let mut buffered = Vec::new();
+    let mut preferred = None;
     for index in consumers {
         let consumer = Arc::get_mut(&mut pipelines[index])
             .ok_or_else(|| Error::internal("CTE consumer pipeline already shared"))?;
-        if consumer.can_use_external_input() {
+        if producers.len() == 1
+            && (consumer.can_use_external_input() || (ordered && count == 1 && consumer.can_push_batches()))
+        {
+            preferred = preferred.or_else(|| consumer.batch_insert_size());
             consumer.external_input = true;
             prerequisites.extend(
                 consumer
@@ -231,14 +395,24 @@ fn attach_consumers(pipelines: &mut [Arc<Pipeline>], producer: usize, consumers:
         } else if consumer.can_buffer_cte(count == 1) {
             // Its own task reads the exchange, without waiting for
             // the completed CTE. Other readers keep their edges.
-            consumer.dependencies.clear();
+            preferred = preferred.or_else(|| consumer.batch_insert_size());
+            consumer.dependencies.retain(|&dep| dep != producer);
             buffered.push(index);
         }
     }
     let exchange = if buffered.is_empty() {
         None
     } else {
-        let exchange = Arc::new(CteExchange::new(buffered.len()));
+        let batch_scan = ordered
+            && buffered
+                .iter()
+                .all(|&i| pipelines[i].sink.required_partition_info().batch_index);
+        let exchange = Arc::new(CteExchange::new(
+            buffered.len(),
+            producers.len(),
+            batch_scan,
+            preferred,
+        ));
         for (slot, &index) in buffered.iter().enumerate() {
             let consumer = Arc::get_mut(&mut pipelines[index])
                 .ok_or_else(|| Error::internal("Buffered consumer already shared"))?;
@@ -246,14 +420,17 @@ fn attach_consumers(pipelines: &mut [Arc<Pipeline>], producer: usize, consumers:
         }
         Some(exchange)
     };
-    let producer = Arc::get_mut(&mut pipelines[producer])
-        .ok_or_else(|| Error::internal("CTE producer pipeline already shared"))?;
-    producer.dependencies.extend(prerequisites);
-    producer.materialized_consumers = count
+    let materialized = count
         .checked_sub(direct.len() + buffered.len())
         .ok_or_else(|| Error::internal("Too many CTE consumers"))?;
-    producer.direct_consumers = direct;
-    producer.buffered_output = exchange;
-
+    for &i in producers {
+        let pipeline = Arc::get_mut(&mut pipelines[i])
+            .ok_or_else(|| Error::internal("CTE producer pipeline already shared"))?;
+        pipeline.dependencies.extend_from_slice(&prerequisites);
+        pipeline.materialized_consumers = materialized;
+        pipeline.direct_consumers.clone_from(&direct);
+        pipeline.buffered_output.clone_from(&exchange);
+        pipeline.preferred_batch_size = preferred;
+    }
     Ok(())
 }

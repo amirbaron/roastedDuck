@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
@@ -13,7 +13,8 @@ use crate::window::collection::copy_into;
 use roastedduck_common::tree_renderer::RenderParams;
 
 use crate::operator::{
-    ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkData, SinkState, set_estimated_cardinality,
+    ErasedSink, ErasedSource, OperatorPartitionData, OperatorPartitionInfo, OrderPreservationType,
+    PhysicalOperator, PhysicalRef, SinkData, SinkState, set_estimated_cardinality,
 };
 use crate::operators::{CollectedResult, PhysicalResultCollector};
 use crate::{ClientEnv, ExecutionContext, Executor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
@@ -49,6 +50,9 @@ impl CteRows {
 /// table for the current iteration.
 #[derive(Debug, Default)]
 pub struct CteData {
+    /// Recursive working tables have no materialized definition.
+    order: Option<OrderPreservationType>,
+    batches: bool,
     rows: Mutex<Arc<CteRows>>,
     /// Includes scans in other pipeline graphs (e.g. a recursive CTE).
     consumers: AtomicUsize,
@@ -67,6 +71,14 @@ impl SinkData for CteData {
 }
 
 impl CteData {
+    pub(crate) fn materialized(order: OrderPreservationType, batches: bool) -> Self {
+        Self {
+            order: Some(order),
+            batches,
+            ..Self::default()
+        }
+    }
+
     fn set(&self, chunks: Vec<DataChunk>) {
         self.set_rows(CteRows::Chunks(chunks));
     }
@@ -135,7 +147,19 @@ impl PhysicalOperator for PhysicalCte {
         Some(self)
     }
     fn parallel_sink(&self) -> bool {
-        true
+        !self.sink_order_dependent() || self.data.batches
+    }
+    fn sink_order_dependent(&self) -> bool {
+        self.data
+            .order
+            .is_some_and(|order| order != OrderPreservationType::NoOrder)
+    }
+    fn required_partition_info(&self) -> OperatorPartitionInfo {
+        if self.data.batches {
+            OperatorPartitionInfo::batch_index()
+        } else {
+            OperatorPartitionInfo::no_partition_info()
+        }
     }
     fn is_cte(&self) -> bool {
         true
@@ -221,35 +245,61 @@ impl PhysicalCte {
     }
 }
 
-/// The rows one thread materialised (`CTELocalState`): appended to a collection of its own
-/// (`lhs_data`), or packed on the heap.
+/// Materialized rows from one worker, or one batch for order-sensitive
+/// CTEs. A streamed CTE with no retained readers never allocates a batch.
 #[derive(Debug)]
-pub enum CteSinkLocal {
+enum CteBatch {
     Collection(ColumnDataCollection, ColumnDataAppendState),
     Chunks(CteLocal),
 }
 
-impl Sink for PhysicalCte {
-    /// The working table being built (`CTEGlobalState`): the threads' collections are
-    /// combined into it (`MergeIT`).
-    type Global = Mutex<CteRows>;
-    type Local = CteSinkLocal;
-
-    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<Self::Global> {
-        Ok(Mutex::new(if self.buffer_managed(ctx) {
-            CteRows::Collection(ColumnDataCollection::new(
-                ctx.env.buffer_manager.clone(),
-                self.children[0].types().to_vec(),
-                MemoryTag::ColumnData,
-            )?)
-        } else {
-            CteRows::Chunks(Vec::new())
-        }))
+impl CteBatch {
+    /// Finish the append before queuing this batch. An earlier worker may
+    /// need the buffer manager to evict these blocks in order to finish.
+    fn finish(self) -> CteRows {
+        match self {
+            Self::Collection(collection, mut append) => {
+                collection.finalize_append(&mut append);
+                CteRows::Collection(collection)
+            }
+            Self::Chunks(mut local) => {
+                local.flush();
+                CteRows::Chunks(local.chunks)
+            }
+        }
     }
+}
 
-    fn local_sink_state(&self, ctx: &ExecutionContext, _: &Self::Global) -> Result<CteSinkLocal> {
+impl CteRows {
+    fn append_to(self, rows: &mut Self) -> Result<()> {
+        match (rows, self) {
+            (Self::Collection(table), Self::Collection(batch)) => table.combine(batch),
+            (Self::Chunks(chunks), Self::Chunks(mut batch)) => {
+                chunks.append(&mut batch);
+                Ok(())
+            }
+            _ => Err(Error::internal("CTE sink states of different kinds")),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CteSinkLocal {
+    index: u64,
+    batch: Option<CteBatch>,
+}
+
+#[derive(Debug, Default)]
+pub struct CteGlobal {
+    rows: CteRows,
+    /// Preserve gaps and UNION arm ordering without allocating empty batches.
+    batches: BTreeMap<u64, CteRows>,
+}
+
+impl PhysicalCte {
+    fn start_batch(&self, ctx: &ExecutionContext) -> Result<CteBatch> {
         if !self.buffer_managed(ctx) {
-            return Ok(CteSinkLocal::Chunks(CteLocal::default()));
+            return Ok(CteBatch::Chunks(CteLocal::default()));
         }
         let mut collection = ColumnDataCollection::new(
             ctx.env.buffer_manager.clone(),
@@ -258,43 +308,85 @@ impl Sink for PhysicalCte {
         )?;
         let mut append = ColumnDataAppendState::default();
         collection.initialize_append(&mut append)?;
-        Ok(CteSinkLocal::Collection(collection, append))
+        Ok(CteBatch::Collection(collection, append))
+    }
+
+    fn flush_batch(&self, global: &Mutex<CteGlobal>, local: &mut CteSinkLocal) -> Result<()> {
+        let Some(batch) = local.batch.take() else {
+            return Ok(());
+        };
+        let batch = batch.finish();
+        let mut state = global.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.data.batches {
+            return batch.append_to(&mut state.rows);
+        }
+        if state.batches.insert(local.index, batch).is_some() {
+            return Err(Error::internal("Multiple writers for one materialized CTE batch"));
+        }
+        Ok(())
+    }
+}
+
+impl Sink for PhysicalCte {
+    type Global = Mutex<CteGlobal>;
+    type Local = CteSinkLocal;
+
+    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<Self::Global> {
+        let mut state = CteGlobal::default();
+        if self.buffer_managed(ctx) {
+            state.rows = CteRows::Collection(ColumnDataCollection::new(
+                ctx.env.buffer_manager.clone(),
+                self.children[0].types().to_vec(),
+                MemoryTag::ColumnData,
+            )?);
+        }
+        Ok(Mutex::new(state))
+    }
+
+    fn local_sink_state(&self, _: &ExecutionContext, _: &Self::Global) -> Result<CteSinkLocal> {
+        Ok(CteSinkLocal::default())
+    }
+
+    fn next_batch(
+        &self,
+        _: &ExecutionContext,
+        global: &Self::Global,
+        local: &mut Self::Local,
+        partition: &crate::PartitionInfo,
+    ) -> Result<()> {
+        self.flush_batch(global, local)?;
+        local.index = partition.batch_index;
+        Ok(())
     }
 
     fn sink(
         &self,
-        _: &ExecutionContext,
+        ctx: &ExecutionContext,
         chunk: &DataChunk,
         _: &Self::Global,
         local: &mut CteSinkLocal,
     ) -> Result<SinkResult> {
-        match local {
-            CteSinkLocal::Collection(collection, append) => collection.append(append, chunk)?,
-            CteSinkLocal::Chunks(local) => local.push(chunk, self.children[0].types())?,
+        let batch = match &mut local.batch {
+            Some(batch) => batch,
+            None => local.batch.insert(self.start_batch(ctx)?),
+        };
+        match batch {
+            CteBatch::Collection(collection, append) => collection.append(append, chunk)?,
+            CteBatch::Chunks(local) => local.push(chunk, self.children[0].types())?,
         }
         Ok(SinkResult::NeedMoreInput)
     }
 
-    fn combine(&self, _: &ExecutionContext, global: &Self::Global, local: CteSinkLocal) -> Result<()> {
-        let mut global = global.lock().unwrap_or_else(PoisonError::into_inner);
-        match (&mut *global, local) {
-            (CteRows::Collection(working_table), CteSinkLocal::Collection(collection, mut append)) => {
-                collection.finalize_append(&mut append);
-                working_table.combine(collection)
-            }
-            (CteRows::Chunks(chunks), CteSinkLocal::Chunks(mut local)) => {
-                local.flush();
-                chunks.append(&mut local.chunks);
-                Ok(())
-            }
-            _ => Err(Error::internal("CTE sink states of different kinds")),
-        }
+    fn combine(&self, _: &ExecutionContext, global: &Self::Global, mut local: CteSinkLocal) -> Result<()> {
+        self.flush_batch(global, &mut local)
     }
 
     fn finalize(&self, _: &ExecutionContext, global: &mut Self::Global) -> Result<SinkFinalize> {
-        self.data.set_rows(std::mem::take(
-            global.get_mut().unwrap_or_else(PoisonError::into_inner),
-        ));
+        let state = global.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for batch in std::mem::take(&mut state.batches).into_values() {
+            batch.append_to(&mut state.rows)?;
+        }
+        self.data.set_rows(std::mem::take(&mut state.rows));
         Ok(SinkFinalize::Ready)
     }
 }
@@ -302,6 +394,7 @@ impl Sink for PhysicalCte {
 /// Scans a CTE's rows (DuckDB's `CTE_SCAN` / `RECURSIVE_CTE_SCAN`).
 #[derive(Debug)]
 pub struct PhysicalCteScan {
+    pub(crate) consumer_index: usize,
     types: Vec<LogicalType>,
     data: Arc<CteData>,
     /// Whether the scan is inside a recursive CTE that the CTE it reads is outside of
@@ -314,8 +407,9 @@ pub struct PhysicalCteScan {
 
 impl PhysicalCteScan {
     pub fn new(types: Vec<LogicalType>, data: Arc<CteData>, external: bool, cte_index: u64) -> Self {
-        data.consumers.fetch_add(1, Ordering::Relaxed);
+        let consumer_index = data.consumers.fetch_add(1, Ordering::Relaxed);
         Self {
+            consumer_index,
             types,
             data,
             external,
@@ -327,6 +421,7 @@ impl PhysicalCteScan {
     /// A scan of a recursive CTE's working table.
     pub fn working_table(types: Vec<LogicalType>, data: Arc<CteData>, cte_index: u64) -> Self {
         Self {
+            consumer_index: 0,
             recursive: true,
             ..Self::new(types, data, false, cte_index)
         }
@@ -358,6 +453,12 @@ impl PhysicalOperator for PhysicalCteScan {
     }
     fn parallel_source(&self) -> bool {
         true
+    }
+    fn supports_partitioning(&self, partition: &OperatorPartitionInfo) -> bool {
+        self.data.batches && partition.batch_index && !partition.requires_partition_columns()
+    }
+    fn source_order(&self) -> OrderPreservationType {
+        self.data.order.unwrap_or(OrderPreservationType::InsertionOrder)
     }
     fn source_dependencies(&self) -> Vec<PhysicalRef> {
         if self.external {
@@ -435,6 +536,19 @@ impl Source for PhysicalCteScan {
                 SourceResult::Finished
             },
         )
+    }
+
+    fn partition_data(
+        &self,
+        _: &Self::Global,
+        local: &Self::Local,
+        _: &OperatorPartitionInfo,
+    ) -> Result<OperatorPartitionData> {
+        // get_data consumed one index from this contiguous claim.
+        Ok(OperatorPartitionData {
+            batch_index: local.claimed.start.saturating_sub(1) as u64,
+            partition_data: Vec::new(),
+        })
     }
 
     fn max_threads(&self, (rows, _): &Self::Global) -> usize {

@@ -40,6 +40,13 @@ pub struct PhysicalBatchInsert {
 }
 
 impl PhysicalBatchInsert {
+    pub(crate) fn preferred_batch_size(&self) -> u64 {
+        match &self.target {
+            InsertTarget::Table(table) => table.row_groups().row_group_size(),
+            InsertTarget::Create(_) => roastedduck_storage::DEFAULT_ROW_GROUP_SIZE,
+        }
+    }
+
     pub fn new(
         child: PhysicalRef,
         target: InsertTarget,

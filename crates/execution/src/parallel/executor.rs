@@ -193,6 +193,7 @@ impl QueryExecution {
             blocked: Mutex::default(),
             streaming_result: options.streaming_result,
         });
+        super::cte_delivery::log_consumers(&shared.context(0), &graph.pipelines)?;
         shared.schedule(&graph);
         Ok(Self {
             root,
@@ -776,9 +777,15 @@ impl ExecutorShared {
 
         for (&id, stack) in &event_map {
             let pipeline = &graph.pipelines[id];
-            for dependency in &pipeline.dependencies {
-                if let Some(dependency) = event_map.get(dependency) {
+            for &id in &pipeline.dependencies {
+                if let Some(dependency) = event_map.get(&id) {
                     stack.pipeline.add_dependency(&dependency.complete);
+                    // A direct reader starts consuming during the producer's
+                    // execute event. Its sink must already exist then. Racing
+                    // the initialize task can run CREATE TABLE twice.
+                    if pipeline.external_input && graph.pipelines[id].sink.is_cte() {
+                        dependency.pipeline.add_dependency(&stack.initialize);
+                    }
                 }
             }
             for dependency in &pipeline.intra_dependencies {
@@ -851,17 +858,29 @@ impl ExecutorShared {
             if pipeline.sink.is_cte() {
                 pipeline.profile_cte(profiler);
             }
-            if pipeline.buffered_input.is_some() {
-                profiler.record_extra_info(
-                    operator_key(&pipeline.source),
-                    vec![("CTE Mode".into(), "BUFFERED".into())],
-                );
+            if let Some((exchange, _)) = &pipeline.buffered_input {
+                profiler.record_extra_info(operator_key(&pipeline.source), vec![
+                    ("CTE Mode".into(), "BUFFERED".into()),
+                    ("Scan Mode".into(), if exchange.batch_scan { "BATCH" } else { "CHUNK" }.into()),
+                ]);
             }
         }
-        // A buffered stream has one ordered producer and one task per
-        // reader. Purely direct exchanges retain the producer parallelism.
-        if pipeline.buffered_input.is_some() || pipeline.buffered_output.is_some() {
+        // Chunk readers share one ordered cursor. Batch readers claim
+        // whole packets, so their tasks can run on separate workers.
+        if pipeline.buffered_input.as_ref().is_some_and(|(exchange, _)| !exchange.batch_scan)
+            || pipeline.buffered_output.as_ref().is_some_and(|exchange| !exchange.batch_scan)
+        {
             count = 1;
+        }
+        pipeline.reserve_exchange_workers(count);
+        for consumer in &pipeline.direct_consumers {
+            consumer.reserve_exchange_workers(count);
+        }
+        if let Some((exchange, index)) = &pipeline.buffered_input {
+            exchange.start_reader(*index, count);
+        }
+        if let Some(exchange) = &pipeline.buffered_output {
+            exchange.start_producer(count);
         }
         Ok(count)
     }
@@ -911,7 +930,7 @@ impl ExecutorShared {
             ));
         }
         let active_threads = self.env.threads();
-        let mut max_threads = if pipeline.external_input {
+        let mut max_threads = if pipeline.external_input || pipeline.buffered_input.is_some() {
             active_threads
         } else {
             source.max_threads(source_state.as_ref())?.min(active_threads)
