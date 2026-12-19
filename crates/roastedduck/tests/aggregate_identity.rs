@@ -7,23 +7,18 @@
 )]
 use roastedduck::{Database, Result};
 
-/// Queries whose physical plan differs from C++ DuckDB 2.0.1's. Since M4 part 1 the quantiles,
-/// `approx_quantile` and `string_agg` keep their constant arguments as projected inputs as
-/// 2.0.1's do, and exported aggregates show `EXPORT_STATE`, so those plans match. Left: 2.0.1's
-/// `avg(DECIMAL)` rewrite into `sum_no_overflow / count_star`, `bitstring_agg` bounds and
-/// `reservoir_quantile`'s defaults as projected constants, the DISTINCT aggregate rewrite and
-/// the compressed materialization casts (M6). The test fails when the differing records are
-/// not exactly the known ones, so a plan that starts to match shows up here.
+/// Remaining differences from C++ DuckDB 2.0.1. The DISTINCT branches
+/// use different generated CTE indexes. The grouped and window plans
+/// differ in ORDER BY names and estimates. The bitstring calls still
+/// bind their bounds instead of projecting them. Keep exact checks for
+/// all other plans, including decimal AVG and reservoir quantiles.
 const KNOWN_PLAN_DIFFERENCES: &[&str] = &[
     "distinct_alias",
     "distinct_diff",
     "grouped_alias",
     "window_alias",
-    "avg_decimal_alias",
     "bitstring_duplicate",
     "bitstring_bounds_diff",
-    "reservoir_duplicate",
-    "reservoir_size_diff",
 ];
 
 /// Queries whose values differ from C++ DuckDB 2.0.1's: the reservoir sample behind
@@ -119,6 +114,12 @@ fn aggregate_sharing_matches_frozen_cpp_plans_and_values() -> Result<()> {
     }
     if pin {
         std::fs::write(PINNED_PLANS_PATH, plans.concat()).unwrap();
+    } else {
+        assert_eq!(
+            pinned.len(),
+            KNOWN_PLAN_DIFFERENCES.len(),
+            "stale aggregate plan pins"
+        );
     }
     let known: Vec<String> = KNOWN_PLAN_DIFFERENCES
         .iter()
