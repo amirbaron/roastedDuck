@@ -51,16 +51,28 @@ fn pending_queries_are_verified_too() -> Result<()> {
     let database = Database::open_in_memory()?;
     let mut connection = database.connect()?;
     connection.query("CREATE SEQUENCE s")?;
-    // EXPLAIN (SQL) is not ported: the verification refuses instead of running unverified.
-    connection.query("SET SESSION debug_verify_statement = 'EXPLAIN_SQL'")?;
-    let sql = "SELECT nextval('s') AS x";
+    // As in DuckDB 2.0.1's sql_export/statement_verification.test,
+    // an empty enum has no SQL constructor. Strict export must reject
+    // the statement before its volatile expression runs.
+    connection.query("CREATE TYPE empty_status AS ENUM ()")?;
+    connection.query("SET SESSION debug_verify_statement = 'EXPLAIN_SQL_STRICT'")?;
+    let sql = "SELECT nextval('s') AS x, NULL::empty_status";
     let statement = roastedduck_parser::parse(sql)?.remove(0);
     let error = connection
         .pending_query(sql, statement, Streaming::Off)
-        .expect_err("an unsupported verification must not run the statement");
+        .expect_err("strict verification must reject an unrepresentable statement");
     assert_eq!(error.kind(), ErrorKind::NotImplemented);
+    assert!(error.to_string().contains("no SQL constructor"), "{error}");
     connection.query("RESET SESSION debug_verify_statement")?;
     assert!(connection.query("SELECT currval('s')").is_err());
+    connection.query("SET SESSION debug_verify_statement = 'EXPLAIN_SQL'")?;
+    let statement = roastedduck_parser::parse(sql)?.remove(0);
+    let pending = connection.pending_query(sql, statement, Streaming::Off)?;
+    let roastedduck::QueryResult::Materialized(result) = connection.execute_pending(&pending)? else {
+        panic!("streaming was disabled");
+    };
+    assert_eq!(result.value(0, 0), Value::bigint(1));
+    assert!(result.value(1, 0).is_null());
     Ok(())
 }
 
@@ -171,7 +183,8 @@ fn set_and_reset_are_reparsed() -> Result<()> {
 fn verification_is_session_local_and_survives_session_restore() -> Result<()> {
     let database = Database::open_in_memory()?;
     let mut first = database.connect()?;
-    first.query("SET SESSION debug_verify_statement = 'EXPLAIN_SQL'")?;
+    first.query("CREATE TYPE empty_status AS ENUM ()")?;
+    first.query("SET SESSION debug_verify_statement = 'EXPLAIN_SQL_STRICT'")?;
     let snapshot = first.session_snapshot();
     let mut second = database.connect()?;
     second.query("CREATE SEQUENCE s")?;
@@ -179,8 +192,8 @@ fn verification_is_session_local_and_survives_session_restore() -> Result<()> {
     second.restore_session(snapshot)?;
     assert_eq!(
         second
-            .query("SELECT nextval('s')")
-            .expect_err("restored verification must run")
+            .query("SELECT nextval('s'), NULL::empty_status")
+            .expect_err("restored strict verification must run")
             .kind(),
         ErrorKind::NotImplemented
     );
