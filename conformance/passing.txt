@@ -793,6 +793,7 @@ test/optimizer/topn_window_elimination_filter_above_null.test
 test/optimizer/topn_window_elimination_group_stats.test
 test/optimizer/topn_window_elimination_late_materialization_scan.test
 test/optimizer/topn_window_elimination_nearest_setop.test
+test/optimizer/topn_window_elimination_negative_zero.test
 test/optimizer/topn_window_elimination_parquet.test_slow
 test/optimizer/transitive_filters.test
 test/optimizer/union_exclude.test
@@ -1372,6 +1373,7 @@ test/sql/binder/named_parameter_cast.test
 test/sql/binder/old_implicit_cast.test
 test/sql/binder/old_implicit_cast_template.test
 test/sql/binder/order_by_view.test
+test/sql/binder/qualified_alias_method_call.test
 test/sql/binder/separate_schema_tables.test
 test/sql/binder/similar_to.test
 test/sql/binder/string_literal_binding.test
@@ -2758,6 +2760,7 @@ test/sql/function/list/lambdas/arrow/lambdas_and_functions_deprecated.test
 test/sql/function/list/lambdas/arrow/lambdas_and_group_by_deprecated.test
 test/sql/function/list/lambdas/arrow/lambdas_and_macros_deprecated.test
 test/sql/function/list/lambdas/arrow/list_comprehension_deprecated.test
+test/sql/function/list/lambdas/arrow/reduce_deprecated.test
 test/sql/function/list/lambdas/arrow/reduce_initial_deprecated.test
 test/sql/function/list/lambdas/arrow/rhs_parameters_deprecated.test
 test/sql/function/list/lambdas/arrow/storage_deprecated.test
@@ -2771,13 +2774,20 @@ test/sql/function/list/lambdas/expression_iterator_cases.test
 test/sql/function/list/lambdas/filter.test
 test/sql/function/list/lambdas/incorrect.test
 test/sql/function/list/lambdas/interrupt.test_slow
+test/sql/function/list/lambdas/lambda_aggregate_reference.test
+test/sql/function/list/lambdas/lambda_dot_calls.test
+test/sql/function/list/lambdas/lambda_dot_calls_json.test
 test/sql/function/list/lambdas/lambda_dot_calls_nested_schema.test
+test/sql/function/list/lambdas/lambda_parameter_named_argument.test
 test/sql/function/list/lambdas/lambda_scope.test
 test/sql/function/list/lambdas/lambdas_and_functions.test
 test/sql/function/list/lambdas/lambdas_and_group_by.test
 test/sql/function/list/lambdas/lambdas_and_macros.test
 test/sql/function/list/lambdas/list_comprehension.test
+test/sql/function/list/lambdas/reduce.test
 test/sql/function/list/lambdas/reduce_alias_initial_value_type.test
+test/sql/function/list/lambdas/reduce_captured_columns.test
+test/sql/function/list/lambdas/reduce_initial.test
 test/sql/function/list/lambdas/reduce_initial.test_slow
 test/sql/function/list/lambdas/reduce_on_larger_data.test_slow
 test/sql/function/list/lambdas/reduce_try_empty.test
@@ -3267,9 +3277,12 @@ test/sql/join/asof/test_asof_join_doubles.test
 test/sql/join/asof/test_asof_join_filter_pushdown.test
 test/sql/join/asof/test_asof_join_inequalities.test
 test/sql/join/asof/test_asof_join_integers.test
+test/sql/join/asof/test_asof_join_key_types.test
 test/sql/join/asof/test_asof_join_list_partition_key.test
 test/sql/join/asof/test_asof_join_merge.test_slow
 test/sql/join/asof/test_asof_join_missing.test_slow
+test/sql/join/asof/test_asof_join_not_distinct_predicate.test
+test/sql/join/asof/test_asof_join_nulls.test
 test/sql/join/asof/test_asof_join_predicates.test
 test/sql/join/asof/test_asof_join_prefix.test
 test/sql/join/asof/test_asof_join_pushdown.test
@@ -3327,12 +3340,15 @@ test/sql/join/iejoin/iejoin_semi_anti_residual_payload.test
 test/sql/join/iejoin/merge_join_switch.test
 test/sql/join/iejoin/predicate_expressions.test
 test/sql/join/iejoin/test_countzeros.test
+test/sql/join/iejoin/test_ieantijoin.test
 test/sql/join/iejoin/test_iejoin.test
 test/sql/join/iejoin/test_iejoin_east_west.test
 test/sql/join/iejoin/test_iejoin_events.test
 test/sql/join/iejoin/test_iejoin_null_keys.test
 test/sql/join/iejoin/test_iejoin_overlaps.test
+test/sql/join/iejoin/test_iejoin_predicate.test
 test/sql/join/iejoin/test_iejoin_sort_tasks.test_slow
+test/sql/join/iejoin/test_iesemijoin.test
 test/sql/join/inner/empty_tinyint_column.test
 test/sql/join/inner/equality_join_limits.test
 test/sql/join/inner/join_cache.test
@@ -3374,6 +3390,7 @@ test/sql/join/left_outer/left_join_issue_6341.test
 test/sql/join/left_outer/left_join_issue_7905.test
 test/sql/join/left_outer/non_foldable_left_join.test
 test/sql/join/left_outer/test_left_join_filter_pushdown.test
+test/sql/join/left_outer/test_left_join_on_true.test
 test/sql/join/left_outer/test_left_outer.test
 test/sql/join/left_outer/unique_left_join.test
 test/sql/join/mark/conjunction_vector_reuse.test
@@ -3398,6 +3415,7 @@ test/sql/join/nearest/nearest_parser.test
 test/sql/join/nearest/nearest_storage.test
 test/sql/join/non_inner_decorrelation_regressions.test
 test/sql/join/non_inner_join_subquery.test
+test/sql/join/non_inner_join_subquery_binding.test
 test/sql/join/non_inner_join_subquery_pushdown.test
 test/sql/join/pair_dependent_full_outer_join_subquery.test
 test/sql/join/pair_dependent_full_outer_join_subquery_bindings.test
@@ -3438,6 +3456,7 @@ test/sql/join/semianti/semijoin.test
 test/sql/join/semianti/test_semianti_join_filter_pushdown.test
 test/sql/join/semianti/test_simple_anti_join.test
 test/sql/join/set_operators/test_set_operator_reordering_with_delim_joins.test
+test/sql/join/test_between_null_bound_join.test
 test/sql/join/test_complex_join_expr.test
 test/sql/join/test_complex_join_structs.test_slow
 test/sql/join/test_complex_range_join.test
@@ -3446,6 +3465,7 @@ test/sql/join/test_huge_nested_payloads.test_slow
 test/sql/join/test_join_always_true_conditions.test
 test/sql/join/test_join_by.test
 test/sql/join/test_join_on_aggregates.test
+test/sql/join/test_merge_join_predicate.test
 test/sql/join/test_nested_inequality.test
 test/sql/join/test_nested_keys.test_slow
 test/sql/join/test_nested_payloads.test_slow
@@ -5226,6 +5246,7 @@ test/sql/subquery/exists/test_issue_9308.test
 test/sql/subquery/exists/test_scalar_exists.test
 test/sql/subquery/exists/test_uncorrelated_exists_subquery.test
 test/sql/subquery/lateral/lateral_arrays.test
+test/sql/subquery/lateral/lateral_asof_join.test
 test/sql/subquery/lateral/lateral_binding_views.test
 test/sql/subquery/lateral/lateral_cte_list_correlation.test
 test/sql/subquery/lateral/lateral_domain_filter.test
@@ -5240,7 +5261,9 @@ test/sql/subquery/lateral/lateral_join_chain.test
 test/sql/subquery/lateral/lateral_join_generated_columns.test
 test/sql/subquery/lateral/lateral_join_macro.test
 test/sql/subquery/lateral/lateral_join_nested.test_slow
+test/sql/subquery/lateral/lateral_join_typed_macro.test
 test/sql/subquery/lateral/lateral_large_lists.test
+test/sql/subquery/lateral/lateral_left_join.test
 test/sql/subquery/lateral/lateral_nested_domain_filter.test
 test/sql/subquery/lateral/lateral_null_propagation_shortcut.test
 test/sql/subquery/lateral/lateral_qualify.test
