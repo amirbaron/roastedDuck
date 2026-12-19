@@ -15,6 +15,7 @@ use std::sync::Arc;
 struct KeyFilter {
     casts: Vec<RuntimeFilterCast>,
     predicate: TableFilter,
+    lookup: bool,
     /// Successful round trips through integral casts preserve the value.
     /// Still check the cast for failures before dropping an input row.
     stored_key: bool,
@@ -63,6 +64,12 @@ impl ExpressionFilter for KeyFilter {
     }
 
     fn to_sql(&self, column_name: &[u8]) -> ByteString {
+        // DuckDB's ExpressionFilter::InternalFunctionToString describes a
+        // prefix-range or Bloom lookup by the scanned column. Casts and
+        // error preservation belong to the evaluator, not the lookup name.
+        if self.lookup {
+            return self.predicate.to_explain_string(column_name);
+        }
         let mut input = ByteString::from(column_name);
         for step in &self.casts {
             let function = if step.try_cast || step.can_fail {
@@ -129,6 +136,7 @@ pub(super) fn wrap(target: &JoinFilterTarget, filter: TableFilter, lookup: bool)
         stored_key: retain_nulls && !target.null_safe && target.storage_type.is_integral()
             && key_type(target) == &target.storage_type && steps.iter().all(|s|s.target.is_integral()),
         predicate: filter,
+        lookup,
         retain_nulls,
         null_safe: target.null_safe,
     }))
