@@ -186,6 +186,7 @@ test/fuzzer/pedro/like_empty_list.test
 test/fuzzer/pedro/limit_on_any_subquery.test
 test/fuzzer/pedro/local_transaction_delete_empty_tree.test
 test/fuzzer/pedro/logical_column_index_out_of_range.test
+test/fuzzer/pedro/missing_subquery_error.test
 test/fuzzer/pedro/multiplication_verification.test
 test/fuzzer/pedro/nan_as_seed.test
 test/fuzzer/pedro/natural_join_generated_heap_overflow.test
@@ -1490,6 +1491,7 @@ test/sql/catalog/function/test_macro_issue_18927.test
 test/sql/catalog/function/test_macro_issue_19119.test
 test/sql/catalog/function/test_macro_overloads.test
 test/sql/catalog/function/test_macro_parameter_named_argument.test
+test/sql/catalog/function/test_macro_positional_reference.test
 test/sql/catalog/function/test_macro_relpersistence_conflict.test
 test/sql/catalog/function/test_macro_with_unknown_types.test
 test/sql/catalog/function/test_recursive_macro.test
@@ -1611,6 +1613,7 @@ test/sql/collate/collate_filter_pushdown.test
 test/sql/collate/collate_in_subquery.test
 test/sql/collate/collate_json_ordered_aggregate.test
 test/sql/collate/collate_like.test
+test/sql/collate/collate_nested.test
 test/sql/collate/collate_non_varchar.test
 test/sql/collate/collate_order_by_alias.test
 test/sql/collate/collate_ordered_aggregate.test
@@ -1626,11 +1629,14 @@ test/sql/collate/test_collate_between.test
 test/sql/collate/test_collate_case_insensitive.test
 test/sql/collate/test_collate_expression.test
 test/sql/collate/test_collate_list.test
+test/sql/collate/test_collate_list_contains.test
+test/sql/collate/test_collate_list_has_any_all.test
 test/sql/collate/test_collate_null_constant.test
 test/sql/collate/test_collate_orderby_column_number.test
 test/sql/collate/test_collate_pivot.test
 test/sql/collate/test_collation_propagation.test
 test/sql/collate/test_combined_collation.test
+test/sql/collate/test_default_collation_functions.test
 test/sql/collate/test_default_collations.test
 test/sql/collate/test_icu_collate.test
 test/sql/collate/test_icu_extensive.test_slow
@@ -2458,7 +2464,11 @@ test/sql/cte/recursive_cte_correlated_bindings.test
 test/sql/cte/recursive_cte_correlated_complex.test
 test/sql/cte/recursive_cte_correlated_subquery.test_slow
 test/sql/cte/recursive_cte_error.test
+test/sql/cte/recursive_cte_key_aggregate_subquery.test
+test/sql/cte/recursive_cte_key_aggregation.test
+test/sql/cte/recursive_cte_key_hll_aggregation.test
 test/sql/cte/recursive_cte_key_snapshot.test
+test/sql/cte/recursive_cte_key_union.test
 test/sql/cte/recursive_cte_key_variant.test_slow
 test/sql/cte/recursive_cte_limit.test
 test/sql/cte/recursive_cte_ordered_aggregate.test
@@ -2482,6 +2492,7 @@ test/sql/cte/test_recursive_cte_recurring.test
 test/sql/cte/test_recursive_cte_tutorial.test
 test/sql/cte/test_recursive_cte_union.test
 test/sql/cte/test_recursive_cte_union_all.test
+test/sql/cte/using_key_aggregate_qualification.test
 test/sql/delete/bulk_delete_version_info_memory.test
 test/sql/delete/cleanup_delete_on_conflict.test
 test/sql/delete/delete_compression_after_restart.test
@@ -2673,6 +2684,7 @@ test/sql/function/generic/case_null_fill.test
 test/sql/function/generic/case_short_circuit.test
 test/sql/function/generic/case_varchar.test
 test/sql/function/generic/cast_to_type.test
+test/sql/function/generic/cast_to_type_collation.test
 test/sql/function/generic/constant_argument_errors.test
 test/sql/function/generic/constant_or_null.test
 test/sql/function/generic/error.test
@@ -2801,6 +2813,7 @@ test/sql/function/list/lambdas/transform_with_index.test
 test/sql/function/list/lambdas/vector_types.test
 test/sql/function/list/list_concat.test
 test/sql/function/list/list_concat_prepared_list_sort.test
+test/sql/function/list/list_contains_variant.test
 test/sql/function/list/list_cosine_similarity.test
 test/sql/function/list/list_distance.test
 test/sql/function/list/list_distinct.test
@@ -4372,12 +4385,17 @@ test/sql/sql_export/mark_results.test
 test/sql/sql_export/mark_strategies.test
 test/sql/sql_export/named_scalar_arguments.test
 test/sql/sql_export/nested_collated_nulls.test
+test/sql/sql_export/nested_collations.test
+test/sql/sql_export/nested_result_collation.test
 test/sql/sql_export/nested_values.test
 test/sql/sql_export/null_safe_mark_roundtrip.test
 test/sql/sql_export/numbered_scan_results.test
 test/sql/sql_export/plain_scope_results.test
+test/sql/sql_export/plan_reconstruction_coverage.test
 test/sql/sql_export/pruned_offset.test
 test/sql/sql_export/pure_values_input.test
+test/sql/sql_export/recursive_payload_results.test
+test/sql/sql_export/recursive_payload_types.test
 test/sql/sql_export/regex_range_filter_export.test
 test/sql/sql_export/sampling_values.test
 test/sql/sql_export/scope_reuse.test
@@ -5279,9 +5297,11 @@ test/sql/subquery/scalar/array_order_subquery.test
 test/sql/subquery/scalar/array_subquery.test
 test/sql/subquery/scalar/coalesce_subquery.test
 test/sql/subquery/scalar/correlated_cte_definition_subquery.test
+test/sql/subquery/scalar/correlated_grouped_expression.test
 test/sql/subquery/scalar/correlated_missing_columns.test
 test/sql/subquery/scalar/correlated_pivot.test
 test/sql/subquery/scalar/correlated_pivot_error.test
+test/sql/subquery/scalar/correlated_scope_resolution.test
 test/sql/subquery/scalar/correlated_unnest_join_null.test
 test/sql/subquery/scalar/expression_get.test_slow
 test/sql/subquery/scalar/in_multiple_columns.test
@@ -5305,6 +5325,7 @@ test/sql/subquery/scalar/test_correlated_subquery_where.test
 test/sql/subquery/scalar/test_correlated_window.test
 test/sql/subquery/scalar/test_count_star_subquery.test
 test/sql/subquery/scalar/test_delete_subquery.test
+test/sql/subquery/scalar/test_grouped_correlated_subquery.test
 test/sql/subquery/scalar/test_issue_4216.test
 test/sql/subquery/scalar/test_issue_6136.test
 test/sql/subquery/scalar/test_issue_6184.test
@@ -5888,6 +5909,7 @@ test/sql/types/nested/struct/struct_subquery.test
 test/sql/types/nested/struct/test_struct.test
 test/sql/types/nested/struct/test_struct_keys.test
 test/sql/types/nested/struct/test_struct_values.test
+test/sql/types/nested/test_deeply_nested_types.test
 test/sql/types/nested/unnest_range_plan.test
 test/sql/types/null/test_boolean_null.test
 test/sql/types/null/test_is_null.test
