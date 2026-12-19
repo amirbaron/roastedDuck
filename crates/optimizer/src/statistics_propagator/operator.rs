@@ -130,6 +130,8 @@ impl StatisticsPropagator<'_> {
             LogicalOperatorType::LogicalAggregateAndGroupBy => self.propagate_aggregate(node),
             LogicalOperatorType::LogicalCopyToFile => self.propagate_copy_to_file(node),
             LogicalOperatorType::LogicalCrossProduct => self.propagate_cross_product(node),
+            LogicalOperatorType::LogicalMaterializedCte => self.propagate_materialized_cte(node),
+            LogicalOperatorType::LogicalCteRef => Ok(self.propagate_cte_ref(node)),
             LogicalOperatorType::LogicalFilter => self.propagate_filter(node),
             LogicalOperatorType::LogicalGet => self.propagate_get(node),
             LogicalOperatorType::LogicalProjection => self.propagate_projection(node),
@@ -170,6 +172,56 @@ impl StatisticsPropagator<'_> {
                 Ok(None)
             }
         }
+    }
+
+    /// The definition runs once. Its column ranges and row bounds describe
+    /// each scan, while the CTE operator itself emits the consumer's rows.
+    fn propagate_materialized_cte(&mut self, node: &mut LogicalOperator) -> Result<Option<NodeStatistics>> {
+        let LogicalKind::MaterializedCte {
+            table_index,
+            column_count,
+            ..
+        } = node.kind
+        else {
+            unreachable!()
+        };
+        let rows = self.propagate_child(node, 0)?;
+        let columns = node.children[0]
+            .column_bindings()
+            .into_iter()
+            .take(column_count as usize)
+            .map(|binding| self.statistics_map.get(&binding).cloned())
+            .collect();
+        self.cte_stats
+            .insert(table_index, super::CteStatistics { columns, rows });
+        self.propagate_child(node, 1)
+    }
+
+    fn propagate_cte_ref(&mut self, node: &LogicalOperator) -> Option<NodeStatistics> {
+        let LogicalKind::CteRef {
+            cte_index,
+            chunk_types,
+            is_recurring: false,
+            ..
+        } = &node.kind
+        else {
+            // A recurring table is populated during execution.
+            return None;
+        };
+        let stats = self.cte_stats.get(cte_index)?;
+        for ((binding, ty), column) in node
+            .column_bindings()
+            .into_iter()
+            .zip(chunk_types)
+            .zip(&stats.columns)
+        {
+            if let Some(column) = column
+                && column.logical_type() == ty
+            {
+                self.statistics_map.insert(binding, column.clone());
+            }
+        }
+        stats.rows
     }
 
     /// DuckDB's `PropagateStatistics(LogicalCopyToFile)`: the format learns from the

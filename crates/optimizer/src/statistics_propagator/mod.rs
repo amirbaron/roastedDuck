@@ -46,6 +46,11 @@ impl NodeStatistics {
     }
 }
 
+struct CteStatistics {
+    columns: Vec<Option<BaseStatistics>>,
+    rows: Option<NodeStatistics>,
+}
+
 /// Propagates statistics through a plan (DuckDB's `StatisticsPropagator`).
 pub struct StatisticsPropagator<'a> {
     optimizer: &'a Optimizer,
@@ -53,6 +58,8 @@ pub struct StatisticsPropagator<'a> {
     filter_bindings_changed: bool,
     /// The statistics of every column binding seen so far.
     statistics_map: HashMap<ColumnBinding, BaseStatistics>,
+    /// Each reference gets its own copy so filters on one read never narrow another.
+    cte_stats: HashMap<u64, CteStatistics>,
     /// Whether propagated statistics are attached to their expressions under
     /// `debug_verify_stats` (2.0.1 suspends it where statistics only narrow a join).
     attach_verification_stats: bool,
@@ -78,6 +85,7 @@ impl<'a> StatisticsPropagator<'a> {
         Ok(Self {
             optimizer,
             statistics_map: HashMap::new(),
+            cte_stats: HashMap::new(),
             simplify_filters: false,
             filter_bindings_changed: false,
             attach_verification_stats: true,
