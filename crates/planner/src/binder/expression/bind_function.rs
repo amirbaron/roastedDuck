@@ -361,6 +361,10 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
         ));
     }
 
+    let is_reduce = matches!(
+        function.function_name().as_bytes(),
+        b"list_reduce" | b"array_reduce" | b"reduce"
+    );
     // Bind the lambda body with a dummy binding for its parameters.
     let ParsedExpressionKind::Lambda(lambda) = &mut function.arguments[lambda_index].expression.kind else {
         return Err(Error::internal("expected a lambda"));
@@ -378,30 +382,63 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
         names.push(column.column_names[0].clone());
         aliases.push(parameter.to_string());
     }
-    let types = (0..names.len())
-        .map(|index| bind_lambda(&child_types, index))
-        .collect::<Result<Vec<_>>>()?;
     let mut table_alias = aliases.join(", ");
     if aliases.len() > 1 {
         table_alias = format!("({table_alias})");
     }
     let parameter_count = names.len() as u64;
-    binder
-        .state()
-        .lambda_bindings
-        .push(Binding::dummy(types, names.clone(), &table_alias)?);
-    // `BindExpression`, not `Bind`: the body's root gets no query location. A body bound
-    // by an attempt as the JSON arrow is taken as it is (DuckDB binds a copy again).
-    let bound_body = if is_bound(&lambda.expr) {
-        take_bound(&mut lambda.expr).map(BindResult::Bound)
-    } else {
-        binder.bind_expression(&mut lambda.expr, depth, false)
-    };
-    binder.state().lambda_bindings.pop();
-    let body = match bound_body? {
-        BindResult::Bound(body) => body,
-        BindResult::Unbound(error) => return Err(error.error),
-    };
+    let bind_body =
+        |binder: &mut B, body: &mut ParsedExpression, children: &[LogicalType]| -> Result<Expression> {
+            let types = (0..names.len())
+                .map(|index| bind_lambda(children, index))
+                .collect::<Result<Vec<_>>>()?;
+            binder
+                .state()
+                .lambda_bindings
+                .push(Binding::dummy(types, names.clone(), &table_alias)?);
+            // BindExpression leaves the root unpositioned. A JSON arrow
+            // binding attempt may already have bound this expression.
+            let bound = if is_bound(body) {
+                take_bound(body).map(BindResult::Bound)
+            } else {
+                binder.bind_expression(body, depth, false)
+            };
+            binder.state().lambda_bindings.pop();
+            match bound? {
+                BindResult::Bound(body) => Ok(body),
+                BindResult::Unbound(error) => Err(error.error),
+            }
+        };
+    let original = is_reduce.then(|| lambda.expr.clone());
+    let mut body = bind_body(binder, &mut lambda.expr, &child_types)?;
+    if let Some(mut original) = original {
+        // The body can widen the accumulator. Bind again with that type
+        // so the references and operations agree on their physical layout.
+        let context = binder.binder_ref().context.clone();
+        let element = child_types[0].child_type().unwrap_or(&child_types[0]);
+        let (seed, source) = match child_types.get(2) {
+            Some(initial) => (initial, "initial value"),
+            None => (element, "list element"),
+        };
+        let accumulator = context
+            .try_max_logical_type(seed, &body.return_type)
+            .ok_or_else(|| {
+                Error::binder(format!(
+                    "No common super type between {source} type {seed} and lambda return type {}",
+                    body.return_type
+                ))
+            })?;
+        if child_types.len() == 3 || accumulator != *element {
+            child_types.truncate(2);
+            child_types.push(accumulator.clone());
+            body = bind_body(binder, &mut original, &child_types)?;
+            // DECIMAL arithmetic can add precision on every bind.
+            let decimal = |ty: &LogicalType| ty.contains_type(|t| t.id() == LogicalTypeId::Decimal);
+            if body.return_type != accumulator && (decimal(&body.return_type) || decimal(&accumulator)) {
+                body = add_cast_to_type(&context, body, &accumulator, false)?;
+            }
+        }
+    }
 
     // Collect the arguments, preserving the lambda position until binding completes.
     let mut bound_lambda = BoundLambdaExpression {

@@ -1,0 +1,46 @@
+# name: conformance/regressions/lambda_scope.test
+# description: Preserve parameter scope, reduction types and per-row captures as lists finish.
+# group: [regressions]
+
+statement ok
+CREATE TABLE inputs AS SELECT * FROM (VALUES (1,10,[1]), (2,20,[]), (3,30,[1,2]), (4,40,NULL), (5,NULL,[1])) r(i,x,l);
+
+query II
+SELECT i, list_reduce(l, lambda acc, item: acc+item+x, 0) FROM inputs ORDER BY i;
+----
+1	11
+2	0
+3	63
+4	NULL
+5	NULL
+
+query IT
+SELECT i,list_transform([-1,2], lambda x: struct_pack(v := x.abs())) FROM inputs WHERE i=2;
+----
+2	[{'v': 1}, {'v': 2}]
+
+query I
+SELECT list_transform(['AbC'],lambda system: system.lower());
+----
+[abc]
+
+query II
+SELECT list_reduce(['1','2','3'], lambda acc,x: acc+x::INT, 0),
+       list_reduce([2147483647,1],lambda acc,x: acc+x::BIGINT);
+----
+6	2147483648
+
+query T
+SELECT list_reduce([1,2], lambda acc,x: acc||[x], []::INTEGER[]);
+----
+[1, 2]
+
+statement error
+SELECT list_transform([1,2], lambda x: sum(i) FILTER (WHERE i=x)) FROM inputs;
+----
+aggregate functions cannot reference lambda parameters
+
+statement error
+SELECT list_reduce([1,2],lambda acc,x: (acc+x)::VARCHAR);
+----
+No common super type between list element type

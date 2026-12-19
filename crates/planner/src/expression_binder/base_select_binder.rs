@@ -397,8 +397,9 @@ impl<'a> SelectBinder<'a> {
             return Err(Error::internal("expected an aggregate call"));
         };
         let context = self.base.binder.context.clone();
+        let lambdas = self.base.state.lambda_bindings.clone();
         let (inner, outer) = self.base.split();
-        let mut aggregate_binder = AggregateBinder::new(inner, outer);
+        let mut aggregate_binder = AggregateBinder::new(inner, outer).with_outer_lambdas(lambdas);
         let mut error: Option<BindError> = None;
         if let Some(filter) = &mut function.filter {
             aggregate_binder.bind_child(filter, 0, &mut error)?;

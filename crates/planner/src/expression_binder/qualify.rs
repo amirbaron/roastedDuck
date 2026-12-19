@@ -99,8 +99,13 @@ fn qualify_recursive<Q: ColumnQualifier + ?Sized>(
             let ParsedExpressionKind::ColumnRef(column) = &expr.kind else {
                 return Ok(());
             };
-            let name = expr.name();
-            if is_lambda_parameter(lambda_params, &name) {
+            // In `field := x` the alias names the argument. It does
+            // not change which lambda parameter the column refers to.
+            if column
+                .column_names
+                .last()
+                .is_some_and(|name| is_lambda_parameter(lambda_params, name))
+            {
                 return Ok(());
             }
             let names = column.column_names.clone();
@@ -127,7 +132,12 @@ fn qualify_recursive<Q: ColumnQualifier + ?Sized>(
         ExpressionType::Function => {
             let location = expr.query_location;
             if let ParsedExpressionKind::Function(function) = &mut expr.kind {
-                if !is_unnest_function(function.function_name().clone()) {
+                // A single-arrow expression may still be JSON. Defer a
+                // possible lambda receiver until the binder knows whether
+                // that parameter is actually in scope.
+                let receiver = &function.qualified_name.path;
+                let in_lambda = receiver.len() > 1 && is_lambda_parameter(lambda_params, &receiver[0]);
+                if !in_lambda && !is_unnest_function(function.function_name().clone()) {
                     bind_and_qualify_function(qualifier, function, location, false)?;
                 }
                 if is_lambda_function(function) {
@@ -547,6 +557,29 @@ pub fn bind_and_qualify_function<Q: ColumnQualifier + ?Sized>(
         function.qualified_name.catalog().clone(),
         function.qualified_name.schema_key(),
     );
+    let function_name = function.function_name().clone();
+    let lookup = |catalog: &[u8], schema: &roastedduck_ast::SchemaKey, ty: CatalogType| {
+        context.get_entry(catalog, schema, ty, &function_name, true)
+    };
+    // Only a single qualifier can denote a parameter. A schema or
+    // catalog still wins when the function is not on the search path.
+    if catalog.is_empty()
+        && !schema.is_empty()
+        && !schema.is_nested()
+        && qualifier
+            .lambda_bindings()
+            .iter()
+            .rev()
+            .any(|binding| binding.has_matching_binding(schema.leaf()))
+        && let Some(entry) = lookup(b"", &SchemaKey::default(), CatalogType::ScalarFunction)?
+    {
+        let column = ParsedExpression::column_ref(vec![schema.leaf()]);
+        function
+            .arguments
+            .insert(0, roastedduck_ast::FunctionArgument::new(column));
+        function.qualified_name = roastedduck_ast::QualifiedName::new(function_name);
+        return Ok(Some(entry));
+    }
     if !schema.is_empty()
         && !schema.is_nested()
         && catalog.is_empty()
@@ -560,10 +593,6 @@ pub fn bind_and_qualify_function<Q: ColumnQualifier + ?Sized>(
             name,
         );
     }
-    let function_name = function.function_name().clone();
-    let lookup = |catalog: &[u8], schema: &roastedduck_ast::SchemaKey, ty: CatalogType| {
-        context.get_entry(catalog, schema, ty, &function_name, true)
-    };
     let found = lookup(&catalog, &schema, CatalogType::ScalarFunction)?;
     if found.is_some() {
         return Ok(found);

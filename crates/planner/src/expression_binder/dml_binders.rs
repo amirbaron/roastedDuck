@@ -82,7 +82,9 @@ impl<'a> CheckBinder<'a> {
             return Err(Error::internal("expected a column reference"));
         };
         let names = column.column_names.clone();
-        if names.len() == 1 && matching_lambda_binding(&self.state().lambda_bindings, &names[0]).is_some() {
+        // The CHECK executor cannot evaluate references to either a
+        // lambda parameter or a captured table column inside a lambda.
+        if !self.state_ref().lambda_bindings.is_empty() {
             return Err(Error::not_implemented(
                 "Lambda functions are currently not supported in CHECK constraints.",
             ));

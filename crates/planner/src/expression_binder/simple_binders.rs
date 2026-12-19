@@ -323,13 +323,23 @@ impl ExpressionBinder for PartitionPathBinder<'_> {
 #[derive(Debug)]
 pub struct AggregateBinder<'a> {
     base: BinderBase<'a>,
+    inaccessible_lambdas: usize,
 }
 
 impl<'a> AggregateBinder<'a> {
     pub fn new(binder: &'a mut Binder, outer: Option<&'a mut dyn Scope>) -> Self {
         Self {
             base: BinderBase::new(binder, outer),
+            inaccessible_lambdas: 0,
         }
+    }
+
+    /// Aggregates are evaluated before the enclosing lambda. Keep its
+    /// parameters visible for diagnostics but disallow references to them.
+    pub(super) fn with_outer_lambdas(mut self, bindings: Vec<crate::binder::Binding>) -> Self {
+        self.inaccessible_lambdas = bindings.len();
+        self.base.state.lambda_bindings = bindings;
+        self
     }
 }
 
@@ -344,6 +354,14 @@ impl ExpressionBinder for AggregateBinder<'_> {
         depth: u64,
         root_expression: bool,
     ) -> Result<BindResult> {
+        if let ParsedExpressionKind::LambdaRef(parameter) = &expr.kind
+            && parameter.lambda_idx < self.inaccessible_lambdas as u64
+        {
+            return Err(
+                Error::binder("aggregate functions cannot reference lambda parameters")
+                    .with_position(expr.query_location),
+            );
+        }
         if let ParsedExpressionKind::Window(_) = expr.kind {
             return Err(unsupported(
                 expr,
