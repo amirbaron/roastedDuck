@@ -740,6 +740,7 @@ test/optimizer/topn_window_elimination_group_stats.test
 test/optimizer/topn_window_elimination_late_materialization_scan.test
 test/optimizer/topn_window_elimination_nearest_setop.test
 test/optimizer/topn_window_elimination_parquet.test_slow
+test/optimizer/transitive_filters.test
 test/optimizer/union_exclude.test
 test/optimizer/unnest_rewriter.test_slow
 test/optimizer/unnest_rewriter_issue_14542.test
@@ -2352,10 +2353,15 @@ test/sql/cte/lazy_cte_bind.test
 test/sql/cte/lazy_cte_bind_correlated.test
 test/sql/cte/materialized/annotated_and_auto_materialized.test
 test/sql/cte/materialized/automatic_cte_materialization.test_slow
+test/sql/cte/materialized/cte_buffered_consumer_cycle.test
+test/sql/cte/materialized/cte_buffered_consumer_cycle_demotion.test
+test/sql/cte/materialized/cte_filter_pusher.test
 test/sql/cte/materialized/cte_gated_buffered_consumer.test
 test/sql/cte/materialized/cte_gated_buffered_consumer_27925.test
 test/sql/cte/materialized/cte_gated_buffered_consumer_runtime_filter.test
+test/sql/cte/materialized/cte_nested_buffered_consumer_cycle.test
 test/sql/cte/materialized/cte_runtime_filter_effects.test
+test/sql/cte/materialized/cte_runtime_filter_modes.test
 test/sql/cte/materialized/cte_runtime_filter_selection.test
 test/sql/cte/materialized/cte_runtime_filter_sibling_dependencies.test
 test/sql/cte/materialized/cte_runtime_filters.test
@@ -2366,6 +2372,9 @@ test/sql/cte/materialized/incorrect_recursive_cte_materialized.test
 test/sql/cte/materialized/internal_3004.test
 test/sql/cte/materialized/materialized_cte_mixed_fanout.test_slow
 test/sql/cte/materialized/materialized_cte_modifiers.test
+test/sql/cte/materialized/materialized_cte_order_preservation.test
+test/sql/cte/materialized/materialized_cte_parallel_buffered.test
+test/sql/cte/materialized/materialized_cte_parallel_scan.test
 test/sql/cte/materialized/materialized_cte_prepared.test
 test/sql/cte/materialized/recursive_array_slice_materialized.test
 test/sql/cte/materialized/recursive_cte_complex_pipelines.test
@@ -3343,6 +3352,7 @@ test/sql/join/runtime_filter_route_effects.test
 test/sql/join/runtime_filter_routes.test
 test/sql/join/runtime_filter_row_number.test
 test/sql/join/runtime_filter_scalar_pushdown.test
+test/sql/join/runtime_filter_scheduling.test
 test/sql/join/semianti/10406-anti-on-ints-strings.test
 test/sql/join/semianti/antijoin.test
 test/sql/join/semianti/constant_comparison_join.test
@@ -3502,6 +3512,7 @@ test/sql/logging/logging_context_ids.test
 test/sql/logging/logging_file_bind_replace.test
 test/sql/logging/logging_file_persistence.test
 test/sql/logging/logging_file_truncate_rewrite.test
+test/sql/logging/logging_scan_progress.test
 test/sql/logging/physical_operator_logging.test_slow
 test/sql/logging/test_logging_function_large.test_slow
 test/sql/merge/merge_into.test
@@ -4047,6 +4058,7 @@ test/sql/prepared/test_prepare_subquery.test
 test/sql/prepared/test_prepare_types.test
 test/sql/prepared/test_prepare_unused_cte.test
 test/sql/profiling/test_failed_query_profile.test
+test/sql/progress/test_verify_progress.test
 test/sql/progress_bar/test_parquet.test_slow
 test/sql/projection/coalesce_error.test
 test/sql/projection/coalesce_rowid.test
