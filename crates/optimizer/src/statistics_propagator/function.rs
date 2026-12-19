@@ -40,6 +40,11 @@ pub(super) fn propagate_scalar_function(
         }
         return Ok(Some(stats));
     }
+    if let Some(result) =
+        super::nested::propagate(&function.function.name, &expression.return_type, child_stats)
+    {
+        return Ok(Some(result));
+    }
     match &*function.function.name {
         b"least" | b"greatest" => Ok(super::scalar_bounds::least_greatest(
             &expression.return_type,

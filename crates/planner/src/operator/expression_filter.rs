@@ -222,6 +222,10 @@ impl ExpressionFilter for ExpressionTableFilter {
         FilterPropagateResult::NoPruningPossible
     }
 
+    fn bound_predicate(&self) -> Option<&dyn std::any::Any> {
+        Some(&self.expression)
+    }
+
     fn can_throw(&self) -> bool {
         crate::expression::can_throw(&self.expression)
     }

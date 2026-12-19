@@ -195,7 +195,7 @@ pub fn convert_value(
 }
 
 /// `CreateNumericStats` (and `CreateFloatingPointStats` when NaNs are possible).
-fn numeric_stats(
+pub(super) fn numeric_stats(
     ty: &LogicalType,
     schema: &ColumnSchema,
     stats: &Statistics,

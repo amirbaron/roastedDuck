@@ -5,7 +5,19 @@ use super::expression::{is_compare_distinct, try_propagate_cast};
 use super::{StatisticsPropagator, has_min_max};
 use roastedduck_planner::{Expression, ExpressionKind};
 use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult as Prune};
-use roastedduck_types::Value;
+use roastedduck_types::{LogicalTypeId, Value};
+
+/// Interval bounds are already ordered by normalized months, days and
+/// microseconds. The collation binder wraps each list element in exactly
+/// this normalization, without changing interval comparisons.
+fn normalizes_intervals(expr: &Expression) -> bool {
+    let ExpressionKind::Function(function) = &expr.kind else { return false };
+    let [child] = function.children.as_slice() else { return false };
+    function.function.name == "normalized_interval"
+        && child.return_type.id() == LogicalTypeId::Interval
+        && matches!(&child.kind, ExpressionKind::Reference(r) if r.index == 0)
+}
+
 
 fn derive(expr: &Expression, input: &[BaseStatistics], settings: DivisionSettings) -> Option<BaseStatistics> {
     match &expr.kind {
@@ -46,8 +58,39 @@ fn derive(expr: &Expression, input: &[BaseStatistics], settings: DivisionSetting
             let child = derive(call.children.first()?, input, settings)?;
             super::function::propagate_variant_extract(expr, &child)
         }
+        ExpressionKind::Function(call)
+            if matches!(
+                &*call.function.name,
+                b"map_extract_value"
+                    | b"map_values"
+                    | b"list_position"
+                    | b"array_position"
+                    | b"list_indexof"
+                    | b"array_indexof"
+            ) =>
+        {
+            let children = call
+                .children
+                .iter()
+                .map(|child| derive(child, input, settings))
+                .collect::<Option<Vec<_>>>()?;
+            super::nested::propagate(&call.function.name, &expr.return_type, &children)
+        }
+        ExpressionKind::Function(call)
+            if call.function.name == "list_transform"
+                && call.children.len() == 1
+                && call.lambda.as_deref().is_some_and(normalizes_intervals)
+                && call.children[0].return_type == expr.return_type =>
+        {
+            derive(&call.children[0], input, settings)
+        }
         ExpressionKind::Function(call) if call.children.len() == 1 => {
             let child = derive(&call.children[0], input, settings)?;
+            if call.function.name == "abs" {
+                // A nonnegative range may simplify a copy of this call, but
+                // the filter itself must still apply abs in other row groups.
+                return super::arithmetic::propagate_abs(&mut expr.clone(), &[child]);
+            }
             super::scalar_bounds::string_unary(&call.function.name, &expr.return_type, &child)
         }
         ExpressionKind::Function(call) if matches!(&*call.function.name, b"least" | b"greatest") => {
@@ -99,18 +142,33 @@ fn string_predicate(
         return None;
     };
     let name = &*call.function.name;
-    if !matches!(name, b"suffix" | b"ends_with" | b"contains") {
+    let prefix = matches!(name, b"prefix" | b"starts_with" | b"^@");
+    if !prefix && !matches!(name, b"suffix" | b"ends_with" | b"contains") {
         return None;
     }
     let pattern = pattern.as_constant()?;
     let child = derive(arg, input, settings)?;
     let stats = child.string()?;
     if !child.can_have_no_null() || pattern.is_null() {
-        return Some(Prune::FilterAlwaysFalse);
+        return Some(Prune::FilterFalseOrNull);
     }
     let needle = pattern.as_bytes()?;
     let matches = if stats.has_max_string_length && (stats.max_string_length as usize) < needle.len() {
         false
+    } else if prefix && needle.is_empty() {
+        true
+    } else if prefix {
+        let (low, high) = (stats.min()?, stats.max()?);
+        if low.starts_with(needle) && high.starts_with(needle) {
+            true
+        } else if (low > needle && !low.starts_with(needle))
+            || (high < needle
+                && (stats.max_type() == StringStatsType::ExactStats || !needle.starts_with(high)))
+        {
+            false
+        } else {
+            return None;
+        }
     } else {
         if stats.min_type() != StringStatsType::ExactStats
             || stats.max_type() != StringStatsType::ExactStats
@@ -174,6 +232,71 @@ pub fn check_scan_filter(expr: &Expression, input: &[BaseStatistics], settings: 
     if !expr.is_consistent() {
         return Prune::NoPruningPossible;
     }
+    if let ExpressionKind::Conjunction(conjunction) = &expr.kind {
+        let and = expr.expression_type == roastedduck_ast::ExpressionType::ConjunctionAnd;
+        let mut result = if and {
+            Prune::FilterAlwaysTrue
+        } else {
+            Prune::FilterAlwaysFalse
+        };
+        for child in &conjunction.children {
+            let next = check_scan_filter(child, input, settings);
+            // A possible NULL prevents an exact partition count even
+            // when a scan can exclude all rows from this partition.
+            match (and, next) {
+                (true, Prune::FilterAlwaysFalse | Prune::FilterFalseOrNull)
+                | (false, Prune::FilterAlwaysTrue | Prune::NoPruningPossible) => return next,
+                (true, Prune::FilterAlwaysTrue) | (false, Prune::FilterAlwaysFalse) => {}
+                (true, _) => result = Prune::NoPruningPossible,
+                (false, Prune::FilterTrueOrNull) => result = Prune::FilterTrueOrNull,
+                (false, Prune::FilterFalseOrNull) if result == Prune::FilterAlwaysFalse => result = next,
+                _ => {}
+            }
+        }
+        return result;
+    }
+    if let ExpressionKind::Function(call) = &expr.kind
+        && call.function.name == "constant_or_null"
+        && let [constant, source] = call.children.as_slice()
+        && let Some(value) = constant.as_constant().and_then(Value::as_bool)
+        && let Some(stats) = derive(source, input, settings)
+    {
+        return if !stats.can_have_no_null() {
+            Prune::FilterFalseOrNull
+        } else {
+            match (value, stats.can_have_null()) {
+                (true, true) => Prune::FilterTrueOrNull,
+                (false, true) => Prune::FilterFalseOrNull,
+                (true, false) => Prune::FilterAlwaysTrue,
+                (false, false) => Prune::FilterAlwaysFalse,
+            }
+        };
+    }
+    if let ExpressionKind::Operator(op) = &expr.kind
+        && expr.expression_type == roastedduck_ast::ExpressionType::CompareIn
+        && let Some((key, candidates)) = op.children.split_first()
+        && !candidates.is_empty()
+        && let Some(stats) = derive(key, input, settings)
+    {
+        // An IN branch of an OR can only be discarded if every candidate
+        // misses. Keep the original expression for all surviving rows.
+        for candidate in candidates {
+            let Some(value) = candidate.as_constant() else { return Prune::NoPruningPossible };
+            if value.is_null() {
+                continue;
+            }
+            if value.logical_type() != stats.logical_type()
+                || compare_bounds(
+                    &stats,
+                    &BaseStatistics::from_constant(value),
+                    roastedduck_ast::ExpressionType::CompareEqual,
+                ) != Prune::FilterAlwaysFalse
+            {
+                return Prune::NoPruningPossible;
+            }
+        }
+        return Prune::FilterFalseOrNull;
+    }
     if let ExpressionKind::Operator(op) = &expr.kind
         && let [child] = op.children.as_slice()
     {
@@ -200,6 +323,17 @@ pub fn check_scan_filter(expr: &Expression, input: &[BaseStatistics], settings: 
                 };
             }
         }
+    }
+    if let ExpressionKind::Function(call) = &expr.kind
+        && matches!(
+            &*call.function.name,
+            b"list_contains" | b"array_contains" | b"contains" | b"list_has" | b"array_has"
+        )
+        && let [list, needle] = call.children.as_slice()
+        && let (Some(list), Some(needle)) = (derive(list, input, settings), derive(needle, input, settings))
+        && super::nested::never_matches(&list, &needle, false)
+    {
+        return Prune::FilterAlwaysFalse;
     }
     if let Some(result) = string_predicate(expr, input, settings, false) {
         return result;
@@ -235,7 +369,7 @@ pub fn check_scan_filter(expr: &Expression, input: &[BaseStatistics], settings: 
     compare_bounds(&left, &right, expr.expression_type)
 }
 
-fn compare_bounds(
+pub(super) fn compare_bounds(
     left: &BaseStatistics,
     right: &BaseStatistics,
     op: roastedduck_ast::ExpressionType,

@@ -61,6 +61,10 @@ impl ExpressionFilter for ExecutableExpressionFilter {
         }
     }
 
+    fn bound_predicate(&self) -> Option<&dyn std::any::Any> {
+        Some(&self.filter.expression)
+    }
+
     fn can_throw(&self) -> bool {
         self.filter.can_throw()
     }

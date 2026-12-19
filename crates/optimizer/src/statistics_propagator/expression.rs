@@ -99,6 +99,7 @@ impl StatisticsPropagator<'_> {
         if !matches!(
             left.logical_type().physical_type(),
             PhysicalType::Bool
+                | PhysicalType::Interval
                 | PhysicalType::UInt8
                 | PhysicalType::UInt16
                 | PhysicalType::UInt32
@@ -460,6 +461,26 @@ impl StatisticsPropagator<'_> {
         let ExpressionKind::Operator(operator) = &mut expression.kind else {
             return Ok(None);
         };
+        // Membership in an all-NULL constant list is SQL NULL for every
+        // input, including a NULL key. Preserve observable left operands.
+        if matches!(
+            expression_type,
+            ExpressionType::CompareIn | ExpressionType::CompareNotIn
+        ) && let [key, candidates @ ..] = operator.children.as_slice()
+            && matches!(
+                key.kind,
+                ExpressionKind::ColumnRef(_) | ExpressionKind::Reference(_)
+            )
+            && !candidates.is_empty()
+            && candidates
+                .iter()
+                .all(|candidate| candidate.as_constant().is_some_and(Value::is_null))
+        {
+            let null = Value::null(roastedduck_types::LogicalType::BOOLEAN);
+            *expression = Expression::constant(null.clone());
+            self.removed_expressions = true;
+            return Ok(Some(BaseStatistics::from_constant(&null)));
+        }
         let mut child_stats = Vec::with_capacity(operator.children.len());
         let mut all_have_stats = true;
         for child in &mut operator.children {

@@ -1,103 +1,17 @@
 //! Row group pruning (the zone map and bloom filter checks of DuckDB's
-//! `ParquetReader::PrepareRowGroupBuffer`, `CheckParquetStringFilter`,
+//! `ParquetReader::PrepareRowGroupBuffer`,
 //! `CheckParquetFloatFilter` and `ParquetStatisticsUtils::BloomFilterExcludes`).
-
-use std::cmp::Ordering;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_storage::TableFilter;
 use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult, NumericValue, StatsData};
-use roastedduck_types::compare::CompareOp;
 use roastedduck_types::{LogicalTypeId, Value, Vector};
 
-use crate::metadata::read_bloom_filter;
+mod bloom;
 use crate::reader::ParquetReader;
 use crate::schema::{ColumnSchema, SchemaKind};
-use crate::thrift::{ColumnMetaData, Statistics};
 use crate::writer::bloom::BloomFilter;
-
-/// `StringValueComparison`: compares the first `len` bytes of `data` with `comparison`.
-fn string_value_comparison(data: &[u8], len: usize, comparison: &[u8]) -> Ordering {
-    for i in 0..len {
-        let left = data.get(i).copied().unwrap_or(0);
-        let right = comparison.get(i).copied().unwrap_or(0);
-        match left.cmp(&right) {
-            Ordering::Equal => {}
-            other => return other,
-        }
-    }
-    Ordering::Equal
-}
-
-/// `StringStats::CheckZonemap` over the complete min/max strings of a column chunk.
-fn check_string_zonemap(min: &[u8], max: &[u8], op: CompareOp, constant: &[u8]) -> FilterPropagateResult {
-    use FilterPropagateResult::{FilterAlwaysFalse, FilterAlwaysTrue, NoPruningPossible};
-    let min_comp = string_value_comparison(constant, min.len().min(constant.len()), min);
-    let max_comp = string_value_comparison(constant, max.len().min(constant.len()), max);
-    match op {
-        CompareOp::Equal => {
-            if min_comp != Ordering::Less && max_comp != Ordering::Greater {
-                NoPruningPossible
-            } else {
-                FilterAlwaysFalse
-            }
-        }
-        CompareOp::NotEqual => {
-            if min_comp == Ordering::Less || max_comp == Ordering::Greater {
-                FilterAlwaysTrue
-            } else {
-                NoPruningPossible
-            }
-        }
-        CompareOp::GreaterThanOrEqual | CompareOp::GreaterThan => {
-            if max_comp == Ordering::Greater {
-                FilterAlwaysFalse
-            } else {
-                NoPruningPossible
-            }
-        }
-        CompareOp::LessThan | CompareOp::LessThanOrEqual => {
-            if min_comp == Ordering::Less {
-                FilterAlwaysFalse
-            } else {
-                NoPruningPossible
-            }
-        }
-    }
-}
-
-/// `CheckParquetStringFilter`: string comparisons use the full-length statistics.
-fn check_string_filter(
-    stats: &BaseStatistics,
-    parquet: &Statistics,
-    filter: &TableFilter,
-) -> FilterPropagateResult {
-    use FilterPropagateResult::{FilterAlwaysFalse, FilterAlwaysTrue, NoPruningPossible};
-    match filter {
-        TableFilter::And(children) => {
-            let mut result = FilterAlwaysTrue;
-            for child in children {
-                let child_result = check_string_filter(stats, parquet, child);
-                if child_result == FilterAlwaysFalse {
-                    return FilterAlwaysFalse;
-                }
-                if child_result != result {
-                    result = NoPruningPossible;
-                }
-            }
-            result
-        }
-        TableFilter::ConstantComparison { op, constant } => {
-            let (Some(min), Some(max)) = (&parquet.min_value, &parquet.max_value) else {
-                return filter.check_statistics(stats);
-            };
-            let text = constant.to_varchar().unwrap_or_default();
-            check_string_zonemap(min, max, *op, text.as_bytes())
-        }
-        _ => filter.check_statistics(stats),
-    }
-}
 
 /// `CheckParquetFloatFilter`: NaNs lie outside the min/max of the file.
 fn check_float_filter(
@@ -217,8 +131,16 @@ pub fn value_xxh64(constant: &Value, schema: &ColumnSchema, strategy: BloomHashS
             let value = constant.as_uuid()?.0;
             return Some(xxhash64(&((value as u128) ^ (1u128 << 127)).to_be_bytes()));
         }
-        L::Time => {
-            let micros = i64::try_from(constant.as_i128()?).ok()?;
+        L::Time | L::TimeTz => {
+            let encoded = i64::try_from(constant.as_i128()?).ok()?;
+            // The Parquet writer stores UTC time of day, not the packed offset.
+            let micros = if ty.id() == L::TimeTz {
+                roastedduck_functions::temporal::time_tz_normalized_micros(roastedduck_types::TimeTz(
+                    encoded as u64,
+                ))
+            } else {
+                encoded
+            };
             return match schema.type_info {
                 I::UnitMs => Some(hash_i32(i32::try_from(micros / 1000).ok()?)),
                 I::UnitMicros => Some(hash_i64(micros)),
@@ -234,8 +156,6 @@ pub fn value_xxh64(constant: &Value, schema: &ColumnSchema, strategy: BloomHashS
                 _ => None,
             };
         }
-        // Gap: TIME WITH TIME ZONE constants are not normalized for the hash.
-        L::TimeTz => return None,
         L::Timestamp | L::TimestampTz => {
             let mut value = i64::try_from(constant.as_i128()?).ok()?;
             return match schema.type_info {
@@ -326,65 +246,6 @@ pub fn bloom_excludes_constant(
     value_xxh64(constant, schema, strategy).is_some_and(|hash| !bloom.check(hash))
 }
 
-/// `HasFilterConstants`: whether the filter tests equality with a constant or an IN list.
-fn has_filter_constants(filter: &TableFilter) -> bool {
-    match filter {
-        TableFilter::ConstantComparison { op, constant } => *op == CompareOp::Equal && !constant.is_null(),
-        TableFilter::In(values) => !values.is_empty(),
-        TableFilter::Optional(Some(child)) => has_filter_constants(child),
-        TableFilter::SelectivityOptional(filter) => has_filter_constants(&filter.child),
-        TableFilter::And(children) | TableFilter::Or(children) => children.iter().any(has_filter_constants),
-        _ => false,
-    }
-}
-
-/// `ApplyBloomFilter`: whether the filter excludes every value of the bloom filter.
-fn apply_bloom_filter(
-    filter: &TableFilter,
-    bloom: &BloomFilter,
-    schema: &ColumnSchema,
-    strategy: BloomHashStrategy,
-) -> bool {
-    match filter {
-        TableFilter::ConstantComparison { op, constant } => {
-            *op == CompareOp::Equal
-                && !constant.is_null()
-                && bloom_excludes_constant(constant, bloom, schema, strategy)
-        }
-        // An IN filter is excluded only when every candidate is absent.
-        TableFilter::In(values) => values
-            .iter()
-            .filter(|value| !value.is_null())
-            .all(|value| bloom_excludes_constant(value, bloom, schema, strategy)),
-        TableFilter::Optional(Some(child)) => apply_bloom_filter(child, bloom, schema, strategy),
-        TableFilter::SelectivityOptional(filter) => apply_bloom_filter(&filter.child, bloom, schema, strategy),
-        TableFilter::And(children) => children
-            .iter()
-            .any(|child| apply_bloom_filter(child, bloom, schema, strategy)),
-        TableFilter::Or(children) => children
-            .iter()
-            .all(|child| apply_bloom_filter(child, bloom, schema, strategy)),
-        _ => false,
-    }
-}
-
-/// `ParquetStatisticsUtils::BloomFilterExcludes`.
-fn bloom_filter_excludes(
-    reader: &ParquetReader,
-    filter: &TableFilter,
-    meta: &ColumnMetaData,
-    schema: &ColumnSchema,
-    strategy: BloomHashStrategy,
-) -> Result<bool> {
-    if !has_filter_constants(filter) {
-        return Ok(false);
-    }
-    let Some(bloom) = read_bloom_filter(reader, meta)? else {
-        return Ok(false);
-    };
-    Ok(apply_bloom_filter(filter, &bloom, schema, strategy))
-}
-
 /// Whether the statistics of row group `group_index` show that no row passes `filters`
 /// (pairs of a file column and the filter on it).
 pub fn prune_row_group(
@@ -439,25 +300,17 @@ pub fn prune_row_group(
             parquet_stats.is_some_and(|stats| stats.min_value.is_some() && stats.max_value.is_some());
         let type_id = schema.logical_type.id();
         let result = match parquet_stats {
-            Some(parquet) if is_leaf && has_min_max && type_id == LogicalTypeId::Varchar && !repairs_invalid_utf8 => {
-                check_string_filter(&stats, parquet, filter)
-            }
             Some(parquet)
                 if is_leaf
                     && has_min_max
                     && matches!(type_id, LogicalTypeId::Float | LogicalTypeId::Double)
                     && crate::statistics::can_have_nan(parquet, can_have_nan) =>
             {
-                // `CheckParquetFloatFilter`: the [min, max] of the file, and NaN.
-                let min_max = crate::statistics::transform_parquet_statistics(
-                    &schema.logical_type,
-                    schema,
-                    parquet,
-                    false,
-                    false,
-                    None,
-                    casts,
-                )?;
+                // A positive nan_count overrides the scan option. Read the
+                // finite bounds directly here since the NaN bucket is tested
+                // separately, including for compound predicates.
+                let min_max =
+                    crate::statistics::numeric_stats(&schema.logical_type, schema, parquet, false, casts)?;
                 check_float_filter(&min_max, filter, &schema.logical_type)
             }
             _ => filter.check_statistics(&stats),
@@ -473,28 +326,9 @@ pub fn prune_row_group(
         }
     }
     // The bloom filters only of row groups the statistics did not rule out.
-    let normalized_intervals = normalized_interval_blooms(metadata);
+    let mut probes = bloom::Probes::new(reader, group);
     for (schema, filter) in bloom_candidates {
-        if schema.kind != SchemaKind::Column || !schema.children.is_empty() {
-            continue;
-        }
-        let Some(strategy) = bloom_hash_strategy(schema, normalized_intervals) else {
-            continue;
-        };
-        if reader.options.utf8_validation != crate::schema::Utf8Validation::Strict
-            && schema.logical_type.id() == LogicalTypeId::Varchar
-        {
-            // The bloom filter holds the stored bytes, which repairing invalid UTF-8 changes.
-            continue;
-        }
-        let Some(meta) = group
-            .columns
-            .get(schema.column_index)
-            .and_then(|column| column.meta_data.as_ref())
-        else {
-            continue;
-        };
-        if bloom_filter_excludes(reader, filter, meta, schema, strategy)? {
+        if probes.excludes(schema, filter)? {
             return Ok(true);
         }
     }

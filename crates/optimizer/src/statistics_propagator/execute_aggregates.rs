@@ -204,7 +204,7 @@ impl StatisticsPropagator<'_> {
         };
         if !get.is_native_table() {
             let get = get.clone();
-            Self::try_execute_function_aggregates(
+            self.try_execute_function_aggregates(
                 node,
                 &get,
                 &count_star,
@@ -271,7 +271,7 @@ impl StatisticsPropagator<'_> {
             };
             filters.push((physical, filter.clone()));
         }
-        Self::rewrite_with_partitions(
+        self.rewrite_with_partitions(
             node,
             partitions,
             &filters,
@@ -287,6 +287,7 @@ impl StatisticsPropagator<'_> {
     /// `filters`, by column) answered from their statistics, if possible.
     #[allow(clippy::too_many_arguments)]
     fn rewrite_with_partitions(
+        &self,
         node: &mut LogicalOperator,
         mut partitions: Vec<Partition>,
         filters: &[(usize, roastedduck_storage::TableFilter)],
@@ -297,6 +298,7 @@ impl StatisticsPropagator<'_> {
         aggregate_index: u64,
     ) {
         if !filters.is_empty() {
+            let settings = super::DivisionSettings::from_client(self.optimizer.context());
             // Every row group must pass or fail the filters entirely.
             let mut remaining = Vec::new();
             for partition in partitions {
@@ -305,7 +307,16 @@ impl StatisticsPropagator<'_> {
                     let Some(stats) = partition.column_statistics(*column) else {
                         return;
                     };
-                    let column_result = filter.check_statistics(&stats);
+                    let mut column_result = filter.check_statistics(&stats);
+                    if column_result == FilterPropagateResult::NoPruningPossible
+                        && let roastedduck_storage::TableFilter::Expression(filter) = filter
+                        && let Some(predicate) = filter
+                            .bound_predicate()
+                            .and_then(|expr| expr.downcast_ref::<Expression>())
+                    {
+                        column_result =
+                            super::check_scan_filter(predicate, std::slice::from_ref(&stats), settings);
+                    }
                     if column_result == FilterPropagateResult::FilterAlwaysFalse {
                         result = column_result;
                         break;
@@ -372,6 +383,7 @@ impl StatisticsPropagator<'_> {
     /// `TryExecuteAggregates` over a table function with partition statistics
     /// (`get_partition_stats`).
     fn try_execute_function_aggregates(
+        &self,
         node: &mut LogicalOperator,
         get: &roastedduck_planner::operator::LogicalGet,
         count_star: &[usize],
@@ -419,7 +431,7 @@ impl StatisticsPropagator<'_> {
             };
             filters.push((index, filter.clone()));
         }
-        Self::rewrite_with_partitions(
+        self.rewrite_with_partitions(
             node,
             partitions,
             &filters,

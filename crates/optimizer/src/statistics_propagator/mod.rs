@@ -13,6 +13,7 @@ mod execute_aggregates;
 mod expression;
 mod filter_statistics;
 mod function;
+mod nested;
 mod scalar_bounds;
 mod scan;
 

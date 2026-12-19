@@ -33,6 +33,12 @@ pub trait ExpressionFilter: Send + Sync + fmt::Debug {
         FilterPropagateResult::NoPruningPossible
     }
 
+    /// The bound predicate when available. Storage does not depend on the
+    /// planner, so readers that understand its expression type downcast it.
+    fn bound_predicate(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// Whether this is a join's bloom filter (`TableFilterType::BLOOM_FILTER`), which an
     /// index scan ignores.
     fn is_bloom_filter(&self) -> bool {

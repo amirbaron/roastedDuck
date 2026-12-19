@@ -660,6 +660,34 @@ impl<'a> FilterCombiner<'a> {
         let Some(column) = bound_column_index(column_ids, expression) else {
             return;
         };
+        // Equal inclusive endpoints identify a single value. Emit an
+        // equality so the scan can probe the column's Bloom filter.
+        if let [a, b] = info_list.as_slice()
+            && matches!(
+                (a.comparison_type, b.comparison_type),
+                (
+                    ExpressionType::CompareGreaterthanorequalto,
+                    ExpressionType::CompareLessthanorequalto
+                ) | (
+                    ExpressionType::CompareLessthanorequalto,
+                    ExpressionType::CompareGreaterthanorequalto
+                )
+            )
+            && a.constant == b.constant
+        {
+            let filter = push_down_filter_into_expression(
+                expression,
+                TableFilter::ConstantComparison {
+                    op: CompareOp::Equal,
+                    constant: a.constant.clone(),
+                },
+            );
+            if supported(column, &filter) {
+                table_filters.push_filter(column, filter);
+                self.equivalence_map.remove(&set);
+                return;
+            }
+        }
         let mut candidates = Vec::new();
         for info in info_list {
             let Some(op) = compare_op(info.comparison_type) else {
@@ -810,7 +838,7 @@ fn try_pushdown_prefix_filter(
     let ExpressionKind::Function(function) = &expression.kind else {
         return FilterPushdownResult::NoPushdown;
     };
-    if &*function.function.name != b"prefix" {
+    if !matches!(&*function.function.name, b"prefix" | b"starts_with" | b"^@") {
         return FilterPushdownResult::NoPushdown;
     }
     let Some((column, constant)) = column_and_constant(column_ids, &function.children) else {
@@ -854,16 +882,13 @@ fn try_pushdown_like_filter(
     let ExpressionKind::Function(function) = &expression.kind else {
         return FilterPushdownResult::NoPushdown;
     };
-    if &*function.function.name != b"~~" {
+    let case_insensitive = function.function.name == "~~*";
+    if function.function.name != "~~" && !case_insensitive {
         return FilterPushdownResult::NoPushdown;
     }
     let Some((column, constant)) = column_and_constant(column_ids, &function.children) else {
         return FilterPushdownResult::NoPushdown;
     };
-    if constant.is_null() {
-        table_filters.push_filter(column, TableFilter::IsNotNull);
-        return FilterPushdownResult::PushedDownFully;
-    }
     let Some(pattern) = constant.as_bytes() else {
         return FilterPushdownResult::NoPushdown;
     };
@@ -871,6 +896,33 @@ fn try_pushdown_like_filter(
         return FilterPushdownResult::NoPushdown;
     }
     let wildcard = pattern.iter().position(|&c| c == b'%' || c == b'_');
+    if case_insensitive {
+        // Bound ASCII prefixes in binary order, including the non-ASCII
+        // characters whose simple lowercase mappings are ASCII.
+        let prefix = &pattern[..wildcard.unwrap_or(pattern.len())];
+        if prefix.is_empty() || !prefix.is_ascii() {
+            return FilterPushdownResult::NoPushdown;
+        }
+        let lower = prefix.to_ascii_uppercase();
+        let upper: String = prefix
+            .iter()
+            .map(|ch| match ch.to_ascii_lowercase() {
+                b'i' => 'İ',
+                b'k' => 'K',
+                other => char::from(other),
+            })
+            .collect();
+        let Some(upper) = find_next_legal_utf8(&upper) else {
+            return FilterPushdownResult::NoPushdown;
+        };
+        table_filters.push_filter(column, TableFilter::ConstantComparison {
+            op: CompareOp::GreaterThanOrEqual, constant: Value::bytes(LogicalType::VARCHAR, &lower)
+        });
+        table_filters.push_filter(column, TableFilter::ConstantComparison {
+            op: CompareOp::LessThan, constant: Value::varchar(upper)
+        });
+        return FilterPushdownResult::PushedDownPartially;
+    }
     let Some(end) = wildcard else {
         table_filters.push_filter(
             column,
