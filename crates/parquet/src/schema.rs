@@ -159,6 +159,8 @@ pub struct ParquetColumnDefinition {
     pub name: roastedduck_common::ByteString,
     pub logical_type: LogicalType,
     pub default_value: roastedduck_types::Value,
+    /// Explicit child identifiers and defaults in output field order.
+    pub children: Vec<ParquetColumnDefinition>,
 }
 
 /// A node of the column tree (`ParquetColumnSchema`).

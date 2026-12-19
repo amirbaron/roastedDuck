@@ -563,11 +563,23 @@ impl TableFilter {
                 child_filter,
                 ..
             } => {
-                let child = vector
-                    .flattened(count)
+                let parent = vector.flattened(count);
+                let mut child = parent
                     .struct_children()
                     .and_then(|children| children.get(*child_index).cloned())
                     .ok_or_else(|| Error::internal("struct filter on a non-struct vector"))?;
+                // A child can be a non-NULL constant default even when
+                // some parent structs are NULL. Propagate that validity
+                // before applying the predicate, including IS NULL.
+                if !parent.validity().is_all_valid() {
+                    child.flatten(count);
+                    let validity = child.validity_mut();
+                    for row in 0..count {
+                        if !parent.validity().is_valid(row) {
+                            validity.set_invalid(row, count);
+                        }
+                    }
+                }
                 child_filter.select(&child, count, sel)
             }
             Self::Optional(_) => Ok(()),
@@ -965,6 +977,31 @@ roastedduck_serde::impl_pointee_serialize!(TableFilter);
 mod tests {
     use super::*;
     use roastedduck_types::LogicalType;
+
+    #[test]
+    fn struct_filters_mask_constant_children_with_parent_validity() {
+        let ty = LogicalType::struct_type(vec![("v".into(), LogicalType::INTEGER)]);
+        let mut parent = Vector::flat(ty, 4);
+        parent.struct_children_mut().unwrap()[0] = Vector::constant(&Value::integer(5)).unwrap();
+        parent.validity_mut().set_invalid(1, 4);
+        let filter = |child| TableFilter::StructExtract {
+            child_index: 0,
+            child_name: "v".into(),
+            child_filter: Box::new(child),
+        };
+        let mut rows = vec![0, 1, 3];
+        filter(TableFilter::IsNull).select(&parent, 4, &mut rows).unwrap();
+        assert_eq!(rows, [1]);
+        let mut rows = vec![0, 1, 3];
+        filter(TableFilter::ConstantComparison {
+            op: CompareOp::Equal,
+            constant: Value::integer(5),
+        })
+        .select(&parent, 4, &mut rows)
+        .unwrap();
+        assert_eq!(rows, [0, 3]);
+        assert!(parent.struct_children().unwrap()[0].is_constant());
+    }
 
     #[test]
     fn constant_filters_select_rows() {

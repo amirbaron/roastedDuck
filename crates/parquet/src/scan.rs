@@ -491,9 +491,22 @@ fn parse_options(
 /// columns of the `schema` parameter, a MAP from field id (or name) to
 /// `{name, type, default_value}`.
 fn parse_schema_parameter(value: &Value, context: &ClientContext) -> Result<Vec<ParquetColumnDefinition>> {
+    parse_schema_map(value, context, None)
+}
+
+fn parse_schema_map(
+    value: &Value,
+    context: &ClientContext,
+    root_key: Option<&LogicalType>,
+) -> Result<Vec<ParquetColumnDefinition>> {
     use roastedduck_function::cast::ValueCast as _;
     let map_type = value.logical_type();
     if map_type.id() != LogicalTypeId::Map {
+        if root_key.is_some() {
+            return Err(Error::binder(format!(
+                "'schema' 'children' expects a value of type MAP, not {map_type}"
+            )));
+        }
         return Err(Error::invalid_input(roastedduck_common::byte_format!(
             "'schema' expects a value of type MAP, not {}",
             crate::copy::type_id_name(map_type)
@@ -503,15 +516,36 @@ fn parse_schema_parameter(value: &Value, context: &ClientContext) -> Result<Vec<
         .map_key_value()
         .ok_or_else(|| Error::internal("MAP type without key/value"))?;
     if value_type.id() != LogicalTypeId::Struct {
+        if root_key.is_some() {
+            return Err(Error::binder(format!(
+                "'schema' 'children' expects a STRUCT as the value type of the map, not {value_type}"
+            )));
+        }
         return Err(Error::invalid_input(
             "'schema' expects a STRUCT as the value type of the map",
         ));
     }
     let children = value_type.struct_children().unwrap_or_default();
-    if children.len() < 3 {
+    if !(3..=4).contains(&children.len()) {
+        return Err(Error::invalid_input(format!(
+            "'schema' expects the STRUCT to have 3 or 4 fields, 'name', 'type', 'default_value' and optionally 'children', not {}",
+            children.len()
+        )));
+    }
+    if children
+        .get(3)
+        .is_some_and(|(name, _)| !name.eq_ignore_ascii_case("children"))
+    {
         return Err(Error::invalid_input(
-            "'schema' expects the STRUCT to have 3 children, 'name', 'type' and 'default_value",
+            "'schema' expects the fourth field of the struct to be called 'children'",
         ));
+    }
+    if let Some(root) = root_key
+        && key_type != root
+    {
+        return Err(Error::binder(format!(
+            "'schema' 'children' key type must match the root schema key type {root}, not {key_type}"
+        )));
     }
     if !children[0].0.eq_ignore_ascii_case("name") {
         return Err(Error::invalid_input(
@@ -547,7 +581,7 @@ fn parse_schema_parameter(value: &Value, context: &ClientContext) -> Result<Vec<
         )));
     }
     let entries = value.children().unwrap_or_default();
-    if entries.is_empty() {
+    if entries.is_empty() && root_key.is_none() {
         return Err(Error::binder("Parquet schema cannot be empty"));
     }
     let mut columns = Vec::with_capacity(entries.len());
@@ -556,6 +590,9 @@ fn parse_schema_parameter(value: &Value, context: &ClientContext) -> Result<Vec<
         let (Some(identifier), Some(definition)) = (parts.first(), parts.get(1)) else {
             return Err(Error::internal("malformed MAP entry in the Parquet schema"));
         };
+        if definition.is_null() {
+            return Err(Error::binder("'schema' definition cannot be NULL"));
+        }
         let fields = definition.children().unwrap_or_default();
         let text = |index: usize| {
             fields
@@ -575,11 +612,48 @@ fn parse_schema_parameter(value: &Value, context: &ClientContext) -> Result<Vec<
             .try_cast_as(&context.casts, &logical_type, false)
             .map_err(|_| {
                 Error::binder(roastedduck_common::byte_format!(
-                    "Unable to cast Parquet schema default_value \"{}\" to {logical_type}",
+                    "Unable to cast 'schema' default_value \"{}\" to {logical_type}",
                     default.to_varchar().unwrap_or_else(|_| "NULL".to_owned())
                 ))
             })?;
+        let mut children = Vec::new();
+        if let Some(nested) = fields.get(3).filter(|v| !v.is_null()) {
+            children = parse_schema_map(nested, context, Some(key_type))?;
+            if !remappable(&logical_type) {
+                return Err(Error::binder(roastedduck_common::byte_format!(
+                    "'schema' column \"{name}\" of type {logical_type} cannot define nested children"
+                )));
+            }
+            let expected = mapping_fields(&logical_type);
+            if expected.len() != children.len() {
+                return Err(Error::binder(roastedduck_common::byte_format!(
+                    "'schema' column \"{name}\" of type {logical_type} expects {} child definitions, not {}",
+                    expected.len(),
+                    children.len()
+                )));
+            }
+            for ((field, ty), child) in expected.iter().zip(&children) {
+                let field = if logical_type.id() == LogicalTypeId::List {
+                    b"element".as_slice()
+                } else {
+                    field.as_bytes()
+                };
+                if field != child.name.as_bytes() {
+                    return Err(Error::binder(roastedduck_common::byte_format!(
+                        "'schema' column \"{name}\" expects a child with name \"{field}\" (got \"{}\")",
+                        child.name
+                    )));
+                }
+                if ty != &child.logical_type {
+                    return Err(Error::binder(roastedduck_common::byte_format!(
+                        "'schema' column \"{name}\" expects a child with name \"{field}\" to have type \"{ty}\" (got \"{}\")",
+                        child.logical_type
+                    )));
+                }
+            }
+        }
         columns.push(ParquetColumnDefinition {
+            children,
             identifier: identifier.clone(),
             name,
             logical_type,
@@ -863,22 +937,48 @@ fn mapping_fields(ty: &LogicalType) -> Vec<(roastedduck_common::ByteString, Logi
 /// is an unnamed `(local_name, child_mapping)` row for `remap_struct`.
 fn nested_mapping(
     local: &LogicalType,
+    local_columns: &[ColumnDefinition],
     target: &LogicalType,
+    definitions: &[ParquetColumnDefinition],
     requested: &[ChildProjection],
 ) -> Result<(Value, Value)> {
+    if local.id() != target.id() {
+        return Err(Error::binder(format!(
+            "Failed to map file-column of type '{local}' to result-column of type '{target}'"
+        )));
+    }
+    // Parquet stores a map as a repeated key/value struct, while the
+    // schema option describes the two fields directly.
+    let local_columns = match (local.id(), local_columns) {
+        (LogicalTypeId::Map, [entries]) => entries.children.as_slice(),
+        _ => local_columns,
+    };
     let local_fields = mapping_fields(local);
     let mut mapping = Vec::new();
     let mut defaults = Vec::new();
     for (index, (name, ty)) in mapping_fields(target).into_iter().enumerate() {
         let selected = requested.iter().find(|child| child.index == index);
-        let source = local_fields
-            .iter()
-            .find(|(local_name, _)| local_name.eq_ignore_ascii_case(&name));
-        if (!requested.is_empty() && selected.is_none()) || source.is_none() {
+        if !requested.is_empty() && selected.is_none() {
             defaults.push((name, Value::null(ty)));
             continue;
         }
-        let (local_name, local_type) = source.ok_or_else(|| Error::internal("mapped field vanished"))?;
+        let definition = definitions.get(index);
+        let source_index = if local.id() != LogicalTypeId::Struct {
+            Some(index)
+        } else if let Some(column) = definition {
+            column_index(local_columns, &column.identifier)
+        } else {
+            local_fields
+                .iter()
+                .position(|(field, _)| field.eq_ignore_ascii_case(&name))
+        };
+        let Some((source_index, (local_name, local_type))) =
+            source_index.and_then(|i| local_fields.get(i).map(|field| (i, field)))
+        else {
+            let value = definition.map_or_else(|| Value::null(ty), |column| column.default_value.clone());
+            defaults.push((name, value));
+            continue;
+        };
         if local_type.id() == LogicalTypeId::SqlNull {
             // An explicit NULL stands for the entire target value. Recursing
             // into a struct would manufacture a valid parent with NULL fields.
@@ -886,10 +986,21 @@ fn nested_mapping(
         } else if remappable(&ty) {
             let (child_mapping, child_defaults) = nested_mapping(
                 local_type,
+                local_columns
+                    .get(source_index)
+                    .map_or(&[], |column| column.children.as_slice()),
                 &ty,
+                definition.map_or(&[], |column| column.children.as_slice()),
                 selected.map_or(&[], |child| child.children.as_slice()),
             )?;
-            if !child_mapping.is_null() {
+            // A struct with no surviving fields still supplies the
+            // parent validity. Keep its empty mapping in the tuple.
+            if !child_mapping.is_null() || local_type.id() == LogicalTypeId::Struct {
+                let child_mapping = if child_mapping.is_null() {
+                    Value::struct_value(Vec::new())
+                } else {
+                    child_mapping
+                };
                 mapping.push((
                     name.clone(),
                     Value::struct_value(vec![
@@ -922,11 +1033,13 @@ fn nested_mapping(
 impl ColumnRemap {
     fn bind(
         data: &ParquetBindData,
-        local: &LogicalType,
+        source: &ColumnDefinition,
         target: &LogicalType,
+        definitions: &[ParquetColumnDefinition],
         requested: &[ChildProjection],
     ) -> Result<Self> {
-        let (mapping, defaults) = nested_mapping(local, target, requested)?;
+        let local = &source.logical_type;
+        let (mapping, defaults) = nested_mapping(local, &source.children, target, definitions, requested)?;
         let constants = [Value::null(target.clone()), mapping, defaults];
         let argument_types = [
             local.clone(),
@@ -1200,6 +1313,19 @@ fn open_file(data: &ParquetBindData, file_index: usize, column_ids: &[u64]) -> R
 /// prunes its row groups (`CreateReader` + `CreateMapping` + `PrepareReader`).
 /// `children` has the struct fields to read of each requested column (empty: all of them,
 /// like a missing entry).
+fn column_index(columns: &[ColumnDefinition], identifier: &Value) -> Option<usize> {
+    if identifier.logical_type().id() == LogicalTypeId::Integer {
+        columns
+            .iter()
+            .position(|local| local.identifier.as_ref() == Some(identifier))
+    } else {
+        let name = identifier.as_bytes()?;
+        columns
+            .iter()
+            .position(|local| local.name.eq_ignore_ascii_case(name))
+    }
+}
+
 fn prepare_file(
     data: &ParquetBindData,
     file_index: usize,
@@ -1273,18 +1399,7 @@ fn prepare_file(
         let global_type = &data.types[global];
         if let Some(column) = data.options.schema.get(global) {
             // `MultiFileColumnMapper` with the `schema` parameter: by field id or name.
-            let local = if column.identifier.logical_type().id() == LogicalTypeId::Integer {
-                reader
-                    .columns
-                    .iter()
-                    .position(|local| local.identifier.as_ref() == Some(&column.identifier))
-            } else {
-                let name = column.identifier.as_bytes().unwrap_or_default();
-                reader
-                    .columns
-                    .iter()
-                    .position(|local| local.name.eq_ignore_ascii_case(name))
-            };
+            let local = column_index(&reader.columns, &column.identifier);
             let Some(local) = local else {
                 sources.push(ColumnSource::Constant(column.default_value.clone()));
                 continue;
@@ -1294,16 +1409,27 @@ fn prepare_file(
                 sources.push(ColumnSource::Constant(Value::null(global_type.clone())));
                 continue;
             }
-            let cast = (&local_type != global_type).then(|| {
+            let remap = if !column.children.is_empty() && remappable(&local_type) {
+                Some(ColumnRemap::bind(
+                    data,
+                    &reader.columns[local],
+                    global_type,
+                    &column.children,
+                    children.get(position).map_or(&[], Vec::as_slice),
+                )?)
+            } else {
+                None
+            };
+            // Without child definitions an explicit schema uses one whole-column cast.
+            let cast = (remap.is_some() || &local_type != global_type).then(|| {
+                let target = remap.as_ref().map_or(global_type, |r| &r.function.arguments[0]);
                 Box::new(ColumnCast {
-                    cast: data.casts.get_cast_function(&local_type, global_type),
-                    remap: None,
+                    cast: data.casts.get_cast_function(&local_type, target),
+                    remap,
                     local_name: reader.columns[local].name.clone(),
                     local_type: local_type.clone(),
                 })
             });
-            // Explicit `schema` definitions have no nested column definitions in
-            // C++: this is a whole-column cast, including unselected members.
             scan_columns.push(ScanColumn::column(local));
             sources.push(ColumnSource::Reader {
                 index: scan_columns.len() - 1,
@@ -1335,8 +1461,9 @@ fn prepare_file(
             let remap = if remappable(&local_type) && remappable(global_type) {
                 Some(ColumnRemap::bind(
                     data,
-                    &local_type,
+                    &reader.columns[local],
                     global_type,
+                    &[],
                     children.get(position).map_or(&[], Vec::as_slice),
                 )?)
             } else {

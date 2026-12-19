@@ -94,6 +94,7 @@ fn read_options(d: &mut dyn Deserializer, ctx: &ClientContext) -> Result<(MultiF
             d.on_object_begin()?;
             let field_id = d.read_optional::<i32>(100, "field_id")?;
             options.schema.push(ParquetColumnDefinition {
+                children: Vec::new(),
                 name: d.read_property_with_default(101, "name")?,
                 logical_type: d.read_property(103, "type")?,
                 default_value: d.read_property(104, "default_value")?,
