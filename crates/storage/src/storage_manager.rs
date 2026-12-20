@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use roastedduck_buffer::{BlockManager, BufferManager, InMemoryBlockManager};
+use roastedduck_buffer::{BufferManager, InMemoryBlockManager};
 use roastedduck_common::Result;
 use roastedduck_crypto::EncryptionVersion;
 use roastedduck_serde::{SerializationOptions, StorageCompatibility, StorageVersion};
@@ -464,9 +464,20 @@ pub struct InMemoryStorageManager {
 impl InMemoryStorageManager {
     /// `SingleFileStorageManager::LoadDatabase` of an in-memory database.
     pub fn new(buffer_manager: BufferManager, compress: bool) -> Self {
-        let block_manager: Arc<dyn BlockManager> = Arc::new(InMemoryBlockManager::default());
+        Self::create(buffer_manager, compress, false)
+    }
+
+    /// The private temporary catalog is eligible for automatic vacuum
+    /// but never contributes data to an attached database's WAL.
+    pub fn temporary(buffer_manager: BufferManager) -> Self {
+        Self::create(buffer_manager, false, true)
+    }
+
+    fn create(buffer_manager: BufferManager, compress: bool, temporary: bool) -> Self {
+        let mut io = TableIoManager::new(buffer_manager, Arc::new(InMemoryBlockManager::default()));
+        io.temporary = temporary;
         Self {
-            io: Arc::new(TableIoManager::new(buffer_manager, block_manager)),
+            io: Arc::new(io),
             compress,
             wal_size: AtomicU64::new(0),
             checkpoint_config: Mutex::default(),

@@ -60,6 +60,12 @@ struct CatalogChange {
 }
 
 impl CatalogUndo for CatalogChange {
+    fn is_temporary(&self) -> bool {
+        self.set
+            .catalog_name()
+            .eq_ignore_ascii_case(crate::TEMP_CATALOG.as_bytes())
+    }
+
     fn commit(&self, commit_id: u64) {
         self.version.commit(commit_id);
         if let StorageHook::DroppedTable(table) = &self.hook {

@@ -33,6 +33,9 @@ use crate::{DEFAULT_ROW_GROUP_SIZE, MAX_ROW_ID};
 /// Where a table's blocks live (DuckDB's `TableIOManager`).
 #[derive(Debug)]
 pub struct TableIoManager {
+    /// Only the connection's private catalog, distinct from a normal
+    /// in-memory attachment.
+    pub(crate) temporary: bool,
     buffer_manager: BufferManager,
     block_manager: Arc<dyn BlockManager>,
     row_group_size: u64,
@@ -69,6 +72,7 @@ impl TableIoManager {
         row_group_size: u64,
     ) -> Self {
         Self {
+            temporary: false,
             buffer_manager,
             block_manager,
             row_group_size,

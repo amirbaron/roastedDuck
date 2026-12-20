@@ -16,6 +16,11 @@ use crate::wal::{StorageCommitState, WalBatch};
 /// A catalog change in the undo log; implemented by the catalog for its version records
 /// (DuckDB's `CATALOG_ENTRY` undo entries).
 pub trait CatalogUndo: Send + Sync + fmt::Debug {
+    /// Whether the owning catalog belongs to this connection alone.
+    fn is_temporary(&self) -> bool {
+        false
+    }
+
     /// Marks the change as committed at `commit_id`.
     fn commit(&self, commit_id: u64);
 
@@ -94,6 +99,16 @@ pub(crate) enum UndoEntry {
     Sequence(SequenceValue),
 }
 
+impl UndoEntry {
+    fn is_temporary(&self) -> bool {
+        match self {
+            Self::Catalog(change) => change.is_temporary(),
+            Self::Append { table, .. } | Self::Delete { table, .. } | Self::Update { table, .. } => table.io().temporary,
+            Self::Sequence(_) => false,
+        }
+    }
+}
+
 /// What the undo log contains, for commit decisions (DuckDB's `UndoBufferProperties`).
 #[allow(clippy::struct_excessive_bools, reason = "independent flags, as in DuckDB")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,6 +116,8 @@ pub struct UndoProperties {
     /// The estimated size of the changes in bytes: what DuckDB's undo buffer holds for
     /// them, plus the rows of consecutive deletes and the transaction-local rows.
     pub estimated_size: u64,
+    /// Connection-local changes have a separate checkpoint threshold.
+    pub temporary_size: u64,
     pub has_updates: bool,
     pub has_deletes: bool,
     pub has_catalog_changes: bool,
@@ -180,6 +197,9 @@ impl UndoBuffer {
         commit_state: &StorageCommitState,
     ) -> Result<()> {
         for entry in &self.entries {
+            if entry.is_temporary() {
+                continue;
+            }
             match entry {
                 UndoEntry::Catalog(change) => change.write_to_wal(batch)?,
                 UndoEntry::Append {
@@ -268,11 +288,16 @@ impl UndoBuffer {
     pub fn properties(&self) -> UndoProperties {
         let mut properties = UndoProperties::default();
         for entry in &self.entries {
+            let size = if entry.is_temporary() {
+                &mut properties.temporary_size
+            } else {
+                &mut properties.estimated_size
+            };
             let payload = match entry {
                 UndoEntry::Catalog(change) => {
                     properties.has_catalog_changes = true;
                     properties.has_dropped_entries |= change.is_drop();
-                    properties.estimated_size += change.estimated_size();
+                    *size += change.estimated_size();
                     CATALOG_ENTRY_SIZE
                 }
                 UndoEntry::Delete { record, .. } => {
@@ -280,7 +305,7 @@ impl UndoBuffer {
                     match &record.rows {
                         // Consecutive deletes store no rows, but log a row id each.
                         DeletedRows::Consecutive(count) => {
-                            properties.estimated_size += 8 * *count as u64;
+                            *size += 8 * *count as u64;
                             DELETE_INFO_SIZE
                         }
                         DeletedRows::Rows(rows) => DELETE_INFO_SIZE + 2 * rows.len() as u64,
@@ -294,7 +319,7 @@ impl UndoBuffer {
                 UndoEntry::Append { .. } => APPEND_INFO_SIZE,
                 UndoEntry::Sequence(_) => SEQUENCE_VALUE_SIZE,
             };
-            properties.estimated_size += undo_entry_size(payload);
+            *size += undo_entry_size(payload);
         }
         properties
     }

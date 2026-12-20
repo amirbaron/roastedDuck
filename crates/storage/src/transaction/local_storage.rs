@@ -350,7 +350,7 @@ impl LocalTableStorage {
         drop(append_lock);
         drop(table_lock);
         transaction.push_append(Arc::clone(&table), row_start, append_count);
-        if force_failure {
+        if force_failure && !table.io().temporary {
             return Err(Error::new(
                 ErrorKind::Io,
                 "Forced flush append failure (debug_force_flush_append_failure)",
@@ -502,6 +502,16 @@ impl LocalStorage {
     /// The estimated size of the local rows of every table (`LocalStorage::EstimatedSize`).
     pub fn estimated_size(&self) -> u64 {
         self.tables().iter().map(|storage| storage.estimated_size()).sum()
+    }
+
+    pub(super) fn add_estimates(&self, properties: &mut super::UndoProperties) {
+        for storage in self.tables().iter() {
+            if storage.table().io().temporary {
+                properties.temporary_size += storage.estimated_size();
+            } else {
+                properties.estimated_size += storage.estimated_size();
+            }
+        }
     }
 
     /// Rows the transaction inserted into `table` and did not delete (`AddedRows`).

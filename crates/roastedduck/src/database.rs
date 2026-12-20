@@ -2843,10 +2843,10 @@ impl Database {
             roastedduck_catalog::TEMP_CATALOG,
             self.instance.system_catalog.oid_allocator(),
         )?);
-        temp_catalog.set_io(Arc::new(roastedduck_storage::TableIoManager::new(
+        let temp_storage = roastedduck_storage::storage_manager::InMemoryStorageManager::temporary(
             self.instance.env.buffer_manager.clone(),
-            Arc::new(roastedduck_buffer::InMemoryBlockManager::default()),
-        )))?;
+        );
+        temp_catalog.set_io(Arc::clone(temp_storage.io()))?;
         let mut connection = Connection {
             query_deadline: None,
             base_deadline: None,
@@ -2854,6 +2854,7 @@ impl Database {
             synced_globals: GlobalSettings::default(),
             local_overrides: std::collections::HashSet::new(),
             temp_catalog,
+            temp_storage,
             logger,
             database: self.clone(),
             transactions,
@@ -3163,6 +3164,7 @@ pub struct Connection {
     /// The connection's temporary objects (DuckDB's `ClientData::temporary_objects`, the
     /// `temp` catalog).
     temp_catalog: Arc<Catalog>,
+    temp_storage: roastedduck_storage::storage_manager::InMemoryStorageManager,
     transactions: TransactionContext,
     settings: crate::settings::SharedSettings,
     /// The latest [`Connection::settings_snapshot`], reused while its inputs are unchanged.
@@ -3230,18 +3232,28 @@ pub struct ClientSessionSnapshot {
 /// commit.
 #[derive(Debug)]
 struct CommittedChanges {
-    /// The database it wrote to.
-    database: roastedduck_common::ByteString,
+    /// A persistent or attached in-memory target. The same transaction
+    /// can also have modified the connection's temporary tables.
+    database: Option<roastedduck_common::ByteString>,
     properties: roastedduck_storage::transaction::UndoProperties,
 }
 
 impl CommittedChanges {
-    /// The changes of `transaction`, if it wrote to a database.
     fn of(transaction: &Transaction) -> Option<Self> {
-        transaction.modified_database().map(|database| Self {
-            database,
-            properties: transaction.undo_properties(),
-        })
+        let database = transaction.modified_database();
+        if database.is_none() && !transaction.changes_made() {
+            return None;
+        }
+        Some(Self { database, properties: transaction.undo_properties() })
+    }
+
+    /// A commit checkpoint already covers the attached database. The
+    /// private catalog still needs to account for its own changes.
+    fn after_checkpoint(mut self, checkpoint: bool) -> Self {
+        if checkpoint {
+            self.database = None;
+        }
+        self
     }
 }
 
@@ -3867,7 +3879,7 @@ impl Connection {
             } else {
                 None
             };
-        let committed = committed.filter(|_| checkpoint.is_none());
+        let committed = committed.map(|changes| changes.after_checkpoint(checkpoint.is_some()));
         let was_explicit = !self.transactions.is_auto_commit();
         let ended = self.transactions.end_statement_checkpointing(
             outcome.is_ok(),
@@ -3890,13 +3902,7 @@ impl Connection {
         if result.is_ok()
             && !self.transactions.has_current()
             && let Some(committed) = committed
-            && let Some(database) = self.transaction_database(&committed.database)
-            && let Err(error) = self.database.instance().auto_checkpoint(
-                &database,
-                committed.properties.has_updates || committed.properties.has_dropped_entries,
-                committed.properties.estimated_size,
-                self.settings.skip_checkpoint_on_commit(),
-            )
+            && let Err(error) = self.checkpoint_committed_changes(&committed)
         {
             result = Err(error);
         }
@@ -3934,6 +3940,41 @@ impl Connection {
         result.map_err(|error| self.process_error(error, query))
     }
 
+    fn checkpoint_committed_changes(&self, committed: &CommittedChanges) -> Result<()> {
+        let instance = self.database.instance();
+        let skip = self.settings.skip_checkpoint_on_commit();
+        if let Some(database) = committed
+            .database
+            .as_ref()
+            .and_then(|name| self.transaction_database(name))
+        {
+            instance.auto_checkpoint(
+                &database,
+                committed.properties.has_updates || committed.properties.has_dropped_entries,
+                committed.properties.estimated_size,
+                skip,
+            )?;
+        }
+        if committed.properties.temporary_size > 0 {
+            self.temp_storage
+                .add_wal_size(committed.properties.temporary_size);
+            let threshold = instance
+                .checkpoint_wal_size
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if !skip && self.temp_storage.wal_size() > threshold {
+                // No other connection can hold a snapshot of these tables.
+                crate::storage::create_in_memory_checkpoint(
+                    &self.temp_catalog,
+                    &self.temp_storage,
+                    crate::storage::CheckpointMode::Automatic,
+                    None,
+                    &|error| error,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// The checkpoint the commit of the open transaction, which made `changes`, runs
     /// instead of logging them (see [`DatabaseInstance::skip_wal_checkpoint`]).
     fn commit_checkpoint(
@@ -3941,7 +3982,7 @@ impl Connection {
         changes: Option<&CommittedChanges>,
     ) -> Option<roastedduck_storage::transaction::CommitCheckpoint<'static>> {
         let changes = changes?;
-        let database = self.transaction_database(&changes.database)?;
+        let database = self.transaction_database(changes.database.as_ref()?)?;
         let current = self.transactions.current();
         self.database.instance().skip_wal_checkpoint(
             &current,
@@ -6218,7 +6259,8 @@ impl Connection {
                             let current = self.transactions.current();
                             let changes = CommittedChanges::of(&current);
                             checkpoint = self.commit_checkpoint(changes.as_ref());
-                            self.explicit_commit = changes.filter(|_| checkpoint.is_none());
+                            self.explicit_commit =
+                                changes.map(|changes| changes.after_checkpoint(checkpoint.is_some()));
                         }
                         let result = self.transactions.commit(checkpoint);
                         self.finish_transaction_attaches(rolls_back || result.is_err());

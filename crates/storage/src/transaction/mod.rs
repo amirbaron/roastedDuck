@@ -415,7 +415,7 @@ impl Transaction {
     /// (`DuckTransaction::GetUndoProperties`).
     pub fn undo_properties(&self) -> UndoProperties {
         let mut properties = self.undo().properties();
-        properties.estimated_size += self.local_storage.estimated_size();
+        self.local_storage.add_estimates(&mut properties);
         properties
     }
 }
