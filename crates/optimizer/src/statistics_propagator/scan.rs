@@ -19,6 +19,66 @@ fn normalizes_intervals(expr: &Expression) -> bool {
 }
 
 
+/// Evaluate only the two extremal combinations of the inputs. A failed
+/// probe or an unknown direction leaves the row group for normal execution.
+fn monotone_range(
+    expr: &Expression,
+    input: &[BaseStatistics],
+    settings: DivisionSettings,
+) -> Option<BaseStatistics> {
+    use roastedduck_function::{FunctionState, Monotonicity};
+    use roastedduck_types::{DataChunk, Vector};
+
+    let ExpressionKind::Function(call) = &expr.kind else {
+        return None;
+    };
+    let directions = call.function.argument_monotonicity;
+    if directions.len() != call.children.len() || expr.is_volatile() {
+        return None;
+    }
+    let mut arguments = Vec::with_capacity(directions.len());
+    let mut nullable = false;
+    for (child, direction) in call.children.iter().zip(directions) {
+        if let Some(value) = child.as_constant() {
+            if value.is_null() {
+                return None;
+            }
+            arguments.push(Vector::constant(value).ok()?);
+            continue;
+        }
+        let stats = derive(child, input, settings)?;
+        if !has_min_max(&stats) || super::function::contains_infinity(&stats) {
+            return None;
+        }
+        nullable |= stats.can_have_null();
+        let (mut low, mut high) = (stats.numeric_min()?, stats.numeric_max()?);
+        if low.logical_type() != &child.return_type {
+            return None;
+        }
+        if (*direction)? == Monotonicity::NonIncreasing {
+            std::mem::swap(&mut low, &mut high);
+        }
+        let mut values = Vector::flat(child.return_type.clone(), 2);
+        values.set_value(0, &low).ok()?;
+        values.set_value(1, &high).ok()?;
+        arguments.push(values);
+    }
+    let mut state = FunctionState {
+        bind_data: call.bind_info.clone(),
+        ..FunctionState::default()
+    };
+    let mut result = Vector::flat(expr.return_type.clone(), 2);
+    (call.function.kernel)(&DataChunk::new(arguments, 2), &mut state, &mut result).ok()?;
+    let (low, high) = (result.get_value(0), result.get_value(1));
+    if low.is_null() || high.is_null() || low.compare_not_distinct(&high)?.is_gt() {
+        return None;
+    }
+    let mut bounds = BaseStatistics::from_constant(&low);
+    bounds.merge(&BaseStatistics::from_constant(&high));
+    bounds.set_validity(nullable, true);
+    Some(bounds)
+}
+
 fn derive(expr: &Expression, input: &[BaseStatistics], settings: DivisionSettings) -> Option<BaseStatistics> {
     match &expr.kind {
         ExpressionKind::Reference(r) => {
@@ -44,6 +104,9 @@ fn derive(expr: &Expression, input: &[BaseStatistics], settings: DivisionSetting
                 stats.set_has_null();
             }
             Some(stats)
+        }
+        ExpressionKind::Function(call) if !call.function.argument_monotonicity.is_empty() => {
+            monotone_range(expr, input, settings)
         }
         ExpressionKind::Function(call)
             if matches!(

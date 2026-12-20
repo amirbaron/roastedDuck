@@ -665,6 +665,11 @@ fn unary_part_set(name: &str, result_type: LogicalType) -> ScalarFunctionSet {
         ScalarFunction::new(name, vec![LogicalType::TIMESTAMP_TZ_NS], result_type, kernel_ns)
             .with_bind(bind_unary_date_part),
     );
+    if matches!(name, "isoyear" | "era") {
+        for function in &mut set.functions {
+            function.unary_monotonicity = Some(roastedduck_function::Monotonicity::NonDecreasing);
+        }
+    }
     set.fallible()
 }
 

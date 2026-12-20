@@ -98,7 +98,12 @@ pub(super) fn propagate_scalar_function(
             ))
         }
         b"date_diff" | b"datediff" | b"date_sub" | b"datesub"
-            if child_stats.len() == 3 && function.children[0].as_constant().is_some() =>
+            if child_stats.len() == 3
+                && function.children[0].as_constant().is_some()
+                && (!matches!(
+                    function.children[1].return_type.id(),
+                    LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs
+                ) || !function.function.argument_monotonicity.is_empty()) =>
         {
             Ok(monotone_bounds(
                 propagator,
@@ -315,7 +320,7 @@ fn date_part_kind(name: impl AsRef<[u8]>) -> Option<DatePartKind> {
 
 /// A temporal function can produce NULL at an infinity in the interior
 /// of a range. Numeric endpoint evaluation would miss that possibility.
-fn contains_infinity(stats: &BaseStatistics) -> bool {
+pub(super) fn contains_infinity(stats: &BaseStatistics) -> bool {
     let Some(infinities) = super::temporal_infinities(stats.logical_type().id()) else {
         return false;
     };

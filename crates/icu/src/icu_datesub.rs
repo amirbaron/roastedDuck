@@ -3,7 +3,7 @@
 //! `ICUCalendarDiff`) over TIMESTAMPTZ.
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::{FunctionState, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{BindInput, FunctionData, FunctionState, Monotonicity, ScalarFunction, ScalarFunctionSet};
 use roastedduck_functions::scalar::date::date_part::Part;
 use roastedduck_functions::scalar::executor::{Str, binary, str_at, ternary};
 use roastedduck_types::{DataChunk, Interval, LogicalType, Timestamp, Vector};
@@ -218,6 +218,31 @@ fn date_diff_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vect
     })
 }
 
+/// A later start decreases the difference and a later end increases it.
+fn bind_difference(
+    function: &mut ScalarFunction,
+    input: &BindInput<'_>,
+) -> Result<Option<std::sync::Arc<dyn FunctionData>>> {
+    if let Some(Some(value)) = input.constants.first()
+        && !value.is_null()
+        && let Ok(part) = Part::parse(&value.to_varchar()?)
+    {
+        // ICU skips year zero. Whole eras can also start within a year.
+        let monotone = match function.name.as_bytes() {
+            b"date_diff" | b"datediff" => !matches!(part, Part::Decade | Part::Century | Part::Millennium),
+            _ => !matches!(part, Part::Era),
+        };
+        if monotone {
+            function.argument_monotonicity = &[
+                None,
+                Some(Monotonicity::NonIncreasing),
+                Some(Monotonicity::NonDecreasing),
+            ];
+        }
+    }
+    icu_datefunc::bind(function, input)
+}
+
 /// One `(VARCHAR, TIMESTAMPTZ, TIMESTAMPTZ) -> BIGINT` set.
 fn part_set(
     name: &str,
@@ -235,7 +260,7 @@ fn part_set(
             LogicalType::BIGINT,
             kernel,
         )
-        .with_bind(icu_datefunc::bind),
+        .with_bind(bind_difference),
     );
     set.fallible()
 }
@@ -256,7 +281,7 @@ fn diff_set(name: &str) -> ScalarFunctionSet {
             LogicalType::BIGINT,
             date_diff_rows_ns,
         )
-        .with_bind(icu_datefunc::bind),
+        .with_bind(bind_difference),
     );
     set.fallible()
 }

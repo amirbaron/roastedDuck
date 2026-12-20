@@ -563,8 +563,8 @@ impl Optimizer {
             remove_unused_columns(optimizer, &mut plan)?;
             Ok(plan)
         })?;
-        let plan = self.run(OptimizerType::DuplicateGroups, plan, |_, mut plan| {
-            crate::remove_duplicate_groups::remove_duplicate_groups(&mut plan);
+        let plan = self.run(OptimizerType::DuplicateGroups, plan, |optimizer, mut plan| {
+            crate::remove_duplicate_groups::remove_duplicate_groups(optimizer, &mut plan);
             Ok(plan)
         })?;
         // Repeated subexpressions are computed once.

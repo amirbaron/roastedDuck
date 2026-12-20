@@ -1,0 +1,48 @@
+# name: conformance/regressions/index_group_rewrites.test
+# description: Group references survive derived keys, duplicate inputs, grouping sets and NULLs.
+# group: [regressions]
+
+statement ok
+CREATE TABLE metrics(k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO metrics VALUES (2, 3), (2, 7), (3, 7), (NULL, 1);
+
+# The base key follows its derived keys, and the aggregate result is used
+# both by HAVING and by a parent aggregate.
+query III
+SELECT key_text, doubled, sum(total)
+FROM (
+    SELECT k::VARCHAR AS key_text, k+k AS doubled, k, sum(v) AS total
+    FROM metrics GROUP BY k::VARCHAR, k+k, k HAVING sum(v) > 1
+) sub GROUP BY key_text, doubled ORDER BY doubled;
+----
+2	4	10
+3	6	7
+
+query III
+SELECT k, k+1, count(*) FROM metrics
+GROUP BY k, k+1 ORDER BY k NULLS LAST;
+----
+2	3	2
+3	4	1
+NULL	NULL	1
+
+query III
+SELECT grouping(k), grouping(k+1), count(*) FROM metrics
+GROUP BY GROUPING SETS ((k), (k+1)) ORDER BY ALL;
+----
+0	1	1
+0	1	1
+0	1	2
+1	0	1
+1	0	1
+1	0	2
+
+# Equality normalizes these intervals, but their extracted months differ.
+query II
+SELECT month(i), count(*) FROM (VALUES (INTERVAL '1 month'), (INTERVAL '30 days')) v(i)
+GROUP BY i, month(i) ORDER BY 1;
+----
+0	1
+1	1

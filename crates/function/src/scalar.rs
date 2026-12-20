@@ -348,6 +348,9 @@ pub struct ScalarFunction {
     pub null_handling: NullHandling,
     pub stability: Stability,
     pub unary_monotonicity: Option<Monotonicity>,
+    /// Argument directions for range propagation on a bound function.
+    /// An argument without a direction must be constant.
+    pub argument_monotonicity: &'static [Option<Monotonicity>],
     /// Whether the overload can raise a runtime error (DuckDB's `errors`, set by
     /// `SetFallible`); a bind may change it for the call it binds.
     pub errors: FunctionErrors,
@@ -437,6 +440,7 @@ impl ScalarFunction {
             null_handling: NullHandling::Default,
             stability: Stability::Consistent,
             unary_monotonicity: None,
+            argument_monotonicity: &[],
             errors: FunctionErrors::CannotError,
             bind: None,
             bind_lambda: None,
