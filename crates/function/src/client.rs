@@ -11,6 +11,48 @@ use roastedduck_types::{LogicalType, Value};
 
 use crate::random::RandomEngine;
 
+thread_local! {
+    // None outside an index key, otherwise whether binding captured
+    // session state. Cast binders can run without a planner or binder.
+    static INDEX_KEY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Bind a key and keep dependencies even when a bind callback consumes
+/// the expression. Nested calls share the outer key's scope.
+pub fn bind_index_key<T>(bind: impl FnOnce() -> Result<T>) -> Result<T> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INDEX_KEY.set(None);
+        }
+    }
+    if binding_index_key() {
+        return bind();
+    }
+    let _reset = Reset;
+    INDEX_KEY.set(Some(false));
+    let result = bind()?;
+    if INDEX_KEY.get() == Some(true) {
+        return Err(roastedduck_common::Error::binder(
+            "Index keys cannot contain expressions with side effects. They also cannot depend on settings such as TimeZone.",
+        ));
+    }
+    Ok(result)
+}
+
+/// Whether explicit collations alone should determine the key.
+pub fn binding_index_key() -> bool {
+    INDEX_KEY.get().is_some()
+}
+
+/// Record a binding that may change between queries. This includes
+/// casts nested inside a container conversion or a folded argument.
+pub fn note_session_dependency() {
+    if binding_index_key() {
+        INDEX_KEY.set(Some(true));
+    }
+}
+
 /// One configuration option as `duckdb_settings()` lists it.
 #[derive(Clone, Debug)]
 pub struct SettingInfo {

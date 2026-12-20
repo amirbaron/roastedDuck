@@ -11,7 +11,7 @@ use crate::binder::expression::bind_expression_base;
 use crate::binder::{Binder, Scope};
 use crate::expression::Expression;
 
-/// BindQualifiedColumnName for both CHECK and ALTER ... USING.
+/// `BindQualifiedColumnName` for both CHECK and ALTER ... USING.
 fn qualified_column(column: &roastedduck_ast::ColumnRefExpression, table: &[u8]) -> Result<ParsedExpression> {
     let names = &column.column_names[column.column_name_index(table)..];
     let mut result = ParsedExpression::column_ref([names[0].clone()]);

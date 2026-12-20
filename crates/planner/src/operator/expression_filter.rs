@@ -200,10 +200,11 @@ impl ExpressionFilter for ExpressionTableFilter {
             ExpressionType::CompareDistinctFrom => CompareOp::NotEqual,
             _ => return None,
         };
-        let (column, constant) = match (&comparison.left.kind, &comparison.right.kind) {
-            (ExpressionKind::Reference(column), ExpressionKind::Constant(constant))
-            | (ExpressionKind::Constant(constant), ExpressionKind::Reference(column)) => (column, constant),
-            _ => return None,
+        let ((ExpressionKind::Reference(column), ExpressionKind::Constant(constant))
+        | (ExpressionKind::Constant(constant), ExpressionKind::Reference(column))) =
+            (&comparison.left.kind, &comparison.right.kind)
+        else {
+            return None;
         };
         (column.index == 0 && !constant.value.is_null()).then(|| (op, constant.value.clone()))
     }

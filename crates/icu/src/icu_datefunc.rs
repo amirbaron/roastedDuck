@@ -76,6 +76,7 @@ impl BindData {
 
     /// `BindData(ClientContext &context)`: reads the `TimeZone` and `Calendar` settings.
     pub fn from_client(client: &FunctionClient) -> Self {
+        roastedduck_function::client::note_session_dependency();
         let (tz_setting, cal_setting) = session_settings(client);
         Self::new(&tz_setting, &cal_setting)
     }

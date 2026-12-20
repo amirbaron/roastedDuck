@@ -1,0 +1,48 @@
+# name: conformance/regressions/index_session_binding.test
+# description: An index key must remain valid after changing sessions, including casts inside containers.
+# group: [regressions]
+
+require icu
+
+statement ok
+SET TimeZone='UTC';
+
+statement ok
+CREATE TABLE t(id INTEGER, ts TIMESTAMPTZ);
+
+statement ok
+INSERT INTO t VALUES (1, '2026-01-01 00:00:00+00');
+
+statement ok
+SET VARIABLE offset_value = 3;
+
+statement error
+CREATE INDEX idx ON t((id + getvariable('offset_value')));
+----
+Index keys cannot contain expressions with side effects
+
+statement error
+CREATE INDEX idx ON t(([ts]::VARCHAR[]));
+----
+cannot depend on settings such as TimeZone
+
+statement error
+CREATE INDEX idx ON t((id + hour(TIMESTAMPTZ '2026-01-01 00:00:00+00')));
+----
+cannot depend on settings such as TimeZone
+
+statement ok
+CREATE UNIQUE INDEX idx ON t((epoch(ts)));
+
+statement ok
+SET TimeZone='Europe/Amsterdam';
+
+statement error
+INSERT INTO t VALUES (2, '2026-01-01 01:00:00+01');
+----
+violates unique constraint
+
+query II
+SELECT id, hour(ts) FROM t;
+----
+1	1

@@ -1425,7 +1425,7 @@ fn make_type_function() -> ScalarFunctionSet {
 /// `getvariable(name)` (DuckDB's `GetVariableFun`): replaced by the variable's value,
 /// a constant of the value's type, when bound.
 fn getvariable_function() -> ScalarFunctionSet {
-    let function = ScalarFunction::new(
+    let mut function = ScalarFunction::new(
         "getvariable",
         vec![LogicalType::VARCHAR],
         LogicalType::ANY,
@@ -1463,6 +1463,7 @@ fn getvariable_function() -> ScalarFunctionSet {
         data.and_then(|data| data.as_any().downcast_ref::<VariableValue>())
             .map(|variable| variable.0.clone())
     });
+    function.stability = Stability::ConsistentWithinQuery;
     let mut set = ScalarFunctionSet::new("getvariable");
     set.add(function);
     set

@@ -715,6 +715,7 @@ pub fn current_setting_functions() -> ScalarFunctionSet {
         Ok(Some(Arc::new(SettingValue(value)) as Arc<dyn FunctionData>))
     });
     function.null_handling = NullHandling::Special;
+    function.stability = Stability::ConsistentWithinQuery;
     set("current_setting", vec![function])
 }
 

@@ -396,25 +396,7 @@ impl FunctionSignature for roastedduck_function::PragmaFunction {
     }
 }
 
-thread_local! {
-    /// Whether the expression being bound is an index key (2.0.1 `Binder::IsBindingIndexKey`,
-    /// set by the `IndexBinder` while it binds).
-    static BINDING_INDEX_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `bind` as the binding of an index key: argument collations are then only the
-/// explicit ones, as comparison keys and the default collation would change the keys
-/// (`IndexKeyScope` of 2.0.1's `IndexBinder::BindExpression`).
-pub fn bind_index_key<T>(bind: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            BINDING_INDEX_KEY.with(|flag| flag.set(self.0));
-        }
-    }
-    let _restore = Restore(BINDING_INDEX_KEY.with(|flag| flag.replace(true)));
-    bind()
-}
+pub use roastedduck_function::client::bind_index_key;
 
 /// Binds calls against function sets (DuckDB's `FunctionBinder`).
 #[derive(Debug)]
@@ -787,7 +769,7 @@ impl<'a> FunctionBinder<'a> {
         for (child, target) in children.iter().zip(&targets) {
             collations.extract(&child.return_type, target)?;
         }
-        if collations.is_empty() && BINDING_INDEX_KEY.with(std::cell::Cell::get) {
+        if collations.is_empty() && roastedduck_function::client::binding_index_key() {
             return Ok(children);
         }
         if requires_collation_propagation(&function.return_type) {
@@ -885,6 +867,13 @@ impl<'a> FunctionBinder<'a> {
         )?;
         let argument_types: Vec<LogicalType> =
             children.iter().map(|child| child.return_type.clone()).collect();
+        // Check before bind_expression can replace the function (for
+        // instance getvariable) with a session-specific constant.
+        if function.stability == roastedduck_function::Stability::ConsistentWithinQuery
+            || bind_info.as_deref().is_some_and(FunctionData::requires_rebind)
+        {
+            roastedduck_function::client::note_session_dependency();
+        }
         if let Some(bind_expression) = &function.bind_expression
             && let Some(value) = bind_expression(bind_info.as_deref(), &argument_types)?
         {

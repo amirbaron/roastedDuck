@@ -361,6 +361,16 @@ fn unary_text(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) 
     })
 }
 
+/// EPOCH is a duration from a fixed instant, independent of the
+/// session calendar. This also holds for a struct of epoch fields.
+fn part_calendar(input: &BindInput<'_>, parts: &[Part]) -> BindData {
+    if parts.iter().all(|part| matches!(part, Part::Epoch)) {
+        BindData::new("UTC", "gregorian")
+    } else {
+        BindData::from_client(input.client)
+    }
+}
+
 /// `ICUDatePart::BindUnaryDatePart`: the adapter of the part the function is named after.
 fn bind_unary_date_part(
     function: &mut ScalarFunction,
@@ -373,7 +383,7 @@ fn bind_unary_date_part(
         Adapter::Double(part_code_double_factory(part)?)
     };
     Ok(Some(Arc::new(BindAdapterData {
-        data: BindData::from_client(input.client),
+        data: part_calendar(input, &[part]),
         adapter: Some(adapter),
     })))
 }
@@ -429,7 +439,7 @@ fn bind_binary_date_part(
             kernel(&args, state, result)
         });
         return Ok(Some(Arc::new(BindAdapterData {
-            data: BindData::from_client(input.client),
+            data: part_calendar(input, &[part]),
             adapter: Some(adapter),
         })));
     }
@@ -611,7 +621,7 @@ fn bind_struct(
     function.erase_argument(0);
     function.return_type = LogicalType::struct_type(struct_children);
     Ok(Some(Arc::new(BindStructData {
-        data: BindData::from_client(input.client),
+        data: part_calendar(input, &part_codes),
         part_codes,
     })))
 }
