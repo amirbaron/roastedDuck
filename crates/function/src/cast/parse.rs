@@ -454,12 +454,16 @@ impl<W: WideInt> NumberState for WideIntState<W, W::Intermediate> {
         let shift = e - self.decimal_total_digits as i32;
         if shift < 0 {
             if shift < -38 {
-                return false;
+                // Even the most significant stored digit is fractional.
+                // Keep it for the rounding step without computing 10^39.
+                remainder = self.decimal;
+                self.decimal = W::ZERO;
+            } else {
+                let (quotient, rest) = self.decimal.div_rem(W::pow10(shift.unsigned_abs()));
+                self.decimal = quotient;
+                remainder = rest;
             }
-            let (quotient, rest) = self.decimal.div_rem(W::pow10(shift.unsigned_abs()));
-            self.decimal = quotient;
-            remainder = rest;
-            self.decimal_total_digits = self.decimal_total_digits.wrapping_sub(e.unsigned_abs());
+            self.decimal_total_digits -= e.unsigned_abs();
         } else {
             if shift > 38 {
                 return false;
@@ -485,6 +489,10 @@ impl<W: WideInt> NumberState for WideIntState<W, W::Intermediate> {
     fn decimal<const NEG: bool>(&mut self, digit: u8) -> bool {
         if !self.flush() {
             return false;
+        }
+        // No further digit can affect rounding even at the largest i16 exponent.
+        if self.decimal_total_digits + self.decimal_intermediate_digits >= 32_768 {
+            return true;
         }
         // DuckDB flushes once `decimal_intermediate > (INT64_MAX - digit) / 10`, for both
         // HUGEINT and UHUGEINT.

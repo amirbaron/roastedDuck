@@ -893,7 +893,7 @@ trait FillValue: roastedduck_types::NativeType {
     /// `LossyFillCast<double>`.
     fn to_f64(self) -> f64;
     /// `InterpolateOperator::Operation`: `lo + (hi - lo) * d`.
-    fn interpolate(lo: Self, d: f64, hi: Self) -> Self;
+    fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self>;
     /// `TryExtrapolateOperator::Operation`, `None` on overflow.
     fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self>;
 }
@@ -919,19 +919,19 @@ macro_rules! fill_integer {
             fn to_f64(self) -> f64 {
                 self as f64
             }
-            fn interpolate(lo: Self, d: f64, hi: Self) -> Self {
+            fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self> {
                 // The endpoints fit even when their difference does not.
                 // Clamp before converting the result back because rounding
                 // to DOUBLE can put an endpoint outside the integer range.
                 let value = (hi as f64 - lo as f64).mul_add(d, lo as f64);
                 let (min, max) = (lo.min(hi), lo.max(hi));
-                if value <= min as f64 {
+                Ok(if value <= min as f64 {
                     min
                 } else if value >= max as f64 {
                     max
                 } else {
                     value as $ty
-                }
+                })
             }
             fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
                 if lo > hi {
@@ -951,35 +951,64 @@ macro_rules! fill_integer {
 }
 fill_integer!(i8, i16, i32, i64, u8, u16, u32, u64);
 
-macro_rules! fill_huge {
-    ($($ty:ty),*) => {$(
-        impl FillValue for $ty {
-            fn to_f64(self) -> f64 {
-                self as f64
-            }
-            fn interpolate(lo: Self, d: f64, hi: Self) -> Self {
-                f64::interpolate(lo as f64, d, hi as f64) as $ty
-            }
-            fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
-                let value = f64::interpolate(lo as f64, d, hi as f64);
-                try_cast_double!(value, $ty)
-            }
-        }
-    )*};
+fn weighted_sum(lo: f64, d: f64, hi: f64) -> f64 {
+    lo.mul_add(1.0 - d, hi * d)
 }
-fill_huge!(i128, u128);
+
+impl FillValue for i128 {
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+
+    fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self> {
+        let convert = |value: f64| {
+            roastedduck_function::cast::numeric::f64_to_i128(value)
+                .ok_or_else(|| Error::out_of_range(format!("Value {value} is out of range for HUGEINT")))
+        };
+        // Retain the exact base even when its delta is inexact in DOUBLE.
+        // If the endpoints span more than an i128, weight them separately.
+        if let Some(delta) = hi.checked_sub(lo) {
+            let offset = convert(delta as f64 * d)?;
+            lo.checked_add(offset).ok_or_else(|| {
+                Error::out_of_range(format!("Overflow in HUGEINT addition: {lo} + {offset}"))
+            })
+        } else {
+            convert(weighted_sum(lo as f64, d, hi as f64))
+        }
+    }
+
+    fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
+        try_cast_double!(weighted_sum(lo as f64, d, hi as f64), i128)
+    }
+}
+
+impl FillValue for u128 {
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+
+    fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self> {
+        let value = weighted_sum(lo as f64, d, hi as f64);
+        roastedduck_function::cast::numeric::f64_to_u128(value)
+            .ok_or_else(|| Error::out_of_range(format!("Value {value} is out of range for UHUGEINT")))
+    }
+
+    fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
+        try_cast_double!(weighted_sum(lo as f64, d, hi as f64), u128)
+    }
+}
 
 impl FillValue for f64 {
     fn to_f64(self) -> f64 {
         self
     }
-    fn interpolate(lo: Self, d: f64, hi: Self) -> Self {
+    fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self> {
         // `lo * (1.0 - d) + hi * d` as DuckDB's release build computes it (contracted to a
         // fused multiply-add).
-        lo.mul_add(1.0 - d, hi * d)
+        Ok(weighted_sum(lo, d, hi))
     }
     fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
-        Some(Self::interpolate(lo, d, hi))
+        Self::interpolate(lo, d, hi).ok()
     }
 }
 
@@ -987,12 +1016,12 @@ impl FillValue for f32 {
     fn to_f64(self) -> f64 {
         f64::from(self)
     }
-    fn interpolate(lo: Self, d: f64, hi: Self) -> Self {
+    fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self> {
         let delta = f64::from(hi - lo);
-        lo + (delta * d) as f32
+        Ok(lo + (delta * d) as f32)
     }
     fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
-        Some(Self::interpolate(lo, d, hi))
+        Self::interpolate(lo, d, hi).ok()
     }
 }
 
@@ -1093,7 +1122,7 @@ fn fill_interpolate(
             let values = column.values::<T>();
             let (y0, y1) = (values[lo], values[hi]);
             let value = if (0.0..=1.0).contains(&slope) {
-                Some(T::interpolate(y0, slope, y1))
+                Some(T::interpolate(y0, slope, y1)?)
             } else {
                 T::extrapolate(y0, slope, y1)
             };

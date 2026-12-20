@@ -408,10 +408,33 @@ fn unary_minus(ty: &LogicalType) -> ScalarFunction {
     let mut negate = function("-", vec![ty.clone()], ty.clone(), move |args, result| {
         kernel(args, result)
     });
-    if matches!(ty.id(), LogicalTypeId::TinyInt | LogicalTypeId::SmallInt | LogicalTypeId::Integer) {
-        negate.unary_monotonicity = Some(roastedduck_function::Monotonicity::NonIncreasing);
+    // Resolve types before casting arguments. A folded minimum can be
+    // widened, but the type of a column cannot depend on a row's value.
+    let promotion = match ty.id() {
+        LogicalTypeId::TinyInt => Some((i128::from(i8::MIN), LogicalType::SMALLINT)),
+        LogicalTypeId::SmallInt => Some((i128::from(i16::MIN), LogicalType::INTEGER)),
+        LogicalTypeId::Integer => Some((i128::from(i32::MIN), LogicalType::BIGINT)),
+        LogicalTypeId::BigInt => Some((i128::from(i64::MIN), LogicalType::HUGEINT)),
+        _ => None,
+    };
+    if let Some((minimum, wider)) = promotion {
+        negate = negate
+            .with_bind(move |function, input| {
+                if input.constants[0]
+                    .as_ref()
+                    .and_then(roastedduck_types::Value::as_i128)
+                    == Some(minimum)
+                {
+                    function.arguments[0] = wider.clone();
+                    function.return_type = wider.clone();
+                    set_kernel(function, negate_kernel(wider.physical_type()));
+                }
+                Ok(None)
+            })
+            .resolving_types();
     }
-    negate
+    negate.unary_monotonicity = Some(roastedduck_function::Monotonicity::NonIncreasing);
+    negate.fallible()
 }
 
 fn unbound() -> Error {

@@ -232,24 +232,6 @@ fn representable_exactly(
     }
 }
 
-/// DuckDB's `Cast::Operation<SRC, DOUBLE>` for a DECIMAL storage value.
-fn storage_to_f64(value: i128, storage: PhysicalType) -> f64 {
-    if storage == PhysicalType::Int128 {
-        super::numeric::i128_to_f64(value)
-    } else {
-        value as f64
-    }
-}
-
-/// DuckDB's `Cast::Operation<SRC, FLOAT>` for a DECIMAL storage value.
-fn storage_to_f32(value: i128, storage: PhysicalType) -> f32 {
-    if storage == PhysicalType::Int128 {
-        super::numeric::i128_to_f64(value) as f32
-    } else {
-        value as f32
-    }
-}
-
 /// The slow path of DuckDB 2.0.1's `TryCastDecimalToFloatingPoint`: the decimal's digits
 /// rounded correctly to the nearest float (`compute_float` of `fast_float`; Rust's parser
 /// rounds correctly too).
@@ -264,12 +246,12 @@ impl FromDecimal for f64 {
     fn from_decimal(unscaled: i128, storage: PhysicalType, scale: u8) -> RowResult<Self> {
         let power = double_pow10(scale);
         if scale == 0 || (scale <= 22 && representable_exactly(unscaled, storage, 1 << 53, PhysicalType::Int32)) {
-            return Ok(storage_to_f64(unscaled, storage) / power);
+            return Ok(unscaled as f64 / power);
         }
         Ok(correctly_rounded(unscaled, scale, || {
             let divisor = pow10(scale);
             let (div, rem) = (unscaled / divisor, unscaled % divisor);
-            storage_to_f64(div, storage) + storage_to_f64(rem, storage) / power
+            div as f64 + rem as f64 / power
         }))
     }
 }
@@ -280,12 +262,12 @@ impl FromDecimal for f32 {
     fn from_decimal(unscaled: i128, storage: PhysicalType, scale: u8) -> RowResult<Self> {
         let power = double_pow10(scale) as f32;
         if scale == 0 || (scale <= 10 && representable_exactly(unscaled, storage, 1 << 24, PhysicalType::Int16)) {
-            return Ok(storage_to_f32(unscaled, storage) / power);
+            return Ok(unscaled as f32 / power);
         }
         Ok(correctly_rounded(unscaled, scale, || {
             let divisor = pow10(scale);
             let (div, rem) = (unscaled / divisor, unscaled % divisor);
-            storage_to_f32(div, storage) + storage_to_f32(rem, storage) / power
+            div as f32 + rem as f32 / power
         }))
     }
 }

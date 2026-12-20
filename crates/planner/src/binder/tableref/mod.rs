@@ -8,6 +8,7 @@ use roastedduck_ast::{BaseTableRef, ColumnDataRef, ExpressionListRef, SubqueryRe
 use roastedduck_catalog::{CatalogType, EntryKind};
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_function::TableFunction;
+use roastedduck_function::logging::{LogLevel, LogScope};
 use roastedduck_types::{LogicalType, LogicalTypeId};
 
 pub(crate) mod bind_joinref;
@@ -182,8 +183,31 @@ fn bind_expression_list(
             *ty = normalize_type(ty)?;
         }
         let context = scope.context.clone();
+        let logger = context
+            .function_client
+            .logger()
+            .filter(|logger| logger.should_log(LogScope::Connection, "", LogLevel::Warning));
+        let mut warned = vec![false; types.len()];
         for row in &mut values {
             for (i, value) in row.iter_mut().enumerate() {
+                if let Some(logger) = &logger
+                    && !warned[i]
+                    && let Some((_, target_scale)) = types[i].decimal_properties()
+                    && let Some((_, source_scale)) = value.return_type.decimal_properties()
+                    && source_scale > target_scale
+                {
+                    let source = &value.return_type;
+                    logger.write_log(
+                        LogScope::Connection, "", LogLevel::Warning,
+                        &format!(
+                            "Potential loss of decimal precision while resolving a VALUES column: type {source} \
+                             is being cast to {}, reducing the scale from {source_scale} to {target_scale}. \
+                             This may cause values to be rounded. Explicitly cast all values to a compatible \
+                             DECIMAL type to avoid this warning.", types[i]
+                        ),
+                    )?;
+                    warned[i] = true;
+                }
                 let expression = std::mem::replace(
                     value,
                     crate::expression::Expression::constant(roastedduck_types::Value::default()),

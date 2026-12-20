@@ -257,8 +257,8 @@ impl UnaryAggregate for HugeintSum {
     }
 
     fn combine(source: &SumState<i128>, target: &mut SumState<i128>) -> Result<()> {
+        target.value = hugeint_add(target.value, source.value)?;
         target.is_set |= source.is_set;
-        target.value = target.value.wrapping_add(source.value);
         Ok(())
     }
 

@@ -149,50 +149,16 @@ macro_rules! small_int_to_float {
         }
     )*};
 }
-small_int_to_float!(i8, i16, i32, i64, u8, u16, u32, u64);
+small_int_to_float!(i8, i16, i32, i64, i128, u8, u16, u32, u64, u128);
 
-/// DuckDB's HUGEINT to DOUBLE conversion, which combines the two 64-bit halves (and so
-/// may round twice): `lower + upper * 2^64`, with a special case for small negatives.
+/// Convert all 128 bits in one rounding step. Splitting at bit 64
+/// loses low bits that decide which side of a midpoint the input lies on.
 pub fn i128_to_f64(value: i128) -> f64 {
-    let lower = value as u64;
-    let upper = (value >> 64) as i64;
-    if upper == -1 {
-        -((u64::MAX - lower) as f64) - 1.0
-    } else {
-        lower as f64 + upper as f64 * (u64::MAX as f64 + 1.0)
-    }
+    value as f64
 }
 
-/// DuckDB's UHUGEINT to DOUBLE conversion: `lower + upper * 2^64`.
 pub fn u128_to_f64(value: u128) -> f64 {
-    let lower = value as u64;
-    let upper = (value >> 64) as u64;
-    lower as f64 + upper as f64 * u64::MAX as f64
-}
-
-impl TryCastTo<f64> for i128 {
-    fn try_cast_to(self) -> Option<f64> {
-        Some(i128_to_f64(self))
-    }
-}
-
-impl TryCastTo<f32> for i128 {
-    fn try_cast_to(self) -> Option<f32> {
-        // Through DOUBLE, like DuckDB.
-        Some(i128_to_f64(self) as f32)
-    }
-}
-
-impl TryCastTo<f64> for u128 {
-    fn try_cast_to(self) -> Option<f64> {
-        Some(u128_to_f64(self))
-    }
-}
-
-impl TryCastTo<f32> for u128 {
-    fn try_cast_to(self) -> Option<f32> {
-        Some(u128_to_f64(self) as f32)
-    }
+    value as f64
 }
 
 /// DuckDB rounds half to even before testing the integer range. Use
@@ -231,35 +197,17 @@ float_to_int!(f64 =>
     u64: 0.0, 18_446_744_073_709_551_616.0;
 );
 
-/// DuckDB's `ConvertFloatingToBigint` (after `nearbyint`).
+/// The caller supplies the rounded input for SQL casts. Native API
+/// conversions use truncation. The signed lower bound is representable
+/// and the upper bound is exclusive in both cases.
 pub fn f64_to_i128(value: f64) -> Option<i128> {
-    if !value.is_finite()
-        || value <= -170_141_183_460_469_231_731_687_303_715_884_105_728.0
-        || value >= 1.701_411_834_604_692_3e38
-    {
-        return None;
-    }
-    let magnitude = value.abs();
-    let two_64 = u64::MAX as f64;
-    let lower = (magnitude % two_64) as u64;
-    let upper = (magnitude / two_64) as i64;
-    let result = (i128::from(upper) << 64) | i128::from(lower);
-    Some(if value < 0.0 {
-        result.wrapping_neg()
-    } else {
-        result
-    })
+    let minimum = i128::MIN as f64;
+    (minimum..-minimum).contains(&value).then_some(value as i128)
 }
 
-/// DuckDB's `ConvertFloatingToUhugeint` (after `nearbyint`).
 pub fn f64_to_u128(value: f64) -> Option<u128> {
-    if !value.is_finite() || value < 0.0 || value >= 3.402_823_669_209_385e38 {
-        return None;
-    }
-    let two_64 = u64::MAX as f64;
-    let lower = (value % two_64) as u64;
-    let upper = (value / two_64) as u64;
-    Some((u128::from(upper) << 64) | u128::from(lower))
+    // The unsigned maximum rounds up to exactly 2^128 in binary64.
+    (0.0..u128::MAX as f64).contains(&value).then_some(value as u128)
 }
 
 impl TryCastTo<i128> for f64 {

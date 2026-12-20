@@ -266,8 +266,8 @@ impl UnaryAggregate for HugeintAverage {
     }
 
     fn combine(source: &AvgState<i128>, target: &mut AvgState<i128>) -> Result<()> {
+        target.value = hugeint_add(target.value, source.value)?;
         target.count += source.count;
-        target.value = target.value.wrapping_add(source.value);
         Ok(())
     }
 
