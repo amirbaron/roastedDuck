@@ -10,6 +10,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::FunctionClient;
+use crate::logging::{LogLevel, LogScope};
+use roastedduck_types::Value;
 use roastedduck_common::{Error, Result};
 
 #[derive(Debug)]
@@ -166,5 +168,74 @@ impl<R> Drop for Pool<R> {
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
+    }
+}
+
+
+/// Per-assignment I/O when a decoder cannot claim future groups. In
+/// synchronous mode the caller works on one range alongside the helpers.
+/// The decoder waits for the batch without holding the submission lock.
+#[derive(Debug)]
+pub struct Batch<R> {
+    pool: Mutex<Pool<R>>,
+    synchronous: bool,
+    execute: fn(R) -> Result<()>,
+}
+
+impl<R: Send + 'static> Batch<R> {
+    pub fn new(client: &FunctionClient, name: &'static str, execute: fn(R) -> Result<()>) -> Self {
+        let setting = |key: &str| client.settings()?.current_setting(key).ok();
+        let workers = setting("async_threads")
+            .and_then(|value| value.as_i64())
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+            .min(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get));
+        let synchronous = setting("debug_physical_table_scan_execution_strategy")
+            .and_then(|value| value.to_varchar().ok())
+            .is_some_and(|strategy| strategy.eq_ignore_ascii_case("SYNCHRONOUS"));
+        Self {
+            pool: Mutex::new(Pool::new(workers, name, execute)),
+            synchronous,
+            execute,
+        }
+    }
+
+    pub fn run(&self, client: &Arc<FunctionClient>, mut requests: Vec<R>) -> Result<()> {
+        let count = requests.len();
+        if count == 0 {
+            return Ok(());
+        }
+        client.interrupt_check()?;
+        let caller = if self.synchronous { requests.pop() } else { None };
+        let completion = self
+            .pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .schedule(client, requests, 0)?;
+        if completion.scheduled()
+            && let Some(logger) = client.logger()
+            && logger.should_log(LogScope::Connection, "AsyncTaskSchedule", LogLevel::Debug)
+        {
+            let pool = if self.synchronous {
+                "SYNCHRONOUS_ASYNC"
+            } else {
+                "ASYNC"
+            };
+            let message = Value::struct_value(vec![
+                ("pool".into(), Value::varchar(pool)),
+                ("task_count".into(), Value::bigint(count as i64)),
+            ])
+            .to_varchar_bytes()?;
+            logger.write_log_bytes(
+                LogScope::Connection,
+                "AsyncTaskSchedule",
+                LogLevel::Debug,
+                message.as_bytes(),
+            )?;
+        }
+        if let Some(request) = caller {
+            (self.execute)(request)?;
+        }
+        completion.wait(client)
     }
 }

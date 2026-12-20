@@ -27,6 +27,7 @@ use roastedduck_function::{
     ParallelTableScan, ScalarFunction, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
     TableFunctionSet, TablePartitionInfo, TableScanState,
 };
+use roastedduck_function::scan_io::Batch;
 use roastedduck_planner::ClientContext;
 use roastedduck_csv::multi_file::schema::{parse_schema_parameter, mapping_fields, remappable};
 use roastedduck_storage::{TableFilter, TableFilterSet};
@@ -1538,6 +1539,7 @@ fn assemble_chunk(
 #[derive(Debug)]
 struct ParallelGlobal {
     read_ahead: Option<read_ahead::ReadAhead>,
+    batch: Option<Batch<crate::reader::PendingRead>>,
     logger: Option<roastedduck_function::logging::OperatorLogger>,
     cursor: Mutex<Cursor>,
     max_threads: usize,
@@ -1723,8 +1725,16 @@ fn read_parquet_init_global(
         }
         _ => usize::MAX,
     };
+    let read_ahead = read_ahead::ReadAhead::new(data);
     Ok(Arc::new(ParallelGlobal {
-        read_ahead: read_ahead::ReadAhead::new(data),
+        batch: read_ahead.is_none().then(|| {
+            Batch::new(
+                &data.client,
+                "parquet-scan-io",
+                crate::reader::PendingRead::execute,
+            )
+        }),
+        read_ahead,
         logger: op.cloned(),
         cursor: Mutex::new(cursor),
         max_threads,
@@ -1785,6 +1795,9 @@ fn read_parquet_parallel_scan(
             let next = global.next_morsel(data, column_ids)?;
             if let Some(morsel) = &next {
                 local.state = local.take_reader(data, morsel, global.logger.clone())?;
+                if let (Some(batch), Some(state)) = (&global.batch, &mut local.state) {
+                    batch.run(&data.client, state.prepare_next_group()?)?;
+                }
             }
             next
         };

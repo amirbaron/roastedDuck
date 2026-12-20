@@ -10,7 +10,7 @@ use roastedduck_buffer::{BufferManager, PrefetchRun};
 use roastedduck_common::{ErrorKind, Result};
 use roastedduck_function::FunctionClient;
 use roastedduck_function::logging::{LogLevel, LogScope};
-use roastedduck_function::scan_io::{Budget, Completion, MIN_JOB, Pool};
+use roastedduck_function::scan_io::{Batch, Budget, Completion, MIN_JOB, Pool};
 use roastedduck_storage::TableScanState;
 use roastedduck_types::Value;
 
@@ -59,8 +59,7 @@ pub(super) struct Prefetch {
     queue: Mutex<Queue>,
     progress: Condvar,
     depth: usize,
-    synchronous: bool,
-    force_single: bool,
+    batch: Option<Batch<Read>>,
 }
 
 impl Prefetch {
@@ -111,11 +110,10 @@ impl Prefetch {
             )
         });
         Some(Self {
+            batch: (depth == 0).then(|| Batch::new(&client, "native-scan-io", Read::execute)),
             client,
             buffers,
             depth,
-            synchronous,
-            force_single: mode == "DEBUG_FORCE_ALWAYS",
             queue: Mutex::new(Queue {
                 jobs: VecDeque::new(),
                 outstanding: 0,
@@ -129,29 +127,28 @@ impl Prefetch {
         })
     }
 
-    fn schedule(&self, state: &TableScanState, queue: &mut Queue) -> Result<(Completion, u64)> {
-        let runs = state.prefetch_runs()?;
-        let mut bytes = 0;
-        let mut requests = Vec::new();
-        for run in runs {
-            if self.synchronous && !self.force_single && run.block_count() == 1 {
-                continue;
-            }
-            bytes += run.bytes() as u64;
-            requests.push(Read {
+    fn requests(&self, state: &TableScanState) -> Result<Vec<Read>> {
+        Ok(state
+            .prefetch_runs()?
+            .into_iter()
+            .map(|run| Read {
                 buffers: self.buffers.clone(),
                 run,
-            });
-        }
+            })
+            .collect())
+    }
+
+    fn schedule(&self, state: &TableScanState, queue: &mut Queue) -> Result<(Completion, u64)> {
+        let requests = self.requests(state)?;
+        let bytes = requests.iter().map(|request| request.run.bytes() as u64).sum();
         let tasks = requests.len();
         let completion = queue.pool.schedule(&self.client, requests, queue.outstanding)?;
         if completion.scheduled()
             && let Some(logger) = self.client.logger()
             && logger.should_log(LogScope::Connection, "AsyncTaskSchedule", LogLevel::Debug)
         {
-            let pool = if self.depth == 0 { "ASYNC" } else { "READ_AHEAD" };
             let message = Value::struct_value(vec![
-                ("pool".into(), Value::varchar(pool)),
+                ("pool".into(), Value::varchar("READ_AHEAD")),
                 ("task_count".into(), Value::bigint(tasks as i64)),
             ])
             .to_varchar_bytes()?;
@@ -170,11 +167,10 @@ impl Prefetch {
     }
 
     pub(super) fn current(&self, state: &TableScanState) -> Result<()> {
-        let (completion, _) = {
-            let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            self.schedule(state, &mut queue)?
-        };
-        completion.wait(&self.client)
+        if let Some(batch) = &self.batch {
+            batch.run(&self.client, self.requests(state)?)?;
+        }
+        Ok(())
     }
 
     pub(super) fn acquire(
