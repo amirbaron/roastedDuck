@@ -7,7 +7,7 @@
 #   --lib cpp    link the reference C++ library, to check the harness itself
 #   --no-build   skip `cargo build` (rust only)
 # Extra Catch arguments go after `--` (e.g. `-- "Test pending statements in C API"`).
-# Env: REF (DuckDB 1.5.6 source root), CXX.
+# Env: REF (DuckDB 2.0.1 source root), CXX.
 # ROASTEDDUCK_CAPI_LIBRARY_DIR selects an already-signed immutable library directory
 # (requires --no-build); ROASTEDDUCK_CAPI_TEST_BIN_DIR preserves a separate run's binaries/logs.
 # ROASTEDDUCK_CAPI_TEST_OUTPUT_DIR relocates all harness objects/sources to external storage.
@@ -19,7 +19,10 @@
 # Test-only tooling: nothing here is part of the shipped library.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-REF="${REF:-$ROOT/.context/duckdb-download/duckdb-1.5.6}"
+REF="${REF:-${DUCKDB_REF:-$ROOT/.context/artifacts/duckdb-src/duckdb-2.0.1}}"
+TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+CAPI="$REF/test/api/capi"
+if [[ -d "$CAPI/v1" ]]; then CAPI="$CAPI/v1"; fi
 CXX="${CXX:-clang++}"
 SYSTEM="$(uname)"
 LIBRARY_NAME=libduckdb.so
@@ -47,9 +50,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# DuckDB's C API test files. Skipped files and why:
-#   test_starting_database.cpp, test_without_disabled_functions.cpp
-#       use the C++ API (DuckDB, Connection, DBConfig) beside the C API.
+# Cover every upstream v1 translation unit. Only individual cases that
+# call DuckDB's private C++ API are omitted below.
 TESTS=(
   test_capi.cpp test_capi_prepared.cpp test_capi_pending.cpp test_capi_streaming.cpp
   test_capi_values.cpp test_capi_complex_types.cpp test_capi_data_chunk.cpp test_capi_vector.cpp
@@ -61,6 +63,11 @@ TESTS=(
   test_capi_profiling.cpp test_capi_arrow.cpp test_capi_geometry.cpp test_capi_variant.cpp
   test_capi_instance_cache.cpp
 )
+if [[ "$CAPI" == */v1 ]]; then
+  TESTS+=(test_starting_database.cpp test_without_disabled_functions.cpp)
+  # Include the hidden concurrent cache case in full 2.0 runs.
+  if [[ ${#CATCH_ARGS[@]} -eq 0 ]]; then CATCH_ARGS=('*'); fi
+fi
 [[ ${#FILES[@]} -eq 0 ]] && FILES=("${TESTS[@]}")
 
 # Test cases (and `SECTION:` sections) that use the C++ API, removed from the copies of
@@ -76,13 +83,17 @@ EXCLUDED=(
   "Test DataChunk populate ArrayVector in C API"
   # reads the statements of duckdb_extracted_statements through ExtractStatementsWrapper
   "Test extract statements for \`ALTER TABLE ... ADD COLUMN ... DEFAULT\` in C API"
+  "Test extract statements for 'ALTER TABLE ... ADD COLUMN ... DEFAULT' in C API"
   # builds its table from the C++ test_all_types() type list (TestAllTypesFun)
   "Test the appender with parallel appends and multiple data types in the C API"
-  # lists the test directory through duckdb::FileSystem
-  "Test the database instance cache with case-insensitive FS"
   # builds its Arrow input with the C++ ArrowConverter and ArrowAppender
   "SECTION:test scan"
 )
+
+# Keep the frozen 1.5.6 qualification selection intact when run on the old source.
+if [[ "$CAPI" != */v1 ]]; then
+  EXCLUDED+=("Test the database instance cache with case-insensitive FS")
+fi
 
 SELECTED_LIBRARY_DIR="${ROASTEDDUCK_CAPI_LIBRARY_DIR:-}"
 if [[ -n "$SELECTED_LIBRARY_DIR" ]]; then
@@ -96,23 +107,26 @@ if [[ -n "$SELECTED_LIBRARY_DIR" ]]; then
     codesign --verify --strict "$LIBDIR/libduckdb.dylib"
   fi
 elif [[ "$LIB" == rust ]]; then
-  LIBDIR="$ROOT/target/release"
+  LIBDIR="$TARGET/release"
   if [[ $BUILD -eq 1 ]]; then
-    cargo build --release -p roastedduck-capi --manifest-path "$ROOT/Cargo.toml"
+    cargo build --locked --release -p roastedduck-capi --manifest-path "$ROOT/Cargo.toml"
   fi
   "$ROOT/scripts/sign.sh" "$LIBDIR/$LIBRARY_NAME"
 else
   LIBDIR="$REF/build/release/src"
 fi
 
-OUT="${ROASTEDDUCK_CAPI_TEST_OUTPUT_DIR:-$ROOT/target/capi-tests}"
+OUT="${ROASTEDDUCK_CAPI_TEST_OUTPUT_DIR:-$TARGET/capi-tests}"
 OBJ="$OUT/obj"
 BIN="${ROASTEDDUCK_CAPI_TEST_BIN_DIR:-$OUT/$LIB}"
 INC="$OUT/include"
-mkdir -p "$OBJ" "$BIN" "$INC"
+export CAPI_TEST_DIR="${CAPI_TEST_DIR:-$OUT/data}"
+mkdir -p "$OBJ" "$BIN" "$INC" "$CAPI_TEST_DIR"
 # capi_tester.hpp includes "test_helpers.hpp"; a copy outside test/include makes that
 # resolve to the shim instead of the C++ helpers next to it.
-cp "$REF/test/include/capi_tester.hpp" "$INC/capi_tester.hpp"
+if ! cmp -s "$REF/test/include/capi_tester.hpp" "$INC/capi_tester.hpp"; then
+  cp "$REF/test/include/capi_tester.hpp" "$INC/capi_tester.hpp"
+fi
 FLAGS=(-std=c++17 -O1 -g -w -I "$ROOT/scripts/capi-tests/shim" -I "$INC" -I "$REF/src/include"
   -I "$REF/third_party/catch" ${PLATFORM_FLAGS[@]+"${PLATFORM_FLAGS[@]}"})
 LINK_HEADER_FLAGS=()
@@ -121,7 +135,9 @@ if [[ "$(uname)" == Darwin ]]; then
 fi
 
 compile() { # source object
-  if [[ ! -f "$2" || "$1" -nt "$2" || "$ROOT/scripts/capi-tests/shim/test_helpers.hpp" -nt "$2" ]]; then
+  if [[ ! -f "$2" || "$1" -nt "$2" || "$INC/capi_tester.hpp" -nt "$2" ||
+        "$REF/src/include/duckdb.h" -nt "$2" || "$0" -nt "$2" ||
+        -n "$(find "$ROOT/scripts/capi-tests/shim" -name '*.hpp' -newer "$2" -print -quit)" ]]; then
     "$CXX" "${FLAGS[@]}" -c "$1" -o "$2"
   fi
 }
@@ -134,7 +150,7 @@ mkdir -p "$SRC"
 status=0
 for file in "${FILES[@]}"; do
   name="${file%.cpp}"
-  python3 -I "$ROOT/scripts/capi-tests/strip_cases.py" "$REF/test/api/capi/$file" "$SRC/$file.new" \
+  python3 -I "$ROOT/scripts/capi-tests/strip_cases.py" "$CAPI/$file" "$SRC/$file.new" \
     "${EXCLUDED[@]}"
   # Keep the copy's timestamp unless it changed, so the object is not rebuilt.
   if cmp -s "$SRC/$file.new" "$SRC/$file"; then rm "$SRC/$file.new"; else mv "$SRC/$file.new" "$SRC/$file"; fi
