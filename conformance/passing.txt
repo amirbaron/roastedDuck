@@ -1189,6 +1189,7 @@ test/sql/alter/add_pk/test_add_pk_gaps_in_rowids.test
 test/sql/alter/add_pk/test_add_pk_invalid_data.test
 test/sql/alter/add_pk/test_add_pk_invalid_type.test
 test/sql/alter/add_pk/test_add_pk_local_null.test
+test/sql/alter/add_pk/test_add_pk_naming_conflict.test
 test/sql/alter/add_pk/test_add_pk_reclaim_storage.test_slow
 test/sql/alter/add_pk/test_add_pk_rollback.test
 test/sql/alter/add_pk/test_add_pk_storage.test
@@ -1200,15 +1201,19 @@ test/sql/alter/add_pk/test_add_same_pk_twice.test
 test/sql/alter/add_unique/test_add_unique.test
 test/sql/alter/add_unique/test_add_unique_wal.test
 test/sql/alter/alter_col/test_drop_not_null.test
+test/sql/alter/alter_col/test_drop_not_null_primary_key.test
+test/sql/alter/alter_col/test_not_null_in_tran.test
 test/sql/alter/alter_col/test_not_null_multi_tran.test
 test/sql/alter/alter_col/test_set_collate.test
 test/sql/alter/alter_col/test_set_not_null.test
+test/sql/alter/alter_col/test_set_not_null_after_delete.test
 test/sql/alter/alter_schema_set_schema_options.test
 test/sql/alter/alter_table_if_exists_tostring.test
 test/sql/alter/alter_table_nullability_requires_column.test
 test/sql/alter/alter_table_set_partitioned_by.test
 test/sql/alter/alter_table_set_sorted_by.test
 test/sql/alter/alter_table_set_table_options.test
+test/sql/alter/alter_type/alter_type_concurrent_committed_update.test
 test/sql/alter/alter_type/alter_type_distinct_stats.test
 test/sql/alter/alter_type/alter_type_failed_cast_keeps_table_usable.test
 test/sql/alter/alter_type/alter_type_struct.test
@@ -1217,6 +1222,7 @@ test/sql/alter/alter_type/test_alter_type_active_transaction_visibility.test
 test/sql/alter/alter_type/test_alter_type_check.test
 test/sql/alter/alter_type/test_alter_type_dependencies.test
 test/sql/alter/alter_type/test_alter_type_expression.test
+test/sql/alter/alter_type/test_alter_type_incorrect.test
 test/sql/alter/alter_type/test_alter_type_index.test
 test/sql/alter/alter_type/test_alter_type_local.test
 test/sql/alter/alter_type/test_alter_type_multi_column.test
@@ -1224,6 +1230,7 @@ test/sql/alter/alter_type/test_alter_type_not_null.test
 test/sql/alter/alter_type/test_alter_type_rollback.test
 test/sql/alter/alter_type/test_alter_type_transactions.test
 test/sql/alter/alter_type/test_alter_type_unique.test
+test/sql/alter/alter_type/test_alter_type_using_not_null.test
 test/sql/alter/alter_type/test_alter_type_with_generated_column.test
 test/sql/alter/default/drop_default.test
 test/sql/alter/default/test_set_default.test
@@ -1232,6 +1239,7 @@ test/sql/alter/drop_col/test_drop_col_check.test
 test/sql/alter/drop_col/test_drop_col_check_next.test
 test/sql/alter/drop_col/test_drop_col_concurrent_dml_conflict.test
 test/sql/alter/drop_col/test_drop_col_dotted_name.test
+test/sql/alter/drop_col/test_drop_col_failure.test
 test/sql/alter/drop_col/test_drop_col_index.test
 test/sql/alter/drop_col/test_drop_col_not_null.test
 test/sql/alter/drop_col/test_drop_col_not_null_next.test
@@ -1243,7 +1251,10 @@ test/sql/alter/drop_col/test_drop_col_with_generated_cols.test
 test/sql/alter/drop_constraint.test
 test/sql/alter/list/add_column_in_struct.test
 test/sql/alter/list/drop_column_in_struct.test
+test/sql/alter/list/rename_column_in_struct.test
 test/sql/alter/map/add_column_in_struct.test
+test/sql/alter/map/drop_column_in_struct.test
+test/sql/alter/map/rename_column_in_struct.test
 test/sql/alter/rename_col/test_rename_col.test
 test/sql/alter/rename_col/test_rename_col_check.test
 test/sql/alter/rename_col/test_rename_col_dependencies.test
@@ -1264,6 +1275,7 @@ test/sql/alter/rename_table/test_rename_table_constraints.test
 test/sql/alter/rename_table/test_rename_table_incorrect.test
 test/sql/alter/rename_table/test_rename_table_many_transactions.test
 test/sql/alter/rename_table/test_rename_table_transactions.test
+test/sql/alter/rename_table/test_rename_table_view.test
 test/sql/alter/rename_table/test_rename_table_with_dependency_check.test
 test/sql/alter/rename_table/test_rename_table_with_insert_transaction.test
 test/sql/alter/rename_view/test_rename_view.test
@@ -1702,9 +1714,11 @@ test/sql/connect/connect_quack.test
 test/sql/connect/connect_string_ephemeral.test
 test/sql/connect/connect_syntax.test
 test/sql/connect/disconnect_aborted_transaction.test
+test/sql/constraints/check/check_qualified_names.test
 test/sql/constraints/check/check_struct.test
 test/sql/constraints/check/test_check.test
 test/sql/constraints/check/test_update_check_non_updated_columns.test
+test/sql/constraints/foreignkey/fk_19469.test
 test/sql/constraints/foreignkey/fk_20530.test
 test/sql/constraints/foreignkey/fk_4309.test
 test/sql/constraints/foreignkey/fk_4365.test
@@ -1727,8 +1741,11 @@ test/sql/constraints/foreignkey/test_fk_multiple.test
 test/sql/constraints/foreignkey/test_fk_on_view_error.test
 test/sql/constraints/foreignkey/test_fk_pk_multi_transaction_delete.test
 test/sql/constraints/foreignkey/test_fk_rollback.test
+test/sql/constraints/foreignkey/test_fk_self_reference_export.test
+test/sql/constraints/foreignkey/test_fk_self_referencing.test
 test/sql/constraints/foreignkey/test_fk_temporary.test
 test/sql/constraints/foreignkey/test_fk_tpch.test_slow
+test/sql/constraints/foreignkey/test_fk_transaction.test
 test/sql/constraints/foreignkey/test_fk_with_attached_db.test
 test/sql/constraints/foreignkey/test_foreignkey.test
 test/sql/constraints/primarykey/test_pk_append_many_duplicates.test_slow
@@ -3297,7 +3314,10 @@ test/sql/index/art/create_drop/test_art_drop_index.test
 test/sql/index/art/create_drop/test_art_invalid_create_index.test
 test/sql/index/art/create_drop/test_art_long_keys.test_slow
 test/sql/index/art/create_drop/test_art_many_versions.test
+test/sql/index/art/create_drop/test_art_recreate_unique_index_local_identity.test
 test/sql/index/art/create_drop/test_art_single_value.test
+test/sql/index/art/create_index_session_dependent.test
+test/sql/index/art/create_index_time_zone_dependent.test
 test/sql/index/art/index_bind_failure_retry.test
 test/sql/index/art/index_macro_dependency.test
 test/sql/index/art/insert_update_delete/test_art_linear_insert.test_slow
@@ -3318,7 +3338,9 @@ test/sql/index/art/issues/test_art_fuzzer.test
 test/sql/index/art/issues/test_art_fuzzer_persisted.test
 test/sql/index/art/issues/test_art_internal_issue_4742.test
 test/sql/index/art/issues/test_art_issue_21394.test
+test/sql/index/art/issues/test_art_issue_23929.test
 test/sql/index/art/issues/test_art_issue_24246.test
+test/sql/index/art/issues/test_art_issue_25155.test
 test/sql/index/art/issues/test_art_issue_4976.test
 test/sql/index/art/issues/test_art_issue_6603.test
 test/sql/index/art/issues/test_art_issue_6799.test
@@ -3364,6 +3386,7 @@ test/sql/index/art/scan/test_art_scan_normal_to_nested.test
 test/sql/index/art/scan/test_art_scan_thresholds.test
 test/sql/index/art/scan/test_hash_join_in_filter_index_scan.test
 test/sql/index/art/scan/test_in_filter_index_scan.test
+test/sql/index/art/scan/test_not_distinct_index_scan.test
 test/sql/index/art/scan/test_random_uuid.test
 test/sql/index/art/storage/art_reloaded_buffer_initialization.test
 test/sql/index/art/storage/test_art_allocator_bitmap_checkpoint.test
@@ -3377,6 +3400,7 @@ test/sql/index/art/storage/test_art_checkpoint.test
 test/sql/index/art/storage/test_art_checkpoint_delta_revert_stress.test_slow
 test/sql/index/art/storage/test_art_corrupt_pointer.test
 test/sql/index/art/storage/test_art_duckdb_versions.test
+test/sql/index/art/storage/test_art_if_not_exists_constraint_name.test
 test/sql/index/art/storage/test_art_import.test
 test/sql/index/art/storage/test_art_import_export.test
 test/sql/index/art/storage/test_art_list_sort_checkpoint_on_close.test
@@ -3418,7 +3442,9 @@ test/sql/index/art/vacuum/test_art_vacuum_integers.test_slow
 test/sql/index/art/vacuum/test_art_vacuum_persisted_nested_leaf.test
 test/sql/index/art/vacuum/test_art_vacuum_rollback.test
 test/sql/index/art/vacuum/test_art_vacuum_strings.test_slow
+test/sql/index/create_index_options.test
 test/sql/index/index_key_collation.test
+test/sql/index/rollback_comment_on_index.test
 test/sql/insert/big_insert_rollback.test_slow
 test/sql/insert/insert_by_name.test
 test/sql/insert/insert_from_many_grouping_sets.test
@@ -3937,6 +3963,7 @@ test/sql/optimizer/test_common_subplan_nested_bindings.test
 test/sql/optimizer/test_common_subplan_projection_maps.test
 test/sql/optimizer/test_common_subplan_table_filters.test
 test/sql/optimizer/test_duplicate_groups_optimizer.test
+test/sql/optimizer/test_fd_derived_groups.test
 test/sql/optimizer/test_in_rewrite_rule.test
 test/sql/optimizer/test_no_pushdown_cast_into_cte.test
 test/sql/optimizer/test_not_comparison_simplification.test
@@ -5429,6 +5456,8 @@ test/sql/storage/wal/wal_replay_default_database.test
 test/sql/storage/wal/wal_replay_pending_index_dropped_table.test
 test/sql/storage/wal/wal_replay_unbound_index_attach_autocheckpoint.test
 test/sql/storage/wal/wal_replay_unbound_index_autocheckpoint.test
+test/sql/storage/wal/wal_replay_unbound_index_bind_failure_no_replays.test
+test/sql/storage/wal/wal_replay_unbound_index_bind_failure_retryable.test
 test/sql/storage/wal/wal_replay_unbound_index_create_index_during_wal.test
 test/sql/storage/wal/wal_replay_unbound_index_generated_column.test
 test/sql/storage/wal/wal_replay_unbound_index_mixed_inserts.test
@@ -5606,6 +5635,7 @@ test/sql/table_function/duckdb_constraints.test
 test/sql/table_function/duckdb_constraints_fk.test
 test/sql/table_function/duckdb_constraints_issue11284.test
 test/sql/table_function/duckdb_constraints_issue12863.test
+test/sql/table_function/duckdb_constraints_struct_check.test
 test/sql/table_function/duckdb_databases.test
 test/sql/table_function/duckdb_dependencies.test
 test/sql/table_function/duckdb_dialects.test
@@ -5762,6 +5792,7 @@ test/sql/transactions/statement-preprocessor/multistatement_is_transactional_cha
 test/sql/transactions/statement-preprocessor/multistatement_is_transactional_chained_PRAGMA.test
 test/sql/transactions/statement-preprocessor/multistatement_is_transactional_chained_PRAGMA_BEGIN.test
 test/sql/transactions/statement-preprocessor/pivot_is_handled_correctly.test
+test/sql/transactions/test_alter_preserves_delete_indexes.test
 test/sql/transactions/test_alter_sequence_ownership_conflict.test
 test/sql/transactions/test_alter_sequence_ownership_conflict2.test
 test/sql/transactions/test_alter_sequence_ownership_conflict3.test
@@ -5772,8 +5803,10 @@ test/sql/transactions/test_commit_constraint_violation.test
 test/sql/transactions/test_create_drop_conflict.test
 test/sql/transactions/test_create_drop_conflict_variation1.test
 test/sql/transactions/test_create_drop_conflict_variation2.test
+test/sql/transactions/test_ddl_after_dml.test
 test/sql/transactions/test_from_update_conflict.test
 test/sql/transactions/test_index_abort.test
+test/sql/transactions/test_index_delete_cleanup_non_main_storage.test
 test/sql/transactions/test_index_huge_aborted_append.test
 test/sql/transactions/test_index_large_aborted_append.test
 test/sql/transactions/test_index_local_update.test
