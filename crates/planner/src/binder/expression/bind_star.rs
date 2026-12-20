@@ -62,24 +62,91 @@ pub fn is_qualified_count_star(expr: &ParsedExpression) -> bool {
         && is_qualified_star(&arguments[0].expression)
 }
 
-/// `Binder::TryRewriteQualifiedCountStar`: DuckDB 2.0 parses `COUNT(tbl.*)` with its star
-/// and counts every row of `tbl` except the rows an outer join NULL-extended. roastedDuck's
-/// bind context does not track NULL-extended bindings yet (milestone M4), so every row
-/// counts: `count()`, named after the original expression.
-pub fn try_rewrite_qualified_count_star(expr: &ParsedExpression) -> Option<ParsedExpression> {
+/// `GetCountStarArgument`. A visible virtual row ID distinguishes a real
+/// all-NULL row from padding. Without one, test the row's visible columns.
+fn count_star_argument(
+    binder: &crate::binder::Binder,
+    star: &StarExpression,
+    location: Option<u64>,
+) -> Result<Option<ParsedExpression>> {
+    use crate::binder::{BindingAlias, BindingKind};
+    use crate::operator::COLUMN_IDENTIFIER_ROW_ID;
+
+    let context = &binder.bind_context;
+    if context.bindings().is_empty() {
+        // Verifying a macro definition, before a table is in scope.
+        return Ok(None);
+    }
+    let binding = match context.binding_index_for(&BindingAlias::new(&star.relation_name))? {
+        Ok(index) => &context.bindings()[index],
+        Err(error) => {
+            // A qualified star can also refer to a struct column.
+            let Some(binding) = context.matching_binding(&star.relation_name, location)? else {
+                return Err(error.with_position(location));
+            };
+            return Ok(binding.null_extended.then(|| {
+                ParsedExpression::column_ref([binding.alias_name().clone(), star.relation_name.clone()])
+            }));
+        }
+    };
+    if !binding.null_extended {
+        return Ok(None);
+    }
+    if let BindingKind::Table { virtual_columns, .. } = &binding.kind
+        && let Some((_, name, _)) = virtual_columns
+            .iter()
+            .find(|(id, _, _)| *id == COLUMN_IDENTIFIER_ROW_ID)
+        && binding.binding_index(name) == Some(COLUMN_IDENTIFIER_ROW_ID)
+    {
+        return Ok(Some(ParsedExpression::column_ref([binding.alias_name().clone(), name.clone()])));
+    }
+    let columns = context.generate_all_column_expressions(star, binder.binding_mode())?;
+    let children = columns
+        .into_iter()
+        .map(|column| ParsedExpression::operator(ExpressionType::OperatorIsNotNull, vec![column]))
+        .collect();
+    let present = ParsedExpression::new(
+        ExpressionType::ConjunctionOr,
+        ParsedExpressionKind::Conjunction(roastedduck_ast::ConjunctionExpression { children }),
+    );
+    Ok(Some(ParsedExpression::new(
+        ExpressionType::CaseExpr,
+        ParsedExpressionKind::Case(roastedduck_ast::CaseExpression {
+            case_checks: vec![roastedduck_ast::CaseCheck {
+                when_expr: Box::new(present),
+                then_expr: Box::new(ParsedExpression::constant(Value::bigint(1))),
+            }],
+            else_expr: Box::new(ParsedExpression::constant(Value::null(LogicalType::SQLNULL))),
+        }),
+    )))
+}
+
+/// Count every row of tbl except those introduced by NULL extension.
+pub fn try_rewrite_qualified_count_star(
+    binder: &crate::binder::Binder,
+    expr: &ParsedExpression,
+) -> Result<Option<ParsedExpression>> {
     if !is_qualified_count_star(expr) {
-        return None;
+        return Ok(None);
     }
     let mut result = expr.clone();
     if result.alias.is_empty() {
         result.alias = expr.to_sql_bytes();
     }
-    match &mut result.kind {
-        ParsedExpressionKind::Function(function) => function.arguments.clear(),
-        ParsedExpressionKind::Window(window) => window.arguments.clear(),
-        _ => {}
+    let arguments = match &mut result.kind {
+        ParsedExpressionKind::Function(function) => &mut function.arguments,
+        ParsedExpressionKind::Window(window) => &mut window.arguments,
+        _ => return Ok(None),
+    };
+    let ParsedExpressionKind::Star(star) = &arguments[0].expression.kind else {
+        return Ok(None);
+    };
+    if let Some(column) = count_star_argument(binder, star, expr.query_location)? {
+        arguments[0] = roastedduck_ast::FunctionArgument::new(column);
+    } else {
+        arguments.clear();
     }
-    Some(result)
+    Ok(Some(result))
 }
 
 /// Finds the star of `expr` (DuckDB's `FindStarExpression`); a `*` inside COLUMNS is

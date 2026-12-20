@@ -875,7 +875,9 @@ impl ExpressionBinder for SelectBinder<'_> {
         functions: &AggregateFunctionSet,
         depth: u64,
     ) -> Result<BindResult> {
-        if let Some(count_star) = crate::binder::expression::bind_star::try_rewrite_qualified_count_star(expr) {
+        if let Some(count_star) =
+            crate::binder::expression::bind_star::try_rewrite_qualified_count_star(self.base.binder, expr)?
+        {
             *expr = count_star;
         }
         self.bind_select_aggregate(expr, functions, depth)
@@ -907,7 +909,9 @@ impl ExpressionBinder for SelectBinder<'_> {
         if matches!(self.role, SelectRole::Having { .. }) {
             return Err(unsupported(expr, "HAVING clause cannot contain window functions!").error);
         }
-        if let Some(count_star) = crate::binder::expression::bind_star::try_rewrite_qualified_count_star(expr) {
+        if let Some(count_star) =
+            crate::binder::expression::bind_star::try_rewrite_qualified_count_star(self.base.binder, expr)?
+        {
             *expr = count_star;
         }
         self.bind_select_window(expr, depth)

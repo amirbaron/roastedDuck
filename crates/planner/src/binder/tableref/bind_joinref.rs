@@ -434,6 +434,19 @@ pub fn bind_bound_join(
         }
     }
 
+    // Retain null-extension through nested joins. A derived table creates
+    // a new binding of its own, whose rows are once again all present.
+    let full = join_type == JoinType::Outer || ref_type == JoinRefType::Positional;
+    if full || join_type == JoinType::Left {
+        for binding in right_binder.bind_context.bindings_mut() {
+            binding.null_extended = true;
+        }
+    }
+    if full || join_type == JoinType::Right {
+        for binding in left_binder.bind_context.bindings_mut() {
+            binding.null_extended = true;
+        }
+    }
     let right_aliases = right_binder.bind_context.binding_aliases();
     let left_aliases = left_binder.bind_context.binding_aliases();
     scope

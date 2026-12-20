@@ -158,6 +158,8 @@ pub enum BindingKind {
 /// A relation in scope and its columns (DuckDB's `Binding`).
 #[derive(Clone, Debug)]
 pub struct Binding {
+    /// Rows from this binding may be absent on one side of an outer or positional join.
+    pub null_extended: bool,
     pub kind: BindingKind,
     pub alias: BindingAlias,
     /// The table index of the relation's columns.
@@ -177,6 +179,7 @@ impl Binding {
         index: u64,
     ) -> Result<Self> {
         let mut binding = Self {
+            null_extended: false,
             kind,
             alias,
             index,
