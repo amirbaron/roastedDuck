@@ -126,6 +126,7 @@ fn extract(
         },
     )
     .with_bind(bind)
+    .resolving_types()
 }
 
 /// `struct_extract(struct, 'name')` under `name`.

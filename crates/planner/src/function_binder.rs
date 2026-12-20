@@ -729,6 +729,11 @@ impl<'a> FunctionBinder<'a> {
                 // errors of a `resolve_types` callback are raised (`round(x, NULL::INTEGER)`:
                 // the precision must not be NULL); DuckDB does not run other binds here, so
                 // their errors are not.
+                // An unconstrained ANY result supplied only by a bind callback
+                // (e.g. union_extract) has no resolved type at NULL folding time.
+                if function.return_type.id() == LogicalTypeId::Any && !function.resolves_types {
+                    return Ok(Ok(Expression::constant(Value::null(LogicalType::SQLNULL))));
+                }
                 let resolves_types = function.resolves_types;
                 let bound = self.bind_scalar_overload(function, children, is_operator);
                 let resolved = if resolves_types {

@@ -232,7 +232,8 @@ pub fn concat_operator_functions() -> ScalarFunctionSet {
         LogicalType::ANY,
         unbound_concat(),
     )
-    .with_bind(|function, input| bind_concat(function, input, true));
+    .with_bind(|function, input| bind_concat(function, input, true))
+    .resolving_types();
     let mut set = ScalarFunctionSet::new("||");
     set.add(function);
     set

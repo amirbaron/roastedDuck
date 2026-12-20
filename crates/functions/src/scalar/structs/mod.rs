@@ -228,6 +228,13 @@ fn check_struct_argument(
             "Missing required arguments for {name} function."
         )));
     };
+    if input
+        .argument_types
+        .iter()
+        .any(|ty| ty.id() == LogicalTypeId::Unknown)
+    {
+        return Err(crate::parameter_not_resolved());
+    }
     if first.id() != LogicalTypeId::Struct {
         return Err(Error::invalid_input(roastedduck_common::byte_format!(
             "The first argument to {name} must be a STRUCT"
@@ -245,7 +252,7 @@ fn check_struct_argument(
 pub fn struct_insert_functions() -> ScalarFunctionSet {
     let mut function = ScalarFunction::new(
         "struct_insert",
-        Vec::new(),
+        vec![LogicalType::ANY],
         LogicalType::simple(LogicalTypeId::Struct),
         |args, _, result| {
             let constant = all_constant(args.columns());
@@ -302,7 +309,7 @@ impl FunctionData for StructUpdateLayout {
 pub fn struct_update_functions() -> ScalarFunctionSet {
     let mut function = ScalarFunction::new(
         "struct_update",
-        Vec::new(),
+        vec![LogicalType::ANY],
         LogicalType::simple(LogicalTypeId::Struct),
         |args, state, result| {
             let layout = state
@@ -332,7 +339,7 @@ pub fn struct_update_functions() -> ScalarFunctionSet {
                 .iter()
                 .any(|(other, _)| lower(other) == lower(alias))
             {
-                return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                return Err(Error::binder(roastedduck_common::byte_format!(
                     "Duplicate named argument provided for {alias}"
                 )));
             }

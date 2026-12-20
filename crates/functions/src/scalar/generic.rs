@@ -283,6 +283,7 @@ pub fn constant_or_null_functions() -> ScalarFunctionSet {
         function.return_type = input.argument_types[0].clone();
         Ok(Some(Arc::new(ConstantValue(value.clone()))))
     });
+    function.resolves_types = true;
     function.varargs = Some(LogicalType::ANY);
     set("constant_or_null", vec![function])
 }
