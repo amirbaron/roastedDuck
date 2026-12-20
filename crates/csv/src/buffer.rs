@@ -142,6 +142,7 @@ struct LoggedFile {
 
 impl Read for LoggedFile {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        roastedduck_function::debug_fs::delay().map_err(std::io::Error::other)?;
         let read = self.file.read(buffer)?;
         if let Some(logger) = &self.logger {
             logger.read(read as u64, self.position);
@@ -238,6 +239,7 @@ impl CsvFileHandle {
                 true,
             )
         } else {
+            roastedduck_function::debug_fs::delay()?;
             let file = File::open(roastedduck_function::file_system::local_reader_path(path)?)
                 .map_err(|error| open_error(path, &error))?;
             let metadata = file.metadata().map_err(|error| open_error(path, &error))?;

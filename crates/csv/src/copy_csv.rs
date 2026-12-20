@@ -344,6 +344,7 @@ impl CsvSink {
         let file = if roastedduck_function::registered_files::lookup(path).is_some() {
             roastedduck_function::registered_files::Output::create(path)?
         } else {
+            roastedduck_function::debug_fs::delay()?;
             roastedduck_function::registered_files::Output::Local(
                 File::create(roastedduck_function::file_system::native_path(path)?)
                     .map_err(|error| crate::buffer::open_error(path, &error))?,

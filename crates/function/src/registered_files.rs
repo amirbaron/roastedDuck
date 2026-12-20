@@ -231,6 +231,7 @@ impl Output {
     }
     pub fn create(path: &[u8]) -> Result<Self> {
         crate::file_system::verify_can_write(path)?;
+        crate::debug_fs::delay()?;
         if let Some(fs) = lookup(path) {
             return fs.open(path, true).map(|h| Self::Registered(Cursor::new(h)));
         }
@@ -241,6 +242,7 @@ impl Output {
 }
 impl Write for Output {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        crate::debug_fs::delay().map_err(std::io::Error::other)?;
         match self {
             Self::Local(file) => file.write(bytes),
             Self::Registered(file) => file.write(bytes),

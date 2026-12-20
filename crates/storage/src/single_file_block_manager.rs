@@ -86,6 +86,7 @@ impl FileHandle {
     /// Reads `buffer.len()` bytes at `location`; the running query counts them
     /// (`FileHandle::Read`'s `TOTAL_BYTES_READ`).
     fn read_at(&self, buffer: &mut [u8], location: u64) -> Result<()> {
+        roastedduck_function::debug_fs::delay()?;
         add_to_counter(MetricType::TotalBytesRead, buffer.len() as u64);
         if let Some(logger) = &self.logger {
             logger.read(buffer.len() as u64, location);
@@ -168,6 +169,7 @@ impl FileHandle {
     /// Writes `buffer` at `location`; the running query counts the bytes
     /// (`FileHandle::Write`'s `TOTAL_BYTES_WRITTEN`).
     fn write_at(&self, buffer: &[u8], location: u64) -> Result<()> {
+        roastedduck_function::debug_fs::delay()?;
         self.write_parts_at(&[], buffer, location)
     }
 

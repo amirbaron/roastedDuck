@@ -145,6 +145,7 @@ impl FileSink {
         let file = if roastedduck_function::registered_files::lookup(path).is_some() {
             roastedduck_function::registered_files::Output::create(path)?
         } else {
+            roastedduck_function::debug_fs::delay()?;
             let file =
                 File::create(roastedduck_function::file_system::native_path(path)?).map_err(|error| {
                     Error::new_bytes(

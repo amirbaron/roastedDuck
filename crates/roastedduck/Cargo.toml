@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Only the SQL logic test driver requests the filesystem delay model.
+debug-fs = ["roastedduck-function/debug-fs"]
+
 [dependencies]
 apache-avro = { version = "0.23", default-features = false }
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std"] }

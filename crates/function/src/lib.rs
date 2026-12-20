@@ -24,6 +24,7 @@ pub fn division_by_zero_message(expression: &str) -> String {
 pub mod aggregate;
 pub mod bignum;
 pub mod caching_file_system;
+pub mod debug_fs;
 pub mod cast;
 pub mod client;
 pub use client::ObjectCache;

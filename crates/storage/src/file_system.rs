@@ -59,6 +59,7 @@ impl DatabaseFileSystem {
         use crate::database_io::FileIoMode;
 
         self.verify_enabled().map_err(io::Error::other)?;
+        roastedduck_function::debug_fs::delay().map_err(io::Error::other)?;
         if let Some(fs) = &self.registered {
             if mode != FileIoMode::Buffered {
                 return Err(io::Error::new(
@@ -202,6 +203,7 @@ impl StorageFile {
 }
 impl Read for StorageFile {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        roastedduck_function::debug_fs::delay().map_err(io::Error::other)?;
         match self {
             Self::Local(file) => file.read(bytes),
             Self::Registered(file) => file.read(bytes),
@@ -210,6 +212,7 @@ impl Read for StorageFile {
 }
 impl Write for StorageFile {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        roastedduck_function::debug_fs::delay().map_err(io::Error::other)?;
         match self {
             Self::Local(file) => file.write(bytes),
             Self::Registered(file) => file.write(bytes),

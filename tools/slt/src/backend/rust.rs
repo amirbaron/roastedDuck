@@ -322,8 +322,6 @@ impl Engine for RustEngine {
         option_u64(config.config(), name).unwrap_or(default)
     }
 
-    /// Gap: the driver's static `debug_fs` test extension has no `roastedduck` equivalent, so
-    /// `require debug_fs` skips.
     fn open(&self, path: &str, config: &mut ConfigurationSnapshot) -> Result<Database, String> {
         Database::open_from_snapshot(path, config).map_err(|error| error.to_string())
     }

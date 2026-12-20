@@ -3123,6 +3123,14 @@ impl Database {
 
     /// Loads a (statically linked) extension, like `LOAD name`.
     pub fn load_extension(&self, name: &str) -> Result<ExtensionLoad> {
+        #[cfg(feature = "debug-fs")]
+        if name.eq_ignore_ascii_case("debug_fs") {
+            for option in roastedduck_function::debug_fs::options(&self.instance.object_cache) {
+                self.add_extension_option(option);
+            }
+            self.set_extension_loaded("debug_fs", "Simulate latency for filesystem operations");
+            return Ok(ExtensionLoad::Loaded);
+        }
         if let Some(extension) = StaticExtension::from_name(name) {
             self.instance.load_static_extension(extension)?;
             return Ok(ExtensionLoad::Loaded);

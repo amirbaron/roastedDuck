@@ -89,6 +89,7 @@ impl OpenFile {
     /// `LocalFileSystem::OpenFile` for reading, with its errors.
     fn open(path: &[u8], direct_io: bool) -> Result<Self> {
         crate::file_system::verify_can_access_file(path)?;
+        crate::debug_fs::delay()?;
         if let Some(fs) = crate::registered_files::lookup(path) {
             let handle = if direct_io {
                 fs.open_read_direct(path)?
@@ -158,6 +159,7 @@ impl OpenFile {
                 buffer.len()
             )));
         }
+        crate::debug_fs::delay()?;
         if let ReadFile::Registered(handle) = &self.file {
             let n = handle.read_at(location, buffer)?;
             if n != buffer.len() {

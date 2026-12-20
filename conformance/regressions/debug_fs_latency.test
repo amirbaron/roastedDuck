@@ -1,0 +1,65 @@
+# name: conformance/regressions/debug_fs_latency.test
+# description: The test filesystem initializes once on the first delayed I/O
+# group: [regressions]
+
+require skip_reload
+
+require debug_fs
+
+require parquet
+
+statement ok
+SET threads = 1
+
+statement ok
+SET async_threads = 2
+
+statement error
+SET GLOBAL debug_fs_delay_mean_ms = -1
+----
+value must be greater than or equal to 0
+
+statement error
+SET GLOBAL debug_fs_delay_stddev_ms = -1
+----
+value must be greater than or equal to 0
+
+statement ok
+SET GLOBAL debug_fs_random_seed = 7
+
+statement ok
+COPY (SELECT i FROM range(4096) t(i)) TO '{TEST_DIR}/latency.parquet' (FORMAT PARQUET)
+
+# A zero mean never consumes a seed.
+statement ok
+SET GLOBAL debug_fs_random_seed = 1234
+
+statement ok
+SET enable_logging = true
+
+statement ok
+SET GLOBAL debug_fs_delay_mean_ms = 2.0
+
+query II
+SELECT count(*), sum(i) FROM read_parquet('{TEST_DIR}/latency.parquet')
+----
+4096	8386560
+
+statement error
+SET GLOBAL debug_fs_random_seed = 42
+----
+Cannot change debug_fs_random_seed after the random engine has been initialized
+
+statement ok
+SET GLOBAL debug_fs_delay_stddev_ms = 1.0
+
+statement ok
+COPY (SELECT i FROM range(4096) t(i)) TO '{TEST_DIR}/latency.csv'
+
+statement ok
+SET GLOBAL debug_fs_delay_mean_ms = 0
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message = 'DebugFileSystem initialized with random seed: 1234'
+----
+1
