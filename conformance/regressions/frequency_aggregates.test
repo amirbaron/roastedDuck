@@ -1,0 +1,26 @@
+# Equal counts use the earliest ordering key. The NULL-only group
+# survives filtering and the regular branch reads the same input.
+statement ok
+CREATE TABLE freq(g INTEGER,v VARCHAR,n INTEGER)
+
+statement ok
+INSERT INTO freq VALUES (1,'A',2), (1,'B',1), (1,'A',4), (1,'B',3), (2,NULL,5)
+
+foreach enabled true false
+
+statement ok
+SET enable_optimizer={enabled}
+
+query ITTIT
+SELECT g, mode(v ORDER BY n), histogram(v), count(DISTINCT n), entropy(v)
+FROM freq GROUP BY g ORDER BY g
+----
+1	B	{A=2, B=2}	4	1.0
+2	NULL	NULL	1	0.0
+
+query III
+SELECT count(*), entropy(v), histogram(v) FROM freq WHERE false
+----
+0	0.0	NULL
+
+endloop

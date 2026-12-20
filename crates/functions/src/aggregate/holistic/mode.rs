@@ -200,6 +200,7 @@ fn bind_mode(
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
     let ty = input.argument_types[0].clone();
+    function.frequency = Some(roastedduck_function::aggregate::FrequencyAggregate::Mode);
     function.ops = mode_ops(&ty);
     function.clear_catalog_entry();
     function.arguments = vec![ty.clone()];
@@ -213,6 +214,7 @@ fn bind_entropy(
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
     let ty = input.argument_types[0].clone();
+    function.frequency = Some(roastedduck_function::aggregate::FrequencyAggregate::Entropy);
     function.ops = entropy_ops(&ty);
     function.clear_catalog_entry();
     function.arguments = vec![ty];

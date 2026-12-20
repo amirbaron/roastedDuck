@@ -1,6 +1,7 @@
 //! Shared plan construction for multi-stage aggregates. DISTINCT and
 //! grouping sets precede CTE inlining. Join rewrites have separate passes.
 mod distinct;
+mod frequency;
 mod grouping_sets;
 pub(crate) mod partial;
 pub(crate) mod reuse;
@@ -312,6 +313,8 @@ impl BranchInput {
 #[derive(Clone, Copy)]
 pub(crate) enum Phase {
     GroupingSets,
+    FrequencyGroups,
+    Frequency,
     Distinct,
 }
 
@@ -337,8 +340,8 @@ fn visit(
         return Ok(());
     };
     let eligible = match phase {
-        Phase::GroupingSets => (2..=1024).contains(&info.grouping_sets.len()),
-        Phase::Distinct => {
+        Phase::GroupingSets | Phase::FrequencyGroups => (2..=1024).contains(&info.grouping_sets.len()),
+        Phase::Distinct | Phase::Frequency => {
             info.grouping_sets.len() <= 1
                 && info.grouping_sets.iter().all(|set| {
                     set.len() == info.groups.len() && set.iter().copied().eq(0..info.groups.len() as u64)
@@ -352,14 +355,16 @@ fn visit(
             .iter()
             .all(|expr| matches!(expr.kind, ExpressionKind::Aggregate(_)))
         || op.expressions.is_empty()
+        || (matches!(phase, Phase::Frequency | Phase::FrequencyGroups)
+            && !op.expressions.iter().any(frequency::eligible))
         || (matches!(phase, Phase::Distinct)
             && !op.expressions.iter().any(|expr| aggregate(expr).is_distinct()))
     {
         return Ok(());
     }
     let cascade = match phase {
-        Phase::GroupingSets => grouping_sets::Cascade::plan(info, &op.expressions),
-        Phase::Distinct => None,
+        Phase::GroupingSets if !op.expressions.iter().any(frequency::eligible) => grouping_sets::Cascade::plan(info, &op.expressions),
+        _ => None,
     };
     if let Some(cascade) = &cascade
         && !can_rebind(&cascade.exports, optimizer, &op.expressions)?
@@ -380,7 +385,8 @@ fn visit(
         estimate: op.estimated_cardinality,
     };
     *op = match phase {
-        Phase::GroupingSets => grouping_sets::rewrite(&rewrite, info, child, replacements, cascade.as_ref())?,
+        Phase::Frequency => frequency::rewrite(&rewrite, info, child, replacements)?,
+        Phase::GroupingSets | Phase::FrequencyGroups => grouping_sets::rewrite(&rewrite, info, child, replacements, cascade.as_ref())?,
         Phase::Distinct => distinct::rewrite(&rewrite, info, child, replacements)?,
     };
     op.resolve_operator_types()?;

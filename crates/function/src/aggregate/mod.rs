@@ -537,9 +537,19 @@ pub enum AggregateCollation {
     PushDistinct,
 }
 
+/// Ordinary aggregates implemented through per-value frequencies.
+/// Their direct kernels remain available for windows and list aggregates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrequencyAggregate {
+    Mode,
+    Entropy,
+    Histogram,
+}
+
 /// One overload of an aggregate function.
 #[derive(Clone)]
 pub struct AggregateFunction {
+    pub frequency: Option<FrequencyAggregate>,
     pub name: Arc<str>,
     pub arguments: Vec<LogicalType>,
     /// Parameters accepting names after the positional-only prefix. Display
@@ -616,6 +626,7 @@ impl AggregateFunction {
     ) -> Self {
         Self {
             name: name.into(),
+            frequency: None,
             arguments,
             named_parameters: &[],
             trailing_defaults: Vec::new(),

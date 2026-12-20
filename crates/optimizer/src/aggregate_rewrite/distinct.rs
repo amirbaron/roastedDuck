@@ -77,10 +77,10 @@ impl DistinctSet {
     }
 }
 
-struct Branch {
-    table: u64,
-    plan: LogicalOperator,
-    indices: Vec<usize>,
+pub(super) struct Branch {
+    pub(super) table: u64,
+    pub(super) plan: LogicalOperator,
+    pub(super) indices: Vec<usize>,
 }
 
 /// Expose each branch through a stable, contiguous output layout.
@@ -184,7 +184,12 @@ impl Rewrite<'_> {
         ))
     }
 
-    fn regular(&self, input: LogicalOperator, replacements: &Bindings, indices: Vec<usize>) -> Branch {
+    pub(super) fn regular(
+        &self,
+        input: LogicalOperator,
+        replacements: &Bindings,
+        indices: Vec<usize>,
+    ) -> Branch {
         let groups = self.groups.iter().map(|g| rebound(g, replacements)).collect();
         let calls = indices
             .iter()
@@ -253,6 +258,20 @@ pub(super) fn rewrite(
         let (source, mapping) = input.reader(optimizer)?;
         branches.push(rewrite.regular(source, &mapping, regular));
     }
+    assemble(rewrite, info, input, branches, replacements)
+}
+
+/// Join independent aggregate stages on the original grouping keys, then
+/// restore their result columns to the order of the source calls.
+pub(super) fn assemble(
+    rewrite: &Rewrite<'_>,
+    info: &LogicalAggregate,
+    input: BranchInput,
+    branches: Vec<Branch>,
+    replacements: &mut Bindings,
+) -> Result<LogicalOperator> {
+    let calls = rewrite.calls;
+    let optimizer = rewrite.optimizer;
     let mut outputs = vec![None; calls.len()];
     for branch in &branches {
         for (i, &original) in branch.indices.iter().enumerate() {
@@ -262,7 +281,7 @@ pub(super) fn rewrite(
     let mut branches = branches.into_iter();
     let first = branches
         .next()
-        .ok_or_else(|| Error::internal("No DISTINCT branch"))?;
+        .ok_or_else(|| Error::internal("No aggregate branch"))?;
     let joined = branches.fold(first.plan, |plan, next| rewrite.join(plan, first.table, next));
     let table = optimizer.generate_table_index();
     let mut expressions = Vec::new();
@@ -272,7 +291,7 @@ pub(super) fn rewrite(
     }
     for (i, expr) in calls.iter().enumerate() {
         replacements.insert(slot(info.aggregate_index, i), slot(table, expressions.len()));
-        let binding = outputs[i].ok_or_else(|| Error::internal("Missing DISTINCT result column"))?;
+        let binding = outputs[i].ok_or_else(|| Error::internal("Missing aggregate result column"))?;
         expressions.push(column(binding, &expr.return_type));
     }
     for i in 0..info.grouping_functions.len() {

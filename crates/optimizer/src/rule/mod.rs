@@ -11,6 +11,7 @@
 )]
 
 mod aggregate;
+pub(crate) use aggregate::order_modifier;
 pub use aggregate::apply_ordered_aggregate;
 mod arithmetic;
 mod case;

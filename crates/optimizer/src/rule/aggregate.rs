@@ -48,7 +48,7 @@ pub fn simplify_orders(
 
 /// The `create_sort_key` modifier text of an ORDER BY term (DuckDB's
 /// `BoundOrderByNode::GetOrderModifier`).
-fn order_modifier(order: &BoundOrderByNode) -> String {
+pub(crate) fn order_modifier(order: &BoundOrderByNode) -> String {
     let direction = if order.order_type == OrderType::Descending {
         "DESC"
     } else {

@@ -360,7 +360,7 @@ impl Optimizer {
     /// Optimizes `plan` (DuckDB's `ClientContext` check of `enable_optimizer` and
     /// `RequireOptimizer`, then `Optimizer::Optimize`).
     pub fn optimize(&mut self, plan: LogicalOperator) -> Result<LogicalOperator> {
-        if !self.config.enabled || matches!(plan.kind, LogicalKind::Prepare { .. }) {
+        if matches!(plan.kind, LogicalKind::Prepare { .. }) {
             let mut plan = plan;
             crate::cte_filter_pusher::clear_dependencies(&mut plan);
             return Ok(plan);
@@ -369,6 +369,12 @@ impl Optimizer {
         self.next_table_index.set(next);
         let mut plan = plan;
         finalize_column_ids(&mut plan);
+        if !self.config.enabled {
+            crate::cte_filter_pusher::clear_dependencies(&mut plan);
+            aggregate_rewrite::rewrite(self, &mut plan, Phase::FrequencyGroups)?;
+            aggregate_rewrite::rewrite(self, &mut plan, Phase::Frequency)?;
+            return Ok(plan);
+        }
         // Before anything is pushed into a secure view (2.0.1's optimizer runs this first).
         roastedduck_planner::operator::LogicalSecureView::analyze_statistics(&mut plan);
         let plan = self.run_extension_rules(plan, true)?;
@@ -500,6 +506,13 @@ impl Optimizer {
             aggregate_rewrite::rewrite(optimizer, &mut plan, Phase::GroupingSets)?;
             Ok(plan)
         })?;
+        // Frequency aggregates require their own execution stages even
+        // when the optional DISTINCT or grouping-set strategies are disabled.
+        let mut plan = plan;
+        if self.optimizer_disabled(OptimizerType::GroupingSets) {
+            aggregate_rewrite::rewrite(self, &mut plan, Phase::FrequencyGroups)?;
+        }
+        aggregate_rewrite::rewrite(self, &mut plan, Phase::Frequency)?;
         let plan = self.run(
             OptimizerType::DistinctAggregateRewrite,
             plan,
