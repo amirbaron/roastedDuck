@@ -1104,14 +1104,15 @@ impl RowGroupCollection {
 
     /// Updates rows `ids` of columns `column_ids` to `updates` (`Update`). Appends
     /// undo records even on error, so the caller can register every partial write.
-    pub fn update(
+    pub fn update<'a>(
         &self,
-        transaction: TransactionData,
+        transaction: impl Into<crate::transaction::UpdateContext<'a>>,
         ids: &[i64],
         column_ids: &[usize],
         updates: &DataChunk,
         records: &mut Vec<UpdateRecord>,
     ) -> Result<()> {
+        let transaction = transaction.into();
         self.update_vectors(
             ids,
             updates,
@@ -1126,14 +1127,15 @@ impl RowGroupCollection {
 
     /// Updates the sub-column at `column_path` of rows `ids` to `update`
     /// (`UpdateColumn`, used by WAL replay).
-    pub fn update_column(
+    pub fn update_column<'a>(
         &self,
-        transaction: TransactionData,
+        transaction: impl Into<crate::transaction::UpdateContext<'a>>,
         ids: &[i64],
         column_path: &[usize],
         update: &Vector,
         records: &mut Vec<UpdateRecord>,
     ) -> Result<()> {
+        let transaction = transaction.into();
         let updates = DataChunk::new(vec![update.clone()], ids.len());
         let top = column_path.first().copied().into_iter().collect::<Vec<_>>();
         self.update_vectors(

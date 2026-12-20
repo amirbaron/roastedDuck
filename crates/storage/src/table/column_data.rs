@@ -1539,7 +1539,7 @@ impl ColumnData {
         self.initialize_scan_with_offset(&mut state, offset)?;
         Self::prepare_result(result, count);
         let scanned = self.scan_into(None, &mut state, result, count, 0)?;
-        self.merge_committed_updates(offset, count, result);
+        self.merge_committed_updates(offset, count, result)?;
         Ok(scanned)
     }
 
@@ -1559,26 +1559,27 @@ impl ColumnData {
             return self.scan_segments(state, result, count, 0);
         }
         let scanned = self.scan_into(None, state, result, count, 0)?;
-        self.merge_committed_updates(offset, count, result);
+        self.merge_committed_updates(offset, count, result)?;
         Ok(scanned)
     }
 
-    fn merge_committed_updates(&self, offset: u64, count: usize, result: &mut Vector) {
+    fn merge_committed_updates(&self, offset: u64, count: usize, result: &mut Vector) -> Result<()> {
         if let Some(updates) = self.update_segment() {
-            updates.fetch_committed_range(offset, count as u64, result);
+            updates.fetch_committed_range(offset, count as u64, result)?;
         }
         match &self.kind {
-            ColumnKind::Standard { validity } => validity.merge_committed_updates(offset, count, result),
+            ColumnKind::Standard { validity } => validity.merge_committed_updates(offset, count, result)?,
             ColumnKind::Struct { validity, fields } => {
-                validity.merge_committed_updates(offset, count, result);
+                validity.merge_committed_updates(offset, count, result)?;
                 if let Some(children) = result.struct_children_mut() {
                     for (field, child) in fields.iter().zip(children.iter_mut()) {
-                        field.merge_committed_updates(offset, count, child);
+                        field.merge_committed_updates(offset, count, child)?;
                     }
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// The shared scan routine. `updates` is the transaction and vector index whose
@@ -1902,7 +1903,7 @@ impl ColumnData {
                 "Cannot create index with outstanding updates",
             ));
         }
-        updates.fetch_updates(transaction, vector_index, result);
+        updates.fetch_updates(transaction, vector_index, result)?;
         Ok(())
     }
 
@@ -2969,7 +2970,7 @@ impl ColumnData {
                     node.node.fetch_row(row - node.row_start, result, result_index)?;
                 }
                 if let Some(updates) = self.update_segment() {
-                    updates.fetch_row(transaction, row, result, result_index);
+                    updates.fetch_row(transaction, row, result, result_index)?;
                 }
                 if let ColumnKind::Standard { validity } = &self.kind {
                     validity.fetch_row(transaction, row, result, result_index)?;
@@ -3049,15 +3050,16 @@ impl ColumnData {
     /// Updates the sub-column at `column_path` (validity is child 0, struct fields
     /// follow) like [`ColumnData::update`] (`UpdateColumn`); the WAL logs updates per
     /// sub-column.
-    pub fn update_column(
+    pub fn update_column<'a>(
         &self,
-        transaction: TransactionData,
+        transaction: impl Into<crate::transaction::UpdateContext<'a>>,
         column_path: &[usize],
         update: &Vector,
         row_ids: &[i64],
         row_group_start: u64,
         registrations: &mut Vec<UpdateRegistration>,
     ) -> Result<()> {
+        let transaction = transaction.into();
         let Some((&first, rest)) = column_path.split_first() else {
             return self.update(transaction, update, row_ids, row_group_start, registrations);
         };
@@ -3093,14 +3095,15 @@ impl ColumnData {
     ///
     /// Appends every created transaction node to `registrations`, including changes
     /// before a later conflict. The caller must register these even on error.
-    pub fn update(
+    pub fn update<'a>(
         &self,
-        transaction: TransactionData,
+        transaction: impl Into<crate::transaction::UpdateContext<'a>>,
         update: &Vector,
         row_ids: &[i64],
         row_group_start: u64,
         registrations: &mut Vec<UpdateRegistration>,
     ) -> Result<()> {
+        let transaction = transaction.into();
         let Some(&first) = row_ids.first() else {
             return Ok(());
         };
@@ -3181,7 +3184,7 @@ impl ColumnData {
 
     fn update_internal(
         &self,
-        transaction: TransactionData,
+        transaction: crate::transaction::UpdateContext<'_>,
         update: &Vector,
         row_ids: &[i64],
         base: &Vector,
@@ -3191,7 +3194,7 @@ impl ColumnData {
         let segment = {
             let mut updates = self.updates();
             let segment =
-                Arc::clone(updates.get_or_insert_with(|| Arc::new(UpdateSegment::new(self.ty.clone()))));
+                Arc::clone(updates.get_or_insert_with(|| Arc::new(UpdateSegment::with_manager(self.ty.clone(), self.io.buffer_manager().clone()))));
             self.has_update_segment.store(true, Ordering::Release);
             segment
         };

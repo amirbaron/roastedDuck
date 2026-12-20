@@ -17,7 +17,7 @@ mod undo;
 pub use local_storage::{LocalStorage, LocalTableStorage};
 pub use participant::TransactionParticipant;
 pub use undo::{CatalogUndo, UndoProperties};
-pub(crate) use undo::{SequenceValue, UndoBuffer, UndoEntry};
+pub(crate) use undo::{SequenceValue, UndoBuffer, UndoEntry, update_info_size};
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -72,6 +72,26 @@ impl TransactionData {
 
 /// The database a transaction writes to: its name, its WAL and the address of its locks.
 type ModifiedDatabase = (roastedduck_common::ByteString, Option<Arc<WriteAheadLog>>, usize);
+
+/// A write carries its visibility snapshot and, for an update to
+/// committed rows, the transaction that owns the undo allocation.
+#[derive(Clone, Copy, Debug)]
+pub struct UpdateContext<'a> {
+    pub(crate) data: TransactionData,
+    pub(crate) owner: Option<&'a Transaction>,
+}
+
+impl From<TransactionData> for UpdateContext<'_> {
+    fn from(data: TransactionData) -> Self {
+        Self { data, owner: None }
+    }
+}
+
+impl<'a> From<&'a Transaction> for UpdateContext<'a> {
+    fn from(owner: &'a Transaction) -> Self {
+        Self { data: owner.data(), owner: Some(owner) }
+    }
+}
 
 /// A running transaction: its identity, undo log and transaction-local storage.
 #[derive(Debug)]
@@ -330,6 +350,14 @@ impl Transaction {
                 record,
             });
         }
+    }
+
+    pub(crate) fn reserve_update(
+        &self,
+        manager: &roastedduck_buffer::BufferManager,
+        type_size: usize,
+    ) -> Result<crate::table::update_segment::UpdatePin> {
+        self.undo().reserve_update(manager, type_size)
     }
 
     pub(crate) fn push_updates(&self, table: &Arc<DataTable>, records: Vec<UpdateRecord>) {
@@ -809,11 +837,15 @@ impl TransactionManager {
         let _ = transaction.rollback_participants();
         let mut state = self.lock();
         let undo = std::mem::take(&mut *transaction.undo());
-        // Rolling back only fails on internal errors; the versions are then left as they
-        // are, invisible to everyone, and blocks of optimistic writes stay in use until the
-        // database is opened again.
-        let _ = transaction.local_storage.rollback();
-        let _ = undo.rollback(transaction.transaction_id, false);
+        // Rollback can require reading a spilled update page. If that
+        // fails the shared data must not reach a checkpoint.
+        let local = transaction.local_storage.rollback();
+        let reverted = undo.rollback(transaction.transaction_id, false);
+        if let Err(error) = local.and(reverted) {
+            self.validity.invalidate(roastedduck_common::byte_format!(
+                "Failed to rollback transaction: {}", error.raw_message_bytes()
+            ));
+        }
         let cleanup = self.remove_transaction(&mut state, transaction.transaction_id);
         drop(state);
         transaction.release_checkpoint_lock();

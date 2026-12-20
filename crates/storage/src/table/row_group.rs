@@ -1291,15 +1291,16 @@ impl RowGroup {
 
     /// Updates the sub-column at `column_path` (top-level column first) of rows `ids` (all
     /// in one vector) to `update` (`RowGroup::UpdateColumn`).
-    pub fn update_column(
+    pub fn update_column<'a>(
         &self,
-        transaction: TransactionData,
+        transaction: impl Into<crate::transaction::UpdateContext<'a>>,
         update: &Vector,
         ids: &[i64],
         column_path: &[usize],
         row_group_start: u64,
         records: &mut Vec<UpdateRecord>,
     ) -> Result<()> {
+        let transaction = transaction.into();
         let (&column_index, rest) = column_path
             .split_first()
             .ok_or_else(|| Error::internal("empty column path"))?;
@@ -1326,15 +1327,16 @@ impl RowGroup {
 
     /// Updates `count` rows starting at `offset` of `ids`/`updates` (all in one vector)
     /// (`RowGroup::Update`).
-    pub fn update(
+    pub fn update<'a>(
         &self,
-        transaction: TransactionData,
+        transaction: impl Into<crate::transaction::UpdateContext<'a>>,
         updates: &DataChunk,
         ids: &[i64],
         column_ids: &[usize],
         row_group_start: u64,
         records: &mut Vec<UpdateRecord>,
     ) -> Result<()> {
+        let transaction = transaction.into();
         for (vector, &column_index) in updates.columns().iter().zip(column_ids) {
             let column = self.column(column_index)?;
             let mut registrations = Vec::new();

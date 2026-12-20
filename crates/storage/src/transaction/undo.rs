@@ -123,10 +123,15 @@ const fn undo_entry_size(size: u64) -> u64 {
     (size + UNDO_ENTRY_HEADER_SIZE).next_multiple_of(8)
 }
 
+pub(crate) fn update_info_size(type_size: usize, capacity: usize) -> u64 {
+    (UPDATE_INFO_SIZE + (4 + type_size as u64) * capacity as u64).next_multiple_of(8)
+}
+
 /// The ordered undo log of a transaction.
 #[derive(Debug, Default)]
 pub(crate) struct UndoBuffer {
     entries: Vec<UndoEntry>,
+    update_pages: crate::table::update_segment::UpdatePages,
     /// Only the successfully stamped prefix needs commit compensation.
     applied: usize,
     /// The entry of each sequence the transaction used, by sequence identity
@@ -135,6 +140,15 @@ pub(crate) struct UndoBuffer {
 }
 
 impl UndoBuffer {
+    pub(super) fn reserve_update(
+        &mut self,
+        manager: &roastedduck_buffer::BufferManager,
+        type_size: usize,
+    ) -> Result<crate::table::update_segment::UpdatePin> {
+        let size = update_info_size(type_size, STANDARD_VECTOR_SIZE);
+        self.update_pages.reserve(manager, undo_entry_size(size))
+    }
+
     pub fn push(&mut self, entry: UndoEntry) {
         self.entries.push(entry);
     }
@@ -188,7 +202,8 @@ impl UndoBuffer {
                         registration.vector_index,
                         &registration.version,
                         registration.row_group_start,
-                    ) else {
+                    )?
+                    else {
                         continue;
                     };
                     batch.switch_table(table.info())?;
@@ -274,8 +289,7 @@ impl UndoBuffer {
                 UndoEntry::Update { registration, .. } => {
                     properties.has_updates = true;
                     // `UpdateInfo::GetAllocSize`: a `sel_t` and a value per row of a vector.
-                    let row_size = 4 + registration.segment.type_size() as u64;
-                    (UPDATE_INFO_SIZE + row_size * STANDARD_VECTOR_SIZE as u64).next_multiple_of(8)
+                    update_info_size(registration.segment.type_size(), STANDARD_VECTOR_SIZE)
                 }
                 UndoEntry::Append { .. } => APPEND_INFO_SIZE,
                 UndoEntry::Sequence(_) => SEQUENCE_VALUE_SIZE,
@@ -369,7 +383,7 @@ impl UndoBuffer {
         match entry {
             UndoEntry::Catalog(change) => change.revert_commit(transaction_id),
             // Rollback below removes the append and its index keys once.
-            UndoEntry::Append { .. } => {}
+            UndoEntry::Append { .. } | UndoEntry::Sequence(_) => {}
             UndoEntry::Delete { table, record } => {
                 record
                     .version_info
@@ -377,7 +391,6 @@ impl UndoBuffer {
                 table.remove_from_indexes(&record.row_ids(), removal)?;
             }
             UndoEntry::Update { registration, .. } => registration.version.set(transaction_id),
-            UndoEntry::Sequence(_) => {}
         }
         Ok(())
     }
@@ -410,7 +423,7 @@ impl UndoBuffer {
                 UndoEntry::Update { registration, .. } => {
                     registration
                         .segment
-                        .rollback_update(registration.vector_index, &registration.version);
+                        .rollback_update(registration.vector_index, &registration.version)?;
                 }
                 UndoEntry::Sequence(_) => {}
             }

@@ -1239,7 +1239,7 @@ impl DataTable {
             let mut records = Vec::new();
             let result = self
                 .row_groups
-                .update(transaction.data(), &ids, column_ids, &chunk, &mut records);
+                .update(transaction, &ids, column_ids, &chunk, &mut records);
             transaction.push_updates(self, records);
             result?;
         }
@@ -1270,7 +1270,7 @@ impl DataTable {
         let mut records = Vec::new();
         let result =
             self.row_groups
-                .update_column(transaction.data(), row_ids, column_path, values, &mut records);
+                .update_column(transaction, row_ids, column_path, values, &mut records);
         transaction.push_updates(self, records);
         result
     }

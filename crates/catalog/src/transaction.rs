@@ -309,12 +309,12 @@ impl TransactionExt for Transaction {
             None
         };
         self.push_catalog_undo(Box::new(CatalogChange {
-            previous,
             set,
             name,
             version,
             hook,
             wal,
+            previous,
         }));
     }
 }
