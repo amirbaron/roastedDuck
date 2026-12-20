@@ -1,5 +1,5 @@
-//! The conformance ratchet: `conformance/passing.txt` lists every test file that passes on the
-//! Rust engine, and the list may only grow.
+//! The conformance ratchet protects Rust passes and skips that match the C++ reason.
+//! The list in `conformance/passing.txt` may only grow.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -66,8 +66,9 @@ pub fn read_list(path: &Path) -> io::Result<BTreeSet<String>> {
 /// Writes a ratchet list, sorted, with a short header.
 pub fn write_list(path: &Path, files: &BTreeSet<String>) -> io::Result<()> {
     let mut text = String::from(
-        "# Test files that pass on the Rust engine (see tools/slt). `slt ratchet check` (scripts/conformance.sh) fails if any of them stops passing.\n\
-         # Update with: slt ratchet update <rust-results.jsonl>\n",
+        "# Protected results include Rust passes and files both engines skip for the same reason.\n\
+         # Check with scripts/conformance.sh before updating the list.\n\
+         # Update the full list with slt ratchet update --full <rust-results.jsonl>\n",
     );
     for file in files {
         text.push_str(file);

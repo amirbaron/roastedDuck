@@ -1,5 +1,6 @@
-# Test files that pass on the Rust engine (see tools/slt). `slt ratchet check` (scripts/conformance.sh) fails if any of them stops passing.
-# Update with: slt ratchet update <rust-results.jsonl>
+# Protected results include Rust passes and files both engines skip for the same reason.
+# Check with scripts/conformance.sh before updating the list.
+# Update the full list with slt ratchet update --full <rust-results.jsonl>
 test/common/test_cast_hugeint.test
 test/common/test_cast_struct.test
 test/common/test_local_file_urls.test
@@ -267,6 +268,7 @@ test/fuzzer/public/semi_anti_join_using.test
 test/fuzzer/public/semi_join_using.test
 test/fuzzer/public/unpivot_partial_values.test
 test/fuzzer/public/unsatisfiable_filter_prune.test
+test/fuzzer/sqlsmith/bitstring_agg_overflow.test
 test/fuzzer/sqlsmith/dayofweek_overflow.test
 test/fuzzer/sqlsmith/fuzzer_window_varchar.test
 test/fuzzer/sqlsmith/generate_series_overflow.test
@@ -991,13 +993,18 @@ test/sql/aggregate/aggregates/arg_min_max_n_tpch.test
 test/sql/aggregate/aggregates/arg_min_max_nulls_last.test
 test/sql/aggregate/aggregates/arg_min_max_nulls_last_all_types.test_slow
 test/sql/aggregate/aggregates/avg_interval_large_count.test
+test/sql/aggregate/aggregates/binning.test
+test/sql/aggregate/aggregates/bitagg_memory_limit.test
 test/sql/aggregate/aggregates/bitstring_agg_empty.test
+test/sql/aggregate/aggregates/bitstring_agg_memory_limit.test
 test/sql/aggregate/aggregates/duckdb_fuzzer_4313.test
 test/sql/aggregate/aggregates/first_last_alloc_reuse.test
 test/sql/aggregate/aggregates/first_memory_usage.test_slow
 test/sql/aggregate/aggregates/first_test_all_types.test_slow
+test/sql/aggregate/aggregates/histogram_exact.test
 test/sql/aggregate/aggregates/histogram_table_function.test
 test/sql/aggregate/aggregates/histogram_test_all_types.test_slow
+test/sql/aggregate/aggregates/histogram_tpch.test_slow
 test/sql/aggregate/aggregates/lttb.test
 test/sql/aggregate/aggregates/max_n_all_types_grouped.test
 test/sql/aggregate/aggregates/mode_rewrite_memory.test
@@ -1012,6 +1019,7 @@ test/sql/aggregate/aggregates/test_aggregate_types.test
 test/sql/aggregate/aggregates/test_aggregate_types_scalar.test
 test/sql/aggregate/aggregates/test_any_value.test
 test/sql/aggregate/aggregates/test_any_value_noninlined.test
+test/sql/aggregate/aggregates/test_approx_quantile.test
 test/sql/aggregate/aggregates/test_approx_quantile_decimal.test
 test/sql/aggregate/aggregates/test_approx_quantile_timestamp_infinity.test
 test/sql/aggregate/aggregates/test_approx_quantile_timetz.test
@@ -1025,16 +1033,20 @@ test/sql/aggregate/aggregates/test_arg_min_max_strings.test_slow
 test/sql/aggregate/aggregates/test_avg.test
 test/sql/aggregate/aggregates/test_avg_timestamp_infinity.test
 test/sql/aggregate/aggregates/test_bigint_avg.test
+test/sql/aggregate/aggregates/test_binned_histogram.test
 test/sql/aggregate/aggregates/test_bit_and.test
 test/sql/aggregate/aggregates/test_bit_or.test
 test/sql/aggregate/aggregates/test_bit_xor.test
 test/sql/aggregate/aggregates/test_bitstring_agg.test
+test/sql/aggregate/aggregates/test_bitstring_agg_small_types.test
 test/sql/aggregate/aggregates/test_bool.test
 test/sql/aggregate/aggregates/test_corr.test
 test/sql/aggregate/aggregates/test_count.test
 test/sql/aggregate/aggregates/test_count_all_types.test
+test/sql/aggregate/aggregates/test_count_qualified_star.test
 test/sql/aggregate/aggregates/test_count_star.test
 test/sql/aggregate/aggregates/test_covar.test
+test/sql/aggregate/aggregates/test_decimal_aggregate_named_argument.test
 test/sql/aggregate/aggregates/test_empty_aggregate.test
 test/sql/aggregate/aggregates/test_entropy.test
 test/sql/aggregate/aggregates/test_first_last_any_ordered.test
@@ -1061,8 +1073,10 @@ test/sql/aggregate/aggregates/test_mode.test
 test/sql/aggregate/aggregates/test_null_aggregates.test
 test/sql/aggregate/aggregates/test_order_by_aggregate.test
 test/sql/aggregate/aggregates/test_ordered_aggregate_inner_error.test
+test/sql/aggregate/aggregates/test_ordered_aggregates.test
 test/sql/aggregate/aggregates/test_perfect_ht.test
 test/sql/aggregate/aggregates/test_product.test
+test/sql/aggregate/aggregates/test_quantile_cont.test
 test/sql/aggregate/aggregates/test_quantile_cont_list.test
 test/sql/aggregate/aggregates/test_quantile_disc.test
 test/sql/aggregate/aggregates/test_quantile_disc_double.test
@@ -1071,6 +1085,7 @@ test/sql/aggregate/aggregates/test_quantile_timestamp_exact.test
 test/sql/aggregate/aggregates/test_quantile_timetz.test
 test/sql/aggregate/aggregates/test_regression.test
 test/sql/aggregate/aggregates/test_reservoir_quantile_decimal.test
+test/sql/aggregate/aggregates/test_reservoir_quantile_sampling.test
 test/sql/aggregate/aggregates/test_scalar_aggr.test
 test/sql/aggregate/aggregates/test_sem.test
 test/sql/aggregate/aggregates/test_simple_filter.test
@@ -1126,7 +1141,9 @@ test/sql/aggregate/external/simple_external_aggregate.test_slow
 test/sql/aggregate/external/small_external_aggregate.test_slow
 test/sql/aggregate/first_last_nested_vectors.test
 test/sql/aggregate/group/group_by_all.test
+test/sql/aggregate/group/group_by_all_collation.test
 test/sql/aggregate/group/group_by_all_having.test
+test/sql/aggregate/group/group_by_all_having_groups.test
 test/sql/aggregate/group/group_by_all_order.test
 test/sql/aggregate/group/group_by_all_window.test
 test/sql/aggregate/group/group_by_limits.test
@@ -1135,6 +1152,7 @@ test/sql/aggregate/group/perfect_hash_corrupt_stats_wrapped_id.test
 test/sql/aggregate/group/perfect_hash_max_values.test
 test/sql/aggregate/group/perfect_ht_memory_limit.test
 test/sql/aggregate/group/test_group_by.test
+test/sql/aggregate/group/test_group_by_alias.test
 test/sql/aggregate/group/test_group_by_error.test
 test/sql/aggregate/group/test_group_by_large_string.test
 test/sql/aggregate/group/test_group_by_multi_column.test
@@ -1157,6 +1175,7 @@ test/sql/aggregate/grouping_sets/multiple_empty_grouping_sets.test
 test/sql/aggregate/grouping_sets/rollup.test
 test/sql/aggregate/having/having_alias.test
 test/sql/aggregate/having/having_without_groupby.test
+test/sql/aggregate/having/test_having.test
 test/sql/aggregate/having/test_scalar_having.test
 test/sql/aggregate/qualify/test_qualify.test
 test/sql/aggregate/qualify/test_qualify_macro.test
@@ -1685,6 +1704,7 @@ test/sql/catalog/view/view_if_not_exists.test
 test/sql/collate/collate_distinct_aggregate.test
 test/sql/collate/collate_distinct_aggregate_icu.test
 test/sql/collate/collate_filter_pushdown.test
+test/sql/collate/collate_group_by_all.test
 test/sql/collate/collate_in_subquery.test
 test/sql/collate/collate_json_ordered_aggregate.test
 test/sql/collate/collate_like.test
@@ -2792,10 +2812,12 @@ test/sql/filter/transitive_filter_bounds.test
 test/sql/function/array/array_and_map.test
 test/sql/function/array/array_cosine_distance.test
 test/sql/function/array/array_cosine_similarity.test
+test/sql/function/array/array_cosine_similarity_extreme.test
 test/sql/function/array/array_cross_product.test
 test/sql/function/array/array_distance.test
 test/sql/function/array/array_flatten.test
 test/sql/function/array/array_inner_product.test
+test/sql/function/array/array_length.test
 test/sql/function/array/array_list_functions.test
 test/sql/function/array/array_size_mismatch_argument.test
 test/sql/function/array/array_value_size_mismatch.test
@@ -2876,7 +2898,9 @@ test/sql/function/generic/hash_func.test
 test/sql/function/generic/invoke.test
 test/sql/function/generic/least_greatest_enum.test
 test/sql/function/generic/least_greatest_types.test
+test/sql/function/generic/make_type_empty_name.test
 test/sql/function/generic/null_constant_collation.test
+test/sql/function/generic/null_constant_return_type.test
 test/sql/function/generic/replace_type.test
 test/sql/function/generic/table_func_varargs.test
 test/sql/function/generic/test_approx_database_count.test
@@ -2916,6 +2940,7 @@ test/sql/function/list/aggregates/first.test
 test/sql/function/list/aggregates/histogram.test
 test/sql/function/list/aggregates/histogram_decimal.test
 test/sql/function/list/aggregates/hugeint.test
+test/sql/function/list/aggregates/incorrect.test
 test/sql/function/list/aggregates/kurtosis.test
 test/sql/function/list/aggregates/last.test
 test/sql/function/list/aggregates/mad.test
@@ -3042,6 +3067,8 @@ test/sql/function/list/repeat_list.test
 test/sql/function/list/test_lambda_with_struct_aliases.test
 test/sql/function/nested/array_extract_unnamed_struct.test
 test/sql/function/nested/test_issue_5437.test
+test/sql/function/nested/test_struct_insert.test
+test/sql/function/nested/test_struct_update.test
 test/sql/function/numeric/abs.test
 test/sql/function/numeric/bit_count_hugeint.test
 test/sql/function/numeric/decimal_mod.test
@@ -3091,6 +3118,8 @@ test/sql/function/operator/test_division_overflow.test
 test/sql/function/operator/test_in_empty_table.test
 test/sql/function/string/format_bytes.test
 test/sql/function/string/format_large_precision.test
+test/sql/function/string/hex.test
+test/sql/function/string/hex_bignum.test
 test/sql/function/string/hive_partition_component.test
 test/sql/function/string/like_unicode.test
 test/sql/function/string/md5.test
@@ -3108,10 +3137,15 @@ test/sql/function/string/regex_escape.test
 test/sql/function/string/regex_extract.test
 test/sql/function/string/regex_extract_all.test
 test/sql/function/string/regex_extract_all_struct.test
+test/sql/function/string/regex_extract_dictionary.test
 test/sql/function/string/regex_extract_empty_group_name.test
 test/sql/function/string/regex_filter_pushdown.test
+test/sql/function/string/regex_operators.test
+test/sql/function/string/regex_operators_v1_5_view.test
 test/sql/function/string/regex_replace.test
+test/sql/function/string/regex_replace_dictionary.test
 test/sql/function/string/regex_search.test
+test/sql/function/string/regex_single_byte.test
 test/sql/function/string/regexp_split_to_table.test
 test/sql/function/string/regexp_unicode_literal.test
 test/sql/function/string/sha1.test
@@ -3184,6 +3218,7 @@ test/sql/function/string/test_translate_large.test_slow
 test/sql/function/string/test_trim.test
 test/sql/function/string/test_unicode.test
 test/sql/function/string/test_url_encode.test
+test/sql/function/struct/struct_extract_null_struct.test
 test/sql/function/table/multi_file_array_parameter.test
 test/sql/function/table/query_function_null.test
 test/sql/function/table/read_duckdb_empty_projection.test
@@ -6372,6 +6407,7 @@ test/sql/types/struct/struct_cross_product.test
 test/sql/types/struct/struct_different_names.test
 test/sql/types/struct/struct_distinct.test
 test/sql/types/struct/struct_equality_bug.test
+test/sql/types/struct/struct_extract_variant.test
 test/sql/types/struct/struct_index.test
 test/sql/types/struct/struct_key_collation_and_combine.test
 test/sql/types/struct/struct_named_cast.test
