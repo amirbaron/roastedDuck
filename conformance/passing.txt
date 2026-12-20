@@ -4339,6 +4339,7 @@ test/sql/pragma/pragma_database_size_readonly.test
 test/sql/pragma/profiling/profiling_renderer_settings_null.test
 test/sql/pragma/profiling/test_all_profiling_settings.test
 test/sql/pragma/profiling/test_attach_and_checkpoint_latency.test
+test/sql/pragma/profiling/test_autocheckpoint_latency.test
 test/sql/pragma/profiling/test_checkpoint_profiling.test
 test/sql/pragma/profiling/test_commit_write_wal_latency_and_count.test
 test/sql/pragma/profiling/test_cumulative_vacuum_time.test_slow
@@ -4749,6 +4750,7 @@ test/sql/storage/checkpoint_abort_before_truncate.test_slow
 test/sql/storage/checkpoint_block_count.test_slow
 test/sql/storage/checkpoint_exactly_morsel_size.test_slow
 test/sql/storage/checkpoint_free_blocks_in_use.test_slow
+test/sql/storage/checkpoint_system_catalog.test
 test/sql/storage/checkpoint_vacuum_unbound_index.test
 test/sql/storage/checkpoint_with_pending_updates.test_slow
 test/sql/storage/checkpointed_self_append.test
@@ -4757,6 +4759,7 @@ test/sql/storage/commit_abort.test
 test/sql/storage/commit_abort_large.test_slow
 test/sql/storage/commit_abort_medium.test
 test/sql/storage/commit_index_deletes.test
+test/sql/storage/commit_out_of_memory_reverts_append.test
 test/sql/storage/compact_block_size/block_size_with_rollback.test
 test/sql/storage/compact_block_size/compact_block_size.test
 test/sql/storage/compact_block_size/compact_vector_size.test
@@ -5081,6 +5084,7 @@ test/sql/storage/corrupt/block_alloc_size_max.test
 test/sql/storage/corrupt/block_alloc_size_underflow.test
 test/sql/storage/corrupt/corrupt_catalog_entry.test
 test/sql/storage/corrupt/corrupt_encoding_overflow.test
+test/sql/storage/corrupt/index_corrupt_expression.test
 test/sql/storage/corrupt/row_group_count_mismatch.test
 test/sql/storage/ctas_limit0_insert.test
 test/sql/storage/ctas_transient_row_groups.test_slow
@@ -5096,6 +5100,7 @@ test/sql/storage/distinct_statistics_sample.test
 test/sql/storage/distinct_statistics_storage.test
 test/sql/storage/encryption/temp_files/encrypt_asof_join_merge.test_slow
 test/sql/storage/encryption/temp_files/encrypted_offloading_block_files.test_slow
+test/sql/storage/encryption/temp_files/encrypted_temp_file_size_accounting.test
 test/sql/storage/encryption/temp_files/encrypted_tmp_file_setting.test
 test/sql/storage/encryption/temp_files/encrypted_tpch_join.test_slow
 test/sql/storage/encryption/temp_files/temp_directory_enable_external_access.test
@@ -5103,6 +5108,7 @@ test/sql/storage/encryption/wal/encrypted_wal_blob_storage.test
 test/sql/storage/encryption/wal/encrypted_wal_lazy_creation.test
 test/sql/storage/encryption/wal/encrypted_wal_pragmas.test
 test/sql/storage/encryption/wal/encrypted_wal_restart.test
+test/sql/storage/evict_unpinned_without_temp_directory.test
 test/sql/storage/extended_string_stats.test
 test/sql/storage/extensions/extension_default.test
 test/sql/storage/extensions/extension_views.test
@@ -5253,6 +5259,7 @@ test/sql/storage/reclaim_space/test_reclaim_space_update_large_string.test
 test/sql/storage/relocate_metadata.test_slow
 test/sql/storage/revert_append_after_checkpoint_new_row_group.test
 test/sql/storage/revert_append_nested_list.test
+test/sql/storage/revert_append_partial_vector.test
 test/sql/storage/row_group_fetch_bulk.test
 test/sql/storage/rowid_gaps/alter_preserves_rowid_gaps.test
 test/sql/storage/rowid_gaps/append_after_gap_checkpoint.test
@@ -5296,6 +5303,7 @@ test/sql/storage/temp_directory/max_swap_space_explicit.test
 test/sql/storage/temp_directory/max_swap_space_inmemory.test
 test/sql/storage/temp_directory/max_swap_space_persistent.test
 test/sql/storage/temp_directory/max_swap_space_unlimited.test
+test/sql/storage/temp_directory/offload_failure_accounting.test
 test/sql/storage/temp_directory/offload_small_transient_segments.test
 test/sql/storage/temp_directory/offload_small_transient_segments_no_optimistic_write.test
 test/sql/storage/temp_directory/offloading_block_files.test_slow
@@ -5413,6 +5421,7 @@ test/sql/storage/update/nop_update_tpch.test_slow
 test/sql/storage/update/nop_updates.test_slow
 test/sql/storage/update/test_store_null_updates.test
 test/sql/storage/update/test_store_updates.test
+test/sql/storage/update/update_out_of_memory_statistics.test
 test/sql/storage/update/wal_restart_update_insert.test
 test/sql/storage/vacuum/repeated_deletes_and_checkpoints.test_slow
 test/sql/storage/vacuum/test_truncate_after_delete.test_slow
@@ -5765,6 +5774,7 @@ test/sql/tpch/tpch_sf1_struct.test_slow
 test/sql/tpch/tpch_sf1_struct_parquet.test_slow
 test/sql/tpch/tpch_topn.test_slow
 test/sql/transactions/aborted_transaction_commit.test
+test/sql/transactions/commit_revert_failure.test
 test/sql/transactions/concurrent_drop_index.test
 test/sql/transactions/concurrent_drop_table.test
 test/sql/transactions/conflict_drop_then_delete.test
@@ -5797,9 +5807,12 @@ test/sql/transactions/test_alter_sequence_ownership_conflict.test
 test/sql/transactions/test_alter_sequence_ownership_conflict2.test
 test/sql/transactions/test_alter_sequence_ownership_conflict3.test
 test/sql/transactions/test_basic_transactions.test
+test/sql/transactions/test_cardinality_estimation_uncommitted.test
 test/sql/transactions/test_commit_cleanup_oom.test
 test/sql/transactions/test_commit_cleanup_oom_index_retry.test
 test/sql/transactions/test_commit_constraint_violation.test
+test/sql/transactions/test_commit_flush_append_failure.test
+test/sql/transactions/test_commit_oom_ghost_keys.test
 test/sql/transactions/test_create_drop_conflict.test
 test/sql/transactions/test_create_drop_conflict_variation1.test
 test/sql/transactions/test_create_drop_conflict_variation2.test
