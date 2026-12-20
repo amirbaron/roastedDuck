@@ -47,20 +47,69 @@ impl DatabaseFileSystem {
     }
 
     pub fn open(&self, path: &[u8], flags: OpenFlags) -> io::Result<StorageFile> {
+        self.open_with_io(path, flags, crate::database_io::FileIoMode::Buffered)
+    }
+
+    pub(crate) fn open_with_io(
+        &self,
+        path: &[u8],
+        flags: OpenFlags,
+        mode: crate::database_io::FileIoMode,
+    ) -> io::Result<StorageFile> {
+        use crate::database_io::FileIoMode;
+
         self.verify_enabled().map_err(io::Error::other)?;
         if let Some(fs) = &self.registered {
+            if mode != FileIoMode::Buffered {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "The requested IO_MODE requires a local file",
+                ));
+            }
             return fs
                 .open_with_flags(path, flags)
                 .map(|handle| StorageFile::Registered(Cursor::new(handle)))
                 .map_err(io::Error::other);
         }
-        OpenOptions::new()
+        let mut options = OpenOptions::new();
+        options
             .read(flags.read)
             .write(flags.write)
             .create(flags.create)
-            .truncate(flags.truncate)
-            .open(roastedduck_common::native_file_path(path).map_err(io::Error::other)?)
-            .map(StorageFile::Local)
+            .truncate(flags.truncate);
+        if mode == FileIoMode::Direct {
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_DIRECT);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING);
+            }
+            #[cfg(not(any(
+                target_vendor = "apple",
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                windows
+            )))]
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DIRECT_IO is unavailable",
+            ));
+        }
+        let file = options.open(roastedduck_common::native_file_path(path).map_err(io::Error::other)?)?;
+        #[cfg(target_vendor = "apple")]
+        if mode == FileIoMode::Direct {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the file is open and F_NOCACHE accepts an integer flag.
+            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(StorageFile::Local(file))
     }
 
     pub fn remove(&self, path: &[u8]) -> io::Result<()> {

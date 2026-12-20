@@ -21,6 +21,7 @@ use crate::wal::{WriteAheadLog, checkpoint_wal_path, recovery_wal_path, wal_path
 /// How a database file is opened (DuckDB's `StorageManagerOptions`).
 #[derive(Clone, Debug)]
 pub struct StorageOptions {
+    pub file_io: crate::database_io::FileIoOptions,
     pub read_only: bool,
     pub block_alloc_size: usize,
     /// The `STORAGE_VERSION` to write; `None` keeps the file's (and gives a new file
@@ -37,6 +38,7 @@ pub struct StorageOptions {
 impl Default for StorageOptions {
     fn default() -> Self {
         Self {
+            file_io: crate::database_io::FileIoOptions::default(),
             read_only: false,
             block_alloc_size: DEFAULT_BLOCK_ALLOC_SIZE,
             storage_version: None,
@@ -267,7 +269,13 @@ impl StorageManager {
         let file_system = crate::file_system::DatabaseFileSystem::for_path(path);
         let exists = file_system.exists(path)?;
         let created = !exists && !options.read_only;
+        let mut file_io = options.file_io;
+        // Never decrypt into a shared file mapping.
+        if options.encryption.is_some() && file_io.mode == crate::database_io::FileIoMode::Mmap {
+            file_io.mode = crate::database_io::FileIoMode::Buffered;
+        }
         let block_options = BlockManagerOptions {
+            file_io,
             read_only: options.read_only,
             block_alloc_size: options.block_alloc_size,
             // When creating a new database we default to the configured storage version.

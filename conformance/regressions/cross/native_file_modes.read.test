@@ -1,0 +1,56 @@
+# name: conformance/regressions/cross/native_file_modes.read.test
+# description: Mapped, direct and buffered handles all read the same persisted data and primary key.
+# group: [regressions]
+
+require skip_reload
+
+require 64bit
+
+require-env REGRESSION_CROSS_DIR
+
+foreach mode MMAP DIRECT_IO BUFFERED_IO
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/modes.db' AS db (READ_ONLY, IO_MODE '{mode}');
+
+query II
+SELECT count(*), sum(id) FROM db.t;
+----
+9001	40505500
+
+query IT
+SELECT id, v FROM db.t WHERE id IN (0,8999,10000) ORDER BY id;
+----
+0	v0
+8999	v8999
+10000	direct
+
+statement ok
+DETACH db;
+
+endloop
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/modes.db' AS db (IO_MODE 'MMAP', MMAP_RESERVE_SIZE '16777216B');
+
+statement error
+INSERT INTO db.t VALUES (10000, 'duplicate');
+----
+violates primary key constraint
+
+statement ok
+INSERT INTO db.t VALUES (10001, 'later');
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/modes.db' AS db (READ_ONLY);
+
+query I
+SELECT v FROM db.t WHERE id=10001;
+----
+later

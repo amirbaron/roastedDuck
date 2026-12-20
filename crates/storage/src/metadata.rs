@@ -847,6 +847,7 @@ mod tests {
         let blocks = Arc::new(SingleFileBlockManager::create_new(
             path.as_os_str().as_encoded_bytes(),
             BlockManagerOptions {
+                file_io: crate::database_io::FileIoOptions::default(),
                 read_only: false,
                 block_alloc_size: DEFAULT_BLOCK_ALLOC_SIZE,
                 storage_version: None,

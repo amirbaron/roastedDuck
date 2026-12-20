@@ -540,6 +540,7 @@ impl UsedDatabases {
 /// How a database is attached (the options of `ATTACH` or the start-up configuration).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AttachOptions {
+    pub file_io: roastedduck_storage::database_io::FileIoOptions,
     pub access: AccessMode,
     /// `HIDDEN`: left out of catalog listings.
     pub hidden: bool,
@@ -657,6 +658,30 @@ impl AttachOptions {
                 }
                 b"storage_version" => {
                     options.storage_version = Some(value.clone());
+                    options.kept.push((name.to_ascii_lowercase(), value.clone()));
+                }
+                b"io_mode" => {
+                    use roastedduck_storage::database_io::FileIoMode;
+                    let mode = value.to_varchar_bytes()?;
+                    options.file_io.mode = match mode.to_ascii_uppercase().as_slice() {
+                        b"BUFFERED_IO" => FileIoMode::Buffered,
+                        b"DIRECT_IO" => FileIoMode::Direct,
+                        b"MMAP" => FileIoMode::Mmap,
+                        _ => return Err(Error::binder(byte_format!(
+                            "Unrecognized IO_MODE \"{mode}\". Valid values are 'BUFFERED_IO', 'MMAP', or 'DIRECT_IO'."
+                        ))),
+                    };
+                    options.kept.push((name.to_ascii_lowercase(), value.clone()));
+                }
+                b"mmap_reserve_size" => {
+                    let text = value.to_varchar()?;
+                    let bytes = roastedduck_buffer::parse_memory_limit(&text)?;
+                    if bytes > i64::MAX as u64 {
+                        return Err(Error::binder(byte_format!(
+                            "MMAP_RESERVE_SIZE \"{text}\" is out of range"
+                        )));
+                    }
+                    options.file_io.mmap_reserve_size = Some(bytes);
                     options.kept.push((name.to_ascii_lowercase(), value.clone()));
                 }
                 b"block_size" => {

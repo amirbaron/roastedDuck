@@ -19,6 +19,7 @@ use roastedduck_crypto::{CipherType, EncryptionKeyManager, EncryptionVersion};
 use roastedduck_function::logging::FileSystemLogger;
 use roastedduck_function::registered_files::OpenFlags;
 
+use crate::database_io::{FileIoMode, FileIoOptions, Mapping};
 use crate::file_system::{DatabaseFileSystem, StorageFile};
 
 use crate::compression::CompressionConfig;
@@ -40,6 +41,9 @@ fn io_error(message: impl Into<roastedduck_common::ByteString>) -> Error {
 /// Positional file I/O (DuckDB's `FileHandle::Read/Write` at a location).
 #[derive(Debug)]
 struct FileHandle {
+    mapping: Option<Mutex<Mapping>>,
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", windows))]
+    direct: bool,
     file: StorageFile,
     file_system: DatabaseFileSystem,
     path: roastedduck_common::ByteString,
@@ -49,14 +53,34 @@ struct FileHandle {
 
 impl FileHandle {
     /// A handle of `file`, opened now at `path`.
-    fn new(file: StorageFile, path: impl AsRef<[u8]>, file_system: DatabaseFileSystem) -> Self {
+    fn new(
+        file: StorageFile,
+        path: impl AsRef<[u8]>,
+        file_system: DatabaseFileSystem,
+        _mode: FileIoMode,
+    ) -> Self {
         let path = path.as_ref();
         Self {
+            mapping: None,
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", windows))]
+            direct: _mode == FileIoMode::Direct,
             file,
             file_system,
             path: path.into(),
             logger: FileSystemLogger::open(path),
         }
+    }
+
+    fn enable_mapping(&mut self, options: BlockManagerOptions) -> Result<()> {
+        if options.file_io.mode == FileIoMode::Mmap {
+            let StorageFile::Local(file) = &self.file else {
+                return Err(Error::not_implemented("MMAP requires a local database"));
+            };
+            let mapping = Mapping::open(file, options.read_only, options.file_io.mmap_reserve_size)
+                .map_err(|error| self.error("map", 0, &error))?;
+            self.mapping = Some(Mutex::new(mapping));
+        }
+        Ok(())
     }
 
     /// Reads `buffer.len()` bytes at `location`; the running query counts them
@@ -87,6 +111,18 @@ impl FileHandle {
         };
         // `LocalFileSystem::Read`: a read that ends before the buffer is full is DuckDB's
         // short-read error, naming the bytes and location left.
+        if let Some(mapping) = &self.mapping {
+            return mapping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .read(location, buffer)
+                .map_err(|error| self.error("read from", location, &error));
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", windows))]
+        if self.direct {
+            return crate::database_io::direct::read(file, location, buffer)
+                .map_err(|error| self.error("read from", location, &error));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
@@ -163,6 +199,17 @@ impl FileHandle {
                 return Ok(());
             }
         };
+        if let Some(mapping) = &self.mapping {
+            return mapping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .write(&self.path, location, header, data);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", windows))]
+        if self.direct {
+            return crate::database_io::direct::write(file, location, header, data)
+                .map_err(|error| self.error("write to", location, &error));
+        }
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -250,6 +297,13 @@ impl FileHandle {
     }
 
     fn sync(&self) -> Result<()> {
+        if let Some(mapping) = &self.mapping {
+            mapping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .sync()
+                .map_err(|error| self.error("sync mapping for", 0, &error))?;
+        }
         self.file.sync_data().map_err(|error| {
             if let Some(callback) = crate::file_system::callback_error(&error) {
                 return callback;
@@ -262,6 +316,13 @@ impl FileHandle {
     }
 
     fn truncate(&self, size: u64) -> Result<()> {
+        if let (Some(mapping), StorageFile::Local(file)) = (&self.mapping, &self.file) {
+            mapping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .trim(file, size);
+            return Ok(());
+        }
         self.file.set_len(size).map_err(|error| {
             if let Some(callback) = crate::file_system::callback_error(&error) {
                 return callback;
@@ -334,6 +395,7 @@ fn main_header_version(storage_version: StorageVersion) -> StorageVersion {
 /// Options of a database file (DuckDB's `StorageManagerOptions`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockManagerOptions {
+    pub file_io: FileIoOptions,
     pub read_only: bool,
     pub block_alloc_size: usize,
     /// The storage version to write (`storage_version`); `None` keeps the file's (and
@@ -446,7 +508,7 @@ impl SingleFileBlockManager {
         let path = path.as_ref();
         let file_system = DatabaseFileSystem::for_path(path);
         let file = file_system
-            .open(
+            .open_with_io(
                 path,
                 OpenFlags {
                     read: true,
@@ -454,6 +516,7 @@ impl SingleFileBlockManager {
                     create: true,
                     truncate: true,
                 },
+                options.file_io.mode,
             )
             .map_err(|error| {
                 if let Some(callback) = crate::file_system::callback_error(&error) {
@@ -505,8 +568,10 @@ impl SingleFileBlockManager {
         } else {
             DEFAULT_BLOCK_HEADER_SIZE
         };
+        let mut handle = FileHandle::new(file, path, file_system, options.file_io.mode);
+        handle.enable_mapping(options)?;
         let manager = Self {
-            handle: FileHandle::new(file, path, file_system),
+            handle,
             block_alloc_size: options.block_alloc_size,
             read_only: false,
             version_number: AtomicU64::new(version_number),
@@ -562,7 +627,7 @@ impl SingleFileBlockManager {
             )));
         }
         let file = file_system
-            .open(
+            .open_with_io(
                 path,
                 OpenFlags {
                     read: true,
@@ -570,6 +635,7 @@ impl SingleFileBlockManager {
                     create: false,
                     truncate: false,
                 },
+                options.file_io.mode,
             )
             .map_err(|error| {
                 if let Some(callback) = crate::file_system::callback_error(&error) {
@@ -586,7 +652,7 @@ impl SingleFileBlockManager {
                     ))
                 }
             })?;
-        let handle = FileHandle::new(file, path, file_system);
+        let handle = FileHandle::new(file, path, file_system, options.file_io.mode);
         // `MainHeader::CheckMagicBytes`.
         let not_a_database = || {
             io_error(roastedduck_common::byte_format!(
@@ -647,6 +713,8 @@ impl SingleFileBlockManager {
             (1, h2)
         };
         manager.initialize(&header, options)?;
+        // Validate the existing headers before extending the reservation.
+        manager.handle.enable_mapping(options)?;
         manager.lock().active_header = active_header;
         Ok(manager)
     }

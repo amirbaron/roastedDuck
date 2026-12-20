@@ -53,6 +53,7 @@ pub(crate) fn startup_options(config: &Config, path: &[u8]) -> AttachOptions {
             .exists(path)
             .unwrap_or(true);
     AttachOptions {
+        file_io: roastedduck_storage::database_io::FileIoOptions::default(),
         access: config.access_mode,
         hidden: false,
         storage_version: None,
@@ -108,6 +109,7 @@ pub(crate) fn verify_block_alloc_size(size: u64) -> Result<()> {
 /// The storage options of an attach.
 fn storage_options(attach: &AttachOptions) -> Result<StorageOptions> {
     let mut options = StorageOptions {
+        file_io: attach.file_io,
         read_only: attach.read_only(),
         ..StorageOptions::default()
     };
