@@ -124,6 +124,25 @@ impl FilterPushdown<'_> {
                 kept_files.push(file_index);
             }
         }
+        // Retain even an empty predicate set when every filter must stay
+        // above the scan. None means the source cannot be reconstructed.
+        if get.file_filters.total_files.is_none() {
+            get.file_filters.expressions = Some(Vec::new());
+        }
+        for (filter, &keep) in self.filters.iter().zip(&preserved) {
+            if keep || get.file_filters.expressions.is_none() {
+                continue;
+            }
+            let mut predicate = filter.filter.clone();
+            if retain_file_bindings(&mut predicate, get) {
+                if let Some(filters) = &mut get.file_filters.expressions {
+                    filters.push(predicate);
+                }
+            } else {
+                get.file_filters.expressions = None;
+                break;
+            }
+        }
         get.file_filters.filters.push_str(&file_filters);
         get.file_filters.total_files = Some(files.len() as u64);
         get.file_filters.filtered_files = Some(kept_files.len() as u64);
@@ -247,4 +266,27 @@ impl FilterPushdown<'_> {
             try_pushdown_generic_expression(get, expression) != FilterPushdownResult::PushedDownFully
         });
     }
+}
+
+/// Adapt a removed predicate only when every leaf has a physical source
+/// position. Never replay a partial condition after reading a file glob.
+fn retain_file_bindings(expression: &mut roastedduck_planner::Expression, get: &LogicalGet) -> bool {
+    if let roastedduck_planner::ExpressionKind::ColumnRef(column) = &mut expression.kind {
+        let binding = column.binding;
+        if column.depth != 0 || binding.table_index != get.table_index {
+            return false;
+        }
+        let Some(id) = get.column_ids.get(binding.column_index as usize) else { return false };
+        if id.index >= get.returned_types.len() as u64 || id.is_pushdown_extract() || id.has_type() {
+            return false;
+        }
+        column.binding = roastedduck_planner::ColumnBinding::new(
+            roastedduck_planner::operator::FileFilterInfo::TABLE_INDEX,
+            id.index,
+        );
+        return true;
+    }
+    let mut valid = true;
+    expression.for_each_child_mut(|child| valid &= retain_file_bindings(child, get));
+    valid
 }

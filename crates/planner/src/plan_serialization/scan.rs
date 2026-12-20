@@ -202,6 +202,9 @@ impl PlanReader<'_> {
                         filters,
                         total_files,
                         filtered_files,
+                        expressions: optional(d, 104, "file_filter_expressions", |d| {
+                            pointer(d, |d| super::list(d, |d| pointer(d, |d| self.expression(d))))
+                        })?,
                     },
                     sample_options,
                 ))

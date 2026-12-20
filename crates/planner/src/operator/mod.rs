@@ -154,8 +154,11 @@ pub struct LogicalGet {
 
 /// The file filters of a scan (DuckDB's `ExtraOperatorInfo::file_filters`, `total_files`
 /// and `filtered_files`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct FileFilterInfo {
+    /// Complete predicates removed from the plan after file pruning. Column
+    /// indices refer to the original source, before projection pushdown.
+    pub expressions: Option<Vec<Expression>>,
     /// The filters that pruned a file, concatenated.
     pub filters: String,
     pub total_files: Option<u64>,
@@ -163,6 +166,8 @@ pub struct FileFilterInfo {
 }
 
 impl FileFilterInfo {
+    pub const TABLE_INDEX: u64 = u64::MAX - 1;
+
     /// The `EXPLAIN` entries: `File Filters` and `Scanning Files`.
     pub fn explain_params(&self) -> Vec<(String, String)> {
         if self.filters.is_empty() {

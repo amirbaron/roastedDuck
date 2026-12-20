@@ -506,12 +506,13 @@ fn serialize_get(get: &LogicalGet, serializer: &mut dyn Serializer) -> Result<()
         total_files: get.file_filters.total_files,
         filtered_files: get.file_filters.filtered_files,
         sample_options: get.sample_options.as_deref(),
-        file_filter_expressions: None,
+        file_filter_expressions: get.file_filters.expressions.as_deref(),
     };
     let default_extra_info = extra_info.file_filters.is_empty()
         && extra_info.total_files.is_none()
         && extra_info.filtered_files.is_none()
-        && extra_info.sample_options.is_none();
+        && extra_info.sample_options.is_none()
+        && extra_info.file_filter_expressions.is_none();
     serializer.write_optional_with(212, "extra_info", default_extra_info, |serializer| {
         serializer.write_object(&extra_info)
     })?;

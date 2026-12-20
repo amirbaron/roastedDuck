@@ -604,7 +604,11 @@ impl<'a> ExpressionExporter<'a> {
                 "The retained scalar function definition is not representable as SQL",
             ));
         }
-        if let Some(body) = function.lambda.as_deref() {
+        // Comparison-key lambdas are derived by the binder (for example
+        // list_sort under NOCASE). Only user lambdas are SQL arguments.
+        if let Some(body) = function.lambda.as_deref()
+            && function.function.bind_lambda.is_some()
+        {
             return self.export_lambda_call(function, body);
         }
         if function.children.iter().any(|child| matches!(child.kind, ExpressionKind::Lambda(_))) {

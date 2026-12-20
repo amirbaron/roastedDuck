@@ -36,7 +36,7 @@ fn unnest_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOu
         [] => Value::null(input_type.clone()),
         _ => return Err(Error::binder("UNNEST requires a single list as input")),
     };
-    if input_type.id() != LogicalTypeId::List {
+    if !matches!(input_type.id(), LogicalTypeId::List | LogicalTypeId::Array) {
         return Err(Error::binder("UNNEST requires a single list as input"));
     }
     let child_type = input_type
