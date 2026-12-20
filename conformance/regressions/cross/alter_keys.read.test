@@ -1,0 +1,54 @@
+# name: conformance/regressions/cross/alter_keys.read.test
+# description: Both key indexes must survive WAL recovery, checkpoint and a second attach.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/alter_keys.db' AS db;
+
+query II
+SELECT id, "optional key" FROM db.renamed ORDER BY id;
+----
+1	11
+2	NULL
+3	NULL
+
+statement error
+INSERT INTO db.renamed VALUES (4, 11);
+----
+violates unique constraint
+
+statement error
+INSERT INTO db.renamed VALUES (2, 55);
+----
+violates primary key constraint
+
+statement ok
+INSERT INTO db.renamed VALUES (4, NULL), (5, 55);
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/alter_keys.db' AS db;
+
+statement error
+INSERT INTO db.renamed VALUES (6, 55);
+----
+violates unique constraint
+
+statement error
+INSERT INTO db.renamed VALUES (5, NULL);
+----
+violates primary key constraint
+
+query II
+SELECT count(*), count("optional key") FROM db.renamed;
+----
+5	2
