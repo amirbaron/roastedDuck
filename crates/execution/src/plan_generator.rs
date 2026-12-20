@@ -388,6 +388,8 @@ impl PlanGenerator {
         offset: BoundLimitNode,
         child: PhysicalRef,
     ) -> PhysicalRef {
+        // Keep the LIMIT node to apply OFFSET and trim the last chunk.
+        let child = limited_distinct(&child, &limit, &offset).unwrap_or(child);
         let (threads, preserve_setting) = self.context.as_ref().map_or((1, true), |context| {
             (context.threads, context.preserve_insertion_order)
         });
@@ -2788,4 +2790,42 @@ fn insert_operator(
         PhysicalInsert::new(child, target, transaction, constraints, return_chunk)
             .with_parallel(parallel_ok && parallel_streaming && context.threads > 1),
     )
+}
+
+/// `TryCreateLimitedDistinct` looks through at most one projection.
+/// Keep regular aggregation for payloads, grouping sets, dynamic limits
+/// and large hash tables whose worker-local combines would be expensive.
+fn limited_distinct(
+    child: &PhysicalRef,
+    limit: &BoundLimitNode,
+    offset: &BoundLimitNode,
+) -> Option<PhysicalRef> {
+    const THRESHOLD: u64 = 100_000;
+    let BoundLimitNode::ConstantValue(limit) = limit else { return None };
+    let total = match offset {
+        BoundLimitNode::Unset => *limit,
+        BoundLimitNode::ConstantValue(offset) => limit.checked_add(*offset)?,
+        _ => return None,
+    };
+    if total > THRESHOLD {
+        return None;
+    }
+    let aggregate = |plan: &PhysicalRef| -> Option<PhysicalRef> {
+        let operator = if let Some(hash) = plan.cast::<PhysicalHashAggregate>() {
+            hash.limited(total as usize)?
+        } else {
+            plan.cast::<PhysicalPerfectHashAggregate>()?
+                .limited(total as usize)?
+        };
+        Some(Arc::new(operator))
+    };
+    if let Some(projection) = child.cast::<PhysicalProjection>() {
+        let input = aggregate(projection.children().first()?)?;
+        return Some(Arc::new(PhysicalProjection::new(
+            child.types().to_vec(),
+            projection.select_list().to_vec(),
+            input,
+        )));
+    }
+    aggregate(child)
 }

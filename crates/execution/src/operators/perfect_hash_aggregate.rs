@@ -472,6 +472,27 @@ impl PhysicalPerfectHashAggregate {
         }
     }
 
+    /// A small perfect table that cannot reach the limit is cheaper to keep.
+    pub(crate) fn limited(&self, limit: usize) -> Option<super::PhysicalHashAggregate> {
+        if self.groups.is_empty() || !self.aggregates.is_empty() {
+            return None;
+        }
+        let bits = self.required_bits.iter().sum::<usize>();
+        if bits < usize::BITS as usize && (1usize << bits) <= limit {
+            return None;
+        }
+        super::PhysicalHashAggregate::new(
+            self.types.clone(),
+            self.groups.clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Arc::clone(&self.children[0]),
+        )
+        .ok()?
+        .limited(limit)
+    }
+
     fn aggregate_objects(&self) -> Vec<AggregateObject> {
         self.aggregates
             .iter()

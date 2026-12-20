@@ -29,6 +29,9 @@ use crate::{ExecutionContext, ExpressionExecutor, Sink, SinkResult, Source, Sour
 /// table and materialises its groups.
 #[derive(Debug)]
 pub struct PhysicalHashAggregate {
+    /// A pure grouping can stop as soon as one worker has collected enough
+    /// distinct keys to satisfy the constant LIMIT plus OFFSET above it.
+    distinct_limit: Option<usize>,
     types: Vec<LogicalType>,
     groups: Vec<Expression>,
     aggregates: Vec<BoundAggregateExpression>,
@@ -58,6 +61,7 @@ impl PhysicalHashAggregate {
             grouping_sets.push((0..groups.len() as u64).collect());
         }
         Ok(Self {
+            distinct_limit: None,
             types,
             groups,
             aggregates,
@@ -65,6 +69,27 @@ impl PhysicalHashAggregate {
             grouping_functions,
             group_validity: ValidityType::CanHaveNull,
             children: [child],
+        })
+    }
+
+    pub(crate) fn limited(&self, limit: usize) -> Option<Self> {
+        if self.groups.is_empty()
+            || !self.aggregates.is_empty()
+            || !self.grouping_functions.is_empty()
+            || self.grouping_sets.len() != 1
+            || self.grouping_sets[0].len() != self.groups.len()
+        {
+            return None;
+        }
+        Some(Self {
+            distinct_limit: Some(limit),
+            types: self.types.clone(),
+            groups: self.groups.clone(),
+            aggregates: Vec::new(),
+            grouping_sets: self.grouping_sets.clone(),
+            grouping_functions: Vec::new(),
+            group_validity: self.group_validity,
+            children: self.children.clone(),
         })
     }
 
@@ -140,7 +165,11 @@ impl PhysicalOperator for PhysicalHashAggregate {
         true
     }
     fn name(&self) -> &'static str {
-        "HASH_GROUP_BY"
+        if self.distinct_limit.is_some() {
+            "LIMITED_DISTINCT"
+        } else {
+            "HASH_GROUP_BY"
+        }
     }
     fn types(&self) -> &[LogicalType] {
         &self.types
@@ -167,6 +196,10 @@ impl PhysicalOperator for PhysicalHashAggregate {
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         result.insert("Groups".to_owned(), expression_names(&self.groups));
+        if let Some(limit) = self.distinct_limit {
+            result.insert("Limit".to_owned(), limit.to_string());
+            return result;
+        }
         result.insert("Aggregates".to_owned(), aggregate_names(&self.aggregates));
         set_estimated_cardinality(&mut result, estimated_cardinality);
         result
@@ -177,6 +210,7 @@ impl PhysicalOperator for PhysicalHashAggregate {
 /// finalisation the result chunks.
 #[derive(Debug, Default)]
 pub struct HashAggregateGlobal {
+    limit_reached: AtomicBool,
     collected: Mutex<Vec<Vec<PartitionedTupleData>>>,
     /// Per grouping set, per aggregate: the threads' distinct (groups, arguments) tuples
     /// of each `DISTINCT` aggregate (DuckDB's `DistinctAggregateData` radix tables).
@@ -380,6 +414,11 @@ impl Sink for PhysicalHashAggregate {
         global: &HashAggregateGlobal,
         local: &mut HashAggregateLocal,
     ) -> Result<SinkResult> {
+        if self.distinct_limit.is_some()
+            && (self.distinct_limit == Some(0) || global.limit_reached.load(Ordering::Relaxed))
+        {
+            return Ok(SinkResult::Finished);
+        }
         if chunk.is_empty() {
             return Ok(SinkResult::NeedMoreInput);
         }
@@ -440,7 +479,17 @@ impl Sink for PhysicalHashAggregate {
                 hash_columns(&refs, chunk.len())?
             };
             table.table.add_chunk(&groups, &hashes, &inputs, &selections)?;
-            table.after_add_chunk(&global.config)?;
+            if let Some(limit) = self.distinct_limit {
+                // Do not switch to approximate cardinality or append-only
+                // mode. Only a local table of genuinely distinct keys can
+                // prove that the global result has at least this many rows.
+                if table.table.count() >= limit {
+                    global.limit_reached.store(true, Ordering::Relaxed);
+                    return Ok(SinkResult::Finished);
+                }
+            } else {
+                table.after_add_chunk(&global.config)?;
+            }
         }
         // A thread whose tables outgrow its share of the reservation sets their groups
         // aside so that they can be spilled (`MaybeRepartition`).
