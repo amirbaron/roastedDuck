@@ -485,7 +485,7 @@ fn streamed_wal_restores_the_committed_prefix_after_write_and_sync_errors() -> R
     writer.query("INSERT INTO remote.t VALUES (2, 'committed')")?;
     let path = b"s3://fixture.duckdb.wal";
     let prefix = fs.bytes(path);
-    assert!(!prefix.is_empty());
+    assert!(prefix.len() > 16);
 
     for fault in ["injected partial WAL write", "injected WAL sync failure", "Forced commit failure"] {
         writer.query("BEGIN")?;

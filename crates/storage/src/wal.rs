@@ -777,7 +777,7 @@ impl WalGuard<'_> {
         })
     }
 
-    /// The callback emits records and stamps the undo log. A WAL_FLUSH
+    /// The callback emits records and stamps the undo log. A `WAL_FLUSH`
     /// is appended only after the callback succeeds. No other writer or
     /// checkpoint can interleave with these writes.
     pub(crate) fn write_transaction(
@@ -1292,7 +1292,7 @@ mod tests {
             streamed.entry(WalType::WalFlush, |_| Ok(()))?;
             streamed.drain_frames()?;
             assert_eq!(streamed.entries, expected.entries);
-            assert!(streamed.buffer.is_empty());
+            assert_eq!(streamed.buffer.len(), 0);
             assert!(!streamed.is_empty());
         }
         assert!(capture.writes > 1);
