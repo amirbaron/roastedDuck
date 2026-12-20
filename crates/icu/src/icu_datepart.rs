@@ -459,8 +459,19 @@ fn serialize_struct(
         .ok_or_else(|| Error::internal("date_part STRUCT variant without bind data"))?;
     serializer.write_property(100, "tz_setting", info.data.tz_setting.as_str())?;
     serializer.write_property(101, "cal_setting", info.data.cal_setting.as_str())?;
-    let names: Vec<&str> = info.part_codes.iter().map(|part| part.specifier_name()).collect();
-    serializer.write_property(102, "part_codes", &names)
+    serializer.write_property(102, "part_codes", &info.part_codes)
+}
+
+fn deserialize_struct(
+    d: &mut dyn roastedduck_serde::Deserializer,
+    function: &mut ScalarFunction,
+    _: &dyn Any,
+) -> Result<Option<Arc<dyn FunctionData>>> {
+    let tz: String = d.read_property(100, "tz_setting")?;
+    let calendar: String = d.read_property(101, "cal_setting")?;
+    let part_codes: Vec<Part> = d.read_property(102, "part_codes")?;
+    roastedduck_functions::scalar::date::date_part::restore_struct_parts(function, &part_codes)?;
+    Ok(Some(Arc::new(BindStructData { data: BindData::new(&tz, &calendar), part_codes })))
 }
 
 /// `ICUDatePart::StructFunction`.
@@ -703,6 +714,11 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
         .with_bind(bind_struct)
         .with_serialize(serialize_struct),
     );
+    for function in &mut set.functions {
+        if function.arguments[0].id() == LogicalTypeId::List {
+            function.deserialize = Some(deserialize_struct);
+        }
+    }
     set.fallible()
 }
 

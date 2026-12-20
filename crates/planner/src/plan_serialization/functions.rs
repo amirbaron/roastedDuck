@@ -101,7 +101,21 @@ impl PlanReader<'_> {
                     "Serialized function input types do not match",
                 ));
             }
-            return Ok(Expression::function(function, children, data, is_operator));
+            let mut expr = Expression::function(function, children, data, is_operator);
+            if matches!(call.name.name().as_bytes(), b"date_part" | b"datepart")
+                && let Some(fields) = expr.return_type.struct_children()
+                && let ExpressionKind::Function(bound) = &mut expr.kind
+            {
+                let names = fields
+                    .iter()
+                    .map(|(name, _)| roastedduck_types::Value::try_varchar(name))
+                    .collect::<Result<Vec<_>>>()?;
+                bound.dropped_arguments.push((
+                    0,
+                    Expression::constant(roastedduck_types::Value::list(LogicalType::VARCHAR, names)),
+                ));
+            }
+            return Ok(expr);
         }
         if call.has_data
             && (call.name.name().starts_with(b"__internal_compress_")

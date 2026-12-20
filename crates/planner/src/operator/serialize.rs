@@ -9,6 +9,7 @@ use roastedduck_catalog::{CatalogEntry, EntryKind};
 use roastedduck_common::{Error, PhysicalIndex, Result};
 use roastedduck_function::named_parameters_in_map_order;
 use roastedduck_serde::{SerializeObject, Serializer};
+use roastedduck_types::Value;
 
 use super::{
     BoundLimitNode, BoundMergeIntoAction, BoundPivotInfo, CopyFunctionReturnType, CopyOverwriteMode,
@@ -412,12 +413,12 @@ impl SerializeObject for LogicalOperator {
                 }
                 .serialize_fields(serializer)
             }
+            LogicalKind::SecureView(view) => serialize_secure_view(view, serializer),
             LogicalKind::Explain { .. }
             | LogicalKind::Prepare { .. }
             | LogicalKind::Execute { .. }
             | LogicalKind::Pragma { .. }
             | LogicalKind::Trigger(_)
-            | LogicalKind::SecureView(_)
             | LogicalKind::CreateSecret(_) => Err(Error::invalid_input(format!(
                 "Operator '{}' does not support serialization",
                 self.operator_type().name()
@@ -427,6 +428,32 @@ impl SerializeObject for LogicalOperator {
 }
 
 roastedduck_serde::impl_pointee_serialize!(LogicalOperator, BoundMergeIntoAction);
+
+/// A secure view retains its public source across both serialization
+/// stages. Source expressions never refer to the private child's columns.
+fn serialize_secure_view(view: &super::LogicalSecureView, s: &mut dyn Serializer) -> Result<()> {
+    let source = view.source.as_ref();
+    let empty = roastedduck_ast::QualifiedName::default();
+    let name = source.map_or(&empty, |src| &src.name);
+    let types = source.map_or(&[][..], |src| src.types.as_slice());
+    let filters = source.map_or(&[][..], |src| src.filters.as_slice());
+    let (bindings, expressions): (Vec<_>, Vec<_>) = source
+        .into_iter()
+        .flat_map(|src| src.outputs.iter().map(|(key, expr)| (*key, expr)))
+        .unzip();
+    s.write_property_with_default(200, "view_name", &view.view_name)?;
+    s.write_property_with_default(201, "pushed_filters", &view.pushed_filters)?;
+    s.write_property_with_default(202, "has_source", &source.is_some())?;
+    s.write_property_with_explicit_default(203, "source_name", name, &empty)?;
+    s.write_property_with_default(204, "source_types", types)?;
+    // Local catalogs reject AT during binding.
+    s.write_property_with_default(205, "has_at_clause", &false)?;
+    s.write_property_with_default(206, "at_unit", &roastedduck_common::ByteString::new())?;
+    s.write_property_with_explicit_default(207, "at_value", &Value::default(), &Value::default())?;
+    s.write_property_with_default(208, "output_bindings", &bindings)?;
+    s.write_property_with_default(209, "output_expressions", &expressions)?;
+    s.write_property_with_default(210, "source_filters", filters)
+}
 
 /// The typed DDL operators all write their `ParseInfo` pointer at property 200.
 fn serialize_simple(info: &ParseInfo, serializer: &mut dyn Serializer) -> Result<()> {

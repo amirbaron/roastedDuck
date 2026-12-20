@@ -192,12 +192,76 @@ impl PlanReader<'_> {
         })))
     }
 
+    fn secure_view(&self, d: Input<'_>) -> Result<LogicalKind> {
+        use crate::operator::{LogicalSecureView, SecureViewSource};
+        let view_name = d.read_property_with_default(200, "view_name")?;
+        let pushed_filters = d.read_property_with_default(201, "pushed_filters")?;
+        let has_source: bool = d.read_property_with_default(202, "has_source")?;
+        let name = d.read_property_with_explicit_default(
+            203,
+            "source_name",
+            roastedduck_ast::QualifiedName::default(),
+        )?;
+        let types = d.read_property_with_default(204, "source_types")?;
+        if d.read_property_with_default::<bool>(205, "has_at_clause")? {
+            return Err(Error::not_implemented(
+                "Secure views with an AT clause require a time-travel catalog",
+            ));
+        }
+        d.read_property_with_default::<super::ByteString>(206, "at_unit")?;
+        d.read_property_with_explicit_default(207, "at_value", roastedduck_types::Value::default())?;
+        let bindings = items(d, 208, "output_bindings", |d| object(d, super::expression::binding))?;
+        let expressions = self.expressions(d, 209, "output_expressions")?;
+        let filters = self.expressions(d, 210, "source_filters")?;
+        if bindings.len() != expressions.len() {
+            return Err(Error::serialization("Inconsistent secure view output mapping"));
+        }
+        let source = has_source.then(|| SecureViewSource {
+            name,
+            types,
+            outputs: bindings.into_iter().zip(expressions).collect(),
+            filters,
+        });
+        Ok(LogicalKind::SecureView(Box::new(LogicalSecureView {
+            view_name,
+            pushed_filters,
+            source,
+            propagate_statistics: false,
+        })))
+    }
+
+    fn pivot(&self, d: Input<'_>) -> Result<LogicalKind> {
+        let pivot_index = d.read_property_with_default(200, "pivot_index")?;
+        let info = d.read_object_property(201, "bound_pivot", |d| {
+            Ok(crate::operator::BoundPivotInfo {
+                group_count: d.read_property_with_default(100, "group_count")?,
+                types: d.read_property_with_default(101, "types")?,
+                pivot_values: d.read_property_with_default(102, "pivot_values")?,
+                aggregates: self.expressions(d, 103, "aggregates")?,
+            })
+        })?;
+        let n = info.aggregates.len();
+        if n == 0
+            || !info.pivot_values.len().is_multiple_of(n)
+            || info.group_count.checked_add(info.pivot_values.len() as u64) != Some(info.types.len() as u64)
+            || !info
+                .aggregates
+                .iter()
+                .all(|e| matches!(e.kind, crate::ExpressionKind::Aggregate(_)))
+        {
+            return Err(Error::serialization("Inconsistent PIVOT layout"));
+        }
+        Ok(LogicalKind::Pivot { pivot_index, bound_pivot: Box::new(info) })
+    }
+
     pub(super) fn operator(&self, d: Input<'_>) -> Result<LogicalOperator> {
         use LogicalOperatorType as T;
         let operator_type = d.read_property(100, "type")?;
         let mut children = items(d, 101, "children", |d| pointer(d, |d| self.operator(d)))?;
         let mut expressions = Vec::new();
         let kind = match operator_type {
+            T::LogicalSecureView => self.secure_view(d)?,
+            T::LogicalPivot => self.pivot(d)?,
             T::LogicalProjection => {
                 let table_index = d.read_property_with_default(200, "table_index")?;
                 expressions = self.expressions(d, 201, "expressions")?;

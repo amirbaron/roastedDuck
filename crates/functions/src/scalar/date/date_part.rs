@@ -26,6 +26,7 @@ const MONTHS_PER_MILLENNIUM: i64 = 12_000;
 
 /// A date part (DuckDB's `DatePartSpecifier`), in DuckDB's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum Part {
     Year,
     Month,
@@ -51,6 +52,25 @@ pub enum Part {
     TimezoneMinute,
     Epoch,
     JulianDay,
+}
+
+impl roastedduck_serde::Serialize for Part {
+    fn serialize(&self, serializer: &mut dyn roastedduck_serde::Serializer) -> Result<()> {
+        roastedduck_serde::write_enum(serializer, self.specifier_name(), |s| s.write_u8(*self as u8));
+        Ok(())
+    }
+}
+
+impl roastedduck_serde::Deserialize for Part {
+    fn deserialize(d: &mut dyn roastedduck_serde::Deserializer) -> Result<Self> {
+        // DatePartSpecifier is a uint8_t in binary plans and an enum name in JSON.
+        const PARTS: &[Part] = &[
+            Part::Year, Part::Month, Part::Day, Part::Decade, Part::Century, Part::Millennium, Part::Microseconds, Part::Milliseconds, Part::Second, Part::Minute, Part::Hour, Part::Dow, Part::IsoDow, Part::Week, Part::IsoYear, Part::Quarter, Part::Doy, Part::YearWeek, Part::Era, Part::Timezone, Part::TimezoneHour, Part::TimezoneMinute, Part::Epoch, Part::JulianDay
+        ];
+        roastedduck_serde::read_enum(d, "DatePartSpecifier",
+            |name| PARTS.iter().copied().find(|part| part.specifier_name().eq_ignore_ascii_case(name)),
+            |d| Ok(PARTS.get(usize::from(d.read_u8()?)).copied()))
+    }
 }
 
 impl Part {
@@ -836,11 +856,64 @@ fn serialize_struct_date_part(
         .and_then(|data| data.as_any().downcast_ref::<StructParts>())
         .ok_or_else(|| Error::internal("date_part STRUCT variant without bind data"))?;
     serializer.write_property(100, "stype", &data.stype)?;
-    let names: Vec<&str> = data.parts.iter().map(|part| part.specifier_name()).collect();
-    serializer.write_property(101, "part_codes", &names)
+    serializer.write_property(101, "part_codes", &data.parts)
 }
 
 /// DuckDB's `StructDatePart::Bind`.
+/// Verify the serialized field layout before a kernel indexes its vectors.
+pub fn restore_struct_parts(function: &mut ScalarFunction, parts: &[Part]) -> Result<()> {
+    let fields = function
+        .return_type
+        .struct_children()
+        .ok_or_else(|| Error::serialization("Expected a date_part STRUCT"))?;
+    if fields.len() != parts.len() || fields.is_empty() || function.arguments.len() != 2 {
+        return Err(Error::serialization("Inconsistent date_part dimensions"));
+    }
+    for ((name, ty), part) in fields.iter().zip(parts) {
+        let expected = if part.is_bigint() {
+            LogicalType::BIGINT
+        } else {
+            LogicalType::DOUBLE
+        };
+        if *ty != expected || Part::parse_bytes(name.as_bytes()).ok() != Some(*part) {
+            return Err(Error::serialization(
+                "Inconsistent date_part field type or specifier",
+            ));
+        }
+    }
+    function.erase_argument(0);
+    Ok(())
+}
+
+fn configure_struct(function: &mut ScalarFunction, ty: LogicalTypeId) -> Result<()> {
+    function.kernel = match ty {
+        LogicalTypeId::Date => Arc::new(struct_kernel::<Date>),
+        LogicalTypeId::Timestamp => Arc::new(struct_kernel::<Timestamp>),
+        LogicalTypeId::TimestampNs => Arc::new(struct_kernel::<TimestampNanos>),
+        LogicalTypeId::Time => Arc::new(struct_kernel::<Time>),
+        LogicalTypeId::TimeNs => Arc::new(struct_kernel::<TimeNs>),
+        LogicalTypeId::Interval => Arc::new(struct_kernel::<Interval>),
+        LogicalTypeId::TimeTz => Arc::new(struct_kernel::<TimeTz>),
+        _ => return Err(Error::internal("date_part STRUCT variant on a non-temporal type")),
+    };
+    Ok(())
+}
+
+fn deserialize_struct_date_part(
+    d: &mut dyn roastedduck_serde::Deserializer,
+    function: &mut ScalarFunction,
+    _: &dyn std::any::Any,
+) -> Result<Option<Arc<dyn FunctionData>>> {
+    let stype: LogicalType = d.read_property(100, "stype")?;
+    let parts: Vec<Part> = d.read_property(101, "part_codes")?;
+    if stype != function.return_type {
+        return Err(Error::serialization("Unexpected date_part result type"));
+    }
+    restore_struct_parts(function, &parts)?;
+    configure_struct(function, function.arguments[0].id())?;
+    Ok(Some(Arc::new(StructParts { stype, parts })))
+}
+
 fn bind_struct_date_part(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
     if input.argument_types[0].id() == LogicalTypeId::Unknown {
         return Err(crate::parameter_not_resolved());
@@ -895,16 +968,7 @@ fn bind_struct_date_part(function: &mut ScalarFunction, input: &BindInput<'_>) -
     // The part names are consumed (`EraseArgument`).
     function.erase_argument(0);
     function.return_type = LogicalType::struct_type(fields);
-    function.kernel = match ty {
-        LogicalTypeId::Date => Arc::new(struct_kernel::<Date>),
-        LogicalTypeId::Timestamp => Arc::new(struct_kernel::<Timestamp>),
-        LogicalTypeId::TimestampNs => Arc::new(struct_kernel::<TimestampNanos>),
-        LogicalTypeId::Time => Arc::new(struct_kernel::<Time>),
-        LogicalTypeId::TimeNs => Arc::new(struct_kernel::<TimeNs>),
-        LogicalTypeId::Interval => Arc::new(struct_kernel::<Interval>),
-        LogicalTypeId::TimeTz => Arc::new(struct_kernel::<TimeTz>),
-        _ => return Err(Error::internal("date_part STRUCT variant on a non-temporal type")),
-    };
+    configure_struct(function, ty)?;
     Ok(Some(Arc::new(StructParts {
         stype: function.return_type.clone(),
         parts,
@@ -1045,6 +1109,11 @@ pub fn date_part_functions() -> ScalarFunctionSet {
             .with_bind(bind_struct_date_part)
             .with_serialize(serialize_struct_date_part),
         );
+    }
+    for function in &mut set.functions {
+        if function.arguments[0].id() == LogicalTypeId::List {
+            function.deserialize = Some(deserialize_struct_date_part);
+        }
     }
     set.fallible()
 }
