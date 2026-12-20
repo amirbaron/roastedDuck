@@ -753,7 +753,10 @@ pub fn subtract_functions() -> ScalarFunctionSet {
         T::INTERVAL,
         T::TIME,
         |t: Time, mut i: Interval| {
-            i.micros = i.micros.wrapping_neg();
+            i.micros = i
+                .micros
+                .checked_neg()
+                .ok_or_else(|| Error::out_of_range("Interval micros value out of range"))?;
             Ok(temporal::time_add_interval(t, i).0)
         },
     ));
@@ -786,7 +789,10 @@ pub fn subtract_functions() -> ScalarFunctionSet {
         T::INTERVAL,
         T::TIME_TZ,
         |t: TimeTz, mut i: Interval| {
-            i.micros = i.micros.wrapping_neg();
+            i.micros = i
+                .micros
+                .checked_neg()
+                .ok_or_else(|| Error::out_of_range("Interval micros value out of range"))?;
             Ok(TimeTz::new(
                 temporal::time_add_interval(t.time(), i).0,
                 t.offset(),

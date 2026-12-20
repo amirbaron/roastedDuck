@@ -426,7 +426,6 @@ pub(super) fn from_string(target: &LogicalType) -> Option<BoundCastInfo> {
                     RowError::InvalidBytes(error.raw_message_bytes().to_vec())
                 }
                 IntervalParseError::Cast(error) => RowError::Error(error),
-                IntervalParseError::Unconditional(error) => RowError::Fatal(error),
             })
         }),
         _ => return None,

@@ -9,7 +9,7 @@ use roastedduck_types::{
     DataChunk, Date, Interval, LogicalType, LogicalTypeId, Time, Timestamp, Value, Vector,
 };
 
-use crate::temporal::{interval_invert, timestamp_add_interval};
+use crate::temporal::{timestamp_add_interval};
 
 /// DuckDB's `NiceRounding`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -386,7 +386,7 @@ fn timestamp_bins(
     let mut result = Vec::new();
     while value.0 >= input_min.0 && (result.len() as u64) < bin_count {
         result.push(value);
-        value = timestamp_add_interval(value, interval_invert(step))?;
+        value = timestamp_add_interval(value, step.try_invert()?)?;
     }
     Ok(result)
 }

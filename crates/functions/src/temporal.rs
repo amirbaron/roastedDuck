@@ -210,15 +210,6 @@ pub fn interval_from_micros(micros: i64) -> Interval {
     }
 }
 
-/// DuckDB's `Interval::Invert`.
-pub fn interval_invert(interval: Interval) -> Interval {
-    Interval {
-        months: interval.months.wrapping_neg(),
-        days: interval.days.wrapping_neg(),
-        micros: interval.micros.wrapping_neg(),
-    }
-}
-
 /// `-interval` (DuckDB's `NegateOperator` on intervals).
 pub fn interval_negate(interval: Interval) -> Result<Interval> {
     let overflow = || Error::out_of_range("Overflow in negation of numeric value!");
@@ -263,10 +254,10 @@ pub fn interval_multiply_double(interval: Interval, factor: f64) -> Option<Inter
     );
     if sec_remainder.abs() >= Interval::SECS_PER_DAY as f64 {
         let whole_days = (sec_remainder / Interval::SECS_PER_DAY as f64) as i32;
-        days = days.wrapping_add(whole_days);
+        days = days.checked_add(whole_days)?;
         sec_remainder -= (i64::from(whole_days) * Interval::SECS_PER_DAY) as f64;
     }
-    days = days.wrapping_add(day_remainder);
+    days = days.checked_add(day_remainder)?;
     let micros = (interval.micros as f64)
         .mul_add(factor, sec_remainder * Interval::MICROS_PER_SEC as f64)
         .round_ties_even();

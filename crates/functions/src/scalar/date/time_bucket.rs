@@ -8,7 +8,7 @@ use roastedduck_types::{DataChunk, Date, Interval, LogicalType, NativeType, Time
 use super::date_part::interval_micros;
 use crate::operator::subtract_overflow;
 use crate::scalar::executor::{addressable, binary, ternary};
-use crate::temporal::{date_add_interval, interval_invert, timestamp_add_interval, timestamp_from_datetime};
+use crate::temporal::{date_add_interval, timestamp_add_interval, timestamp_from_datetime};
 
 const DEFAULT_ORIGIN_MICROS: i64 = 10_959 * Interval::MICROS_PER_DAY;
 const DEFAULT_ORIGIN_MONTHS: i32 = 360;
@@ -204,12 +204,12 @@ fn bucket_offset<T: Bucketed>(width: Interval, value: T, offset: Interval, kind:
     }
     match kind {
         Width::Micros => {
-            let shifted = timestamp_add_interval(value.to_timestamp()?, interval_invert(offset))?;
+            let shifted = timestamp_add_interval(value.to_timestamp()?, offset.try_invert()?)?;
             let bucketed = bucket_micros(interval_micros(width)?, shifted.0, DEFAULT_ORIGIN_MICROS)?;
             Ok(T::from_timestamp(timestamp_add_interval(bucketed, offset)?))
         }
         Width::Months => {
-            let months = epoch_months(value.add(interval_invert(offset))?);
+            let months = epoch_months(value.add(offset.try_invert()?)?);
             T::from_date(bucket_months(width.months, months, DEFAULT_ORIGIN_MONTHS)?)?.add(offset)
         }
         Width::Unclassified => bucket_offset(width, value, offset, classify_or_error(width)?),

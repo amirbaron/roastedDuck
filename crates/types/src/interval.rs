@@ -38,23 +38,20 @@ pub enum IntervalParseError {
     Reported(Error),
     /// The cast fails: `CAST` raises the error, `TRY_CAST` yields NULL.
     Cast(Error),
-    /// DuckDB raises this error unconditionally, even under `TRY_CAST`
-    /// (`AGO interval value is out of range`).
-    Unconditional(Error),
 }
 
 impl IntervalParseError {
     /// The underlying error (kind and message).
     pub const fn error(&self) -> &Error {
         match self {
-            Self::Reported(error) | Self::Cast(error) | Self::Unconditional(error) => error,
+            Self::Reported(error) | Self::Cast(error) => error,
         }
     }
 
     /// Consumes the error, returning the underlying [`Error`].
     pub fn into_error(self) -> Error {
         match self {
-            Self::Reported(error) | Self::Cast(error) | Self::Unconditional(error) => error,
+            Self::Reported(error) | Self::Cast(error) => error,
         }
     }
 }
@@ -210,13 +207,13 @@ impl Field for i64 {
     }
 }
 
-/// Adds `number * multiplier` plus `fraction * multiplier / 10^6` (the fraction is in
-/// millionths) to `target`, with DuckDB's overflow errors.
+/// Add the whole units and then the rounded fraction. Both additions
+/// must fit the destination field independently.
 fn add_to<T: Field>(
     target: &mut T,
     number: i64,
     multiplier: i64,
-    fraction: i64,
+    fraction: f64,
 ) -> Result<(), IntervalParseError> {
     let narrow = |value: i64| {
         T::from_i64(value).ok_or_else(|| {
@@ -231,9 +228,9 @@ fn add_to<T: Field>(
 
     let addition = number.checked_mul(multiplier).ok_or_else(out_of_range)?;
     *target = target.checked_add(narrow(addition)?).ok_or_else(out_of_range)?;
-    if fraction != 0 {
-        // |fraction| < 10^6 and multiplier <= MICROS_PER_DAY, so this cannot overflow.
-        let addition = fraction * multiplier / Interval::MICROS_PER_SEC;
+    if fraction.abs() > 1e-10 {
+        // The absolute fraction is at most one, the multiplier at most one day.
+        let addition = (fraction * multiplier as f64).round() as i64;
         *target = target.checked_add(narrow(addition)?).ok_or_else(|| {
             IntervalParseError::Cast(Error::out_of_range("interval fraction is out of range"))
         })?;
@@ -324,12 +321,9 @@ impl Interval {
                 pos += 1;
             }
             if input.get(pos) == Some(&b':') {
-                let time = Time::parse_prefix(input.get(number_start..).unwrap_or_default(), false)
+                let time = Time::parse_interval_prefix(&input[number_start..], false, negative)
                     .ok_or_else(generic)?;
-                result.micros = result.micros.wrapping_add(time.time.0);
-                if negative {
-                    result.micros = result.micros.wrapping_neg();
-                }
+                add_to(&mut result.micros, time.time.0, 1, 0.0)?;
                 found_any = true;
                 break;
             }
@@ -343,17 +337,19 @@ impl Interval {
                     String::from_utf8_lossy(digits)
                 )))
             })?;
-            // The fraction in millionths; digits past the sixth are dropped.
-            let mut fraction: i64 = 0;
+            // Keep all digits until the unit determines the scale.
+            let mut fraction = 0.0;
             if input.get(pos) == Some(&b'.') {
+                let start = pos;
                 pos += 1;
-                let mut scale = 100_000;
-                while let Some(&c) = input.get(pos)
-                    && c.is_ascii_digit()
-                {
-                    fraction += i64::from(c - b'0') * scale;
-                    scale /= 10;
+                while input.get(pos).is_some_and(u8::is_ascii_digit) {
                     pos += 1;
+                }
+                if pos > start + 1 {
+                    fraction = std::str::from_utf8(&input[start..pos])
+                        .ok()
+                        .and_then(|digits| digits.parse::<f64>().ok())
+                        .ok_or_else(generic)?;
                 }
             }
             if negative {
@@ -369,8 +365,7 @@ impl Interval {
             let unit_name = input.get(unit_start..pos).unwrap_or_default();
             if unit_name.is_empty() && !found_any {
                 // A bare number is seconds, and must end the string.
-                add_to(&mut result.micros, number, Self::MICROS_PER_SEC, 0)?;
-                add_to(&mut result.micros, fraction, 1, 0)?;
+                add_to(&mut result.micros, number, Self::MICROS_PER_SEC, fraction)?;
                 if skip(pos) < input.len() {
                     return Err(generic());
                 }
@@ -397,7 +392,7 @@ impl Interval {
     }
 
     /// Adds `number[.fraction] unit`; `Err(None)` marks a unit intervals do not support.
-    fn add_unit(&mut self, unit: Unit, number: i64, fraction: i64) -> Result<(), Option<IntervalParseError>> {
+    fn add_unit(&mut self, unit: Unit, number: i64, fraction: f64) -> Result<(), Option<IntervalParseError>> {
         const MONTHS_PER_QUARTER: i64 = 3;
         const DAYS_PER_WEEK: i64 = 7;
         let (months, days, micros) = (&mut self.months, &mut self.days, &mut self.micros);
@@ -407,34 +402,34 @@ impl Interval {
             Unit::Decade => add_to(months, number, 120, fraction)?,
             Unit::Year => add_to(months, number, Self::MONTHS_PER_YEAR, fraction)?,
             Unit::Quarter => {
-                add_to(months, number, MONTHS_PER_QUARTER, fraction)?;
-                // The part of the fraction below a whole month becomes days.
-                let fraction = fraction * MONTHS_PER_QUARTER % Self::MICROS_PER_SEC;
-                add_to(days, 0, Self::DAYS_PER_MONTH, fraction)?;
+                add_to(months, number, MONTHS_PER_QUARTER, 0.0)?;
+                let part = fraction * MONTHS_PER_QUARTER as f64;
+                add_to(months, part as i64, 1, 0.0)?;
+                add_to(days, 0, Self::DAYS_PER_MONTH, part.fract())?;
             }
-            Unit::Month => {
-                add_to(months, number, 1, 0)?;
-                add_to(days, 0, Self::DAYS_PER_MONTH, fraction)?;
-            }
-            Unit::Week => {
-                add_to(days, number, DAYS_PER_WEEK, fraction)?;
-                // The part of the fraction below a whole day becomes microseconds.
-                let fraction = fraction * DAYS_PER_WEEK % Self::MICROS_PER_SEC;
-                add_to(micros, 0, Self::MICROS_PER_DAY, fraction)?;
-            }
-            Unit::Day => {
-                add_to(days, number, 1, 0)?;
-                add_to(micros, 0, Self::MICROS_PER_DAY, fraction)?;
+            Unit::Month | Unit::Week | Unit::Day => {
+                let part = match unit {
+                    Unit::Month => {
+                        add_to(months, number, 1, 0.0)?;
+                        fraction * Self::DAYS_PER_MONTH as f64
+                    }
+                    Unit::Week => {
+                        add_to(days, number, DAYS_PER_WEEK, 0.0)?;
+                        fraction * DAYS_PER_WEEK as f64
+                    }
+                    _ => {
+                        add_to(days, number, 1, 0.0)?;
+                        fraction
+                    }
+                };
+                add_to(days, part as i64, 1, 0.0)?;
+                add_to(micros, 0, Self::MICROS_PER_DAY, part.fract())?;
             }
             Unit::Hour => add_to(micros, number, Self::MICROS_PER_HOUR, fraction)?,
             Unit::Minute => add_to(micros, number, Self::MICROS_PER_MINUTE, fraction)?,
             Unit::Second => add_to(micros, number, Self::MICROS_PER_SEC, fraction)?,
             Unit::Millisecond => add_to(micros, number, Self::MICROS_PER_MSEC, fraction)?,
-            Unit::Microsecond => {
-                // Round the fraction half away from zero.
-                let rounded = number.wrapping_add(fraction * 2 / Self::MICROS_PER_SEC);
-                add_to(micros, rounded, 1, 0)?;
-            }
+            Unit::Microsecond => add_to(micros, number, 1, 0.0)?,
             Unit::Unsupported => return Err(None),
         }
         Ok(())
@@ -448,17 +443,16 @@ impl Interval {
         if !word.eq_ignore_ascii_case(b"ago") || !rest.iter().copied().all(is_interval_space) {
             return None;
         }
-        if self.months == i32::MIN || self.days == i32::MIN {
-            return Some(Err(IntervalParseError::Unconditional(Error::out_of_range(
+        let Ok(inverted) = self.try_invert() else {
+            return Some(Err(IntervalParseError::Cast(Error::out_of_range(
                 "AGO interval value is out of range",
             ))));
-        }
-        *self = self.invert();
+        };
+        *self = inverted;
         Some(Ok(()))
     }
 
-    /// The interval with every field negated (`Interval::Invert`; the microseconds wrap like
-    /// DuckDB's for `i64::MIN`).
+    /// Wrapping inverse. SQL operations use `try_invert` to report overflow.
     #[must_use]
     pub const fn invert(self) -> Self {
         Self::new(
@@ -660,7 +654,7 @@ mod tests {
         Interval::parse(input.as_bytes(), false).unwrap()
     }
 
-    /// Expected values from DuckDB 1.5.6: `SELECT CAST(<input> AS INTERVAL)::VARCHAR`.
+    /// Expected values from DuckDB 2.0.1 for `CAST(<input> AS INTERVAL)::VARCHAR`.
     #[test]
     fn cast_interval_matches_duckdb() {
         let ok = [
@@ -693,25 +687,25 @@ mod tests {
             ("1.5 week", "10 days 12:00:00"),
             ("1.33 weeks", "9 days 07:26:24"),
             ("1.5 quarters", "4 months 15 days"),
-            ("1.33 quarters", "3 months 29 days"),
-            ("-1.33 quarters", "-3 months -29 days"),
+            ("1.33 quarters", "3 months 30 days"),
+            ("-1.33 quarters", "-3 months -30 days"),
             ("1.5 hours", "01:30:00"),
             ("1.5 minutes", "00:01:30"),
             ("1.5 seconds", "00:00:01.5"),
             ("1.5 ms", "00:00:00.0015"),
-            ("1.5 us", "00:00:00.000002"),
+            ("1.5 us", "00:00:00.000001"),
             ("1.4 us", "00:00:00.000001"),
-            ("-1.5 us", "-00:00:00.000002"),
-            ("1.999999 us", "00:00:00.000002"),
+            ("-1.5 us", "-00:00:00.000001"),
+            ("1.999999 us", "00:00:00.000001"),
             ("1.5 decades", "15 years"),
             ("1.5 centuries", "150 years"),
             ("1.5 millennium", "1500 years"),
             ("1 Millennia 1 mils", "2000 years"),
-            ("0.1234567 seconds", "00:00:00.123456"),
-            ("1.99999999 seconds", "00:00:01.999999"),
-            ("1.9999999 ms", "00:00:00.001999"),
-            ("1.0000001 days", "1 day"),
-            ("0.0000001 days", "00:00:00"),
+            ("0.1234567 seconds", "00:00:00.123457"),
+            ("1.99999999 seconds", "00:00:02"),
+            ("1.9999999 ms", "00:00:00.002"),
+            ("1.0000001 days", "1 day 00:00:00.00864"),
+            ("0.0000001 days", "00:00:00.00864"),
             ("0.5 years", "6 months"),
             ("0.001 years", "00:00:00"),
             ("1.5 mons ago", "-1 month -15 days"),
@@ -743,6 +737,8 @@ mod tests {
             ("1 day 2:3:4 5:6:7", "1 day 02:03:04"),
             ("2:3:4 ago", "02:03:04"),
             ("999999999:00:00", "999999999:00:00"),
+            ("1234567890:00:00", "1234567890:00:00"),
+            ("-2562047788:00:54.775808", "-2562047788:00:54.775808"),
             ("-999999999:59:59.999999", "-999999999:59:59.999999"),
             ("-1 day -2:00:00", "-1 day -02:00:00"),
         ];
@@ -764,7 +760,8 @@ mod tests {
             "1 day,",
             "1 day\r",
             ".5 day",
-            "1234567890:00:00",
+            "9999999999:00:00",
+            "00000000000:00:00",
             "12:60:00",
             "1 day --2:00:00",
         ];
@@ -884,7 +881,7 @@ mod tests {
             (
                 "2147483647 days 0.999999 months",
                 ErrorKind::OutOfRange,
-                "interval fraction is out of range",
+                "interval value is out of range",
             ),
             (
                 "9223372036854775807 us 0.5 seconds",
@@ -905,10 +902,10 @@ mod tests {
             }
         }
 
-        // Raised by DuckDB even under TRY_CAST.
+        // Reported to the caller, so TRY_CAST can return NULL.
         assert_eq!(
             Interval::parse_detailed(b"-2147483648 months ago"),
-            Err(IntervalParseError::Unconditional(Error::out_of_range(
+            Err(IntervalParseError::Cast(Error::out_of_range(
                 "AGO interval value is out of range"
             )))
         );

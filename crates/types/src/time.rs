@@ -121,24 +121,28 @@ impl Time {
     }
 
     /// Parses `H[H..]:M[M][:S[S]][.fraction]` at the start of `input` without limiting the
-    /// hours (up to nine digits) and without the timestamp fallback (`Time::TryConvertInterval`).
+    /// hours (up to ten digits) and without the timestamp fallback (`Time::TryConvertInterval`).
     ///
     /// In `strict` mode the minutes need two digits unless the seconds are present, and only
     /// whitespace may follow. Used by the TIMESTAMP and INTERVAL parsers.
     pub fn parse_prefix(input: &[u8], strict: bool) -> Option<ParsedTime> {
+        Self::parse_interval_prefix(input, strict, false)
+    }
+
+    pub(crate) fn parse_interval_prefix(input: &[u8], strict: bool, negative: bool) -> Option<ParsedTime> {
         let len = input.len();
         let mut pos = skip_spaces(input, 0);
         // The hours are mandatory.
         digit_at(input, pos)?;
 
-        let mut hour: i32 = 0;
+        let mut hour: i64 = 0;
         let mut hour_digits = 0;
         while let Some(digit) = digit_at(input, pos) {
-            if hour_digits == 9 {
+            if hour_digits == 10 {
                 return None;
             }
             hour_digits += 1;
-            hour = hour * 10 + digit;
+            hour = hour * 10 + i64::from(digit);
             pos += 1;
         }
 
@@ -181,8 +185,18 @@ impl Time {
         if strict && skip_spaces(input, pos) < len {
             return None;
         }
+        // Accumulate on the negative side when requested. The magnitude
+        // of i64::MIN is one microsecond too large for a positive i64.
+        let remainder = Self::from_hms_micros(0, minute, second, fraction / 1000).0;
+        let micros = if negative {
+            hour.checked_mul(-Interval::MICROS_PER_HOUR)?
+                .checked_sub(remainder)?
+        } else {
+            hour.checked_mul(Interval::MICROS_PER_HOUR)?
+                .checked_add(remainder)?
+        };
         Some(ParsedTime {
-            time: Self::from_hms_micros(hour, minute, second, fraction / 1000),
+            time: Self(micros),
             nanos: fraction % 1000,
             len: pos,
         })

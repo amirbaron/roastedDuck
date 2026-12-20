@@ -210,7 +210,7 @@ pub(crate) fn sub_timestamps(
     }
     if start_date > end_date {
         let negated = sub_timestamps(calendar, start_date, end_date)?;
-        return Ok(negated.invert());
+        return negated.try_invert();
     }
     let (end_date, start_micros, end_micros) = set_start(calendar, start_date, end_date);
 
@@ -310,7 +310,7 @@ fn age(calendar: &mut TzCalendar, end_date: Timestamp, start_date: Timestamp) ->
     // fallback for non-gregorian calendars, since Interval::GetAge does not handle them
     if start_date > end_date {
         let negated = age(calendar, start_date, end_date)?;
-        return Ok(negated.invert());
+        return negated.try_invert();
     }
     let (end_date, start_micros, end_micros) = set_start(calendar, start_date, end_date);
 
