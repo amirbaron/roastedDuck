@@ -66,6 +66,40 @@ impl SelectBindState {
         Ok(original.clone())
     }
 
+    /// Resolve an earlier SELECT alias after ordinary column lookup failed.
+    pub(super) fn select_alias(
+        &mut self,
+        expr: &ParsedExpression,
+        bound_column_count: usize,
+    ) -> Result<Option<ParsedExpression>> {
+        let ParsedExpressionKind::ColumnRef(column) = &expr.kind else {
+            return Ok(None);
+        };
+        if !is_potential_alias(&column.column_names) {
+            return Ok(None);
+        }
+        let Some(name) = column.column_names.last().cloned() else {
+            return Ok(None);
+        };
+        let Some(&index) = self.alias_map.get(&name) else {
+            return Ok(None);
+        };
+        if index >= bound_column_count {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "Column \"{name}\" referenced that exists in the SELECT clause - but this column cannot be referenced \
+                 before it is defined"
+            )));
+        }
+        if self.alias_has_subquery(index) {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "Alias \"{name}\" referenced in a SELECT clause - but the expression has a subquery. This is not yet \
+                 supported."
+            ))
+            .with_position(expr.query_location));
+        }
+        self.bind_alias(index).map(Some)
+    }
+
     /// Marks a select-list entry as volatile (DuckDB's `SetExpressionIsVolatile`).
     pub fn set_expression_is_volatile(&mut self, index: usize) -> Result<()> {
         if self.referenced_aliases.contains(&index) {
@@ -401,6 +435,10 @@ impl<'a> SelectBinder<'a> {
         let lambdas = self.base.state.lambda_bindings.clone();
         let (inner, outer) = self.base.split();
         let mut aggregate_binder = AggregateBinder::new(inner, outer).with_outer_lambdas(lambdas);
+        if matches!(self.role, SelectRole::Select) {
+            aggregate_binder =
+                aggregate_binder.with_aliases(&mut self.node.bind_state, self.node.bound_column_count);
+        }
         let mut error: Option<BindError> = None;
         if let Some(filter) = &mut function.filter {
             aggregate_binder.bind_child(filter, 0, &mut error)?;
@@ -783,32 +821,13 @@ impl ExpressionBinder for SelectBinder<'_> {
         if !matches!(self.role, SelectRole::Select) {
             return Ok(None);
         }
-        let ParsedExpressionKind::ColumnRef(column) = &expr.kind else {
+        let Some(mut copy) = self
+            .node
+            .bind_state
+            .select_alias(expr, self.node.bound_column_count)?
+        else {
             return Ok(None);
         };
-        if !is_potential_alias(&column.column_names) {
-            return Ok(None);
-        }
-        let Some(name) = column.column_names.last().cloned() else {
-            return Ok(None);
-        };
-        let Some(&index) = self.node.bind_state.alias_map.get(&name) else {
-            return Ok(None);
-        };
-        if index >= self.node.bound_column_count {
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "Column \"{name}\" referenced that exists in the SELECT clause - but this column cannot be referenced \
-                 before it is defined"
-            )));
-        }
-        if self.node.bind_state.alias_has_subquery(index) {
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "Alias \"{name}\" referenced in a SELECT clause - but the expression has a subquery. This is not yet \
-                 supported."
-            ))
-            .with_position(expr.query_location));
-        }
-        let mut copy = self.node.bind_state.bind_alias(index)?;
         self.bind_expression(&mut copy, depth, false).map(Some)
     }
 

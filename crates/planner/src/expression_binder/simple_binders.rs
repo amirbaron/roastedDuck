@@ -324,6 +324,7 @@ impl ExpressionBinder for PartitionPathBinder<'_> {
 pub struct AggregateBinder<'a> {
     base: BinderBase<'a>,
     inaccessible_lambdas: usize,
+    aliases: Option<(&'a mut SelectBindState, usize)>,
 }
 
 impl<'a> AggregateBinder<'a> {
@@ -331,7 +332,13 @@ impl<'a> AggregateBinder<'a> {
         Self {
             base: BinderBase::new(binder, outer),
             inaccessible_lambdas: 0,
+            aliases: None,
         }
+    }
+
+    pub(super) fn with_aliases(mut self, state: &'a mut SelectBindState, bound_count: usize) -> Self {
+        self.aliases = Some((state, bound_count));
+        self
     }
 
     /// Aggregates are evaluated before the enclosing lambda. Keep its
@@ -370,6 +377,21 @@ impl ExpressionBinder for AggregateBinder<'_> {
             .error);
         }
         bind_expression_base(self, expr, depth, root_expression)
+    }
+
+    fn try_resolve_alias_reference(
+        &mut self,
+        expr: &mut ParsedExpression,
+        depth: u64,
+        _root_expression: bool,
+    ) -> Result<Option<BindResult>> {
+        let Some((state, bound_count)) = &mut self.aliases else {
+            return Ok(None);
+        };
+        let Some(mut copy) = state.select_alias(expr, *bound_count)? else {
+            return Ok(None);
+        };
+        self.bind_expression(&mut copy, depth, false).map(Some)
     }
 
     fn unsupported_aggregate_message(&self) -> roastedduck_common::ByteString {

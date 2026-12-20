@@ -193,25 +193,6 @@ pub fn bind_select_node(
     }
     result.groups.grouping_sets.clone_from(&statement.group_sets);
 
-    // HAVING
-    if let Some(mut having) = statement.having.take() {
-        let (inner, outer) = scope.split();
-        let mut having_binder = SelectBinder::new(
-            inner,
-            outer,
-            &mut result,
-            &info,
-            SelectRole::Having {
-                aggregate_handling: statement.aggregate_handling,
-                alias_binder: ColumnAliasBinder::default(),
-            },
-        );
-        crate::expression_binder::ColumnQualifier::qualify_column_names(&having_binder, &mut having)?;
-        let bound = having_binder.bind(&mut having, true)?;
-        drop(having_binder);
-        result.having = Some(bound);
-    }
-
     // QUALIFY
     let mut bound_qualify_columns = Vec::new();
     if let Some(mut qualify) = statement.qualify.take() {
@@ -329,18 +310,73 @@ pub fn bind_select_node(
     }
     result.select_list = select_columns;
 
-    // GROUP BY ALL: the selected non-aggregates become the groups.
-    for index in &group_by_all_indexes {
-        let expr = &mut result.select_list[*index];
+    // GROUP BY ALL uses the same comparison keys as explicit groups. A
+    // collated key groups equivalent inputs but the SELECT returns the original.
+    for &index in &group_by_all_indexes {
+        let group_index = result.groups.group_expressions.len();
+        let ty = result.select_list[index].return_type.clone();
         let group_ref = Expression::column_ref(
             "",
-            expr.return_type.clone(),
-            ColumnBinding::new(result.group_index, result.groups.group_expressions.len() as u64),
+            ty.clone(),
+            ColumnBinding::new(result.group_index, group_index as u64),
             0,
         );
-        let group = std::mem::replace(expr, group_ref);
+        let group = std::mem::replace(&mut result.select_list[index], group_ref);
+        let context = scope.binder.context.clone();
+        let original = (!group.has_subquery()).then(|| group.clone());
+        let (group, collated) = push_collation_with(&context, group, &ty, CollationType::AllCollations)?;
+        if collated {
+            let original = if let Some(expression) = original {
+                expression
+            } else {
+                // A subquery owns a plan. Bind a fresh copy for FIRST.
+                let mut copy = result.bind_state.original_expressions[index].clone();
+                let (inner, outer) = scope.split();
+                SelectBinder::new(inner, outer, &mut result, &info, SelectRole::Select)
+                    .bind(&mut copy, true)?
+            };
+            let mut first = super::plan_subquery::builtin_aggregate(&context, "first", vec![original])?;
+            first.alias = "__collated_group".into();
+            let aggregate_index = result.aggregates.len();
+            info.collated_groups.insert(group_index, aggregate_index);
+            result.aggregates.push(first);
+            result.select_list[index] = Expression::column_ref(
+                "",
+                ty,
+                ColumnBinding::new(result.aggregate_index, aggregate_index as u64),
+                0,
+            );
+        }
         result.groups.group_expressions.push(group);
     }
+    // Make the original expressions visible to HAVING only after the SELECT
+    // list (including any collated subqueries) has finished binding.
+    let first_group = result.groups.group_expressions.len() - group_by_all_indexes.len();
+    for (offset, &index) in group_by_all_indexes.iter().enumerate() {
+        let original = &result.bind_state.original_expressions[index];
+        info.has_compound_groups |= crate::expression_binder::scope_resolution::can_match_group(original);
+        info.map.insert(original, first_group + offset);
+    }
+
+    // HAVING
+    if let Some(mut having) = statement.having.take() {
+        let (inner, outer) = scope.split();
+        let mut having_binder = SelectBinder::new(
+            inner,
+            outer,
+            &mut result,
+            &info,
+            SelectRole::Having {
+                aggregate_handling: statement.aggregate_handling,
+                alias_binder: ColumnAliasBinder::default(),
+            },
+        );
+        crate::expression_binder::ColumnQualifier::qualify_column_names(&having_binder, &mut having)?;
+        let bound = having_binder.bind(&mut having, true)?;
+        drop(having_binder);
+        result.having = Some(bound);
+    }
+
     if !group_by_all_indexes.is_empty() {
         let set = (0..result.groups.group_expressions.len() as u64).collect();
         result.groups.grouping_sets.push(set);
