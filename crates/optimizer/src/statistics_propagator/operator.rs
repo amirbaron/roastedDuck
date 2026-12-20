@@ -567,6 +567,19 @@ impl StatisticsPropagator<'_> {
         if let TableFilter::Expression(expression_filter) = filter
             && let Some(table_filter) = expression_filter.as_any().downcast_ref::<ExpressionTableFilter>()
         {
+            // Try the same no-match proof against the full column before
+            // narrowing any bounds from this predicate. Its own inferred
+            // bounds cannot justify removing the filter.
+            if !table_filter.expression.contains_barrier()
+                && table_filter.expression.is_consistent()
+                && super::check_scan_filter(
+                    &table_filter.expression,
+                    std::slice::from_ref(stats),
+                    super::DivisionSettings::from_client(self.optimizer.context()),
+                ) == FilterPropagateResult::FilterAlwaysFalse
+            {
+                return Ok(FilterPropagateResult::FilterAlwaysFalse);
+            }
             // Run the predicate on the column binding, with the column's statistics.
             let mut reference = None;
             let mut condition = table_filter.expression.clone();

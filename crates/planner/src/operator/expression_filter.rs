@@ -253,6 +253,14 @@ impl ExpressionFilter for ExpressionTableFilter {
         self.expression.contains_barrier()
     }
 
+    fn direct_null_check(&self) -> bool {
+        matches!(
+            self.expression.expression_type,
+            ExpressionType::OperatorIsNull | ExpressionType::OperatorIsNotNull
+        ) && matches!(&self.expression.kind, ExpressionKind::Operator(op)
+                if matches!(op.children.as_slice(), [child] if matches!(child.kind, ExpressionKind::Reference(_))))
+    }
+
     fn checks_null(&self) -> bool {
         self.expression.any(&|expression| {
             matches!(

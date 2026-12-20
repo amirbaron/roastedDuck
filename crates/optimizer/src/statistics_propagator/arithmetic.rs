@@ -8,7 +8,7 @@ use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, PhysicalType, Vec
 use std::sync::Arc;
 
 /// The value of an integer bound.
-fn integer(value: NumericValue) -> Option<i128> {
+pub(super) fn integer(value: NumericValue) -> Option<i128> {
     match value {
         NumericValue::I8(v) => Some(i128::from(v)),
         NumericValue::I16(v) => Some(i128::from(v)),

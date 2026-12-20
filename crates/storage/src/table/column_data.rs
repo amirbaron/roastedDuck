@@ -1189,6 +1189,62 @@ impl ColumnData {
         }
     }
 
+    /// Return the end of the actual segment that ruled out the match.
+    /// Validity segments and individual STRUCT fields have independent
+    /// boundaries. A nested parent may have no payload segments at all.
+    pub(super) fn excluded_segment_end(
+        &self,
+        state: &mut ColumnScanState,
+        filter: &TableFilter,
+    ) -> Option<u64> {
+        if state.pushed_down_cast.is_some() {
+            return None;
+        }
+        if let ColumnKind::Struct { fields, .. } = &self.kind {
+            // A NULL parent also makes the extracted value NULL. The
+            // child validity alone cannot rule out a NULL at an ancestor.
+            if state.storage_index.pushdown_extract {
+                if filter.checks_null() {
+                    return None;
+                }
+                let field = fields.get(state.storage_index.children.first()?.primary_index())?;
+                return field.excluded_segment_end(state.child_states.get_mut(1)?, filter);
+            }
+            if let TableFilter::StructExtract {
+                child_index,
+                child_filter,
+                ..
+            } = filter
+                && !child_filter.checks_null()
+            {
+                let field = fields.get(*child_index)?;
+                return field
+                    .excluded_segment_end(state.child_states.get_mut(child_index + 1)?, child_filter);
+            }
+        }
+        if filter.direct_null_check() {
+            let validity = self.validity_child()?;
+            let child = state.child_states.first_mut()?;
+            if validity.has_updates() || child.segment_checked {
+                return None;
+            }
+            let (_, segment) = child.current.as_ref()?;
+            child.segment_checked = true;
+            let stats = segment.node.statistics();
+            if !stats.can_have_null() && !stats.can_have_no_null() {
+                return None;
+            }
+            return (filter.check_statistics(&stats) == FilterPropagateResult::FilterAlwaysFalse)
+                .then(|| segment.row_end());
+        }
+        if !matches!(self.kind, ColumnKind::Standard { .. })
+            || self.check_zonemap(state, filter) != FilterPropagateResult::FilterAlwaysFalse
+        {
+            return None;
+        }
+        Some(state.current.as_ref()?.1.row_end())
+    }
+
     /// Whether `filter` can be true for the segment being scanned (`CheckZonemap`).
     pub fn check_zonemap(&self, state: &mut ColumnScanState, filter: &TableFilter) -> FilterPropagateResult {
         if state.segment_checked {
@@ -1201,7 +1257,11 @@ impl ColumnData {
         if filter.checks_null() {
             return FilterPropagateResult::NoPruningPossible;
         }
-        let result = filter.check_statistics(&current.node.statistics());
+        // Payload statistics alone cannot establish the absence of
+        // NULLs. Preserve candidates for predicates such as coalesce.
+        let mut stats = current.node.statistics();
+        stats.set_has_null_fast();
+        let result = filter.check_statistics(&stats);
         if result == FilterPropagateResult::NoPruningPossible {
             return result;
         }

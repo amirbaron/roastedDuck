@@ -64,3 +64,23 @@ pub(super) fn propagate(
         _ => None,
     }
 }
+
+
+/// An element of a list or array, possibly NULL for an invalid index.
+pub(super) fn extract(
+    list: &BaseStatistics,
+    index: &BaseStatistics,
+    result: &LogicalType,
+) -> Option<BaseStatistics> {
+    if (list.can_have_null() && !list.can_have_no_null())
+        || (index.can_have_null() && !index.can_have_no_null())
+    {
+        return Some(BaseStatistics::from_constant(&Value::null(result.clone())));
+    }
+    let mut child = list.child()?.clone();
+    if child.logical_type() != result || (!child.can_have_null() && !child.can_have_no_null()) {
+        return None;
+    }
+    child.set_has_null();
+    Some(child)
+}

@@ -77,6 +77,10 @@ impl ExpressionFilter for ExecutableExpressionFilter {
         self.filter.contains_barrier()
     }
 
+    fn direct_null_check(&self) -> bool {
+        self.filter.direct_null_check()
+    }
+
     fn checks_null(&self) -> bool {
         self.filter.checks_null()
     }
@@ -138,8 +142,11 @@ impl roastedduck_storage::table_filter::RowGroupFilter for MultiColumnFilter {
     }
 
     fn can_skip(&self, stats: &[roastedduck_storage::statistics::BaseStatistics]) -> bool {
-        check_scan_filter(&self.expr, stats, self.settings)
-            == roastedduck_storage::statistics::FilterPropagateResult::FilterAlwaysFalse
+        use roastedduck_storage::statistics::FilterPropagateResult as Prune;
+        matches!(
+            check_scan_filter(&self.expr, stats, self.settings),
+            Prune::FilterAlwaysFalse | Prune::FilterFalseOrNull
+        )
     }
 }
 
@@ -183,7 +190,10 @@ pub(crate) fn add_row_group_filters(
         return;
     }
     for expr in &op.expressions {
-        if !matches!(expr.kind, ExpressionKind::Comparison(_)) {
+        if !matches!(
+            expr.kind,
+            ExpressionKind::Comparison(_) | ExpressionKind::Conjunction(_) | ExpressionKind::Between(_)
+        ) {
             continue;
         }
         let mut expr = expr.clone();

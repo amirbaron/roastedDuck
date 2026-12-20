@@ -683,13 +683,15 @@ impl StatisticsPropagator<'_> {
         let mut statistics = Vec::with_capacity(bindings.len());
         for (binding, ty) in bindings.iter().zip(&op.types) {
             let mut expression = Expression::column_ref(String::new(), ty.clone(), *binding, 0);
-            let mut stats = None;
+            // A grouping-key decompression projection also passes the
+            // aggregate outputs through. Preserve their original bounds.
+            let mut stats = self.statistics_map.get(binding);
             for binding_info in info
                 .binding_map
                 .values()
                 .filter(|entry| entry.binding == *binding)
             {
-                stats = binding_info.stats.as_ref();
+                stats = binding_info.stats.as_ref().or(stats);
                 if binding_info.compression == Compression::Cast {
                     expression =
                         add_cast_to_type(self.optimizer.context(), expression, &binding_info.ty, false)?;

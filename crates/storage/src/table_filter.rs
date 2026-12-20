@@ -69,6 +69,12 @@ pub trait ExpressionFilter: Send + Sync + fmt::Debug {
         false
     }
 
+    /// A direct test of the scanned value's validity can use the
+    /// separate validity segment instead of the payload segment.
+    fn direct_null_check(&self) -> bool {
+        false
+    }
+
     /// The filter as SQL text over `column_name`.
     fn to_sql(&self, column_name: &[u8]) -> ByteString;
 
@@ -511,6 +517,14 @@ impl TableFilter {
     /// Whether the filter holds an expression with `__internal_barrier`.
     pub fn contains_barrier(&self) -> bool {
         self.any_expression(&|filter| filter.contains_barrier())
+    }
+
+    pub(crate) fn direct_null_check(&self) -> bool {
+        match self {
+            Self::IsNull | Self::IsNotNull => true,
+            Self::Expression(filter) => filter.direct_null_check(),
+            _ => false,
+        }
     }
 
     /// Whether the filter tests the column for NULL anywhere. The statistics of a data

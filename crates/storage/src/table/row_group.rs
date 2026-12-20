@@ -846,18 +846,10 @@ impl RowGroup {
             }
             let column = self.column(entry.table_column_index.primary_index())?;
             let column_state = &mut state.column_scans[entry.scan_column_index];
-            if column.check_zonemap(column_state, &entry.filter) != FilterPropagateResult::FilterAlwaysFalse {
-                continue;
-            }
-            // skip to the end of the current segment
-            let Some(segment) = column
-                .segments()
-                .find(column_state.offset_in_column)
-                .map(|(_, node)| node)
-            else {
+            let Some(end) = column.excluded_segment_end(column_state, &entry.filter) else {
                 continue;
             };
-            let segment_end = (row_start + segment.row_end()).min(state.max_row);
+            let segment_end = (row_start + end).min(state.max_row);
             let target = ((segment_end.saturating_sub(row_start)) / VECTOR_SIZE) as usize;
             target_vector = Some(target_vector.map_or(target, |current| current.max(target)));
         }
@@ -1493,7 +1485,8 @@ fn check_row_id_filter(filter: &TableFilter, start: u64, end: u64) -> FilterProp
     stats.set_has_no_null_fast();
     if let Some(numeric) = stats.numeric_mut() {
         numeric.min = Some(crate::statistics::NumericValue::I64(start as i64));
-        numeric.max = Some(crate::statistics::NumericValue::I64(end as i64));
+        // The range supplied by the row group is half open.
+        numeric.max = Some(crate::statistics::NumericValue::I64(end.saturating_sub(1) as i64));
     }
     filter.check_statistics(&stats)
 }

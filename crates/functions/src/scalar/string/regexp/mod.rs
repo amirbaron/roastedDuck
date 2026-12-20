@@ -223,7 +223,8 @@ fn replace(
 
 /// RE2's `CheckRewriteString`: whether `rewrite` only uses `\\` and `\N` with `N` at most the
 /// pattern's capture group count.
-fn valid_rewrite_string(rewrite: &[u8], regex: &Regex) -> bool {
+fn check_replacement(rewrite: &[u8], regex: &Regex) -> Result<()> {
+    let invalid = |reason: &str| Error::invalid_input(format!("Invalid replacement string for regexp_replace: {reason}"));
     let mut max_token = 0;
     let mut bytes = rewrite.iter();
     while let Some(&byte) = bytes.next() {
@@ -233,10 +234,17 @@ fn valid_rewrite_string(rewrite: &[u8], regex: &Regex) -> bool {
         match bytes.next() {
             Some(b'\\') => {}
             Some(&digit) if digit.is_ascii_digit() => max_token = max_token.max(usize::from(digit - b'0')),
-            _ => return false,
+            None => return Err(invalid(r"Rewrite schema error: '\' not allowed at end.")),
+            _ => return Err(invalid(r"Rewrite schema error: '\' must be followed by a digit or '\'.")),
         }
     }
-    max_token < regex.captures_len()
+    let groups = group_count(regex);
+    if max_token > groups {
+        return Err(invalid(&format!(
+            "Rewrite schema requests {max_token} matches, but the regexp only has {groups} parenthesized subexpressions."
+        )));
+    }
+    Ok(())
 }
 
 fn bind_replace(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
@@ -255,7 +263,7 @@ fn bind_replace(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
         && !replacement.is_null()
         && replacement
             .as_bytes()
-            .is_some_and(|replacement| valid_rewrite_string(replacement, regex))
+            .is_some_and(|replacement| check_replacement(replacement, regex).is_ok())
     {
         function.errors = roastedduck_function::FunctionErrors::CannotError;
     }
@@ -280,6 +288,7 @@ fn replace_kernel(
         let inputs = DataChunk::new(vec![args.column(0).clone(), args.column(2).clone()], args.len());
         let mut captures = regex.capture_locations();
         return binary::<Str, Str, StrOut>(&inputs, result, |input, replacement, out| {
+            check_replacement(replacement, regex)?;
             replace(input, regex, replacement, global, &mut captures, out);
             Ok(true)
         });
@@ -288,6 +297,7 @@ fn replace_kernel(
     let options = data.options;
     ternary::<Str, Str, Str, StrOut>(args, result, |input, pattern, replacement, out| {
         let regex = cache.get(pattern, options, false)?;
+        check_replacement(replacement, regex)?;
         let mut captures = regex.capture_locations();
         replace(input, regex, replacement, global, &mut captures, out);
         Ok(true)

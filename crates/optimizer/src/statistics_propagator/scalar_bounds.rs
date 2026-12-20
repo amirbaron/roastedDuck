@@ -96,3 +96,44 @@ pub(super) fn string_unary(name: &[u8], ty: &LogicalType, child: &BaseStatistics
     set_max(&mut result, Some(NumericValue::I64(high)));
     Some(result)
 }
+
+
+/// Integer powers are monotone on each side of zero. Negative powers
+/// can fail at zero and fractional exponents can fail on negative bases.
+pub(super) fn power(expr: &roastedduck_planner::Expression, base: &BaseStatistics) -> Option<BaseStatistics> {
+    use roastedduck_planner::ExpressionKind;
+    use roastedduck_storage::statistics::NumericValue;
+    let ExpressionKind::Function(call) = &expr.kind else { return None };
+    let exponent = call.children.get(1)?.as_constant()?.as_f64()?;
+    if !exponent.is_finite()
+        || exponent < 0.0
+        || exponent.fract() != 0.0
+        || expr.return_type != roastedduck_types::LogicalType::DOUBLE
+    {
+        return None;
+    }
+    if exponent == 0.0 {
+        let mut result = BaseStatistics::from_constant(&roastedduck_types::Value::double(1.0));
+        result.set_validity(base.can_have_null(), base.can_have_no_null());
+        return Some(result);
+    }
+    let low = base.numeric_min()?.as_f64()?;
+    let high = base.numeric_max()?.as_f64()?;
+    if !low.is_finite() || !high.is_finite() || low > high {
+        return None;
+    }
+    let (a, b) = (low.powf(exponent), high.powf(exponent));
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    let min = if low < 0.0 && high > 0.0 && exponent != 0.0 && exponent % 2.0 == 0.0 {
+        0.0
+    } else {
+        a.min(b)
+    };
+    let mut result = BaseStatistics::create_unknown(expr.return_type.clone());
+    result.set_validity(base.can_have_null(), base.can_have_no_null());
+    super::set_min(&mut result, Some(NumericValue::F64(min)));
+    super::set_max(&mut result, Some(NumericValue::F64(a.max(b))));
+    Some(result)
+}

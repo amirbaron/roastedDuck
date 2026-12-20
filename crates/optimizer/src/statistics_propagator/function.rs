@@ -182,18 +182,21 @@ pub(super) fn propagate_scalar_function(
                 _ => None,
             })
         }
-        // `ListExtractStats`: an element of the list, or NULL out of range.
         b"list_extract" | b"list_element" | b"array_extract"
             if child_stats.len() == 2
-                && function
-                    .children
-                    .first()
-                    .is_some_and(|list| list.return_type.id() == LogicalTypeId::List) =>
+                && matches!(
+                    child_stats[0].logical_type().id(),
+                    LogicalTypeId::List | LogicalTypeId::Array
+                ) =>
         {
-            Ok(child_stats[0].child().cloned().map(|mut element| {
-                element.set_has_null();
-                element
-            }))
+            Ok(super::nested::extract(
+                &child_stats[0],
+                &child_stats[1],
+                &expression.return_type,
+            ))
+        }
+        b"power" | b"pow" | b"**" if child_stats.len() == 2 => {
+            Ok(super::scalar_bounds::power(expression, &child_stats[0]))
         }
         b"struct_extract" | b"struct_extract_at" | b"array_extract" if child_stats.len() == 2 => {
             Ok(propagate_struct_extract(expression, &child_stats[0]))
@@ -312,13 +315,13 @@ fn date_part_kind(name: impl AsRef<[u8]>) -> Option<DatePartKind> {
         b"dayofweek" | b"weekday" => bounded(0, 6),
         b"isodow" => bounded(1, 7),
         b"dayofyear" => bounded(1, 366),
-        b"week" | b"weekofyear" => bounded(1, 54),
+        b"week" | b"weekofyear" => bounded(1, 53),
         b"era" => bounded(0, 1),
         b"timezone" | b"timezone_hour" | b"timezone_minute" => bounded(0, 0),
-        b"nanosecond" => time(0, 60_000_000_000),
-        b"microsecond" => time(0, 60_000_000),
-        b"millisecond" => time(0, 60_000),
-        b"second" | b"minute" => time(0, 60),
+        b"nanosecond" => time(0, 59_999_999_999),
+        b"microsecond" => time(0, 59_999_999),
+        b"millisecond" => time(0, 59_999),
+        b"second" | b"minute" => time(0, 59),
         b"hour" => time(0, 24),
         _ => return None,
     })
@@ -385,6 +388,51 @@ fn monotone_bounds(
     Some(result)
 }
 
+/// Periodic date parts are monotone only inside the same parent period.
+/// Use absolute buckets (including the date), with floor division for
+/// timestamps before 1970. ISO weeks belong to the year of their Thursday.
+pub(super) fn same_period(part: &[u8], low: &Value, high: &Value) -> bool {
+    use roastedduck_types::{Date, Interval};
+    let date = |value: &Value| match value.logical_type().id() {
+        LogicalTypeId::Date => value.as_date(),
+        LogicalTypeId::Timestamp => Some(value.as_timestamp()?.to_date()),
+        _ => None,
+    };
+    let iso = |day: Date| {
+        let shifted = i64::from(day.0) + 3;
+        let thursday = shifted - shifted.rem_euclid(7);
+        Some(Date(i32::try_from(thursday).ok()?).year())
+    };
+    let bucket = |v: &Value| {
+        if !matches!(
+            v.logical_type().id(),
+            LogicalTypeId::Timestamp | LogicalTypeId::Time
+        ) {
+            return None;
+        }
+        let unit = match part {
+            b"hour" => Interval::MICROS_PER_DAY,
+            b"minute" => Interval::MICROS_PER_HOUR,
+            b"second" | b"millisecond" | b"microsecond" | b"nanosecond" => Interval::MICROS_PER_MINUTE,
+            _ => return None,
+        };
+        Some(v.as_i64()?.div_euclid(unit))
+    };
+    if let (Some(a), Some(b)) = (date(low), date(high)) {
+        match part {
+            b"month" | b"quarter" | b"dayofyear" => return a.year() == b.year(),
+            b"day" | b"dayofmonth" => {
+                let (y, m, _) = a.to_ymd();
+                let (y2, m2, _) = b.to_ymd();
+                return (y, m) == (y2, m2);
+            }
+            b"week" | b"weekofyear" => return iso(a).is_some_and(|year| Some(year) == iso(b)),
+            _ => {}
+        }
+    }
+    bucket(low).is_some_and(|value| Some(value) == bucket(high))
+}
+
 /// DuckDB's date part statistics callbacks, for DATE and TIMESTAMP (and, for time
 /// parts, TIME) inputs with finite bounds; the input is argument `input_index`.
 fn propagate_date_part(
@@ -436,6 +484,16 @@ fn propagate_date_part(
     if greater(min, max) || contains_infinity(child) {
         return None;
     }
+    let kind = if matches!(kind, DatePartKind::Bounded { .. })
+        && same_period(
+            &function.function.name,
+            &child.numeric_min()?,
+            &child.numeric_max()?,
+        ) {
+        DatePartKind::Monotonic { double: false }
+    } else {
+        kind
+    };
     let mut result = match kind {
         DatePartKind::Bounded { min, max, .. } => {
             let mut stats = BaseStatistics::create_empty(LogicalType::BIGINT);
@@ -805,17 +863,70 @@ pub(super) fn propagate_aggregate_function(
     }
     // DuckDB's `SumPropagateStats`: a sum of 32/64-bit integers that cannot leave the
     // BIGINT range is summed in 64 bits.
+    let Some(input) = child_stats.first() else { return Ok(None) };
     if &*function.name == "sum"
-        && let Some(max_cardinality) = propagator.node_stats.and_then(|stats| stats.max_cardinality)
-        && let Some(stats) = child_stats.first()
-        && let Some(argument) = sum_no_overflow_argument(stats, max_cardinality)
+        && let Some(rows) = propagator.node_stats.and_then(|stats| stats.max_cardinality)
     {
-        // The sum keeps its result type (DECIMAL sums store their HUGEINT as a DECIMAL).
-        let return_type = function.return_type.clone();
-        *function = sum_no_overflow(propagator, &argument)?;
-        function.return_type = return_type;
+        let bounds = sum_bounds(input, &function.return_type, rows);
+        if let Some(argument) = sum_no_overflow_argument(input, rows) {
+            // The sum keeps its result type, including a DECIMAL's logical scale.
+            let return_type = function.return_type.clone();
+            *function = sum_no_overflow(propagator, &argument)?;
+            function.return_type = return_type;
+        }
+        return Ok(bounds);
+    }
+    if matches!(function.name.as_bytes(), b"min" | b"max" | b"first" | b"last" | b"any_value"
+        | b"arg_min" | b"arg_max" | b"arg_min_null" | b"arg_max_null" | b"mode"
+        | b"median" | b"quantile_cont" | b"quantile_disc")
+    {
+        // A group may be empty after filtering or contain only NULLs.
+        // Its result remains in the input range, but additive measures
+        // like total string length no longer describe the output.
+        let mut stats = if input.logical_type() == &function.return_type {
+            input.clone()
+        } else if input.logical_type().is_integral() && function.return_type == LogicalType::DOUBLE {
+            let Some(bounds) = super::expression::try_propagate_cast(
+                input, input.logical_type(), &function.return_type,
+            ) else { return Ok(None) };
+            bounds
+        } else {
+            return Ok(None);
+        };
+        stats.set_has_null();
+        stats.reset_additive_statistics();
+        return Ok(Some(stats));
     }
     Ok(None)
+}
+
+/// A non-NULL sum includes between one and the maximum number of
+/// inputs. Only negative lower bounds and positive upper bounds grow
+/// with group size. Decline if even a potential sum overflows.
+fn sum_bounds(input: &BaseStatistics, result: &LogicalType, rows: u64) -> Option<BaseStatistics> {
+    if result.id() != LogicalTypeId::HugeInt || rows == 0 {
+        return None;
+    }
+    let integer = |value: NumericValue| match value {
+        NumericValue::Bool(bit) => Some(i128::from(bit)),
+        _ => super::arithmetic::integer(value),
+    };
+    let low = integer(numeric_min(input)?)?;
+    let high = integer(numeric_max(input)?)?;
+    if low > high {
+        return None;
+    }
+    let rows = i128::from(rows);
+    let mut bounds = BaseStatistics::create_unknown(result.clone());
+    set_min(
+        &mut bounds,
+        Some(NumericValue::I128(low.min(low.checked_mul(rows)?))),
+    );
+    set_max(
+        &mut bounds,
+        Some(NumericValue::I128(high.max(high.checked_mul(rows)?))),
+    );
+    Some(bounds)
 }
 
 /// The argument type of the `sum_no_overflow` overload replacing a sum over values with
