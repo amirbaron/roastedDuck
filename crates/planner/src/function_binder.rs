@@ -1138,12 +1138,25 @@ impl<'a> FunctionBinder<'a> {
         functions: &AggregateFunctionSet,
         types: &[LogicalType],
         arguments: &[roastedduck_ast::FunctionArgument],
+        legacy: bool,
         children: &mut Vec<Expression>,
     ) -> Result<std::result::Result<AggregateFunction, Error>> {
         let Some(first) = arguments.iter().position(|arg| !arg.name.is_empty()) else {
             return self.bind_aggregate_overload(functions, types);
         };
         let named = &arguments[first..];
+        // v1 stored expression aliases on positional children. Retain
+        // those labels for alias-capturing binds and old-format round trips,
+        // but only 2.0 calls can select parameters by name. Match from
+        // the end because WITHIN GROUP can prepend an ordering expression.
+        for (child, argument) in children.iter_mut().rev().zip(named.iter().rev()) {
+            if !argument.name.is_empty() {
+                child.alias.clone_from(&argument.name);
+            }
+        }
+        if legacy {
+            return self.bind_aggregate_overload(functions, types);
+        }
         if named.iter().any(|arg| arg.name.is_empty()) {
             return Ok(Err(Error::binder(
                 "Positional arguments cannot follow named arguments in a function call.",
