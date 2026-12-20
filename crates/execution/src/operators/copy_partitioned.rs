@@ -934,7 +934,7 @@ impl PartitionedCopy {
         };
         let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
         for dir in &directories {
-            create_dir(&mut inner.created_directories, dir)?;
+            create_dir(&mut inner, dir)?;
         }
         let mut full_path = op
             .options
@@ -975,7 +975,8 @@ impl PartitionedCopy {
 }
 
 /// Creates a directory once (`CopyDirectoryManager::EnsureDirectory`).
-fn create_dir(created: &mut Vec<ByteString>, path: &[u8]) -> Result<()> {
+fn create_dir(inner: &mut super::copy_to_file::CopyInner, path: &[u8]) -> Result<()> {
+    let created = &mut inner.seen_directories;
     if let Some(fs) = roastedduck_function::registered_files::lookup(path) {
         if !created.iter().any(|p| p.as_bytes() == path) {
             if !fs.is_dir(path)? {
@@ -990,11 +991,15 @@ fn create_dir(created: &mut Vec<ByteString>, path: &[u8]) -> Result<()> {
     }
     let native = roastedduck_function::file_system::native_path(path)?;
     if !native.is_dir() {
-        std::fs::create_dir_all(&native).map_err(|error| {
-            io_error(roastedduck_common::byte_format!(
+        // build_directory supplies every prefix, so a successful mkdir
+        // tells us precisely which directories this statement owns.
+        match std::fs::create_dir(&native) {
+            Ok(()) => inner.owned_directories.push(native),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && native.is_dir() => {}
+            Err(error) => return Err(io_error(roastedduck_common::byte_format!(
                 "Failed to create directory \"{path}\": {error}"
-            ))
-        })?;
+            ))),
+        }
     }
     created.push(path.into());
     Ok(())

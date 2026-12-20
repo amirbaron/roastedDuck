@@ -1,0 +1,61 @@
+# name: conformance/regressions/copy_abort_ownership.test
+# description: Failed writers own only the output paths they created
+# group: [regressions]
+
+require skip_reload
+
+statement ok
+SET threads=1
+
+foreach async 0 2
+
+statement ok
+SET async_threads={async}
+
+statement ok
+COPY (SELECT 123 AS v) TO '{TEST_DIR}/before_{async}.csv'
+
+statement error
+COPY (SELECT CASE WHEN i=4096 THEN error('stop write') ELSE i END AS v FROM range(8192) t(i))
+TO '{TEST_DIR}/before_{async}.csv' (FORMAT CSV, USE_TMP_FILE true, PRESERVE_ORDER false)
+----
+stop write
+
+query I
+SELECT v FROM read_csv('{TEST_DIR}/before_{async}.csv')
+----
+123
+
+statement error
+COPY (SELECT CASE WHEN i=4096 THEN error('stop write') ELSE i END AS v FROM range(8192) t(i))
+TO '{TEST_DIR}/before_{async}.csv' (FORMAT CSV, USE_TMP_FILE false, PRESERVE_ORDER false)
+----
+stop write
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/before_{async}.csv')
+----
+1
+
+statement error
+COPY (SELECT CASE WHEN i=4096 THEN error('stop write') ELSE i END AS v FROM range(8192) t(i))
+TO '{TEST_DIR}/new_{async}.csv' (FORMAT CSV, USE_TMP_FILE false, PRESERVE_ORDER false)
+----
+stop write
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/new_{async}.csv')
+----
+0
+
+statement error
+COPY (SELECT CASE WHEN i=4096 THEN error('stop write') ELSE i END AS v FROM range(8192) t(i))
+TO '{TEST_DIR}/new_dir_{async}' (FORMAT CSV, PER_THREAD_OUTPUT true)
+----
+stop write
+
+# A plain file can take the same name only if the directory was removed.
+statement ok
+COPY (SELECT 123 AS v) TO '{TEST_DIR}/new_dir_{async}' (FORMAT CSV)
+
+endloop

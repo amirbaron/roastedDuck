@@ -191,7 +191,7 @@ impl PhysicalCopyToFile {
 
     /// Opens the file `path` and records it (`PrepareFileStateLocked`, `AddFile`).
     pub(super) fn open_file(&self, inner: &mut CopyInner, path: ByteString, partition_keys: Value) -> Result<OpenFile> {
-        inner.created_files.push(path.clone());
+        inner.register_output(&path)?;
         let file = self
             .returns_files()
             .then(|| inner.add_file(path.clone(), partition_keys));
@@ -236,7 +236,7 @@ impl PhysicalCopyToFile {
     }
 
     /// Prepares the output directory (`PrepareOutputDirectory` for directory outputs).
-    fn prepare_directory(&self) -> Result<()> {
+    fn prepare_directory(&self, inner: &mut CopyInner) -> Result<()> {
         if let Some(fs) = roastedduck_function::registered_files::lookup(&self.options.file_path) {
             if !fs.is_remote() && fs.is_file(&self.options.file_path)? {
                 if self.options.overwrite_mode == CopyOverwriteMode::Overwrite {
@@ -274,7 +274,10 @@ impl PhysicalCopyToFile {
             // `CreateDirectoryExtended(directory, SINGLE)`: one `mkdir`, so a missing parent
             // is an error, with `strerror`'s text.
             match std::fs::create_dir(&path) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    inner.owned_directories.push(path);
+                    Ok(())
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {
                     check_directory(&self.options.file_path, self.options.overwrite_mode)
                 }
@@ -667,6 +670,17 @@ pub(super) struct WrittenFile {
     stats: Option<CopyFunctionFileStatistics>,
 }
 
+/// Record the backend at open time. The query's file opener can be gone
+/// by the time its sink is dropped.
+#[derive(Debug)]
+enum CreatedFile {
+    Local(std::path::PathBuf),
+    Registered(
+        Arc<dyn roastedduck_function::registered_files::FileSystem>,
+        ByteString,
+    ),
+}
+
 /// The mutable state of a copy (DuckDB's `CopyToFileGlobalState`).
 #[derive(Default)]
 pub(super) struct CopyInner {
@@ -677,14 +691,39 @@ pub(super) struct CopyInner {
     global_state: Option<OpenFile>,
     /// The state every batch is prepared against: the first file's (`prepare_global_state`).
     prepare_state: Option<Arc<CopyGlobalState>>,
-    pub(super) created_files: Vec<ByteString>,
+    created_files: Vec<CreatedFile>,
+    pub(super) owned_directories: Vec<std::path::PathBuf>,
     written_files: Vec<WrittenFile>,
-    pub(super) created_directories: Vec<ByteString>,
+    pub(super) seen_directories: Vec<ByteString>,
     /// The operator's logger, if the query logs it; the files' writers log with it.
     pub(super) logger: Option<roastedduck_function::logging::OperatorLogger>,
 }
 
 impl CopyInner {
+    /// Only new output files belong to this statement. A failed direct
+    /// write may have truncated an existing file, but must never unlink it.
+    fn register_output(&mut self, path: &ByteString) -> Result<()> {
+        if roastedduck_function::file_system::is_remote_file(path) {
+            return Ok(());
+        }
+        if let Some(fs) = roastedduck_function::registered_files::lookup(path) {
+            if !fs.is_remote() && !fs.is_file(path)? && !fs.is_dir(path)? {
+                self.created_files.push(CreatedFile::Registered(fs, path.clone()));
+            }
+        } else {
+            let native = native_path(path)?;
+            // Preserve symlinks (including dangling ones), pipes and paths
+            // whose ownership cannot be determined.
+            if native
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                self.created_files.push(CreatedFile::Local(native));
+            }
+        }
+        Ok(())
+    }
+
     /// `AddFile`: records a file whose name (and statistics) the copy returns.
     fn add_file(&mut self, path: ByteString, partition_keys: Value) -> usize {
         self.written_files.push(WrittenFile {
@@ -1312,7 +1351,7 @@ fn value_to_variant(value: &Value) -> Result<Value> {
 impl Drop for CopyGlobal {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if !inner.initialized && inner.created_files.is_empty() || inner.finalized {
+        if inner.finalized {
             return;
         }
         // Release the writers before removing their files.
@@ -1323,9 +1362,19 @@ impl Drop for CopyGlobal {
             partitioned.release_files();
         }
         for file in &inner.created_files {
-            if let Ok(path) = native_path(file) {
-                let _ = std::fs::remove_file(path);
+            match file {
+                CreatedFile::Local(path) => {
+                    let _ = std::fs::remove_file(path);
+                }
+                CreatedFile::Registered(fs, path) => {
+                    let _ = fs.remove(path);
+                }
             }
+        }
+        // Parents are created before their children. Never recursively
+        // delete a directory: another writer may have added a file there.
+        for path in inner.owned_directories.iter().rev() {
+            let _ = std::fs::remove_dir(path);
         }
     }
 }
@@ -1389,7 +1438,7 @@ impl Sink for PhysicalCopyToFile {
             let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
             inner.logger = ctx.operator_logger(self);
             if self.options.partition_output || self.options.per_thread_output || self.options.rotates() {
-                self.prepare_directory()?;
+                self.prepare_directory(&mut inner)?;
                 if !self.options.partition_output
                     && !self.options.per_thread_output
                     && self.options.rotates()
