@@ -1212,6 +1212,72 @@ impl ColumnData {
         }
     }
 
+    /// Register just the persistent segments intersecting a surviving
+    /// range. A prefetch never needs to decode a list to discover its
+    /// child offsets, so estimate those using the child cardinality.
+    pub(super) fn prefetch_blocks(
+        &self,
+        state: &ColumnScanState,
+        ranges: &[std::ops::Range<u64>],
+        blocks: &mut Vec<Arc<roastedduck_buffer::BlockHandle>>,
+    ) {
+        for segment in self.segments().nodes() {
+            if ranges
+                .iter()
+                .any(|rows| segment.row_start < rows.end && rows.start < segment.row_end())
+                && let Some(block) = segment.node.block()
+                && block.block_manager().is_some()
+            {
+                blocks.push(block);
+            }
+        }
+        if let (Some(validity), Some(child)) = (self.validity_child(), state.child_states.first()) {
+            validity.prefetch_blocks(child, ranges, blocks);
+        }
+        match &self.kind {
+            ColumnKind::Standard { .. } | ColumnKind::Validity => {}
+            ColumnKind::Struct { fields, .. } => {
+                for scan in struct_scan_children(state, fields.len()) {
+                    if scan.should_scan
+                        && let (Some(field), Some(child)) =
+                            (fields.get(scan.field), state.child_states.get(scan.state))
+                    {
+                        field.prefetch_blocks(child, ranges, blocks);
+                    }
+                }
+            }
+            ColumnKind::Array { child, .. } | ColumnKind::List { child, .. } => {
+                if let Some(column) = state.child_states.get(1) {
+                    let count = self.count().max(1);
+                    let child_count = child.count();
+                    let scaled: Vec<_> = ranges
+                        .iter()
+                        .map(|rows| {
+                            rows.start.saturating_mul(child_count) / count
+                                ..rows.end.saturating_mul(child_count).div_ceil(count)
+                        })
+                        .collect();
+                    child.prefetch_blocks(column, &scaled, blocks);
+                }
+            }
+            ColumnKind::Geometry { base, .. } => {
+                if let Some(child) = state.child_states.first() {
+                    base.prefetch_blocks(child, ranges, blocks);
+                }
+            }
+            ColumnKind::Variant {
+                unshredded, shredded, ..
+            } => {
+                if let Some(child) = state.child_states.get(1) {
+                    unshredded.prefetch_blocks(child, ranges, blocks);
+                }
+                if let (Some(data), Some(child)) = (shredded, state.child_states.get(2)) {
+                    data.prefetch_blocks(child, ranges, blocks);
+                }
+            }
+        }
+    }
+
     /// Whether `filter` can be true for any value of the column (row-group zone map).
     pub fn check_zonemap_column(&self, filter: &TableFilter) -> FilterPropagateResult {
         match self.stats_lock() {

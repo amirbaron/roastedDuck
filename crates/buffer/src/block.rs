@@ -15,7 +15,7 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use roastedduck_common::Result;
+use roastedduck_common::{Error, Result};
 
 use crate::MAXIMUM_BLOCK;
 use crate::block_manager::BlockManager;
@@ -491,6 +491,31 @@ impl BlockHandle {
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
+    }
+
+    /// Install one already verified block without taking a reader pin.
+    /// The buffer manager registers the live queue entry under this lock.
+    pub(crate) fn install_prefetched(
+        &self,
+        inner: &mut BlockInner,
+        bytes: &[u8],
+        reusable: Option<FileBuffer>,
+    ) -> Result<()> {
+        let manager = self
+            .block_manager
+            .as_ref()
+            .ok_or_else(|| Error::internal("prefetch of a temporary block"))?;
+        let mut buffer = self
+            .memory
+            .shared
+            .create_block_buffer(manager.as_ref(), reusable)?;
+        if bytes.len() != buffer.alloc_size() {
+            return Err(Error::internal("invalid prefetch block size"));
+        }
+        buffer.internal_mut().copy_from_slice(bytes);
+        self.memory.read_before.store(true, Ordering::Relaxed);
+        self.memory.install(inner, buffer);
+        Ok(())
     }
 
     /// Loads the block's data (the caller holds the lock and has reserved memory).

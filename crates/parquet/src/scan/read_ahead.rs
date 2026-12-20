@@ -1,9 +1,6 @@
 //! Ordered read-ahead for Parquet scans. Claim and prepare groups in batch
 //! order, overlap range reads with decoding, then recheck the live filters.
 
-mod budget;
-mod io;
-
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -13,8 +10,7 @@ use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
 use roastedduck_types::Value;
 
 use super::{Morsel, ParallelGlobal, ParallelLocal, ParquetBindData, ReaderScanState};
-use budget::{Budget, MIN_JOB};
-use io::{Completion, Pool};
+use roastedduck_function::scan_io::{Budget, Completion, MIN_JOB, Pool};
 
 #[derive(Debug)]
 struct Job {
@@ -26,7 +22,7 @@ struct Job {
 
 #[derive(Debug)]
 struct Queue {
-    pool: Pool,
+    pool: Pool<crate::reader::PendingRead>,
     jobs: VecDeque<Job>,
     depth: u64,
     active: u64,
@@ -84,7 +80,7 @@ impl ReadAhead {
         });
         Some(Self {
             queue: Mutex::new(Queue {
-                pool: Pool::new(workers),
+                pool: Pool::new(workers, "parquet-io", crate::reader::PendingRead::execute),
                 jobs: VecDeque::new(),
                 active: 0,
                 pending: 0,

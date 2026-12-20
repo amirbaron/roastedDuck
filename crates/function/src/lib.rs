@@ -38,6 +38,7 @@ pub mod pragma;
 pub mod random;
 pub mod registered_files;
 mod scalar;
+pub mod scan_io;
 mod table;
 
 pub use aggregate::{

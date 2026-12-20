@@ -1,3 +1,5 @@
+mod prefetch;
+
 use crate::operator::set_estimated_cardinality;
 use roastedduck_common::tree_renderer::RenderParams;
 use std::sync::Arc;
@@ -389,6 +391,7 @@ impl PhysicalOperator for PhysicalSeqScan {
 /// ids still to fetch.
 #[derive(Debug)]
 pub struct SeqScanGlobal {
+    prefetch: Option<prefetch::Prefetch>,
     /// Actual work inside assigned row groups, including filtered rows.
     scanned: AtomicU64,
     active: AtomicUsize,
@@ -424,6 +427,53 @@ pub struct SeqScanLocal {
     index_rows_scanned: u64,
 }
 
+impl PhysicalSeqScan {
+    fn new_scan_state(&self, ctx: &ExecutionContext, global: &SeqScanGlobal) -> TableScanState {
+        let mut state = TableScanState::default();
+        state.initialize(self.column_ids.clone(), global.filters.as_ref());
+        // `TableScanInitLocal`: `debug_force_fetch_row`.
+        state.set_force_fetch_row(ctx.force_fetch_row());
+        state.set_projection(&self.projection);
+        if let Some(casts) = &self.casts {
+            state.set_casts(ScanCasts(Arc::clone(casts)));
+        }
+        if let Some(sampling) = self.sampling {
+            state.table_state.sampling = Some(sampling.initialize(true));
+            state.local_state.sampling = Some(sampling.initialize(false));
+        }
+        state
+    }
+
+    fn next_assignment(
+        &self,
+        ctx: &ExecutionContext,
+        global: &SeqScanGlobal,
+        local: &mut SeqScanLocal,
+    ) -> Result<bool> {
+        if let Some(prefetch) = &global.prefetch
+            && prefetch.ahead()
+        {
+            let next = prefetch.acquire(ctx, || {
+                let mut state = self.new_scan_state(ctx, global);
+                Ok(self
+                    .table
+                    .next_parallel_scan(&self.transaction, &global.parallel, &mut state)?
+                    .then_some(state))
+            })?;
+            let Some(next) = next else { return Ok(false) };
+            local.state = next;
+            return Ok(true);
+        }
+        let assigned =
+            self.table
+                .next_parallel_scan(&self.transaction, &global.parallel, &mut local.state)?;
+        if assigned && let Some(prefetch) = &global.prefetch {
+            prefetch.current(&local.state)?;
+        }
+        Ok(assigned)
+    }
+}
+
 impl Source for PhysicalSeqScan {
     type Global = SeqScanGlobal;
     type Local = SeqScanLocal;
@@ -445,6 +495,7 @@ impl Source for PhysicalSeqScan {
             let parallel = self.table.initialize_local_parallel_scan(&self.transaction);
             parallel.set_verify_parallelism(verify_parallelism);
             return Ok(SeqScanGlobal {
+                prefetch: None,
                 parallel,
                 index_rows: Some(row_ids),
                 scanned: AtomicU64::default(),
@@ -462,6 +513,7 @@ impl Source for PhysicalSeqScan {
             .initialize_parallel_scan(&self.transaction, self.row_group_order.as_ref());
         parallel.set_verify_parallelism(verify_parallelism);
         Ok(SeqScanGlobal {
+            prefetch: prefetch::Prefetch::new(self, ctx),
             parallel,
             index_rows: None,
             scanned: AtomicU64::default(),
@@ -476,18 +528,7 @@ impl Source for PhysicalSeqScan {
     }
 
     fn local_source_state(&self, ctx: &ExecutionContext, global: &Self::Global) -> Result<Self::Local> {
-        let mut state = TableScanState::default();
-        state.initialize(self.column_ids.clone(), global.filters.as_ref());
-        // `TableScanInitLocal`: `debug_force_fetch_row`.
-        state.set_force_fetch_row(ctx.force_fetch_row());
-        state.set_projection(&self.projection);
-        if let Some(casts) = &self.casts {
-            state.set_casts(ScanCasts(Arc::clone(casts)));
-        }
-        if let Some(sampling) = self.sampling {
-            state.table_state.sampling = Some(sampling.initialize(true));
-            state.local_state.sampling = Some(sampling.initialize(false));
-        }
+        let state = self.new_scan_state(ctx, global);
         global.active.fetch_add(1, Ordering::Relaxed);
         Ok(SeqScanLocal {
             state,
@@ -501,7 +542,7 @@ impl Source for PhysicalSeqScan {
 
     fn get_data(
         &self,
-        _: &ExecutionContext,
+        ctx: &ExecutionContext,
         chunk: &mut DataChunk,
         global: &Self::Global,
         local: &mut Self::Local,
@@ -567,9 +608,7 @@ impl Source for PhysicalSeqScan {
                     return Ok(SourceResult::HaveMoreOutput);
                 }
             }
-            local.has_morsel =
-                self.table
-                    .next_parallel_scan(&self.transaction, &global.parallel, &mut local.state)?;
+            local.has_morsel = self.next_assignment(ctx, global, local)?;
             if !local.has_morsel {
                 if global.active.fetch_sub(1, Ordering::AcqRel) == 1 {
                     // All remaining groups were skipped or exhausted.

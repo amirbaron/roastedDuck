@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use roastedduck_buffer::{
     BlockHandle, BlockId, BlockManager, BlockRegistry, BlockState, BufferHandle, BufferManager,
-    BufferManagerConfig, DEFAULT_BLOCK_ALLOC_SIZE, FileBuffer, MemoryTag,
+    BufferManagerConfig, DEFAULT_BLOCK_ALLOC_SIZE, FileBuffer, MemoryTag, PrefetchRun,
 };
 use roastedduck_common::{ErrorKind, Result};
 
@@ -326,6 +326,7 @@ fn concurrent_pins_and_evictions_keep_data_intact() {
 struct MapBlockManager {
     blocks: Mutex<HashMap<BlockId, Vec<u8>>>,
     registry: BlockRegistry,
+    runs: Mutex<Vec<(BlockId, usize)>>,
 }
 
 impl BlockManager for MapBlockManager {
@@ -350,6 +351,15 @@ impl BlockManager for MapBlockManager {
         Ok(())
     }
 
+    fn read_contiguous(&self, first: BlockId, bytes: &mut [u8]) -> Result<bool> {
+        self.runs.lock().unwrap().push((first, bytes.len()));
+        let blocks = self.blocks.lock().unwrap();
+        for (id, target) in (first..).zip(bytes.as_chunks_mut::<BLOCK>().0) {
+            target.copy_from_slice(&blocks[&id]);
+        }
+        Ok(true)
+    }
+
     fn write(&self, block_id: BlockId, buffer: &FileBuffer) -> Result<()> {
         // SAFETY: the block is being converted with a single reader (the caller).
         let data = unsafe { std::slice::from_raw_parts(buffer.data_ptr().sub(8), buffer.alloc_size()) };
@@ -360,6 +370,50 @@ impl BlockManager for MapBlockManager {
     fn registry(&self) -> &BlockRegistry {
         &self.registry
     }
+}
+
+#[test]
+fn prefetch_groups_cold_blocks_and_releases_staging_memory() {
+    let buffers = manager(4 * BLOCK, None);
+    let store = Arc::new(MapBlockManager::default());
+    let source: Arc<dyn BlockManager> = store.clone();
+    for id in [3_u8, 4, 6] {
+        let mut bytes = vec![0; 8];
+        bytes.extend(pattern(id, BLOCK - 8));
+        store.blocks.lock().unwrap().insert(i64::from(id), bytes);
+    }
+    let blocks = [4, 6, 3, 4].map(|id| buffers.register_block(&source, id));
+    let runs = PrefetchRun::plan(blocks.to_vec());
+    assert_eq!(runs.len(), 2);
+    for run in &runs {
+        buffers.prefetch_run(run).unwrap();
+    }
+    assert_eq!(*store.runs.lock().unwrap(), [(3, 2 * BLOCK), (6, BLOCK)]);
+    assert_eq!(buffers.used_memory(), (3 * BLOCK) as u64);
+    assert!(PrefetchRun::plan(blocks.to_vec()).is_empty());
+    store.blocks.lock().unwrap().clear();
+    for (block, seed) in blocks.iter().zip([4, 6, 3]) {
+        assert_eq!(block.readers(), 0);
+        check(&buffers.pin(block).unwrap(), seed);
+    }
+}
+
+#[test]
+fn prefetch_splits_long_runs_and_declines_oversize_reservations() {
+    let buffers = manager(BLOCK, None);
+    let store = Arc::new(MapBlockManager::default());
+    let source: Arc<dyn BlockManager> = store.clone();
+    let blocks: Vec<_> = (0..257).map(|id| buffers.register_block(&source, id)).collect();
+    let runs = PrefetchRun::plan(blocks);
+    assert_eq!(
+        runs.iter().map(PrefetchRun::block_count).collect::<Vec<_>>(),
+        [128, 129]
+    );
+    for run in &runs {
+        buffers.prefetch_run(run).unwrap();
+    }
+    assert!(store.runs.lock().unwrap().is_empty());
+    assert_eq!(buffers.used_memory(), 0);
 }
 
 #[test]

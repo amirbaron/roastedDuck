@@ -430,6 +430,57 @@ impl ManagerShared {
     }
 }
 
+/// One contiguous read from one database file. Retaining the handles
+/// prevents the checkpoint allocator from reusing these blocks mid-read.
+#[derive(Debug)]
+pub struct PrefetchRun {
+    blocks: Vec<Arc<BlockHandle>>,
+    block_size: usize,
+}
+
+impl PrefetchRun {
+    /// Plan cold blocks of one table in file order. A single trailing
+    /// block may extend a 32 MiB run instead of requiring another I/O.
+    pub fn plan(blocks: Vec<Arc<BlockHandle>>) -> Vec<Self> {
+        const MAX_RUN: usize = 32 * 1024 * 1024;
+        let mut cold: Vec<_> = blocks
+            .into_iter()
+            .filter(|block| block.block_manager().is_some() && !block.memory.is_loaded())
+            .collect();
+        cold.sort_unstable_by_key(|block| (block.block_id(), Arc::as_ptr(block)));
+        cold.dedup_by(|left, right| Arc::ptr_eq(left, right));
+        let mut cold = cold.into_iter().peekable();
+        let mut runs: Vec<Self> = Vec::new();
+        while let Some(block) = cold.next() {
+            let Some(manager) = block.block_manager() else { continue };
+            let block_size = manager.block_alloc_size();
+            let adjacent = |a: &BlockHandle, b: &BlockHandle| {
+                a.block_id().checked_add(1) == Some(b.block_id())
+                    && matches!((a.block_manager(), b.block_manager()), (Some(x), Some(y)) if Arc::ptr_eq(x, y))
+            };
+            if let Some(run) = runs.last_mut()
+                && run.blocks.last().is_some_and(|last| adjacent(last, &block))
+            {
+                let last = cold.peek().is_none_or(|next| !adjacent(&block, next));
+                if run.bytes() + block_size <= MAX_RUN || (last && run.bytes() <= MAX_RUN) {
+                    run.blocks.push(block);
+                    continue;
+                }
+            }
+            runs.push(Self { blocks: vec![block], block_size });
+        }
+        runs
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.block_size * self.blocks.len()
+    }
+
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+}
+
 /// The buffer manager of a database: allocates, pins and evicts buffer-managed memory.
 /// Cheap to clone; clones share the same state.
 #[derive(Clone)]
@@ -839,6 +890,65 @@ impl BufferManager {
         }
         drop(inner);
         Ok(Some(BufferHandle::new(Arc::clone(block), ptr, len)))
+    }
+
+    /// Reserve the staging area and each installed buffer independently.
+    /// If memory runs short, the scan will pin the remaining blocks on demand.
+    pub fn prefetch_run(&self, run: &PrefetchRun) -> Result<()> {
+        let Some(first) = run.blocks.first() else { return Ok(()) };
+        let Some(manager) = first.block_manager() else { return Ok(()) };
+        if run.blocks.iter().any(|block| !Arc::ptr_eq(&self.shared, &block.memory.shared)) {
+            return Err(Error::internal("prefetch through a different buffer manager"));
+        }
+        if run.blocks.iter().all(|block| block.memory.is_loaded()) {
+            return Ok(());
+        }
+        let pool = &self.shared.pool;
+        let bytes = run.bytes();
+        if bytes as u64 > pool.max_memory() {
+            return Ok(());
+        }
+        let staging = pool.evict_blocks(MemoryTag::BaseTable, bytes as u64, pool.max_memory(), true)?;
+        if !staging.success {
+            return Ok(());
+        }
+        let _charge = staging.reservation;
+        let mut buffer = self.shared.construct_managed_buffer(
+            bytes,
+            0,
+            staging.reusable,
+            FileBufferType::ManagedBuffer,
+        )?;
+        if !manager.read_contiguous(first.block_id(), buffer.internal_mut())? {
+            return Ok(());
+        }
+        for (block, data) in run
+            .blocks
+            .iter()
+            .zip(buffer.internal_mut().chunks_exact(run.block_size))
+        {
+            let memory = &block.memory;
+            if memory.is_loaded() {
+                continue;
+            }
+            let eviction = pool.evict_blocks(memory.tag(), data.len() as u64, pool.max_memory(), true)?;
+            if !eviction.success {
+                break;
+            }
+            let purge = {
+                let mut inner = memory.lock();
+                if memory.is_loaded() {
+                    continue;
+                }
+                block.install_prefetched(&mut inner, data, eviction.reusable)?;
+                inner.charge = eviction.reservation;
+                pool.add_to_eviction_queue(memory, &mut inner)
+            };
+            if purge {
+                pool.purge_queue(memory);
+            }
+        }
+        Ok(())
     }
 
     /// Loads unloaded persistent blocks ahead of use (`Prefetch`); a hint only.

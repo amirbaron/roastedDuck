@@ -1400,6 +1400,18 @@ impl BlockManager for SingleFileBlockManager {
         self.unseal_block(bytes, location)
     }
 
+    fn read_contiguous(&self, first: BlockId, bytes: &mut [u8]) -> Result<bool> {
+        if !bytes.len().is_multiple_of(self.block_alloc_size) {
+            return Err(Error::internal("partial block in native prefetch"));
+        }
+        let location = self.block_location(first)?;
+        self.handle.read_at(bytes, location)?;
+        for (offset, block) in bytes.chunks_exact_mut(self.block_alloc_size).enumerate() {
+            self.unseal_block(block, location + (offset * self.block_alloc_size) as u64)?;
+        }
+        Ok(true)
+    }
+
     /// Blocks are immutable while their handle lives (a rewritten block gets a new
     /// handle), so the checksum verified by the first read is not computed again when a
     /// released table block is read back; an encrypted block is decrypted (and its tag
