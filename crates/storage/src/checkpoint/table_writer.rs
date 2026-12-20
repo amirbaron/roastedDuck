@@ -1559,11 +1559,10 @@ fn checkpoint_row_groups<W>(
             VacuumDecision::Skip => total_vacuum_tasks += 1,
             VacuumDecision::Keep => {
                 // The row group is kept as it is: try to compress its version information.
-                if let Some(version_info) = segments[segment_idx]
-                    .as_ref()
-                    .and_then(|segment| segment.node.version_info())
+                if let Some(segment) = segments[segment_idx].as_ref()
+                    && let Some(version_info) = segment.node.version_info()
                 {
-                    version_info.compress_version_ids(settings.lowest_active_start);
+                    version_info.compress_version_ids(settings.lowest_active_start, segment.node.count());
                 }
             }
         }
@@ -1795,7 +1794,8 @@ fn finalize_table(
                 .per_column_metadata_blocks
                 .clone_from(&stored.per_column_metadata_blocks);
             if let Some(version_info) = row_group.version_info() {
-                pointer.deletes_pointers = version_info.checkpoint(metadata, checkpoint_id)?;
+                pointer.deletes_pointers =
+                    version_info.checkpoint(metadata, checkpoint_id, pointer.tuple_count)?;
             }
             metadata.clear_modified_blocks(&stored.column_pointers)?;
             metadata.clear_modified_blocks(&stored.extra_metadata_block_pointers())?;
@@ -1855,7 +1855,8 @@ fn finalize_table(
             pointer.extra_metadata_blocks = written_column_blocks.blocks();
         }
         if let Some(version_info) = row_group.version_info() {
-            pointer.deletes_pointers = version_info.checkpoint(metadata, checkpoint_id)?;
+            pointer.deletes_pointers =
+                version_info.checkpoint(metadata, checkpoint_id, pointer.tuple_count)?;
         }
         metadata.clear_modified_blocks(&reused_column_blocks)?;
         persisted.push(PersistedRowGroup {

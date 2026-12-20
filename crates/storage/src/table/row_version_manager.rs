@@ -286,14 +286,17 @@ impl RowVersionManager {
     }
 
     /// Collapses per-row ids where possible (`CompressVersionIds`).
-    pub fn compress_version_ids(&self, lowest_active_start: u64) {
+    pub fn compress_version_ids(&self, lowest_active_start: u64, row_count: u64) {
         let mut state = self.lock_change();
         if !state.needs_compression_check {
             return;
         }
         let mut pending = false;
-        for info in state.vectors.iter_mut().flatten() {
-            pending |= info.compress_version_ids(lowest_active_start) == VersionCompression::Pending;
+        for (index, _, count) in vector_ranges(0, row_count) {
+            if let Some(Some(info)) = state.vectors.get_mut(index) {
+                pending |=
+                    info.compress_version_ids(lowest_active_start, count) == VersionCompression::Pending;
+            }
         }
         state.needs_compression_check = pending;
     }
@@ -310,6 +313,7 @@ impl RowVersionManager {
         &self,
         metadata: &MetadataManager,
         checkpoint_id: u64,
+        row_count: u64,
     ) -> Result<Vec<MetaBlockPointer>> {
         let mut state = self.lock();
         if state.uncheckpointed_delete_commit.is_none() {
@@ -317,16 +321,13 @@ impl RowVersionManager {
             metadata.clear_modified_blocks(&state.storage_pointers)?;
             return Ok(state.storage_pointers.clone());
         }
-        let to_serialize: Vec<(usize, Option<Vec<u64>>)> = state
-            .vectors
-            .iter()
-            .enumerate()
-            .filter_map(|(index, info)| {
-                let info = info.as_ref()?;
-                if !info.has_deletes(checkpoint_id) {
+        let to_serialize: Vec<_> = vector_ranges(0, row_count)
+            .filter_map(|(index, _, count)| {
+                let info = state.vectors.get(index)?.as_ref()?;
+                if !info.has_deletes(checkpoint_id, count) {
                     return None;
                 }
-                info.checkpoint_deletes(checkpoint_id)
+                info.checkpoint_deletes(checkpoint_id, count)
                     .map(|deletes| (index, deletes))
             })
             .collect();
