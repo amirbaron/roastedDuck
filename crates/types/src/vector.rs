@@ -220,6 +220,9 @@ impl StringHeap {
 enum Aux {
     #[default]
     None,
+    /// A fixed-width column imported from a producer whose release callback
+    /// must wait for the last vector reference. No cost for ordinary buffers.
+    External { _owner: access::KeepAlive },
     /// Heaps that `StringT` values may point into. New strings are appended to the last
     /// heap while this vector is its only owner.
     Strings(Vec<Arc<StringHeap>>),
@@ -651,7 +654,7 @@ impl Vector {
             Repr::Shredded(data) => return data.retained_buffer_bytes(),
         };
         let extra = match &flat.aux {
-            Aux::None => 0,
+            Aux::None | Aux::External { .. } => 0,
             Aux::Strings(heaps) => heaps
                 .iter()
                 .flat_map(|heap| &heap.chunks)
@@ -779,7 +782,7 @@ impl Vector {
         match &mut storage.aux {
             Aux::Struct(children) => children.iter_mut().for_each(|child| child.resize(capacity)),
             Aux::Array(child) => child.resize(capacity * array_size),
-            Aux::None | Aux::Strings(_) | Aux::List { .. } => {}
+            Aux::None | Aux::External { .. } | Aux::Strings(_) | Aux::List { .. } => {}
         }
     }
 
@@ -1058,7 +1061,7 @@ impl Vector {
                     .collect();
                 Value::from_children(self.ty.clone(), items)
             }
-            Aux::None | Aux::Strings(_) => Value::from_vector_slot(self, slot),
+            Aux::None | Aux::External { .. } | Aux::Strings(_) => Value::from_vector_slot(self, slot),
         }
     }
 
@@ -1088,7 +1091,7 @@ impl Vector {
                         child.set_value(i, &null)?;
                     }
                 }
-                Aux::None | Aux::Strings(_) | Aux::List { .. } => {}
+                Aux::None | Aux::External { .. } | Aux::Strings(_) | Aux::List { .. } => {}
             }
             return Ok(());
         }
@@ -1129,7 +1132,7 @@ impl Vector {
                 }
                 Ok(())
             }
-            Aux::None | Aux::Strings(_) => value.write_to_vector(self, slot),
+            Aux::None | Aux::External { .. } | Aux::Strings(_) => value.write_to_vector(self, slot),
         }
     }
 
@@ -1313,7 +1316,7 @@ impl Vector {
             }
         }
         let aux = match &storage.aux {
-            Aux::None => Aux::None,
+            Aux::None | Aux::External { .. } => Aux::None,
             Aux::Strings(heaps) => Aux::Strings(heaps.clone()),
             Aux::List { child, size } => Aux::List {
                 child: child.clone(),

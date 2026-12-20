@@ -1540,8 +1540,8 @@ pub(crate) unsafe fn convert_column(
 }
 
 /// Converts an Arrow struct array of the columns of `arrow_table` into a data chunk,
-/// taking ownership of the array, which the chunk keeps alive where its strings point
-/// into it (the conversion of DuckDB's `duckdb_data_chunk_from_arrow`).
+/// taking ownership only after validating the array shape. Each column retains
+/// the producer independently (`duckdb_data_chunk_from_arrow`).
 ///
 /// # Safety
 /// `arrow_array` must be a struct array of the C data interface whose children are of
@@ -1550,7 +1550,33 @@ pub unsafe fn data_chunk_from_arrow(
     arrow_array: &mut ArrowArray,
     arrow_table: &ArrowTableSchema,
 ) -> Result<DataChunk> {
-    let size = usize::try_from(arrow_array.length).unwrap_or(0);
+    // ValidateArrowArrayShape runs before taking ownership or reading any
+    // buffers. On a shape error the caller still owns the complete array.
+    let count = arrow_table.columns().len();
+    if usize::try_from(arrow_array.n_children) != Ok(count) {
+        return Err(Error::invalid_input(
+            "Arrow array child count does not match the schema's column count",
+        ));
+    }
+    if count > 0 && arrow_array.children.is_null() {
+        return Err(Error::invalid_input("Arrow array has null children"));
+    }
+    for i in 0..count {
+        // SAFETY: the C data interface guarantees n_children pointer slots.
+        let child = unsafe { (*arrow_array.children.add(i)).as_ref() };
+        let Some(child) = child.filter(|child| child.release.is_some()) else {
+            return Err(Error::invalid_input(
+                "Arrow array child is null or already released",
+            ));
+        };
+        if child.length != arrow_array.length {
+            return Err(Error::invalid_input(
+                "Arrow array child length does not match the array length",
+            ));
+        }
+    }
+    let size = usize::try_from(arrow_array.length)
+        .map_err(|_| Error::invalid_input("Invalid Arrow array length"))?;
     // The chunk owns the array from here on; the caller's copy is marked released.
     // SAFETY: the array is a plain C struct; only the copy keeps the release callback.
     let owned_data = Arc::new(ArrowArrayWrapper {
@@ -1558,11 +1584,6 @@ pub unsafe fn data_chunk_from_arrow(
     });
     arrow_array.release = None;
     let parent_array = &owned_data.arrow_array;
-    if parent_array.n_children < arrow_table.columns().len() as i64 {
-        return Err(Error::invalid_input(
-            "Arrow array has fewer columns than its schema",
-        ));
-    }
     let mut columns = Vec::with_capacity(arrow_table.columns().len());
     for (index, (arrow_type, ty)) in arrow_table.columns().iter().zip(arrow_table.types()).enumerate() {
         let mut array_state = ArrowArrayScanState {
@@ -1582,6 +1603,7 @@ pub unsafe fn data_chunk_from_arrow(
                 parent_array.offset,
             )
         }?;
+        vector.retain_import_owner(owned_data.clone());
         columns.push(vector);
     }
     Ok(DataChunk::new(columns, size))

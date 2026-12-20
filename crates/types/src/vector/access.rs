@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::{Aux, Repr, StringHeap, Vector};
 use crate::TypeInfo;
 
-/// Shared ownership of memory that `StringT` values of a vector point into.
+/// Shared ownership of external memory attached to a vector.
 #[derive(Clone)]
 pub(super) struct KeepAlive(
     #[expect(dead_code, reason = "held only to keep the owner alive")] Arc<dyn Any + Send + Sync>,
@@ -127,6 +127,7 @@ impl Vector {
                 let child_capacity = child.capacity();
                 child.reset_from_cache(child_capacity);
             }
+            Aux::External { .. } => flat.aux = Aux::None,
             Aux::None => {}
         }
     }
@@ -144,6 +145,16 @@ impl Vector {
     /// (e.g. a pinned buffer-managed block), so the strings stay valid without being
     /// copied. Applies to every string-carrying descendant of nested vectors.
     pub fn add_keep_alive(&mut self, owner: Arc<dyn Any + Send + Sync>) {
+        self.retain_owner(owner, false);
+    }
+
+    /// Imported columns can be referenced independently of the data chunk,
+    /// including a child of a nested vector. Retain the producer on every leaf.
+    pub fn retain_import_owner(&mut self, owner: Arc<dyn Any + Send + Sync>) {
+        self.retain_owner(owner, true);
+    }
+
+    fn retain_owner(&mut self, owner: Arc<dyn Any + Send + Sync>, fixed_width: bool) {
         match &mut self.storage_mut().aux {
             Aux::Strings(heaps) => {
                 let heap = StringHeap {
@@ -155,13 +166,14 @@ impl Vector {
                 heaps.push(Arc::new(heap));
                 heaps.extend(own);
             }
-            Aux::List { child, .. } | Aux::Array(child) => child.add_keep_alive(owner),
+            Aux::List { child, .. } | Aux::Array(child) => child.retain_owner(owner, fixed_width),
             Aux::Struct(children) => {
                 for child in children {
-                    child.add_keep_alive(Arc::clone(&owner));
+                    child.retain_owner(Arc::clone(&owner), fixed_width);
                 }
             }
-            Aux::None => {}
+            slot @ Aux::None if fixed_width => *slot = Aux::External { _owner: KeepAlive(owner) },
+            Aux::None | Aux::External { .. } => {}
         }
     }
 }
