@@ -1190,6 +1190,9 @@ impl QueryProfiler {
             .first()
             .map(|child| child.info.clone())
             .unwrap_or_default();
+        if self.query_metrics.value(MetricType::CheckpointLatency) == 0 {
+            root.info.metrics.remove(&MetricType::CheckpointLatency);
+        }
         let metrics: Vec<MetricType> = root.info.metrics.keys().copied().collect();
         for metric in metrics {
             if !root.info.collects(metric) {

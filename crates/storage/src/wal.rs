@@ -645,10 +645,8 @@ impl WalGuard<'_> {
             ))
         })?;
         self.state.size += bytes.len() as u64;
-        roastedduck_common::profiling::add_to_counter(
-            roastedduck_common::profiling::MetricType::TotalBytesWritten,
-            bytes.len() as u64,
-        );
+        // Log writes have a separate latency metric. The storage I/O
+        // counters measure data and metadata block writes.
         Ok(())
     }
 

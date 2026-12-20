@@ -1759,7 +1759,12 @@ impl DatabaseInstance {
                 Box::new(move |config| config.geometry_minimum_shredding_size = rows)
             }
             // `DebugForceCommitFailureSetting` / `DebugForceCommitRevertFailureSetting`.
-            ("debug_force_commit_failure" | "debug_force_commit_revert_failure", value) => {
+            (
+                "debug_force_commit_failure"
+                | "debug_force_commit_revert_failure"
+                | "debug_force_flush_append_failure",
+                value,
+            ) => {
                 let enabled = match value {
                     Some(value) => value
                         .default_cast_as(&roastedduck_types::LogicalType::BOOLEAN)?
@@ -1767,6 +1772,10 @@ impl DatabaseInstance {
                         .unwrap_or(false),
                     None => false,
                 };
+                if lower == "debug_force_flush_append_failure" {
+                    self.transactions.set_flush_append_failure(enabled);
+                    return Ok(());
+                }
                 let (commit, revert) = if lower == "debug_force_commit_failure" {
                     (Some(enabled), None)
                 } else {
@@ -2277,10 +2286,11 @@ impl Database {
                 true,
             ));
         let oid_allocator = system_catalog.oid_allocator();
+        let transactions = Arc::new(TransactionManager::default());
         let instance = DatabaseInstance {
             path: path.clone(),
             config: config.clone(),
-            transactions: Arc::default(),
+            transactions: Arc::clone(&transactions),
             system_catalog: Arc::new(system_catalog),
             databases: DatabaseManager::new(Arc::clone(&log_manager), oid_allocator),
             default_database: std::sync::RwLock::default(),
@@ -2299,7 +2309,7 @@ impl Database {
                 ..roastedduck_storage::OptimisticWriteConfig::default()
             }),
             variant_shredding: std::sync::Mutex::default(),
-            validity: Arc::default(),
+            validity: transactions.validity(),
             wal_autocheckpoint_entries: std::sync::atomic::AtomicU64::new(0),
             secrets: Arc::default(),
             connections: Arc::default(),
@@ -3874,20 +3884,9 @@ impl Connection {
         // options) see the settings the statement left.
         self.function_client
             .set_settings(self.settings_snapshot());
-        // `EndQueryInternal`: the profile is written before the logger is refreshed.
-        drop(metrics_guard);
-        let profiled = self.profiler.end_query(
-            &self.settings.profiler,
-            self.logger.as_ref(),
-            self.function_client.http_stats(),
-        );
-        self.end_query_logging();
+        // Keep the query metrics active for the automatic checkpoint
+        // triggered by this commit, including its block writes.
         let mut result = outcome.and_then(|result| ended.map(|()| result));
-        if result.is_ok()
-            && let Err(error) = profiled
-        {
-            result = Err(error);
-        }
         if result.is_ok()
             && !self.transactions.has_current()
             && let Some(committed) = committed
@@ -3898,6 +3897,19 @@ impl Connection {
                 committed.properties.estimated_size,
                 self.settings.skip_checkpoint_on_commit(),
             )
+        {
+            result = Err(error);
+        }
+        // `EndQueryInternal`: the profile is written before the logger is refreshed.
+        drop(metrics_guard);
+        let profiled = self.profiler.end_query(
+            &self.settings.profiler,
+            self.logger.as_ref(),
+            self.function_client.http_stats(),
+        );
+        self.end_query_logging();
+        if result.is_ok()
+            && let Err(error) = profiled
         {
             result = Err(error);
         }

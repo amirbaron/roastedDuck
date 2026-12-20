@@ -930,6 +930,23 @@ impl RowGroupCollection {
         }
     }
 
+    /// During a failed copy, column segments can extend past the published
+    /// count of the original tail. Later row groups have no published rows.
+    pub(crate) fn revert_failed_append(&self, start: u64) -> Result<()> {
+        let groups = self.row_groups();
+        if let Some(tail) = groups
+            .tree
+            .nodes()
+            .into_iter()
+            .rev()
+            .find(|node| node.row_start < start)
+            && tail.row_end() == start
+        {
+            tail.node.revert_append(tail.node.count())?;
+        }
+        self.revert_append(start)
+    }
+
     /// Removes every row at and after `new_end` (`RevertAppendInternal`).
     pub fn revert_append(&self, new_end: u64) -> Result<()> {
         let row_groups = self.row_groups();

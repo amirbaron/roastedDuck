@@ -200,6 +200,9 @@ pub struct DataTableInfo {
     /// The key of the table's schema (its whole path in a nested schema).
     schema: RwLock<roastedduck_ast::SchemaKey>,
     table: RwLock<roastedduck_common::ByteString>,
+    /// Metadata-only ALTERs can replace a catalog entry while keeping the
+    /// same storage. Track the writer or commit timestamp for DML conflict checks.
+    catalog_version: AtomicU64,
     /// The indexes, shared by every version of the table.
     indexes: TableIndexList,
     /// The storage versions recorded with the indexes read from the database file, until
@@ -224,11 +227,17 @@ impl DataTableInfo {
             io,
             schema: RwLock::new(schema),
             table: RwLock::new(table.into()),
+            catalog_version: AtomicU64::new(0),
             indexes: TableIndexList::default(),
             stored_index_versions: Mutex::default(),
             checkpoint_lock: Arc::default(),
             checkpoint_row_groups: Mutex::default(),
         }
+    }
+
+    /// Return the old stamp so a catalog rollback can restore it.
+    pub fn replace_catalog_version(&self, timestamp: u64) -> u64 {
+        self.catalog_version.swap(timestamp, Ordering::AcqRel)
     }
 
     /// The lock a checkpoint holds exclusively while it writes the table.
@@ -604,9 +613,16 @@ impl DataTable {
         ))
     }
 
-    pub(crate) fn check_main_table_for_commit(&self, transaction_id: u64) -> Result<()> {
-        let version = self.version();
-        if version == TableVersion::MainTable || version == TableVersion::Altered(transaction_id) {
+    pub(crate) fn check_main_table_for_commit(&self, transaction: TransactionData) -> Result<()> {
+        let mut version = self.version();
+        if version == TableVersion::MainTable {
+            let stamp = self.info.catalog_version.load(Ordering::Acquire);
+            if stamp < transaction.start_time {
+                return Ok(());
+            }
+            version = TableVersion::Altered(stamp);
+        }
+        if version == TableVersion::Altered(transaction.transaction_id) {
             return Ok(());
         }
         Err(Error::new_bytes(

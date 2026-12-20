@@ -19,6 +19,9 @@ pub trait CatalogUndo: Send + Sync + fmt::Debug {
     /// Marks the change as committed at `commit_id`.
     fn commit(&self, commit_id: u64);
 
+    /// Release discarded storage only after commit can no longer be rolled back.
+    fn finalize_commit(&self, _commit_id: u64) {}
+
     /// Undoes a commit that failed later on, restoring the transaction id.
     fn revert_commit(&self, transaction_id: u64) {
         let _ = transaction_id;
@@ -124,6 +127,8 @@ const fn undo_entry_size(size: u64) -> u64 {
 #[derive(Debug, Default)]
 pub(crate) struct UndoBuffer {
     entries: Vec<UndoEntry>,
+    /// Only the successfully stamped prefix needs commit compensation.
+    applied: usize,
     /// The entry of each sequence the transaction used, by sequence identity
     /// (`DuckTransaction::sequence_usage`).
     sequences: HashMap<usize, usize>,
@@ -280,10 +285,6 @@ impl UndoBuffer {
         properties
     }
 
-    /// Applies `commit_id` to every entry, in order (`UndoBuffer::Commit`). Deleted rows
-    /// leave the indexes; with `others_active` they are kept in the indexes' side index of
-    /// deleted rows still in use. On failure the already committed entries are reverted to
-    /// `transaction_id` and the error returned.
     /// Checks every catalog change before anything is committed (see
     /// [`CatalogUndo::verify_commit`]).
     pub fn verify_commit(&self, start_time: u64) -> Result<()> {
@@ -295,32 +296,38 @@ impl UndoBuffer {
         Ok(())
     }
 
-    pub fn commit(&self, commit_id: u64, transaction_id: u64, others_active: bool) -> Result<()> {
+    /// Remember how far the commit ran, including when it succeeds but
+    /// the subsequent WAL flush fails.
+    pub fn commit(
+        &mut self,
+        commit_id: u64,
+        transaction: TransactionData,
+        others_active: bool,
+    ) -> Result<()> {
         let removal = if others_active {
             IndexRemovalType::MainIndex
         } else {
             IndexRemovalType::MainIndexOnly
         };
-        for (index, entry) in self.entries.iter().enumerate() {
-            if let Err(error) = Self::commit_entry(entry, commit_id, transaction_id, removal) {
-                let revert = if others_active {
-                    IndexRemovalType::RevertMainIndex
-                } else {
-                    IndexRemovalType::RevertMainIndexOnly
-                };
-                for committed in &self.entries[..index] {
-                    Self::revert_entry(committed, transaction_id, revert)?;
-                }
-                return Err(error);
-            }
+        for entry in &self.entries {
+            Self::commit_entry(entry, commit_id, transaction, removal)?;
+            self.applied += 1;
         }
         Ok(())
+    }
+
+    pub fn finalize_commit(&self, commit_id: u64) {
+        for entry in &self.entries {
+            if let UndoEntry::Catalog(change) = entry {
+                change.finalize_commit(commit_id);
+            }
+        }
     }
 
     fn commit_entry(
         entry: &UndoEntry,
         commit_id: u64,
-        transaction_id: u64,
+        transaction: TransactionData,
         removal: IndexRemovalType,
     ) -> Result<()> {
         match entry {
@@ -330,11 +337,11 @@ impl UndoBuffer {
                 start_row,
                 count,
             } => {
-                table.check_main_table_for_commit(transaction_id)?;
+                table.check_main_table_for_commit(transaction)?;
                 table.commit_append(commit_id, *start_row, *count);
             }
             UndoEntry::Delete { table, record } => {
-                table.check_main_table_for_commit(transaction_id)?;
+                table.check_main_table_for_commit(transaction)?;
                 record
                     .version_info
                     .commit_delete(record.vector_index, commit_id, &record.rows);
@@ -350,7 +357,7 @@ impl UndoBuffer {
             UndoEntry::Update {
                 table, registration, ..
             } => {
-                table.check_main_table_for_commit(transaction_id)?;
+                table.check_main_table_for_commit(transaction)?;
                 registration.version.set(commit_id);
             }
             UndoEntry::Sequence(_) => {}
@@ -361,10 +368,8 @@ impl UndoBuffer {
     fn revert_entry(entry: &UndoEntry, transaction_id: u64, removal: IndexRemovalType) -> Result<()> {
         match entry {
             UndoEntry::Catalog(change) => change.revert_commit(transaction_id),
-            UndoEntry::Append { table, start_row, .. } => {
-                // The append is reverted by the rollback that follows a failed commit.
-                let _ = (table, start_row);
-            }
+            // Rollback below removes the append and its index keys once.
+            UndoEntry::Append { .. } => {}
             UndoEntry::Delete { table, record } => {
                 record
                     .version_info
@@ -378,8 +383,18 @@ impl UndoBuffer {
     }
 
     /// Undoes every entry, newest first (`UndoBuffer::Rollback`).
-    pub fn rollback(&self) -> Result<()> {
-        for entry in self.entries.iter().rev() {
+    pub fn rollback(&self, transaction_id: u64, others_active: bool) -> Result<()> {
+        let removal = if others_active {
+            IndexRemovalType::RevertMainIndex
+        } else {
+            IndexRemovalType::RevertMainIndexOnly
+        };
+        // An indexed UPDATE appends its replacement after deleting the
+        // original. Remove the replacement before restoring the old key.
+        for (index, entry) in self.entries.iter().enumerate().rev() {
+            if index < self.applied {
+                Self::revert_entry(entry, transaction_id, removal)?;
+            }
             match entry {
                 UndoEntry::Catalog(change) => change.rollback(),
                 UndoEntry::Append {

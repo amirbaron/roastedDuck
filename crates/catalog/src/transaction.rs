@@ -56,19 +56,23 @@ struct CatalogChange {
     version: Arc<Version>,
     hook: StorageHook,
     wal: WalRecord,
+    previous: Option<(Arc<roastedduck_storage::DataTableInfo>, u64)>,
 }
 
 impl CatalogUndo for CatalogChange {
     fn commit(&self, commit_id: u64) {
         self.version.commit(commit_id);
-        match &self.hook {
-            StorageHook::DroppedIndex(info, id) => {
-                info.indexes().remove_id(*id);
-            }
-            // `CatalogSet::CommitDrop` (`DuckTableEntry::OnDrop`): writes of other
-            // transactions to the table now fail to commit.
-            StorageHook::DroppedTable(table) => table.set_as_dropped(),
-            _ => {}
+        if let StorageHook::DroppedTable(table) = &self.hook {
+            table.set_as_dropped();
+        }
+    }
+
+    fn finalize_commit(&self, commit_id: u64) {
+        if let Some((table, _)) = &self.previous {
+            table.replace_catalog_version(commit_id);
+        }
+        if let StorageHook::DroppedIndex(info, id) = &self.hook {
+            info.indexes().remove_id(*id);
         }
     }
 
@@ -80,6 +84,9 @@ impl CatalogUndo for CatalogChange {
     }
 
     fn rollback(&self) {
+        if let Some((table, previous)) = &self.previous {
+            table.replace_catalog_version(*previous);
+        }
         self.set.undo(&self.name, &self.version);
         match &self.hook {
             StorageHook::DroppedTable(table) | StorageHook::AlteredTable(table) => table.set_as_main_table(),
@@ -288,7 +295,21 @@ impl TransactionExt for Transaction {
         hook: StorageHook,
         wal: WalRecord,
     ) {
+        let previous = if matches!(wal, WalRecord::Alter(_))
+            && let Some(entry) = version.entry()
+            && let crate::EntryKind::Table(table) = &entry.kind
+            && let Some(storage) = &table.storage
+        {
+            let info = storage.info();
+            Some((
+                Arc::clone(info),
+                info.replace_catalog_version(self.transaction_id),
+            ))
+        } else {
+            None
+        };
         self.push_catalog_undo(Box::new(CatalogChange {
+            previous,
             set,
             name,
             version,

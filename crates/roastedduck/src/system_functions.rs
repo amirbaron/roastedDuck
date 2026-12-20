@@ -3507,6 +3507,11 @@ fn metadata_info_rows(context: &ClientContext, name: &[u8]) -> Result<Vec<Vec<Va
             "Catalog \"{name}\" does not exist!"
         ))
     })?;
+    if catalog.attach_info().is_none() {
+        return Err(Error::binder(roastedduck_common::byte_format!(
+            "Database \"{name}\" does not have storage"
+        )));
+    }
     let as_bigint = |value: u64| Value::bigint(i64::try_from(value).unwrap_or(i64::MAX));
     Ok(catalog
         .metadata_info()

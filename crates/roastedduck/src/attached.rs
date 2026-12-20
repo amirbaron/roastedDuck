@@ -12,28 +12,7 @@ use roastedduck_types::{LogicalTypeId, Value};
 use crate::AccessMode;
 use crate::storage::{database_name, open_storage};
 
-/// Whether a database instance or an attached database can still be used (DuckDB's
-/// `ValidChecker`): invalidated, with the reason, after a failure it cannot recover from.
-#[derive(Debug, Default)]
-pub(crate) struct ValidChecker {
-    message: Mutex<Option<ByteString>>,
-}
-
-impl ValidChecker {
-    /// `Invalidate`.
-    pub fn invalidate(&self, message: impl Into<ByteString>) {
-        *self.message.lock().unwrap_or_else(PoisonError::into_inner) = Some(message.into());
-    }
-
-    /// The reason the object was invalidated, if it was (`IsInvalidated` and
-    /// `InvalidatedMessage`).
-    pub fn invalidated(&self) -> Option<ByteString> {
-        self.message
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-}
+pub(crate) use roastedduck_storage::transaction::ValidChecker;
 
 /// The storage of an attached database (DuckDB's `StorageManager`).
 #[derive(Debug)]

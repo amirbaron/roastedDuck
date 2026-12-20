@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_common::profiling::{MetricType, start_timer};
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 
 use crate::data_table::DataTable;
 use crate::table::{DeleteRecord, UpdateRecord};
@@ -439,10 +439,35 @@ struct ManagerState {
     recently_committed: VecDeque<CommittedUndo>,
 }
 
+/// Whether a database instance or an attached database can still be used (DuckDB's
+/// `ValidChecker`): invalidated, with the reason, after a failure it cannot recover from.
+#[derive(Debug, Default)]
+pub struct ValidChecker {
+    message: Mutex<Option<ByteString>>,
+}
+
+impl ValidChecker {
+    /// `Invalidate`.
+    pub fn invalidate(&self, message: impl Into<ByteString>) {
+        *self.message.lock().unwrap_or_else(PoisonError::into_inner) = Some(message.into());
+    }
+
+    /// The reason the object was invalidated, if it was (`IsInvalidated` and
+    /// `InvalidatedMessage`).
+    pub fn invalidated(&self) -> Option<ByteString> {
+        self.message
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// Hands out timestamps and transaction ids, and commits, rolls back and cleans up
 /// transactions (DuckDB's `DuckTransactionManager`).
 #[derive(Debug)]
 pub struct TransactionManager {
+    validity: Arc<ValidChecker>,
+    force_flush_append_failure: AtomicBool,
     state: Mutex<ManagerState>,
     visibility: Arc<VisibilityBounds>,
     /// Commits and rollbacks cleaning up undo logs no transaction needs any more. DuckDB
@@ -469,6 +494,8 @@ struct VisibilityBounds {
 impl Default for TransactionManager {
     fn default() -> Self {
         Self {
+            validity: Arc::default(),
+            force_flush_append_failure: AtomicBool::new(false),
             state: Mutex::new(ManagerState {
                 current_start_timestamp: 2,
                 current_transaction_id: TRANSACTION_ID_START,
@@ -496,8 +523,8 @@ impl TransactionManager {
     /// stamps it with `commit_id`, so that a checkpoint sees either both or neither
     /// (`DuckTransaction::WriteToWAL` + `UndoBuffer::Commit`). The commit becomes the last
     /// one before the WAL lock is released, so that a checkpoint starting later includes
-    /// it (`last_commit`). If stamping fails, the logged entries are cut off again
-    /// (`RevertCommit`). Without a WAL, or with `skip_wal`, nothing is logged.
+    /// it (`last_commit`). Only a successfully stamped commit reaches the WAL.
+    /// Without a WAL, or with `skip_wal`, nothing is logged.
     ///
     /// The transaction-local rows reach their tables first (`LocalStorage::Commit`), then
     /// the catalog changes are checked against what other transactions committed
@@ -512,53 +539,58 @@ impl TransactionManager {
         wal: Option<(&Arc<WriteAheadLog>, &mut WalGuard<'_>)>,
         skip_wal: bool,
     ) -> Result<()> {
-        let Some((wal, guard)) = wal.filter(|_| !skip_wal) else {
-            transaction.local_storage.commit(transaction, None)?;
-            let undo = transaction.undo();
-            undo.verify_commit(transaction.start_time)?;
-            undo.commit(commit_id, transaction.transaction_id, others_active)?;
-            if !undo.is_empty() && self.forces_commit_failure(transaction) {
-                return Err(forced_commit_failure());
-            }
-            self.visibility.last_commit.store(commit_id, Ordering::Release);
-            return Ok(());
-        };
-        // The transaction-local rows reach the table under the WAL lock, so a checkpoint
-        // (which takes it to start) sees either the rows and their WAL entries, or
-        // neither: rows appended after it started go to row groups it leaves out.
+        let wal = wal.filter(|_| !skip_wal);
         let mut commit_state = StorageCommitState::default();
         let mut commit_timer = start_timer(MetricType::CommitLocalStorageLatency);
-        transaction
-            .local_storage
-            .commit(transaction, Some(&mut commit_state))?;
+        let force_flush =
+            self.force_flush_append_failure.load(Ordering::Acquire) && Self::user_database(transaction);
+        transaction.local_storage.commit(
+            transaction,
+            wal.is_some().then_some(&mut commit_state),
+            &self.validity,
+            force_flush,
+        )?;
         commit_timer.end();
-        let undo = transaction.undo();
+        let mut undo = transaction.undo();
         undo.verify_commit(transaction.start_time)?;
         if !undo.is_empty() {
-            let initial_size = guard.size();
-            let mut wal_timer = start_timer(MetricType::WriteToWalLatency);
-            let mut batch = wal.batch();
-            undo.write_to_wal(&mut batch, transaction.data(), &commit_state)?;
-            if commit_state.has_row_group_data() {
-                // The WAL refers to blocks optimistic writes stored: they must be durable
-                // first.
-                wal.block_manager().file_sync()?;
-            }
-            guard.commit(batch)?;
-            wal_timer.end();
-            if let Err(error) = undo.commit(commit_id, transaction.transaction_id, others_active) {
-                let _ = guard.truncate(initial_size);
-                return Err(error);
-            }
-            // `DuckTransaction::Commit`: the forced failure comes after the changes were
-            // applied and logged; reverting truncates the WAL again.
+            // Serialize before stamping, while updates are visible to the writer.
+            // Do not publish a WAL_FLUSH for a transaction that might still fail.
+            let pending = if let Some((wal, guard)) = wal {
+                let mut timer = start_timer(MetricType::WriteToWalLatency);
+                let mut batch = wal.batch();
+                undo.write_to_wal(&mut batch, transaction.data(), &commit_state)?;
+                if commit_state.has_row_group_data() {
+                    wal.block_manager().file_sync()?;
+                }
+                timer.end();
+                Some((guard, batch))
+            } else {
+                None
+            };
+            undo.commit(commit_id, transaction.data(), others_active)?;
             if self.forces_commit_failure(transaction) {
-                let _ = guard.truncate(initial_size);
                 return Err(forced_commit_failure());
             }
+            if let Some((guard, batch)) = pending {
+                let mut timer = start_timer(MetricType::WriteToWalLatency);
+                guard.commit(batch)?;
+                timer.end();
+            }
+            undo.finalize_commit(commit_id);
         }
         self.visibility.last_commit.store(commit_id, Ordering::Release);
         Ok(())
+    }
+
+    /// Shared with the database so a failed flush also prevents checkpoints
+    /// on other connections and on close.
+    pub fn validity(&self) -> Arc<ValidChecker> {
+        Arc::clone(&self.validity)
+    }
+
+    pub fn set_flush_append_failure(&self, enabled: bool) {
+        self.force_flush_append_failure.store(enabled, Ordering::Release);
     }
 
     /// `debug_force_commit_failure` and `debug_force_commit_revert_failure`.
@@ -574,8 +606,11 @@ impl TransactionManager {
     /// Whether `debug_force_commit_failure` fails the commit of `transaction`: one that
     /// changed a database other than the system and temporary ones.
     fn forces_commit_failure(&self, transaction: &Transaction) -> bool {
-        self.force_commit_failure.load(Ordering::Acquire)
-            && transaction.modified_database().is_none_or(|database| {
+        self.force_commit_failure.load(Ordering::Acquire) && Self::user_database(transaction)
+    }
+
+    fn user_database(transaction: &Transaction) -> bool {
+        transaction.modified_database().is_none_or(|database| {
                 !database.as_bytes().eq_ignore_ascii_case(b"temp") && !database.as_bytes().eq_ignore_ascii_case(b"system")
             })
     }
@@ -722,34 +757,37 @@ impl TransactionManager {
             }
             Err(error) => {
                 transaction.commit_id.store(0, Ordering::Release);
-                let rolled_back = transaction
-                    .local_storage
-                    .rollback()
-                    .and_then(|()| undo.rollback());
-                if let Err(rollback_error) = rolled_back {
-                    return Err(Error::new(
-                        roastedduck_common::ErrorKind::Fatal,
+                let local = transaction.local_storage.rollback();
+                let reverted = undo.rollback(transaction.transaction_id, others_active);
+                let failure = if let Err(rollback_error) = local.and(reverted) {
+                    Error::new(
+                        ErrorKind::Fatal,
                         format!(
                             "Failed to rollback transaction. Cannot continue operation.\nOriginal Error: {}\nRollback Error: {}",
                             error.raw_message(),
                             rollback_error.raw_message()
                         ),
-                    ));
-                }
-                // `debug_force_commit_revert_failure`: a failing `RevertCommit` leaves the
-                // database in an undefined state, which invalidates it.
-                if self.force_commit_revert_failure.load(Ordering::Acquire) && transaction.modified_database().is_some() {
-                    return Err(Error::new(
-                        roastedduck_common::ErrorKind::Fatal,
+                    )
+                } else if self.force_commit_revert_failure.load(Ordering::Acquire)
+                    && transaction.modified_database().is_some()
+                    && Self::user_database(transaction)
+                {
+                    Error::new(
+                        ErrorKind::Fatal,
                         format!(
                             "Failed to revert transaction commit, database is in an undefined state. Original commit \
                              error: {}. RevertCommit error: Forced RevertCommit failure \
                              (debug_force_commit_revert_failure)",
                             error.raw_message()
                         ),
-                    ));
+                    )
+                } else {
+                    error
+                };
+                if failure.kind() == ErrorKind::Fatal {
+                    self.validity.invalidate(failure.raw_message_bytes());
                 }
-                Err(error)
+                Err(failure)
             }
         };
         if outcome.is_err() {
@@ -775,7 +813,7 @@ impl TransactionManager {
         // are, invisible to everyone, and blocks of optimistic writes stay in use until the
         // database is opened again.
         let _ = transaction.local_storage.rollback();
-        let _ = undo.rollback();
+        let _ = undo.rollback(transaction.transaction_id, false);
         let cleanup = self.remove_transaction(&mut state, transaction.transaction_id);
         drop(state);
         transaction.release_checkpoint_lock();

@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use roastedduck_common::Result;
+use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_types::DataChunk;
 
 use super::{Transaction, TransactionData};
@@ -21,6 +21,19 @@ use crate::index::{IndexAppendMode, TableIndexList};
 use crate::optimistic_data_writer::{OptimisticDataWriter, OptimisticWriteCollection};
 use crate::table::{CollectionScanState, RowGroupCollection, ScanFilterInfo, ScanOptions, StorageIndex};
 use crate::wal::StorageCommitState;
+
+/// A failed flush is recoverable only if it left the shared storage
+/// intact. An unexpected failure during transfer can leave partial keys.
+enum FlushFailure {
+    Restored(Error),
+    Incomplete(Error),
+}
+
+impl From<Error> for FlushFailure {
+    fn from(error: Error) -> Self {
+        Self::Incomplete(error)
+    }
+}
 
 /// The uncommitted inserts of one transaction into one table.
 #[derive(Debug)]
@@ -244,21 +257,28 @@ impl LocalTableStorage {
     /// (`LocalStorage::Flush`). Rows that fill a row group without deletes move to the
     /// table as they are, the written row groups recorded in `commit_state` for the WAL;
     /// otherwise the rows are appended one by one and the written blocks freed.
-    fn flush(&self, transaction: &Transaction, commit_state: Option<&mut StorageCommitState>) -> Result<()> {
+    fn flush(
+        &self,
+        transaction: &Transaction,
+        commit_state: Option<&mut StorageCommitState>,
+        force_failure: bool,
+    ) -> std::result::Result<(), FlushFailure> {
         if self.dropped.load(Ordering::Acquire) {
-            return self.rollback();
+            return self.rollback().map_err(FlushFailure::Restored);
         }
         let collection = self.collection();
         let deleted = self.deleted_rows();
         if collection.total_rows() <= deleted {
-            return self.rollback();
+            return self.rollback().map_err(FlushFailure::Restored);
         }
         let append_count = collection.total_rows() - deleted;
         let table = self.table();
         // A checkpoint writing the table finishes first (`SharedLockTable`).
         let table_lock = table.info().checkpoint_lock().shared();
         let append_lock = table.append_lock();
-        table.check_main_table("insert into")?;
+        table
+            .check_main_table("insert into")
+            .map_err(FlushFailure::Restored)?;
         // The rows go after the table's last row id, row-id gaps included (`AppendLock`).
         let row_start = table.next_row_id();
         // A running checkpoint writes the row groups the table has now; the appended rows
@@ -271,7 +291,9 @@ impl LocalTableStorage {
                 .row_groups()
                 .set_append_mode(crate::table::RowGroupAppendMode::RequireNew);
         }
-        let bulk = (row_start == 0 || collection.total_rows() >= collection.row_group_size()) && deleted == 0;
+        let bulk = deleted == 0
+            && (collection.total_rows() >= collection.row_group_size()
+                || (row_start == 0 && self.append_blocks.is_none()));
         if bulk {
             self.flush_blocks()?;
             if table.has_indexes() {
@@ -293,19 +315,34 @@ impl LocalTableStorage {
             if table.has_indexes() {
                 self.append_to_indexes(transaction.data(), &table, &collection, row_start)?;
             }
-            let mut append = table
-                .row_groups()
-                .initialize_append_with_indexes(
+            // Only publish counts and versions once every column has
+            // succeeded. Drop append states before rescanning to free pins.
+            let copied = (|| -> Result<()> {
+                let mut append = table.row_groups().initialize_append_with_indexes(
                     transaction.data(),
                     table.vacuum_index_strategy() == crate::data_table::VacuumIndexStrategy::KeepRowIds,
                 )?;
-            let result = Self::scan_visible(transaction.data(), &collection, |chunk| {
-                table.row_groups().append(chunk, &mut append).map(|_| ())
-            });
-            table
-                .row_groups()
-                .finalize_append(transaction.data(), &mut append);
-            result?;
+                Self::scan_visible(transaction.data(), &collection, |chunk| {
+                    table.row_groups().append(chunk, &mut append).map(|_| ())
+                })?;
+                table
+                    .row_groups()
+                    .finalize_append(transaction.data(), &mut append);
+                Ok(())
+            })();
+            if let Err(error) = copied {
+                table.row_groups().revert_failed_append(row_start)?;
+                if table.has_indexes() {
+                    Self::revert_index_rows(
+                        transaction.data(),
+                        &table,
+                        &collection,
+                        row_start,
+                        row_start + append_count,
+                    )?;
+                }
+                return Err(FlushFailure::Restored(error));
+            }
             // The rows were copied: what optimistic writes stored is not needed. The
             // blocks are only freed now, as the copy read them.
             self.rollback()?;
@@ -313,6 +350,13 @@ impl LocalTableStorage {
         drop(append_lock);
         drop(table_lock);
         transaction.push_append(Arc::clone(&table), row_start, append_count);
+        if force_failure {
+            return Err(Error::new(
+                ErrorKind::Io,
+                "Forced flush append failure (debug_force_flush_append_failure)",
+            )
+            .into());
+        }
         Ok(())
     }
 
@@ -325,7 +369,7 @@ impl LocalTableStorage {
         table: &Arc<DataTable>,
         collection: &RowGroupCollection,
         row_start: u64,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), FlushFailure> {
         let indexes = table.indexes();
         let columns = indexes.required_columns();
         let mode = self.index_append_mode();
@@ -345,7 +389,30 @@ impl LocalTableStorage {
         let Err(error) = result else {
             return Ok(());
         };
-        // Remove the rows of the chunks appended before the failing one.
+        // ART compensates a duplicate-key violation within the failing
+        // chunk. An allocation or I/O failure can interrupt a key insertion.
+        if matches!(
+            error.kind(),
+            ErrorKind::OutOfMemory | ErrorKind::Io | ErrorKind::Fatal | ErrorKind::Internal
+        ) {
+            return Err(FlushFailure::Incomplete(error));
+        }
+        Self::revert_index_rows(transaction, table, collection, row_start, current_row)?;
+        Err(FlushFailure::Restored(error))
+    }
+
+    fn revert_index_rows(
+        transaction: TransactionData,
+        table: &DataTable,
+        collection: &RowGroupCollection,
+        row_start: u64,
+        current_row: u64,
+    ) -> Result<()> {
+        if row_start == current_row {
+            return Ok(());
+        }
+        let indexes = table.indexes();
+        let columns = indexes.required_columns();
         let mut reverted = row_start;
         Self::scan_columns(transaction, collection, &columns, |chunk| {
             if reverted >= current_row {
@@ -358,8 +425,7 @@ impl LocalTableStorage {
             }
             reverted += chunk.len() as u64;
             Ok(())
-        })?;
-        Err(error)
+        })
     }
 
     /// Scans every local row visible to the transaction (`Chunks`).
@@ -528,13 +594,26 @@ impl LocalStorage {
         &self,
         transaction: &Transaction,
         mut commit_state: Option<&mut StorageCommitState>,
+        validity: &super::ValidChecker,
+        force_failure: bool,
     ) -> Result<()> {
         let tables = std::mem::take(&mut *self.tables());
         for (index, storage) in tables.iter().enumerate() {
             let flushed = roastedduck_common::stack::grow_to(storage.table().stack_size(), || {
-                storage.flush(transaction, commit_state.as_deref_mut())
+                storage.flush(transaction, commit_state.as_deref_mut(), force_failure)
             });
-            if let Err(error) = flushed {
+            if let Err(failure) = flushed {
+                let error = match failure {
+                    FlushFailure::Restored(error) => error,
+                    FlushFailure::Incomplete(error) => {
+                        validity.invalidate(roastedduck_common::byte_format!(
+                            "Failed to flush table {} during commit: {}",
+                            storage.table().name(),
+                            error.raw_message_bytes()
+                        ));
+                        error
+                    }
+                };
                 for storage in &tables[index..] {
                     storage.rollback()?;
                 }
