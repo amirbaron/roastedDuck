@@ -3147,6 +3147,12 @@ impl Database {
         Arc::downgrade(&self.instance)
     }
 
+    pub(crate) fn extension_is_loaded(&self, name: &str) -> bool {
+        self.external_extensions().contains(name.as_bytes())
+            || (StaticExtension::from_name(name).is_some()
+                && static_extension_loaded(&self.instance.object_cache, name))
+    }
+
     /// `ExtensionHelper::AutoLoadExtension` of a bundled extension: loads it, unless it is
     /// not compiled in.
     pub(crate) fn autoload_extension(&self, name: &str) -> Result<()> {
@@ -4967,38 +4973,17 @@ impl Connection {
     pub fn load_extension(&mut self, name: impl AsRef<[u8]>) -> Result<()> {
         self.function_client
             .set_settings(self.settings_snapshot());
-        let info = roastedduck_ast::LoadInfo {
-            filename: name.as_ref().into(),
-            load_type: roastedduck_ast::LoadType::Load,
-            repository: roastedduck_common::ByteString::new(),
-            version: roastedduck_common::ByteString::new(),
-            repo_is_alias: false,
-            alias: roastedduck_common::ByteString::new(),
-            repository_url: String::new(),
-            public_keys: Vec::new(),
-            on_conflict: roastedduck_ast::OnCreateConflict::ErrorOnConflict,
-            missing_ok: false,
-            load_after_install: false,
-        };
+        let info = crate::extensions::named_load(name.as_ref(), roastedduck_ast::LoadType::Load);
         self.in_query_scope(|connection| connection.run_load(&info))
     }
 
     /// Loads the extension of the `ATTACH` storage type `db_type`
     /// (`DatabaseManager::GetDatabaseType`'s `LoadExternalExtension`).
     fn load_storage_extension(&mut self, db_type: &[u8]) -> Result<()> {
-        self.run_load(&roastedduck_ast::LoadInfo {
-            filename: db_type.into(),
-            load_type: roastedduck_ast::LoadType::Load,
-            repository: String::new().into(),
-            version: String::new().into(),
-            repo_is_alias: false,
-            alias: roastedduck_common::ByteString::new(),
-            repository_url: String::new(),
-            public_keys: Vec::new(),
-            on_conflict: roastedduck_ast::OnCreateConflict::ErrorOnConflict,
-            missing_ok: false,
-            load_after_install: false,
-        })
+        self.run_load(&crate::extensions::named_load(
+            db_type,
+            roastedduck_ast::LoadType::Load,
+        ))
     }
 
     fn run_statement(&mut self, statement: SqlStatement) -> Result<MaterializedResult> {

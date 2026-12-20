@@ -1063,10 +1063,12 @@ fn type_not_found(secret_type: &str) -> Error {
 /// `SecretManager::ThrowProviderNotFoundError`.
 fn provider_not_found(secret_type: &str, provider: &str, was_default: bool) -> Error {
     let key = format!("{}/{}", secret_type.to_lowercase(), provider.to_lowercase());
+    let provider = roastedduck_ast::keyword::write_quoted(provider, '"');
+    let secret_type = roastedduck_ast::keyword::write_quoted(secret_type, '"');
     match EXTENSION_SECRET_PROVIDERS.iter().find(|(name, _)| *name == key) {
         Some((_, extension)) => Error::invalid_input(install_hint(
             &format!(
-                "{} '{provider}' for type '{secret_type}' does not exist, but it exists in the {extension} extension.",
+                "{} {provider} for type {secret_type} does not exist, but it exists in the {extension} extension.",
                 if was_default {
                     "Default secret provider"
                 } else {
@@ -1076,7 +1078,7 @@ fn provider_not_found(secret_type: &str, provider: &str, was_default: bool) -> E
             extension,
         )),
         None => Error::invalid_input(format!(
-            "Secret provider '{provider}' not found for type '{secret_type}'"
+            "Secret provider {provider} not found for type {secret_type}"
         )),
     }
 }

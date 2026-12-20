@@ -403,6 +403,87 @@ fn install_extension(
     install_extension_options(info, config, database, false, Some(repositories), None)
 }
 
+fn repository_url(base: &[u8], name: &[u8], version: &[u8]) -> ByteString {
+    if version.is_empty() {
+        byte_format!(
+            "{base}/{VERSION_DIRECTORY}/{}/{name}.duckdb_extension.gz",
+            platform()
+        )
+    } else {
+        byte_format!(
+            "{base}/{name}/{version}/{VERSION_DIRECTORY}/{}/{name}.duckdb_extension.gz",
+            platform()
+        )
+    }
+}
+
+/// Do not recursively autoload the HTTPS transport for its own install.
+/// A registered filesystem can supply HTTPS independently of HTTPFS.
+fn check_bootstrap_url(database: &crate::Database, base: &[u8], name: &[u8]) -> Result<()> {
+    if name == b"httpfs" && base.starts_with(b"https://") && !database.httpfs_loaded() {
+        let url = repository_url(base, name, b"");
+        if !roastedduck_storage::file_system::DatabaseFileSystem::for_path(&url).is_registered() {
+            let source = url.strip_suffix(b".gz").unwrap_or(&url);
+            return Err(Error::new_bytes(
+                ErrorKind::Io,
+                byte_format!("Failed to install remote extension \"{name}\" from url \"{source}\""),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn named_load(name: &[u8], load_type: LoadType) -> LoadInfo {
+    LoadInfo {
+        filename: name.into(),
+        load_type,
+        repository: ByteString::new(),
+        version: ByteString::new(),
+        repo_is_alias: false,
+        alias: ByteString::new(),
+        repository_url: String::new(),
+        public_keys: Vec::new(),
+        on_conflict: roastedduck_ast::OnCreateConflict::ErrorOnConflict,
+        missing_ok: false,
+        load_after_install: false,
+    }
+}
+
+/// The bundled AWS credential provider does not register the external
+/// resource types. Honor an explicit automatic installation repository
+/// for these providers, using the normal origin and signature checks.
+pub(crate) fn autoload_resource_provider(connection: &crate::Connection, name: &str) -> Result<()> {
+    let database = connection.database();
+    let setting = |key: &str| connection.current_setting(key).ok();
+    let mut config = ExtensionConfig::from_settings(setting);
+    let repository = setting("autoinstall_extension_repository")
+        .filter(|value| !value.is_null())
+        .and_then(|value| value.to_varchar().ok())
+        .filter(|path| !path.is_empty())
+        .or_else(|| config.custom_repository.take());
+    if repository.is_none()
+        || !setting("autoinstall_known_extensions")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    {
+        return database.autoload_extension(name);
+    }
+    config.custom_repository = repository;
+    let repositories = crate::extension_repositories::Settings::from_settings(setting);
+    let info = named_load(name.as_bytes(), LoadType::Install);
+    install_from_source(&info, &config, database, false, Some(&repositories), None)?;
+    try_initial_load(
+        name.as_bytes(),
+        b"",
+        &config,
+        database,
+        Trust {
+            repositories: Some(&repositories),
+            allow_community: config.allow_community,
+        },
+    )
+}
+
 /// An install; `recorded_kind` is the repository type an update keeps from the install info
 /// (`UpdateExtensionInternal`'s `repository_from_info.type`).
 fn install_extension_options(
@@ -426,9 +507,26 @@ fn install_extension_options(
                     "Extension '{name}' is bundled with roastedDuck and cannot be installed from another repository or version. Use LOAD {name}; upgrade roastedDuck to update its compatible implementation."
                 )));
             }
+            if let Some(base) = &config.custom_repository {
+                check_bootstrap_url(database, base.as_bytes(), &name)?;
+            }
             return Ok(String::new());
         }
     }
+    install_from_source(info, config, database, use_etags, repositories, recorded_kind)
+}
+
+/// Install from an actual repository or file after resolving bundled
+/// implementations. Resource providers may need capabilities that the
+/// bundled extension does not register.
+fn install_from_source(
+    info: &LoadInfo,
+    config: &ExtensionConfig,
+    database: &crate::Database,
+    use_etags: bool,
+    repositories: Option<&crate::extension_repositories::Settings>,
+    recorded_kind: Option<RepositoryType>,
+) -> Result<String> {
     let force = info.load_type == LoadType::ForceInstall;
     let trust = Trust {
         repositories,
@@ -544,16 +642,7 @@ fn install_extension_options(
     let Some(repository) = repository else {
         return Err(Error::internal("INSTALL without a repository"));
     };
-    let versioned = if info.version.is_empty() {
-        byte_format!("/{VERSION_DIRECTORY}/{}/{name}.duckdb_extension.gz", platform())
-    } else {
-        byte_format!(
-            "/{name}/{}/{VERSION_DIRECTORY}/{}/{name}.duckdb_extension.gz",
-            info.version,
-            platform()
-        )
-    };
-    let mut url = byte_format!("{}{versioned}", repository.path);
+    let mut url = repository_url(&repository.path, &name, &info.version);
     // InstallFromRepository promotes HTTP once the HTTPFS HTTPUtil is loaded.
     // The recorded repository origin itself remains unchanged.
     if database.httpfs_loaded()

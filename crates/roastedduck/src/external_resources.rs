@@ -183,18 +183,22 @@ fn lookup_or_autoload(database: &Database, name: &str) -> Result<Option<External
     if let Some(ty) = instance.external_resource_types.lookup(name) {
         return Ok(Some(ty));
     }
-    // The global setting (`Settings::Get<AutoloadKnownExtensionsSetting>(db)`), as a new
-    // connection sees it.
-    let autoload = database
-        .connect()?
-        .current_setting("autoload_known_extensions")?
-        .as_bool()
-        .unwrap_or(false);
-    if autoload
-        && let Some(extension) = providing_extension(name)
-        && roastedduck_function::extension_entries::can_autoload_extension(extension)
+    let Some(extension) = providing_extension(name) else {
+        return Ok(None);
+    };
+    if database.extension_is_loaded(extension)
+        || !roastedduck_function::extension_entries::can_autoload_extension(extension)
     {
-        database.autoload_extension(extension)?;
+        return Ok(None);
+    }
+    let connection = database.connect()?;
+    if connection.current_setting("autoload_known_extensions")?.as_bool() == Some(true) {
+        crate::extensions::autoload_resource_provider(&connection, extension).map_err(|error| {
+            Error::new_bytes(ErrorKind::Autoload, roastedduck_common::byte_format!(
+                "An error occurred while trying to automatically install the required extension '{extension}:\n{}",
+                error.raw_message_bytes()
+            ))
+        })?;
     }
     Ok(instance.external_resource_types.lookup(name))
 }
