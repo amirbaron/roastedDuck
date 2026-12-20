@@ -416,19 +416,46 @@ pub fn map_extract_functions() -> (ScalarFunctionSet, ScalarFunctionSet) {
 fn verify_map(map: &Vector, count: usize) -> Result<()> {
     let input = ListInput::new(map)?;
     let keys = struct_field(input.child, 0, input.child_size)?;
-    let key_keys = equality_keys(&keys, input.child_size)?;
+    // VARCHAR equality is bytewise. A sorted histogram can have millions
+    // of entries, so avoid a second encoded copy and an equally large hash
+    // set when the keys are already strictly increasing.
+    if keys.logical_type().id() == LogicalTypeId::Varchar {
+        return verify_keys(&input, count, &keys, |i| keys.string_bytes(i));
+    }
+    let encoded = equality_keys(&keys, input.child_size)?;
+    verify_keys(&input, count, &keys, |i| encoded.key(i))
+}
+
+fn verify_keys<'a>(
+    input: &ListInput<'_>,
+    count: usize,
+    keys: &Vector,
+    key: impl Fn(usize) -> &'a [u8],
+) -> Result<()> {
     for row in 0..count {
         let Some(entry) = input.get(row) else {
             continue;
         };
-        let mut unique: HashSet<&[u8]> = HashSet::new();
-        for key in entry.offset as usize..(entry.offset + entry.length) as usize {
-            if keys.is_null(key) {
+        let start = entry.offset as usize;
+        let end = start + entry.length as usize;
+        let mut previous = None;
+        let mut unique: Option<HashSet<&[u8]>> = None;
+        for i in start..end {
+            if keys.is_null(i) {
                 return Err(null_key());
             }
-            if !unique.insert(key_keys.key(key)) {
+            let current = key(i);
+            if unique.is_none() && previous.is_some_and(|last| last >= current) {
+                // At the first inversion, include every earlier key so a
+                // duplicate need not be adjacent to its first occurrence.
+                unique = Some((start..i).map(&key).collect());
+            }
+            if let Some(set) = &mut unique
+                && !set.insert(current)
+            {
                 return Err(duplicate_key());
             }
+            previous = Some(current);
         }
     }
     Ok(())

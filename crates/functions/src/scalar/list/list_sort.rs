@@ -8,7 +8,7 @@ use std::sync::Arc;
 use roastedduck_common::string_util::{candidates_message, top_n_jaro_winkler};
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_function::{BindInput, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet};
-use roastedduck_row::sort::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
+use roastedduck_row::sort::{NullOrder, OrderModifiers, OrderType, SortKeyBuffer, create_sort_keys};
 use roastedduck_types::kernels::scatter;
 use roastedduck_types::{DataChunk, Interval, ListEntry, LogicalType, LogicalTypeId, TimeTz, Vector};
 
@@ -218,6 +218,32 @@ fn bind_sort(reverse: bool, grade_up: bool) -> impl Fn(&mut ScalarFunction, &Bin
     }
 }
 
+/// For large lists, avoid following two offsets into the variable-size
+/// key buffer on every comparison. Padding preserves prefix order. Compare
+/// the full keys on ties, then the original positions to keep the sort stable.
+fn sorted_positions(keys: &SortKeyBuffer, range: std::ops::Range<usize>, mut emit: impl FnMut(usize)) {
+    if range.len() < 4096 {
+        let mut children: Vec<_> = range.collect();
+        children.sort_by(|&a, &b| keys.key(a).cmp(keys.key(b)));
+        children.into_iter().for_each(emit);
+        return;
+    }
+    let mut children: Vec<_> = range.map(|i| {
+        let key = keys.key(i);
+        let mut prefix = [0;8];
+        let size = key.len().min(prefix.len());
+        prefix[..size].copy_from_slice(&key[..size]);
+        (u64::from_be_bytes(prefix),i)
+    }).collect();
+    children.sort_unstable_by(|&(left,a), &(right,b)| left.cmp(&right)
+        .then_with(|| keys.key(a).cmp(keys.key(b)))
+        .then_with(|| a.cmp(&b)));
+    for (_, i) in children {
+        emit(i);
+    }
+}
+
+
 /// DuckDB's `ListSortFunction`: each list's elements are sorted by sort key (ties keep
 /// their order); `list_grade_up` returns the 1-based source positions instead.
 fn list_sort(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
@@ -248,34 +274,46 @@ fn list_sort(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -
     let mut nulls = Vec::new();
     let mut selection: Vec<Option<u32>> = Vec::new();
     let mut positions: Vec<i64> = Vec::new();
+    let mut size = 0;
     for row in 0..rows {
         let Some(entry) = input.get(row) else {
             nulls.push(row);
-            entries.push(ListEntry::new(selection.len(), 0));
+            entries.push(ListEntry::new(size, 0));
             continue;
         };
         let (offset, length) = (entry.offset as usize, entry.length as usize);
-        let mut children: Vec<usize> = (offset..offset + length).collect();
-        children.sort_by(|&a, &b| keys.key(a).cmp(keys.key(b)));
-        entries.push(ListEntry::new(selection.len(), length));
-        for child in children {
-            selection.push(Some(child as u32));
-            positions.push((child - offset + 1) as i64);
+        entries.push(ListEntry::new(size, length));
+        size += length;
+        let range = offset..offset + length;
+        if data.grade_up {
+            positions.reserve(length);
+            sorted_positions(&keys, range, |i| positions.push((i - offset + 1) as i64));
+        } else {
+            selection.reserve(length);
+            sorted_positions(&keys, range, |i| selection.push(Some(i as u32)));
         }
     }
-    let size = selection.len();
     let child = if data.grade_up {
         let mut child = Vector::flat(LogicalType::BIGINT, size.max(1));
         child.reset_flat(size);
         child.values_mut::<i64>()[..size].copy_from_slice(&positions);
         child
     } else {
-        let mut child = Vector::flat(list_child_type(result.logical_type())?, size.max(1));
-        if size > 0 {
-            let targets: Vec<u32> = (0..size as u32).collect();
-            scatter(&input.child.select_rows(&selection), &mut child, &targets)?;
+        let ty = list_child_type(result.logical_type())?;
+        if size == 0 {
+            Vector::flat(ty, 1)
+        } else {
+            // select_rows already produces a flat, owned vector.
+            let sorted = input.child.select_rows(&selection);
+            if ty.equals_including_collation(sorted.logical_type()) {
+                sorted
+            } else {
+                let mut converted = Vector::flat(ty, size);
+                let targets: Vec<u32> = (0..size as u32).collect();
+                scatter(&sorted, &mut converted, &targets)?;
+                converted
+            }
         }
-        child
     };
     let mut output = Vector::flat(result.logical_type().clone(), rows.max(1));
     output.values_mut::<ListEntry>()[..rows].copy_from_slice(&entries);
