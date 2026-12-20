@@ -297,12 +297,12 @@ fn foreign_keys() {
     insert_with(&c, &tx, &[(Some(7), "a")], &child).unwrap();
     manager.commit(&tx).unwrap();
 
-    // DuckDB reports the first locally found key when both lookups miss some keys
+    // DuckDB 2.0.1 reports the first key missing from both sets. Key 8 exists locally.
     let tx = manager.begin();
     insert(&p, &tx, &[8]).unwrap();
     assert_eq!(
         insert_with(&c, &tx, &[(Some(8), "a"), (Some(9), "b")], &child).unwrap_err(),
-        "Constraint Error: Violates foreign key constraint because key \"i: 8\" does not exist in the referenced table"
+        "Constraint Error: Violates foreign key constraint because key \"i: 9\" does not exist in the referenced table"
     );
     manager.rollback(&tx);
 

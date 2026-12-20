@@ -1,0 +1,43 @@
+# name: conformance/regressions/foreign_key_visibility.test
+# description: Report the first key absent from both committed and transaction-local parent rows.
+# group: [regressions]
+
+statement ok
+CREATE TABLE p(i INTEGER PRIMARY KEY);
+
+statement ok
+CREATE TABLE c(i INTEGER REFERENCES p(i), label VARCHAR);
+
+statement ok
+INSERT INTO p VALUES (1), (2), (7);
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO p VALUES (8);
+
+statement error
+INSERT INTO c VALUES (8, 'a'), (9, 'b');
+----
+Constraint Error: Violates foreign key constraint because key "i: 9" does not exist in the referenced table
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM p WHERE i = 2;
+
+statement ok
+INSERT INTO p VALUES (8);
+
+statement error
+INSERT INTO c VALUES (8, 'local'), (1, 'committed'), (2, 'deleted'), (9, 'missing');
+----
+Constraint Error: Violates foreign key constraint because key "i: 2" does not exist in the referenced table
+
+statement ok
+ROLLBACK;
