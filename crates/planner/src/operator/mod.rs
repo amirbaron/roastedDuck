@@ -127,6 +127,9 @@ pub struct LogicalGet {
     /// The columns bound so far through the scan's table binding, which shares them
     /// (DuckDB's `TableBinding` refers to the scan's `column_ids`).
     pub shared_column_ids: Option<SharedColumnIds>,
+    /// The current transaction for native row estimates. A cached plan
+    /// must not keep a completed transaction or its local storage alive.
+    pub scan_transaction: std::sync::Weak<roastedduck_storage::Transaction>,
     /// The scanned table of a base table scan (DuckDB's `LogicalGet::GetTable`).
     pub table: Option<Arc<roastedduck_catalog::CatalogEntry>>,
     /// The catalog and schema of the scanned table, for `EXPLAIN`.

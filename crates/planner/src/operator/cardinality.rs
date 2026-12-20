@@ -130,7 +130,12 @@ impl super::LogicalGet {
         let entry = self.table.as_ref()?;
         match &entry.kind {
             roastedduck_catalog::EntryKind::Table(table) => {
-                table.storage.as_ref().map(|storage| storage.total_rows())
+                table.storage.as_ref().map(|storage| {
+                    let local = self.scan_transaction.upgrade().map_or(0, |transaction| {
+                        transaction.local_storage().added_rows(storage)
+                    });
+                    storage.total_rows().saturating_add(local)
+                })
             }
             _ => None,
         }

@@ -766,6 +766,7 @@ fn bind_base_table(
                 projected_input: Vec::new(),
                 ordinality_index: None,
                 shared_column_ids: Some(shared_column_ids),
+                scan_transaction: std::sync::Arc::downgrade(&scope.context.transaction),
                 table: Some(Arc::clone(&found.entry)),
                 table_schema: Some((found.catalog.clone(), found.schema.clone())),
                 table_filters: roastedduck_storage::TableFilterSet::default(),

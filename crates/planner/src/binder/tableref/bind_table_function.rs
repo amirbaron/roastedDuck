@@ -438,6 +438,7 @@ fn bind_table_function_internal(
         projected_input: Vec::new(),
         ordinality_index,
         shared_column_ids: Some(std::sync::Arc::clone(&shared_column_ids)),
+        scan_transaction: std::sync::Weak::new(),
         table: None,
         table_schema: None,
         table_filters: roastedduck_storage::TableFilterSet::default(),

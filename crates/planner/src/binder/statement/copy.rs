@@ -1297,6 +1297,7 @@ fn bind_copy_from(
         projected_input: Vec::new(),
         ordinality_index: None,
         shared_column_ids: None,
+        scan_transaction: std::sync::Weak::new(),
         table: None,
         table_schema: None,
         table_filters: roastedduck_storage::TableFilterSet::default(),

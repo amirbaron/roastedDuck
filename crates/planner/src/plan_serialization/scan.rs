@@ -256,6 +256,7 @@ impl PlanReader<'_> {
             projected_input,
             ordinality_index,
             shared_column_ids: None,
+            scan_transaction: std::sync::Arc::downgrade(&ctx.transaction),
             table,
             table_schema,
             table_filters,
