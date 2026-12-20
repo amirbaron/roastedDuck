@@ -467,6 +467,7 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
         table_index: merge_table_index,
         bound_defaults,
         row_id_start: 0,
+        delete_return_columns: Vec::new(),
         source_marker: None,
         bound_constraints,
         return_chunk,
@@ -521,10 +522,46 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
         projection_expressions.push(marker_ref);
     }
 
-    // The target's row id ends the projection (`BindRowIdColumns`).
-    merge.row_id_start = projection_expressions.len();
     let get =
         find_get(&mut root, target_index).ok_or_else(|| Error::internal("MERGE target scan not found"))?;
+    if merge.return_chunk
+        && merge
+            .actions
+            .values()
+            .flatten()
+            .any(|action| action.action_type == MergeActionType::MergeDelete)
+    {
+        // Pass the target row through the join so DELETE can return it without
+        // fetching the row again. Generated columns stay in RETURNING.
+        let LogicalKind::Get(scan) = &get.kind else {
+            return Err(Error::internal("Expected a MERGE target scan"));
+        };
+        let shared = scan
+            .shared_column_ids
+            .as_ref()
+            .ok_or_else(|| Error::internal("Missing MERGE target columns"))?;
+        let mut ids = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, logical, col) in table.physical_columns() {
+            let position = ids
+                .iter()
+                .position(|id| id.index == logical as u64)
+                .unwrap_or_else(|| {
+                    ids.push(crate::operator::ColumnIndex::new(logical as u64));
+                    ids.len() - 1
+                });
+            merge
+                .delete_return_columns
+                .push(projection_expressions.len() as u64);
+            projection_expressions.push(Expression::column_ref(
+                "",
+                col.logical_type.clone(),
+                ColumnBinding::new(scan.table_index, position as u64),
+                0,
+            ));
+        }
+    }
+    // The target's row id ends the projection.
+    merge.row_id_start = projection_expressions.len();
     projection_expressions.push(bind_row_id_column(get)?);
 
     let projection = LogicalOperator::projection(proj_index, projection_expressions, root);

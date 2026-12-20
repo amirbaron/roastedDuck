@@ -128,6 +128,7 @@ impl PlanReader<'_> {
                     bound_constraints,
                     actions,
                     return_chunk: d.read_property_with_default(206, "return_chunk")?,
+                    delete_return_columns: d.read_property_with_default(207, "delete_return_columns")?,
                 },
             )));
         }

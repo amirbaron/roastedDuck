@@ -807,6 +807,7 @@ impl PlanGenerator {
                                 merge.row_id_start,
                                 merge.return_chunk,
                             )
+                            .with_return_columns(&merge.delete_return_columns)?
                             .with_constraints(constraints.clone()),
                         ));
                     }

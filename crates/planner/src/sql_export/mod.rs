@@ -16,6 +16,7 @@
 //! PIVOT, secure views, scalar LIMIT inputs read from other relations, USING KEY
 //! recursive CTEs, RANGE frames with offsets and lambdas: these are refused.
 
+mod dml;
 mod expression;
 mod limit;
 
@@ -566,6 +567,10 @@ impl<'a> ExportContext<'a> {
 
     fn export_operator(&mut self, op: &LogicalOperator) -> ExportResult<ExportRelation> {
         match &op.kind {
+            LogicalKind::Insert(_)
+            | LogicalKind::Update(_)
+            | LogicalKind::Delete(_)
+            | LogicalKind::MergeInto(_) => self.export_write(op, None),
             LogicalKind::Get(get) => self.export_get(op, get),
             LogicalKind::SecureView(view) => self.export_secure_view(op, view),
             LogicalKind::Filter { projection_map } => self.export_filter(op, projection_map),
@@ -981,6 +986,9 @@ impl<'a> ExportContext<'a> {
     /// `LogicalProjection::ToSQL`.
     fn export_projection(&mut self, op: &LogicalOperator) -> ExportResult<ExportRelation> {
         let mut fields = Self::create_fields(op)?;
+        if dml::is_write(&op.children[0]) {
+            return self.export_write(&op.children[0], Some(op));
+        }
         let mut fromless = matches!(op.children[0].kind, LogicalKind::DummyScan { .. });
         let child = self.export_child(&op.children[0])?;
         if is_identity_projection(&op.expressions, &child.relation.fields) {
@@ -1328,6 +1336,13 @@ impl<'a> ExportContext<'a> {
 
     /// `ExportNamedProducer`: a CTE definition, its recursive form for a recursive CTE.
     fn export_named_producer(&mut self, op: &LogicalOperator, name: &ByteString) -> ExportResult<ExportedChild> {
+        if matches!(op.kind, LogicalKind::MergeInto(_)) || op.children.first().is_some_and(|child| matches!(child.kind, LogicalKind::MergeInto(_))) {
+            return Err(unsupported_feature("MERGE INTO cannot be exported as a CTE body"));
+        }
+        if matches!(op.kind, LogicalKind::Projection { .. }) && op.children.first().is_some_and(dml::is_write)
+        {
+            return self.export_child(op);
+        }
         if let LogicalKind::Projection { .. } = op.kind {
             let fields = Self::create_fields(op);
             let child_fields = Self::create_fields(&op.children[0]);
@@ -1374,9 +1389,16 @@ impl<'a> ExportContext<'a> {
             _ => Vec::new(),
         };
         let aliases = (0..producer.relation.fields.len()).map(field_identifier).collect();
-        let mut select = Self::forward_fields(&consumer, &fields, false);
-        select.from_table = Box::new(create_subquery(consumer));
-        let mut query = select_query(select);
+        // Keep modifying statements in the outermost WITH scope.
+        let mut query = if matches!(consumer.relation.query.kind, QueryNodeKind::Insert(_) | QueryNodeKind::Update(_) | QueryNodeKind::Delete(_) | QueryNodeKind::Merge(_))
+            || consumer.relation.query.cte_map.map.iter().any(|(_, info)| matches!(info.query_node.kind, QueryNodeKind::Insert(_) | QueryNodeKind::Update(_) | QueryNodeKind::Delete(_))) {
+            consumer.relation.query
+        } else {
+            let mut select = Self::forward_fields(&consumer, &fields, false);
+            select.from_table = Box::new(create_subquery(consumer));
+            select_query(select)
+        };
+        let nested = std::mem::take(&mut query.cte_map.map);
         query.cte_map.map.insert(
             name,
             CommonTableExpressionInfo {
@@ -1388,6 +1410,9 @@ impl<'a> ExportContext<'a> {
                 is_trigger_generated: false,
             },
         );
+        for (alias, info) in nested {
+            query.cte_map.map.insert(alias, info);
+        }
         Ok(ExportRelation { query, fields })
     }
 
@@ -1928,6 +1953,12 @@ pub fn export_plan(
         return Ok(result);
     }
     let mut result = result;
+    if let Some(list) = dml::returning(&mut result.query.kind) {
+        for (expr, name) in list.iter_mut().zip(output_names) {
+            expr.alias = name.clone();
+        }
+        return Ok(result);
+    }
     if let QueryNodeKind::Select(select) = &mut result.query.kind {
         for (expression, name) in select.select_list.iter_mut().zip(output_names) {
             expression.alias = name.clone();

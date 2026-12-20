@@ -26,6 +26,7 @@ pub struct PhysicalDelete {
     /// Whether the returned rows end with the virtual column `rowid` (a `DELETE ... RETURNING`:
     /// 2.0.1's `PhysicalDelete` returns the table's virtual columns after its columns).
     returns_row_id: bool,
+    return_columns: Vec<usize>,
     /// Foreign keys referencing the table (verified before rows are deleted).
     constraints: TableConstraints,
 }
@@ -51,8 +52,31 @@ impl PhysicalDelete {
             row_id_index,
             return_chunk,
             returns_row_id: false,
+            return_columns: Vec::new(),
             constraints: TableConstraints::default(),
         }
+    }
+
+    /// The optional MERGE projection is indexed in physical column order.
+    pub(crate) fn with_return_columns(mut self, columns: &[u64]) -> Result<Self> {
+        if self.return_chunk && !columns.is_empty() {
+            let input = self.children[0].types();
+            if columns.len() != self.types.len() {
+                return Err(roastedduck_common::Error::serialization(
+                    "Incomplete DELETE RETURNING projection",
+                ));
+            }
+            for (&column, ty) in columns.iter().zip(&self.types) {
+                let index = usize::try_from(column).map_err(|_| roastedduck_common::Error::serialization("Invalid DELETE RETURNING column"))?;
+                if input.get(index) != Some(ty) || index >= self.row_id_index {
+                    return Err(roastedduck_common::Error::serialization(
+                        "Invalid DELETE RETURNING projection",
+                    ));
+                }
+                self.return_columns.push(index);
+            }
+        }
+        Ok(self)
     }
 
     /// Returns the virtual column `rowid` after the table's columns.
@@ -151,10 +175,21 @@ impl Sink for PhysicalDelete {
     ) -> Result<SinkResult> {
         let ids = row_ids(chunk.column(self.row_id_index), chunk.len())?;
         let returned = if self.return_chunk {
-            let mut deleted = DataChunk::default();
-            let columns = all_columns(self.table.columns().len());
-            self.table
-                .fetch(&self.transaction, &mut deleted, &columns, &ids)?;
+            let mut deleted = if self.return_columns.is_empty() {
+                let mut fetched = DataChunk::default();
+                let columns = all_columns(self.table.columns().len());
+                self.table
+                    .fetch(&self.transaction, &mut fetched, &columns, &ids)?;
+                fetched
+            } else {
+                DataChunk::new(
+                    self.return_columns
+                        .iter()
+                        .map(|&i| chunk.column(i).clone())
+                        .collect(),
+                    chunk.len(),
+                )
+            };
             if self.returns_row_id {
                 let mut columns = deleted.columns().to_vec();
                 let mut row_ids = Vector::flat(LogicalType::BIGINT, ids.len().max(1));

@@ -386,7 +386,7 @@ impl SerializeObject for LogicalOperator {
                     source_marker: merge.source_marker.map(|marker| marker as u64),
                     actions: &merge.actions,
                     return_chunk: merge.return_chunk,
-                    delete_return_columns: &[],
+                    delete_return_columns: &merge.delete_return_columns,
                 }
                 .serialize_fields(serializer)
             }

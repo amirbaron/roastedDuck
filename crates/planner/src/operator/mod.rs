@@ -1133,6 +1133,8 @@ pub struct LogicalMergeInto {
     /// The default of each physical column.
     pub bound_defaults: Vec<Expression>,
     pub row_id_start: usize,
+    /// Projection positions of the stored target columns for DELETE RETURNING.
+    pub delete_return_columns: Vec<u64>,
     /// The input column that is NULL for target rows without a matching source row.
     pub source_marker: Option<usize>,
     pub bound_constraints: Vec<BoundConstraint>,
