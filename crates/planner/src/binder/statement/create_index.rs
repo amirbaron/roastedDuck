@@ -18,6 +18,49 @@ use crate::operator::{
     COLUMN_IDENTIFIER_ROW_ID, ColumnIndex, LogicalCreateIndex, LogicalKind, LogicalOperator,
 };
 
+/// Check the bound expression on creation and when loading an index.
+/// Binding can add a lambda for a collated list or fold a dependency
+/// on the current session into a constant.
+fn bind_key(
+    binder: &mut IndexBinder<'_>,
+    parsed: &mut roastedduck_ast::ParsedExpression,
+    stored: Option<&[u8]>,
+) -> Result<Expression> {
+    fn lambda_name(expr: &Expression) -> Option<&[u8]> {
+        if let ExpressionKind::Function(call) = &expr.kind
+            && (call.function.bind_lambda.is_some() || call.lambda.is_some())
+        {
+            return Some(&call.function.name);
+        }
+        expr.children().into_iter().find_map(lambda_name)
+    }
+
+    let (expression, session_dependent) =
+        crate::function_binder::bind_index_key(|| binder.bind(parsed, true))?;
+    let reason = if session_dependent {
+        "Index keys cannot contain expressions with side effects. They also cannot depend on settings such as TimeZone.".into()
+    } else if let Some(name) = lambda_name(&expression) {
+        roastedduck_common::byte_format!(
+            "Index keys cannot contain lambda functions such as {}.",
+            roastedduck_types::identifier::write_quoted_bytes(name, b'"')
+        )
+    } else if !expression.is_consistent() {
+        "Index keys cannot contain expressions with side effects.".into()
+    } else {
+        return Ok(expression);
+    };
+    Err(match stored {
+        Some(name) => Error::new_bytes(
+            roastedduck_common::ErrorKind::DataCorruption,
+            roastedduck_common::byte_format!(
+                "Invalid index {}: {reason}",
+                roastedduck_types::identifier::write_quoted_bytes(name, b'"')
+            ),
+        ),
+        None => Error::binder(reason),
+    })
+}
+
 /// Binds `CREATE INDEX`: the indexed table is bound as a base table scan, the key
 /// expressions against it, and their column references become references to the
 /// table's physical columns.
@@ -56,7 +99,7 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
     for expression in &mut parsed_expressions {
         let (inner, outer) = scope.split();
         let mut binder = IndexBinder::new(inner, outer);
-        match binder.bind(expression, true) {
+        match bind_key(&mut binder, expression, None) {
             Ok(expression) => expressions.push(expression),
             Err(error) => {
                 bound = Err(error);
@@ -260,7 +303,7 @@ pub fn bind_index_expressions(
         let mut parsed = parsed.clone();
         let (inner, outer) = scope.split();
         let mut binder = IndexBinder::new(inner, outer);
-        expressions.push(binder.bind(&mut parsed, true)?);
+        expressions.push(bind_key(&mut binder, &mut parsed, Some(&index.name))?);
     }
     let column_ids = shared_column_ids
         .lock()

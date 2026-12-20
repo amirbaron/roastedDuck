@@ -584,6 +584,7 @@ fn vector_type_functions() -> ScalarFunctionSet {
         },
     );
     function.null_handling = NullHandling::Special;
+    function.stability = Stability::Volatile;
     set("vector_type", vec![function])
 }
 

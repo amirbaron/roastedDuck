@@ -445,9 +445,7 @@ impl ExpressionBinder for IndexBinder<'_> {
                 expr,
                 "cannot use subquery in index expressions",
             ))),
-            _ => crate::function_binder::bind_index_key(|| {
-                bind_expression_base(self, expr, depth, root_expression)
-            }),
+            _ => bind_expression_base(self, expr, depth, root_expression),
         }
     }
 

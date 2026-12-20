@@ -19,7 +19,7 @@ thread_local! {
 
 /// Bind a key and keep dependencies even when a bind callback consumes
 /// the expression. Nested calls share the outer key's scope.
-pub fn bind_index_key<T>(bind: impl FnOnce() -> Result<T>) -> Result<T> {
+pub fn bind_index_key<T>(bind: impl FnOnce() -> Result<T>) -> Result<(T, bool)> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -27,17 +27,11 @@ pub fn bind_index_key<T>(bind: impl FnOnce() -> Result<T>) -> Result<T> {
         }
     }
     if binding_index_key() {
-        return bind();
+        return Ok((bind()?, INDEX_KEY.get() == Some(true)));
     }
     let _reset = Reset;
     INDEX_KEY.set(Some(false));
-    let result = bind()?;
-    if INDEX_KEY.get() == Some(true) {
-        return Err(roastedduck_common::Error::binder(
-            "Index keys cannot contain expressions with side effects. They also cannot depend on settings such as TimeZone.",
-        ));
-    }
-    Ok(result)
+    Ok((bind()?, INDEX_KEY.get() == Some(true)))
 }
 
 /// Whether explicit collations alone should determine the key.
