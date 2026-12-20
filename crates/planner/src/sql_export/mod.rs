@@ -20,6 +20,7 @@ mod composition;
 mod dml;
 mod expression;
 mod limit;
+mod pivot;
 
 use std::collections::HashSet;
 
@@ -573,6 +574,7 @@ impl<'a> ExportContext<'a> {
             | LogicalKind::Delete(_)
             | LogicalKind::MergeInto(_) => self.export_write(op, None),
             LogicalKind::Get(get) => self.export_get(op, get),
+            LogicalKind::Pivot { bound_pivot, .. } => self.export_pivot(op, bound_pivot),
             LogicalKind::SecureView(view) => self.export_secure_view(op, view),
             LogicalKind::Filter { projection_map } => self.export_filter(op, projection_map),
             LogicalKind::Projection { .. } => self.export_projection(op),
@@ -732,7 +734,9 @@ impl<'a> ExportContext<'a> {
         if !op.children.is_empty() {
             return Err(unsupported_source(&function_name, "input_child"));
         }
-        if !get.file_filters.filters.is_empty() || get.file_filters.total_files.is_some() {
+        if (!get.file_filters.filters.is_empty() || get.file_filters.total_files.is_some())
+            && get.file_filters.expressions.is_none()
+        {
             return Err(unsupported_feature(
                 "The source does not retain the SQL predicate used for file pruning",
             ));
@@ -853,6 +857,25 @@ impl<'a> ExportContext<'a> {
                 ty,
                 optimizer_type: None,
             });
+        }
+        if let Some(predicates) = &get.file_filters.expressions {
+            let mut context = BindingContext::default();
+            for (i, (ty, name)) in get.returned_types.iter().zip(&column_name_alias).enumerate() {
+                context.entries.insert(
+                    ColumnBinding::new(crate::operator::FileFilterInfo::TABLE_INDEX, i as u64),
+                    ResolvedColumn {
+                        names: vec![relation_alias.clone(), name.clone()],
+                        ty: ty.clone(),
+                        optimizer_type: None,
+                    },
+                );
+            }
+            let mut exporter = ExpressionExporter::new(&context).with_client(self.client);
+            let filters = predicates
+                .iter()
+                .map(|expr| exporter.export(expr))
+                .collect::<ExportResult<Vec<_>>>()?;
+            source_select.where_clause = conjoin(filters).map(Box::new);
         }
         source_select.from_table = Box::new(table_ref(source_kind, relation_alias.clone()));
         let source = ExportedChild {

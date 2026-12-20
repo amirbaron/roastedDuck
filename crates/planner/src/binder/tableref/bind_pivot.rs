@@ -512,16 +512,22 @@ fn pivot_list_aggregate(state: &PivotBindState, pivot: &mut PivotRef, stage1: Se
         let list = ParsedExpression::function("list", vec![ParsedExpression::column_ref([name.clone()])]);
         node.select_list.push(list.with_alias(name.clone()));
     }
-    // list(coalesce(p1::VARCHAR, 'NULL') || '_' || ...)
+    // Length-prefixed byte strings keep tuples unambiguous even when a
+    // component contains a separator. NULL is distinct from the text NULL.
     let mut name_expression: Option<ParsedExpression> = None;
     for column in &mut pivot.pivots {
         for pivot_expression in column.pivot_expressions.drain(..) {
+            let text = ParsedExpression::cast(pivot_expression, LogicalType::VARCHAR);
+            let length = ParsedExpression::cast(
+                ParsedExpression::function("strlen", vec![text.clone()]),
+                LogicalType::VARCHAR,
+            );
+            let prefix =
+                ParsedExpression::function("||", vec![length, ParsedExpression::string_constant(":")]);
+            let key = ParsedExpression::function("||", vec![prefix, text]);
             let coalesce = ParsedExpression::operator(
                 ExpressionType::OperatorCoalesce,
-                vec![
-                    ParsedExpression::cast(pivot_expression, LogicalType::VARCHAR),
-                    ParsedExpression::constant(Value::varchar("NULL")),
-                ],
+                vec![key, ParsedExpression::string_constant("N")],
             );
             name_expression = Some(match name_expression {
                 None => coalesce,
@@ -1128,12 +1134,15 @@ fn bind_bound_pivot(scope: &mut BindScope<'_>, pivot: &mut PivotRef, alias: &[u8
     for pivot_value in &bound.pivot_values {
         for (aggregate, aggregate_name) in aggregates.iter().zip(&bound.aggregate_names) {
             let mut text = ByteString::new();
-            for value in &pivot_value.values {
-                let value_text = value_name(value)?;
-                if text.is_empty() {
-                    text = value_text;
+            for (i, value) in pivot_value.values.iter().enumerate() {
+                if i != 0 {
+                    text.push_bytes("_");
+                }
+                if value.is_null() {
+                    text.push_bytes("N");
                 } else {
-                    text = roastedduck_common::byte_format!("{text}_{value_text}");
+                    let value = value_name(value)?;
+                    text.push_bytes(roastedduck_common::byte_format!("{}:{value}", value.len()));
                 }
             }
             pivot_values.push(text);

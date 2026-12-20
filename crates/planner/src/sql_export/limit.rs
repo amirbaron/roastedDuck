@@ -87,7 +87,7 @@ impl ExportContext<'_> {
                     column_name_alias: Vec::new(),
                     at_clause: None,
                 })),
-                Default::default(),
+                roastedduck_common::ByteString::new(),
             ));
             return Ok(ParsedExpression::new(
                 ExpressionType::Subquery,
@@ -95,7 +95,7 @@ impl ExportContext<'_> {
                     subquery_type: SubqueryType::Scalar,
                     subquery: Box::new(SelectStatement {
                         node: Box::new(select_query(select)),
-                        named_param_map: Default::default(),
+                        named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
                     }),
                     child: None,
                     comparison_type: ExpressionType::Invalid,

@@ -95,15 +95,15 @@ impl Target {
         })
     }
 
-    fn table(&self) -> Box<TableRef> {
-        Box::new(table_ref(
+    fn table(&self) -> TableRef {
+        table_ref(
             TableRefKind::BaseTable(Box::new(BaseTableRef {
                 qualified_name: self.name.clone(),
                 at_clause: None,
                 column_name_alias: Vec::new(),
             })),
             ByteString::new(),
-        ))
+        )
     }
 
     fn names(&self) -> Vec<ByteString> {
@@ -305,7 +305,7 @@ impl ExportContext<'_> {
                 QueryNodeKind::Insert(Box::new(InsertQueryNode {
                     select_statement: Some(Box::new(SelectStatement {
                         node: Box::new(query),
-                        named_param_map: Default::default(),
+                        named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
                     })),
                     columns: target.names(),
                     returning_list: Vec::new(),
@@ -341,14 +341,14 @@ impl ExportContext<'_> {
                         subquery_type: SubqueryType::Any,
                         subquery: Box::new(SelectStatement {
                             node: Box::new(select_query(select)),
-                            named_param_map: Default::default(),
+                            named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
                         }),
                         child: Some(Box::new(column(vec!["rowid".into()]))),
                         comparison_type: ExpressionType::CompareEqual,
                     }),
                 );
                 QueryNodeKind::Delete(DeleteQueryNode {
-                    table: target.table(),
+                    table: Box::new(target.table()),
                     condition: Some(Box::new(condition)),
                     using_clauses: Vec::new(),
                     returning_list: Vec::new(),
@@ -367,7 +367,7 @@ impl ExportContext<'_> {
                 let mut set = target.assignments(&mut exporter, &update.columns, &op.expressions)?;
                 set.condition = Some(Box::new(target.match_row(child_column(&child, row, false))));
                 QueryNodeKind::Update(UpdateQueryNode {
-                    table: target.table(),
+                    table: Box::new(target.table()),
                     from_table: Some(Box::new(create_subquery(child))),
                     set_info: set,
                     returning_list: Vec::new(),
@@ -393,7 +393,7 @@ impl ExportContext<'_> {
             query: QueryNode {
                 kind,
                 modifiers: Vec::new(),
-                cte_map: Default::default(),
+                cte_map: roastedduck_ast::CommonTableExpressionMap::default(),
             },
             fields,
         })
@@ -423,11 +423,11 @@ impl ExportContext<'_> {
         let context = binding_context(&[(&child, false)]);
         let mut exporter = ExpressionExporter::new(&context).with_client(self.client);
         let mut node = MergeQueryNode {
-            target: target.table(),
+            target: Box::new(target.table()),
             source: Box::new(create_subquery(child)),
             join_condition: Some(Box::new(key)),
             using_columns: Vec::new(),
-            actions: Default::default(),
+            actions: roastedduck_common::OrderedMap::default(),
             returning_list: Vec::new(),
         };
         for (&condition, bound) in &merge.actions {
@@ -445,7 +445,7 @@ impl ExportContext<'_> {
                     expressions: Vec::new(),
                     column_order: InsertColumnOrder::InsertByPosition,
                     default_values: false,
-                    exclude_columns: Default::default(),
+                    exclude_columns: std::collections::BTreeSet::default(),
                 };
                 match item.action_type {
                     MergeActionType::MergeUpdate => {
