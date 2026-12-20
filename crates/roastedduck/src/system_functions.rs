@@ -1410,7 +1410,7 @@ fn make_type_function() -> ScalarFunctionSet {
                 "make_type function first argument must be the type name as VARCHAR",
             ));
         }
-        let (catalog, schema, name) = crate::sequence::parse_qualified_name(&name.to_varchar()?)?;
+        let (catalog, schema, name) = crate::sequence::try_parse_qualified_name(&name.to_varchar()?)?;
         let parameters = arguments[1..]
             .iter()
             .map(|(alias, value)| TypeParameter {

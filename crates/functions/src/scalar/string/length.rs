@@ -115,17 +115,28 @@ fn bind_length_dimension(function: &mut ScalarFunction, input: &BindInput<'_>) -
                     .map(|data| data.0.clone())
                     .ok_or_else(|| Error::internal("array_length without bind data"))?;
                 let max = dimensions.len() as i64;
-                // Only the dimension column decides the result (the array itself may be NULL).
-                let dimension = DataChunk::new(vec![args.column(1).clone()], args.len());
-                unary::<i64, i64>(&dimension, result, |dimension, out| {
+                let array = args.column(0);
+                let dimension = args.column(1);
+                let constant = array.is_constant() && dimension.is_constant();
+                let rows = if constant { 1 } else { args.len() };
+                let values = dimension.unified::<i64>();
+                result.reset_flat(rows);
+                for row in 0..rows {
+                    let Some(dimension) = values.get(row).filter(|_| !array.is_null(row)) else {
+                        result.set_null(row);
+                        continue;
+                    };
                     if dimension < 1 || dimension > max {
                         return Err(Error::out_of_range(format!(
                             "array_length dimension '{dimension}' out of range (min: '1', max: '{max}')"
                         )));
                     }
-                    *out = dimensions[(dimension - 1) as usize];
-                    Ok(true)
-                })
+                    result.values_mut::<i64>()[row] = dimensions[(dimension - 1) as usize];
+                }
+                if constant {
+                    result.make_constant();
+                }
+                Ok(())
             });
             Ok(Some(Arc::new(ArrayDimensions(dimensions))))
         }

@@ -8,6 +8,10 @@
 pub(crate) trait Float: roastedduck_types::NativeType + Copy + PartialOrd {
     const ZERO: Self;
     const ONE: Self;
+    const MIN_POSITIVE: Self;
+    const NAN: Self;
+    fn abs(self) -> Self;
+    fn is_finite(self) -> bool;
     fn mul_add(self, a: Self, b: Self) -> Self;
     fn sqrt(self) -> Self;
     fn sub(self, other: Self) -> Self;
@@ -21,6 +25,16 @@ macro_rules! float {
         impl Float for $ty {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
+            const MIN_POSITIVE: Self = <$ty>::MIN_POSITIVE;
+            const NAN: Self = <$ty>::NAN;
+            #[inline]
+            fn abs(self) -> Self {
+                <$ty>::abs(self)
+            }
+            #[inline]
+            fn is_finite(self) -> bool {
+                <$ty>::is_finite(self)
+            }
             #[inline]
             fn mul_add(self, a: Self, b: Self) -> Self {
                 <$ty>::mul_add(self, a, b)
@@ -102,11 +116,43 @@ fn cosine_similarity<T: Float>(left: &[T], right: &[T]) -> T {
         norm_left = x.mul_add(x, norm_left);
         norm_right = y.mul_add(y, norm_right);
     }
-    let similarity = distance.div(norm_left.mul(norm_right).sqrt());
-    // `std::max(-1, std::min(similarity, 1))` with libc++'s comparisons: a NaN survives
-    // `min` and becomes -1 in `max`.
-    let upper = if T::ONE < similarity { T::ONE } else { similarity };
-    if T::ONE.neg() < upper { upper } else { T::ONE.neg() }
+    let product = norm_left.mul(norm_right);
+    if distance.is_finite() && product.is_finite() && product >= T::MIN_POSITIVE {
+        return clamp_similarity(distance.div(product.sqrt()));
+    }
+
+    // Normalize each vector independently if the direct product overflows
+    // or underflows. Scaling both by the same value can lose the smaller one.
+    let max_abs = |values: &[T]| {
+        values.iter().fold(T::ZERO, |max, value| {
+            let x = value.abs();
+            if x > max { x } else { max }
+        })
+    };
+    let a = max_abs(left);
+    let b = max_abs(right);
+    if a == T::ZERO || b == T::ZERO || !a.is_finite() || !b.is_finite() {
+        return T::NAN;
+    }
+    let (mut dot, mut lhs, mut rhs) = (T::ZERO, T::ZERO, T::ZERO);
+    for (&x, &y) in left.iter().zip(right) {
+        let (x, y) = (x.div(a), y.div(b));
+        dot = x.mul_add(y, dot);
+        lhs = x.mul_add(x, lhs);
+        rhs = y.mul_add(y, rhs);
+    }
+    clamp_similarity(dot.div(lhs.mul(rhs).sqrt()))
+}
+
+/// Preserve NaN when the similarity is undefined.
+fn clamp_similarity<T: Float>(similarity: T) -> T {
+    if similarity > T::ONE {
+        T::ONE
+    } else if similarity < T::ONE.neg() {
+        T::ONE.neg()
+    } else {
+        similarity
+    }
 }
 
 /// The cross product of two 3-vectors.

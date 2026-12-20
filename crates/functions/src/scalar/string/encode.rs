@@ -64,13 +64,50 @@ fn binary_bytes(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// Encode the big-endian magnitude, omitting leading zero digits. Negative
+/// BIGNUMs store the complement of each byte after the sign/length header.
+fn encode_bignum<const BITS: usize>(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    use roastedduck_types::bignum::HEADER_SIZE;
+    if input.len() <= HEADER_SIZE {
+        return Err(Error::invalid_input("Invalid blob size."));
+    }
+    let negative = input[0] & 0x80 == 0;
+    let mut started = false;
+    for &byte in &input[HEADER_SIZE..] {
+        let magnitude = if negative { !byte } else { byte };
+        for shift in (0..8).step_by(BITS).rev() {
+            let digit = (magnitude >> shift) & ((1 << BITS) - 1);
+            if !started {
+                if digit == 0 {
+                    continue;
+                }
+                if negative {
+                    out.push(b'-');
+                }
+                started = true;
+            }
+            out.push(HEX_TABLE[usize::from(digit)]);
+        }
+    }
+    if !started {
+        out.push(b'0');
+    }
+    Ok(())
+}
+
 /// `hex(string|blob|bignum|integer)`.
 pub fn hex_functions() -> ScalarFunctionSet {
-    let strings = [LogicalType::VARCHAR, LogicalType::BIGNUM, LogicalType::BLOB];
     set_of(
         "hex",
         vec![
-            string_set::<Str>("hex", &strings, &LogicalType::VARCHAR, hex_bytes),
+            string_set::<Str>("hex", &[LogicalType::VARCHAR], &LogicalType::VARCHAR, hex_bytes),
+            string_set::<Str>(
+                "hex",
+                &[LogicalType::BIGNUM],
+                &LogicalType::VARCHAR,
+                encode_bignum::<4>,
+            ),
+            string_set::<Str>("hex", &[LogicalType::BLOB], &LogicalType::VARCHAR, hex_bytes),
             string_set::<i64>("hex", &[LogicalType::BIGINT], &LogicalType::VARCHAR, |v, out| {
                 out.extend_from_slice(format!("{:X}", v as u64).as_bytes());
                 Ok(())
@@ -98,11 +135,21 @@ pub fn hex_functions() -> ScalarFunctionSet {
 
 /// `bin(string|bignum|integer)`.
 pub fn bin_functions() -> ScalarFunctionSet {
-    let strings = [LogicalType::VARCHAR, LogicalType::BIGNUM];
     set_of(
         "bin",
         vec![
-            string_set::<Str>("bin", &strings, &LogicalType::VARCHAR, binary_bytes),
+            string_set::<Str>(
+                "bin",
+                &[LogicalType::VARCHAR],
+                &LogicalType::VARCHAR,
+                binary_bytes,
+            ),
+            string_set::<Str>(
+                "bin",
+                &[LogicalType::BIGNUM],
+                &LogicalType::VARCHAR,
+                encode_bignum::<1>,
+            ),
             string_set::<u64>("bin", &[LogicalType::UBIGINT], &LogicalType::VARCHAR, |v, out| {
                 out.extend_from_slice(format!("{v:b}").as_bytes());
                 Ok(())
