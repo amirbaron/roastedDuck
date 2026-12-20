@@ -396,6 +396,16 @@ impl TableScanState {
         &self.column_ids
     }
 
+    /// A Top-N boundary may have tightened while this assignment's
+    /// reads were queued. Recheck the live filters before decoding it.
+    pub fn recheck_prepared_row_group(&mut self) -> bool {
+        self.table_state.row_group.as_ref().is_none_or(|(_, group)| {
+            group
+                .node
+                .check_zonemap(&mut self.filters, &self.column_ids, group.row_start)
+        })
+    }
+
     /// Plan the assigned row group before decoding. Local storage and
     /// virtual columns require no database reads. Intersect segment
     /// statistics across filters so rejected spans do not trigger I/O.

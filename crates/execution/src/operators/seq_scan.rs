@@ -453,16 +453,19 @@ impl PhysicalSeqScan {
         if let Some(prefetch) = &global.prefetch
             && prefetch.ahead()
         {
-            let next = prefetch.acquire(ctx, || {
+            while let Some(mut next) = prefetch.acquire(ctx, || {
                 let mut state = self.new_scan_state(ctx, global);
                 Ok(self
                     .table
                     .next_parallel_scan(&self.transaction, &global.parallel, &mut state)?
                     .then_some(state))
-            })?;
-            let Some(next) = next else { return Ok(false) };
-            local.state = next;
-            return Ok(true);
+            })? {
+                if next.recheck_prepared_row_group() {
+                    local.state = next;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         }
         let assigned =
             self.table

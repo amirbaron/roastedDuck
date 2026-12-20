@@ -688,7 +688,7 @@ impl RowGroup {
     /// Checks the filters against the row group's statistics; returns `false` if the row
     /// group can be skipped. Filters proven true are disabled for this row group
     /// (`CheckZonemap`).
-    fn check_zonemap(
+    pub(super) fn check_zonemap(
         &self,
         filters: &mut ScanFilterInfo,
         column_ids: &[StorageIndex],
