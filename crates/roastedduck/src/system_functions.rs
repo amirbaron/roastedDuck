@@ -1993,7 +1993,7 @@ const DATABASE_SIZE_COLUMNS: Columns = &[
 fn database_size_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
     for catalog in &context.catalogs {
-        if catalog.attach_info().is_none() {
+        if catalog.attach_info().is_none_or(|info| info.hidden) {
             continue;
         }
         let Ok(io) = catalog.io() else {

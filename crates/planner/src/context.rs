@@ -1123,6 +1123,11 @@ impl ClientContext {
         let (seen_score, seen) = self.similar_entries(searched, ty, name)?;
         let mut unseen_schemas = Vec::new();
         for catalog in &self.catalogs {
+            // Hidden attachments remain directly addressable. Do not open
+            // a transaction on them to suggest an unrelated missing name.
+            if catalog.attach_info().is_some_and(|info| info.hidden) {
+                continue;
+            }
             if unseen_schemas.len() >= self.config.catalog_error_max_schemas {
                 break;
             }

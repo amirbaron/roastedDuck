@@ -4328,11 +4328,11 @@ impl Connection {
     }
 
     /// `DUCKDB_LOG_WARNING(context, message)`.
-    pub(crate) fn log_warning(&self, message: &str) -> Result<()> {
+    pub(crate) fn log_warning(&self, message: impl AsRef<[u8]>) -> Result<()> {
         use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
         if self.logger.should_log(LogScope::Connection, "", LogLevel::Warning) {
             self.logger
-                .write_log(LogScope::Connection, "", LogLevel::Warning, message)?;
+                .write_log_bytes(LogScope::Connection, "", LogLevel::Warning, message.as_ref())?;
         }
         Ok(())
     }
@@ -5334,7 +5334,9 @@ impl Connection {
     /// RESOURCE <name>` borrows a registered one: DETACH leaves it for DESTROY.
     fn run_attach(&mut self, info: &roastedduck_ast::AttachInfo) -> Result<()> {
         let Some(external) = info.external_resource.as_deref() else {
-            self.attach_database(info)?;
+            if let Some(attached) = self.attach_database(info)? {
+                self.warn_if_ducklake_metadata(info, &attached)?;
+            }
             return Ok(());
         };
         let mut info = info.clone();
@@ -5395,7 +5397,8 @@ impl Connection {
         match attached {
             Ok(Some(attached)) => {
                 attached.set_external_resource(crate::attached::AttachmentResource { deleter, borrowed });
-                Ok(())
+                // A warning raised as an error must not reap an owned resource.
+                self.warn_if_ducklake_metadata(&info, &attached)
             }
             // IF NOT EXISTS found the name taken.
             Ok(None) => Ok(()),
@@ -5407,6 +5410,42 @@ impl Connection {
                 Err(error)
             }
         }
+    }
+
+    /// Inspect committed entries only. A lookup in the current transaction
+    /// would prevent DETACH inside a transaction that just attached this file.
+    fn warn_if_ducklake_metadata(
+        &self,
+        info: &roastedduck_ast::AttachInfo,
+        attached: &AttachedDatabase,
+    ) -> Result<()> {
+        let catalog = &attached.catalog;
+        let path = info.path.as_bytes();
+        if catalog.backend().is_some()
+            || catalog.attach_info().is_some_and(|options| options.hidden)
+            || crate::attached::extension_prefix(path).is_some()
+            || info.options.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case(b"type") && value.as_bytes().is_some_and(|ty| !ty.is_empty())
+            })
+        {
+            return Ok(());
+        }
+        let Some(schema) = catalog.schemas().get_committed_existing(catalog.default_schema()) else {
+            return Ok(());
+        };
+        if let Some(table) = schema
+            .as_schema()
+            .and_then(|s| s.tables.get_committed_existing("ducklake_metadata"))
+            && table.catalog_type() == roastedduck_catalog::CatalogType::Table
+            && table.name() == "ducklake_metadata"
+        {
+            self.log_warning(roastedduck_common::byte_format!(
+                "\"{path}\" is a DuckLake metadata catalog, attached as a DuckDB database: only the DuckLake \
+                 metadata tables are visible. Use \"ATTACH 'ducklake:{path}'\" to attach the DuckLake, or \
+                 \"(TYPE duckdb)\" to attach the metadata catalog without this warning."
+            ))?;
+        }
+        Ok(())
     }
 
     /// The attach of `PhysicalAttach` (`DatabaseManager::AttachDatabase`): `None` when IF NOT
@@ -5626,19 +5665,7 @@ impl Connection {
             "SET search_path"
         };
         let text = value.to_varchar_bytes()?;
-        let entries = parse_search_path(&text)?;
-        if set_schema && entries.len() > 1 {
-            // `CatalogSearchEntry::Parse` reads a single entry.
-            return Err(Error::parser(roastedduck_common::byte_format!(
-                "Failed to convert entry \"{text}\" to CatalogSearchEntry - expected a single entry"
-            )));
-        }
-        if set_schema && entries.len() != 1 {
-            return Err(Error::catalog(roastedduck_common::byte_format!(
-                "{set_name} can set only 1 schema. This has {}",
-                entries.len()
-            )));
-        }
+        let entries = parse_search_path(&text, set_schema)?;
         self.apply_search_path(entries, set_schema, set_name)
     }
 
@@ -7044,16 +7071,23 @@ fn is_search_path_setting(name: impl AsRef<[u8]>) -> bool {
 /// with double-quoted identifiers; a deeper entry keeps its schema path as a schema key.
 fn parse_search_path(
     input: &[u8],
+    single: bool,
 ) -> Result<Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>> {
     let mut entries = Vec::new();
     let mut parts: Vec<roastedduck_common::ByteString> = Vec::new();
     let mut current = roastedduck_common::ByteString::new();
     let mut chars = input.iter().copied().peekable();
+    let finish_part = |current: &mut roastedduck_common::ByteString| {
+        if current.is_empty() {
+            return Err(Error::parser("Unexpected dot - empty CatalogSearchEntry"));
+        }
+        Ok(std::mem::take(current))
+    };
     let finish_entry = |parts: &mut Vec<roastedduck_common::ByteString>,
                         current: &mut roastedduck_common::ByteString,
                         entries: &mut Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>|
      -> Result<()> {
-        parts.push(std::mem::take(current));
+        parts.push(finish_part(current)?);
         let entry = match parts.len() {
             1 => (
                 roastedduck_common::ByteString::new(),
@@ -7066,9 +7100,7 @@ fn parse_search_path(
             ),
         };
         parts.clear();
-        if !entry.1.is_empty() {
-            entries.push(entry);
-        }
+        entries.push(entry);
         Ok(())
     };
     while let Some(c) = chars.next() {
@@ -7081,20 +7113,28 @@ fn parse_search_path(
                     }
                     Some(b'"') => break,
                     Some(c) => current.push(c),
-                    None => {
-                        return Err(Error::parser(roastedduck_common::byte_format!(
-                            "Unterminated quote in qualified name! (input: {input})"
-                        )));
-                    }
+                    None => return Err(Error::parser("Unterminated quote in qualified name!")),
                 }
             },
-            b'.' => parts.push(std::mem::take(&mut current)),
-            b',' => finish_entry(&mut parts, &mut current, &mut entries)?,
-            c if c.is_ascii_whitespace() && current.is_empty() => {}
+            b'.' => parts.push(finish_part(&mut current)?),
+            b',' => {
+                finish_entry(&mut parts, &mut current, &mut entries)?;
+                if chars.peek().is_none() {
+                    return Ok(entries);
+                }
+                if single {
+                    return Err(Error::parser(roastedduck_common::byte_format!(
+                        "Failed to convert entry \"{input}\" to CatalogSearchEntry - expected a single entry"
+                    )));
+                }
+            }
             c => current.push(c),
         }
     }
-    finish_entry(&mut parts, &mut current, &mut entries)?;
+    // ParseList accepts a completely empty path. Parse requires one entry.
+    if single || !input.is_empty() {
+        finish_entry(&mut parts, &mut current, &mut entries)?;
+    }
     Ok(entries)
 }
 
