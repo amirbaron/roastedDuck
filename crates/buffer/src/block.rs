@@ -254,17 +254,11 @@ impl BlockMemory {
         self.destroy_upon() == DestroyBufferUpon::Block
     }
 
-    /// Whether the block can be unloaded right now (call with the lock held for a
-    /// stable answer).
-    pub(crate) fn can_unload(&self) -> bool {
-        if !self.is_loaded() || self.readers() > 0 {
-            return false;
-        }
-        // Without a temporary directory, data that must survive eviction cannot be
-        // written out, so the block cannot be unloaded.
-        !(self.is_temporary()
+    /// The block can only be evicted once a spill directory is set.
+    pub(crate) fn needs_temporary_directory(&self) -> bool {
+        self.is_temporary()
             && self.must_write_to_temporary_file()
-            && !self.shared.has_temporary_directory())
+            && !self.shared.has_temporary_directory()
     }
 
     /// Marks the block loaded with `buffer` (the caller holds the lock).

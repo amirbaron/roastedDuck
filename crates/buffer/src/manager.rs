@@ -253,9 +253,8 @@ impl ManagerShared {
             return Ok(());
         }
         // Other sizes go into a file of their own: [size][header size][buffer], with the
-        // buffer's nonce and tag in front of it when encrypted. As in DuckDB, the file is
-        // created before the disk space is reserved: when the reservation fails, the
-        // empty file stays until the block is destroyed.
+        // buffer's nonce and tag in front of it when encrypted. Only a
+        // completed write counts as evicted data.
         let path = self.temporary_block_path(block_id);
         let encrypted = self.encryption.enabled();
         let offset = if encrypted {
@@ -271,8 +270,6 @@ impl ManagerShared {
         } else {
             None
         };
-        self.evicted(tag)
-            .fetch_add(buffer.alloc_size() as u64, Ordering::Relaxed);
         let write_error =
             |err: std::io::Error| io_error(format!("Could not write file \"{}\": {err}", path.display()));
         let file = OpenOptions::new()
@@ -281,7 +278,11 @@ impl ManagerShared {
             .truncate(true)
             .open(&path)
             .map_err(write_error)?;
-        handle.manager.disk.increase(file_size)?;
+        if let Err(error) = handle.manager.disk.increase(file_size) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
         let write = || -> std::io::Result<()> {
             write_all_at(&file, &(buffer.size() as u64).to_le_bytes(), 0)?;
             write_all_at(&file, &(buffer.header_size() as u64).to_le_bytes(), 8)?;
@@ -289,12 +290,12 @@ impl ManagerShared {
         };
         if let Err(err) = write() {
             handle.manager.disk.decrease(file_size);
-            self.evicted(tag)
-                .fetch_sub(buffer.alloc_size() as u64, Ordering::Relaxed);
             drop(file);
             let _ = std::fs::remove_file(&path);
             return Err(write_error(err));
         }
+        self.evicted(tag)
+            .fetch_add(buffer.alloc_size() as u64, Ordering::Relaxed);
         Ok(())
     }
 

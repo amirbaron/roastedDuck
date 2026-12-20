@@ -296,18 +296,25 @@ impl TemporaryFile {
                 .map_err(|err| io_error(format!("Cannot open file \"{}\": {err}", self.path.display())))?;
             state.file = Some(Arc::new(file));
         }
-        state.indexes.new_index(self.slot_size, Some(disk)).map(Some)
+        state
+            .indexes
+            .new_index(self.physical_size(), Some(disk))
+            .map(Some)
     }
 
-    /// Where slot `slot` starts (`GetPositionInFile`): encrypted slots have the nonce and
-    /// tag in front.
-    fn position(&self, slot: u64) -> u64 {
+    /// Encrypted slots include a header on disk. Account for it on
+    /// reservation, release, and in the owning memory tag.
+    fn physical_size(&self) -> u64 {
         let metadata = if self.encrypted {
             ENCRYPTED_BUFFER_HEADER_SIZE as u64
         } else {
             0
         };
-        slot * (self.slot_size + metadata)
+        self.slot_size + metadata
+    }
+
+    fn position(&self, slot: u64) -> u64 {
+        slot * self.physical_size()
     }
 
     /// The open file, for I/O outside the lock.
@@ -355,7 +362,10 @@ impl TemporaryFile {
     /// Frees a slot, truncating the file if its tail became free.
     fn free_slot(&self, slot: u64, disk: &DiskUsage) -> Result<()> {
         let mut state = self.lock();
-        if state.indexes.remove_index(slot, self.slot_size, Some(disk))? {
+        if state
+            .indexes
+            .remove_index(slot, self.physical_size(), Some(disk))?
+        {
             let length = self.position(state.indexes.max_index);
             if let Some(file) = &state.file {
                 file.set_len(length).map_err(|err| {
@@ -674,7 +684,7 @@ impl TemporaryFileManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .update(level, started);
-        Ok(size.bytes())
+        Ok(file.physical_size())
     }
 
     pub(crate) fn has_buffer(&self, block_id: BlockId) -> bool {
@@ -724,21 +734,16 @@ impl TemporaryFileManager {
         }
         let mut state = self.lock();
         self.erase_used_block(&mut state, block_id)?;
-        Ok((buffer, location.file.size.bytes()))
+        Ok((buffer, file.physical_size()))
     }
 
     /// Frees the slot of `block_id` without reading it; returns the bytes it occupied.
     pub(crate) fn delete_buffer(&self, block_id: BlockId) -> Result<u64> {
         let mut state = self.lock();
-        let size = state
-            .used_blocks
-            .get(&block_id)
-            .map_or(0, |location| location.file.size.bytes());
-        self.erase_used_block(&mut state, block_id)?;
-        Ok(size)
+        self.erase_used_block(&mut state, block_id)
     }
 
-    fn erase_used_block(&self, state: &mut ManagerState, block_id: BlockId) -> Result<()> {
+    fn erase_used_block(&self, state: &mut ManagerState, block_id: BlockId) -> Result<u64> {
         let location = state.used_blocks.remove(&block_id).ok_or_else(|| {
             Error::internal(format!(
                 "EraseUsedBlock - Block {block_id} not found in used blocks"
@@ -750,7 +755,7 @@ impl TemporaryFileManager {
             .and_then(|files| files.get(&location.file.file_index))
             .cloned()
         else {
-            return Ok(());
+            return Err(Error::internal("missing temporary file while releasing slot"));
         };
         file.free_slot(location.slot, &self.disk)?;
         if file.delete_if_empty()? {
@@ -761,7 +766,7 @@ impl TemporaryFileManager {
                 indexes.remove_index(location.file.file_index, 0, None)?;
             }
         }
-        Ok(())
+        Ok(file.physical_size())
     }
 
     pub(crate) fn temporary_files(&self) -> Vec<TemporaryFileInformation> {

@@ -373,9 +373,16 @@ impl BufferPool {
             }
             // The live entry was just dequeued.
             inner.has_queue_entry = false;
-            if !memory.can_unload() {
-                // Pinned again (or otherwise not unloadable); it is re-queued on unpin.
+            if !memory.is_loaded() || memory.readers() > 0 {
+                // Pinned again or already unloaded. Re-queued on unpin.
                 continue;
+            }
+            if memory.needs_temporary_directory() {
+                // No unpin will occur to restore this live entry. Keep its
+                // sequence number and stop before revisiting it in this pass.
+                inner.has_queue_entry = true;
+                queue.push(node);
+                return Ok(());
             }
             match f(&memory, &mut inner) {
                 Ok(true) => {}
