@@ -1444,6 +1444,19 @@ impl ColumnData {
         count: usize,
         result_offset: usize,
     ) -> Result<usize> {
+        self.scan_selected_segments(state, result, count, result_offset, None)
+    }
+
+    /// Selected positions refer to the entire vector. Advance through
+    /// every segment in the scan range, including those with no matches.
+    fn scan_selected_segments(
+        &self,
+        state: &mut ColumnScanState,
+        result: &mut Vector,
+        count: usize,
+        result_offset: usize,
+        selection: Option<&[u32]>,
+    ) -> Result<usize> {
         let mut remaining = count;
         while remaining > 0 {
             let Some((index, node)) = state.current.clone() else {
@@ -1475,6 +1488,17 @@ impl ColumnData {
                     node.node
                         .fetch_row(segment_row + row as u64, result, target_offset + row)?;
                 }
+            } else if let (Some(rows), SegmentScanState::Pinned(buffer)) = (selection, &*segment_state) {
+                let begin = rows.partition_point(|&row| (row as usize) < target_offset);
+                let end = rows.partition_point(|&row| (row as usize) < target_offset + scan_count);
+                crate::compression::uncompressed::select_strings(
+                    &node.node,
+                    buffer,
+                    segment_row as usize,
+                    result,
+                    target_offset,
+                    &rows[begin..end],
+                )?;
             } else {
                 node.node
                     .scan(segment_state, segment_row, scan_count, result, target_offset)?;
@@ -2026,9 +2050,8 @@ impl ColumnData {
         Ok(())
     }
 
-    /// [`Self::select`] through the codec's `select` (DuckDB's `StandardColumnData::Select`
-    /// with a compression `select`), when the next `count` rows lie in one compressed
-    /// segment of a plain column without updates. Returns whether it applied.
+    /// Codec selection for a plain column without updates. A vector can
+    /// span multiple string segments, with a separate validity scan.
     fn codec_select(
         &self,
         state: &mut ColumnScanState,
@@ -2036,18 +2059,34 @@ impl ColumnData {
         result: &mut Vector,
         sel: &SelectionVector,
     ) -> Result<bool> {
-        let Some(node) = self.whole_vector_segment(state, count)? else {
-            return Ok(false);
-        };
-        let start = (state.offset_in_column - node.row_start) as usize;
-        let Some(SegmentScanState::Compressed(scan)) = &mut state.segment_state else {
-            return Ok(false);
-        };
-        Self::prepare_result(result, count);
-        if !scan.select(&node.node, start, count, result, sel.as_slice())? {
+        if let Some(node) = self.whole_vector_segment(state, count)? {
+            let start = (state.offset_in_column - node.row_start) as usize;
+            let Some(SegmentScanState::Compressed(scan)) = &mut state.segment_state else {
+                return Ok(false);
+            };
+            Self::prepare_result(result, count);
+            if !scan.select(&node.node, start, count, result, sel.as_slice())? {
+                return Ok(false);
+            }
+            state.offset_in_column += count as u64;
+        } else if self.ty.physical_type() == PhysicalType::Varchar
+            && let ColumnKind::Standard { validity } = &self.kind
+            && !state.force_fetch_row
+            && !self.has_updates()
+            && !validity.has_updates()
+            && sel.as_slice().is_sorted()
+        {
+            // Uncompressed strings need a separate overflow buffer for
+            // each large value. Only pin the strings selected by the filter.
+            Self::prepare_result(result, count);
+            // The sparse vector can reuse a previous scan's storage. Its
+            // unselected slots must not retain strings from released pins.
+            result.values_mut::<roastedduck_types::StringT>()[..count]
+                .fill(roastedduck_types::StringT::default());
+            self.scan_selected_segments(state, result, count, 0, Some(sel.as_slice()))?;
+        } else {
             return Ok(false);
         }
-        state.offset_in_column += count as u64;
         if let (ColumnKind::Standard { validity }, Some(validity_state)) =
             (&self.kind, state.child_states.first_mut())
         {

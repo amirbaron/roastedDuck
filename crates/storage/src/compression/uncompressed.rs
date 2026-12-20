@@ -804,6 +804,52 @@ fn scan_strings(
     Ok(())
 }
 
+/// Materialize only the selected strings at their original vector
+/// positions. The caller applies the validity mask before slicing.
+pub(crate) fn select_strings(
+    segment: &ColumnSegment,
+    buffer: &SegmentBuffer,
+    start: usize,
+    result: &mut Vector,
+    result_offset: usize,
+    selected: &[u32],
+) -> Result<()> {
+    if selected.is_empty() {
+        return Ok(());
+    }
+    if segment.segment_type() != SegmentType::Persistent {
+        for run in selected.chunk_by(|a, b| *b == *a + 1) {
+            let offset = run[0] as usize;
+            scan_strings(
+                segment,
+                buffer,
+                start + (offset - result_offset),
+                run.len(),
+                result,
+                offset,
+            )?;
+        }
+        return Ok(());
+    }
+    let layout = StringSegmentLayout::read(persistent_bytes(buffer)?, segment)?;
+    let mut overflow_pins = Vec::new();
+    let mut strings = Vec::with_capacity(selected.len());
+    for &position in selected {
+        let row = start + (position as usize - result_offset);
+        layout.validate_range(row, 1)?;
+        strings.push(persistent_string(segment, &layout, row, &mut overflow_pins)?);
+    }
+    let values = result.values_mut::<StringT>();
+    for (&position, string) in selected.iter().zip(strings) {
+        values[position as usize] = string;
+    }
+    buffer.keep_alive_in(result);
+    for pin in &overflow_pins {
+        pin.keep_alive_in(result);
+    }
+    Ok(())
+}
+
 /// `StringScanPartial` of a persistent segment: the layout and the scanned range are
 /// validated first (2.0.1's `StringSegmentLayout`).
 fn scan_persistent_strings(
