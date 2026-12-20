@@ -54,6 +54,8 @@ pub(crate) struct ResultData {
     pub(crate) properties: ClientProperties,
     state: ResultState,
     pub(crate) result_set_type: ResultSetType,
+    /// Only a complete set of columns may be handed out to subsequent accessors.
+    deprecated_ready: bool,
     names: Vec<CString>,
     pub(crate) types: Vec<LogicalType>,
     statement_type: StatementType,
@@ -82,6 +84,7 @@ impl ResultData {
             },
             state: ResultState::Failed,
             result_set_type: ResultSetType::None,
+            deprecated_ready: false,
             names: Vec::new(),
             types: Vec::new(),
             statement_type: StatementType::InvalidStatement,
@@ -321,7 +324,7 @@ pub(crate) unsafe fn deprecated_materialize(result: *mut DuckdbResult) -> bool {
         return false;
     }
     match data.result_set_type {
-        ResultSetType::Deprecated => return true,
+        ResultSetType::Deprecated => return data.deprecated_ready,
         ResultSetType::Materialized | ResultSetType::Streaming => return false,
         ResultSetType::None => {}
     }
@@ -365,6 +368,7 @@ pub(crate) unsafe fn deprecated_materialize(result: *mut DuckdbResult) -> bool {
             return false;
         }
     }
+    data.deprecated_ready = true;
     true
 }
 
@@ -378,17 +382,36 @@ fn translate_column(
 ) -> bool {
     let row_count = result.row_count();
     column.deprecated_nullmask = duckdb_malloc(row_count).cast::<bool>();
+    if column.deprecated_nullmask.is_null() {
+        return row_count == 0;
+    }
     let type_size = c_type_size(column.deprecated_type);
     if type_size == 0 {
-        if !column.deprecated_nullmask.is_null() {
-            // SAFETY: the mask has `row_count` bytes.
-            unsafe { std::ptr::write_bytes(column.deprecated_nullmask, 0, row_count) };
+        // SAFETY: the mask has `row_count` bytes.
+        unsafe { std::ptr::write_bytes(column.deprecated_nullmask, 0, row_count) };
+        return true;
+    }
+    let Some(size) = type_size.checked_mul(row_count) else {
+        return false;
+    };
+    column.deprecated_data = duckdb_malloc(size);
+    if column.deprecated_data.is_null() {
+        return row_count == 0;
+    }
+    if ty.id() == LogicalTypeId::SqlNull {
+        // SQLNULL has no physical input values. The deprecated API exposes a
+        // zeroed int32 per row and a true null mask, even across chunk boundaries.
+        // SAFETY: both allocations above succeeded for exactly these lengths.
+        unsafe {
+            std::ptr::write_bytes(column.deprecated_nullmask, 1, row_count);
+            std::ptr::write_bytes(column.deprecated_data.cast::<u8>(), 0, size);
         }
         return true;
     }
-    column.deprecated_data = duckdb_malloc(type_size * row_count);
-    if column.deprecated_nullmask.is_null() || column.deprecated_data.is_null() {
-        return row_count == 0;
+    if matches!(ty.id(), LogicalTypeId::Varchar | LogicalTypeId::Blob) {
+        // SAFETY: destroy_column also visits any unwritten pointer slots if
+        // the collection cannot be read completely.
+        unsafe { std::ptr::write_bytes(column.deprecated_data.cast::<u8>(), 0, size) };
     }
     let mut writer = ColumnWriter {
         nullmask: column.deprecated_nullmask,
@@ -457,7 +480,7 @@ fn translate_column(
             return false;
         }
     }
-    true
+    writer.row == row_count
 }
 
 /// `value` itself unless it is a finite timestamp, which `convert` turns into
@@ -698,12 +721,10 @@ pub unsafe extern "C" fn duckdb_rows_changed(result: *mut DuckdbResult) -> Idx {
 pub unsafe extern "C" fn duckdb_column_data(result: *mut DuckdbResult, col: Idx) -> *mut c_void {
     // SAFETY: `result` is NULL or a result filled in by this library.
     unsafe {
-        match result.as_ref() {
-            Some(r) if col < r.deprecated_column_count && deprecated_materialize(result) => {
-                (*r.deprecated_columns.add(col as usize)).deprecated_data
-            }
-            _ => std::ptr::null_mut(),
+        if result.is_null() || col >= (*result).deprecated_column_count || !deprecated_materialize(result) {
+            return std::ptr::null_mut();
         }
+        deprecated_column(result, col).deprecated_data
     }
 }
 
@@ -713,12 +734,10 @@ pub unsafe extern "C" fn duckdb_column_data(result: *mut DuckdbResult, col: Idx)
 pub unsafe extern "C" fn duckdb_nullmask_data(result: *mut DuckdbResult, col: Idx) -> *mut bool {
     // SAFETY: `result` is NULL or a result filled in by this library.
     unsafe {
-        match result.as_ref() {
-            Some(r) if col < r.deprecated_column_count && deprecated_materialize(result) => {
-                (*r.deprecated_columns.add(col as usize)).deprecated_nullmask
-            }
-            _ => std::ptr::null_mut(),
+        if result.is_null() || col >= (*result).deprecated_column_count || !deprecated_materialize(result) {
+            return std::ptr::null_mut();
         }
+        deprecated_column(result, col).deprecated_nullmask
     }
 }
 

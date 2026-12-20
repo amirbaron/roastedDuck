@@ -26,6 +26,16 @@ struct Metadata {
     abi: Vec<u8>,
 }
 
+impl Metadata {
+    /// DuckDB 2.0's UsesCAPIV2. The previously unstable v1 tail is stable
+    /// as of v1.5.6. An engine-pinned extension now uses the v2 calling convention.
+    fn uses_c_api_v2(&self) -> bool {
+        self.abi == b"C_STRUCT_UNSTABLE"
+            || (self.abi == b"C_STRUCT"
+                && semver(&self.api_version).is_some_and(|(major, _, _)| major == CAPI_V2_VERSION.0))
+    }
+}
+
 fn io_error(error: &std::io::Error) -> Error {
     Error::new(ErrorKind::Io, error.to_string())
 }
@@ -217,7 +227,6 @@ struct LoadContext {
     _database: Box<DatabaseWrapper>,
     handle: DuckdbDatabase,
     error: Mutex<Option<(ErrorKind, ByteString)>>,
-    unstable: bool,
 }
 #[repr(C)]
 struct Access {
@@ -269,7 +278,7 @@ unsafe extern "C" fn get_api(info: *mut c_void, version: *const c_char) -> *cons
         } else {
             unsafe { CStr::from_ptr(version) }.to_bytes()
         };
-        if !context.unstable && !supported(version) {
+        if !supported(version) {
             *context.error.lock().unwrap_or_else(PoisonError::into_inner) = Some((
                 ErrorKind::UnknownType,
                 byte_format!(
@@ -351,12 +360,6 @@ pub(crate) fn load(database: &Database, request: &LoadRequest<'_>) -> Result<()>
         && meta.version == "4bc690d"
         && meta.api_version == ENGINE_VERSION.as_bytes()
         && meta.platform == roastedduck::external_extensions::platform().as_bytes();
-    // Loading C++ engine-internal binaries is a separate unsupported ABI.
-    if !ported_httpfs && meta.magic == b"4" && matches!(meta.abi.as_slice(), b"CPP" | b"") {
-        return Err(Error::not_implemented(byte_format!(
-            "loading the extension file \"{filename}\""
-        )));
-    }
     let error = mismatch(&meta)?;
     let unsigned = setting(database, "allow_unsigned_extensions");
     if (!unsigned || !setting(database, "allow_extensions_metadata_mismatch")) && !error.is_empty() {
@@ -379,12 +382,36 @@ pub(crate) fn load(database: &Database, request: &LoadRequest<'_>) -> Result<()>
         });
         return Ok(());
     }
+    // The same metadata and signature checks apply to private C++ binaries.
+    // Do not open them or cast their entrypoint to a C function.
+    if matches!(meta.abi.as_slice(), b"CPP" | b"") {
+        return Err(Error::not_implemented(byte_format!(
+            "loading the extension file \"{filename}\""
+        )));
+    }
     if !matches!(meta.abi.as_slice(), b"C_STRUCT" | b"C_STRUCT_UNSTABLE") {
         return Err(Error::internal("Unknown ABI type for extension"));
     }
     let library = open_library(&path)?;
     if !direct {
         roastedduck::external_extensions::validate_installed_metadata(filename, name, &meta.version)?;
+    }
+    if meta.uses_c_api_v2() {
+        let symbol = CString::new(byte_format!("{name}_init_c_api_v2").as_bytes())
+            .map_err(|_| Error::invalid_input("NUL in extension entrypoint"))?;
+        // SAFETY: check only whether the symbol exists. A v2 entrypoint needs
+        // its own handle, context, error slot and API table. Never call it as Init.
+        if unsafe { library.get::<*const c_void>(symbol.as_bytes_with_nul()) }.is_err() {
+            return Err(Error::new_bytes(
+                ErrorKind::Io,
+                byte_format!(
+                    "File \"{filename}\" did not contain function \"{name}_init_c_api_v2\". Extensions built against the unstable C API, or against C API v2.x.y, must use the entrypoint from duckdb_extension_v2.h. To keep using the V1 C API, pin it with build_loadable_extension_capi({name} 1 5 6 ...), which provides \"{name}_init_c_api\" instead."
+                ),
+            ));
+        }
+        return Err(Error::not_implemented(byte_format!(
+            "initializing C API v2 extension \"{filename}\""
+        )));
     }
     let symbol = CString::new(byte_format!("{name}_init_c_api").as_bytes())
         .map_err(|_| Error::invalid_input("NUL in extension entrypoint"))?;
@@ -407,7 +434,6 @@ pub(crate) fn load(database: &Database, request: &LoadRequest<'_>) -> Result<()>
         _database: wrapper,
         handle,
         error: Mutex::new(None),
-        unstable: meta.abi == b"C_STRUCT_UNSTABLE",
     });
     let mut access = Access {
         set_error,
