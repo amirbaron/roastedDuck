@@ -62,47 +62,22 @@ fn validation_error(request: &roastedduck_aws::Request, chain: &str) -> Error {
 }
 
 pub(crate) fn create_secret(input: &CreateSecretInput) -> Result<KeyValueSecret> {
+    let parameters = crate::secrets::Parameters::new(&input.secret_type, "credential_chain");
     let mut options = BTreeMap::new();
     let mut refresh_fields = Vec::new();
     for (name, value) in &input.options {
         let lower = name.to_ascii_lowercase();
         let key = std::str::from_utf8(lower.as_bytes()).unwrap_or("").to_owned();
-        let ty = match key.as_str() {
-            "key_id"
-            | "secret"
-            | "region"
-            | "session_token"
-            | "endpoint"
-            | "url_style"
-            | "assume_role_arn"
-            | "external_id"
-            | "web_identity_token_file"
-            | "session_name"
-            | "http_proxy"
-            | "http_proxy_username"
-            | "http_proxy_password"
-            | "refresh"
-            | "chain"
-            | "profile"
-            | "validation" => LogicalType::VARCHAR,
-            "use_ssl" | "url_compatibility_mode" => LogicalType::BOOLEAN,
-            "account_id" if input.secret_type == "r2" => LogicalType::VARCHAR,
-            "rds_user" | "rds_host" | "rds_port" | "rds_template_secret_name"
-                if input.secret_type == "rds" =>
-            {
-                LogicalType::VARCHAR
-            }
-            _ => {
-                let default = if input.provider.is_empty() { "default " } else { "" };
-                return Err(Error::binder(byte_format!(
-                    "Unknown parameter '{name}' for secret type '{}' with {default}provider 'credential_chain'",
-                    input.secret_type
-                )));
-            }
+        let Some(ty) = parameters.get(&key) else {
+            let default = if input.provider.is_empty() { "default " } else { "" };
+            return Err(Error::binder(byte_format!(
+                "Unknown parameter '{name}' for secret type '{}' with {default}provider 'credential_chain'",
+                input.secret_type
+            )));
         };
-        let value = value.default_cast_as(&ty).map_err(|error| {
+        let value = value.default_cast_as(ty).map_err(|error| {
             Error::binder(format!(
-                "Failed to cast option '{key}' to type '{ty}': '{}'",
+                "Failed to cast option \"{key}\" to type '{ty}': '{}'",
                 error.raw_message()
             ))
         })?;

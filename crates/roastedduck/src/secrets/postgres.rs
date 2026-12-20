@@ -1,6 +1,6 @@
 //! PostgreSQL config-secret binding and ordered connection string construction.
 use super::{
-    BTreeMap, BTreeSet, CreateSecretInput, Error, KeyValueSecret, LogicalType, Result, Value, ValueCast,
+    BTreeMap, BTreeSet, CreateSecretInput, Error, KeyValueSecret, Result, Value, ValueCast,
     provider_not_found,
 };
 
@@ -70,6 +70,7 @@ pub(super) fn create(input: &CreateSecretInput) -> Result<KeyValueSecret> {
             input.provider.is_empty(),
         ));
     }
+    let parameters = super::Parameters::new("postgres", provider);
     let mut map = BTreeMap::new();
     // CREATE statement copying and value binding rebuild the parameter map
     // before provider binding. Preserve the pinned platform's resulting order.
@@ -84,15 +85,15 @@ pub(super) fn create(input: &CreateSecretInput) -> Result<KeyValueSecret> {
             "username" => "user",
             other => other,
         };
-        if !CONNECTION_OPTIONS.contains(&key) && !["uri", "aws_rds_secret"].contains(&key) {
+        let Some(ty) = parameters.get(&lower) else {
             let default = if input.provider.is_empty() { "default " } else { "" };
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Unknown parameter '{name}' for secret type 'postgres' with {default}provider '{provider}'"
             )));
-        }
-        let value = value.default_cast_as(&LogicalType::VARCHAR).map_err(|error| {
+        };
+        let value = value.default_cast_as(ty).map_err(|error| {
             Error::binder(format!(
-                "Failed to cast option '{lower}' to type 'VARCHAR': '{}'",
+                "Failed to cast option \"{lower}\" to type 'VARCHAR': '{}'",
                 error.raw_message()
             ))
         })?;

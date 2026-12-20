@@ -22,6 +22,8 @@ use roastedduck_types::{LogicalType, Value};
 
 mod azure;
 mod catalog;
+mod parameters;
+pub(crate) use parameters::Parameters;
 pub(crate) mod postgres;
 pub(crate) use azure::AzureSecretLookup;
 use catalog::SecretCatalog;
@@ -104,16 +106,6 @@ pub(crate) fn autoload_extensions(input: &CreateSecretInput) -> [Option<&'static
             .map(|(_, extension)| *extension)
     };
     [secret_type, provider]
-}
-
-/// The named parameters of the `http` secret functions (`CreateHTTPSecretFunctions`).
-fn http_parameter_type(name: &str) -> Option<LogicalType> {
-    Some(match name {
-        "verify_ssl" => LogicalType::BOOLEAN,
-        "http_proxy" | "http_proxy_password" | "http_proxy_username" | "bearer_token" => LogicalType::VARCHAR,
-        "extra_http_headers" => LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR),
-        _ => return None,
-    })
 }
 
 /// A secret as a map of keys to values (DuckDB's `KeyValueSecret`).
@@ -335,15 +327,17 @@ fn create_huggingface_secret(input: &CreateSecretInput) -> Result<KeyValueSecret
         ));
     }
     let mut token = String::new();
+    let parameters = Parameters::new("huggingface", provider);
     for (name, value) in &input.options {
-        if provider != "config" || !name.as_bytes().eq_ignore_ascii_case(b"token") {
+        let lower = name.to_ascii_lowercase();
+        let Some(ty) = parameters.get(std::str::from_utf8(&lower).unwrap_or("")) else {
             let default_string = if input.provider.is_empty() { "default " } else { "" };
             return Err(Error::binder(byte_format!(
                 "Unknown parameter '{name}' for secret type 'huggingface' with {default_string}provider '{provider}'"
             )));
-        }
+        };
         token = value
-            .default_cast_as(&LogicalType::VARCHAR)
+            .default_cast_as(ty)
             .map_err(|error| {
                 Error::binder(format!(
                     "Failed to cast option \"token\" to type 'VARCHAR': '{}'",
@@ -598,36 +592,18 @@ fn create_s3_secret(input: &CreateSecretInput) -> Result<KeyValueSecret> {
             }
         }
     }
+    let parameters = Parameters::new(&input.secret_type, provider);
     let mut refresh_fields = Vec::new();
     for (name, value) in &input.options {
         let native = name.to_ascii_lowercase();
         let lower = std::str::from_utf8(native.as_bytes()).unwrap_or("").to_owned();
-        let ty = match lower.as_str() {
-            "key_id"
-            | "secret"
-            | "region"
-            | "session_token"
-            | "endpoint"
-            | "url_style"
-            | "kms_key_id"
-            | "refresh"
-            | "http_proxy"
-            | "http_proxy_password"
-            | "http_proxy_username" => LogicalType::VARCHAR,
-            "use_ssl" | "verify_ssl" | "url_compatibility_mode" | "requester_pays" => LogicalType::BOOLEAN,
-            "bearer_token" if input.secret_type == "gcs" => LogicalType::VARCHAR,
-            "account_id" if input.secret_type == "r2" => LogicalType::VARCHAR,
-            "extra_http_headers" | "refresh_info" => {
-                LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR)
-            }
-            _ => {
-                return Err(Error::binder(byte_format!(
-                    "Unknown parameter '{name}' for secret type '{}' with {default_string}provider '{provider}'",
-                    input.secret_type
-                )));
-            }
+        let Some(ty) = parameters.get(&lower) else {
+            return Err(Error::binder(byte_format!(
+                "Unknown parameter '{name}' for secret type '{}' with {default_string}provider '{provider}'",
+                input.secret_type
+            )));
         };
-        let cast = value.default_cast_as(&ty).map_err(|error| {
+        let cast = value.default_cast_as(ty).map_err(|error| {
             let message = error.raw_message();
             let message = message.strip_prefix("Failed to cast value: ").unwrap_or(&message);
             Error::binder(format!(
@@ -779,7 +755,7 @@ impl roastedduck_httpfs::ResolveHttpSecret for HttpSecretLookup {
     }
 }
 
-/// DuckDB 2.0.1's LocalFileSecretStorage escapes bytes, not characters.
+/// DuckDB 2.0.1's `LocalFileSecretStorage` escapes individual bytes.
 /// Escaping '%' itself keeps literal escape sequences distinct.
 const SECRET_ESCAPES: &[(u8, &[u8; 3])] = &[
     (b'%', b"%25"),
@@ -1518,27 +1494,18 @@ impl SecretManager {
             return Err(provider_not_found(&input.secret_type, &provider, was_default));
         }
         let default_string = if was_default { "default " } else { "" };
+        let parameters = Parameters::new("http", &provider);
         let mut options = BTreeMap::new();
         for (name, value) in &input.options {
             let native = name.to_ascii_lowercase();
-            let Some(lower) = [
-                "verify_ssl",
-                "http_proxy",
-                "http_proxy_password",
-                "http_proxy_username",
-                "bearer_token",
-                "extra_http_headers",
-            ]
-            .into_iter()
-            .find(|option| option.as_bytes() == native.as_bytes()) else {
+            let lower = std::str::from_utf8(&native).unwrap_or("");
+            let Some(ty) = parameters.get(lower) else {
                 return Err(Error::binder(byte_format!(
                     "Unknown parameter '{name}' for secret type '{}' with {default_string}provider '{provider}'",
                     input.secret_type
                 )));
             };
-            let ty = http_parameter_type(lower)
-                .ok_or_else(|| Error::internal("known HTTP parameter missing type"))?;
-            let cast = value.default_cast_as(&ty).map_err(|error| {
+            let cast = value.default_cast_as(ty).map_err(|error| {
                 let message = error.raw_message();
                 let message = message.strip_prefix("Failed to cast value: ").unwrap_or(&message);
                 Error::binder(format!(

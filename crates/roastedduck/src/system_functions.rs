@@ -1123,6 +1123,17 @@ pub(crate) fn catalog_table_functions() -> Vec<TableFunctionSet> {
         which_secret_function(),
         rows_function("duckdb_secret_types", SECRET_TYPE_COLUMNS, secret_type_rows),
         rows_function(
+            "duckdb_secret_type_parameters",
+            &[
+                ("type", varchar),
+                ("provider", varchar),
+                ("name", varchar),
+                ("parameter_type", varchar),
+                ("description", varchar),
+            ],
+            secret_parameter_rows,
+        ),
+        rows_function(
             "duckdb_coordinate_systems",
             COORDINATE_SYSTEM_COLUMNS,
             coordinate_system_rows,
@@ -1130,6 +1141,22 @@ pub(crate) fn catalog_table_functions() -> Vec<TableFunctionSet> {
         table_sample_function(),
         seq_scan_function(),
     ]
+}
+
+fn secret_parameter_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
+    secret_manager(context)?
+        .parameters()
+        .into_iter()
+        .map(|parameter| {
+            Ok(vec![
+                text(parameter.kind)?,
+                text(parameter.provider)?,
+                text(parameter.name)?,
+                text(parameter.ty.to_string())?,
+                Value::null(LogicalType::VARCHAR),
+            ])
+        })
+        .collect()
 }
 
 const SECRET_TYPE_COLUMNS: Columns = &[
