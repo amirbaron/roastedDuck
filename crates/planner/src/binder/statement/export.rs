@@ -117,7 +117,15 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
             roastedduck_catalog::CatalogType::Table,
             &schema,
         )? {
-            if matches!(entry.kind, EntryKind::Table(_)) {
+            if let EntryKind::Table(table) = &entry.kind {
+                if table.constraints.iter().any(|constraint| matches!(constraint,
+                    Constraint::ForeignKey(fk) if fk.fk_type == roastedduck_ast::ForeignKeyType::FkTypeSelfReferenceTable
+                )) {
+                    return Err(Error::binder(roastedduck_common::byte_format!(
+                        "Failed to export database: table \"{}\" has a self-referencing foreign key constraint which is currently not supported for exporting",
+                        entry.name()
+                    )));
+                }
                 tables.push((schema.clone(), entry));
             }
         }

@@ -302,7 +302,7 @@ impl UndoBuffer {
             IndexRemovalType::MainIndexOnly
         };
         for (index, entry) in self.entries.iter().enumerate() {
-            if let Err(error) = Self::commit_entry(entry, commit_id, removal) {
+            if let Err(error) = Self::commit_entry(entry, commit_id, transaction_id, removal) {
                 let revert = if others_active {
                     IndexRemovalType::RevertMainIndex
                 } else {
@@ -317,7 +317,12 @@ impl UndoBuffer {
         Ok(())
     }
 
-    fn commit_entry(entry: &UndoEntry, commit_id: u64, removal: IndexRemovalType) -> Result<()> {
+    fn commit_entry(
+        entry: &UndoEntry,
+        commit_id: u64,
+        transaction_id: u64,
+        removal: IndexRemovalType,
+    ) -> Result<()> {
         match entry {
             UndoEntry::Catalog(change) => change.commit(commit_id),
             UndoEntry::Append {
@@ -325,11 +330,11 @@ impl UndoBuffer {
                 start_row,
                 count,
             } => {
-                table.check_main_table_for_commit()?;
+                table.check_main_table_for_commit(transaction_id)?;
                 table.commit_append(commit_id, *start_row, *count);
             }
             UndoEntry::Delete { table, record } => {
-                table.check_main_table_for_commit()?;
+                table.check_main_table_for_commit(transaction_id)?;
                 record
                     .version_info
                     .commit_delete(record.vector_index, commit_id, &record.rows);
@@ -345,7 +350,7 @@ impl UndoBuffer {
             UndoEntry::Update {
                 table, registration, ..
             } => {
-                table.check_main_table_for_commit()?;
+                table.check_main_table_for_commit(transaction_id)?;
                 registration.version.set(commit_id);
             }
             UndoEntry::Sequence(_) => {}

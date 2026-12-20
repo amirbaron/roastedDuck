@@ -926,7 +926,6 @@ impl DataTable {
     /// (`DataTable::VerifyForeignKeyConstraint`).
     pub(crate) fn verify_foreign_key(
         local_storage: &LocalStorage,
-        storage: Option<&LocalTableStorage>,
         foreign_key: &BoundForeignKey,
         chunk: &DataChunk,
     ) -> Result<()> {
@@ -950,17 +949,19 @@ impl DataTable {
         let dst_chunk = DataChunk::new(vectors, count);
         let keys = &foreign_key.other_columns;
 
+        // Check the referenced table's own deletes, even when the two
+        // tables happen to have identically named indexes.
+        let other_local = local_storage.storage(other);
         let mut global = ConflictManager::scanning(verify_type, count, false);
         other
             .indexes()
-            .verify_foreign_key(storage, keys, &dst_chunk, &mut global)?;
-        let other_local = local_storage.storage(other);
+            .verify_foreign_key(other_local.as_deref(), keys, &dst_chunk, &mut global)?;
         let mut local = ConflictManager::scanning(verify_type, count, false);
         let local_error = match &other_local {
-            Some(other_local) => {
-                other_local
+            Some(sibling) => {
+                sibling
                     .append_indexes
-                    .verify_foreign_key(storage, keys, &dst_chunk, &mut local)?;
+                    .verify_foreign_key(other_local.as_deref(), keys, &dst_chunk, &mut local)?;
                 is_foreign_key_error(&local, is_append, count)
             }
             None => false,
@@ -992,12 +993,7 @@ impl DataTable {
             return Err(message(&index_entry, conflict)?);
         };
         if local_error && global_error && is_append {
-            let conflict = match (global.has_conflicts(), local.has_conflicts()) {
-                (false, false) => Some(0),
-                (false, true) => local.first_invalid_index(count, false),
-                (true, false) => global.first_invalid_index(count, false),
-                (true, true) => (0..count).find(|&row| !global.is_hit(row) && !local.is_hit(row)),
-            };
+            let conflict = (0..count).find(|&row| !global.is_hit(row) && !local.is_hit(row));
             return match conflict {
                 Some(conflict) => Err(message(&index_entry, conflict)?),
                 None => Ok(()),
@@ -1021,13 +1017,12 @@ impl DataTable {
     /// Verifies every append-side foreign key of `constraints` for `chunk`.
     pub(crate) fn verify_append_foreign_keys(
         local_storage: &LocalStorage,
-        storage: Option<&LocalTableStorage>,
         constraints: &TableConstraints,
         chunk: &DataChunk,
     ) -> Result<()> {
         for foreign_key in &constraints.foreign_keys {
             if foreign_key.kind == ForeignKeyKind::Append {
-                Self::verify_foreign_key(local_storage, storage, foreign_key, chunk)?;
+                Self::verify_foreign_key(local_storage, foreign_key, chunk)?;
             }
         }
         Ok(())
@@ -1037,13 +1032,12 @@ impl DataTable {
     /// `chunk` (`VerifyDeleteConstraints`).
     pub(crate) fn verify_delete_foreign_keys(
         local_storage: &LocalStorage,
-        storage: Option<&LocalTableStorage>,
         constraints: &TableConstraints,
         chunk: &DataChunk,
     ) -> Result<()> {
         for foreign_key in &constraints.foreign_keys {
             if foreign_key.kind == ForeignKeyKind::Delete {
-                Self::verify_foreign_key(local_storage, storage, foreign_key, chunk)?;
+                Self::verify_foreign_key(local_storage, foreign_key, chunk)?;
             }
         }
         Ok(())

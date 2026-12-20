@@ -19,6 +19,14 @@ use crate::{
     QualifiedColumnName, QualifiedName, ResultModifier, TypeExpression, WindowBoundary, WindowExcludeMode,
 };
 
+impl ColumnRefExpression {
+    /// In a table-local expression the first component can be a table
+    /// qualifier. Components after the column are nested field names.
+    pub fn column_name_index(&self, table: &[u8]) -> usize {
+        usize::from(self.column_names.len() > 1 && self.column_names[0].eq_ignore_ascii_case(table))
+    }
+}
+
 impl ParsedExpression {
     /// An expression without alias or query location.
     pub const fn new(expression_type: ExpressionType, kind: ParsedExpressionKind) -> Self {

@@ -8,7 +8,7 @@ pub use optimistic::OptimisticCollection;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use roastedduck_buffer::{BlockManager, BufferManager};
@@ -381,18 +381,22 @@ pub struct TableConstraints {
 
 /// Whether a table is still the current version (DuckDB's `DataTableVersion`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 enum TableVersion {
-    MainTable = 0,
-    Altered = 1,
-    Dropped = 2,
+    MainTable,
+    Altered(u64),
+    Dropped,
 }
+
+// Transaction IDs start at TRANSACTION_ID_START, leaving both sentinels
+// available. Keep the version and its owner in a single atomic word.
+const MAIN_TABLE: u64 = 0;
+const DROPPED_TABLE: u64 = 1;
 
 impl TableVersion {
     fn describe(self) -> &'static str {
         match self {
             Self::MainTable => "no changes",
-            Self::Altered => "altered",
+            Self::Altered(_) => "altered",
             Self::Dropped => "dropped",
         }
     }
@@ -414,7 +418,7 @@ pub struct DataTable {
     columns: Vec<ColumnDefinition>,
     row_groups: Arc<RowGroupCollection>,
     append_lock: Mutex<()>,
-    version: AtomicU8,
+    version: AtomicU64,
 }
 
 pub(crate) fn constraint_error(message: impl Into<roastedduck_common::ByteString>) -> Error {
@@ -436,7 +440,7 @@ impl DataTable {
             columns,
             row_groups,
             append_lock: Mutex::new(()),
-            version: AtomicU8::new(TableVersion::MainTable as u8),
+            version: AtomicU64::new(MAIN_TABLE),
         })
     }
 
@@ -453,7 +457,7 @@ impl DataTable {
             columns,
             row_groups: Arc::new(row_groups),
             append_lock: Mutex::new(()),
-            version: AtomicU8::new(TableVersion::MainTable as u8),
+            version: AtomicU64::new(MAIN_TABLE),
         })
     }
 
@@ -542,9 +546,9 @@ impl DataTable {
 
     fn version(&self) -> TableVersion {
         match self.version.load(Ordering::Acquire) {
-            1 => TableVersion::Altered,
-            2 => TableVersion::Dropped,
-            _ => TableVersion::MainTable,
+            MAIN_TABLE => TableVersion::MainTable,
+            DROPPED_TABLE => TableVersion::Dropped,
+            owner => TableVersion::Altered(owner),
         }
     }
 
@@ -553,20 +557,20 @@ impl DataTable {
         self.version() == TableVersion::MainTable
     }
 
-    /// Marks the table as replaced by an altered version.
-    pub fn set_as_altered(&self) {
-        self.version.store(TableVersion::Altered as u8, Ordering::Release);
+    /// Record which transaction superseded this version. Earlier deletes
+    /// and updates by that same transaction still have to commit.
+    fn set_as_altered(&self, transaction: &Transaction) {
+        self.version.store(transaction.transaction_id, Ordering::Release);
     }
 
     /// Marks the table as dropped.
     pub fn set_as_dropped(&self) {
-        self.version.store(TableVersion::Dropped as u8, Ordering::Release);
+        self.version.store(DROPPED_TABLE, Ordering::Release);
     }
 
-    /// Reverts [`DataTable::set_as_altered`] / [`DataTable::set_as_dropped`].
+    /// Restore the live version after an aborted change.
     pub fn set_as_main_table(&self) {
-        self.version
-            .store(TableVersion::MainTable as u8, Ordering::Release);
+        self.version.store(MAIN_TABLE, Ordering::Release);
     }
 
     /// Fails if another transaction altered or dropped the table.
@@ -585,9 +589,24 @@ impl DataTable {
         ))
     }
 
-    pub(crate) fn check_main_table_for_commit(&self) -> Result<()> {
+    /// Reject a competing rewrite before it can replace the owner's
+    /// transaction ID. Report the same conflict as catalog publication.
+    fn check_alter_version(&self) -> Result<()> {
+        if self.is_main_table() {
+            return Ok(());
+        }
+        Err(Error::new_bytes(
+            ErrorKind::Transaction,
+            roastedduck_common::byte_format!(
+                "Catalog write-write conflict on alter with \"{}\"",
+                self.name()
+            ),
+        ))
+    }
+
+    pub(crate) fn check_main_table_for_commit(&self, transaction_id: u64) -> Result<()> {
         let version = self.version();
-        if version == TableVersion::MainTable {
+        if version == TableVersion::MainTable || version == TableVersion::Altered(transaction_id) {
             return Ok(());
         }
         Err(Error::new_bytes(
@@ -982,7 +1001,6 @@ impl DataTable {
             self.verify_append_constraints(&state.constraints, chunk)?;
             Self::verify_append_foreign_keys(
                 &state.local_storage,
-                Some(&state.storage),
                 &state.constraints,
                 chunk,
             )?;
@@ -1125,13 +1143,10 @@ impl DataTable {
             .foreign_keys
             .iter()
             .any(|fk| fk.kind == ForeignKeyKind::Delete);
-        let storage = if self.has_unique_indexes() {
+        if self.has_unique_indexes() {
             let storage = transaction.local_storage().get_or_create(self)?;
             self.append_to_delete_indexes(&storage, row_ids)?;
-            Some(storage)
-        } else {
-            transaction.local_storage().storage(self)
-        };
+        }
         let all_columns: Vec<StorageIndex> = (0..self.columns.len()).map(StorageIndex::from).collect();
         let mut deleted = 0;
         let mut position = 0;
@@ -1147,7 +1162,6 @@ impl DataTable {
                 self.fetch(transaction, &mut rows, &all_columns, ids)?;
                 Self::verify_delete_foreign_keys(
                     transaction.local_storage(),
-                    storage.as_deref(),
                     constraints,
                     &rows,
                 )?;
@@ -1279,7 +1293,7 @@ impl DataTable {
             columns,
             row_groups,
             append_lock: Mutex::new(()),
-            version: AtomicU8::new(TableVersion::MainTable as u8),
+            version: AtomicU64::new(MAIN_TABLE),
         })
     }
 
@@ -1293,6 +1307,7 @@ impl DataTable {
         default: &dyn Fn(usize) -> Result<Vector>,
     ) -> Result<Arc<Self>> {
         let _lock = self.append_lock();
+        self.check_alter_version()?;
         let row_groups = Arc::new(self.row_groups.add_column(&column.ty, default)?);
         let mut columns = self.columns.clone();
         columns.push(column.clone());
@@ -1300,7 +1315,7 @@ impl DataTable {
         transaction.local_storage().alter(self, &table, |collection| {
             collection.add_column(&column.ty, default)
         })?;
-        self.set_as_altered();
+        self.set_as_altered(transaction);
         Ok(table)
     }
 
@@ -1308,6 +1323,7 @@ impl DataTable {
     /// removed_column)`).
     pub fn remove_column(self: &Arc<Self>, transaction: &Transaction, column: usize) -> Result<Arc<Self>> {
         let _lock = self.append_lock();
+        self.check_alter_version()?;
         self.verify_remove_column(column)?;
         let row_groups = Arc::new(self.row_groups.remove_column(column)?);
         let mut columns = self.columns.clone();
@@ -1316,7 +1332,7 @@ impl DataTable {
         transaction
             .local_storage()
             .alter(self, &table, |collection| collection.remove_column(column))?;
-        self.set_as_altered();
+        self.set_as_altered(transaction);
         Ok(table)
     }
 
@@ -1367,21 +1383,48 @@ impl DataTable {
         bound_columns: &[StorageIndex],
         cast: &dyn Fn(&DataChunk) -> Result<Vector>,
     ) -> Result<Arc<Self>> {
+        self.alter_type_checked(transaction, column, target, bound_columns, cast, None)
+    }
+
+    /// Recheck NOT NULL on the rewritten values, including local rows,
+    /// before making either replacement visible.
+    pub fn alter_type_checked(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        column: usize,
+        target: &LogicalType,
+        bound_columns: &[StorageIndex],
+        cast: &dyn Fn(&DataChunk) -> Result<Vector>,
+        required: Option<&[roastedduck_common::ByteString]>,
+    ) -> Result<Arc<Self>> {
         let _lock = self.append_lock();
+        self.check_alter_version()?;
         self.verify_alter_type(column)?;
-        let row_groups =
-            Arc::new(
-                self.row_groups
-                    .alter_type(transaction.data(), column, target, bound_columns, cast)?,
-            );
-        let mut columns = self.columns.clone();
-        columns[column].ty = target.clone();
-        let table = Self::derived(self, columns, row_groups);
-        transaction.local_storage().alter(self, &table, |collection| {
-            collection.alter_type(TransactionData::local(), column, target, bound_columns, cast)
-        })?;
-        self.set_as_altered();
-        Ok(table)
+        self.set_as_altered(transaction);
+        let result = (|| {
+            let visibility = transaction.rewrite_snapshot();
+            let rewrite = |groups: &RowGroupCollection, snapshot| {
+                let rewritten = groups.alter_type(snapshot, column, target, bound_columns, cast)?;
+                if let Some(names) = required
+                    && rewritten.column_has_null(visibility, column)?
+                {
+                    return Err(self.not_null_error(column, names));
+                }
+                Ok(rewritten)
+            };
+            let groups = rewrite(&self.row_groups, visibility)?;
+            let mut columns = self.columns.clone();
+            columns[column].ty = target.clone();
+            let table = Self::derived(self, columns, Arc::new(groups));
+            transaction.local_storage().alter(self, &table, |groups| {
+                rewrite(groups, TransactionData::local())
+            })?;
+            Ok(table)
+        })();
+        if result.is_err() {
+            self.set_as_main_table();
+        }
+        result
     }
 
     /// `ALTER TABLE ALTER COLUMN SET NOT NULL`: verifies that column `column` holds no
@@ -1415,19 +1458,21 @@ impl DataTable {
         names: &[roastedduck_common::ByteString],
     ) -> Result<Arc<Self>> {
         let _lock = self.append_lock();
+        self.check_alter_version()?;
         let local = transaction.local_storage().storage(self);
+        let visibility = transaction.rewrite_snapshot();
         for &column in required {
             let local_has_null = match &local {
-                Some(storage) => storage.collection().column_has_null(transaction.data(), column)?,
+                Some(storage) => storage.collection().column_has_null(visibility, column)?,
                 None => false,
             };
-            if local_has_null || self.row_groups.column_has_null(transaction.data(), column)? {
+            if local_has_null || self.row_groups.column_has_null(visibility, column)? {
                 return Err(self.not_null_error(column, names));
             }
         }
         let table = Self::derived(self, self.columns.clone(), Arc::clone(&self.row_groups));
         transaction.local_storage().move_storage(self, &table);
-        self.set_as_altered();
+        self.set_as_altered(transaction);
         Ok(table)
     }
 }

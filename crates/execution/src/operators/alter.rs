@@ -210,6 +210,23 @@ impl DdlAction for AlterEntryAction {
     }
 }
 
+/// Only a leading table qualifier changes when a table is renamed.
+struct RenameQualifier<'a> {
+    old: &'a [u8],
+    new: &'a [u8],
+}
+
+impl roastedduck_ast::visit::VisitorMut for RenameQualifier<'_> {
+    fn visit_expression(&mut self, expression: &mut roastedduck_ast::ParsedExpression) {
+        if let roastedduck_ast::ParsedExpressionKind::ColumnRef(column) = &mut expression.kind
+            && column.column_name_index(self.old) == 1
+        {
+            column.column_names[0] = self.new.into();
+        }
+        roastedduck_ast::visit::walk_expression(self, expression);
+    }
+}
+
 fn dependency_error(entry: &CatalogEntry) -> Error {
     Error::new_bytes(
         ErrorKind::Dependency,
@@ -328,7 +345,17 @@ impl AlterEntryAction {
                 }
                 self.check_dependents(transaction, entry)?;
                 let kind = match &entry.kind {
-                    EntryKind::Table(table) => EntryKind::Table(table.clone()),
+                    EntryKind::Table(table) => {
+                        use roastedduck_ast::visit::VisitorMut;
+                        let mut table = table.clone();
+                        let mut rename = RenameQualifier { old: entry.name(), new: new_name };
+                        for constraint in &mut table.constraints {
+                            if let roastedduck_ast::Constraint::Check(check) = constraint {
+                                rename.visit_expression(&mut check.expression);
+                            }
+                        }
+                        EntryKind::Table(table)
+                    }
                     EntryKind::View(view) => EntryKind::View(view.clone()),
                     _ => return Err(Error::internal("rename of an unexpected entry")),
                 };
@@ -404,8 +431,19 @@ impl AlterEntryAction {
                     scanned.push(StorageIndex::row_id());
                 }
                 let cast = |chunk: &DataChunk| evaluate(expression, chunk);
+                let required = definition
+                    .physical_to_logical(*column)
+                    .filter(|logical| definition.not_null_columns.contains(logical))
+                    .map(|_| definition.physical_columns().map(|(_, _, col)| col.name.clone()).collect::<Vec<_>>());
                 self.replace_storage(transaction, entry, definition, &storage, || {
-                    storage.alter_type(transaction, *column, target, &scanned, &cast)
+                    storage.alter_type_checked(
+                        transaction,
+                        *column,
+                        target,
+                        &scanned,
+                        &cast,
+                        required.as_deref(),
+                    )
                 })
             }
             AlterAction::SetNotNull { definition, column } => {

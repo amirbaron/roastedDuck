@@ -180,6 +180,11 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
                     owner_schema: change.owner_schema.clone(),
                     owner_name: change.owner_name.clone(),
                 },
+                AlterInfoKind::AlterTable(AlterTableInfo::RenameTable(rename))
+                    if matches!(found.entry.kind, EntryKind::View(_)) =>
+                {
+                    AlterAction::Rename(rename.new_table_name.clone())
+                }
                 AlterInfoKind::AlterTable(alter) => {
                     let EntryKind::Table(table) = &found.entry.kind else {
                         if is_add_unique_constraint(alter) {
@@ -437,6 +442,21 @@ fn bind_alter_table(
                 "Dropping a NOT NULL constraint on a nested field is not yet supported",
             )?;
             let index = column_index(table, table_name, column_name)?;
+            for constraint in &table.constraints {
+                if let Constraint::Unique(key) = constraint
+                    && key.is_primary_key
+                    && (key.index.0 == index as u64
+                        || key
+                            .columns
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(column_name)))
+                {
+                    return Err(Error::catalog(roastedduck_common::byte_format!(
+                        "column {} is in a primary key",
+                        roastedduck_types::identifier::write_quoted_bytes(column_name, b'"')
+                    )));
+                }
+            }
             let mut constraints = table.constraints.clone();
             if let Some(position) = constraints
                 .iter()
@@ -538,7 +558,7 @@ fn field_change(
 
 /// The generated columns whose expressions reference column `index`, directly or through
 /// other generated columns (`ColumnDependencyManager::GetDependents`).
-fn generated_dependents(table: &TableEntry, index: usize) -> Vec<usize> {
+fn generated_dependents(table: &TableEntry, table_name: &[u8], index: usize) -> Vec<usize> {
     let name_of = |i: usize| table.columns[i].name.as_bytes();
     let mut dependents: Vec<usize> = Vec::new();
     let mut frontier = vec![index];
@@ -552,6 +572,7 @@ fn generated_dependents(table: &TableEntry, index: usize) -> Vec<usize> {
                 continue;
             }
             let mut finder = FindColumnRef {
+                table_name,
                 name: &name,
                 found: false,
             };
@@ -568,6 +589,7 @@ fn generated_dependents(table: &TableEntry, index: usize) -> Vec<usize> {
 
 /// Whether an expression references column `name`.
 struct FindColumnRef<'a> {
+    table_name: &'a [u8],
     name: &'a [u8],
     found: bool,
 }
@@ -577,8 +599,8 @@ impl VisitorMut for FindColumnRef<'_> {
         if let ParsedExpressionKind::ColumnRef(column) = &expression.kind
             && column
                 .column_names
-                .last()
-                .is_some_and(|last| last.as_bytes().eq_ignore_ascii_case(self.name))
+                .get(column.column_name_index(self.table_name))
+                .is_some_and(|name| name.as_bytes().eq_ignore_ascii_case(self.name))
         {
             self.found = true;
         }
@@ -588,17 +610,20 @@ impl VisitorMut for FindColumnRef<'_> {
 
 /// Renames column references to `old` in parsed expressions (`RenameExpression`).
 struct RenameColumnRefs<'a> {
+    table_name: &'a [u8],
     old: &'a [u8],
     new: &'a [u8],
 }
 
 impl VisitorMut for RenameColumnRefs<'_> {
     fn visit_expression(&mut self, expression: &mut ParsedExpression) {
-        if let ParsedExpressionKind::ColumnRef(column) = &mut expression.kind
-            && let Some(last) = column.column_names.last_mut()
-            && last.as_bytes() == self.old
-        {
-            *last = self.new.into();
+        if let ParsedExpressionKind::ColumnRef(column) = &mut expression.kind {
+            let index = column.column_name_index(self.table_name);
+            if let Some(name) = column.column_names.get_mut(index)
+                && name.eq_ignore_ascii_case(self.old)
+            {
+                *name = self.new.into();
+            }
         }
         walk_expression(self, expression);
     }
@@ -619,10 +644,10 @@ fn rename_column(table: &TableEntry, table_name: &[u8], old: &[u8], new: &[u8]) 
         )));
     }
     let old = table.columns[index].name.clone();
-    let dependents = generated_dependents(table, index);
+    let dependents = generated_dependents(table, table_name, index);
     let mut columns = table.columns.clone();
     columns[index].name = new.into();
-    let mut renamer = RenameColumnRefs { old: &old, new };
+    let mut renamer = RenameColumnRefs { table_name, old: &old, new };
     for dependent in dependents {
         if let Some(generated) = &mut columns[dependent].generated {
             renamer.visit_expression(generated);
@@ -729,7 +754,7 @@ fn remove_column(
         ));
     }
     let removed_name = &remove.removed_column;
-    let dependents = generated_dependents(table, removed);
+    let dependents = generated_dependents(table, table_name, removed);
     if !dependents.is_empty() && !remove.cascade {
         return Err(Error::catalog(
             "Cannot drop column: column is a dependency of 1 or more generated column(s)",
@@ -796,15 +821,29 @@ fn remove_column(
                 if unique.index.0 != u64::MAX {
                     let index = usize::try_from(unique.index.0).unwrap_or(usize::MAX);
                     if index == removed {
+                        let kind = if unique.is_primary_key {
+                            "PRIMARY KEY"
+                        } else {
+                            "UNIQUE"
+                        };
                         return Err(Error::catalog(roastedduck_common::byte_format!(
-                            "Cannot drop column \"{removed_name}\" because there is a UNIQUE constraint that depends on it"
+                            "Cannot drop column \"{removed_name}\" because there is a {kind} constraint that depends on it"
                         )));
                     }
                     copy.index = LogicalIndex(adjust(index) as u64);
-                } else if unique.columns.iter().any(|name| name == removed_name) {
+                } else if unique
+                    .columns
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(removed_name))
+                {
+                    let kind = if unique.is_primary_key {
+                        "primary key"
+                    } else {
+                        "unique"
+                    };
                     return Err(Error::catalog(roastedduck_common::byte_format!(
-                        "Cannot drop column \"{removed_name}\" because it is referenced in unique constraint UNIQUE({})",
-                        ByteString::join(&unique.columns, ", ")
+                        "Cannot drop column \"{removed_name}\" because it is referenced in {kind} constraint {}",
+                        unique_to_string(table, unique)
                     )));
                 }
                 constraints.push(Constraint::Unique(copy));
@@ -874,7 +913,7 @@ fn alter_column_type(
             "Changing types of generated columns is not supported yet",
         ));
     }
-    if let Some(&dependent) = generated_dependents(table, index).first() {
+    if let Some(&dependent) = generated_dependents(table, table_name, index).first() {
         return Err(Error::new_bytes(
             roastedduck_common::ErrorKind::Binder,
             [

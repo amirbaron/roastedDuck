@@ -97,8 +97,8 @@ pub struct Transaction {
     checkpoint_guard: Mutex<Option<crate::checkpoint_lock::SharedCheckpointGuard>>,
     /// The shared hold of the vacuum lock of a transaction that inserts or deletes rows.
     vacuum_guard: Mutex<Option<crate::checkpoint_lock::SharedCheckpointGuard>>,
-    /// The manager's oldest running transaction, for transactions it started.
-    lowest_active: Option<Arc<LowestActive>>,
+    /// Visibility bounds shared with the manager that started this transaction.
+    visibility: Option<Arc<VisibilityBounds>>,
 }
 
 impl Transaction {
@@ -114,8 +114,17 @@ impl Transaction {
             accessed_databases: Arc::default(),
             checkpoint_guard: Mutex::new(None),
             vacuum_guard: Mutex::new(None),
-            lowest_active: None,
+            visibility: None,
         }
+    }
+
+    /// Include our own changes and all commits through the start of this
+    /// rewrite. A new physical column cannot inherit the old update chains.
+    pub(crate) fn rewrite_snapshot(&self) -> TransactionData {
+        let bound = self.visibility.as_ref().map_or(self.start_time, |bounds| {
+            bounds.last_commit.load(Ordering::Acquire) + 1
+        });
+        TransactionData::new(self.transaction_id, bound)
     }
 
     /// The versions any running transaction may still see (DuckDB's
@@ -123,7 +132,7 @@ impl Transaction {
     /// `TABLE_SCAN_OMIT_PERMANENTLY_DELETED`); the latest committed rows without a
     /// transaction manager.
     pub fn oldest_active_snapshot(&self) -> TransactionData {
-        match &self.lowest_active {
+        match &self.visibility {
             Some(lowest) => TransactionData::new(
                 lowest.id.load(Ordering::Acquire),
                 lowest.start.load(Ordering::Acquire),
@@ -435,8 +444,7 @@ struct ManagerState {
 #[derive(Debug)]
 pub struct TransactionManager {
     state: Mutex<ManagerState>,
-    lowest_active: Arc<LowestActive>,
-    last_commit: AtomicU64,
+    visibility: Arc<VisibilityBounds>,
     /// Commits and rollbacks cleaning up undo logs no transaction needs any more. DuckDB
     /// keeps a transaction, and with it its locks, until it is cleaned up; here its
     /// versions (update chains) are still in place while this is non-zero.
@@ -449,10 +457,11 @@ pub struct TransactionManager {
     force_commit_revert_failure: AtomicBool,
 }
 
-/// The start time and id of the oldest running transaction, shared with the
-/// transactions so that scans can see what any running transaction may still see.
+/// The oldest live snapshot and the latest successful commit. ALTER rewrites
+/// need the latter even when the current transaction has an older snapshot.
 #[derive(Debug)]
-struct LowestActive {
+struct VisibilityBounds {
+    last_commit: AtomicU64,
     start: AtomicU64,
     id: AtomicU64,
 }
@@ -466,11 +475,11 @@ impl Default for TransactionManager {
                 active: Vec::new(),
                 recently_committed: VecDeque::new(),
             }),
-            lowest_active: Arc::new(LowestActive {
+            visibility: Arc::new(VisibilityBounds {
                 start: AtomicU64::new(MAX_TRANSACTION_ID),
                 id: AtomicU64::new(TRANSACTION_ID_START),
+                last_commit: AtomicU64::new(0),
             }),
-            last_commit: AtomicU64::new(0),
             cleanups: AtomicUsize::new(0),
             force_commit_failure: AtomicBool::new(false),
             force_commit_revert_failure: AtomicBool::new(false),
@@ -511,7 +520,7 @@ impl TransactionManager {
             if !undo.is_empty() && self.forces_commit_failure(transaction) {
                 return Err(forced_commit_failure());
             }
-            self.last_commit.store(commit_id, Ordering::Release);
+            self.visibility.last_commit.store(commit_id, Ordering::Release);
             return Ok(());
         };
         // The transaction-local rows reach the table under the WAL lock, so a checkpoint
@@ -548,7 +557,7 @@ impl TransactionManager {
                 return Err(forced_commit_failure());
             }
         }
-        self.last_commit.store(commit_id, Ordering::Release);
+        self.visibility.last_commit.store(commit_id, Ordering::Release);
         Ok(())
     }
 
@@ -579,8 +588,8 @@ impl TransactionManager {
         let transaction_id = state.current_transaction_id;
         state.current_transaction_id += 1;
         if state.active.is_empty() {
-            self.lowest_active.start.store(start_time, Ordering::Release);
-            self.lowest_active.id.store(transaction_id, Ordering::Release);
+            self.visibility.start.store(start_time, Ordering::Release);
+            self.visibility.id.store(transaction_id, Ordering::Release);
         }
         let mut transaction = Transaction::new(start_time, transaction_id);
         state.active.push(ActiveTransaction {
@@ -588,23 +597,23 @@ impl TransactionManager {
             start: start_time,
             databases: Arc::clone(&transaction.accessed_databases),
         });
-        transaction.lowest_active = Some(Arc::clone(&self.lowest_active));
+        transaction.visibility = Some(Arc::clone(&self.visibility));
         transaction
     }
 
     /// The start time of the oldest running transaction (`LowestActiveStart`).
     pub fn lowest_active_start(&self) -> u64 {
-        self.lowest_active.start.load(Ordering::Acquire)
+        self.visibility.start.load(Ordering::Acquire)
     }
 
     /// The id of the oldest running transaction (`LowestActiveId`).
     pub fn lowest_active_id(&self) -> u64 {
-        self.lowest_active.id.load(Ordering::Acquire)
+        self.visibility.id.load(Ordering::Acquire)
     }
 
     /// The commit id of the last successful commit.
     pub fn last_commit(&self) -> u64 {
-        self.last_commit.load(Ordering::Acquire)
+        self.visibility.last_commit.load(Ordering::Acquire)
     }
 
     /// Whether undo logs of committed transactions are being cleaned up: their update
@@ -798,8 +807,8 @@ impl TransactionManager {
             .map(|active| active.id)
             .min()
             .unwrap_or(MAX_TRANSACTION_ID);
-        self.lowest_active.start.store(lowest_start, Ordering::Release);
-        self.lowest_active.id.store(lowest_id, Ordering::Release);
+        self.visibility.start.store(lowest_start, Ordering::Release);
+        self.visibility.id.store(lowest_id, Ordering::Release);
         let mut cleanup = Vec::new();
         while state
             .recently_committed

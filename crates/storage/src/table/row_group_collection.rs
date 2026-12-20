@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
-use super::chunk_info::ScanOptions;
+use super::chunk_info::{InsertedScanType, ScanOptions, UpdateScanType};
 use super::column_data::{ColumnData, ColumnDataType, ColumnScanState};
 use super::row_group::{ColumnSource, DeleteRecord, RowGroup, RowGroupAppendState, TableScanType, UpdateRecord};
 use super::row_group_reorderer::{RowGroupOrderOptions, order_row_groups};
@@ -1379,8 +1379,8 @@ impl RowGroupCollection {
         Ok(result)
     }
 
-    /// Whether column `column` holds a NULL in any row not permanently deleted
-    /// (`VerifyNewConstraint` for NOT NULL).
+    /// Validate all inserted rows except deletes visible to this rewrite.
+    /// A delete in the altering transaction is visible to it too.
     pub fn column_has_null(&self, transaction: TransactionData, column: usize) -> Result<bool> {
         if self.total_rows() == 0 {
             return Ok(false);
@@ -1393,7 +1393,9 @@ impl RowGroupCollection {
             std::slice::from_ref(&self.types[column]),
             roastedduck_common::STANDARD_VECTOR_SIZE,
         );
-        let options = RowGroup::scan_options(TableScanType::OmitPermanentlyDeleted, transaction);
+        let mut options = ScanOptions::new(transaction);
+        options.insert_type = InsertedScanType::AllRows;
+        options.update_type = UpdateScanType::DisallowUpdates;
         while Self::scan(options, &mut state, &column_ids, &mut filters, &mut chunk)? {
             let vector = chunk.column(0);
             let validity = vector.validity();

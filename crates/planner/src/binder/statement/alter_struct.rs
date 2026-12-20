@@ -205,16 +205,22 @@ fn edit_field(
                     FieldEdit::Drop => {
                         if ty.id() != LogicalTypeId::Struct {
                             return Err(Error::catalog(roastedduck_common::byte_format!(
-                                "Cannot drop field '{}' from column '{}' - it's not a struct",
-                                path[path.len() - 1],
-                                path[0]
+                                "Cannot drop field {} from column {} - it's not a struct",
+                                roastedduck_types::identifier::write_quoted_bytes(
+                                    &path[path.len() - 1],
+                                    b'"'
+                                ),
+                                roastedduck_types::identifier::write_quoted_bytes(&path[0], b'"')
                             )));
                         }
                         if children.len() == 1 {
                             return Err(Error::catalog(roastedduck_common::byte_format!(
                                 "Cannot drop field {} from column {} - it is the last field of the struct",
-                                path[path.len() - 1],
-                                path[0]
+                                roastedduck_types::identifier::write_quoted_bytes(
+                                    &path[path.len() - 1],
+                                    b'"'
+                                ),
+                                roastedduck_types::identifier::write_quoted_bytes(&path[0], b'"')
                             )));
                         }
                         continue;
@@ -222,9 +228,12 @@ fn edit_field(
                     FieldEdit::Rename(new_name) => {
                         if ty.id() != LogicalTypeId::Struct {
                             return Err(Error::catalog(roastedduck_common::byte_format!(
-                                "Cannot rename field '{}' from column '{}' - can only rename fields inside a struct",
-                                path[path.len() - 1],
-                                path[0]
+                                "Cannot rename field {} from column {} - can only rename fields inside a struct",
+                                roastedduck_types::identifier::write_quoted_bytes(
+                                    &path[path.len() - 1],
+                                    b'"'
+                                ),
+                                roastedduck_types::identifier::write_quoted_bytes(&path[0], b'"')
                             )));
                         }
                         if children
@@ -233,8 +242,11 @@ fn edit_field(
                         {
                             return Err(Error::catalog(roastedduck_common::byte_format!(
                                 "Cannot rename field {} from column {} to {new_name} - a field with this name already exists",
-                                path[path.len() - 1],
-                                path[0]
+                                roastedduck_types::identifier::write_quoted_bytes(
+                                    &path[path.len() - 1],
+                                    b'"'
+                                ),
+                                roastedduck_types::identifier::write_quoted_bytes(&path[0], b'"')
                             )));
                         }
                         (*new_name).clone_into(&mut field_name);
