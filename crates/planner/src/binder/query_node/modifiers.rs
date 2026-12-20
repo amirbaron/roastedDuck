@@ -239,8 +239,11 @@ fn bind_limit_value(
             BoundLimitNode::ExpressionValue(Box::new(reference))
         });
     }
-    if expr.is_foldable() {
-        let value = scope.context.evaluator.evaluate_scalar(&expr)?;
+    // A failed constant expression only raises once a row reaches the
+    // LIMIT operator. Empty inputs never evaluate that expression.
+    if expr.is_foldable()
+        && let Ok(value) = scope.context.evaluator.evaluate_scalar(&expr)
+    {
         let value = value.cast_with(&scope.context.casts, &target_type, &mut CastParameters::new())?;
         if is_percentage {
             let percentage = if value.is_null() {
@@ -291,10 +294,9 @@ fn create_order_expression(
         ))
         .with_position(expr.query_location));
     };
-    let mut alias = expr.alias.clone();
-    if alias.is_empty() {
-        alias = names.get(index).cloned().unwrap_or_default();
-    }
+    // A selected column has its output name. Only extra sort columns
+    // need the original expression's alias.
+    let alias = names.get(index).unwrap_or(&expr.alias).clone();
     Ok(Expression::column_ref(
         alias,
         ty.clone(),

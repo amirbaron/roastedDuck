@@ -545,6 +545,26 @@ impl StatisticsPropagator<'_> {
         stats: &mut BaseStatistics,
         filter: &mut TableFilter,
     ) -> Result<FilterPropagateResult> {
+        // Evaluate each safe conjunct independently. Combining several
+        // column predicates must not hide a no-match proof such as NOT IN
+        // with a NULL element.
+        if let TableFilter::And(children) = &*filter
+            && !filter.can_throw()
+            && !filter.contains_barrier()
+            && children
+                .iter()
+                .all(|child| expression_filter(child).is_none_or(Expression::is_consistent))
+        {
+            let settings = super::DivisionSettings::from_client(self.optimizer.context());
+            if children.iter().filter_map(expression_filter).any(|predicate| {
+                matches!(
+                    super::check_scan_filter(predicate, std::slice::from_ref(stats), settings),
+                    FilterPropagateResult::FilterAlwaysFalse | FilterPropagateResult::FilterFalseOrNull
+                )
+            }) {
+                return Ok(FilterPropagateResult::FilterAlwaysFalse);
+            }
+        }
         // Filters on one scan column may have been grouped into an
         // implicit AND before the conjunction simplifier could see them.
         if !filter.can_throw()

@@ -554,6 +554,10 @@ impl Optimizer {
             crate::join_elimination::eliminate_joins(&mut plan);
             Ok(plan)
         })?;
+        let plan = self.run(OptimizerType::RedundantOrderKeys, plan, |_, mut plan| {
+            crate::redundant_order_keys::remove_redundant_keys(&mut plan);
+            Ok(plan)
+        })?;
         // A lateral UNNEST runs on the outer rows instead of through a delim join.
         let plan = self.run(OptimizerType::UnnestRewriter, plan, |optimizer, mut plan| {
             crate::unnest_rewriter::rewrite_unnests(&optimizer.context, &mut plan)?;

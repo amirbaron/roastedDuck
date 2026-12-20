@@ -652,7 +652,11 @@ fn check_bounds(
             }
         }
         CompareOp::LessThan => {
-            if min_comp == Ordering::Greater || (min_comp == Ordering::Equal && min_type != ExactStats) {
+            // A truncated prefix is itself a lower bound. Only an
+            // extension of that prefix could be greater than the minimum.
+            if min_comp == Ordering::Greater
+                || (min_comp == Ordering::Equal && min_type != ExactStats && constant.len() > min.len())
+            {
                 NoPruningPossible
             } else {
                 FilterAlwaysFalse

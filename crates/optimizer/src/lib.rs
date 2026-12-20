@@ -48,6 +48,7 @@ pub mod limit_pushdown;
 pub mod logical_operator_deep_copy;
 mod optimizer;
 pub mod remove_duplicate_groups;
+mod redundant_order_keys;
 pub mod remove_unused_columns;
 pub mod row_group_pruner;
 pub mod rule;

@@ -395,10 +395,19 @@ fn try_late_materialization(optimizer: &Optimizer, op: &mut LogicalOperator) -> 
     };
 
     // The second scan of the table, which fetches the rows' columns (DuckDB's
-    // `CreateLHSGet`): the same columns, without the filters.
+    // `CreateLHSGet`). Rows were already selected by the right side.
+    // Static predicates can still rule out whole row groups here.
     let mut lhs_get = get.clone();
     lhs_get.table_index = optimizer.generate_table_index();
     lhs_get.table_filters = roastedduck_storage::TableFilterSet::default();
+    for (&column, filter) in &get.table_filters.filters {
+        if !filter.has_dynamic_filter() {
+            lhs_get.table_filters.push_filter(
+                column,
+                roastedduck_storage::TableFilter::Optional(Some(Box::new(filter.clone()))),
+            );
+        }
+    }
     lhs_get.dynamic_filters = None;
     lhs_get.file_filters = roastedduck_planner::operator::FileFilterInfo::default();
     let lhs_index = lhs_get.table_index;

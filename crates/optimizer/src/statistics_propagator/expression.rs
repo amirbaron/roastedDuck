@@ -529,6 +529,21 @@ impl StatisticsPropagator<'_> {
                 Ok(Some(result))
             }
             ExpressionType::OperatorIsNull | ExpressionType::OperatorIsNotNull => {
+                // Folding removes the child entirely. A variable-size
+                // VARIANT conversion can exceed the row-size limit even
+                // under TRY_CAST, and volatile children must still run.
+                if let Some(child) = operator.children.first()
+                    && (child.is_volatile()
+                        || child.any(&|expr| {
+                            matches!(&expr.kind, ExpressionKind::Cast(cast)
+                            if expr.return_type.id() == LogicalTypeId::Variant
+                                && cast.child.return_type.id() != LogicalTypeId::Variant
+                                && matches!(cast.child.return_type.physical_type(), PhysicalType::Varchar
+                                    | PhysicalType::List | PhysicalType::Struct | PhysicalType::Array))
+                        }))
+                {
+                    return Ok(None);
+                }
                 let is_null = expression_type == ExpressionType::OperatorIsNull;
                 let Some(child) = child_stats.first() else {
                     return Ok(None);
