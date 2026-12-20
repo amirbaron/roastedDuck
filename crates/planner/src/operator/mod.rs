@@ -749,6 +749,8 @@ pub enum LogicalKind {
 /// The boundary node of a secure view.
 #[derive(Clone, Debug, Default)]
 pub struct LogicalSecureView {
+    /// SQL-visible inputs only. Never expand a secure view in exported SQL.
+    pub source: Option<SecureViewSource>,
     /// The view's name, all that plans show of it.
     pub view_name: roastedduck_common::ByteString,
     /// The filters the optimizer pushed into the view, reported by the boundary node.
@@ -756,6 +758,50 @@ pub struct LogicalSecureView {
     /// Whether the statistics of the emitted columns may cross the boundary: only if the
     /// view emits every row it reads (`AnalyzeStatistics`).
     pub propagate_statistics: bool,
+}
+
+/// Source expressions use table index zero and the original public column
+/// positions, independent of the plan inside the view.
+#[derive(Clone, Debug)]
+pub struct SecureViewSource {
+    pub name: roastedduck_ast::QualifiedName,
+    pub types: Vec<LogicalType>,
+    pub outputs: Vec<(ColumnBinding, Expression)>,
+    pub filters: Vec<Expression>,
+}
+
+impl SecureViewSource {
+    pub(crate) fn new(name: roastedduck_ast::QualifiedName, types: &[LogicalType], index: u64) -> Self {
+        let outputs = types.iter().enumerate().map(|(i, ty)| {
+            let column = i as u64;
+            (ColumnBinding::new(index, column), Expression::column_ref("", ty.clone(), ColumnBinding::new(0, column), 0))
+        }).collect();
+        Self { name, types: types.to_vec(), outputs, filters: Vec::new() }
+    }
+
+    /// Save the caller's predicate before pushdown changes its input bindings.
+    /// On an incomplete mapping the exporter rejects the entire boundary.
+    pub fn retain_filter(&mut self, filter: &Expression) {
+        fn resolve(expr: &mut Expression, outputs: &[(ColumnBinding, Expression)]) -> bool {
+            if let ExpressionKind::ColumnRef(column) = &expr.kind {
+                let Some((_, source)) = outputs.iter().find(|(key, _)| *key == column.binding) else {
+                    return false;
+                };
+                if column.depth != 0 || !source.return_type.equals_including_collation(&expr.return_type) {
+                    return false;
+                }
+                *expr = source.clone();
+                return true;
+            }
+            let mut valid = true;
+            expr.for_each_child_mut(|child| valid &= resolve(child, outputs));
+            valid
+        }
+        let mut predicate = filter.clone();
+        if resolve(&mut predicate, &self.outputs) {
+            self.filters.push(predicate);
+        }
+    }
 }
 
 impl LogicalSecureView {

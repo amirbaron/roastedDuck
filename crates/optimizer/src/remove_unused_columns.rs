@@ -201,6 +201,8 @@ struct SharedState {
     /// The new binding of every column a producer renumbered.
     replacements: HashMap<ColumnBinding, ColumnBinding>,
     projection_changes: ProjectionChanges,
+    /// Synthetic outputs for projections used solely for their row count.
+    placeholders: HashMap<ColumnBinding, Expression>,
     /// The columns whose extracts were pushed into their producer.
     pushdown: HashMap<ColumnBinding, PushdownColumns>,
     /// The CTEs seen so far (DuckDB's `root_cte_map`), created on first use.
@@ -411,11 +413,68 @@ impl<'a> RemoveUnusedColumns<'a> {
         *list = kept;
     }
 
+    /// Carry SQL-visible view columns through projection pruning and field
+    /// extraction. The view's private child must never supply SQL expressions.
+    fn remap_view(&self, op: &mut LogicalOperator, joins: &[JoinReplacement]) -> Result<()> {
+        let LogicalKind::SecureView(view) = &mut op.kind else { return Ok(()) };
+        let Some(source) = &mut view.source else { return Ok(()) };
+        let shared = self.shared.borrow();
+        let rewrite = Rewriter {
+            joins,
+            replacements: &shared.replacements,
+            pushdown: &shared.pushdown,
+        };
+        let mut mapped = Vec::new();
+        for (old, expr) in std::mem::take(&mut source.outputs) {
+            let key = rewrite.joined(old);
+            if let Some(placeholder) = shared.placeholders.get(&key) {
+                mapped.push((key, placeholder.clone()));
+                continue;
+            }
+            if shared
+                .projection_changes
+                .get(&key)
+                .is_some_and(std::ops::Range::is_empty)
+            {
+                continue;
+            }
+            if let Some(paths) = shared.pushdown.get(&key) {
+                for (path, column) in paths {
+                    let mut extracted = self.construct_struct_extract_from_path(expr.clone(), path)?;
+                    let mut leaf = path;
+                    while let Some(child) = leaf.child_indexes.first() {
+                        leaf = child;
+                    }
+                    if leaf.ty.is_complete() && leaf.ty != extracted.return_type {
+                        extracted = roastedduck_planner::function_binder::add_cast_to_type(
+                            self.optimizer.context(),
+                            extracted,
+                            &leaf.ty,
+                            false,
+                        )?;
+                    }
+                    mapped.push((ColumnBinding::new(key.table_index, *column), extracted));
+                }
+            } else {
+                mapped.push((shared.replacements.get(&key).copied().unwrap_or(key), expr));
+            }
+        }
+        source.outputs = mapped;
+        Ok(())
+    }
+
     /// Visits `op` and its subtree, then rewrites the column references of `op`'s own
     /// expressions for the columns that moved below it. Returns the join replacements
     /// made in the subtree, in visiting order.
     fn visit_operator(&mut self, op: &mut LogicalOperator) -> Result<Vec<JoinReplacement>> {
+        let previous = self.mapped_ancestor;
+        let view = matches!(op.kind, LogicalKind::SecureView(_));
+        self.mapped_ancestor |= view;
         let (own, below) = self.visit_operator_inner(op)?;
+        self.mapped_ancestor = previous;
+        if view {
+            self.remap_view(op, &below)?;
+        }
         self.apply_replacements(op, &below);
         if let LogicalKind::ComparisonJoin(join) = &mut op.kind {
             remove_duplicate_conditions(join);
@@ -533,6 +592,12 @@ impl<'a> RemoveUnusedColumns<'a> {
                     if entries.is_empty() {
                         // Nothing is referenced (e.g. a COUNT(*)): keep the first column.
                         entries.push(0);
+                        if self.mapped_ancestor {
+                            self.shared
+                                .borrow_mut()
+                                .projection_changes
+                                .remove(&ColumnBinding::new(table_index, 0));
+                        }
                     }
                     if let LogicalKind::SetOperation { column_count, .. } = &mut op.kind {
                         *column_count = entries.len() as u64;
@@ -590,7 +655,14 @@ impl<'a> RemoveUnusedColumns<'a> {
                     if op.expressions.is_empty() {
                         // Nothing references the projection (e.g. EXISTS(SELECT * ...)):
                         // project a single constant.
-                        op.expressions.push(Expression::constant(Value::integer(42)));
+                        let placeholder = Expression::constant(Value::integer(42));
+                        if self.mapped_ancestor {
+                            self.shared
+                                .borrow_mut()
+                                .placeholders
+                                .insert(ColumnBinding::new(table_index, 0), placeholder.clone());
+                        }
+                        op.expressions.push(placeholder);
                     }
                 }
                 let mut scope = self.child(false);

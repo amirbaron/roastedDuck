@@ -69,6 +69,15 @@ fn replace_table_indexes(
 /// (DuckDB's `TableBindingReplacer`).
 fn replace_bindings(op: &mut LogicalOperator, replacements: &HashMap<u64, u64>) {
     match &mut op.kind {
+        LogicalKind::SecureView(view) => {
+            if let Some(source) = &mut view.source {
+                for (binding, _) in &mut source.outputs {
+                    if let Some(&index) = replacements.get(&binding.table_index) {
+                        binding.table_index = index;
+                    }
+                }
+            }
+        }
         LogicalKind::CteRef { cte_index, .. } => {
             if let Some(&new_index) = replacements.get(cte_index) {
                 *cte_index = new_index;

@@ -1,0 +1,54 @@
+# A secure view's public identity and caller predicate survive pruning.
+statement ok
+CREATE TABLE hidden_source(i INTEGER, s STRUCT(a INTEGER,b INTEGER), unused VARCHAR)
+
+statement ok
+INSERT INTO hidden_source VALUES (1,{'a': 3,'b': 5},'a'), (2,{'a': 8,'b': 13},'b')
+
+statement ok
+CREATE SECURE VIEW public_rows AS SELECT unused, i, s FROM hidden_source WHERE i>0
+
+query TT
+EXPLAIN (SQL) SELECT s.b, i FROM public_rows WHERE i=1
+----
+sql	<REGEX>:.*public_rows.*WHERE.*
+
+query TT
+EXPLAIN (SQL) SELECT s.b, i FROM public_rows WHERE i=1
+----
+sql	<!REGEX>:.*hidden_source.*
+
+statement ok
+SET debug_verify_statement='explain_sql_strict'
+
+query II
+SELECT s.b, i FROM public_rows WHERE i=1
+----
+5	1
+
+query I
+SELECT count(*) FROM public_rows WHERE s.a>3
+----
+1
+
+query II
+WITH c AS NOT MATERIALIZED (SELECT * FROM public_rows)
+SELECT a.i,b.i FROM c a CROSS JOIN c b ORDER BY ALL
+----
+1	1
+1	2
+2	1
+2	2
+
+statement ok
+CREATE SECURE VIEW public_union AS SELECT 10 AS i UNION ALL SELECT 20
+
+query I
+SELECT count(*) FROM public_union
+----
+2
+
+query I
+SELECT i FROM public_rows WHERE __internal_barrier(i=2)
+----
+2

@@ -482,9 +482,76 @@ impl<'a> ExportContext<'a> {
         select
     }
 
+    /// Reference the public relation and replay caller predicates. In particular,
+    /// a failed mapping must never fall back to exporting the view's child.
+    fn export_secure_view(&mut self, op: &LogicalOperator, view: &crate::operator::LogicalSecureView) -> ExportResult<ExportRelation> {
+        let source = view.source.as_ref().ok_or_else(|| unsupported_feature(
+            "The secure view does not retain its qualified source metadata",
+        ))?;
+        if source.name.path.is_empty() || source.name.path.iter().any(|part| part.is_empty())
+            || source.types.is_empty() || !source.types.iter().all(expression::is_sql_representable) {
+            return Err(unsupported_feature("The secure view source cannot be represented in SQL"));
+        }
+        if source.filters.len() != view.pushed_filters.len() {
+            return Err(unsupported_feature(
+                "The secure view does not retain every caller predicate",
+            ));
+        }
+        let fields = Self::create_fields(op)?;
+        let alias = self.next_alias(b"");
+        let mut context = BindingContext::default();
+        let mut column_name_alias = Vec::with_capacity(source.types.len());
+        for (i, ty) in source.types.iter().enumerate() {
+            let name = field_identifier(i);
+            column_name_alias.push(name.clone());
+            context.entries.insert(
+                ColumnBinding::new(0, i as u64),
+                ResolvedColumn {
+                    names: vec![alias.clone(), name],
+                    ty: ty.clone(),
+                    optimizer_type: None,
+                },
+            );
+        }
+        let mut select = empty_select();
+        select.from_table = Box::new(table_ref(
+            TableRefKind::BaseTable(Box::new(BaseTableRef {
+                column_name_alias,
+                at_clause: None,
+                qualified_name: source.name.clone(),
+            })),
+            alias,
+        ));
+        let mut exporter = ExpressionExporter::new(&context).with_client(self.client);
+        for (index, field) in fields.iter().enumerate() {
+            let mut candidates = source.outputs.iter().filter(|(binding, expr)| {
+                *binding == field.binding && expr.return_type.equals_including_collation(&field.ty)
+            });
+            let Some((_, expr)) = candidates.next() else {
+                return Err(unsupported_feature(
+                    "The secure view output mapping is incomplete",
+                ));
+            };
+            if candidates.any(|(_, other)| !expr.equals(other)) {
+                return Err(unsupported_feature("The secure view output mapping is ambiguous"));
+            }
+            select
+                .select_list
+                .push(exporter.export(expr)?.with_alias(field_identifier(index)));
+        }
+        let predicates = source
+            .filters
+            .iter()
+            .map(|predicate| exporter.export(predicate))
+            .collect::<ExportResult<Vec<_>>>()?;
+        select.where_clause = conjoin(predicates).map(Box::new);
+        Ok(ExportRelation { query: select_query(select), fields })
+    }
+
     fn export_operator(&mut self, op: &LogicalOperator) -> ExportResult<ExportRelation> {
         match &op.kind {
             LogicalKind::Get(get) => self.export_get(op, get),
+            LogicalKind::SecureView(view) => self.export_secure_view(op, view),
             LogicalKind::Filter { projection_map } => self.export_filter(op, projection_map),
             LogicalKind::Projection { .. } => self.export_projection(op),
             LogicalKind::Aggregate(aggregate) => self.export_aggregate(op, aggregate),

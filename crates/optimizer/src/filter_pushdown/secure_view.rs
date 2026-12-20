@@ -36,6 +36,9 @@ impl FilterPushdown<'_> {
             // The operators inside the view are never shown: the boundary node reports the
             // filter.
             if let LogicalKind::SecureView(view) = &mut op.kind {
+                if let Some(source) = &mut view.source {
+                    source.retain_filter(&expression);
+                }
                 view.pushed_filters.push(expression.to_string().into());
             }
             if expression.barrier_required() && !expression.contains_barrier() {

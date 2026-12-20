@@ -52,6 +52,7 @@ impl ColumnBindingReplacer {
         for child in &mut op.children {
             self.visit_operator(child);
         }
+        self.replace_outputs(op);
         op.for_each_expression_mut(|expression| self.visit_expression(expression));
     }
 
@@ -65,7 +66,24 @@ impl ColumnBindingReplacer {
         for child in &mut op.children {
             self.visit_operator_until(child, stop_operator);
         }
+        self.replace_outputs(op);
         op.for_each_expression_mut(|expression| self.visit_expression(expression));
+    }
+
+    fn replace_outputs(&self, op: &mut LogicalOperator) {
+        // Source expressions are in the public view's own coordinate system.
+        // Only the output bindings belong to this plan.
+        if let roastedduck_planner::LogicalKind::SecureView(view) = &mut op.kind
+            && let Some(source) = &mut view.source
+        {
+            for (binding, _) in &mut source.outputs {
+                for change in &self.replacement_bindings {
+                    if *binding == change.old_binding {
+                        *binding = change.new_binding;
+                    }
+                }
+            }
+        }
     }
 
     /// Rewrites the column references in `expression`.

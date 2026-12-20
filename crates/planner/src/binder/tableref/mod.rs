@@ -846,13 +846,22 @@ fn bind_base_table(
             let index = bound.plan.root_index()?;
             let mut bound = bound;
             if view.security_type == roastedduck_ast::ViewSecurityType::SecureView {
-                // The plan of a secure view is wrapped: the optimizer pushes nothing into it.
+                // Keep a public source mapping independent of the private plan.
                 let plan = std::mem::replace(
                     &mut bound.plan,
                     LogicalOperator::new(LogicalKind::DummyScan { table_index: 0 }),
                 );
                 bound.plan = LogicalOperator::new(LogicalKind::SecureView(Box::new(
                     crate::operator::LogicalSecureView {
+                        source: Some(crate::operator::SecureViewSource::new(
+                            roastedduck_ast::QualifiedName::from_parts(
+                                found.catalog.clone(),
+                                &found.schema,
+                                found.entry.name().clone(),
+                            ),
+                            &bound.types,
+                            index,
+                        )),
                         view_name: found.entry.name().clone(),
                         ..Default::default()
                     },

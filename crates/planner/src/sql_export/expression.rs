@@ -574,7 +574,7 @@ impl<'a> ExpressionExporter<'a> {
             }
             return self.export(&function.children[0]);
         }
-        if name.starts_with(b"__internal") || name.starts_with(b"__") && name != b"__internal_barrier" {
+        if name.starts_with(b"__") && name != b"__internal_barrier" {
             return Err(unsupported_function(
                 "The retained scalar function definition is not representable as SQL",
             ));
