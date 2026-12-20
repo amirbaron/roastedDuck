@@ -2,7 +2,7 @@
 
 #[test]
 fn original_size_boundary_retains_final_eof_read() {
-    use roastedduck_csv::buffer::CsvFileHandle;
+    use roastedduck_csv::buffer::{CsvBufferManager, CsvFileHandle};
     use roastedduck_csv::options::CsvReaderOptions;
     use std::io::Write as _;
 
@@ -12,6 +12,8 @@ fn original_size_boundary_retains_final_eof_read() {
     std::fs::write(&path, b"a\n1\n").expect("initial CSV");
     let mut handle = CsvFileHandle::open(path.as_os_str().as_encoded_bytes(), &CsvReaderOptions::default())
         .expect("open original CSV");
+    let snapshot = CsvFileHandle::open(path.as_os_str().as_encoded_bytes(), &CsvReaderOptions::default())
+        .expect("open a second snapshot for the buffer manager");
     let mut writer = std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
@@ -26,6 +28,21 @@ fn original_size_boundary_retains_final_eof_read() {
     assert_eq!(handle.read(&mut buffer).expect("bounded EOF read"), 0);
     assert!(handle.finished_reading());
     drop(handle);
+
+    let buffers = CsvBufferManager::with_handle(
+        &CsvReaderOptions::default(),
+        path.as_os_str().as_encoded_bytes(),
+        snapshot,
+    )
+    .expect("read the original range");
+    let first = buffers
+        .get_buffer(0)
+        .expect("first range")
+        .expect("nonempty file");
+    assert_eq!(first.data(), b"a\n1\n");
+    assert!(first.is_last_buffer);
+    assert!(buffers.get_buffer(1).expect("past end").is_none());
+    drop(buffers);
     std::fs::remove_file(path).expect("remove own CSV");
     std::fs::remove_dir(directory).expect("remove own directory");
 }

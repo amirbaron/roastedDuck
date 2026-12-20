@@ -340,7 +340,7 @@ impl CsvFileHandle {
         };
         if !self.finished {
             self.read_position += read as u64;
-            self.finished = read == 0 || self.known_remaining() == Some(0);
+            self.finished = read == 0;
         }
         Ok(read)
     }
@@ -384,7 +384,11 @@ impl CsvBuffer {
         Ok(Self {
             data,
             requested_size: buffer_size,
-            last_buffer: std::sync::atomic::AtomicBool::new(file_handle.finished_reading()),
+            // The range determines the last buffer, while a direct handle
+            // observes EOF only on a subsequent zero-byte read.
+            last_buffer: std::sync::atomic::AtomicBool::new(
+                file_handle.finished_reading() || file_handle.known_remaining() == Some(0),
+            ),
             buffer_idx,
         })
     }
