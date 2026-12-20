@@ -146,7 +146,7 @@ fn bind_scalar_function<B: ExpressionBinder + ?Sized>(
         && functions
             .functions
             .iter()
-            .any(|overload| !overload.parameter_names.is_empty());
+            .any(|overload| overload.positional_only || !overload.parameter_names.is_empty());
     let resolver = FunctionBinder::new(&context);
     let result = if resolve_names {
         resolver.bind_named_scalar(functions, &function.arguments, children, function.is_operator)?

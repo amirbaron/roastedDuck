@@ -123,6 +123,7 @@ impl CScalarFunction {
         let bind_info = Arc::clone(&self.info);
         function =
             function.with_bind(move |function, input| c_scalar_function_bind(&bind_info, function, input));
+        function.positional_only = true;
         function.varargs.clone_from(&self.varargs);
         function.null_handling = self.null_handling;
         function.stability = self.stability;

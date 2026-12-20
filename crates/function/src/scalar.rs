@@ -343,6 +343,8 @@ pub struct ScalarFunction {
     pub varargs: Option<LogicalType>,
     /// A variadic named signature captures aliases as argument names.
     pub named_varargs: bool,
+    /// The signature exposes no parameter names to the caller (C API v1).
+    pub positional_only: bool,
     /// Declared keyword parameters of a fixed-arity overload, in call order.
     pub parameter_names: &'static [&'static str],
     pub return_type: LogicalType,
@@ -437,6 +439,7 @@ impl ScalarFunction {
             arguments,
             varargs: None,
             named_varargs: false,
+            positional_only: false,
             parameter_names: &[],
             return_type,
             kernel: Arc::new(kernel),

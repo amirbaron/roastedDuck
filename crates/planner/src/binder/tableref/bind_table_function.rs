@@ -287,6 +287,25 @@ pub(crate) fn bind_named_parameters(
             .iter()
             .find(|(declared, _)| declared.as_bytes().eq_ignore_ascii_case(name.as_bytes()))
         else {
+            if table_casts.is_some() {
+                // FunctionBinder::PlaceArgument suggests only options scoring
+                // at least 0.8. Synthetic positional names are not options.
+                use roastedduck_common::string_util::{candidates_message, similarity_rating, top_n_strings};
+                let lower = name.as_bytes().to_ascii_lowercase();
+                let scores = declared
+                    .iter()
+                    .filter_map(|(option, _)| {
+                        let score = similarity_rating(option, &lower);
+                        (score >= 0.8).then(|| (option.clone(), score))
+                    })
+                    .collect();
+                let similar = top_n_strings(scores, 3, 0.8);
+                let hint = candidates_message(&similar, "Did you mean");
+                return Err(Error::binder(roastedduck_common::byte_format!(
+                    "Invalid named parameter \"{name}\" for function {function_name}{hint}"
+                ))
+                .with_position(location));
+            }
             let mut ordered: Vec<&(String, LogicalType)> = declared.iter().collect();
             ordered.sort_by(|a, b| a.0.cmp(&b.0));
             let named = ordered.iter().fold(ByteString::new(), |mut named, (name, ty)| {
