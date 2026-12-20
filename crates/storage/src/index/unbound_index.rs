@@ -114,6 +114,7 @@ impl UnboundIndex {
     }
 
     /// Retain the catalog identity through deferred expression binding.
+    #[must_use]
     pub fn with_catalog_oid(mut self, oid: u64) -> Self {
         self.id = super::IndexId::Catalog(oid);
         self

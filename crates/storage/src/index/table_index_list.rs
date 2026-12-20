@@ -340,6 +340,14 @@ impl TableIndexList {
             .any(|slot| matches!(slot, IndexSlot::Unbound(_)))
     }
 
+    /// Check after a failed bind: earlier slots may already have applied
+    /// all their pending WAL records.
+    pub fn has_buffered_replays(&self) -> bool {
+        self.read().iter().any(|slot| {
+            matches!(slot, IndexSlot::Unbound(index) if index.has_buffered_replays())
+        })
+    }
+
     /// Whether any index enforces uniqueness.
     pub fn has_unique(&self) -> bool {
         self.read().iter().any(IndexSlot::is_unique)

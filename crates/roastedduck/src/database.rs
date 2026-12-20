@@ -4011,11 +4011,32 @@ impl Connection {
                     continue;
                 };
                 for table in schema_entry.tables.scan(&system) {
-                    roastedduck_execution::operators::bind_table_indexes_with_intent(
+                    if let Err(error) = roastedduck_execution::operators::bind_table_indexes_with_intent(
                         &client,
                         &table,
                         roastedduck_execution::operators::IndexBindIntent::Checkpoint,
-                    )?;
+                    ) {
+                        if matches!(error.kind(), ErrorKind::Fatal | ErrorKind::Internal) {
+                            return Err(error);
+                        }
+                        // An unbound tree can be copied verbatim if there are
+                        // no buffered mutations left to lose at checkpoint.
+                        if let roastedduck_catalog::EntryKind::Table(data) = &table.kind
+                            && data
+                                .storage
+                                .as_ref()
+                                .is_some_and(|storage| storage.indexes().has_buffered_replays())
+                        {
+                            return Err(Error::new_bytes(
+                                error.kind(),
+                                roastedduck_common::byte_format!(
+                                    "Cannot CHECKPOINT: an index on table \"{}\" has buffered operations and cannot be bound: {}",
+                                    table.name(),
+                                    error.raw_message_bytes()
+                                ),
+                            ));
+                        }
+                    }
                 }
             }
         }

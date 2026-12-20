@@ -48,11 +48,10 @@ pub fn has_pending_index_replays(catalog: &Catalog) -> bool {
         schema.as_schema().is_some_and(|schema| {
             schema.tables.scan(&transaction).iter().any(|entry| {
                 if let EntryKind::Table(table) = &entry.kind {
-                    table.storage.as_ref().is_some_and(|storage| {
-                        storage.info().indexes().slots().iter().any(
-                            |slot| matches!(slot, IndexSlot::Unbound(index) if index.has_buffered_replays()),
-                        )
-                    })
+                    table
+                        .storage
+                        .as_ref()
+                        .is_some_and(|storage| storage.indexes().has_buffered_replays())
                 } else {
                     false
                 }
